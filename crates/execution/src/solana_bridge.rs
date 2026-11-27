@@ -504,13 +504,18 @@ mod tests {
     /// A Solana exit deposit credited with the asset gate active at height
     /// 1: the burner holds an implicit line.
     fn gated_exit_deposit() -> (Genesis, LedgerState) {
+        gated_exit_deposit_at(9)
+    }
+
+    /// `gated_exit_deposit` into the custody bucket of route `revision`.
+    fn gated_exit_deposit_at(revision: u32) -> (Genesis, LedgerState) {
         postfiat_types::solana_exit::set_second_release_for_tests(Some(0));
         let (genesis, mut ledger, mut route, mut journal) = setup();
         let family = postfiat_types::solana_exit::FAMILY.to_string();
         ledger.asset_definitions[0].asset_id = family.clone();
         ledger.nav_assets[0].asset_id = family.clone();
         route.profile.asset_id = family;
-        route.profile.route_epoch = 9;
+        route.profile.route_epoch = revision;
         route.profile.vault_address = EXIT_VAULT.into();
         route.profile.token_address = EXIT_MINT.into();
         let pins = route.profile.solana.as_mut().unwrap();
@@ -709,6 +714,115 @@ mod tests {
                 assert!(kept.is_none());
             }
         }
+    }
+
+    /// RR03: one owner fully burns two source series (two custody buckets)
+    /// of one family. Under the asset gate each series' empty implicit line
+    /// is kept only while its own burn is pending, and pruned when that burn
+    /// settles, whatever the other burn's state.
+    #[test]
+    fn two_series_pending_burns_prune_each_line_when_its_own_burn_settles() {
+        let (genesis, mut ledger) = gated_exit_deposit_at(8);
+        let first_line = ledger.trustlines[0].clone();
+        let first_bucket = ledger.vault_bridge_bucket_states[0].bucket_id.clone();
+        let mut route = ledger.solana_route.clone().unwrap();
+        route.profile.route_epoch = 9;
+        let (_, _, _, mut journal) = setup();
+        journal[163..195].copy_from_slice(&hex_to_bytes(EXIT_VAULT).unwrap());
+        journal[195..227].copy_from_slice(
+            &hex_to_bytes(&route.profile.solana.as_ref().unwrap().route_binding).unwrap(),
+        );
+        // A different deposit ID and transaction signature, same owner.
+        journal[99..163].fill(21);
+        journal[235..267].fill(22);
+        ledger.solana_route = Some(route.clone());
+        let gate = open_exit().with_asset_gate_v1_activation_height(Some(1));
+        credit_verified(
+            &genesis,
+            &mut ledger,
+            &route,
+            &route.profile.profile_hash().unwrap(),
+            &journal,
+            11,
+            gate,
+            &[],
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let second_line = ledger
+            .trustlines
+            .iter()
+            .find(|line| line.asset_id != first_line.asset_id)
+            .unwrap()
+            .clone();
+        let second_bucket = ledger
+            .vault_bridge_bucket_states
+            .iter()
+            .find(|bucket| bucket.bucket_id != first_bucket)
+            .unwrap()
+            .bucket_id
+            .clone();
+        assert_eq!(second_line.account, first_line.account);
+        ledger.nav_assets[0].finalized_epoch = 1;
+        ledger.nav_assets[0].finalized_reserve_packet_hash = "aa".repeat(48);
+        ledger.nav_assets[0].nav_per_unit = 1_000_000;
+        for (sequence, bucket, line) in [
+            (1, &first_bucket, &first_line),
+            (2, &second_bucket, &second_line),
+        ] {
+            exit_burn_at(
+                &genesis,
+                &mut ledger,
+                bucket,
+                line.balance,
+                exit_destination(),
+                gate,
+                sequence,
+            )
+            .unwrap();
+        }
+        let packets = ledger
+            .vault_bridge_redemptions
+            .iter()
+            .map(|redemption| redemption.withdrawal_packet_hash.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(packets.len(), 2);
+        let present = |ledger: &LedgerState, line: &postfiat_types::TrustLine| {
+            ledger
+                .trustline_for_account_asset(&line.account, &line.asset_id)
+                .is_some()
+        };
+        assert!(present(&ledger, &first_line) && present(&ledger, &second_line));
+
+        settle_governed_solana_payout_with_compatibility(
+            &mut ledger,
+            &genesis.chain_id,
+            &packets[0],
+            &"1e".repeat(48),
+            21,
+            true,
+            gate,
+        )
+        .unwrap();
+        assert!(!present(&ledger, &first_line), "its own burn has settled");
+        assert!(present(&ledger, &second_line), "its burn is still pending");
+
+        settle_governed_solana_payout_with_compatibility(
+            &mut ledger,
+            &genesis.chain_id,
+            &packets[1],
+            &"2e".repeat(48),
+            22,
+            true,
+            gate,
+        )
+        .unwrap();
+        assert!(ledger
+            .vault_bridge_redemptions
+            .iter()
+            .all(|redemption| redemption.state
+                == postfiat_types::VAULT_BRIDGE_REDEMPTION_STATE_SETTLED));
+        assert!(!present(&ledger, &first_line) && !present(&ledger, &second_line));
     }
 
     /// The compatibility a governed, open Solana exit gives the burn path.
