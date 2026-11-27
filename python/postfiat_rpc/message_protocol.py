@@ -16,7 +16,7 @@ import hmac
 import json
 import os
 import struct
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from enum import IntEnum
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -331,6 +331,17 @@ def sha3_384(data: bytes) -> bytes:
     return hashlib.sha3_384(data).digest()
 
 
+def _snapshot_bytes(obj: Any) -> None:
+    """Store every bytearray or memoryview field of a frozen dataclass as immutable bytes.
+
+    A caller who changes the buffer afterwards then cannot change what is validated, encoded or signed.
+    """
+    for f in fields(obj):
+        value = getattr(obj, f.name)
+        if isinstance(value, (bytearray, memoryview)):
+            object.__setattr__(obj, f.name, bytes(value))
+
+
 def _check_chain_hashes(message: str, **hashes: bytes) -> None:
     """Refuse a set chain hash field that is not CHAIN_HASH_BYTES long (an empty field stays allowed)."""
     for name, value in hashes.items():
@@ -588,6 +599,9 @@ class IpfsCidRef:
     byte_length: int = 0
     multibase_cid: str = ""
 
+    def __post_init__(self) -> None:
+        _snapshot_bytes(self)
+
     def encode(self) -> bytes:
         if self.cid_bin and self.multibase_cid:
             expected = cid_bin_to_multibase(self.cid_bin)
@@ -633,6 +647,9 @@ class Pointer:
     flags: int = 0
     inline_payload: bytes = b""
     schema_name: str = ""
+
+    def __post_init__(self) -> None:
+        _snapshot_bytes(self)
 
     def validate(self) -> None:
         validate_pointer_v5_flags(self.flags)
@@ -800,6 +817,9 @@ class RecipientWrap:
     wrap_nonce: bytes = b""
     wrapped_cek: bytes = b""
 
+    def __post_init__(self) -> None:
+        _snapshot_bytes(self)
+
     def encode(self) -> bytes:
         return b"".join(
             [
@@ -848,6 +868,9 @@ class XWingEncryptionHeader:
     kdf_info: str = DOMAIN_XWING_WRAP_INFO.decode("ascii")
     recipients: tuple[RecipientWrap, ...] = ()
     cek_commitment: bytes = b""
+
+    def __post_init__(self) -> None:
+        _snapshot_bytes(self)
 
     def encode(self) -> bytes:
         parts = [
@@ -920,6 +943,9 @@ class MessageKeyBinding:
     signature_algorithm: SignatureAlgorithm = SignatureAlgorithm.ML_DSA_65
     account_pubkey: bytes = b""
     signature: bytes = b""
+
+    def __post_init__(self) -> None:
+        _snapshot_bytes(self)
 
     def signing_preimage(self) -> bytes:
         return compute_key_binding_preimage(
@@ -1007,6 +1033,10 @@ class FastPayPaymentRef:
     finalized_height: int = 0
 
     def __post_init__(self) -> None:
+        _snapshot_bytes(self)
+        self._check_hashes()
+
+    def _check_hashes(self) -> None:
         _check_chain_hashes(
             "FastPayPaymentRef",
             order_hash=self.order_hash,
@@ -1027,6 +1057,7 @@ class FastPayPaymentRef:
         raise MessageProtocolError(f"unsupported PaymentLane for dedup key: {self.lane!r}")
 
     def encode(self) -> bytes:
+        self._check_hashes()
         return b"".join(
             [
                 pb_varint(1, int(self.lane)),
@@ -1109,6 +1140,9 @@ class X402PaymentRequired:
     expires_at_unix_ms: int = 0
     resource_uri: str = ""
     facilitator_url: str = ""
+
+    def __post_init__(self) -> None:
+        _snapshot_bytes(self)
 
     def encode(self) -> bytes:
         return b"".join(
@@ -1200,9 +1234,14 @@ class X402PaymentSignature:
     certificate_payload: bytes = b""
 
     def __post_init__(self) -> None:
+        _snapshot_bytes(self)
+        self._check_hashes()
+
+    def _check_hashes(self) -> None:
         _check_chain_hashes("X402PaymentSignature", order_hash=self.order_hash, tx_hash=self.tx_hash)
 
     def encode(self) -> bytes:
+        self._check_hashes()
         return b"".join(
             [
                 pb_varint(1, self.x402_version),
@@ -1446,6 +1485,9 @@ class Envelope:
     sender_pubkey: bytes = b""
     signature: bytes = b""
 
+    def __post_init__(self) -> None:
+        _snapshot_bytes(self)
+
     def signing_preimage(self) -> bytes:
         """Exact raw-byte preimage (zero re-serialization rule)."""
         return envelope_signing_preimage(
@@ -1520,6 +1562,9 @@ class ManifestChunk:
     chunk_index: int = 0
     cid: IpfsCidRef = field(default_factory=IpfsCidRef)
     aead_nonce: bytes = b""
+
+    def __post_init__(self) -> None:
+        _snapshot_bytes(self)
 
     def encode(self) -> bytes:
         return b"".join(
@@ -1792,6 +1837,9 @@ class RecipientSpec:
     xwing_public_key: bytes
     account: str = ""
 
+    def __post_init__(self) -> None:
+        _snapshot_bytes(self)
+
 
 @dataclass(frozen=True)
 class SealedEnvelopeResult:
@@ -1802,6 +1850,9 @@ class SealedEnvelopeResult:
     pointer: Pointer
     memo: dict[str, str]
 
+    def __post_init__(self) -> None:
+        _snapshot_bytes(self)
+
 
 @dataclass(frozen=True)
 class OpenedEnvelopeResult:
@@ -1810,6 +1861,9 @@ class OpenedEnvelopeResult:
     encryption_header: XWingEncryptionHeader | None
     plaintext_body: bytes
     cid_ref: IpfsCidRef
+
+    def __post_init__(self) -> None:
+        _snapshot_bytes(self)
 
 
 def create_message_key_binding(

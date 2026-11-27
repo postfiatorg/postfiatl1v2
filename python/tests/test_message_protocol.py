@@ -193,6 +193,77 @@ class MessageProtocolVectorTests(unittest.TestCase):
             with self.assertRaises(mp.MessageProtocolError):
                 mp.X402PaymentSignature.decode(mp.pb_bytes(number, h32))
 
+    def test_mutating_a_hash_buffer_after_construction_does_not_change_the_encoding(self) -> None:
+        for cls, field, lane in (
+            (mp.FastPayPaymentRef, "order_hash", mp.PaymentLane.FASTPAY),
+            (mp.FastPayPaymentRef, "certificate_digest", mp.PaymentLane.FASTPAY),
+            (mp.FastPayPaymentRef, "tx_hash", mp.PaymentLane.CONSENSUS_PFT),
+            (mp.X402PaymentSignature, "order_hash", mp.PaymentLane.FASTPAY),
+            (mp.X402PaymentSignature, "tx_hash", mp.PaymentLane.CONSENSUS_PFT),
+        ):
+            with self.subTest(f"{cls.__name__}.{field}"):
+                source = bytearray(b"\x5a" * mp.CHAIN_HASH_BYTES)
+                value = cls(lane=lane, **{field: source})
+                expected = cls(lane=lane, **{field: bytes(source)}).encode()
+                del source[32:]
+                self.assertEqual(value.encode(), expected)
+                self.assertEqual(getattr(cls.decode(value.encode()), field), b"\x5a" * mp.CHAIN_HASH_BYTES)
+
+    def test_seal_signs_the_original_48_byte_reference_after_the_buffer_shrinks(self) -> None:
+        sender_pk = bytes(mp.ML_DSA_65_PUBKEY_BYTES)
+        source = bytearray(b"\x5b" * mp.CHAIN_HASH_BYTES)
+        header = mp.MessageHeader(
+            protocol_version=1,
+            chain_id="postfiat-devnet-2",
+            schema_name="pf.message.text.v1",
+            schema_id=mp.SCHEMA_ID_TEXT_V1,
+            kind=mp.ContentKind.CHAT,
+            visibility=mp.Visibility.PUBLIC,
+            body_encoding=mp.BodyEncoding.RAW_UTF8,
+            cipher_suite=mp.CipherSuite.NONE,
+            sender_account=mp.derive_account_address(sender_pk),
+            payment_ref=mp.FastPayPaymentRef(lane=mp.PaymentLane.FASTPAY, order_hash=source),
+        )
+        del source[32:]
+        signed = []
+
+        def sign_fn(preimage: bytes) -> bytes:
+            signed.append(preimage)
+            return bytes(mp.ML_DSA_65_SIGNATURE_BYTES)
+
+        sealed = mp.seal_envelope(header=header, body_plaintext=b"paid", sender_pubkey=sender_pk, sign_fn=sign_fn)
+        self.assertEqual(len(signed), 1)
+        self.assertEqual(signed[0], sealed.envelope.signing_preimage())
+        ref = mp.MessageHeader.decode(sealed.envelope.header_bytes).payment_ref
+        assert ref is not None
+        self.assertEqual(ref.order_hash, b"\x5b" * mp.CHAIN_HASH_BYTES)
+
+    def test_bytearray_and_memoryview_hashes_are_stored_as_bytes(self) -> None:
+        h48 = b"\x5c" * mp.CHAIN_HASH_BYTES
+        for wrap in (bytearray, memoryview):
+            ref = mp.FastPayPaymentRef(
+                lane=mp.PaymentLane.FASTPAY, order_hash=wrap(h48), certificate_digest=wrap(h48), tx_hash=wrap(h48)
+            )
+            sig = mp.X402PaymentSignature(order_hash=wrap(h48), tx_hash=wrap(h48))
+            for value, field in ((ref, "order_hash"), (ref, "certificate_digest"), (ref, "tx_hash"), (sig, "order_hash"), (sig, "tx_hash")):
+                with self.subTest(f"{wrap.__name__} {type(value).__name__}.{field}"):
+                    self.assertIs(type(getattr(value, field)), bytes)
+                    self.assertEqual(getattr(value, field), h48)
+            with self.assertRaisesRegex(mp.MessageProtocolError, "must be 48 bytes"):
+                mp.FastPayPaymentRef(lane=mp.PaymentLane.FASTPAY, order_hash=wrap(h48[:32]))
+        # The other fixed-size key, nonce, digest and id fields are kept as immutable bytes as well.
+        wrap = mp.RecipientWrap(
+            recipient_key_id=bytearray(32), xwing_ciphertext=bytearray(mp.XWING_CIPHERTEXT_BYTES),
+            wrap_nonce=memoryview(bytes(24)), wrapped_cek=bytearray(48),
+        )
+        for field in ("recipient_key_id", "xwing_ciphertext", "wrap_nonce", "wrapped_cek"):
+            self.assertIs(type(getattr(wrap, field)), bytes)
+        envelope = mp.Envelope(header_bytes=bytearray(b"h"), sender_pubkey=bytearray(sender := bytes(4)), signature=memoryview(bytes(4)))
+        self.assertIs(type(envelope.sender_pubkey), bytes)
+        self.assertIs(type(envelope.signature), bytes)
+        self.assertIs(type(envelope.header_bytes), bytes)
+        self.assertEqual(envelope.sender_pubkey, sender)
+
     def test_v1_v2_v3_pointer_vectors(self) -> None:
         v1 = C1_VECTORS["V1_POINTER_V5_PUBLIC_TEXT"]
         ptr1 = mp.Pointer(
