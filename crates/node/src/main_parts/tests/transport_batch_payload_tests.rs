@@ -5130,23 +5130,6 @@ mod transport_batch_payload_tests {
         clear_transport_vote_stream_pool_for_test(&fixture.topology_file).expect("close persistent streams");
     }
 
-    /// Early-quorum round (the live finality path) with one validator answering
-    /// `late_phase` (0 prepare, 1 precommit) 8 s late and the others at once.
-    /// Returns the round time.
-    fn round_time_with_one_vote_late(tag: &str, late_phase: Option<usize>) -> Duration {
-        let delay = |phase| Duration::from_secs(if late_phase == Some(phase) { 8 } else { 0 });
-        let (prepare, precommit) = (ProxyVote::Forward(delay(0)), ProxyVote::Forward(delay(1)));
-        early_quorum_round_with_one_proxied_validator(
-            tag,
-            prepare,
-            precommit,
-            UNIT_TIMEOUT_MS,
-            PEER_VOTE_PHASE_DEADLINE_MS,
-            Duration::from_secs(40),
-        )
-        .0
-    }
-
     /// Early-quorum round with the validator after the proposer answering as
     /// given and the others at once, under the given transport timeout and
     /// vote phase deadline. Returns the round time and that validator's vote
@@ -5373,13 +5356,38 @@ mod transport_batch_payload_tests {
         );
     }
 
+    /// Once an early quorum of prepares exists the round goes on without
+    /// waiting for a prepare that answers 8 s late.
     #[test]
     fn a_prepare_answered_8s_late_does_not_delay_an_early_quorum_round() {
         let _guard = CONSENSUS_V2_TRANSPORT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let elapsed = round_time_with_one_vote_late("late-prepare-8s", Some(0));
-        assert!(elapsed < Duration::from_secs(8), "round took {elapsed:?}");
+        // The late prepare reply is held 8 s and then until the round has
+        // returned, as in the precommit test above: the result does not
+        // depend on the runner's speed. A whole round has taken 8.4 s on a
+        // hosted runner with the prepare phase done in 1 s.
+        let late_hold = Duration::from_secs(120);
+        let late_gate: &'static LateReplyGate = Box::leak(Box::default());
+        let wait_limit_ms = (late_hold * 2).as_millis() as u64;
+        let (elapsed, requests) = early_quorum_round_with_one_proxied_validator(
+            "late-prepare-8s",
+            ProxyVote::ForwardPastGate(Duration::from_secs(8), late_gate, late_hold),
+            ProxyVote::Forward(Duration::ZERO),
+            wait_limit_ms,
+            wait_limit_ms,
+            late_hold * 3,
+        );
+        let late_replies_before_return = late_gate.passed_on();
+        late_gate.open();
+        assert_eq!(
+            requests[0], 1,
+            "the late validator was not asked for its prepare before the round returned"
+        );
+        assert_eq!(
+            late_replies_before_return, 0,
+            "round took {elapsed:?}: it waited for the late prepare instead of going on at the early quorum"
+        );
     }
 
     #[test]
