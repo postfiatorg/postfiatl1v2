@@ -1,16 +1,16 @@
 # The Post Fiat Validator Transition Plan
 
-> **Status:** Draft blog post, private. Not published. Four decisions are settled (29 November). Seven smaller ones are still open at the end.
+> **Status:** Draft blog post, private. Not published. Four decisions are settled (29 November). The first was reversed the same day: there will be a new chain with a proper name. Open decisions are at the end.
 
 *Draft of 29 November 2026. Written for the people who run validators on the current Post Fiat test network.*
 
-Post Fiat is moving to a new chain, `postfiatl1v2`. The people who validated the old network built its record, and they come first. This post says what they are owed, how they move, and how the validator list moves with them.
+Post Fiat is moving to a new chain, built on the `postfiatl1v2` software. The people who validated the old network built its record, and they come first. This post says what they are owed, how they move, and how the validator list moves with them.
 
 ## The short version
 
 1. **Back pay.** Every existing validator operator gets a **$20 Task Node credit for every month they validated**. It is paid for the whole history of the network, back to its start on 6 February 2026.
 2. **A choice.** Take the back pay as Task Node credit, or convert all of it into a NAVCoin holding that is locked for one year.
-3. **First seats.** The first outside seats on the new chain go to existing validators, in the order of their current scores. Nobody new is admitted ahead of them.
+3. **You start the new chain.** The chain that runs today is a Foundation test chain with a test name. The real one is started fresh by the existing validators, together. Seats go in the order of your current scores.
 4. **Same scoring.** The score formula you already know carries over unchanged. The validator list stops being a file the Foundation signs. It becomes a record on the chain that the validators themselves approve.
 5. **Rewards continue.** Finance Hub access and the $20 monthly credit keep running through the move, as long as you take the steps below.
 
@@ -24,10 +24,10 @@ Post Fiat is moving to a new chain, `postfiatl1v2`. The people who validated the
 
 **The new chain** (`postfiatl1v2`):
 
-- Six validators run it. The Foundation runs all six.
+- Today it runs as a test chain called `postfiat-wan-devnet-2`. Six validators run it. The Foundation runs all six.
 - It carries the things the old network could not: post-quantum signatures, private payments, NAVCoins backed by real reserves, USDC deposits.
 - The validator software has a signed release (`v0.5.0-devnet2`), a one-command upgrade, a status screen, and a guide at [postfiat.org/validators](https://postfiat.org/validators/).
-- Outside validators cannot vote on it yet. This plan is how that changes.
+- That test chain will not become the real one. Its name is part of every signature and cannot be changed, and its coin supply is a placeholder. The real chain is a fresh start. Everything on the test chain is copied over.
 
 ## What you are owed: back pay
 
@@ -157,75 +157,88 @@ flowchart LR
 
 ```mermaid
 flowchart TB
-    S1["STEP 1 · Announce<br/>Back pay claims open"] --> S2["STEP 2 · Follow<br/>Install the new software as a non-voting node.<br/>Make your new key. Sign your receipt."]
-    S2 --> S3["STEP 3 · Transition round<br/>One named weekly scoring round is frozen.<br/>It sets the queue."]
-    S3 --> S4["STEP 4 · Seats, in small batches<br/>Top of the queue first.<br/>Current validators approve each batch."]
-    S4 --> S5["STEP 5 · Foundation steps down<br/>from six seats to two"]
-    S5 --> S6["STEP 6 · Weekly rounds on the new chain<br/>Scores come from new-chain votes.<br/>The waiting list fills open seats."]
-    S6 --> S7["STEP 7 · Old network retires<br/>Final list published. Guide archived."]
+    S1["STEP 1 · Announce<br/>Back pay claims open"] --> S2["STEP 2 · Follow<br/>Run the new software as a non-voting node<br/>on the test chain. Make your new key.<br/>Sign your receipt."]
+    S2 --> S3["STEP 3 · Transition round<br/>One named weekly scoring round is frozen.<br/>It picks the starting set."]
+    S3 --> S4["STEP 4 · Dress rehearsal<br/>The starting set launches a practice chain<br/>with a copy of the test chain's balances"]
+    S4 --> S5["STEP 5 · Freeze and copy<br/>The test chain stops at a named block.<br/>Every balance is copied into the new chain's first block."]
+    S5 --> S6["STEP 6 · Launch<br/>The starting set signs the first block together"]
+    S6 --> S7["STEP 7 · Weekly rounds on the new chain<br/>The waiting list fills open seats"]
+    S7 --> S8["STEP 8 · Old network retires"]
 ```
 
 **STEP 1. Announce.** This post goes out. Back pay claims open on Task Node.
 
-**STEP 2. Follow.** You install `postfiat-node` next to your old validator and run it as a follower. It copies the chain and checks every block, but does not vote. You make your new key, sign your receipt, and connect the node to your Task Node account. Your old validator keeps running.
+**STEP 2. Follow.** You install `postfiat-node` next to your old validator and run it as a follower of the test chain. It copies the chain and checks every block, but does not vote. You make your new key, sign your receipt, and connect the node to your Task Node account. Your old validator keeps running. This proves your machine can run the software before anything depends on it.
 
-**STEP 3. The transition round.** One weekly scoring round on the old network is named in advance and frozen. To be in the queue you need three things:
+**STEP 3. The transition round.** One weekly scoring round on the old network is named in advance and frozen. To be in the starting set you need three things:
 
 - a score of 40 or more in that round;
 - a valid receipt;
-- a follower node that is in step with the chain.
+- a follower node that is in step with the test chain.
 
-The queue is ordered by score. No more than two seats go to validators that share an owner, a host account or a key holder.
+Seats are filled by score, highest first. No more than two seats go to validators that share an owner, a host account or a key holder. The chain does not start with fewer than twelve validators.
 
-**STEP 4. Seats, in small batches.** First a rehearsal: the Foundation adds one extra validator of its own to the live chain and removes it again. Then validators are added a few at a time, from the top of the queue. Each batch is one change to the on-chain set, signed by the validators already seated. The next batch waits until every new validator in the last one is voting on at least 95% of blocks.
+**STEP 4. Dress rehearsal.** The starting set launches a practice chain. It begins with a copy of the test chain's balances. Everyone signs, blocks are made, a validator is taken offline on purpose, and the copy is checked. The practice chain is then thrown away.
 
-**STEP 5. The Foundation steps down.** Once ten outside validators are seated and voting, the Foundation removes four of its six.
+**STEP 5. Freeze and copy.** The test chain stops at a block named in advance. Every account, every NAVCoin balance and every lock is copied into the first block of the new chain. The copy is public, and anyone can check it against the test chain's last block.
 
-| Stage | Foundation seats | Outside seats | Total | Votes needed to finalize a block |
-| --- | --- | --- | --- | --- |
-| Today | 6 | 0 | 6 | 5 |
-| After batch 1 | 6 | 3 | 9 | 7 |
-| After batch 2 | 6 | 6 | 12 | 9 |
-| After batch 3 | 6 | 10 | 16 | 11 |
-| Foundation steps down | 2 | 10 | 12 | 9 |
-| Later batches | 2 | up to the seat limit | | two thirds, plus one |
+**STEP 6. Launch.** Every validator in the starting set checks the first block and signs it. The chain starts when four out of five have signed. No Foundation key can start it alone.
 
-Until the step-down, outside validators cannot finalize a block without the Foundation. After it, the Foundation cannot finalize or block one alone.
+| Starting validators | Signatures needed to launch | Votes needed to finalize a block |
+| --- | --- | --- |
+| 12 | 10 | 9 |
+| 16 | 13 | 11 |
+| 25 | 20 | 17 |
 
-**STEP 6. Weekly rounds on the new chain.** The weekly round now runs against the new chain. Validators who passed the transition round but have no seat yet form the waiting list. A challenger takes a seat only by beating the weakest seated validator by three points or more, the same rule as today. Every change is signed by the seated validators.
+**STEP 7. Weekly rounds on the new chain.** The weekly round now runs against the new chain. Validators who passed the transition round but have no seat form the waiting list. A challenger takes a seat only by beating the weakest seated validator by three points or more, the same rule as today. Every change is signed by the seated validators.
 
-**STEP 7. The old network retires.** A final validator list is published. The old setup guide is archived. Monthly credit on the old network ends, and credit on the new chain is the only one.
+**STEP 8. The old network retires.** A final validator list is published. The old setup guide is archived. Monthly credit on the old network ends, and credit on the new chain is the only one.
 
-### Why small batches
+## Why a new chain, and what moves
 
-A validator that is offline when its turn to propose comes slows the chain down. Adding twenty new validators at once would bet the chain on all twenty being ready. Running as a follower first, then joining three or four at a time, means a problem shows up while it is still small.
+**Why.** Two things on the test chain cannot be fixed in place:
 
-## Why this chain, and not a fresh one
+- **The name.** `postfiat-wan-devnet-2` is written into every signature on the chain. The outside contracts that hold deposits also store it, and they cannot be edited.
+- **The coin supply.** The test chain has a placeholder supply. The token design sets 100 billion PFT, with the PFT on Base counted as part of it. That can only be set in a first block.
 
-The design written in August had the new validators start a fresh chain together. This plan keeps the chain that runs today and hands its seats over. That is the safer choice.
+A fresh start also gives two things for free. The validators start the chain together, as the August design intended. And the clock the NAVCoin lock needs is there from the first block.
 
-**What a fresh chain would cost.** Everything of value is tied to this chain by name and by its validator keys:
+**What moves, and how.**
 
-- the NAVCoins and the proofs of their reserves;
-- USDC deposits, and the contracts on Arbitrum and Solana that release them;
-- the Uniswap pool that prices against the chain's proven value.
+```mermaid
+flowchart LR
+    subgraph T["Test chain, frozen at a named block"]
+        T1["Account balances"]
+        T2["NAVCoin balances<br/>and reserve records"]
+        T3["Locks"]
+        T4["Private balances"]
+        T5["USDC held in outside contracts<br/>on Arbitrum and Solana"]
+    end
+    subgraph N["New chain, first block"]
+        N1["Same balances"]
+        N2["Same NAVCoins,<br/>reserves proven again"]
+        N3["Same locks, same dates"]
+        N4["Open: not designed"]
+        N5["New contracts under the new name.<br/>Open: how the USDC moves"]
+    end
+    T1 --> N1
+    T2 --> N2
+    T3 --> N3
+    T4 -.-> N4
+    T5 -.-> N5
+```
 
-A fresh chain would mean moving each of these, with real money in them, and every holder trusting the move.
+- **Balances, NAVCoins and locks** are copied. The reserves behind each NAVCoin sit outside the chain and do not move. Each NAVCoin proves its reserves again on the new chain before it trades.
+- **USDC deposits** are the hard part. The contracts that hold them only pay out on proof from the test chain, and they store its name for good. New contracts are needed, and the USDC has to get from the old ones to the new ones. That path is not designed yet.
+- **Private balances** are hidden by design, so they cannot simply be read and copied. Either holders move them to public balances before the freeze, or the hidden records are carried whole. That choice is open.
 
-**What keeping this chain costs.**
-
-- **The Foundation started it alone.** Outside validators do not sign the first block. They get control by receiving seats, and it is complete when the Foundation drops to two of twelve. Until then the Foundation can block any change.
-- **The chain keeps its name,** `postfiat-wan-devnet-2`. The name is part of every signature, so it cannot be changed without a restart.
-- **New validators copy the existing history** instead of starting from zero. The tool that gives them a short, checked copy is not finished.
-- **Adding a seat to the live chain has not been done yet.** The rule exists and is tested in code. The rehearsal in STEP 4 proves it on the real chain first.
-
-None of these is a reason to restart.
+**Do it once.** If this new chain is another test chain, everything moves a second time later. The plan assumes this is the chain that keeps its name and its supply.
 
 ## Rewards during and after the move
 
 | Where you are | $20 monthly credit | Finance Hub and research keys |
 | --- | --- | --- |
-| Old validator, not started | Old-network rule, until STEP 7 | Yes, until STEP 7 |
+| Old validator, not started | Old-network rule, until STEP 8 | Yes, until STEP 8 |
 | Old validator plus a healthy follower (STEP 2) | Yes | Yes |
 | Seated on the new chain | Yes, with 95% of votes over 25 of 30 days | Yes |
 | Passed the round, on the waiting list, follower healthy | Yes | Yes |
@@ -248,8 +261,10 @@ One credit per operator per month, whichever network it is earned on. Nobody is 
 
 - The back pay statement and the one-time claim in Task Node.
 - A clock on the chain, the escrow release by date, and the conversion into NAVCoin. These are in the fees milestone.
+- The tool that copies the test chain's balances into a first block, and the check that proves the copy.
+- New outside contracts under the new name, and the path that moves USDC into them.
 - The two-key receipt tool.
-- The tool that lets seated validators check and sign a change to the set.
+- The tool that lets validators check and sign the first block, and later changes to the set.
 - Three independent machines that measure uptime. One host does it today.
 - A measured limit on how many validators the chain can seat.
 
@@ -257,12 +272,21 @@ One credit per operator per month, whichever network it is earned on. Nobody is 
 
 **Settled on 29 November 2026:**
 
-1. **Keep the current chain.** No fresh chain. NAVCoins stay where they are.
+1. **A new chain.** First settled as 'keep the current chain', then reversed: the test chain's name cannot be changed, so there is a fresh chain and everything is copied onto it.
 2. **Back pay covers the full history.**
 3. **Back pay is per operator.**
 4. **The lock is designed and built as part of the fees milestone.**
 
 **Still open.** These are choices I made to write a complete plan. Each one is the founder's to confirm or change.
+
+The new chain raises four:
+
+- **Its name.** It is permanent.
+- **Is this the real chain?** With the final name and the 100 billion PFT supply, nothing moves twice. If it is another test chain, it all moves again.
+- **Foundation seats at the start.** The plan gives the Foundation two.
+- **How USDC and private balances move.** Neither is designed.
+
+The rest:
 
 1. **Months before the February 2026 reset.** The earlier test network has no public record of outside validators that I could find. The plan does not pay those months. Paying them needs a source of proof.
 2. **The test for February to April.** I used "online on at least half the days of the month". The monthly reward today uses a stricter test: 25 days and 95% agreement. Under the stricter test those three months fall from 69 validator-months to 51.
@@ -279,4 +303,5 @@ The AI model's role follows the direction recorded in September: the formula dec
 - Whether the old-network monthly credit is already switched on in the live Task Node, and how many months it has paid. The claim skips paid months either way.
 - How many separate people stand behind the 20 validators that have no domain.
 - Whether the open fees code can take the clock without rework. I read its constants, not all of it.
-- How the chain behaves when an outside validator misses its turn to propose. On the six Foundation validators a block waits for the proposer. This must be measured before STEP 4.
+- How the chain behaves when an outside validator misses its turn to propose. On the six Foundation validators a block waits for the proposer. The dress rehearsal measures this.
+- How much USDC and NAVCoin sits on the test chain, and how many people other than the Foundation hold it. That sets how hard the copy is.

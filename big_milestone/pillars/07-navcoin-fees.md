@@ -123,6 +123,7 @@ flowchart TB
 - Add `close_time` (seconds since 1970) to [`BlockHeader`](https://github.com/postfiatorg/postfiatl1v2/blob/main/crates/types/src/core_chain.rs). The proposer sets it.
 - A validator votes for a block only if `close_time` is later than the parent's and within 30 seconds of its own clock **(choice: 30 seconds)**. Replay checks only that time moves forward.
 - It changes the block hash, so it turns on at one set height in one validator release.
+- The founder decided on 29 November to start a new chain under a proper name ([plan](03-validator-transition-plan.md#why-a-new-chain-and-what-moves)). On that chain the clock is in every block from the first one. The set-height switch is only needed to rehearse on the test chain.
 - A dishonest proposer can move a release date by 30 seconds at most.
 
 **Part 2 · Release by date.**
