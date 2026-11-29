@@ -601,17 +601,17 @@ def monitor_checks(
     elif any(value >= args.warn_rpc_active_connection_ppm for value in rpc_active_ppm):
         warnings.append("rpc_active_connections_warn")
     pending_counts = [
-        monitor.get("mempool", {}).get("pending_count") for monitor in monitors
+        mempool.get("pending_count") if isinstance(mempool, dict) else None
+        for mempool in (monitor.get("mempool") for monitor in monitors)
     ]
     if any(
-        isinstance(pending, int) and pending > args.critical_mempool_pending
+        not isinstance(pending, int) or isinstance(pending, bool) or pending < 0
         for pending in pending_counts
     ):
+        criticals.append("mempool_pending_unavailable")
+    elif any(pending > args.critical_mempool_pending for pending in pending_counts):
         criticals.append("mempool_pending_critical")
-    elif any(
-        isinstance(pending, int) and pending > args.warn_mempool_pending
-        for pending in pending_counts
-    ):
+    elif any(pending > args.warn_mempool_pending for pending in pending_counts):
         warnings.append("mempool_pending_warn")
     disk_available_ppm = [
         monitor.get("storage", {}).get("filesystem_available_ppm")
