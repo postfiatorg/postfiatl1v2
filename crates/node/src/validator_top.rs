@@ -9,9 +9,9 @@ use postfiat_rpc_sdk::{RpcRequest, RpcResponse};
 use serde::{Deserialize, Serialize};
 
 use crate::release_upgrade::{
-    directory_data_size_bytes, fetch_https_bounded, filesystem_free_bytes,
-    verify_release_manifest_v3, ReleaseKeysetV1, ReleaseManifestV3, MAX_RELEASE_MANIFEST_BYTES,
-    UPGRADE_HEADROOM_BYTES,
+    directory_data_size_bytes, fetch_https_bounded, filesystem_free_bytes, revision_matches,
+    verify_release_manifest_v3, ReleaseKeysetV1, ReleaseManifestV3, ReleaseManifestVerification,
+    MAX_RELEASE_MANIFEST_BYTES, UPGRADE_HEADROOM_BYTES,
 };
 use crate::unix_now;
 use crate::validator_uptime::{
@@ -655,10 +655,22 @@ fn check_release_manifest_fail_soft(
         }
     };
 
+    upgrade_alert_for_verified_release(installed_git_rev, verified, finalized_height, warnings)
+}
+
+/// Panel 1 upgrade state for a release manifest that already passed
+/// verification. The node reports a short revision and the manifest carries
+/// the full one, so they are compared with `revision_matches`, as `upgrade` does.
+fn upgrade_alert_for_verified_release(
+    installed_git_rev: Option<&str>,
+    verified: ReleaseManifestVerification,
+    finalized_height: u64,
+    warnings: &mut Vec<TopWarning>,
+) -> (String, Option<String>, Option<u64>, Option<u64>) {
     let blocks_until = verified
         .activation_height
         .map(|h| h.saturating_sub(finalized_height));
-    if installed_git_rev.is_some_and(|rev| rev == verified.git_revision) {
+    if revision_matches(installed_git_rev, &verified.git_revision) {
         return (
             "UP TO DATE".to_string(),
             Some(verified.release_id),
@@ -1521,5 +1533,121 @@ mod tests {
         assert!(rendered.contains("POST FIAT NODE TOP"));
         assert!(rendered.contains("validator-0"));
         assert!(rendered.contains("FEED_UNAVAILABLE"));
+    }
+
+    const MANIFEST_REV: &str = "099ba56700d35b31853dd5478f7bf8319f2a5e46";
+
+    fn verified_release(
+        rollout_mode: &str,
+        activation_height: Option<u64>,
+        advance_warning_blocks: Option<u64>,
+    ) -> ReleaseManifestVerification {
+        ReleaseManifestVerification {
+            release_id: "v0.0.1-b108".to_string(),
+            release_sequence: 1,
+            git_revision: MANIFEST_REV.to_string(),
+            chain_id: "postfiat-local".to_string(),
+            genesis_hash: "00".repeat(32),
+            rollout_mode: rollout_mode.to_string(),
+            activation_height,
+            advance_warning_blocks,
+            halt_if_missed: false,
+            threshold: 2,
+            total_signers: 3,
+            verified_signers: vec![
+                "release-lead-1".to_string(),
+                "security-custodian-3".to_string(),
+            ],
+        }
+    }
+
+    #[test]
+    fn top_short_installed_revision_matches_full_manifest_revision() {
+        let mut warnings = Vec::new();
+        let (alert, release_id, _, _) = upgrade_alert_for_verified_release(
+            Some(&MANIFEST_REV[..8]),
+            verified_release("rolling", None, None),
+            100,
+            &mut warnings,
+        );
+        assert_eq!(alert, "UP TO DATE");
+        assert_eq!(release_id.as_deref(), Some("v0.0.1-b108"));
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn top_full_installed_revision_matches_manifest_revision() {
+        let mut warnings = Vec::new();
+        let (alert, _, _, _) = upgrade_alert_for_verified_release(
+            Some(MANIFEST_REV),
+            verified_release("rolling", None, None),
+            100,
+            &mut warnings,
+        );
+        assert_eq!(alert, "UP TO DATE");
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn top_different_short_revision_still_reports_rolling_upgrade() {
+        let mut warnings = Vec::new();
+        let (alert, release_id, _, _) = upgrade_alert_for_verified_release(
+            Some("11111111"),
+            verified_release("rolling", None, None),
+            100,
+            &mut warnings,
+        );
+        assert_eq!(alert, "ROLLING UPGRADE AVAILABLE");
+        assert_eq!(release_id.as_deref(), Some("v0.0.1-b108"));
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn top_short_revision_on_activation_release_is_up_to_date_without_imminent_warning() {
+        let mut warnings = Vec::new();
+        let (alert, _, activation_height, blocks_until) = upgrade_alert_for_verified_release(
+            Some(&MANIFEST_REV[..8]),
+            verified_release("activation_height", Some(1_000), Some(100)),
+            950,
+            &mut warnings,
+        );
+        assert_eq!(alert, "UP TO DATE");
+        assert_eq!(activation_height, Some(1_000));
+        assert_eq!(blocks_until, Some(50));
+        assert!(warnings.iter().all(|w| w.code != "ACTIVATION_IMMINENT"));
+    }
+
+    #[test]
+    fn top_mismatched_revision_on_activation_release_keeps_imminent_warning() {
+        let mut warnings = Vec::new();
+        let (alert, _, activation_height, blocks_until) = upgrade_alert_for_verified_release(
+            Some("11111111"),
+            verified_release("activation_height", Some(1_000), Some(100)),
+            950,
+            &mut warnings,
+        );
+        assert_eq!(alert, "ACTIVATION HEIGHT 1000 IN 50 BLOCKS");
+        assert_eq!(activation_height, Some(1_000));
+        assert_eq!(blocks_until, Some(50));
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].code, "ACTIVATION_IMMINENT");
+        assert_eq!(warnings[0].severity, "critical");
+    }
+
+    #[test]
+    fn top_missing_or_too_short_revision_is_not_up_to_date() {
+        for installed in [None, Some(&MANIFEST_REV[..7])] {
+            let mut warnings = Vec::new();
+            let (alert, _, _, _) = upgrade_alert_for_verified_release(
+                installed,
+                verified_release("rolling", None, None),
+                100,
+                &mut warnings,
+            );
+            assert_eq!(
+                alert, "ROLLING UPGRADE AVAILABLE",
+                "installed={installed:?}"
+            );
+        }
     }
 }
