@@ -1,6 +1,6 @@
 # Pillar 4 — The NFT System
 
-> **Status:** First real migration done 2026-11-29: 3 of the founder's 25 old-chain NFTs were burned on the old chain and minted on `postfiatl1v2`, verified on both chains ([`tasknode#479`](https://github.com/postfiatorg/tasknode/pull/479)). It was run from the command line. Not done: the in-app Migrate button, new mints on the new chain, the browser wallet's NFT signing, the other 22 NFTs, founder test, blog post.
+> **Status:** In-app migration is live (2026-11-29): Profile -> Portraits has "Move to the new chain" per NFT and "Move all" ([`tasknode#480`](https://github.com/postfiatorg/tasknode/pull/480), [`#481`](https://github.com/postfiatorg/tasknode/pull/481)). 8 of the founder's 25 NFTs are moved and verified on both chains. Not done: one run by the founder logged in to production, the other 17 NFTs, new mints on the new chain, browser wallet NFT signing, blog post.
 >
 > **Outcome:** [B · A production-ready new chain](../README.md#three-outcomes) — satisfying the *"supports NFTs in a smart way"* chain readiness gate and moving historical Task Node NFTs onto post-quantum `postfiatl1v2`.
 
@@ -27,6 +27,13 @@ The first item is fixed in [`tasknode#479`](https://github.com/postfiatorg/taskn
 - The second NFT's image gateway returned 404 after its burn. The run resumed and finished. The image is now read before the burn.
 - Not confirmed: whether the chain's NFT storage upgrade (`nft_scaling_v1`) is switched on. The mints worked either way.
 - Evidence files: [`evidence/p4-nft-migration-20261129/`](../evidence/p4-nft-migration-20261129/).
+
+**In-app flow (same day).** A user presses the button, unlocks once, and the browser signs the claim with the new-chain key and the burn with the old-chain key (both from the same 24 words). The window signs every selected NFT first (seconds each), then the new copies are created on their own (about three minutes each) and the window can be closed. Each moved NFT shows "Migrated" with links to the old-chain burn and the new-chain NFT.
+
+- Moved through the real gallery and window in a browser: 5 NFTs (one alone; two with "Move all"; two with the window closed right after signing, which finished on their own).
+- The run used a test page around the app's own components and the real service, relay and chains. Login and Postgres were replaced, because production wallet login is limited to an allowlist the founder's wallet is not on. So the production login path and the Postgres update path are not yet exercised.
+- The mint runs on the relay host as its own service and re-checks the owner's burn on the old chain before the issuer key signs or mints. Tested: no burn, wrong burner, wrong claim, tampered claim all mint nothing.
+- UI run evidence: [`evidence/p4-nft-migration-20261129/ui-run/`](../evidence/p4-nft-migration-20261129/ui-run/).
 
 ## What this pillar is (in plain English)
 
