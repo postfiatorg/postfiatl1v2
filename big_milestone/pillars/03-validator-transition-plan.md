@@ -1,6 +1,6 @@
 # The Post Fiat Validator Transition Plan
 
-> **Status:** Draft blog post, private. Not published. Four decisions are settled (29 November). The first was reversed the same day: there will be a new chain with a proper name. Open decisions are at the end.
+> **Status:** Draft blog post, private. Not published. Four decisions are settled (29 November). The first was reversed the same day: there will be a new chain with a proper name, launched only after its rules stop changing. Open decisions are at the end.
 
 *Draft of 29 November 2026. Written for the people who run validators on the current Post Fiat test network.*
 
@@ -13,6 +13,43 @@ Post Fiat is moving to a new chain, built on the `postfiatl1v2` software. The pe
 3. **You start the new chain.** The chain that runs today is a Foundation test chain with a test name. The real one is started fresh by the existing validators, together. Seats go in the order of your current scores.
 4. **Same scoring.** The score formula you already know carries over unchanged. The validator list stops being a file the Foundation signs. It becomes a record on the chain that the validators themselves approve.
 5. **Rewards continue.** Finance Hub access and the $20 monthly credit keep running through the move, as long as you take the steps below.
+
+## Two stages
+
+The new chain's software is still changing. In November alone the test chain took seven validator releases, and more changes to its core rules are queued. A chain that launches under a permanent name should not be changed like that. So the move happens in two stages, and the first one does not wait for the second.
+
+```mermaid
+flowchart LR
+    subgraph A["STAGE 1 · Starts now"]
+        A1["Back pay is claimed"]
+        A2["Validators run the new software<br/>as non-voting nodes on the test chain"]
+        A3["Monthly credit and Finance Hub<br/>keep paying"]
+        A4["The Foundation keeps changing<br/>the test chain freely"]
+    end
+    subgraph B["STAGE 2 · Starts when the list below is done"]
+        B1["Rules are frozen"]
+        B2["Dress rehearsal"]
+        B3["Test chain is copied<br/>into the new chain"]
+        B4["Validators launch the new chain together"]
+    end
+    A --> G{"Ready list<br/>complete?"}
+    G -->|"yes"| B
+    G -->|"no"| A
+```
+
+**Stage 1** is STEP 1 to STEP 3 below. Validators are paid, they learn the software, and their machines are proven. They do not vote yet, so the Foundation can still ship a change to the test chain without every operator upgrading on the same day.
+
+**Stage 2** is STEP 4 to STEP 8. It starts when every item on this list is done, not on a date:
+
+- the clock is in every block;
+- the fee and identity changes now waiting in review are merged and running;
+- a missed proposer turn no longer stalls the chain;
+- a new validator can join from a short, checked copy of the chain;
+- the tool that copies the test chain into a first block exists and its copy has been checked;
+- the path for USDC and private balances is designed and tested;
+- one full dress rehearsal has passed with the starting set.
+
+After Stage 2, a change to the chain's core rules needs the validators to agree to it.
 
 ## Where things stand
 
@@ -279,8 +316,9 @@ One credit per operator per month, whichever network it is earned on. Nobody is 
 
 **Still open.** These are choices I made to write a complete plan. Each one is the founder's to confirm or change.
 
-The new chain raises four:
+The new chain raises five:
 
+- **The ready list.** The seven items under "Two stages" are my list. Add or remove.
 - **Its name.** It is permanent.
 - **Is this the real chain?** With the final name and the 100 billion PFT supply, nothing moves twice. If it is another test chain, it all moves again.
 - **Foundation seats at the start.** The plan gives the Foundation two.
