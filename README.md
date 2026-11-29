@@ -46,7 +46,7 @@ supply, minting and redemption are tied to machine-checkable reserve packets.
 | Assess security | [Security](docs/security/index.md), [SECURITY.md](SECURITY.md), [Release Gate Inventory](docs/status/release-gate-inventory.md) |
 | Decode a codename (A666, Z3, G4, Cobalt…) | [Glossary](docs/start/glossary.md) |
 | Contribute | [First Day](docs/start/first-day.md), [Repo Map](docs/start/repo-map.md), [CONTRIBUTING.md](CONTRIBUTING.md) |
-| Run a validator | [Validators](docs/validators/overview.md), [Public Operator Runbook](docs/runbooks/public-operator-runbook.md) |
+| Run a validator | [Step-by-step guide on postfiat.org](https://postfiat.org/run-a-validator/) (install the signed release, follow devnet-2, upgrade), [Validators](docs/validators/overview.md), [Public Operator Runbook](docs/runbooks/public-operator-runbook.md) |
 
 The documentation home page is [docs/index.md](docs/index.md). Dated handoffs,
 plans, reviews and status logs are internal engineering records, listed under
