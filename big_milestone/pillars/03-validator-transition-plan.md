@@ -16,7 +16,7 @@ Post Fiat is moving to a new chain, built on the `postfiatl1v2` software. The pe
 
 ## Two stages
 
-The new chain's software is still changing. In November alone the test chain took seven validator releases, and more changes to its core rules are queued. A chain that launches under a permanent name should not be changed like that. So the move happens in two stages, and the first one does not wait for the second.
+The new chain's software is still changing. Since 19 November the test chain's validators have been upgraded at least four times, and more changes to its core rules are queued. A chain that launches under a permanent name should not be changed like that. So the move happens in two stages, and the first one does not wait for the second.
 
 ```mermaid
 flowchart LR
