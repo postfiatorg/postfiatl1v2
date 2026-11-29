@@ -92,6 +92,62 @@ At each `nav_epoch_finalize` (for NAVCoins with an active schedule), all arithme
 - **Task Node UI:** Shows active/pending fee schedules, effective heights, last accrual, and proven vs attested reserve split **when a NAVCoin has fees configured**, and routes all issuer spread/schedule updates through `nav_fee_schedule_set`.
 - **NAVCoin SDK (`python/postfiat_rpc/navcoin.py` + `crates/rpc_sdk`):** Packages `create_navcoin(...)` (fee schedule optional, [Pillar 8](08-onchain-identity.md) credential policy optional) and `recompute_fees(asset_id, epoch)` with 100+ shared Python/Rust test vectors agreeing to the single atom.
 
+### 4. NAVCoin lock and chain clock
+
+*Added 29 November 2026 on the founder's instruction: design a NAVCoin lock and build it in this milestone. First user: validator back pay ([Validator Transition Plan](03-validator-transition-plan.md)). The design below is a proposal. The choices marked **(choice)** are the founder's to confirm.*
+
+**What a lock is.** A holder's NAVCoin sits on the chain in their name and cannot move until a set date. Everyone can see it. Nobody can take it back.
+
+**What already exists.** The chain's escrow already does most of this:
+
+- it holds any asset, including a NAVCoin ([`Escrow`](https://github.com/postfiatorg/postfiatl1v2/blob/main/crates/types/src/market_nav_asset_types.rs));
+- one account funds it and a different account receives it;
+- only the receiver can release it;
+- with `cancel_after = 0` it can never be cancelled ([`nft_escrow_asset_execution.rs`](https://github.com/postfiatorg/postfiatl1v2/blob/main/crates/execution/src/nft_escrow_asset_execution.rs)).
+
+**What is missing: a clock.** The escrow waits for a block height (`finish_after`). Blocks carry no time, and the chain only makes a block when there is activity. It made about 1,000 blocks between 31 August and 25 November 2026. A height cannot stand for a date.
+
+```mermaid
+flowchart TB
+    F["Funder adds USDC to reserves<br/>and mints NAVCoin at the proven price"] --> C["escrow_create<br/>receiver = holder · cancel_after = 0<br/>finish_after_time = date one year out"]
+    C --> L["Locked NAVCoin<br/>in supply · counted as value locked<br/>cannot be sent, swapped or redeemed"]
+    L --> Q{"Block time<br/>at or after the date?"}
+    Q -->|"no"| R["escrow_finish rejected:<br/>too early"]
+    Q -->|"yes"| U["Holder signs escrow_finish<br/>NAVCoin moves to the holder"]
+    K["Chain clock<br/>close_time in every block"] --> Q
+    L --> X["Explorer and Task Node:<br/>amount, release date, total locked"]
+```
+
+**Part 1 · Chain clock.**
+
+- Add `close_time` (seconds since 1970) to [`BlockHeader`](https://github.com/postfiatorg/postfiatl1v2/blob/main/crates/types/src/core_chain.rs). The proposer sets it.
+- A validator votes for a block only if `close_time` is later than the parent's and within 30 seconds of its own clock **(choice: 30 seconds)**. Replay checks only that time moves forward.
+- It changes the block hash, so it turns on at one set height in one validator release.
+- A dishonest proposer can move a release date by 30 seconds at most.
+
+**Part 2 · Release by date.**
+
+- Add `finish_after_time` to `Escrow`. `escrow_finish` is rejected while the block's `close_time` is earlier.
+- No new transaction type and no new object. A lock is an escrow with `finish_after_time` set and `cancel_after = 0`.
+- Read side: locked units per NAVCoin and per receiver (the `by_recipient` index already exists), in the RPC, the explorer, Task Node and the SDK.
+
+**Part 3 · How a locked NAVCoin behaves.**
+
+- Locked units stay in supply `S`. They move with `nav_per_unit` like any other unit.
+- Fees dilute every unit equally by minting new ones, so nothing is taken out of a lock.
+- Release moves the units through `asset_gate`. On a NAVCoin with a credential rule the receiver must hold the credential on the release date.
+- No early exit **(choice)**. A lost receiver key means lost units **(choice: no recovery path)**.
+- If the issuer closes the NAVCoin down, its locks open so holders can redeem **(choice; needs a defined "closed" state, which does not exist yet)**.
+
+**Part 4 · The fee clock has the same gap.**
+
+The locked default above counts a year as `blocks_per_year` = 31,536,000 blocks and a fee-increase notice as 604,800 blocks. That assumes one block a second. On this chain, at the pace of the last three months:
+
+- a seven-day notice would last more than a century, so a fee increase would never take effect;
+- the annual fee would accrue at almost nothing.
+
+Once `close_time` exists, both should count seconds instead of blocks: `Δt / 31,536,000` for the annual fee and 604,800 seconds for the notice. This reverses the locked default "no block-header timestamp", so it needs the founder's confirmation **(choice)**. I read the constants on the open fees branch ([`#307`](https://github.com/postfiatorg/postfiatl1v2/pull/307)), not all of its code.
+
 ## Milestones & completion checklist
 
 ### Build milestones
@@ -99,6 +155,9 @@ At each `nav_epoch_finalize` (for NAVCoins with an active schedule), all arithme
 - [ ] **M2 · Cross-language math vectors & migration safety:** Pass 100+ shared Rust/Python exact-atom test vectors (including edge cases: `S=0`, `max_supply`, frozen recipient, pending-increase notice, deadman halt) and verify live asset migration preserves existing Ethereum `policy_hash`.
 - [ ] **M3 · Task Node UI & Block Explorer rendering:** Wire optional fee display + issuer schedule controls in Task Node (neutral non-security wording, hidden when no fees configured) and render schedule txs, spreads, fix rates, and per-epoch `NavFeeAccrualV1` on the explorer.
 - [ ] **M4 · NAVCoin SDK package:** Package the Python/Rust NAVCoin SDK with `create_navcoin(...)` and `recompute_fees(...)`, tested end-to-end on devnet.
+- [ ] **M5 · Chain clock:** `close_time` in the block header, proposer-set, checked by voters, active from one set height. Focused consensus tests and an archived-chain replay.
+- [ ] **M6 · NAVCoin lock:** `finish_after_time` on escrow; locked totals in RPC, explorer, Task Node and SDK; a lock made and released on devnet with a short date; a one-year lock shown rejecting an early release.
+- [ ] **M7 · Fees on clock time** *(needs founder confirmation — reverses a locked default)*: annual fee and increase notice count seconds from `close_time`, with the shared test vectors regenerated.
 
 ### Required ship gates
 - [ ] **1. Executed:** All M1–M4 code merged and live across `postfiatl1v2`, Task Node, explorer, and SDK.

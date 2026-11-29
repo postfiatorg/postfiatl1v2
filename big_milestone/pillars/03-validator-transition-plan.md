@@ -1,6 +1,6 @@
 # The Post Fiat Validator Transition Plan
 
-> **Status:** Draft blog post, private. Not published. Eight decisions at the end need the founder's answer before it goes out.
+> **Status:** Draft blog post, private. Not published. Four decisions are settled (29 November). Seven smaller ones are still open at the end.
 
 *Draft of 29 November 2026. Written for the people who run validators on the current Post Fiat test network.*
 
@@ -8,7 +8,7 @@ Post Fiat is moving to a new chain, `postfiatl1v2`. The people who validated the
 
 ## The short version
 
-1. **Back pay.** Every existing validator gets a **$20 Task Node credit for every month they validated**. It is paid for the whole history, not from today.
+1. **Back pay.** Every existing validator operator gets a **$20 Task Node credit for every month they validated**. It is paid for the whole history of the network, back to its start on 6 February 2026.
 2. **A choice.** Take the back pay as Task Node credit, or convert all of it into a NAVCoin holding that is locked for one year.
 3. **First seats.** The first outside seats on the new chain go to existing validators, in the order of their current scores. Nobody new is admitted ahead of them.
 4. **Same scoring.** The score formula you already know carries over unchanged. The validator list stops being a file the Foundation signs. It becomes a record on the chain that the validators themselves approve.
@@ -20,7 +20,7 @@ Post Fiat is moving to a new chain, `postfiatl1v2`. The people who validated the
 
 - 65 validators report to the public history service today. 25 are on the trusted validator list (the UNL).
 - Every week a scoring round ranks every validator and publishes a new signed list. Round 33 ran on 24 November. 60 of 65 validators passed the minimum score.
-- The published validator list goes back to August 2025. Weekly scoring rounds go back to May 2026.
+- This network started on 6 February 2026, when the test network was reset with fresh validators. Daily records for every validator go back to that day. Weekly scoring rounds go back to May 2026.
 
 **The new chain** (`postfiatl1v2`):
 
@@ -31,22 +31,33 @@ Post Fiat is moving to a new chain, `postfiatl1v2`. The people who validated the
 
 ## What you are owed: back pay
 
-**The rule.** One $20 Task Node credit for each month you ran a validator on the old network.
+**The rule.** One $20 Task Node credit for each month you ran a validator on the old network. It is paid per operator, not per validator. A person who runs six validators is paid for one.
 
-**What counts as a month.** A month counts when your validator passed the weekly scoring round (score of 40 or more) in at least half of that month's rounds. That is the same bar the validator list uses.
+**How far back.** All the way to the start of this network, 6 February 2026.
 
-**What the record shows so far.** I read every published scoring round from May to November 2026:
+**What counts as a month.** Two records cover the history, so there are two tests:
 
-| | Count |
-| --- | --- |
-| Scoring rounds read | 27 |
-| Validators that qualify for at least one month | 77 |
-| Validator-months that qualify | 365 |
-| Back pay at $20 a month | **$7,300** |
+- **February to April 2026.** There were no scoring rounds yet. The public history service kept a daily record of each validator. A month counts when your validator was online and validating on at least half of its days.
+- **May 2026 onward.** A month counts when your validator passed the weekly scoring round (score of 40 or more) in at least half of that month's rounds. That is the same bar the validator list uses.
 
-That figure is a ceiling for those seven months. It still includes the Foundation's own validators, which are not paid. It also counts each validator key separately, and credit is paid once per operator, so a person who runs six validators is paid for one.
+**Who is one operator.** One Task Node account is one operator. Validators that share a verified domain are one operator. A validator key can be claimed by one account only.
 
-Months before May 2026 are not in that table. See decision 2.
+**What the record shows.** I read every daily record from February and all 27 published scoring rounds:
+
+| | Per validator key | Per operator |
+| --- | --- | --- |
+| Validators or operators that qualify | 77 | 64 |
+| Months that qualify, February to November 2026 | 434 | 370 |
+| Back pay at $20 a month | $8,680 | **$7,400** |
+
+The per-operator column is the one that is paid. It leaves out the Foundation's three validators. It groups validators by their verified domain: two domains host six validators each.
+
+Two limits on that number:
+
+- 20 validators have no domain. Each is counted as its own operator. If some share an owner, the real figure is lower.
+- For February to April, the history service only lists validators it still knows today. One that ran then and left before May is missing. Its operator can still claim by signing with the old key.
+
+**Before February 2026.** An earlier test network ran from at least August 2025. It was replaced in the reset. Its published list held five validators, and I found no public record of who else ran one. Those months are not in the table. See the open decisions.
 
 **How you claim it.**
 
@@ -83,7 +94,22 @@ flowchart TB
 - **It sits in an on-chain escrow in your name.** Only you can receive it. The Foundation cannot cancel it.
 - **It counts toward NAVCoin value locked** from the first day, and it is visible to everyone.
 
-**What has to be built.** The new chain already has an escrow that can hold any asset, including a NAVCoin, and release it after a set point. Today that point is a block number. The chain only makes a block when there is activity, so a block number cannot stand for "one year". The escrow needs a release rule based on the block's clock time. That is a small change to the chain. It ships in a validator release before the first conversion.
+**The rules of the lock.**
+
+- The Foundation pays for it with real dollars. It adds USDC to the NAVCoin's reserves and receives new NAVCoin at the proven price. Task Node credit costs the Foundation service. The lock costs it cash.
+- The escrow names you as the receiver. It has no cancel date, and the chain refuses to cancel an escrow without one. Only you can release it, and only after the year.
+- During the year the holding moves in value with the NAVCoin. It cannot be sent, swapped or redeemed.
+- There is no early exit. If you lose your key, the holding is lost.
+- If the NAVCoin is closed down during the year, the lock opens so you can redeem.
+
+**What has to be built.** The chain already has the escrow, and it already works the way the lock needs: one party funds it, the receiver releases it, and it cannot be cancelled. One thing is missing, and it is bigger than I first wrote: **the chain has no clock.**
+
+- Blocks on the new chain carry no time. The escrow can only wait for a block number.
+- The chain only makes a block when there is activity. It made about 1,000 blocks in the last three months. A block number cannot stand for "one year".
+- So each block needs a time stamp. The validator proposing the block sets it. The others accept it only if it is later than the block before and within 30 seconds of their own clocks.
+- Then the escrow gets one new rule: "cannot be released before this date".
+
+This work now sits in the fees milestone ([Pillar 7](07-navcoin-fees.md#4-navcoin-lock-and-chain-clock)). The fee work needs the same clock: it counts a year as a fixed number of blocks, which on this chain would make a seven-day notice last longer than a century.
 
 ## How the validator list moves
 
@@ -151,7 +177,7 @@ flowchart TB
 
 The queue is ordered by score. No more than two seats go to validators that share an owner, a host account or a key holder.
 
-**STEP 4. Seats, in small batches.** Validators are added a few at a time, from the top of the queue. Each batch is one change to the on-chain set, signed by the validators already seated. The next batch waits until every new validator in the last one is voting on at least 95% of blocks.
+**STEP 4. Seats, in small batches.** First a rehearsal: the Foundation adds one extra validator of its own to the live chain and removes it again. Then validators are added a few at a time, from the top of the queue. Each batch is one change to the on-chain set, signed by the validators already seated. The next batch waits until every new validator in the last one is voting on at least 95% of blocks.
 
 **STEP 5. The Foundation steps down.** Once ten outside validators are seated and voting, the Foundation removes four of its six.
 
@@ -174,6 +200,27 @@ Until the step-down, outside validators cannot finalize a block without the Foun
 
 A validator that is offline when its turn to propose comes slows the chain down. Adding twenty new validators at once would bet the chain on all twenty being ready. Running as a follower first, then joining three or four at a time, means a problem shows up while it is still small.
 
+## Why this chain, and not a fresh one
+
+The design written in August had the new validators start a fresh chain together. This plan keeps the chain that runs today and hands its seats over. That is the safer choice.
+
+**What a fresh chain would cost.** Everything of value is tied to this chain by name and by its validator keys:
+
+- the NAVCoins and the proofs of their reserves;
+- USDC deposits, and the contracts on Arbitrum and Solana that release them;
+- the Uniswap pool that prices against the chain's proven value.
+
+A fresh chain would mean moving each of these, with real money in them, and every holder trusting the move.
+
+**What keeping this chain costs.**
+
+- **The Foundation started it alone.** Outside validators do not sign the first block. They get control by receiving seats, and it is complete when the Foundation drops to two of twelve. Until then the Foundation can block any change.
+- **The chain keeps its name,** `postfiat-wan-devnet-2`. The name is part of every signature, so it cannot be changed without a restart.
+- **New validators copy the existing history** instead of starting from zero. The tool that gives them a short, checked copy is not finished.
+- **Adding a seat to the live chain has not been done yet.** The rule exists and is tested in code. The rehearsal in STEP 4 proves it on the real chain first.
+
+None of these is a reason to restart.
+
 ## Rewards during and after the move
 
 | Where you are | $20 monthly credit | Finance Hub and research keys |
@@ -195,32 +242,41 @@ One credit per operator per month, whichever network it is earned on. Nobody is 
 - Connecting an old validator key, or a new one, to a Task Node account.
 - The $20 monthly credit and Finance Hub access rules in Task Node.
 - The weekly scoring round and its public record on the old network.
-- The escrow on the new chain.
+- The escrow on the new chain, without a release by date.
 
 **Not built yet:**
 
 - The back pay statement and the one-time claim in Task Node.
-- The escrow release by clock time, and the conversion into NAVCoin.
+- A clock on the chain, the escrow release by date, and the conversion into NAVCoin. These are in the fees milestone.
 - The two-key receipt tool.
 - The tool that lets seated validators check and sign a change to the set.
 - Three independent machines that measure uptime. One host does it today.
 - A measured limit on how many validators the chain can seat.
 
-## Decisions needed before this is published
+## Decisions
 
-These are choices I made to write a complete plan. Each one is the founder's to confirm or change.
+**Settled on 29 November 2026:**
 
-1. **Grow the current chain, or start a new one?** The plan above adds outside validators to the chain that runs today. The design written in August assumed a fresh chain started by the new validators together. I chose the current chain because it holds NAVCoins and USDC deposits backed by real money, and a restart would have to move all of that.
-2. **Which months count before May 2026?** Scoring rounds start in May 2026. The validator list goes back to August 2025. For the earlier months the only signed record I found is the list itself, which names listed validators only. My proposal: before May 2026, a month counts if the validator was on the published list that month. The cost of those months is not worked out yet.
-3. **Per operator or per validator key?** The plan pays once per operator per month. Two domains today host six validators each. Paying per key would raise the cost and reward running many nodes.
-4. **Which NAVCoin does the lock use?** Three exist on the new chain: A666, BMNRC and B24. The plan does not pick one.
-5. **Is there a bonus for choosing the lock?** The plan converts dollar for dollar, with no bonus.
-6. **How many seats in total?** The old list holds 25. The new chain's signatures are much larger, so the limit should come from a measured test with twelve or more validators. That test has not been run.
-7. **Confirm the AI model's role.** The plan follows the direction recorded in September: the formula decides, and the model only flags suspect identities. On the old network the model still produces the part-scores today.
-8. **Does the waiting list keep the monthly credit after the old network retires?** The plan says yes, while the follower stays healthy. The current rule pays only seated validators. Paying the waiting list keeps every existing validator whole, and costs $20 a month for each one.
+1. **Keep the current chain.** No fresh chain. NAVCoins stay where they are.
+2. **Back pay covers the full history.**
+3. **Back pay is per operator.**
+4. **The lock is designed and built as part of the fees milestone.**
+
+**Still open.** These are choices I made to write a complete plan. Each one is the founder's to confirm or change.
+
+1. **Months before the February 2026 reset.** The earlier test network has no public record of outside validators that I could find. The plan does not pay those months. Paying them needs a source of proof.
+2. **The test for February to April.** I used "online on at least half the days of the month". The monthly reward today uses a stricter test: 25 days and 95% agreement. Under the stricter test those three months fall from 69 validator-months to 51.
+3. **Which NAVCoin the lock uses.** Three exist on the new chain: A666, BMNRC and B24. The plan does not pick one.
+4. **A bonus for choosing the lock.** The plan converts dollar for dollar, with no bonus.
+5. **How many seats in total.** The old list holds 25. The new chain's signatures are much larger, so the limit should come from a measured test with twelve or more validators. That test has not been run.
+6. **The waiting list after the old network retires.** The plan keeps paying the monthly credit to waiting validators with a healthy follower. The current rule pays only seated validators.
+7. **Three rules of the lock.** No early exit. No recovery of a lost key. The lock opens if the NAVCoin is closed down. These are mine, and they are listed in the fees milestone.
+
+The AI model's role follows the direction recorded in September: the formula decides, and the model only flags suspect identities. On the old network the model still produces the part-scores today.
 
 ## Not checked
 
 - Whether the old-network monthly credit is already switched on in the live Task Node, and how many months it has paid. The claim skips paid months either way.
-- How many separate operators stand behind the 77 validators.
+- How many separate people stand behind the 20 validators that have no domain.
+- Whether the open fees code can take the clock without rework. I read its constants, not all of it.
 - How the chain behaves when an outside validator misses its turn to propose. On the six Foundation validators a block waits for the proposer. This must be measured before STEP 4.
