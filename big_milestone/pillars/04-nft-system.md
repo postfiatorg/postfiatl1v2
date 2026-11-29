@@ -1,8 +1,32 @@
 # Pillar 4 — The NFT System
 
-> **Status:** Partial. Native post-quantum NFTs (`nft_mint`, `nft_transfer`, `nft_burn`, signed with ML-DSA-65) are already built on `postfiatl1v2`. What still needs to be built: the Pillar 2 metadata schema, browser/Mac wallet NFT signing, the founder inventory and burn-first migration tool, Task Node new-chain minting, keyed storage lookups (replacing linear scans), and the block explorer NFT page.
+> **Status:** First real migration done 2026-11-29: 3 of the founder's 25 old-chain NFTs were burned on the old chain and minted on `postfiatl1v2`, verified on both chains ([`tasknode#479`](https://github.com/postfiatorg/tasknode/pull/479)). It was run from the command line. Not done: the in-app Migrate button, new mints on the new chain, the browser wallet's NFT signing, the other 22 NFTs, founder test, blog post.
 >
 > **Outcome:** [B · A production-ready new chain](../README.md#three-outcomes) — satisfying the *"supports NFTs in a smart way"* chain readiness gate and moving historical Task Node NFTs onto post-quantum `postfiatl1v2`.
+
+## Live migration record (2026-11-29)
+
+Before this date the tracker said the code gate was complete. It was merged, but it could not move an NFT:
+
+- the migration tool's real mode stopped with an error because nothing connected it to either chain;
+- the in-app Migrate button is not connected to anything;
+- new profile NFTs still mint on the old chain;
+- the wallet module bundled in Task Node is an older build with no NFT signing.
+
+The first item is fixed in [`tasknode#479`](https://github.com/postfiatorg/tasknode/pull/479). The other three are open.
+
+| Old-chain NFT | Old-chain burn | New-chain NFT id | New-chain height |
+| --- | --- | --- | --- |
+| `…0A85CBBD00000022` | `682ACAC300EA7CFBCA33753B564E0858005BC3EAEEF630506BCC8588F9774B5E` | `5d41660d6b2c648a…` | 2048 |
+| `…0EA5D0B200000017` | `585B219C52210175…` | `519ca1b2eae1e71a…` | 2049 |
+| `…216B9CBE00000023` | `58E5B06D9C253E93…` | `4a67fe5721d42f98…` | 2050 |
+
+- Old owner `rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx`; new owner `pf4f5e4a6e2574af3e3f3b2269f1ed828d9b953a5c` (derived from the same 24 words); migration issuer `pfcb6a5522586563466c7cd23550c7c269b4314584`; collection `TASKNODE-PROFILE-V1`.
+- Checked for each: burn validated with the claim hash in its memo; old NFT gone from the wallet; new NFT on six of six validators; on-chain metadata hash equal to the pinned signed file.
+- A second run of the first NFT was skipped as already migrated.
+- The second NFT's image gateway returned 404 after its burn. The run resumed and finished. The image is now read before the burn.
+- Not confirmed: whether the chain's NFT storage upgrade (`nft_scaling_v1`) is switched on. The mints worked either way.
+- Evidence files: [`evidence/p4-nft-migration-20261129/`](../evidence/p4-nft-migration-20261129/).
 
 ## What this pillar is (in plain English)
 

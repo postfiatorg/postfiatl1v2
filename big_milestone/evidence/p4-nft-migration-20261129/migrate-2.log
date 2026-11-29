@@ -1,0 +1,62 @@
+{
+  "execute": true,
+  "oldOwner": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+  "newOwner": "pf4f5e4a6e2574af3e3f3b2269f1ed828d9b953a5c",
+  "issuer": "pfcb6a5522586563466c7cd23550c7c269b4314584",
+  "results": [
+    {
+      "ok": true,
+      "skipped": true,
+      "reason": "already_migrated_serial_used",
+      "nftokenId": "00090000FA2BB13BA1C9DA4F153670D4F67DD7871F2F5DD10A85CBBD00000022",
+      "targetNftId": "5d41660d6b2c648a189d30cb9a470ded92a98303b31c53d14ef3d56a6e48941a82aee05cd5da67c57809fddbfe6ca0f5",
+      "migratedSerial": "17946379046169034553",
+      "tombstone": {
+        "targetNftId": "5d41660d6b2c648a189d30cb9a470ded92a98303b31c53d14ef3d56a6e48941a82aee05cd5da67c57809fddbfe6ca0f5",
+        "nftokenId": "00090000FA2BB13BA1C9DA4F153670D4F67DD7871F2F5DD10A85CBBD00000022",
+        "migratedSerial": "17946379046169034553",
+        "mintedHeight": 2048,
+        "mintTxHash": "a73e35db32e0540df4280ef017bdbf321d3b6d13ebc48d16eb393f59ec26b6c3c1900f4db495ae061e75b222013ebd34",
+        "recordedAt": "2026-11-29T19:34:28.166Z"
+      },
+      "item": {
+        "nftokenId": "00090000FA2BB13BA1C9DA4F153670D4F67DD7871F2F5DD10A85CBBD00000022",
+        "sourceChain": "postfiat-legacy-xrpl",
+        "oldOwner": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "newOwnerAccount": "pf4f5e4a6e2574af3e3f3b2269f1ed828d9b953a5c",
+        "targetChainId": "postfiat-wan-devnet-2",
+        "targetCollectionId": "TASKNODE-PROFILE-V1",
+        "migrationIssuerAccount": "pfcb6a5522586563466c7cd23550c7c269b4314584",
+        "migratedSerial": "17946379046169034553",
+        "targetNftId": "5d41660d6b2c648a189d30cb9a470ded92a98303b31c53d14ef3d56a6e48941a82aee05cd5da67c57809fddbfe6ca0f5",
+        "status": "minted",
+        "claimCid": "bafkreigeak4m75drksgeap5t2v43jhjgkzs5yf5lhmptqqh5dskcteec4e",
+        "claimCidBinHex": "01551220c402b8cff471548c403fb3d579b49d265665dc17ab3b1f3840fd1c94299082e1",
+        "claimByteLength": 5725,
+        "claimHashHex": "c402b8cff471548c403fb3d579b49d265665dc17ab3b1f3840fd1c94299082e1",
+        "updatedAt": "2026-11-29T19:34:28.166Z",
+        "burnIntentAt": "2026-11-29T19:31:52.164Z",
+        "burnTxHash": "682ACAC300EA7CFBCA33753B564E0858005BC3EAEEF630506BCC8588F9774B5E",
+        "burnLedgerIndex": 8478138,
+        "burnValidated": true,
+        "metadataCid": "bafkreigswsghnmpmn4r5qkisvlxuv5subcs4uawxwnezgi72ue3lgf7smq",
+        "metadataUri": "ipfs://bafkreigswsghnmpmn4r5qkisvlxuv5subcs4uawxwnezgi72ue3lgf7smq",
+        "metadataHash": "3c338729687301893e9b461ddbfc0caf8fe1722d3b859be855746718f613c870ed467dcbb0d8e0a862cf5a3ebbfce1ca",
+        "mintTxHash": "a73e35db32e0540df4280ef017bdbf321d3b6d13ebc48d16eb393f59ec26b6c3c1900f4db495ae061e75b222013ebd34",
+        "mintedHeight": 2048,
+        "mintedAt": "2026-11-29T19:34:28.166Z",
+        "flags": 1,
+        "collectionFlags": 0,
+        "issuerTransferFee": 0,
+        "transferable": true,
+        "issuerBurnable": false
+      }
+    },
+    {
+      "ok": false,
+      "nftokenId": "00090000FA2BB13BA1C9DA4F153670D4F67DD7871F2F5DD10EA5D0B200000017",
+      "error": "ipfs_fetch_failed:bafybeiardmit76dzdvsrjpne2zaaohmscsl4qdib5bqu2dflfxgx5eyomy:gateway_status_404"
+    }
+  ],
+  "digest": "532108d797052c96a4e2354606238693c133e2371df5f35313dccf3c985bf4cf"
+}

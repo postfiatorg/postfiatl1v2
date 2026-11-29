@@ -1,0 +1,593 @@
+{
+  "allowlist": {
+    "schema": "pf.nft.allowlist.v1",
+    "version": 1,
+    "sourceChain": "postfiat-legacy-xrpl",
+    "targetChainId": "postfiat-wan-devnet-2",
+    "targetCollectionId": "TASKNODE-PROFILE-V1",
+    "migrationIssuerAccount": "pfcb6a5522586563466c7cd23550c7c269b4314584",
+    "cutoffLedgerIndex": 0,
+    "frozenAtUnixMs": 1795979981794,
+    "entryCount": 25,
+    "entries": [
+      {
+        "nftokenId": "00090000FA2BB13BA1C9DA4F153670D4F67DD7871F2F5DD10A85CBBD00000022",
+        "oldOwner": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "originalIssuer": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "originalUri": "ipfs://QmYQrXS6wkpa5YzrfW71GQrJ4Xhsrj3HgEKgtWTqrX4Nu8",
+        "mintTx": "",
+        "mintLedgerIndex": 0,
+        "imageCid": "Qme2uCNW2bVHxWnhc1bHCpFVv3EHLyhZHGLxFSThFUebiW",
+        "metadataCid": "QmYQrXS6wkpa5YzrfW71GQrJ4Xhsrj3HgEKgtWTqrX4Nu8",
+        "title": "Task Node Profile NFT",
+        "description": "Generated Task Node profile NFT image. Prompt text remains private.",
+        "attributes": [
+          {
+            "trait_type": "Source",
+            "value": "Task Node Official"
+          },
+          {
+            "trait_type": "Model",
+            "value": "gpt-image-2"
+          },
+          {
+            "trait_type": "Prompt digest",
+            "value": "f382abf4f49dd63f6457309e54dd981442325c221b643052ee67adada5ed42b8"
+          },
+          {
+            "trait_type": "Template digest",
+            "value": "0ede017e34393cefc3b9ac25ddbe3f57079d39c099c59e1fb92222dfb9f48dc3"
+          }
+        ],
+        "migratedSerial": "17946379046169034553",
+        "targetNftId": "5d41660d6b2c648a189d30cb9a470ded92a98303b31c53d14ef3d56a6e48941a82aee05cd5da67c57809fddbfe6ca0f5",
+        "provenanceSource": "founder_approved"
+      },
+      {
+        "nftokenId": "00090000FA2BB13BA1C9DA4F153670D4F67DD7871F2F5DD10EA5D0B200000017",
+        "oldOwner": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "originalIssuer": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "originalUri": "ipfs://bafkreihwjcr753ilywhnxxiaqaqics7xkpkrvrjrg5byw77p22l7tgocj4",
+        "mintTx": "",
+        "mintLedgerIndex": 0,
+        "imageCid": "bafybeiardmit76dzdvsrjpne2zaaohmscsl4qdib5bqu2dflfxgx5eyomy",
+        "metadataCid": "bafkreihwjcr753ilywhnxxiaqaqics7xkpkrvrjrg5byw77p22l7tgocj4",
+        "title": "PFT Profile 2026-03-03",
+        "description": "AI-generated profile image minted on Post Fiat.",
+        "attributes": [],
+        "migratedSerial": "17274532212477591882",
+        "targetNftId": "519ca1b2eae1e71a854ead9421105a823b67faa1491cf16b4f6dbce5ba72e9df19fd23c92a459b177167a1e4badb51a9",
+        "provenanceSource": "founder_approved"
+      },
+      {
+        "nftokenId": "00090000FA2BB13BA1C9DA4F153670D4F67DD7871F2F5DD1216B9CBE00000023",
+        "oldOwner": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "originalIssuer": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "originalUri": "ipfs://QmfREbPZdBPasKJkA6yFdzn5DEeDVEhyJ7W5pwRKjqY7ZK",
+        "mintTx": "",
+        "mintLedgerIndex": 0,
+        "imageCid": "QmQ6B1hMjXcw8JRhJNZmJAkV8twgrcQakVE3uyS6Fo9zFJ",
+        "metadataCid": "QmfREbPZdBPasKJkA6yFdzn5DEeDVEhyJ7W5pwRKjqY7ZK",
+        "title": "Task Node Profile NFT",
+        "description": "Generated Task Node profile NFT image. Prompt text remains private.",
+        "attributes": [
+          {
+            "trait_type": "Source",
+            "value": "Task Node Official"
+          },
+          {
+            "trait_type": "Model",
+            "value": "gpt-image-2"
+          },
+          {
+            "trait_type": "Prompt digest",
+            "value": "f9592eec2fab18e87c94e1ced51bab1222e1e0ca810462076271383ac412d1fb"
+          },
+          {
+            "trait_type": "Template digest",
+            "value": "0ede017e34393cefc3b9ac25ddbe3f57079d39c099c59e1fb92222dfb9f48dc3"
+          }
+        ],
+        "migratedSerial": "9554571863605807298",
+        "targetNftId": "4a67fe5721d42f9835e4ac13c8f914d94112088c1805ce75a795d45b19f6b615bdf037bfc2c2ded298984a466ed275ac",
+        "provenanceSource": "founder_approved"
+      },
+      {
+        "nftokenId": "00090000FA2BB13BA1C9DA4F153670D4F67DD7871F2F5DD1258BA1B300000018",
+        "oldOwner": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "originalIssuer": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "originalUri": "ipfs://bafkreictsnmchhg6f4n2nf3wha5z5e5ueqt5zn675cyq7owtyvvqsq7isy",
+        "mintTx": "",
+        "mintLedgerIndex": 0,
+        "imageCid": "bafybeiet37cvaxvf5stttijzbe6tmdleu5qylrbas3z6exlm4gmpg2cgda",
+        "metadataCid": "bafkreictsnmchhg6f4n2nf3wha5z5e5ueqt5zn675cyq7owtyvvqsq7isy",
+        "title": "Logit Stream Purifier",
+        "description": "AI-generated profile image minted on Post Fiat.",
+        "attributes": [],
+        "migratedSerial": "10726952520578422290",
+        "targetNftId": "73385f3bb1bc2c681632baa309cb74b708e1428f31c2fa20b6e35a2c7d2877785d2d769c904fc01973d6bd334036bc09",
+        "provenanceSource": "founder_approved"
+      },
+      {
+        "nftokenId": "00090000FA2BB13BA1C9DA4F153670D4F67DD7871F2F5DD138516DBF00000024",
+        "oldOwner": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "originalIssuer": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "originalUri": "ipfs://QmamncJUtVigPiqXhBkbAtyuXLUDDpGtJiDfeQ293qGpg8",
+        "mintTx": "",
+        "mintLedgerIndex": 0,
+        "imageCid": "QmctLBgBnUY5dWuydhZhR3Xi2tum3oeLn5fv6V2KFnRn7U",
+        "metadataCid": "QmamncJUtVigPiqXhBkbAtyuXLUDDpGtJiDfeQ293qGpg8",
+        "title": "Task Node Profile NFT",
+        "description": "Generated Task Node profile NFT image. Prompt text remains private.",
+        "attributes": [
+          {
+            "trait_type": "Source",
+            "value": "Task Node Official"
+          },
+          {
+            "trait_type": "Model",
+            "value": "gpt-image-2"
+          },
+          {
+            "trait_type": "Prompt digest",
+            "value": "34e65185e0cc09bc68a91354b162a6bb25714b63f6299df00426ef6608ad0f02"
+          },
+          {
+            "trait_type": "Template digest",
+            "value": "0ede017e34393cefc3b9ac25ddbe3f57079d39c099c59e1fb92222dfb9f48dc3"
+          }
+        ],
+        "migratedSerial": "12851760525197509598",
+        "targetNftId": "9ee835e4a18ac428bba05d4ce8bc71b46af85b2928cccd4636d12b1848ecd93610f7ca2f8fee5fdbc805d751309786de",
+        "provenanceSource": "founder_approved"
+      },
+      {
+        "nftokenId": "00090000FA2BB13BA1C9DA4F153670D4F67DD7871F2F5DD13C7172B400000019",
+        "oldOwner": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "originalIssuer": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "originalUri": "ipfs://bafkreie5shrxgydqjczr4eqjvyc42vuafnej4h5bsrd7tpeszxishwlmsq",
+        "mintTx": "",
+        "mintLedgerIndex": 0,
+        "imageCid": "bafybeifjr3e7vau4njqcwemtcdexjd4bcx43wtnqr6h7iwra77pv24m2ky",
+        "metadataCid": "bafkreie5shrxgydqjczr4eqjvyc42vuafnej4h5bsrd7tpeszxishwlmsq",
+        "title": "Obsidian Ledger Weaver",
+        "description": "AI-generated profile image minted on Post Fiat.",
+        "attributes": [],
+        "migratedSerial": "12838960295998397830",
+        "targetNftId": "a40d983f31f4392c18b53259707ed30e4cd31482c9a8aeec52367c69af52120e1b0f917d6bf82da7bf25831ab15d8950",
+        "provenanceSource": "founder_approved"
+      },
+      {
+        "nftokenId": "00090000FA2BB13BA1C9DA4F153670D4F67DD7871F2F5DD14F373EC000000025",
+        "oldOwner": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "originalIssuer": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "originalUri": "ipfs://QmUdnTEXiHx9eUM5KySCVtChHqfHJBH4UrTdeKHFP42hSt",
+        "mintTx": "",
+        "mintLedgerIndex": 0,
+        "imageCid": "QmQ18Rnw777BjsCJBuS7Sb3qqm6o7wL9hMLWGDxX4zHe4y",
+        "metadataCid": "QmUdnTEXiHx9eUM5KySCVtChHqfHJBH4UrTdeKHFP42hSt",
+        "title": "Task Node Profile NFT",
+        "description": "Generated Task Node profile NFT image. Prompt text remains private.",
+        "attributes": [
+          {
+            "trait_type": "Source",
+            "value": "Task Node Official"
+          },
+          {
+            "trait_type": "Model",
+            "value": "gpt-image-2"
+          },
+          {
+            "trait_type": "Prompt digest",
+            "value": "7a09821e9a05e0e64016e7379ac1ab439393f9f6393d5215ab560549f94f79f3"
+          },
+          {
+            "trait_type": "Template digest",
+            "value": "0ede017e34393cefc3b9ac25ddbe3f57079d39c099c59e1fb92222dfb9f48dc3"
+          }
+        ],
+        "migratedSerial": "11984054426948052288",
+        "targetNftId": "fb15277405378af6df5c70d453a0b6ecca79d3ee4320518e5b4eb22e4a2837ca3b2c0fbf09644c4d28f024f31996da78",
+        "provenanceSource": "founder_approved"
+      },
+      {
+        "nftokenId": "00090000FA2BB13BA1C9DA4F153670D4F67DD7871F2F5DD1535743B50000001A",
+        "oldOwner": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "originalIssuer": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "originalUri": "ipfs://bafkreigvv5sniomikv7yhweqpwunzpkku57jklv6fqvbjkni3ndd7z64wi",
+        "mintTx": "",
+        "mintLedgerIndex": 0,
+        "imageCid": "bafybeiasg3chem6szwv5wlsqjrdm4lccigkhc436ghrzfyxoxwcnyuzz6q",
+        "metadataCid": "bafkreigvv5sniomikv7yhweqpwunzpkku57jklv6fqvbjkni3ndd7z64wi",
+        "title": "Ciphered Forge Tactician",
+        "description": "AI-generated profile image minted on Post Fiat.",
+        "attributes": [],
+        "migratedSerial": "16676509881218635285",
+        "targetNftId": "f438ebddf98579a2e2534702c8f8ad07f8ae9cb6342aad47e32b15fc63e4da097470b9ae0b575bb5ea4e94c6204a8783",
+        "provenanceSource": "founder_approved"
+      },
+      {
+        "nftokenId": "00090000FA2BB13BA1C9DA4F153670D4F67DD7871F2F5DD1577748AA0000000F",
+        "oldOwner": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "originalIssuer": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "originalUri": "ipfs://bafkreiftfw3uyuierjvu4xdt3xb42b3slb4msacxonkky3anjdimc3hara",
+        "mintTx": "",
+        "mintLedgerIndex": 0,
+        "imageCid": "bafybeihlrwp636j3aoq7pmkwiishioelleqektnmzhkk4beqhvtzd36vyy",
+        "metadataCid": "bafkreiftfw3uyuierjvu4xdt3xb42b3slb4msacxonkky3anjdimc3hara",
+        "title": "PFT Profile #1",
+        "description": "AI-generated profile NFT on Post Fiat.",
+        "attributes": [],
+        "migratedSerial": "10196328270751569808",
+        "targetNftId": "6917da10a35a5080931e0ba63a5c80207e68c4d29d6f867bebadeccd8e1859abe80da7a846a5151defad0cf4156ac2ac",
+        "provenanceSource": "founder_approved"
+      },
+      {
+        "nftokenId": "00090000FA2BB13BA1C9DA4F153670D4F67DD7871F2F5DD1661D0FC100000026",
+        "oldOwner": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "originalIssuer": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "originalUri": "ipfs://QmeUYSJNF5eGp593L7wLQ8j1mz54CBtjCJbACk13JouB2V",
+        "mintTx": "",
+        "mintLedgerIndex": 0,
+        "imageCid": "QmZQhaAWw2T81pNhBYPT4z9eJPkeamNJpGDbyHcEbshhGH",
+        "metadataCid": "QmeUYSJNF5eGp593L7wLQ8j1mz54CBtjCJbACk13JouB2V",
+        "title": "Vane-Masked Core Suture",
+        "description": "An original ink profile picture inspired by completed work. The art guide and anonymous art traits are public; task history stays private.",
+        "attributes": [
+          {
+            "trait_type": "Collection",
+            "value": "Profile Pic NFT"
+          },
+          {
+            "trait_type": "Creature",
+            "value": "Dragon"
+          },
+          {
+            "trait_type": "Creature level",
+            "value": 8
+          },
+          {
+            "trait_type": "Hyperstition",
+            "value": 56,
+            "max_value": 100
+          },
+          {
+            "trait_type": "Bread and Circuses",
+            "value": 50,
+            "max_value": 100
+          },
+          {
+            "trait_type": "Hostile AGI",
+            "value": 60,
+            "max_value": 100
+          },
+          {
+            "trait_type": "Momentum",
+            "value": "rapid"
+          },
+          {
+            "trait_type": "Colors",
+            "value": "red / blue"
+          },
+          {
+            "trait_type": "Source",
+            "value": "Task Node Official"
+          },
+          {
+            "trait_type": "Model",
+            "value": "gpt-image-2.5-sunburst"
+          },
+          {
+            "trait_type": "Prompt digest",
+            "value": "b1b85e57de7af23ae959de297bff21394fd248099e13f6f20fd771e74d1fc0d4"
+          },
+          {
+            "trait_type": "Template digest",
+            "value": "100aceae4f3bd327afb0b90c827513b8e8963d946de2e1d85d31d1c318062ccc"
+          }
+        ],
+        "migratedSerial": "13430715530007205268",
+        "targetNftId": "cbde2fc54622b7720afba2317d5710add6720ad24ca5562c1b59ef4c7bda0f904c0d22b489d741bfc8d78267370cb7b2",
+        "provenanceSource": "founder_approved"
+      },
+      {
+        "nftokenId": "00090000FA2BB13BA1C9DA4F153670D4F67DD7871F2F5DD16A3D14B60000001B",
+        "oldOwner": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "originalIssuer": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "originalUri": "ipfs://bafkreibjt5pmyuj2c2qenpjdypqmptc5l6rv63zits4ku2f73pykuscsbi",
+        "mintTx": "",
+        "mintLedgerIndex": 0,
+        "imageCid": "bafybeihwtbqij3zamiqfp6i43gedwtem4sbxujot267ba2upcyu667zhqe",
+        "metadataCid": "bafkreibjt5pmyuj2c2qenpjdypqmptc5l6rv63zits4ku2f73pykuscsbi",
+        "title": "Obsidian Signal Tactician",
+        "description": "AI-generated profile image minted on Post Fiat.",
+        "attributes": [],
+        "migratedSerial": "11546516722674312423",
+        "targetNftId": "6bfb608efb4bd5b36311817507ebafea6affc94c313f0427d5df14f9e3a801d2fcf79217294bd28cae646340be77eb8c",
+        "provenanceSource": "founder_approved"
+      },
+      {
+        "nftokenId": "00090000FA2BB13BA1C9DA4F153670D4F67DD7871F2F5DD16E5D19AB00000010",
+        "oldOwner": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "originalIssuer": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "originalUri": "ipfs://bafkreicyawkfl6ayfgknnif542tjvx33theqktxieyhprsi6ut7ofjvjce",
+        "mintTx": "",
+        "mintLedgerIndex": 0,
+        "imageCid": "bafybeif2jhan243d6u7h23o5capj6olizmkq6qpmojf2dw7gqz76u4l2ca",
+        "metadataCid": "bafkreicyawkfl6ayfgknnif542tjvx33theqktxieyhprsi6ut7ofjvjce",
+        "title": "PFT Profile #2",
+        "description": "AI-generated profile NFT on Post Fiat.",
+        "attributes": [],
+        "migratedSerial": "12917019647661362840",
+        "targetNftId": "675bae0344062ef50d89c7a024c90259106cde8b15de47a2dadef79d4d4eb2aebdff5694eda09a109145c7e9a9c0744c",
+        "provenanceSource": "founder_approved"
+      },
+      {
+        "nftokenId": "00090000FA2BB13BA1C9DA4F153670D4F67DD7871F2F5DD17D02E0C200000027",
+        "oldOwner": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "originalIssuer": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "originalUri": "ipfs://QmQ7CsiJbRNrYQsCDgGWAVvMF1j3LPpkKTN3k1LfEzaukQ",
+        "mintTx": "",
+        "mintLedgerIndex": 0,
+        "imageCid": "Qmf6dZf2etuTr6GJbZNZ54yRRfo8tghMSgN5sD64PYuFMg",
+        "metadataCid": "QmQ7CsiJbRNrYQsCDgGWAVvMF1j3LPpkKTN3k1LfEzaukQ",
+        "title": "Bladecrest Sutures the Vault-Heart",
+        "description": "An original ink profile picture inspired by completed work. The art guide and anonymous art traits are public; task history stays private.",
+        "attributes": [
+          {
+            "trait_type": "Collection",
+            "value": "Profile Pic NFT"
+          },
+          {
+            "trait_type": "Creature",
+            "value": "Dragon"
+          },
+          {
+            "trait_type": "Creature level",
+            "value": 8
+          },
+          {
+            "trait_type": "Hyperstition",
+            "value": 70,
+            "max_value": 100
+          },
+          {
+            "trait_type": "Bread and Circuses",
+            "value": 70,
+            "max_value": 100
+          },
+          {
+            "trait_type": "Hostile AGI",
+            "value": 64,
+            "max_value": 100
+          },
+          {
+            "trait_type": "Momentum",
+            "value": "rapid"
+          },
+          {
+            "trait_type": "Colors",
+            "value": "red / blue"
+          },
+          {
+            "trait_type": "Source",
+            "value": "Task Node Official"
+          },
+          {
+            "trait_type": "Model",
+            "value": "gpt-image-2.5-sunburst"
+          },
+          {
+            "trait_type": "Prompt digest",
+            "value": "cf0286a77ebbb2018a53f08fb371e59e2d87a1dfa3cd467ad12493ad3dd3ea0d"
+          },
+          {
+            "trait_type": "Template digest",
+            "value": "100aceae4f3bd327afb0b90c827513b8e8963d946de2e1d85d31d1c318062ccc"
+          }
+        ],
+        "migratedSerial": "13781365920682277720",
+        "targetNftId": "a790b23010ca57c5af2a546fc80b05266da173ed3d8371dfc4f04edfdb4d62d1168f3c7f28260c66e564520f12a4c17f",
+        "provenanceSource": "founder_approved"
+      },
+      {
+        "nftokenId": "00090000FA2BB13BA1C9DA4F153670D4F67DD7871F2F5DD18122E5B70000001C",
+        "oldOwner": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "originalIssuer": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "originalUri": "ipfs://bafkreic3fkent3r6tqkb7i7tzoq2xht5upnpmpgdffidpucflth7te4sj4",
+        "mintTx": "",
+        "mintLedgerIndex": 0,
+        "imageCid": "bafybeibapxqzkp4ra7fhyh6hx64zvzdwfvmnfkjboudj5jc6qx4fahyrei",
+        "metadataCid": "bafkreic3fkent3r6tqkb7i7tzoq2xht5upnpmpgdffidpucflth7te4sj4",
+        "title": "Obsidian Audit Cartographer",
+        "description": "AI-generated profile image minted on Post Fiat.",
+        "attributes": [],
+        "migratedSerial": "10939569591624996003",
+        "targetNftId": "189acb83af94cf6fbe1642ad9dbf5df2b83b9cb8982de6319fa4d7e55255454937f837121653f5add38afe86556b93a7",
+        "provenanceSource": "founder_approved"
+      },
+      {
+        "nftokenId": "00090000FA2BB13BA1C9DA4F153670D4F67DD7871F2F5DD18542EAAC00000011",
+        "oldOwner": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "originalIssuer": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "originalUri": "ipfs://bafkreicwyck4jvqp4c7gnz3jg4rw3n24mamx5lx7v7sxgd3fmwdocrntiy",
+        "mintTx": "",
+        "mintLedgerIndex": 0,
+        "imageCid": "bafybeifhxufszdsvm3z55oia4hiiueocpaulzeqn5ux4jcw6imgu2d6xzq",
+        "metadataCid": "bafkreicwyck4jvqp4c7gnz3jg4rw3n24mamx5lx7v7sxgd3fmwdocrntiy",
+        "title": "PFT Profile 2026-02-10",
+        "description": "AI-generated profile image minted on Post Fiat.",
+        "attributes": [],
+        "migratedSerial": "10514376263203312363",
+        "targetNftId": "e0abcdad5d76869cdf2ace2bf4f6e1cc5a7df517d42990a28d057a7224cd3893b6cb6c0e054e22dd952262b3e5900800",
+        "provenanceSource": "founder_approved"
+      },
+      {
+        "nftokenId": "00090000FA2BB13BA1C9DA4F153670D4F67DD7871F2F5DD19808B6B80000001D",
+        "oldOwner": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "originalIssuer": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "originalUri": "ipfs://bafkreigxth6tlacpua3m356gq4bucklufp7dautbyxsldubg7pqnmpgc6e",
+        "mintTx": "",
+        "mintLedgerIndex": 0,
+        "imageCid": "bafybeie5itgjfi3xt6xm62qim7zc63bajm3zqor3h7hkyhod3d5lfmkxdy",
+        "metadataCid": "bafkreigxth6tlacpua3m356gq4bucklufp7dautbyxsldubg7pqnmpgc6e",
+        "title": "Cobalt Ledger Weaver",
+        "description": "AI-generated profile image minted on Post Fiat.",
+        "attributes": [],
+        "migratedSerial": "12176476615080213878",
+        "targetNftId": "85821d5400a5aa2057e45723dd9184d8ee376f20512085577a24ea2683f8dd2bc3a0570920288d29481410cb5ded5f7d",
+        "provenanceSource": "founder_approved"
+      },
+      {
+        "nftokenId": "00090000FA2BB13BA1C9DA4F153670D4F67DD7871F2F5DD19C28BBAD00000012",
+        "oldOwner": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "originalIssuer": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "originalUri": "ipfs://bafkreialkyrpr4ocktasw7pc4tayximj6e6ykhph45wqm4irgo4o7wwlpa",
+        "mintTx": "",
+        "mintLedgerIndex": 0,
+        "imageCid": "bafybeihusxttwg37zmzflxvmerkn7o35wqddk2jgi222qhwrjmu5p6hm5a",
+        "metadataCid": "bafkreialkyrpr4ocktasw7pc4tayximj6e6ykhph45wqm4irgo4o7wwlpa",
+        "title": "PFT Profile 2026-02-10",
+        "description": "AI-generated profile image minted on Post Fiat.",
+        "attributes": [],
+        "migratedSerial": "17024749939455196947",
+        "targetNftId": "8207123ae46fa1216afc137c37ca9bf339c17d9778e54832fa90a196f0e9529ab77d3f8419cf4d88f0271fc4050e5b1d",
+        "provenanceSource": "founder_approved"
+      },
+      {
+        "nftokenId": "00090000FA2BB13BA1C9DA4F153670D4F67DD7871F2F5DD1AEEE87B90000001E",
+        "oldOwner": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "originalIssuer": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "originalUri": "ipfs://bafkreih7nwvod7p3f4cr3zvvbwiix724v7bhnthgix46jdv6ozeyknpdgu",
+        "mintTx": "",
+        "mintLedgerIndex": 0,
+        "imageCid": "bafybeifyflejv5sttf6vvca7fzcsmexa766skr5ej2opu7ylyfiesfd4ny",
+        "metadataCid": "bafkreih7nwvod7p3f4cr3zvvbwiix724v7bhnthgix46jdv6ozeyknpdgu",
+        "title": "Alpha Brief Analyst",
+        "description": "AI-generated profile image minted on Post Fiat.",
+        "attributes": [],
+        "migratedSerial": "17704937244511000185",
+        "targetNftId": "ee9d7d7c47c366b9246ddb37b8e26715c0ce36a030a475dbaef27fd1e6e27944fa88b572610f264a2157c935faa6f720",
+        "provenanceSource": "founder_approved"
+      },
+      {
+        "nftokenId": "00090000FA2BB13BA1C9DA4F153670D4F67DD7871F2F5DD1B30E8CAE00000013",
+        "oldOwner": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "originalIssuer": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "originalUri": "ipfs://bafkreid2oxyzwgv6a3ysjt3gvro2ox36du6tvbet6saytjvbfi4n7t6jeq",
+        "mintTx": "",
+        "mintLedgerIndex": 0,
+        "imageCid": "bafybeiacxmqsiunliwmyxg3x6vkam5wems7krfxlfipgrq7azc7kw2dbqu",
+        "metadataCid": "bafkreid2oxyzwgv6a3ysjt3gvro2ox36du6tvbet6saytjvbfi4n7t6jeq",
+        "title": "PFT Profile 2026-02-10",
+        "description": "AI-generated profile image minted on Post Fiat.",
+        "attributes": [],
+        "migratedSerial": "12229918521834940298",
+        "targetNftId": "5c7907ac38a886f7c180536927b846759002436bb7096ceb128b6a0ba439a96bd5f0430709d653f5b19d434e65e3dbc1",
+        "provenanceSource": "founder_approved"
+      },
+      {
+        "nftokenId": "00090000FA2BB13BA1C9DA4F153670D4F67DD7871F2F5DD1C5D458BA0000001F",
+        "oldOwner": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "originalIssuer": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "originalUri": "ipfs://bafkreib7vkfp7wagv4jrrntvnmmab26sr3oqmliwsdtvzrh6ebryrwbpqi",
+        "mintTx": "",
+        "mintLedgerIndex": 0,
+        "imageCid": "bafybeiequfrrk2qcatcf4wrzx73ulrhwfisrjhtzubp7k6pnrxuouzlo5a",
+        "metadataCid": "bafkreib7vkfp7wagv4jrrntvnmmab26sr3oqmliwsdtvzrh6ebryrwbpqi",
+        "title": "Alpha Brief Analyst",
+        "description": "AI-generated profile image minted on Post Fiat.",
+        "attributes": [],
+        "migratedSerial": "9596803161750265427",
+        "targetNftId": "3490025b58049bc811c78c625ee53842613e9004c19501e3215b11c78f03bde09706792aa0b8a60864c3874aeb12e7ea",
+        "provenanceSource": "founder_approved"
+      },
+      {
+        "nftokenId": "00090000FA2BB13BA1C9DA4F153670D4F67DD7871F2F5DD1C9F45DAF00000014",
+        "oldOwner": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "originalIssuer": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "originalUri": "ipfs://bafkreicplmnwqikyey44k353p3gxxcexrgwavmakoz44w5pp4h3b5z475e",
+        "mintTx": "",
+        "mintLedgerIndex": 0,
+        "imageCid": "bafybeiao2rhjur5mu2ei6tptb25vq3pf3llfz3rcf6nzstyed7ylkmj5um",
+        "metadataCid": "bafkreicplmnwqikyey44k353p3gxxcexrgwavmakoz44w5pp4h3b5z475e",
+        "title": "PFT Profile 2026-02-10",
+        "description": "AI-generated profile image minted on Post Fiat.",
+        "attributes": [],
+        "migratedSerial": "17696399145518998668",
+        "targetNftId": "e697ad3516598a4b9129c48848ed45967c70d754966e9bd831b44ceefc8fb0947a49cb51bc042412b3916a4bbfc00aeb",
+        "provenanceSource": "founder_approved"
+      },
+      {
+        "nftokenId": "00090000FA2BB13BA1C9DA4F153670D4F67DD7871F2F5DD1DCBA29BB00000020",
+        "oldOwner": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "originalIssuer": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "originalUri": "ipfs://bafkreigxa3ss2zm3qt5rxazmsxledb6xnbnafqfhyuwqnvtoi32yrjtr5q",
+        "mintTx": "",
+        "mintLedgerIndex": 0,
+        "imageCid": "bafybeidg4kyiehbgvpg5pvnoabbk5xfd4eeloxios7s5ivupemnrdknr2u",
+        "metadataCid": "bafkreigxa3ss2zm3qt5rxazmsxledb6xnbnafqfhyuwqnvtoi32yrjtr5q",
+        "title": "NFT 2026-05-12",
+        "description": "AI-generated profile image minted on Post Fiat.",
+        "attributes": [],
+        "migratedSerial": "14187369295213747697",
+        "targetNftId": "e13f14e6e64676d1a7dba0522d923f450035031f5b83586ee39a733ad49558c9cfab4b8be5034eeb8d3388d6721afba6",
+        "provenanceSource": "founder_approved"
+      },
+      {
+        "nftokenId": "00090000FA2BB13BA1C9DA4F153670D4F67DD7871F2F5DD1E0DA2EB000000015",
+        "oldOwner": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "originalIssuer": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "originalUri": "ipfs://bafkreibsi3v5eg5uxp3e4ntoeniagxg5vhis36vxbh7apuwajhfdiruoui",
+        "mintTx": "",
+        "mintLedgerIndex": 0,
+        "imageCid": "bafybeihlfj7fl4f7jmewd47fpjkoxebav2w5nyyxlmrbsd5fncts4rpbpa",
+        "metadataCid": "bafkreibsi3v5eg5uxp3e4ntoeniagxg5vhis36vxbh7apuwajhfdiruoui",
+        "title": "PFT Profile 2026-02-14",
+        "description": "AI-generated profile image minted on Post Fiat.",
+        "attributes": [],
+        "migratedSerial": "15676736065698063601",
+        "targetNftId": "2a688b9a8caa549329291057c100941b5c2551c301ecb39a680d8431e3fcae4faa1093ca8e6825d83a5f884c06a4d2b3",
+        "provenanceSource": "founder_approved"
+      },
+      {
+        "nftokenId": "00090000FA2BB13BA1C9DA4F153670D4F67DD7871F2F5DD1F39FFABC00000021",
+        "oldOwner": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "originalIssuer": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "originalUri": "ipfs://bafkreiew5ibtmvyrq3gjpxqsfeae6nvjkdfk3zguihtsa44am5nsyvob5y",
+        "mintTx": "",
+        "mintLedgerIndex": 0,
+        "imageCid": "bafybeiguzrsynnzxpsm7k2oacvhfqbn6z42ysq3cr43ptwznfwivieshbq",
+        "metadataCid": "bafkreiew5ibtmvyrq3gjpxqsfeae6nvjkdfk3zguihtsa44am5nsyvob5y",
+        "title": "Network Reliability Engineer",
+        "description": "AI-generated profile image minted on Post Fiat.",
+        "attributes": [],
+        "migratedSerial": "15287638456647664839",
+        "targetNftId": "a10080962946d1ff7a24ca5b24faa2d5c083d7a3922da459ff3a2e10075294b62470bcb0f78d50716852a155ec3f704e",
+        "provenanceSource": "founder_approved"
+      },
+      {
+        "nftokenId": "00090000FA2BB13BA1C9DA4F153670D4F67DD7871F2F5DD1F7BFFFB100000016",
+        "oldOwner": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "originalIssuer": "rPo8GkCA9YMKzuJGTHbj11kdVfPqSJHxNx",
+        "originalUri": "ipfs://bafkreihxkvn467ajvx3krll4myldztzwjudzw36e3qogw7cpwn6zvjufby",
+        "mintTx": "",
+        "mintLedgerIndex": 0,
+        "imageCid": "bafybeiddzi25nypvasqgadqneyjxrz2rclrtphemhz46y3wymil4s26s2y",
+        "metadataCid": "bafkreihxkvn467ajvx3krll4myldztzwjudzw36e3qogw7cpwn6zvjufby",
+        "title": "PFT Profile 2026-02-15",
+        "description": "AI-generated profile image minted on Post Fiat.",
+        "attributes": [],
+        "migratedSerial": "11494591336620451394",
+        "targetNftId": "fab51db979071348cdccbcb387acc74b2ba404eb3b7e6e4714e1e89c2ccc8cf03d9ea87aa3567b5fcfb52d9b4aa0534e",
+        "provenanceSource": "founder_approved"
+      }
+    ]
+  },
+  "allowlistCid": {
+    "cidBinHex": "015512207f8a3b35ca051d5dfc83723cf1327869d7171263336025a882a5047f9e0f04ab",
+    "byteLength": 21782,
+    "multibaseCid": "bafkreid7ri5tlsqfdvo7za3shtyte6dj24lreyztmas2ravfar7z4dyevm"
+  },
+  "signedEnvelope": null
+}
