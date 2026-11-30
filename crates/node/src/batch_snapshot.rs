@@ -674,6 +674,7 @@ fn apply_batch_with_timings_inner(
         .checked_add(1)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "block height overflow"))?;
     let parent_hash = chain_tip.block_hash.clone();
+    crate::mempool_proposals::require_heartbeat_batch_allowed(&genesis, &batch, block_height)?;
     let read_blocks_ms = apply_batch_elapsed_ms(stage_start);
 
     let stage_start = std::time::Instant::now();
