@@ -20,12 +20,29 @@ It is NOT the two binary signature messages described in the earlier
 [genesis launch specification §3.2](../architecture/l1v2-testnet-genesis-and-launch-spec.md#32-identity-bridge-fork-key--l1v2-key).
 That shadow-only format and its hashes are not changed or claimed as accepted
 by these commands. A future admission consumer must explicitly select this
-envelope and separately enforce the frozen round, deadline and uniqueness.
+envelope and enforce its admission policy. The checker requires an independently
+supplied chain, old master key and genesis-round ID; its optional deadline-close
+time enforces expiry. The consumer must pin the deadline ledger and enforce
+uniqueness; signature validity alone does not grant admission.
 
 ## Exact signed bytes
 
-Let `B` be the existing eight-field canonical CBOR body. Let
-`H = SHA-256(uint16_be(24) || ASCII("L1V2_IDENTITY_RECEIPT_V1") || B)`;
+Let `B` be this eight-entry canonical CBOR map, with integer keys 1 through 8
+in ascending order, all required, definite lengths and shortest encodings
+(the layout in `crates/types/src/genesis_registry.rs`):
+
+| CBOR key | Field | CBOR value |
+| --- | --- | --- |
+| 1 | `version` | uint, exactly 1 |
+| 2 | `fork_master_key` | bstr33, decoded `old_master_public_key` |
+| 3 | `mldsa_public_key` | bstr1952, decoded `new_mldsa_public_key_hex` |
+| 4 | `chain_id` | tstr |
+| 5 | `genesis_round_id` | tstr |
+| 6 | `deadline_ledger_hash` | bstr32, decoded `deadline_ledger_hash_hex` |
+| 7 | `deadline_ledger_seq` | uint |
+| 8 | `expiry_close_time` | uint |
+
+Let `H = SHA-256(uint16_be(24) || ASCII("L1V2_IDENTITY_RECEIPT_V1") || B)`;
 the length is the domain's actual byte length (use the existing
 `receipt_hash()` implementation, not a JSON hash).
 Let `C` be deterministic CBOR `[bstr(H), tstr(tasknode_account), tstr(issued_at)]`
@@ -57,7 +74,11 @@ Task Node's [`validator-identity.js at 0c15d27`](https://github.com/postfiatorg/
 uses the same node-public decoding and old-signature rules. Its expiring
 `pf-tasknode:...` challenge, authenticated account check and active-key
 uniqueness remain separate: this receipt is not that challenge, and its
-account label alone is not proof of access to a Task Node account.
+account label alone is not proof of access to a Task Node account. As inspected
+on 30 November 2026, that Task Node verifier checks **the old-key half only**:
+it does not rebuild this envelope or verify its ML-DSA signature. A full Task
+Node receipt check must call this binary or use a port tested against all the
+shared vectors, including raw JSON refusals and the ML-DSA context.
 
 ## JSON and refusal rules
 
@@ -84,7 +105,11 @@ for compatibility with validator-keys output. No unknown or duplicate JSON
 fields, floats for integers, trailing JSON, bad checksums/tokens/points, weak
 Ed25519 keys, malformed/non-low-S DER, wrong lengths, invalid signatures,
 wrong domain/version, or mismatch with the checker's independently supplied
-chain/master identity is accepted. Input receipt/body files are bounded to
+chain/master/round identity is accepted. When `--deadline-close-time N` is
+supplied, `expiry_close_time <= N` is refused as `receipt_expired`; N is an
+unsigned 64-bit integer in the same old-chain close-time units. Omitting this
+optional argument does not check expiry against any clock.
+Input receipt/body files are bounded to
 32 KiB; signature input to 256 bytes; new-key files to 1 MiB and private regular
 files (0600/0400). Duplicate/unknown CLI options are refused. No overwrite.
 
@@ -94,6 +119,9 @@ that a deadline ledger is finalized or the receipt was submitted on time.
 The registry/admission consumer must check those facts against its own pinned
 history, not values supplied solely by the receipt. A valid signature proves
 key control, not legal identity or that keys were never shared.
+An empty `tasknode_account` is valid but binds the two keys only: it never
+chooses a payout account. A consumer must not pay the uploader or infer an
+account from possession of a public receipt.
 
 ## Operator commands
 
@@ -104,6 +132,19 @@ with the operator's old nH... master public key and the fields above. A complete
 body and complete receipt for each old-key algorithm are in
 [vectors/validator-two-key-receipt-v1.json](vectors/validator-two-key-receipt-v1.json).
 **All vector identities are disposable test identities, never operator keys.**
+
+The new key is deliberately the **HOT validator key**, not the new-chain master
+key: it is the genesis body's `mldsa_public_key` used by the launch registry.
+After hot-key rotation, this receipt still proves both keys were held when it
+was signed; the registry's own rotation, signed with the new-chain master key,
+carries the link forward. These commands neither rotate a key nor establish
+which hot key is current.
+
+**Sign only a message you printed yourself from your own body file.** Never sign
+a message supplied by a helper or another person. Check the readable stderr
+summary (chain, round, account and first 16 hex digits of SHA-256 of the decoded
+new key) against your own inputs; a short fingerprint is a display aid, not an
+identity or a substitute for the full key. The stdout message remains opaque.
 
 ```bash
 # Public inputs only; this prints the exact string to sign.
@@ -116,20 +157,36 @@ postfiat-node validator-receipt-make --body-file body.json \
   --old-signature-file old-signature.txt --out receipt.json
 # The verifier supplies these expectations from its own trusted record:
 postfiat-node validator-receipt-check --receipt-file receipt.json \
-  --expected-chain-id CHAIN_ID --expected-old-public-key OLD_MASTER_NH_KEY
+  --expected-chain-id CHAIN_ID --expected-old-public-key OLD_MASTER_NH_KEY \
+  --expected-genesis-round-id ROUND_ID --deadline-close-time DEADLINE_CLOSE_TIME
 ```
 
 Make/check print JSON on success (`accepted: true`); refusals have a named
-reason on stderr and a nonzero exit. Message-printing mode prints only M and
-one display newline (do not sign that newline). No production option imports
+reason on stderr and a nonzero exit. The check report contains every validated
+body field at top level, including both keys, domain/version, chain, round,
+deadline hash/sequence, expiry, account and date, plus `receipt_id` and
+`identity_receipt_digest`. Consumers use these parsed values, not a second
+parse of the receipt. A missing expected round is refused as
+`missing --expected-genesis-round-id`; a different round as
+`genesis_round_id_mismatch`.
+Message-printing mode prints only M and one display newline to stdout (do not
+sign that newline), with the readable JSON summary separately on stderr.
+No production option imports
 an old secret or signs as an old key. The new-key file is the existing
 `ValidatorKeyFile` format; `--validator-id` selects exactly one ML-DSA-65 record.
 
-A second receipt does not revoke the first. Identical signed fields deduplicate
-by `receipt_id`; a different new key/account/round/date is a different statement.
-Consumers must reject conflicting mappings for the same old key in a given
-admission scope and enforce new-key uniqueness. There is no last-write-wins,
-rotation, revocation or on-chain registration in these offline commands.
+A second receipt does not revoke the first. **Seats and back pay count once per
+old master key per admission scope**, never once per `receipt_id`. Identical
+receipts deduplicate; receipts differing only in date or other non-mapping
+fields cannot create an extra seat or payment. An admission scope is the
+consumer's pinned chain and genesis round, not a scope chosen by an uploader.
+If two valid receipts for one old master key in that scope bind different new
+keys or accounts (including empty versus nonempty), put that old key **on hold
+for manual conflict resolution**. Count no seat or back pay for it until that
+step resolves the conflict. There is no first-wins or last-write-wins rule.
+Consumers also enforce new-key uniqueness. These are consumer admission rules;
+the offline commands do not maintain a receipt registry, resolve conflicts,
+revoke receipts, rotate keys or register anything on chain.
 
 ## Shared tests
 
@@ -138,4 +195,13 @@ vector file and checks exact messages, existing identity digests and outcomes.
 `scripts/test-validator-receipt-vectors.py --node PATH` runs the same vectors
 through the public command. Tests also exercise make/check with fresh keys,
 closed parsing, output no-clobber, and signature refusal before new-key access.
-No test secret is stored in the vector file.
+No test secret is stored in the vector file. A vector's `receipt_json`, when
+present, is the exact input text and takes precedence over its convenience
+`receipt` object: do not parse/reserialize it before testing duplicate-key
+refusal. Every vector carries independently supplied chain, old-key and round
+expectations; `deadline_close_time` is optional. The vectors include high-S,
+trailing/non-minimal DER, checksum/token errors, uppercase key hex, duplicate
+JSON keys, floating-point integers, invalid accounts, empty ML-DSA context,
+and a changed account re-signed by the old key with the new signature stale.
+Regenerate public vectors with `scripts/generate-validator-receipt-vectors.py`;
+fresh disposable keys remain in memory only.

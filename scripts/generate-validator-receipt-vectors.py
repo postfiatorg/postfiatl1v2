@@ -67,11 +67,11 @@ def main():
         receipt = dict(schema="postfiat.validator_two_key_receipt.v1", body=body,
                        old_signature_hex=old_sign(old,msg).hex().upper(), new_signature_hex=ML_DSA_65.sign(new_secret,msg,ctx=CONTEXT).hex())
         vectors.append(dict(name="valid_"+name, receipt=receipt, expected_chain_id=body["chain_id"],
-                            expected_old_public_key=body["old_master_public_key"], expected="accepted",
+                            expected_old_public_key=body["old_master_public_key"], expected_genesis_round_id=body["genesis_round_id"], expected="accepted",
                             signing_message=msg.decode(), identity_receipt_digest=identity_hash(body).hex()))
     valid=vectors[0]
-    def add(name, expected, mutate):
-        v=copy.deepcopy(valid)
+    def add(name, expected, mutate, source=None):
+        v=copy.deepcopy(valid if source is None else source)
         v.pop("signing_message"); v.pop("identity_receipt_digest")
         v["name"]=name; v["expected"]=expected; mutate(v); vectors.append(v)
     mutations={"domain":("WRONG_DOMAIN","wrong_domain"), "version":(2,"unknown_version"),
@@ -86,6 +86,7 @@ def main():
             v["receipt"]["body"][field]=value
             if field=="chain_id": v["expected_chain_id"]=value
             if field=="old_master_public_key": v["expected_old_public_key"]=value
+            if field=="genesis_round_id": v["expected_genesis_round_id"]=value
         add("tampered_"+field,outcome,mutate)
     add("wrong_old_signer","invalid_old_signature",lambda v:v["receipt"].update(old_signature_hex=old_sign(ed25519.Ed25519PrivateKey.generate(),message(v["receipt"]["body"])).hex()))
     add("wrong_new_signer","invalid_new_signature",lambda v:v["receipt"].update(new_signature_hex=ML_DSA_65.sign(other_secret,message(v["receipt"]["body"]),ctx=CONTEXT).hex()))
@@ -102,6 +103,52 @@ def main():
     empty["receipt"]["old_signature_hex"]=old_sign(old_keys[0],msg).hex()
     empty["receipt"]["new_signature_hex"]=ML_DSA_65.sign(new_secret,msg,ctx=CONTEXT).hex()
     vectors.append(empty)
+    add("wrong_expected_round", "genesis_round_id_mismatch",
+        lambda v: v.update(expected_genesis_round_id="another-round"))
+    expiry = valid["receipt"]["body"]["expiry_close_time"]
+    for name, deadline in (("expiry_at_deadline", expiry), ("expiry_before_deadline", expiry + 1)):
+        add(name, "receipt_expired", lambda v, deadline=deadline: v.update(deadline_close_time=deadline))
+    before = copy.deepcopy(valid)
+    before.update(name="valid_before_deadline", deadline_close_time=expiry - 1)
+    vectors.append(before)
+
+    secp = vectors[1]
+    der = bytes.fromhex(secp["receipt"]["old_signature_hex"])
+    r, s = utils.decode_dss_signature(der)
+    add("secp_high_s", "invalid_old_signature",
+        lambda v: v["receipt"].update(old_signature_hex=utils.encode_dss_signature(r, ORDER - s).hex()), secp)
+    add("secp_trailing_der", "invalid_old_signature",
+        lambda v: v["receipt"].update(old_signature_hex=(der + b"\x00").hex()), secp)
+    # Insert an unnecessary zero before r, preserving the mathematical r/s.
+    nonminimal = bytes([der[0], der[1] + 1, der[2], der[3] + 1, 0]) + der[4:]
+    add("secp_nonminimal_der", "invalid_old_signature",
+        lambda v: v["receipt"].update(old_signature_hex=nonminimal.hex()), secp)
+    bad_token = bytearray(base58.b58decode(valid["receipt"]["body"]["old_master_public_key"], alphabet=ALPHABET))
+    bad_token[-1] ^= 1
+    add("bad_base58_checksum", "invalid_old_master_key",
+        lambda v: v["receipt"]["body"].update(old_master_public_key=base58.b58encode(bad_token, alphabet=ALPHABET).decode()))
+    account_token = base58.b58encode_check(b"\x00" + master_public(old_keys[0]), alphabet=ALPHABET).decode()
+    add("wrong_token_type", "invalid_old_master_key",
+        lambda v: v["receipt"]["body"].update(old_master_public_key=account_token))
+    add("uppercase_new_key_hex", "invalid_new_public_key",
+        lambda v: v["receipt"]["body"].update(new_mldsa_public_key_hex=new_public.hex().upper()))
+    # receipt_json is the exact input, not a parse-and-reserialize approximation.
+    # receipt remains a convenience object for message/crypto-only readers.
+    add("duplicate_json_keys", "invalid_receipt_json",
+        lambda v: v.update(receipt_json=json.dumps(v["receipt"]).replace(
+            '"version": 1', '"version": 1, "version": 1', 1)))
+    add("float_for_integer", "invalid_receipt_json",
+        lambda v: v["receipt"]["body"].update(deadline_ledger_seq=100.0))
+    for name, account in (("account_at_sign", "acct@test"), ("account_space", "acct test")):
+        add(name, "invalid_tasknode_account",
+            lambda v, account=account: v["receipt"]["body"].update(tasknode_account=account))
+    add("new_signature_empty_context", "invalid_new_signature",
+        lambda v: v["receipt"].update(new_signature_hex=ML_DSA_65.sign(
+            new_secret, message(v["receipt"]["body"]), ctx=b"").hex()))
+    def mixed(v):
+        v["receipt"]["body"]["tasknode_account"] = "acct_changed"
+        v["receipt"]["old_signature_hex"] = old_sign(old_keys[0], message(v["receipt"]["body"])).hex()
+    add("changed_account_old_resigned_new_stale", "invalid_new_signature", mixed)
     print(json.dumps(dict(schema="postfiat.validator_two_key_receipt_vectors.v1", vectors=vectors),indent=2))
 
 if __name__=="__main__":

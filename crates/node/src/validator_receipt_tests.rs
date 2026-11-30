@@ -15,11 +15,16 @@ fn vectors() -> Vec<Value> {
 #[test]
 fn validator_receipt_shared_vectors() {
     for vector in vectors() {
-        let receipt_json = serde_json::to_vec(&vector["receipt"]).unwrap();
+        let receipt_json = vector["receipt_json"]
+            .as_str()
+            .map(|raw| raw.as_bytes().to_vec())
+            .unwrap_or_else(|| serde_json::to_vec(&vector["receipt"]).unwrap());
         let result = check_json(
             &receipt_json,
             vector["expected_chain_id"].as_str().unwrap(),
             vector["expected_old_public_key"].as_str().unwrap(),
+            vector["expected_genesis_round_id"].as_str().unwrap(),
+            vector["deadline_close_time"].as_u64(),
         );
         let actual = match result {
             Ok(report) => {
@@ -57,7 +62,7 @@ fn validator_receipt_rejects_duplicate_fields_trailing_json_and_oversize() {
         format!("{text} {{}}"),
         " ".repeat(MAX_RECEIPT_BYTES + 1),
     ] {
-        assert!(check_json(bad.as_bytes(), chain, old).is_err());
+        assert!(check_json(bad.as_bytes(), chain, old, "test-round-1", None).is_err());
     }
 }
 
@@ -172,6 +177,8 @@ fn validator_receipt_make_check_with_fresh_keys_and_no_clobber() {
         &body.chain_id,
         "--expected-old-public-key",
         &body.old_master_public_key,
+        "--expected-genesis-round-id",
+        &body.genesis_round_id,
     ]);
     let report: Value =
         serde_json::from_str(&run_cli("validator-receipt-check", &check).unwrap()).unwrap();
@@ -226,6 +233,74 @@ fn validator_receipt_old_signature_encoding_is_strict() {
         &receipt.old_signature_hex.to_lowercase(),
     )
     .unwrap();
+}
+
+fn check_flags(dir: &Temp) -> Vec<String> {
+    let vector = &vectors()[0];
+    let path = dir.path("receipt.json");
+    std::fs::write(&path, serde_json::to_vec(&vector["receipt"]).unwrap()).unwrap();
+    vec![
+        "--receipt-file".into(),
+        path,
+        "--expected-chain-id".into(),
+        vector["expected_chain_id"].as_str().unwrap().into(),
+        "--expected-old-public-key".into(),
+        vector["expected_old_public_key"].as_str().unwrap().into(),
+    ]
+}
+
+#[test]
+fn validator_receipt_check_requires_round() {
+    let dir = Temp::new();
+    assert_eq!(
+        run_cli("validator-receipt-check", &check_flags(&dir)).unwrap_err(),
+        "missing --expected-genesis-round-id"
+    );
+}
+
+#[test]
+fn validator_receipt_check_round_and_deadline_policy() {
+    let dir = Temp::new();
+    let mut flags = check_flags(&dir);
+    flags.extend(["--expected-genesis-round-id".into(), "another-round".into()]);
+    assert_eq!(
+        run_cli("validator-receipt-check", &flags).unwrap_err(),
+        "genesis_round_id_mismatch"
+    );
+    *flags.last_mut().unwrap() = "test-round-1".into();
+    assert!(run_cli("validator-receipt-check", &flags).is_ok());
+    let expiry = vectors()[0]["receipt"]["body"]["expiry_close_time"]
+        .as_u64()
+        .unwrap();
+    for (deadline, expected) in [
+        ((expiry - 1).to_string(), None),
+        (expiry.to_string(), Some("receipt_expired")),
+        ((expiry + 1).to_string(), Some("receipt_expired")),
+        ("18446744073709551615".into(), Some("receipt_expired")),
+        ("1.0".into(), Some("invalid_deadline_close_time")),
+        ("-1".into(), Some("invalid_deadline_close_time")),
+        ("+1".into(), Some("invalid_deadline_close_time")),
+    ] {
+        let mut args = flags.clone();
+        args.extend(["--deadline-close-time".into(), deadline]);
+        let result = run_cli("validator-receipt-check", &args);
+        match expected {
+            Some(reason) => assert_eq!(result.unwrap_err(), reason),
+            None => assert!(result.is_ok()),
+        }
+    }
+}
+
+#[test]
+fn validator_receipt_report_contains_every_signed_field() {
+    let dir = Temp::new();
+    let mut flags = check_flags(&dir);
+    flags.extend(["--expected-genesis-round-id".into(), "test-round-1".into()]);
+    let report: Value =
+        serde_json::from_str(&run_cli("validator-receipt-check", &flags).unwrap()).unwrap();
+    for (field, value) in vectors()[0]["receipt"]["body"].as_object().unwrap() {
+        assert_eq!(&report[field], value, "{field}");
+    }
 }
 
 #[test]

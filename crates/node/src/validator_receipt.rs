@@ -56,9 +56,8 @@ pub struct CheckReport {
     pub accepted: bool,
     pub receipt_id: String,
     pub identity_receipt_digest: String,
-    pub chain_id: String,
-    pub old_master_public_key: String,
-    pub tasknode_account: String,
+    #[serde(flatten)]
+    pub body: Body,
 }
 
 fn refuse(reason: &str) -> String {
@@ -233,19 +232,29 @@ pub fn check_json(
     bytes: &[u8],
     expected_chain: &str,
     expected_old: &str,
+    expected_round: &str,
+    deadline_close_time: Option<u64>,
 ) -> Result<CheckReport, String> {
     if bytes.len() > MAX_RECEIPT_BYTES {
         return Err(refuse("receipt_too_large"));
     }
     let receipt: Receipt =
         serde_json::from_slice(bytes).map_err(|_| refuse("invalid_receipt_json"))?;
-    check(&receipt, expected_chain, expected_old)
+    check(
+        &receipt,
+        expected_chain,
+        expected_old,
+        expected_round,
+        deadline_close_time,
+    )
 }
 
 fn check(
     receipt: &Receipt,
     expected_chain: &str,
     expected_old: &str,
+    expected_round: &str,
+    deadline_close_time: Option<u64>,
 ) -> Result<CheckReport, String> {
     if receipt.schema != SCHEMA {
         return Err(refuse("wrong_schema"));
@@ -256,6 +265,12 @@ fn check(
     }
     if receipt.body.old_master_public_key != expected_old {
         return Err(refuse("old_master_key_mismatch"));
+    }
+    if receipt.body.genesis_round_id != expected_round {
+        return Err(refuse("genesis_round_id_mismatch"));
+    }
+    if deadline_close_time.is_some_and(|deadline| receipt.body.expiry_close_time <= deadline) {
+        return Err(refuse("receipt_expired"));
     }
     let message = receipt.body.signing_message()?;
     verify_old(
@@ -280,9 +295,7 @@ fn check(
         accepted: true,
         receipt_id: bytes_to_hex(&Sha256::digest(message.as_bytes())),
         identity_receipt_digest: bytes_to_hex(&identity.receipt_hash().map_err(|e| e.to_string())?),
-        chain_id: receipt.body.chain_id.clone(),
-        old_master_public_key: receipt.body.old_master_public_key.clone(),
-        tasknode_account: receipt.body.tasknode_account.clone(),
+        body: receipt.body.clone(),
     })
 }
 
@@ -388,6 +401,8 @@ pub fn run_cli(command: &str, args: &[String]) -> Result<String, String> {
             "--receipt-file",
             "--expected-chain-id",
             "--expected-old-public-key",
+            "--expected-genesis-round-id",
+            "--deadline-close-time",
         ][..]
     };
     let mut flags = BTreeMap::new();
@@ -418,10 +433,24 @@ pub fn run_cli(command: &str, args: &[String]) -> Result<String, String> {
             .ok_or_else(|| format!("missing {flag}"))
     };
     if !make {
+        let expected_round = required("--expected-genesis-round-id")?;
+        let deadline_close_time = flags
+            .get("--deadline-close-time")
+            .map(|value| {
+                if !value.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(refuse("invalid_deadline_close_time"));
+                }
+                value
+                    .parse::<u64>()
+                    .map_err(|_| refuse("invalid_deadline_close_time"))
+            })
+            .transpose()?;
         let report = check_json(
             &read_bounded(required("--receipt-file")?, MAX_RECEIPT_BYTES)?,
             required("--expected-chain-id")?,
             required("--expected-old-public-key")?,
+            expected_round,
+            deadline_close_time,
         )?;
         return serde_json::to_string(&report).map_err(|_| refuse("serialization_failed"));
     }
@@ -433,6 +462,17 @@ pub fn run_cli(command: &str, args: &[String]) -> Result<String, String> {
         if flags.len() != 2 {
             return Err(refuse("message_mode_extra_flags"));
         }
+        // JSON escapes untrusted text; stdout remains the exact signing message.
+        let public = body.identity_body()?.mldsa_public_key;
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "chain_id": body.chain_id,
+                "genesis_round_id": body.genesis_round_id,
+                "tasknode_account": body.tasknode_account,
+                "new_key_sha256_prefix": bytes_to_hex(&Sha256::digest(&public)[..8]),
+            })
+        );
         return Ok(message);
     }
     let signature = read_bounded(required("--old-signature-file")?, 256)?;
@@ -471,6 +511,8 @@ pub fn run_cli(command: &str, args: &[String]) -> Result<String, String> {
         &receipt,
         &receipt.body.chain_id,
         &receipt.body.old_master_public_key,
+        &receipt.body.genesis_round_id,
+        None,
     )?;
     let out = Path::new(required("--out")?);
     let mut file = OpenOptions::new()
