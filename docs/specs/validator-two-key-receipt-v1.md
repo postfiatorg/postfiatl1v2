@@ -136,7 +136,9 @@ body and complete receipt for each old-key algorithm are in
 The new key is deliberately the **HOT validator key**, not the new-chain master
 key: it is the genesis body's `mldsa_public_key` used by the launch registry.
 After hot-key rotation, this receipt still proves both keys were held when it
-was signed; the registry's own rotation, signed with the new-chain master key,
+was signed; the registry's own rotation (a versioned continuity receipt signed
+by the current and replacement keys, per the
+[genesis launch specification §4.3](../architecture/l1v2-testnet-genesis-and-launch-spec.md#43-evidence-handling-and-key-lifecycle))
 carries the link forward. These commands neither rotate a key nor establish
 which hot key is current.
 
@@ -145,6 +147,9 @@ a message supplied by a helper or another person. Check the readable stderr
 summary (chain, round, account and first 16 hex digits of SHA-256 of the decoded
 new key) against your own inputs; a short fingerprint is a display aid, not an
 identity or a substitute for the full key. The stdout message remains opaque.
+`operator-onboarding-keygen` prints no fingerprint; compute your own from the
+`hot_public_key_hex` it reported (public data only):
+`python3 -c 'import hashlib,sys; print(hashlib.sha256(bytes.fromhex(sys.argv[1])).hexdigest()[:16])' HOT_PUBLIC_KEY_HEX`.
 
 ```bash
 # Public inputs only; this prints the exact string to sign.
@@ -184,7 +189,9 @@ If two valid receipts for one old master key in that scope bind different new
 keys or accounts (including empty versus nonempty), put that old key **on hold
 for manual conflict resolution**. Count no seat or back pay for it until that
 step resolves the conflict. There is no first-wins or last-write-wins rule.
-Consumers also enforce new-key uniqueness. These are consumer admission rules;
+Consumers also enforce new-key uniqueness: if valid receipts from two different
+old master keys in that scope bind the same new key, put **both** old keys on
+hold for the same manual step, as for a conflict. These are consumer admission rules;
 the offline commands do not maintain a receipt registry, resolve conflicts,
 revoke receipts, rotate keys or register anything on chain.
 
@@ -203,5 +210,9 @@ expectations; `deadline_close_time` is optional. The vectors include high-S,
 trailing/non-minimal DER, checksum/token errors, uppercase key hex, duplicate
 JSON keys, floating-point integers, invalid accounts, empty ML-DSA context,
 and a changed account re-signed by the old key with the new signature stale.
+Each of these breaks only its named rule: with that rule relaxed it would be
+accepted (invalid-account vectors carry both signatures over that account;
+checksum/token vectors keep the key bytes and expect the changed string), so a
+port passes them only by enforcing each rule itself.
 Regenerate public vectors with `scripts/generate-validator-receipt-vectors.py`;
 fresh disposable keys remain in memory only.
