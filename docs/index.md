@@ -40,12 +40,20 @@ release and a fresh read-only fleet read. Sources and limits:
   and `server_info` at height 2059, one tip and state root, build
   `9f04bf2a`, verified deployment manifests and empty mempools. Their
   binary hash matches the release asset ([Master State](status/master-state.md)).
-- **Snapshot recovery:** #334 is included in the release and records a node
-  seeded from a full signed snapshot. Pruned snapshot seeding remains open
-  in #320 (checked 30 November); a seeded reader is not a new voting validator.
-- **RPC:** the release includes packaged key-free read replicas, catch-up
-  and audit units, and HTTP/TLS edges ([RPC Overview](rpc/overview.md)).
-  Source availability does not establish which units an operator deployed.
+- **Snapshot recovery, source update 30 November:** #334 is in the release,
+  but `v0.5.0-devnet2` still refuses the height-2059 snapshot at a separate
+  512 MiB canonical-export bound. #350 fixes import and transactional
+  rebuild/verify-only from the release after `v0.5.0-devnet2`.
+  [Full signed recovery](runbooks/signed-validator-snapshot-recovery.md) is
+  distinct from pruned seeding (#320, still open on 30 November) and voting admission.
+- **Public reads, reported deployed 30 November:** two Foundation-run read
+  servers expose HTTPS `/l1v2/rpc` and raw TCP port 27700, with a six-hourly
+  signed full snapshot. [RPC Overview](rpc/overview.md#public-devnet-2-reads-2026-11-30)
+  records addresses and limits; this is separate from the fleet read above.
+- **Other source merges, 30 November:** #351 pages the uptime observer's
+  oversized block replies; #347 corrects source-series line cleanup after
+  Solana settlement/refund; #346 changes an advisory exception in `deny.toml`.
+  These are source changes, not evidence of a fleet rollout ([Master State](status/master-state.md)).
 - **Task Node, reported in the owner's handoff of 30 November:** the NFT
   migration screen moved old-chain NFTs; new portraits still minted on the
   old chain, and browser signing of new-chain NFT transfers remained incomplete.

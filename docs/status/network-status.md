@@ -149,18 +149,19 @@ the [23 November handoff](https://github.com/postfiatorg/postfiatl1v2/blob/main/
 
 ## This week's source and application changes
 
-**Reviewed 2026-11-30.** Full signed snapshot import and catch-up are included
-through [#334](https://github.com/postfiatorg/postfiatl1v2/pull/334); that PR
-records a new node imported from full history and caught up. This is not an
-outside validator joining the voting committee. Pruned snapshot seeding
-remains open in [#320](https://github.com/postfiatorg/postfiatl1v2/issues/320)
-(issue read 30 November). See [snapshot recovery](../runbooks/signed-validator-snapshot-recovery.md).
+**Reviewed 2026-11-30.** #334's block-log and catch-up fixes are included in
+`v0.5.0-devnet2`, but that release still refuses the height-2059 full snapshot
+at its separate 512 MiB canonical-export bound. #350 (`31aee26f4`) fixes
+signed import and transactional rebuild/verify-only from the release after
+`v0.5.0-devnet2`. Pruned snapshot seeding remains open in
+[#320](https://github.com/postfiatorg/postfiatl1v2/issues/320) (read 30 November).
+See [snapshot recovery](../runbooks/signed-validator-snapshot-recovery.md).
 
-The release includes the RPC profiles, key-free read replicas, follower and
-audit units in
-[ops/validator-rpc](https://github.com/postfiatorg/postfiatl1v2/tree/9f04bf2a2/ops/validator-rpc).
-Their presence in source is verified; replica deployment and NFT read
-performance were not tested here. See [RPC Overview](../rpc/overview.md).
+The Foundation's 30 November deployment handoff reports two public read
+servers using the release's replica profiles, plus a six-hourly signed full
+snapshot. They do not admit outside voting validators. The earlier fleet
+read did not test replica deployment or NFT-read performance. See
+[RPC Overview](../rpc/overview.md) for addresses and limits.
 
 Reported in the owner's handoff of 30 November: Task Node's Profile →
 Portraits migration moved old-chain NFTs to this chain, while new portraits
@@ -227,17 +228,19 @@ is ready for quotes; no external audit report is recorded.
 
 ## Access
 
-This repository does not publish a public RPC endpoint for
-`postfiat-wan-devnet-2`. Validator RPC listeners bind to loopback and are
-reached through an operator-managed authenticated TLS edge
-([Public RPC Operator Policy](../runbooks/public-rpc-operator-policy.md)).
-To experiment without access, run a local devnet (see
-[First Day](../start/first-day.md)).
+**Public reads, reported deployed 2026-11-30:** `postfiat-wan-devnet-2` is
+served at `https://rpc.testnet.postfiat.org/l1v2/rpc` and
+`https://archive.testnet.postfiat.org/l1v2/rpc`. Followers use raw TCP
+`192.248.151.4:27700` or `96.30.195.78:27700`; these replicas serve read-only
+methods, not transaction submission. See [RPC Overview](../rpc/overview.md#public-devnet-2-reads-2026-11-30)
+for the protocol, shared-upstream and refresh limits. Validator RPC itself
+remains loopback-bound ([operator policy](../runbooks/public-rpc-operator-policy.md)).
 
-The `rpc.testnet.postfiat.org` endpoint that appears in governance documents
-serves the separate, rippled-derived PFT Ledger, not this chain (see the
-[Task Node UNL shadow run](../governance/tasknode-unl-shadow-run-20260904.md)
-and the [Glossary](../start/glossary.md#pftl-pft-ledger-and-postfiatd)).
+The bare `/` path on those hostnames still serves the separate, postfiatd
+PFT Ledger. Use `/l1v2/rpc` for this chain; older governance references to
+the root endpoint are unchanged. Public reads and snapshot seeding are not
+admission to the voting committee. For local experiments see
+[First Day](../start/first-day.md).
 
 ## What is still open
 

@@ -41,6 +41,21 @@ An observer dates blocks by when it saw them. If two reads are more than 15 minu
 
 It stops, and writes nothing, when the source is on another chain, behind what it already saw, or shows a block that does not follow the last one it saw.
 
+## Block paging (2026-11-30)
+
+The observer script from #351 (`64409caa6`) retries a `blocks` read that
+returns `rpc_response_too_large` with half as many blocks, down to one. It
+continues from the same height, so a smaller page does not skip history.
+A single block that still exceeds the reply limit, or any other RPC error,
+remains a failure; paging does not truncate the observation or relax checks.
+Install that script with its matching `validator_uptime_contract.py`; the
+script change does not require a new validator binary.
+
+The [public read servers](../../docs/rpc/overview.md#public-devnet-2-reads-2026-11-30)
+can supply blocks and certificates over TCP port 27700. Configure them as
+unlabelled sources, not `validator-id=` sources: they are replicas, not the
+proposers, and cannot establish each proposer's omitted vote records.
+
 ## Sources and the first run
 
 Give every validator's own RPC as `--source validator-id=<endpoint>`. A proposer's vote record is not signed, so the observer takes it only from the proposer itself and only for the blocks that validator proposed. A source without `validator-id=` is used for blocks and certificates and never for vote records; with only such sources a healthy but slow validator can score below 95%.

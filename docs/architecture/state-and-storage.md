@@ -65,8 +65,14 @@ verified against the authenticated database; missing, corrupted, or substituted
 exports fail closed during independent verify-only. The export is streamed to
 and from its file, removing the extra whole-export byte buffers; memory still
 grows with the store because its records are collected and sorted in memory.
-The file is bounded at twice the block log's bound (8 GiB). It is never read or
-written by proposal, voting, or finalized commit. The fixed-slot bitmap remains
+The file is bounded at twice the block log's bound (8 GiB); the reader also
+bounds each record line to 513 MiB and the footer to 64 KiB. **Release boundary,
+2026-11-30:** these limits come from #350 (`31aee26f4`) and reach operators
+from the release after `v0.5.0-devnet2`. That earlier release still refuses
+exports over 512 MiB during signed snapshot import, transactional rebuild and
+`--verify-only`. Canonical bytes and their SHA3-384 root are unchanged. The
+export is never read or written by proposal, voting, or finalized commit. The
+fixed-slot bitmap remains
 a superseded bounded-work experiment; neither JSONL surface is the selected
 primary finality-path store. Legacy heights retain their exact list-based state
 roots, and the transactional generation can be rebuilt or verified offline
@@ -188,10 +194,12 @@ remains open in the storage milestone.
 
 **Release boundary checked 2026-11-30:** the role diagram below is not proof
 that a pruned devnet snapshot can seed a new node. `v0.5.0-devnet2` includes
-#334's full-history import fix; pruned checkpoint seeding remains open in
-[#320](https://github.com/postfiatorg/postfiatl1v2/issues/320).
-Use [full signed snapshot recovery](../runbooks/signed-validator-snapshot-recovery.md)
-for that release. The docs pass did not repeat a snapshot import.
+#334's larger block-log bound but still cannot import the height-2059 full
+snapshot because of the separate canonical-export bound. Use
+[full signed snapshot recovery](../runbooks/signed-validator-snapshot-recovery.md)
+from the release after `v0.5.0-devnet2`, which carries #350. Pruned checkpoint
+seeding remains open in [#320](https://github.com/postfiatorg/postfiatl1v2/issues/320).
+This docs pass did not repeat an import.
 
 Validators can have history roles. Full archive behavior and retained-history
 behavior are separated so ordinary validators can operate without unbounded
