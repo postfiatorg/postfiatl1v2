@@ -4275,3 +4275,59 @@ fn train_a_activation_heights_are_one_way() {
         assert_eq!(read(&governance), Some(500), "{kind} unset after activation");
     }
 }
+
+/// The timeout-QC merge activation: absent from existing genesis files (so
+/// their bytes and hash are unchanged), positive when set, the genesis value
+/// first, else the lowest unpaused governance amendment.
+#[test]
+fn consensus_v2_timeout_qc_merge_activation_height_sources() {
+    let genesis = Genesis::new("postfiat-local");
+    let json = genesis.to_json().expect("serialize genesis");
+    assert!(!json.contains("consensus_v2_timeout_qc_merge_activation_height"));
+    let mut set = genesis.clone();
+    set.consensus_v2_timeout_qc_merge_activation_height = Some(1);
+    let json = set.to_json().expect("serialize genesis with merge activation");
+    assert!(json.contains("\"consensus_v2_timeout_qc_merge_activation_height\": 1"));
+    assert_eq!(Genesis::from_json(&json).expect("parse"), set);
+    let mut zero = genesis.clone();
+    zero.consensus_v2_timeout_qc_merge_activation_height = Some(0);
+    assert!(zero.validate().is_err());
+
+    let amendment = |value: u32, paused: bool| GovernanceAmendment {
+        amendment_id: format!("merge-{value}-{paused}"),
+        chain_id: "postfiat-local".to_string(),
+        genesis_hash: "ce".repeat(48),
+        protocol_version: 1,
+        instance_id: "i".to_string(),
+        proposal_id: "p".to_string(),
+        certificate_id: "c".to_string(),
+        proposer: "validator-0".to_string(),
+        validators: vec!["validator-0".to_string()],
+        quorum: 1,
+        kind: GOVERNANCE_KIND_CONSENSUS_V2_TIMEOUT_QC_MERGE_ACTIVATION_HEIGHT.to_string(),
+        value,
+        activation_height: 0,
+        veto_until_height: 0,
+        paused,
+        support: vec!["validator-0".to_string()],
+        votes: Vec::new(),
+        signed_authorizations: Vec::new(),
+    };
+    let mut governance = GovernanceState::new(1);
+    assert_eq!(
+        consensus_v2_timeout_qc_merge_activation_height(&genesis, &governance),
+        None
+    );
+    governance.apply(amendment(300, true));
+    assert_eq!(governance.consensus_v2_timeout_qc_merge_activation_height(), None);
+    governance.apply(amendment(500, false));
+    governance.apply(amendment(900, false));
+    assert_eq!(
+        consensus_v2_timeout_qc_merge_activation_height(&genesis, &governance),
+        Some(500)
+    );
+    assert_eq!(
+        consensus_v2_timeout_qc_merge_activation_height(&set, &governance),
+        Some(1)
+    );
+}

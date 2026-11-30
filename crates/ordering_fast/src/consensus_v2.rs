@@ -427,12 +427,15 @@ pub fn consensus_v2_proposal_id(proposal: &ConsensusV2Proposal) -> Result<String
     }))
 }
 
+/// `timeout_qc_merge_activation_height` selects the timeout-certificate rule
+/// for the proposal's height (see `ConsensusV2TimeoutQcRule`).
 pub fn verify_consensus_v2_proposal(
     domain: &ConsensusV2Domain,
     validators: &ConsensusV2ValidatorSet,
     proposal: &ConsensusV2Proposal,
     timeout_certificate: Option<&ConsensusV2TimeoutCertificate>,
     qc_graph: &ConsensusV2QcGraph,
+    timeout_qc_merge_activation_height: Option<u64>,
 ) -> Result<(), OrderingError> {
     validate_domain_and_committee(domain, validators)?;
     validate_proposal_shape(proposal)?;
@@ -483,7 +486,13 @@ pub fn verify_consensus_v2_proposal(
     let timeout_certificate = timeout_certificate.ok_or_else(|| {
         OrderingError::new("consensus v2 nonzero-view proposal requires timeout certificate")
     })?;
-    verify_consensus_v2_timeout_certificate(domain, validators, timeout_certificate, qc_graph)?;
+    verify_consensus_v2_timeout_certificate(
+        domain,
+        validators,
+        timeout_certificate,
+        qc_graph,
+        timeout_qc_merge_activation_height,
+    )?;
     if timeout_certificate.round.height != proposal.round.height
         || timeout_certificate.round.view.checked_add(1) != Some(proposal.round.view)
         || timeout_certificate.phase != ConsensusV2Phase::Precommit
@@ -651,6 +660,7 @@ pub fn certify_consensus_v2_timeouts(
     phase: ConsensusV2Phase,
     votes: Vec<ConsensusV2TimeoutVote>,
     qc_graph: &ConsensusV2QcGraph,
+    timeout_qc_merge_activation_height: Option<u64>,
 ) -> Result<ConsensusV2TimeoutCertificate, OrderingError> {
     validate_domain_and_committee(domain, validators)?;
     let mut by_validator = BTreeMap::new();
@@ -677,7 +687,9 @@ pub fn certify_consensus_v2_timeouts(
         .iter()
         .filter_map(|validator| by_validator.remove(&validator.validator_id))
         .collect::<Vec<_>>();
-    let high_qc = highest_timeout_qc(&votes)?;
+    let rule =
+        ConsensusV2TimeoutQcRule::at_height(timeout_qc_merge_activation_height, round.height);
+    let high_qc = highest_timeout_qc(&votes, rule)?;
     let mut certificate = ConsensusV2TimeoutCertificate {
         schema: CONSENSUS_V2_TC_SCHEMA.to_string(),
         domain: domain.clone(),
@@ -690,7 +702,13 @@ pub fn certify_consensus_v2_timeouts(
         certificate_id: String::new(),
     };
     certificate.certificate_id = consensus_v2_tc_id(&certificate)?;
-    verify_consensus_v2_timeout_certificate(domain, validators, &certificate, qc_graph)?;
+    verify_consensus_v2_timeout_certificate(
+        domain,
+        validators,
+        &certificate,
+        qc_graph,
+        timeout_qc_merge_activation_height,
+    )?;
     Ok(certificate)
 }
 
@@ -727,11 +745,14 @@ pub fn verify_consensus_v2_timeout_vote(
     )
 }
 
+/// `timeout_qc_merge_activation_height` selects the high-QC rule for the
+/// certificate's height (see `ConsensusV2TimeoutQcRule`).
 pub fn verify_consensus_v2_timeout_certificate(
     domain: &ConsensusV2Domain,
     validators: &ConsensusV2ValidatorSet,
     certificate: &ConsensusV2TimeoutCertificate,
     qc_graph: &ConsensusV2QcGraph,
+    timeout_qc_merge_activation_height: Option<u64>,
 ) -> Result<(), OrderingError> {
     validate_domain_and_committee(domain, validators)?;
     if certificate.schema != CONSENSUS_V2_TC_SCHEMA || certificate.domain != *domain {
@@ -761,7 +782,11 @@ pub fn verify_consensus_v2_timeout_certificate(
         }
         prior = Some(&vote.validator);
     }
-    let expected_high_qc = highest_timeout_qc(&certificate.votes)?;
+    let rule = ConsensusV2TimeoutQcRule::at_height(
+        timeout_qc_merge_activation_height,
+        certificate.round.height,
+    );
+    let expected_high_qc = highest_timeout_qc(&certificate.votes, rule)?;
     if certificate.high_qc != expected_high_qc {
         return Err(OrderingError::new(
             "consensus v2 TC high QC is not the highest verified typed QC",
@@ -853,8 +878,16 @@ pub fn authorize_consensus_v2_prepare_vote(
     proposal: &ConsensusV2Proposal,
     timeout_certificate: Option<&ConsensusV2TimeoutCertificate>,
     qc_graph: &ConsensusV2QcGraph,
+    timeout_qc_merge_activation_height: Option<u64>,
 ) -> Result<ConsensusV2SafetyState, OrderingError> {
-    verify_consensus_v2_proposal(domain, validators, proposal, timeout_certificate, qc_graph)?;
+    verify_consensus_v2_proposal(
+        domain,
+        validators,
+        proposal,
+        timeout_certificate,
+        qc_graph,
+        timeout_qc_merge_activation_height,
+    )?;
     apply_consensus_v2_prepare_vote_to_safety(state, proposal)
 }
 
@@ -983,6 +1016,7 @@ pub fn verify_consensus_v2_commit(
     validators: &ConsensusV2ValidatorSet,
     commit: &ConsensusV2Commit,
     prior_qcs: &ConsensusV2QcGraph,
+    timeout_qc_merge_activation_height: Option<u64>,
 ) -> Result<ConsensusV2BlockRef, OrderingError> {
     if commit.schema != CONSENSUS_V2_COMMIT_SCHEMA {
         return Err(OrderingError::new("unsupported consensus v2 commit schema"));
@@ -1015,6 +1049,7 @@ pub fn verify_consensus_v2_commit(
         &commit.proposal,
         commit.timeout_certificate.as_ref(),
         &commit_qcs,
+        timeout_qc_merge_activation_height,
     )?;
     verify_consensus_v2_qc(domain, validators, &commit.prepare_qc)?;
     verify_consensus_v2_qc(domain, validators, &commit.precommit_qc)?;
@@ -1425,7 +1460,83 @@ fn qc_rank(reference: &ConsensusV2QcRef) -> (u64, u64, ConsensusV2Phase) {
     )
 }
 
+/// The rule that picks a timeout certificate's high QC.
+///
+/// Every validator, observer and SP1 guest must apply the same rule to the
+/// same certificate, or they disagree about which proposals are valid. The
+/// rule is therefore chosen by block height against a chain-wide activation
+/// height (genesis field or governance amendment
+/// `consensus_v2_timeout_qc_merge_activation_height`). Below that height the
+/// rule is exactly the one every released binary applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsensusV2TimeoutQcRule {
+    /// The rule released up to commit `cade001b2`, kept byte for byte: one
+    /// pass in vote order; two reported QCs of equal rank that differ in any
+    /// field (the certificate ID included) are refused unless a strictly
+    /// higher QC was met first.
+    Strict,
+    /// From activation: the high QC is the reported QC of highest rank. When
+    /// several reported QCs share that rank and name one block (the same
+    /// block certified by different signer subsets), the one with the
+    /// smallest certificate ID is chosen. Two different blocks at that rank
+    /// are refused. The result does not depend on vote order, and whenever
+    /// `Strict` accepts a vote set this rule returns the same QC.
+    MergeSameBlock,
+}
+
+impl ConsensusV2TimeoutQcRule {
+    /// The rule for a certificate at `height`, given the chain's merge
+    /// activation height (`None` when the chain has not scheduled it).
+    pub fn at_height(merge_activation_height: Option<u64>, height: u64) -> Self {
+        if merge_activation_height.is_some_and(|activation| height >= activation) {
+            Self::MergeSameBlock
+        } else {
+            Self::Strict
+        }
+    }
+}
+
+/// Activation height that applies `MergeSameBlock` from the first block. For
+/// new chains, tests and the SP1 guests (see `crates/pfusdc_proofs`).
+pub const CONSENSUS_V2_TIMEOUT_QC_MERGE_FROM_GENESIS: Option<u64> = Some(1);
+
 fn highest_timeout_qc(
+    votes: &[ConsensusV2TimeoutVote],
+    rule: ConsensusV2TimeoutQcRule,
+) -> Result<Option<ConsensusV2QcRef>, OrderingError> {
+    match rule {
+        ConsensusV2TimeoutQcRule::Strict => highest_timeout_qc_strict(votes),
+        ConsensusV2TimeoutQcRule::MergeSameBlock => highest_timeout_qc_merge_same_block(votes),
+    }
+}
+
+/// `highest_timeout_qc` as released up to commit `cade001b2`. Do not change:
+/// blocks below the merge activation height replay through it.
+fn highest_timeout_qc_strict(
+    votes: &[ConsensusV2TimeoutVote],
+) -> Result<Option<ConsensusV2QcRef>, OrderingError> {
+    let mut highest = None::<ConsensusV2QcRef>;
+    for reference in votes.iter().filter_map(|vote| vote.high_qc.as_ref()) {
+        match highest.as_ref() {
+            None => highest = Some(reference.clone()),
+            Some(current) if qc_rank(reference) > qc_rank(current) => {
+                highest = Some(reference.clone());
+            }
+            Some(current) if qc_rank(reference) == qc_rank(current) && reference != current => {
+                return Err(OrderingError::new(
+                    "consensus v2 timeout votes contain conflicting QCs at one numeric rank",
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(highest)
+}
+
+/// Two passes: find the top rank, then pick among the QCs at that rank.
+/// Mirrored by `highestTimeoutQcFixed` in
+/// `formal/lean/consensus-v2/ConsensusV2/StateMachine.lean`.
+fn highest_timeout_qc_merge_same_block(
     votes: &[ConsensusV2TimeoutVote],
 ) -> Result<Option<ConsensusV2QcRef>, OrderingError> {
     let Some(max_rank) = votes

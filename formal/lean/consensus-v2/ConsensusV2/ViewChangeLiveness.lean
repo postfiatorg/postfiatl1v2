@@ -3,31 +3,35 @@ import ConsensusV2.Quorum
 import ConsensusV2.StateMachine
 import ConsensusV2.Invariants
 import ConsensusV2.Safety
+import ConsensusV2.TimeoutQc
 
 /-!
-# View-Change Liveness, Spent-View Guards & Re-Proposal Non-Deadlock
+# Proposer guards and single-validator view-change lemmas
 
-Formalizes and proves:
-1. **Pre-fix Devnet Stall Counterexamples (Heights 1701 & 1707, commits `eb0981e71` & `f684e216a`):**
-   - `pre_fix_reproposal_burns_vote_lock`: Proves that `proposeUnfixed` (reserving the
-     `BlockProposalVoteLock` BEFORE checking `TC.high_qc`) burns the view-`(v+1)` vote lock on a
-     rejected proposal `B' ≠ B` and permanently blocks the subsequent valid re-proposal of `B` at
-     view `v+1`!
-   - `pre_fix_spent_view_blocks_same_view`: Proves that after a proposer signs `Prepare` at `(H, v)`,
-     `applyPrepareVote` rejects any second attempt at `(H, v)`, and `proposerViewSpent` catches it
-     before touching any vote lock.
-2. **Post-fix Non-Deadlock Guarantees (`eb0981e71` + `f684e216a`):**
-   - `fixed_proposer_preserves_vote_lock_on_mismatch`: `proposeFixed` stops at `requiredReproposal`
-     without touching `locks`, so re-proposing `B = tc.highQc.block` at view `v+1` succeeds!
-   - `fixed_proposer_preserves_vote_lock_on_spent_view`: `proposeFixed` stops at `proposerViewSpent`
-     without touching `locks`.
-3. **General View-Change Liveness (`view_change_prepare_liveness_with_high_qc`,
-   `view_change_prepare_liveness_without_high_qc`, `view_change_precommit_liveness`):**
-   - When view `v` times out with a valid `TC` carrying `highQc = some hq` (or `none`), a proposal
-     at view `v+1` carrying `hq.block` (or any valid block when `highQc = none`) satisfies EVERY
-     honest validator's durable lock/unlock rule (for all honest validators whose lock round is
-     `≤ hq.round`, using `same_view_prepare_qc_unique` when `lq.round = hq.round`), so honest
-     validators can always sign `Prepare` and then `Precommit` to commit at view `v+1`!
+1. **Proposer guards** (node commits `eb0981e71` and `f684e216a`; Rust
+   `consensus_v2_proposer_view_spent` and `consensus_v2_required_reproposal`):
+   - `pre_fix_reproposal_burns_vote_lock`: before those commits a proposer reserved its vote
+     lock before checking the timeout certificate, so a refused proposal burned the view
+     (a concrete example at height 1707).
+   - `fixed_proposer_preserves_vote_lock_on_mismatch`, `fixed_proposer_preserves_vote_lock_on_spent_view`:
+     the guarded proposer refuses without touching the lock store (general).
+2. **Single-validator lemmas** (general, about one validator's safety state):
+   - `prepare_vote_ok_if_lock_dominated`: a validator signs the view-`v+1` re-proposal of
+     `hq.block` **if** its lock is dominated by `hq` (hypothesis `hlock_dom`).
+   - `prepare_vote_ok_if_unlocked`, `precommit_vote_ok_after_prepare`: the analogous steps for
+     an unlocked validator and for the precommit that follows a prepare.
+   These are not network liveness theorems: they say nothing about how many validators accept,
+   and `hlock_dom` is assumed, not derived.
+3. **Connection to the timeout-QC rule** (`prepare_vote_ok_if_tc_reports_lock`): `hlock_dom`
+   holds whenever the verified timeout certificate contains a vote that reports a QC at least as
+   high as the lock (`tc_high_qc_dominates_reported`), plus block agreement at equal round
+   (`tc_high_qc_agrees_with_same_round_lock` gives it for authentic QCs).
+
+What is not proved: that a verified certificate always contains such a vote. It does when an
+honest validator in the certificate locked before it timed out, which a quorum intersection
+gives for a lock backed by a precommit quorum at an earlier view. It can fail for a lock taken
+after a timeout at the same view (`bug2_timeout_then_precommit_stalls_next_view`) and for a lock
+no precommit quorum backs; those cases are not covered here.
 -/
 
 namespace ConsensusV2
@@ -166,16 +170,16 @@ theorem fixed_proposer_preserves_vote_lock_on_spent_view
     · simp only [hh, Bool.false_eq_true, ↓reduceIte, hprep, Option.any_some, decide_eq_true hle]
       exact ⟨_, rfl⟩
 
-/-! ## General View-Change Liveness Theorems -/
+/-! ## Single-validator lemmas -/
 
-/-- **View-Change Prepare Liveness (With `TC.highQc = some hq`):**
-    Suppose a view-`(v+1)` proposal carries `block = hq.block` and `validQc = some hq` (where
-    `hq` is a verified `Prepare` QC from height `H`, view `≤ v`).
-    Then for EVERY honest validator `s` at height `H` whose persisted rounds are all `≤ ⟨H, v⟩`
-    and whose `lockedQc` (if any) has `lq.round ≤ hq.round` (and agrees on block when
-    `lq.round = hq.round`, which is guaranteed unconditionally by `same_view_prepare_qc_unique`):
-    `applyPrepareVote s proposal` **ALWAYS SUCCEEDS** and preserves `SafetyInvariant`! -/
-theorem view_change_prepare_liveness_with_high_qc
+/-- **Single validator, lock assumed dominated.** A view-`(v+1)` proposal carries
+    `block = hq.block` and `validQc = some hq` (`hq` a prepare QC at height `H`, view `≤ v`).
+    A validator `s` at height `H` whose persisted rounds are all `≤ ⟨H, v⟩` and whose lock, if
+    any, satisfies `hlock_dom` (round `≤ hq.round`, same block at equal round) signs it:
+    `applyPrepareVote s proposal` succeeds and keeps `SafetyInvariant`.
+    `hlock_dom` is a hypothesis. `prepare_vote_ok_if_tc_reports_lock` derives it from the
+    timeout certificate; see the file header for when it can fail. -/
+theorem prepare_vote_ok_if_lock_dominated
     {s : SafetyState} {p : Proposal} {hq : QcRef} {v : View}
     (hinv : SafetyInvariant s)
     (hp_r : p.round = ⟨s.currentHeight, v + 1⟩)
@@ -237,11 +241,9 @@ theorem view_change_prepare_liveness_with_high_qc
   have hsp := applyPrepareVote_spec hinv hvqc_pre hok
   exact ⟨s', hok, hsp.1, hsp.2.2.1⟩
 
-/-- **View-Change Prepare Liveness (With `TC.highQc = none`):**
-    When a view-`v` timeout certificate carries `highQc = none` and no honest validator is locked,
-    **ANY** valid block `B'` proposed at `(H, v+1)` with `validQc = none` passes `applyPrepareVote`
-    on every honest validator whose persisted rounds are all `≤ ⟨H, v⟩`. -/
-theorem view_change_prepare_liveness_without_high_qc
+/-- **Single validator, no lock.** A validator with no lock whose persisted rounds are all
+    `≤ ⟨H, v⟩` signs any view-`(v+1)` proposal with `validQc = none`. -/
+theorem prepare_vote_ok_if_unlocked
     {s : SafetyState} {p : Proposal} {v : View}
     (hinv : SafetyInvariant s)
     (hp_r : p.round = ⟨s.currentHeight, v + 1⟩)
@@ -278,12 +280,10 @@ theorem view_change_prepare_liveness_without_high_qc
   have hsp := applyPrepareVote_spec hinv (fun vqc h => by rw [hp_vqc] at h; cases h) hok
   exact ⟨s', hok, hsp.1, hsp.2.2.1⟩
 
-/-- **View-Change Precommit Liveness:**
-    Once honest validators have prepared at `(H, v+1)` (forming a verified `Prepare` QC `prepQc`
-    for block `B` at `(H, v+1)`), EVERY honest validator whose `highestPrepareRound = some ⟨H, v+1⟩`
-    and whose `highestPrecommitRound` and `highestTimeoutRound` are `≤ ⟨H, v⟩` can ALWAYS
-    sign `Precommit(B, (H, v+1))` (`applyPrecommitVote` succeeds)! -/
-theorem view_change_precommit_liveness
+/-- **Single validator, precommit after prepare.** Given a prepare QC `prepQc` for block `B` at
+    `(H, v+1)`, a validator whose `highestPrepareRound = some ⟨H, v+1⟩` and whose precommit and
+    timeout rounds are `≤ ⟨H, v⟩` signs `Precommit(B, (H, v+1))`. -/
+theorem precommit_vote_ok_after_prepare
     {s' : SafetyState} {prepQc : QC} {v : View} {B : BlockId}
     (hinv : SafetyInvariant s')
     (hqc_r : prepQc.round = ⟨s'.currentHeight, v + 1⟩)
@@ -336,10 +336,9 @@ theorem view_change_precommit_liveness
   rcases applyPrecommitVote_spec hinv hok with ⟨_, _, _, _, _, hinv'', _, hpc'', _⟩
   exact ⟨s'', hok, hinv'', hpc''⟩
 
-/-- **Connection to BFT Safety:**
-    In any `SystemExecution`, if an honest validator's lock `lq` and a TC's `hq` are both backed
-    by authentic `Prepare` QCs and satisfy `lq.round = hq.round`, then `lq.block = hq.block`
-    holds automatically (discharging the equality branch of `view_change_prepare_liveness_with_high_qc`). -/
+/-- **Block agreement at equal round.** In any `SystemExecution`, if a lock `lq` and a
+    certificate's `hq` are both backed by authentic prepare QCs and `lq.round = hq.round`, then
+    `lq.block = hq.block` (the equality half of `hlock_dom`). -/
 theorem tc_high_qc_agrees_with_same_round_lock (exec : SystemExecution)
     {qcLock qcHigh : QC} {lq hq : QcRef}
     (hauthL : exec.AuthenticQC qcLock) (hauthH : exec.AuthenticQC qcHigh)
@@ -360,5 +359,41 @@ theorem tc_high_qc_agrees_with_same_round_lock (exec : SystemExecution)
   have hH := toF qcHigh hq hrefH
   exact same_view_prepare_qc_unique exec hauthL hauthH
     (hL.1.trans hrEq) hH.1 (hL.2.1.trans hpL) (hH.2.1.trans hpH) hL.2.2 hH.2.2
+
+/-- **Single validator, lock reported in the timeout certificate.** As
+    `prepare_vote_ok_if_lock_dominated`, with `hlock_dom` replaced by two facts about the verified
+    timeout certificate `tc` (merged rule) whose high QC is `hq`: some vote in `tc` reports a QC at
+    least as high as the lock, and an equal-round lock names `hq.block`. The first fact is what
+    `tc_high_qc_dominates_reported` turns into `lq.round ≤ hq.round`. -/
+theorem prepare_vote_ok_if_tc_reports_lock
+    {c : Committee} {graph : QcGraph} {tc : TimeoutCertificate}
+    {s : SafetyState} {p : Proposal} {hq : QcRef} {v : View}
+    (hinv : SafetyInvariant s)
+    (htc : verifyTimeoutCertificate c graph tc = .ok ())
+    (htc_hq : tc.highQc = some hq)
+    (hp_r : p.round = ⟨s.currentHeight, v + 1⟩)
+    (hp_vqc : p.validQc = some hq)
+    (hp_blk : p.block = hq.block)
+    (hhq_phase : hq.phase = .prepare)
+    (hhq_h : hq.round.height = s.currentHeight)
+    (hhq_v : hq.round.view ≤ v)
+    (hprep_le : ∀ r, s.highestPrepareRound = some r → r ≤ ⟨s.currentHeight, v⟩)
+    (hpc_le : ∀ r, s.highestPrecommitRound = some r → r ≤ ⟨s.currentHeight, v⟩)
+    (hto_le : ∀ r, s.highestTimeoutRound = some r → r ≤ ⟨s.currentHeight, v⟩)
+    (hreported : ∀ lq, s.lockedQc = some lq →
+      ∃ vt ∈ tc.votes, ∃ r, vt.highQc = some r ∧ qcRankLe lq r)
+    (hsame_round : ∀ lq, s.lockedQc = some lq → lq.round = hq.round → lq.block = hq.block) :
+    ∃ s', applyPrepareVote s p = .ok s' ∧ SafetyInvariant s' ∧
+      s'.highestPrepareRound = some p.round := by
+  apply prepare_vote_ok_if_lock_dominated hinv hp_r hp_vqc hp_blk hhq_phase hhq_h hhq_v
+    hprep_le hpc_le hto_le
+  intro lq hlq
+  rcases hreported lq hlq with ⟨vt, hvt, r, hr, hle⟩
+  have hdom : qcRankLe lq hq :=
+    qcRankLe_trans hle (tc_high_qc_dominates_reported htc htc_hq vt hvt r hr)
+  refine ⟨?_, hsame_round lq hlq⟩
+  rcases hdom with hlt | ⟨heq, _⟩
+  · exact Round.le_of_lt hlt
+  · rw [heq]; exact Round.le_refl _
 
 end ConsensusV2

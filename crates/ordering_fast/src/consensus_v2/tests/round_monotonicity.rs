@@ -55,6 +55,7 @@ fn every_phase_rejects_a_round_below_any_persisted_phase() {
         ConsensusV2Phase::Precommit,
         signed_timeout_votes(&domain, &validators, &keys, old, &[None, None, None]),
         &ConsensusV2QcGraph::default(),
+        None,
     )
     .unwrap();
     let new_proposal = signed_proposal(
@@ -73,6 +74,7 @@ fn every_phase_rejects_a_round_below_any_persisted_phase() {
         &new_proposal,
         Some(&timeout),
         &graph,
+        None,
     )
     .unwrap();
     let precommitted =
@@ -90,6 +92,7 @@ fn every_phase_rejects_a_round_below_any_persisted_phase() {
             &proposal,
             None,
             &graph,
+            None,
         )
         .is_err());
         assert!(
@@ -135,6 +138,7 @@ fn same_view_phase_progression_and_historical_verification_remain_valid() {
         &proposal,
         None,
         &graph,
+        None,
     )
     .unwrap();
     let timed_out =
@@ -173,7 +177,8 @@ fn same_view_phase_progression_and_historical_verification_remain_valid() {
             &domain,
             &validators,
             &commit,
-            &ConsensusV2QcGraph::default()
+            &ConsensusV2QcGraph::default(),
+            None
         )
         .unwrap(),
         block,
@@ -272,11 +277,13 @@ fn delayed_certificate_quorum_schedules_preserve_unique_commit_for_n4_and_n6() {
 
 #[test]
 fn timeout_certificate_merges_distinct_signer_subset_prepare_qcs_for_same_block() {
-    // Reproduces Lean counterexample ConsensusV2.bug1_every_quorum_deadlocks_highestTimeoutQc:
-    // with 0 Byzantine faults on a 4-validator committee (quorum 3), two honest Prepare QCs
-    // for the EXACT SAME (height, view, block) formed by {v0,v1,v2} vs {v0,v1,v3} have
-    // distinct certificate_ids. Every 3-of-4 and 4-of-4 timeout quorum MUST form a valid TC
-    // picking the deterministic canonical certificate_id rather than deadlocking height H.
+    // Lean `bug1_every_quorum_deadlocks_highestTimeoutQc`: two prepare QCs for the same
+    // (height, view, block) from signer subsets {v0,v1,v2} and {v0,v1,v3} have different
+    // certificate IDs. An honest leader builds one QC per view, so two such QCs need one
+    // faulty leader (within the fault budget) or a manual re-certification. When the
+    // validators that time out hold both, the released rule refuses every timeout quorum
+    // and the height cannot leave the view. From the merge activation height every quorum
+    // certifies with the smaller certificate ID.
     let (validators, keys) = committee(4);
     let domain = domain(&validators);
     let round = ConsensusV2Round { height: 1, view: 0 };
@@ -349,7 +356,7 @@ fn timeout_certificate_merges_distinct_signer_subset_prepare_qcs_for_same_block(
         .insert_verified(&domain, &validators, qc_subset_b)
         .unwrap();
 
-    // v0,v2 hold ref_a; v1,v3 hold ref_b (0 Byzantine faults).
+    // v0,v2 hold ref_a; v1,v3 hold ref_b.
     let per_validator_high_qcs = [
         Some(ref_a.clone()),
         Some(ref_b.clone()),
@@ -399,7 +406,17 @@ fn timeout_certificate_merges_distinct_signer_subset_prepare_qcs_for_same_block(
         &[0, 1, 2, 3],
     ];
     for subset in quorums {
-        let votes = subset.iter().map(|&i| timeout_votes[i].clone()).collect();
+        let votes: Vec<_> = subset.iter().map(|&i| timeout_votes[i].clone()).collect();
+        assert!(certify_consensus_v2_timeouts(
+            &domain,
+            &validators,
+            round,
+            ConsensusV2Phase::Precommit,
+            votes.clone(),
+            &graph,
+            None,
+        )
+        .is_err());
         let tc = certify_consensus_v2_timeouts(
             &domain,
             &validators,
@@ -407,17 +424,19 @@ fn timeout_certificate_merges_distinct_signer_subset_prepare_qcs_for_same_block(
             ConsensusV2Phase::Precommit,
             votes,
             &graph,
+            CONSENSUS_V2_TIMEOUT_QC_MERGE_FROM_GENESIS,
         )
-        .expect("same-block multi-subset QCs must never deadlock timeout certification");
+        .expect("same-block multi-subset QCs certify from the merge activation height");
         assert_eq!(tc.high_qc, Some(expected_winner.clone()));
     }
 }
 
 #[test]
 fn highest_timeout_qc_is_order_independent_and_rejects_max_rank_block_conflict() {
-    // Reproduces ConsensusV2.bug1_highestTimeoutQc_order_dependent:
-    // a strictly higher-rank QC must win regardless of vote ordering, while two
-    // distinct blocks at the maximum rank MUST still be rejected.
+    // Lean `bug1_highestTimeoutQc_order_dependent`: under the merged rule a strictly
+    // higher-rank QC wins whichever validators hold the lower ones, and two distinct
+    // blocks at the top rank are still refused. The released rule refuses the first
+    // arrangement (it meets the two lower QCs first).
     let (validators, keys) = committee(4);
     let domain = domain(&validators);
     let r0 = ConsensusV2Round { height: 1, view: 0 };
@@ -452,7 +471,9 @@ fn highest_timeout_qc_is_order_independent_and_rejects_max_rank_block_conflict()
     graph
         .insert_verified(&domain, &validators, qc_low_b)
         .unwrap();
-    graph.insert_verified(&domain, &validators, qc_high).unwrap();
+    graph
+        .insert_verified(&domain, &validators, qc_high)
+        .unwrap();
 
     // Even when lower-rank QCs differ in block, the unique max-rank QC wins in any order.
     let votes_low_first = signed_timeout_votes(
@@ -466,6 +487,16 @@ fn highest_timeout_qc_is_order_independent_and_rejects_max_rank_block_conflict()
             Some(ref_high.clone()),
         ],
     );
+    assert!(certify_consensus_v2_timeouts(
+        &domain,
+        &validators,
+        r1,
+        ConsensusV2Phase::Precommit,
+        votes_low_first.clone(),
+        &graph,
+        None,
+    )
+    .is_err());
     let tc_low_first = certify_consensus_v2_timeouts(
         &domain,
         &validators,
@@ -473,6 +504,7 @@ fn highest_timeout_qc_is_order_independent_and_rejects_max_rank_block_conflict()
         ConsensusV2Phase::Precommit,
         votes_low_first,
         &graph,
+        CONSENSUS_V2_TIMEOUT_QC_MERGE_FROM_GENESIS,
     )
     .expect("higher-rank QC overrides lower-rank pair regardless of order");
     assert_eq!(tc_low_first.high_qc, Some(ref_high.clone()));
@@ -488,16 +520,19 @@ fn highest_timeout_qc_is_order_independent_and_rejects_max_rank_block_conflict()
             Some(ref_low_b.clone()),
         ],
     );
-    let tc_high_first = certify_consensus_v2_timeouts(
-        &domain,
-        &validators,
-        r1,
-        ConsensusV2Phase::Precommit,
-        votes_high_first,
-        &graph,
-    )
-    .expect("higher-rank QC wins when listed first too");
-    assert_eq!(tc_high_first.high_qc, Some(ref_high));
+    for activation in [None, CONSENSUS_V2_TIMEOUT_QC_MERGE_FROM_GENESIS] {
+        let tc_high_first = certify_consensus_v2_timeouts(
+            &domain,
+            &validators,
+            r1,
+            ConsensusV2Phase::Precommit,
+            votes_high_first.clone(),
+            &graph,
+            activation,
+        )
+        .expect("higher-rank QC wins when listed first, under both rules");
+        assert_eq!(tc_high_first.high_qc, Some(ref_high.clone()));
+    }
 
     // Genuine distinct-block conflict AT the maximum rank MUST still error.
     let votes_conflict = signed_timeout_votes(
@@ -507,13 +542,16 @@ fn highest_timeout_qc_is_order_independent_and_rejects_max_rank_block_conflict()
         r0,
         &[Some(ref_low_a), Some(ref_low_b), None],
     );
-    assert!(certify_consensus_v2_timeouts(
-        &domain,
-        &validators,
-        r0,
-        ConsensusV2Phase::Precommit,
-        votes_conflict,
-        &graph,
-    )
-    .is_err());
+    for activation in [None, CONSENSUS_V2_TIMEOUT_QC_MERGE_FROM_GENESIS] {
+        assert!(certify_consensus_v2_timeouts(
+            &domain,
+            &validators,
+            r0,
+            ConsensusV2Phase::Precommit,
+            votes_conflict.clone(),
+            &graph,
+            activation,
+        )
+        .is_err());
+    }
 }

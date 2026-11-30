@@ -151,8 +151,8 @@ def main : IO Unit := do
   assertTrue "proposerViewSpent flags (1707, 0) before signing"
     (proposerViewSpent [] s1707Spent r1707_0 3 8001).isSome
 
-  -- 5. Bug 1 Live Reproduction: highest_timeout_qc 0-Byzantine Deadlock vs Fixed Recovery
-  IO.println "\n[5] Bug 1 (consensus_v2.rs:1438): 0-Byzantine highest_timeout_qc deadlock vs fix"
+  -- 5. Finding 1: two same-block QCs stall the released rule; the merge rule accepts
+  IO.println "\n[5] Finding 1: two same-block QCs (one faulty leader), released rule vs merge rule"
   let mut allDeadlocked := true
   let mut allFixed := true
   for q in bug1AllQuorums do
@@ -162,13 +162,21 @@ def main : IO Unit := do
     match highestTimeoutQcFixed q with
     | .ok (some ref) => if ref != bug1Ref1 then allFixed := false
     | _ => allFixed := false
-  assertTrue "ALL 5 quorums (3-of-4 & 4-of-4) deadlock under Rust highestTimeoutQc (0 Byzantine!)"
+  assertTrue "all 5 quorums (3-of-4 and 4-of-4) are refused by the released rule"
     allDeadlocked
-  assertTrue "ALL 5 quorums succeed with deterministic ref1 under highestTimeoutQcFixed"
+  assertTrue "all 5 quorums are accepted with ref1 by the merge rule"
     allFixed
+  let mut extendsOk := true
+  for q in bug1AllQuorums ++ [[bug1Tv0], [bug1Tv0, bug1Tv2], []] do
+    match highestTimeoutQc q with
+    | .ok r => if highestTimeoutQcFixed q != .ok r then extendsOk := false
+    | .error _ => pure ()
+    if highestTimeoutQcFixed q != highestTimeoutQcFixed q.reverse then extendsOk := false
+  assertTrue "merge rule equals the released rule where that accepts, and ignores vote order"
+    extendsOk
 
-  -- 6. Bug 2 Live Reproduction: Timeout(0, none) -> Precommit(A, 0) Stalls View 1
-  IO.println "\n[6] Bug 2 (consensus_v2.rs:1156-1174): same-view Timeout->Precommit stalls view 1"
+  -- 6. Finding 2 (known cost, not changed): Timeout(0, none) -> Precommit(A, 0) fails view 1
+  IO.println "\n[6] Finding 2 (known cost: one extra view): same-view Timeout then Precommit fails view 1"
   let b2s0 ← expectOk "initialSafetyState(1)" (initialSafetyState 1)
   let b2s1 ← expectOk "Prepare(A, 0)" (authorizePrepareVote b2s0 bug2Committee [] bug2PropA0 none)
   let b2s2 ← expectOk "Timeout(0, none)" (authorizeTimeoutVote b2s1 [] bug2R0 none)
@@ -176,9 +184,9 @@ def main : IO Unit := do
     (authorizePrecommitVote b2s2 bug2Committee bug2PrepQcA0)
   let _ ← expectOk "view-1 fresh proposal B != A passes verifyProposal against TC(0, none)"
     (verifyProposal bug2Committee [bug2PrepQcA0] bug2PropB1 (some bug2Tc0None))
-  expectErr "locked honest validator REJECTS view-1 proposal B (view-1 stall!)"
+  expectErr "locked validator refuses view-1 proposal B (view 1 fails; view 2 re-proposes A)"
     (authorizePrepareVote b2s3 bug2Committee [bug2PrepQcA0] bug2PropB1 (some bug2Tc0None))
-  expectErr "applyPrecommitVoteStrict blocks Precommit(A, 0) after Timeout(0, none)"
+  expectErr "applyPrecommitVoteStrict (a possible later change, not in Rust) refuses Precommit(A, 0)"
     (applyPrecommitVoteStrict b2s2 bug2PrepQcA0)
 
   IO.println "\n=== ALL CHECKS PASSED ==="

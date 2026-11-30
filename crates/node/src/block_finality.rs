@@ -3583,6 +3583,10 @@ pub fn aggregate_block_timeout_certificate(
             postfiat_types::ConsensusV2Phase::Precommit,
             ordered_votes,
             &graph,
+            postfiat_types::consensus_v2_timeout_qc_merge_activation_height(
+                &genesis,
+                &governance,
+            ),
         )
         .map_err(invalid_data)?;
         persist_carried_consensus_v2_qcs(&options.data_dir, &added)?;
@@ -3677,6 +3681,7 @@ fn verify_consensus_v2_timeout_extension(
             &validators,
             consensus_v2_certificate,
             &graph,
+            live_consensus_v2_timeout_qc_merge_activation_height(data_dir)?,
         )
         .map_err(invalid_data)?;
         if consensus_v2_certificate.round.height != certificate.block_height

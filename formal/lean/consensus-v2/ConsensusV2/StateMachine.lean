@@ -4,7 +4,9 @@ import ConsensusV2.Quorum
 /-!
 # Consensus v2 Executable State Machine
 
-Faithful executable Lean 4 model of:
+Hand-written executable Lean 4 model of the functions named below. There is no mechanical
+link to the Rust code: each definition was written by reading the Rust function of the same
+name at commit `cade001b2` plus this change, and must be kept in step by hand.
 - `crates/ordering_fast/src/consensus_v2.rs` (lines 430-1447)
 - `crates/node/src/consensus_v2_finality.rs` (`consensus_v2_required_reproposal`)
 - `crates/node/src/block_finality.rs` (`consensus_v2_proposer_view_spent`, commit `eb0981e71`)
@@ -16,7 +18,7 @@ namespace ConsensusV2
 
 /-- Strictly ascending check on `List ValidatorId`, matching the canonical deduplication loop
     (`!seen.insert(v) || prior.is_some_and(|p| p >= v)`) in `verify_consensus_v2_qc`
-    (`consensus_v2.rs:617-624`) and `verify_consensus_v2_timeout_certificate` (`755-762`). -/
+    (`consensus_v2.rs`) and `verify_consensus_v2_timeout_certificate`. -/
 def isStrictlyAscending : List ValidatorId → Bool
   | [] => true
   | [_] => true
@@ -51,10 +53,10 @@ theorem nodup_of_isStrictlyAscending {l : List ValidatorId}
     intro hmem
     exact Nat.lt_irrefl a (isStrictlyAscending_lt_of_mem h hmem)
 
-/-- Matches `ConsensusV2QcGraph` (`consensus_v2.rs:113-166`). -/
+/-- Models `ConsensusV2QcGraph` (`consensus_v2.rs`). -/
 abbrev QcGraph := List QC
 
-/-- Matches `ConsensusV2QcGraph::resolve_verified` (`consensus_v2.rs:139-165`). -/
+/-- Models `ConsensusV2QcGraph::resolve_verified` (`consensus_v2.rs`). -/
 def QcGraph.resolveVerified (graph : QcGraph) (ref : QcRef) : Except String QC :=
   match graph.find? (fun qc => qc.certId == ref.certId) with
   | none => .error "consensus v2 QC reference is unresolved"
@@ -75,7 +77,7 @@ def checkQcVotes (c : Committee) (qc : QC) : List Vote → Except String Unit
     else
       checkQcVotes c qc rest
 
-/-- Matches `verify_consensus_v2_qc` (`consensus_v2.rs:590-630`). -/
+/-- Models `verify_consensus_v2_qc` (`consensus_v2.rs`). -/
 def verifyQC (c : Committee) (qc : QC) : Except String Unit :=
   if qc.round.height == 0 then
     .error "consensus v2 QC height must be nonzero"
@@ -86,48 +88,77 @@ def verifyQC (c : Committee) (qc : QC) : Except String Unit :=
   else
     checkQcVotes c qc qc.votes
 
-/-- Matches `highest_timeout_qc` (`consensus_v2.rs:1428-1447`) **EXACTLY** (including line 1438:
-    `qc_rank(reference) == qc_rank(current) && reference != current`). -/
-def highestTimeoutQc (votes : List TimeoutVote) : Except String (Option QcRef) := do
-  let mut highest : Option QcRef := none
-  for vote in votes do
-    match vote.highQc with
-    | none => pure ()
-    | some ref =>
-      match highest with
-      | none => highest := some ref
-      | some cur =>
-        if qcRankLt cur ref then
-          highest := some ref
-        else if qcRankEq cur ref && ref != cur then
-          throw "consensus v2 timeout votes contain conflicting QCs at one numeric rank"
-        else
-          pure ()
-  pure highest
+/-- Error text of `highest_timeout_qc` (both rules use the same text). -/
+def timeoutQcConflict : String :=
+  "consensus v2 timeout votes contain conflicting QCs at one numeric rank"
 
-/-- Fixed `highestTimeoutQc`:
-    1. Order-independent across votes.
-    2. Only rejects genuine equivocation (`ref.block != cur.block`) at the same rank;
-       when two valid QCs certify the exact same `(round, phase, block)` with different
-       signer subsets (`certId`), deterministically selects the minimum `certId`. -/
-def highestTimeoutQcFixed (votes : List TimeoutVote) : Except String (Option QcRef) := do
-  let refs := votes.filterMap (·.highQc)
-  let maxRef? := refs.foldl (fun acc ref =>
-    match acc with
+/-- One iteration of the released loop (`highest_timeout_qc_strict`). -/
+def strictStep (highest : Option QcRef) (ref : QcRef) : Except String (Option QcRef) :=
+  match highest with
+  | none => .ok (some ref)
+  | some cur =>
+    if qcRankLt cur ref then .ok (some ref)
+    else if qcRankEq cur ref ∧ ref ≠ cur then .error timeoutQcConflict
+    else .ok (some cur)
+
+/-- The released loop over the reported QC references, in vote order. -/
+def strictGo : Option QcRef → List QcRef → Except String (Option QcRef)
+  | highest, [] => .ok highest
+  | highest, ref :: rest =>
+    match strictStep highest ref with
+    | .error e => .error e
+    | .ok next => strictGo next rest
+
+/-- The rule released up to commit `cade001b2` (Rust `highest_timeout_qc_strict`,
+    `ConsensusV2TimeoutQcRule::Strict`): one pass in vote order; two QCs of equal rank that
+    differ in any field, the certificate id included, are refused unless a strictly higher QC
+    came first. Kept to state the counterexamples in `BugHunt.lean` and to prove that the
+    merged rule extends it. -/
+def highestTimeoutQc (votes : List TimeoutVote) : Except String (Option QcRef) :=
+  strictGo none (votes.filterMap (·.highQc))
+
+/-- First pass of the merged rule: a QC reference of maximal rank, or `none` when no vote
+    reports a QC. Rust computes the maximal rank value (`.max()` over `qc_rank`); any
+    reference of that rank stands for it here. -/
+def maxRankRef : List QcRef → Option QcRef
+  | [] => none
+  | ref :: rest =>
+    match maxRankRef rest with
     | none => some ref
-    | some cur =>
-      if qcRankLt cur ref then some ref
-      else if qcRankEq cur ref && ref.certId < cur.certId then some ref
-      else some cur) none
-  match maxRef? with
-  | none => pure none
-  | some best =>
-    for ref in refs do
-      if qcRankEq ref best && ref.block != best.block then
-        throw "consensus v2 timeout votes contain conflicting blocks at highest numeric rank"
-    pure (some best)
+    | some best => if qcRankLt best ref then some ref else some best
 
-/-- Matches `verify_consensus_v2_timeout_vote` (`consensus_v2.rs:697-728`). -/
+/-- One iteration of the second pass (the `match highest.as_ref()` arms in Rust
+    `highest_timeout_qc_merge_same_block`). -/
+def mergeStep (highest : Option QcRef) (ref : QcRef) : Except String (Option QcRef) :=
+  match highest with
+  | none => .ok (some ref)
+  | some cur =>
+    if ref.block ≠ cur.block then .error timeoutQcConflict
+    else if ref.certId < cur.certId then .ok (some ref)
+    else .ok (some cur)
+
+/-- Second pass: the references at the rank of `top`, in vote order. -/
+def mergeGo (top : QcRef) : Option QcRef → List QcRef → Except String (Option QcRef)
+  | highest, [] => .ok highest
+  | highest, ref :: rest =>
+    if qcRankEq ref top then
+      match mergeStep highest ref with
+      | .error e => .error e
+      | .ok next => mergeGo top next rest
+    else
+      mergeGo top highest rest
+
+/-- The merged rule (Rust `highest_timeout_qc_merge_same_block`,
+    `ConsensusV2TimeoutQcRule::MergeSameBlock`), with the same two passes: find the top rank,
+    then among the QCs at that rank refuse two blocks and keep the smallest certificate id.
+    General properties are proved in `TimeoutQc.lean`. -/
+def highestTimeoutQcFixed (votes : List TimeoutVote) : Except String (Option QcRef) :=
+  let refs := votes.filterMap (·.highQc)
+  match maxRankRef refs with
+  | none => .ok none
+  | some top => mergeGo top none refs
+
+/-- Models `verify_consensus_v2_timeout_vote` (`consensus_v2.rs`). -/
 def verifyTimeoutVote (c : Committee) (graph : QcGraph) (vote : TimeoutVote) : Except String Unit := do
   if vote.round.height == 0 then
     throw "consensus v2 timeout height must be nonzero"
@@ -141,24 +172,41 @@ def verifyTimeoutVote (c : Committee) (graph : QcGraph) (vote : TimeoutVote) : E
       throw "consensus v2 timeout high QC target mismatch"
     pure ()
 
-/-- Matches `verify_consensus_v2_timeout_certificate` (`consensus_v2.rs:730-774`). -/
-def verifyTimeoutCertificate (c : Committee) (graph : QcGraph) (tc : TimeoutCertificate) :
-    Except String Unit := do
-  if tc.votes.length < c.quorum then
-    throw "consensus v2 TC committee mismatch"
-  let signers := tc.votes.map (·.validator)
-  if !isStrictlyAscending signers then
-    throw "consensus v2 TC votes are duplicate or noncanonical"
-  for v in tc.votes do
-    verifyTimeoutVote c graph v
-    if v.round != tc.round || v.phase != tc.phase then
-      throw "consensus v2 TC vote target mismatch"
-  let expected ← highestTimeoutQc tc.votes
-  if tc.highQc != expected then
-    throw "consensus v2 TC high QC is not the highest verified typed QC"
-  pure ()
+/-- The per-vote loop of `verify_consensus_v2_timeout_certificate`. -/
+def checkTimeoutVotes (c : Committee) (graph : QcGraph) (tc : TimeoutCertificate) :
+    List TimeoutVote → Except String Unit
+  | [] => .ok ()
+  | v :: rest =>
+    match verifyTimeoutVote c graph v with
+    | .error e => .error e
+    | .ok () =>
+      if v.round != tc.round || v.phase != tc.phase then
+        .error "consensus v2 TC vote target mismatch"
+      else
+        checkTimeoutVotes c graph tc rest
 
-/-- Matches `verify_consensus_v2_proposal` (`consensus_v2.rs:430-515`). -/
+/-- Model of `verify_consensus_v2_timeout_certificate` from the merge activation height on
+    (`ConsensusV2TimeoutQcRule::MergeSameBlock`). Every protocol-level theorem in this package
+    that verifies a timeout certificate is about this rule. -/
+def verifyTimeoutCertificate (c : Committee) (graph : QcGraph) (tc : TimeoutCertificate) :
+    Except String Unit :=
+  if tc.votes.length < c.quorum then
+    .error "consensus v2 TC committee mismatch"
+  else if !isStrictlyAscending (tc.votes.map (·.validator)) then
+    .error "consensus v2 TC votes are duplicate or noncanonical"
+  else
+    match checkTimeoutVotes c graph tc tc.votes with
+    | .error e => .error e
+    | .ok () =>
+      match highestTimeoutQcFixed tc.votes with
+      | .error e => .error e
+      | .ok expected =>
+        if tc.highQc != expected then
+          .error "consensus v2 TC high QC is not the highest verified typed QC"
+        else
+          .ok ()
+
+/-- Models `verify_consensus_v2_proposal` (`consensus_v2.rs`). -/
 def verifyProposal (c : Committee) (graph : QcGraph) (proposal : Proposal)
     (tc? : Option TimeoutCertificate) : Except String Unit :=
   if proposal.round.height == 0 then
@@ -205,7 +253,7 @@ def verifyProposal (c : Committee) (graph : QcGraph) (proposal : Proposal)
                   else
                     .ok ()
 
-/-- Matches `initial_consensus_v2_safety_state` (`consensus_v2.rs:776-798`). -/
+/-- Models `initial_consensus_v2_safety_state` (`consensus_v2.rs`). -/
 def initialSafetyState (height : Height) : Except String SafetyState :=
   if height == 0 then
     .error "consensus v2 safety height must be nonzero"
@@ -219,14 +267,14 @@ def initialSafetyState (height : Height) : Except String SafetyState :=
       highQc := none
     }
 
-/-- Matches `validate_safety_state` (`consensus_v2.rs:1176-1189`). -/
+/-- Models `validate_safety_state` (`consensus_v2.rs`). -/
 def validateSafetyState (s : SafetyState) : Except String Unit :=
   if s.currentHeight == 0 then
     .error "consensus v2 safety-state height must be nonzero"
   else
     .ok ()
 
-/-- Matches `require_consensus_v2_monotone_round` (`consensus_v2.rs:1156-1174`):
+/-- Models `require_consensus_v2_monotone_round` (`consensus_v2.rs`):
     rejects iff ANY persisted round is STRICTLY GREATER than `round`. -/
 def requireMonotoneRound (s : SafetyState) (round : Round) : Except String Unit :=
   let regresses (opt : Option Round) : Bool :=
@@ -246,7 +294,7 @@ def updateHighQc (cur : Option QcRef) (ref : QcRef) : Option QcRef :=
   | none => some ref
   | some c => if qcRankLt c ref then some ref else some c
 
-/-- Matches `authorize_consensus_v2_timeout_vote` (`consensus_v2.rs:802-847`). -/
+/-- Models `authorize_consensus_v2_timeout_vote` (`consensus_v2.rs`). -/
 def authorizeTimeoutVote (s : SafetyState) (graph : QcGraph) (round : Round)
     (highQc? : Option QcRef) : Except String SafetyState :=
   match validateSafetyState s with
@@ -277,7 +325,7 @@ def authorizeTimeoutVote (s : SafetyState) (graph : QcGraph) (round : Round)
                 highQc := updateHighQc s.highQc ref
               }
 
-/-- Matches `apply_consensus_v2_prepare_vote_to_safety` (`consensus_v2.rs:861-906`). -/
+/-- Models `apply_consensus_v2_prepare_vote_to_safety` (`consensus_v2.rs`). -/
 def applyPrepareVote (s : SafetyState) (proposal : Proposal) : Except String SafetyState :=
   match validateSafetyState s with
   | .error e => .error e
@@ -310,14 +358,14 @@ def applyPrepareVote (s : SafetyState) (proposal : Proposal) : Except String Saf
             highQc := nextHighQc
           }
 
-/-- Matches `authorize_consensus_v2_prepare_vote` (`consensus_v2.rs:849-859`). -/
+/-- Models `authorize_consensus_v2_prepare_vote` (`consensus_v2.rs`). -/
 def authorizePrepareVote (s : SafetyState) (c : Committee) (graph : QcGraph)
     (proposal : Proposal) (tc? : Option TimeoutCertificate) : Except String SafetyState :=
   match verifyProposal c graph proposal tc? with
   | .error e => .error e
   | .ok () => applyPrepareVote s proposal
 
-/-- Matches `apply_consensus_v2_precommit_vote_to_safety` (`consensus_v2.rs:918-962`). -/
+/-- Models `apply_consensus_v2_precommit_vote_to_safety` (`consensus_v2.rs`). -/
 def applyPrecommitVote (s : SafetyState) (prepareQc : QC) : Except String SafetyState :=
   match validateSafetyState s with
   | .error e => .error e
@@ -350,7 +398,7 @@ def applyPrecommitVote (s : SafetyState) (prepareQc : QC) : Except String Safety
               highQc := updateHighQc s.highQc ref
             }
 
-/-- Matches `authorize_consensus_v2_precommit_vote` (`consensus_v2.rs:908-916`). -/
+/-- Models `authorize_consensus_v2_precommit_vote` (`consensus_v2.rs`). -/
 def authorizePrecommitVote (s : SafetyState) (c : Committee) (prepareQc : QC) :
     Except String SafetyState :=
   match verifyQC c prepareQc with
@@ -373,7 +421,7 @@ def applyPrepareVoteStrict (s : SafetyState) (proposal : Proposal) : Except Stri
   else
     applyPrepareVote s proposal
 
-/-- Matches `consensus_v2_commit_from_precommit_qc` (`consensus_v2.rs:964-979`). -/
+/-- Models `consensus_v2_commit_from_precommit_qc` (`consensus_v2.rs`). -/
 def commitFromPrecommitQC (c : Committee) (qc : QC) : Except String BlockId := do
   verifyQC c qc
   if qc.phase != .precommit then
@@ -382,7 +430,7 @@ def commitFromPrecommitQC (c : Committee) (qc : QC) : Except String BlockId := d
   | some b => pure b
   | none => throw "nil precommit QC cannot commit a block"
 
-/-- Matches `verify_consensus_v2_commit` (`consensus_v2.rs:981-1033`). -/
+/-- Models `verify_consensus_v2_commit` (`consensus_v2.rs`). -/
 def verifyCommit (c : Committee) (priorGraph : QcGraph) (commit : Commit) :
     Except String BlockId := do
   if commit.priorQcs.length > c.validators.length then
@@ -412,8 +460,8 @@ def verifyCommit (c : Committee) (priorGraph : QcGraph) (commit : Commit) :
 
 /-! ## Vote-Lock & Pre-Signing Proposer Guards (`vote_locks.rs`, `eb0981e71`, `f684e216a`) -/
 
-/-- Matches `reserve_block_proposal_vote_lock` + `validate_block_proposal_vote_lock`
-    (`crates/node/src/vote_locks.rs:109-160, 631-672`) in consensus v2 mode
+/-- Models `reserve_block_proposal_vote_lock` + `validate_block_proposal_vote_lock`
+    (`crates/node/src/vote_locks.rs`) in consensus v2 mode
     (one proposal hash per `(height, view, validator)`). -/
 def reserveVoteLock (locks : VoteLockStore) (h : Height) (v : View) (val : ValidatorId)
     (propHash : ProposalHash) : Except String VoteLockStore :=
@@ -425,7 +473,7 @@ def reserveVoteLock (locks : VoteLockStore) (h : Height) (v : View) (val : Valid
     else
       .error "conflicting block proposal vote already recorded"
 
-/-- Matches `consensus_v2_proposer_view_spent` (`crates/node/src/block_finality.rs:4453-4507`,
+/-- Models `consensus_v2_proposer_view_spent` (`crates/node/src/block_finality.rs`,
     commit `eb0981e71`). Read-only check run BEFORE signing anything. -/
 def proposerViewSpent (locks : VoteLockStore) (safety : SafetyState)
     (round : Round) (proposer : ValidatorId) (propHash : ProposalHash) : Option String :=
@@ -452,7 +500,7 @@ def proposerViewSpent (locks : VoteLockStore) (safety : SafetyState)
     else
       none
 
-/-- Matches `consensus_v2_required_reproposal` (`crates/node/src/consensus_v2_finality.rs:92-117`,
+/-- Models `consensus_v2_required_reproposal` (`crates/node/src/consensus_v2_finality.rs`,
     commit `f684e216a`). Read-only check run BEFORE signing anything. -/
 def requiredReproposal (block : BlockId) (tc? : Option TimeoutCertificate) : Option String :=
   match tc?.bind (·.highQc) with
@@ -477,7 +525,7 @@ def proposeUnfixed (c : Committee) (graph : QcGraph) (locks : VoteLockStore)
     | .error e => (locks', .error e)
     | .ok () => (locks', .ok proposal)
 
-/-- Post-fix proposer pipeline (commits `eb0981e71` + `f684e216a`, `transport_runtime.rs:3769-3810`):
+/-- Post-fix proposer pipeline (commits `eb0981e71` + `f684e216a`, `transport_runtime.rs`):
     1. Read-only `proposerViewSpent` check BEFORE signing.
     2. Read-only `requiredReproposal` check BEFORE signing.
     3. Only then reserves `BlockProposalVoteLock` and verifies consensus v2 proposal. -/

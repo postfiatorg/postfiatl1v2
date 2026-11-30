@@ -7,6 +7,7 @@ use postfiat_crypto_provider::{
 use postfiat_ordering_fast::{
     consensus_v2_commit_from_precommit_qc, consensus_v2_domain, verify_consensus_v2_commit,
     ConsensusV2QcGraph, ConsensusV2Validator, ConsensusV2ValidatorSet,
+    CONSENSUS_V2_TIMEOUT_QC_MERGE_FROM_GENESIS,
 };
 use postfiat_types::{
     pfusdc_egress_proof_nullifier_v1, vault_bridge_withdrawal_packet_evm_digest,
@@ -414,11 +415,20 @@ fn verify_finalized_block(
         committee_epoch,
         validator_set,
     );
+    // The guest accepts the merged timeout-QC rule at every height. That rule
+    // returns the same high QC as the released rule for every certificate the
+    // released rule accepts, and no block below a chain's merge activation
+    // height carries any other certificate (validators refuse it there), so a
+    // guest built from this code proves every block the previous guest
+    // proves and, after activation, blocks whose certificate merged two
+    // same-block QCs. Rebuild and register it before activation
+    // (docs/runbooks/consensus-v2-timeout-qc-merge.md).
     let committed = verify_consensus_v2_commit(
         &domain,
         validator_set,
         commit,
         &ConsensusV2QcGraph::default(),
+        CONSENSUS_V2_TIMEOUT_QC_MERGE_FROM_GENESIS,
     )
     .map_err(|error| format!("invalid consensus-v2 finality: {error}"))?;
     if committed.height != header.height

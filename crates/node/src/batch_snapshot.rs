@@ -1684,6 +1684,7 @@ pub fn verify_finalized_checkpoint(
         &validators,
         commit,
         &postfiat_ordering_fast::ConsensusV2QcGraph::default(),
+        postfiat_types::consensus_v2_timeout_qc_merge_activation_height(&genesis, &governance),
     )
     .map_err(invalid_data)?;
     let expected_parent =

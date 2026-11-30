@@ -275,6 +275,56 @@ fn transactional_storage_rebuild_requires_explicit_offline_confirmation() {
     );
 }
 
+/// `ratify-consensus-v2-timeout-qc-merge-activation-height` builds the
+/// governed amendment that switches on the merged timeout-QC rule.
+#[test]
+fn consensus_v2_timeout_qc_merge_activation_cli_builds_the_governed_amendment() {
+    let root = std::env::temp_dir().join(format!(
+        "postfiat-timeout-qc-merge-cli-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos()
+    ));
+    let data_dir = root.join("node");
+    init(InitOptions {
+        data_dir: data_dir.clone(),
+        chain_id: "postfiat-timeout-qc-merge-cli".to_string(),
+        node_id: "validator-0".to_string(),
+        validator_count: 1,
+    })
+    .expect("initialize timeout-QC merge CLI fixture");
+    for (flag, value) in [
+        ("--height", "7"),
+        ("--consensus-v2-timeout-qc-merge-activation-height", "9"),
+    ] {
+        let amendment_file = root.join(format!("timeout-qc-merge-{value}.json"));
+        run_cli(vec![
+            "ratify-consensus-v2-timeout-qc-merge-activation-height".to_string(),
+            "--data-dir".to_string(),
+            data_dir.display().to_string(),
+            "--validators".to_string(),
+            "validator-0".to_string(),
+            flag.to_string(),
+            value.to_string(),
+            "--amendment-file".to_string(),
+            amendment_file.display().to_string(),
+        ])
+        .expect("build timeout-QC merge activation amendment through CLI");
+        let amendment: postfiat_types::GovernanceAmendment = serde_json::from_slice(
+            &std::fs::read(&amendment_file).expect("read timeout-QC merge amendment"),
+        )
+        .expect("parse timeout-QC merge amendment");
+        assert_eq!(
+            amendment.kind,
+            postfiat_types::GOVERNANCE_KIND_CONSENSUS_V2_TIMEOUT_QC_MERGE_ACTIVATION_HEIGHT
+        );
+        assert_eq!(amendment.value.to_string(), value);
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// `ratify-external-lane-export-root-activation-height` builds the governed
 /// export-root amendment under either height flag; the governed round itself
 /// is `external_lane_export_root_ratify_command_activates_the_root_at_its_height`.

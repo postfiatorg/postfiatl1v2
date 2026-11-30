@@ -4,41 +4,48 @@ import ConsensusV2.StateMachine
 import ConsensusV2.Invariants
 
 /-!
-# Active Bug Hunt: Formally Proven Counterexamples in `consensus_v2.rs`
+# Two liveness findings in Consensus v2, as concrete Lean examples
 
-Machine-checked Lean 4 counterexamples demonstrating TWO real liveness bugs/subtleties
-found during our line-by-line audit of `crates/ordering_fast/src/consensus_v2.rs`:
+The theorems in this file are checked examples on fixed small inputs (`decide`), except
+`bug2_strict_timeout_blocks_post_timeout_precommit`, which is general but about a variant that
+is not in Rust. The general theorems about the timeout-QC rules are in `TimeoutQc.lean`.
 
-## Bug 1 (CRITICAL): `highest_timeout_qc` Permanent Deadlock Under 0 Byzantine Faults
-- **Location:** `crates/ordering_fast/src/consensus_v2.rs:1428-1447` (specifically line 1438:
-  `Some(current) if qc_rank(reference) == qc_rank(current) && reference != current => Err(...)`),
-  combined with `ConsensusV2QcRef` including `certificate_id` (`consensus_v2_types.rs:58-63`)
-  and `consensus_v2_qc_id` hashing the exact signer subset (`consensus_v2.rs:1242-1261`).
-- **Impact:** Two valid `Prepare` QCs for the **EXACT SAME `(height, view, block)`** formed from
-  different 3-of-4 signer subsets (`{0,1,2}` vs `{0,1,3}`) have identical `qc_rank` and identical
-  `block`, yet different `certificate_id`s (`ref1 != ref2`). If validators `{0,2}` hold `ref1`
-  and `{1,3}` hold `ref2` when view 0 times out (0 Byzantine validators!), every validator locks
-  in its immutable `TimeoutVote(H, 0)` (`consensus_v2_timeout_vote_once`), and **EVERY** 3-of-4
-  and 4-of-4 quorum fails `highestTimeoutQc` -> **unrecoverable height deadlock**!
-- **Bonus sub-bug:** `highestTimeoutQc` is also order-dependent on lower-rank QCs!
-- **Fix verified:** `highestTimeoutQcFixed` checks `ref.block != cur.block` with deterministic
-  minimum-`certId` tie-breaking and succeeds on ALL quorums.
+## Finding 1: the released `highest_timeout_qc` can stall a height (fixed by the merge rule)
+- **Where:** Rust `highest_timeout_qc` as released at commit `cade001b2` (now
+  `highest_timeout_qc_strict`): two reported QCs of equal rank that differ in any field are
+  refused, and `ConsensusV2QcRef` equality includes `certificate_id`, which hashes the signer
+  subset (`consensus_v2_qc_id`).
+- **How it happens:** two prepare QCs for the same `(height, view, block)` from different signer
+  subsets (`{0,1,2}` and `{0,1,3}`). An honest leader builds one QC per view and sends it to all,
+  so two such QCs need one faulty leader that aggregates both, hands them to different
+  validators and goes silent (within the fault budget), or a manual CLI re-certification. Once
+  the validators that time out hold both, every timeout quorum is refused and the height cannot
+  leave that view (`bug1_every_quorum_deadlocks_highestTimeoutQc`). The released rule is also
+  sensitive to vote order on lower-rank QCs (`bug1_highestTimeoutQc_order_dependent`).
+- **Change in this PR:** the merge rule (`highestTimeoutQcFixed`, Rust
+  `ConsensusV2TimeoutQcRule::MergeSameBlock`, applied from an activation height). Example:
+  `bug1_fixed_succeeds_every_quorum`; general: `TimeoutQc.lean`.
 
-## Bug 2 (SUBTLETY): Same-View `Timeout(H, v) -> Precommit(H, v)` Stalls View `v+1`
-- **Location:** `crates/ordering_fast/src/consensus_v2.rs:861-962, 1156-1174` (and explicitly
-  exercised in `consensus_v2/tests/round_monotonicity.rs:143-145`).
-- **Impact:** Although BFT Safety still holds (proven in `Safety.lean`), permitting a validator
-  to sign `Precommit(B, (H, v))` AFTER signing `Timeout(H, v, highQc = none)` allows a valid
-  `TC(H, v)` with `tc.highQc = none` to coexist with honest validators durably locked on `(B, v)`.
-  At view `v+1`, a fresh block `B' ≠ B` passes `requiredReproposal` and `verifyProposal` AND
-  burns the view-`(v+1)` `BlockProposalVoteLock`, yet EVERY locked honest validator rejects
-  `Prepare(B', v+1)` -> guaranteed view-`(v+1)` stall!
-- **Fix verified:** `applyPrecommitVoteStrict` rejects `Precommit` after a same-view `Timeout`.
+## Finding 2: timeout then precommit in the same view (known cost, not changed in this PR)
+- **Where:** the Rust safety rules (`require_consensus_v2_monotone_round`,
+  `apply_consensus_v2_precommit_vote_to_safety`) let a validator sign a precommit at the view it
+  already timed out in; `round_monotonicity.rs` test
+  `same_view_phase_progression_and_historical_verification_remain_valid` relies on it.
+- **Effect:** a timeout certificate formed from QC-less timeout votes can coexist with
+  validators that then lock at that view. If `f + 1` validators do so, the fresh view-`v+1`
+  proposal is refused by them and view `v+1` fails (`bug2_timeout_then_precommit_stalls_next_view`).
+- **Known cost: one extra view.** The locked validators' view-`v+1` timeout votes report their
+  QC, so the next certificate carries it and view `v+2` re-proposes the locked block. The Rust
+  test `timeout_then_same_view_precommit_costs_one_view_then_commits_n4`
+  (`consensus_v2/tests/timeout_qc_merge.rs`) drives this schedule to a commit at view 2. Not a
+  deadlock, and not changed in this PR; tracked in issue #375.
+- `bug2_strict_timeout_blocks_post_timeout_precommit` is about `applyPrecommitVoteStrict`, a
+  possible later change that is **not** in Rust.
 -/
 
 namespace ConsensusV2
 
-/-! ## Bug 1: `highest_timeout_qc` Permanent Deadlock (0 Byzantine Validators) -/
+/-! ## Finding 1: two same-block QCs stall the released rule -/
 
 section Bug1
 
@@ -57,7 +64,7 @@ def bug1Qc1 : QC := {
   certId := 101
 }
 
-/-- Valid `Prepare` QC #2 for the **EXACT SAME** `(H=1, v=0, block=42)` signed by `{0, 1, 3}` (`certId = 102`). -/
+/-- Valid `Prepare` QC #2 for the same `(H=1, v=0, block=42)` signed by `{0, 1, 3}` (`certId = 102`). -/
 def bug1Qc2 : QC := {
   round := bug1Round, phase := .prepare, block := some bug1Block
   votes := [
@@ -85,8 +92,8 @@ def bug1AllQuorums : List (List TimeoutVote) := [
   [bug1Tv0, bug1Tv1, bug1Tv2, bug1Tv3]
 ]
 
-/-- Both `bug1Qc1` and `bug1Qc2` are 100% valid `Prepare` QCs for the exact same block and round,
-    with identical `qcRank` and distinct `certId`. -/
+/-- `bug1Qc1` and `bug1Qc2` both verify, certify the same block at the same round, and differ
+    only in `certId` (example). -/
 theorem bug1_both_prepare_qcs_valid :
     verifyQC bug1Committee bug1Qc1 = .ok () ∧
     verifyQC bug1Committee bug1Qc2 = .ok () ∧
@@ -97,10 +104,9 @@ theorem bug1_both_prepare_qcs_valid :
     bug1Ref1 ≠ bug1Ref2 := by
   decide
 
-/-- **Bug 1 Deadlock Theorem (`consensus_v2.rs:1438`):**
-    With 0 Byzantine validators, all 4 honest timeout votes individually verify against the QC graph,
-    yet **EVERY** quorum of size `≥ 3` fails `highestTimeoutQc` with
-    `"consensus v2 timeout votes contain conflicting QCs at one numeric rank"`! -/
+/-- **Finding 1, released rule (example).** With both QCs in the graph, all four timeout votes
+    verify individually, yet every quorum of size `≥ 3` is refused by `highestTimeoutQc` (the
+    released rule) with the conflict message. -/
 theorem bug1_every_quorum_deadlocks_highestTimeoutQc :
     let graph : QcGraph := [bug1Qc1, bug1Qc2]
     (∀ tv ∈ [bug1Tv0, bug1Tv1, bug1Tv2, bug1Tv3], verifyTimeoutVote bug1Committee graph tv = .ok ()) ∧
@@ -108,17 +114,16 @@ theorem bug1_every_quorum_deadlocks_highestTimeoutQc :
       highestTimeoutQc q = .error "consensus v2 timeout votes contain conflicting QCs at one numeric rank") := by
   decide
 
-/-- **Bug 1 Fix Verification Theorem:**
-    Under `highestTimeoutQcFixed` (checking `ref.block ≠ cur.block` + deterministic min `certId`),
-    **EVERY** quorum of size `≥ 3` succeeds and selects `bug1Ref1` (block `42`, min `certId = 101`). -/
+/-- **Finding 1, merge rule (example).** `highestTimeoutQcFixed` accepts every quorum of size
+    `≥ 3` and selects `bug1Ref1` (block `42`, smaller `certId = 101`). -/
 theorem bug1_fixed_succeeds_every_quorum :
     ∀ q ∈ bug1AllQuorums, highestTimeoutQcFixed q = .ok (some bug1Ref1) := by
   decide
 
-/-- **Bug 1 Sub-Bug (Order Sensitivity of `highest_timeout_qc` on Lower-Rank QCs):**
-    Two different orderings of the exact same multiset of timeout votes (two distinct QCs at
-    view 0 + one higher QC at view 1) produce **different** outcomes in `highestTimeoutQc`:
-    `[low1, low2, high]` fails, whereas `[high, low1, low2]` succeeds! -/
+/-- **Finding 1, order sensitivity (example).** Two orders of the same timeout votes (two QCs at
+    view 0 and one higher QC at view 1) give different results under the released rule:
+    `[low1, low2, high]` is refused, `[high, low1, low2]` is accepted. The merge rule accepts
+    both (in general: `highestTimeoutQcFixed_perm`). -/
 theorem bug1_highestTimeoutQc_order_dependent :
     let highRef : QcRef := { certId := 200, round := ⟨1, 1⟩, phase := .prepare, block := 99 }
     let tvHigh : TimeoutVote := { round := ⟨1, 1⟩, phase := .precommit, highQc := some highRef, validator := 3 }
@@ -133,7 +138,7 @@ theorem bug1_highestTimeoutQc_order_dependent :
 
 end Bug1
 
-/-! ## Bug 2: Same-View `Timeout(H, v) -> Precommit(H, v)` Stalls View `v+1` -/
+/-! ## Finding 2: timeout then precommit in the same view (known cost: one extra view) -/
 
 section Bug2
 
@@ -174,10 +179,9 @@ def bug2PropB1 : Proposal := {
   round := bug2R1, block := bug2BlockB, validQc := none, tcId := some 302, proposer := 2
 }
 
-/-- **Bug 2 Part A (`consensus_v2.rs:918-962, 1156-1174`):**
-    A validator can legally execute `Prepare(A, 0) -> Timeout(0, none) -> Precommit(A, 0)`
-    at the exact same round `(1, 0)`, acquiring a durable lock on `(A, 0)` AFTER emitting
-    a timeout vote with `highQc = none`. -/
+/-- **Finding 2, part A (example).** A validator may sign
+    `Prepare(A, 0) -> Timeout(0, none) -> Precommit(A, 0)` at round `(1, 0)`, taking a lock on
+    `(A, 0)` after its timeout vote reported no QC. -/
 theorem bug2_timeout_then_precommit_same_view_allowed :
     ∃ s0 s1 s2 s3 : SafetyState,
       initialSafetyState 1 = .ok s0 ∧
@@ -206,17 +210,12 @@ theorem bug2_timeout_then_precommit_same_view_allowed :
     exact ⟨s0, s1, s2, s3, by decide, by decide, by decide, by decide, rfl, rfl⟩
   exact h
 
-/-- **Bug 2 Part B (View-`v+1` Stall & Vote-Lock Burn Counterexample):**
-    After honest validators execute `Prepare(A, 0) -> Timeout(0, none) -> Precommit(A, 0)`
-    (reaching locked state `s3`), at view 1:
-    1. `bug2Tc0None` is a completely valid `TimeoutCertificate` with `highQc = none`.
-    2. `requiredReproposal bug2BlockB (some bug2Tc0None) = none` (passes re-proposal guard!).
-    3. `verifyProposal bug2Committee [bug2PrepQcA0] bug2PropB1 (some bug2Tc0None) = .ok ()` (passes!).
-    4. Even `proposeFixed` succeeds for the view-1 proposer and **reserves its view-1 vote lock**
-       on `bug2BlockB`!
-    5. YET `authorizePrepareVote s3 bug2Committee [bug2PrepQcA0] bug2PropB1 (some bug2Tc0None)`
-       **FAILS** with `"consensus v2 prepare vote conflicts with durable lock"` on EVERY locked
-       honest validator -> view 1 stalls! -/
+/-- **Finding 2, part B (example).** In the locked state `s3` from part A, at view 1:
+    1. `bug2Tc0None` is a valid timeout certificate with `highQc = none`;
+    2. a fresh block `B` passes `requiredReproposal` and `verifyProposal`;
+    3. the view-1 proposer's `proposeFixed` succeeds and reserves its view-1 vote lock;
+    4. yet the locked validator refuses `Prepare(B, 1)` ("conflicts with durable lock").
+    With `f + 1` such validators view 1 fails. View 2 recovers (see the file header). -/
 theorem bug2_timeout_then_precommit_stalls_next_view :
     let refA0 : QcRef := { certId := 301, round := bug2R0, phase := .prepare, block := bug2BlockA }
     let s3 : SafetyState := {
@@ -236,10 +235,9 @@ theorem bug2_timeout_then_precommit_stalls_next_view :
       .error "consensus v2 prepare vote conflicts with durable lock" := by
   decide
 
-/-- **Bug 2 Fix Verification Theorem:**
-    Under `applyPrecommitVoteStrict` (freezing a view once `Timeout` is signed at that view),
-    any validator that already signed `Timeout` at `round` is prevented from subsequently
-    acquiring a lock via `Precommit` at `round`. -/
+/-- **A possible later change, not in Rust (general).** `applyPrecommitVoteStrict`, which
+    refuses a precommit at or below a round the validator already timed out in, rules out the
+    part-A sequence. Rust keeps the released behaviour; this PR does not change it. -/
 theorem bug2_strict_timeout_blocks_post_timeout_precommit
     {s : SafetyState} {qc : QC} {r : Round}
     (hto : s.highestTimeoutRound = some r)

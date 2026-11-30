@@ -1,7 +1,9 @@
 /-!
 # Consensus v2 Core Data Types
 
-Faithful Lean 4 model of the Post Fiat Consensus v2 data structures from:
+Hand-written Lean 4 model of the Post Fiat Consensus v2 data structures (by name, at commit
+`cade001b2`; no mechanical link to the Rust code). Certificate, block and validator ids are free
+natural numbers here, not hashes, and signatures are not modelled (see `README.md`). From:
 - `crates/types/src/consensus_v2_types.rs`
 - `crates/ordering_fast/src/consensus_v2.rs`
 - `crates/ordering_fast/src/lib.rs`
@@ -28,7 +30,7 @@ abbrev ProposalHash := Nat
 abbrev Height := Nat
 abbrev View := Nat
 
-/-- Matches `postfiat_types::ConsensusV2Round` (`#[derive(PartialOrd, Ord)]` on `(height, view)`). -/
+/-- Models `postfiat_types::ConsensusV2Round` (`#[derive(PartialOrd, Ord)]` on `(height, view)`). -/
 structure Round where
   height : Height
   view : View
@@ -176,7 +178,7 @@ theorem same_height_le_iff {h : Height} {v1 v2 : View} :
 
 end Round
 
-/-- Matches `postfiat_types::ConsensusV2Phase` (`Prepare < Precommit`). -/
+/-- Models `postfiat_types::ConsensusV2Phase` (`Prepare < Precommit`). -/
 inductive Phase where
   | prepare
   | precommit
@@ -202,7 +204,7 @@ instance (a b : Phase) : Decidable (a ≤ b) :=
 
 end Phase
 
-/-- Matches `postfiat_types::ConsensusV2QcRef`. -/
+/-- Models `postfiat_types::ConsensusV2QcRef`. -/
 structure QcRef where
   certId : CertId
   round : Round
@@ -210,7 +212,7 @@ structure QcRef where
   block : BlockId
   deriving DecidableEq, Repr, Inhabited
 
-/-- Matches `qc_rank` in `crates/ordering_fast/src/consensus_v2.rs:1420-1426`:
+/-- Models `qc_rank` in `crates/ordering_fast/src/consensus_v2.rs`:
     `(reference.round.height, reference.round.view, reference.phase)`. -/
 def qcRankLt (a b : QcRef) : Prop :=
   a.round < b.round ∨ (a.round = b.round ∧ a.phase < b.phase)
@@ -257,7 +259,7 @@ theorem qcRankLe_not_lt {a b : QcRef} (h : ¬ qcRankLt a b) : qcRankLe b a := by
         change ¬ (b.phase.toNat ≤ a.phase.toNat) at hp
         omega
 
-/-- Matches `postfiat_types::ConsensusV2Vote` (with cryptographic signature validity modeled explicitly). -/
+/-- Models `postfiat_types::ConsensusV2Vote` (with cryptographic signature validity modeled explicitly). -/
 structure Vote where
   round : Round
   phase : Phase
@@ -265,7 +267,7 @@ structure Vote where
   validator : ValidatorId
   deriving DecidableEq, Repr, Inhabited
 
-/-- Matches `postfiat_types::ConsensusV2QuorumCertificate`. -/
+/-- Models `postfiat_types::ConsensusV2QuorumCertificate`. -/
 structure QC where
   round : Round
   phase : Phase
@@ -274,12 +276,12 @@ structure QC where
   certId : CertId
   deriving DecidableEq, Repr, Inhabited
 
-/-- Matches `consensus_v2_qc_ref` (`consensus_v2.rs:632-645`). -/
+/-- Models `consensus_v2_qc_ref` (`consensus_v2.rs`). -/
 def QC.toRef? (qc : QC) : Option QcRef :=
   qc.block.map fun b =>
     { certId := qc.certId, round := qc.round, phase := qc.phase, block := b }
 
-/-- Matches `postfiat_types::ConsensusV2TimeoutVote`. -/
+/-- Models `postfiat_types::ConsensusV2TimeoutVote`. -/
 structure TimeoutVote where
   round : Round
   phase : Phase
@@ -287,7 +289,7 @@ structure TimeoutVote where
   validator : ValidatorId
   deriving DecidableEq, Repr, Inhabited
 
-/-- Matches `postfiat_types::ConsensusV2TimeoutCertificate`. -/
+/-- Models `postfiat_types::ConsensusV2TimeoutCertificate`. -/
 structure TimeoutCertificate where
   round : Round
   phase : Phase
@@ -296,7 +298,7 @@ structure TimeoutCertificate where
   certId : CertId
   deriving DecidableEq, Repr, Inhabited
 
-/-- Matches `postfiat_types::ConsensusV2Proposal`. -/
+/-- Models `postfiat_types::ConsensusV2Proposal`. -/
 structure Proposal where
   round : Round
   block : BlockId
@@ -305,7 +307,7 @@ structure Proposal where
   proposer : ValidatorId
   deriving DecidableEq, Repr, Inhabited
 
-/-- Matches `postfiat_types::ConsensusV2SafetyState`. -/
+/-- Models `postfiat_types::ConsensusV2SafetyState`. -/
 structure SafetyState where
   currentHeight : Height
   highestPrepareRound : Option Round
@@ -315,7 +317,7 @@ structure SafetyState where
   highQc : Option QcRef
   deriving DecidableEq, Repr, Inhabited
 
-/-- Matches `postfiat_types::ConsensusV2Commit`. -/
+/-- Models `postfiat_types::ConsensusV2Commit`. -/
 structure Commit where
   proposal : Proposal
   priorQcs : List QC
@@ -324,13 +326,13 @@ structure Commit where
   precommitQc : QC
   deriving DecidableEq, Repr, Inhabited
 
-/-- Matches `bft_fault_tolerance` in `crates/ordering_fast/src/lib.rs:338-343`. -/
+/-- Models `bft_fault_tolerance` in `crates/ordering_fast/src/lib.rs`. -/
 def bftFaultTolerance (n : Nat) : Nat := (n - 1) / 3
 
-/-- Matches `bft_quorum_threshold` in `crates/ordering_fast/src/lib.rs:345-353`. -/
+/-- Models `bft_quorum_threshold` in `crates/ordering_fast/src/lib.rs`. -/
 def bftQuorumThreshold (n : Nat) : Nat := (2 * n) / 3 + 1
 
-/-- Matches `ConsensusV2ValidatorSet` in `crates/ordering_fast/src/consensus_v2.rs:45-49`. -/
+/-- Models `ConsensusV2ValidatorSet` in `crates/ordering_fast/src/consensus_v2.rs`. -/
 structure Committee where
   validators : List ValidatorId
   quorum : Nat
@@ -339,7 +341,7 @@ structure Committee where
 def Committee.mkBft (validators : List ValidatorId) : Committee :=
   { validators := validators, quorum := bftQuorumThreshold validators.length }
 
-/-- Matches `leader_for_view` in `crates/ordering_fast/src/lib.rs:355-364`. -/
+/-- Models `leader_for_view` in `crates/ordering_fast/src/lib.rs`. -/
 def Committee.leaderForView? (c : Committee) (h : Height) (v : View) : Option ValidatorId :=
   if _hne : c.validators.length = 0 then
     none
@@ -348,7 +350,7 @@ def Committee.leaderForView? (c : Committee) (h : Height) (v : View) : Option Va
     let idx := ((h % count) + (v % count)) % count
     c.validators[idx]?
 
-/-- Matches `BlockProposalVoteLock` map in `crates/node/src/vote_locks.rs` (consensus v2 mode:
+/-- Models `BlockProposalVoteLock` map in `crates/node/src/vote_locks.rs` (consensus v2 mode:
     one `proposalHash` per `(height, view, validator)` slot). -/
 abbrev VoteLockStore := List (Height × View × ValidatorId × ProposalHash)
 

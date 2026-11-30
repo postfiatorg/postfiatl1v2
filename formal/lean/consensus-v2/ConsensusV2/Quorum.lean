@@ -4,7 +4,7 @@ import ConsensusV2.Types
 # Universal Quorum Intersection Theorem
 
 Replaces the brute-force `1..=20` Rust enumeration
-(`model_consensus_v2_quorum_intersection` in `crates/ordering_fast/src/consensus_v2.rs:1038-1080`)
+(`model_consensus_v2_quorum_intersection` in `crates/ordering_fast/src/consensus_v2.rs`)
 with a kernel-checked, universal proof for **all** `n, f, q : Nat`:
 
 - Whenever `2 * q > n + f`, any two quorums `Q1, Q2 ⊆ V` (`|V| = n`, `|Q1| ≥ q`, `|Q2| ≥ q`,
