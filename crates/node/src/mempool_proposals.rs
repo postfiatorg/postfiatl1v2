@@ -2726,6 +2726,7 @@ pub fn create_mempool_batch(options: MempoolBatchOptions) -> io::Result<Transact
             "mempool has no pending transactions",
         ));
     }
+    let read_tx_ids = mempool_state_tx_ids(&mempool);
     let mut dry_run_ledger = ledger;
     let mut transactions = Vec::new();
     let mut payments_v2 = Vec::new();
@@ -2954,7 +2955,7 @@ pub fn create_mempool_batch(options: MempoolBatchOptions) -> io::Result<Transact
         mempool.pending_escrow_transactions = remaining_escrow_transactions;
         mempool.pending_nft_transactions = remaining_nft_transactions;
         mempool.pending_offer_transactions = remaining_offer_transactions;
-        store.write_mempool(&mempool)?;
+        remove_consumed_mempool_entries(&store, &read_tx_ids, &mempool)?;
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             "mempool has no valid pending transactions",
@@ -2990,8 +2991,77 @@ pub fn create_mempool_batch(options: MempoolBatchOptions) -> io::Result<Transact
     mempool.pending_escrow_transactions = remaining_escrow_transactions;
     mempool.pending_nft_transactions = remaining_nft_transactions;
     mempool.pending_offer_transactions = remaining_offer_transactions;
-    store.write_mempool(&mempool)?;
+    remove_consumed_mempool_entries(&store, &read_tx_ids, &mempool)?;
     Ok(batch)
+}
+
+fn mempool_state_tx_ids(mempool: &MempoolState) -> BTreeSet<String> {
+    mempool
+        .pending
+        .iter()
+        .map(|entry| entry.tx_id.clone())
+        .chain(
+            mempool
+                .pending_payment_v2
+                .iter()
+                .map(|entry| entry.tx_id.clone()),
+        )
+        .chain(
+            mempool
+                .pending_asset_transactions
+                .iter()
+                .map(|entry| entry.tx_id.clone()),
+        )
+        .chain(
+            mempool
+                .pending_atomic_swaps
+                .iter()
+                .map(|entry| entry.tx_id.clone()),
+        )
+        .chain(
+            mempool
+                .pending_fastlane_primary
+                .iter()
+                .map(|entry| entry.tx_id.clone()),
+        )
+        .chain(
+            mempool
+                .pending_escrow_transactions
+                .iter()
+                .map(|entry| entry.tx_id.clone()),
+        )
+        .chain(
+            mempool
+                .pending_nft_transactions
+                .iter()
+                .map(|entry| entry.tx_id.clone()),
+        )
+        .chain(
+            mempool
+                .pending_offer_transactions
+                .iter()
+                .map(|entry| entry.tx_id.clone()),
+        )
+        .collect()
+}
+
+/// Removes, under the mempool lock, the entries the batch took or found
+/// invalid (read but not left in `remaining`). Writing `remaining` back whole
+/// would also drop any entry admitted while the batch was being built.
+fn remove_consumed_mempool_entries(
+    store: &NodeStore,
+    read_tx_ids: &BTreeSet<String>,
+    remaining: &MempoolState,
+) -> io::Result<()> {
+    let kept = mempool_state_tx_ids(remaining);
+    let consumed = read_tx_ids
+        .difference(&kept)
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    if !consumed.is_empty() {
+        store.retain_mempool_tx_ids(|tx_id| !consumed.contains(tx_id))?;
+    }
+    Ok(())
 }
 
 pub fn create_signed_asset_transaction_batch(
