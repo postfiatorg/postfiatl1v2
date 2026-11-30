@@ -6,6 +6,7 @@ of docs/specs/validator-uptime-feed-v1.md. This file tests it.
 
   python3 scripts/test-validator-uptime-schema.py                  run every check
   python3 scripts/test-validator-uptime-schema.py --write-fixture  rebuild the fixture files
+                                                                   and the freshness vectors
 
 What is checked:
   1. The feed and observer-keyset JSON Schemas are valid Draft 2020-12.
@@ -16,6 +17,9 @@ What is checked:
      from signed fields (derive_row), so whoever serves the feed controls none.
   5. One wrong observer does not stop the feed; two wrong observers make it
      indeterminate, which blocks new grants and never revokes anyone.
+  5a. Freshness (the shared vectors, also read by the Rust checker): two fresh
+     observers that agree are enough; a stale observer is ignored, never
+     counted, and never a reason to refuse a bundle made while it was fresh.
   6. The access lifecycle: pending, active, lapsed (14 days of grace), revoked.
 
 The fixture keys come from fixed public seeds below. They are test keys.
@@ -66,6 +70,7 @@ SCHEMA_PATH = SCHEMA_DIR / "postfiat-validator-uptime-v1.schema.json"
 FIXTURE_PATH = SCHEMA_DIR / "postfiat-validator-uptime-v1.fixture.json"
 KEYSET_SCHEMA_PATH = SCHEMA_DIR / "postfiat-observer-keyset-v1.schema.json"
 KEYSET_FIXTURE_PATH = SCHEMA_DIR / "postfiat-observer-keyset-v1.fixture.json"
+VECTORS_PATH = SCHEMA_DIR / "postfiat-validator-uptime-v1.freshness-vectors.json"
 
 def verify_signature(public_key_hex: str, message: bytes, signature_hex: str) -> bool:
     return ML_DSA_65.verify(bytes.fromhex(public_key_hex), message, bytes.fromhex(signature_hex), ctx=SIGNING_CONTEXT)
@@ -443,7 +448,7 @@ def run_feed_tests(schema: Draft202012Validator, feed: dict[str, Any], keyset: d
         assert reason in result_holder["r"]["rejected_observers"][FIXTURE_OBSERVERS[0][0]], result_holder["r"]
 
     served_mismatch(reobserved(0, format_utc(now + dt.timedelta(seconds=120))), "in the future")
-    served_mismatch(reobserved(0, "2026-11-26T23:59:00Z"), "stale")
+    served_mismatch(reobserved(0, "2026-11-27T00:30:00Z"), "stale")
     cases += 2
     # An older feed cannot replace a newer one.
     accepted = check(feed)["accepted"]
@@ -544,6 +549,193 @@ def run_feed_tests(schema: Draft202012Validator, feed: dict[str, Any], keyset: d
     assert check(scores)["validators"][0]["source_observer_id"] == "observer-eu-central-2"
     cases += 1
     return cases
+
+
+# --------------------------------------------------------------------------- freshness vectors
+#
+# Shared with the Rust checker (crates/node/src/validator_uptime.rs reads the
+# same file). Each attestation is one of the fixture's, re-signed at another
+# observed_at and, for a dissenting observer, with validator-3 already revoked.
+# Each vector names the attestations a bundle carries, the attestations its
+# served `validators` array was rebuilt from, the reader's clock and memory, and
+# the outcome the spec requires. The outcomes are written by hand, not computed.
+
+OBS_US, OBS_EU, OBS_AP = (o[0] for o in FIXTURE_OBSERVERS)
+
+
+def dissent_claim(feed: dict[str, Any]) -> dict[str, Any]:
+    claim = next(c for c in feed["observer_attestations"][0]["validator_claims"] if c["validator_id"] == "validator-3")
+    return derive_row(
+        **{k: claim[k] for k in ("validator_id", "ml_dsa_public_key", "registry_active", "first_active_date", "days")},
+        access_state="revoked",
+        grace_started_at=None,
+        recovery_floor_date=None,
+        window_end=FIXTURE_WINDOW_END,
+    )
+
+
+def overlay_attestation(feed: dict[str, Any], entry: dict[str, Any]) -> dict[str, Any]:
+    """An attestation of the vectors file: the fixture's attestation of `base`, overlaid."""
+    att = copy.deepcopy(next(a for a in feed["observer_attestations"] if a["observer_id"] == entry["base"]))
+    att["observed_at"] = entry["observed_at"]
+    replace = {c["validator_id"]: c for c in entry["replace_claims"]}
+    att["validator_claims"] = [replace.get(c["validator_id"], c) for c in att["validator_claims"]]
+    att["claim_digest_sha256"] = entry["claim_digest_sha256"]
+    att["signature_hex"] = entry["signature_hex"]
+    return att
+
+
+def build_vectors(feed: dict[str, Any]) -> dict[str, Any]:
+    dissent = dissent_claim(feed)
+    pool_spec = {
+        "us-east@01:38": (OBS_US, "2026-11-27T01:38:00Z", False),
+        "eu-central@01:39": (OBS_EU, "2026-11-27T01:39:00Z", False),
+        "ap-northeast@01:40": (OBS_AP, "2026-11-27T01:40:00Z", False),
+        "us-east-dissent@01:38": (OBS_US, "2026-11-27T01:38:00Z", True),
+        "eu-central@02:20": (OBS_EU, "2026-11-27T02:20:00Z", False),
+        "ap-northeast@02:20": (OBS_AP, "2026-11-27T02:20:00Z", False),
+        "ap-northeast@02:50": (OBS_AP, "2026-11-27T02:50:00Z", False),
+        "us-east-dissent@02:50": (OBS_US, "2026-11-27T02:50:00Z", True),
+    }
+    attestations = {}
+    for name, (base, observed_at, dissents) in pool_spec.items():
+        att = copy.deepcopy(next(a for a in feed["observer_attestations"] if a["observer_id"] == base))
+        att["observed_at"] = observed_at
+        replace = [dissent] if dissents else []
+        if dissents:
+            att["validator_claims"] = [dissent if c["validator_id"] == "validator-3" else c for c in att["validator_claims"]]
+        sign_attestation(feed, att, base)
+        attestations[name] = {
+            "base": base,
+            "observed_at": observed_at,
+            "replace_claims": replace,
+            "claim_digest_sha256": att["claim_digest_sha256"],
+            "signature_hex": att["signature_hex"],
+        }
+
+    all_three = [OBS_AP, OBS_EU, OBS_US]
+    six = [f"validator-{i}" for i in range(6)]
+
+    def agree(ids: list[str], **special: list[str]) -> dict[str, list[str]]:
+        return {v: special.get(v.replace("-", "_"), ids) for v in six if special.get(v.replace("-", "_"), ids)}
+
+    def vector(name: str, carried: list[str], served_from: list[str], now: str, expect: dict[str, Any],
+               last_accepted: dict[str, str] | None = None) -> dict[str, Any]:
+        return {"name": name, "attestations": carried, "served_from": served_from, "now": now,
+                "last_accepted": last_accepted or {}, "expect": expect}
+
+    fixture_three = ["us-east@01:38", "eu-central@01:39", "ap-northeast@01:40"]
+    vectors = [
+        vector("three fresh observers agree", fixture_three, fixture_three, "2026-11-27T01:40:40Z",
+               {"outcome": "accepted", "verified_observers": all_three, "rejected_observers": {},
+                "validators_without_quorum": [], "agreement": agree(all_three)}),
+        vector("two fresh observers agree; the third went stale after the bundle was made",
+               ["us-east@01:38", "eu-central@02:20", "ap-northeast@02:20"],
+               ["us-east@01:38", "eu-central@02:20", "ap-northeast@02:20"], "2026-11-27T02:40:00Z",
+               {"outcome": "accepted", "verified_observers": [OBS_AP, OBS_EU],
+                "rejected_observers": {OBS_US: "stale"}, "validators_without_quorum": [],
+                "agreement": agree([OBS_AP, OBS_EU])}),
+        vector("two fresh observers agree; the stale third is left out of the served rows",
+               ["us-east@01:38", "eu-central@02:20", "ap-northeast@02:20"],
+               ["eu-central@02:20", "ap-northeast@02:20"], "2026-11-27T02:40:00Z",
+               {"outcome": "accepted", "verified_observers": [OBS_AP, OBS_EU],
+                "rejected_observers": {OBS_US: "stale"}, "validators_without_quorum": [],
+                "agreement": agree([OBS_AP, OBS_EU])}),
+        vector("two fresh observers agree; the fresh third disagrees on validator-3",
+               ["us-east-dissent@01:38", "eu-central@01:39", "ap-northeast@01:40"],
+               ["us-east-dissent@01:38", "eu-central@01:39", "ap-northeast@01:40"], "2026-11-27T01:40:40Z",
+               {"outcome": "accepted", "verified_observers": all_three, "rejected_observers": {},
+                "validators_without_quorum": [], "agreement": agree(all_three, validator_3=[OBS_AP, OBS_EU])}),
+        vector("one fresh observer and two stale ones",
+               ["us-east@01:38", "eu-central@01:39", "ap-northeast@02:50"],
+               ["us-east@01:38", "eu-central@01:39", "ap-northeast@02:50"], "2026-11-27T02:50:30Z",
+               {"outcome": "indeterminate", "verified_observers": [OBS_AP],
+                "rejected_observers": {OBS_EU: "stale", OBS_US: "stale"}, "validators_without_quorum": [],
+                "agreement": {}}),
+        vector("two stale observers agree; the one fresh observer disagrees",
+               ["us-east-dissent@02:50", "eu-central@01:39", "ap-northeast@01:40"],
+               ["eu-central@01:39", "ap-northeast@01:40"], "2026-11-27T02:50:30Z",
+               {"outcome": "indeterminate", "verified_observers": [OBS_US],
+                "rejected_observers": {OBS_AP: "stale", OBS_EU: "stale"}, "validators_without_quorum": [],
+                "agreement": {}}),
+        vector("a stale observer cannot complete one validator's quorum",
+               ["us-east-dissent@02:50", "eu-central@01:39", "ap-northeast@02:50"],
+               ["us-east-dissent@02:50", "eu-central@01:39", "ap-northeast@02:50"], "2026-11-27T02:50:30Z",
+               {"outcome": "accepted", "verified_observers": [OBS_AP, OBS_US],
+                "rejected_observers": {OBS_EU: "stale"}, "validators_without_quorum": ["validator-3"],
+                "agreement": agree([OBS_AP, OBS_US], validator_3=[])}),
+        vector("an old bundle replayed whole after an hour", fixture_three, fixture_three, "2026-11-27T02:42:20Z",
+               {"outcome": "indeterminate", "verified_observers": [],
+                "rejected_observers": {o: "stale" for o in all_three}, "validators_without_quorum": [],
+                "agreement": {}}),
+        vector("an old bundle replayed whole after a newer one was accepted", fixture_three, fixture_three,
+               "2026-11-27T01:40:40Z",
+               {"outcome": "indeterminate", "verified_observers": [],
+                "rejected_observers": {o: "older than the last attestation accepted from this observer"
+                                       for o in all_three},
+                "validators_without_quorum": [], "agreement": {}},
+               last_accepted={OBS_US: "2026-11-27T01:38:05Z", OBS_EU: "2026-11-27T01:39:05Z",
+                              OBS_AP: "2026-11-27T01:40:05Z"}),
+        vector("one observer older than the one already accepted; two fresh agree", fixture_three, fixture_three,
+               "2026-11-27T01:40:40Z",
+               {"outcome": "accepted", "verified_observers": [OBS_EU, OBS_US],
+                "rejected_observers": {OBS_AP: "older than the last attestation accepted from this observer"},
+                "validators_without_quorum": [], "agreement": agree([OBS_EU, OBS_US])},
+               last_accepted={OBS_AP: "2026-11-27T01:40:20Z"}),
+        vector("served rows that no honest bundle of these attestations gives",
+               ["us-east@01:38", "eu-central@02:20", "ap-northeast@02:20"],
+               ["us-east@01:38", "eu-central@02:20"], "2026-11-27T02:40:00Z",
+               {"outcome": "refused"}),
+    ]
+    return {
+        "schema": "postfiat-validator-uptime-v1.freshness-vectors",
+        "about": "Spec section 4: two fresh observers that agree are enough; a stale observer is ignored. "
+                 "Built by scripts/test-validator-uptime-schema.py --write-fixture from the fixture feed and keyset.",
+        "fixture": "postfiat-validator-uptime-v1.fixture.json",
+        "keyset": "postfiat-observer-keyset-v1.fixture.json",
+        "attestations": attestations,
+        "vectors": vectors,
+    }
+
+
+def vector_feed(feed: dict[str, Any], vectors: dict[str, Any], vector: dict[str, Any]) -> dict[str, Any]:
+    pool = vectors["attestations"]
+    out = copy.deepcopy(feed)
+    out["generated_at"] = vector["now"]
+    out["observer_attestations"] = [overlay_attestation(feed, pool[name]) for name in vector["attestations"]]
+    out["validators"], _ = reconcile([overlay_attestation(feed, pool[name]) for name in vector["served_from"]])
+    return out
+
+
+def run_vector_tests(schema: Draft202012Validator, feed: dict[str, Any], keyset: dict[str, Any],
+                     vectors: dict[str, Any]) -> int:
+    for vector in vectors["vectors"]:
+        name, expect = vector["name"], vector["expect"]
+        bundle = vector_feed(feed, vectors, vector)
+        run = lambda: verify_feed(bundle, schema=schema, keyset=keyset, now_utc=parse_utc(vector["now"]),  # noqa: E731
+                                  last_accepted=vector["last_accepted"])
+        if expect["outcome"] == "refused":
+            expect_rejected(name, run)
+            print(f"  vector ok: {name}: refused")
+            continue
+        result = run()
+        outcome = "indeterminate" if result["indeterminate"] else "accepted"
+        got = {
+            "outcome": outcome,
+            "verified_observers": result["verified_observers"],
+            "rejected_observers": result["rejected_observers"],
+            "validators_without_quorum": result["validators_without_quorum"],
+            "agreement": {row["validator_id"]: row["agreeing_observer_ids"] for row in result["validators"]},
+        }
+        assert got == expect, f"{name}: {got} != {expect}"
+        if outcome == "indeterminate":
+            assert not result["allow_new_bindings"] and not result["allow_credit_grants"]
+            assert result["revoke_existing_access"] is False and result["validators"] == []
+        # Nothing the consumer acts on comes from a dropped observer.
+        assert all(row["source_observer_id"] in result["verified_observers"] for row in result["validators"]), name
+        print(f"  vector ok: {name}: {outcome} verified={len(result['verified_observers'])} "
+              f"rows={len(result['validators'])}")
+    return len(vectors["vectors"])
 
 
 def run_lifecycle_tests() -> int:
@@ -710,20 +902,26 @@ def main() -> int:
     if "--write-fixture" in sys.argv[1:]:
         FIXTURE_PATH.write_text(dump_fixture(feed), encoding="utf-8")
         KEYSET_FIXTURE_PATH.write_text(dump_fixture(keyset), encoding="utf-8")
-        print(f"wrote {FIXTURE_PATH.relative_to(ROOT)} and {KEYSET_FIXTURE_PATH.relative_to(ROOT)}")
+        VECTORS_PATH.write_text(dump_fixture(build_vectors(feed)), encoding="utf-8")
+        print(f"wrote {FIXTURE_PATH.relative_to(ROOT)}, {KEYSET_FIXTURE_PATH.relative_to(ROOT)} "
+              f"and {VECTORS_PATH.relative_to(ROOT)}")
         return 0
     if FIXTURE_PATH.read_text(encoding="utf-8") != dump_fixture(feed):
         raise AssertionError("the committed feed fixture is not the one this script builds; run --write-fixture")
     if KEYSET_FIXTURE_PATH.read_text(encoding="utf-8") != dump_fixture(keyset):
         raise AssertionError("the committed keyset fixture is not the one this script builds; run --write-fixture")
+    vectors = build_vectors(feed)
+    if VECTORS_PATH.read_text(encoding="utf-8") != dump_fixture(vectors):
+        raise AssertionError("the committed freshness vectors are not the ones this script builds; run --write-fixture")
     Draft202012Validator(keyset_schema_json).validate(keyset)
 
     feed_cases = run_feed_tests(schema, feed, keyset)
+    vector_cases = run_vector_tests(schema, feed, keyset, vectors)
     lifecycle_checks = run_lifecycle_tests()
     print(
         f"validator_uptime_schema=ok fixture_validators={len(feed['validators'])} "
         f"observers={len(feed['observer_attestations'])} signatures=verified "
-        f"feed_cases={feed_cases} lifecycle_checks={lifecycle_checks}"
+        f"feed_cases={feed_cases} freshness_vectors={vector_cases} lifecycle_checks={lifecycle_checks}"
     )
     return 0
 

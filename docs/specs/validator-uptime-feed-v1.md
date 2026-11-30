@@ -115,20 +115,23 @@ A consumer installs a `postfiat.observer_keyset.v1` file out of band. It names t
 A consumer does these steps in order. The top-level `validators` array is a convenience; step 5 is what makes it safe to read.
 
 1. Validate the feed against the JSON Schema. Refuse a feed for another chain than the pinned keyset, a window that is not 30 whole UTC days, or one observer listed twice.
-2. Check each attestation on its own. It counts only if all of these hold:
+2. Check each attestation on its own. It counts only if all of these hold. The first four are about the attestation itself:
    - the observer is pinned and its key, region and operator group match (3.1);
    - the digest matches and the ML-DSA-65 signature verifies over the claim body;
-   - `observed_at` is at most 3600 seconds old and at most 60 seconds ahead of the consumer's clock;
-   - `observed_at` is not earlier than the last attestation the consumer accepted from that observer, so an older feed cannot replace a newer one;
    - `observed_at` falls on the evaluation day, `window_end <= observed_at < window_end + 24h`;
    - every claim row follows from its own facts (section 5.5).
 
+   The last two are about when it is read. They depend on the consumer's clock and memory:
+   - `observed_at` is at most 3600 seconds old and at most 60 seconds ahead of the consumer's clock;
+   - `observed_at` is not earlier than the last attestation the consumer accepted from that observer, so an older feed cannot replace a newer one.
+
    Before any attestation is read, the feed's `chain` and `quorum_policy.observer_keyset_id` must equal the pinned keyset's `chain` and `keyset_id`. A feed under another keyset id is refused whole, also when the observer keys are the same.
 
-   An attestation that fails any check is dropped. **One wrong observer does not stop the feed.**
-3. If fewer than two attestations count, the feed is **indeterminate**: the consumer blocks new validator bindings and new credit grants, and changes nothing else. It never revokes access on an indeterminate feed. An observer outage or a partition cannot mass-revoke healthy operators.
-4. For each validator, group the counted claims by `(ml_dsa_public_key, registry_active, liveness_met, access_state, reward_eligible, grace_started_at)`: who the validator is, where it stands, and everything a consumer acts on (access follows from `access_state`; the credit and the date grace runs from are named). Two observers that share a state and differ on the credit or on the grace date do not agree. A group of two or three is agreement. Without one, that validator has no quorum and is treated as in step 3; other validators are unaffected.
-5. The validator's row is one observer's signed claim, copied whole. With three agreeing observers it is the one with the middle `mean_daily_participation_bps`; with two, the lower one. Ties go to the lower `observer_id`; an unknown score sorts lowest. The top-level row adds `source_observer_id` and `agreeing_observer_ids`. The consumer rebuilds the rows this way and refuses the feed if the served `validators` array differs in any byte.
+   An attestation that fails any check is dropped. **One wrong or stale observer does not stop the feed.** A dropped attestation never counts towards a quorum, whatever the reason.
+3. If fewer attestations count than the keyset's `threshold` (two), the feed is **indeterminate**: the consumer blocks new validator bindings and new credit grants, and changes nothing else. It never revokes access on an indeterminate feed. An observer outage or a partition cannot mass-revoke healthy operators. A feed replayed after its attestations are an hour old is indeterminate, because none of them counts.
+4. For each validator, group the counted claims by `(ml_dsa_public_key, registry_active, liveness_met, access_state, reward_eligible, grace_started_at)`: who the validator is, where it stands, and everything a consumer acts on (access follows from `access_state`; the credit and the date grace runs from are named). Two observers that share a state and differ on the credit or on the grace date do not agree. A group of at least `threshold` (two or three) is agreement. Without one, that validator has no quorum and is treated as in step 3; other validators are unaffected. Two fresh observers that agree are enough, also when the third is stale or disagrees.
+5. The validator's row is one observer's signed claim, copied whole. With three agreeing observers it is the one with the middle `mean_daily_participation_bps`; with two, the lower one. Ties go to the lower `observer_id`; an unknown score sorts lowest. The top-level row adds `source_observer_id` and `agreeing_observer_ids`. The consumer rebuilds the rows this way from the counted attestations and acts on those rows only.
+6. The consumer then checks the served `validators` array. It must equal, byte for byte, the rows rebuilt from the counted attestations, or the rows rebuilt from the counted attestations together with some that were dropped only for when they are read (the last two checks of step 2). Otherwise the feed is refused. This keeps a feed readable after one of its observers goes stale: it was bundled while all three were fresh, so its served rows name the third observer. The served array is checked, never used. A stale attestation therefore never helps a validator reach agreement and never picks a row.
 
 This is the only rule for disagreement. Copying one observer's row whole means a single odd observer can move neither the score nor any date.
 
@@ -200,4 +203,4 @@ Any party may bundle the three attestations and serve the feed; it needs no key.
 python3 scripts/test-validator-uptime-schema.py
 ```
 
-It needs `jsonschema` and `dilithium-py` from `requirements-test.txt` and runs in the `python-sdk` CI job. It rebuilds the fixture byte for byte, verifies the three ML-DSA-65 signatures against the pinned keyset, and runs the rejection cases (swapped, zeroed, self-signed and invented signers; a changed field in a claim and in a served row; replay; stale; disagreement) and the lifecycle cases. Every producer and consumer, in any language, accepts and rejects the same feeds as this script.
+It needs `jsonschema` and `dilithium-py` from `requirements-test.txt` and runs in the `python-sdk` CI job. It rebuilds the fixture byte for byte, verifies the three ML-DSA-65 signatures against the pinned keyset, and runs the rejection cases (swapped, zeroed, self-signed and invented signers; a changed field in a claim and in a served row; replay; stale; disagreement) and the lifecycle cases. It also builds and runs the freshness vectors in `docs/specs/schemas/postfiat-validator-uptime-v1.freshness-vectors.json`: two fresh observers that agree beside a stale or disagreeing third, a stale observer that would complete a quorum, and whole bundles replayed after an hour. The node's checker reads the same file in `cargo test -p postfiat-node --lib validator_uptime`. Every producer and consumer, in any language, accepts and rejects the same feeds as this script.

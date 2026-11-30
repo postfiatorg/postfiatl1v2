@@ -49,6 +49,12 @@ class FeedRejected(ValueError):
     """The feed as a whole is malformed or its rows are not what the signed claims give."""
 
 
+class TimingDrop(ValueError):
+    """An attestation that is sound in itself but does not count at this reader's
+    clock or against what this reader already accepted: in the future, stale, or
+    older than the last one accepted from that observer."""
+
+
 # --------------------------------------------------------------------------- time and bytes
 
 
@@ -279,7 +285,12 @@ def check_attestation(
     last_accepted: dict[str, str],
     verify_signature: VerifySignature,
 ) -> None:
-    """Raise ValueError with the reason when one observer's attestation must not count."""
+    """Raise ValueError with the reason when one observer's attestation must not count.
+
+    Every check that does not depend on the reader's clock or memory runs first.
+    The timing checks run last and raise TimingDrop, so a TimingDrop means the
+    attestation is otherwise sound.
+    """
     pinned = {o["observer_id"]: o for o in keyset["observers"]}.get(att["observer_id"])
     if pinned is None:
         raise ValueError("observer is not in the pinned keyset")
@@ -293,13 +304,6 @@ def check_attestation(
         raise ValueError("ML-DSA-65 signature does not verify")
 
     observed_at = parse_utc(att["observed_at"])
-    if (observed_at - now_utc).total_seconds() > MAX_FUTURE_SKEW_SECONDS:
-        raise ValueError("observed_at is in the future")
-    if (now_utc - observed_at).total_seconds() > STALE_AFTER_SECONDS:
-        raise ValueError("stale")
-    previous = last_accepted.get(att["observer_id"])
-    if previous is not None and observed_at < parse_utc(previous):
-        raise ValueError("older than the last attestation accepted from this observer")
     window_start = parse_utc(feed["window_spec"]["window_start"])
     window_end = parse_utc(feed["window_spec"]["window_end"])
     if not window_end <= observed_at < window_end + DAY:
@@ -314,13 +318,24 @@ def check_attestation(
     for claim in att["validator_claims"]:
         check_row(claim, window_start.date(), window_end.date())
 
+    if (observed_at - now_utc).total_seconds() > MAX_FUTURE_SKEW_SECONDS:
+        raise TimingDrop("observed_at is in the future")
+    if (now_utc - observed_at).total_seconds() > STALE_AFTER_SECONDS:
+        raise TimingDrop("stale")
+    previous = last_accepted.get(att["observer_id"])
+    if previous is not None and observed_at < parse_utc(previous):
+        raise TimingDrop("older than the last attestation accepted from this observer")
 
-def reconcile(attestations: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str]]:
+
+def reconcile(
+    attestations: list[dict[str, Any]], threshold: int = QUORUM_THRESHOLD
+) -> tuple[list[dict[str, Any]], list[str]]:
     """Rows from the verified attestations, and the validators that have no quorum.
 
     Each row is one observer's signed claim, copied whole. With three agreeing
     observers it is the one with the middle score, with two the lower score;
-    ties go to the lower observer_id. An unknown score counts as the lowest.
+    ties go to the lower observer_id. An unknown score counts as the lowest. A
+    group smaller than `threshold` (the pinned keyset's threshold) is no agreement.
     """
     by_validator: dict[str, list[tuple[str, dict[str, Any]]]] = {}
     for att in attestations:
@@ -332,7 +347,7 @@ def reconcile(attestations: list[dict[str, Any]]) -> tuple[list[dict[str, Any]],
         for oid, claim in by_validator[vid]:
             groups.setdefault(json.dumps([claim[f] for f in AGREEMENT_FIELDS]), []).append((oid, claim))
         group = max(groups.values(), key=len)
-        if len(group) < QUORUM_THRESHOLD:
+        if len(group) < threshold:
             no_quorum.append(vid)
             continue
         ordered = sorted(
@@ -377,15 +392,22 @@ def verify_feed(
             raise FeedRejected(f"observer {att['observer_id']} appears twice")
         seen.add(att["observer_id"])
 
-    verified, rejected = [], {}
+    threshold = keyset["threshold"]
+    # `verified` count. `timed_out` are sound but dropped for their time only
+    # (stale, in the future, or older than one already accepted): they never
+    # count, but the served array may still name them (see below).
+    verified, timed_out, rejected = [], [], {}
     for att in feed["observer_attestations"]:
         try:
             check_attestation(feed, att, keyset, now_utc, last_accepted or {}, verify_signature)
             verified.append(att)
+        except TimingDrop as exc:
+            timed_out.append(att)
+            rejected[att["observer_id"]] = str(exc)
         except ValueError as exc:
             rejected[att["observer_id"]] = str(exc)
 
-    indeterminate = len(verified) < QUORUM_THRESHOLD
+    indeterminate = len(verified) < threshold
     result = {
         "verified_observers": sorted(a["observer_id"] for a in verified),
         "rejected_observers": rejected,
@@ -400,8 +422,23 @@ def verify_feed(
     }
     if indeterminate:
         return result
-    rows, no_quorum = reconcile(verified)
-    if feed["validators"] != rows:
+    # The rows the consumer acts on come from the counted attestations only, so
+    # an attestation dropped for its time never helps a quorum.
+    rows, no_quorum = reconcile(verified, threshold)
+    # The served array is checked, never used. A bundle made while an observer
+    # was still fresh names that observer in its rows; once it goes stale, the
+    # served array is still accepted if it is what the counted attestations
+    # together with some of the timed-out ones give.
+    served = canonical_json_bytes(feed["validators"])
+    matches = False
+    for subset in range(1 << len(timed_out)):
+        chosen = [t for i, t in enumerate(timed_out) if subset & (1 << i)]
+        with_ = [a for a in feed["observer_attestations"] if any(a is b for b in verified + chosen)]
+        candidate = rows if subset == 0 else reconcile(with_, threshold)[0]
+        if canonical_json_bytes(candidate) == served:
+            matches = True
+            break
+    if not matches:
         raise FeedRejected("the validators array is not what the verified signed claims give")
     result["validators"] = rows
     result["validators_without_quorum"] = no_quorum
