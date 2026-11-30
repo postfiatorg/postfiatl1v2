@@ -56,10 +56,23 @@ FastPay is stopped or has no spare signer. `postfiat-node fastpay-committee-chec
 A committee record (`FastPayRecoveryCommitteeV1`) is installed by a governance
 batch that carries one `FastPayRecoveryGovernanceBootstrapV1`: the unchanged
 recovery policy, the new record, and a Cobalt amendment of kind
-`fastpay_recovery_bootstrap_v1:<payload hash>`. Every active validator signs the
-amendment (`governance-authorization-sign`); each signature is checked against
-the signer's current registry key. The batch is ordered in a block, and every
-node applies it and commits the committee list to the state root.
+`fastpay_recovery_bootstrap_v1:<payload hash>`. The supporting validators sign
+the amendment (`governance-authorization-sign`); each signature is checked
+against the signer's current registry key. The tools build the amendment with
+the BFT quorum of the validator set (5 of 6) and `--support` names who signs.
+Before the FastPay committee rules v1 the protocol accepts whatever quorum the
+amendment declares, even 1, and does not compare member keys with the
+registry. From the rules' activation height
+(`ratify-fastpay-committee-rules-v1-activation-height`), an install needs:
+
+- signatures from at least the BFT quorum of the active validators;
+- members exactly equal to the active validators, each with its registered key;
+- at least 4 members;
+- a committee quorum equal to the BFT quorum for its size.
+
+After a lapsed window, a new epoch may then start one block after its
+installing block. The batch is ordered in a block, and every node applies it
+and commits the committee list to the state root.
 
 A rotation is accepted only when the record is the next epoch, keeps the
 chain, genesis and protocol of the previous record, has a new `registry_root`,
