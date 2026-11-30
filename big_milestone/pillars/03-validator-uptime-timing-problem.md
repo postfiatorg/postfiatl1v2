@@ -30,7 +30,7 @@ His finding: after 25 observed days, two observers would mark three healthy vali
 
 ## Both existing answers loosen the rule
 
-**On `main` today (#330, merged 28 November).** Count the proposer's vote record as well. Two weaknesses:
+**On `main` today (#330, merged 28 November).** Count the proposer's vote record as well. Three weaknesses:
 
 - The record is the proposer's unsigned word. An observer must fetch it from that proposer's own machine.
 - Validators have no public address, so an outside observer cannot fetch it. It falls back to certificates and gets the table above.
