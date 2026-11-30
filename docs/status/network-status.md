@@ -195,7 +195,10 @@ on-chain policy activation.
   [signer policy](../runbooks/public-rpc-operator-policy.md#validator-signer-process).
   File-signer mode needs `--unsafe-devnet-file-signer`. Services on JSON/JSONL
   or not-yet-activated storage need `--unsafe-devnet-json-storage`; that flag
-  bypasses the startup check and does not select JSON storage.
+  bypasses the startup check and does not select JSON storage. Past the
+  storage activation height it changes nothing. Generated units now default
+  to the separate signer and carry neither flag; the live six still run the
+  key-file units ([move guide](../runbooks/validator-signer-move.md)).
 - **Private wallet path.** PFSH03 payments were made end to end from the
   signed Mac app at blocks 1912 to 1914 (27 November handoff; the blocks were
   read on 27 November). The Task Node's private relay for them (tasknode #444)

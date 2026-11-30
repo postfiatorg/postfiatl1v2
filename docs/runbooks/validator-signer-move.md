@@ -1,0 +1,397 @@
+# Run a validator with a separate signer
+
+A validator signs with one key. With a separate signer, that key lives with
+its own process, `postfiat-node validator-signer-serve`, under its own Unix
+user. The node asks the signer for each signature over a Unix socket. The
+node cannot read the key.
+
+This is the required setup for every validator (decision 10 of the
+network-scaling milestone). `deployment-validator-units-stage` writes it by
+default. The key-file setup (`--signer-shape key-file`) is kept for local test
+networks only.
+
+This page has four parts:
+
+1. [What the signer protects](#what-the-signer-protects)
+2. [Set up the signer on a fresh machine](#set-up-the-signer-on-a-fresh-machine)
+3. [Move a running validator from the key file to the signer](#move-a-running-validator-from-the-key-file-to-the-signer), with [rollback](#rollback)
+4. [Check the two users by hand](#check-the-two-users-by-hand)
+
+Names used below: `<v>` is the validator id (for example `validator-5`),
+`<release>` the release id, `<chain-id>` and `<genesis-hash>` the chain's.
+`B=/opt/postfiat/releases/<release>/postfiat-node`.
+
+## What the signer protects
+
+| Process | Unix user | Reads the key | Can ask for a signature |
+| --- | --- | --- | --- |
+| `postfiat-<v>-signer.service` (`validator-signer-serve`) | `postfiat-signer` | yes | — |
+| `postfiat-<v>.service` (transport validator) | `postfiat` | no | yes, over the socket |
+| `postfiat-<v>-rpc.service` (rpc-serve) | `postfiat` | no | yes, over the socket |
+
+- The key file is `/var/lib/postfiat-signer/<v>/validator_keys.json`, mode
+  `0600`, in a `0700` directory owned by `postfiat-signer`.
+- The socket is `/run/postfiat-signer/<v>.sock`, mode `0660`, group
+  `postfiat-signer-clients`. The signer answers only the uid in
+  `/etc/postfiat/signer/<v>.env` (`postfiat`). Anyone else is refused before
+  the request is read.
+- The signer signs only block votes, timeout votes, proposals, consensus-v2
+  votes and proposals, the transport envelope, and a current Task Node
+  challenge. It never returns the key.
+- The signer keeps its own record of what it signed
+  (`/var/lib/postfiat-signer/<v>/guard`). It writes the record to disk
+  before it signs. It refuses:
+  - a second, different message for a round it already signed
+    (`validator_signer_double_sign`);
+  - a round below one it already signed in the same phase
+    (`validator_signer_stale_round`);
+  - a consensus-v2 vote below a round any other vote phase already signed,
+    and a second timeout vote for one round (`validator_signer_stale_round`,
+    `validator_signer_double_sign`);
+  - any other chain (`validator_signer_domain_refused`);
+  - anything below the floor set when the record was created.
+
+What it does not protect against:
+
+- Root, or anyone who becomes `postfiat-signer`, can read the key.
+- A compromised node can still ask for a vote on any block in a round the
+  signer has not signed yet. The signer checks that it never signs two
+  different votes for one round. It does not check that a vote is the right
+  one: it does not hold the consensus lock or check certificates.
+- A compromised node can ask for a vote at a very high round. That raises the
+  floor and stops this validator from voting until the chain gets there. The
+  fix is a new key.
+
+What does not work through the signer yet:
+
+- **FastPay and the owned lane.** These still read
+  `<data-dir>/validator_keys.json` in rpc-serve: owned transfers and unwraps,
+  FastPay acknowledgements and fence statuses
+  (`load_owned_validator_secret_key`, `sign_for_fastpay_committee`). Once the
+  key has moved, that validator stops signing them.
+  The FastPay committee is validators 0 to 4, and it needs all five. **Moving
+  any of validators 0 to 4 stops FastPay for everyone.** validator-5 is not in
+  the committee. Move validator-5 first. Move 0 to 4 only once FastPay signs
+  through the signer, or when a FastPay outage is accepted.
+- Governance, Ethereum checkpoint and external-lane votes signed with
+  `--validator-key-file` on the command line. Run those as root against the
+  signer's key file, then put nothing back in the data directory.
+
+## Set up the signer on a fresh machine
+
+For a new validator whose key has never signed.
+
+1. Create the users, the group and the directories.
+
+    ```sh
+    useradd --system --no-create-home postfiat 2>/dev/null || true
+    useradd --system --no-create-home postfiat-signer
+    groupadd --system postfiat-signer-clients
+    usermod -aG postfiat-signer-clients postfiat-signer
+    usermod -aG postfiat-signer-clients postfiat
+    install -d -m 0755 /etc/postfiat/signer
+    echo "POSTFIAT_SIGNER_ALLOW_PEER_UID=$(id -u postfiat)" > /etc/postfiat/signer/<v>.env
+    install -d -o postfiat-signer -g postfiat-signer-clients -m 0700 /var/lib/postfiat-signer/<v>
+    ```
+
+    Check: `stat -c '%U:%G %a' /var/lib/postfiat-signer/<v>` prints
+    `postfiat-signer:postfiat-signer-clients 700`.
+
+2. Put the key in the signer's directory, and nowhere else.
+
+    ```sh
+    install -o postfiat-signer -g postfiat-signer -m 0600 <new-key.json> \
+      /var/lib/postfiat-signer/<v>/validator_keys.json
+    shred -u <new-key.json>
+    ```
+
+    Check: `sudo -u postfiat cat /var/lib/postfiat-signer/<v>/validator_keys.json`
+    fails with `Permission denied`. `ls /var/lib/postfiat/<v>/validator_keys.json`
+    finds nothing.
+
+3. Create the signer's record once. A new key starts with no floor.
+
+    ```sh
+    sudo -u postfiat-signer "$B" validator-signer-serve \
+      --key-file /var/lib/postfiat-signer/<v>/validator_keys.json \
+      --state-dir /var/lib/postfiat-signer/<v>/guard \
+      --chain-id <chain-id> --genesis-hash <genesis-hash> \
+      --initialize-state \
+      --socket /var/lib/postfiat-signer/<v>/initialize.sock \
+      --allow-peer-uid "$(id -u postfiat)"
+    ```
+
+    It prints a ready line. Stop it with Ctrl-C. Never run
+    `--initialize-state` again for this key.
+
+4. Install the three units from the release packet
+   (`deployment-validator-units-stage`, default shape):
+   `postfiat-<v>-signer.service`, `postfiat-<v>.service`,
+   `postfiat-<v>-rpc.service`. Then start the signer first.
+
+    ```sh
+    systemctl daemon-reload
+    systemctl enable --now postfiat-<v>-signer.service
+    systemctl enable --now postfiat-<v>.service postfiat-<v>-rpc.service
+    ```
+
+5. Run the checks in [After the move](#7-check-the-validator).
+
+## Move a running validator from the key file to the signer
+
+One validator at a time. The validator is stopped from step 3 to step 6.
+While it is stopped the chain may not make blocks (issue #357: one validator
+down stops the chain). Keep that window short and make no transfers in it.
+
+### 1. Stage a packet that moves this validator only
+
+Stage the release with every validator that has not moved yet in
+`--key-file-validators`. Their units come out byte for byte as today. Only
+`<v>` gets the three signer-shape units.
+
+```sh
+"$B" deployment-validator-units-stage --release-id <release> \
+  --topology-file topology.json --binary-file "$B" \
+  --swap-circuit-metadata-file swap.metadata.json \
+  --private-egress-circuit-metadata-file private-egress.metadata.json \
+  --output-dir <stage> \
+  --key-file-validators validator-0,validator-1,validator-2,validator-3,validator-4
+```
+
+Then create and verify the signed deployment manifest from this packet as for
+any release (`ops/devnet-2/train-a-r9/stage.sh` shows the steps). For the
+moving validator, install the units from the packet, not copies of the
+previous release's.
+
+Check: in `<stage>/rootfs/etc/systemd/system/`, only `postfiat-<v>-signer.service`
+exists as a signer unit, and
+`grep -c -- '--unsafe-devnet' postfiat-<v>.service postfiat-<v>-rpc.service`
+prints `0` for both.
+
+validator-0 has a drop-in, `postfiat-validator-0-rpc.service.d/20-request-timeout.conf`,
+that replaces the RPC start line. When validator-0 moves, rewrite the drop-in
+from the new RPC unit's `ExecStart=`: `--finality-signer-socket
+/run/postfiat-signer/validator-0.sock` in place of both `--finality-key-file`
+and `--finality-proposal-key-file`, and no `--unsafe-devnet-json-storage`.
+
+### 2. Before you stop anything
+
+On the validator's host:
+
+```sh
+# The store is the transactional one, past its activation height. Without
+# this, the new units (which drop --unsafe-devnet-json-storage) refuse to start.
+"$B" status --data-dir /var/lib/postfiat/<v> \
+  | python3 -c 'import json,sys; s=json.load(sys.stdin)["storage"]; print(s["backend"], s["transactional_active"], s["finalized_height"], s["scheduled_activation_height"])'
+```
+
+Expect `redb True <height> <activation>` with `<height>` at or above
+`<activation>`. If it prints `False`, stop: keep `--unsafe-devnet-json-storage`
+in both units for this validator and say so in the release notes.
+
+Create the users and directories (step 1 of the fresh-machine setup). Then,
+from the machine you roll releases from (as `check_six_way` in
+`ops/devnet-2/train-a-r9/roll.sh`), check all six validators agree:
+
+```sh
+for p in 39650 39651 39652 39653 39654 39655; do
+  echo '{"version":"postfiat-local-rpc-v1","id":"s","method":"status","params":{}}' \
+    | nc -q1 127.0.0.1 $p | python3 -c 'import sys,json;r=json.load(sys.stdin)["result"];print(r["block_height"],r["state_root"][:16])'
+done
+```
+
+All six lines must be the same.
+
+### 3. Stop the validator's two services
+
+```sh
+systemctl stop postfiat-<v>.service postfiat-<v>-rpc.service
+install -d -m 0755 /etc/postfiat/releases/<release>/rollback-units
+cp -a /etc/systemd/system/postfiat-<v>.service /etc/systemd/system/postfiat-<v>-rpc.service \
+  /etc/postfiat/releases/<release>/rollback-units/
+```
+
+Check: `systemctl is-active postfiat-<v>.service postfiat-<v>-rpc.service`
+prints `inactive` twice.
+
+### 4. Choose the floor
+
+The key has already signed. The signer must refuse every round the node may
+have voted in. Take the highest of: the finalized height, the highest height
+in the vote locks, and the highest height in the consensus-v2 safety files.
+Add one.
+
+```sh
+D=/var/lib/postfiat/<v>
+FIN=$("$B" status --data-dir "$D" | python3 -c 'import json,sys;print(json.load(sys.stdin)["block_height"])')
+LOCK=$(ls "$D/block_proposal_vote_locks" | sed -n 's/^\([0-9][0-9]*\)\..*/\1/p' | sort -n | tail -1)
+SAFE=$(ls "$D/consensus-v2-safety" 2>/dev/null | sed -n 's/.*height-\([0-9][0-9]*\)\.json$/\1/p' | sort -n | tail -1)
+N=$(( $(printf '%s\n' "$FIN" "${LOCK:-0}" "${SAFE:-0}" | sort -n | tail -1) + 1 ))
+echo "finalized=$FIN lock=$LOCK safety=$SAFE floor=$N"
+```
+
+Write `N` down. A floor too high only delays this validator's votes until the
+chain passes it. A floor too low can let it vote twice. When in doubt, add one.
+
+### 5. Move the key and create the signer's record
+
+Search first for other copies of the key that `postfiat` can read
+([deploy sheet](validator-signer-two-user-deploy-sheet.md), step 3). Then:
+
+```sh
+install -o postfiat-signer -g postfiat-signer -m 0600 \
+  /var/lib/postfiat/<v>/validator_keys.json /var/lib/postfiat-signer/<v>/validator_keys.json
+cmp /var/lib/postfiat/<v>/validator_keys.json /var/lib/postfiat-signer/<v>/validator_keys.json
+shred -u /var/lib/postfiat/<v>/validator_keys.json
+
+sudo -u postfiat-signer "$B" validator-signer-serve \
+  --key-file /var/lib/postfiat-signer/<v>/validator_keys.json \
+  --state-dir /var/lib/postfiat-signer/<v>/guard \
+  --chain-id <chain-id> --genesis-hash <genesis-hash> \
+  --initialize-state --min-height "$N" \
+  --socket /var/lib/postfiat-signer/<v>/initialize.sock \
+  --allow-peer-uid "$(id -u postfiat)"
+# wait for the ready line, then Ctrl-C
+```
+
+Checks:
+
+- `ls /var/lib/postfiat/<v>/validator_keys.json` finds nothing.
+- `sudo -u postfiat cat /var/lib/postfiat-signer/<v>/validator_keys.json`
+  fails with `Permission denied`.
+- `ls -l /var/lib/postfiat-signer/<v>/guard` shows `lock` and `state.json`,
+  owned by `postfiat-signer`, mode `600`.
+
+If the guard directory already exists from an earlier attempt, do not
+initialize again and do not delete it. Go to step 6.
+
+### 6. Install the new units and start them, signer first
+
+```sh
+cp <stage>/rootfs/etc/systemd/system/postfiat-<v>-signer.service \
+   <stage>/rootfs/etc/systemd/system/postfiat-<v>.service \
+   <stage>/rootfs/etc/systemd/system/postfiat-<v>-rpc.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now postfiat-<v>-signer.service
+systemctl is-active postfiat-<v>-signer.service
+ls -l /run/postfiat-signer/<v>.sock
+systemctl start postfiat-<v>.service
+systemctl start postfiat-<v>-rpc.service
+```
+
+Checks:
+
+- The socket shows `srw-rw---- postfiat-signer postfiat-signer-clients`.
+- `journalctl -u postfiat-<v>.service -n 20` has no `validator_signer_`
+  error. `validator_signer_key_mismatch` means the wrong key file;
+  `validator_signer_unreachable` means the signer is not running.
+- The RPC unit's ready file `/var/lib/postfiat/<v>/readiness/rpc.ready.json`
+  exists.
+
+If any check fails, [roll back](#rollback).
+
+### 7. Check the validator
+
+```sh
+echo '{"version":"postfiat-local-rpc-v1","id":"r","method":"private_readiness","params":{}}' \
+  | nc -q1 127.0.0.1 <rpc-port> | python3 -c '
+import json,sys; c=json.load(sys.stdin)["result"]["custody"]
+print(c["validator_signer"], c["signer_uid"], c["serving_uid"], c["signer_key_matches"],
+      c["signer_double_sign_protection"], c["data_dir_key_files"])'
+```
+
+Expect: `socket <uid of postfiat-signer> <uid of postfiat> True True []`.
+The two uids must differ.
+
+Then run the deployment check from the
+[operator page](public-rpc-operator-policy.md#validator-signer-process)
+(`python -m postfiat_ops.validator_signer_check ... --search-root /var/lib/postfiat`)
+and keep its `report.json`.
+
+Then make one small transfer. Check that all six validators agree (step 2),
+and that `<v>` voted for the new block. The proposer of that block records
+who answered its vote requests; ask its RPC (`H` is the new height):
+
+```sh
+echo '{"version":"postfiat-local-rpc-v1","id":"v","method":"block_vote_records","params":{"from_height":H,"limit":1}}' \
+  | nc -q1 127.0.0.1 <proposer-rpc-port>
+```
+
+The entry for `<v>` must say `"outcome":"accepted"`. A `refused` entry with a
+`refusal_class` that starts `validator_signer_` comes from the signer. If `<v>`
+has not voted in two blocks in a row, roll back.
+
+## Rollback
+
+Use this if the new units do not start, or `<v>` does not vote.
+
+```sh
+systemctl stop postfiat-<v>-rpc.service postfiat-<v>.service postfiat-<v>-signer.service
+systemctl disable postfiat-<v>-signer.service
+install -o postfiat -g postfiat -m 0600 \
+  /var/lib/postfiat-signer/<v>/validator_keys.json /var/lib/postfiat/<v>/validator_keys.json
+cp -a /etc/postfiat/releases/<release>/rollback-units/postfiat-<v>.service \
+      /etc/postfiat/releases/<release>/rollback-units/postfiat-<v>-rpc.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl start postfiat-<v>.service
+systemctl start postfiat-<v>-rpc.service
+```
+
+Then check all six agree (step 2).
+
+Rollback is safe for double signing: the node writes its own vote locks in
+its data directory in both setups, so the key-file node still knows what the
+signer signed. Keep `/var/lib/postfiat-signer/<v>/guard`. Never delete it
+while the key can sign. When you try the move again, start from step 3 and
+skip the initialization in step 5: the record already exists.
+
+The signed deployment manifest binds the unit files. Rolling back the units
+means the manifest of the release you roll back to must name them (the
+previous release's manifest does).
+
+## Check the two users by hand
+
+The automated six-validator test runs every process as one Unix user. It
+checks file modes and that no data directory, command line or open file
+holds the key. It cannot check that another user is refused. Do this once on
+a real host after step 6:
+
+```sh
+# 1. The node user cannot read the key or list the signer's directory.
+sudo -u postfiat cat /var/lib/postfiat-signer/<v>/validator_keys.json   # Permission denied
+sudo -u postfiat ls /var/lib/postfiat-signer/<v>                         # Permission denied
+
+# 2. The processes run as two users.
+ps -o user=,pid=,args= -C postfiat-node | grep -E 'validator-signer-serve|transport-validator-serve|rpc-serve'
+#    validator-signer-serve under postfiat-signer, the other two under postfiat.
+
+# 3. Neither node process has the key file open.
+for pid in $(pgrep -u postfiat -f 'postfiat-node (transport-validator-serve|rpc-serve)'); do
+  ls -l /proc/$pid/fd 2>/dev/null | grep -c validator_keys.json
+done                                                                     # 0 for each
+
+# 4. A user outside the group cannot connect to the socket.
+sudo -u nobody python3 -c 'import socket; s=socket.socket(socket.AF_UNIX); s.connect("/run/postfiat-signer/<v>.sock")'
+#    PermissionError
+
+# 5. A user in the group but not allowed is refused by the signer.
+useradd --system --no-create-home pf-probe && usermod -aG postfiat-signer-clients pf-probe
+sudo -u pf-probe python3 - <<'EOF'
+import json, socket, struct
+s = socket.socket(socket.AF_UNIX); s.connect("/run/postfiat-signer/<v>.sock")
+body = json.dumps({"schema": "postfiat.validator_signer.request.v1", "method": "describe"}).encode()
+s.sendall(struct.pack(">I", len(body)) + body)
+n = struct.unpack(">I", s.recv(4))[0]; print(s.recv(n).decode())
+EOF
+#    {"...","ok":false,"error":{"code":"validator_signer_peer_refused",...}}
+userdel pf-probe
+```
+
+The repository also has a test that runs the signer and rpc-serve under two
+users. It needs root and two existing users:
+
+```sh
+sudo POSTFIAT_TWO_USER_SIGNER=<signer uid>:<serving uid>:<shared gid> \
+  cargo test --locked -p postfiat-node --test validator_signer_process -- \
+  --ignored --exact rpc_serve_under_another_user_signs_through_the_group_socket
+```
