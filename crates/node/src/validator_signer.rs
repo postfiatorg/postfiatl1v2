@@ -27,8 +27,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub use crate::validator_signer_guard::{
-    FastSwapSignerExportSwapV1, FastSwapSignerExportV1, FastSwapSigningPayloadV1,
-    FASTSWAP_SIGNER_EXPORT_SCHEMA_V1,
+    lower_validator_signer_marks, ConsensusSignerExportV1, ConsensusSignerMarkV1,
+    FastSwapSignerExportSwapV1, FastSwapSignerExportV1, FastSwapSigningPayloadV1, LoweredMarkV1,
+    CONSENSUS_SIGNER_EXPORT_SCHEMA_V1, FASTSWAP_SIGNER_EXPORT_SCHEMA_V1,
 };
 
 pub const VALIDATOR_SIGNER_REQUEST_SCHEMA: &str = "postfiat.validator_signer.request.v1";
@@ -420,18 +421,21 @@ pub struct ValidatorSignerServeOptions {
     /// they must equal the domain stored in the guard state.
     pub chain_id: Option<String>,
     pub genesis_hash: Option<String>,
-    /// `--min-height`, first use only: for a key that already signed, every
-    /// consensus round below this height is refused as stale.
+    /// `--min-height`: every consensus round below this height is refused.
+    /// Set at initialization; on a restart it may only raise the floor.
     pub min_height: Option<u64>,
-    /// `--import-owned-locks DIR`, first use only: a copy of the node's
-    /// FastPay and owned-lane lock table (`owned_locks.json`,
-    /// `owned_locks.wal`), written into the signer's FastPay record so the
-    /// votes the key made before the move count.
+    /// `--import-owned-locks DIR`: a copy of the node's FastPay and
+    /// owned-lane lock table (`owned_locks.json`, `owned_locks.wal`), written
+    /// into the signer's record so the votes the key made before the move
+    /// count. Add-only: also on an existing record.
     pub import_owned_locks: Option<PathBuf>,
-    /// `--import-fastswap-state FILE`, first use only: the node's FastSwap
-    /// state as `postfiat-node fastswap-signer-export` wrote it, so FastSwap
-    /// votes made before the move count.
+    /// `--import-fastswap-state FILE`: the node's FastSwap state as
+    /// `postfiat-node fastswap-signer-export` wrote it. Add-only.
     pub import_fastswap_state: Option<PathBuf>,
+    /// `--import-consensus-marks FILE`: the consensus rounds the node
+    /// recorded signing, as `postfiat-node consensus-signer-export` wrote
+    /// them. Raise-only.
+    pub import_consensus_marks: Option<PathBuf>,
     pub key_file: PathBuf,
     /// Defaults to `key_file`.
     pub proposal_key_file: Option<PathBuf>,
@@ -449,7 +453,8 @@ pub struct ValidatorSignerServeOptions {
 struct HeldKeys {
     vote: KeyFileSigner,
     proposal: KeyFileSigner,
-    guard: Mutex<crate::validator_signer_guard::SignerGuard>,
+    /// Has its own locks: one for consensus marks, one for the lane record.
+    guard: crate::validator_signer_guard::SignerGuard,
 }
 
 impl HeldKeys {
@@ -474,21 +479,9 @@ impl HeldKeys {
             pid: std::process::id(),
             vote_keys: public(&self.vote),
             proposal_keys: public(&self.proposal),
-            durable_double_sign_protection: self
-                .guard
-                .lock()
-                .map(|guard| guard.available())
-                .unwrap_or(false),
-            fastpay_entries: self
-                .guard
-                .lock()
-                .map(|guard| guard.fastpay_entries())
-                .unwrap_or(0),
-            highest_signed_height: self
-                .guard
-                .lock()
-                .ok()
-                .and_then(|guard| guard.highest_signed_height()),
+            durable_double_sign_protection: self.guard.available(),
+            fastpay_entries: self.guard.fastpay_entries(),
+            highest_signed_height: self.guard.highest_signed_height(),
         }
     }
 
@@ -552,13 +545,10 @@ impl HeldKeys {
                 let signed = signer
                     .validator_key(context.as_bytes(), Some(validator_id))
                     .and_then(|public| {
-                        let mut guard = self.guard.lock().map_err(|_| {
-                            signer_error(
-                                io::ErrorKind::Other,
-                                "validator_signer_state_unavailable",
-                                "guard lock poisoned",
-                            )
-                        })?;
+                        // Transport and binding signatures take no guard
+                        // lock; consensus and lane requests take only their
+                        // own record's lock.
+                        let guard = &self.guard;
                         if crate::validator_signer_guard::is_fastpay_context(context.as_bytes()) {
                             guard.reserve_fastpay(
                                 &public,
@@ -578,7 +568,6 @@ impl HeldKeys {
                         } else {
                             guard.reserve(&public, context.as_bytes(), &message)?;
                         }
-                        drop(guard);
                         signer
                             .sign(validator_id, context.as_bytes(), &message)
                             .map(|signature| (public, signature))
@@ -717,52 +706,94 @@ pub fn validator_signer_serve(
             ))
         }
     };
-    let mut guard = crate::validator_signer_guard::SignerGuard::open(
+    // Every import file is read and checked before the guard directory is
+    // created or opened: a wrong path or a damaged file creates nothing.
+    let vote_keys = vote
+        .keys
+        .validators
+        .iter()
+        .map(ValidatorPublicKey::from)
+        .collect::<Vec<_>>();
+    let proposal_keys = proposal
+        .keys
+        .validators
+        .iter()
+        .map(ValidatorPublicKey::from)
+        .collect::<Vec<_>>();
+    let owned_locks = options
+        .import_owned_locks
+        .as_deref()
+        .map(crate::consensus_artifacts::load_owned_input_locks_for_snapshot)
+        .transpose()?;
+    let fastswap_export = options
+        .import_fastswap_state
+        .as_deref()
+        .map(
+            |file| -> io::Result<crate::validator_signer_guard::FastSwapSignerExportV1> {
+                let export = serde_json::from_slice(&std::fs::read(file)?).map_err(invalid_data)?;
+                crate::validator_signer_guard::fastswap_export_keys(&vote_keys, &export)?;
+                Ok(export)
+            },
+        )
+        .transpose()?;
+    let consensus_export = options
+        .import_consensus_marks
+        .as_deref()
+        .map(|file| -> io::Result<crate::validator_signer_guard::ConsensusSignerExportV1> {
+            let export: crate::validator_signer_guard::ConsensusSignerExportV1 =
+                serde_json::from_slice(&std::fs::read(file)?).map_err(invalid_data)?;
+            if !vote_keys.iter().any(|key| key.node_id == export.validator_id) {
+                return Err(signer_error(
+                    io::ErrorKind::InvalidInput,
+                    "validator_signer_import_empty",
+                    format!(
+                        "the consensus export is for `{}`, a validator whose key this signer does not hold",
+                        export.validator_id
+                    ),
+                ));
+            }
+            Ok(export)
+        })
+        .transpose()?;
+    let guard = crate::validator_signer_guard::SignerGuard::open(
         &options.state_dir,
         options.initialize_state,
         fingerprints,
         domain,
         options.min_height,
     )?;
-    if let Some(directory) = &options.import_owned_locks {
-        if !options.initialize_state {
-            return Err(signer_error(
-                io::ErrorKind::InvalidInput,
-                "validator_signer_state_invalid",
-                "--import-owned-locks goes with --initialize-state",
-            ));
-        }
-        let locks = crate::consensus_artifacts::load_owned_input_locks_for_snapshot(directory)?;
-        let vote_keys = vote
-            .keys
-            .validators
-            .iter()
-            .map(ValidatorPublicKey::from)
-            .collect::<Vec<_>>();
-        guard.import_owned_locks(&vote_keys, &locks)?;
+    if let Some(export) = &consensus_export {
+        let count = guard.import_consensus_marks(&vote_keys, &proposal_keys, export)?;
+        eprintln!(
+            "validator-signer-serve: consensus marks: read {} families, raised {} (committed height {})",
+            count.read, count.added, export.committed_height
+        );
     }
-    if let Some(file) = &options.import_fastswap_state {
-        if !options.initialize_state {
-            return Err(signer_error(
-                io::ErrorKind::InvalidInput,
-                "validator_signer_state_invalid",
-                "--import-fastswap-state goes with --initialize-state",
-            ));
-        }
-        let export: crate::validator_signer_guard::FastSwapSignerExportV1 =
-            serde_json::from_slice(&std::fs::read(file)?).map_err(invalid_data)?;
-        let vote_keys = vote
-            .keys
-            .validators
-            .iter()
-            .map(ValidatorPublicKey::from)
-            .collect::<Vec<_>>();
-        guard.import_fastswap_state(&vote_keys, &export)?;
+    if let Some(locks) = &owned_locks {
+        let count = guard.import_owned_locks(&vote_keys, locks)?;
+        eprintln!(
+            "validator-signer-serve: owned locks: {} in the copy, {} entries read, {} added",
+            locks.len(),
+            count.read,
+            count.added
+        );
+    }
+    if let Some(export) = &fastswap_export {
+        let count = guard.import_fastswap_state(&vote_keys, export)?;
+        eprintln!(
+            "validator-signer-serve: FastSwap: {} swaps, {} exits, {} reservations, {} controls in the export; {} entries read, {} added",
+            export.swaps.len(),
+            export.exits.len(),
+            export.reservations.len(),
+            export.controls.len(),
+            count.read,
+            count.added
+        );
     }
     let keys = Arc::new(HeldKeys {
         vote,
         proposal,
-        guard: Mutex::new(guard),
+        guard,
     });
     let group = options
         .socket_group
@@ -804,6 +835,29 @@ pub fn validator_signer_serve(
     for handle in handles {
         let _ = handle.join();
     }
+    Ok(())
+}
+
+/// Tells systemd (`Type=notify`) the signer is ready: sends `READY=1` to
+/// `$NOTIFY_SOCKET` when it is set. Without it, nothing happens.
+pub fn notify_systemd_ready() -> io::Result<()> {
+    let Some(target) = std::env::var_os("NOTIFY_SOCKET") else {
+        return Ok(());
+    };
+    let socket = std::os::unix::net::UnixDatagram::unbound()?;
+    let target = target.to_string_lossy().into_owned();
+    if let Some(name) = target.strip_prefix('@') {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::linux::net::SocketAddrExt;
+            let address = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes())?;
+            socket.send_to_addr(b"READY=1", &address)?;
+            return Ok(());
+        }
+        #[cfg(not(target_os = "linux"))]
+        return Err(io::Error::other(format!("abstract NOTIFY_SOCKET {name}")));
+    }
+    socket.send_to(b"READY=1", target)?;
     Ok(())
 }
 
@@ -1355,17 +1409,164 @@ fn description_holds_key(
     Ok(())
 }
 
+/// The consensus rounds the node in `data_dir` recorded signing as
+/// `validator_id`, for `validator-signer-serve --import-consensus-marks`:
+/// its committed height, the rounds of its block-proposal vote locks (votes,
+/// and a proposer's own proposals, legacy and consensus v2) and the highest
+/// prepare, precommit and timeout rounds of its consensus-v2 safety files.
+/// Read-only; run with the validator's units stopped.
+pub fn consensus_signer_export(
+    data_dir: &Path,
+    validator_id: &str,
+) -> io::Result<ConsensusSignerExportV1> {
+    let store = NodeStore::new(data_dir);
+    let genesis = store.read_genesis()?;
+    let genesis_hash = genesis_hash(&genesis);
+    let committed_height = status(NodeOptions {
+        data_dir: data_dir.to_path_buf(),
+    })?
+    .block_height;
+    let mut marks = Vec::new();
+    let mark = |family: &str, height: u64, view: u64| ConsensusSignerMarkV1 {
+        family: family.to_string(),
+        height,
+        view,
+    };
+    if let Some((height, view)) =
+        crate::vote_locks::recorded_vote_lock_rounds(data_dir, validator_id)?
+            .into_iter()
+            .max()
+    {
+        for family in ["block_vote", "block_proposal", "v2_proposal"] {
+            marks.push(mark(family, height, view));
+        }
+    }
+    let [prepare, precommit, timeout] =
+        recorded_consensus_v2_rounds(data_dir, &genesis.chain_id, &genesis_hash)?;
+    for (family, round) in [
+        ("v2_prepare", prepare),
+        ("v2_precommit", precommit),
+        ("v2_timeout", timeout),
+    ] {
+        if let Some(round) = round {
+            marks.push(mark(family, round.height, round.view));
+        }
+    }
+    if let Some(round) = prepare {
+        // A proposer prepares its own proposal: no other proposal at or
+        // below that round.
+        marks.push(mark("v2_proposal", round.height, round.view));
+    }
+    Ok(ConsensusSignerExportV1 {
+        schema: CONSENSUS_SIGNER_EXPORT_SCHEMA_V1.to_string(),
+        validator_id: validator_id.to_string(),
+        chain_id: genesis.chain_id,
+        genesis_hash,
+        committed_height,
+        marks,
+    })
+}
+
+/// The highest height the node's own records say this validator signed at
+/// (vote locks and consensus-v2 safety files), or `None`.
+pub fn node_recorded_signed_height(data_dir: &Path, validator_id: &str) -> io::Result<Option<u64>> {
+    let store = NodeStore::new(data_dir);
+    let genesis = store.read_genesis()?;
+    let genesis_hash = genesis_hash(&genesis);
+    let locks = crate::vote_locks::recorded_vote_lock_rounds(data_dir, validator_id)?
+        .into_iter()
+        .map(|(height, _)| height)
+        .max();
+    let rounds = recorded_consensus_v2_rounds(data_dir, &genesis.chain_id, &genesis_hash)?;
+    Ok(rounds
+        .into_iter()
+        .flatten()
+        .map(|round| round.height)
+        .chain(locks)
+        .max())
+}
+
+/// How far the signer's highest signed height may trail the node's own
+/// records: the node records a round before it asks the signer, so a few
+/// rounds in flight (or refused) are normal. A signer further behind was
+/// restored from an older copy, or is not the one this key signed with.
+pub const VALIDATOR_SIGNER_BEHIND_SLACK: u64 = 64;
+
+/// Refuses a signer whose highest signed height is more than
+/// `VALIDATOR_SIGNER_BEHIND_SLACK` below what the node itself recorded.
+pub fn refuse_validator_signer_behind(
+    description: &ValidatorSignerDescription,
+    node_highest: Option<u64>,
+) -> io::Result<()> {
+    let Some(node_highest) = node_highest else {
+        return Ok(());
+    };
+    let signer = description.highest_signed_height.unwrap_or(0);
+    if signer.saturating_add(VALIDATOR_SIGNER_BEHIND_SLACK) < node_highest {
+        return Err(signer_error(
+            io::ErrorKind::InvalidData,
+            "validator_signer_state_behind",
+            format!(
+                "the signer's highest signed height is {signer}, the node recorded signing at {node_highest}: \
+                 the signer state is older than the key's history (restored from a copy, or another signer). \
+                 Never run two signers for one key; import the node's consensus marks \
+                 (`consensus-signer-export`, then `--import-consensus-marks`) only if this is the key's one signer"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// How long `register_validator_signer_socket` keeps trying to reach a
+/// signer that is not answering yet (starting, or restarting):
+/// `POSTFIAT_VALIDATOR_SIGNER_PATIENCE_MS`, 60 s by default.
+pub fn validator_signer_register_patience() -> Duration {
+    std::env::var("POSTFIAT_VALIDATOR_SIGNER_PATIENCE_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .map_or(Duration::from_secs(60), Duration::from_millis)
+}
+
 /// Connects `rpc-serve` over `data_dir` to the signer at `socket`: the signer
 /// must answer `describe` and hold, for both roles, the key the validator
-/// registry records for `node_id`. Nothing is registered on a refusal.
+/// registry records for `node_id`, and must not be behind the node's own
+/// records. A signer that does not answer yet is retried with backoff for
+/// `patience`; a key or state refusal is final.
+/// Nothing is registered on a refusal.
 pub fn register_validator_signer_socket(
     socket: &Path,
     data_dir: &Path,
     node_id: &str,
     deadline: Duration,
+    patience: Duration,
 ) -> io::Result<SocketSignerRegistration> {
-    let signer = SocketSigner::connect(socket, deadline)?;
+    let started = Instant::now();
+    let mut backoff = Duration::from_millis(100);
+    let signer = loop {
+        match SocketSigner::connect(socket, deadline) {
+            Ok(signer) => break signer,
+            Err(error)
+                if started.elapsed() < patience
+                    && error
+                        .to_string()
+                        .starts_with("validator_signer_unreachable") =>
+            {
+                eprintln!(
+                    "validator signer at {} not answering yet ({error}); retrying in {} ms",
+                    socket.display(),
+                    backoff.as_millis()
+                );
+                std::thread::sleep(backoff);
+                backoff = (backoff * 2).min(Duration::from_secs(2));
+            }
+            Err(error) => return Err(error),
+        }
+    };
     validator_signer_holds_registered_key(signer.description(), data_dir, node_id)?;
+    refuse_validator_signer_behind(
+        signer.description(),
+        node_recorded_signed_height(data_dir, node_id)?,
+    )?;
     let signer = Arc::new(signer);
     let (socket, data_dir) = (canonical(socket), canonical(data_dir));
     registry_lock(socket_signers()).insert(socket.clone(), signer.clone());
@@ -1425,6 +1626,7 @@ mod validator_signer_tests {
             min_height: None,
             import_owned_locks: None,
             import_fastswap_state: None,
+            import_consensus_marks: None,
             key_file: key,
             proposal_key_file: None,
             socket: socket.clone(),
@@ -1645,6 +1847,7 @@ mod validator_signer_tests {
             min_height: None,
             import_owned_locks: None,
             import_fastswap_state: None,
+            import_consensus_marks: None,
             key_file: key.clone(),
             proposal_key_file: None,
             socket: socket.clone(),

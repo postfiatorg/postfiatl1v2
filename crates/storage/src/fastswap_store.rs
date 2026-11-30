@@ -871,6 +871,21 @@ impl FastSwapStore {
         }))
     }
 
+    /// Every exit this store applied, in WAL order.
+    pub fn applied_exits(&self) -> Result<Vec<FastLaneExitEffectsV1>, FastSwapStoreError> {
+        Ok(read_records(
+            &self.wal_path,
+            &self.integrity_key,
+            self.allow_legacy_migration,
+        )?
+        .into_iter()
+        .filter_map(|record| match record {
+            FastSwapWalRecordV1::ApplyExit { effects, .. } => Some(effects),
+            _ => None,
+        })
+        .collect())
+    }
+
     pub fn applied_exit_effects(
         &self,
         exit_id: FastLaneExitIdV1,

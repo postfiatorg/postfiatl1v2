@@ -84,6 +84,7 @@ mod validator_signer_socket_tests {
             min_height: None,
             import_owned_locks: None,
             import_fastswap_state: None,
+            import_consensus_marks: None,
             key_file: key_file.to_path_buf(),
             proposal_key_file: None,
             socket: socket.to_path_buf(),
@@ -368,6 +369,7 @@ mod validator_signer_socket_tests {
             &data_dir,
             "validator-0",
             Duration::from_secs(5),
+            Duration::ZERO,
         )
         .expect("register signer");
         let auth = transport_protocol::sign_transport_envelope_auth(

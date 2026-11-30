@@ -8,11 +8,13 @@
 //!
 //! - **Round-zero prepare** (precommit vote, round 0, confirm): one effects
 //!   digest per swap (`swap id digest conflict`); each consumed object
-//!   version is reserved by one swap (`input already reserved`), and may be
-//!   reserved again only after that swap was signed cancelled (`ApplyCancel`
-//!   releases reservations); no round-zero prepare after a precommit vote
-//!   above round 0, a new-round vote or a cancel (`round-zero prepare is
-//!   forbidden after recovery or terminal state`).
+//!   version is reserved by one swap (`input already reserved`), and is
+//!   released when that swap is signed cancelled (`ApplyCancel`) or
+//!   superseded (`SupersedePartial`: an effects vote of another swap that
+//!   consumed one of its objects releases all of them, as the node's
+//!   catch-up does); no round-zero prepare after a precommit vote above
+//!   round 0, a new-round vote, a cancel or a supersede (`round-zero prepare
+//!   is forbidden after recovery or terminal state`).
 //! - **Precommit vote, round r > 0**: after a prepare of the same swap and
 //!   effects, and r above every precommit round signed for the swap
 //!   (`duplicate or stale precommit vote`).
@@ -20,14 +22,18 @@
 //!   not below the highest precommit round (`stale decision lock round`);
 //!   not below the lock, and at the lock's round only with its decision
 //!   (`conflicting decision lock`).
-//! - **New-round vote**: target is the last target plus one and above every
-//!   precommit round (`invalid new-round advance`). Its claims about this
-//!   validator may not understate what the key signed: highest voted round,
-//!   lock round and value, and terminal decision.
+//! - **New-round vote**: the target is above the last target signed and
+//!   above every precommit round (`invalid new-round advance`; the node
+//!   steps by one, the signer allows a skip, which signs nothing twice), and
+//!   its claims about this validator may not understate what the key
+//!   signed: highest voted round, lock round and value, and terminal
+//!   decision. For the last target only the identical vote is signed again.
+//!   None for a superseded swap.
 //! - **Effects and cancel-apply votes**: one terminal answer per swap
 //!   (confirm with one effects and receipt digest, or cancel); confirm after
 //!   cancel or cancel after confirm is refused (`confirm after cancel
-//!   tombstone`).
+//!   tombstone`). An effects vote carries its effects; their consumed objects
+//!   are held by this swap from then on.
 //! - **Exit vote**: one effects digest per exit; its consumed object versions
 //!   may hold no other swap's or exit's reservation (`exit and swap
 //!   reservation are mutually exclusive`).
@@ -37,11 +43,16 @@
 //! - **Control vote** (`fastswap-control-vote-sign`): one action per
 //!   (committee epoch, kind, target), as the command's own record.
 //!
+//! Swap and exit marks are keyed by swap (exit) id alone, not by committee
+//! epoch: the id commits to the intent, whose domain names the epoch, so an
+//! honest node never signs one id under two epochs, and a caller cannot open
+//! a second set of marks for one swap by naming another epoch.
+//!
 //! The signer cannot read rounds or inputs from the bytes alone, so the
 //! request carries the typed message (`FastSwapSigningPayloadV1`); the signer
 //! encodes it again and refuses unless the bytes match.
 
-use super::fastpay::{key_tag, Entries, FastPayLedger};
+use super::fastpay::{key_tag, Entries, FastPayLedger, MAX_ENTRIES_PER_REQUEST};
 use super::*;
 use postfiat_types::{
     FastLaneCheckpointVoteV1, FastLaneControlActionV1, FastLaneControlVoteV1,
@@ -101,6 +112,10 @@ pub struct FastSwapSignerExportV1 {
     pub reservations: Vec<(String, u64, String)>,
     /// `(committee epoch, kind, target, action digest hex)`.
     pub controls: Vec<(u64, String, u64, String)>,
+    /// `(exit id hex, effects digest hex)` of every exit the node applied;
+    /// their objects are in `reservations` with holder `exit:<epoch>:<id>`.
+    #[serde(default)]
+    pub exits: Vec<(String, String)>,
 }
 
 pub const FASTSWAP_SIGNER_EXPORT_SCHEMA_V1: &str = "postfiat-fastswap-signer-export-v1";
@@ -178,8 +193,8 @@ fn refuse(detail: impl std::fmt::Display) -> io::Error {
 
 impl SignerGuard {
     fn check_fastswap_domain(&self, domain: &FastSwapCommitteeDomainV1) -> io::Result<()> {
-        if domain.chain.chain_id != self.state.domain.chain_id
-            || hex48(&domain.chain.genesis_hash.0) != self.state.domain.genesis_hash
+        if domain.chain.chain_id != self.domain.chain_id
+            || hex48(&domain.chain.genesis_hash.0) != self.domain.genesis_hash
         {
             return Err(refusal(
                 "validator_signer_domain_refused",
@@ -193,18 +208,12 @@ impl SignerGuard {
     /// appends and syncs before returning, so the caller signs only what is
     /// durably recorded.
     pub(crate) fn reserve_fastswap(
-        &mut self,
+        &self,
         public: &ValidatorPublicKey,
         context: &[u8],
         message: &[u8],
         payload: Option<&str>,
     ) -> io::Result<()> {
-        if self.poisoned {
-            return Err(refusal(
-                "validator_signer_state_unavailable",
-                "a persistence failure requires operator inspection and restart",
-            ));
-        }
         let payload: FastSwapSigningPayloadV1 = serde_json::from_str(payload.ok_or_else(|| {
             refusal(
                 "validator_signer_payload_missing",
@@ -213,15 +222,10 @@ impl SignerGuard {
         })?)
         .map_err(|error| malformed(format!("FastSwap payload: {error}")))?;
         let key = key_tag(public)?;
+        let mut ledger = self.lanes()?;
         let new = {
-            let ledger = self.fastpay.as_ref().ok_or_else(|| {
-                refusal(
-                    "validator_signer_state_unavailable",
-                    "the lane record is not open",
-                )
-            })?;
             let mut marks = Marks {
-                ledger,
+                ledger: &ledger,
                 new: Vec::new(),
             };
             self.decide_fastswap(&mut marks, &key, public, context, message, payload)?;
@@ -230,13 +234,12 @@ impl SignerGuard {
         if new.is_empty() {
             return Ok(());
         }
-        let (line, entries) = FastPayLedger::encode(new)?;
-        let ledger = self.fastpay.as_mut().expect("checked above");
-        if let Err(error) = ledger.append(&line, entries) {
-            self.poisoned = true;
-            return Err(refusal("validator_signer_state_unavailable", error));
+        if new.len() > MAX_ENTRIES_PER_REQUEST {
+            return Err(malformed(format!(
+                "one request may add at most {MAX_ENTRIES_PER_REQUEST} record entries"
+            )));
         }
-        Ok(())
+        self.append_lanes(&mut ledger, new)
     }
 
     fn decide_fastswap(
@@ -266,7 +269,7 @@ impl SignerGuard {
                 same_bytes(vote.signing_bytes(), message)?;
                 validator(&vote.validator_id)?;
                 self.check_fastswap_domain(&vote.domain)?;
-                self.fastswap_vote(marks, k, &vote, effects.as_ref())
+                fastswap_vote(marks, k, &vote, effects.as_ref())
             }
             FastSwapSigningPayloadV1::NewRound { vote } => {
                 if context != FASTSWAP_VOTE_CONTEXT_V1 {
@@ -275,7 +278,7 @@ impl SignerGuard {
                 same_bytes(vote.signing_bytes(), message)?;
                 validator(&vote.validator_id)?;
                 self.check_fastswap_domain(&vote.domain)?;
-                fastswap_new_round(marks, k, &vote)
+                fastswap_new_round(marks, k, &vote, message)
             }
             FastSwapSigningPayloadV1::Exit { vote, effects } => {
                 if context != FASTLANE_EXIT_VOTE_CONTEXT_V1 {
@@ -292,7 +295,7 @@ impl SignerGuard {
                 let epoch = vote.committee.committee_epoch;
                 let exit = hex48(&vote.exit_id.0);
                 let digest = hex48(&vote.effects_digest.0);
-                let exit_key = format!("fse|{k}|{epoch}|{exit}");
+                let exit_key = format!("fse|{k}|{exit}");
                 match marks.get(&exit_key) {
                     Some(existing) if existing != digest => {
                         return Err(refuse(format!("exit {exit} was signed with other effects")))
@@ -370,140 +373,177 @@ impl SignerGuard {
             }
         }
     }
+}
 
-    fn fastswap_vote(
-        &self,
-        marks: &mut Marks<'_>,
-        k: &str,
-        vote: &FastSwapVoteV1,
-        effects: Option<&FastSwapEffectsV1>,
-    ) -> io::Result<()> {
-        let epoch = vote.domain.committee_epoch;
-        let swap = hex48(&vote.swap_id.0);
-        let digest = hex48(&vote.effects_digest.0);
-        let base = format!("{k}|{epoch}|{swap}");
-        let prepared = marks.get(&format!("fsw|{base}"));
-        let precommit = marks.number(&format!("fsp|{base}"))?;
-        let terminal = marks.get(&format!("fst|{base}"));
-        let digest_matches = |what: &str| match &prepared {
-            Some(existing) if *existing != digest => Err(refuse(format!(
-                "swap {swap} was prepared with other effects ({what})"
-            ))),
-            _ => Ok(()),
-        };
-        let decision = vote
-            .decision
-            .ok_or_else(|| malformed("a FastSwap vote without a decision"))?;
-        match vote.phase {
-            FastSwapPhaseV1::Precommit if vote.round == 0 => {
-                if decision != FastSwapDecisionV1::Confirm {
-                    return Err(malformed("a round-zero prepare votes confirm"));
-                }
-                if precommit.is_some_and(|round| round > 0)
-                    || marks.get(&format!("fsn|{base}")).is_some()
-                    || terminal.as_deref() == Some("cancel")
-                {
-                    return Err(refuse(
-                        "round-zero prepare is forbidden after recovery or terminal state",
-                    ));
-                }
-                if prepared.is_some() {
-                    digest_matches("prepare")?;
-                    return Ok(());
-                }
-                let effects = effects.ok_or_else(|| {
-                    malformed("a round-zero prepare needs its effects in the payload")
-                })?;
-                if codec(effects.digest())?.0 != vote.effects_digest.0
-                    || effects.swap_id != vote.swap_id
-                {
-                    return Err(malformed("the effects are not the vote's"));
-                }
-                if effects.consumed.is_empty()
-                    || !effects.consumed.windows(2).all(|pair| pair[0] < pair[1])
-                {
-                    return Err(malformed("prepare inputs must be nonempty, sorted, unique"));
-                }
-                let holder = format!("swap:{epoch}:{swap}");
-                for object in &effects.consumed {
-                    reserve_object(marks, k, object, &holder)?;
-                }
-                marks.set(format!("fsw|{base}"), digest);
-                marks.set(format!("fsp|{base}"), "0".to_string());
-                Ok(())
+fn fastswap_vote(
+    marks: &mut Marks<'_>,
+    k: &str,
+    vote: &FastSwapVoteV1,
+    effects: Option<&FastSwapEffectsV1>,
+) -> io::Result<()> {
+    let epoch = vote.domain.committee_epoch;
+    let swap = hex48(&vote.swap_id.0);
+    let digest = hex48(&vote.effects_digest.0);
+    let base = format!("{k}|{swap}");
+    let prepared = marks.get(&format!("fsw|{base}"));
+    let precommit = marks.number(&format!("fsp|{base}"))?;
+    let terminal = marks.get(&format!("fst|{base}"));
+    let superseded = marks.get(&format!("fsx|{base}")).is_some();
+    let digest_matches = |what: &str| match &prepared {
+        Some(existing) if *existing != digest => Err(refuse(format!(
+            "swap {swap} was prepared with other effects ({what})"
+        ))),
+        _ => Ok(()),
+    };
+    let checked_effects = |what: &str| -> io::Result<&FastSwapEffectsV1> {
+        let effects =
+            effects.ok_or_else(|| malformed(format!("{what} needs its effects in the payload")))?;
+        if codec(effects.digest())?.0 != vote.effects_digest.0 || effects.swap_id != vote.swap_id {
+            return Err(malformed("the effects are not the vote's"));
+        }
+        if effects.consumed.is_empty() || !effects.consumed.windows(2).all(|pair| pair[0] < pair[1])
+        {
+            return Err(malformed(
+                "consumed objects must be nonempty, sorted, unique",
+            ));
+        }
+        Ok(effects)
+    };
+    let decision = vote
+        .decision
+        .ok_or_else(|| malformed("a FastSwap vote without a decision"))?;
+    let holder = format!("swap:{epoch}:{swap}");
+    match vote.phase {
+        FastSwapPhaseV1::Precommit if vote.round == 0 => {
+            if decision != FastSwapDecisionV1::Confirm {
+                return Err(malformed("a round-zero prepare votes confirm"));
             }
-            FastSwapPhaseV1::Precommit => {
-                if prepared.is_none() {
-                    return Err(refuse("precommit vote before prepare"));
+            if precommit.is_some_and(|round| round > 0)
+                || marks.get(&format!("fsn|{base}")).is_some()
+                || terminal.as_deref() == Some("cancel")
+                || superseded
+            {
+                return Err(refuse(
+                    "round-zero prepare is forbidden after recovery or terminal state",
+                ));
+            }
+            if prepared.is_some() {
+                digest_matches("prepare")?;
+                return Ok(());
+            }
+            let effects = checked_effects("a round-zero prepare")?;
+            for object in &effects.consumed {
+                reserve_object(marks, k, object, &holder)?;
+            }
+            marks.set(format!("fsw|{base}"), digest);
+            marks.set(format!("fsp|{base}"), "0".to_string());
+            Ok(())
+        }
+        FastSwapPhaseV1::Precommit => {
+            if prepared.is_none() {
+                return Err(refuse("precommit vote before prepare"));
+            }
+            digest_matches("precommit")?;
+            if precommit.is_some_and(|round| vote.round <= round) {
+                return Err(refuse(format!(
+                    "swap {swap}: duplicate or stale precommit vote at round {}",
+                    vote.round
+                )));
+            }
+            marks.set(format!("fsp|{base}"), vote.round.to_string());
+            Ok(())
+        }
+        FastSwapPhaseV1::Commit => {
+            if prepared.is_none() {
+                return Err(refuse("decision lock before prepare"));
+            }
+            digest_matches("commit")?;
+            if precommit.is_some_and(|round| vote.round < round) {
+                return Err(refuse(format!("swap {swap}: stale decision lock round")));
+            }
+            let lock_key = format!("fsl|{base}");
+            if let Some(lock) = marks.get(&lock_key) {
+                let (round, value) = lock.split_once('|').ok_or_else(|| malformed("lock"))?;
+                let round: u64 = round.parse().map_err(malformed)?;
+                if vote.round < round || (vote.round == round && value != decision_name(decision)) {
+                    return Err(refuse(format!("swap {swap}: conflicting decision lock")));
                 }
-                digest_matches("precommit")?;
-                if precommit.is_some_and(|round| vote.round <= round) {
+            }
+            marks.set(
+                lock_key,
+                format!("{}|{}", vote.round, decision_name(decision)),
+            );
+            Ok(())
+        }
+        FastSwapPhaseV1::Effects | FastSwapPhaseV1::CancelApply => {
+            let answer = match (vote.phase, decision) {
+                (FastSwapPhaseV1::Effects, FastSwapDecisionV1::Confirm) => {
+                    digest_matches("effects")?;
+                    let receipt = vote
+                        .receipt_digest
+                        .map(|receipt| hex48(&receipt.0))
+                        .ok_or_else(|| malformed("an effects vote carries its receipt"))?;
+                    format!("confirm|{digest}|{receipt}")
+                }
+                (FastSwapPhaseV1::CancelApply, FastSwapDecisionV1::Cancel) => "cancel".to_string(),
+                _ => {
+                    return Err(malformed(
+                        "an effects vote confirms; a cancel-apply cancels",
+                    ))
+                }
+            };
+            if let Some(existing) = terminal {
+                if existing != answer {
                     return Err(refuse(format!(
-                        "swap {swap}: duplicate or stale precommit vote at round {}",
-                        vote.round
+                        "swap {swap} was signed with another terminal answer"
                     )));
                 }
-                marks.set(format!("fsp|{base}"), vote.round.to_string());
-                Ok(())
+                return Ok(());
             }
-            FastSwapPhaseV1::Commit => {
+            if answer != "cancel" {
+                // The node's catch-up: a swap holding one of these objects
+                // is superseded and all its reservations are released; the
+                // objects are this swap's from now on.
+                let effects = checked_effects("an effects vote")?;
+                for object in &effects.consumed {
+                    supersede_holder(marks, k, object, &holder)?;
+                }
                 if prepared.is_none() {
-                    return Err(refuse("decision lock before prepare"));
-                }
-                digest_matches("commit")?;
-                if precommit.is_some_and(|round| vote.round < round) {
-                    return Err(refuse(format!("swap {swap}: stale decision lock round")));
-                }
-                let lock_key = format!("fsl|{base}");
-                if let Some(lock) = marks.get(&lock_key) {
-                    let (round, value) = lock.split_once('|').ok_or_else(|| malformed("lock"))?;
-                    let round: u64 = round.parse().map_err(malformed)?;
-                    if vote.round < round
-                        || (vote.round == round && value != decision_name(decision))
-                    {
-                        return Err(refuse(format!("swap {swap}: conflicting decision lock")));
-                    }
-                }
-                marks.set(
-                    lock_key,
-                    format!("{}|{}", vote.round, decision_name(decision)),
-                );
-                Ok(())
-            }
-            FastSwapPhaseV1::Effects | FastSwapPhaseV1::CancelApply => {
-                let answer = match (vote.phase, decision) {
-                    (FastSwapPhaseV1::Effects, FastSwapDecisionV1::Confirm) => {
-                        digest_matches("effects")?;
-                        let receipt = vote
-                            .receipt_digest
-                            .map(|receipt| hex48(&receipt.0))
-                            .ok_or_else(|| malformed("an effects vote carries its receipt"))?;
-                        format!("confirm|{digest}|{receipt}")
-                    }
-                    (FastSwapPhaseV1::CancelApply, FastSwapDecisionV1::Cancel) => {
-                        "cancel".to_string()
-                    }
-                    _ => {
-                        return Err(malformed(
-                            "an effects vote confirms; a cancel-apply cancels",
-                        ))
-                    }
-                };
-                match terminal {
-                    Some(existing) if existing != answer => Err(refuse(format!(
-                        "swap {swap} was signed with another terminal answer"
-                    ))),
-                    _ => {
-                        marks.set(format!("fst|{base}"), answer);
-                        Ok(())
-                    }
+                    marks.set(format!("fsw|{base}"), digest);
                 }
             }
-            other => Err(malformed(format!(
-                "FastSwap vote phase {other:?} is not signed"
-            ))),
+            marks.set(format!("fst|{base}"), answer);
+            Ok(())
         }
+        other => Err(malformed(format!(
+            "FastSwap vote phase {other:?} is not signed"
+        ))),
     }
+}
+
+fn object_key(k: &str, object: &postfiat_types::FastObjectKeyV1) -> String {
+    format!(
+        "fso|{k}|{}|{}",
+        bytes_to_hex(&object.object_id.0),
+        object.version
+    )
+}
+
+/// The swap a `swap:<epoch>:<id>` holder names.
+fn holder_swap(holder: &str) -> Option<&str> {
+    holder
+        .strip_prefix("swap:")
+        .and_then(|rest| rest.split_once(':'))
+        .map(|(_, swap)| swap)
+}
+
+/// A swap holder no longer holds its objects once it was signed cancelled
+/// or superseded.
+fn released(marks: &Marks<'_>, k: &str, holder: &str) -> bool {
+    holder_swap(holder).is_some_and(|swap| {
+        marks.get(&format!("fst|{k}|{swap}")).as_deref() == Some("cancel")
+            || marks.get(&format!("fsx|{k}|{swap}")).is_some()
+    })
 }
 
 fn reserve_object(
@@ -512,30 +552,43 @@ fn reserve_object(
     object: &postfiat_types::FastObjectKeyV1,
     holder: &str,
 ) -> io::Result<()> {
-    let object_key = format!(
-        "fso|{k}|{}|{}",
-        bytes_to_hex(&object.object_id.0),
-        object.version
-    );
-    if let Some(existing) = marks.get(&object_key) {
-        if existing != holder {
-            // A swap signed cancelled released its reservation.
-            let released = existing
-                .strip_prefix("swap:")
-                .and_then(|rest| rest.split_once(':'))
-                .is_some_and(|(epoch, swap)| {
-                    marks.get(&format!("fst|{k}|{epoch}|{swap}")).as_deref() == Some("cancel")
-                });
-            if !released {
+    let key = object_key(k, object);
+    if let Some(existing) = marks.get(&key) {
+        if existing != holder && !released(marks, k, &existing) {
+            return Err(refuse(format!(
+                "object {} v{} is already reserved by {existing}",
+                bytes_to_hex(&object.object_id.0),
+                object.version
+            )));
+        }
+    }
+    marks.set(key, holder.to_string());
+    Ok(())
+}
+
+/// An applied swap's consumed object: another swap holding it is
+/// superseded; an exit holding it is a conflict.
+fn supersede_holder(
+    marks: &mut Marks<'_>,
+    k: &str,
+    object: &postfiat_types::FastObjectKeyV1,
+    holder: &str,
+) -> io::Result<()> {
+    let key = object_key(k, object);
+    if let Some(existing) = marks.get(&key) {
+        if existing != holder && !released(marks, k, &existing) {
+            let Some(losing) = holder_swap(&existing) else {
                 return Err(refuse(format!(
-                    "object {} v{} is already reserved by {existing}",
+                    "object {} v{} is held by {existing}; an exit and a swap cannot both consume it",
                     bytes_to_hex(&object.object_id.0),
                     object.version
                 )));
-            }
+            };
+            let winner = holder_swap(holder).unwrap_or(holder).to_string();
+            marks.set(format!("fsx|{k}|{losing}"), winner);
         }
     }
-    marks.set(object_key, holder.to_string());
+    marks.set(key, holder.to_string());
     Ok(())
 }
 
@@ -543,10 +596,10 @@ fn fastswap_new_round(
     marks: &mut Marks<'_>,
     k: &str,
     vote: &FastSwapNewRoundVoteV1,
+    message: &[u8],
 ) -> io::Result<()> {
-    let epoch = vote.domain.committee_epoch;
     let swap = hex48(&vote.swap_id.0);
-    let base = format!("{k}|{epoch}|{swap}");
+    let base = format!("{k}|{swap}");
     match marks.get(&format!("fsw|{base}")) {
         None => return Err(refuse("new-round vote before prepare")),
         Some(existing) if existing != hex48(&vote.effects_digest.0) => {
@@ -556,13 +609,33 @@ fn fastswap_new_round(
         }
         Some(_) => {}
     }
-    let precommit = marks.number(&format!("fsp|{base}"))?.unwrap_or(0);
-    let last = marks.number(&format!("fsn|{base}"))?.unwrap_or(0);
-    if vote.target_round == last && last > 0 {
-        // The node re-sends the vote it already made for this target.
-        return Ok(());
+    if marks.get(&format!("fsx|{base}")).is_some() {
+        return Err(refuse(format!("swap {swap} was superseded; no new round")));
     }
-    if vote.target_round != last.saturating_add(1) || vote.target_round <= precommit {
+    let digest = hash_hex("postfiat.validator-signer.fastswap-new-round.v1", message);
+    let precommit = marks.number(&format!("fsp|{base}"))?.unwrap_or(0);
+    // `<target>|<vote digest>`; an import writes the target alone.
+    let (last, last_digest) = match marks.get(&format!("fsn|{base}")) {
+        None => (0, None),
+        Some(value) => match value.split_once('|') {
+            Some((target, digest)) => (
+                target.parse::<u64>().map_err(malformed)?,
+                Some(digest.to_string()),
+            ),
+            None => (value.parse::<u64>().map_err(malformed)?, None),
+        },
+    };
+    if vote.target_round == last && last > 0 {
+        // Only the vote already signed for this target, byte for byte.
+        return if last_digest.as_deref() == Some(digest.as_str()) {
+            Ok(())
+        } else {
+            Err(refuse(format!(
+                "swap {swap}: a different new-round vote for target {last} was signed"
+            )))
+        };
+    }
+    if vote.target_round <= last || vote.target_round <= precommit {
         return Err(refuse(format!(
             "swap {swap}: invalid new-round advance to {}",
             vote.target_round
@@ -602,36 +675,102 @@ fn fastswap_new_round(
             ));
         }
     }
-    marks.set(format!("fsn|{base}"), vote.target_round.to_string());
+    marks.set(
+        format!("fsn|{base}"),
+        format!("{}|{digest}", vote.target_round),
+    );
     Ok(())
 }
 
+/// The vote key of `export.validator_id` among `vote_keys`, or a refusal:
+/// an export for a validator whose key this signer does not hold would
+/// import nothing.
+pub(crate) fn export_keys<'a>(
+    vote_keys: &'a [ValidatorPublicKey],
+    export: &FastSwapSignerExportV1,
+) -> io::Result<Vec<&'a ValidatorPublicKey>> {
+    if export.schema != FASTSWAP_SIGNER_EXPORT_SCHEMA_V1 {
+        return Err(malformed("not a FastSwap signer export"));
+    }
+    let keys = vote_keys
+        .iter()
+        .filter(|key| key.node_id == export.validator_id)
+        .collect::<Vec<_>>();
+    if keys.is_empty() {
+        return Err(refusal(
+            "validator_signer_import_empty",
+            format!(
+                "the FastSwap export is for `{}`, a validator whose key this signer does not hold",
+                export.validator_id
+            ),
+        ));
+    }
+    Ok(keys)
+}
+
+/// Merges one imported value into a recorded one: round marks take the
+/// higher value, a lock the higher round (one value per round), everything
+/// else must be equal.
+fn merge_imported(key: &str, existing: &str, imported: &str) -> io::Result<Option<String>> {
+    let kind = key.split('|').next().unwrap_or_default();
+    let conflict = || {
+        refusal(
+            "validator_signer_state_invalid",
+            format!("the FastSwap import conflicts with the signer's record at {key}"),
+        )
+    };
+    match kind {
+        "fsp" => {
+            let (old, new) = (
+                existing.parse::<u64>().map_err(malformed)?,
+                imported.parse::<u64>().map_err(malformed)?,
+            );
+            Ok((new > old).then(|| imported.to_string()))
+        }
+        "fsn" => {
+            let target = |value: &str| -> io::Result<u64> {
+                value
+                    .split('|')
+                    .next()
+                    .unwrap_or_default()
+                    .parse::<u64>()
+                    .map_err(malformed)
+            };
+            Ok((target(imported)? > target(existing)?).then(|| imported.to_string()))
+        }
+        "fsl" => {
+            let parse = |value: &str| -> io::Result<(u64, String)> {
+                let (round, decision) = value.split_once('|').ok_or_else(|| malformed("lock"))?;
+                Ok((round.parse().map_err(malformed)?, decision.to_string()))
+            };
+            let (old, new) = (parse(existing)?, parse(imported)?);
+            if new.0 == old.0 && new.1 != old.1 {
+                return Err(conflict());
+            }
+            Ok((new.0 > old.0).then(|| imported.to_string()))
+        }
+        _ if existing == imported => Ok(None),
+        _ => Err(conflict()),
+    }
+}
+
 impl SignerGuard {
-    /// At initialization: writes a node's exported FastSwap state into the
-    /// record for each vote key, so votes made before the move count.
+    /// Writes a node's exported FastSwap state into the record for the
+    /// validator's vote key, so votes made before the move count. Add-only:
+    /// round marks are raised, never lowered; a conflicting entry refuses the
+    /// whole import before anything is written.
     pub(crate) fn import_fastswap_state(
-        &mut self,
+        &self,
         vote_keys: &[ValidatorPublicKey],
         export: &FastSwapSignerExportV1,
-    ) -> io::Result<usize> {
-        if export.schema != FASTSWAP_SIGNER_EXPORT_SCHEMA_V1 {
-            return Err(malformed("not a FastSwap signer export"));
-        }
-        let ledger = self.fastpay.as_mut().ok_or_else(|| {
-            refusal(
-                "validator_signer_state_unavailable",
-                "the lane record is not open",
-            )
-        })?;
+    ) -> io::Result<ImportCount> {
+        let keys = export_keys(vote_keys, export)?;
+        let mut ledger = self.lanes()?;
         let mut entries = Vec::new();
-        for public in vote_keys
-            .iter()
-            .filter(|key| key.node_id == export.validator_id)
-        {
+        for public in keys {
             let k = key_tag(public)?;
-            let epoch = export.committee_epoch;
             for swap in &export.swaps {
-                let base = format!("{k}|{epoch}|{}", swap.swap_id);
+                let base = format!("{k}|{}", swap.swap_id);
                 entries.push((format!("fsw|{base}"), swap.effects_digest.clone()));
                 entries.push((
                     format!("fsp|{base}"),
@@ -650,6 +789,9 @@ impl SignerGuard {
                     entries.push((format!("fst|{base}"), terminal.clone()));
                 }
             }
+            for (exit, digest) in &export.exits {
+                entries.push((format!("fse|{k}|{exit}"), digest.clone()));
+            }
             for (object, version, holder) in &export.reservations {
                 entries.push((format!("fso|{k}|{object}|{version}"), holder.clone()));
             }
@@ -660,11 +802,22 @@ impl SignerGuard {
                 ));
             }
         }
-        let imported = entries.len();
-        for chunk in entries.chunks(2_000) {
-            let (line, entries) = FastPayLedger::encode(chunk.to_vec())?;
-            ledger.append(&line, entries)?;
+        let read = entries.len();
+        let mut fresh = Vec::new();
+        for (key, value) in entries {
+            match ledger.get(&key) {
+                None => fresh.push((key, value)),
+                Some(existing) => {
+                    if let Some(merged) = merge_imported(&key, existing, &value)? {
+                        fresh.push((key, merged));
+                    }
+                }
+            }
         }
-        Ok(imported)
+        let added = fresh.len();
+        for chunk in fresh.chunks(1_024) {
+            self.append_lanes(&mut ledger, chunk.to_vec())?;
+        }
+        Ok(ImportCount { read, added })
     }
 }

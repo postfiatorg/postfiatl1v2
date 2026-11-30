@@ -92,6 +92,50 @@ pub fn live_consensus_v2_timeout_qc_merge_activation_height(
     )
 }
 
+/// The highest prepare, precommit and timeout rounds the consensus-v2
+/// safety files in `data_dir` record for `chain_id` and `genesis_hash`, for
+/// `consensus-signer-export`.
+pub fn recorded_consensus_v2_rounds(
+    data_dir: &Path,
+    chain_id: &str,
+    genesis_hash: &str,
+) -> io::Result<[Option<ConsensusV2Round>; 3]> {
+    let directory = data_dir.join(CONSENSUS_V2_SAFETY_DIR);
+    let entries = match std::fs::read_dir(&directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok([None; 3]),
+        Err(error) => return Err(error),
+    };
+    let mut highest: [Option<ConsensusV2Round>; 3] = [None; 3];
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.ends_with(".json") || name.ends_with(".timeout-vote.json") {
+            continue;
+        }
+        let state: ConsensusV2SafetyState = serde_json::from_slice(&std::fs::read(entry.path())?)
+            .map_err(|error| {
+            invalid_data(format!("consensus v2 safety state `{name}`: {error}"))
+        })?;
+        if state.domain.chain_id != chain_id || state.domain.genesis_hash != genesis_hash {
+            continue;
+        }
+        for (slot, round) in highest.iter_mut().zip([
+            state.highest_prepare_round,
+            state.highest_precommit_round,
+            state.highest_timeout_round,
+        ]) {
+            if let Some(round) = round {
+                if slot.is_none_or(|seen| (round.height, round.view) > (seen.height, seen.view)) {
+                    *slot = Some(round);
+                }
+            }
+        }
+    }
+    Ok(highest)
+}
+
 pub fn read_consensus_v2_safety_state(
     data_dir: &Path,
     domain: &ConsensusV2Domain,

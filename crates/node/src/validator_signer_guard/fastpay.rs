@@ -13,11 +13,22 @@
 //!
 //! The node has no equivalent rule for apply acknowledgements and fence
 //! statuses: it derives them from its certified ledger. The signer keeps them
-//! consistent per lock: one terminal answer (confirmed with one order and
-//! certificate digest and one terminal-state digest, or cancelled), the order
-//! digest of a confirmation equal to the order this key voted for, no new vote
-//! for a lock it has signed cancelled, and no "not terminal" status at or
-//! above a height where it signed the lock terminal.
+//! consistent per lock, keyed on the decision and the order digest only (a
+//! certificate digest is not unique per order: any quorum subset of votes
+//! makes another, and a block may anchor another certificate than the one a
+//! node applied first):
+//!
+//! - an apply acknowledgement and a confirmed fence status name the order
+//!   this key voted for, when it voted;
+//! - fence statuses give one terminal answer per lock: confirmed for one
+//!   order digest, or cancelled;
+//! - no "not terminal" fence status at or above a height where this key
+//!   signed a terminal fence status for the lock;
+//! - no new vote, and no acknowledgement, for a lock it signed cancelled.
+//!
+//! An acknowledgement is not a terminal answer: the node rolls a minority
+//! effect back when a block anchors another certificate, and the lock may
+//! then be cancelled through recovery.
 //!
 //! The signer cannot check these from the signed bytes alone, so the request
 //! carries the typed message as JSON (`payload_json`). The signer re-encodes it
@@ -30,9 +41,15 @@ const SCHEMA: &str = "postfiat.validator-signer.fastpay.v1";
 /// One record for every lane the signer guards (FastPay, the owned lane,
 /// FastSwap); keys are prefixed by lane.
 pub(super) const FASTPAY_WAL: &str = "lanes.wal";
-/// One FastPay record holds at most this many entries (a v3 order is bounded
-/// by its input count; the node allows far fewer).
-const MAX_ENTRIES_PER_RECORD: usize = 4_096;
+/// One FastPay request adds at most this many entries: an order adds one
+/// per input (the protocol allows `MAX_OWNED_INPUTS_PER_TRANSFER`) and one
+/// for its lock.
+const MAX_FASTPAY_ENTRIES_PER_REQUEST: usize = postfiat_types::MAX_OWNED_INPUTS_PER_TRANSFER + 1;
+/// One FastSwap request adds at most this many entries (a swap consumes at
+/// most 40 objects).
+pub(super) const MAX_ENTRIES_PER_REQUEST: usize = 64;
+/// One record line holds at most this many entries.
+const MAX_ENTRIES_PER_RECORD: usize = 2_100;
 const MAX_RECORD_BYTES: usize = 1024 * 1024;
 
 /// Record entries: `(key, value)`.
@@ -72,19 +89,55 @@ pub(super) struct FastPayLedger {
 }
 
 impl FastPayLedger {
-    /// Opens (or creates) `<guard>/lanes.wal` under the guard's exclusive
-    /// lock. A final line without its newline was never followed by a
-    /// signature (the append is synced before signing) and is cut off; any
-    /// other unreadable or tampered line refuses to open.
-    pub(super) fn open(directory: &Path) -> io::Result<Self> {
-        let path = directory.join(FASTPAY_WAL);
-        let mut file = OpenOptions::new()
+    /// Creates `<guard>/lanes.wal` at initialization and syncs the directory.
+    pub(super) fn create(directory: &Path) -> io::Result<Self> {
+        let file = OpenOptions::new()
             .read(true)
             .append(true)
-            .create(true)
+            .create_new(true)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
-            .open(&path)?;
+            .open(directory.join(FASTPAY_WAL))?;
+        sync_file(&file, false)?;
+        sync_directory(directory)?;
+        Self::read(file)
+    }
+
+    /// Opens `<guard>/lanes.wal`; a missing record refuses to open (it is
+    /// created once, at initialization).
+    pub(super) fn open(directory: &Path) -> io::Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(directory.join(FASTPAY_WAL))
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::NotFound {
+                    refusal(
+                        "validator_signer_state_invalid",
+                        format!("{FASTPAY_WAL} is missing; the signer will not start an empty lane record"),
+                    )
+                } else {
+                    error
+                }
+            })?;
+        Self::read(file)
+    }
+
+    /// The one-time step for a guard an older version created.
+    pub(super) fn open_or_create(directory: &Path) -> io::Result<Self> {
+        if directory.join(FASTPAY_WAL).exists() {
+            Self::open(directory)
+        } else {
+            Self::create(directory)
+        }
+    }
+
+    /// Reads the record under the guard's exclusive lock. A final line
+    /// without its newline was never followed by a signature (the append is
+    /// synced before signing) and is cut off; any other unreadable or
+    /// tampered line refuses to open.
+    fn read(mut file: File) -> io::Result<Self> {
         owned_private(&file.metadata()?, false)?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
@@ -94,7 +147,7 @@ impl FastPayLedger {
         };
         if committed < bytes.len() {
             file.set_len(committed as u64)?;
-            file.sync_all()?;
+            sync_file(&file, false)?;
         }
         let mut entries = HashMap::new();
         for (index, line) in bytes[..committed].split(|byte| *byte == b'\n').enumerate() {
@@ -147,7 +200,7 @@ impl FastPayLedger {
     /// Appends one encoded record and syncs it. Only then may the caller sign.
     pub(super) fn append(&mut self, line: &[u8], entries: Entries) -> io::Result<()> {
         self.file.write_all(line)?;
-        self.file.sync_data()?;
+        sync_file(&self.file, true)?;
         for (key, value) in entries {
             self.entries.insert(key, value);
         }
@@ -172,43 +225,48 @@ enum Claim {
         /// v3 only: the lock id and the order digest.
         lock: Option<(String, String)>,
     },
-    /// An apply acknowledgement or a fence status.
-    Status {
+    /// An apply acknowledgement: this validator applied a certificate of
+    /// this order.
+    Ack {
         chain_id: String,
         genesis_hash: String,
         validator_id: String,
         lock_id: String,
-        /// `None`: not terminal at `observed_height`.
+        order_digest: String,
+    },
+    /// A fence status: terminal (`Some`) or not terminal at the height.
+    Fence {
+        chain_id: String,
+        genesis_hash: String,
+        validator_id: String,
+        lock_id: String,
         terminal: Option<Terminal>,
-        observed_height: Option<u64>,
+        observed_height: u64,
     },
 }
 
+/// A terminal answer, keyed on the decision and order digest only.
 #[derive(Clone, PartialEq, Eq)]
 enum Terminal {
-    Confirmed {
-        order_digest: String,
-        certificate_digest: String,
-        terminal_digest: String,
-    },
-    Cancelled {
-        terminal_digest: Option<String>,
-    },
+    Confirmed { order_digest: String },
+    Cancelled,
 }
 
 impl Terminal {
     fn encode(&self) -> String {
         match self {
-            Self::Confirmed {
-                order_digest,
-                certificate_digest,
-                terminal_digest,
-            } => format!("confirmed|{order_digest}|{certificate_digest}|{terminal_digest}"),
-            Self::Cancelled { terminal_digest } => {
-                format!("cancelled|{}", terminal_digest.as_deref().unwrap_or(""))
-            }
+            Self::Confirmed { order_digest } => format!("confirmed|{order_digest}"),
+            Self::Cancelled => "cancelled".to_string(),
         }
     }
+}
+
+/// The record key of one owned input version for one signing key. Today it
+/// includes the registry id, as the node's lock table does
+/// (`<object id>:<version>:<registry id>`); keying by object and version
+/// only is this one function.
+fn input_key(key: &str, registry_id: &str, id: &str, version: u64) -> String {
+    format!("in|{key}|{registry_id}|{id}|{version}")
 }
 
 fn parse<T: serde::de::DeserializeOwned>(payload: &str, what: &str) -> io::Result<T> {
@@ -301,17 +359,12 @@ fn decode(context: &[u8], message: &[u8], payload: &str) -> io::Result<Claim> {
                 .map_err(|error| malformed(format!("{error:?}")))?,
             message,
         )?;
-        return Ok(Claim::Status {
+        return Ok(Claim::Ack {
             chain_id: ack.domain.chain_id.clone(),
             genesis_hash: ack.domain.genesis_hash.clone(),
             validator_id: ack.validator_id.clone(),
             lock_id: ack.lock_id.clone(),
-            terminal: Some(Terminal::Confirmed {
-                order_digest: ack.order_digest.clone(),
-                certificate_digest: ack.certificate_digest.clone(),
-                terminal_digest: ack.terminal_state_digest.clone(),
-            }),
-            observed_height: None,
+            order_digest: ack.order_digest.clone(),
         });
     }
     if context == types::FASTPAY_FENCE_STATUS_CONTEXT_V2 {
@@ -319,28 +372,20 @@ fn decode(context: &[u8], message: &[u8], payload: &str) -> io::Result<Claim> {
         same_bytes(status.signing_bytes().map_err(malformed)?, message)?;
         let terminal = match &status.decision {
             None => None,
-            Some(types::FastPayRecoveryDecisionV1::Confirmed {
-                order_digest,
-                certificate_digest,
-            }) => Some(Terminal::Confirmed {
-                order_digest: order_digest.clone(),
-                certificate_digest: certificate_digest.clone(),
-                terminal_digest: status
-                    .fence_digest
-                    .clone()
-                    .ok_or_else(|| malformed("a confirmed fence status needs its digest"))?,
-            }),
-            Some(types::FastPayRecoveryDecisionV1::Cancelled) => Some(Terminal::Cancelled {
-                terminal_digest: status.fence_digest.clone(),
-            }),
+            Some(types::FastPayRecoveryDecisionV1::Confirmed { order_digest, .. }) => {
+                Some(Terminal::Confirmed {
+                    order_digest: order_digest.clone(),
+                })
+            }
+            Some(types::FastPayRecoveryDecisionV1::Cancelled) => Some(Terminal::Cancelled),
         };
-        return Ok(Claim::Status {
+        return Ok(Claim::Fence {
             chain_id: status.chain_id.clone(),
             genesis_hash: status.genesis_hash.clone(),
             validator_id: status.validator_id.clone(),
             lock_id: status.lock_id.clone(),
             terminal,
-            observed_height: Some(status.observed_height),
+            observed_height: status.observed_height,
         });
     }
     Err(malformed("not a FastPay signing context"))
@@ -356,22 +401,19 @@ pub(super) fn key_tag(public: &ValidatorPublicKey) -> io::Result<String> {
 }
 
 impl SignerGuard {
-    /// At initialization: records every owned input version the node's lock
-    /// table (`owned_locks.json` and `owned_locks.wal`, keyed
+    /// Records every owned input version the node's lock table
+    /// (`owned_locks.json` and `owned_locks.wal`, keyed
     /// `<object id>:<version>:<registry id>`) holds, for each vote key, as if
     /// this signer had voted, so a key that signed FastPay before it moved to
-    /// the signer cannot be asked for a conflicting vote afterwards.
+    /// the signer cannot be asked for a conflicting vote afterwards. Add-only:
+    /// an entry already recorded is kept, one recorded for another order
+    /// refuses the whole import before anything is written.
     pub(crate) fn import_owned_locks(
-        &mut self,
+        &self,
         vote_keys: &[ValidatorPublicKey],
         locks: &serde_json::Map<String, serde_json::Value>,
-    ) -> io::Result<usize> {
-        let ledger = self.fastpay.as_mut().ok_or_else(|| {
-            refusal(
-                "validator_signer_state_unavailable",
-                "the FastPay record is not open",
-            )
-        })?;
+    ) -> io::Result<ImportCount> {
+        let mut ledger = self.lanes()?;
         let mut entries = Vec::new();
         for public in vote_keys {
             let key = key_tag(public)?;
@@ -388,54 +430,40 @@ impl SignerGuard {
                     )));
                 };
                 let version: u64 = version.parse().map_err(malformed)?;
-                entries.push((
-                    format!("in|{key}|{registry}|{id}|{version}"),
-                    identity.to_string(),
-                ));
+                entries.push((input_key(&key, registry, id, version), identity.to_string()));
             }
         }
-        let imported = entries.len();
-        for chunk in entries.chunks(MAX_ENTRIES_PER_RECORD / 2) {
-            let fresh = chunk
-                .iter()
-                .filter(|(key, value)| match ledger.get(key) {
-                    Some(existing) if existing != value => true,
-                    Some(_) => false,
-                    None => true,
-                })
-                .cloned()
-                .collect::<Vec<_>>();
-            if fresh.iter().any(|(key, _)| ledger.get(key).is_some()) {
-                return Err(refusal(
-                    "validator_signer_state_invalid",
-                    "an imported owned lock conflicts with the signer's record",
-                ));
-            }
-            if fresh.is_empty() {
-                continue;
-            }
-            let (line, entries) = FastPayLedger::encode(fresh)?;
-            ledger.append(&line, entries)?;
+        let read = entries.len();
+        if entries
+            .iter()
+            .any(|(key, value)| ledger.get(key).is_some_and(|existing| existing != value))
+        {
+            return Err(refusal(
+                "validator_signer_state_invalid",
+                "an imported owned lock names another order than the signer's record",
+            ));
         }
-        Ok(imported)
+        let fresh = entries
+            .into_iter()
+            .filter(|(key, _)| ledger.get(key).is_none())
+            .collect::<Vec<_>>();
+        let added = fresh.len();
+        for chunk in fresh.chunks(MAX_ENTRIES_PER_RECORD) {
+            self.append_lanes(&mut ledger, chunk.to_vec())?;
+        }
+        Ok(ImportCount { read, added })
     }
 
     /// The FastPay counterpart of `reserve`: decides from the record and,
     /// when the request adds to it, appends and syncs before returning, so
     /// the caller signs only what is durably recorded.
     pub(crate) fn reserve_fastpay(
-        &mut self,
+        &self,
         public: &ValidatorPublicKey,
         context: &[u8],
         message: &[u8],
         payload: Option<&str>,
     ) -> io::Result<()> {
-        if self.poisoned {
-            return Err(refusal(
-                "validator_signer_state_unavailable",
-                "a persistence failure requires operator inspection and restart",
-            ));
-        }
         let payload = payload.ok_or_else(|| {
             refusal(
                 "validator_signer_payload_missing",
@@ -449,15 +477,18 @@ impl SignerGuard {
                 genesis_hash,
                 ..
             }
-            | Claim::Status {
+            | Claim::Ack {
+                chain_id,
+                genesis_hash,
+                ..
+            }
+            | Claim::Fence {
                 chain_id,
                 genesis_hash,
                 ..
             } => (chain_id, genesis_hash),
         };
-        if *chain_id != self.state.domain.chain_id
-            || *genesis_hash != self.state.domain.genesis_hash
-        {
+        if *chain_id != self.domain.chain_id || *genesis_hash != self.domain.genesis_hash {
             return Err(refusal(
                 "validator_signer_domain_refused",
                 "request names a chain id or genesis hash this guard does not sign for",
@@ -465,13 +496,13 @@ impl SignerGuard {
         }
         let key = key_tag(public)?;
         let double_sign = |detail: String| refusal("validator_signer_double_sign", detail);
-        let ledger = self.fastpay.as_mut().ok_or_else(|| {
-            refusal(
-                "validator_signer_state_unavailable",
-                "the FastPay record is not open",
-            )
-        })?;
+        let mut ledger = self.lanes()?;
         let mut new = Vec::new();
+        let cancelled = |ledger: &FastPayLedger, lock_id: &str| {
+            ledger
+                .get(&format!("term|{key}|{lock_id}"))
+                .is_some_and(|terminal| terminal == "cancelled")
+        };
         match claim {
             Claim::Order {
                 registry_id,
@@ -480,16 +511,17 @@ impl SignerGuard {
                 lock,
                 ..
             } => {
-                if inputs.is_empty() {
-                    return Err(malformed("an order needs inputs"));
+                if inputs.is_empty() || inputs.len() > postfiat_types::MAX_OWNED_INPUTS_PER_TRANSFER
+                {
+                    return Err(malformed(
+                        "an order needs between one and the protocol's maximum inputs",
+                    ));
                 }
                 if let Some((lock_id, order_digest)) = &lock {
-                    if let Some(terminal) = ledger.get(&format!("term|{key}|{lock_id}")) {
-                        if terminal.starts_with("cancelled|") {
-                            return Err(double_sign(format!(
-                                "lock {lock_id} was signed cancelled; no new vote"
-                            )));
-                        }
+                    if cancelled(&ledger, lock_id) {
+                        return Err(double_sign(format!(
+                            "lock {lock_id} was signed cancelled; no new vote"
+                        )));
                     }
                     let order_key = format!("ord|{key}|{lock_id}");
                     match ledger.get(&order_key) {
@@ -503,7 +535,7 @@ impl SignerGuard {
                     }
                 }
                 for (id, version) in inputs {
-                    let input_key = format!("in|{key}|{registry_id}|{id}|{version}");
+                    let input_key = input_key(&key, &registry_id, &id, version);
                     match ledger.get(&input_key) {
                         Some(existing) if *existing != identity => {
                             return Err(double_sign(format!(
@@ -512,16 +544,37 @@ impl SignerGuard {
                         }
                         Some(_) => {}
                         None => {
-                            if !new.iter().any(|(k, _)| *k == input_key) {
-                                new.push((input_key, identity.clone()));
-                            } else {
+                            if new.iter().any(|(k, _)| *k == input_key) {
                                 return Err(malformed("an order names one input twice"));
                             }
+                            new.push((input_key, identity.clone()));
                         }
                     }
                 }
             }
-            Claim::Status {
+            Claim::Ack {
+                validator_id,
+                lock_id,
+                order_digest,
+                ..
+            } => {
+                if validator_id != public.node_id {
+                    return Err(malformed("the acknowledgement names another validator"));
+                }
+                if cancelled(&ledger, &lock_id) {
+                    return Err(double_sign(format!(
+                        "lock {lock_id} was signed cancelled; no acknowledgement"
+                    )));
+                }
+                if let Some(voted) = ledger.get(&format!("ord|{key}|{lock_id}")) {
+                    if *voted != order_digest {
+                        return Err(double_sign(format!(
+                            "lock {lock_id} acknowledges an order this key did not vote for"
+                        )));
+                    }
+                }
+            }
+            Claim::Fence {
                 validator_id,
                 lock_id,
                 terminal,
@@ -545,7 +598,7 @@ impl SignerGuard {
                             Some(_) => {}
                             None => new.push((terminal_key, encoded)),
                         }
-                        if let Terminal::Confirmed { order_digest, .. } = &terminal {
+                        if let Terminal::Confirmed { order_digest } = &terminal {
                             if let Some(voted) = ledger.get(&format!("ord|{key}|{lock_id}")) {
                                 if voted != order_digest {
                                     return Err(double_sign(format!(
@@ -554,19 +607,19 @@ impl SignerGuard {
                                 }
                             }
                         }
-                        if let Some(height) = observed_height {
-                            if ledger.get(&height_key).is_none() {
-                                new.push((height_key, height.to_string()));
-                            }
+                        let lowest = ledger
+                            .get(&height_key)
+                            .map(|height| height.parse::<u64>().map_err(malformed))
+                            .transpose()?;
+                        if lowest.is_none_or(|lowest| observed_height < lowest) {
+                            new.push((height_key, observed_height.to_string()));
                         }
                     }
                     None => {
-                        let height = observed_height
-                            .ok_or_else(|| malformed("a not-terminal answer needs its height"))?;
                         if let Some(terminal_height) = ledger.get(&height_key) {
                             let terminal_height: u64 =
                                 terminal_height.parse().map_err(malformed)?;
-                            if height >= terminal_height {
+                            if observed_height >= terminal_height {
                                 return Err(double_sign(format!(
                                     "lock {lock_id} was signed terminal at height {terminal_height}"
                                 )));
@@ -579,11 +632,11 @@ impl SignerGuard {
         if new.is_empty() {
             return Ok(());
         }
-        let (line, entries) = FastPayLedger::encode(new)?;
-        if let Err(error) = ledger.append(&line, entries) {
-            self.poisoned = true;
-            return Err(refusal("validator_signer_state_unavailable", error));
+        if new.len() > MAX_FASTPAY_ENTRIES_PER_REQUEST {
+            return Err(malformed(format!(
+                "one request may add at most {MAX_FASTPAY_ENTRIES_PER_REQUEST} record entries"
+            )));
         }
-        Ok(())
+        self.append_lanes(&mut ledger, new)
     }
 }

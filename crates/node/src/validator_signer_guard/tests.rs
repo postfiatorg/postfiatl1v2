@@ -76,12 +76,12 @@ fn guard_persists_before_signing_and_refuses_conflict_after_restart() {
     let d = Directory::new();
     let p = public();
     let v = vote(9, 2, ConsensusV2Phase::Prepare);
-    let mut guard = d.open(true);
+    let guard = d.open(true);
     guard
         .reserve(&p, CONSENSUS_V2_VOTE_CONTEXT, &bytes(&v))
         .unwrap();
     drop(guard); // Crash after reservation and before signature is equally safe.
-    let mut guard = d.open(false);
+    let guard = d.open(false);
     guard
         .reserve(&p, CONSENSUS_V2_VOTE_CONTEXT, &bytes(&v))
         .unwrap();
@@ -144,7 +144,7 @@ fn guard_serializes_conflicting_concurrent_requests() {
 #[test]
 fn guard_separates_phase_but_refuses_another_chain_and_key_aliases() {
     let d = Directory::new();
-    let mut guard = d.open(true);
+    let guard = d.open(true);
     let p = public();
     let v = vote(3, 0, ConsensusV2Phase::Prepare);
     guard
@@ -205,7 +205,7 @@ fn guard_refuses_missing_corrupt_reinitialized_or_shared_state() {
 #[test]
 fn guard_poisoned_after_a_failed_durable_write_never_authorizes_a_signature() {
     let d = Directory::new();
-    let mut guard = d.open(true);
+    let guard = d.open(true);
     std::fs::remove_file(d.state().join("state.json")).unwrap();
     std::fs::create_dir(d.state().join("state.json")).unwrap(); // atomic rename must fail
     let msg = bytes(&vote(1, 0, ConsensusV2Phase::Prepare));
@@ -217,9 +217,10 @@ fn guard_poisoned_after_a_failed_durable_write_never_authorizes_a_signature() {
     assert!(guard
         .reserve(&public(), CONSENSUS_V2_VOTE_CONTEXT, &msg)
         .is_err());
+    // Transport authentication has no slot and takes no record lock.
     assert!(guard
         .reserve(&public(), TRANSPORT_AUTH_CONTEXT, b"transport")
-        .is_err());
+        .is_ok());
 }
 
 #[test]
@@ -432,7 +433,7 @@ fn initialization_floor_refuses_earlier_rounds_of_its_domain_across_restart() {
         )
     };
     assert!(open(true, Some(0)).is_err());
-    let mut guard = open(true, Some(10)).unwrap();
+    let guard = open(true, Some(10)).unwrap();
     for view in [0, 7, u64::MAX] {
         assert!(guard
             .reserve(
@@ -445,9 +446,20 @@ fn initialization_floor_refuses_earlier_rounds_of_its_domain_across_restart() {
             .contains("validator_signer_stale_round"));
     }
     drop(guard);
-    // A floor is never set or changed on restart.
-    assert!(open(false, Some(11)).is_err());
-    let mut guard = open(false, None).unwrap();
+    // A restart may raise the floor, never lower it.
+    drop(open(false, Some(5)).unwrap());
+    let guard = open(false, Some(11)).unwrap();
+    assert!(guard
+        .reserve(
+            &p,
+            CONSENSUS_V2_VOTE_CONTEXT,
+            &bytes(&vote(10, 0, ConsensusV2Phase::Prepare))
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("validator_signer_stale_round"));
+    drop(guard);
+    let guard = open(false, None).unwrap();
     for phase in [ConsensusV2Phase::Prepare, ConsensusV2Phase::Precommit] {
         assert!(guard
             .reserve(
@@ -463,7 +475,7 @@ fn initialization_floor_refuses_earlier_rounds_of_its_domain_across_restart() {
         .reserve(
             &p,
             CONSENSUS_V2_VOTE_CONTEXT,
-            &bytes(&vote(10, 0, ConsensusV2Phase::Prepare)),
+            &bytes(&vote(11, 0, ConsensusV2Phase::Prepare)),
         )
         .unwrap();
 }
@@ -500,7 +512,7 @@ fn guard_is_bound_to_its_initialized_domain_and_checks_it_on_open() {
         .expect("initialization needs a domain")
         .to_string()
         .contains("--chain-id"));
-    let mut guard = open(true, Some(domain())).unwrap();
+    let guard = open(true, Some(domain())).unwrap();
     for (chain_id, genesis_hash) in [("bogus", "a".repeat(96)), ("guard-test", "b".repeat(96))] {
         let mut foreign = vote(5, 0, ConsensusV2Phase::Prepare);
         foreign.domain.chain_id = chain_id.into();
@@ -534,7 +546,7 @@ fn guard_is_bound_to_its_initialized_domain_and_checks_it_on_open() {
 fn open_removes_temporaries_a_crash_left_before_rename() {
     let d = Directory::new();
     let p = public();
-    let mut guard = d.open(true);
+    let guard = d.open(true);
     guard
         .reserve(
             &p,
@@ -547,7 +559,7 @@ fn open_removes_temporaries_a_crash_left_before_rename() {
     std::fs::write(&stale, b"{torn").unwrap();
     let keep = d.state().join("unrelated.tmp");
     std::fs::write(&keep, b"").unwrap();
-    let mut guard = d.open(false);
+    let guard = d.open(false);
     assert!(!stale.exists());
     assert!(keep.exists());
     // The committed state, not the temporary, was loaded.
@@ -562,7 +574,7 @@ fn open_removes_temporaries_a_crash_left_before_rename() {
         .contains("validator_signer_stale_round"));
 }
 
-fn reserve_code(guard: &mut SignerGuard, context: &[u8], message: &[u8]) -> Result<(), String> {
+fn reserve_code(guard: &SignerGuard, context: &[u8], message: &[u8]) -> Result<(), String> {
     guard
         .reserve(&public(), context, message)
         .map_err(|error| error.to_string())
@@ -575,16 +587,16 @@ fn reserve_code(guard: &mut SignerGuard, context: &[u8], message: &[u8]) -> Resu
 #[test]
 fn guard_refuses_a_vote_below_a_round_another_phase_signed() {
     let d = Directory::new();
-    let mut guard = d.open(true);
+    let guard = d.open(true);
     let vote_bytes = |h, v, phase| bytes(&vote(h, v, phase));
     reserve_code(
-        &mut guard,
+        &guard,
         CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT,
         &timeout_bytes(7, 4, ConsensusV2Phase::Prepare),
     )
     .unwrap();
     drop(guard);
-    let mut guard = d.open(false);
+    let guard = d.open(false);
     for (context, message) in [
         (
             CONSENSUS_V2_VOTE_CONTEXT,
@@ -603,31 +615,31 @@ fn guard_refuses_a_vote_below_a_round_another_phase_signed() {
             timeout_bytes(7, 3, ConsensusV2Phase::Precommit),
         ),
     ] {
-        let error = reserve_code(&mut guard, context, &message).unwrap_err();
+        let error = reserve_code(&guard, context, &message).unwrap_err();
         assert!(error.contains("validator_signer_stale_round"), "{error}");
     }
     // The same round and later rounds still sign in every phase.
     reserve_code(
-        &mut guard,
+        &guard,
         CONSENSUS_V2_VOTE_CONTEXT,
         &vote_bytes(7, 4, ConsensusV2Phase::Prepare),
     )
     .unwrap();
     reserve_code(
-        &mut guard,
+        &guard,
         CONSENSUS_V2_VOTE_CONTEXT,
         &vote_bytes(7, 4, ConsensusV2Phase::Precommit),
     )
     .unwrap();
     reserve_code(
-        &mut guard,
+        &guard,
         CONSENSUS_V2_VOTE_CONTEXT,
         &vote_bytes(7, 5, ConsensusV2Phase::Prepare),
     )
     .unwrap();
     // Precommit at (7,4) is now below prepare at (7,5) for a new request.
     let error = reserve_code(
-        &mut guard,
+        &guard,
         CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT,
         &timeout_bytes(7, 4, ConsensusV2Phase::Precommit),
     )
@@ -641,19 +653,19 @@ fn guard_refuses_a_vote_below_a_round_another_phase_signed() {
 #[test]
 fn guard_signs_one_timeout_vote_per_round_whatever_its_phase() {
     let d = Directory::new();
-    let mut guard = d.open(true);
+    let guard = d.open(true);
     let prepare = timeout_bytes(3, 1, ConsensusV2Phase::Prepare);
-    reserve_code(&mut guard, CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT, &prepare).unwrap();
-    reserve_code(&mut guard, CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT, &prepare).unwrap();
+    reserve_code(&guard, CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT, &prepare).unwrap();
+    reserve_code(&guard, CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT, &prepare).unwrap();
     let error = reserve_code(
-        &mut guard,
+        &guard,
         CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT,
         &timeout_bytes(3, 1, ConsensusV2Phase::Precommit),
     )
     .unwrap_err();
     assert!(error.contains("validator_signer_double_sign"), "{error}");
     reserve_code(
-        &mut guard,
+        &guard,
         CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT,
         &timeout_bytes(3, 2, ConsensusV2Phase::Precommit),
     )
@@ -665,9 +677,9 @@ fn guard_signs_one_timeout_vote_per_round_whatever_its_phase() {
 #[test]
 fn guard_cross_phase_rule_leaves_other_contexts_alone() {
     let d = Directory::new();
-    let mut guard = d.open(true);
+    let guard = d.open(true);
     reserve_code(
-        &mut guard,
+        &guard,
         CONSENSUS_V2_VOTE_CONTEXT,
         &bytes(&vote(8, 0, ConsensusV2Phase::Precommit)),
     )
@@ -689,7 +701,312 @@ fn guard_cross_phase_rule_leaves_other_contexts_alone() {
         true
     ]))
     .unwrap();
-    reserve_code(&mut guard, BLOCK_CERTIFICATE_SIGNATURE_CONTEXT, &legacy).unwrap();
+    reserve_code(&guard, BLOCK_CERTIFICATE_SIGNATURE_CONTEXT, &legacy).unwrap();
+}
+
+/// Review R-I: one far-future request does not push the floor out of reach.
+/// The allowance bounds how far one request (and all requests together) may
+/// advance, and refills with wall-clock time so a validator back from a
+/// downtime catches up.
+#[test]
+fn one_far_future_request_is_refused_and_the_allowance_refills() {
+    let d = Directory::new();
+    let at = |ms: u64| faults::NOW_MS.with(|now| now.set(Some(ms)));
+    at(1_000_000);
+    let guard = d.open(true);
+    let error = reserve_code(
+        &guard,
+        CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT,
+        &timeout_bytes(u64::MAX / 2, 0, ConsensusV2Phase::Prepare),
+    )
+    .unwrap_err();
+    assert!(
+        error.contains("validator_signer_advance_refused"),
+        "{error}"
+    );
+    reserve_code(
+        &guard,
+        CONSENSUS_V2_VOTE_CONTEXT,
+        &bytes(&vote(5, 0, ConsensusV2Phase::Prepare)),
+    )
+    .unwrap();
+    reserve_code(
+        &guard,
+        CONSENSUS_V2_VOTE_CONTEXT,
+        &bytes(&vote(5, 0, ConsensusV2Phase::Precommit)),
+    )
+    .unwrap();
+    assert_eq!(guard.highest_signed_height(), Some(5));
+    // A view jump counts as well.
+    let error = reserve_code(
+        &guard,
+        CONSENSUS_V2_VOTE_CONTEXT,
+        &bytes(&vote(6, u64::MAX / 2, ConsensusV2Phase::Prepare)),
+    )
+    .unwrap_err();
+    assert!(
+        error.contains("validator_signer_advance_refused"),
+        "{error}"
+    );
+    // Spend the whole allowance (5 steps went to height 5); the next height
+    // waits for the refill.
+    let top = ALLOWANCE_CAP;
+    reserve_code(
+        &guard,
+        CONSENSUS_V2_VOTE_CONTEXT,
+        &bytes(&vote(top, 0, ConsensusV2Phase::Prepare)),
+    )
+    .unwrap();
+    let error = reserve_code(
+        &guard,
+        CONSENSUS_V2_VOTE_CONTEXT,
+        &bytes(&vote(top + 1, 0, ConsensusV2Phase::Prepare)),
+    )
+    .unwrap_err();
+    assert!(
+        error.contains("validator_signer_advance_refused"),
+        "{error}"
+    );
+    // After a downtime the allowance has refilled (and survives a restart).
+    drop(guard);
+    at(1_000_000 + 3_600_000);
+    let guard = d.open(false);
+    reserve_code(
+        &guard,
+        CONSENSUS_V2_VOTE_CONTEXT,
+        &bytes(&vote(top + ALLOWANCE_CAP, 0, ConsensusV2Phase::Prepare)),
+    )
+    .unwrap();
+    faults::NOW_MS.with(|now| now.set(None));
+}
+
+/// The signer signs only what a completed disk sync recorded: a failing sync
+/// refuses the request and poisons that record. Removing the sync before
+/// signing makes this test fail.
+#[test]
+fn a_failed_disk_sync_refuses_and_signs_nothing() {
+    let fail = |on: bool| faults::FAIL_SYNC.with(|fail| fail.set(on));
+    let syncs = || faults::SYNCS.with(std::cell::Cell::get);
+    // Consensus.
+    let d = Directory::new();
+    let guard = d.open(true);
+    let before = syncs();
+    reserve_code(
+        &guard,
+        CONSENSUS_V2_VOTE_CONTEXT,
+        &bytes(&vote(1, 0, ConsensusV2Phase::Prepare)),
+    )
+    .unwrap();
+    assert!(syncs() >= before + 2, "state file and directory synced");
+    fail(true);
+    let error = reserve_code(
+        &guard,
+        CONSENSUS_V2_VOTE_CONTEXT,
+        &bytes(&vote(2, 0, ConsensusV2Phase::Prepare)),
+    )
+    .unwrap_err();
+    fail(false);
+    assert!(
+        error.contains("validator_signer_state_unavailable"),
+        "{error}"
+    );
+    assert!(!guard.available());
+    // FastPay.
+    let d = Directory::new();
+    let guard = d.open(true);
+    let order = fastpay_rule::order("obj-sync", 1, "alice");
+    let message = postfiat_execution::owned_transfer_v3_signing_bytes(&order);
+    let payload = serde_json::to_string(&order).unwrap();
+    fail(true);
+    let error = guard
+        .reserve_fastpay(
+            &public(),
+            postfiat_execution::OWNED_TRANSFER_CONTEXT_V3,
+            &message,
+            Some(&payload),
+        )
+        .unwrap_err()
+        .to_string();
+    fail(false);
+    assert!(
+        error.contains("validator_signer_state_unavailable"),
+        "{error}"
+    );
+    assert!(guard
+        .reserve_fastpay(
+            &public(),
+            postfiat_execution::OWNED_TRANSFER_CONTEXT_V3,
+            &message,
+            Some(&payload)
+        )
+        .is_err());
+    // Consensus signing continues: the records have separate locks.
+    reserve_code(
+        &guard,
+        CONSENSUS_V2_VOTE_CONTEXT,
+        &bytes(&vote(1, 0, ConsensusV2Phase::Prepare)),
+    )
+    .unwrap();
+    let before = syncs();
+    let d = Directory::new();
+    let guard = d.open(true);
+    assert!(syncs() > before, "initialization syncs the new lane record");
+    let before = syncs();
+    guard
+        .reserve_fastpay(
+            &public(),
+            postfiat_execution::OWNED_TRANSFER_CONTEXT_V3,
+            &message,
+            Some(&payload),
+        )
+        .unwrap();
+    assert_eq!(syncs(), before + 1, "one sync per new FastPay entry set");
+}
+
+fn consensus_export(marks: Vec<ConsensusSignerMarkV1>, committed: u64) -> ConsensusSignerExportV1 {
+    ConsensusSignerExportV1 {
+        schema: CONSENSUS_SIGNER_EXPORT_SCHEMA_V1.to_string(),
+        validator_id: "validator-0".into(),
+        chain_id: "guard-test".into(),
+        genesis_hash: "a".repeat(96),
+        committed_height: committed,
+        marks,
+    }
+}
+
+/// The node's recorded rounds, imported: the exact rounds it signed are
+/// refused, the next view of the same height is allowed, everything at or
+/// below the committed height is refused.
+#[test]
+fn imported_consensus_marks_refuse_the_recorded_round_and_allow_the_next() {
+    let d = Directory::new();
+    let p = public();
+    let guard = d.open(true);
+    let mark = |family: &str, height, view| ConsensusSignerMarkV1 {
+        family: family.into(),
+        height,
+        view,
+    };
+    let count = guard
+        .import_consensus_marks(
+            std::slice::from_ref(&p),
+            std::slice::from_ref(&p),
+            &consensus_export(
+                vec![mark("v2_prepare", 11, 2), mark("v2_timeout", 11, 1)],
+                10,
+            ),
+        )
+        .unwrap();
+    // Seven families at the committed height (the timeout family twice, one
+    // per phase), and the two recorded marks (the timeout twice).
+    assert_eq!(count.read, 11);
+    let code = |height, view, phase| {
+        reserve_code(
+            &guard,
+            CONSENSUS_V2_VOTE_CONTEXT,
+            &bytes(&vote(height, view, phase)),
+        )
+    };
+    assert!(code(10, 5, ConsensusV2Phase::Prepare)
+        .unwrap_err()
+        .contains("stale"));
+    assert!(code(11, 2, ConsensusV2Phase::Prepare)
+        .unwrap_err()
+        .contains("double_sign"));
+    assert!(code(11, 1, ConsensusV2Phase::Precommit)
+        .unwrap_err()
+        .contains("stale"));
+    // The recorded timeout round is refused (here already below the
+    // recorded prepare round).
+    let timeout = reserve_code(
+        &guard,
+        CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT,
+        &timeout_bytes(11, 1, ConsensusV2Phase::Precommit),
+    )
+    .unwrap_err();
+    assert!(
+        timeout.contains("validator_signer_stale_round"),
+        "{timeout}"
+    );
+    code(11, 2, ConsensusV2Phase::Precommit).unwrap();
+    code(11, 3, ConsensusV2Phase::Prepare).unwrap();
+    assert_eq!(guard.highest_signed_height(), Some(11));
+    // Raise-only: an older export changes nothing.
+    let count = guard
+        .import_consensus_marks(
+            std::slice::from_ref(&p),
+            std::slice::from_ref(&p),
+            &consensus_export(vec![mark("v2_prepare", 11, 2)], 9),
+        )
+        .unwrap();
+    assert_eq!(count.added, 0);
+    code(11, 4, ConsensusV2Phase::Prepare).unwrap();
+    // Another validator's export is refused.
+    let mut other = consensus_export(Vec::new(), 10);
+    other.validator_id = "validator-9".into();
+    let error = guard
+        .import_consensus_marks(std::slice::from_ref(&p), std::slice::from_ref(&p), &other)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("validator_signer_import_empty"), "{error}");
+}
+
+/// `validator-signer-lower-marks` lowers a pushed floor, keeps the lowered
+/// height itself refused, journals what it changed, and refuses while the
+/// signer holds the lock.
+#[test]
+fn lowering_marks_is_journaled_and_needs_the_signer_stopped() {
+    let d = Directory::new();
+    let guard = d.open(true);
+    reserve_code(
+        &guard,
+        CONSENSUS_V2_VOTE_CONTEXT,
+        &bytes(&vote(5_000, 0, ConsensusV2Phase::Prepare)),
+    )
+    .unwrap();
+    let error = lower_validator_signer_marks(&d.state(), 100, "pushed by a bad node")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("validator_signer_state_locked"), "{error}");
+    drop(guard);
+    let lowered = lower_validator_signer_marks(&d.state(), 100, "pushed by a bad node").unwrap();
+    assert_eq!(lowered.len(), 1);
+    assert_eq!(lowered[0].height, 5_000);
+    let journal = std::fs::read_to_string(d.state().join("lowered.journal")).unwrap();
+    assert!(journal.contains("pushed by a bad node") && journal.ends_with('\n'));
+    let guard = d.open(false);
+    assert!(reserve_code(
+        &guard,
+        CONSENSUS_V2_VOTE_CONTEXT,
+        &bytes(&vote(100, 9, ConsensusV2Phase::Prepare))
+    )
+    .unwrap_err()
+    .contains("stale"));
+    reserve_code(
+        &guard,
+        CONSENSUS_V2_VOTE_CONTEXT,
+        &bytes(&vote(101, 0, ConsensusV2Phase::Prepare)),
+    )
+    .unwrap();
+}
+
+/// A guard an older version created has no lane record: the first open
+/// creates it once and records that; after that a missing record refuses.
+#[test]
+fn an_older_guard_gets_its_lane_record_once() {
+    let d = Directory::new();
+    drop(d.open(true));
+    // Make it look like an older guard: no flag, no lane record.
+    let mut state = read_state(&d.state()).unwrap();
+    state.lanes_record = false;
+    state.allowance = None;
+    write_state(&d.state(), &state).unwrap();
+    std::fs::remove_file(d.state().join("lanes.wal")).unwrap();
+    drop(d.open(false));
+    assert!(d.state().join("lanes.wal").is_file());
+    assert!(read_state(&d.state()).unwrap().lanes_record);
+    std::fs::remove_file(d.state().join("lanes.wal")).unwrap();
+    assert!(SignerGuard::open(&d.state(), false, vec!["test-key".into()], None, None).is_err());
 }
 
 pub(super) mod fastpay_rule {
@@ -734,7 +1051,7 @@ pub(super) mod fastpay_rule {
         order
     }
 
-    fn vote(guard: &mut SignerGuard, order: &types::OwnedTransferOrderV3) -> Result<(), String> {
+    fn vote(guard: &SignerGuard, order: &types::OwnedTransferOrderV3) -> Result<(), String> {
         guard
             .reserve_fastpay(
                 &public(),
@@ -759,7 +1076,7 @@ pub(super) mod fastpay_rule {
         }
     }
 
-    fn sign_ack(guard: &mut SignerGuard, ack: &types::FastPayApplyAckV1) -> Result<(), String> {
+    fn sign_ack(guard: &SignerGuard, ack: &types::FastPayApplyAckV1) -> Result<(), String> {
         guard
             .reserve_fastpay(
                 &public(),
@@ -795,7 +1112,7 @@ pub(super) mod fastpay_rule {
     }
 
     fn sign_status(
-        guard: &mut SignerGuard,
+        guard: &SignerGuard,
         status: &types::FastPayFenceStatusV2,
     ) -> Result<(), String> {
         guard
@@ -813,18 +1130,18 @@ pub(super) mod fastpay_rule {
     #[test]
     fn one_order_per_input_version_survives_a_restart() {
         let d = Directory::new();
-        let mut guard = d.open(true);
+        let guard = d.open(true);
         let first = order("obj-1", 3, "alice");
-        vote(&mut guard, &first).unwrap();
-        vote(&mut guard, &first).unwrap();
+        vote(&guard, &first).unwrap();
+        vote(&guard, &first).unwrap();
         drop(guard);
-        let mut guard = d.open(false);
+        let guard = d.open(false);
         assert_eq!(guard.fastpay_entries(), 2);
-        vote(&mut guard, &first).unwrap();
-        let error = vote(&mut guard, &order("obj-1", 3, "mallory")).unwrap_err();
+        vote(&guard, &first).unwrap();
+        let error = vote(&guard, &order("obj-1", 3, "mallory")).unwrap_err();
         assert!(error.contains("validator_signer_double_sign"), "{error}");
         // The next version of the same object is another input.
-        vote(&mut guard, &order("obj-1", 4, "mallory")).unwrap();
+        vote(&guard, &order("obj-1", 4, "mallory")).unwrap();
     }
 
     /// The signed bytes must be the payload's encoding, and a v3 lock id
@@ -832,7 +1149,7 @@ pub(super) mod fastpay_rule {
     #[test]
     fn payload_must_encode_the_message_and_carry_its_own_lock_id() {
         let d = Directory::new();
-        let mut guard = d.open(true);
+        let guard = d.open(true);
         let honest = order("obj-2", 1, "alice");
         let other = order("obj-2", 1, "mallory");
         let error = guard
@@ -850,7 +1167,7 @@ pub(super) mod fastpay_rule {
         );
         let mut forged = other.clone();
         forged.recovery.lock_id = honest.recovery.lock_id.clone();
-        let error = vote(&mut guard, &forged).unwrap_err();
+        let error = vote(&guard, &forged).unwrap_err();
         assert!(
             error.contains("validator_signer_message_invalid"),
             "{error}"
@@ -871,11 +1188,11 @@ pub(super) mod fastpay_rule {
         let mut foreign = order("obj-2", 1, "alice");
         foreign.domain.chain_id = "another-chain".into();
         foreign.recovery.lock_id = types::fastpay_transfer_lock_id_v1(&foreign);
-        let error = vote(&mut guard, &foreign).unwrap_err();
+        let error = vote(&guard, &foreign).unwrap_err();
         assert!(error.contains("validator_signer_domain_refused"), "{error}");
         // None of the refusals recorded anything.
         assert_eq!(guard.fastpay_entries(), 0);
-        vote(&mut guard, &other).unwrap();
+        vote(&guard, &other).unwrap();
     }
 
     /// Owned-lane v2 orders and FastPay v3 orders share the table, as the
@@ -883,7 +1200,7 @@ pub(super) mod fastpay_rule {
     #[test]
     fn v2_and_v3_orders_share_one_input_table() {
         let d = Directory::new();
-        let mut guard = d.open(true);
+        let guard = d.open(true);
         let mut v2_domain = domain_v3();
         v2_domain.schema = "postfiat-owned-certificate-domain-v2".into();
         let v2 = types::OwnedTransferOrder {
@@ -909,7 +1226,7 @@ pub(super) mod fastpay_rule {
                 Some(&serde_json::to_string(&v2).unwrap()),
             )
             .unwrap();
-        let error = vote(&mut guard, &order("obj-3", 1, "alice")).unwrap_err();
+        let error = vote(&guard, &order("obj-3", 1, "alice")).unwrap_err();
         assert!(error.contains("validator_signer_double_sign"), "{error}");
     }
 
@@ -919,31 +1236,31 @@ pub(super) mod fastpay_rule {
     #[test]
     fn terminal_answers_stay_consistent_per_lock() {
         let d = Directory::new();
-        let mut guard = d.open(true);
+        let guard = d.open(true);
         let voted = order("obj-4", 1, "alice");
         let lock = voted.recovery.lock_id.clone();
         let digest = postfiat_execution::fastpay_transfer_order_digest_v3(&voted);
-        vote(&mut guard, &voted).unwrap();
-        sign_status(&mut guard, &status(&lock, None, 3)).unwrap();
-        let error = sign_ack(&mut guard, &ack(&lock, &"9".repeat(96), 'c')).unwrap_err();
+        vote(&guard, &voted).unwrap();
+        sign_status(&guard, &status(&lock, None, 3)).unwrap();
+        let error = sign_ack(&guard, &ack(&lock, &"9".repeat(96), 'c')).unwrap_err();
         assert!(error.contains("validator_signer_double_sign"), "{error}");
-        sign_ack(&mut guard, &ack(&lock, &digest, 'c')).unwrap();
-        sign_ack(&mut guard, &ack(&lock, &digest, 'c')).unwrap();
-        let error = sign_ack(&mut guard, &ack(&lock, &digest, 'e')).unwrap_err();
-        assert!(error.contains("validator_signer_double_sign"), "{error}");
+        sign_ack(&guard, &ack(&lock, &digest, 'c')).unwrap();
+        sign_ack(&guard, &ack(&lock, &digest, 'c')).unwrap();
+        // Another certificate of the same order (another quorum subset).
+        sign_ack(&guard, &ack(&lock, &digest, 'e')).unwrap();
         let confirmed = types::FastPayRecoveryDecisionV1::Confirmed {
             order_digest: digest.clone(),
             certificate_digest: "c".repeat(96),
         };
-        sign_status(&mut guard, &status(&lock, Some(confirmed.clone()), 5)).unwrap();
-        sign_status(&mut guard, &status(&lock, Some(confirmed), 9)).unwrap();
+        sign_status(&guard, &status(&lock, Some(confirmed.clone()), 5)).unwrap();
+        sign_status(&guard, &status(&lock, Some(confirmed), 9)).unwrap();
         drop(guard);
-        let mut guard = d.open(false);
-        sign_status(&mut guard, &status(&lock, None, 4)).unwrap();
-        let error = sign_status(&mut guard, &status(&lock, None, 5)).unwrap_err();
+        let guard = d.open(false);
+        sign_status(&guard, &status(&lock, None, 4)).unwrap();
+        let error = sign_status(&guard, &status(&lock, None, 5)).unwrap_err();
         assert!(error.contains("validator_signer_double_sign"), "{error}");
         let error = sign_status(
-            &mut guard,
+            &guard,
             &status(&lock, Some(types::FastPayRecoveryDecisionV1::Cancelled), 9),
         )
         .unwrap_err();
@@ -951,7 +1268,7 @@ pub(super) mod fastpay_rule {
 
         let cancelled = order("obj-5", 1, "alice");
         sign_status(
-            &mut guard,
+            &guard,
             &status(
                 &cancelled.recovery.lock_id,
                 Some(types::FastPayRecoveryDecisionV1::Cancelled),
@@ -959,7 +1276,17 @@ pub(super) mod fastpay_rule {
             ),
         )
         .unwrap();
-        let error = vote(&mut guard, &cancelled).unwrap_err();
+        let error = vote(&guard, &cancelled).unwrap_err();
+        assert!(error.contains("validator_signer_double_sign"), "{error}");
+        let error = sign_ack(
+            &guard,
+            &ack(
+                &cancelled.recovery.lock_id,
+                &postfiat_execution::fastpay_transfer_order_digest_v3(&cancelled),
+                'c',
+            ),
+        )
+        .unwrap_err();
         assert!(error.contains("validator_signer_double_sign"), "{error}");
     }
 
@@ -968,16 +1295,16 @@ pub(super) mod fastpay_rule {
     #[test]
     fn fastpay_record_cuts_a_torn_tail_and_refuses_tampering() {
         let d = Directory::new();
-        let mut guard = d.open(true);
+        let guard = d.open(true);
         let first = order("obj-6", 1, "alice");
-        vote(&mut guard, &first).unwrap();
+        vote(&guard, &first).unwrap();
         drop(guard);
         let wal = d.state().join("lanes.wal");
         let mut bytes = std::fs::read(&wal).unwrap();
         bytes.extend_from_slice(b"{\"schema\":\"torn");
         std::fs::write(&wal, &bytes).unwrap();
-        let mut guard = d.open(false);
-        let error = vote(&mut guard, &order("obj-6", 1, "mallory")).unwrap_err();
+        let guard = d.open(false);
+        let error = vote(&guard, &order("obj-6", 1, "mallory")).unwrap_err();
         assert!(error.contains("validator_signer_double_sign"), "{error}");
         drop(guard);
         let text = std::fs::read_to_string(&wal).unwrap();
@@ -989,6 +1316,140 @@ pub(super) mod fastpay_rule {
             .to_string();
         assert!(error.contains("validator_signer_state_invalid"), "{error}");
     }
+
+    /// Review R-A: an acknowledgement and a later fence status confirming
+    /// the same order under another certificate digest (another quorum
+    /// subset anchored) are both honest and both signed.
+    #[test]
+    fn a_confirmation_under_another_certificate_digest_is_signed() {
+        let d = Directory::new();
+        let guard = d.open(true);
+        let voted = order("obj-r1", 1, "alice");
+        let lock = voted.recovery.lock_id.clone();
+        let digest = postfiat_execution::fastpay_transfer_order_digest_v3(&voted);
+        vote(&guard, &voted).unwrap();
+        sign_ack(&guard, &ack(&lock, &digest, 'c')).unwrap();
+        let confirmed_other_cert = types::FastPayRecoveryDecisionV1::Confirmed {
+            order_digest: digest.clone(),
+            certificate_digest: "e".repeat(96),
+        };
+        sign_status(&guard, &status(&lock, Some(confirmed_other_cert), 5)).unwrap();
+        // A confirmation of another order for the lock is still refused.
+        let other = types::FastPayRecoveryDecisionV1::Confirmed {
+            order_digest: "9".repeat(96),
+            certificate_digest: "e".repeat(96),
+        };
+        let error = sign_status(&guard, &status(&lock, Some(other), 6)).unwrap_err();
+        assert!(error.contains("validator_signer_double_sign"), "{error}");
+    }
+
+    /// Review R-A: an acknowledged minority effect that a block rolls back
+    /// may later be cancelled through recovery; the acknowledgement does not
+    /// refuse the cancellation.
+    #[test]
+    fn an_acknowledgement_does_not_refuse_a_later_cancellation() {
+        let d = Directory::new();
+        let guard = d.open(true);
+        let voted = order("obj-r1b", 1, "alice");
+        let lock = voted.recovery.lock_id.clone();
+        let digest = postfiat_execution::fastpay_transfer_order_digest_v3(&voted);
+        vote(&guard, &voted).unwrap();
+        sign_ack(&guard, &ack(&lock, &digest, 'c')).unwrap();
+        sign_status(
+            &guard,
+            &status(&lock, Some(types::FastPayRecoveryDecisionV1::Cancelled), 9),
+        )
+        .unwrap();
+        // Once cancelled: one terminal answer.
+        let confirmed = types::FastPayRecoveryDecisionV1::Confirmed {
+            order_digest: digest,
+            certificate_digest: "c".repeat(96),
+        };
+        let error = sign_status(&guard, &status(&lock, Some(confirmed), 10)).unwrap_err();
+        assert!(error.contains("validator_signer_double_sign"), "{error}");
+    }
+
+    /// Review R-B: the registry id comes from the order, as in the node's own
+    /// lock table (`<object>:<version>:<registry>`). A second order on one
+    /// input under another registry id is signed, exactly as the key-file
+    /// node signs it; a certificate verifies only under the committee whose
+    /// registry root equals the order's registry id
+    /// (`fastlane_primary.rs`), so the second vote counts only across a
+    /// registry change. `input_key` is the one place to drop the registry.
+    #[test]
+    fn a_second_registry_id_follows_the_node_lock_table() {
+        let d = Directory::new();
+        let guard = d.open(true);
+        vote(&guard, &order("obj-r2", 1, "alice")).unwrap();
+        let mut other = order("obj-r2", 1, "mallory");
+        other.domain.registry_id = "s".repeat(96);
+        other.recovery.lock_id = types::fastpay_transfer_lock_id_v1(&other);
+        vote(&guard, &other).unwrap();
+        // Under the first registry id the input stays taken.
+        let error = vote(&guard, &order("obj-r2", 1, "mallory")).unwrap_err();
+        assert!(error.contains("validator_signer_double_sign"), "{error}");
+    }
+
+    /// Review R-C: an acknowledgement is not a terminal answer, so a later
+    /// "not terminal" fence status is signed; after a terminal fence status
+    /// it is not.
+    #[test]
+    fn not_terminal_after_an_acknowledgement_but_not_after_a_terminal_status() {
+        let d = Directory::new();
+        let guard = d.open(true);
+        let voted = order("obj-r3", 1, "alice");
+        let lock = voted.recovery.lock_id.clone();
+        let digest = postfiat_execution::fastpay_transfer_order_digest_v3(&voted);
+        vote(&guard, &voted).unwrap();
+        sign_ack(&guard, &ack(&lock, &digest, 'c')).unwrap();
+        sign_status(&guard, &status(&lock, None, 1_000_000)).unwrap();
+        let confirmed = types::FastPayRecoveryDecisionV1::Confirmed {
+            order_digest: digest,
+            certificate_digest: "c".repeat(96),
+        };
+        sign_status(&guard, &status(&lock, Some(confirmed), 1_000_001)).unwrap();
+        let error = sign_status(&guard, &status(&lock, None, 1_000_001)).unwrap_err();
+        assert!(error.contains("validator_signer_double_sign"), "{error}");
+    }
+
+    /// Review R-H: a guard whose `lanes.wal` is gone refuses to open; it
+    /// never starts an empty record that would sign a conflicting order.
+    #[test]
+    fn a_missing_lane_record_refuses_to_open() {
+        let d = Directory::new();
+        let guard = d.open(true);
+        vote(&guard, &order("obj-r8", 1, "alice")).unwrap();
+        drop(guard);
+        std::fs::remove_file(d.state().join("lanes.wal")).unwrap();
+        let error = SignerGuard::open(&d.state(), false, vec!["test-key".into()], None, None)
+            .err()
+            .expect("missing lane record")
+            .to_string();
+        assert!(error.contains("lanes.wal is missing"), "{error}");
+    }
+
+    /// An order with more inputs than the protocol allows is refused before
+    /// anything is written.
+    #[test]
+    fn an_order_above_the_protocol_input_limit_writes_nothing() {
+        let d = Directory::new();
+        let guard = d.open(true);
+        let mut big = order("obj-big", 1, "alice");
+        big.inputs = (0..=types::MAX_OWNED_INPUTS_PER_TRANSFER)
+            .map(|index| types::OwnedObjectRef {
+                id: format!("obj-big-{index}"),
+                version: 1,
+            })
+            .collect();
+        big.recovery.lock_id = types::fastpay_transfer_lock_id_v1(&big);
+        let before = guard.fastpay_entries();
+        let error = vote(&guard, &big).unwrap_err();
+        assert!(
+            error.contains("validator_signer_message_invalid"),
+            "{error}"
+        );
+        assert_eq!(guard.fastpay_entries(), before);
+    }
 }
 
 /// A key that voted on FastPay before it moved: the node's lock table is
@@ -996,16 +1457,19 @@ pub(super) mod fastpay_rule {
 #[test]
 fn imported_owned_locks_refuse_a_conflicting_order_after_the_move() {
     let d = Directory::new();
-    let mut guard = d.open(true);
+    let guard = d.open(true);
     let voted = fastpay_rule::order("obj-9", 2, "alice");
     let mut locks = serde_json::Map::new();
     locks.insert(
         format!("obj-9:2:{}", voted.domain.registry_id),
         serde_json::Value::String(voted.recovery.lock_id.clone()),
     );
-    assert_eq!(guard.import_owned_locks(&[public()], &locks).unwrap(), 1);
+    assert_eq!(
+        guard.import_owned_locks(&[public()], &locks).unwrap(),
+        ImportCount { read: 1, added: 1 }
+    );
     drop(guard);
-    let mut guard = d.open(false);
+    let guard = d.open(false);
     let conflict = fastpay_rule::order("obj-9", 2, "mallory");
     let error = guard
         .reserve_fastpay(
@@ -1094,7 +1558,7 @@ mod fastswap_rule {
     }
 
     fn sign(
-        guard: &mut SignerGuard,
+        guard: &SignerGuard,
         context: &[u8],
         message: Vec<u8>,
         payload: FastSwapSigningPayloadV1,
@@ -1110,7 +1574,7 @@ mod fastswap_rule {
     }
 
     fn sign_vote(
-        guard: &mut SignerGuard,
+        guard: &SignerGuard,
         vote: &FastSwapVoteV1,
         effects: Option<&FastSwapEffectsV1>,
     ) -> Result<(), String> {
@@ -1125,7 +1589,7 @@ mod fastswap_rule {
         )
     }
 
-    fn prepare(guard: &mut SignerGuard, effects: &FastSwapEffectsV1) -> Result<(), String> {
+    fn prepare(guard: &SignerGuard, effects: &FastSwapEffectsV1) -> Result<(), String> {
         sign_vote(
             guard,
             &vote(
@@ -1139,7 +1603,7 @@ mod fastswap_rule {
     }
 
     fn new_round(
-        guard: &mut SignerGuard,
+        guard: &SignerGuard,
         effects: &FastSwapEffectsV1,
         target: u64,
         highest: u64,
@@ -1177,21 +1641,21 @@ mod fastswap_rule {
     #[test]
     fn prepare_reserves_objects_until_the_swap_is_signed_cancelled() {
         let d = Directory::new();
-        let mut guard = d.open(true);
+        let guard = d.open(true);
         let first = effects(1, &[object(1, 1), object(2, 1)], "fastswap_applied");
-        prepare(&mut guard, &first).unwrap();
-        prepare(&mut guard, &first).unwrap();
+        prepare(&guard, &first).unwrap();
+        prepare(&guard, &first).unwrap();
         drop(guard);
-        let mut guard = d.open(false);
+        let guard = d.open(false);
         let other = effects(2, &[object(2, 1)], "fastswap_applied");
-        refused(prepare(&mut guard, &other), "validator_signer_double_sign");
+        refused(prepare(&guard, &other), "validator_signer_double_sign");
         let same_swap_other_effects = effects(1, &[object(1, 1)], "fastswap_applied");
         refused(
-            prepare(&mut guard, &same_swap_other_effects),
+            prepare(&guard, &same_swap_other_effects),
             "validator_signer_double_sign",
         );
         sign_vote(
-            &mut guard,
+            &guard,
             &vote(
                 &first,
                 FastSwapPhaseV1::CancelApply,
@@ -1201,11 +1665,11 @@ mod fastswap_rule {
             None,
         )
         .unwrap();
-        prepare(&mut guard, &other).unwrap();
+        prepare(&guard, &other).unwrap();
         // Confirm after cancel is refused; a cancelled swap is not prepared again.
         refused(
             sign_vote(
-                &mut guard,
+                &guard,
                 &vote(
                     &first,
                     FastSwapPhaseV1::Effects,
@@ -1216,7 +1680,7 @@ mod fastswap_rule {
             ),
             "validator_signer_double_sign",
         );
-        refused(prepare(&mut guard, &first), "validator_signer_double_sign");
+        refused(prepare(&guard, &first), "validator_signer_double_sign");
         // A payload that does not encode the message is refused.
         let honest = vote(
             &other,
@@ -1226,7 +1690,7 @@ mod fastswap_rule {
         );
         refused(
             sign(
-                &mut guard,
+                &guard,
                 FASTSWAP_VOTE_CONTEXT_V1,
                 vote(
                     &first,
@@ -1251,57 +1715,59 @@ mod fastswap_rule {
     #[test]
     fn rounds_and_locks_follow_the_node_rules() {
         let d = Directory::new();
-        let mut guard = d.open(true);
+        let guard = d.open(true);
         let swap = effects(4, &[object(4, 1)], "fastswap_applied");
         let at = |phase, round, decision| vote(&swap, phase, round, decision);
         use FastSwapDecisionV1::{Cancel, Confirm};
         use FastSwapPhaseV1::{Commit, Precommit};
         refused(
-            sign_vote(&mut guard, &at(Precommit, 1, Cancel), None),
+            sign_vote(&guard, &at(Precommit, 1, Cancel), None),
             "validator_signer_double_sign",
         );
-        prepare(&mut guard, &swap).unwrap();
-        sign_vote(&mut guard, &at(Commit, 0, Confirm), None).unwrap();
+        prepare(&guard, &swap).unwrap();
+        sign_vote(&guard, &at(Commit, 0, Confirm), None).unwrap();
         refused(
-            sign_vote(&mut guard, &at(Commit, 0, Cancel), None),
+            sign_vote(&guard, &at(Commit, 0, Cancel), None),
             "validator_signer_double_sign",
         );
         refused(
-            new_round(&mut guard, &swap, 1, 0, None),
+            new_round(&guard, &swap, 1, 0, None),
             "validator_signer_double_sign",
         );
-        new_round(&mut guard, &swap, 1, 0, Some((0, Confirm))).unwrap();
+        new_round(&guard, &swap, 1, 0, Some((0, Confirm))).unwrap();
+        // The same vote again is signed; another vote for target 1 is not.
+        new_round(&guard, &swap, 1, 0, Some((0, Confirm))).unwrap();
         refused(
-            new_round(&mut guard, &swap, 3, 0, Some((0, Confirm))),
+            new_round(&guard, &swap, 1, 1, Some((0, Confirm))),
             "validator_signer_double_sign",
         );
-        sign_vote(&mut guard, &at(Precommit, 1, Cancel), None).unwrap();
+        sign_vote(&guard, &at(Precommit, 1, Cancel), None).unwrap();
         refused(
-            sign_vote(&mut guard, &at(Precommit, 1, Confirm), None),
+            sign_vote(&guard, &at(Precommit, 1, Confirm), None),
             "validator_signer_double_sign",
         );
-        refused(prepare(&mut guard, &swap), "validator_signer_double_sign");
+        refused(prepare(&guard, &swap), "validator_signer_double_sign");
         drop(guard);
-        let mut guard = d.open(false);
+        let guard = d.open(false);
         refused(
-            sign_vote(&mut guard, &at(Commit, 0, Confirm), None),
+            sign_vote(&guard, &at(Commit, 0, Confirm), None),
             "validator_signer_double_sign",
         );
-        sign_vote(&mut guard, &at(Commit, 1, Cancel), None).unwrap();
+        sign_vote(&guard, &at(Commit, 1, Cancel), None).unwrap();
         refused(
-            new_round(&mut guard, &swap, 2, 1, Some((0, Confirm))),
+            new_round(&guard, &swap, 2, 1, Some((0, Confirm))),
             "validator_signer_double_sign",
         );
-        new_round(&mut guard, &swap, 2, 1, Some((1, Cancel))).unwrap();
+        new_round(&guard, &swap, 2, 1, Some((1, Cancel))).unwrap();
     }
 
     /// An exit and a swap never hold the same object version.
     #[test]
     fn exit_and_swap_reservations_exclude_each_other() {
         let d = Directory::new();
-        let mut guard = d.open(true);
+        let guard = d.open(true);
         let swap = effects(5, &[object(5, 1)], "fastswap_applied");
-        prepare(&mut guard, &swap).unwrap();
+        prepare(&guard, &swap).unwrap();
         let exit_effects = FastLaneExitEffectsV1 {
             exit_id: FastLaneExitIdV1([6; 48]),
             consumed: vec![object(5, 1)],
@@ -1324,7 +1790,7 @@ mod fastswap_rule {
         };
         refused(
             sign(
-                &mut guard,
+                &guard,
                 FASTLANE_EXIT_VOTE_CONTEXT_V1,
                 exit_vote.signing_bytes().unwrap(),
                 FastSwapSigningPayloadV1::Exit {
@@ -1342,7 +1808,7 @@ mod fastswap_rule {
     #[test]
     fn checkpoint_and_control_votes_keep_one_answer_per_slot() {
         let d = Directory::new();
-        let mut guard = d.open(true);
+        let guard = d.open(true);
         let checkpoint = |sequence: u64, root: u8| FastLaneCheckpointVoteV1 {
             checkpoint: FastLaneCheckpointV1 {
                 previous_checkpoint_id: None,
@@ -1363,7 +1829,7 @@ mod fastswap_rule {
             validator_id: "validator-0".into(),
             signature: Vec::new(),
         };
-        let sign_checkpoint = |guard: &mut SignerGuard, vote: FastLaneCheckpointVoteV1| {
+        let sign_checkpoint = |guard: &SignerGuard, vote: FastLaneCheckpointVoteV1| {
             sign(
                 guard,
                 FASTLANE_CHECKPOINT_CONTEXT_V1,
@@ -1371,17 +1837,17 @@ mod fastswap_rule {
                 FastSwapSigningPayloadV1::Checkpoint { vote },
             )
         };
-        sign_checkpoint(&mut guard, checkpoint(10, 1)).unwrap();
-        sign_checkpoint(&mut guard, checkpoint(10, 1)).unwrap();
+        sign_checkpoint(&guard, checkpoint(10, 1)).unwrap();
+        sign_checkpoint(&guard, checkpoint(10, 1)).unwrap();
         refused(
-            sign_checkpoint(&mut guard, checkpoint(10, 2)),
+            sign_checkpoint(&guard, checkpoint(10, 2)),
             "validator_signer_double_sign",
         );
         refused(
-            sign_checkpoint(&mut guard, checkpoint(9, 1)),
+            sign_checkpoint(&guard, checkpoint(9, 1)),
             "validator_signer_stale_round",
         );
-        sign_checkpoint(&mut guard, checkpoint(11, 2)).unwrap();
+        sign_checkpoint(&guard, checkpoint(11, 2)).unwrap();
 
         let control = |height: u64| {
             let action = FastLaneControlActionV1::StopPrepare {
@@ -1400,7 +1866,7 @@ mod fastswap_rule {
             (vote, action)
         };
         let sign_control =
-            |guard: &mut SignerGuard,
+            |guard: &SignerGuard,
              (vote, action): (FastLaneControlVoteV1, FastLaneControlActionV1)| {
                 sign(
                     guard,
@@ -1409,10 +1875,10 @@ mod fastswap_rule {
                     FastSwapSigningPayloadV1::Control { vote, action },
                 )
             };
-        sign_control(&mut guard, control(100)).unwrap();
-        sign_control(&mut guard, control(100)).unwrap();
+        sign_control(&guard, control(100)).unwrap();
+        sign_control(&guard, control(100)).unwrap();
         refused(
-            sign_control(&mut guard, control(101)),
+            sign_control(&guard, control(101)),
             "validator_signer_double_sign",
         );
     }
@@ -1421,7 +1887,7 @@ mod fastswap_rule {
     #[test]
     fn imported_fastswap_state_refuses_a_conflicting_prepare() {
         let d = Directory::new();
-        let mut guard = d.open(true);
+        let guard = d.open(true);
         let swap = effects(7, &[object(7, 1)], "fastswap_applied");
         let export = FastSwapSignerExportV1 {
             schema: FASTSWAP_SIGNER_EXPORT_SCHEMA_V1.to_string(),
@@ -1441,17 +1907,226 @@ mod fastswap_rule {
                 format!("swap:2:{}", bytes_to_hex(&swap.swap_id.0)),
             )],
             controls: Vec::new(),
+            exits: Vec::new(),
         };
         assert_eq!(
             guard.import_fastswap_state(&[public()], &export).unwrap(),
-            3
+            ImportCount { read: 3, added: 3 }
         );
         drop(guard);
-        let mut guard = d.open(false);
+        let guard = d.open(false);
         refused(
-            prepare(&mut guard, &effects(8, &[object(7, 1)], "fastswap_applied")),
+            prepare(&guard, &effects(8, &[object(7, 1)], "fastswap_applied")),
             "validator_signer_double_sign",
         );
-        prepare(&mut guard, &swap).unwrap();
+        prepare(&guard, &swap).unwrap();
+    }
+
+    /// Review R-D: for a target already signed, only the identical vote is
+    /// signed again; a different one (here hiding the lock) is refused.
+    #[test]
+    fn a_new_round_vote_for_a_signed_target_is_only_re_sent_identically() {
+        let d = Directory::new();
+        let guard = d.open(true);
+        let swap = effects(20, &[object(20, 1)], "fastswap_applied");
+        use FastSwapDecisionV1::Confirm;
+        prepare(&guard, &swap).unwrap();
+        sign_vote(
+            &guard,
+            &vote(&swap, FastSwapPhaseV1::Commit, 0, Confirm),
+            None,
+        )
+        .unwrap();
+        new_round(&guard, &swap, 1, 0, Some((0, Confirm))).unwrap();
+        refused(
+            new_round(&guard, &swap, 1, 0, None),
+            "validator_signer_double_sign",
+        );
+        new_round(&guard, &swap, 1, 0, Some((0, Confirm))).unwrap();
+        // A skip signs nothing twice and is allowed; going back is not.
+        new_round(&guard, &swap, 3, 0, Some((0, Confirm))).unwrap();
+        refused(
+            new_round(&guard, &swap, 2, 0, Some((0, Confirm))),
+            "validator_signer_double_sign",
+        );
+        drop(guard);
+        let guard = d.open(false);
+        refused(
+            new_round(&guard, &swap, 3, 0, None),
+            "validator_signer_double_sign",
+        );
+        new_round(&guard, &swap, 3, 0, Some((0, Confirm))).unwrap();
+    }
+
+    fn effects_vote(guard: &SignerGuard, swap: &FastSwapEffectsV1) -> Result<(), String> {
+        sign_vote(
+            guard,
+            &vote(
+                swap,
+                FastSwapPhaseV1::Effects,
+                0,
+                FastSwapDecisionV1::Confirm,
+            ),
+            Some(swap),
+        )
+    }
+
+    /// Review R-E: as the node's `SupersedePartial`, an effects vote of a
+    /// swap that consumed an object another prepared swap held releases all
+    /// of that swap's objects; the superseded swap gets no new round.
+    #[test]
+    fn a_superseded_swap_releases_all_its_objects() {
+        let d = Directory::new();
+        let guard = d.open(true);
+        let s1 = effects(21, &[object(21, 1), object(22, 1)], "fastswap_applied");
+        prepare(&guard, &s1).unwrap();
+        let s2 = effects(23, &[object(21, 1)], "fastswap_applied");
+        effects_vote(&guard, &s2).unwrap();
+        drop(guard);
+        let guard = d.open(false);
+        let s3 = effects(24, &[object(22, 1)], "fastswap_applied");
+        prepare(&guard, &s3).unwrap();
+        // The object S2 consumed stays taken.
+        refused(
+            prepare(&guard, &effects(25, &[object(21, 1)], "fastswap_applied")),
+            "validator_signer_double_sign",
+        );
+        refused(
+            new_round(&guard, &s1, 1, 0, None),
+            "validator_signer_double_sign",
+        );
+        refused(prepare(&guard, &s1), "validator_signer_double_sign");
+    }
+
+    /// An effects vote carries its effects; without them it is refused.
+    #[test]
+    fn an_effects_vote_needs_its_effects() {
+        let d = Directory::new();
+        let guard = d.open(true);
+        let swap = effects(26, &[object(26, 1)], "fastswap_applied");
+        refused(
+            sign_vote(
+                &guard,
+                &vote(
+                    &swap,
+                    FastSwapPhaseV1::Effects,
+                    0,
+                    FastSwapDecisionV1::Confirm,
+                ),
+                None,
+            ),
+            "validator_signer_message_invalid",
+        );
+        effects_vote(&guard, &swap).unwrap();
+        effects_vote(&guard, &swap).unwrap();
+    }
+
+    fn export_for(validator: &str, swap: &FastSwapEffectsV1, round: u64) -> FastSwapSignerExportV1 {
+        FastSwapSignerExportV1 {
+            schema: FASTSWAP_SIGNER_EXPORT_SCHEMA_V1.to_string(),
+            validator_id: validator.into(),
+            committee_epoch: 2,
+            swaps: vec![FastSwapSignerExportSwapV1 {
+                swap_id: bytes_to_hex(&swap.swap_id.0),
+                effects_digest: bytes_to_hex(&swap.digest().unwrap().0),
+                highest_precommit_round: round,
+                highest_new_round_vote: 0,
+                lock: None,
+                terminal: None,
+            }],
+            reservations: swap
+                .consumed
+                .iter()
+                .map(|key| {
+                    (
+                        bytes_to_hex(&key.object_id.0),
+                        key.version,
+                        format!("swap:2:{}", bytes_to_hex(&swap.swap_id.0)),
+                    )
+                })
+                .collect(),
+            controls: Vec::new(),
+            exits: Vec::new(),
+        }
+    }
+
+    /// Review R-F: an export for a validator whose key the signer does not
+    /// hold is refused, not imported as nothing.
+    #[test]
+    fn an_export_for_another_validator_is_refused() {
+        let d = Directory::new();
+        let guard = d.open(true);
+        let swap = effects(27, &[object(27, 1)], "fastswap_applied");
+        let error = guard
+            .import_fastswap_state(&[public()], &export_for("validator-9", &swap, 0))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("validator_signer_import_empty"), "{error}");
+        assert_eq!(guard.fastpay_entries(), 0);
+    }
+
+    /// An import on an existing record adds what is missing, raises rounds,
+    /// keeps what is recorded, and refuses a conflict before writing.
+    #[test]
+    fn a_second_import_adds_and_raises_and_refuses_conflicts() {
+        let d = Directory::new();
+        let guard = d.open(true);
+        let swap = effects(28, &[object(28, 1)], "fastswap_applied");
+        prepare(&guard, &swap).unwrap();
+        let count = guard
+            .import_fastswap_state(&[public()], &export_for("validator-0", &swap, 2))
+            .unwrap();
+        assert_eq!(count, ImportCount { read: 3, added: 1 });
+        refused(
+            sign_vote(
+                &guard,
+                &vote(
+                    &swap,
+                    FastSwapPhaseV1::Precommit,
+                    2,
+                    FastSwapDecisionV1::Cancel,
+                ),
+                None,
+            ),
+            "validator_signer_double_sign",
+        );
+        // A lower round imports nothing.
+        let count = guard
+            .import_fastswap_state(&[public()], &export_for("validator-0", &swap, 1))
+            .unwrap();
+        assert_eq!(count, ImportCount { read: 3, added: 0 });
+        // Another swap holding the same object conflicts: nothing written.
+        let entries = guard.fastpay_entries();
+        let other = effects(29, &[object(28, 1)], "fastswap_applied");
+        let error = guard
+            .import_fastswap_state(&[public()], &export_for("validator-0", &other, 0))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("validator_signer_state_invalid"), "{error}");
+        assert_eq!(guard.fastpay_entries(), entries);
+    }
+
+    /// Review R-G: one swap id has one set of marks whatever committee epoch
+    /// the caller names; its id commits to an intent of one epoch.
+    #[test]
+    fn a_swap_is_one_swap_under_any_committee_epoch() {
+        let d = Directory::new();
+        let guard = d.open(true);
+        let s = effects(30, &[object(30, 1)], "fastswap_applied");
+        prepare(&guard, &s).unwrap();
+        let mut other = effects(30, &[object(31, 1)], "fastswap_applied");
+        other.domain.committee_epoch = 3;
+        let mut v = vote(
+            &other,
+            FastSwapPhaseV1::Precommit,
+            0,
+            FastSwapDecisionV1::Confirm,
+        );
+        v.domain.committee_epoch = 3;
+        v.effects_digest = other.digest().unwrap();
+        refused(
+            sign_vote(&guard, &v, Some(&other)),
+            "validator_signer_double_sign",
+        );
     }
 }
