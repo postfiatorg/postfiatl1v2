@@ -3616,6 +3616,82 @@ pub fn aggregate_block_timeout_certificate(
     Ok(certificate_file)
 }
 
+/// Checks one timeout vote received from a peer the way
+/// `aggregate_block_timeout_certificate` checks each of its votes: chain
+/// domain, active validator, legacy signature and, once consensus v2 is
+/// active, the v2 timeout vote (with the prepare QC it may carry). Read only:
+/// nothing is stored, so a vote that verifies here still has to pass the
+/// certificate aggregation that uses it.
+pub fn verify_block_timeout_vote_file(
+    data_dir: &Path,
+    vote: &BlockTimeoutVoteFile,
+) -> io::Result<()> {
+    let store = NodeStore::new(data_dir);
+    let genesis = store.read_genesis()?;
+    let governance = store.read_governance()?;
+    let validators = active_validator_ids(&governance)?;
+    validate_block_timeout_vote_file_for_target(
+        vote,
+        &genesis,
+        vote.block_height,
+        vote.view,
+        &validators,
+    )?;
+    let registry = read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
+    let registry_root = validator_registry_root(&registry, &validators)?;
+    verify_block_timeout_vote_for_target(
+        &genesis,
+        vote.block_height,
+        vote.view,
+        &registry,
+        &vote.vote,
+        &vote.vote.validator,
+        &registry_root,
+    )?;
+    if !consensus_v2_active_at(&genesis, vote.block_height) {
+        if vote.consensus_v2_vote.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "consensus v2 timeout vote appears before activation",
+            ));
+        }
+        return Ok(());
+    }
+    let consensus_v2_vote = vote.consensus_v2_vote.as_ref().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "activated consensus v2 timeout vote omitted v2 evidence",
+        )
+    })?;
+    if consensus_v2_vote.validator != vote.vote.validator
+        || consensus_v2_vote.round.height != vote.block_height
+        || consensus_v2_vote.round.view != vote.view
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "consensus v2 timeout vote does not match its legacy envelope",
+        ));
+    }
+    let (domain, consensus_v2_validators) = live_consensus_v2_context(data_dir)?;
+    let mut graph = read_consensus_v2_qc_graph(data_dir, &domain, &consensus_v2_validators)?;
+    add_carried_consensus_v2_qcs(
+        &mut graph,
+        &domain,
+        &consensus_v2_validators,
+        consensus_v2_vote.round,
+        &consensus_v2_vote.high_qc.iter().collect::<Vec<_>>(),
+        vote.consensus_v2_high_qc.as_slice(),
+        "received timeout vote",
+    );
+    postfiat_ordering_fast::verify_consensus_v2_timeout_vote(
+        &domain,
+        &consensus_v2_validators,
+        consensus_v2_vote,
+        &graph,
+    )
+    .map_err(invalid_data)
+}
+
 pub fn verify_block_timeout_certificate_file(
     options: BlockTimeoutCertificateVerifyOptions,
 ) -> io::Result<BlockTimeoutCertificateFile> {

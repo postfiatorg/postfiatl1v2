@@ -584,6 +584,38 @@ impl NodeStore {
         acquire_mutation_lock(&self.data_dir, MEMPOOL_MUTATION_LOCK_FILE)
     }
 
+    /// Drops every pending entry whose tx id `keep` rejects, reading and
+    /// writing the mempool under its mutation lock so an entry admitted
+    /// meanwhile by another process is not lost. Returns how many it dropped.
+    pub fn retain_mempool_tx_ids(&self, mut keep: impl FnMut(&str) -> bool) -> io::Result<usize> {
+        let _lock = self.lock_mempool_mutation()?;
+        let mut mempool = self.read_mempool()?;
+        let before = mempool.len();
+        mempool.pending.retain(|entry| keep(&entry.tx_id));
+        mempool.pending_payment_v2.retain(|entry| keep(&entry.tx_id));
+        mempool
+            .pending_asset_transactions
+            .retain(|entry| keep(&entry.tx_id));
+        mempool.pending_atomic_swaps.retain(|entry| keep(&entry.tx_id));
+        mempool
+            .pending_fastlane_primary
+            .retain(|entry| keep(&entry.tx_id));
+        mempool
+            .pending_escrow_transactions
+            .retain(|entry| keep(&entry.tx_id));
+        mempool
+            .pending_nft_transactions
+            .retain(|entry| keep(&entry.tx_id));
+        mempool
+            .pending_offer_transactions
+            .retain(|entry| keep(&entry.tx_id));
+        let removed = before.saturating_sub(mempool.len());
+        if removed > 0 {
+            self.write_mempool_unlocked(&mempool)?;
+        }
+        Ok(removed)
+    }
+
     pub fn read_mempool(&self) -> io::Result<MempoolState> {
         match self.read_json(self.data_dir.join(MEMPOOL_FILE)) {
             Ok(mempool) => Ok(mempool),
