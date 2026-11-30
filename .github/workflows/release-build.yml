@@ -94,18 +94,26 @@ jobs:
       - name: Build the test harness
         run: |
           cargo test --locked -p postfiat-node --no-run \
-            --test large_validator_chains --test validator_signer_six_chain
+            --test large_validator_chains --test validator_signer_six_chain \
+            --test fastswap_local_six
       - name: Chains of 11, 12, 16 and 25 validators finalize blocks
         run: |
           chmod +x candidate/postfiat-node-linux-x86_64
           POSTFIAT_LOCAL_CHAIN_NODE="$PWD/candidate/postfiat-node-linux-x86_64" \
             cargo test --locked -p postfiat-node --test large_validator_chains \
             -- --ignored --nocapture
-      - name: Six validators finalize blocks through their own signers
+      - name: Six validators finalize blocks, FastPay and move through their own signers
         run: |
           POSTFIAT_LOCAL_CHAIN_NODE="$PWD/candidate/postfiat-node-linux-x86_64" \
             cargo test --locked -p postfiat-node --test validator_signer_six_chain \
-            -- --ignored --nocapture
+            -- --ignored --nocapture --test-threads=1
+      - name: Six validators settle FastSwap through their own signers
+        run: |
+          POSTFIAT_LOCAL_CHAIN_NODE="$PWD/candidate/postfiat-node-linux-x86_64" \
+            cargo test --locked -p postfiat-node --test fastswap_local_six \
+            -- --ignored --nocapture --test-threads=1 --exact \
+            fastswap_local_six_through_signers_refuses_a_conflict_after_a_signer_restart \
+            fastswap_local_six_moves_one_validator_with_its_fastswap_state
 
   bundle:
     name: unit bundle, SBOM and checksums
