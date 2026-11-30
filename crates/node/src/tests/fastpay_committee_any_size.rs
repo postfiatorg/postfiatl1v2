@@ -821,10 +821,10 @@ fn rotated_committee_pays_with_any_single_validator_off(size: usize) {
     );
 
     let mut data_dirs = vec![source_dir.clone()];
-    for index in 1..size {
-        let data_dir = root.join(format!("validator-{index}"));
+    for validator in validators.iter().skip(1) {
+        let data_dir = root.join(validator);
         copy_fastpay_node_dir(&source_dir, &data_dir);
-        rewrite_fastpay_node_id(&data_dir, &validators[index]);
+        rewrite_fastpay_node_id(&data_dir, validator);
         data_dirs.push(data_dir);
     }
     let options = |index: usize| NodeOptions {
