@@ -2140,18 +2140,14 @@ fn validate_deployment_validator_bindings(
                 ),
             ));
         }
-        let expected_service_ids = ["rpc", "transport"];
-        if service_ids.len() != expected_service_ids.len()
-            || service_ids
-                .iter()
-                .map(String::as_str)
-                .zip(expected_service_ids)
-                .any(|(actual, expected)| actual != expected)
-        {
+        // Key-file validators bind their two node units; a validator with a
+        // separate signer binds the signer unit as well.
+        let ids = service_ids.iter().map(String::as_str).collect::<Vec<_>>();
+        if ids != ["rpc", "transport"] && ids != ["rpc", "signer", "transport"] {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "deployment validator binding `{}` must include exactly rpc and transport services",
+                    "deployment validator binding `{}` must include exactly rpc and transport services, and a signer service with a separate signer",
                     binding.validator_id
                 ),
             ));
@@ -2496,7 +2492,7 @@ fn deployment_transport_unit(
     validator_id: &str,
     bind_host: &str,
     signer_shape: DeploymentSignerShape,
-) -> String {
+) -> io::Result<String> {
     let unit = deployment_key_file_transport_unit(
         release_config_dir,
         binary_path,
@@ -2506,7 +2502,7 @@ fn deployment_transport_unit(
         bind_host,
     );
     if signer_shape == DeploymentSignerShape::KeyFile {
-        return unit;
+        return Ok(unit);
     }
     // As the rpc unit: the signer's socket instead of the key file and the
     // file-signer acknowledgement, the socket's group, the signer first. The
@@ -2539,12 +2535,41 @@ fn deployment_transport_unit(
             ),
             1,
         );
-    debug_assert!(
-        !two_user.contains("--key-file")
-            && !two_user.contains("--unsafe-devnet-file-signer")
-            && !two_user.contains("--unsafe-devnet-json-storage")
-    );
-    two_user
+    require_signer_shape_unit(
+        &two_user,
+        &signer_unit,
+        &[
+            "--key-file",
+            "--unsafe-devnet-file-signer",
+            "--unsafe-devnet-json-storage",
+        ],
+    )?;
+    Ok(two_user)
+}
+
+/// A generated signer-shape unit must name no key file and no unsafe
+/// acknowledgement, and must require the signer unit; checked in every
+/// build (a template change that breaks the replacement fails staging).
+pub(crate) fn require_signer_shape_unit(
+    unit: &str,
+    signer_unit: &str,
+    refused: &[&str],
+) -> io::Result<()> {
+    if let Some(flag) = refused.iter().find(|flag| unit.contains(*flag)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("generated signer-shape unit still carries `{flag}`"),
+        ));
+    }
+    if !unit.contains(&format!("\nRequires={signer_unit}\n"))
+        || !unit.contains("--finality-signer-socket ")
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("generated signer-shape unit does not require {signer_unit} and its socket"),
+        ));
+    }
+    Ok(())
 }
 
 fn deployment_key_file_transport_unit(
@@ -2580,7 +2605,7 @@ fn deployment_rpc_unit(
     validator_id: &str,
     rpc_port: u16,
     signer_shape: DeploymentSignerShape,
-) -> String {
+) -> io::Result<String> {
     let unit = deployment_key_file_rpc_unit(
         release_config_dir,
         binary_path,
@@ -2590,7 +2615,7 @@ fn deployment_rpc_unit(
         rpc_port,
     );
     if signer_shape == DeploymentSignerShape::KeyFile {
-        return unit;
+        return Ok(unit);
     }
     // The same unit, signing through the signer's socket: no key-file flag,
     // no JSON-storage acknowledgement (as the transport unit), the socket's
@@ -2622,12 +2647,17 @@ fn deployment_rpc_unit(
             ),
             1,
         );
-    debug_assert!(
-        !two_user.contains("--finality-key-file")
-            && !two_user.contains("--finality-proposal-key-file")
-            && !two_user.contains("--unsafe-devnet-json-storage")
-    );
-    two_user
+    require_signer_shape_unit(
+        &two_user,
+        &signer_unit,
+        &[
+            "--finality-key-file",
+            "--finality-proposal-key-file",
+            "--unsafe-devnet-json-storage",
+            "--unsafe-devnet-file-signer",
+        ],
+    )?;
+    Ok(two_user)
 }
 
 /// The two-user shape's names (`docs/runbooks/public-rpc-operator-policy.md`,
@@ -2635,19 +2665,27 @@ fn deployment_rpc_unit(
 const DEPLOYMENT_SIGNER_USER: &str = "postfiat-signer";
 const DEPLOYMENT_SIGNER_CLIENTS_GROUP: &str = "postfiat-signer-clients";
 
+/// `/run/postfiat-signer/<validator>/signer.sock`: each signer unit has its
+/// own runtime directory, so two validators on one host never remove each
+/// other's socket.
 fn deployment_signer_socket(validator_id: &str) -> PathBuf {
     PathBuf::from("/run")
         .join(DEPLOYMENT_SIGNER_USER)
-        .join(format!("{validator_id}.sock"))
+        .join(validator_id)
+        .join("signer.sock")
 }
 
 /// `postfiat-<validator>-signer.service`: `validator-signer-serve` as its own
 /// user, holding the key and the double-sign guard under
 /// `/var/lib/postfiat-signer/<validator>`. One process serves both clients,
 /// rpc-serve and transport-validator-serve, which run as the same `postfiat`
-/// user; that uid comes from the host's `/etc/postfiat/signer/<validator>.env`. The guard is initialized
-/// once by the operator (`--initialize-state`, with `--min-height` for a key
-/// that already signed), never by this unit.
+/// user; that uid comes from the host's `/etc/postfiat/signer/<validator>.env`
+/// (the only unbound file; the staged `<validator>.signer.env` is bound by
+/// the manifest). `Type=notify`: the signer reports ready once its socket
+/// accepts, so the node units it starts before never find it absent. The
+/// guard is initialized once by the operator (`--initialize-state`, with the
+/// node's consensus marks for a key that already signed), never by this
+/// unit.
 fn deployment_signer_unit(
     release_config_dir: &Path,
     binary_path: &Path,
@@ -2661,7 +2699,8 @@ fn deployment_signer_unit(
         .join(DEPLOYMENT_SIGNER_USER)
         .join(validator_id);
     format!(
-        "[Unit]\nDescription=PostFiat L1 validator signer {validator_id}\nBefore=postfiat-{validator_id}.service postfiat-{validator_id}-rpc.service\nStartLimitIntervalSec=300\nStartLimitBurst=5\n\n[Service]\nType=simple\nUser={DEPLOYMENT_SIGNER_USER}\nGroup={DEPLOYMENT_SIGNER_CLIENTS_GROUP}\nEnvironmentFile=/etc/postfiat/signer/{validator_id}.env\nExecStartPre={verify_command}\nExecStart={binary_path} validator-signer-serve --key-file {state}/validator_keys.json --state-dir {state}/guard --chain-id {chain_id} --genesis-hash {genesis_hash} --socket {socket} --socket-group {DEPLOYMENT_SIGNER_CLIENTS_GROUP} --allow-peer-uid ${{POSTFIAT_SIGNER_ALLOW_PEER_UID}}\nRuntimeDirectory={DEPLOYMENT_SIGNER_USER}\nRuntimeDirectoryMode=0750\nStateDirectory={DEPLOYMENT_SIGNER_USER}/{validator_id}\nStateDirectoryMode=0700\nNoNewPrivileges=true\nPrivateTmp=true\nProtectSystem=strict\nProtectHome=true\nProtectControlGroups=true\nProtectKernelTunables=true\nProtectKernelModules=true\nProtectKernelLogs=true\nRestrictSUIDSGID=true\nLockPersonality=true\nRestrictRealtime=true\nSystemCallArchitectures=native\nCapabilityBoundingSet=\nAmbientCapabilities=\nPrivateNetwork=true\nUMask=0077\nLimitCORE=0\nTasksMax=64\nKillMode=control-group\nRestart=on-failure\nRestartSec=5\nTimeoutStopSec=30\n\n[Install]\nWantedBy=multi-user.target\n",
+        "[Unit]\nDescription=PostFiat L1 validator signer {validator_id}\nBefore=postfiat-{validator_id}.service postfiat-{validator_id}-rpc.service\nStartLimitIntervalSec=300\nStartLimitBurst=5\n\n[Service]\nType=notify\nNotifyAccess=main\nUser={DEPLOYMENT_SIGNER_USER}\nGroup={DEPLOYMENT_SIGNER_CLIENTS_GROUP}\nEnvironmentFile={release_config_dir}/{validator_id}.signer.env\nEnvironmentFile=/etc/postfiat/signer/{validator_id}.env\nExecStartPre={verify_command}\nExecStart={binary_path} validator-signer-serve --key-file {state}/validator_keys.json --state-dir {state}/guard --chain-id {chain_id} --genesis-hash {genesis_hash} --socket {socket} --socket-group {DEPLOYMENT_SIGNER_CLIENTS_GROUP} --allow-peer-uid ${{POSTFIAT_SIGNER_ALLOW_PEER_UID}}\nRuntimeDirectory={DEPLOYMENT_SIGNER_USER}/{validator_id}\nRuntimeDirectoryMode=0750\nStateDirectory={DEPLOYMENT_SIGNER_USER}/{validator_id}\nStateDirectoryMode=0700\nNoNewPrivileges=true\nPrivateTmp=true\nProtectSystem=strict\nProtectHome=true\nProtectControlGroups=true\nProtectKernelTunables=true\nProtectKernelModules=true\nProtectKernelLogs=true\nRestrictSUIDSGID=true\nLockPersonality=true\nRestrictRealtime=true\nSystemCallArchitectures=native\nCapabilityBoundingSet=\nAmbientCapabilities=\nPrivateNetwork=true\nUMask=0077\nLimitCORE=0\nTasksMax=64\nKillMode=control-group\nRestart=on-failure\nRestartSec=5\nTimeoutStopSec=30\n\n[Install]\nWantedBy=multi-user.target\n",
+        release_config_dir = release_config_dir.display(),
         binary_path = binary_path.display(),
         state = state.display(),
         socket = deployment_signer_socket(validator_id).display(),
@@ -2877,17 +2916,21 @@ pub fn stage_deployment_validator_units(
                     validator_id,
                     peer.rpc_port,
                     signer_shape,
-                ),
+                )?,
             )?;
-            let signer_unit_file = match signer_shape {
+            // The signer unit and its staged environment are bound by the
+            // manifest like the node units; the host's
+            // `/etc/postfiat/signer/<validator>.env` holds only the node
+            // user's uid.
+            let signer_unit_target = PathBuf::from(format!(
+                "/etc/systemd/system/postfiat-{validator_id}-signer.service"
+            ));
+            let signer_environment_target =
+                release_config_dir.join(format!("{validator_id}.signer.env"));
+            let signer_files = match signer_shape {
                 DeploymentSignerShape::KeyFile => None,
                 DeploymentSignerShape::TwoUser => {
-                    let file = deployment_staged_root_path(
-                        &rootfs,
-                        &PathBuf::from(format!(
-                            "/etc/systemd/system/postfiat-{validator_id}-signer.service"
-                        )),
-                    )?;
+                    let file = deployment_staged_root_path(&rootfs, &signer_unit_target)?;
                     write_public_deployment_artifact(
                         &file,
                         deployment_signer_unit(
@@ -2898,9 +2941,13 @@ pub fn stage_deployment_validator_units(
                             &topology.genesis_hash,
                         ),
                     )?;
-                    Some(file)
+                    let environment =
+                        deployment_staged_root_path(&rootfs, &signer_environment_target)?;
+                    write_public_deployment_artifact(&environment, base_environment.clone())?;
+                    Some((file, environment))
                 }
             };
+            let signer_unit_file = signer_files.as_ref().map(|(unit, _)| unit.clone());
             write_public_deployment_artifact(
                 &transport_unit,
                 deployment_transport_unit(
@@ -2911,42 +2958,62 @@ pub fn stage_deployment_validator_units(
                     validator_id,
                     &peer.host,
                     signer_shape,
-                ),
+                )?,
             )?;
 
+            let mut runtime_services = vec![
+                DeploymentServiceBindingFileEntry {
+                    service_id: "rpc".to_string(),
+                    service_unit_file: rpc_unit_target,
+                    environment_file: rpc_environment_target,
+                },
+                DeploymentServiceBindingFileEntry {
+                    service_id: "transport".to_string(),
+                    service_unit_file: transport_unit_target,
+                    environment_file: transport_environment_target,
+                },
+            ];
+            let mut signing_services = vec![
+                DeploymentServiceBindingFileEntry {
+                    service_id: "rpc".to_string(),
+                    service_unit_file: rpc_unit.clone(),
+                    environment_file: rpc_environment.clone(),
+                },
+                DeploymentServiceBindingFileEntry {
+                    service_id: "transport".to_string(),
+                    service_unit_file: transport_unit.clone(),
+                    environment_file: transport_environment.clone(),
+                },
+            ];
+            if let Some((unit, environment)) = &signer_files {
+                runtime_services.insert(
+                    1,
+                    DeploymentServiceBindingFileEntry {
+                        service_id: "signer".to_string(),
+                        service_unit_file: signer_unit_target,
+                        environment_file: signer_environment_target,
+                    },
+                );
+                signing_services.insert(
+                    1,
+                    DeploymentServiceBindingFileEntry {
+                        service_id: "signer".to_string(),
+                        service_unit_file: unit.clone(),
+                        environment_file: environment.clone(),
+                    },
+                );
+            }
             let runtime_binding = DeploymentValidatorBindingsFile {
                 schema: DEPLOYMENT_VALIDATOR_BINDINGS_SCHEMA.to_string(),
                 validators: vec![DeploymentValidatorBindingFileEntry {
                     validator_id: validator_id.clone(),
-                    services: vec![
-                        DeploymentServiceBindingFileEntry {
-                            service_id: "rpc".to_string(),
-                            service_unit_file: rpc_unit_target,
-                            environment_file: rpc_environment_target,
-                        },
-                        DeploymentServiceBindingFileEntry {
-                            service_id: "transport".to_string(),
-                            service_unit_file: transport_unit_target,
-                            environment_file: transport_environment_target,
-                        },
-                    ],
+                    services: runtime_services,
                 }],
             };
             deployment_stage_write_json(&runtime_bindings, &runtime_binding)?;
             signing_entries.push(DeploymentValidatorBindingFileEntry {
                 validator_id: validator_id.clone(),
-                services: vec![
-                    DeploymentServiceBindingFileEntry {
-                        service_id: "rpc".to_string(),
-                        service_unit_file: rpc_unit.clone(),
-                        environment_file: rpc_environment.clone(),
-                    },
-                    DeploymentServiceBindingFileEntry {
-                        service_id: "transport".to_string(),
-                        service_unit_file: transport_unit.clone(),
-                        environment_file: transport_environment.clone(),
-                    },
-                ],
+                services: signing_services,
             });
             rows.push(DeploymentValidatorUnitsStageRow {
                 validator_id: validator_id.clone(),

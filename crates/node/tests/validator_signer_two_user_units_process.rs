@@ -260,7 +260,7 @@ fn two_user_units_start_the_signer_rpc_and_transport_without_a_data_dir_key() {
             path(&signer_dir),
         ),
         (
-            "/run/postfiat-signer/validator-0.sock".to_string(),
+            "/run/postfiat-signer/validator-0/signer.sock".to_string(),
             path(&signer_dir.join("validator-0.sock")),
         ),
         ("/var/lib/postfiat/validator-0".to_string(), path(&data_dir)),
