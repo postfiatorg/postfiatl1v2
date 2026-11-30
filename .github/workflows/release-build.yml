@@ -3,8 +3,9 @@ name: release-build
 # Builds the artifacts of a public release: the node for both architectures,
 # the unit bundle, the SBOM and the checksums. The release directory is
 # assembled only after the x86_64 node has replayed devnet-2 from its first
-# block and the committed lane export guest identity has been rebuilt and
-# matched. It signs nothing and publishes nothing. The release lead builds the
+# block, has rebuilt and matched the committed lane export guest identity, and
+# has run chains of 11 to 25 validators and six validators with separate
+# signers. It signs nothing and publishes nothing. The release lead builds the
 # manifest from these artifacts and two of the three release signers sign it
 # offline (docs/release-process.md).
 
@@ -76,9 +77,47 @@ jobs:
     name: lane export guest identity
     uses: ./.github/workflows/pft-lane-export-identity.yml
 
+  local-chains:
+    # Before anything is offered: the x86_64 candidate runs real chains on
+    # loopback. It creates chains of 11, 12, 16 and 25 validators and
+    # finalizes three blocks on each, so chain creation above ten validators
+    # (broken until #353) cannot break again unnoticed
+    # (crates/node/tests/large_validator_chains.rs). Then six validators,
+    # each signing through its own signer process from the generated units,
+    # finalize blocks, lose one signer and get it back
+    # (crates/node/tests/validator_signer_six_chain.rs). The tests drive the
+    # candidate binary; only their harness is built here.
+    name: chains of 11 to 25 validators and six with signers (linux-x86_64)
+    needs: node
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.95.0 --profile minimal
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: postfiat-node-linux-x86_64
+          path: candidate
+      - name: Build the test harness
+        run: |
+          cargo test --locked -p postfiat-node --no-run \
+            --test large_validator_chains --test validator_signer_six_chain
+      - name: Chains of 11, 12, 16 and 25 validators finalize blocks
+        run: |
+          chmod +x candidate/postfiat-node-linux-x86_64
+          POSTFIAT_LOCAL_CHAIN_NODE="$PWD/candidate/postfiat-node-linux-x86_64" \
+            cargo test --locked -p postfiat-node --test large_validator_chains \
+            -- --ignored --nocapture
+      - name: Six validators finalize blocks through their own signers
+        run: |
+          POSTFIAT_LOCAL_CHAIN_NODE="$PWD/candidate/postfiat-node-linux-x86_64" \
+            cargo test --locked -p postfiat-node --test validator_signer_six_chain \
+            -- --ignored --nocapture
+
   bundle:
     name: unit bundle, SBOM and checksums
-    needs: [node, replay, lane-export-identity]
+    needs: [node, replay, lane-export-identity, local-chains]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
