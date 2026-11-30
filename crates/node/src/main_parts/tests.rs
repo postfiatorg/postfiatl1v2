@@ -13,6 +13,7 @@ mod pq_rehearsal_inventory;
 mod pq_rehearsal_issue;
 include!("tests/private_action_proof_six_validator_tests.rs");
 include!("tests/private_action_pricing_six_validator_tests.rs");
+include!("tests/quorum_delivery_six_validator_tests.rs");
 
 #[test]
 fn fastpay_recovery_governance_commands_reach_their_cli_handler() {
