@@ -171,6 +171,22 @@ fn copy_dir(source: &Path, destination: &Path) {
     }
 }
 
+/// Base-value rounding of a primary redemption executed in the next block,
+/// from the node's governed `navcoin_vault_safety_v1` activation height.
+fn next_block_redeem_base_rounding(data_dir: &Path) -> postfiat_execution::SettlementRounding {
+    let store = NodeStore::new(data_dir);
+    let activation = store
+        .read_governance()
+        .expect("read governance")
+        .navcoin_vault_safety_v1_activation_height();
+    let next_height = store.read_chain_tip().expect("read chain tip").height + 1;
+    postfiat_execution::SettlementRounding::vault_outflow(
+        postfiat_execution::AssetExecutionCompatibility::strict()
+            .with_navcoin_vault_safety_v1_activation_height(activation),
+        next_height,
+    )
+}
+
 fn rewrite_node_identity(data_dir: &Path, node_id: &str) {
     let store = NodeStore::new(data_dir);
     let mut state = store.read_node_state().expect("read node state");
@@ -3989,8 +4005,18 @@ fn a666_successor_lifecycle_from_network(
         u64::from(policy.issue_multiplier_bps),
         10_000,
     );
+    let private_redeem_base_atoms = postfiat_execution::vault_bridge_settlement_atoms(
+        private_mint_atoms,
+        6,
+        overlay_nav_per_unit,
+        A666_VALUATION_UNIT,
+        PFUSDC_VALUATION_UNIT,
+        6,
+        next_block_redeem_base_rounding(&harness.node(0)),
+    )
+    .expect("derive private A666 redemption base from registered valuation units");
     let private_redeem_atoms = checked_mul_div_floor(
-        private_base_atoms,
+        private_redeem_base_atoms,
         u64::from(policy.redeem_multiplier_bps),
         10_000,
     );
@@ -4308,13 +4334,14 @@ fn a666_successor_lifecycle_from_network(
     // 500_000 atoms. Guarded by AR-09 in
     // crates/execution/src/market_nav_execution_tests.rs.
     let transparent_redeem_atoms = 1_000_000;
-    let transparent_redeem_base = postfiat_execution::required_vault_bridge_settlement_atoms(
+    let transparent_redeem_base = postfiat_execution::vault_bridge_settlement_atoms(
         transparent_redeem_atoms,
         6,
         overlay_nav_per_unit,
         A666_VALUATION_UNIT,
         PFUSDC_VALUATION_UNIT,
         6,
+        next_block_redeem_base_rounding(&harness.node(0)),
     )
     .expect("derive transparent A666 redemption base from registered valuation units");
     let transparent_redeem_output = checked_mul_div_floor(

@@ -878,6 +878,9 @@ pub struct AssetExecutionCompatibility {
     pub fastpay_fee_v1_activation_height: Option<u64>,
     pub nft_scaling_v1_activation_height: Option<u64>,
     pub asset_gate_v1_activation_height: Option<u64>,
+    /// Governance `navcoin_vault_safety_v1_activation_height`. `None` keeps
+    /// the historical rounding and B23 mint rules for replay.
+    pub navcoin_vault_safety_v1_activation_height: Option<u64>,
 }
 
 /// Which external-lane inputs of an [`AssetExecutionCompatibility`] came
@@ -958,6 +961,7 @@ impl AssetExecutionCompatibility {
             fastpay_fee_v1_activation_height: None,
             nft_scaling_v1_activation_height: None,
             asset_gate_v1_activation_height: None,
+            navcoin_vault_safety_v1_activation_height: None,
         }
     }
 
@@ -993,6 +997,7 @@ impl AssetExecutionCompatibility {
             fastpay_fee_v1_activation_height: None,
             nft_scaling_v1_activation_height: None,
             asset_gate_v1_activation_height: None,
+            navcoin_vault_safety_v1_activation_height: None,
         }
     }
 
@@ -1028,6 +1033,7 @@ impl AssetExecutionCompatibility {
             fastpay_fee_v1_activation_height: None,
             nft_scaling_v1_activation_height: None,
             asset_gate_v1_activation_height: None,
+            navcoin_vault_safety_v1_activation_height: None,
         }
     }
 
@@ -1063,6 +1069,7 @@ impl AssetExecutionCompatibility {
             fastpay_fee_v1_activation_height: None,
             nft_scaling_v1_activation_height: None,
             asset_gate_v1_activation_height: None,
+            navcoin_vault_safety_v1_activation_height: None,
         }
     }
 
@@ -1098,6 +1105,7 @@ impl AssetExecutionCompatibility {
             fastpay_fee_v1_activation_height: None,
             nft_scaling_v1_activation_height: None,
             asset_gate_v1_activation_height: None,
+            navcoin_vault_safety_v1_activation_height: None,
         }
     }
 
@@ -1299,6 +1307,24 @@ impl AssetExecutionCompatibility {
 
     pub fn asset_gate_v1_active(&self, block_height: u64) -> bool {
         self.asset_gate_v1_activation_height
+            .is_some_and(|a| a > 0 && block_height >= a)
+    }
+
+    pub const fn with_navcoin_vault_safety_v1_activation_height(
+        mut self,
+        activation_height: Option<u64>,
+    ) -> Self {
+        self.navcoin_vault_safety_v1_activation_height = activation_height;
+        self
+    }
+
+    /// From this height primary redemption and NAV redeem settlement round
+    /// the base value down (toward the vault), backing capacity and the
+    /// alignment reserve minimum round up, and B23 facility minting refuses
+    /// a paused or value-disabled route. Before it, or when unset, the
+    /// historical rules apply so archived blocks replay unchanged.
+    pub fn navcoin_vault_safety_v1_active(&self, block_height: u64) -> bool {
+        self.navcoin_vault_safety_v1_activation_height
             .is_some_and(|a| a > 0 && block_height >= a)
     }
 }
@@ -2621,7 +2647,7 @@ fn apply_asset_operation(
                     "market_ops_finalize transaction kind mismatch".to_string(),
                 ));
             }
-            finalize_market_ops_envelope(ledger, operation, block_height)
+            finalize_market_ops_envelope(ledger, operation, block_height, compatibility)
         }
         AssetTransactionOperation::FxFixRegisterV1(operation) => {
             if transaction.unsigned.transaction_kind != FX_FIX_REGISTER_TRANSACTION_KIND_V1 {
@@ -3119,7 +3145,7 @@ fn apply_asset_operation(
                 apply_nav_mint_vault_bridge_settlement(ledger, &nav_asset, operation, block_height)?;
             }
             apply_prepared_issued_asset_credit(ledger, to_index, recipient_after, required_limit);
-            b23_facility_credit_minted_inventory(ledger, operation)?;
+            b23_facility_credit_minted_inventory(ledger, operation, block_height, compatibility)?;
             Ok(())
         }
         AssetTransactionOperation::NavRedeemAtNav(operation) => {

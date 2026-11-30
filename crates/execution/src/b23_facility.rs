@@ -57,17 +57,22 @@ fn b23_facility_transfer_offer_inventory(
     Ok(())
 }
 
+/// Records an issuer `nav_mint_at_nav` in the opted-in facility route's
+/// inventory. From `navcoin_vault_safety_v1` the mint follows the same rule as
+/// every other route issue path (reserve, subscribe, private issue, export):
+/// it is refused while the route is paused or its live value is disabled.
+/// Before the activation height no route check is made, so archived mints
+/// (pfdep at height 1234, live value off) replay unchanged.
 fn b23_facility_credit_minted_inventory(
     ledger: &mut LedgerState,
     operation: &postfiat_types::NavMintAtNavOperation,
+    block_height: u64,
+    compatibility: AssetExecutionCompatibility,
 ) -> Result<(), (&'static str, String)> {
     if let Some(index) = b23_facility_unique_route_index(ledger, &operation.asset_id)? {
         let route = &mut ledger.pftl_uniswap_routes[index];
-        if route.paused {
-            return Err((
-                "pftl_uniswap_route_paused",
-                "PFTL-Uniswap route is paused".to_string(),
-            ));
+        if compatibility.navcoin_vault_safety_v1_active(block_height) {
+            ensure_pftl_uniswap_route_live(route, false)?;
         }
         route.authorized_valid_supply_atoms = route
             .authorized_valid_supply_atoms

@@ -538,7 +538,7 @@ export default function NavcoinPrimaryMarket({
             supplyStatus: returnedSnapshot.route,
             chainHeight: returnedSnapshot.chain.block_height,
             amountAtoms,
-            minimumSettlementAtoms: freshEvaluation.quote.settlementAtoms,
+            minimumSettlementAtoms: freshEvaluation.quote.minimumSettlementAtoms,
           });
           await runStep(4, operation, `${navSymbol} redemption`);
           updateStep(5, { state: 'running', detail: 'Refreshing finalized balances…' });
@@ -548,7 +548,7 @@ export default function NavcoinPrimaryMarket({
             supplyStatus: fresh.route,
             chainHeight: fresh.chain.block_height,
             amountAtoms,
-            minimumSettlementAtoms: freshEvaluation.quote.settlementAtoms,
+            minimumSettlementAtoms: freshEvaluation.quote.minimumSettlementAtoms,
           });
           setProgress([
             { label: `Redeem ${navSymbol}`, state: 'pending', detail: `Burn ${navSymbol} and receive ${settlementSymbol}` },

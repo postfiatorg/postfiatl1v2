@@ -3386,6 +3386,63 @@ fn nav_subscription_vault_bridge_consumes_counted_receipt_allocation_once() {
         0
     );
 
+    // NAV redeem settlement must pay the claim exactly. A claim of 4,999,999
+    // units at NAV 1.000001 is worth 5,000,003.999999 settlement atoms: the
+    // issuer pays ceil (5,000,004) before navcoin_vault_safety_v1 and floor
+    // (5,000,003) from it.
+    {
+        let mut fractional = ledger.clone();
+        let redemption = &mut fractional.nav_redemptions[0];
+        redemption.amount = 4_999_999;
+        redemption.redemption_claim = postfiat_types::nav_amount_claim_ceil(
+            redemption.amount,
+            redemption.nav_per_unit,
+            redemption.unit_scale,
+        )
+        .expect("recorded claim");
+        let settle_with = |amount: u64| {
+            signed_asset_transaction_with_minimum_fee(
+                &genesis,
+                &fractional,
+                &issuer_key,
+                NAV_REDEEM_SETTLE_TRANSACTION_KIND,
+                14,
+                AssetTransactionOperation::NavRedeemSettle(NavRedeemSettleOperation {
+                    issuer: issuer.clone(),
+                    asset_id: nav_asset_id.clone(),
+                    redemption_id: redemption_id.clone(),
+                    settlement_receipt_hash: "0c".repeat(48),
+                    settlement_asset_id: vault_bridge_asset_id.clone(),
+                    settlement_bucket_id: bucket_id.clone(),
+                    settlement_allocation_id: allocation_id.clone(),
+                    settlement_amount_atoms: amount,
+                }),
+            )
+        };
+        let (ceil_settle, floor_settle) = (settle_with(5_000_004), settle_with(5_000_003));
+        let run = |tx: &SignedAssetTransaction, activation: Option<u64>| {
+            let mut ledger = fractional.clone();
+            execute_asset_transaction_with_compatibility(
+                &genesis,
+                &mut ledger,
+                tx,
+                16,
+                AssetExecutionCompatibility::strict()
+                    .with_navcoin_vault_safety_v1_activation_height(activation),
+            )
+        };
+        for activation in [None, Some(17)] {
+            let receipt = run(&ceil_settle, activation);
+            assert!(receipt.accepted, "{receipt:?}");
+            let receipt = run(&floor_settle, activation);
+            assert_eq!(receipt.code, "nav_vault_bridge_settlement_amount_mismatch");
+        }
+        let receipt = run(&ceil_settle, Some(16));
+        assert_eq!(receipt.code, "nav_vault_bridge_settlement_amount_mismatch");
+        let receipt = run(&floor_settle, Some(16));
+        assert!(receipt.accepted, "{receipt:?}");
+    }
+
     let settle = signed_asset_transaction_with_minimum_fee(
         &genesis,
         &ledger,
@@ -6280,6 +6337,7 @@ operator: operator.clone(),
             &mut wrong_output_ledger,
             &wrong_output,
             26,
+            AssetExecutionCompatibility::strict(),
         )
         .expect_err("noncanonical redemption output must reject");
     assert_eq!(
@@ -6300,6 +6358,7 @@ operator: operator.clone(),
         &mut private_redeem_ledger,
         &private_redeem,
         26,
+        AssetExecutionCompatibility::strict(),
     )
     .expect("private redemption route transition");
     let private_route = private_redeem_ledger
@@ -6322,6 +6381,7 @@ operator: operator.clone(),
         &mut private_redeem_ledger,
         &private_redeem,
         26,
+        AssetExecutionCompatibility::strict(),
     )
     .expect_err("private redemption nonce replay must reject");
     assert_eq!(replay.0, "pftl_uniswap_private_redemption_policy_mismatch");
@@ -6334,6 +6394,100 @@ operator: operator.clone(),
         pftl_uniswap_route_state_hash(private_route_after_replay),
         state_after_private_redeem
     );
+
+    // Private redemption follows navcoin_vault_safety_v1 like the public one:
+    // the exact output it must carry is ceil-based before the activation
+    // height and floor-based from it.
+    {
+        let route = ledger
+            .pftl_uniswap_route(&v2_route_id)
+            .expect("private rounding route")
+            .clone();
+        let native = ledger
+            .nav_asset(&route.native_nav_asset_id)
+            .expect("private rounding NAV")
+            .clone();
+        let native_precision = ledger
+            .asset_definition(&route.native_nav_asset_id)
+            .expect("native definition")
+            .precision;
+        let settlement_precision = ledger
+            .asset_definition(&route.settlement_asset_id)
+            .expect("settlement definition")
+            .precision;
+        let settlement_unit = ledger
+            .nav_asset(&route.settlement_asset_id)
+            .expect("settlement NAV")
+            .valuation_unit
+            .clone();
+        let redeem_bps = primary_policy.redeem_multiplier_bps;
+        let amount = private_redeem.mint_amount_atoms;
+        let base = |nav: u64, rounding| {
+            super::vault_bridge_settlement_atoms(
+                amount,
+                native_precision,
+                nav,
+                &native.valuation_unit,
+                &settlement_unit,
+                settlement_precision,
+                rounding,
+            )
+            .expect("private rounding base")
+        };
+        let output = |base: u64| {
+            (u128::from(base) * u128::from(redeem_bps)
+                / u128::from(postfiat_types::PFTL_UNISWAP_BPS_DENOMINATOR)) as u64
+        };
+        // A NAV close to the fixture's at which ceil and floor give different
+        // outputs, so the exact-output check tells them apart.
+        let nav = (native.nav_per_unit + 1..native.nav_per_unit + 10_000)
+            .find(|nav| {
+                output(base(*nav, super::SettlementRounding::Ceil))
+                    != output(base(*nav, super::SettlementRounding::Floor))
+            })
+            .expect("a NAV with distinct ceil and floor redemption outputs");
+        let ceil_base = base(nav, super::SettlementRounding::Ceil);
+        let floor_base = base(nav, super::SettlementRounding::Floor);
+        let run = |activation: Option<u64>, settlement_value_atoms: u64| {
+            let mut ledger = ledger.clone();
+            ledger
+                .nav_asset_mut(&route.native_nav_asset_id)
+                .expect("private rounding NAV")
+                .nav_per_unit = nav;
+            let mut payload = private_redeem.clone();
+            payload.settlement_value_atoms = settlement_value_atoms;
+            let result = super::apply_asset_orchard_private_primary_redeem_route_transition(
+                &mut ledger,
+                &payload,
+                26,
+                AssetExecutionCompatibility::strict()
+                    .with_navcoin_vault_safety_v1_activation_height(activation),
+            );
+            let reserve = ledger
+                .pftl_uniswap_route(&v2_route_id)
+                .expect("private rounding route after")
+                .settlement_reserve_atoms;
+            (result, route.settlement_reserve_atoms - reserve)
+        };
+        for activation in [None, Some(27)] {
+            let (result, debited) = run(activation, output(ceil_base));
+            result.expect("pre-activation private redemption keeps the ceil output");
+            assert_eq!(debited, ceil_base);
+            let (result, _) = run(activation, output(floor_base));
+            assert_eq!(
+                result.expect_err("floor output before activation").0,
+                "pftl_uniswap_private_redemption_unavailable"
+            );
+        }
+        let (result, _) = run(Some(26), output(ceil_base));
+        assert_eq!(
+            result.expect_err("ceil output after activation").0,
+            "pftl_uniswap_private_redemption_unavailable"
+        );
+        let (result, debited) = run(Some(26), output(floor_base));
+        result.expect("post-activation private redemption takes the floor output");
+        assert_eq!(debited, floor_base);
+    }
 
     let redeem_v2 = signed_asset_transaction_with_minimum_fee(
         &genesis,

@@ -66,6 +66,13 @@ pub const GOVERNANCE_KIND_NFT_SCALING_V1_ACTIVATION_HEIGHT: &str =
     "nft_scaling_v1_activation_height";
 pub const GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT: &str =
     "asset_gate_v1_activation_height";
+/// NAVCoin vault safety gate (one-way, earliest committed height wins): from
+/// this height primary redemption and NAV redeem settlement round the base
+/// value down, backing capacity rounds the required backing up, the alignment
+/// reserve minimum rounds up, and B23 facility minting refuses a paused route
+/// or one whose live value is disabled. Unset keeps the historical rules.
+pub const GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT: &str =
+    "navcoin_vault_safety_v1_activation_height";
 pub const GOVERNANCE_KIND_REPLICATED_STATE_V2_ACTIVATION_HEIGHT: &str =
     "replicated_state_v2_activation_height";
 pub const GOVERNANCE_KIND_BRIDGE_EXIT_ROOT_ACTIVATION_HEIGHT: &str =
@@ -1870,6 +1877,11 @@ impl GovernanceState {
     /// Execution gate for Train A unified `asset_gate(...)` & bridge holds; one-way.
     pub fn asset_gate_v1_activation_height(&self) -> Option<u64> {
         self.earliest_amendment_value(GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT)
+    }
+
+    /// Execution gate for the NAVCoin vault safety rules; one-way.
+    pub fn navcoin_vault_safety_v1_activation_height(&self) -> Option<u64> {
+        self.earliest_amendment_value(GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT)
     }
 
     /// The earliest committed height, as `replicated_state_v2` does: a later

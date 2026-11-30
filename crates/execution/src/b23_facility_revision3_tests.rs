@@ -438,6 +438,7 @@ fn b23_rev3_private_redemption_is_explicitly_disabled() {
         &mut ledger,
         &private_redeem,
         11,
+        AssetExecutionCompatibility::strict(),
     )
     .unwrap_err();
     assert_eq!(error.0, "pftl_uniswap_private_redemption_disabled");
@@ -452,7 +453,8 @@ fn b23_rev3_private_redemption_is_explicitly_disabled() {
         apply_asset_orchard_private_primary_redeem_route_transition(
             &mut ledger,
             &private_redeem,
-            11
+            11,
+            AssetExecutionCompatibility::strict(),
         )
         .unwrap_err()
         .0,
