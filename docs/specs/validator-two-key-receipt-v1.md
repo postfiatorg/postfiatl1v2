@@ -17,7 +17,7 @@ The account/date requested for onboarding are **additional signed context**,
 not new fields silently inserted into the frozen eight-field genesis body.
 This document defines a detached, text-signable envelope around that body.
 It is NOT the two binary signature messages described in the earlier
-[genesis launch specification §3.2](../architecture/l1v2-testnet-genesis-and-launch-spec.md#32-identity-bridge-fork-key--l1v2-key).
+[genesis launch specification §3.2](../architecture/l1v2-testnet-genesis-and-launch-spec.md#32-identity-bridge-fork-key-l1v2-key).
 That shadow-only format and its hashes are not changed or claimed as accepted
 by these commands. A future admission consumer must explicitly select this
 envelope and enforce its admission policy. The checker requires an independently
