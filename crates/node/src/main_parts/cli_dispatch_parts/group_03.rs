@@ -639,6 +639,7 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                         .map(str::parse::<u64>)
                         .transpose()
                         .map_err(|_| "--min-height must be a u64".to_string())?,
+                    import_owned_locks: flag_value(flags, "--import-owned-locks").map(PathBuf::from),
                     key_file,
                     proposal_key_file: flag_value(flags, "--proposal-key-file").map(PathBuf::from),
                     socket: socket.clone(),

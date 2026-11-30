@@ -691,3 +691,338 @@ fn guard_cross_phase_rule_leaves_other_contexts_alone() {
     .unwrap();
     reserve_code(&mut guard, BLOCK_CERTIFICATE_SIGNATURE_CONTEXT, &legacy).unwrap();
 }
+
+pub(super) mod fastpay_rule {
+    use super::*;
+    use postfiat_types as types;
+
+    fn domain_v3() -> types::OwnedCertificateDomain {
+        types::OwnedCertificateDomain {
+            schema: types::OWNED_CERTIFICATE_DOMAIN_SCHEMA_V3.to_string(),
+            chain_id: "guard-test".into(),
+            genesis_hash: "a".repeat(96),
+            protocol_version: 1,
+            registry_id: "r".repeat(96),
+        }
+    }
+
+    pub(super) fn order(input: &str, version: u64, to: &str) -> types::OwnedTransferOrderV3 {
+        let mut order = types::OwnedTransferOrderV3 {
+            domain: domain_v3(),
+            recovery: types::FastPayOrderRecoveryV1 {
+                schema: types::FASTPAY_ORDER_RECOVERY_SCHEMA_V1.to_string(),
+                committee_epoch: 1,
+                lock_id: String::new(),
+                valid_from_height: 2,
+                expires_at_height: 6,
+                recovery_closes_at_height: 10,
+            },
+            inputs: vec![types::OwnedObjectRef {
+                id: input.to_string(),
+                version,
+            }],
+            outputs: vec![types::OwnedOutputSpec {
+                owner_pubkey_hex: to.to_string(),
+                value: 99,
+                asset: "PFT".to_string(),
+            }],
+            fee: 1,
+            nonce: 1,
+            memos: Vec::new(),
+        };
+        order.recovery.lock_id = types::fastpay_transfer_lock_id_v1(&order);
+        order
+    }
+
+    fn vote(guard: &mut SignerGuard, order: &types::OwnedTransferOrderV3) -> Result<(), String> {
+        guard
+            .reserve_fastpay(
+                &public(),
+                postfiat_execution::OWNED_TRANSFER_CONTEXT_V3,
+                &postfiat_execution::owned_transfer_v3_signing_bytes(order),
+                Some(&serde_json::to_string(order).unwrap()),
+            )
+            .map_err(|error| error.to_string())
+    }
+
+    fn ack(lock_id: &str, order_digest: &str, certificate: char) -> types::FastPayApplyAckV1 {
+        types::FastPayApplyAckV1 {
+            schema: types::FASTPAY_APPLY_ACK_SCHEMA_V1.to_string(),
+            domain: domain_v3(),
+            committee_epoch: 1,
+            lock_id: lock_id.to_string(),
+            order_digest: order_digest.to_string(),
+            certificate_digest: certificate.to_string().repeat(96),
+            terminal_state_digest: "d".repeat(96),
+            validator_id: "validator-0".into(),
+            signature_hex: String::new(),
+        }
+    }
+
+    fn sign_ack(guard: &mut SignerGuard, ack: &types::FastPayApplyAckV1) -> Result<(), String> {
+        guard
+            .reserve_fastpay(
+                &public(),
+                postfiat_execution::FASTPAY_APPLY_ACK_CONTEXT_V1,
+                &postfiat_execution::fastpay_apply_ack_signing_bytes_v1(ack).unwrap(),
+                Some(&serde_json::to_string(ack).unwrap()),
+            )
+            .map_err(|error| error.to_string())
+    }
+
+    fn status(
+        lock_id: &str,
+        decision: Option<types::FastPayRecoveryDecisionV1>,
+        observed_height: u64,
+    ) -> types::FastPayFenceStatusV2 {
+        let terminal = decision.is_some();
+        types::FastPayFenceStatusV2 {
+            schema: types::FASTPAY_FENCE_STATUS_SCHEMA_V2.to_string(),
+            chain_id: "guard-test".into(),
+            genesis_hash: "a".repeat(96),
+            protocol_version: 1,
+            committee_epoch: 1,
+            registry_root: "b".repeat(96),
+            lock_id: lock_id.to_string(),
+            decision,
+            operation: terminal.then_some(types::FastPayOperationKindV1::Transfer),
+            fence_digest: terminal.then(|| "d".repeat(96)),
+            anchored_at_or_before_height: terminal.then_some(observed_height),
+            observed_height,
+            validator_id: "validator-0".into(),
+            signature_hex: String::new(),
+        }
+    }
+
+    fn sign_status(
+        guard: &mut SignerGuard,
+        status: &types::FastPayFenceStatusV2,
+    ) -> Result<(), String> {
+        guard
+            .reserve_fastpay(
+                &public(),
+                types::FASTPAY_FENCE_STATUS_CONTEXT_V2,
+                &status.signing_bytes().unwrap(),
+                Some(&serde_json::to_string(status).unwrap()),
+            )
+            .map_err(|error| error.to_string())
+    }
+
+    /// The node's rule, kept by the signer across a restart: one order per
+    /// owned input version. The identical order is answered again.
+    #[test]
+    fn one_order_per_input_version_survives_a_restart() {
+        let d = Directory::new();
+        let mut guard = d.open(true);
+        let first = order("obj-1", 3, "alice");
+        vote(&mut guard, &first).unwrap();
+        vote(&mut guard, &first).unwrap();
+        drop(guard);
+        let mut guard = d.open(false);
+        assert_eq!(guard.fastpay_entries(), 2);
+        vote(&mut guard, &first).unwrap();
+        let error = vote(&mut guard, &order("obj-1", 3, "mallory")).unwrap_err();
+        assert!(error.contains("validator_signer_double_sign"), "{error}");
+        // The next version of the same object is another input.
+        vote(&mut guard, &order("obj-1", 4, "mallory")).unwrap();
+    }
+
+    /// The signed bytes must be the payload's encoding, and a v3 lock id
+    /// must be the order's own.
+    #[test]
+    fn payload_must_encode_the_message_and_carry_its_own_lock_id() {
+        let d = Directory::new();
+        let mut guard = d.open(true);
+        let honest = order("obj-2", 1, "alice");
+        let other = order("obj-2", 1, "mallory");
+        let error = guard
+            .reserve_fastpay(
+                &public(),
+                postfiat_execution::OWNED_TRANSFER_CONTEXT_V3,
+                &postfiat_execution::owned_transfer_v3_signing_bytes(&other),
+                Some(&serde_json::to_string(&honest).unwrap()),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("validator_signer_message_invalid"),
+            "{error}"
+        );
+        let mut forged = other.clone();
+        forged.recovery.lock_id = honest.recovery.lock_id.clone();
+        let error = vote(&mut guard, &forged).unwrap_err();
+        assert!(
+            error.contains("validator_signer_message_invalid"),
+            "{error}"
+        );
+        let error = guard
+            .reserve_fastpay(
+                &public(),
+                postfiat_execution::OWNED_TRANSFER_CONTEXT_V3,
+                &postfiat_execution::owned_transfer_v3_signing_bytes(&honest),
+                None,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("validator_signer_payload_missing"),
+            "{error}"
+        );
+        let mut foreign = order("obj-2", 1, "alice");
+        foreign.domain.chain_id = "another-chain".into();
+        foreign.recovery.lock_id = types::fastpay_transfer_lock_id_v1(&foreign);
+        let error = vote(&mut guard, &foreign).unwrap_err();
+        assert!(error.contains("validator_signer_domain_refused"), "{error}");
+        // None of the refusals recorded anything.
+        assert_eq!(guard.fastpay_entries(), 0);
+        vote(&mut guard, &other).unwrap();
+    }
+
+    /// Owned-lane v2 orders and FastPay v3 orders share the table, as the
+    /// node's lock table does.
+    #[test]
+    fn v2_and_v3_orders_share_one_input_table() {
+        let d = Directory::new();
+        let mut guard = d.open(true);
+        let mut v2_domain = domain_v3();
+        v2_domain.schema = "postfiat-owned-certificate-domain-v2".into();
+        let v2 = types::OwnedTransferOrder {
+            domain: v2_domain,
+            inputs: vec![types::OwnedObjectRef {
+                id: "obj-3".into(),
+                version: 1,
+            }],
+            outputs: vec![types::OwnedOutputSpec {
+                owner_pubkey_hex: "alice".into(),
+                value: 99,
+                asset: "PFT".into(),
+            }],
+            fee: 1,
+            nonce: 1,
+            memos: Vec::new(),
+        };
+        guard
+            .reserve_fastpay(
+                &public(),
+                postfiat_execution::OWNED_TRANSFER_CONTEXT,
+                &postfiat_execution::owned_transfer_signing_bytes(&v2),
+                Some(&serde_json::to_string(&v2).unwrap()),
+            )
+            .unwrap();
+        let error = vote(&mut guard, &order("obj-3", 1, "alice")).unwrap_err();
+        assert!(error.contains("validator_signer_double_sign"), "{error}");
+    }
+
+    /// Acknowledgements and fence statuses: one terminal answer per lock,
+    /// consistent with the order voted for; no vote after a cancellation;
+    /// no "not terminal" at or above a height signed terminal.
+    #[test]
+    fn terminal_answers_stay_consistent_per_lock() {
+        let d = Directory::new();
+        let mut guard = d.open(true);
+        let voted = order("obj-4", 1, "alice");
+        let lock = voted.recovery.lock_id.clone();
+        let digest = postfiat_execution::fastpay_transfer_order_digest_v3(&voted);
+        vote(&mut guard, &voted).unwrap();
+        sign_status(&mut guard, &status(&lock, None, 3)).unwrap();
+        let error = sign_ack(&mut guard, &ack(&lock, &"9".repeat(96), 'c')).unwrap_err();
+        assert!(error.contains("validator_signer_double_sign"), "{error}");
+        sign_ack(&mut guard, &ack(&lock, &digest, 'c')).unwrap();
+        sign_ack(&mut guard, &ack(&lock, &digest, 'c')).unwrap();
+        let error = sign_ack(&mut guard, &ack(&lock, &digest, 'e')).unwrap_err();
+        assert!(error.contains("validator_signer_double_sign"), "{error}");
+        let confirmed = types::FastPayRecoveryDecisionV1::Confirmed {
+            order_digest: digest.clone(),
+            certificate_digest: "c".repeat(96),
+        };
+        sign_status(&mut guard, &status(&lock, Some(confirmed.clone()), 5)).unwrap();
+        sign_status(&mut guard, &status(&lock, Some(confirmed), 9)).unwrap();
+        drop(guard);
+        let mut guard = d.open(false);
+        sign_status(&mut guard, &status(&lock, None, 4)).unwrap();
+        let error = sign_status(&mut guard, &status(&lock, None, 5)).unwrap_err();
+        assert!(error.contains("validator_signer_double_sign"), "{error}");
+        let error = sign_status(
+            &mut guard,
+            &status(&lock, Some(types::FastPayRecoveryDecisionV1::Cancelled), 9),
+        )
+        .unwrap_err();
+        assert!(error.contains("validator_signer_double_sign"), "{error}");
+
+        let cancelled = order("obj-5", 1, "alice");
+        sign_status(
+            &mut guard,
+            &status(
+                &cancelled.recovery.lock_id,
+                Some(types::FastPayRecoveryDecisionV1::Cancelled),
+                7,
+            ),
+        )
+        .unwrap();
+        let error = vote(&mut guard, &cancelled).unwrap_err();
+        assert!(error.contains("validator_signer_double_sign"), "{error}");
+    }
+
+    /// A torn final line was never followed by a signature and is cut off;
+    /// any other damaged line refuses to open.
+    #[test]
+    fn fastpay_record_cuts_a_torn_tail_and_refuses_tampering() {
+        let d = Directory::new();
+        let mut guard = d.open(true);
+        let first = order("obj-6", 1, "alice");
+        vote(&mut guard, &first).unwrap();
+        drop(guard);
+        let wal = d.state().join("fastpay.wal");
+        let mut bytes = std::fs::read(&wal).unwrap();
+        bytes.extend_from_slice(b"{\"schema\":\"torn");
+        std::fs::write(&wal, &bytes).unwrap();
+        let mut guard = d.open(false);
+        let error = vote(&mut guard, &order("obj-6", 1, "mallory")).unwrap_err();
+        assert!(error.contains("validator_signer_double_sign"), "{error}");
+        drop(guard);
+        let text = std::fs::read_to_string(&wal).unwrap();
+        assert!(text.ends_with('\n'));
+        std::fs::write(&wal, text.replace("obj-6", "obj-7")).unwrap();
+        let error = SignerGuard::open(&d.state(), false, vec!["test-key".into()], None, None)
+            .err()
+            .expect("tampered record")
+            .to_string();
+        assert!(error.contains("validator_signer_state_invalid"), "{error}");
+    }
+}
+
+/// A key that voted on FastPay before it moved: the node's lock table is
+/// imported at initialization, and a conflicting order is refused at once.
+#[test]
+fn imported_owned_locks_refuse_a_conflicting_order_after_the_move() {
+    let d = Directory::new();
+    let mut guard = d.open(true);
+    let voted = fastpay_rule::order("obj-9", 2, "alice");
+    let mut locks = serde_json::Map::new();
+    locks.insert(
+        format!("obj-9:2:{}", voted.domain.registry_id),
+        serde_json::Value::String(voted.recovery.lock_id.clone()),
+    );
+    assert_eq!(guard.import_owned_locks(&[public()], &locks).unwrap(), 1);
+    drop(guard);
+    let mut guard = d.open(false);
+    let conflict = fastpay_rule::order("obj-9", 2, "mallory");
+    let error = guard
+        .reserve_fastpay(
+            &public(),
+            postfiat_execution::OWNED_TRANSFER_CONTEXT_V3,
+            &postfiat_execution::owned_transfer_v3_signing_bytes(&conflict),
+            Some(&serde_json::to_string(&conflict).unwrap()),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("validator_signer_double_sign"), "{error}");
+    guard
+        .reserve_fastpay(
+            &public(),
+            postfiat_execution::OWNED_TRANSFER_CONTEXT_V3,
+            &postfiat_execution::owned_transfer_v3_signing_bytes(&voted),
+            Some(&serde_json::to_string(&voted).unwrap()),
+        )
+        .unwrap();
+}

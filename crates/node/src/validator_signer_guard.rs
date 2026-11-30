@@ -99,7 +99,12 @@ pub(super) struct SignerGuard {
     _lock: File,
     state: State,
     poisoned: bool,
+    /// FastPay and owned-lane record (`fastpay.rs`), opened under the lock.
+    fastpay: Option<fastpay::FastPayLedger>,
 }
+
+mod fastpay;
+pub(crate) use fastpay::is_fastpay_context;
 
 fn owned_private(metadata: &std::fs::Metadata, directory: bool) -> io::Result<()> {
     // SAFETY: geteuid has no preconditions.
@@ -220,6 +225,7 @@ impl SignerGuard {
             _lock: lock,
             state,
             poisoned: false,
+            fastpay: None,
         };
         if initialize {
             guard.persist(&guard.state)?;
@@ -264,7 +270,19 @@ impl SignerGuard {
             }
             guard.state = sealed.state;
         }
+        guard.fastpay = Some(fastpay::FastPayLedger::open(&guard.directory)?);
         Ok(guard)
+    }
+
+    /// The highest consensus height this key has signed at. A height far
+    /// above the chain's tip means a caller pushed the floor out of reach.
+    pub(super) fn highest_signed_height(&self) -> Option<u64> {
+        self.state.families.values().map(|mark| mark.height).max()
+    }
+
+    /// Entries in the FastPay record (`describe` and tests).
+    pub(super) fn fastpay_entries(&self) -> usize {
+        self.fastpay.as_ref().map_or(0, fastpay::FastPayLedger::len)
     }
 
     fn persist(&self, state: &State) -> io::Result<()> {
