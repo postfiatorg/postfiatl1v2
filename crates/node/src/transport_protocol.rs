@@ -1717,6 +1717,15 @@ pub(super) fn certified_delivery_response(
         let target_peer = topology
             .peer(target)
             .ok_or("unknown certified delivery peer")?;
+        // This lookup is plaintext RPC, for peers on releases before the
+        // link. With the link required no such peer can be on the network,
+        // so it is never made.
+        if transport_link_mode(topology)? == postfiat_network::link::LinkMode::Required {
+            return Err(
+                "legacy duplicate block lookup is plaintext RPC and is not used with the validator link required"
+                    .into(),
+            );
+        }
         let address = socket_address(&target_peer.host, target_peer.rpc_port);
         let mut stream =
             connect_transport_stream(&address, 30_000, "legacy duplicate block lookup")?;

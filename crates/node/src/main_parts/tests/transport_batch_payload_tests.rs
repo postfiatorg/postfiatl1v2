@@ -6433,7 +6433,8 @@ mod transport_batch_payload_tests {
         let server_topology = link_topology(&fleet, "server", "required", None);
         let client_topology =
             link_topology(&fleet, "client", "required", Some((&peer_id, proxy_port)));
-        let server = serve_validator_with_topology(&fleet, peer_index, server_topology, 2, "link");
+        // Health, votes and the batch all go over one pooled link session.
+        let server = serve_validator_with_topology(&fleet, peer_index, server_topology, 1, "link");
 
         let report = run_link_round(&fleet, proposer_index, &client_topology, "link-round");
         let service = join_validator_service(server);
@@ -6441,12 +6442,13 @@ mod transport_batch_payload_tests {
 
         assert_link_round_certified(&fleet, &report);
         assert!(service.rejected.is_empty(), "{:?}", service.rejected);
-        assert_eq!(service.connection_count, 2);
+        assert_eq!(service.connection_count, 1);
         assert_eq!(service.accepted_health_count, 1);
         assert_eq!(service.accepted_batch_count, 1);
         let link = service.link.expect("link listener stats");
         assert_eq!(link.mode, "required");
-        assert_eq!(link.link_sessions, 2);
+        assert_eq!(link.link_sessions, 1);
+        assert_eq!(link.signatures_made, 1);
         assert_eq!(link.plaintext_sessions, 0);
         assert_eq!(link.refused_at_handshake, 0);
         // Everything the two validators said went through the proxy, and
@@ -6487,8 +6489,8 @@ mod transport_batch_payload_tests {
         }
     }
 
-    /// One flooding connection from 127.0.0.66, a loopback address that is
-    /// not in the topology, so it is a stranger to the listener.
+    /// One flooding connection from 127.0.0.66: a stranger in the same /24
+    /// as the validators (127.0.0.1), the hardest case for admission.
     #[cfg(target_os = "linux")]
     fn stranger_connect(target: u16) -> io::Result<TcpStream> {
         let socket =
@@ -6517,6 +6519,12 @@ mod transport_batch_payload_tests {
         let topology_file = link_topology(&fleet, "required", "required", None);
         let topology = read_topology_file(&topology_file).expect("topology");
         let server = serve_validator_with_topology(&fleet, peer_index, topology_file.clone(), 2, "flood");
+        // The proposer has talked to this validator before (as validators
+        // do all the time), so its address is in the listener's trusted lane.
+        assert_eq!(
+            link_peer_health(&fleet.data_dirs[proposer_index], &topology_file).expect("first health"),
+            (1, 1)
+        );
 
         let peer_key = fleet
             .key_file
@@ -6572,7 +6580,7 @@ mod transport_batch_payload_tests {
                                     peer_keys: &peer_keys,
                                     limits: LinkSessionLimits::default(),
                                     handshake_timeout: Duration::from_secs(2),
-                                    max_clock_skew: pflink::DEFAULT_MAX_CLOCK_SKEW,
+                                    random: &pflink::SYSTEM_RANDOM,
                                 };
                                 assert!(pflink::initiate(stream, &config, &peer_id).is_err());
                             }
@@ -6598,9 +6606,10 @@ mod transport_batch_payload_tests {
         assert_eq!(service.connection_count, 2);
         let link = service.link.expect("link listener stats");
         assert_eq!(link.link_sessions, 2);
+        assert_eq!(link.signatures_made, 2, "the listener signed for a stranger");
         assert!(attempts > 100, "flood made only {attempts} connections");
         assert!(
-            link.refused_at_admission + link.refused_at_handshake > 100,
+            link.evicted_preauth + link.refused_at_handshake > 100,
             "{link:?}"
         );
         // Two honest handshakes, plus the stranger source's failure budget
@@ -6629,8 +6638,20 @@ mod transport_batch_payload_tests {
         let proposer_dir = fleet.data_dirs[proposer_index].clone();
         let topology = |mode: &str| link_topology(&fleet, mode, mode, None);
 
-        // A mixed listener: one plaintext dialer and two link dialers, then a
-        // full round from a mixed dialer.
+        // 1. A listener with the link off (as every earlier release): a
+        //    mixed dialer that has never spoken the link with it is answered
+        //    in plaintext and falls back.
+        let server = serve_validator_with_topology(&fleet, peer_index, topology("off"), 2, "off");
+        assert_eq!(link_peer_health(&proposer_dir, &topology("mixed")).expect("fallback"), (1, 1));
+        let service = join_validator_service(server);
+        assert!(service.link.is_none());
+        assert_eq!(service.accepted_health_count, 1);
+        assert_eq!(service.rejected.len(), 1, "the link hello, answered in plaintext");
+
+        // 2. A mixed listener: a plaintext dialer, two link dialers, a full
+        //    round from a mixed dialer (one pooled session); then plaintext
+        //    again from the same validator is refused, because it has spoken
+        //    the link.
         let server = serve_validator_with_topology(&fleet, peer_index, topology("mixed"), 5, "mixed");
         for mode in ["off", "mixed", "required"] {
             assert_eq!(
@@ -6641,23 +6662,27 @@ mod transport_batch_payload_tests {
         }
         let report = run_link_round(&fleet, proposer_index, &topology("mixed"), "link-mixed");
         assert_link_round_certified(&fleet, &report);
+        assert!(link_peer_health(&proposer_dir, &topology("off")).is_err());
         let service = join_validator_service(server);
-        assert!(service.rejected.is_empty(), "{:?}", service.rejected);
         let link = service.link.expect("link listener stats");
         assert_eq!(link.mode, "mixed");
-        assert_eq!(link.plaintext_sessions, 1);
-        assert_eq!(link.link_sessions, 4);
+        assert_eq!(link.plaintext_sessions, 2);
+        assert_eq!(link.link_sessions, 3);
+        assert_eq!(service.rejected.len(), 1, "{:?}", service.rejected);
+        assert!(
+            service.rejected[0].error.contains("has spoken the validator link"),
+            "{:?}",
+            service.rejected
+        );
 
-        // A listener with the link off (as every earlier release): a mixed
-        // dialer is answered in plaintext and falls back.
-        let server = serve_validator_with_topology(&fleet, peer_index, topology("off"), 2, "off");
-        assert_eq!(link_peer_health(&proposer_dir, &topology("mixed")).expect("fallback"), (1, 1));
-        let service = join_validator_service(server);
-        assert!(service.link.is_none());
-        assert_eq!(service.accepted_health_count, 1);
-        assert_eq!(service.rejected.len(), 1, "the link hello, answered in plaintext");
+        // 3. The off listener again: the mixed dialer has now spoken the link
+        //    with this validator and does not fall back (no downgrade).
+        let server = serve_validator_with_topology(&fleet, peer_index, topology("off"), 1, "off-again");
+        let downgraded = link_peer_health(&proposer_dir, &topology("mixed"));
+        assert!(downgraded.is_err(), "{downgraded:?}");
+        join_validator_service(server);
 
-        // A required listener refuses a plaintext dialer and serves a link one.
+        // 4. A required listener refuses a plaintext dialer and serves a link one.
         let server =
             serve_validator_with_topology(&fleet, peer_index, topology("required"), 1, "required");
         let refused = link_peer_health(&proposer_dir, &topology("off"));
@@ -6674,13 +6699,89 @@ mod transport_batch_payload_tests {
     }
 
     #[test]
+    fn a_link_session_cannot_carry_another_validators_envelope() {
+        // validator A authenticates the session; the envelope inside is a
+        // correctly signed health request from validator B. The listener
+        // refuses it: the sender must be the session's peer.
+        let _guard = CONSENSUS_V2_TRANSPORT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        prewarm_shielded_verifier_cache("link sender test").expect("prewarm");
+        let fleet = consensus_v2_transport_fleet("link-sender", 3, None);
+        let topology_file = link_topology(&fleet, "required", "required", None);
+        let topology = read_topology_file(&topology_file).expect("topology");
+        let server = serve_validator_with_topology(&fleet, 2, topology_file.clone(), 1, "sender");
+        let (a_dir, b_dir) = (fleet.data_dirs[0].clone(), fleet.data_dirs[1].clone());
+        let nonce = "ab".repeat(32);
+        let payload = transport_health_request_payload(&topology.topology_id, &nonce).unwrap();
+        let frame = frame_message(
+            &network_domain_from_topology(&topology),
+            "validator-1".to_string(),
+            Some("validator-2".to_string()),
+            TRANSPORT_HEALTH_REQUEST_TOPIC,
+            &payload,
+        )
+        .unwrap();
+        let auth = sign_transport_envelope_auth(&b_dir, &topology, "validator-1", &frame).unwrap();
+        let request = TransportHealthRequestEnvelope {
+            schema: TRANSPORT_HEALTH_REQUEST_SCHEMA.to_string(),
+            topology_id: topology.topology_id.clone(),
+            frame,
+            auth,
+            nonce,
+        };
+        let peer = topology.peer("validator-2").unwrap();
+        let mut conn = connect_transport_conn(
+            &TransportDial {
+                data_dir: &a_dir,
+                topology: &topology,
+                local_node_id: "validator-0",
+                peer_node_id: "validator-2",
+            },
+            &socket_address(&peer.host, peer.p2p_port),
+            15_000,
+            "sender test dial",
+        )
+        .expect("validator-0 opens a link session");
+        assert_eq!(conn.link_peer(), Some("validator-2"));
+        write_json_line(&mut conn, &request).unwrap();
+        let reply = conn.transport_read_line("sender test reply").unwrap();
+        assert!(reply.contains("is not the authenticated link peer"), "{reply}");
+        conn.close();
+        let service = join_validator_service(server);
+        assert_eq!(service.accepted_health_count, 0);
+        assert_eq!(service.rejected.len(), 1);
+        std::fs::remove_dir_all(&fleet.root).expect("cleanup link sender fleet");
+    }
+
+    #[test]
+    fn one_validator_cannot_take_every_request_slot() {
+        let global = Arc::new((Mutex::new(16usize), Condvar::new()));
+        let gate = LinkRequestGate::new(Arc::clone(&global));
+        let stopping = std::sync::atomic::AtomicBool::new(false);
+        let held = (0..TRANSPORT_LINK_MAX_IN_FLIGHT_PER_PEER)
+            .map(|_| gate.enter("validator-0", &stopping).unwrap().unwrap())
+            .collect::<Vec<_>>();
+        // A fifth request from the same validator waits (here: until the
+        // service stops); another validator is served at once.
+        stopping.store(true, std::sync::atomic::Ordering::Release);
+        assert!(gate.enter("validator-0", &stopping).unwrap().is_none());
+        stopping.store(false, std::sync::atomic::Ordering::Release);
+        let other = gate.enter("validator-1", &stopping).unwrap();
+        assert!(other.is_some());
+        assert_eq!(*global.0.lock().unwrap(), 16 - TRANSPORT_LINK_MAX_IN_FLIGHT_PER_PEER - 1);
+        drop((held, other));
+        assert_eq!(*global.0.lock().unwrap(), 16);
+    }
+
+    #[test]
     fn only_a_required_link_may_bind_a_public_or_wildcard_address() {
         use postfiat_network::link::LinkMode;
         for host in ["0.0.0.0", "203.0.113.5", "::"] {
             assert!(validate_transport_bind_host_for_link(host, LinkMode::Required).is_ok());
             for mode in [LinkMode::Off, LinkMode::Mixed] {
                 let error = validate_transport_bind_host_for_link(host, mode).unwrap_err();
-                assert!(error.contains("link encryption `required`"), "{error}");
+                assert!(error.contains("`link_encryption` to be `required`"), "{error}");
             }
         }
         for mode in [LinkMode::Off, LinkMode::Mixed, LinkMode::Required] {
