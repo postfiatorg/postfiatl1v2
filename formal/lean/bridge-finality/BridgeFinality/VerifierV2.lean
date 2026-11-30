@@ -1,10 +1,24 @@
 /-
-  Part A: Formal Verification of PFTLReceiptFinalityVerifierV2.sol
-  (and Counterexample for PFTLReceiptFinalityVerifierV1.sol Defect P0-01)
+  Part A: a hand-written Lean 4 model of the receipt finality verifier.
 
-  Matches:
-  - crates/ethereum-contracts/src/PFTLReceiptFinalityVerifierV2.sol (lines 1-403)
-  - crates/ethereum-contracts/src/PFTLReceiptFinalityVerifierV1.sol (lines 1-356)
+  This is NOT a verification of the Solidity code. The model below was written by
+  hand from these files at commit cade001b. Nothing links it mechanically to them,
+  so a change to the contract does not change or break this file.
+  - crates/ethereum-contracts/src/PFTLReceiptFinalityVerifierV2.sol
+  - crates/ethereum-contracts/src/PFTLReceiptFinalityVerifierV1.sol (V1 P0-01 example only)
+
+  Checks in the V2 contract that this model leaves out:
+  - `block.chainid` (constructor and `_requireReceiptBindings`);
+  - `controller.code.length != 0`;
+  - `wrappedToken.codehash == wrappedTokenRuntimeCodeHash` (constructor and per receipt);
+  - ten of the eleven non-zero checks in the second block of `_requireReceiptBindings`
+    (only `committeeRootCommitment` is modelled; the fields themselves are absent);
+  - `_requireBounds` (proof and public-value size limits);
+  - the canonical ABI encoding check (`NonCanonicalPublicValues`);
+  - the SP1 verifier call itself: `proofOk` is an arbitrary predicate, and every
+    theorem that needs it assumes `ProofSound` (the SP1 guest is sound).
+  Heights and amounts are unbounded `Nat`, not `uint64`/`uint256`.
+  See formal/lean/bridge-finality/README.md for the full limits.
 -/
 
 namespace BridgeFinality.VerifierV2
@@ -21,9 +35,9 @@ def TRUST_CLASS_TRUSTLESS_FINALITY : Bytes32 := 1001
 /-- Constant receipt code matching `ACCEPTED_EXPORT_RECEIPT_CODE`. -/
 def ACCEPTED_EXPORT_RECEIPT_CODE : Bytes32 := 2001
 
-/-! ## Section 1: V1 Model & Formal Proof of Defect P0-01 -/
+/-! ## Section 1: V1 Model and a Worked Example of Defect P0-01 -/
 
-/-- Minimal V1 state mirroring `PFTLReceiptFinalityVerifierV1.sol:125-129`. -/
+/-- Minimal V1 state (storage of `PFTLReceiptFinalityVerifierV1`, commit cade001b). -/
 structure VerifierV1State where
   initialCheckpointCommitment : Bytes32
   initialFinalizedHeight : Nat
@@ -33,7 +47,7 @@ structure VerifierV1State where
   consumedProofNullifier : Bytes32 → Bool
   acceptedReceiptCommitment : Bytes32 → Bool
 
-/-- V1 receipt public values mirroring `PFTLReceiptFinalityVerifierV1.sol:32-68`. -/
+/-- Subset of V1 `ReceiptPublicValues` (commit cade001b). -/
 structure V1ReceiptPublicValues where
   proofProgramVersion : Nat
   committeeRootCommitment : Bytes32
@@ -63,7 +77,7 @@ def VerifierV1State.init (initCheckpoint : Bytes32) (initHeight : Nat) : Verifie
   acceptedReceiptCommitment := fun _ => false
 
 /--
-  V1 `_recordCheckpoint` (`PFTLReceiptFinalityVerifierV1.sol:320-328`):
+  V1 `_recordCheckpoint` (commit cade001b):
   UNCONDITIONALLY marks `acceptedCheckpointCommitment[resulting] = true` even when
   `finalizedHeight <= latestFinalizedHeight`!
 -/
@@ -79,10 +93,10 @@ def v1RecordCheckpoint (s : VerifierV1State) (resulting : Bytes32) (finalizedHei
     { s with acceptedCheckpointCommitment := accepted' }
 
 /--
-  V1 `verifyAndAccept` (`PFTLReceiptFinalityVerifierV1.sol:174-215, 282-318`):
-  - Only checks `committeeRootCommitment != 0` (:303), with NO ancestry anchor check!
-  - Only checks `acceptedCheckpointCommitment[prior]` (:182), not tip equality.
-  - Calls `_recordCheckpoint` unconditionally (:202).
+  V1 `verifyAndAccept` and `_requireReceiptBindings` (commit cade001b):
+  - Only checks `committeeRootCommitment != 0`, with no ancestry anchor check.
+  - Only checks `acceptedCheckpointCommitment[prior]`, not tip equality.
+  - Calls `_recordCheckpoint` unconditionally.
 -/
 def v1VerifyAndAccept
     (v1GuestAccepts : V1ReceiptPublicValues → Bool)
@@ -108,9 +122,9 @@ def v1VerifyAndAccept
 /--
   **Theorem (V1 P0-01 Exploit Counterexample):**
   In V1, because the guest takes `committeeRootCommitment` from prover input with no
-  ancestry check (`V1.sol:303`) and `_recordCheckpoint` unconditionally inserts
+  ancestry check (V1 `_requireReceiptBindings`) and `_recordCheckpoint` unconditionally inserts
   `resultingCheckpointCommitment` even when `finalizedHeight <= latestFinalizedHeight`
-  (`V1.sol:322`), an adversary with a fabricated committee root (`forgedCommittee ≠ legitCommittee`)
+  (V1 `_recordCheckpoint`), an adversary with a fabricated committee root (`forgedCommittee ≠ legitCommittee`)
   and a forged checkpoint strictly below the tip (`forgedHeight < initHeight`) can:
   1. Get a forged receipt accepted and poison `acceptedCheckpointCommitment[forgedCheckpoint] = true`
      without advancing `latestFinalizedHeight`;
@@ -184,9 +198,9 @@ theorem v1_p0_01_forge_checkpoint_and_accept_unauthenticated_committee
   · simp [s2, s1, s0, VerifierV1State.init, v1RecordCheckpoint, hlt]
 
 
-/-! ## Section 2: Exact Lean 4 Model of PFTLReceiptFinalityVerifierV2.sol -/
+/-! ## Section 2: Hand-Written Model of PFTLReceiptFinalityVerifierV2.sol (partial; see header) -/
 
-/-- Immutable deployment configuration (`PFTLReceiptFinalityVerifierV2.sol:34-52, 154-170`). -/
+/-- Immutable deployment configuration (V2 `Config` and immutables; no `sp1Verifier`, no size bounds). -/
 structure VerifierV2Config where
   programVKey : Bytes32
   pftlChainIdHash : Bytes32
@@ -203,7 +217,7 @@ structure VerifierV2Config where
   ancestryAnchorHeight : Nat
   deriving Repr, DecidableEq
 
-/-- Constructor validity predicate (`PFTLReceiptFinalityVerifierV2.sol:182-199`). -/
+/-- Constructor non-zero checks (V2 `constructor`; the `block.chainid` and codehash checks are omitted). -/
 def VerifierV2Config.valid (cfg : VerifierV2Config) : Prop :=
   cfg.programVKey ≠ 0 ∧
   cfg.pftlChainIdHash ≠ 0 ∧
@@ -219,7 +233,7 @@ def VerifierV2Config.valid (cfg : VerifierV2Config) : Prop :=
   cfg.ancestryAnchorCommitment ≠ 0 ∧
   cfg.ancestryAnchorHeight > 0
 
-/-- Receipt public values (`PFTLReceiptFinalityVerifierV2.sol:58-105`). -/
+/-- Subset of V2 `ReceiptPublicValues` (eleven commitment fields and `routeEpoch`/`policyHashCommitment` omitted). -/
 structure ReceiptPublicValues where
   proofProgramVersion : Nat
   pftlChainIdHash : Bytes32
@@ -251,7 +265,7 @@ structure ReceiptPublicValues where
   proofNullifier : Bytes32
   deriving Repr, DecidableEq
 
-/-- Checkpoint public values (`PFTLReceiptFinalityVerifierV2.sol:107-120`). -/
+/-- V2 `CheckpointPublicValues`. -/
 structure CheckpointPublicValues where
   proofProgramVersion : Nat
   pftlChainIdHash : Bytes32
@@ -267,7 +281,7 @@ structure CheckpointPublicValues where
   proofNullifier : Bytes32
   deriving Repr, DecidableEq
 
-/-- Errors matching `PFTLReceiptFinalityVerifierV2.sol:122-135`. -/
+/-- Subset of the V2 custom errors. -/
 inductive V2Error where
   | zeroValue
   | wrongBinding
@@ -281,7 +295,7 @@ inductive V2Error where
   | invalidProof
   deriving Repr, DecidableEq
 
-/-- Mutable state of `PFTLReceiptFinalityVerifierV2` (`sol:169-180`) plus ghost log/counter. -/
+/-- Mutable V2 storage plus a model-only ghost log `acceptedReceipts` (the contract has no such log). -/
 structure VerifierV2State where
   ancestryAnchorCommitment : Bytes32
   ancestryAnchorHeight : Nat
@@ -290,12 +304,10 @@ structure VerifierV2State where
   canonicalCheckpointHeight : Bytes32 → Nat
   consumedProofNullifier : Bytes32 → Bool
   consumedReceiptIdentifier : Bytes32 → Bool
-  /-- Ghost counter tracking exact number of accepted receipts. -/
-  consumedReceiptCount : Nat
   /-- Ghost log of all accepted receipts (newest first). -/
   acceptedReceipts : List ReceiptPublicValues
 
-/-- Initial post-constructor state (`PFTLReceiptFinalityVerifierV2.sol:215-221`). -/
+/-- State right after the V2 `constructor`. -/
 def VerifierV2State.init (cfg : VerifierV2Config) : VerifierV2State where
   ancestryAnchorCommitment := cfg.ancestryAnchorCommitment
   ancestryAnchorHeight := cfg.ancestryAnchorHeight
@@ -305,10 +317,9 @@ def VerifierV2State.init (cfg : VerifierV2Config) : VerifierV2State where
     if c == cfg.ancestryAnchorCommitment then cfg.ancestryAnchorHeight else 0
   consumedProofNullifier := fun _ => false
   consumedReceiptIdentifier := fun _ => false
-  consumedReceiptCount := 0
   acceptedReceipts := []
 
-/-- `_requireAncestry` (`PFTLReceiptFinalityVerifierV2.sol:327-341`). -/
+/-- V2 `_requireAncestry`. -/
 def requireAncestry
     (anchor root segment provenCommittee suppliedCommittee : Bytes32) : Except V2Error Unit :=
   if root != anchor then .error .wrongAncestryRoot
@@ -317,7 +328,7 @@ def requireAncestry
   else if suppliedCommittee != provenCommittee then .error .committeeRootNotProven
   else .ok ()
 
-/-- `_advanceTipIfStrictlyGreater` (`PFTLReceiptFinalityVerifierV2.sol:346-355`). -/
+/-- V2 `_advanceTipIfStrictlyGreater`. -/
 def advanceTipIfStrictlyGreater
     (s : VerifierV2State) (resulting : Bytes32) (finalizedHeight : Nat) :
     Except V2Error VerifierV2State :=
@@ -331,7 +342,7 @@ def advanceTipIfStrictlyGreater
       canonicalCheckpointHeight := fun c =>
         if c == resulting then finalizedHeight else s.canonicalCheckpointHeight c }
 
-/-- `_requireReceiptBindings` (`PFTLReceiptFinalityVerifierV2.sol:357-393`). -/
+/-- V2 `_requireReceiptBindings`, first block only, plus the `committeeRootCommitment` non-zero check. -/
 def requireReceiptBindings (cfg : VerifierV2Config) (pv : ReceiptPublicValues) :
     Except V2Error Unit :=
   if pv.proofProgramVersion != 2 ||
@@ -361,7 +372,7 @@ def requireReceiptBindings (cfg : VerifierV2Config) (pv : ReceiptPublicValues) :
   else
     .ok ()
 
-/-- `verifyAndAccept` (`PFTLReceiptFinalityVerifierV2.sol:229-277`). -/
+/-- V2 `verifyAndAccept`, without `_requireBounds`, the encoding check and the real SP1 call. -/
 def v2VerifyAndAccept
     (cfg : VerifierV2Config)
     (proofOk : ReceiptPublicValues → Bool)
@@ -388,11 +399,10 @@ def v2VerifyAndAccept
             if n == pv.proofNullifier then true else s.consumedProofNullifier n
           consumedReceiptIdentifier := fun r =>
             if r == pv.receiptIdentifier then true else s.consumedReceiptIdentifier r
-          consumedReceiptCount := s.consumedReceiptCount + 1
           acceptedReceipts := pv :: s.acceptedReceipts }
         advanceTipIfStrictlyGreater s1 pv.resultingCheckpointCommitment pv.finalizedHeight
 
-/-- `advanceCheckpoint` (`PFTLReceiptFinalityVerifierV2.sol:280-318`). -/
+/-- V2 `advanceCheckpoint`, without `_requireBounds`, the encoding check and the real SP1 call. -/
 def v2AdvanceCheckpoint
     (cfg : VerifierV2Config)
     (proofOk : CheckpointPublicValues → Bool)
@@ -425,11 +435,15 @@ def v2AdvanceCheckpoint
         advanceTipIfStrictlyGreater s1 pv.resultingCheckpointCommitment pv.finalizedHeight
 
 
-/-! ## Section 3: Abstract Proof Soundness & Trace Semantics (NO Custom Axioms!) -/
+/-! ## Section 3: Assumed Proof Soundness & Trace Semantics -/
 
 /--
-  Abstract cryptographic soundness hypothesis for the SP1 V2 guest program.
-  Passed explicitly as a theorem hypothesis — zero custom `axiom`s!
+  ASSUMPTION, not a result: the SP1 V2 guest is sound. Every theorem that takes
+  `ProofSound` as a hypothesis holds only if the guest really guarantees this.
+  The package does not check the guest. `ValidAncestrySegment` and
+  `ValidCheckpointSucc` are left abstract; in particular `ValidAncestrySegment`
+  does not relate the committee to the checkpoint height, so a stale-committee
+  attack cannot even be stated in this model.
 -/
 structure ProofSound
     (proofReceiptOk : ReceiptPublicValues → Bool)
@@ -562,7 +576,6 @@ theorem v2VerifyAndAccept_elim
           if n == pv.proofNullifier then true else s.consumedProofNullifier n
         consumedReceiptIdentifier := fun r =>
           if r == pv.receiptIdentifier then true else s.consumedReceiptIdentifier r
-        consumedReceiptCount := s.consumedReceiptCount + 1
         acceptedReceipts := pv :: s.acceptedReceipts }
       pv.resultingCheckpointCommitment pv.finalizedHeight = .ok s' := by
   unfold v2VerifyAndAccept at hok
@@ -642,12 +655,12 @@ theorem v2AdvanceCheckpoint_elim
     · exact ⟨hRoot, hSeg, hProv, hComm, hPriorEq, hLt, hNulF, hPrfT, hResNe, hEq⟩
 
 
-/-! ## Section 5: V2 Main Safety & Security Theorems -/
+/-! ## Section 5: Theorems About the V2 Model -/
 
 /--
-  **Theorem 1 (V2 Rejects Unauthenticated Committee — Direct Remedy for P0-01):**
+  **One-step restatement (V2 rejects an unproven committee):**
   If a receipt claims `committeeRootCommitment ≠ provenCommitteeRootCommitment` OR
-  `ancestryRootCommitment ≠ ancestryAnchorCommitment`, `v2VerifyAndAccept` MUST reject it.
+  `ancestryRootCommitment ≠ ancestryAnchorCommitment`, `v2VerifyAndAccept` rejects it.
 -/
 theorem v2_rejects_unauthenticated_committee
     (cfg : VerifierV2Config) (proofOk : ReceiptPublicValues → Bool)
@@ -662,7 +675,7 @@ theorem v2_rejects_unauthenticated_committee
   · exact hRoot h.1
 
 /--
-  **Theorem 2 (V2 Non-Advancing Proofs Never Pollute `canonicalCheckpointHeight`):**
+  **One-step restatement (a non-advancing receipt leaves the checkpoint map alone):**
   Unlike V1 (`_recordCheckpoint`), if `pv.finalizedHeight ≤ s.pinnedTipHeight`,
   `v2VerifyAndAccept` leaves `canonicalCheckpointHeight`, `pinnedTipCommitment`,
   and `pinnedTipHeight` completely untouched.
@@ -831,8 +844,8 @@ theorem v2_invariant_reachable
   | tail _ hStep ih => exact v2_invariant_step hSound ih hStep
 
 /--
-  **Theorem 3 (V2 Inductive Committee Ancestry Soundness):**
-  In any reachable V2 state under `ProofSound`:
+  **Theorem (committee ancestry over every reachable V2 state; ASSUMES `ProofSound`):**
+  In any reachable state of the model, if the SP1 guest is sound:
   1. Every checkpoint `c` with `canonicalCheckpointHeight c > 0` has a valid proven
      `AncestryChain` rooted at immutable `cfg.ancestryAnchorCommitment`.
   2. Every accepted receipt uses a committee root equal to `provenCommitteeRootCommitment`
@@ -860,7 +873,7 @@ theorem v2_inductive_committee_ancestry_soundness
   exact ⟨hInv.canonical_has_ancestry, hInv.accepted_receipts_proven⟩
 
 /--
-  **Theorem 4 (V2 Tip Monotonicity & Canonical Tip):**
+  **Theorems (tip monotonicity; canonical tip under `ProofSound`):**
   - Every single step preserves `s.pinnedTipHeight ≤ s'.pinnedTipHeight`.
   - Every multi-step trace `s →* s'` preserves `s.pinnedTipHeight ≤ s'.pinnedTipHeight`.
   - Every `advanceCheckpoint` step STRICTLY increases `pinnedTipHeight`.
@@ -918,11 +931,10 @@ theorem v2_pinned_tip_is_canonical
   (v2_invariant_reachable hCfg hSound hReach).tip_is_canonical
 
 /--
-  **Theorem 5 (V2 Single Consumption — No Receipt or Nullifier Replay):**
+  **Theorems (no receipt or nullifier replay along any trace of the model):**
   - Consumed receipt identifiers and proof nullifiers are monotonically preserved along traces.
   - Once `verifyAndAccept` accepts `pv`, NO subsequent step in any trace can accept any
     receipt with the same `receiptIdentifier` or `proofNullifier`.
-  - Every `verifyAndAccept` step increases `consumedReceiptCount` by exactly `1`.
 -/
 theorem v2_step_consumed_monotone
     {cfg : VerifierV2Config}
@@ -1005,26 +1017,18 @@ theorem v2_no_nullifier_replay
   rw [hSameNull, hCons2] at h2
   exact Bool.noConfusion h2.2.2.2.2.2.2.1
 
-theorem v2_verifyAndAccept_increments_consumed_count
-    {cfg : VerifierV2Config} {proofOk : ReceiptPublicValues → Bool}
-    {s s' : VerifierV2State} {pv : ReceiptPublicValues}
-    (hok : v2VerifyAndAccept cfg proofOk s pv = .ok s') :
-    s'.consumedReceiptCount = s.consumedReceiptCount + 1 := by
-  have h := v2VerifyAndAccept_elim hok
-  have ⟨_, hCase⟩ := advanceTipIfStrictlyGreater_ok h.2.2.2.2.2.2.2.2
-  rcases hCase with ⟨_, hEq⟩ | ⟨_, hEq⟩ <;> subst hEq <;> rfl
 
-
-/-! ## Section 6: Edge-Case Analysis of PFTLReceiptFinalityVerifierV2.sol:246, 262-266, 346-355 -/
+/-! ## Section 6: Two Hardening Notes on V2 `verifyAndAccept` / `_advanceTipIfStrictlyGreater` -/
 
 /--
-  **Edge Case A (`PFTLReceiptFinalityVerifierV2.sol:353`):**
-  `_advanceTipIfStrictlyGreater` writes `canonicalCheckpointHeight[resulting] = finalizedHeight`
-  WITHOUT checking `canonicalCheckpointHeight[resulting] == 0`.
-  If the SP1 guest does NOT enforce that every checkpoint commitment uniquely binds its height,
-  a proof reusing an already-canonical checkpoint commitment (e.g. `ancestryAnchorCommitment`)
-  at a strictly higher `finalizedHeight > pinnedTipHeight` WILL silently overwrite its stored
-  height in `canonicalCheckpointHeight`!
+  **Hardening note A (tracked in postfiatorg/postfiatl1v2 issue #372):**
+  V2 `_advanceTipIfStrictlyGreater` writes `canonicalCheckpointHeight[resulting] = finalizedHeight`
+  without checking that `canonicalCheckpointHeight[resulting] == 0`.
+  This worked example (one concrete state, permissive proof predicate) shows that if the
+  SP1 guest does not bind each checkpoint commitment to one height, a proof that reuses an
+  already-canonical commitment at a higher height overwrites the stored height.
+  It is safe only if the guest guarantees one height per commitment. The package does not
+  check the guest.
 -/
 theorem v2_canonical_height_overwrite_without_height_uniqueness :
     let cfg : VerifierV2Config := {
@@ -1063,15 +1067,13 @@ theorem v2_canonical_height_overwrite_without_height_uniqueness :
     canonicalCheckpointHeight := fun c => if c == 100 then 25 else s0.canonicalCheckpointHeight c
     consumedProofNullifier := fun n => if n == 4001 then true else s0.consumedProofNullifier n
     consumedReceiptIdentifier := fun r => if r == 3001 then true else s0.consumedReceiptIdentifier r
-    consumedReceiptCount := 1
     acceptedReceipts := [pv] }, rfl, ?_, rfl⟩
   rfl
 
 /--
-  **Edge Case A Remedy (Exact Guest Assumption Required for Height Immutability):**
-  If the SP1 guest guarantees `CheckpointHeightUnique` — i.e., any `AncestryChain` rooted at
-  `ancestryAnchorCommitment` assigns a unique height to each checkpoint commitment — then
-  `canonicalCheckpointHeight[c]` is NEVER overwritten once nonzero across any reachable trace!
+  **Hardening note A, conditional safety:** under the ASSUMPTION `CheckpointHeightUnique`
+  (any `AncestryChain` from the anchor gives each commitment one height) plus `ProofSound`,
+  a non-zero `canonicalCheckpointHeight[c]` never changes in one step from a reachable state.
 -/
 def CheckpointHeightUnique
     (anchor : Bytes32) (anchorHeight : Nat)
@@ -1121,13 +1123,13 @@ theorem v2_canonical_height_immutable_under_height_uniqueness
   exact hUnique c (s'.canonicalCheckpointHeight c) (s.canonicalCheckpointHeight c) hChain2 hChain1
 
 /--
-  **Edge Case B (`PFTLReceiptFinalityVerifierV2.sol:246, 262-266`):**
-  Unlike `advanceCheckpoint` (line 298: `prior == pinnedTipCommitment`), `verifyAndAccept`
-  checks only `canonicalCheckpointHeight[prior] != 0` (line 246) and still calls
-  `_advanceTipIfStrictlyGreater` (line 262). Thus `verifyAndAccept` CAN advance
-  `pinnedTipCommitment` from an OLDER canonical checkpoint `prior ≠ pinnedTipCommitment`,
-  skipping the current `pinnedTipCommitment` unless the SP1 guest enforces a single linear
-  canonical chain above `ancestryAnchorCommitment`.
+  **Hardening note B (tracked in postfiatorg/postfiatl1v2 issue #373):**
+  `advanceCheckpoint` requires `prior == pinnedTipCommitment`, but `verifyAndAccept` only
+  requires `canonicalCheckpointHeight[prior] != 0` and then calls
+  `_advanceTipIfStrictlyGreater`. This worked example shows that `verifyAndAccept` can move
+  the tip forward from an older canonical checkpoint, skipping the current tip.
+  It is safe only if the SP1 guest guarantees a single linear chain above the anchor.
+  The package does not check the guest.
 -/
 theorem v2_verifyAndAccept_can_advance_from_non_tip_prior :
     let cfg : VerifierV2Config := {
@@ -1180,7 +1182,6 @@ theorem v2_verifyAndAccept_can_advance_from_non_tip_prior :
     canonicalCheckpointHeight := fun c => if c == 300 then 30 else s1.canonicalCheckpointHeight c
     consumedProofNullifier := fun n => if n == 4002 then true else s1.consumedProofNullifier n
     consumedReceiptIdentifier := fun r => if r == 3002 then true else s1.consumedReceiptIdentifier r
-    consumedReceiptCount := 1
     acceptedReceipts := [recPv] }
   exact ⟨s1, s2, rfl, rfl, by decide, rfl, rfl, rfl⟩
 

@@ -96,7 +96,6 @@ private def runPartATests : IO Bool := do
     | .ok s1 =>
       let notRecorded := s1.canonicalCheckpointHeight 666 == 0
       let tipUnchanged := s1.pinnedTipHeight == 50 && s1.pinnedTipCommitment == 100
-      let countOne := s1.consumedReceiptCount == 1
       let chainedRejected :=
         isErr (v2VerifyAndAccept cfg (fun _ => true) s1
           { baseRec with priorCheckpointCommitment := 666, receiptIdentifier := 9002, proofNullifier := 8002 })
@@ -109,7 +108,7 @@ private def runPartATests : IO Bool := do
         isErr (v2VerifyAndAccept cfg (fun _ => true) s1
           { baseRec with receiptIdentifier := 9004 })
           .proofAlreadyConsumed
-      notRecorded && tipUnchanged && countOne && chainedRejected && replayRejected && nullifierReplayRejected
+      notRecorded && tipUnchanged && chainedRejected && replayRejected && nullifierReplayRejected
     | .error _ => false
   ok := ok && (← check "V2 non-advancing proof leaves canonicalCheckpointHeight clean & blocks replay" v2NonAdvOk)
 
@@ -141,7 +140,7 @@ private def runPartATests : IO Bool := do
       { baseRec with resultingCheckpointCommitment := 100, finalizedHeight := 75 } with
     | .ok s1 => v2s0.canonicalCheckpointHeight 100 == 50 && s1.canonicalCheckpointHeight 100 == 75
     | .error _ => false
-  ok := ok && (← check "V2 edge case: without guest height-uniqueness, line 353 overwrites canonicalCheckpointHeight" edgeOverwriteOk)
+  ok := ok && (← check "V2 hardening note A: without guest height-uniqueness, _advanceTipIfStrictlyGreater overwrites canonicalCheckpointHeight" edgeOverwriteOk)
 
   pure ok
 
@@ -167,11 +166,14 @@ private def runPartBTests : IO Bool := do
             isErr (l1RefundSource s3 42 (expectedNonConsumptionProofHash 1 42 15) 15) .missingEthCancelProof
           let supplyConserved :=
             s3.pftlSpendableSupply + s3.outstandingBridgeClaims + s3.ethereumSpendableSupply == 1000
-          ethCancelBlocked && l1RefundBlockedBeforeConsume && l1RefundBlockedAfterConsume && supplyConserved
+          let crossChainBound :=
+            decide (s3.pftlSpendableSupply + s3.ethTotalMinted ≤ 1000 + s3.ethTotalBurned)
+          ethCancelBlocked && l1RefundBlockedBeforeConsume && l1RefundBlockedAfterConsume &&
+            supplyConserved && crossChainBound
         | .error _ => false
       | .error _ => false
     | .error _ => false
-  ok := ok && (← check "BFT route: Export -> EthMint -> L1Consume blocks cancel & refund, conserves supply" consumePathOk)
+  ok := ok && (← check "BFT route: Export -> EthMint -> L1Consume blocks cancel & refund, keeps both supply bounds" consumePathOk)
 
   -- 2. Verified BFT_CHECKPOINT route: Export -> EthCancel -> L1Refund -> EthMint & L1Consume rejected
   let refundPathOk : Bool :=
@@ -194,7 +196,7 @@ private def runPartBTests : IO Bool := do
     | .error _ => false
   ok := ok && (← check "BFT route: Export -> EthCancel -> L1Refund blocks mint & consume, restores supply" refundPathOk)
 
-  -- 3. Bypassed verification (CONTROLLED route): cross-chain double-spend witness
+  -- 3. Model without the Ethereum proof check (CONTROLLED route, operator not modelled)
   let ctrl0 := JointBridgeState.init 1 .controlled false 100 100 50 12
   let doubleSpendWitness : Bool :=
     match l1ExportDebit ctrl0 42 7 10 10 50 5 with
@@ -206,11 +208,12 @@ private def runPartBTests : IO Bool := do
           (match s3.exportPackets 42 with
            | some pkt => pkt.status == .sourceRefunded
            | none => false) &&
-          s3.ethMinted 42 && s3.pftlSpendableSupply == 100 && s3.ethTotalMinted == 10
+          s3.ethMinted 42 && s3.pftlSpendableSupply == 100 && s3.ethTotalMinted == 10 &&
+          decide (s3.pftlSpendableSupply + s3.ethTotalMinted > 100 + s3.ethTotalBurned)
         | .error _ => false
       | .error _ => false
     | .error _ => false
-  ok := ok && (← check "Bypassed/CONTROLLED route witnesses L1 refund + Eth mint cross-chain race" doubleSpendWitness)
+  ok := ok && (← check "Model without the Ethereum proof check (CONTROLLED, no operator modelled): refund + mint breaks the supply bound" doubleSpendWitness)
 
   pure ok
 

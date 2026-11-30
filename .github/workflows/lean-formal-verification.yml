@@ -1,4 +1,8 @@
-name: lean-formal-verification
+name: lean-models
+
+# Builds the hand-written Lean 4 models under formal/lean/*/ and checks that they
+# are axiom-clean. This is NOT verification of the Rust or Solidity code: the models
+# are not mechanically linked to it, so code paths are deliberately not triggers.
 
 on:
   push:
@@ -7,30 +11,36 @@ on:
       - "formal/lean/**"
       - "scripts/check-lean-formal-proofs"
       - ".github/workflows/lean-formal-verification.yml"
-      - "crates/ordering_fast/**"
-      - "crates/execution/**"
-      - "crates/ethereum-contracts/**"
   pull_request:
     paths:
       - "formal/lean/**"
       - "scripts/check-lean-formal-proofs"
       - ".github/workflows/lean-formal-verification.yml"
-      - "crates/ordering_fast/**"
-      - "crates/execution/**"
-      - "crates/ethereum-contracts/**"
 
 permissions:
   contents: read
 
 jobs:
-  lean-proofs:
+  lean-models:
+    name: Lean models build and are axiom-clean
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      LEAN_VERSION: "4.20.0"
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - name: Install elan and Lean 4.20.0
+      - name: Install Lean from the pinned release tarball (sha256 in formal/lean/lean-release.sha256)
         run: |
-          curl https://elan.lean-lang.org/elan-init.sh -sSf | sh -s -- -y --default-toolchain leanprover/lean4:v4.20.0
-          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-      - name: Build, axiom-audit, and run all Lean 4 formal verification packages
-        run: scripts/check-lean-formal-proofs
+          cd "$RUNNER_TEMP"
+          curl --fail --location --proto '=https' --tlsv1.2 -sS \
+            --output "lean-${LEAN_VERSION}-linux.tar.zst" \
+            "https://github.com/leanprover/lean4/releases/download/v${LEAN_VERSION}/lean-${LEAN_VERSION}-linux.tar.zst"
+          sha256sum -c "$GITHUB_WORKSPACE/formal/lean/lean-release.sha256"
+          tar --zstd -xf "lean-${LEAN_VERSION}-linux.tar.zst"
+          echo "$RUNNER_TEMP/lean-${LEAN_VERSION}-linux/bin" >> "$GITHUB_PATH"
+      - name: Check every formal/lean/*/ package (build --wfail, axiom audit, manifest, executables)
+        run: |
+          lean --version
+          scripts/check-lean-formal-proofs
+      - name: Self-test the checker (each injected violation must be rejected)
+        run: scripts/check-lean-formal-proofs --self-test

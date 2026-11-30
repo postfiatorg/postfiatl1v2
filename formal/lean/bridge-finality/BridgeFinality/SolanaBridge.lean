@@ -1,10 +1,31 @@
 /-
-  Part C: Formal Verification of Solana Bridge Deposit & Cap Bound
+  Part C: a hand-written Lean 4 model of the Solana deposit bridge (one route).
 
-  Matches:
-  - crates/execution/src/solana_bridge.rs (lines 1-258)
-  - crates/types/src/solana_bridge.rs (lines 14-429)
-  - crates/execution/src/nav_vault_asset_execution.rs (lines 2602-2704)
+  This is NOT a verification of the Rust code. It was written by hand from these sources
+  at commit cade001b and is not mechanically linked to them:
+  - crates/types/src/solana_bridge.rs (`SolanaLightClient::validate`,
+    `SolanaRoutePins::slot_epoch`, `SolanaRouteState::client_at`,
+    `apply_verified_handoff`, `successor_from`)
+  - crates/execution/src/solana_bridge.rs (`apply_proof`, `credit_verified`)
+
+  Left out of the model:
+  - in `apply_proof`: route activation and expiry heights, route supersession, the
+    profile-hash check, the proof-kind / verifying-key selection, proof size bounds and the
+    SP1 Groth16 verification itself (`handoffProofOk` / `depositProofOk` are arbitrary
+    predicates; only `handoffProofOk` is constrained, by the `HandoffProofSound` ASSUMPTION);
+  - the real epoch schedule: `slot_epoch` uses `EpochSchedule::custom` with warmup and a
+    minimum / power-of-two `slots_per_epoch`; the model uses `slot / slotsPerEpoch`;
+  - the journal byte formats (`PFSOLHP1` / `PFSOLHP2` handoff journals, deposit journal
+    decoding, the warmup byte) and the PFSOLHP1-only-before-release-key rule;
+  - the recomputed `solana_deposit_route_binding` (only the pinned value is compared);
+  - the supply source: Rust computes supply with `bridge_supply_after_claim` and the cap
+    from `nav.circulating_supply`; the model uses its own `issuedSupply` / `navCap`;
+  - asset gate, trustline, hold settlement, and secondary routes;
+  - the scratch-ledger rollback: the model is a pure function, so batch atomicity is
+    automatic here and says nothing about the Rust rollback.
+  The live-path history insert uses a `historyEnabled` flag where Rust tests
+  `!epoch_history.is_empty()`.
+  See formal/lean/bridge-finality/README.md for the full limits.
 -/
 
 namespace BridgeFinality.SolanaBridge
@@ -29,7 +50,7 @@ structure SolanaLightClient where
   handoff : Option SolanaRankedHandoff
   deriving Repr, DecidableEq
 
-/-- `SolanaLightClient::validate` (`crates/types/src/solana_bridge.rs:46-70`). -/
+/-- `SolanaLightClient::validate`. -/
 def SolanaLightClient.isValid (c : SolanaLightClient) : Bool :=
   c.validatorSetHash != 0 &&
   c.knownKeyTableHash != 0 &&
@@ -54,7 +75,7 @@ structure SolanaRoutePins where
   anchor : SolanaLightClient
   deriving Repr, DecidableEq
 
-/-- Epoch schedule lookup (`crates/types/src/solana_bridge.rs:114-129`). -/
+/-- Simplified stand-in for `SolanaRoutePins::slot_epoch` (no warmup, no minimum). -/
 def SolanaRoutePins.slotEpoch (pins : SolanaRoutePins) (slot : Nat) : Option Nat :=
   if pins.slotsPerEpoch == 0 then none else some (slot / pins.slotsPerEpoch)
 
@@ -64,7 +85,7 @@ structure SolanaRouteState where
   epochHistory : Nat → Option SolanaLightClient
   historyEnabled : Bool
 
-/-- `SolanaRouteState::client_at` (`crates/types/src/solana_bridge.rs:333-335`). -/
+/-- `SolanaRouteState::client_at`. -/
 def SolanaRouteState.clientAt (r : SolanaRouteState) (epoch : Nat) : Option SolanaLightClient :=
   if r.client.epoch == epoch then some r.client else r.epochHistory epoch
 
@@ -167,7 +188,7 @@ def predecessorMatches (client : SolanaLightClient) (j : SolanaHandoffJournal) :
     j.predecessorSetHash == client.validatorSetHash &&
     j.keyTableHash == client.knownKeyTableHash
 
-/-- `SolanaRouteState::successor_from` (`crates/types/src/solana_bridge.rs:368-428`). -/
+/-- `SolanaRouteState::successor_from`, on decoded journal fields (no byte format). -/
 def successorFrom
     (pins : SolanaRoutePins) (client : SolanaLightClient) (j : SolanaHandoffJournal) :
     Except SolanaErr SolanaLightClient :=
@@ -205,7 +226,7 @@ def hasSuccessorMismatch (r : SolanaRouteState) (epoch : Nat) (next : SolanaLigh
   | none => false
 
 /--
-  `SolanaRouteState::apply_verified_handoff` (`crates/types/src/solana_bridge.rs:341-362`).
+  `SolanaRouteState::apply_verified_handoff`.
   Called only after SP1 handoff proof verifies.
 -/
 def applyVerifiedHandoff
@@ -275,7 +296,7 @@ def isMaxSupplyExceeded (maxSupply : Option Nat) (supply : Nat) : Bool :=
   | some m => decide (supply > m)
   | none => false
 
-/-- Single receipt credit body (`crates/execution/src/solana_bridge.rs:180-255`). -/
+/-- Cap and issuer checks of one receipt in `credit_verified` (supply/cap are model fields). -/
 def creditSingleReceipt
     (s : SolanaLedgerState) (certEpoch : Nat) (valSetHash : Hash32) (totStake : Nat)
     (ev : SolanaDepositEvidence) : Except SolanaErr SolanaLedgerState :=
@@ -304,7 +325,7 @@ def creditSingleReceipt
         creditedDepositIds := ev.depositId :: s.creditedDepositIds
         creditedRecords := record :: s.creditedRecords }
 
-/-- Batch receipt credit loop (`crates/execution/src/solana_bridge.rs:180-255`). -/
+/-- The per-receipt loop of `credit_verified`. -/
 def creditBatchLoop
     (s : SolanaLedgerState) (certEpoch : Nat) (valSetHash : Hash32) (totStake : Nat) :
     List SolanaDepositEvidence → Except SolanaErr SolanaLedgerState
@@ -315,8 +336,10 @@ def creditBatchLoop
     | .ok s1 => creditBatchLoop s1 certEpoch valSetHash totStake rest
 
 /--
-  Full `credit_verified` (`crates/execution/src/solana_bridge.rs:98-257`).
-  Runs on a scratch state: any error aborts atomically and commits nothing.
+  `credit_verified` (partial). The Rust runs on a scratch ledger and rolls back on error;
+  here the function is pure, so an error trivially commits nothing. `depositProofOk` is
+  never constrained by any hypothesis: the cap theorems bound growth by the amounts the
+  batch CLAIMS, not by proven deposits.
 -/
 def creditVerified
     (depositProofOk : SolanaDepositPublicValues → Bool)
@@ -403,7 +426,7 @@ def SolanaReachable
   1. `s.issuedSupply ≤ s.navCap` (pre-existing supply did NOT exceed cap);
   2. `s'.issuedSupply = s.issuedSupply + ev.amountAtoms`;
   3. `s'.navCap = max s.navCap (s.issuedSupply + ev.amountAtoms)`;
-  4. `s'.navCap ≤ s.navCap + ev.amountAtoms` (cap grows by at most proven `ev.amountAtoms`);
+  4. `s'.navCap ≤ s.navCap + ev.amountAtoms` (cap grows by at most the claimed `ev.amountAtoms`);
   5. `s'.issuedSupply ≤ s'.navCap`.
 -/
 theorem solana_single_receipt_cap_bound
@@ -582,11 +605,12 @@ theorem creditBatchLoop_properties
         · exact Or.inr ⟨ev', List.mem_cons_of_mem _ hMem', hFields⟩
 
 /--
-  **Theorem (Proof-Bounded Supply Cap for `creditVerified`):**
-  For any successful `creditVerified` batch `pv` with proven total `S = batchAmount pv.receipts`:
+  **Theorem (cap growth bounded by the batch amount, `creditVerified`):**
+  For any successful `creditVerified` batch `pv` with claimed total `S = batchAmount pv.receipts`
+  (claimed, not proven: `depositProofOk` is unconstrained in this model):
   1. `s'.issuedSupply = s.issuedSupply + S`;
   2. `s'.navCap = max s.navCap (s.issuedSupply + S)` (hence `≤ max s.navCap (s.issuedSupply + S)`);
-  3. `s'.navCap ≤ s.navCap + S` (cap grows by at most proven deposits);
+  3. `s'.navCap ≤ s.navCap + S` (cap grows by at most the batch amount);
   4. `s'.issuedSupply ≤ s'.navCap`.
 -/
 theorem solana_batch_cap_bound
@@ -621,10 +645,10 @@ theorem solana_batch_cap_bound
         exact ⟨hSup, hCapEq hNonEmpty, hCapAdd, hInv hNonEmpty⟩
 
 /--
-  **Theorem (Atomic Failure When `supply - cap > amount`):**
-  If pre-existing `s.issuedSupply > s.navCap` (equivalently `supply - cap > ev.amountAtoms` on the
-  first receipt), `creditVerified` fails atomically (returning `.error .proofBoundedNavCapExceeded`
-  when within `maxSupply`, or `.error .issuedSupplyCapExceeded` otherwise) and commits NO credits.
+  **Theorem (rejection when supply already exceeds the cap):**
+  If `s.issuedSupply > s.navCap`, `creditVerified` returns an error for every batch.
+  "Atomic" here is only because the model is a pure function: an error has no state.
+  The Rust scratch-ledger rollback in `credit_verified` is not modelled.
 -/
 theorem solana_batch_fails_atomically_when_supply_exceeds_cap
     {depositProofOk : SolanaDepositPublicValues → Bool}
