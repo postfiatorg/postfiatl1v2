@@ -132,6 +132,23 @@ impl LocalChain {
     /// `topology-consensus-v2`), so a release candidate is checked by its own
     /// code, not by this test's build of the library.
     pub fn create(root: &Path, chain_id: &str, count: u32) -> Self {
+        Self::create_with(root, chain_id, count, 1, |_, _| {})
+    }
+
+    /// `create`, with `prepare(seed, keys)` run on the seed data directory
+    /// before it is copied to every validator (offline batches that every
+    /// validator must hold); `keys` holds one key file per validator.
+    /// Consensus v2 starts at `consensus_v2_activation`: offline batches on
+    /// the seed need a finality certificate once it is active, so a chain
+    /// that `prepare`s offline starts it above the heights `prepare` uses.
+    pub fn create_with(
+        root: &Path,
+        chain_id: &str,
+        count: u32,
+        consensus_v2_activation: u64,
+        prepare: impl FnOnce(&Path, &Path),
+    ) -> Self {
+        let activation = consensus_v2_activation.to_string();
         fs::create_dir_all(root).expect("chain root");
         {
             use std::os::unix::fs::PermissionsExt;
@@ -149,7 +166,7 @@ impl LocalChain {
             "--validators",
             &count.to_string(),
             "--activation-height",
-            "1",
+            &activation,
             "--storage-activation-height",
             "1",
         ]);
@@ -190,6 +207,7 @@ impl LocalChain {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).expect("key mode");
         }
+        prepare(&seed, &key_dir);
         for validator in &validators {
             let data_dir = root.join(validator);
             copy_dir(&seed, &data_dir);
@@ -217,7 +235,7 @@ impl LocalChain {
             "--base-port",
             &base_port.to_string(),
             "--activation-height",
-            "1",
+            &activation,
             "--storage-activation-height",
             "1",
             "--output",
