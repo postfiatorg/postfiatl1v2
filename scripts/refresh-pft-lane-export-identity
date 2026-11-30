@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""Record a new committed identity for the PFT lane export guest from hosted builds.
+
+The `pft-lane-export-identity` workflow rebuilds `programs/pft-lane-export` twice
+in the pinned SP1 Docker image and fails when the ELF or the key differs from
+`programs/pft-lane-export/program-info.json`. The guest links crates/types,
+crates/pfusdc_proofs, crates/ordering_fast, crates/consensus_cobalt and more, so
+a change to any of them can move the ELF and the key with no change to the guest.
+
+Use this only while `verifier_pins` in programs/pft-lane-export/releases.json
+is empty, that is while no verifier on any network has been constructed with a
+lane export key (programs/pft-lane-export/README.md, "Identity policy"). Once
+one has, a moved ELF is a governed rotation, not a refresh, and this refuses.
+Run it on main after a merge moved the identity, and before every release.
+
+    scripts/refresh-pft-lane-export-identity --run RUN_ID --run RUN_ID \
+        --reason "why the ELF moved"
+
+Each RUN_ID is a run of the identity workflow on the commit being recorded (for
+example the push run on main and a `gh workflow run pft-lane-export-identity.yml
+--ref main` run). The script downloads each run's artifact with `gh`, checks
+that every run built the same ELF and key from this tree's guest manifest and
+lockfile, then writes the ELF, program-info.json, a new releases.json entry, the
+proof inventory entry and the two identity lines of the README. Add the dated
+README bullet by hand and commit.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import hashlib
+import json
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+PROGRAM = "programs/pft-lane-export"
+WORKFLOW = ".github/workflows/pft-lane-export-identity.yml"
+BUILD_STEP = "Build the guest twice in Docker and derive its key"
+ARTIFACT = "pft-lane-export-identity"
+INVENTORY = "docs/status/OPEN-SOURCE-PROOF-PUBLIC-INPUT-INVENTORY-20260716.json"
+PROOF_SYSTEM_ID = "sp1-pft-lane-export-v1"
+COMMITTED_PROOF_STATUS = "elf_and_vkey_derived_no_proof_generated"
+BUILD_COMMAND = "cargo prove build --docker --tag v6.3.1 --locked --workspace-directory <checkout> --output-directory elf"
+
+
+class RefreshError(SystemExit):
+    pass
+
+
+def require(condition: bool, message: str) -> None:
+    if not condition:
+        raise RefreshError(f"refresh-pft-lane-export-identity: {message}")
+
+
+def sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def write_json(path: pathlib.Path, value: object) -> None:
+    path.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
+
+
+def gh_json(*args: str) -> dict:
+    out = subprocess.run(["gh", *args], check=True, capture_output=True, text=True).stdout
+    return json.loads(out)
+
+
+def fetch_run(repo: str, run_id: int, into: pathlib.Path) -> dict:
+    """Download one hosted run's artifact and check it is a complete build."""
+    require(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo) is not None,
+            f"invalid --repo '{repo}' (expected owner/name)")
+    require(run_id > 0, f"invalid --run '{run_id}' (must be positive)")
+    run = gh_json("api", f"repos/{repo}/actions/runs/{run_id}")
+    require(run.get("path") == WORKFLOW, f"run {run_id} is not a run of {WORKFLOW}")
+    require(run.get("status") == "completed", f"run {run_id} has not completed")
+    head_repo = (run.get("head_repository") or {}).get("full_name")
+    require(head_repo == repo, f"run {run_id} head_repository '{head_repo}' does not match '{repo}'")
+    jobs = gh_json("api", f"repos/{repo}/actions/runs/{run_id}/jobs")["jobs"]
+    steps = [step for job in jobs for step in job.get("steps", []) if step["name"] == BUILD_STEP]
+    require(len(steps) == 1 and steps[0]["conclusion"] == "success",
+            f"run {run_id}: the step '{BUILD_STEP}' did not succeed")
+    artifacts = [a for a in gh_json("api", f"repos/{repo}/actions/runs/{run_id}/artifacts")["artifacts"]
+                 if a["name"] == ARTIFACT and not a.get("expired", False)]
+    require(len(artifacts) >= 1, f"run {run_id} has no live {ARTIFACT} artifact")
+    if run.get("run_attempt", 1) == 1:
+        require(len(artifacts) == 1, f"run {run_id} has multiple live {ARTIFACT} artifacts on attempt 1")
+        artifact = artifacts[0]
+    else:
+        artifact = max(artifacts, key=lambda a: (a.get("created_at", ""), a["id"]))
+    target = into / f"run-{run_id}"
+    subprocess.run(["gh", "run", "download", str(run_id), "-R", repo, "-n", ARTIFACT, "-D", str(target)],
+                   check=True)
+    return {
+        "run_id": run_id,
+        "attempt": run["run_attempt"],
+        "artifact_id": artifact["id"],
+        "artifact_digest": artifact["digest"],
+        "dir": target,
+    }
+
+
+def load_build(fetched: dict) -> dict:
+    """Read a downloaded report and check its own sums."""
+    report: pathlib.Path = fetched["dir"]
+    elf = (report / "pft-lane-export-program").read_bytes()
+    info_bytes = (report / "program-info.json").read_bytes()
+    sums = {}
+    for line in (report / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        parts = line.split(maxsplit=1)
+        require(len(parts) == 2, f"run {fetched['run_id']}: malformed SHA256SUMS line")
+        digest, name = parts
+        sums[name.lstrip("*")] = digest
+    run_id = fetched["run_id"]
+    require(sums.get("pft-lane-export-program") == sha256(elf), f"run {run_id}: ELF does not match SHA256SUMS")
+    require(sums.get("program-info.json") == sha256(info_bytes), f"run {run_id}: program-info does not match SHA256SUMS")
+    info = json.loads(info_bytes)
+    require(info.get("schema") == "postfiat-sp1-program-info-v1", f"run {run_id}: program-info has another schema")
+    require(info.get("program") == "pft-lane-export-program", f"run {run_id}: program-info names another program")
+    require(info.get("elf_sha256") == sha256(elf), f"run {run_id}: program-info names another ELF")
+    require(info.get("build_count") == 2 and info.get("clean_source_trees") == 2 and info.get("byte_exact_replay") is True,
+            f"run {run_id}: not two byte-identical builds from clean trees")
+    require(re.fullmatch(r"0x[0-9a-f]{64}", info.get("program_vkey", "")) is not None,
+            f"run {run_id}: program-info has no key")
+    require(isinstance(info.get("source_commit"), str) and re.fullmatch(r"[0-9a-f]{40}", info["source_commit"]) is not None,
+            f"run {run_id}: program-info has invalid source_commit")
+    return {**fetched, "elf": elf, "info": info}
+
+
+def apply(root: pathlib.Path, builds: list[dict], reason: str, date: str) -> dict:
+    """Write the new identity into the tree at root. Returns the new program-info."""
+    require(re.fullmatch(r"\d{8}", date) is not None, f"invalid --date '{date}' (expected YYYYMMDD)")
+    program = root / PROGRAM
+    releases_path = program / "releases.json"
+    releases = json.loads(releases_path.read_text(encoding="utf-8"))
+    pins = releases.get("verifier_pins")
+    require(isinstance(pins, list), "releases.json verifier_pins must be a list")
+    require(len(pins) == 0,
+            "releases.json lists verifier_pins: a verifier uses a lane export key, so a moved ELF needs a "
+            "governed key rotation, not a refresh")
+    require(len(builds) >= 2 and len({b["run_id"] for b in builds}) == len(builds),
+            "give at least two distinct runs")
+    require(reason.strip() != "", "give a --reason")
+    expected_lock = sha256((program / "Cargo.lock").read_bytes())
+    expected_toml = sha256((program / "Cargo.toml").read_bytes())
+    first = builds[0]
+    for build in builds:
+        binfo = build["info"]
+        require(binfo.get("program") == "pft-lane-export-program",
+                f"run {build['run_id']}: unexpected program")
+        require(binfo.get("sp1_version") == releases["sp1_version"],
+                f"run {build['run_id']}: sp1_version disagrees with releases.json")
+        require(binfo.get("docker_image") == releases["docker_image"],
+                f"run {build['run_id']}: used another SP1 image than releases.json")
+        require(binfo.get("build_command") == BUILD_COMMAND,
+                f"run {build['run_id']}: used another build command")
+        require(isinstance(binfo.get("source_commit"), str) and re.fullmatch(r"[0-9a-f]{40}", binfo["source_commit"]) is not None,
+                f"run {build['run_id']}: invalid source_commit")
+        require(binfo.get("cargo_lock_sha256") == expected_lock,
+                "the runs built another programs/pft-lane-export/Cargo.lock than this tree's")
+        require(binfo.get("cargo_toml_sha256") == expected_toml,
+                "the runs built another programs/pft-lane-export/Cargo.toml than this tree's")
+    for build in builds[1:]:
+        require(build["elf"] == first["elf"], f"runs {first['run_id']} and {build['run_id']} built different ELFs")
+        for field in ("program_vkey", "cargo_lock_sha256", "cargo_toml_sha256", "docker_image", "sp1_version", "build_command"):
+            require(build["info"][field] == first["info"][field],
+                    f"runs {first['run_id']} and {build['run_id']} disagree on {field}")
+    info = dict(first["info"])
+    info_path = program / "program-info.json"
+    old = json.loads(info_path.read_text(encoding="utf-8"))
+    require((info["elf_sha256"], info["program_vkey"]) != (old["elf_sha256"], old["program_vkey"]),
+            "the runs built the committed identity; nothing to refresh")
+    info["proof_status"] = COMMITTED_PROOF_STATUS
+
+    # Prepare and validate every target file before writing anything to disk.
+    release_id = f"pft-lane-export-v1-{date}"
+    taken = {r["id"] for r in releases["releases"]}
+    suffix = 2
+    while release_id in taken:
+        release_id = f"pft-lane-export-v1-{date}-{suffix}"
+        suffix += 1
+    releases["releases"].append({
+        "id": release_id,
+        "build_mode": "docker",
+        "build_command": BUILD_COMMAND,
+        "source_commit": info["source_commit"],
+        "workflow": WORKFLOW,
+        "reason": reason,
+        "runs": [
+            {
+                "run_id": b["run_id"],
+                "attempt": b["attempt"],
+                "builds": 2,
+                "clean_source_trees": 2,
+                "source_commit": b["info"]["source_commit"],
+                "artifact_id": b["artifact_id"],
+                "artifact_digest": b["artifact_digest"],
+            }
+            for b in builds
+        ],
+        "elf_sha256": info["elf_sha256"],
+        "program_vkey": info["program_vkey"],
+        "cargo_lock_sha256": info["cargo_lock_sha256"],
+        "expected": f"{PROGRAM}/program-info.json",
+    })
+
+    inventory_path = root / INVENTORY
+    inventory = json.loads(inventory_path.read_text(encoding="utf-8"))
+    systems = [s for s in inventory["systems"] if s.get("proof_system_id") == PROOF_SYSTEM_ID]
+    require(len(systems) == 1, f"the proof inventory has no single {PROOF_SYSTEM_ID} entry")
+    systems[0]["elf_sha256"] = info["elf_sha256"]
+    systems[0]["program_vkey"] = info["program_vkey"]
+
+    readme_path = program / "README.md"
+    readme = readme_path.read_text(encoding="utf-8")
+    readme, elf_lines = re.subn(r"^- ELF sha256: `[0-9a-f]{64}`$", f"- ELF sha256: `{info['elf_sha256']}`",
+                                readme, flags=re.M)
+    readme, key_lines = re.subn(r"^- Verifying key: `0x[0-9a-f]{64}`$", f"- Verifying key: `{info['program_vkey']}`",
+                                readme, flags=re.M)
+    require(elf_lines == 1 and key_lines == 1, "the README has no single ELF and key line to update")
+
+    (program / "elf/pft-lane-export-program").write_bytes(first["elf"])
+    write_json(info_path, info)
+    write_json(releases_path, releases)
+    write_json(inventory_path, inventory)
+    readme_path.write_text(readme, encoding="utf-8")
+    return info
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--run", dest="runs", type=int, action="append", required=True,
+                        help="a pft-lane-export-identity run on this tree; give at least two")
+    parser.add_argument("--reason", required=True, help="why the ELF moved, for releases.json")
+    parser.add_argument("--repo", default="postfiatorg/postfiatl1v2")
+    parser.add_argument("--date", default=datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d"))
+    args = parser.parse_args(argv)
+    require(shutil.which("gh") is not None, "needs the GitHub CLI (gh)")
+    with tempfile.TemporaryDirectory() as tmp:
+        builds = [load_build(fetch_run(args.repo, run_id, pathlib.Path(tmp))) for run_id in args.runs]
+        info = apply(ROOT, builds, args.reason, args.date)
+    print(f"pft-lane-export elf_sha256={info['elf_sha256']} program_vkey={info['program_vkey']}")
+    print("Written: the ELF, program-info.json, releases.json, the proof inventory entry and the README identity.")
+    print("Still to do: add a dated bullet to the README's release list, run scripts/test-proof-public-input-inventory,")
+    print("commit, and check that the identity workflow passes on the new commit.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except subprocess.CalledProcessError as error:
+        sys.exit(f"refresh-pft-lane-export-identity: {' '.join(error.cmd)} failed: {error.stderr or ''}")
