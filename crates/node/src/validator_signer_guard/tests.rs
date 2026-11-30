@@ -561,3 +561,133 @@ fn open_removes_temporaries_a_crash_left_before_rename() {
         .to_string()
         .contains("validator_signer_stale_round"));
 }
+
+fn reserve_code(guard: &mut SignerGuard, context: &[u8], message: &[u8]) -> Result<(), String> {
+    guard
+        .reserve(&public(), context, message)
+        .map_err(|error| error.to_string())
+}
+
+/// The node's cross-phase rule (`require_consensus_v2_monotone_round`): once
+/// any consensus-v2 vote phase signed round r, no vote phase signs below r.
+/// The signer keeps it itself, across a restart, so a node that lost or
+/// rewrote its own safety file cannot ask for an older-round vote.
+#[test]
+fn guard_refuses_a_vote_below_a_round_another_phase_signed() {
+    let d = Directory::new();
+    let mut guard = d.open(true);
+    let vote_bytes = |h, v, phase| bytes(&vote(h, v, phase));
+    reserve_code(
+        &mut guard,
+        CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT,
+        &timeout_bytes(7, 4, ConsensusV2Phase::Prepare),
+    )
+    .unwrap();
+    drop(guard);
+    let mut guard = d.open(false);
+    for (context, message) in [
+        (
+            CONSENSUS_V2_VOTE_CONTEXT,
+            vote_bytes(7, 3, ConsensusV2Phase::Prepare),
+        ),
+        (
+            CONSENSUS_V2_VOTE_CONTEXT,
+            vote_bytes(7, 3, ConsensusV2Phase::Precommit),
+        ),
+        (
+            CONSENSUS_V2_VOTE_CONTEXT,
+            vote_bytes(6, 9, ConsensusV2Phase::Prepare),
+        ),
+        (
+            CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT,
+            timeout_bytes(7, 3, ConsensusV2Phase::Precommit),
+        ),
+    ] {
+        let error = reserve_code(&mut guard, context, &message).unwrap_err();
+        assert!(error.contains("validator_signer_stale_round"), "{error}");
+    }
+    // The same round and later rounds still sign in every phase.
+    reserve_code(
+        &mut guard,
+        CONSENSUS_V2_VOTE_CONTEXT,
+        &vote_bytes(7, 4, ConsensusV2Phase::Prepare),
+    )
+    .unwrap();
+    reserve_code(
+        &mut guard,
+        CONSENSUS_V2_VOTE_CONTEXT,
+        &vote_bytes(7, 4, ConsensusV2Phase::Precommit),
+    )
+    .unwrap();
+    reserve_code(
+        &mut guard,
+        CONSENSUS_V2_VOTE_CONTEXT,
+        &vote_bytes(7, 5, ConsensusV2Phase::Prepare),
+    )
+    .unwrap();
+    // Precommit at (7,4) is now below prepare at (7,5) for a new request.
+    let error = reserve_code(
+        &mut guard,
+        CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT,
+        &timeout_bytes(7, 4, ConsensusV2Phase::Precommit),
+    )
+    .unwrap_err();
+    assert!(error.contains("validator_signer_stale_round"), "{error}");
+}
+
+/// The node signs one timeout vote per round (`highest_timeout_round >=
+/// round` refuses). The signer keeps one per round whatever the phase; the
+/// identical request is still answered.
+#[test]
+fn guard_signs_one_timeout_vote_per_round_whatever_its_phase() {
+    let d = Directory::new();
+    let mut guard = d.open(true);
+    let prepare = timeout_bytes(3, 1, ConsensusV2Phase::Prepare);
+    reserve_code(&mut guard, CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT, &prepare).unwrap();
+    reserve_code(&mut guard, CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT, &prepare).unwrap();
+    let error = reserve_code(
+        &mut guard,
+        CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT,
+        &timeout_bytes(3, 1, ConsensusV2Phase::Precommit),
+    )
+    .unwrap_err();
+    assert!(error.contains("validator_signer_double_sign"), "{error}");
+    reserve_code(
+        &mut guard,
+        CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT,
+        &timeout_bytes(3, 2, ConsensusV2Phase::Precommit),
+    )
+    .unwrap();
+}
+
+/// The cross-phase rule covers consensus-v2 votes only: a legacy block
+/// certificate vote keeps its own family and is not refused by it.
+#[test]
+fn guard_cross_phase_rule_leaves_other_contexts_alone() {
+    let d = Directory::new();
+    let mut guard = d.open(true);
+    reserve_code(
+        &mut guard,
+        CONSENSUS_V2_VOTE_CONTEXT,
+        &bytes(&vote(8, 0, ConsensusV2Phase::Precommit)),
+    )
+    .unwrap();
+    // A legacy block-certificate vote at a lower height is its own family.
+    let legacy = serde_json::to_vec(&serde_json::json!([
+        "guard-test",
+        "a".repeat(96),
+        1,
+        2,
+        0,
+        "b".repeat(96),
+        "validator-0",
+        "transparent",
+        "c".repeat(96),
+        "d".repeat(96),
+        [],
+        "validator-0",
+        true
+    ]))
+    .unwrap();
+    reserve_code(&mut guard, BLOCK_CERTIFICATE_SIGNATURE_CONTEXT, &legacy).unwrap();
+}

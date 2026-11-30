@@ -340,22 +340,13 @@ impl SignerGuard {
         // Committee changes, key aliases and protocol-version changes cannot
         // create a second signing family for the same key, chain and phase.
         let public_bytes = hex_to_bytes(&public.public_key_hex).map_err(malformed)?;
-        let family = hash_hex(
-            "postfiat.validator-signer.family.v1",
-            &serde_json::to_vec(&(
-                &public_bytes,
-                context,
-                &slot.chain_id,
-                &slot.genesis,
-                &slot.phase,
-            ))
-            .map_err(malformed)?,
-        );
+        let family = family_id(&public_bytes, context, &slot, &slot.phase)?;
         let mark = Mark {
             height: slot.height,
             view: slot.view,
             message: hash_hex("postfiat.validator-signer.message.v1", message),
         };
+        self.refuse_cross_phase_regression(&public_bytes, context, &slot, &family)?;
         if let Some(old) = self.state.families.get(&family) {
             if (mark.height, mark.view) < (old.height, old.view) {
                 return Err(refusal(
@@ -388,6 +379,63 @@ impl SignerGuard {
         self.state = next;
         Ok(())
     }
+
+    /// The node's `require_consensus_v2_monotone_round` and its one timeout
+    /// per round (`authorize_consensus_v2_timeout_vote`), kept by the signer:
+    /// a consensus-v2 prepare, precommit or timeout vote is refused below a
+    /// round any of the four vote families (prepare and precommit votes,
+    /// prepare-phase and precommit-phase timeouts) of this key and chain has
+    /// already signed, and a second timeout vote for one round is refused
+    /// whatever its phase. Proposals and the legacy block contexts keep their
+    /// own family only.
+    fn refuse_cross_phase_regression(
+        &self,
+        public_bytes: &[u8],
+        context: &[u8],
+        slot: &Slot,
+        family: &str,
+    ) -> io::Result<()> {
+        if context != CONSENSUS_V2_VOTE_CONTEXT && context != CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT {
+            return Ok(());
+        }
+        let round = (slot.height, slot.view);
+        for sibling_context in [CONSENSUS_V2_VOTE_CONTEXT, CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT] {
+            for phase in ["prepare", "precommit"] {
+                let sibling = family_id(public_bytes, sibling_context, slot, phase)?;
+                if sibling == family {
+                    continue;
+                }
+                let Some(mark) = self.state.families.get(&sibling) else {
+                    continue;
+                };
+                if (mark.height, mark.view) > round {
+                    return Err(refusal(
+                        "validator_signer_stale_round",
+                        "request is below a round another consensus-v2 vote phase already signed",
+                    ));
+                }
+                if context == CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT
+                    && sibling_context == CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT
+                    && (mark.height, mark.view) == round
+                {
+                    return Err(refusal(
+                        "validator_signer_double_sign",
+                        "a timeout vote for this round was already signed in the other phase",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The durable signing family of one key, context, chain and phase.
+fn family_id(public_bytes: &[u8], context: &[u8], slot: &Slot, phase: &str) -> io::Result<String> {
+    Ok(hash_hex(
+        "postfiat.validator-signer.family.v1",
+        &serde_json::to_vec(&(public_bytes, context, &slot.chain_id, &slot.genesis, phase))
+            .map_err(malformed)?,
+    ))
 }
 
 struct Slot {
