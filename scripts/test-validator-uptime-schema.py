@@ -200,8 +200,8 @@ def build_fixture() -> tuple[dict[str, Any], dict[str, Any]]:
             "indeterminate_behavior": "block_new_bindings_and_credits_preserve_existing_access",
         },
         "window_spec": {
-            "metric_version": "accepted-votes-observer-brackets-v1",
-            "credit_sources": ["precommit_certificate", "prepare_certificate", "proposer_vote_record"],
+            "metric_version": "accepted-votes-observer-brackets-v2",
+            "credit_sources": ["precommit_certificate", "prepare_certificate", "block_certificate", "late_vote_on_chain"],
             "time_basis": "observer_brackets",
             "max_observation_gap_seconds": 900,
             "evaluation_horizon_days": EVALUATION_HORIZON_DAYS,
@@ -412,6 +412,8 @@ def run_feed_tests(schema: Draft202012Validator, feed: dict[str, Any], keyset: d
         (("window_spec", "grace_period_days"), 7),
         (("window_spec", "metric_version"), "precommit-qc-observer-brackets-v1"),
         (("window_spec", "credit_sources"), ["precommit_certificate"]),
+        # A v1 list under the v2 name: each is allowed, the pair is not.
+        (("window_spec", "credit_sources"), ["precommit_certificate", "prepare_certificate", "proposer_vote_record"]),
         (("quorum_policy", "quorum_threshold"), 1),
         (("undeclared_extra",), True),
     ):

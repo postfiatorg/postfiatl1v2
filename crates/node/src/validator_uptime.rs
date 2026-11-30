@@ -28,9 +28,21 @@ pub const OBSERVER_KEYSET_SCHEMA: &str = "postfiat.observer_keyset.v1";
 pub const OBSERVER_PRIVATE_KEY_SCHEMA: &str = "postfiat.observer_private_key.v1";
 pub const OBSERVER_KEY_PURPOSE: &str = "validator-uptime-observer";
 
-pub const UPTIME_METRIC_VERSION: &str = "accepted-votes-observer-brackets-v1";
-/// A vote counts when any one of these shows it.
-pub const UPTIME_CREDIT_SOURCES: [&str; 3] = [
+/// Votes counted from the chain only (decision 4 of 30 November 2026).
+pub const UPTIME_METRIC_VERSION: &str = "accepted-votes-observer-brackets-v2";
+/// A vote counts when any one of these shows it. Every one is a signature in
+/// a certified block: the block's own certificates, or a late vote a later
+/// block carries.
+pub const UPTIME_CREDIT_SOURCES: [&str; 4] = [
+    "precommit_certificate",
+    "prepare_certificate",
+    "block_certificate",
+    "late_vote_on_chain",
+];
+/// The earlier metric, which also took the proposer's unsigned vote record.
+/// Still read, so statements signed before the change verify.
+pub const UPTIME_METRIC_VERSION_V1: &str = "accepted-votes-observer-brackets-v1";
+pub const UPTIME_CREDIT_SOURCES_V1: [&str; 3] = [
     "precommit_certificate",
     "prepare_certificate",
     "proposer_vote_record",
@@ -765,13 +777,12 @@ fn check_policy_and_window(
     {
         return Err("schema: quorum_policy differs from the fixed policy".to_string());
     }
-    if window_spec.metric_version != UPTIME_METRIC_VERSION {
-        return Err(format!(
-            "schema: unknown metric_version `{}`",
-            window_spec.metric_version
-        ));
-    }
-    if window_spec.credit_sources != UPTIME_CREDIT_SOURCES
+    let credit_sources: &[&str] = match window_spec.metric_version.as_str() {
+        UPTIME_METRIC_VERSION => &UPTIME_CREDIT_SOURCES,
+        UPTIME_METRIC_VERSION_V1 => &UPTIME_CREDIT_SOURCES_V1,
+        other => return Err(format!("schema: unknown metric_version `{other}`")),
+    };
+    if window_spec.credit_sources != credit_sources
         || window_spec.time_basis != UPTIME_TIME_BASIS
         || window_spec.max_observation_gap_seconds != UPTIME_MAX_OBSERVATION_GAP_SECONDS
         || window_spec.evaluation_horizon_days != UPTIME_EVALUATION_HORIZON_DAYS
