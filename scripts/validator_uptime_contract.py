@@ -15,6 +15,7 @@ import copy
 import datetime as dt
 import hashlib
 import json
+import re
 from typing import Any, Callable
 
 # (public_key_hex, message, signature_hex) -> the signature verifies under the uptime context
@@ -49,11 +50,32 @@ class FeedRejected(ValueError):
     """The feed as a whole is malformed or its rows are not what the signed claims give."""
 
 
+class TimingDrop(ValueError):
+    """An attestation that is sound in itself but does not count at this reader's
+    clock or against what this reader already accepted: in the future, stale, or
+    older than the last one accepted from that observer."""
+
+
 # --------------------------------------------------------------------------- time and bytes
 
 
+_UTC_TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
+_UTC_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+
+
 def parse_utc(raw: str) -> dt.datetime:
-    return dt.datetime.fromisoformat(raw.replace("Z", "+00:00")).astimezone(UTC)
+    """`YYYY-MM-DDTHH:MM:SSZ`, year 1970 to 9999, only: no fraction, no offset (as the node)."""
+    bad = f"`{raw}` is not a UTC timestamp of the form YYYY-MM-DDTHH:MM:SSZ from 1970 to 9999"
+    if not isinstance(raw, str) or not _UTC_TIMESTAMP.fullmatch(raw):
+        raise ValueError(bad)
+    hour, minute, second = int(raw[11:13]), int(raw[14:16]), int(raw[17:19])
+    if hour > 23 or minute > 59 or second > 59:
+        raise ValueError(bad)
+    try:
+        day = parse_date(raw[:10])
+    except ValueError:
+        raise ValueError(bad) from None
+    return dt.datetime(day.year, day.month, day.day, hour, minute, second, tzinfo=UTC)
 
 
 def format_utc(value: dt.datetime) -> str:
@@ -61,7 +83,14 @@ def format_utc(value: dt.datetime) -> str:
 
 
 def parse_date(raw: str) -> dt.date:
-    return dt.date.fromisoformat(raw)
+    """`YYYY-MM-DD`, year 1970 to 9999, only (as the node)."""
+    bad = f"`{raw}` is not a UTC date of the form YYYY-MM-DD from 1970 to 9999"
+    if not isinstance(raw, str) or not _UTC_DATE.fullmatch(raw) or int(raw[:4]) < 1970:
+        raise ValueError(bad)
+    try:
+        return dt.date(int(raw[:4]), int(raw[5:7]), int(raw[8:10]))
+    except ValueError:
+        raise ValueError(bad) from None
 
 
 def midnight(day: dt.date) -> dt.datetime:
@@ -271,6 +300,74 @@ def check_row(row: dict[str, Any], window_start: dt.date, window_end: dt.date) -
 # --------------------------------------------------------------------------- the feed
 
 
+KEYSET_SCHEMA = "postfiat.observer_keyset.v1"
+OBSERVER_COUNT = 3
+ALGORITHM_ID = "ML-DSA-65"
+_PUBLIC_KEY_HEX = re.compile(r"[0-9a-f]{3904}")
+
+
+KEYSET_FIELDS = {"schema", "keyset_id", "chain", "threshold", "total_observers", "algorithm_id",
+                 "signing_context", "observers"}
+KEYSET_OBSERVER_FIELDS = {"observer_id", "region", "operator_group", "public_key_hex"}
+CHAIN_FIELDS = {"network", "chain_id", "genesis_hash"}
+
+
+def _keyset_file_shape(keyset: Any) -> str | None:
+    """Why the keyset is not a postfiat.observer_keyset.v1 file (exact fields and types), or None."""
+    if not isinstance(keyset, dict) or set(keyset) != KEYSET_FIELDS:
+        return "the keyset has other fields than the declared ones"
+    if not isinstance(keyset["chain"], dict) or set(keyset["chain"]) != CHAIN_FIELDS:
+        return "chain has other fields than network, chain_id and genesis_hash"
+    strings = [keyset[f] for f in ("schema", "keyset_id", "algorithm_id", "signing_context")]
+    strings += list(keyset["chain"].values())
+    if not isinstance(keyset["observers"], list):
+        return "observers is not a list"
+    for entry in keyset["observers"]:
+        if not isinstance(entry, dict) or set(entry) != KEYSET_OBSERVER_FIELDS:
+            return "an observer entry has other fields than the declared ones"
+        strings += list(entry.values())
+    if not all(isinstance(v, str) for v in strings):
+        return "a text field is not a string"
+    for field in ("threshold", "total_observers"):
+        if type(keyset[field]) is not int or keyset[field] < 0:
+            return f"{field} is not a whole number"
+    return None
+
+
+def validate_keyset(keyset: dict[str, Any]) -> None:
+    """Refuse a pinned keyset that is not the fixed 2-of-3 shape (parse_observer_keyset in the node)."""
+    problem = _keyset_file_shape(keyset)
+    if problem is not None:
+        raise FeedRejected(f"observer keyset is not a postfiat.observer_keyset.v1 file: {problem}")
+    shape = "observer keyset is not a 2-of-3 ML-DSA-65 postfiat.observer_keyset.v1"
+    try:
+        observers = keyset["observers"]
+        if (
+            keyset["schema"] != KEYSET_SCHEMA
+            or type(keyset["threshold"]) is not int
+            or keyset["threshold"] != QUORUM_THRESHOLD
+            or type(keyset["total_observers"]) is not int
+            or keyset["total_observers"] != OBSERVER_COUNT
+            or not isinstance(observers, list)
+            or len(observers) != OBSERVER_COUNT
+            or keyset["algorithm_id"] != ALGORITHM_ID
+            or keyset["signing_context"] != SIGNING_CONTEXT.decode()
+        ):
+            raise FeedRejected(shape)
+        seen: dict[str, set[Any]] = {f: set() for f in ("observer_id", "region", "operator_group", "public_key_hex")}
+        for entry in observers:
+            for field, values in seen.items():
+                if entry[field] in values:
+                    raise FeedRejected(
+                        f"observer keyset: `{entry['observer_id']}` repeats an id, a region, an operator group or a key"
+                    )
+                values.add(entry[field])
+            if not isinstance(entry["public_key_hex"], str) or not _PUBLIC_KEY_HEX.fullmatch(entry["public_key_hex"]):
+                raise FeedRejected(f"observer `{entry['observer_id']}` invalid ML-DSA-65 public key")
+    except (KeyError, TypeError) as exc:
+        raise FeedRejected(shape) from exc
+
+
 def check_attestation(
     feed: dict[str, Any],
     att: dict[str, Any],
@@ -279,7 +376,12 @@ def check_attestation(
     last_accepted: dict[str, str],
     verify_signature: VerifySignature,
 ) -> None:
-    """Raise ValueError with the reason when one observer's attestation must not count."""
+    """Raise ValueError with the reason when one observer's attestation must not count.
+
+    Every check that does not depend on the reader's clock or memory runs first.
+    The timing checks run last and raise TimingDrop, so a TimingDrop means the
+    attestation is otherwise sound.
+    """
     pinned = {o["observer_id"]: o for o in keyset["observers"]}.get(att["observer_id"])
     if pinned is None:
         raise ValueError("observer is not in the pinned keyset")
@@ -293,17 +395,12 @@ def check_attestation(
         raise ValueError("ML-DSA-65 signature does not verify")
 
     observed_at = parse_utc(att["observed_at"])
-    if (observed_at - now_utc).total_seconds() > MAX_FUTURE_SKEW_SECONDS:
-        raise ValueError("observed_at is in the future")
-    if (now_utc - observed_at).total_seconds() > STALE_AFTER_SECONDS:
-        raise ValueError("stale")
-    previous = last_accepted.get(att["observer_id"])
-    if previous is not None and observed_at < parse_utc(previous):
-        raise ValueError("older than the last attestation accepted from this observer")
     window_start = parse_utc(feed["window_spec"]["window_start"])
     window_end = parse_utc(feed["window_spec"]["window_end"])
     if not window_end <= observed_at < window_end + DAY:
         raise ValueError("observed_at is outside the evaluation day of this window")
+    if att["finalized_height"] == 0 or not att["validator_claims"]:
+        raise ValueError("an attestation names a finalized height and at least one validator")
 
     ids = [c["validator_id"] for c in att["validator_claims"]]
     if ids != sorted(set(ids)):
@@ -314,13 +411,34 @@ def check_attestation(
     for claim in att["validator_claims"]:
         check_row(claim, window_start.date(), window_end.date())
 
+    # An unreadable memory entry is no reason to let the attestation count, nor
+    # to let the served array name it: a plain drop, before any timing check.
+    previous = last_accepted.get(att["observer_id"])
+    if previous is not None:
+        try:
+            previous_at = parse_utc(previous)
+        except ValueError:
+            raise ValueError("the last time accepted from this observer is not a UTC timestamp") from None
 
-def reconcile(attestations: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str]]:
+    if (observed_at - now_utc).total_seconds() > MAX_FUTURE_SKEW_SECONDS:
+        raise TimingDrop("observed_at is in the future")
+    if (now_utc - observed_at).total_seconds() > STALE_AFTER_SECONDS:
+        raise TimingDrop("stale")
+    if previous is not None and observed_at < previous_at:
+        raise TimingDrop("older than the last attestation accepted from this observer")
+
+
+def reconcile(
+    attestations: list[dict[str, Any]], threshold: int = QUORUM_THRESHOLD
+) -> tuple[list[dict[str, Any]], list[str]]:
     """Rows from the verified attestations, and the validators that have no quorum.
 
     Each row is one observer's signed claim, copied whole. With three agreeing
     observers it is the one with the middle score, with two the lower score;
-    ties go to the lower observer_id. An unknown score counts as the lowest.
+    ties go to the lower observer_id. An unknown score counts as the lowest. A
+    group smaller than `threshold` (the pinned keyset's threshold) is no agreement,
+    and a group of two is one only if both also share first_active_date and
+    recovery_floor_date.
     """
     by_validator: dict[str, list[tuple[str, dict[str, Any]]]] = {}
     for att in attestations:
@@ -332,7 +450,16 @@ def reconcile(attestations: list[dict[str, Any]]) -> tuple[list[dict[str, Any]],
         for oid, claim in by_validator[vid]:
             groups.setdefault(json.dumps([claim[f] for f in AGREEMENT_FIELDS]), []).append((oid, claim))
         group = max(groups.values(), key=len)
-        if len(group) < QUORUM_THRESHOLD:
+        if len(group) < threshold:
+            no_quorum.append(vid)
+            continue
+        # With fewer than three, one claim is copied whole, so the dates it
+        # carries must be agreed as well: otherwise one observer would set them.
+        if len(group) < OBSERVER_COUNT and any(
+            (c["first_active_date"], c["recovery_floor_date"])
+            != (group[0][1]["first_active_date"], group[0][1]["recovery_floor_date"])
+            for _, c in group
+        ):
             no_quorum.append(vid)
             continue
         ordered = sorted(
@@ -359,6 +486,7 @@ def verify_feed(
     last_accepted: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Section 4 of the spec. `schema` is a jsonschema Draft202012Validator for the feed schema."""
+    validate_keyset(keyset)
     errors = sorted(schema.iter_errors(feed), key=lambda err: list(err.absolute_path))
     if errors:
         path = ".".join(str(p) for p in errors[0].absolute_path) or "<root>"
@@ -367,8 +495,12 @@ def verify_feed(
         raise FeedRejected("feed is for another chain than the pinned keyset")
     if feed["quorum_policy"]["observer_keyset_id"] != keyset["keyset_id"]:
         raise FeedRejected("feed names another observer keyset than the pinned one")
-    window_start = parse_utc(feed["window_spec"]["window_start"])
-    window_end = parse_utc(feed["window_spec"]["window_end"])
+    try:
+        parse_utc(feed["generated_at"])
+        window_start = parse_utc(feed["window_spec"]["window_start"])
+        window_end = parse_utc(feed["window_spec"]["window_end"])
+    except ValueError as exc:
+        raise FeedRejected(f"schema: {exc}") from None
     if window_end != midnight(window_end.date()) or window_end - window_start != EVALUATION_HORIZON_DAYS * DAY:
         raise FeedRejected("the window is 30 whole UTC days")
     seen: set[str] = set()
@@ -377,15 +509,22 @@ def verify_feed(
             raise FeedRejected(f"observer {att['observer_id']} appears twice")
         seen.add(att["observer_id"])
 
-    verified, rejected = [], {}
+    threshold = keyset["threshold"]
+    # `verified` count. `timed_out` are sound but dropped for their time only
+    # (stale, in the future, or older than one already accepted): they never
+    # count, but the served array may still name them (see below).
+    verified, timed_out, rejected = [], [], {}
     for att in feed["observer_attestations"]:
         try:
             check_attestation(feed, att, keyset, now_utc, last_accepted or {}, verify_signature)
             verified.append(att)
+        except TimingDrop as exc:
+            timed_out.append(att)
+            rejected[att["observer_id"]] = str(exc)
         except ValueError as exc:
             rejected[att["observer_id"]] = str(exc)
 
-    indeterminate = len(verified) < QUORUM_THRESHOLD
+    indeterminate = len(verified) < threshold
     result = {
         "verified_observers": sorted(a["observer_id"] for a in verified),
         "rejected_observers": rejected,
@@ -400,8 +539,23 @@ def verify_feed(
     }
     if indeterminate:
         return result
-    rows, no_quorum = reconcile(verified)
-    if feed["validators"] != rows:
+    # The rows the consumer acts on come from the counted attestations only, so
+    # an attestation dropped for its time never helps a quorum.
+    rows, no_quorum = reconcile(verified, threshold)
+    # The served array is checked, never used. A bundle made while an observer
+    # was still fresh names that observer in its rows; once it goes stale, the
+    # served array is still accepted if it is what the counted attestations
+    # together with some of the timed-out ones give.
+    served = canonical_json_bytes(feed["validators"])
+    matches = False
+    for subset in range(1 << len(timed_out)):
+        chosen = [t for i, t in enumerate(timed_out) if subset & (1 << i)]
+        with_ = [a for a in feed["observer_attestations"] if any(a is b for b in verified + chosen)]
+        candidate = rows if subset == 0 else reconcile(with_, threshold)[0]
+        if canonical_json_bytes(candidate) == served:
+            matches = True
+            break
+    if not matches:
         raise FeedRejected("the validators array is not what the verified signed claims give")
     result["validators"] = rows
     result["validators_without_quorum"] = no_quorum
