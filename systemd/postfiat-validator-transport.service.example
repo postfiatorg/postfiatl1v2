@@ -1,6 +1,10 @@
+# Signs every vote through postfiat-validator-0-signer.service
+# (systemd/postfiat-validator-signer.service.example); the key is not in the
+# data directory. See docs/runbooks/validator-signer-move.md.
 [Unit]
 Description=PostFiat validator transport
-After=network-online.target
+After=network-online.target postfiat-validator-0-signer.service
+Requires=postfiat-validator-0-signer.service
 Wants=network-online.target
 StartLimitIntervalSec=300
 StartLimitBurst=5
@@ -9,7 +13,8 @@ StartLimitBurst=5
 Type=simple
 User=postfiat
 Group=postfiat
-ExecStart=/opt/postfiat/bin/postfiat-node transport-validator-serve --unsafe-devnet-json-storage --unsafe-devnet-file-signer --data-dir /var/lib/postfiat/validator-0 --topology /etc/postfiat/private-overlay-topology.json --key-file /var/lib/postfiat/validator-0/validator-keys.json --vote-dir /var/lib/postfiat/validator-0/votes --bind-host 10.0.0.10 --max-connections 10000 --timeout-ms 30000 --event-log /var/log/postfiat/transport-events.jsonl
+SupplementaryGroups=postfiat-signer-clients
+ExecStart=/opt/postfiat/bin/postfiat-node transport-validator-serve --data-dir /var/lib/postfiat/validator-0 --topology /etc/postfiat/private-overlay-topology.json --finality-signer-socket /run/postfiat-signer/validator-0.sock --vote-dir /var/lib/postfiat/validator-0/votes --bind-host 10.0.0.10 --max-connections 10000 --timeout-ms 30000 --event-log /var/log/postfiat/transport-events.jsonl
 RuntimeDirectory=postfiat-validator-transport
 RuntimeDirectoryMode=0700
 Restart=on-failure
