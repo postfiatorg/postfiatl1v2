@@ -202,6 +202,8 @@ fn fastpay_signer_committee_rotation_dry_run() {
         new_orders_through_height: None,
         verify_batch_file: None,
         proposal_slot: None,
+        min_window_blocks: Some(1),
+        commitment_version: None,
     })
     .expect_err("only previous new_orders_through + 1 is accepted");
     let prepared = fastpay_committee_prepare(FastPayCommitteePrepareOptions {
@@ -211,6 +213,8 @@ fn fastpay_signer_committee_rotation_dry_run() {
         new_orders_through_height: None,
         verify_batch_file: None,
         proposal_slot: None,
+        min_window_blocks: Some(1),
+        commitment_version: None,
     })
     .expect("prepare epoch 2");
     let payload: postfiat_types::FastPayRecoveryGovernancePayloadV1 =

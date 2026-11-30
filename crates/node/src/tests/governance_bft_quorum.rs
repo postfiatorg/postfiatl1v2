@@ -183,6 +183,7 @@ fn plain_kinds() -> Vec<&'static str> {
         postfiat_types::GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT,
         postfiat_types::GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT,
         postfiat_types::GOVERNANCE_KIND_GOVERNANCE_BFT_QUORUM_V1_ACTIVATION_HEIGHT,
+        postfiat_types::GOVERNANCE_KIND_FASTPAY_COMMITTEE_RULES_V1_ACTIVATION_HEIGHT,
         postfiat_types::GOVERNANCE_KIND_REPLICATED_STATE_V2_ACTIVATION_HEIGHT,
         postfiat_types::PQ_REHEARSAL_V1,
         postfiat_types::GOVERNANCE_KIND_SHIELDED_ATOMIC_BATCH_ACTIVATION_HEIGHT,
@@ -1292,6 +1293,10 @@ fn fastpay_signing_and_committee_prepare_follow_governed_membership() {
         registry_file: None,
         valid_from_height: None,
         new_orders_through_height: None,
+        verify_batch_file: None,
+        proposal_slot: None,
+        min_window_blocks: None,
+        commitment_version: None,
     })
     .unwrap();
     assert_eq!(prepared["record"]["quorum"], 5);

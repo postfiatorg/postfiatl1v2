@@ -139,25 +139,30 @@ pub struct ValidatorTopSnapshotV1 {
     pub warnings: Vec<TopWarning>,
 }
 
-/// The `status` report's FastPay committee health as a `top` warning: critical
-/// when FastPay is stopped or one more signer offline would stop it, warn for
-/// any other difference between the committee and the validator set.
+/// The `status` report's FastPay committee health as a `top` warning, with the
+/// report's own severity. A health block that cannot be read is critical too.
 pub fn fastpay_committee_top_warning(status: &serde_json::Value) -> Option<TopWarning> {
-    let health = serde_json::from_value::<postfiat_types::FastPayCommitteeHealthV1>(
-        status.get("fastpay_committee")?.clone(),
-    )
-    .ok()?;
-    let code = match health.state.as_str() {
-        postfiat_types::FASTPAY_COMMITTEE_HEALTH_OK => return None,
-        postfiat_types::FASTPAY_COMMITTEE_HEALTH_STALLED => "FASTPAY_COMMITTEE_STALLED",
-        postfiat_types::FASTPAY_COMMITTEE_HEALTH_INACTIVE => "FASTPAY_COMMITTEE_INACTIVE",
-        _ => "FASTPAY_COMMITTEE_DRIFT",
+    let value = status.get("fastpay_committee")?;
+    let Ok(health) =
+        serde_json::from_value::<postfiat_types::FastPayCommitteeHealthV1>(value.clone())
+    else {
+        return Some(TopWarning {
+            code: "FASTPAY_COMMITTEE_ERROR".to_string(),
+            severity: "critical".to_string(),
+            message: "status carries a FastPay committee report this build cannot read".to_string(),
+        });
     };
-    let critical = health.state != postfiat_types::FASTPAY_COMMITTEE_HEALTH_DRIFT
-        || health.active.is_some() && health.spare_signers == 0;
+    if health.severity == postfiat_types::FASTPAY_COMMITTEE_SEVERITY_OK {
+        return None;
+    }
     Some(TopWarning {
-        code: code.to_string(),
-        severity: if critical { "critical" } else { "warn" }.to_string(),
+        code: format!("FASTPAY_COMMITTEE_{}", health.state.to_ascii_uppercase()),
+        severity: if health.severity == postfiat_types::FASTPAY_COMMITTEE_SEVERITY_CRITICAL {
+            "critical"
+        } else {
+            "warn"
+        }
+        .to_string(),
         message: health
             .warning
             .unwrap_or_else(|| format!("FastPay committee state {}", health.state)),

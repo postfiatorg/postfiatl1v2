@@ -767,6 +767,7 @@ fn print_usage() {
   postfiat-node ratify-asset-gate-v1-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH
   postfiat-node ratify-navcoin-vault-safety-v1-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH
   postfiat-node ratify-governance-bft-quorum-v1-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH
+  postfiat-node ratify-fastpay-committee-rules-v1-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH
       (execution gates for the rejected-transaction fee, require-memo and recipient-format rules; the original kinds are stored but no longer gate execution)
   postfiat-node ratify-vault-bridge-route-authority-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH
   postfiat-node ratify-replicated-state-v2-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH
@@ -844,7 +845,7 @@ fn print_usage() {
   postfiat-node fastswap-governance-bootstrap-assemble [--data-dir PATH] --payload-file PATH --signed-amendment-file PATH --proposal-slot H --batch-file PATH
   postfiat-node fastpay-recovery-governance-bootstrap [--data-dir PATH] --validators CSV [--support CSV] [--veto-until-height H] --payload-file PATH --amendment-file PATH --batch-file PATH
   postfiat-node fastpay-recovery-governance-bootstrap-assemble [--data-dir PATH] --payload-file PATH --signed-amendment-file PATH --proposal-slot H --batch-file PATH
-  postfiat-node fastpay-committee-prepare [--data-dir PATH] [--registry-file PATH] [--valid-from H] [--new-orders-through H] [--verify-batch PATH [--proposal-slot H]]
+  postfiat-node fastpay-committee-prepare [--data-dir PATH] [--registry-file PATH] [--valid-from H] [--new-orders-through H] [--min-window-blocks N] [--commitment-version 1|2] [--verify-batch PATH [--proposal-slot H]]
   postfiat-node fastpay-committee-check [--data-dir PATH]
   postfiat-node fastpay-admission-export [--data-dir PATH] --out FILE
   postfiat-node fastswap-store-migrate --data-dir PATH [--dry-run] [--backup-dir PATH]

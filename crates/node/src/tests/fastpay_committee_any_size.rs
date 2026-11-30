@@ -8,6 +8,16 @@ use super::*;
 /// and sizes around them.
 const SIZES: [usize; 6] = [4, 6, 7, 10, 16, 25];
 
+/// Health settings without the expiry lead time, for fixtures whose order
+/// windows are a few blocks long.
+fn quiet() -> postfiat_types::FastPayCommitteeHealthSettingsV1 {
+    postfiat_types::FastPayCommitteeHealthSettingsV1 {
+        expiry_warn_blocks: 0,
+        expiry_critical_blocks: 0,
+        committee_rules_v1_active: false,
+    }
+}
+
 fn health_of(data_dir: &Path) -> postfiat_types::FastPayCommitteeHealthV1 {
     status(NodeOptions {
         data_dir: data_dir.to_path_buf(),
@@ -115,20 +125,27 @@ fn fastpay_committee_prepare_and_certificate_threshold_at_each_size() {
             2_000,
             &ids,
             &registered,
+            quiet(),
         )
         .unwrap();
         assert_eq!(before.state, "drift", "size {size}");
-        assert_eq!(before.latest.stale_key_members, vec![ids[rotated].clone()]);
+        assert_eq!(
+            before.latest.as_ref().unwrap().stale_key_members,
+            vec![ids[rotated].clone()]
+        );
         assert_eq!(before.spare_signers, size - 1 - quorum);
 
         let prepared = prepare_next_fastpay_committee(FastPayCommitteeInputs {
             ledger: &ledger,
-            chain_tip_height: 2_000,
+            installing_height: 2_001,
             active_validators: &ids,
             registered_keys: &registered,
             member_keys: &registered,
             requested_valid_from_height: None,
             new_orders_through_height: None,
+            committee_rules_v1_active: false,
+            min_window_blocks: FASTPAY_COMMITTEE_MIN_WINDOW_BLOCKS,
+            commitment_version: postfiat_types::FastPayRecoveryCommitmentVersion::V2,
         })
         .unwrap_or_else(|error| panic!("size {size}: {error}"));
         let epoch2 = prepared.payload.committee.clone();
@@ -168,10 +185,11 @@ fn fastpay_committee_prepare_and_certificate_threshold_at_each_size() {
             2_001,
             &ids,
             &registered,
+            quiet(),
         )
         .unwrap();
         assert_eq!(installed.state, "drift", "epoch 1 still admits orders");
-        assert!(installed.latest.matches_validator_set);
+        assert!(installed.latest.as_ref().unwrap().matches_validator_set);
         assert!(installed
             .warning
             .as_deref()
@@ -182,6 +200,7 @@ fn fastpay_committee_prepare_and_certificate_threshold_at_each_size() {
             10_001,
             &ids,
             &registered,
+            quiet(),
         )
         .unwrap();
         assert_eq!(after.state, "ok", "size {size}");
@@ -353,7 +372,10 @@ fn fastpay_committee_prepare_and_status_check_from_data_dir_at_each_size() {
 
         let health = health_of(&root);
         assert_eq!(health.state, "drift");
-        assert_eq!(health.latest.stale_key_members, vec![rotated_id.clone()]);
+        assert_eq!(
+            health.latest.as_ref().unwrap().stale_key_members,
+            vec![rotated_id.clone()]
+        );
         assert_eq!(
             (
                 health.active.as_ref().unwrap().eligible_signers,
@@ -386,13 +408,15 @@ fn fastpay_committee_prepare_and_status_check_from_data_dir_at_each_size() {
             new_orders_through_height: None,
             verify_batch_file: None,
             proposal_slot: None,
+            min_window_blocks: None,
+            commitment_version: None,
         })
         .unwrap_or_else(|error| panic!("size {size}: {error}"));
         assert_eq!(output["committee_size"], size);
         assert_eq!(output["quorum"], quorum);
         assert_eq!(output["record"]["quorum"], quorum);
         assert_eq!(output["fault_tolerance"], size - quorum);
-        assert_eq!(output["governance_signers_required"], size);
+        assert_eq!(output["governance_signers_required"], quorum);
         assert_eq!(
             output["replaced_member_keys"],
             serde_json::json!([rotated_id])
@@ -597,12 +621,21 @@ fn rotated_committee_pays_with_any_single_validator_off(size: usize) {
 
     // The check fires on status, fastpay-committee-check and top.
     let drift = health_of(&source_dir);
-    assert_eq!(drift.state, "drift");
-    assert_eq!(drift.latest.stale_key_members, vec![rotated_id.clone()]);
+    let differs = |health: &postfiat_types::FastPayCommitteeHealthV1| {
+        health
+            .findings
+            .iter()
+            .any(|finding| finding.contains("differs from the validator set"))
+    };
+    assert!(differs(&drift), "{drift:?}");
+    assert_eq!(
+        drift.latest.as_ref().unwrap().stale_key_members,
+        vec![rotated_id.clone()]
+    );
     let active = drift.active.clone().unwrap();
     assert_eq!((active.eligible_signers, active.quorum), (size - 1, quorum));
     assert_eq!(drift.spare_signers, size - 1 - quorum);
-    assert_eq!(fastpay_committee_check(&source_dir).unwrap().state, "drift");
+    assert!(differs(&fastpay_committee_check(&source_dir).unwrap()));
     let top = crate::validator_top::fastpay_committee_top_warning(
         &serde_json::to_value(
             status(NodeOptions {
@@ -640,6 +673,8 @@ fn rotated_committee_pays_with_any_single_validator_off(size: usize) {
             new_orders_through_height,
             verify_batch_file,
             proposal_slot,
+            min_window_blocks: Some(1),
+            commitment_version: None,
         })
     };
     let prepared = prepare(None, None, None).expect("prepare epoch 2");
@@ -721,7 +756,7 @@ fn rotated_committee_pays_with_any_single_validator_off(size: usize) {
     let verification = &verified["batch_verification"];
     assert_eq!(verification["payload_matches_prepared"], true);
     assert_eq!(verification["signatures"], size);
-    assert_eq!(verification["signatures_required"], size);
+    assert_eq!(verification["signatures_required"], quorum);
     assert_eq!(verification["signatures_checked"], true);
     let no_slot = prepare(Some(batch_file.clone()), None, None).unwrap_err();
     assert!(no_slot.to_string().contains("--proposal-slot"), "{no_slot}");
@@ -758,8 +793,8 @@ fn rotated_committee_pays_with_any_single_validator_off(size: usize) {
     assert!(receipts[0].accepted, "{receipts:?}");
     assert_eq!(receipts[0].code, "fastpay_recovery_committee_rotated");
     let pending = health_of(&source_dir);
-    assert_eq!(pending.state, "drift");
-    assert!(pending.latest.matches_validator_set);
+    assert!(differs(&pending), "{pending:?}");
+    assert!(pending.latest.as_ref().unwrap().matches_validator_set);
     step(
         "epoch 2 signed, verified and installed",
         format!(
@@ -801,7 +836,16 @@ fn rotated_committee_pays_with_any_single_validator_off(size: usize) {
     }
     let pay_height = tip(&store);
     let ok = health_of(&source_dir);
-    assert_eq!(ok.state, "ok");
+    // The fixture's 9-block window is inside the expiry lead time, so the
+    // only finding allowed is the expiry alarm.
+    assert!(
+        ok.state == "ok"
+            || ok
+                .findings
+                .iter()
+                .all(|finding| finding.contains("stops admitting orders")),
+        "{ok:?}"
+    );
     assert_eq!(ok.active.as_ref().unwrap().committee_epoch, 2);
     assert_eq!(ok.spare_signers, size - quorum);
     let inputs: Vec<_> = store
@@ -952,9 +996,11 @@ fn fastpay_committee_health_reports_stalled_expired_and_set_changes() {
                   height: u64,
                   set: &[String],
                   keys: &[(String, String)]| {
-        postfiat_types::fastpay_committee_health_v1(committees, height, set, keys).unwrap()
+        postfiat_types::fastpay_committee_health_v1(committees, height, set, keys, quiet()).unwrap()
     };
-    assert!(postfiat_types::fastpay_committee_health_v1(&[], 50, &ids, &registered).is_none());
+    assert!(
+        postfiat_types::fastpay_committee_health_v1(&[], 50, &ids, &registered, quiet()).is_none()
+    );
 
     let ok = health(&[committee(registered.clone())], 50, &ids, &registered);
     assert_eq!(
@@ -997,7 +1043,7 @@ fn fastpay_committee_health_reports_stalled_expired_and_set_changes() {
     let grown = health(&[committee(registered.clone())], 50, &seven, &seven_keys);
     assert_eq!(grown.state, "drift");
     assert_eq!(
-        grown.latest.validators_not_in_committee,
+        grown.latest.as_ref().unwrap().validators_not_in_committee,
         vec!["validator-6".to_string()]
     );
     assert_eq!(grown.validator_set_size, 7);
@@ -1012,7 +1058,7 @@ fn fastpay_committee_health_reports_stalled_expired_and_set_changes() {
     );
     assert_eq!(shrunk.state, "drift");
     assert_eq!(
-        shrunk.latest.members_not_in_validator_set,
+        shrunk.latest.as_ref().unwrap().members_not_in_validator_set,
         vec!["validator-5".to_string()]
     );
     assert_eq!(shrunk.active.as_ref().unwrap().eligible_signers, 5);

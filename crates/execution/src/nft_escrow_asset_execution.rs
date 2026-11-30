@@ -881,6 +881,8 @@ pub struct AssetExecutionCompatibility {
     /// Governance `navcoin_vault_safety_v1_activation_height`. `None` keeps
     /// the historical rounding and B23 mint rules for replay.
     pub navcoin_vault_safety_v1_activation_height: Option<u64>,
+    /// Refuse owned deposits when no FastPay committee admits orders now or later.
+    pub fastpay_committee_rules_v1_activation_height: Option<u64>,
 }
 
 /// Which external-lane inputs of an [`AssetExecutionCompatibility`] came
@@ -962,6 +964,7 @@ impl AssetExecutionCompatibility {
             nft_scaling_v1_activation_height: None,
             asset_gate_v1_activation_height: None,
             navcoin_vault_safety_v1_activation_height: None,
+            fastpay_committee_rules_v1_activation_height: None,
         }
     }
 
@@ -998,6 +1001,7 @@ impl AssetExecutionCompatibility {
             nft_scaling_v1_activation_height: None,
             asset_gate_v1_activation_height: None,
             navcoin_vault_safety_v1_activation_height: None,
+            fastpay_committee_rules_v1_activation_height: None,
         }
     }
 
@@ -1034,6 +1038,7 @@ impl AssetExecutionCompatibility {
             nft_scaling_v1_activation_height: None,
             asset_gate_v1_activation_height: None,
             navcoin_vault_safety_v1_activation_height: None,
+            fastpay_committee_rules_v1_activation_height: None,
         }
     }
 
@@ -1070,6 +1075,7 @@ impl AssetExecutionCompatibility {
             nft_scaling_v1_activation_height: None,
             asset_gate_v1_activation_height: None,
             navcoin_vault_safety_v1_activation_height: None,
+            fastpay_committee_rules_v1_activation_height: None,
         }
     }
 
@@ -1106,6 +1112,7 @@ impl AssetExecutionCompatibility {
             nft_scaling_v1_activation_height: None,
             asset_gate_v1_activation_height: None,
             navcoin_vault_safety_v1_activation_height: None,
+            fastpay_committee_rules_v1_activation_height: None,
         }
     }
 
@@ -1325,6 +1332,19 @@ impl AssetExecutionCompatibility {
     /// historical rules apply so archived blocks replay unchanged.
     pub fn navcoin_vault_safety_v1_active(&self, block_height: u64) -> bool {
         self.navcoin_vault_safety_v1_activation_height
+            .is_some_and(|a| a > 0 && block_height >= a)
+    }
+
+    pub const fn with_fastpay_committee_rules_v1_activation_height(
+        mut self,
+        activation_height: Option<u64>,
+    ) -> Self {
+        self.fastpay_committee_rules_v1_activation_height = activation_height;
+        self
+    }
+
+    pub fn fastpay_committee_rules_v1_active(&self, block_height: u64) -> bool {
+        self.fastpay_committee_rules_v1_activation_height
             .is_some_and(|a| a > 0 && block_height >= a)
     }
 }

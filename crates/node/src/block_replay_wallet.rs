@@ -1367,6 +1367,11 @@ pub(super) fn update_governance_for_certificate_replay(
         .iter()
         .any(|a| consensus_artifacts::requires_pq_registry(a, governance, block.header.height))
         || postfiat_types::governance_bft_quorum_v1_active(genesis, governance, block.header.height)
+        || consensus_artifacts::fastpay_committee_rules_v1_require_signatures(
+            governance,
+            &batch,
+            block.header.height,
+        )
     {
         verify_live_signed_governance_batch(
             genesis,
@@ -3496,6 +3501,11 @@ pub(super) fn replay_archived_payload(
                 || postfiat_types::governance_bft_quorum_v1_active(
                     genesis,
                     state.governance,
+                    block.header.height,
+                )
+                || consensus_artifacts::fastpay_committee_rules_v1_require_signatures(
+                    state.governance,
+                    &batch,
                     block.header.height,
                 )
             {

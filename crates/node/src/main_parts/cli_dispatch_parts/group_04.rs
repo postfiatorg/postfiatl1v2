@@ -1100,6 +1100,11 @@ fn run_cli_group_04(command: &str, flags: &[String]) -> Result<(), String> {
                     new_orders_through_height: optional_height("--new-orders-through")?,
                     verify_batch_file: flag_value(flags, "--verify-batch").map(PathBuf::from),
                     proposal_slot: optional_height("--proposal-slot")?,
+                    min_window_blocks: optional_height("--min-window-blocks")?,
+                    commitment_version: flag_value(flags, "--commitment-version")
+                        .map(|value| value.parse::<u32>())
+                        .transpose()
+                        .map_err(|_| "--commitment-version must be 1 or 2".to_string())?,
                 })
                 .map_err(|error| format!("fastpay-committee-prepare refused: {error}"))?;
             println!(

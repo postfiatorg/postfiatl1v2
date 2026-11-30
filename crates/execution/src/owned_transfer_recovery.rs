@@ -1034,6 +1034,46 @@ pub fn execute_fastpay_recovery_governance_update_v1(
     bootstrap: &postfiat_types::FastPayRecoveryGovernanceBootstrapV1,
     finalized_height: u64,
 ) -> Result<FastPayRecoveryGovernanceOutcomeV1, String> {
+    execute_fastpay_recovery_governance_update_with_rules_v1(
+        ledger,
+        bootstrap,
+        finalized_height,
+        false,
+    )
+}
+
+/// The first height a rotation installed at `installing_height` may start:
+/// one block after the previous epoch's last order height while that window
+/// is open, and, with the committee rules v1 active, one block after the
+/// installing block once the window has lapsed. Starting later than the
+/// previous window's end keeps the order windows apart, which is what keeps
+/// two epochs from certifying the same object version.
+pub fn fastpay_next_committee_start_height_v1(
+    previous: &postfiat_types::FastPayRecoveryCommitteeV1,
+    installing_height: u64,
+    committee_rules_v1_active: bool,
+) -> Result<u64, String> {
+    let next_height = previous
+        .new_orders_through_height
+        .checked_add(1)
+        .ok_or_else(|| "FastPay committee admission height overflow".to_string())?;
+    if committee_rules_v1_active && installing_height >= next_height {
+        return installing_height
+            .checked_add(1)
+            .ok_or_else(|| "FastPay committee admission height overflow".to_string());
+    }
+    Ok(next_height)
+}
+
+/// `committee_rules_v1_active`: the governed FastPay committee rules v1 are in
+/// force at `finalized_height`. Before them, behaviour is byte-identical to
+/// `execute_fastpay_recovery_governance_update_v1`.
+pub fn execute_fastpay_recovery_governance_update_with_rules_v1(
+    ledger: &mut LedgerState,
+    bootstrap: &postfiat_types::FastPayRecoveryGovernanceBootstrapV1,
+    finalized_height: u64,
+    committee_rules_v1_active: bool,
+) -> Result<FastPayRecoveryGovernanceOutcomeV1, String> {
     bootstrap.validate_payload_binding()?;
     let mut prospective = ledger.clone();
     let outcome = match (
@@ -1066,10 +1106,11 @@ pub fn execute_fastpay_recovery_governance_update_v1(
                 .committee_epoch
                 .checked_add(1)
                 .ok_or_else(|| "FastPay committee epoch overflow".to_string())?;
-            let next_height = previous
-                .new_orders_through_height
-                .checked_add(1)
-                .ok_or_else(|| "FastPay committee admission height overflow".to_string())?;
+            let next_height = fastpay_next_committee_start_height_v1(
+                previous,
+                finalized_height,
+                committee_rules_v1_active,
+            )?;
             let next = &bootstrap.payload.committee;
             if (previous.commitment_version()?
                 == postfiat_types::FastPayRecoveryCommitmentVersion::V2

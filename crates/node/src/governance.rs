@@ -689,7 +689,12 @@ pub(crate) fn unsigned_fastpay_recovery_governance_batch(
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
     );
     let domain = cobalt_domain(genesis);
-    let config = EssentialSubsetConfig::all_of(validators);
+    // The BFT quorum of the validator set, the minimum the FastPay committee
+    // rules v1 accept. `support` names who will sign: all validators by
+    // default, or the ones that are up.
+    let mut config = EssentialSubsetConfig::all_of(validators);
+    config.quorum = bft_quorum_threshold(config.validators.len())
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
     let amendment = ratify_governance_amendment_with_lifecycle(
         &domain,
         &config,
@@ -2839,6 +2844,11 @@ fn apply_governance_batch_internal(
     if crate::solana_exit_governance::needs_signatures(&genesis, &batch, block_height)
         || (historical_replay.is_none() && !allow_unsigned_test_fixture)
         || postfiat_types::governance_bft_quorum_v1_active(&genesis, &governance, block_height)
+        || consensus_artifacts::fastpay_committee_rules_v1_require_signatures(
+            &governance,
+            &batch,
+            block_height,
+        )
         || batch
             .amendments
             .iter()
