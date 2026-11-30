@@ -41,7 +41,7 @@ impl Harness {
             .duration_since(UNIX_EPOCH)
             .expect("system clock before epoch")
             .as_nanos();
-        let root = std::env::temp_dir().join(format!(
+        let root = signer_safe_temp_dir().join(format!(
             "postfiat-fastswap-local-six-{}-{nanos}",
             std::process::id()
         ));
@@ -1490,3 +1490,29 @@ fn fastswap_local_six_settlement_latency_on_key_files() {
         settlements[settlements.len() - 1],
     );
 }
+
+/// A temporary directory the validator signer accepts for its guard state:
+/// `TMPDIR` when it and every parent can be written only by this user or by
+/// root (sticky), otherwise `/tmp`. The signer refuses state under a
+/// directory another user could rename, so a group-writable `TMPDIR` would
+/// fail the test for the wrong reason.
+fn signer_safe_temp_dir() -> PathBuf {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    let safe = |dir: &Path| {
+        dir.canonicalize().is_ok_and(|dir| {
+            dir.ancestors().all(|path| {
+                std::fs::metadata(path).is_ok_and(|m| {
+                    (m.uid() == uid || m.uid() == 0)
+                        && (m.mode() & 0o022 == 0 || (m.uid() == 0 && m.mode() & 0o1000 != 0))
+                })
+            })
+        })
+    };
+    [std::env::temp_dir(), PathBuf::from("/tmp")]
+        .into_iter()
+        .find(|dir| safe(dir))
+        .expect("neither TMPDIR nor /tmp is safe for signer state")
+}
+

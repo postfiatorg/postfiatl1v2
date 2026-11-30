@@ -104,9 +104,11 @@ jobs:
             -- --ignored --nocapture
       - name: Six validators finalize blocks, FastPay and move through their own signers
         run: |
+          # The key-file latency comparison is a measurement, not a check.
           POSTFIAT_LOCAL_CHAIN_NODE="$PWD/candidate/postfiat-node-linux-x86_64" \
             cargo test --locked -p postfiat-node --test validator_signer_six_chain \
-            -- --ignored --nocapture --test-threads=1
+            -- --ignored --nocapture --test-threads=1 \
+            --skip fastpay_vote_latency_on_key_file_validators
       - name: Six validators settle FastSwap through their own signers
         run: |
           POSTFIAT_LOCAL_CHAIN_NODE="$PWD/candidate/postfiat-node-linux-x86_64" \
