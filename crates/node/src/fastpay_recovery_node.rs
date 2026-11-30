@@ -1971,19 +1971,30 @@ fn sign_for_fastpay_committee(
     context: &[u8],
     payload_json: &str,
 ) -> io::Result<Vec<u8>> {
-    let public_key = local_fastpay_signer_public_key(data_dir, committee, validator_id)?;
     if let Some(signer) = crate::registered_validator_signer_for_data_dir(data_dir) {
-        // The signer verified its signature under the key it described,
-        // which must be this committee member's key.
+        // The signer verified its signature under the key it described. That
+        // key must be this member's key in the replicated committee and this
+        // validator's record in the current validator registry
+        // (`validator_registry.json`, whatever the genesis validator count),
+        // so a validator admitted after genesis signs here too.
+        let (_, committee_key) = committee
+            .validator_public_keys()
+            .into_iter()
+            .find(|(id, _)| id == validator_id)
+            .ok_or_else(|| fastpay_invalid_data("local signer is not in the FastPay committee"))?;
         let described =
             crate::ValidatorSigner::validator_key(&*signer, context, Some(validator_id))?;
-        if hex_to_bytes(&described.public_key_hex).map_err(invalid_data)? != public_key {
+        let registry =
+            read_validator_registry_file(&data_dir.join(crate::VALIDATOR_REGISTRY_FILE))?;
+        let registered = validator_registry_record(&registry, validator_id)?;
+        if described.public_key_hex != committee_key || registered.public_key_hex != committee_key {
             return Err(fastpay_invalid_data(
-                "the validator signer's key does not match the replicated FastPay committee",
+                "the validator signer's key does not match the replicated FastPay committee and the current registry",
             ));
         }
         return signer.sign_with_payload(validator_id, context, message, Some(payload_json));
     }
+    let public_key = local_fastpay_signer_public_key(data_dir, committee, validator_id)?;
     let secret_key = load_owned_validator_secret_key(data_dir, validator_id)?;
     let signature = ml_dsa_65_sign_with_context(&secret_key, message, context)
         .map_err(|error| io::Error::other(format!("FastPay committee sign failed: {error}")))?;
