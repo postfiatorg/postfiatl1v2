@@ -1515,4 +1515,3 @@ fn signer_safe_temp_dir() -> PathBuf {
         .find(|dir| safe(dir))
         .expect("neither TMPDIR nor /tmp is safe for signer state")
 }
-

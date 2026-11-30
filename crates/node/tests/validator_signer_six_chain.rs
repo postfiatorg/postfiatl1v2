@@ -754,7 +754,8 @@ fn moving_one_validator_to_its_signer_and_back_keeps_the_chain_going() {
         "{custody}"
     );
     let (description, _) =
-        postfiat_node::describe_validator_signer(&socket, Duration::from_secs(5)).expect("describe");
+        postfiat_node::describe_validator_signer(&socket, Duration::from_secs(5))
+            .expect("describe");
     assert!(description.fastpay_entries >= 2, "{description:?}");
     assert!(description.highest_signed_height >= Some(finalized));
     // The input voted on the key file before the move: the signer refuses a
@@ -827,9 +828,15 @@ fn moving_one_validator_to_its_signer_and_back_keeps_the_chain_going() {
     }
     runbook_export(&chain, moved, &import);
     fs::remove_file(&data_key).expect("remove the data-directory key");
-    start_from_units(&mut chain, &moving.validators[moved], moved, &import_args(&import));
+    start_from_units(
+        &mut chain,
+        &moving.validators[moved],
+        moved,
+        &import_args(&import),
+    );
     let (description, _) =
-        postfiat_node::describe_validator_signer(&socket, Duration::from_secs(5)).expect("describe");
+        postfiat_node::describe_validator_signer(&socket, Duration::from_secs(5))
+            .expect("describe");
     assert!(
         description.highest_signed_height >= Some(rolled_back),
         "{description:?} rolled back at {rolled_back}"
