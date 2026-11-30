@@ -331,15 +331,22 @@ def sha3_384(data: bytes) -> bytes:
     return hashlib.sha3_384(data).digest()
 
 
-def _snapshot_bytes(obj: Any) -> None:
-    """Store every bytearray or memoryview field of a frozen dataclass as immutable bytes.
+def _immutable_bytes(value: Any, name: str) -> bytes:
+    """Copy a buffer, not an integer/iterable accepted by the bytes constructor."""
+    if type(value) is bytes:
+        return value
+    try:
+        with memoryview(value) as view:
+            return view.tobytes()
+    except (TypeError, ValueError) as exc:
+        raise MessageProtocolError(f"{name} must be a bytes-like buffer") from exc
 
-    A caller who changes the buffer afterwards then cannot change what is validated, encoded or signed.
-    """
+
+def _snapshot_bytes(obj: Any) -> None:
+    """Give each schema-declared bytes field immutable ownership before validation."""
     for f in fields(obj):
-        value = getattr(obj, f.name)
-        if isinstance(value, (bytearray, memoryview)):
-            object.__setattr__(obj, f.name, bytes(value))
+        if f.type in (bytes, "bytes"):
+            object.__setattr__(obj, f.name, _immutable_bytes(getattr(obj, f.name), f.name))
 
 
 def _check_chain_hashes(message: str, **hashes: bytes) -> None:
@@ -871,6 +878,7 @@ class XWingEncryptionHeader:
 
     def __post_init__(self) -> None:
         _snapshot_bytes(self)
+        object.__setattr__(self, "recipients", tuple(self.recipients))
 
     def encode(self) -> bytes:
         parts = [
@@ -1604,6 +1612,9 @@ class Manifest:
     cipher_suite: CipherSuite = CipherSuite.XWING_XCHACHA20_POLY1305
     chunks: tuple[ManifestChunk, ...] = ()
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "chunks", tuple(self.chunks))
+
     def validate(self) -> None:
         if self.total_plaintext_bytes > MAX_MANIFEST_PLAINTEXT_BYTES:
             raise MessageProtocolError(
@@ -1688,6 +1699,9 @@ class TextMessage:
     text: str = ""
     format: str = ""
     attachments: tuple[IpfsCidRef, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "attachments", tuple(self.attachments))
 
     def encode(self) -> bytes:
         parts = [pb_string(1, self.text), pb_string(2, self.format)]
@@ -1877,6 +1891,8 @@ def create_message_key_binding(
     sign_fn: Callable[[bytes], bytes],
 ) -> MessageKeyBinding:
     """Create and sign a MessageKeyBinding (epoch 0 = Day-0 seed bootstrap; epoch >= 1 = rotatable forward-secret key)."""
+    xwing_public_key = _immutable_bytes(xwing_public_key, "xwing_public_key")
+    account_pubkey = _immutable_bytes(account_pubkey, "account_pubkey")
     if len(xwing_public_key) != XWING_PUBKEY_BYTES:
         raise MessageProtocolError(f"xwing_public_key must be {XWING_PUBKEY_BYTES} bytes")
     if account != derive_account_address(account_pubkey):
@@ -1890,7 +1906,7 @@ def create_message_key_binding(
         created_at_unix_ms=created_at_unix_ms,
         key_epoch=key_epoch,
     )
-    signature = sign_fn(preimage)
+    signature = _immutable_bytes(sign_fn(preimage), "signature")
     return MessageKeyBinding(
         chain_id=chain_id,
         account=account,
@@ -1999,6 +2015,12 @@ def seal_envelope(
     the ML-DSA-65 signature bytes. For ``PRIVATE`` and ``SEALED`` visibility,
     ``xwing_encap_fn(xwing_public_key)`` must return ``(xwing_ciphertext, shared_secret_32b)``.
     """
+    # One owned snapshot must survive validation, external callbacks and framing.
+    body_plaintext = _immutable_bytes(body_plaintext, "body_plaintext")
+    sender_pubkey = _immutable_bytes(sender_pubkey, "sender_pubkey")
+    cek = _immutable_bytes(cek, "cek") if cek is not None else None
+    aead_nonce = _immutable_bytes(aead_nonce, "aead_nonce") if aead_nonce is not None else None
+    recipients = tuple(recipients)
     if header.protocol_version != 1:
         raise MessageProtocolError("MessageHeader.protocol_version must be 1")
     if header.visibility not in (Visibility.PUBLIC, Visibility.PRIVATE, Visibility.SEALED):
@@ -2037,6 +2059,9 @@ def seal_envelope(
                 raise MessageProtocolError("duplicate recipient_key_id in envelope")
             seen_static_ids.add(static_key_id)
             xwing_ct, shared_secret = xwing_encap_fn(recipient.xwing_public_key)
+            # A later callback may reuse or mutate an earlier callback's buffers.
+            xwing_ct = _immutable_bytes(xwing_ct, "xwing_ciphertext")
+            shared_secret = _immutable_bytes(shared_secret, "shared_secret")
             wire_tag = (
                 compute_sealed_recipient_tag(shared_secret, aad_context)
                 if (header.visibility == Visibility.SEALED and blind_sealed_recipients)
@@ -2044,6 +2069,7 @@ def seal_envelope(
             )
             kek = derive_xwing_wrap_kek(shared_secret, aad_context, wire_tag)
             w_nonce = wrap_nonce_fn() if wrap_nonce_fn is not None else os.urandom(AEAD_NONCE_BYTES)
+            w_nonce = _immutable_bytes(w_nonce, "wrap_nonce")
             wrapped_cek = xchacha20_poly1305_encrypt(kek, w_nonce, content_key, aad_context)
             recip_account = "" if header.visibility == Visibility.SEALED else recipient.account
             wraps_with_id.append(
@@ -2072,7 +2098,7 @@ def seal_envelope(
         vis_flag = int(PointerFlag.SEALED if header.visibility == Visibility.SEALED else PointerFlag.PRIVATE)
 
     preimage = envelope_signing_preimage(1, header_bytes, encryption_header_bytes, body_bytes)
-    signature = sign_fn(preimage)
+    signature = _immutable_bytes(sign_fn(preimage), "signature")
     envelope = Envelope(
         version=1,
         header_bytes=header_bytes,
