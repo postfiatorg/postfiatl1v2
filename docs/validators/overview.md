@@ -64,11 +64,14 @@ The release notes distinguish the scripted fleet rollout from
 See [Release Process](../release-process.md) and
 [Safe Validator Rollout](../runbooks/safe-validator-rollout.md).
 
-As of the 30 November source review, the release contains signed
-full-history snapshot seeding (#334), RPC replica profiles and packaged
-catch-up/audit units. Pruned snapshot seeding is still tracked in #320;
-neither seeding a reader nor publishing a release admits an outside voting
-validator. See [snapshot recovery](../runbooks/signed-validator-snapshot-recovery.md)
+As of the 30 November source review, the release contains #334's larger
+block-log bound, RPC profiles and packaged catch-up/audit units. Its separate
+512 MiB canonical-export bound still refuses the height-2059 full snapshot;
+#350 fixes that from the release after `v0.5.0-devnet2`. The Foundation's
+30 November handoff reports public read servers and a signed full snapshot.
+Pruned seeding is still tracked in #320; neither seeding a reader nor
+publishing a release admits an outside voting validator. See
+[snapshot recovery](../runbooks/signed-validator-snapshot-recovery.md)
 and [RPC Overview](../rpc/overview.md).
 
 ## Current Tooling

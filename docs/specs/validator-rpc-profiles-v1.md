@@ -6,8 +6,14 @@
 !!! note "Implementation and release boundary, 2026-11-30"
     The profiles and units below are included in `v0.5.0-devnet2`
     (source `9f04bf2a2`); see [RPC Overview](../rpc/overview.md).
-    Full signed snapshot seeding includes #334's larger block-log bound and
-    shrinking catch-up windows. Pruned snapshot seeding remains open in
+    #334 supplies the larger block-log bound and shrinking catch-up windows,
+    but `v0.5.0-devnet2` still refuses the height-2059 full snapshot at the
+    separate 512 MiB canonical-export bound. #350 (`31aee26f4`) fixes that
+    import and transactional rebuild/verify-only from the release after
+    `v0.5.0-devnet2`; see [snapshot recovery](../runbooks/signed-validator-snapshot-recovery.md).
+    Public read servers and a signed full snapshot are reported deployed on
+    30 November; their [access details](../rpc/overview.md#public-devnet-2-reads-2026-11-30)
+    do not establish the performance targets below. Pruned snapshot seeding remains open in
     [#320](https://github.com/postfiatorg/postfiatl1v2/issues/320).
     These are source/release facts, not a new replica-performance measurement.
     The release notes disclose that one person holds all three release keys:

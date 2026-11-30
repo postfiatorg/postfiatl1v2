@@ -147,6 +147,14 @@ emitting key material.
 
 ## 3. Join the network
 
+**Non-voting access, 2026-11-30:** the Foundation reports public read servers
+and a signed full snapshot of `postfiat-wan-devnet-2`. A follower holds no
+validator signing key and votes on nothing. For the height-2059 snapshot use
+[full signed recovery](signed-validator-snapshot-recovery.md) from the release
+after `v0.5.0-devnet2` (#350); the v0.5.0 binary still hits its 512 MiB
+canonical-export bound. [RPC Overview](../rpc/overview.md#public-devnet-2-reads-2026-11-30)
+lists the read servers. This does not close the voting-admission gates below.
+
 !!! warning "Gap: there is no public genesis to join yet"
 
     Joining requires a published genesis envelope (payload + ratification
@@ -367,15 +375,15 @@ validate it with `scripts/test-postfiat-logrotate`
 
 If an incident develops, follow the [incident response runbook](incident-response.md).
 
-!!! warning "Gap: no public monitoring endpoints or managed alerting"
+!!! warning "Managed alerting remains separate (updated 2026-11-30)"
 
+    Public read servers now expose `status` and `/l1v2/healthz`
+    ([access](../rpc/overview.md#public-devnet-2-reads-2026-11-30)). This does
+    not qualify production alerting, independent fault drills or an SLA.
     [Release-gate inventory](../status/release-gate-inventory.md) row 18
-    (operations readiness) is OPEN: production alerting, independent fault
-    drills, and multi-region operations evidence do not exist. The alert
-    spool above only writes local JSON events — delivery to a pager is an
-    operator-supplied, separately monitored component, and there is no
-    project-hosted status or monitoring endpoint a public operator can
-    subscribe to.
+    remains the historical operations-readiness assessment. The alert spool
+    above writes local JSON events; pager delivery is an operator-supplied,
+    separately monitored component, not a subscription to these read servers.
 
 ## 7. Upgrade and rollback
 
@@ -441,7 +449,9 @@ verification steps an operator can perform on a published release:
     absence-of-artifacts blocker is superseded. It remains a controlled-devnet
     prerelease. Pruned snapshot seeding is open in
     [#320](https://github.com/postfiatorg/postfiatl1v2/issues/320); use
-    [full signed snapshots](signed-validator-snapshot-recovery.md).
+    [full signed snapshots](signed-validator-snapshot-recovery.md) from the
+    release after `v0.5.0-devnet2` for the height-2059 chain (#350). The
+    published v0.5.0 binary still refuses its canonical export over 512 MiB.
     The 2026-09-01 [release-gate inventory](../status/release-gate-inventory.md)
     is historical, not a recomputation for this candidate. A release, a
     snapshot import and a matching fleet tip do not close all launch gates
