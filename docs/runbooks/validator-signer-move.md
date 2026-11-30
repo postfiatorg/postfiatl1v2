@@ -154,6 +154,8 @@ echo '{"version":"postfiat-local-rpc-v1","id":"f","method":"owned_fence_status",
   | nc -q1 127.0.0.1 <rpc-port>
 #    "decision": {"confirmed": ...} and a non-empty "signature_hex".
 #    An error naming fastpay_fence_status_signer_unavailable means the signer refused or is down.
+#    validator-5, while it holds no committee key, answers fastpay_fence_status_not_a_signer
+#    before and after the move; for it, check 1 is the FastPay check.
 
 # 3. The signer recorded it (root): the record grew.
 wc -l /var/lib/postfiat-signer/<v>/guard/fastpay.wal
