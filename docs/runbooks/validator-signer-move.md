@@ -516,7 +516,8 @@ for f in owned_locks.json owned_locks.wal; do
 done
 
 # FastSwap (skip on a validator with no $D/fastswap-v1): swaps, exits,
-# object reservations and control votes.
+# object reservations, control votes and the WAL sequence (no checkpoint
+# below it is signed after the move).
 sudo -u postfiat "$B" fastswap-signer-export --data-dir "$D" \
   --validator-id <v> --output "$D/fastswap-signer-export.json"
 install -o postfiat-signer -m 0600 "$D/fastswap-signer-export.json" "$I/fastswap.json"

@@ -1848,6 +1848,34 @@ mod fastswap_rule {
             "validator_signer_stale_round",
         );
         sign_checkpoint(&guard, checkpoint(11, 2)).unwrap();
+        // The node's export carries its WAL sequence: no checkpoint below it,
+        // for any previous checkpoint.
+        let mut export = FastSwapSignerExportV1 {
+            schema: FASTSWAP_SIGNER_EXPORT_SCHEMA_V1.to_string(),
+            validator_id: "validator-0".into(),
+            committee_epoch: 2,
+            swaps: Vec::new(),
+            reservations: Vec::new(),
+            controls: Vec::new(),
+            exits: Vec::new(),
+            checkpoint_floor: Some(20),
+        };
+        guard.import_fastswap_state(&[public()], &export).unwrap();
+        let mut other_previous = checkpoint(19, 3);
+        other_previous.checkpoint.previous_checkpoint_id = Some(FastLaneCheckpointIdV1([4; 48]));
+        refused(
+            sign_checkpoint(&guard, other_previous),
+            "validator_signer_stale_round",
+        );
+        export.checkpoint_floor = Some(15);
+        assert_eq!(
+            guard
+                .import_fastswap_state(&[public()], &export)
+                .unwrap()
+                .added,
+            0
+        );
+        sign_checkpoint(&guard, checkpoint(20, 3)).unwrap();
 
         let control = |height: u64| {
             let action = FastLaneControlActionV1::StopPrepare {
@@ -1908,6 +1936,7 @@ mod fastswap_rule {
             )],
             controls: Vec::new(),
             exits: Vec::new(),
+            checkpoint_floor: None,
         };
         assert_eq!(
             guard.import_fastswap_state(&[public()], &export).unwrap(),
@@ -2047,6 +2076,7 @@ mod fastswap_rule {
                 .collect(),
             controls: Vec::new(),
             exits: Vec::new(),
+            checkpoint_floor: None,
         }
     }
 

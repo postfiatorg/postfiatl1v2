@@ -1765,6 +1765,7 @@ pub(crate) fn fastswap_signer_export(
         reservations,
         controls: postfiat_node::fastswap_control_signing_records(data_dir, validator_id)?,
         exits,
+        checkpoint_floor: Some(service.store.highest_wal_sequence()),
     })
 }
 

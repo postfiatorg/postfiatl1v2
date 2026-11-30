@@ -1153,6 +1153,7 @@ fn run_cli_group_04(command: &str, flags: &[String]) -> Result<(), String> {
                     "committee_epoch": export.committee_epoch,
                     "swaps": export.swaps.len(),
                     "exits": export.exits.len(),
+                    "checkpoint_floor": export.checkpoint_floor,
                     "reservations": export.reservations.len(),
                     "controls": export.controls.len(),
                     "output": output,

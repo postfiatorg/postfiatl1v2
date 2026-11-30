@@ -39,7 +39,8 @@
 //!   reservation are mutually exclusive`).
 //! - **Checkpoint vote** (the node has no rule; it signs its current state):
 //!   per previous checkpoint, the WAL sequence never goes back, and one
-//!   checkpoint per sequence.
+//!   checkpoint per sequence; none below the WAL sequence of the node's
+//!   export (every checkpoint signed before a move is at or below it).
 //! - **Control vote** (`fastswap-control-vote-sign`): one action per
 //!   (committee epoch, kind, target), as the command's own record.
 //!
@@ -116,6 +117,12 @@ pub struct FastSwapSignerExportV1 {
     /// their objects are in `reservations` with holder `exit:<epoch>:<id>`.
     #[serde(default)]
     pub exits: Vec<(String, String)>,
+    /// The node's highest FastLane WAL sequence at the export: the node
+    /// signs a checkpoint of its current state, so every checkpoint it
+    /// signed before the move is at or below it, and the signer refuses any
+    /// checkpoint below it under `committee_epoch`.
+    #[serde(default)]
+    pub checkpoint_floor: Option<u64>,
 }
 
 pub const FASTSWAP_SIGNER_EXPORT_SCHEMA_V1: &str = "postfiat-fastswap-signer-export-v1";
@@ -326,6 +333,15 @@ impl SignerGuard {
                     .map_or_else(|| "none".to_string(), |id| hex48(&id.0));
                 let sequence = vote.checkpoint.highest_wal_sequence;
                 let digest = hash_hex("postfiat.validator-signer.fastlane-checkpoint.v1", message);
+                if marks
+                    .number(&format!("fscf|{k}|{epoch}"))?
+                    .is_some_and(|floor| sequence < floor)
+                {
+                    return Err(refusal(
+                        "validator_signer_stale_round",
+                        "a FastLane checkpoint below the WAL sequence of the node's export",
+                    ));
+                }
                 let slot = format!("fsc|{k}|{epoch}|{previous}");
                 if let Some(existing) = marks.get(&slot) {
                     let (seen, seen_digest) = existing
@@ -720,7 +736,7 @@ fn merge_imported(key: &str, existing: &str, imported: &str) -> io::Result<Optio
         )
     };
     match kind {
-        "fsp" => {
+        "fsp" | "fscf" => {
             let (old, new) = (
                 existing.parse::<u64>().map_err(malformed)?,
                 imported.parse::<u64>().map_err(malformed)?,
@@ -794,6 +810,12 @@ impl SignerGuard {
             }
             for (object, version, holder) in &export.reservations {
                 entries.push((format!("fso|{k}|{object}|{version}"), holder.clone()));
+            }
+            if let Some(sequence) = export.checkpoint_floor {
+                entries.push((
+                    format!("fscf|{k}|{}", export.committee_epoch),
+                    sequence.to_string(),
+                ));
             }
             for (control_epoch, kind, target, digest) in &export.controls {
                 entries.push((
