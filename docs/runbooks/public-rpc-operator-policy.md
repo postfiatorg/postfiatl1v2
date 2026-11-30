@@ -87,7 +87,11 @@ at the batch cap and at most 6.2 KB on devnet-2 so far, sent as hex) with a dead
 (`--deadline-ms`, default 5000). It signs under the contexts rpc-serve
 signs with as the validator: block certificate, block timeout and
 consensus-v2 votes and the transport envelopes that carry them with the vote
-key, and block and consensus-v2 proposals with the proposal key; any other
+key, FastPay and owned-lane votes, apply acknowledgements and fence statuses
+with the vote key (only with the typed message as `payload_json`, checked
+against its own FastPay record, `guard/fastpay.wal`; see the
+[separate signer guide](validator-signer-move.md#what-the-signer-protects)),
+and block and consensus-v2 proposals with the proposal key; any other
 context is refused. `describe` returns the public keys and the signer's uid;
 no answer contains key material.
 
@@ -96,7 +100,8 @@ messages by their signing context, binds the validator identity to the held key,
 and persists a round floor and message digest before signing. Identical retries
 at that floor are allowed; a different message at the same height/view and any
 older round are refused. Prepare and precommit, and votes and timeouts, have
-separate floors. Key aliases, committee changes and protocol version changes
+separate floors, and no consensus-v2 vote is signed below a round any other
+vote phase has signed. Key aliases, committee changes and protocol version changes
 cannot reset a floor. The guard signs for one chain domain, fixed at
 initialization: a request naming another chain id or genesis hash is refused
 (`validator_signer_domain_refused`) and leaves nothing in the state. Transport
