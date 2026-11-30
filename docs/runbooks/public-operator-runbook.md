@@ -25,7 +25,7 @@ testnet opens.
 
 | Component and evidence | Chain / height | Last observed | Result |
 | --- | --- | --- | --- |
-| [Validator release](https://github.com/postfiatorg/postfiatl1v2/blob/main/docs/status/chain-state-current.md) | postfiat-wan-devnet-2 / 1915 | 2026-11-27 09:01 UTC | Six validators on pq-r3, one state root |
+| [Validator release](https://github.com/postfiatorg/postfiatl1v2/blob/main/docs/status/chain-state-current.md) | postfiat-wan-devnet-2 / 2059 | 2026-11-30 04:23:40–04:24:51 UTC | Six validators on v0.5.0-devnet2, one tip and state root |
 | [Validator-trust authority](https://github.com/postfiatorg/postfiatl1v2/blob/003af00011c6af086f14f4d4017e450a11eaf45f/docs/governance/cobalt.md#current-controlled-devnet-state) | postfiat-wan-devnet-2 / 924 | 2026-08-26 06:35:50 UTC | Cobalt last verified active for validator trust |
 | [Lane-export proof identity](https://github.com/postfiatorg/postfiatl1v2/actions/runs/45938002025) | Source build / n/a | 2026-11-27T04:22:33Z | Unverified (workflow failure, comparison failure) |
 
@@ -65,23 +65,20 @@ cargo build --release -p postfiat-node
 sha256sum target/release/postfiat-node         # record your own binary hash
 ```
 
-Compare your recorded hash against the published release checksum once one
-exists (see the gap note below). For the controlled devnet, the deployed
+As of 30 November 2026, compare your recorded hash against the published
+`v0.5.0-devnet2` checksum (verification note below). For the controlled devnet, the deployed
 binary hash is recorded in [current state](../status/chain-state-current.md);
 your locally built hash will differ unless you build the exact deployed
 source revision with the same toolchain.
 
-!!! warning "Gap: no public release artifact to download or verify"
+!!! note "Public devnet release available, checked 2026-11-30"
 
-    [Release-gate inventory](../status/release-gate-inventory.md) rows 6
-    (release verification battery) and 7 (release artifacts: CycloneDX SBOM,
-    signed deployment manifest, checksums, second-builder reproduction) are
-    OPEN — no public-testnet release candidate has run the battery and no
-    signed public download exists. Until row 7 closes, the only honest path
-    is building from source as above; there is no signature or checksum file
-    a stranger can verify a download against.
-    [Release process](../release-process.md) steps 2–3 define what those
-    artifacts will be.
+    [v0.5.0-devnet2](https://github.com/postfiatorg/postfiatl1v2/releases/tag/v0.5.0-devnet2)
+    supplies signed release-manifest verification, binaries, checksums, SBOM
+    and unit bundles. Follow [Release Process](../release-process.md) and use
+    `scripts/verify-release` before executing a downloaded binary. This
+    closes the old absence-of-downloads claim, not the separate
+    public-testnet or outside-validator admission gates.
 
 ## 2. Key generation and custody
 
@@ -385,21 +382,28 @@ If an incident develops, follow the [incident response runbook](incident-respons
 Releases are defined by the [release process](../release-process.md). The
 verification steps an operator can perform on a published release:
 
-1. **Verify the signed tag and checksums** (release process step 5): a
-   release is a signed annotated git tag plus signed checksums. Check the tag
-   signature, then `sha256sum` your downloaded or built `postfiat-node`
-   against the released checksum.
-2. **Reproduce the binary** (step 3): build the exact tagged source on a
-   clean builder and compare your node hash — the process requires a
-   second-builder reproduction before promotion, and any operator can be that
-   second builder.
-3. **Verify the signed deployment manifest**: generated service units verify
-   the signed manifest and the actual runtime binary, topology, and circuit
-   metadata in `ExecStartPre` before every start, against the publisher's
-   public key installed at `/etc/postfiat/deployment.public.json`
-   ([signed deployment manifest](signed-deployment-manifest.md)).
+1. **Verify the public release before executing its binary.** As checked on
+   30 November 2026,
+   [v0.5.0-devnet2](https://github.com/postfiatorg/postfiatl1v2/releases/tag/v0.5.0-devnet2)
+   publishes both architectures, checksums, SBOM, unit bundles, a keyset and
+   a 2-of-3 signed release manifest. Use `scripts/verify-release` and the
+   independently obtained keyset, following [Release Process](../release-process.md).
+   The release notes disclose one holder of all three keys; this is not
+   independent-operator approval.
+2. **Reproduce the binary.** The 28 November release notes record two
+   clean-runner builds with identical checksums. An operator can rebuild the
+   exact release source and compare independently; this docs pass did not.
+3. **Keep manifest types separate.** Public release verification uses
+   `postfiat.release_manifest.v3`. The Foundation fleet's
+   `postfiat.deployment_manifest.v2` additionally binds its runtime, topology
+   and service artifacts ([signed deployment manifest](signed-deployment-manifest.md)).
+   The 30 November fleet read reported the deployment manifest verified; it
+   was not a fresh independent verification of both signature sets.
 4. **Upgrade one node at a time** with health checks between nodes. The
-   supported fleet entrypoint is `scripts/postfiat-safe-rollout`
+   28 November `train-a-r9` fleet rollout used `ops/devnet-2/train-a-r9/roll.sh`,
+   not `postfiat-node upgrade` (release notes checked 30 November).
+   `upgrade` qualification there covers a read replica and test-chain validators.
+   The general guarded fleet entrypoint is `scripts/postfiat-safe-rollout`
    ([safe validator rollout](safe-validator-rollout.md)): verified preflight,
    mandatory signed backup, canary-first strict ordering, per-file SHA-256
    checks, and no destructive operations. A release that changes
@@ -418,8 +422,9 @@ verification steps an operator can perform on a published release:
 !!! note "Storage: transactional `redb` store and its qualification packet"
 
     Validators have run the transactional `redb` store since height 930
-    (2026-08-31). The current binary is `eea96ba6…` (release
-    `store-handle-20261021`, source `86706699`). Give each store one writer
+    (2026-08-31). The October qualification below is for binary `eea96ba6…`
+    (release `store-handle-20261021`, source `86706699`), not the
+    `v0.5.0-devnet2` binary observed on 30 November 2026. Give each store one writer
     process; see the live-canary postmortem above. Its storage evidence packet
     is `~/.cache/storage-packet-20261023/packet-r3/` on the work server (not
     in git), checksum manifest `357f06ee…`. Check it offline with
@@ -430,12 +435,14 @@ verification steps an operator can perform on a published release:
     deployment decision
     ([storage milestone](../plans/completed/storage-scaling-milestone.md#g5-offline-qualification-packet)).
 
-!!! warning "Gap: no public-testnet release has run this process"
+!!! warning "Public artifacts are not public-testnet admission (2026-11-30)"
 
-    [Release-gate inventory](../status/release-gate-inventory.md) rows 6–8
-    and 10 are per-release gates with no committed receipt binding them to a
-    public-testnet candidate, and row 9 (protected-branch enforcement) is
-    UNKNOWN. Steps 1–3 above are therefore not yet performable by an
-    outsider: there is no signed public release tag, checksum set, SBOM, or
-    reproduction record to verify. The commands and procedures exist; the
-    artifacts do not.
+    `v0.5.0-devnet2` has public downloadable release artifacts, so the former
+    absence-of-artifacts blocker is superseded. It remains a controlled-devnet
+    prerelease. Pruned snapshot seeding is open in
+    [#320](https://github.com/postfiatorg/postfiatl1v2/issues/320); use
+    [full signed snapshots](signed-validator-snapshot-recovery.md).
+    The 2026-09-01 [release-gate inventory](../status/release-gate-inventory.md)
+    is historical, not a recomputation for this candidate. A release, a
+    snapshot import and a matching fleet tip do not close all launch gates
+    or admit an outside voting validator.

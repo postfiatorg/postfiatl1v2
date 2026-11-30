@@ -50,11 +50,12 @@ The fields and values are the same as before, with four exceptions:
   same refresh as the status;
 - a failed status read returns `rpc_status_failed`.
 
-Main answers it in-process since `9f76e2e5e`, and every release since
-`main-r64-20261121` carries it, including `04600868`, `2356caf1` (`sol-exit-r3`) and `9dcb689e` (`pq-r3`, running on 27 November). Before
-that, the child-process path took 6.6–14.1 s on the devnet validators
-(2026-11-09). Other reads still start a child process per request; on 23
-November they took 7 to 10 s each on the devnet validators
+As checked on 30 November 2026, the observed `v0.5.0-devnet2` source
+(`9f04bf2a2`) includes the in-process answer introduced by `9f76e2e5e`.
+Before that change, the child-process path took 6.6–14.1 s on the devnet validators
+(2026-11-09). Some reads still use isolated workers; RPC profiles and the
+FastPay resident path have separate behavior. The 23 November observation
+recorded 7 to 10 s reads on the devnet validators
 ([24 November handoff](https://github.com/postfiatorg/postfiatl1v2/blob/main/docs/status/handoff-2026-11-24.md)).
 The Python client allows 30 s (`SERVER_INFO_TIMEOUT_SECONDS`). The local
 `rpc --method server_info` command still computes the full metrics.

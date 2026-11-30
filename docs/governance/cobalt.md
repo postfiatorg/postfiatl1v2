@@ -1,5 +1,13 @@
 # Cobalt Governance
 
+!!! note "Hive session is a separate evidence lane (2026-11-30)"
+    A live Hive governance session on 29 November and its operator-run replay
+    are reported in the owner's handoff of 30 November, not independently
+    exercised in this docs pass. The handoff does not establish an independent
+    replay, a Cobalt activation or authority for chat/model output to mutate
+    chain state. The recorded Cobalt authority boundary below is unchanged.
+    [Dated handoff](https://github.com/postfiatorg/postfiatl1v2/blob/e84092bd6ba2031c0faa354dd5fb6d8a5474b68d/big_milestone/STATUS-2026-11-30.md).
+
 Cobalt is PostFiat's validator-trust governance lane. It does not order blocks,
 finalize transactions, or replace Consensus v2.
 

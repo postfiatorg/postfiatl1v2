@@ -52,12 +52,13 @@ and position changes.
 
 ## Status On The Live Devnet
 
-Checked on 25 November 2026.
+Evidence dates retained below; documentation reviewed on 30 November 2026.
 
 - The code listed above is on `main`.
-- On `postfiat-wan-devnet-2`, a controlled devnet with six validators, public
-  submission of shielded actions is off on every validator
-  ([handoff of 23 November](../status/handoff-2026-11-23.md)).
+- The [handoff of 23 November](../status/handoff-2026-11-23.md) reported
+  public shielded submission disabled on all six controlled-devnet validators.
+  The 30 November status/server_info-only read did not re-check that setting;
+  the later rollout's private-action admission flags are a separate boundary.
 - `orchard_pool_report` on validator 0 at height 1900 reported pool
   `asset-orchard-v1` with 177 outputs, 165 nullifiers and 41 accepted anchors,
   all report checks passing. These counts come from earlier actions; the

@@ -51,7 +51,7 @@ curl -s http://127.0.0.1:8650/healthz
 curl -s https://$POSTFIAT_PUBLIC_RPC_DOMAIN/rpc -d '{"version":"postfiat-local-rpc-v1","id":"1","method":"status","params":{}}'
 ```
 
-On `postfiat-wan-devnet-2` the snapshot import does not work at the moment: the block history file of a snapshot is 369 MB and the import accepts 256 MB. Until that is fixed, a Foundation replica there is seeded from a copy of a validator's store without its key files. See the measured read numbers in the [contract](../../docs/specs/validator-rpc-profiles-v1.md).
+**Updated 2026-11-30:** `v0.5.0-devnet2` includes [#334](https://github.com/postfiatorg/postfiatl1v2/pull/334), which gives `blocks.json` a 4 GiB bound (the ordinary state-file bound remains 256 MiB) and shrinks catch-up windows to fit RPC replies. The PR records full signed snapshot import and catch-up of a new node. The earlier 369 MB/256 MiB failure no longer describes that release. Pruned snapshot seeding remains open in [#320](https://github.com/postfiatorg/postfiatl1v2/issues/320) (read 30 November); use full history. Import still holds the block log in memory, and one block larger than the reply limit cannot be fetched. See [snapshot recovery](../../docs/runbooks/signed-validator-snapshot-recovery.md) and the dated read measurements in the [contract](../../docs/specs/validator-rpc-profiles-v1.md).
 
 The replica unit checks before every start that the installed binary is the one a 2-of-3 signed release manifest names (`release-manifest-verify`). It needs `/etc/postfiat/release-manifest.json` and `/etc/postfiat/release-keyset.json` from the release. `postfiat-node upgrade` replaces that manifest together with the binary.
 

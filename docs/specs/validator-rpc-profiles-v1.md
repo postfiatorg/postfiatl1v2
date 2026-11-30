@@ -3,6 +3,16 @@
 **Status:** Phase 0 Contract C2
 **Related:** [`validator-uptime-feed-v1.md`](validator-uptime-feed-v1.md), [`fast-validator-reads-20261124.md`](fast-validator-reads-20261124.md), [`public-rpc-operator-policy.md`](../runbooks/public-rpc-operator-policy.md), [`signed-deployment-manifest.md`](../runbooks/signed-deployment-manifest.md), [`release-process.md`](../release-process.md), [`validator-doctor.md`](../runbooks/validator-doctor.md)
 
+!!! note "Implementation and release boundary, 2026-11-30"
+    The profiles and units below are included in `v0.5.0-devnet2`
+    (source `9f04bf2a2`); see [RPC Overview](../rpc/overview.md).
+    Full signed snapshot seeding includes #334's larger block-log bound and
+    shrinking catch-up windows. Pruned snapshot seeding remains open in
+    [#320](https://github.com/postfiatorg/postfiatl1v2/issues/320).
+    These are source/release facts, not a new replica-performance measurement.
+    The release notes disclose that one person holds all three release keys:
+    the 2-of-3 format does not establish independent operators.
+
 ## 1. Architectural Invariant: Single Binary (`postfiat-node`)
 
 There is **no separate RPC codebase**. Public and private RPC nodes run the exact same `postfiat-node` binary in non-voting read-replica / RPC mode, installed and upgraded from the exact same 2-of-3 signed release artifact channel as validators.

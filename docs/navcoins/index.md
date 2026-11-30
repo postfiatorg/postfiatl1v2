@@ -1,9 +1,10 @@
 # NAVCoins
 
-> **Current product status (2026-11-25):** NAVCoins run on the controlled
+> **Current product status (reviewed 2026-11-30):** NAVCoins run on the controlled
 > devnet `postfiat-wan-devnet-2`; none is generally available. B24, the
 > Schwab-backed NAVCoin, has been created and cashed in with real money since
-> mid-November; the 25 November report records epoch 10. A666 v2 and BMNRC
+> mid-November; the 30 November status read records finalized epoch 12.
+> A666 v2 and BMNRC
 > are on the chain with older readings. pfUSDC comes from Ethereum and, since
 > November, Solana. Details and dates are in [Today](#today) below. The
 > 2026-07-30 status of A666 is in
@@ -41,7 +42,7 @@ in the proof profile and replayable from the packet.
 | Name | Meaning | Current status |
 |---|---|---|
 | NAVCoin | The asset class and protocol pattern: proof profile, reserve packet, supply discipline, mint/redeem controls, and market-operation limits. | Implemented on PFTL; A666 v2, BMNRC and B24 are on the controlled devnet, with release hardening still open. |
-| B24 | The Schwab-backed NAVCoin: a proven reading of a Schwab account's equity. | On the devnet with real money since mid-November; epoch 10 finalized at height 1902. See [Today](#today). |
+| B24 | The Schwab-backed NAVCoin: a proven reading of a Schwab account's equity. | On the devnet with real money since mid-November; status on 30 November reports finalized epoch 12, NAV per unit 1.009359. See [Today](#today). |
 | B23 | The earlier Schwab NAVCoin line that B24 replaced. | Replaced; its name remains in the proof profile and code (`b23-*`). |
 | BMNRC | The BMNR carry NAVCoin (stock long, perpetual short). | Created on the devnet on 2026-10-02; one reading (epoch 1, height 1099). |
 | a651 | The first named NAVCoin instance for the proven six-leg reserve portfolio. | Legacy/deprecated product lineage. Its historical Ethereum pool had zero pool-specific liquidity at the last a651 inspection; a651 remains migration and research history. |
@@ -50,6 +51,13 @@ in the proof profile and replayable from the packet.
 | pfUSDC | A PFTL-side, source-labeled vault-bridge receipt used as countable cash for NAVCoin settlement. | Ethereum-mainnet ingress/egress is deployed (a complete `20m12s` latency run was proved; no real Ethereum deposit or withdrawal is recorded since 2026-11-21). Solana deposits and, since 2026-11-23, withdrawals run with small caps. The older Arbitrum route is deprecated. |
 
 ## Today
+
+**30 November 2026, height 2059:** `status.active_nav_profiles` on all six
+validators reports B24 finalized epoch 12, `nav_per_unit=1009359`
+(NAV 1.009359), profile `d5f81a8d7783…`, not halted. These fields do not give
+the finalization height or prove current mint/redeem eligibility; no NAV
+transaction or reserve-proof RPC was run. The older tables below retain
+their dates and are not current availability checks.
 
 Read-only `nav_reserve_proof_status` on validator 0, 2026-11-25 10:50 UTC,
 height 1900:

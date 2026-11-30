@@ -11,6 +11,17 @@ Validator launch is package-driven.
     validators were launched earlier and are Foundation-administered; no
     outside validator can join ([Network Status](../status/network-status.md)).
 
+## Released tooling (checked 2026-11-30)
+
+The public `v0.5.0-devnet2` artifacts, verification instructions and
+[validator guide](https://postfiat.org/run-a-validator/) are available.
+[#334](https://github.com/postfiatorg/postfiatl1v2/pull/334) records seeding
+and catch-up from a full signed snapshot; pruned seeding remains open in #320.
+These are installation/reader capabilities, not an implemented launch
+certificate or admission to the six-validator voting committee. See
+[Release Process](../release-process.md) and
+[snapshot recovery](../runbooks/signed-validator-snapshot-recovery.md).
+
 ## Launch Flow
 
 1. build release package;

@@ -2,6 +2,20 @@
 
 Status: controlled-testnet operator procedure
 
+!!! warning "Full-history boundary checked 2026-11-30"
+    `v0.5.0-devnet2` includes [#334](https://github.com/postfiatorg/postfiatl1v2/pull/334):
+    `blocks.json` has a 4 GiB bound; the ordinary state-file bound remains 256 MiB.
+    Catch-up reduces its requested block window when the RPC reply is too
+    large, down to one block. A single block exceeding the reply limit still
+    cannot be fetched. Import holds the block log in memory, so the higher
+    bound is not a scalability qualification.
+
+    The PR records full signed snapshot import and catch-up of a new node;
+    this docs pass did not repeat it. Pruned checkpoint seeding remains
+    unresolved in [#320](https://github.com/postfiatorg/postfiatl1v2/issues/320)
+    (read 30 November). Use full history for this release; do not treat the
+    historical pruned-role design as a working recovery path.
+
 This procedure replaces manual validator-directory copying. It preserves the
 chain state and mempool policy while excluding validator keys, faucet private
 keys, leases, sockets, logs, RPC spool files, and the certified-send outbox.

@@ -16,24 +16,28 @@ means independently audited" ([Whitepaper](../whitepaper.md)).
 
 The only running network is a controlled devnet run by six
 Foundation-administered validators
-([Network Status](../status/network-status.md)). On 27 November 2026 all six
-were at height 1915 with one state root, on build `9dcb689e` (release `pq-r3`,
-a commit of #280's branch, not of `main`; `main` holds #280 as the squashed,
-newer `b121df606`); nothing merged to `main` after the running build is
-deployed ([Current State](../status/chain-state-current.md),
-[handoff of 27 November](../handoffs/2026-11-27___antigravity__pfsh03_merged_big_milestone_specs_and_wave1_to_dravlic.md)).
+([Network Status](../status/network-status.md)). On 30 November 2026 all six
+answered at height 2059 with one state root and tip, build `9f04bf2a`.
+The binary hash matches `v0.5.0-devnet2`, built from a commit on `main`
+([Current State](../status/chain-state-current.md)).
+The [release notes](https://github.com/postfiatorg/postfiatl1v2/releases/tag/v0.5.0-devnet2)
+disclose that one person holds all three release keys: two signatures do
+not prove independent approval. Agreement and a verified deployment manifest
+are not an external audit or a fresh full-state verification.
 
 Since 23 November 2026 the devnet also carries USDC between Solana mainnet and
 pfUSDC in both directions, under small caps: one withdrawal burns from one backing
 bucket (one pfUSDC series), withdrawals below 0.30 USDC are refused, and on 24 November the vault
 accepted 25 USDC more (same handoff). Since 26 November deposits and withdrawals are
 proved, and so open, only during a daily proving session
-([Network Status](../status/network-status.md#usdc-bridges)). A cancel and refund of a Solana withdrawal has not
-been run on the live chain. No external audit of the Solana vault, deposit
+([Network Status](../status/network-status.md#usdc-bridges)). No live cancel-and-refund run is recorded in the cited 26 November handoff;
+this status/server_info-only pass did not test one. No external audit of the Solana vault, deposit
 programs or exit verifier is recorded in this repository; the
 [Bridge Audit Map](../status/bridge-audit-map.md) records what public source
-reproduces. Public submission of shielded actions is off on every validator
-([handoff of 23 November](../status/handoff-2026-11-23.md)).
+reproduces. The [handoff of 23 November](../status/handoff-2026-11-23.md)
+reported public shielded submission disabled. On 30 November this pass did
+not re-read that setting; the rollout script includes private-action admission
+flags, which are not evidence that every shielded submission path is enabled.
 
 ## Planned and requested reviews
 
@@ -95,8 +99,9 @@ From the [security policy](https://github.com/postfiatorg/postfiatl1v2/blob/main
   wildcard plaintext binds.
 - The policy "is not an external audit report or a mainnet-readiness claim."
 
-Account-level limits that matter to integrators (no recipient check, no
-checksum, no key rotation) are on
+Account-level checks and limitations reviewed on 30 November 2026 —
+recipient-format validation and its activation boundary, address checksums,
+and key rotation — are described in
 [Addresses, Keys And Signatures](../integrate/addresses-keys-signatures.md).
 
 ## Reporting a vulnerability

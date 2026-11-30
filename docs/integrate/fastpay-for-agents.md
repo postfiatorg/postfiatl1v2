@@ -51,7 +51,12 @@ min_fee_atoms = 25
 
 ## Zero-`redb` hot path & persistent TLS transport
 
-On the `train-a-r8` release (`postfiat-wan-devnet-2`), FastPay v3 achieves `0`
+**Source/deployment check, 2026-11-30:** this speed work is included in
+`v0.5.0-devnet2` (`9f04bf2a2`, merged through #335), whose binary hash all
+six validators report. The earlier benchmark below was not repeated by the
+status/server_info-only weekly read; see [Current State](../status/chain-state-current.md).
+
+The 28 November 2026 `train-a-r8` report (`postfiat-wan-devnet-2`) records `0`
 hot-path `redb` opens and `0` cache misses across 19 live consensus blocks
 (`1,370` server RPCs) via four invariants that future changes must preserve:
 
