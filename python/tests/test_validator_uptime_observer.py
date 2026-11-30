@@ -135,8 +135,11 @@ class InProcessSource:
         return self.chain.handle(method, params or {}, self.records)
 
 
-def serve(chain: Chain, records: bool) -> tuple[socketserver.ThreadingTCPServer, str]:
-    """The same chain over the node's wire format: one JSON request per line."""
+def serve(chain: Chain, records: bool, frame_limit: int | None = None) -> tuple[socketserver.ThreadingTCPServer, str]:
+    """The same chain over the node's wire format: one JSON request per line.
+
+    With `frame_limit`, a reply longer than that is refused the way the node refuses one above its 4 MiB frame.
+    """
 
     class Handler(socketserver.StreamRequestHandler):
         def handle(self) -> None:
@@ -145,7 +148,13 @@ def serve(chain: Chain, records: bool) -> tuple[socketserver.ThreadingTCPServer,
                 reply = {"ok": True, "result": chain.handle(request["method"], request.get("params") or {}, records)}
             except observer.ObserverError as exc:
                 reply = {"ok": False, "error": {"code": "rpc_method_not_allowed", "message": str(exc)}}
-            self.wfile.write(json.dumps(reply).encode() + b"\n")
+            encoded = json.dumps(reply).encode()
+            if frame_limit is not None and len(encoded) > frame_limit:
+                encoded = json.dumps({"ok": False, "error": {
+                    "code": "rpc_response_too_large",
+                    "message": f"rpc response of {len(encoded)} bytes exceeds the {frame_limit}-byte frame limit; request less data",
+                }}).encode()
+            self.wfile.write(encoded + b"\n")
 
     socketserver.ThreadingTCPServer.allow_reuse_address = True
     server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)
@@ -449,6 +458,26 @@ class ObserverRefusals(unittest.TestCase):
         chain.records[2]["block_hash"] = chain.blocks[1]["block_hash"]
         state = observer.poll(json.loads(json.dumps(state)), proposers, "l1-testnet", now + 2 * STEP)
         self.assertIn("validator-1", state["days"]["2026-11-03"]["blocks"]["2"]["credited"])
+
+    def test_blocks_too_large_for_one_reply_are_read_in_smaller_pages(self) -> None:
+        # On postfiat-wan-devnet-2, 6 of the 50 pages of 8 blocks below height 2059 exceed the node's 4 MiB
+        # frame (blocks of up to 1.9 MB). An observer that cannot read them stops at the same height every run.
+        chain = Chain()
+        server, spec = serve(chain, True, frame_limit=25_000)
+        self.addCleanup(server.shutdown)
+        state = observer.poll(None, [observer.Source(spec)], "l1-testnet", START)
+        for _ in range(8):
+            chain.add_block(set(VALIDATORS), set())
+        for block in chain.blocks[1:]:
+            block["transactions"] = ["0" * 10_000]  # a page of 8 is too large for one reply; 2 fit
+        state = observer.poll(json.loads(json.dumps(state)), [observer.Source(spec)], "l1-testnet", START + STEP)
+        self.assertEqual(state["last_height"], 9)
+        self.assertEqual(sorted(int(h) for h in state["days"][START.date().isoformat()]["blocks"]), list(range(2, 10)))
+        # A single block above the frame cannot be read at all: the observer stops and says why.
+        chain.add_block(set(VALIDATORS), set())
+        chain.blocks[-1]["transactions"] = ["0" * 30_000]
+        with self.assertRaisesRegex(observer.ObserverError, "rpc_response_too_large"):
+            observer.poll(json.loads(json.dumps(state)), [observer.Source(spec)], "l1-testnet", START + 2 * STEP)
 
     def test_a_restarted_observer_hands_out_no_new_ramp_in(self) -> None:
         chain = Chain()
