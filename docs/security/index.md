@@ -99,8 +99,9 @@ From the [security policy](https://github.com/postfiatorg/postfiatl1v2/blob/main
   wildcard plaintext binds.
 - The policy "is not an external audit report or a mainnet-readiness claim."
 
-Account-level limits that matter to integrators (no recipient check, no
-checksum, no key rotation) are on
+Account-level checks and limitations reviewed on 30 November 2026 —
+recipient-format validation and its activation boundary, address checksums,
+and key rotation — are described in
 [Addresses, Keys And Signatures](../integrate/addresses-keys-signatures.md).
 
 ## Reporting a vulnerability
