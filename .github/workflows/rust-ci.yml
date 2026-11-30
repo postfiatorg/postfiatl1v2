@@ -18,6 +18,8 @@ jobs:
         run: rustup toolchain install 1.95.0 --profile minimal
       - name: Build the production node with its release features
         run: cargo build --locked --release -p postfiat-node --bin postfiat-node
+      - name: Generate a testnet config bundle above ten validators
+        run: POSTFIAT_NODE_BIN=target/release/postfiat-node scripts/test-testnet-config-bundle
 
   check:
     runs-on: ubuntu-latest

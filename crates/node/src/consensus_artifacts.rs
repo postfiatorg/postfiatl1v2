@@ -972,6 +972,10 @@ pub(super) fn verify_block_timeout_certificate_material(
     Ok(())
 }
 
+/// The numbered set `validator-0 … validator-{n-1}`, in text order: the one
+/// order every validator list is checked and sorted in (here, in the consensus
+/// validator set and in the wallet proxy). Up to ten validators this is also
+/// number order; above ten, `validator-10` comes before `validator-2`.
 pub(super) fn local_validator_ids(validator_count: u32) -> io::Result<Vec<String>> {
     if validator_count == 0 {
         return Err(io::Error::new(
@@ -979,9 +983,11 @@ pub(super) fn local_validator_ids(validator_count: u32) -> io::Result<Vec<String
             "block certificate validator count must be positive",
         ));
     }
-    Ok((0..validator_count)
+    let mut validators = (0..validator_count)
         .map(|index| format!("validator-{index}"))
-        .collect())
+        .collect::<Vec<_>>();
+    validators.sort();
+    Ok(validators)
 }
 
 pub fn active_validator_ids_for_node(options: NodeOptions) -> io::Result<Vec<String>> {
