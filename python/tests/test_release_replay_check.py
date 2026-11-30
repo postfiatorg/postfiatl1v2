@@ -9,6 +9,9 @@ process. Each test says which exit code and which first line it expects.
 from __future__ import annotations
 
 import hashlib
+import http.server
+import importlib.machinery
+import importlib.util
 import io
 import json
 import os
@@ -17,15 +20,19 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "release-replay-check"
-STEM = "postfiat-wan-devnet-2-h3-fixture"
+STEM = "postfiat-wan-devnet-2-h3-20261130T060020Z"
 HEIGHT = 3
 TIP_HASH = "ab" * 48
 STATE_ROOT = "cd" * 48
 PUBLISHER = "pf" + "11" * 20
+PINNED_KEY_SHA256 = "67de1bf85c5a291526856ce55a6344db3118d4d5a87d15d7eede31361beb8cf7"
+DAY = 86400
 
 STUB = r'''#!/usr/bin/env python3
 import json, os, sys
@@ -36,6 +43,16 @@ with log.open("a") as f:
     f.write(" ".join(args) + "\n")
 def opt(name):
     return args[args.index(name) + 1]
+def behave(prefix):
+    # The ways a candidate stops on a runner, or crashes, as the tests need them.
+    if os.environ.get(prefix + "_SIGNAL"):
+        os.kill(os.getpid(), int(os.environ[prefix + "_SIGNAL"]))
+    if os.environ.get(prefix + "_PANIC"):
+        print("thread 'main' panicked at crates/node/src/main.rs:1:1:", file=sys.stderr)
+        sys.exit(101)
+    if os.environ.get(prefix + "_STDOUT"):
+        print(os.environ[prefix + "_STDOUT"])
+        sys.exit(0)
 def fail(message):
     # Like postfiat-node: warnings, then the error, then the usage text.
     print("warning: legacy state upgraded", file=sys.stderr)
@@ -48,6 +65,7 @@ if args[0] == "snapshot-import-signed":
     snap = Path(opt("--snapshot-dir"))
     if not (snap / "snapshot.signed-manifest.json").is_file():
         fail("missing signed snapshot manifest")
+    behave("STUB_IMPORT")
     if os.environ.get("STUB_IMPORT_ERROR"):
         fail(os.environ["STUB_IMPORT_ERROR"])
     data.mkdir(parents=True)
@@ -57,6 +75,7 @@ if args[0] == "snapshot-import-signed":
 elif args[0] == "verify-blocks":
     if not (Path(opt("--data-dir")) / "imported").is_file():
         fail("nothing imported")
+    behave("STUB_VERIFY")
     if os.environ.get("STUB_VERIFY_ERROR"):
         fail(os.environ["STUB_VERIFY_ERROR"])
     print(json.dumps({"verified": True, "block_count": %(height)d,
@@ -76,10 +95,24 @@ class ReleaseReplayCheckTests(unittest.TestCase):
         self.key_file = self.archive / "snapshot-publisher.public.json"
         self.key_file.write_text(json.dumps(key))
         self.key_sha256 = hashlib.sha256(self.key_file.read_bytes()).hexdigest()
+        self.write_snapshot(exported_unix=int(time.time()) - 3600)
+        self.candidate = self.tmp / "candidate"
+        self.candidate.write_text(STUB)
+        self.candidate.chmod(0o755)
+        self.log = self.tmp / "candidate.log"
+        self.log.write_text("")
+
+    def tearDown(self) -> None:
+        subprocess.run(["chmod", "-R", "u+w", str(self.tmp)], check=False)
+        subprocess.run(["rm", "-r", str(self.tmp)], check=False)
+
+    def write_snapshot(self, exported_unix: int) -> None:
         tar_name = f"{STEM}.tar"
+        signed = {"publisher": PUBLISHER, "manifest": {
+            "chain_id": "postfiat-wan-devnet-2", "block_height": HEIGHT, "exported_unix": exported_unix}}
         buffer = io.BytesIO()
         with tarfile.open(fileobj=buffer, mode="w") as tar:
-            for name, body in (("snapshot.signed-manifest.json", b"{}"),
+            for name, body in (("snapshot.signed-manifest.json", json.dumps(signed).encode()),
                                ("snapshot_manifest.json", b"{}"),
                                ("blocks.json", b"[]")):
                 info = tarfile.TarInfo(f"{STEM}/{name}")
@@ -91,28 +124,50 @@ class ReleaseReplayCheckTests(unittest.TestCase):
                        "sha256": hashlib.sha256(buffer.getvalue()).hexdigest(),
                        "publisher": PUBLISHER}
         self.write_latest()
-        self.candidate = self.tmp / "candidate"
-        self.candidate.write_text(STUB)
-        self.candidate.chmod(0o755)
-        self.log = self.tmp / "candidate.log"
-        self.log.write_text("")
-
-    def tearDown(self) -> None:
-        subprocess.run(["chmod", "-R", "u+w", str(self.tmp)], check=False)
-        subprocess.run(["rm", "-r", str(self.tmp)], check=False)
 
     def write_latest(self) -> None:
         (self.archive / "latest.json").write_text(json.dumps(self.latest))
 
-    def run_check(self, *extra: str, env: dict[str, str] | None = None,
-                  key_sha256: str | None = None) -> subprocess.CompletedProcess[str]:
+    def serve(self, cut_tar: int = 0, redirect_tar: bool = False) -> str:
+        """Serve the archive over HTTP; cut the first `cut_tar` tar downloads in half."""
+        archive, left = self.archive, [cut_tar]
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args: object) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                name = self.path.lstrip("/")
+                if redirect_tar and name.endswith(".tar"):
+                    self.send_response(302)
+                    self.send_header("Location", f"http://localhost:{self.server.server_port}/{name}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                body = (archive / name).read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if name.endswith(".tar") and left[0] > 0:
+                    left[0] -= 1
+                    body = body[: len(body) // 2]
+                self.wfile.write(body)
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_port}/latest.json"
+
+    def run_check(self, *extra: str, env: dict[str, str] | None = None, key_sha256: str | None = None,
+                  url: str | None = None, work: str = "work") -> subprocess.CompletedProcess[str]:
         full_env = dict(os.environ, STUB_LOG=str(self.log), **(env or {}))
+        pin = [] if key_sha256 == "default" else ["--publisher-key-sha256", key_sha256 or self.key_sha256]
         return subprocess.run(
             [sys.executable, str(SCRIPT), str(self.candidate),
-             "--snapshot-url", (self.archive / "latest.json").as_uri(),
-             "--publisher-key-file", str(self.key_file),
-             "--publisher-key-sha256", key_sha256 or self.key_sha256,
-             "--work-dir", str(self.tmp / "work"), *extra],
+             "--snapshot-url", url or (self.archive / "latest.json").as_uri(),
+             "--publisher-key-file", str(self.key_file), *pin,
+             "--work-dir", str(self.tmp / work), *extra],
             capture_output=True, text=True, env=full_env, timeout=60)
 
     def candidate_calls(self) -> list[str]:
@@ -123,6 +178,93 @@ class ReleaseReplayCheckTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f"PASS: the candidate replayed {HEIGHT} blocks from height 1", result.stdout)
         self.assertEqual(self.candidate_calls(), ["snapshot-import-signed", "verify-blocks"])
+        exported = time.strftime("%Y-%m-%dT%H", time.gmtime(time.time() - 3600))
+        self.assertRegex(result.stdout, rf"\[age +\] ok .* exported {exported}:\d\d:\d\dZ \(1\.0 h ago\), height {HEIGHT}")
+        self.assertRegex(result.stdout, rf"PASS: .*snapshot exported {exported}:\d\d:\d\dZ at height {HEIGHT}")
+
+    def test_retries_a_download_that_was_cut_off(self) -> None:
+        result = self.run_check("--retry-pause-seconds", "0", url=self.serve(cut_tar=1))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("attempt 1 of 4 failed", result.stderr)
+        self.assertIn(f"{STEM}.tar: received", result.stderr)
+
+    def test_a_download_cut_off_every_time_is_the_archive_or_network(self) -> None:
+        result = self.run_check("--retry-pause-seconds", "0", "--download-attempts", "2",
+                                url=self.serve(cut_tar=9))
+        self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
+        self.assertIn("FAIL download: archive or network, not the candidate: re-run the job", result.stderr)
+        self.assertEqual(self.candidate_calls(), [])
+
+    def test_a_killed_candidate_is_the_runner(self) -> None:
+        for phase, calls in (("IMPORT", ["snapshot-import-signed"]),
+                             ("VERIFY", ["snapshot-import-signed", "verify-blocks"])):
+            with self.subTest(phase=phase):
+                self.log.write_text("")
+                result = self.run_check(env={f"STUB_{phase}_SIGNAL": "9"}, work=f"work-{phase}")
+                self.assertEqual(result.returncode, 8, result.stdout + result.stderr)
+                self.assertIn("runner, not the candidate: re-run", result.stderr)
+                self.assertIn("signal 9 (SIGKILL)", result.stderr)
+                self.assertEqual(self.candidate_calls(), calls)
+
+    def test_a_full_disk_is_the_runner(self) -> None:
+        error = "replay store write failed: No space left on device (os error 28)"
+        result = self.run_check(env={"STUB_VERIFY_ERROR": error})
+        self.assertEqual(result.returncode, 8, result.stdout + result.stderr)
+        self.assertIn("FAIL replay: runner, not the candidate: re-run", result.stderr)
+        self.assertIn(error, result.stderr)
+
+    def test_output_that_is_not_json_is_the_runner(self) -> None:
+        result = self.run_check(env={"STUB_IMPORT_STDOUT": "{\"chain_id\": \"postfiat-wan"})
+        self.assertEqual(result.returncode, 8, result.stdout + result.stderr)
+        self.assertIn("FAIL import: runner, not the candidate: re-run", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_a_crashed_candidate_is_not_a_refusal(self) -> None:
+        for name, env in (("segv", {"STUB_VERIFY_SIGNAL": "11"}), ("panic", {"STUB_VERIFY_PANIC": "1"})):
+            with self.subTest(name):
+                result = self.run_check(env=env, work=f"work-{name}")
+                self.assertEqual(result.returncode, 10, result.stdout + result.stderr)
+                self.assertIn("FAIL replay: the candidate crashed", result.stderr)
+
+    def test_refuses_a_snapshot_older_than_seven_days(self) -> None:
+        self.write_snapshot(exported_unix=int(time.time()) - 8 * DAY)
+        result = self.run_check()
+        self.assertEqual(result.returncode, 9, result.stdout + result.stderr)
+        self.assertIn("FAIL age: the signed snapshot was exported", result.stderr)
+        self.assertIn(f"(8.0 days ago) at height {HEIGHT}; the limit is 7 days", result.stderr)
+        self.assertEqual(self.candidate_calls(), [])
+
+    def test_refuses_a_tar_name_outside_the_pattern(self) -> None:
+        names = ("../" + STEM + ".tar", "data:,x", "file:x", "postfiat-wan-devnet-2-h3-fixture.tar",
+                 "postfiat-wan-devnet-2-h4-20261130T060020Z.tar", "other-chain-h3-20261130T060020Z.tar")
+        for index, name in enumerate(names):
+            with self.subTest(name):
+                self.latest["file"] = name
+                self.write_latest()
+                result = self.run_check(work=f"work-{index}")
+                self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+                self.assertIn(f"FAIL download: latest.json names `{name}`", result.stderr)
+        self.assertEqual(self.candidate_calls(), [])
+
+    def test_refuses_a_redirect_to_another_host(self) -> None:
+        result = self.run_check(url=self.serve(redirect_tar=True))
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertIn("redirects to another host", result.stderr)
+        self.assertEqual(self.candidate_calls(), [])
+
+    def test_the_default_pin_is_the_devnet2_publisher_key(self) -> None:
+        result = self.run_check(key_sha256="default")
+        self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+        self.assertIn(f"the pinned key is {PINNED_KEY_SHA256}", result.stderr)
+        self.assertEqual(self.candidate_calls(), [])
+
+    def test_peak_memory_is_bytes_on_macos_and_kib_on_linux(self) -> None:
+        loader = importlib.machinery.SourceFileLoader("release_replay_check", str(SCRIPT))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+        self.assertEqual(module.peak_mib(3 << 20, "darwin"), 3)
+        self.assertEqual(module.peak_mib(3 << 10, "linux"), 3)
 
     def test_refuses_a_tar_whose_sha256_differs(self) -> None:
         self.latest["sha256"] = "00" * 32

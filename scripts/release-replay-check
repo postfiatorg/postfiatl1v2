@@ -4,11 +4,15 @@
   scripts/release-replay-check CANDIDATE_BINARY [--snapshot-url URL]
       [--publisher-key-file PATH | --publisher-key-url URL] [--work-dir DIR]
 
-  1. download   latest.json and the snapshot tar it names
+  1. download   latest.json and the snapshot tar it names (only a name of the
+                fixed pattern, only from the snapshot URL's host, the size
+                announced; a cut-off download is retried)
   2. sha256     the tar must have the SHA-256 that latest.json lists
   3. key        the publisher key file must have the pinned SHA-256 and be the
                 publisher latest.json names; nothing else is trusted
   4. unpack     the tar into the work directory (no links, no paths outside)
+     age        the signed manifest's export time and height are printed; a
+                snapshot older than --max-snapshot-age-days (7) is refused
   5. import     CANDIDATE snapshot-import-signed into an empty store, trusting
                 only that key; the imported tip must be the one listed
   6. replay     CANDIDATE verify-blocks: every block from height 1 is
@@ -19,22 +23,33 @@ This is the node's own block re-execution (`verify-blocks`, the same function
 the import and a validator's store check use), not the history checkpoint
 builder (`history-prune`), which has a replay of its own (issue #320).
 
-Exit 0: every block matched.  1: environment (download, missing binary, work
-directory not empty).  2: usage.  3: tar SHA-256 differs.  4: publisher key is
-not the pinned one.  5: the tar does not unpack, the candidate refused the
-import, or the imported tip is not the listed one.  6: a block differs; the first differing height is printed.
+Exit codes (docs/release-process.md):
+  0  every block matched
+  1  setup: candidate not executable, work directory not empty, bad URL or key file
+  2  usage
+  3  archive content refused: tar SHA-256, file name, redirect to another host, unpack
+  4  publisher key is not the pinned one
+  5  the candidate refused the import, or imported another tip than the listed one
+  6  the candidate's replay failed; the first differing height when it names one
+  7  download cut off or failed after every attempt: archive or network, re-run
+  8  runner: candidate killed (SIGKILL, ...), disk or memory full, output not JSON: re-run
+  9  the signed snapshot is older than the age limit
+ 10  the candidate crashed (another signal, or exit without an `error:` line)
 Each phase prints its wall time and peak memory.
 """
 
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
 import re
 import resource
+import signal
 import subprocess
 import sys
 import tarfile
@@ -51,8 +66,24 @@ PUBLISHER_KEY_NAME = "snapshot-publisher.public.json"
 PINNED_PUBLISHER_KEY_SHA256 = "67de1bf85c5a291526856ce55a6344db3118d4d5a87d15d7eede31361beb8cf7"
 SIGNED_MANIFEST = "snapshot.signed-manifest.json"
 FIRST_BLOCK = re.compile(r"\bblock (\d+)\b")
+CHAIN_ID = "postfiat-wan-devnet-2"
+TAR_NAME = re.compile(r"postfiat-wan-devnet-2-h(\d+)-\d{8}T\d{6}Z\.tar")
+LISTED = ("chain_id", "height", "block_hash", "state_root", "file", "sha256", "publisher")
+MAX_SNAPSHOT_AGE_DAYS = 7
+# The archive pauses about 8 minutes every 6 hours while it exports: with the
+# default 60 s the pauses are 1, 3 and 5 minutes, 9 minutes in all.
+DOWNLOAD_ATTEMPTS, RETRY_PAUSE_SECONDS = 4, 60.0
+LOOPBACK = ("127.0.0.1", "localhost", "::1")
+DISK_FULL = (errno.ENOSPC, errno.EDQUOT)
+# The runner's limits as the node prints them (Rust io errors, allocator abort).
+RUNNER_LIMIT = re.compile(r"No space left on device|os error 28\b|Disk quota exceeded|os error 122\b"
+                          r"|memory allocation of \d+ bytes failed|Cannot allocate memory|os error 12\b")
+RUNNER_SIGNALS = (signal.SIGKILL, signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+RERUN_DOWNLOAD = "archive or network, not the candidate: re-run the job"
+RERUN_RUNNER = "runner, not the candidate: re-run"
 
-EXIT_ENV, EXIT_SHA256, EXIT_KEY, EXIT_IMPORT, EXIT_BLOCK = 1, 3, 4, 5, 6
+EXIT_ENV, EXIT_ARCHIVE, EXIT_KEY, EXIT_IMPORT, EXIT_BLOCK = 1, 3, 4, 5, 6
+EXIT_DOWNLOAD, EXIT_RUNNER, EXIT_STALE, EXIT_CRASH = 7, 8, 9, 10
 
 
 class Refusal(Exception):
@@ -61,19 +92,54 @@ class Refusal(Exception):
         self.code, self.phase, self.message = code, phase, message
 
 
-def say(phase: str, started: float, peak_kib: int, detail: str) -> None:
-    print(f"[{phase:<9}] ok  {time.monotonic() - started:8.1f} s  peak {peak_kib / 1024:7.0f} MiB  {detail}",
+class Incomplete(Exception):
+    """A body shorter or longer than its announced size."""
+
+
+def peak_mib(ru_maxrss: int, platform: str = sys.platform) -> float:
+    """ru_maxrss is in bytes on macOS and in KiB on Linux."""
+    return ru_maxrss / (1 << 20 if platform == "darwin" else 1 << 10)
+
+
+def say(phase: str, started: float, ru_maxrss: int, detail: str) -> None:
+    print(f"[{phase:<9}] ok  {time.monotonic() - started:8.1f} s  peak {peak_mib(ru_maxrss):7.0f} MiB  {detail}",
           flush=True)
 
 
-def self_peak_kib() -> int:
+def self_peak() -> int:
     return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
 
 
-def fetch(url: str, target: Path) -> None:
-    with urllib.request.urlopen(url, timeout=60) as response, target.open("wb") as out:
-        while chunk := response.read(1 << 20):
-            out.write(chunk)
+def origin(url: str) -> tuple[str, str]:
+    parts = urllib.parse.urlsplit(url)
+    return parts.scheme, parts.netloc
+
+
+class SameHostRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001, ANN201
+        if origin(urllib.parse.urljoin(req.full_url, newurl)) != origin(req.full_url):
+            raise Refusal(EXIT_ARCHIVE, "download", f"{req.full_url} redirects to another host: {newurl}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+OPENER = urllib.request.build_opener(SameHostRedirects)
+
+
+def fetch(url: str, target: Path) -> tuple[int, str | None]:
+    """Download url to target; a body that is not the announced size is Incomplete."""
+    try:
+        with OPENER.open(url, timeout=60) as response, target.open("wb") as out:
+            announced = response.headers.get("Content-Length")
+            received = 0
+            while chunk := response.read(1 << 20):
+                out.write(chunk)
+                received += len(chunk)
+        if announced is not None and received != int(announced):
+            raise Incomplete(f"{target.name}: received {received} of {announced} announced bytes")
+    except BaseException:
+        target.unlink(missing_ok=True)
+        raise
+    return received, announced
 
 
 def sha256_file(path: Path) -> str:
@@ -84,23 +150,49 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def run_candidate(candidate: Path, args: list[str], phase: str, work: Path) -> tuple[str, int]:
-    """Run the candidate; return its stdout and its own peak RSS in KiB."""
+def run_candidate(candidate: Path, args: list[str], phase: str, work: Path) -> tuple[dict, int]:
+    """Run the candidate; return its JSON report and its own ru_maxrss.
+
+    Exit 5 and 6 only when the candidate itself reports the refusal (`error:`);
+    the runner's limits are 8 and a crash is 10."""
     out_path, err_path = work / f"{phase}.out", work / f"{phase}.err"
     with out_path.open("w") as out, err_path.open("w") as err:
         proc = subprocess.Popen([str(candidate), *args], stdout=out, stderr=err)
         _, status, usage = os.wait4(proc.pid, 0)
-        proc.returncode = os.waitstatus_to_exitcode(status)
-    if proc.returncode != 0:
+        code = os.waitstatus_to_exitcode(status)
+    if code != 0:
         # The node prints warnings, then `error: ...`, then its usage text.
-        lines = [line for line in err_path.read_text().splitlines() if line.strip()]
+        text = err_path.read_text(errors="replace")
+        lines = [line for line in text.splitlines() if line.strip()]
         errors = [line for line in lines if line.startswith("error:")]
-        error = errors[0].removeprefix("error: ") if errors else lines[-1] if lines else f"exit {proc.returncode}"
+        error = errors[0].removeprefix("error: ") if errors else lines[-1] if lines else f"exit {code}"
+        limit = RUNNER_LIMIT.search(text)
+        if limit:
+            raise Refusal(EXIT_RUNNER, phase, f"{RERUN_RUNNER} (the candidate hit a runner limit: {error})")
+        if code < 0:
+            try:
+                name = signal.Signals(-code).name
+            except ValueError:
+                name = "unknown"
+            if -code in RUNNER_SIGNALS:
+                raise Refusal(EXIT_RUNNER, phase, f"{RERUN_RUNNER} (the candidate was killed by signal {-code} "
+                                                  f"({name}), as the OOM killer or a cancelled job does)")
+            raise Refusal(EXIT_CRASH, phase, f"the candidate crashed with signal {-code} ({name})")
+        if not errors:
+            raise Refusal(EXIT_CRASH, phase, f"the candidate crashed: exit {code} without a refusal: {error}")
         block = FIRST_BLOCK.search(error)
         if block:
             raise Refusal(EXIT_BLOCK, phase, f"first differing height {block.group(1)}: {error}")
         raise Refusal(EXIT_IMPORT if phase == "import" else EXIT_BLOCK, phase, error)
-    return out_path.read_text(), usage.ru_maxrss
+    stdout = out_path.read_text(errors="replace")
+    try:
+        report = json.loads(stdout)
+    except ValueError:
+        report = None
+    if not isinstance(report, dict):
+        raise Refusal(EXIT_RUNNER, phase, f"{RERUN_RUNNER} (the candidate's output is not a JSON report: "
+                                          f"{stdout[:120]!r})")
+    return report, usage.ru_maxrss
 
 
 def safe_extract(tar_path: Path, target: Path) -> Path:
@@ -110,24 +202,81 @@ def safe_extract(tar_path: Path, target: Path) -> Path:
         for member in members:
             name = Path(member.name)
             if name.is_absolute() or ".." in name.parts or not (member.isfile() or member.isdir()):
-                raise Refusal(EXIT_IMPORT, "unpack", f"tar member `{member.name}` is not a plain file in the tar")
+                raise Refusal(EXIT_ARCHIVE, "unpack", f"tar member `{member.name}` is not a plain file in the tar")
             tops.add(name.parts[0])
         if len(tops) != 1:
-            raise Refusal(EXIT_IMPORT, "unpack", f"tar must hold one top-level directory, found {sorted(tops)}")
+            raise Refusal(EXIT_ARCHIVE, "unpack", f"tar must hold one top-level directory, found {sorted(tops)}")
         if hasattr(tarfile, "data_filter"):
             tar.extractall(target, members=members, filter="data")
         else:
             tar.extractall(target, members=members)
     snapshot_dir = target / tops.pop()
     if not (snapshot_dir / SIGNED_MANIFEST).is_file():
-        raise Refusal(EXIT_IMPORT, "unpack", f"snapshot has no {SIGNED_MANIFEST}")
+        raise Refusal(EXIT_ARCHIVE, "unpack", f"snapshot has no {SIGNED_MANIFEST}")
     return snapshot_dir
+
+
+def download_once(args: argparse.Namespace, work: Path) -> tuple[dict, Path, Path, str]:
+    fetch(args.snapshot_url, work / "latest.json")
+    latest = json.loads((work / "latest.json").read_text())
+    missing = [field for field in LISTED if not isinstance(latest, dict) or field not in latest]
+    if missing:
+        raise Refusal(EXIT_ARCHIVE, "download", f"latest.json lacks {missing}")
+    tar_name = latest["file"]
+    match = TAR_NAME.fullmatch(tar_name) if isinstance(tar_name, str) else None
+    if not match or int(match.group(1)) != latest["height"] or latest["chain_id"] != CHAIN_ID:
+        raise Refusal(EXIT_ARCHIVE, "download",
+                      f"latest.json names `{tar_name}` at height {latest['height']} of {latest['chain_id']}; "
+                      f"only {TAR_NAME.pattern} at the listed height of {CHAIN_ID} is fetched")
+    tar_path = work / tar_name
+    size, announced = fetch(urllib.parse.urljoin(args.snapshot_url, tar_name), tar_path)
+    key_path = Path(args.publisher_key_file) if args.publisher_key_file else work / PUBLISHER_KEY_NAME
+    if not args.publisher_key_file:
+        fetch(args.publisher_key_url or urllib.parse.urljoin(args.snapshot_url, PUBLISHER_KEY_NAME), key_path)
+    return latest, tar_path, key_path, f"{size} bytes" + (" as announced" if announced else ", size not announced")
+
+
+def download(args: argparse.Namespace, work: Path) -> tuple[dict, Path, Path, str]:
+    """Fetch latest.json, the tar and the key; retry the whole set after a pause."""
+    for attempt in range(1, args.download_attempts + 1):
+        try:
+            return download_once(args, work)
+        except (OSError, http.client.HTTPException, Incomplete, ValueError) as error:
+            if isinstance(error, OSError) and error.errno in DISK_FULL:
+                raise
+            last = error
+            if attempt < args.download_attempts:
+                pause = args.retry_pause_seconds * (2 * attempt - 1)
+                print(f"[download ] attempt {attempt} of {args.download_attempts} failed ({error}); "
+                      f"retrying in {pause:.0f} s", file=sys.stderr, flush=True)
+                time.sleep(pause)
+    raise Refusal(EXIT_DOWNLOAD, "download",
+                  f"{RERUN_DOWNLOAD} ({args.download_attempts} attempts; last: {last})")
+
+
+def snapshot_age(snapshot_dir: Path, max_days: float) -> tuple[str, int, float]:
+    """Read the export time and height of the signed manifest the candidate is about to verify."""
+    try:
+        manifest = json.loads((snapshot_dir / SIGNED_MANIFEST).read_text())["manifest"]
+        exported, height = int(manifest["exported_unix"]), int(manifest["block_height"])
+    except (ValueError, KeyError, TypeError) as error:
+        raise Refusal(EXIT_ARCHIVE, "age", f"{SIGNED_MANIFEST} has no export time and height: {error!r}")
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(exported))
+    age = time.time() - exported
+    if age > max_days * 86400:
+        raise Refusal(EXIT_STALE, "age",
+                      f"the signed snapshot was exported {stamp} ({age / 86400:.1f} days ago) at height {height}; "
+                      f"the limit is {max_days:g} days: the archive has no newer export, not the candidate")
+    return stamp, height, age
 
 
 def check(args: argparse.Namespace) -> int:
     candidate = Path(args.candidate).resolve()
     if not os.access(candidate, os.X_OK):
         raise Refusal(EXIT_ENV, "setup", f"candidate `{candidate}` is not an executable file")
+    source = urllib.parse.urlsplit(args.snapshot_url)
+    if not (source.scheme in ("https", "file") or (source.scheme == "http" and source.hostname in LOOPBACK)):
+        raise Refusal(EXIT_ENV, "setup", f"--snapshot-url must be https (http only on loopback): {args.snapshot_url}")
     work = Path(args.work_dir).resolve()
     if work.exists() and any(work.iterdir()):
         raise Refusal(EXIT_ENV, "setup", f"work directory `{work}` is not empty")
@@ -135,31 +284,23 @@ def check(args: argparse.Namespace) -> int:
     total = time.monotonic()
 
     started = time.monotonic()
-    try:
-        fetch(args.snapshot_url, work / "latest.json")
-        latest = json.loads((work / "latest.json").read_text())
-        tar_name = latest["file"]
-        if "/" in tar_name or tar_name.startswith("."):
-            raise Refusal(EXIT_ENV, "download", f"latest.json names an unsafe file `{tar_name}`")
-        tar_path = work / tar_name
-        fetch(urllib.parse.urljoin(args.snapshot_url, tar_name), tar_path)
-        key_path = Path(args.publisher_key_file) if args.publisher_key_file else work / PUBLISHER_KEY_NAME
-        if not args.publisher_key_file:
-            fetch(args.publisher_key_url or urllib.parse.urljoin(args.snapshot_url, PUBLISHER_KEY_NAME),
-                  key_path)
-    except (OSError, ValueError, KeyError) as error:
-        raise Refusal(EXIT_ENV, "download", str(error)) from error
-    say("download", started, self_peak_kib(),
-        f"{tar_name}: {tar_path.stat().st_size} bytes, height {latest['height']}")
+    latest, tar_path, key_path, size = download(args, work)
+    tar_name = tar_path.name
+    say("download", started, self_peak(), f"{tar_name}: {size}, height {latest['height']}")
 
     started = time.monotonic()
     actual = sha256_file(tar_path)
     if actual != latest["sha256"]:
-        raise Refusal(EXIT_SHA256, "sha256", f"{tar_name} has {actual}; latest.json lists {latest['sha256']}")
-    say("sha256", started, self_peak_kib(), actual)
+        raise Refusal(EXIT_ARCHIVE, "sha256", f"{tar_name} has {actual}; latest.json lists {latest['sha256']}")
+    say("sha256", started, self_peak(), actual)
 
     started = time.monotonic()
-    key_sha256 = sha256_file(key_path)
+    try:
+        key_sha256 = sha256_file(key_path)
+    except OSError as error:
+        if error.errno in DISK_FULL:
+            raise
+        raise Refusal(EXIT_ENV, "publisher-key", f"cannot read {key_path}: {error}") from error
     if key_sha256 != args.publisher_key_sha256:
         raise Refusal(EXIT_KEY, "publisher-key",
                       f"{key_path} has SHA-256 {key_sha256}; the pinned key is {args.publisher_key_sha256}")
@@ -167,18 +308,24 @@ def check(args: argparse.Namespace) -> int:
     if key.get("publisher") != latest.get("publisher"):
         raise Refusal(EXIT_KEY, "publisher-key",
                       f"latest.json names publisher {latest.get('publisher')}; the pinned key is {key.get('publisher')}")
-    say("key", started, self_peak_kib(), f"publisher {key['publisher']}, key {key_sha256}")
+    say("key", started, self_peak(), f"publisher {key['publisher']}, key {key_sha256}")
 
     started = time.monotonic()
-    snapshot_dir = safe_extract(tar_path, work / "unpacked")
-    say("unpack", started, self_peak_kib(), str(snapshot_dir))
+    try:
+        snapshot_dir = safe_extract(tar_path, work / "unpacked")
+    except tarfile.TarError as error:
+        raise Refusal(EXIT_ARCHIVE, "unpack", f"{tar_name} does not unpack: {error}") from error
+    say("unpack", started, self_peak(), str(snapshot_dir))
+
+    started = time.monotonic()
+    exported, exported_height, age = snapshot_age(snapshot_dir, args.max_snapshot_age_days)
+    say("age", started, self_peak(), f"exported {exported} ({age / 3600:.1f} h ago), height {exported_height}")
 
     started = time.monotonic()
     store = work / "store"
-    stdout, peak = run_candidate(candidate, [
+    status, peak = run_candidate(candidate, [
         "snapshot-import-signed", "--data-dir", str(store), "--snapshot-dir", str(snapshot_dir),
         "--trusted-publisher-key-file", str(key_path), "--node-id", "release-replay-check"], "import", work)
-    status = json.loads(stdout)
     listed = (latest["chain_id"], latest["height"], latest["block_hash"], latest["state_root"])
     imported = (status.get("chain_id"), status.get("block_height"), status.get("block_tip_hash"),
                 status.get("state_root"))
@@ -187,8 +334,7 @@ def check(args: argparse.Namespace) -> int:
     say("import", started, peak, f"tip {latest['height']} {latest['block_hash'][:16]}…")
 
     started = time.monotonic()
-    stdout, peak = run_candidate(candidate, ["verify-blocks", "--data-dir", str(store)], "replay", work)
-    report = json.loads(stdout)
+    report, peak = run_candidate(candidate, ["verify-blocks", "--data-dir", str(store)], "replay", work)
     if not report.get("verified") or report.get("block_count") != latest["height"] \
             or report.get("tip_hash") != latest["block_hash"] or report.get("state_root") != latest["state_root"]:
         raise Refusal(EXIT_BLOCK, "replay", f"verify-blocks report does not cover the listed tip: {report}")
@@ -196,7 +342,7 @@ def check(args: argparse.Namespace) -> int:
 
     print(f"PASS: the candidate replayed {report['block_count']} blocks from height 1 of "
           f"{latest['chain_id']} and matched every state root and receipt id list "
-          f"({time.monotonic() - total:.0f} s)")
+          f"(snapshot exported {exported} at height {exported_height}, {time.monotonic() - total:.0f} s)")
     return 0
 
 
@@ -210,12 +356,25 @@ def main() -> int:
     parser.add_argument("--publisher-key-sha256", default=PINNED_PUBLISHER_KEY_SHA256,
                         help="pinned SHA-256 of the publisher key file")
     parser.add_argument("--work-dir", default="release-replay-check", help="empty directory for the run")
+    parser.add_argument("--max-snapshot-age-days", type=float, default=MAX_SNAPSHOT_AGE_DAYS,
+                        help="refuse a signed snapshot exported longer ago (default: %(default)s)")
+    parser.add_argument("--download-attempts", type=int, default=DOWNLOAD_ATTEMPTS,
+                        help="downloads of the whole set before exit 7 (default: %(default)s)")
+    parser.add_argument("--retry-pause-seconds", type=float, default=RETRY_PAUSE_SECONDS,
+                        help="pause before retry n is (2n-1) times this (default: %(default)s)")
     args = parser.parse_args()
+    if args.download_attempts < 1:
+        parser.error("--download-attempts must be at least 1")
     try:
         return check(args)
     except Refusal as refusal:
         print(f"FAIL {refusal.phase}: {refusal.message}", file=sys.stderr)
         return refusal.code
+    except OSError as error:
+        if error.errno not in DISK_FULL:
+            raise
+        print(f"FAIL disk: {RERUN_RUNNER} ({error})", file=sys.stderr)
+        return EXIT_RUNNER
 
 
 if __name__ == "__main__":

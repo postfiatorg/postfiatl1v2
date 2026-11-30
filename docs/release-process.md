@@ -96,12 +96,35 @@ key holder's machine and are never in this repository.
    scripts/release-replay-check release/postfiat-node-linux-x86_64 --work-dir /tmp/replay-check
    ```
 
-   It checks the tar against the SHA-256 in `latest.json` and trusts only the
-   publisher key whose SHA-256 it pins
-   (`67de1bf8…8cf7`, publisher `pfd4d86c…3d3f`). Exit 0 means every block
-   matched; 3 a tar with another SHA-256; 4 another publisher key; 5 an import
-   the candidate refused; 6 a block that differs, with the first differing
-   height. The replay is the node's own `verify-blocks`, not the history
+   It fetches only a tar named `postfiat-wan-devnet-2-h<height>-<time>Z.tar`
+   from the snapshot URL's host (no redirect to another host), checks its size
+   against the announced `Content-Length` and its SHA-256 against
+   `latest.json`, retries a cut-off download three times over 9 minutes (the
+   archive pauses about 8 minutes every 6 hours to export), and trusts only the
+   publisher key whose SHA-256 it pins (`67de1bf8…8cf7`, publisher
+   `pfd4d86c…3d3f`). It prints the signed manifest's export time and height
+   and refuses a snapshot exported more than 7 days ago.
+
+   | Exit | Meaning | Whose fault |
+   |---|---|---|
+   | 0 | every block matched | — |
+   | 1 | setup: candidate not executable, work directory not empty, URL not https, key file unreadable | the command line |
+   | 2 | usage | the command line |
+   | 3 | the archive serves something else: another SHA-256, a name outside the pattern, a redirect to another host, a tar that does not unpack safely | the archive, not the candidate; ask its operator |
+   | 4 | the publisher key is not the pinned one | the archive or the pin, not the candidate; stop |
+   | 5 | the candidate refused the import (its `error:` line) or imported another tip | the candidate |
+   | 6 | the candidate's replay failed; the first differing height when it names one | the candidate |
+   | 7 | download cut off or failed four times | archive or network: **re-run** |
+   | 8 | candidate killed by SIGKILL/SIGTERM (the OOM killer, a cancelled job), disk or memory full, output not JSON | the runner: **re-run** |
+   | 9 | snapshot older than 7 days | the archive's exporter or the chain has stopped, not the candidate |
+   | 10 | the candidate crashed (another signal, or exited without an `error:` line) | the candidate |
+
+   Only 7 and 8 mean "re-run, not the code" (Re-run failed jobs keeps the node
+   builds); 5, 6 and 10 stop the release. Limits: the candidate judges its own
+   replay, so a release that weakens `verify-blocks` or its devnet-2
+   tolerances passes; only code paths devnet-2 used are exercised; rules that
+   switch on at a future height are not tested; the aarch64 binary is not
+   replayed. The replay is the node's own `verify-blocks`, not the history
    checkpoint builder, which is a separate replay and fails at block 12
    ([#320](https://github.com/postfiatorg/postfiatl1v2/issues/320)).
    On 30 November it took 18 minutes for 2,059 blocks on the build machine
