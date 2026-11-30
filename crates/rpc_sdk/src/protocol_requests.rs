@@ -79,6 +79,7 @@ pub const METHOD_ACCOUNT: &str = "account";
 pub const METHOD_ACCOUNT_TX: &str = "account_tx";
 pub const METHOD_ACCOUNT_TX_INDEX_STATUS: &str = "account_tx_index_status";
 pub const METHOD_BLOCK_VOTE_RECORDS: &str = "block_vote_records";
+pub const METHOD_BLOCK_ATTENDANCE: &str = "block_attendance";
 pub const METHOD_FEE: &str = "fee";
 pub const METHOD_TRANSFER_FEE_QUOTE: &str = "transfer_fee_quote";
 pub const METHOD_OWNED_SIGN: &str = "owned_sign";
@@ -439,6 +440,21 @@ pub fn block_vote_records_request(
         .with_param_value("from_height", u64_value(from_height));
     if let Some(limit) = limit {
         request = request.with_param_value("limit", usize_value(limit));
+    }
+    request
+}
+
+/// Per height and validator, from blocks alone: in the block's certificate,
+/// carried later as a signed late vote, or absent.
+pub fn block_attendance_request(
+    id: impl Into<String>,
+    from_height: u64,
+    to_height: Option<u64>,
+) -> RpcRequest {
+    let mut request = RpcRequest::empty(id, METHOD_BLOCK_ATTENDANCE)
+        .with_param_value("from_height", u64_value(from_height));
+    if let Some(to_height) = to_height {
+        request = request.with_param_value("to_height", u64_value(to_height));
     }
     request
 }
