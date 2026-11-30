@@ -1,0 +1,10 @@
+name = "fastpay_v3"
+version = "0.1.0"
+defaultTargets = ["FastPayV3", "fastpay_v3_check"]
+
+[[lean_lib]]
+name = "FastPayV3"
+
+[[lean_exe]]
+name = "fastpay_v3_check"
+root = "Main"

@@ -815,6 +815,75 @@ fn unwrap_confirmed_fence(
     Ok(fence)
 }
 
+fn validate_signed_order_v3_owner_and_recovery(
+    signed_order: &postfiat_types::FastPaySignedOrderV1,
+    expected_domain: &postfiat_types::OwnedCertificateDomain,
+    expected_committee_epoch: u64,
+    policy: &postfiat_types::FastPayRecoveryPolicyV1,
+    current_height: u64,
+) -> Result<(), OwnedTransferError> {
+    match signed_order {
+        postfiat_types::FastPaySignedOrderV1::Transfer(signed) => {
+            let expected_lock_id = postfiat_types::fastpay_transfer_lock_id_v1(&signed.order);
+            validate_fastpay_v3_recovery(
+                &signed.order.domain,
+                &signed.order.recovery,
+                expected_domain,
+                expected_committee_epoch,
+                policy,
+                current_height,
+                &expected_lock_id,
+            )?;
+            let signing_bytes = owned_transfer_v3_signing_bytes(&signed.order);
+            if !verify_fastpay_owner_v3(
+                &signed.owner_pubkey_hex,
+                &signed.owner_signature_hex,
+                &signing_bytes,
+                OWNED_TRANSFER_CONTEXT_V3,
+            ) {
+                return Err(OwnedTransferError::OwnerAuthFailed);
+            }
+            Ok(())
+        }
+        postfiat_types::FastPaySignedOrderV1::Unwrap(signed) => {
+            let expected_lock_id = postfiat_types::fastpay_unwrap_lock_id_v1(&signed.order);
+            validate_fastpay_v3_recovery(
+                &signed.order.domain,
+                &signed.order.recovery,
+                expected_domain,
+                expected_committee_epoch,
+                policy,
+                current_height,
+                &expected_lock_id,
+            )?;
+            let signing_bytes = owned_unwrap_v3_signing_bytes(&signed.order);
+            if !verify_fastpay_owner_v3(
+                &signed.owner_pubkey_hex,
+                &signed.owner_signature_hex,
+                &signing_bytes,
+                OWNED_UNWRAP_CONTEXT_V3,
+            ) {
+                return Err(OwnedTransferError::OwnerAuthFailed);
+            }
+            Ok(())
+        }
+    }
+}
+
+fn reveals_overlap_inputs(
+    ledger: &LedgerState,
+    inputs: &[postfiat_types::OwnedObjectRef],
+) -> bool {
+    ledger.fastpay_recovery_reveals.iter().any(|reveal| {
+        reveal.certificate.inputs().iter().any(|revealed_input| {
+            inputs.iter().any(|request_input| {
+                request_input.id == revealed_input.id
+                    && request_input.version == revealed_input.version
+            })
+        })
+    })
+}
+
 pub fn record_fastpay_recovery_reveal_v1(
     ledger: &mut LedgerState,
     certificate: postfiat_types::FastPayCertificateV1,
@@ -829,9 +898,6 @@ pub fn record_fastpay_recovery_reveal_v1(
         return Err(OwnedTransferError::Expired);
     }
     ensure_fastpay_inputs_unfenced(ledger, certificate.inputs())?;
-    if ledger.fastpay_recovery_reveals.len() >= postfiat_types::MAX_FASTPAY_RECOVERY_REVEALS {
-        return Err(OwnedTransferError::ResourceLimitExceeded);
-    }
     let (order_digest, certificate_digest) = match &certificate {
         postfiat_types::FastPayCertificateV1::Transfer(value) => {
             verify_owned_transfer_certificate_v3(
@@ -864,12 +930,17 @@ pub fn record_fastpay_recovery_reveal_v1(
             )
         }
     };
-    if let Some(existing) = ledger
-        .fastpay_recovery_reveals
-        .iter()
-        .find(|existing| existing.certificate_digest == certificate_digest)
-    {
+    // Deduplicate by (lock_id, order_digest) BEFORE checking table capacity so
+    // distinct valid quorum subsets for the same order remain idempotent and
+    // cannot deadlock recovery or amplify reveal-table usage.
+    if let Some(existing) = ledger.fastpay_recovery_reveals.iter().find(|existing| {
+        existing.certificate_digest == certificate_digest
+            || (existing.lock_id == recovery.lock_id && existing.order_digest == order_digest)
+    }) {
         return Ok(existing.clone());
+    }
+    if ledger.fastpay_recovery_reveals.len() >= postfiat_types::MAX_FASTPAY_RECOVERY_REVEALS {
+        return Err(OwnedTransferError::ResourceLimitExceeded);
     }
     let reveal = postfiat_types::FastPayRecoveryRevealV1 {
         schema: postfiat_types::FASTPAY_RECOVERY_REVEAL_SCHEMA_V1.to_string(),
@@ -900,6 +971,13 @@ pub fn execute_fastpay_recovery_decision_v1(
     {
         return Err(OwnedTransferError::NotYetValid);
     }
+    validate_signed_order_v3_owner_and_recovery(
+        &request.signed_order,
+        context.expected_domain,
+        context.committee_epoch,
+        context.policy,
+        request.signed_order.recovery().expires_at_height,
+    )?;
     let inputs = request.signed_order.inputs();
     if let Some(existing) = ledger.fastpay_version_fences.iter().find(|fence| {
         fence.lock_id == request.signed_order.recovery().lock_id && fence.inputs == inputs
@@ -915,8 +993,12 @@ pub fn execute_fastpay_recovery_decision_v1(
         .iter()
         .filter(|reveal| reveal.lock_id == lock_id)
         .collect::<Vec<_>>();
-    revealed.sort_by(|left, right| left.certificate_digest.cmp(&right.certificate_digest));
-    revealed.dedup_by(|left, right| left.certificate_digest == right.certificate_digest);
+    revealed.sort_by(|left, right| {
+        left.order_digest
+            .cmp(&right.order_digest)
+            .then_with(|| left.certificate_digest.cmp(&right.certificate_digest))
+    });
+    revealed.dedup_by(|left, right| left.order_digest == right.order_digest);
     if revealed.len() > 1 {
         return Err(OwnedTransferError::InvalidRecovery);
     }
@@ -967,6 +1049,14 @@ pub fn execute_fastpay_recovery_decision_v1(
             .last()
             .cloned()
             .ok_or(OwnedTransferError::InvalidRecovery);
+    }
+
+    // Refuse cancellation if ANY revealed quorum certificate under another
+    // lock_id spends an overlapping (object_id, version). Otherwise an owner
+    // could unilaterally cancel a quorum-certified & revealed payment via an
+    // un-voted shadow order with a different nonce/lock_id.
+    if reveals_overlap_inputs(ledger, inputs) {
+        return Err(OwnedTransferError::InvalidRecovery);
     }
 
     // No full certificate exists in ordered recovery state. Re-validate the
@@ -1619,6 +1709,7 @@ mod owned_transfer_recovery_tests {
         )
         .expect("first reveal");
         let mut conflicting = reveal;
+        conflicting.order_digest = "dd".repeat(48);
         conflicting.certificate_digest = "ee".repeat(48);
         ledger.fastpay_recovery_reveals.push(conflicting);
         let before = ledger.clone();
@@ -2199,5 +2290,338 @@ mod owned_transfer_recovery_tests {
         let early = sign(5, Some(6), 20);
         let accepted = verify(&[historical, vec![early.clone()], current[..3].to_vec()].concat()).unwrap();
         assert_eq!(accepted.contradicting, vec![early]);
+    }
+
+    #[test]
+    fn multisubset_quorum_reveals_for_same_order_deduplicate_and_confirm() {
+        // Reproduces Lean counterexample FastPayV3.live_multisubset_reveal_deadlock_6v:
+        // six validators (quorum 5) sign the same order; submitting two distinct
+        // 5-of-6 subsets ({v0..v4} and {v1..v5}) must deduplicate on (lock_id, order_digest)
+        // and allow ordered recovery to confirm cleanly.
+        let owner = postfiat_crypto_provider::ml_dsa_65_keygen().expect("owner keygen");
+        let owner_pubkey_hex = postfiat_crypto_provider::bytes_to_hex(&owner.public_key);
+        let recipient = postfiat_crypto_provider::ml_dsa_65_keygen().expect("recipient keygen");
+        let recipient_pubkey_hex = postfiat_crypto_provider::bytes_to_hex(&recipient.public_key);
+        let expected_domain = domain();
+        let recovery_policy = policy();
+        let mut order = postfiat_types::OwnedTransferOrderV3 {
+            domain: expected_domain.clone(),
+            recovery: postfiat_types::FastPayOrderRecoveryV1 {
+                schema: postfiat_types::FASTPAY_ORDER_RECOVERY_SCHEMA_V1.to_string(),
+                committee_epoch: 7,
+                lock_id: "00".repeat(48),
+                valid_from_height: 100,
+                expires_at_height: 110,
+                recovery_closes_at_height: 120,
+            },
+            inputs: vec![postfiat_types::OwnedObjectRef {
+                id: "input-v3-6v-multisubset".to_string(),
+                version: 1,
+            }],
+            outputs: vec![postfiat_types::OwnedOutputSpec {
+                owner_pubkey_hex: recipient_pubkey_hex,
+                value: 99,
+                asset: "PFT".to_string(),
+            }],
+            fee: 1,
+            nonce: 1,
+            memos: Vec::new(),
+        };
+        order.recovery.lock_id = postfiat_types::fastpay_transfer_lock_id_v1(&order);
+        let signing_bytes = owned_transfer_v3_signing_bytes(&order);
+        let owner_sig = postfiat_crypto_provider::bytes_to_hex(
+            &postfiat_crypto_provider::ml_dsa_65_sign_with_context(
+                &owner.private_key,
+                &signing_bytes,
+                OWNED_TRANSFER_CONTEXT_V3,
+            )
+            .expect("owner sign"),
+        );
+        let validators: Vec<_> = (1..=6)
+            .map(|idx| {
+                (
+                    format!("validator-{idx}"),
+                    postfiat_crypto_provider::ml_dsa_65_keygen().expect("validator keygen"),
+                )
+            })
+            .collect();
+        let all_votes: Vec<_> = validators
+            .iter()
+            .map(|(id, kp)| postfiat_types::OwnedTransferVote {
+                validator_id: id.clone(),
+                signature_hex: postfiat_crypto_provider::bytes_to_hex(
+                    &postfiat_crypto_provider::ml_dsa_65_sign_with_context(
+                        &kp.private_key,
+                        &signing_bytes,
+                        OWNED_TRANSFER_CONTEXT_V3,
+                    )
+                    .expect("validator sign"),
+                ),
+            })
+            .collect();
+        let validator_pks: Vec<_> = validators
+            .iter()
+            .map(|(id, kp)| {
+                (
+                    id.clone(),
+                    postfiat_crypto_provider::bytes_to_hex(&kp.public_key),
+                )
+            })
+            .collect();
+        let cert_subset_a = postfiat_types::OwnedTransferCertificateV3 {
+            order: order.clone(),
+            owner_pubkey_hex: owner_pubkey_hex.clone(),
+            owner_signature_hex: owner_sig.clone(),
+            votes: all_votes[0..5].to_vec(),
+        };
+        let cert_subset_b = postfiat_types::OwnedTransferCertificateV3 {
+            order,
+            owner_pubkey_hex,
+            owner_signature_hex: owner_sig,
+            votes: all_votes[1..6].to_vec(),
+        };
+        assert_ne!(
+            fastpay_transfer_certificate_digest_v3(&cert_subset_a).unwrap(),
+            fastpay_transfer_certificate_digest_v3(&cert_subset_b).unwrap(),
+        );
+        let context = FastPayRecoveryVerificationContext {
+            validator_public_keys: &validator_pks,
+            expected_domain: &expected_domain,
+            committee_epoch: 7,
+            policy: &recovery_policy,
+            quorum: 5,
+        };
+        let mut ledger = ledger_with_input(&cert_subset_a);
+        let reveal_a = record_fastpay_recovery_reveal_v1(
+            &mut ledger,
+            postfiat_types::FastPayCertificateV1::Transfer(cert_subset_a.clone()),
+            context,
+            111,
+        )
+        .expect("subset A reveal");
+        let reveal_b = record_fastpay_recovery_reveal_v1(
+            &mut ledger,
+            postfiat_types::FastPayCertificateV1::Transfer(cert_subset_b),
+            context,
+            112,
+        )
+        .expect("subset B reveal must deduplicate idempotently");
+        assert_eq!(reveal_a, reveal_b);
+        assert_eq!(ledger.fastpay_recovery_reveals.len(), 1);
+
+        let request = recovery_request(&cert_subset_a, 120);
+        let fence = execute_fastpay_recovery_decision_v1(&mut ledger, &request, context, 120)
+            .expect("multi-subset revealed certificate must confirm");
+        assert!(matches!(
+            fence.decision,
+            postfiat_types::FastPayRecoveryDecisionV1::Confirmed { .. }
+        ));
+    }
+
+    #[test]
+    fn cross_lock_shadow_order_cannot_cancel_revealed_certified_payment() {
+        // Reproduces Lean counterexample FastPayV3.live_cross_lock_cancellation_exploit:
+        // owner signs OrderA paying Bob (quorum-certified & revealed under lock_id_A),
+        // then tries to cancel the same (object_id, version) with an un-voted shadow
+        // OrderB (different nonce -> lock_id_B != lock_id_A). Cancellation MUST fail,
+        // and Bob's revealed OrderA MUST still confirm.
+        let owner = postfiat_crypto_provider::ml_dsa_65_keygen().expect("owner keygen");
+        let owner_pubkey_hex = postfiat_crypto_provider::bytes_to_hex(&owner.public_key);
+        let bob = postfiat_crypto_provider::ml_dsa_65_keygen().expect("bob keygen");
+        let bob_pubkey_hex = postfiat_crypto_provider::bytes_to_hex(&bob.public_key);
+        let expected_domain = domain();
+        let recovery_policy = policy();
+        let input_ref = postfiat_types::OwnedObjectRef {
+            id: "input-v3-cross-lock".to_string(),
+            version: 1,
+        };
+        let mut order_a = postfiat_types::OwnedTransferOrderV3 {
+            domain: expected_domain.clone(),
+            recovery: postfiat_types::FastPayOrderRecoveryV1 {
+                schema: postfiat_types::FASTPAY_ORDER_RECOVERY_SCHEMA_V1.to_string(),
+                committee_epoch: 7,
+                lock_id: "00".repeat(48),
+                valid_from_height: 100,
+                expires_at_height: 110,
+                recovery_closes_at_height: 120,
+            },
+            inputs: vec![input_ref.clone()],
+            outputs: vec![postfiat_types::OwnedOutputSpec {
+                owner_pubkey_hex: bob_pubkey_hex.clone(),
+                value: 99,
+                asset: "PFT".to_string(),
+            }],
+            fee: 1,
+            nonce: 1,
+            memos: Vec::new(),
+        };
+        order_a.recovery.lock_id = postfiat_types::fastpay_transfer_lock_id_v1(&order_a);
+        let signing_bytes_a = owned_transfer_v3_signing_bytes(&order_a);
+        let owner_sig_a = postfiat_crypto_provider::bytes_to_hex(
+            &postfiat_crypto_provider::ml_dsa_65_sign_with_context(
+                &owner.private_key,
+                &signing_bytes_a,
+                OWNED_TRANSFER_CONTEXT_V3,
+            )
+            .expect("owner sign A"),
+        );
+        let validators = recovery_validator_keys();
+        let votes_a: Vec<_> = validators
+            .iter()
+            .map(|(id, kp)| postfiat_types::OwnedTransferVote {
+                validator_id: id.clone(),
+                signature_hex: postfiat_crypto_provider::bytes_to_hex(
+                    &postfiat_crypto_provider::ml_dsa_65_sign_with_context(
+                        &kp.private_key,
+                        &signing_bytes_a,
+                        OWNED_TRANSFER_CONTEXT_V3,
+                    )
+                    .expect("validator sign A"),
+                ),
+            })
+            .collect();
+        let validator_pks: Vec<_> = validators
+            .iter()
+            .map(|(id, kp)| {
+                (
+                    id.clone(),
+                    postfiat_crypto_provider::bytes_to_hex(&kp.public_key),
+                )
+            })
+            .collect();
+        let cert_a = postfiat_types::OwnedTransferCertificateV3 {
+            order: order_a,
+            owner_pubkey_hex: owner_pubkey_hex.clone(),
+            owner_signature_hex: owner_sig_a,
+            votes: votes_a,
+        };
+
+        // Shadow OrderB spending the same input with a different nonce -> different lock_id.
+        let mut order_b = cert_a.order.clone();
+        order_b.nonce = 2;
+        order_b.outputs[0].owner_pubkey_hex = owner_pubkey_hex.clone();
+        order_b.recovery.lock_id = postfiat_types::fastpay_transfer_lock_id_v1(&order_b);
+        assert_ne!(order_b.recovery.lock_id, cert_a.order.recovery.lock_id);
+        let signing_bytes_b = owned_transfer_v3_signing_bytes(&order_b);
+        let owner_sig_b = postfiat_crypto_provider::bytes_to_hex(
+            &postfiat_crypto_provider::ml_dsa_65_sign_with_context(
+                &owner.private_key,
+                &signing_bytes_b,
+                OWNED_TRANSFER_CONTEXT_V3,
+            )
+            .expect("owner sign B"),
+        );
+        let shadow_request = postfiat_types::FastPayRecoveryDecisionRequestV1 {
+            schema: postfiat_types::FASTPAY_RECOVERY_DECISION_REQUEST_SCHEMA_V1.to_string(),
+            submitted_at_height: 120,
+            signed_order: postfiat_types::FastPaySignedOrderV1::Transfer(
+                postfiat_types::SignedOwnedTransferOrderV3 {
+                    order: order_b,
+                    owner_pubkey_hex,
+                    owner_signature_hex: owner_sig_b,
+                },
+            ),
+        };
+
+        let context = FastPayRecoveryVerificationContext {
+            validator_public_keys: &validator_pks,
+            expected_domain: &expected_domain,
+            committee_epoch: 7,
+            policy: &recovery_policy,
+            quorum: 3,
+        };
+        let mut ledger = ledger_with_input(&cert_a);
+        record_fastpay_recovery_reveal_v1(
+            &mut ledger,
+            postfiat_types::FastPayCertificateV1::Transfer(cert_a.clone()),
+            context,
+            111,
+        )
+        .expect("Bob reveals certified OrderA");
+
+        let before = ledger.clone();
+        assert_eq!(
+            execute_fastpay_recovery_decision_v1(&mut ledger, &shadow_request, context, 120),
+            Err(OwnedTransferError::InvalidRecovery),
+            "un-voted shadow OrderB must not cancel revealed certified OrderA"
+        );
+        assert_eq!(ledger, before);
+
+        let fence = execute_fastpay_recovery_decision_v1(
+            &mut ledger,
+            &recovery_request(&cert_a, 120),
+            context,
+            120,
+        )
+        .expect("Bob's revealed OrderA must still confirm");
+        assert!(matches!(
+            fence.decision,
+            postfiat_types::FastPayRecoveryDecisionV1::Confirmed { .. }
+        ));
+        assert!(ledger
+            .owned_objects
+            .iter()
+            .any(|obj| obj.owner_pubkey_hex == bob_pubkey_hex && obj.value == 99));
+    }
+
+    #[test]
+    fn idempotent_reveal_at_capacity_limit_and_decision_auth_check() {
+        // Reproduces FastPayV3.live_capacity_check_before_dedup_bug & unauthenticated
+        // idempotent decision early-return gap.
+        let (certificate, validator_pks) = signed_certificate("input-v3-cap-auth");
+        let expected_domain = domain();
+        let recovery_policy = policy();
+        let context = FastPayRecoveryVerificationContext {
+            validator_public_keys: &validator_pks,
+            expected_domain: &expected_domain,
+            committee_epoch: 7,
+            policy: &recovery_policy,
+            quorum: 3,
+        };
+        let mut ledger = ledger_with_input(&certificate);
+        let reveal = record_fastpay_recovery_reveal_v1(
+            &mut ledger,
+            postfiat_types::FastPayCertificateV1::Transfer(certificate.clone()),
+            context,
+            111,
+        )
+        .expect("initial reveal");
+        // Fill reveal table up to MAX_FASTPAY_RECOVERY_REVEALS.
+        while ledger.fastpay_recovery_reveals.len() < postfiat_types::MAX_FASTPAY_RECOVERY_REVEALS {
+            let mut filler = reveal.clone();
+            filler.lock_id = format!("{:096x}", ledger.fastpay_recovery_reveals.len() + 1);
+            filler.order_digest = format!("{:096x}", ledger.fastpay_recovery_reveals.len() + 1);
+            filler.certificate_digest =
+                format!("{:096x}", ledger.fastpay_recovery_reveals.len() + 1);
+            ledger.fastpay_recovery_reveals.push(filler);
+        }
+        // Re-submitting the already-revealed certificate at capacity must succeed idempotently.
+        let dup = record_fastpay_recovery_reveal_v1(
+            &mut ledger,
+            postfiat_types::FastPayCertificateV1::Transfer(certificate.clone()),
+            context,
+            112,
+        )
+        .expect("idempotent reveal must succeed at capacity limit");
+        assert_eq!(dup, reveal);
+
+        // Confirm decision, then verify a forged owner signature cannot replay the existing fence.
+        let valid_request = recovery_request(&certificate, 120);
+        let fence = execute_fastpay_recovery_decision_v1(&mut ledger, &valid_request, context, 120)
+            .expect("confirm decision");
+        let replayed =
+            execute_fastpay_recovery_decision_v1(&mut ledger, &valid_request, context, 120)
+                .expect("valid idempotent decision replay");
+        assert_eq!(replayed, fence);
+
+        let mut forged = valid_request;
+        if let postfiat_types::FastPaySignedOrderV1::Transfer(ref mut signed) = forged.signed_order
+        {
+            signed.owner_signature_hex = "00".repeat(signed.owner_signature_hex.len() / 2);
+        }
+        assert_eq!(
+            execute_fastpay_recovery_decision_v1(&mut ledger, &forged, context, 120),
+            Err(OwnedTransferError::OwnerAuthFailed)
+        );
     }
 }
