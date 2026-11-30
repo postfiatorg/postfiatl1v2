@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""Replay devnet-2 from its first block with a release candidate, before signing.
+
+  scripts/release-replay-check CANDIDATE_BINARY [--snapshot-url URL]
+      [--publisher-key-file PATH | --publisher-key-url URL] [--work-dir DIR]
+
+  1. download   latest.json and the snapshot tar it names
+  2. sha256     the tar must have the SHA-256 that latest.json lists
+  3. key        the publisher key file must have the pinned SHA-256 and be the
+                publisher latest.json names; nothing else is trusted
+  4. unpack     the tar into the work directory (no links, no paths outside)
+  5. import     CANDIDATE snapshot-import-signed into an empty store, trusting
+                only that key; the imported tip must be the one listed
+  6. replay     CANDIDATE verify-blocks: every block from height 1 is
+                re-executed and each header's state root and receipt ids are
+                compared with the result
+
+This is the node's own block re-execution (`verify-blocks`, the same function
+the import and a validator's store check use), not the history checkpoint
+builder (`history-prune`), which has a replay of its own (issue #320).
+
+Exit 0: every block matched.  1: environment (download, missing binary, work
+directory not empty).  2: usage.  3: tar SHA-256 differs.  4: publisher key is
+not the pinned one.  5: the tar does not unpack, the candidate refused the
+import, or the imported tip is not the listed one.  6: a block differs; the first differing height is printed.
+Each phase prints its wall time and peak memory.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import resource
+import subprocess
+import sys
+import tarfile
+import time
+import urllib.parse
+import urllib.request
+
+DEFAULT_SNAPSHOT_URL = "https://archive.testnet.postfiat.org/l1v2/snapshot/latest.json"
+PUBLISHER_KEY_NAME = "snapshot-publisher.public.json"
+# SHA-256 of the devnet-2 snapshot publisher key file (publisher
+# pfd4d86c91e96cfe7404205460da76b73ebd3a1d3f); the same file is in the snapshot
+# folder and is to be published at
+# https://postfiat.org/keys/snapshot-publisher-devnet2-v1.json.
+PINNED_PUBLISHER_KEY_SHA256 = "67de1bf85c5a291526856ce55a6344db3118d4d5a87d15d7eede31361beb8cf7"
+SIGNED_MANIFEST = "snapshot.signed-manifest.json"
+FIRST_BLOCK = re.compile(r"\bblock (\d+)\b")
+
+EXIT_ENV, EXIT_SHA256, EXIT_KEY, EXIT_IMPORT, EXIT_BLOCK = 1, 3, 4, 5, 6
+
+
+class Refusal(Exception):
+    def __init__(self, code: int, phase: str, message: str) -> None:
+        super().__init__(message)
+        self.code, self.phase, self.message = code, phase, message
+
+
+def say(phase: str, started: float, peak_kib: int, detail: str) -> None:
+    print(f"[{phase:<9}] ok  {time.monotonic() - started:8.1f} s  peak {peak_kib / 1024:7.0f} MiB  {detail}",
+          flush=True)
+
+
+def self_peak_kib() -> int:
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+
+
+def fetch(url: str, target: Path) -> None:
+    with urllib.request.urlopen(url, timeout=60) as response, target.open("wb") as out:
+        while chunk := response.read(1 << 20):
+            out.write(chunk)
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(1 << 20):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def run_candidate(candidate: Path, args: list[str], phase: str, work: Path) -> tuple[str, int]:
+    """Run the candidate; return its stdout and its own peak RSS in KiB."""
+    out_path, err_path = work / f"{phase}.out", work / f"{phase}.err"
+    with out_path.open("w") as out, err_path.open("w") as err:
+        proc = subprocess.Popen([str(candidate), *args], stdout=out, stderr=err)
+        _, status, usage = os.wait4(proc.pid, 0)
+        proc.returncode = os.waitstatus_to_exitcode(status)
+    if proc.returncode != 0:
+        # The node prints warnings, then `error: ...`, then its usage text.
+        lines = [line for line in err_path.read_text().splitlines() if line.strip()]
+        errors = [line for line in lines if line.startswith("error:")]
+        error = errors[0].removeprefix("error: ") if errors else lines[-1] if lines else f"exit {proc.returncode}"
+        block = FIRST_BLOCK.search(error)
+        if block:
+            raise Refusal(EXIT_BLOCK, phase, f"first differing height {block.group(1)}: {error}")
+        raise Refusal(EXIT_IMPORT if phase == "import" else EXIT_BLOCK, phase, error)
+    return out_path.read_text(), usage.ru_maxrss
+
+
+def safe_extract(tar_path: Path, target: Path) -> Path:
+    with tarfile.open(tar_path) as tar:
+        members = tar.getmembers()
+        tops = set()
+        for member in members:
+            name = Path(member.name)
+            if name.is_absolute() or ".." in name.parts or not (member.isfile() or member.isdir()):
+                raise Refusal(EXIT_IMPORT, "unpack", f"tar member `{member.name}` is not a plain file in the tar")
+            tops.add(name.parts[0])
+        if len(tops) != 1:
+            raise Refusal(EXIT_IMPORT, "unpack", f"tar must hold one top-level directory, found {sorted(tops)}")
+        if hasattr(tarfile, "data_filter"):
+            tar.extractall(target, members=members, filter="data")
+        else:
+            tar.extractall(target, members=members)
+    snapshot_dir = target / tops.pop()
+    if not (snapshot_dir / SIGNED_MANIFEST).is_file():
+        raise Refusal(EXIT_IMPORT, "unpack", f"snapshot has no {SIGNED_MANIFEST}")
+    return snapshot_dir
+
+
+def check(args: argparse.Namespace) -> int:
+    candidate = Path(args.candidate).resolve()
+    if not os.access(candidate, os.X_OK):
+        raise Refusal(EXIT_ENV, "setup", f"candidate `{candidate}` is not an executable file")
+    work = Path(args.work_dir).resolve()
+    if work.exists() and any(work.iterdir()):
+        raise Refusal(EXIT_ENV, "setup", f"work directory `{work}` is not empty")
+    work.mkdir(parents=True, exist_ok=True)
+    total = time.monotonic()
+
+    started = time.monotonic()
+    try:
+        fetch(args.snapshot_url, work / "latest.json")
+        latest = json.loads((work / "latest.json").read_text())
+        tar_name = latest["file"]
+        if "/" in tar_name or tar_name.startswith("."):
+            raise Refusal(EXIT_ENV, "download", f"latest.json names an unsafe file `{tar_name}`")
+        tar_path = work / tar_name
+        fetch(urllib.parse.urljoin(args.snapshot_url, tar_name), tar_path)
+        key_path = Path(args.publisher_key_file) if args.publisher_key_file else work / PUBLISHER_KEY_NAME
+        if not args.publisher_key_file:
+            fetch(args.publisher_key_url or urllib.parse.urljoin(args.snapshot_url, PUBLISHER_KEY_NAME),
+                  key_path)
+    except (OSError, ValueError, KeyError) as error:
+        raise Refusal(EXIT_ENV, "download", str(error)) from error
+    say("download", started, self_peak_kib(),
+        f"{tar_name}: {tar_path.stat().st_size} bytes, height {latest['height']}")
+
+    started = time.monotonic()
+    actual = sha256_file(tar_path)
+    if actual != latest["sha256"]:
+        raise Refusal(EXIT_SHA256, "sha256", f"{tar_name} has {actual}; latest.json lists {latest['sha256']}")
+    say("sha256", started, self_peak_kib(), actual)
+
+    started = time.monotonic()
+    key_sha256 = sha256_file(key_path)
+    if key_sha256 != args.publisher_key_sha256:
+        raise Refusal(EXIT_KEY, "publisher-key",
+                      f"{key_path} has SHA-256 {key_sha256}; the pinned key is {args.publisher_key_sha256}")
+    key = json.loads(key_path.read_text())
+    if key.get("publisher") != latest.get("publisher"):
+        raise Refusal(EXIT_KEY, "publisher-key",
+                      f"latest.json names publisher {latest.get('publisher')}; the pinned key is {key.get('publisher')}")
+    say("key", started, self_peak_kib(), f"publisher {key['publisher']}, key {key_sha256}")
+
+    started = time.monotonic()
+    snapshot_dir = safe_extract(tar_path, work / "unpacked")
+    say("unpack", started, self_peak_kib(), str(snapshot_dir))
+
+    started = time.monotonic()
+    store = work / "store"
+    stdout, peak = run_candidate(candidate, [
+        "snapshot-import-signed", "--data-dir", str(store), "--snapshot-dir", str(snapshot_dir),
+        "--trusted-publisher-key-file", str(key_path), "--node-id", "release-replay-check"], "import", work)
+    status = json.loads(stdout)
+    listed = (latest["chain_id"], latest["height"], latest["block_hash"], latest["state_root"])
+    imported = (status.get("chain_id"), status.get("block_height"), status.get("block_tip_hash"),
+                status.get("state_root"))
+    if imported != listed:
+        raise Refusal(EXIT_IMPORT, "import", f"imported tip {imported} is not the listed {listed}")
+    say("import", started, peak, f"tip {latest['height']} {latest['block_hash'][:16]}…")
+
+    started = time.monotonic()
+    stdout, peak = run_candidate(candidate, ["verify-blocks", "--data-dir", str(store)], "replay", work)
+    report = json.loads(stdout)
+    if not report.get("verified") or report.get("block_count") != latest["height"] \
+            or report.get("tip_hash") != latest["block_hash"] or report.get("state_root") != latest["state_root"]:
+        raise Refusal(EXIT_BLOCK, "replay", f"verify-blocks report does not cover the listed tip: {report}")
+    say("replay", started, peak, f"{report['block_count']} blocks, state root {report['state_root'][:16]}…")
+
+    print(f"PASS: the candidate replayed {report['block_count']} blocks from height 1 of "
+          f"{latest['chain_id']} and matched every state root and receipt id list "
+          f"({time.monotonic() - total:.0f} s)")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("candidate", help="the postfiat-node binary of the release candidate")
+    parser.add_argument("--snapshot-url", default=DEFAULT_SNAPSHOT_URL, help="latest.json of the snapshot folder")
+    keys = parser.add_mutually_exclusive_group()
+    keys.add_argument("--publisher-key-file", help="publisher key file (default: from the snapshot folder)")
+    keys.add_argument("--publisher-key-url", help="publisher key URL (default: the snapshot folder)")
+    parser.add_argument("--publisher-key-sha256", default=PINNED_PUBLISHER_KEY_SHA256,
+                        help="pinned SHA-256 of the publisher key file")
+    parser.add_argument("--work-dir", default="release-replay-check", help="empty directory for the run")
+    args = parser.parse_args()
+    try:
+        return check(args)
+    except Refusal as refusal:
+        print(f"FAIL {refusal.phase}: {refusal.message}", file=sys.stderr)
+        return refusal.code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

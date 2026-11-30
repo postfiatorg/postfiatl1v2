@@ -85,7 +85,29 @@ key holder's machine and are never in this repository.
    `postfiat-node release-build-info` with `SHA256SUMS`. A different hash stops
    the release. (With one developer this is a second clean build, not a second
    person.)
-3. The release lead builds the unsigned manifest from the release directory.
+3. **Before signing, replay devnet-2 from its first block.** The candidate
+   imports the public signed full snapshot of `postfiat-wan-devnet-2` into an
+   empty folder and re-executes every block from height 1; each header's state
+   root and receipt ids must match. The `replay` job of `release-build` runs
+   it on the x86_64 binary before the release directory is assembled; the
+   release lead runs it again on the binary that will be signed:
+
+   ```sh
+   scripts/release-replay-check release/postfiat-node-linux-x86_64 --work-dir /tmp/replay-check
+   ```
+
+   It checks the tar against the SHA-256 in `latest.json` and trusts only the
+   publisher key whose SHA-256 it pins
+   (`67de1bf8…8cf7`, publisher `pfd4d86c…3d3f`). Exit 0 means every block
+   matched; 3 a tar with another SHA-256; 4 another publisher key; 5 an import
+   the candidate refused; 6 a block that differs, with the first differing
+   height. The replay is the node's own `verify-blocks`, not the history
+   checkpoint builder, which is a separate replay and fails at block 12
+   ([#320](https://github.com/postfiatorg/postfiatl1v2/issues/320)).
+   On 30 November it took 18 minutes for 2,059 blocks on the build machine
+   (import 13 minutes at 2.5 GiB, replay 6 minutes at 1.6 GiB); the job's
+   limit is 90 minutes.
+4. The release lead builds the unsigned manifest from the release directory.
    `--release-sequence` is one more than the last release of the chain; the
    checkpoint is a finalized block the signers have checked on their own nodes.
 
@@ -106,14 +128,14 @@ key holder's machine and are never in this repository.
 
    For a release that activates at a height, add `--activation-height H
    --advance-warning-blocks N`.
-4. Sign with two of the three keys, after checking the manifest against what
+5. Sign with two of the three keys, after checking the manifest against what
    was built and verified:
 
    ```sh
    postfiat-node release-manifest-sign --manifest-file release-manifest.json --key-file release-lead-1.key.json
    ```
 
-5. Check the result, then publish the release directory under
+6. Check the result, then publish the release directory under
    `<url-base>/<release-id>/` and the manifest also as
    `<url-base>/latest/release-manifest.json`:
 
