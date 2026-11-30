@@ -48,6 +48,10 @@ pub const VALIDATOR_SIGNER_SOCKET_MODE: u32 = 0o660;
 /// The context of the authentication on every transport envelope a node
 /// sends its peers (`sign_transport_envelope_auth`).
 pub const TRANSPORT_AUTH_CONTEXT: &[u8] = b"postfiat-l1-v2/transport-auth/v1";
+/// The context of the two handshake signatures of the encrypted validator
+/// link (`postfiat_network::link`). The signer signs only the two fixed
+/// message shapes of that handshake under it.
+pub const TRANSPORT_LINK_CONTEXT: &[u8] = postfiat_network::link::LINK_SIGNATURE_CONTEXT;
 /// Context of the one-time proof that binds a validator to a Task Node account.
 /// The message is the exact challenge Task Node issued.
 pub const TASKNODE_VALIDATOR_BINDING_CONTEXT: &[u8] =
@@ -116,6 +120,7 @@ pub fn validator_signer_key_for_context(context: &[u8]) -> Option<ValidatorSigne
         CONSENSUS_V2_VOTE_CONTEXT,
         CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT,
         TRANSPORT_AUTH_CONTEXT,
+        TRANSPORT_LINK_CONTEXT,
         TASKNODE_VALIDATOR_BINDING_CONTEXT,
     ]
     .contains(&context)
@@ -502,6 +507,16 @@ impl HeldKeys {
                             reason,
                         );
                     }
+                }
+                // Under the link context the signer signs a handshake
+                // transcript hash and nothing else.
+                if context.as_bytes() == TRANSPORT_LINK_CONTEXT
+                    && !postfiat_network::link::is_link_signing_message(&message)
+                {
+                    return ValidatorSignerResponse::refusal(
+                        "validator_signer_link_refused",
+                        "not a validator link handshake message",
+                    );
                 }
                 let signer = self.for_key(key);
                 let signed = signer
@@ -1708,6 +1723,51 @@ mod validator_signer_tests {
             direct.error.expect("refusal").code,
             "validator_signer_context_refused"
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn signer_signs_only_link_handshake_messages_under_the_link_context() {
+        let root = temp_root("link-context");
+        let (socket, record) = serve(&root, vec![current_euid()], 5_000);
+        let signer = SocketSigner::connect(&socket, Duration::from_secs(5)).expect("connect");
+        let public_key = hex_to_bytes(&record.public_key_hex).expect("public key");
+        for prefix in [
+            postfiat_network::link::LINK_INITIATOR_SIGN_PREFIX,
+            postfiat_network::link::LINK_RESPONDER_SIGN_PREFIX,
+        ] {
+            let mut message = prefix.to_vec();
+            message.extend_from_slice(&[0x42; 32]);
+            let signature = signer
+                .sign("validator-0", TRANSPORT_LINK_CONTEXT, &message)
+                .expect("a handshake transcript hash is signed");
+            assert!(ml_dsa_65_verify_with_context(
+                &public_key,
+                &message,
+                &signature,
+                TRANSPORT_LINK_CONTEXT
+            ));
+        }
+        // Anything else under the link context is refused, so the context
+        // cannot be used to get a signature over a vote or proposal.
+        for message in [
+            b"{\"block_height\":7}".to_vec(),
+            [
+                postfiat_network::link::LINK_INITIATOR_SIGN_PREFIX,
+                &[0x42; 31],
+            ]
+            .concat(),
+        ] {
+            let refused = signer
+                .sign("validator-0", TRANSPORT_LINK_CONTEXT, &message)
+                .expect_err("not a handshake message");
+            assert!(
+                refused
+                    .to_string()
+                    .contains("validator_signer_link_refused"),
+                "{refused}"
+            );
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 
