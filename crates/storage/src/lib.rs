@@ -2498,6 +2498,38 @@ pub fn atomic_write_checked(
     Ok(())
 }
 
+/// `atomic_write_checked` for contents too large to hold in memory: `write`
+/// streams them into the temporary file, which is synced, checked and renamed
+/// exactly as there.
+pub(crate) fn atomic_write_streamed_checked<T>(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<T>,
+    check: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<T> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let (tmp_path, mut file) = create_atomic_temp_file(path)?;
+    let written = match write(&mut file).and_then(|value| file.sync_all().map(|()| value)) {
+        Ok(value) => value,
+        Err(error) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(error);
+        }
+    };
+    drop(file);
+    if let Err(error) = check(&tmp_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+    if let Err(error) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+    sync_parent_dir(path)?;
+    Ok(written)
+}
+
 fn create_atomic_temp_file(path: &Path) -> io::Result<(PathBuf, File)> {
     let mut last_exists_error = None;
     for attempt in 0..ATOMIC_WRITE_TEMP_ATTEMPTS {
