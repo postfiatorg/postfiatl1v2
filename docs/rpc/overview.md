@@ -4,6 +4,24 @@ PostFiat RPC is read-first for the controlled network. Write paths exist, but
 they are bounded and explicit because public write exposure changes abuse and
 operator-risk assumptions.
 
+## Packaged profiles (reviewed 2026-11-30)
+
+The `v0.5.0-devnet2` source includes key-free private/public read replicas,
+certificate-checked catch-up, weekly full-audit units, a loopback HTTP edge
+and TLS proxy packaging in
+[ops/validator-rpc](https://github.com/postfiatorg/postfiatl1v2/tree/9f04bf2a2/ops/validator-rpc).
+These run the same binary as the validator but do not vote. Replica profiles
+serve the inventory's `read_only_public` methods, not transaction admission;
+private-action admission uses the separately enabled validator route.
+
+As checked on 30 November, #334 removes the old 256 MiB block-log obstacle
+to full signed snapshot seeding. Pruned snapshot seeding remains open in
+[#320](https://github.com/postfiatorg/postfiatl1v2/issues/320). See
+[snapshot recovery](../runbooks/signed-validator-snapshot-recovery.md).
+The fresh [fleet read](../status/chain-state-current.md) queried validators,
+not replicas: it does not establish replica uptime, latency or NFT-read
+performance. The profile contract's SLOs are targets, not results of that read.
+
 ## RPC Surfaces
 
 | Surface | Purpose |

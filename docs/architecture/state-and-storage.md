@@ -183,6 +183,13 @@ remains open in the storage milestone.
 
 ## Partial History
 
+**Release boundary checked 2026-11-30:** the role diagram below is not proof
+that a pruned devnet snapshot can seed a new node. `v0.5.0-devnet2` includes
+#334's full-history import fix; pruned checkpoint seeding remains open in
+[#320](https://github.com/postfiatorg/postfiatl1v2/issues/320).
+Use [full signed snapshot recovery](../runbooks/signed-validator-snapshot-recovery.md)
+for that release. The docs pass did not repeat a snapshot import.
+
 Validators can have history roles. Full archive behavior and retained-history
 behavior are separated so ordinary validators can operate without unbounded
 chain-size growth.

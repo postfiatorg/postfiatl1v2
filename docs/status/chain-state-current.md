@@ -1,12 +1,14 @@
 # PostFiat L1 Current State
 
-The fleet row records the latest operator report. Earlier direct RPC observations below retain their own timestamps, roots and binary hashes.
+The fleet row records the direct read of 30 November 2026. Earlier observations
+below retain their own timestamps, roots and binary hashes; they are history,
+not claims about the current deployment.
 
 <!-- component-observations -->
 
 | Component and evidence | Chain / height | Last observed | Result |
 | --- | --- | --- | --- |
-| [Validator release](https://github.com/postfiatorg/postfiatl1v2/blob/main/docs/status/chain-state-current.md) | postfiat-wan-devnet-2 / 1915 | 2026-11-27 09:01 UTC | Six validators on pq-r3, one state root |
+| [Validator release](https://github.com/postfiatorg/postfiatl1v2/blob/main/docs/status/chain-state-current.md) | postfiat-wan-devnet-2 / 2059 | 2026-11-30 04:23:40–04:24:51 UTC | Six validators on v0.5.0-devnet2, one tip and state root |
 | [Validator-trust authority](https://github.com/postfiatorg/postfiatl1v2/blob/003af00011c6af086f14f4d4017e450a11eaf45f/docs/governance/cobalt.md#current-controlled-devnet-state) | postfiat-wan-devnet-2 / 924 | 2026-08-26 06:35:50 UTC | Cobalt last verified active for validator trust |
 | [Lane-export proof identity](https://github.com/postfiatorg/postfiatl1v2/actions/runs/45938002025) | Source build / n/a | 2026-11-27T04:22:33Z | Unverified (workflow failure, comparison failure) |
 
@@ -14,7 +16,7 @@ The fleet row records the latest operator report. Earlier direct RPC observation
 
 <!-- /component-observations -->
 
-Updated: `2026-11-27T09:03:03Z` (read-only fleet read of all six validators).
+Updated: `2026-11-30T04:24:51Z` (read-only `status` and `server_info` on all six validators).
 
 Latest deployment receipt on this
 page: `2026-10-30T11:21:09Z`, release `vote-records-20261030`, tip 1168; none is
@@ -24,6 +26,75 @@ branches on GitHub no longer resolve: those branches were archived and deleted
 on 21 November ([Master State](master-state.md#the-archive)).
 
 Status: **canonical operational-state reference**
+
+!!! note "2026-11-30: fleet read at height 2059, release `v0.5.0-devnet2`"
+
+    Read-only `status` and `server_info` returned the same height, tip and
+    state root on all six validators. Validators 0–4 were read through the
+    existing local forwards; validator 5 was read on its own host's loopback
+    (its local forward is intentionally unavailable). No service was changed.
+
+    | Validator | `status` request, UTC | `server_info` request, UTC | Height | Build | Mempool | Manifest verified |
+    | --- | --- | --- | --- | --- | --- | --- |
+    | 0 | 04:23:40 | 04:23:42 | 2059 | `9f04bf2a` | 0 | true |
+    | 1 | 04:23:43 | 04:23:44 | 2059 | `9f04bf2a` | 0 | true |
+    | 2 | 04:23:45 | 04:23:47 | 2059 | `9f04bf2a` | 0 | true |
+    | 3 | 04:23:49 | 04:23:51 | 2059 | `9f04bf2a` | 0 | true |
+    | 4 | 04:23:52 | 04:23:54 | 2059 | `9f04bf2a` | 0 | true |
+    | 5 | 04:24:49 | 04:24:51 | 2059 | `9f04bf2a` | 0 | true |
+
+    All six reported these exact values:
+
+    - State root: `21cdfa5ce82d19d2ce184630b3be603a72b3e8b2fdde3300885950bb7ca4a509e588c6ab99393a225b94e7318df40477`.
+    - Tip hash: `8a7dbbf70a22d853315e7291ef032eb28d21d98d806a60c7cc5bfd2baf70fed9c2951edd39accd813c47ebef205845af`.
+    - Node binary SHA-256: `318a18b32195913e3b8ef477b4a30aa1043fe31ae6ad75bcf41224fb7c418e89`, profile `release`.
+    - Deployment manifest SHA-256: `9968477254718910a812305218f333e319c07be078925684a6afbf5fd760e056`.
+    - Chain `postfiat-wan-devnet-2`, six active validators. This agreement
+      is an RPC observation, not an independent replay or signature audit.
+
+    The binary hash matches the x86_64 asset of
+    [v0.5.0-devnet2](https://github.com/postfiatorg/postfiatl1v2/releases/tag/v0.5.0-devnet2),
+    published 2026-11-28 at 19:36:29Z, release sequence 3. Its source is
+    `9f04bf2a22c7b0e74ce927d20c91e9d18def6c16`, an ancestor of the reviewed
+    `main` at `f6fd31608`. The release notes name the fleet deployment
+    `train-a-r9`; its rollout script is in
+    [ops/devnet-2/train-a-r9](https://github.com/postfiatorg/postfiatl1v2/tree/39c6f7c7c/ops/devnet-2/train-a-r9).
+    The 28 November rollout time is reported in the owner's handoff; this
+    read establishes what answered on 30 November, not the rollout sequence.
+    The release manifest and the fleet's deployment manifest are different
+    artifacts. The release notes disclose that one person holds all three
+    release keys; two signatures do not establish two independent operators.
+    The script-based fleet rollout, rather than `postfiat-node upgrade`, is
+    reported in the owner's handoff and release notes; it was not repeated here.
+
+    Source checked on 30 November: Train A merged as
+    [#295](https://github.com/postfiatorg/postfiatl1v2/pull/295)
+    (`fe4955093`, 2026-11-27 19:42:08Z). Its asset gate, NFT scaling and
+    FastPay fee rules have separate governed activation heights. Neither
+    `status` nor `server_info` reports those heights, so this read does
+    not establish which are active. Installing the code is not activation.
+
+    Full-history signed snapshot import and bounded-window catch-up are in
+    [#334](https://github.com/postfiatorg/postfiatl1v2/pull/334), merged
+    28 November and included in this release. The PR records a new-node
+    import and catch-up; these were not repeated here. Pruned snapshot
+    seeding remains open in [#320](https://github.com/postfiatorg/postfiatl1v2/issues/320)
+    (issue state read 30 November). RPC profiles and replica units are in
+    [ops/validator-rpc](https://github.com/postfiatorg/postfiatl1v2/tree/9f04bf2a2/ops/validator-rpc);
+    this validator read does not audit their deployment.
+
+    Reported in the owner's handoff of 30 November, not independently
+    exercised here: Task Node's NFT migration screen moved old-chain NFTs to
+    this chain, and a Hive governance session ran on 29 November. Neither
+    demonstrates admission of an outside voting validator nor a transfer of
+    on-chain governance authority. See
+    [the dated handoff](https://github.com/postfiatorg/postfiatl1v2/blob/e84092bd6ba2031c0faa354dd5fb6d8a5474b68d/big_milestone/STATUS-2026-11-30.md).
+
+    The status responses also report `storage_full_verification_stale`
+    (last full verification height 927). Matching tips do not replace a
+    fresh full-state verification. Bridge readiness, proving-session state,
+    live refunds, governance authority and feature activations were not
+    queried: this pass used only `status` and `server_info`.
 
 !!! note "2026-11-27: fleet read at height 1915, release `pq-r3`"
 
@@ -58,13 +129,15 @@ Status: **canonical operational-state reference**
     signed Mac app (shield 1912, private send and its receipt 1913, unshield
     1914); it was merged as #280 and [tasknode #444](https://github.com/postfiatorg/tasknode/pull/444).
 
-    The running build is not a commit of `main`. `9dcb689e47a4` ("fix(pq):
+    At the 27 November read, the running build was not a commit of the then-current
+    `main`. `9dcb689e47a4` ("fix(pq):
     allow pq_pool_v1 state domain on postfiat-wan-devnet-2", 26 November
     20:47:30 UTC) is a commit of #280's branch. `main` received #280 as one
     squashed commit, `b121df606` (27 November 01:43 UTC): the merged form, newer
     than the running build; by the handoff it also holds #280's final CI and
-    hygiene commits beyond `pq-r3`. Nothing merged to `main` after the running
-    build was cut is deployed: #257, #274, #281, #285 and every later commit.
+    hygiene commits beyond `pq-r3`. That read did not establish deployment of
+    later source changes; the 30 November observation above supersedes its
+    release identity.
 
     Proving window: #257, the daily launcher, was merged on 27 November at
     00:41 UTC. It includes `4fab6da9d` (26 November 18:33 UTC, "ask for a GPU

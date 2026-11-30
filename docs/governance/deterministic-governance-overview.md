@@ -3,6 +3,14 @@
 Status: target-design overview of the DGA policy lane; current Cobalt state noted separately.
 Date: 2026-05-23; authority boundary corrected 2026-08-25
 
+!!! note "Application update, 2026-11-30"
+    The 29 November Hive chat governance session and its operator-run replay
+    are reported in the owner's handoff, not independently exercised here.
+    They are not evidence that this DGA policy pipeline or model profile has
+    acquired live authority. This page retains its dated target design;
+    [Cobalt](cobalt.md) separates that design from validator-trust ratification.
+    [Owner's handoff](https://github.com/postfiatorg/postfiatl1v2/blob/e84092bd6ba2031c0faa354dd5fb6d8a5474b68d/big_milestone/STATUS-2026-11-30.md).
+
 !!! note "Unlinked page names (25 November 2026)"
     Page names on this page written without a link, for example "Validator
     Evidence Conflict Set" or "Qwen Cobalt Internal Validation Plan", name pages

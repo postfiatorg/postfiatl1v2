@@ -10,6 +10,18 @@ wallet behavior. The implementation details below are sourced from
 `docs/specs/web-wallet.md`, `wallet-web/RPC_ROOT_CAUSE.md`, the live memo
 blocker evidence file, and the code under `wallet-web/src/`.
 
+## NFT migration boundary (2026-11-30)
+
+Reported in the owner's handoff: Task Node's Profile → Portraits screen
+offers old-chain NFT migration, and the owner moved NFTs through it on
+30 November. New portraits still minted on the old chain, and browser signing
+of new-chain NFT transfers remained incomplete. This is Task Node application
+status, not a fresh test of this repository's `wallet-web/` UI.
+Train A's NFT code is included in `v0.5.0-devnet2`; the weekly fleet read
+did not establish the `nft_scaling_v1` activation height.
+[Owner's handoff](https://github.com/postfiatorg/postfiatl1v2/blob/e84092bd6ba2031c0faa354dd5fb6d8a5474b68d/big_milestone/STATUS-2026-11-30.md);
+[Network Status](../status/network-status.md).
+
 ## Setup
 
 Install the browser app dependencies from the wallet directory:

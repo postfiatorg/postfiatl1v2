@@ -2,12 +2,12 @@
   "fleet": {
     "component": "Validator release",
     "chain": "postfiat-wan-devnet-2",
-    "height": 1915,
-    "observed_at": "2026-11-27 09:01 UTC",
-    "observers": "Read-only status of all six validators through local forwards 127.0.0.1:27650 to 27655",
-    "source_revision": "9dcb689e47a4565143a50e4d67b5688751165aaa",
-    "artifact": "sha256:c563a4dcf48ad4359ab0f37fb7a626efed2b2b6808fc1ebd57e2963900326fb6",
-    "result": "Six validators on pq-r3, one state root",
+    "height": 2059,
+    "observed_at": "2026-11-30 04:23:40–04:24:51 UTC",
+    "observers": "Read-only status and server_info: validators 0–4 through existing local forwards, validator 5 over SSH to its loopback RPC",
+    "source_revision": "9f04bf2a22c7b0e74ce927d20c91e9d18def6c16",
+    "artifact": "sha256:318a18b32195913e3b8ef477b4a30aa1043fe31ae6ad75bcf41224fb7c418e89",
+    "result": "Six validators on v0.5.0-devnet2, one tip and state root",
     "evidence": "https://github.com/postfiatorg/postfiatl1v2/blob/main/docs/status/chain-state-current.md"
   },
   "authority": {

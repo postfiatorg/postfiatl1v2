@@ -2,7 +2,7 @@
 
 **Rehearsal archive compatibility.** Rehearsal archives containing public-payer issued Internal or Exit actions require their original decoder. This includes rejected and mixed batches, historical commits and snapshot replay. Bare-schedule native payments and issued deposits retain base validation. The integration specification lists the affected relay and wallet records.
 
-**Guidance reviewed 2026-11-27; latest fleet observation 2026-11-27.**
+**Guidance reviewed 2026-11-30; latest fleet observation 2026-11-30.**
 This page summarizes recorded observations and separately labels newer source
 work. It is not a live query. The full, dated operating log is
 [Current State](chain-state-current.md); when the two disagree, the log wins.
@@ -11,8 +11,10 @@ work. It is not a live query. The full, dated operating log is
 
 Post Fiat L1 runs one network today: `postfiat-wan-devnet-2`, a controlled
 devnet (developer network) run by six Foundation-administered validators. The
-source code is public, but outside validators cannot join and no public RPC
-endpoint is published. It is not a production mainnet, no public testnet is
+source code is public; the 30 November review does not establish admission
+of any outside voting validator. The [operator guide](https://postfiat.org/run-a-validator/)
+labels public read servers and outside-operator admission as unavailable in
+its 28 November status note. It is not a production mainnet, no public testnet is
 open, and the software has not been externally audited. Do not put real value
 on it. See [Security](../security/index.md) for the audit and release-gate
 position.
@@ -25,7 +27,7 @@ PFSH03 post-quantum private payments run on this devnet: by the handoff of 27 No
 | --- | --- | --- |
 | Chain ID | `postfiat-wan-devnet-2` | [Current State](chain-state-current.md) |
 | Genesis hash | `ce22ca8c932da0998b484483a09647138a30e0bf44408dd49a8d6d452787ad25521aff3ed334da07e150a7233a3e90a9` | [Current State](chain-state-current.md) |
-| Validators | 6, all Foundation-administered; the devnet accepts no outside validators | [Cobalt](../governance/cobalt.md), [Public Operator Runbook](../runbooks/public-operator-runbook.md) |
+| Validators | 6, all Foundation-administered in the 30 November observation; no outside voting admission established | [Cobalt](../governance/cobalt.md), [Public Operator Runbook](../runbooks/public-operator-runbook.md) |
 | Block finality | Consensus v2 (prepare/precommit with a commit quorum certificate) | [Finality](../architecture/finality.md) |
 | Quorum | 5 of 6 (`q = floor(2n/3) + 1`; tolerates `f = 1` faulty validator) | [Finality](../architecture/finality.md) |
 | Validator-trust governance | Cobalt last verified at height 924; it ratifies validator-registry and trust-graph changes only and does not order or finalize blocks | [Cobalt](../governance/cobalt.md) |
@@ -38,7 +40,7 @@ PFSH03 post-quantum private payments run on this devnet: by the handoff of 27 No
 
 | Component and evidence | Chain / height | Last observed | Result |
 | --- | --- | --- | --- |
-| [Validator release](https://github.com/postfiatorg/postfiatl1v2/blob/main/docs/status/chain-state-current.md) | postfiat-wan-devnet-2 / 1915 | 2026-11-27 09:01 UTC | Six validators on pq-r3, one state root |
+| [Validator release](https://github.com/postfiatorg/postfiatl1v2/blob/main/docs/status/chain-state-current.md) | postfiat-wan-devnet-2 / 2059 | 2026-11-30 04:23:40–04:24:51 UTC | Six validators on v0.5.0-devnet2, one tip and state root |
 | [Validator-trust authority](https://github.com/postfiatorg/postfiatl1v2/blob/003af00011c6af086f14f4d4017e450a11eaf45f/docs/governance/cobalt.md#current-controlled-devnet-state) | postfiat-wan-devnet-2 / 924 | 2026-08-26 06:35:50 UTC | Cobalt last verified active for validator trust |
 | [Lane-export proof identity](https://github.com/postfiatorg/postfiatl1v2/actions/runs/45938002025) | Source build / n/a | 2026-11-27T04:22:33Z | Unverified (workflow failure, comparison failure) |
 
@@ -48,30 +50,38 @@ PFSH03 post-quantum private payments run on this devnet: by the handoff of 27 No
 
 
 
-On 2026-11-27 a read-only `status` read of all six validators found the
-release `pq-r3` running, with one tip and one state root
-([Current State](chain-state-current.md)). The 2026-10-30 deployment is still
-the last one with a deployment receipt on that page. Since 21 November `main`
-is the only long-lived branch; the running build `9dcb689e` is not a commit of
-`main` ([Master State](master-state.md)).
+On 2026-11-30, read-only `status` and `server_info` agreed on all six
+validators at height 2059. The observed binary matches the x86_64 asset of
+[v0.5.0-devnet2](https://github.com/postfiatorg/postfiatl1v2/releases/tag/v0.5.0-devnet2),
+published on 2026-11-28 at 19:36:29Z, release sequence 3.
+[Current State](chain-state-current.md) records the complete values and
+per-validator request times; [Master State](master-state.md) records lineage.
 
-| Item | Value |
+| Item | Value at the 2026-11-30 read |
 | --- | --- |
-| Running deployment | `pq-r3`: build revision `9dcb689e` on all six validators since the evening of 2026-11-26. It carries PFSH03 post-quantum private payments, activated at block 1910 (27 November handoff). `9dcb689e47a4` is a commit of #280's branch, not of `main`; `main` holds #280 as the squashed, newer `b121df606` |
-| Its node binary SHA-256 | `c563a4dcf48ad4359ab0f37fb7a626efed2b2b6808fc1ebd57e2963900326fb6` (all six, 2026-11-27 read) |
-| Earlier releases | `sol-exit-r3` (`2356caf1`, 2026-11-25), the second Solana exit release (`04600868`, 2026-11-24, rules from block 1890), `sol-exit-r1` (`71dbc9b3`, 2026-11-23, rules from block 1841) and `main-r64-20261121` (`674dbb18a`, 2026-11-21); all are on `main` |
-| Last deployment receipt | `vote-records-20261030` (source `ae70d66d`), 2026-10-30, with `scripts/postfiat-safe-rollout apply-next` |
-| Latest verified height | 1915 on all six validators (state root `ef5e41baae1b…`, tip `ef4b9c66d62e…`), 2026-11-27 09:01 UTC |
-| Latest fleet observation | 2026-11-27 09:01:27–09:01:34 UTC, read-only `status` on all six through local forwards: one tip, one state root, one deployment manifest (`25edebe2ba40…`, verified on all six), empty mempools |
+| Running deployment | `v0.5.0-devnet2`; fleet label `train-a-r9` in the release notes; build `9f04bf2a`, profile `release` |
+| Source | `9f04bf2a22c7b0e74ce927d20c91e9d18def6c16`, an ancestor of reviewed `main` at `f6fd31608` |
+| Node binary SHA-256 | `318a18b32195913e3b8ef477b4a30aa1043fe31ae6ad75bcf41224fb7c418e89`, all six |
+| Deployment manifest SHA-256 | `9968477254718910a812305218f333e319c07be078925684a6afbf5fd760e056`, reported verified by all six |
+| Latest observed height | 2059; state root `21cdfa5ce82d1…`, tip `8a7dbbf70a22…`, all six |
+| Observation interval | 2026-11-30 04:23:40–04:24:51 UTC; empty mempools; validators 0–4 through local forwards, validator 5 through SSH to loopback |
+| Earlier observations | `pq-r3` at 1915 (27 November), `sol-exit-r3` at 1906 (26 November); retained as dated history in Current State |
 
-Changes merged to `main` are not evidence of deployment. Nothing merged to
-`main` after the running build was cut is deployed: #257, #274, #281, #285,
-`b121df606` itself and every later commit. A `main` commit runs on the devnet
-only once the validators report a build that contains it.
+Source checked on 30 November: Train A merged as #295 on 27 November at
+19:42:08Z and is included in the release. Its asset gate, NFT scaling and
+FastPay fee rules activate separately by governed height; these two RPCs do
+not expose their activation heights. Code inclusion is not proof of activation.
 
-`main`'s lane-export identity check (`build-lane-export-identity`) fails from
-`b121df606` on, because #280 changed the export program's inputs; the 27
-November handoff calls this expected and leaves it to its own step.
+The release notes disclose that one person holds the three release keys;
+2-of-3 signatures are not independent-operator approval. They also distinguish
+the scripted fleet rollout from `postfiat-node upgrade` qualification on a
+read replica and test-chain validators. The 28 November rollout date is
+reported in the owner's handoff, not re-established by this read.
+
+A merge is not deployment evidence. The latest lane-export identity result
+retained in the observation table is the failed 27 November run at
+`99e05d1dc`, not a claim about every later build. It was not re-run or
+re-qualified by this docs pass.
 
 The chain makes blocks only when there are transactions to order, so height
 does not advance with wall-clock time. A height that has not moved for days is
@@ -79,27 +89,26 @@ normal on this devnet.
 
 ## USDC bridges
 
+**Evidence boundary, reviewed 2026-11-30.** The bridge observations below
+are dated history from 23–27 November. This pass did not query bridge
+readiness, prove a withdrawal, inspect Task Node configuration or run a
+refund. A newer validator binary alone establishes none of those facts.
+
 Both routes are part of this controlled devnet. The Solana route runs with
 small caps, and its withdrawals have not been announced publicly.
 
-**When you can deposit and withdraw (since 26 November).** Deposits from
-Solana and withdrawals to Solana or Ethereum need a proof, and proofs are now
-made only while a proving session runs. The plan is one session a day, open
-from 17:00 to 19:00 UTC. Outside it, Solana deposits and both withdrawal paths
-are closed on purpose, to cut cost: a deposit is not credited and a
-withdrawal is not paid until the next session. On 26 November at 17:13 UTC the
-window was not open: the Task Node showed Solana deposits and withdrawals
-closed. The window's launcher (#257) was merged into `main` on 27 November at
-00:41 UTC, with two changes of the evening of 26 November (ask for a GPU two
-hours ahead and alert when deposits stay closed; rent a Vast 5090 for deposits
-when Colab has no G4); by the 27 November handoff it is not deployed. A day can
-pass without a session. The Task Node's opening-hours screens (tasknode #442
-and #445) are merged in the Task Node's `main` and not deployed, and the
-setting that switches them on, `L1_PROVING_WINDOW_UTC`, stays unset until
-follow-up work on those screens is done, so the Task Node does not say when
-a route reopens
-([26 November handoff](https://github.com/postfiatorg/postfiatl1v2/blob/main/docs/status/handoff-2026-11-26.md),
-[27 November handoff](../handoffs/2026-11-27___antigravity__pfsh03_merged_big_milestone_specs_and_wave1_to_dravlic.md)).
+**Proving-session reports, 26–27 November (not re-checked on 30 November).**
+Reported in the owner's handoffs: the cost-saving plan was a daily
+17:00–19:00 UTC proving session, with Solana deposits and Solana/Ethereum
+withdrawals waiting outside an available session. The 26 November session
+was not open at 17:13 UTC. The launcher #257 merged on 27 November at
+00:41 UTC, including the earlier GPU request/alert and Vast fallback changes;
+the 27 November handoff did not report its deployment. That handoff also
+reported the opening-hours screens and `L1_PROVING_WINDOW_UTC` deployment
+work outstanding. Those observations do not establish today's configuration
+or guarantee a session every day.
+[26 November handoff](https://github.com/postfiatorg/postfiatl1v2/blob/main/docs/status/handoff-2026-11-26.md);
+[27 November handoff](../handoffs/2026-11-27___antigravity__pfsh03_merged_big_milestone_specs_and_wave1_to_dravlic.md).
 
 - **Solana USDC, both directions.** Deposits mint pfUSDC through the Task Node;
   withdrawals burn pfUSDC and pay USDC on Solana. Withdrawals have run since the
@@ -111,8 +120,8 @@ a route reopens
   0.30, 0.30 and 4.00 USDC were paid and settled on 24 November. During the roll of
   `sol-exit-r3`, from 21:03 to 21:32 UTC on 25 November, withdrawals were
   closed.
-  Limits today: one withdrawal spends one deposit batch; withdrawals below 0.30
-  USDC are refused; the vault accepts 25 USDC more; a withdrawal takes about
+  Limits reported in the owner's handoff of 26 November: one withdrawal spends one deposit batch; withdrawals below 0.30
+  USDC were refused; the vault then accepted 25 USDC more; a withdrawal took about
   four minutes once a proving session is running; cancel is refused while the
   route is paused. Not yet run on the live chain: a cancel and refund, a
   settlement with one validator down, and a withdrawal proved in the daily
@@ -126,15 +135,40 @@ a route reopens
   one checkout of `main` ([Master State](master-state.md#where-the-bridges-run)).
   At the 25 November handoff (state of 24 November, 22:30 UTC) the relay host
   ran local edits recorded on the branch `ops/relay-host-live-edits-20261125`
-  and in #229 (not merged) and #230 (on `main` since #234), and the payout service ran a bundle of
+  and in #229 and #230, and the payout service ran a bundle of
   the second release plus a speed-up (`c033278b`, on `ops/sol-exit-r2-speed`).
-  Moving both back to unmodified `main` is open. The proving machines that ran
+  That handoff left moving both back to unmodified `main` open. Source
+  check on 30 November: #229 is included through `473c90149` (25 November)
+  and #230 through #234; this does not establish the bridge hosts' checkouts. The proving machines that ran
   all day were stopped on 26 November; proofs come from the daily session above.
 
 Sources: the [26 November handoff](https://github.com/postfiatorg/postfiatl1v2/blob/main/docs/status/handoff-2026-11-26.md),
 the [25 November handoff](https://github.com/postfiatorg/postfiatl1v2/blob/main/docs/status/handoff-2026-11-25.md),
 the [23 November handoff](https://github.com/postfiatorg/postfiatl1v2/blob/main/docs/status/handoff-2026-11-23.md),
 [Master State](master-state.md) and the [Bridge Audit Map](bridge-audit-map.md).
+
+## This week's source and application changes
+
+**Reviewed 2026-11-30.** Full signed snapshot import and catch-up are included
+through [#334](https://github.com/postfiatorg/postfiatl1v2/pull/334); that PR
+records a new node imported from full history and caught up. This is not an
+outside validator joining the voting committee. Pruned snapshot seeding
+remains open in [#320](https://github.com/postfiatorg/postfiatl1v2/issues/320)
+(issue read 30 November). See [snapshot recovery](../runbooks/signed-validator-snapshot-recovery.md).
+
+The release includes the RPC profiles, key-free read replicas, follower and
+audit units in
+[ops/validator-rpc](https://github.com/postfiatorg/postfiatl1v2/tree/9f04bf2a2/ops/validator-rpc).
+Their presence in source is verified; replica deployment and NFT read
+performance were not tested here. See [RPC Overview](../rpc/overview.md).
+
+Reported in the owner's handoff of 30 November: Task Node's Profile →
+Portraits migration moved old-chain NFTs to this chain, while new portraits
+still minted on the old chain and new-chain NFT transfer signing in the
+browser remained incomplete. The same handoff reports a 29 November Hive
+governance session and operator-run replay, not an independent replay or
+on-chain policy activation.
+[Owner's handoff](https://github.com/postfiatorg/postfiatl1v2/blob/e84092bd6ba2031c0faa354dd5fb6d8a5474b68d/big_milestone/STATUS-2026-11-30.md).
 
 ## Other running components
 
@@ -169,7 +203,7 @@ the [23 November handoff](https://github.com/postfiatorg/postfiatl1v2/blob/main/
   handoff. See [Private payments](../quantum/private-payments.md) and the
   [readiness milestone](../plans/active/user-proven-shielded-actions-milestone.md).
 
-## Newer implementation on main
+## Implementation and deployment boundaries (reviewed 2026-11-30)
 
 The [PFT token on Base](../architecture/pft-token-on-base.md) and
 [genesis external lane](../architecture/genesis-external-lanes.md) have contract,

@@ -1,13 +1,23 @@
 # Improving FastPay Latency
 
 **Date:** 2026-11-28  
-**Status:** Design specification (`Phase 0` live on `postfiat-wan-devnet-2` at commit `b9b024327`; Workstreams `W0`–`W4` proposed)  
+**Status:** Historical 28 November design baseline (`Phase 0` at `b9b024327`; `W0`–`W4` were proposed at that baseline); source/deployment update below checked 2026-11-30
+
 **Scope:** Single-owner FastPay v3 transfer/unwrap RPC hot path (`crates/node`, `crates/rpc_sdk`) and x402 settlement adapter (`tools/x402-facilitator`)  
 **Related Specs:** [FastPay Payment Recovery v1](./fastpay-payment-recovery-v1.md), [FastPay Committee Local Authority Repair](./fastpay-committee-local-authority-repair-20260925.md), [Fast Validator Reads](./fast-validator-reads-20261124.md), [Latency Series II (FastPay)](https://postfiat.org/blog/postfiat-l1v2-fastpay-latency/)
 
 > **Key terms:** **FastPay v3** is Post Fiat's consensusless owned-object payment lane: a client collects `q` validator ML-DSA-65 votes into an `OwnedTransferCertificateV3`, then applies that certificate to validators for asynchronous consensus checkpointing. **x402** is the HTTP `402 Payment Required` facilitator/client protocol settling paid API and MCP calls over FastPay v3. A **`committee_epoch`** pins the active validator public keys and quorum threshold `q`.
 
 ---
+
+!!! note "Later implementation, checked 2026-11-30"
+    The speed work was merged through #335 and is included in
+    `v0.5.0-devnet2` (`9f04bf2a2`), the binary observed on all six
+    validators. This document preserves the earlier `train-a-r3` problem
+    statement, proposed workstreams and measurements; it is not the current
+    latency report. See [FastPay For Agents](../integrate/fastpay-for-agents.md)
+    for the later `train-a-r8` measurements. The weekly fleet read did not
+    repeat either benchmark.
 
 ## Executive Summary
 

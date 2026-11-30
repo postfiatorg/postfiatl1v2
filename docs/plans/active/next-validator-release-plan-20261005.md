@@ -1,5 +1,12 @@
 # Next validator release plan (after the conference)
 
+!!! note "Historical plan; freshness checked 2026-11-30"
+    This is the 5 October release plan, not the next release after
+    `v0.5.0-devnet2`. Its fleet, branch and undeployed-work statements describe
+    that planning baseline. Later releases are recorded in
+    [Current State](../../status/chain-state-current.md); this note does not
+    mark the plan's remaining tasks complete or authorize a deployment.
+
 Written 2026-10-05. The conference is [TOKEN2049 Singapore](https://www.token2049.com/singapore),
 Wednesday 7 and Thursday 8 October 2026; on those days nothing touches the six
 validator hosts, the chain or StakeHub `master`. Nothing is deployed before 2026-10-09.

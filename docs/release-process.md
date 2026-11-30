@@ -1,5 +1,17 @@
 # Release Process
 
+!!! note "Release record checked 2026-11-30"
+    [v0.5.0-devnet2](https://github.com/postfiatorg/postfiatl1v2/releases/tag/v0.5.0-devnet2)
+    was published on 28 November at 19:36:29Z from `main` at
+    `9f04bf2a22c7b0e74ce927d20c91e9d18def6c16`, release sequence 3.
+    All six validators report its x86_64 binary hash in the
+    [30 November read](status/chain-state-current.md). The fleet label is
+    `train-a-r9` and its rollout uses the script in `ops/devnet-2/train-a-r9/`,
+    not `postfiat-node upgrade`. The release notes qualify that command on
+    a read replica and test-chain validators, not a fleet validator.
+    The public release manifest and the fleet deployment manifest are
+    distinct artifacts; their hashes must not be substituted for one another.
+
 PostFiat L1 is currently controlled pre-testnet software. A tagged release is
 an immutable engineering artifact, not a mainnet-readiness claim.
 

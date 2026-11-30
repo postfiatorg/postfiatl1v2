@@ -9,7 +9,9 @@ PostFiat has four protocol planes:
    changes in the final height-924 controlled-devnet observation, while
    Foundation governance retains unrelated scopes and Consensus v2 orders every
    mutation; see [Current State](../status/chain-state-current.md) for freshness;
-4. privacy execution for Orchard/Halo2 shielded value.
+4. privacy execution for Orchard/Halo2 shielded value and the separate
+   post-quantum PFSH03 path (included in the release observed on 30 November
+   2026; [Private payments](../quantum/private-payments.md)).
 
 ```mermaid
 flowchart LR
@@ -36,6 +38,16 @@ flowchart LR
   PrivacyBatch --> Ordering
   Execution --> OrchardPool[Orchard pool state]
 ```
+
+## Release and activation boundary (2026-11-30)
+
+Train A merged as #295 on 27 November and is included in the observed
+`v0.5.0-devnet2` release. Asset eligibility, keyed NFT scaling/serial
+tombstones and FastPay fees have separate governed activation heights
+(`asset_gate_v1_activation_height`, `nft_scaling_v1_activation_height`,
+`fastpay_fee_v1_activation_height`). The weekly `status`/`server_info`
+read does not expose these heights; inclusion in a binary is not proof
+that a feature's rules are active. See [Network Status](../status/network-status.md).
 
 ## Core Crates
 
