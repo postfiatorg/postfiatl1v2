@@ -439,8 +439,11 @@ fn six_validators_finalize_through_their_own_signer_processes() {
         );
     }
 
-    // 1. Blocks finalize, every vote made through a signer.
-    let all_ids = chain.validators.iter().cloned().collect::<BTreeSet<_>>();
+    // 1. Blocks finalize, every vote made through a signer: no validator
+    // holds a key, so each vote in a certificate came from a signer. A
+    // certificate holds at least the quorum, 5 of 6; with
+    // --finality-quorum-early-full-propagation the slowest vote may be left
+    // out, so the test does not require all six in one block.
     let mut finalities = Vec::new();
     for round in 1..=3 {
         let (finality, tip) = chain.finalize_transfer(&format!("signer-six-{round}"), 1_000);
@@ -450,6 +453,11 @@ fn six_validators_finalize_through_their_own_signer_processes() {
         assert!(all_signers(&finality).len() >= 5, "{by_kind:?}");
         finalities.push(finality);
     }
+    let voted = finalities
+        .iter()
+        .flat_map(all_signers)
+        .collect::<BTreeSet<_>>();
+    eprintln!("validators with a vote in blocks 1 to 3: {voted:?}");
 
     // 3. Kill one signer: that validator stops voting, the chain goes on.
     let next = chain.tip(0).0 + 1;
@@ -505,11 +513,7 @@ fn six_validators_finalize_through_their_own_signer_processes() {
     }
     let voted_again = voted_again
         .unwrap_or_else(|| panic!("{absent_id} did not vote again after its signer restarted"));
-    assert_eq!(
-        all_signers(&voted_again),
-        all_ids,
-        "every validator votes again"
-    );
+    assert!(all_signers(&voted_again).len() >= 5);
 
     // 4. The restarted signer refuses a second, different vote for a round
     // its validator voted in, answers the identical request, and refuses an
