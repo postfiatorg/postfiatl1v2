@@ -74,14 +74,17 @@ Status: **canonical operational-state reference**
     `status` nor `server_info` reports those heights, so this read does
     not establish which are active. Installing the code is not activation.
 
-    Full-history signed snapshot import and bounded-window catch-up are in
-    [#334](https://github.com/postfiatorg/postfiatl1v2/pull/334), merged
-    28 November and included in this release. The PR records a new-node
-    import and catch-up; these were not repeated here. Pruned snapshot
-    seeding remains open in [#320](https://github.com/postfiatorg/postfiatl1v2/issues/320)
-    (issue state read 30 November). RPC profiles and replica units are in
-    [ops/validator-rpc](https://github.com/postfiatorg/postfiatl1v2/tree/9f04bf2a2/ops/validator-rpc);
-    this validator read does not audit their deployment.
+    **Source/deployment update later on 30 November, not a new fleet read:**
+    #334's larger block-log bound and bounded-window catch-up are in this
+    release, but its separate 512 MiB canonical-export bound refuses the
+    height-2059 full snapshot. [#350](https://github.com/postfiatorg/postfiatl1v2/pull/350)
+    (`31aee26f4`) fixes import and transactional rebuild/verify-only from the
+    release after `v0.5.0-devnet2`. Pruned snapshot seeding remains open in
+    [#320](https://github.com/postfiatorg/postfiatl1v2/issues/320).
+    The Foundation's deployment handoff reports two public read servers
+    and a six-hourly signed full snapshot; see [RPC access](../rpc/overview.md#public-devnet-2-reads-2026-11-30)
+    and [snapshot recovery](../runbooks/signed-validator-snapshot-recovery.md).
+    This validator read did not audit those deployments or repeat an import.
 
     Reported in the owner's handoff of 30 November, not independently
     exercised here: Task Node's NFT migration screen moved old-chain NFTs to

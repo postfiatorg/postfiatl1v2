@@ -66,6 +66,31 @@ PFSH03 from block 1910), followed by the Train A releases and the
 validators; Solana withdrawals were closed from 21:03 to 21:32 UTC
 ([26 November handoff](handoff-2026-11-26.md)).
 
+### Source changes after the observed release (2026-11-30)
+
+Checked against `main` at `64409caa6`; these merges are not a fleet rollout:
+
+- #350 (`31aee26f4`) streams the canonical audit export under an 8 GiB
+  aggregate bound. Signed full snapshot import and transactional rebuild,
+  including `--verify-only`, can pass the old 512 MiB ceiling from the release
+  after `v0.5.0-devnet2`. The published v0.5.0 binary still refuses the
+  height-2059 snapshot; see [recovery](../runbooks/signed-validator-snapshot-recovery.md).
+- #351 (`64409caa6`) makes the uptime observer halve oversized block pages,
+  down to one block, without skipping history. This is a script update, not
+  evidence of a new validator binary running.
+- #347 (`85b8be101`) keeps an empty implicit source-series line for a pending
+  Solana burn of its own family and bucket, rather than an unrelated bucket
+  in that family. Family lines and series without a bucket retain the
+  family-wide fallback; this corrects settle-first/refund-second cleanup.
+- #346 (`0a25ebe37`) records the `RUSTSEC-2026-0620` exception in `deny.toml`
+  for the nightly-only AVX-512 backend of curve25519-dalek 4.1.3. It is a
+  dependency-policy change, not a cryptographic-library upgrade.
+
+The Foundation's 30 November handoff reports two public read servers and a
+six-hourly signed snapshot. [RPC Overview](../rpc/overview.md#public-devnet-2-reads-2026-11-30)
+records access and availability limits. That deployment is separate from the
+six-validator observation above.
+
 ### 21 November 2026, after the rollout
 
 Read from all six validators on 2026-11-21 after the rollout.

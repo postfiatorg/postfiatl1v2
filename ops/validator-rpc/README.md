@@ -8,7 +8,7 @@ The contract is [`docs/specs/validator-rpc-profiles-v1.md`](../../docs/specs/val
 
 | Piece | Unit | What it does |
 | --- | --- | --- |
-| Read replica | `postfiat-rpc-private.service` (port 27650) or `postfiat-rpc-public.service` (port 27651) | `rpc-serve --rpc-profile ...-replica` on loopback. Serves reads from its own copy of the chain. Holds no key and refuses to start in a data directory that has one. Serves exactly the `read_only_public` methods of the [method inventory](../../docs/runbooks/rpc-method-inventory.json). |
+| Read replica | `postfiat-rpc-private.service` (port 27650) or `postfiat-rpc-public.service` (port 27651) | `rpc-serve --rpc-profile ...-replica` on loopback. Serves reads from its own copy of the chain. Holds no validator signing key and refuses configured signer material; its local storage integrity key is not a validator key. Serves exactly the `read_only_public` methods of the [method inventory](../../docs/runbooks/rpc-method-inventory.json). |
 | Catch-up | `postfiat-rpc-catchup@.service` + `.timer` | Every few seconds, `rpc-catch-up --follow` pulls new blocks from the source RPC, applies each only with its certificate, checks the tip and state root after every block, and records the source's height. When there is nothing to apply it still compares tips: at the same height the source must show the same block and state root, and a source that is behind must show a block the replica holds; another tip ends the run with an error. A replica more than 5 blocks behind, or one whose catch-up has stopped or failed for two minutes, refuses reads with `replica_lagging`. |
 | Full audit | `postfiat-rpc-audit@.service` + `.timer` | Once a week, `rpc-replica-audit` re-verifies the whole state. It holds the store while it runs (about five minutes on devnet-2 today, longer as the chain grows): for that time the replica refuses reads with `replica_lagging`, `/healthz` says not ready, and the follower stands aside. If the audit fails the replica keeps refusing until an audit passes. Run two replicas if reads must not stop; the timer starts at a time that differs per host. |
 | HTTP edge | `postfiat-rpc-http-edge.service` (port 8650) | `rpc-serve` speaks one JSON request per line over TCP. The edge takes `POST /rpc` and `GET /healthz` on loopback and forwards to it, with the same method list and a request budget per client address. |
@@ -22,7 +22,26 @@ A replica orders nothing. Clients submit transactions to a validator.
 1. **Reads only:** TLS proxy -> HTTP edge -> public replica. Use this for explorers, wallets reading balances, and observers.
 2. **Reads and private-payment admission:** TLS proxy -> HTTP edge with `--allow-private-action-admission` -> the validator's own `rpc-serve` (which runs with the same switch). Admission needs the validator's key, so a replica cannot serve it. The edge still refuses every transaction-submitting and operator method.
 
+## Public devnet-2 access (2026-11-30)
+
+The Foundation reports two read-only servers: `192.248.151.4:27700` and
+`96.30.195.78:27700` (raw TCP, one JSON request per line). HTTPS reads are at
+`https://rpc.testnet.postfiat.org/l1v2/rpc` and
+`https://archive.testnet.postfiat.org/l1v2/rpc`. See the
+[RPC overview](../../docs/rpc/overview.md#public-devnet-2-reads-2026-11-30)
+for transport and availability limits. The public full snapshot is named by
+`https://archive.testnet.postfiat.org/l1v2/snapshot/latest.json`, refreshed
+six-hourly; pin its publisher using the [recovery runbook](../../docs/runbooks/signed-validator-snapshot-recovery.md).
+
 ## Install a public read replica
+
+**Release requirement, checked 2026-11-30:** use the release after
+`v0.5.0-devnet2` or later for the height-2059 snapshot. #350 (`31aee26f4`)
+removes the old release's 512 MiB aggregate canonical-export obstacle; it
+also fixes `storage-rebuild-transactional` and `--verify-only`. Verify the
+signed release before running it. Seed from a signed full snapshot into an
+empty directory, not a validator copy with known key filenames removed:
+other secrets and local integrity keys can survive such a filter.
 
 ```bash
 sudo useradd --system --home /nonexistent --shell /usr/sbin/nologin postfiat-rpc
@@ -42,6 +61,9 @@ sudo install -m 0640 -o root -g postfiat-rpc rpc-replica.env.example /etc/postfi
 sudo install -m 0640 -o root -g postfiat-edge rpc-http-edge.env.example /etc/postfiat/rpc-http-edge.env
 sudo install -m 0640 -o root -g postfiat-edge rpc-public.env.example /etc/postfiat/rpc-public.env
 sudo install -m 0644 Caddyfile.public-rpc /etc/postfiat/Caddyfile.public-rpc
+# Before starting, set POSTFIAT_SOURCE_RPC_HOST and POSTFIAT_SOURCE_RPC_PORT
+# in rpc-replica.env (for example 192.248.151.4 and 27700); configure the TLS
+# domain in rpc-public.env for your own edge.
 sudo systemctl daemon-reload
 sudo systemctl enable --now postfiat-rpc-catchup@public.timer postfiat-rpc-audit@public.timer postfiat-rpc-public.service \
   postfiat-rpc-http-edge.service postfiat-rpc-public-edge.service
@@ -51,7 +73,14 @@ curl -s http://127.0.0.1:8650/healthz
 curl -s https://$POSTFIAT_PUBLIC_RPC_DOMAIN/rpc -d '{"version":"postfiat-local-rpc-v1","id":"1","method":"status","params":{}}'
 ```
 
-**Updated 2026-11-30:** `v0.5.0-devnet2` includes [#334](https://github.com/postfiatorg/postfiatl1v2/pull/334), which gives `blocks.json` a 4 GiB bound (the ordinary state-file bound remains 256 MiB) and shrinks catch-up windows to fit RPC replies. The PR records full signed snapshot import and catch-up of a new node. The earlier 369 MB/256 MiB failure no longer describes that release. Pruned snapshot seeding remains open in [#320](https://github.com/postfiatorg/postfiatl1v2/issues/320) (read 30 November); use full history. Import still holds the block log in memory, and one block larger than the reply limit cannot be fetched. See [snapshot recovery](../../docs/runbooks/signed-validator-snapshot-recovery.md) and the dated read measurements in the [contract](../../docs/specs/validator-rpc-profiles-v1.md).
+**Bounds checked 2026-11-30:** #334, included in `v0.5.0-devnet2`, gives
+`blocks.json` a 4 GiB bound and shrinks catch-up windows to fit RPC replies.
+It does not remove the separate canonical-export limit fixed by #350.
+Pruned snapshot seeding remains open in [#320](https://github.com/postfiatorg/postfiatl1v2/issues/320);
+use full history. Import still holds the block log and sorted export records
+in memory; a single block above the RPC reply limit still cannot be fetched.
+See [snapshot recovery](../../docs/runbooks/signed-validator-snapshot-recovery.md)
+and the dated read measurements in the [contract](../../docs/specs/validator-rpc-profiles-v1.md).
 
 The replica unit checks before every start that the installed binary is the one a 2-of-3 signed release manifest names (`release-manifest-verify`). It needs `/etc/postfiat/release-manifest.json` and `/etc/postfiat/release-keyset.json` from the release. `postfiat-node upgrade` replaces that manifest together with the binary.
 

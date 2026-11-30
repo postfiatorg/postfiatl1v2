@@ -2498,6 +2498,38 @@ pub fn atomic_write_checked(
     Ok(())
 }
 
+/// `atomic_write_checked` for contents too large to hold in memory: `write`
+/// streams them into the temporary file, which is synced, checked and renamed
+/// exactly as there.
+pub(crate) fn atomic_write_streamed_checked<T>(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<T>,
+    check: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<T> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let (tmp_path, mut file) = create_atomic_temp_file(path)?;
+    let written = match write(&mut file).and_then(|value| file.sync_all().map(|()| value)) {
+        Ok(value) => value,
+        Err(error) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(error);
+        }
+    };
+    drop(file);
+    if let Err(error) = check(&tmp_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+    if let Err(error) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+    sync_parent_dir(path)?;
+    Ok(written)
+}
+
 fn create_atomic_temp_file(path: &Path) -> io::Result<(PathBuf, File)> {
     let mut last_exists_error = None;
     for attempt in 0..ATOMIC_WRITE_TEMP_ATTEMPTS {
@@ -3518,6 +3550,61 @@ mod tests {
             receipt_ids: Vec::new(),
             fastpay_pre_state_effects: Vec::new(),
         }
+    }
+
+    #[test]
+    fn atomic_write_streamed_checked_removes_temp_on_write_error() {
+        let dir = unique_test_dir("postfiat-storage-streamed-write-error");
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("state.json");
+        fs::write(&target, b"old\n").unwrap();
+        let error = atomic_write_streamed_checked(
+            &target,
+            |file| {
+                file.write_all(b"partial\n")?;
+                Err::<(), _>(io::Error::other("injected write failure"))
+            },
+            |_| panic!("check must not run after a write failure"),
+        )
+        .expect_err("write failure must abort publication");
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert_eq!(fs::read(&target).unwrap(), b"old\n");
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            1,
+            "temporary file left behind"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn atomic_write_streamed_checked_removes_temp_on_check_failure() {
+        let dir = unique_test_dir("postfiat-storage-streamed-check-error");
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("state.json");
+        fs::write(&target, b"old\n").unwrap();
+        let error = atomic_write_streamed_checked(
+            &target,
+            |file| file.write_all(b"new\n"),
+            |temporary| {
+                assert_ne!(temporary, target);
+                assert_eq!(fs::read(temporary)?, b"new\n");
+                assert_eq!(fs::read(&target)?, b"old\n");
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "injected check failure",
+                ))
+            },
+        )
+        .expect_err("check failure must abort publication");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read(&target).unwrap(), b"old\n");
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            1,
+            "temporary file left behind"
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

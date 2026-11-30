@@ -90,6 +90,14 @@ class ObserverError(Exception):
     """The observer cannot go on without writing something false. It stops instead."""
 
 
+class RpcError(ObserverError):
+    """The endpoint answered with an error; `code` is the node's error code."""
+
+    def __init__(self, message: str, code: str | None) -> None:
+        super().__init__(message)
+        self.code = code
+
+
 # --------------------------------------------------------------------------- reading the chain
 
 
@@ -139,7 +147,7 @@ class Source:
         reply = json.loads(buffer)
         if not reply.get("ok"):
             error = reply.get("error") or {}
-            raise ObserverError(f"{self.spec}: {method} failed: {error.get('code')}: {error.get('message')}")
+            raise RpcError(f"{self.spec}: {method} failed: {error.get('code')}: {error.get('message')}", error.get("code"))
         return reply["result"]
 
 
@@ -164,10 +172,19 @@ def best_source(sources: list[Source], chain_id: str | None) -> tuple[Source, di
 
 
 def fetch_blocks(source: Source, from_height: int, to_height: int) -> list[dict[str, Any]]:
+    """A reply above the node's frame limit is asked again for half as many blocks, down to one."""
     blocks: list[dict[str, Any]] = []
     height = from_height
+    page_size = BLOCKS_PAGE
     while height <= to_height:
-        page = source.call("blocks", {"from_height": height, "limit": min(BLOCKS_PAGE, to_height - height + 1)})
+        limit = min(page_size, to_height - height + 1)
+        try:
+            page = source.call("blocks", {"from_height": height, "limit": limit})
+        except RpcError as exc:
+            if exc.code != "rpc_response_too_large" or limit == 1:
+                raise
+            page_size = limit // 2
+            continue
         if not page:
             raise ObserverError(f"{source.spec}: no block at height {height} below the reported tip {to_height}")
         for block in page:

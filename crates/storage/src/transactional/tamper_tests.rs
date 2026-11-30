@@ -550,3 +550,213 @@ fn substituted_transactional_data_page_rejects_without_logical_state() {
     fs::write(&target_path, target_bytes).expect("substitute transactional data page");
     assert_damaged_database_rejects_or_recovers_old_tip(&target);
 }
+
+/// The canonical export of `committed_two_blocks`, pinned from the in-memory
+/// renderer it replaced: the streamed export must write the same bytes and
+/// the same records root.
+#[test]
+fn canonical_jsonl_export_bytes_and_root_are_unchanged() {
+    let (dir, store) = committed_two_blocks("canonical-export-pinned");
+    let export = dir.0.join("canonical-history.jsonl");
+    let receipt = store
+        .write_canonical_jsonl_export(&export)
+        .expect("write pinned canonical export");
+    let bytes = fs::read(&export).expect("read pinned canonical export");
+    let file_sha3_384 = crate::integrity::to_hex(&<sha3::Sha3_384 as sha3::Digest>::digest(&bytes));
+    assert_eq!(
+        (
+            bytes.len(),
+            receipt.record_count,
+            receipt.records_sha3_384.as_str(),
+            file_sha3_384.as_str()
+        ),
+        (
+            3941,
+            12,
+            "041a3452c486e348ffb951932d4e1859492d2689e725cd9e4655d93e59c142115e4a92781a2befc3c0dc0618b492108d",
+            "2949537aac2dcaf9c1aa86c52789bd3e4e342859bbdd01c3e96deb9a1fcf2460ea1530666d5cb83953ff9a566053cfc9"
+        ),
+        "canonical export bytes or records root changed"
+    );
+}
+
+#[test]
+fn canonical_jsonl_export_reader_refuses_malformed_lines_and_footers() {
+    use sha3::{Digest, Sha3_384};
+
+    let (dir, store) = committed_two_blocks("canonical-export-reader-refusals");
+    let path = dir.0.join("canonical-history.jsonl");
+    let receipt = store
+        .write_canonical_jsonl_export(&path)
+        .expect("write fixture");
+    let original = fs::read(&path).expect("read fixture");
+    let database = fs::read(store.database_path()).expect("read database");
+    let mut lines: Vec<Vec<u8>> = original
+        .split_inclusive(|b| *b == b'\n')
+        .map(<[u8]>::to_vec)
+        .collect();
+    let footer = lines.pop().expect("footer");
+    // Refresh the count and hash so order/duplicate/meta tests reach their
+    // own check rather than merely failing the earlier root comparison.
+    let reframe = |records: &[Vec<u8>]| {
+        let mut bytes = records.concat();
+        let mut hash = Sha3_384::new();
+        hash.update(b"postfiat.transactional.canonical-export.records.v1\0");
+        hash.update(&bytes);
+        let mut value: serde_json::Value = serde_json::from_slice(&footer).unwrap();
+        value["record_count"] = serde_json::json!(records.len());
+        value["records_sha3_384"] = serde_json::json!(crate::integrity::to_hex(&hash.finalize()));
+        bytes.extend(serde_json::to_vec(&value).unwrap());
+        bytes.push(b'\n');
+        bytes
+    };
+
+    let mut oversized_footer = original[..original.len() - 1].to_vec();
+    oversized_footer.extend(vec![b' '; 64 * 1024]);
+    oversized_footer.push(b'\n');
+    let truncated = lines[0][..lines[0].len() / 2].to_vec();
+    let mut truncated_with_footer = truncated.clone();
+    truncated_with_footer.push(b'\n');
+    truncated_with_footer.extend(&footer);
+    let mut swapped = lines.clone();
+    swapped.swap(0, 1);
+    let mut duplicated = lines.clone();
+    duplicated.insert(1, duplicated[0].clone());
+    let mut changed_byte = original.clone();
+    let position = changed_byte
+        .windows(b"test-chain".len())
+        .position(|s| s == b"test-chain")
+        .expect("chain inside record JSON");
+    changed_byte[position] = b'u';
+
+    let meta_index = lines
+        .iter()
+        .position(|line| {
+            serde_json::from_slice::<serde_json::Value>(line).unwrap()["table"] == META_TABLE
+        })
+        .expect("metadata record");
+    let mut extra_meta: serde_json::Value = serde_json::from_slice(&lines[meta_index]).unwrap();
+    extra_meta["key"] = serde_json::json!("zz-extra-meta");
+    let mut extra_line = serde_json::to_vec(&extra_meta).unwrap();
+    extra_line.push(b'\n');
+    let mut two_meta = lines.clone();
+    two_meta.insert(meta_index + 1, extra_line);
+
+    for (name, bytes, code, detail) in [
+        (
+            "oversize footer",
+            oversized_footer,
+            StorageErrorCode::CorruptRecord,
+            "footer exceeds",
+        ),
+        (
+            "footer only",
+            footer.clone(),
+            StorageErrorCode::SizeLimit,
+            "invalid record count",
+        ),
+        (
+            "cut within record",
+            truncated,
+            StorageErrorCode::CorruptRecord,
+            "terminal newline",
+        ),
+        (
+            "partial record with footer",
+            truncated_with_footer,
+            StorageErrorCode::CorruptRecord,
+            "storage_canonical_export_integrity_failure",
+        ),
+        (
+            "swapped lines",
+            reframe(&swapped),
+            StorageErrorCode::CorruptRecord,
+            "canonical table/key order",
+        ),
+        (
+            "duplicated line",
+            reframe(&duplicated),
+            StorageErrorCode::CorruptRecord,
+            "canonical table/key order",
+        ),
+        (
+            "one changed byte",
+            changed_byte,
+            StorageErrorCode::IntegrityFailure,
+            "record root is invalid",
+        ),
+        (
+            "two distinct meta keys",
+            reframe(&two_meta),
+            StorageErrorCode::CorruptRecord,
+            "exactly one metadata record",
+        ),
+    ] {
+        fs::write(&path, bytes).expect("write malformed export");
+        let error = store.verify_canonical_jsonl_export(&path).expect_err(name);
+        assert_eq!(error.code(), code, "{name}: {error}");
+        assert!(error.to_string().contains(detail), "{name}: {error}");
+        assert_eq!(
+            fs::read(store.database_path()).unwrap(),
+            database,
+            "{name}: database mutated"
+        );
+    }
+    fs::write(&path, original).expect("restore honest export");
+    assert_eq!(store.verify_canonical_jsonl_export(&path).unwrap(), receipt);
+}
+
+/// devnet-2's export passed 512 MiB near height 2059, and a signed snapshot
+/// of it could no longer be imported: the import rebuilds the transactional
+/// store and writes this export. Three additional current-state values of
+/// 180 MiB each put a store past that size with the real write and verify path.
+/// Run: cargo test --release --locked -p postfiat-storage
+/// canonical_jsonl_export_of_a_store_past_512_mib_is_written_and_reverified -- --ignored
+#[test]
+#[ignore = "large 540 MiB export regression; run explicitly with --release --ignored"]
+fn canonical_jsonl_export_of_a_store_past_512_mib_is_written_and_reverified() {
+    let dir = TestDir::new("canonical-export-past-512-mib");
+    let store = TransactionalStore::open(&dir.0).expect("open large export store");
+    let tip = genesis_tip();
+    let commitment =
+        OrderedHistoryCommitment::genesis(&tip.chain_id, &tip.genesis_hash, tip.protocol_version)
+            .expect("large export genesis commitment");
+    let value_bytes = 180 * 1024 * 1024;
+    let additional = ALLOWED_ADDITIONAL_STATE_DOMAINS
+        .iter()
+        .map(|domain| {
+            let mut canonical_bytes = Vec::with_capacity(value_bytes + 2);
+            canonical_bytes.push(b'"');
+            canonical_bytes.resize(value_bytes + 1, b'a');
+            canonical_bytes.push(b'"');
+            NamedStateValue {
+                domain: (*domain).to_owned(),
+                canonical_bytes,
+            }
+        })
+        .collect::<Vec<_>>();
+    store
+        .initialize(
+            &tip,
+            &commitment,
+            CurrentStateUpdate {
+                additional: &additional,
+                ..CurrentStateUpdate::default()
+            },
+        )
+        .expect("initialize a store with 540 MiB of current state");
+    drop(additional);
+
+    let export = dir.0.join("canonical-history.jsonl");
+    let written = store
+        .write_canonical_jsonl_export(&export)
+        .expect("write a canonical export past 512 MiB");
+    let length = fs::metadata(&export).expect("export metadata").len();
+    assert!(length > 512 * 1024 * 1024, "export is only {length} bytes");
+    assert_eq!(
+        store
+            .verify_canonical_jsonl_export(&export)
+            .expect("reverify a canonical export past 512 MiB"),
+        written
+    );
+}

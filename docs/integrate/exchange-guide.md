@@ -36,18 +36,20 @@ comparisons, see the
 ## Running a node
 
 An exchange would normally run its own node and never trust a third-party RPC
-for crediting. Today that path is limited:
+for crediting. **Access update, 2026-11-30:**
 
-- **No public network to join.** There is no published public genesis, chain ID
-  or peer set. The controlled devnet accepts no outside validators
+- The controlled devnet `postfiat-wan-devnet-2` remains closed to outside
+  voting validators; public reads do not grant voting admission
   ([Public Operator Runbook](../runbooks/public-operator-runbook.md), section 3).
-- **No public RPC endpoint** for `postfiat-wan-devnet-2` is published in this
-  repository. Validator RPC binds to loopback and is exposed only through an
-  operator-managed authenticated TLS edge
-  ([Public RPC Operator Policy](../runbooks/public-rpc-operator-policy.md)).
-- **Independent archive or indexer onboarding is an open decision**, and
-  validators keep partial history by policy
-  ([History Retention](../runbooks/validator-history-retention.md)).
+- Two Foundation-run [public read servers](../rpc/overview.md#public-devnet-2-reads-2026-11-30)
+  are reported deployed, serving HTTPS reads and raw TCP follower traffic.
+  These endpoints do not accept transaction submissions.
+- A non-voting reader can seed from the public signed full snapshot using
+  the release after `v0.5.0-devnet2` or later. The v0.5.0 release still refuses
+  the height-2059 snapshot at its 512 MiB canonical-export bound. Follow
+  [snapshot recovery](../runbooks/signed-validator-snapshot-recovery.md),
+  including the publisher trust pin. Pruned snapshot seeding remains open
+  in #320; this is not production exchange-onboarding qualification.
 
 What you can do today:
 
@@ -379,11 +381,14 @@ before real customer funds are involved.
    key custody, specialist review and launch authority
    ([Security](../security/index.md),
    [Release Gate Inventory](../status/release-gate-inventory.md)).
-3. **No self-service node or public RPC.** No public genesis, peer set or
-   endpoint; independent archive and indexer onboarding is undecided.
-4. **No published release artifacts.** No signed download, checksum, SBOM or
-   second-builder reproduction exists for outsiders to verify (release gate
-   rows 6 and 7).
+3. **Read access is not voting admission (updated 2026-11-30).** Public read
+   servers and a signed full snapshot are reported available. Importing the
+   height-2059 snapshot needs the release after `v0.5.0-devnet2` (#350);
+   outside voting-validator admission and production onboarding remain separate.
+4. **Release artifacts are not full release qualification (updated 2026-11-30).**
+   `v0.5.0-devnet2` publishes signed downloads, checksums and an SBOM
+   ([Release Process](../release-process.md)); their publication does not
+   establish independent second-builder reproduction or close every release gate.
 5. **Address-safety activation remains pending.** The running build includes
    recipient validation at admission and an optional checksum; the execution
    rule waits for a governed activation height, which this guide does not

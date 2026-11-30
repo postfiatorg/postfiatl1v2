@@ -44,6 +44,9 @@ path = "src/bin/postfiat_cobalt_liveness_simulation.rs"
 
 [dependencies]
 base64 = { workspace = true }
+bs58 = "0.5.1"
+ed25519-dalek = "2.2"
+k256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
 flate2 = { workspace = true }
 postfiat-bridge = { path = "../bridge" }
 postfiat-crypto-provider = { path = "../crypto_provider" }
