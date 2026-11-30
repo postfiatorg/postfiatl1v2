@@ -74,21 +74,23 @@ The steps are the operator page's, in the same order and words.
     file may survive in the journal or in a backup; the search above covers
     files, not freed blocks.
 
-5. [ ] Choose the floor `N` by the rule above, with both old units stopped.
+5. [ ] With both old units stopped, export what the node signed: step 4 of
+    [the move](validator-signer-move.md#4-export-what-the-node-signed)
+    (`consensus-signer-export`, the FastPay lock table, `fastswap-signer-export`).
+    Record the counts the exports print.
 
-    The rule: the larger of the store's finalized height plus one (`status`)
-    and the highest height in `block_proposal_vote_locks` plus one. If the old
-    units may have voted or timed out on a height not final yet, read the tip
-    after the other validators finalize past it. Record `N`.
-
-6. [ ] Initialize the guard once as `postfiat-signer` with `--initialize-state --min-height N` and a throwaway `--socket` under the signer's directory; stop it after its ready line.
+6. [ ] Initialize the guard once as `postfiat-signer` with `--initialize-state` and the imports, and a throwaway `--socket` under the signer's directory; compare the counts it prints with step 5; stop it after its ready line.
 
     ```sh
+    I=/var/lib/postfiat-signer/<validator>/import
     sudo -u postfiat-signer /opt/postfiat/releases/<release>/postfiat-node validator-signer-serve \
       --key-file /var/lib/postfiat-signer/<validator>/validator_keys.json \
       --state-dir /var/lib/postfiat-signer/<validator>/guard \
       --chain-id <chain-id> --genesis-hash <genesis-hash> \
-      --initialize-state --min-height N \
+      --initialize-state \
+      --import-consensus-marks "$I/consensus.json" \
+      --import-owned-locks "$I" \
+      --import-fastswap-state "$I/fastswap.json" \
       --socket /var/lib/postfiat-signer/<validator>/initialize.sock \
       --allow-peer-uid "$(id -u postfiat)"
     ```
