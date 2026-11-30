@@ -220,6 +220,11 @@ The work item and its test are in section 1.
 
 - [ ] One of our validators rebuilt from nothing, using only the public guide, as the pattern for outside operators.
 
+**7.12 The node can only create a chain with 1,000 PFT.** The supply is a fixed number in the code, 1,000,000,000 atoms at a million atoms per PFT, and chain creation refuses any other value ([`core_chain.rs:10`](https://github.com/postfiatorg/postfiatl1v2/blob/cade001b2/crates/types/src/core_chain.rs#L10), [`:421`](https://github.com/postfiatorg/postfiatl1v2/blob/cade001b2/crates/types/src/core_chain.rs#L421)). The test chain has that placeholder. The real chain needs 100 billion PFT, as the [transition plan](03-validator-transition-plan.md) says. Found 30 November while fixing a stuck NFT migration.
+
+- [ ] Make the supply a first-block setting, and prove a chain created with 100 billion PFT: every balance, fee, cap and total stays exact and nothing overflows (100 billion PFT is 10^17 atoms; the 64-bit limit is about 1.8 x 10^19).
+- [ ] Check every place that assumes the placeholder supply: faucet sizes, lane and bridge supply checks, wallet displays.
+
 ## Not checked
 
 - I did not rerun any of Domagoj's measurements.
