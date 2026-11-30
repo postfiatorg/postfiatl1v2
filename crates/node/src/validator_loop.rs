@@ -64,6 +64,9 @@ const MAX_HELD_CERTIFICATES: usize = 16;
 /// Mempool entries per share message (the mempool itself holds at most 1,024).
 const MAX_SHARE_ENTRIES_PER_MESSAGE: usize = 256;
 const SHARE_QUEUE_DEPTH: usize = 64;
+/// Share messages held for the admission thread (each at most
+/// `MAX_SHARE_ENTRIES_PER_MESSAGE` entries).
+const SHARED_ENTRY_QUEUE_DEPTH: usize = 256;
 const MAX_REPROPOSAL_REQUEST_FILES_SCANNED: usize = 512;
 
 const VALIDATOR_LOOP_TX_SHARE_SCHEMA: &str = "postfiat-validator-loop-tx-share-v1";
@@ -147,6 +150,11 @@ struct ValidatorLoopInbox {
     certificates: Mutex<Vec<BlockTimeoutCertificateFile>>,
     /// Transactions peers already pushed here; the loop does not push them on.
     received_tx_ids: Mutex<BTreeSet<String>>,
+    /// Shared transactions waiting for the admission thread, in arrival
+    /// order. The transport service only queues them: admission can take
+    /// seconds and must not hold a connection slot block votes need.
+    shared_entries: Mutex<std::collections::VecDeque<postfiat_types::MempoolState>>,
+    shared_entries_ready: Condvar,
 }
 
 /// Keyed by data directory: test networks run several validators in one
@@ -359,7 +367,24 @@ pub(crate) fn handle_validator_loop_line(
                     body.entries.len()
                 ));
             }
-            admit_shared_entries(data_dir, &body.entries, &mut ack);
+            let inbox = lookup_inbox(data_dir).ok_or_else(|| {
+                "validator loop is not running on this validator; transactions not held".to_string()
+            })?;
+            let entries = body.entries.len() as u64;
+            let mut queue = inbox
+                .shared_entries
+                .lock()
+                .map_err(|_| "validator loop inbox poisoned".to_string())?;
+            if queue.len() < SHARED_ENTRY_QUEUE_DEPTH {
+                queue.push_back(body.entries);
+                ack.admitted = entries;
+                inbox.shared_entries_ready.notify_one();
+            } else {
+                // The sender keeps its copy and pushes it again on a timeout.
+                ack.refused = entries;
+                ack.detail
+                    .push("shared transaction queue is full".to_string());
+            }
         }
         VALIDATOR_LOOP_TIMEOUT_SCHEMA => {
             let body: ValidatorLoopTimeoutBody = serde_json::from_str(&envelope.body_json)
@@ -710,6 +735,34 @@ fn admit_shared_entries(
             .map(|_| ())
         });
         record(&entry.tx_id, result, ack);
+    }
+}
+
+/// Admits transactions peers shared, in the order they arrived, until `stop`.
+fn run_shared_entry_admission(data_dir: &Path, inbox: &ValidatorLoopInbox, stop: &AtomicBool) {
+    loop {
+        let next = {
+            let Ok(mut queue) = inbox.shared_entries.lock() else {
+                return;
+            };
+            loop {
+                if stop.load(Ordering::Acquire) {
+                    return;
+                }
+                if let Some(entries) = queue.pop_front() {
+                    break entries;
+                }
+                queue = match inbox
+                    .shared_entries_ready
+                    .wait_timeout(queue, Duration::from_millis(200))
+                {
+                    Ok((queue, _)) => queue,
+                    Err(_) => return,
+                };
+            }
+        };
+        let mut ack = ValidatorLoopAck::default();
+        admit_shared_entries(data_dir, &next, &mut ack);
     }
 }
 
@@ -1076,6 +1129,13 @@ pub(crate) fn run_validator_loop(
     let peers =
         active_transport_targets(&config.data_dir, &topology, &local_status, "validator loop")?;
     let inbox = register_inbox(&config.data_dir)?;
+    let admission_stop = Arc::new(AtomicBool::new(false));
+    let admission = {
+        let inbox = Arc::clone(&inbox);
+        let stop = Arc::clone(&admission_stop);
+        let data_dir = config.data_dir.clone();
+        thread::spawn(move || run_shared_entry_admission(&data_dir, &inbox, &stop))
+    };
     let workers = PeerWorkers::start(
         &config.data_dir,
         &topology,
@@ -1150,6 +1210,9 @@ pub(crate) fn run_validator_loop(
     }
     clear_heartbeat(&config.data_dir);
     unregister_inbox(&config.data_dir);
+    admission_stop.store(true, Ordering::Release);
+    runtime.inbox.shared_entries_ready.notify_all();
+    let _ = admission.join();
     runtime.report.final_height = match read_tip_height(&config.data_dir) {
         Ok(height) => height,
         Err(error) => {
