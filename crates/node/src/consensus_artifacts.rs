@@ -4837,7 +4837,6 @@ pub fn owned_sign(
         &signing_bytes,
     ));
     let registry_id = current_registry_id(&options.data_dir)?;
-    let secret_key = load_owned_validator_secret_key(&options.data_dir, validator_id)?;
 
     // This compare-and-set is serialized across RPC threads/processes by an OS
     // file lock and uses a synced atomic rename. It must complete before sign.
@@ -4848,16 +4847,15 @@ pub fn owned_sign(
         &order_hash,
         "owned-sign",
     )?;
-    let signature = postfiat_crypto_provider::ml_dsa_65_sign_with_context(
-        &secret_key,
-        &signing_bytes,
+    let signature = sign_owned_lane_message(
+        &options.data_dir,
+        validator_id,
         postfiat_execution::OWNED_TRANSFER_CONTEXT,
+        &signing_bytes,
+        &serde_json::to_string(&signed.order).map_err(invalid_data)?,
     )
     .map_err(|error| {
-        io::Error::new(
-            io::ErrorKind::Other,
-            format!("owned-transfer sign failed: {error}"),
-        )
+        io::Error::new(error.kind(), format!("owned-transfer sign failed: {error}"))
     })?;
 
     Ok(serde_json::to_string_pretty(&serde_json::json!({
@@ -4899,7 +4897,6 @@ pub fn owned_unwrap_sign(
         &signing_bytes,
     ));
     let registry_id = current_registry_id(&options.data_dir)?;
-    let secret_key = load_owned_validator_secret_key(&options.data_dir, validator_id)?;
     reserve_owned_input_locks(
         &options.data_dir,
         &signed.order.inputs,
@@ -4907,17 +4904,14 @@ pub fn owned_unwrap_sign(
         &order_hash,
         "owned-unwrap-sign",
     )?;
-    let signature = postfiat_crypto_provider::ml_dsa_65_sign_with_context(
-        &secret_key,
-        &signing_bytes,
+    let signature = sign_owned_lane_message(
+        &options.data_dir,
+        validator_id,
         postfiat_execution::OWNED_UNWRAP_CONTEXT,
+        &signing_bytes,
+        &serde_json::to_string(&signed.order).map_err(invalid_data)?,
     )
-    .map_err(|error| {
-        io::Error::new(
-            io::ErrorKind::Other,
-            format!("owned-unwrap sign failed: {error}"),
-        )
-    })?;
+    .map_err(|error| io::Error::new(error.kind(), format!("owned-unwrap sign failed: {error}")))?;
 
     Ok(serde_json::to_string_pretty(&serde_json::json!({
         "validator_id": validator_id,
@@ -4926,11 +4920,33 @@ pub fn owned_unwrap_sign(
     .unwrap_or_else(|_| "{}".to_string()))
 }
 
+/// Signs an owned-lane or FastPay message as `validator_id`. With a validator
+/// signer registered for `data_dir` (`rpc-serve --finality-signer-socket`)
+/// the signer process signs: it re-encodes `payload_json`, requires the same
+/// bytes and checks its own durable FastPay record before signing. Otherwise
+/// the key file `<data-dir>/validator_keys.json` signs, which socket mode
+/// refuses to read.
+pub(super) fn sign_owned_lane_message(
+    data_dir: &std::path::Path,
+    validator_id: &str,
+    context: &[u8],
+    message: &[u8],
+    payload_json: &str,
+) -> io::Result<Vec<u8>> {
+    if let Some(signer) = crate::registered_validator_signer_for_data_dir(data_dir) {
+        return signer.sign_with_payload(validator_id, context, message, Some(payload_json));
+    }
+    let secret_key = load_owned_validator_secret_key(data_dir, validator_id)?;
+    postfiat_crypto_provider::ml_dsa_65_sign_with_context(&secret_key, message, context)
+        .map_err(|error| io::Error::other(format!("owned-lane sign failed: {error}")))
+}
+
 pub(super) fn load_owned_validator_secret_key(
     data_dir: &std::path::Path,
     validator_id: &str,
 ) -> io::Result<Vec<u8>> {
     let key_path = data_dir.join("validator_keys.json");
+    crate::validator_signer::refuse_key_file_in_socket_mode(&key_path)?;
     let key_text = std::fs::read_to_string(&key_path).map_err(|error| {
         io::Error::new(
             io::ErrorKind::NotFound,

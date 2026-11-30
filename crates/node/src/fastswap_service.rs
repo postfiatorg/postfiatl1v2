@@ -1764,7 +1764,11 @@ fn read_fastlane_base_state(path: &Path) -> io::Result<FastLaneStateV1> {
     postfiat_storage::fastswap_store::decode_fastlane_state_file(&bytes).map_err(store_error)
 }
 
+/// FastSwap signs with the key file in this process. A process in validator
+/// signer (socket) mode refuses to read it, so FastSwap does not run there
+/// (`validator_signer_file_refused_in_socket_mode`).
 fn load_validator_secret_key(data_dir: &Path, validator_id: &str) -> io::Result<Vec<u8>> {
+    postfiat_node::refuse_key_file_in_socket_mode(&data_dir.join("validator_keys.json"))?;
     let file: serde_json::Value = read_bounded_json(&data_dir.join("validator_keys.json"))?;
     let private_key_hex = file
         .get("validators")
