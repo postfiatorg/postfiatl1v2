@@ -1428,17 +1428,28 @@ fn qc_rank(reference: &ConsensusV2QcRef) -> (u64, u64, ConsensusV2Phase) {
 fn highest_timeout_qc(
     votes: &[ConsensusV2TimeoutVote],
 ) -> Result<Option<ConsensusV2QcRef>, OrderingError> {
+    let Some(max_rank) = votes
+        .iter()
+        .filter_map(|vote| vote.high_qc.as_ref().map(qc_rank))
+        .max()
+    else {
+        return Ok(None);
+    };
     let mut highest = None::<ConsensusV2QcRef>;
-    for reference in votes.iter().filter_map(|vote| vote.high_qc.as_ref()) {
+    for reference in votes
+        .iter()
+        .filter_map(|vote| vote.high_qc.as_ref())
+        .filter(|reference| qc_rank(reference) == max_rank)
+    {
         match highest.as_ref() {
             None => highest = Some(reference.clone()),
-            Some(current) if qc_rank(reference) > qc_rank(current) => {
-                highest = Some(reference.clone());
-            }
-            Some(current) if qc_rank(reference) == qc_rank(current) && reference != current => {
+            Some(current) if reference.block != current.block => {
                 return Err(OrderingError::new(
                     "consensus v2 timeout votes contain conflicting QCs at one numeric rank",
                 ));
+            }
+            Some(current) if reference.certificate_id < current.certificate_id => {
+                highest = Some(reference.clone());
             }
             Some(_) => {}
         }

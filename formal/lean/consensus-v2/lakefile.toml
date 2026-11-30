@@ -1,0 +1,10 @@
+name = "consensus_v2"
+version = "0.1.0"
+defaultTargets = ["ConsensusV2", "consensus_v2_check"]
+
+[[lean_lib]]
+name = "ConsensusV2"
+
+[[lean_exe]]
+name = "consensus_v2_check"
+root = "Main"
