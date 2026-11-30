@@ -3,45 +3,37 @@ import NavcoinVault.Arithmetic
 /-!
 # Post Fiat NAVCoin `market_policy.rs` Solvency, Capacity & Rounding Theorems
 
-Formalizes `crates/execution/src/market_policy.rs` (lines 413–818) and the
-primary-market subscribe/redeem pricing formulas from
-`crates/execution/src/nav_vault_asset_execution.rs` (lines 195–252, 4422–4513,
-4833–4854, 5263–5284, 5474–5495).
+Hand-written models of `crates/execution/src/market_policy.rs`
+(`compute_nav_floor*`, `compute_backing_capacity*`, `post_mint_backing_invariant_holds*`,
+the discount/premium boundaries, `compute_reserve_deploy_cap`, `compute_mint_cap`)
+and of the primary-market pricing in `crates/execution/src/nav_vault_asset_execution.rs`
+(`required_vault_bridge_settlement_atoms` / `vault_bridge_settlement_atoms`, and the
+settlement arithmetic of `apply_pftl_uniswap_primary_subscribe_v2` and
+`apply_pftl_uniswap_primary_redeem`). Rust references are to `postfiatl1v2` main at
+`cade001b2` (the legacy rules) and to the `navcoin_vault_safety_v1` gate added by
+PR #368. Values are unbounded `Nat`; see `README.md` for what is and is not covered.
 
-Key proven results:
-1. `computeNavFloor_satisfies_backing_invariant`:
-   `compute_nav_floor_with_unit_scale` ALWAYS yields a `nav_floor_usd_e8`
-   satisfying `post_mint_backing_invariant_holds_with_unit_scale`.
-2. **REAL BUG PROVEN** (`computeBackingCapacity_floor_violates_invariant_default_scale`
-   and `computeBackingCapacity_floor_violates_invariant_general`):
-   Because `compute_backing_capacity_with_unit_scale` (`market_policy.rs:471`)
-   computes `backing_required_usd_e8 = mul_div_floor(supply, nav_floor, unit_scale)`
-   using FLOOR instead of CEIL, minting `delta ≤ verified_capacity_remaining_atoms`
-   CAN violate `post_mint_backing_invariant_holds` — even at `DEFAULT_UNIT_SCALE = 10^18`
-   and `$1.00` NAV floor, overshooting by nearly `10^10` atoms!
-3. **EXACT SLACK BOUND & PROVABLY SOUND FIXES**:
-   - `computeBackingCapacity_floor_bounded_overshoot`: the overshoot of the
-     current Rust implementation is strictly less than 1 `usd_e8` unit (`< (A+1)*U`).
-   - `computeBackingCapacity_floor_exact_when_divisible`: when `unit_scale ∣ supply * nav_floor`,
-     the invariant holds exactly.
-   - `computeBackingCapacityCeil_preserves_invariant`: replacing `mul_div_floor` with
-     `mul_div_ceil` at `market_policy.rs:471` unconditionally preserves
-     `post_mint_backing_invariant_holds`.
-   - `computeBackingCapacityExact_sound_and_maximal`: `(A * U - S * F) / F` is both
-     sound and exact/maximal.
-4. **PRIMARY MARKET VAULT-FAVORABLE ROUNDING & SPLIT-REDEMPTION EXPLOIT**:
-   - `primary_roundtrip_single_order_vault_favorable`: single-order subscribe-then-redeem
-     of `amount` atoms at identical NAV and `issue_bps ≥ redeem_bps` can never extract profit.
-   - **REAL BUG PROVEN** (`primary_split_redemption_par_extracts_profit` &
-     `primary_split_redemption_drains_principal_reserve_even_with_spread`):
-     because `pftl_uniswap_v2_base_value` (`nav_vault_asset_execution.rs:4505`) uses CEIL
-     on BOTH subscribe and redeem, splitting a redemption into `k` small orders can:
-     (a) directly extract profit at allowed par multipliers (`issue = redeem = 10_000`), and
-     (b) drain `settlement_reserve_atoms` (principal NAV reserve) into spread even when
-         `redeem_multiplier_bps < 10_000`!
-   - `primary_split_redemption_fixed_with_floor_base_value`: using `mulDivFloor` for
-     redemption `base_value` makes ANY finite split redemption vault-favorable for both
-     settlement payout AND principal reserve accounting.
+Results:
+1. `computeNavFloor_satisfies_backing_invariant` (general):
+   `compute_nav_floor_with_unit_scale` yields a floor that satisfies
+   `post_mint_backing_invariant_holds_with_unit_scale`.
+2. Legacy capacity rounding (before `navcoin_vault_safety_v1`): `backing_required_usd_e8`
+   rounds down, so the advisory `verified_capacity_remaining_atoms` can exceed what the
+   invariant accepts. `computeBackingCapacity_floor_violates_invariant_default_scale` is a
+   `decide` example (A = $1.00, S = 10^18 - 1, floor $1.00: 10^10 reported, 1 exact);
+   `computeBackingCapacity_floor_violates_invariant_general` and
+   `computeBackingCapacity_floor_bounded_overshoot` are general. The overshoot is at most
+   about `U / F` atoms and is not cumulative; no mint checks this number.
+3. Fixes: `computeBackingCapacityCeil_preserves_invariant` (general): rounding the
+   requirement up, as Rust does from `navcoin_vault_safety_v1`, never reports a capacity
+   the invariant refuses. `computeBackingCapacityExact_sound_and_maximal` (general).
+4. Primary market: `primary_roundtrip_single_order_vault_favorable` (general).
+   `primary_split_redemption_par_extracts_profit` and
+   `primary_split_redemption_drains_principal_reserve_even_with_spread` are `decide`
+   examples of the legacy ceil redemption base value. In Rust the effect is at most one
+   settlement atom per redemption, taken from the route's reserve.
+   `primary_split_redemption_fixed_with_floor_base_value` (general, under its stated
+   assumptions) shows the floor base value used from `navcoin_vault_safety_v1`.
 -/
 
 namespace NavcoinVault
@@ -82,9 +74,9 @@ structure MintCap where
   mintCapAtoms : Nat
   deriving Repr, DecidableEq
 
-/-! ## Exact Definitions Matching `market_policy.rs:413-818` -/
+/-! ## Models of the `market_policy.rs` Functions -/
 
-/-- Exact `compute_nav_floor_with_unit_scale` (`market_policy.rs:426-446`). -/
+/-- Model of `compute_nav_floor_with_unit_scale` (`market_policy.rs`). -/
 def computeNavFloorWithUnitScale
     (verifiedNetAssetsUsdE8 validGlobalSupplyAtoms floorFactorBps unitScale : Nat) :
     Option NavFloor := do
@@ -96,15 +88,15 @@ def computeNavFloorWithUnitScale
     let navFloor ← mulDivFloor navPerUnit floorFactorBps BPS
     some { navPerUnitUsdE8 := navPerUnit, navFloorUsdE8 := navFloor }
 
-/-- Exact `compute_nav_floor` (`market_policy.rs:413-424`). -/
+/-- Model of `compute_nav_floor` (`market_policy.rs`). -/
 def computeNavFloor
     (verifiedNetAssetsUsdE8 validGlobalSupplyAtoms floorFactorBps : Nat) :
     Option NavFloor :=
   computeNavFloorWithUnitScale
     verifiedNetAssetsUsdE8 validGlobalSupplyAtoms floorFactorBps DEFAULT_UNIT_SCALE
 
-/-- Exact `compute_backing_capacity_with_unit_scale` (`market_policy.rs:461-484`).
-    NOTE: line 471 uses `mul_div_floor` for `backing_required_usd_e8`! -/
+/-- Model of the legacy `compute_backing_capacity_with_unit_scale` (`market_policy.rs`,
+    `RequirementRounding::Legacy`): `backing_required_usd_e8` rounds down. -/
 def computeBackingCapacityWithUnitScale
     (verifiedNetAssetsUsdE8 validGlobalSupplyAtoms navFloorUsdE8 unitScale : Nat) :
     Option BackingCapacity := do
@@ -120,14 +112,15 @@ def computeBackingCapacityWithUnitScale
       verifiedCapacityRemainingAtoms := remAtoms
     }
 
-/-- Exact `compute_backing_capacity` (`market_policy.rs:448-459`). -/
+/-- Model of `compute_backing_capacity` (`market_policy.rs`). -/
 def computeBackingCapacity
     (verifiedNetAssetsUsdE8 validGlobalSupplyAtoms navFloorUsdE8 : Nat) :
     Option BackingCapacity :=
   computeBackingCapacityWithUnitScale
     verifiedNetAssetsUsdE8 validGlobalSupplyAtoms navFloorUsdE8 DEFAULT_UNIT_SCALE
 
-/-- Fixed version using `mulDivCeil` for `backing_required_usd_e8`. -/
+/-- The `navcoin_vault_safety_v1` rounding (`RequirementRounding::VaultSafeV1`):
+    `backing_required_usd_e8` rounds up. -/
 def computeBackingCapacityCeilWithUnitScale
     (verifiedNetAssetsUsdE8 validGlobalSupplyAtoms navFloorUsdE8 unitScale : Nat) :
     Option BackingCapacity := do
@@ -154,30 +147,30 @@ def computeBackingCapacityExactAtoms
     let rhs := validGlobalSupplyAtoms * navFloorUsdE8
     some ((lhs - rhs) / navFloorUsdE8)
 
-/-- Exact `post_mint_backing_invariant_holds_with_unit_scale` (`market_policy.rs:499-512`). -/
+/-- Model of `post_mint_backing_invariant_holds_with_unit_scale` (`market_policy.rs`). -/
 def postMintBackingInvariantHoldsWithUnitScale
     (verifiedNetAssetsAfterUsdE8 validGlobalSupplyAfterAtoms navFloorUsdE8 unitScale : Nat) :
     Bool :=
   decide (verifiedNetAssetsAfterUsdE8 * unitScale ≥ validGlobalSupplyAfterAtoms * navFloorUsdE8)
 
-/-- Exact `post_mint_backing_invariant_holds` (`market_policy.rs:486-497`). -/
+/-- Model of `post_mint_backing_invariant_holds` (`market_policy.rs`). -/
 def postMintBackingInvariantHolds
     (verifiedNetAssetsAfterUsdE8 validGlobalSupplyAfterAtoms navFloorUsdE8 : Nat) :
     Bool :=
   postMintBackingInvariantHoldsWithUnitScale
     verifiedNetAssetsAfterUsdE8 validGlobalSupplyAfterAtoms navFloorUsdE8 DEFAULT_UNIT_SCALE
 
-/-- Exact `compute_discount_boundary` (`market_policy.rs:514-520`). -/
+/-- Model of `compute_discount_boundary` (`market_policy.rs`). -/
 def computeDiscountBoundary (navFloorUsdE8 discountTriggerBps : Nat) : Option Nat := do
   let _ ← checkBps discountTriggerBps
   mulDivFloor navFloorUsdE8 (BPS - discountTriggerBps) BPS
 
-/-- Exact `compute_premium_boundary` (`market_policy.rs:522-528`). -/
+/-- Model of `compute_premium_boundary` (`market_policy.rs`). -/
 def computePremiumBoundary (navFloorUsdE8 premiumTriggerBps : Nat) : Option Nat := do
   let _ ← checkBps premiumTriggerBps
   mulDivFloor navFloorUsdE8 (BPS + premiumTriggerBps) BPS
 
-/-- Exact `compute_reserve_deploy_cap` (`market_policy.rs:778-796`). -/
+/-- Model of `compute_reserve_deploy_cap` (`market_policy.rs`). -/
 def computeReserveDeployCap
     (fundedAlignmentReserveUsdE8 discountResponseBps : Nat)
     (limits : ReserveDeployLimits) : Option ReserveDeployCap := do
@@ -191,7 +184,7 @@ def computeReserveDeployCap
       limits.cooldownLimitedCapUsdE8
   some { responseCapUsdE8 := responseCap, reserveDeployCapUsdE8 := cap }
 
-/-- Exact `compute_mint_cap` (`market_policy.rs:798-817`). -/
+/-- Model of `compute_mint_cap` (`market_policy.rs`). -/
 def computeMintCap
     (validGlobalSupplyAtoms premiumResponseBps verifiedCapacityRemainingAtoms : Nat)
     (limits : MintCapLimits) : Option MintCap := do
@@ -261,9 +254,9 @@ theorem computeNavFloor_satisfies_backing_invariant
       simp [hprod_le]
   · simp [hbps] at h
 
-/-- Theorem 2 (REAL BUG COUNTEREXAMPLE at `DEFAULT_UNIT_SCALE = 10^18`, `$1.00` NAV floor):
-    `compute_backing_capacity` (`market_policy.rs:470-478`) uses `mul_div_floor` for
-    `backing_required_usd_e8`. Starting from a valid state (`A = $1.00`, `S = 10^18 - 1`,
+/-- Theorem 2 (`decide` example of the legacy rounding at `DEFAULT_UNIT_SCALE = 10^18`, `$1.00` NAV floor):
+    the legacy `compute_backing_capacity` (`market_policy.rs`) rounds
+    `backing_required_usd_e8` down. Starting from a valid state (`A = $1.00`, `S = 10^18 - 1`,
     `nav_floor = $1.00`), it reports `verified_capacity_remaining_atoms = 10_000_000_000`,
     even though minting just `2` atoms (or `10_000_000_000` atoms) VIOLATES
     `post_mint_backing_invariant_holds`! -/
@@ -389,7 +382,7 @@ theorem computeBackingCapacity_floor_exact_when_divisible
       omega
     simp [hgoal]
 
-/-- Theorem 5 (Tight Overshoot Bound of Current Rust Code):
+/-- Theorem 5 (Overshoot bound of the legacy rounding):
     Even when `U ∤ S * F`, the overshoot from `mul_div_floor` in
     `compute_backing_capacity_with_unit_scale` is ALWAYS strictly less than `1` `usd_e8` unit:
     `(S + delta) * F < (A + 1) * U`. -/
@@ -434,7 +427,7 @@ theorem computeBackingCapacity_floor_bounded_overshoot
     rw [Nat.add_mul, Nat.add_mul, Nat.one_mul]
     omega
 
-/-- Theorem 6 (PROVABLY SOUND FIX — `mul_div_ceil`):
+/-- Theorem 6 (general; the `navcoin_vault_safety_v1` rounding — `mul_div_ceil`):
     Replacing `mul_div_floor` with `mul_div_ceil` for `backing_required_usd_e8`
     unconditionally preserves `postMintBackingInvariantHoldsWithUnitScale` for ALL inputs! -/
 theorem computeBackingCapacityCeil_preserves_invariant
@@ -483,7 +476,7 @@ theorem computeBackingCapacityCeil_preserves_invariant
       subst hd0
       simp [hinit']
 
-/-- Theorem 7 (EXACT SOUND AND MAXIMAL CAPACITY):
+/-- Theorem 7 (general; sound and maximal capacity):
     `exactRemAtoms = (A * U - S * F) / F` is both sound and maximal for
     `postMintBackingInvariantHoldsWithUnitScale`. -/
 theorem computeBackingCapacityExact_sound_and_maximal
@@ -524,7 +517,7 @@ theorem computeBackingCapacityExact_sound_and_maximal
       simp only [decide_eq_false_iff_not]
       omega
 
-/-! ## Boundary & Cap Monotonicity Theorems (`market_policy.rs:514-528, 778-817`) -/
+/-! ## Boundary & Cap Monotonicity Theorems (`market_policy.rs`) -/
 
 theorem computeDiscountBoundary_le_navFloor
     {navFloor triggerBps b : Nat}
@@ -602,12 +595,12 @@ theorem computeReserveDeployCap_bounded_by_all_limits
 
 /-! ## Primary Market Subscribe/Redeem Vault-Favorable Rounding & Split-Redemption Analysis
 
-Models `pftl_uniswap_v2_base_value` (`nav_vault_asset_execution.rs:4475-4513`),
-`apply_pftl_uniswap_primary_subscribe_v2` (`4833-4854`), and
-`apply_pftl_uniswap_primary_redeem` (`5474-5495`).
+Models `pftl_uniswap_v2_base_value` (`nav_vault_asset_execution.rs`),
+`apply_pftl_uniswap_primary_subscribe_v2` , and
+`apply_pftl_uniswap_primary_redeem` .
 -/
 
-/-- `pftl_uniswap_v2_base_value` (`nav_vault_asset_execution.rs:4505`) calls
+/-- `pftl_uniswap_v2_base_value` (`nav_vault_asset_execution.rs`) calls
     `required_vault_bridge_settlement_atoms`, which rounds UP (`ceil`). -/
 def baseValueCeil (navAmountAtoms navPerUnit denom : Nat) : Nat :=
   mulDivCeilNat navAmountAtoms navPerUnit denom
@@ -617,12 +610,12 @@ def baseValueFloor (navAmountAtoms navPerUnit denom : Nat) : Nat :=
   mulDivFloorNat navAmountAtoms navPerUnit denom
 
 /-- `settlement_due = checked_mul_div_ceil(base_value, issue_multiplier_bps, 10_000)`
-    (`nav_vault_asset_execution.rs:4835-4839`). -/
+    (`nav_vault_asset_execution.rs`). -/
 def subscribeSettlementDue (baseValue issueMultiplierBps : Nat) : Nat :=
   mulDivCeilNat baseValue issueMultiplierBps BPS
 
 /-- `settlement_output = checked_mul_div_floor(base_value, redeem_multiplier_bps, 10_000)`
-    (`nav_vault_asset_execution.rs:5476-5480`). -/
+    (`nav_vault_asset_execution.rs`). -/
 def redeemSettlementOutput (baseValue redeemMultiplierBps : Nat) : Nat :=
   mulDivFloorNat baseValue redeemMultiplierBps BPS
 
@@ -643,10 +636,10 @@ theorem primary_roundtrip_single_order_vault_favorable
   have h2 := (mulDivFloor_le_mulDivCeil (baseValueCeil amount navPerUnit denom) issueMultiplierBps BPS).1
   exact Nat.le_trans h1 h2
 
-/-- Theorem 9 (REAL BUG — Split-Redemption Profit Extraction at Allowed Par Multipliers):
-    `PftlUniswapPrimaryMarketPolicyV2::validate()` (`market_nav_asset_types.rs:2430-2438`)
+/-- Theorem 9 (`decide` example of the legacy ceil redemption base value, par multipliers):
+    `PftlUniswapPrimaryMarketPolicyV2::validate()` (`market_nav_asset_types.rs`)
     explicitly allows `issue_multiplier_bps = 10_000`, `redeem_multiplier_bps = 10_000`,
-    and `min_order_atoms = 1`. Because `apply_pftl_uniswap_primary_redeem` (`nav_vault_asset_execution.rs:5475`)
+    and `min_order_atoms = 1`. Because `apply_pftl_uniswap_primary_redeem` (`nav_vault_asset_execution.rs`)
     uses `pftl_uniswap_v2_base_value` (CEIL), subscribing `100` atoms at `nav_per_unit = 1_000_001`
     (precision 6, `denom = 1_000_000`) costs `101` settlement atoms, while redeeming `1` atom
     `100` times pays `200` settlement atoms (`+99` atoms extracted directly from reserve)! -/
@@ -660,9 +653,9 @@ theorem primary_split_redemption_par_extracts_profit :
     100 * singleRedeemPayout > subCost := by
   decide
 
-/-- Theorem 10 (REAL BUG — Principal Reserve Drain Even With Nonzero Spread):
+/-- Theorem 10 (`decide` example of the legacy ceil redemption base value, with a spread):
     Even with a ±50 bps spread (`issue = 10_050`, `redeem = 9_950`), `apply_pftl_uniswap_primary_redeem`
-    subtracts `base_value` (CEIL) from `route.settlement_reserve_atoms` (`nav_vault_asset_execution.rs:5540`)
+    subtracts `base_value` (CEIL) from `route.settlement_reserve_atoms` (`nav_vault_asset_execution.rs`)
     and routes `spread = base_value - settlement_output` out of principal reserve!
     Subscribing `100` atoms adds `base_value(100) = 101` to `settlement_reserve_atoms`, whereas
     `100` redemptions of `1` atom subtract `100 * base_value(1) = 200` from `settlement_reserve_atoms`
@@ -677,7 +670,9 @@ theorem primary_split_redemption_drains_principal_reserve_even_with_spread :
     100 * reserveDebitedPerAtom > reserveCredited := by
   decide
 
-/-- Theorem 11 (PROVABLY SOUND FIX — Floor Base Value for Redemptions):
+/-- Theorem 11 (general, under the stated assumptions; the `navcoin_vault_safety_v1` rule —
+    floor base value for redemptions). It covers the base-value arithmetic only:
+    it does not model policy, nonce, freshness or reserve checks.
     If redemptions compute `base_value` with `baseValueFloor` (`mulDivFloorNat`) instead of
     `baseValueCeil`, then for ANY finite partition `parts` summing to `amount`, with
     `redeemMultiplierBps ≤ BPS ≤ issueMultiplierBps` and `denom > 0`:

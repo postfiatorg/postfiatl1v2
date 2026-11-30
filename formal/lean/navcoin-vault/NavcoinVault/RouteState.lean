@@ -1,9 +1,11 @@
 /-!
 # Post Fiat NAVCoin Multi-Venue PFTL-Uniswap Route State & Conservation Invariants
 
-Exact Lean 4 formalization of `PftlUniswapConsensusRouteState` and its
-`validate()` conservation & exposure invariants from
-`crates/types/src/market_nav_asset_types.rs` (lines 2860–3184).
+Hand-written Lean 4 model of `PftlUniswapConsensusRouteState` and its
+`validate()` conservation and exposure invariants from
+`crates/types/src/market_nav_asset_types.rs`. Counters are unbounded `Nat`
+(the Rust fields are `u64` with checked arithmetic); there is no mechanical
+link to the Rust source. See `README.md`.
 
 Zero external dependencies (pure Lean 4 core).
 -/
@@ -59,13 +61,13 @@ def remove {α : Type} (m : List (String × α)) (k : String) : List (String × 
     if k == k' then rest
     else (k', v') :: remove rest k
 
-/-- Matches `pftl_uniswap_credit_native_route_balance` (`nav_vault_asset_execution.rs:6811-6831`).
+/-- Models `pftl_uniswap_credit_native_route_balance` (`nav_vault_asset_execution.rs`).
     Assumes `amount > 0` (nonzero credit). -/
 def credit (m : List (String × Nat)) (k : String) (amount : Nat) : List (String × Nat) :=
   let cur := (lookup m k).getD 0
   upsert m k (cur + amount)
 
-/-- Matches `pftl_uniswap_debit_native_route_balance` (`nav_vault_asset_execution.rs:6833-6858`). -/
+/-- Models `pftl_uniswap_debit_native_route_balance` (`nav_vault_asset_execution.rs`). -/
 def debit (m : List (String × Nat)) (k : String) (amount : Nat) : Option (List (String × Nat)) :=
   let cur := (lookup m k).getD 0
   if cur < amount then none
@@ -357,7 +359,7 @@ theorem debit_spec {m m' : List (String × Nat)} {k : String} {amount : Nat}
 
 end AssocMap
 
-/-! ## Route State Data Structures (`market_nav_asset_types.rs:2576-3184`) -/
+/-! ## Route State Data Structures (`market_nav_asset_types.rs`) -/
 
 inductive ExportPacketStatus where
   | sourceDebited
@@ -378,8 +380,8 @@ def AllValidPackets : List (String × ExportPacket) → Prop
   | [] => True
   | (h, pkt) :: rest => pkt.packetHash = h ∧ pkt.amountAtoms > 0 ∧ AllValidPackets rest
 
-/-- Exact Lean 4 model of `PftlUniswapConsensusRouteState`
-    (`market_nav_asset_types.rs:2985-3025`) with its v2 primary-market substate. -/
+/-- Hand-written Lean model of `PftlUniswapConsensusRouteState`
+    (`market_nav_asset_types.rs`) with its v2 primary-market substate. -/
 structure RouteState where
   isV2 : Bool
   routeSupplyCap : Nat
@@ -406,7 +408,7 @@ structure RouteState where
 
 namespace RouteState
 
-/-- `live_supply` (`market_nav_asset_types.rs:3122-3130`). -/
+/-- `live_supply` (`market_nav_asset_types.rs`). -/
 def liveSupply (s : RouteState) : Nat :=
   s.pftlSpendableSupply +
   s.outstandingBridgeClaims +
@@ -414,21 +416,21 @@ def liveSupply (s : RouteState) : Nat :=
   s.ethereumSpendableSupply +
   s.otherRegisteredVenueSupply
 
-/-- `capped_exposure` (`market_nav_asset_types.rs:3136-3144`). -/
+/-- `capped_exposure` (`market_nav_asset_types.rs`). -/
 def cappedExposure (s : RouteState) : Nat :=
   if s.isV2 then
     s.ethereumSpendableSupply + s.outstandingBridgeClaims
   else
     s.authorizedValidSupply
 
-/-- `reserved_export` (`market_nav_asset_types.rs:3145-3159`). -/
+/-- `reserved_export` (`market_nav_asset_types.rs`). -/
 def reservedExport (s : RouteState) : Nat :=
   if s.isV2 then
     AssocMap.sumVals s.activeReservations + AssocMap.sumVals s.exportEntitlements
   else
     0
 
-/-- `native_sum` (`market_nav_asset_types.rs:3169-3175`). -/
+/-- `native_sum` (`market_nav_asset_types.rs`). -/
 def nativeSum (s : RouteState) : Nat :=
   AssocMap.sumVals s.nativeSpendableBalances
 
@@ -436,9 +438,9 @@ def nativeSum (s : RouteState) : Nat :=
 def ethExposure (s : RouteState) : Nat :=
   s.ethereumSpendableSupply + s.outstandingBridgeClaims
 
-/-- Exact conservation, cap, and map well-formedness invariant matching
-    `PftlUniswapConsensusRouteState::validate()` (`market_nav_asset_types.rs:3061-3183`)
-    and `PftlUniswapRouteV2State::validate()` (`market_nav_asset_types.rs:2902-2960`). -/
+/-- Conservation, cap, and map well-formedness invariant modelling
+    `PftlUniswapConsensusRouteState::validate()` (`market_nav_asset_types.rs`)
+    and `PftlUniswapRouteV2State::validate()` (`market_nav_asset_types.rs`). -/
 structure Valid (s : RouteState) : Prop where
   capsPos : s.routeSupplyCap > 0 ∧ s.packetNotionalCap > 0
   supplyConserved : s.liveSupply = s.authorizedValidSupply

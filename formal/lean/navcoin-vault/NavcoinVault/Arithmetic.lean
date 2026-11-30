@@ -1,22 +1,26 @@
 /-!
 # Post Fiat NAVCoin `market_policy.rs` Arithmetic & Rounding Primitives
 
-Exact Lean 4 formalization of the arithmetic primitives from
-`crates/execution/src/market_policy.rs` (lines 7–9, 393–411, 850–878):
+Hand-written Lean 4 models of the arithmetic primitives in
+`crates/execution/src/market_policy.rs`:
 - `mul_div_floor`
 - `mul_div_ceil`
-- `integer_sqrt_floor` (exact binary search)
+- `integer_sqrt_floor` (binary search)
 - `integer_sqrt_ceil`
+
+Values are unbounded `Nat`. The Rust functions work on `u128` and fail on
+overflow; the models return `none` only for a zero divisor, so overflow is not
+modelled. There is no mechanical link to the Rust source. See `README.md`.
 
 Zero external dependencies (pure Lean 4 core).
 -/
 
 namespace NavcoinVault
 
-/-- Basis points denominator (`market_policy.rs:7`). -/
+/-- Basis points denominator (`market_policy.rs`). -/
 def BPS : Nat := 10_000
 
-/-- Default 18-decimal unit scale (`market_policy.rs:9`). -/
+/-- Default 18-decimal unit scale (`market_policy.rs`). -/
 def DEFAULT_UNIT_SCALE : Nat := 1_000_000_000_000_000_000
 
 /-- Upper bound for `u128` values (`2^128`). -/
@@ -25,7 +29,7 @@ def U128_BOUND : Nat := 2 ^ 128
 /-- `u128::MAX = 2^128 - 1`. -/
 def U128_MAX : Nat := U128_BOUND - 1
 
-/-- Check `value ≤ BPS` (`market_policy.rs:958`). -/
+/-- Check `value ≤ BPS` (`market_policy.rs`). -/
 def checkBps (value : Nat) : Option Unit :=
   if value ≤ BPS then some () else none
 
@@ -39,11 +43,11 @@ def mulDivCeilNat (x y z : Nat) : Nat :=
   let q := product / z
   if product % z == 0 then q else q + 1
 
-/-- Exact `mul_div_floor` (`market_policy.rs:393-398`), returning `none` on `z = 0`. -/
+/-- Model of `mul_div_floor` (`market_policy.rs`), returning `none` on `z = 0`. -/
 def mulDivFloor (x y z : Nat) : Option Nat :=
   if z == 0 then none else some (mulDivFloorNat x y z)
 
-/-- Exact `mul_div_ceil` (`market_policy.rs:400-411`), returning `none` on `z = 0`. -/
+/-- Model of `mul_div_ceil` (`market_policy.rs`), returning `none` on `z = 0`. -/
 def mulDivCeil (x y z : Nat) : Option Nat :=
   if z == 0 then none else some (mulDivCeilNat x y z)
 
@@ -209,9 +213,9 @@ theorem mulDivCeilNat_subadditive (a b p d : Nat) (hd : d > 0) :
     omega
   exact hdiv
 
-/-! ## `integer_sqrt_floor` and `integer_sqrt_ceil` (`market_policy.rs:850-878`) -/
+/-! ## `integer_sqrt_floor` and `integer_sqrt_ceil` (`market_policy.rs`) -/
 
-/-- Exact binary-search loop of `integer_sqrt_floor` (`market_policy.rs:869-877`). -/
+/-- Model of the binary-search loop of `integer_sqrt_floor` (`market_policy.rs`). -/
 def integerSqrtFloorLoop (value low high : Nat) : Nat :=
   if h : low < high then
     let mid := low + ((high - low + 1) / 2)
@@ -226,14 +230,14 @@ decreasing_by
   · omega
   · omega
 
-/-- Exact `integer_sqrt_floor` (`market_policy.rs:863-878`). -/
+/-- Model of `integer_sqrt_floor` (`market_policy.rs`). -/
 def integerSqrtFloor (value : Nat) : Nat :=
   if value < 2 then
     value
   else
     integerSqrtFloorLoop value 1 (2 ^ 64)
 
-/-- Exact `integer_sqrt_ceil` (`market_policy.rs:850-861`). -/
+/-- Model of `integer_sqrt_ceil` (`market_policy.rs`). -/
 def integerSqrtCeil (value : Nat) : Nat :=
   let f := integerSqrtFloor value
   if f * f == value then f else f + 1
@@ -280,7 +284,7 @@ decreasing_by
   · omega
   · omega
 
-/-- Exact tight specification for `integerSqrtFloor` on all `u128` inputs (`value < 2^128`). -/
+/-- Tight specification for `integerSqrtFloor` on all `u128` inputs (`value < 2^128`). -/
 theorem integerSqrtFloor_spec (value : Nat) (hbound : value < U128_BOUND) :
     let r := integerSqrtFloor value
     r * r ≤ value ∧ value < (r + 1) * (r + 1) := by
@@ -299,7 +303,7 @@ theorem integerSqrtFloor_spec (value : Nat) (hbound : value < U128_BOUND) :
       omega
     exact integerSqrtFloorLoop_spec value 1 (2 ^ 64) (by omega) (by decide) hlow_sq hhigh_sq
 
-/-- Exact tight specification for `integerSqrtCeil` on all `u128` inputs (`value < 2^128`). -/
+/-- Tight specification for `integerSqrtCeil` on all `u128` inputs (`value < 2^128`). -/
 theorem integerSqrtCeil_spec (value : Nat) (hbound : value < U128_BOUND) :
     let c := integerSqrtCeil value
     (value = 0 → c = 0) ∧

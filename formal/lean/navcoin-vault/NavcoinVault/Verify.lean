@@ -53,5 +53,9 @@ namespace NavcoinVault.Verify
 #print axioms NavcoinVault.paused_blocks_exposure_increase
 #print axioms NavcoinVault.paused_core_route_blocks_supply_mint
 #print axioms NavcoinVault.paused_b23_credit_mints_supply_counterexample
+#print axioms NavcoinVault.b23FacilityCreditMintedInventoryV1_preserves_valid
+#print axioms NavcoinVault.b23_credit_v1_refuses_unless_live
+#print axioms NavcoinVault.not_live_b23_credit_v1_blocks_supply_mint
+#print axioms NavcoinVault.b23_credit_v1_eq_legacy_when_live
 
 end NavcoinVault.Verify

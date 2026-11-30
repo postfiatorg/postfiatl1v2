@@ -3,42 +3,46 @@ import NavcoinVault.RouteState
 /-!
 # Post Fiat NAVCoin Multi-Venue Route State Machine & Inductive Safety Proofs
 
-Faithful Lean 4 state machine modeling ALL major transitions from:
-- `crates/execution/src/nav_vault_asset_execution.rs`:
-  - `apply_pftl_uniswap_route_init_v2` (lines 4224–4420)
-  - `apply_pftl_uniswap_order_reserve` (lines 4515–4686)
-  - `apply_pftl_uniswap_order_release` (lines 4688–4777)
-  - `apply_pftl_uniswap_primary_subscribe_v2` (lines 4779–4994)
-  - `apply_asset_orchard_private_primary_issue_route_transition` (lines 5000–5199)
-  - `apply_asset_orchard_private_primary_redeem_route_transition` (lines 5201–5371)
-  - `apply_pftl_uniswap_primary_redeem` (lines 5414–5623)
-  - `apply_pftl_uniswap_route_pause` (lines 5730–5783)
-  - `apply_pftl_uniswap_export_debit` (lines 5889–6178)
-  - `apply_pftl_uniswap_refund_source` (lines 6180–6287)
-  - `apply_pftl_uniswap_destination_consume` (lines 6289–6381)
-  - `apply_pftl_uniswap_return_import` (lines 6383–6533)
-- `crates/execution/src/b23_facility.rs`:
-  - `b23_facility_transfer_offer_inventory` (lines 40–58)
-  - `b23_facility_credit_minted_inventory` (lines 60–90)
+Hand-written Lean 4 state machine for the major route transitions in
+`crates/execution/src/nav_vault_asset_execution.rs` (`apply_pftl_uniswap_route_init_v2`,
+`apply_pftl_uniswap_order_reserve`, `apply_pftl_uniswap_order_release`,
+`apply_pftl_uniswap_primary_subscribe_v2`,
+`apply_asset_orchard_private_primary_issue_route_transition`,
+`apply_asset_orchard_private_primary_redeem_route_transition`,
+`apply_pftl_uniswap_primary_redeem`, `apply_pftl_uniswap_route_pause`,
+`apply_pftl_uniswap_export_debit`, `apply_pftl_uniswap_refund_source`,
+`apply_pftl_uniswap_destination_consume`, `apply_pftl_uniswap_return_import`) and
+`crates/execution/src/b23_facility.rs` (`b23_facility_transfer_offer_inventory`,
+`b23_facility_credit_minted_inventory`). Rust references are to `postfiatl1v2` main at
+`cade001b2` plus the `navcoin_vault_safety_v1` gate added by PR #368.
 
-Key proven results:
-1. `initV2_valid`: `initV2` always constructs a `RouteState.Valid` state.
-2. `step_preserves_valid` & `steps_preserves_valid`: EVERY single transition
-   and every arbitrary finite execution trace preserves `RouteState.Valid`
-   (multi-venue supply conservation, native wallet balance sum, wrapped + reserved
-   export cap, and map well-formedness).
-3. `bridge_transitions_conserve_authorized_supply`: bridge operations (`exportDebit*`,
-   `refundSource`, `destinationConsume`, `returnImport`) never mint or burn global
-   authorized supply.
-4. `paused_blocks_exposure_increase`: while `paused = true`, NO transition can
-   increase Ethereum-side wrapped exposure (`ethereumSpendableSupply + outstandingBridgeClaims`).
-5. `paused_core_route_blocks_supply_mint`: while `paused = true`, NO core
-   `nav_vault_asset_execution.rs` route transition can increase `authorizedValidSupply`.
-6. **REAL DISCOVERY PROVEN** (`paused_b23_credit_mints_supply_counterexample`):
-   `b23_facility_credit_minted_inventory` (`b23_facility.rs:60-90`, called by
-   `NavMintAtNav` at `nft_escrow_asset_execution.rs:2487`) does NOT check
-   `ensure_pftl_uniswap_route_live`, so it CAN mint new `authorizedValidSupply`
-   into a paused route (`paused = true`, `liveValueEnabled = false`)!
+This is a model, not a translation. Counters are unbounded `Nat` (no `u64`
+overflow); the primary-market transitions take the base value as a free input,
+so they say nothing about rounding (see `MarketPolicy.lean`); the model errors
+where Rust has no facility route; it uses the settlement reserve where Rust
+checks legacy principal; and it omits nonce, expiry, policy and pricing checks.
+See `README.md`.
+
+Results:
+1. `initV2_valid`: `initV2` builds a `RouteState.Valid` state.
+2. `step_preserves_valid` and `steps_preserves_valid`: every modelled transition and
+   every finite trace preserves `RouteState.Valid` (multi-venue supply conservation,
+   native balance sum, wrapped plus reserved export cap, map well-formedness).
+3. `bridge_transitions_conserve_authorized_supply`: bridge transitions never change
+   `authorizedValidSupply`.
+4. `paused_blocks_exposure_increase`: while paused, no transition increases
+   Ethereum-side wrapped exposure.
+5. `paused_core_route_blocks_supply_mint`: while paused, no core route transition
+   (including the gated B23 credit) increases `authorizedValidSupply`.
+6. `paused_b23_credit_mints_supply_counterexample` (a concrete example): the legacy
+   `b23_facility_credit_minted_inventory` (before `navcoin_vault_safety_v1`) has no
+   route check, so an issuer mint into a paused, value-disabled facility route
+   raises `authorizedValidSupply`. Only the asset's issuer can sign that mint, and the
+   issuer can also unpause the route.
+7. `b23_credit_v1_refuses_unless_live` and `not_live_b23_credit_v1_blocks_supply_mint`
+   (general): from `navcoin_vault_safety_v1` the credit follows
+   `ensure_pftl_uniswap_route_live`, like every other route issue path: it is refused
+   while the route is paused or its live value is disabled.
 -/
 
 namespace NavcoinVault
@@ -229,20 +233,22 @@ inductive RouteAction where
   | privatePrimaryRedeem (owner : String) (amount baseValue : Nat)
   | pauseToggle (newPaused : Bool)
   | b23FacilityCreditMintedInventory (toWallet : String) (amount : Nat)
+  | b23FacilityCreditMintedInventoryV1 (toWallet : String) (amount : Nat)
   | b23FacilityTransferOfferInventory (fromWallet toWallet : String) (amount : Nat)
   deriving Repr, DecidableEq
 
 /-- Predicate distinguishing core `nav_vault_asset_execution.rs` route transitions
-    from the external `b23_facility_credit_minted_inventory` hook (`b23_facility.rs:60-90`). -/
+    (and the gated `navcoin_vault_safety_v1` B23 credit, which checks the route like
+    them) from the legacy `b23_facility_credit_minted_inventory` hook (`b23_facility.rs`). -/
 def RouteAction.isCoreRouteAction : RouteAction → Bool
   | .b23FacilityCreditMintedInventory _ _ => false
   | _ => true
 
-/-- Matches `ensure_pftl_uniswap_route_live` (`nav_vault_asset_execution.rs:6598-6609`). -/
+/-- Models `ensure_pftl_uniswap_route_live` (`nav_vault_asset_execution.rs`). -/
 def ensureRouteLive (s : RouteState) : Bool :=
   !s.paused && s.liveValueEnabled
 
-/-- Exact executable state transition function matching `nav_vault_asset_execution.rs`
+/-- Executable state transition function modelling `nav_vault_asset_execution.rs`
     and `b23_facility.rs`. -/
 def step (s : RouteState) (act : RouteAction) : Except String RouteState :=
   match act with
@@ -509,8 +515,24 @@ def step (s : RouteState) (act : RouteAction) : Except String RouteState :=
       Except.ok { s with paused := newPaused }
 
   | .b23FacilityCreditMintedInventory toWallet amount =>
-    -- Faithfully models `b23_facility.rs:60-90`: NO pause/live check!
+    -- Legacy rule (before `navcoin_vault_safety_v1`): no pause/live check.
     if !s.b23FacilityEnabled || !s.isV2 then
+      Except.error "b23_facility_not_enabled"
+    else if amount == 0 then
+      Except.error "bad_pftl_uniswap_route"
+    else
+      Except.ok {
+        s with
+        authorizedValidSupply := s.authorizedValidSupply + amount
+        pftlSpendableSupply := s.pftlSpendableSupply + amount
+        nativeSpendableBalances := AssocMap.credit s.nativeSpendableBalances toWallet amount
+      }
+
+  | .b23FacilityCreditMintedInventoryV1 toWallet amount =>
+    -- From `navcoin_vault_safety_v1`: `ensure_pftl_uniswap_route_live` first.
+    if !ensureRouteLive s then
+      Except.error "pftl_uniswap_route_paused"
+    else if !s.b23FacilityEnabled || !s.isV2 then
       Except.error "b23_facility_not_enabled"
     else if amount == 0 then
       Except.error "bad_pftl_uniswap_route"
@@ -1200,6 +1222,46 @@ theorem b23FacilityCreditMintedInventory_preserves_valid {s s' : RouteState}
     redeemCapBounded := hv.redeemCapBounded
   }
 
+theorem b23FacilityCreditMintedInventoryV1_preserves_valid {s s' : RouteState}
+    {toWallet : String} {amount : Nat}
+    (hv : s.Valid)
+    (hstep : step s (.b23FacilityCreditMintedInventoryV1 toWallet amount) = Except.ok s') :
+    s'.Valid := by
+  unfold step at hstep
+  dsimp only at hstep
+  split at hstep; · contradiction
+  split at hstep; · contradiction
+  split at hstep; · contradiction
+  rename_i hen hnz
+  injection hstep with hs; subst hs
+  have hv2' : s.isV2 = true := by cases h : s.isV2 <;> simp [h] at hen ⊢
+  have hpos : amount > 0 := by cases amount with | zero => simp at hnz | succ _ => omega
+  have hsumCred := AssocMap.sumVals_credit s.nativeSpendableBalances toWallet amount
+  have hc := hv.supplyConserved
+  have hn := hv.nativeSumMatches
+  have hb := hv.exposureBounded
+  simp only [RouteState.liveSupply] at hc
+  simp only [RouteState.nativeSum] at hn
+  refine {
+    capsPos := hv.capsPos
+    supplyConserved := by simp only [RouteState.liveSupply]; omega
+    nativeSumMatches := by simp only [RouteState.nativeSum]; rw [hsumCred]; omega
+    exposureBounded := by
+      simp only [RouteState.cappedExposure, RouteState.reservedExport, hv2', ↓reduceIte] at hb ⊢
+      exact hb
+    nativeNoDup := AssocMap.noDupKeys_credit hv.nativeNoDup toWallet amount
+    nativeAllPos := AssocMap.allPosVals_credit hv.nativeAllPos toWallet hpos
+    resNoDup := hv.resNoDup
+    resAllPos := hv.resAllPos
+    entNoDup := hv.entNoDup
+    entAllPos := hv.entAllPos
+    pktNoDup := hv.pktNoDup
+    pktAllValid := hv.pktAllValid
+    resEntDisjoint := hv.resEntDisjoint
+    issueCapBounded := hv.issueCapBounded
+    redeemCapBounded := hv.redeemCapBounded
+  }
+
 theorem b23FacilityTransferOfferInventory_preserves_valid {s s' : RouteState}
     {fromWallet toWallet : String} {amount : Nat}
     (hv : s.Valid)
@@ -1257,6 +1319,8 @@ theorem step_preserves_valid {s s' : RouteState} {act : RouteAction}
   | privatePrimaryRedeem _ _ _ => exact privatePrimaryRedeem_preserves_valid hv hstep
   | pauseToggle _ => exact pauseToggle_preserves_valid hv hstep
   | b23FacilityCreditMintedInventory _ _ => exact b23FacilityCreditMintedInventory_preserves_valid hv hstep
+  | b23FacilityCreditMintedInventoryV1 _ _ =>
+    exact b23FacilityCreditMintedInventoryV1_preserves_valid hv hstep
   | b23FacilityTransferOfferInventory _ _ _ => exact b23FacilityTransferOfferInventory_preserves_valid hv hstep
 
 /-- Master trace induction theorem: ANY arbitrary finite sequence of transitions
@@ -1467,6 +1531,8 @@ theorem paused_blocks_exposure_increase {s s' : RouteState} {act : RouteAction}
     split at hstep; · contradiction
     split at hstep; · contradiction
     injection hstep with hs; subst hs; exact Nat.le_refl _
+  | b23FacilityCreditMintedInventoryV1 _ _ =>
+    simp [step, hnotlive] at hstep
   | b23FacilityTransferOfferInventory fromW _ amount =>
     unfold step at hstep; dsimp only at hstep
     split at hstep; · contradiction
@@ -1542,6 +1608,8 @@ theorem paused_core_route_blocks_supply_mint {s s' : RouteState} {act : RouteAct
     injection hstep with hs; subst hs; exact Nat.le_refl _
   | b23FacilityCreditMintedInventory _ _ =>
     simp [RouteAction.isCoreRouteAction] at hcore
+  | b23FacilityCreditMintedInventoryV1 _ _ =>
+    simp [step, hnotlive] at hstep
   | b23FacilityTransferOfferInventory fromW _ amount =>
     unfold step at hstep; dsimp only at hstep
     split at hstep; · contradiction
@@ -1550,12 +1618,11 @@ theorem paused_core_route_blocks_supply_mint {s s' : RouteState} {act : RouteAct
     | none => rw [hdeb] at hstep; contradiction
     | some _ => rw [hdeb] at hstep; injection hstep with hs; subst hs; exact Nat.le_refl _
 
-/-- Theorem C (REAL AUDIT COUNTEREXAMPLE — Pause Bypass via `b23_facility_credit_minted_inventory`):
-    `crates/execution/src/b23_facility.rs:60-90` (invoked by `NavMintAtNav` at
-    `crates/execution/src/nft_escrow_asset_execution.rs:2487`) does NOT call
-    `ensure_pftl_uniswap_route_live`. Therefore, even on a PAUSED route with
-    `liveValueEnabled = false`, `b23FacilityCreditMintedInventory` succeeds,
-    preserves `RouteState.Valid`, and STRICTLY INCREASES `authorizedValidSupply`! -/
+/-- Theorem C (a concrete example of the legacy rule): before
+    `navcoin_vault_safety_v1`, `b23_facility_credit_minted_inventory` (`b23_facility.rs`,
+    reached from an issuer-signed `nav_mint_at_nav` in `nft_escrow_asset_execution.rs`)
+    makes no route check. On a paused route with `liveValueEnabled = false` the credit
+    succeeds, preserves `RouteState.Valid`, and raises `authorizedValidSupply`. -/
 theorem paused_b23_credit_mints_supply_counterexample :
     ∃ (s s' : RouteState),
       s.Valid ∧
@@ -1613,5 +1680,34 @@ theorem paused_b23_credit_mints_supply_counterexample :
   have hstep : step s (.b23FacilityCreditMintedInventory "alice" 1_000_000) = Except.ok s' := by
     simp [step, s, s', AssocMap.credit, AssocMap.lookup, AssocMap.upsert]
   exact ⟨s, s', hsValid, rfl, rfl, hstep, step_preserves_valid hsValid hstep, by dsimp only [s, s']; omega⟩
+
+/-- Theorem D (general): from `navcoin_vault_safety_v1` the B23 credit is refused on any
+    route that is paused or whose live value is disabled, whatever the wallet or amount. -/
+theorem b23_credit_v1_refuses_unless_live {s : RouteState} (toWallet : String) (amount : Nat)
+    (hnotlive : s.paused = true ∨ s.liveValueEnabled = false) :
+    step s (.b23FacilityCreditMintedInventoryV1 toWallet amount) =
+      Except.error "pftl_uniswap_route_paused" := by
+  have h : ensureRouteLive s = false := by
+    rcases hnotlive with hp | hl <;> simp [ensureRouteLive, *]
+  simp [step, h]
+
+/-- Theorem E (general): with the gated credit, a route that is paused or not live can
+    gain no `authorizedValidSupply` from a B23 facility mint: no successful step exists. -/
+theorem not_live_b23_credit_v1_blocks_supply_mint {s s' : RouteState}
+    {toWallet : String} {amount : Nat}
+    (hnotlive : s.paused = true ∨ s.liveValueEnabled = false) :
+    step s (.b23FacilityCreditMintedInventoryV1 toWallet amount) ≠ Except.ok s' := by
+  rw [b23_credit_v1_refuses_unless_live toWallet amount hnotlive]
+  intro h
+  cases h
+
+/-- Theorem F (general): on a live route (not paused, live value enabled) the gated credit
+    behaves exactly like the legacy credit, so the activation changes nothing else. -/
+theorem b23_credit_v1_eq_legacy_when_live {s : RouteState} (toWallet : String) (amount : Nat)
+    (hp : s.paused = false) (hl : s.liveValueEnabled = true) :
+    step s (.b23FacilityCreditMintedInventoryV1 toWallet amount) =
+      step s (.b23FacilityCreditMintedInventory toWallet amount) := by
+  have h : ensureRouteLive s = true := by simp [ensureRouteLive, hp, hl]
+  simp [step, h]
 
 end NavcoinVault

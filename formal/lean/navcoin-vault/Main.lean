@@ -42,16 +42,16 @@ def main : IO Unit := do
       (nf.navPerUnitUsdE8 == 1_250_000_000 && nf.navFloorUsdE8 == 1_187_500_000 &&
        postMintBackingInvariantHolds 125_000_000_000 (100 * DEFAULT_UNIT_SCALE) nf.navFloorUsdE8)
 
-  -- 3. REAL BUG #1: compute_backing_capacity floor bug at DEFAULT_UNIT_SCALE = 10^18
+  -- 3. Legacy capacity rounding (before navcoin_vault_safety_v1) at DEFAULT_UNIT_SCALE = 10^18
   let A := 100_000_000
   let S := DEFAULT_UNIT_SCALE - 1
   let F := 100_000_000
-  assertCheck "Bug #1 setup: initial state satisfies post_mint_backing_invariant_holds"
+  assertCheck "Capacity example setup: initial state satisfies post_mint_backing_invariant_holds"
     (postMintBackingInvariantHolds A S F)
   match computeBackingCapacity A S F with
   | none => throw (IO.userError "computeBackingCapacity failed")
   | some cap =>
-    assertCheck s!"Bug #1 reproduced: floor backing_required={cap.backingRequiredUsdE8} -> rem_atoms={cap.verifiedCapacityRemainingAtoms} violates invariant"
+    assertCheck s!"Legacy capacity rounding: floor backing_required={cap.backingRequiredUsdE8} -> rem_atoms={cap.verifiedCapacityRemainingAtoms} violates invariant"
       (cap.backingRequiredUsdE8 == 99_999_999 &&
        cap.verifiedCapacityRemainingUsdE8 == 1 &&
        cap.verifiedCapacityRemainingAtoms == 10_000_000_000 &&
@@ -60,19 +60,19 @@ def main : IO Unit := do
   match computeBackingCapacityCeilWithUnitScale A S F DEFAULT_UNIT_SCALE with
   | none => throw (IO.userError "computeBackingCapacityCeil failed")
   | some capFixed =>
-    assertCheck s!"Bug #1 fix (ceil): backing_required={capFixed.backingRequiredUsdE8} -> rem_atoms={capFixed.verifiedCapacityRemainingAtoms} preserves invariant"
+    assertCheck s!"navcoin_vault_safety_v1 capacity (ceil): backing_required={capFixed.backingRequiredUsdE8} -> rem_atoms={capFixed.verifiedCapacityRemainingAtoms} preserves invariant"
       (capFixed.backingRequiredUsdE8 == 100_000_000 &&
        capFixed.verifiedCapacityRemainingAtoms == 0 &&
        postMintBackingInvariantHolds A (S + capFixed.verifiedCapacityRemainingAtoms) F)
   match computeBackingCapacityExactAtoms A S F DEFAULT_UNIT_SCALE with
   | none => throw (IO.userError "computeBackingCapacityExactAtoms failed")
   | some exactCap =>
-    assertCheck s!"Bug #1 fix (exact): exact_rem_atoms={exactCap} is sound and maximal"
+    assertCheck s!"Exact capacity: exact_rem_atoms={exactCap} is sound and maximal"
       (exactCap == 1 &&
        postMintBackingInvariantHolds A (S + exactCap) F &&
        !postMintBackingInvariantHolds A (S + exactCap + 1) F)
 
-  -- 4. REAL BUG #2: Primary-market split-redemption ceil drain
+  -- 4. Primary-market split redemption: legacy ceil base value vs navcoin_vault_safety_v1 floor
   let navPerUnit := 1_000_001
   let denom := 1_000_000
   let sub100Cost := subscribeSettlementDue (baseValueCeil 100 navPerUnit denom) BPS
@@ -80,10 +80,10 @@ def main : IO Unit := do
   let redeem1Par := redeemSettlementOutput (baseValueCeil 1 navPerUnit denom) BPS
   assertCheck s!"Single-order roundtrip vault-favorable: redeem={redeem100Single} ≤ sub={sub100Cost}"
     (redeem100Single ≤ sub100Cost)
-  assertCheck s!"Bug #2 reproduced (par split redeem): 100x 1-atom redeems pay {100 * redeem1Par} > sub cost {sub100Cost}"
+  assertCheck s!"Legacy ceil (par split redeem): 100x 1-atom redeems pay {100 * redeem1Par} > sub cost {sub100Cost}"
     (sub100Cost == 101 && redeem1Par == 2 && 100 * redeem1Par == 200)
   let fixedRedeem100Split := 100 * redeemSettlementOutput (baseValueFloor 1 navPerUnit denom) BPS
-  assertCheck s!"Bug #2 fix (floor base_value): 100x 1-atom redeems pay {fixedRedeem100Split} ≤ sub cost {sub100Cost}"
+  assertCheck s!"navcoin_vault_safety_v1 floor base value: 100x 1-atom redeems pay {fixedRedeem100Split} ≤ sub cost {sub100Cost}"
     (fixedRedeem100Split == 100 && fixedRedeem100Split ≤ sub100Cost)
 
   -- 5. Full Multi-Venue Lifecycle Trace (initV2 -> reserve -> subscribe -> export -> consume -> return -> pause -> refund/redeem)
@@ -120,7 +120,7 @@ def main : IO Unit := do
     | Except.error _ => assertCheck "Paused route blocks privatePrimaryIssue" true
     | Except.ok _ => assertCheck "Paused route blocks privatePrimaryIssue" false
 
-  -- 6. REAL BUG #3: Paused B23 facility route accepts b23_facility_credit_minted_inventory
+  -- 6. B23 facility mint into a paused route: legacy rule vs navcoin_vault_safety_v1
   match initV2 10_000_000 5_000_000 10_000_000 10_000_000 0 "treasury" false true with
   | Except.error err => throw (IO.userError s!"B23 initV2 failed: {err}")
   | Except.ok sb0 =>
@@ -130,8 +130,21 @@ def main : IO Unit := do
       match step sbPaused (.b23FacilityCreditMintedInventory "alice" 1_000_000) with
       | Except.error err => throw (IO.userError s!"B23 credit failed: {err}")
       | Except.ok sbMinted =>
-        assertCheck s!"Bug #3 reproduced: paused B23 route minted supply {sbPaused.authorizedValidSupply} -> {sbMinted.authorizedValidSupply}"
+        assertCheck s!"Legacy rule: paused B23 route minted supply {sbPaused.authorizedValidSupply} -> {sbMinted.authorizedValidSupply}"
           (sbPaused.paused && !sbPaused.liveValueEnabled &&
            sbMinted.checkValidBool && sbMinted.authorizedValidSupply == 1_000_000)
+      match step sbPaused (.b23FacilityCreditMintedInventoryV1 "alice" 1_000_000) with
+      | Except.error err =>
+        assertCheck s!"navcoin_vault_safety_v1: paused B23 route refuses the mint ({err})"
+          (err == "pftl_uniswap_route_paused")
+      | Except.ok _ =>
+        assertCheck "navcoin_vault_safety_v1: paused B23 route refuses the mint" false
+    -- Not paused but live value disabled: refused from navcoin_vault_safety_v1 too.
+    match step sb0 (.b23FacilityCreditMintedInventoryV1 "alice" 1_000_000) with
+    | Except.error err =>
+      assertCheck s!"navcoin_vault_safety_v1: value-disabled B23 route refuses the mint ({err})"
+        (!sb0.paused && !sb0.liveValueEnabled && err == "pftl_uniswap_route_paused")
+    | Except.ok _ =>
+      assertCheck "navcoin_vault_safety_v1: value-disabled B23 route refuses the mint" false
 
   IO.println "=== ALL CHECKS PASSED ==="
