@@ -172,11 +172,12 @@ jobs:
     # Six validators in one process running the validator block loop
     # (crates/node/src/validator_loop_tests.rs). The tests are ignored in the
     # parallel run above: their timers assume a round with nothing beside it.
+    # Release build: in a debug build on this runner rounds took up to 147 s
+    # and one height never reached a quorum of votes.
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
       CARGO_TERM_COLOR: always
-      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
       CARGO_INCREMENTAL: "0"
     steps:
       - name: Record the job's start time
@@ -193,7 +194,7 @@ jobs:
         run: rustup toolchain install 1.95.0 --profile minimal
       - name: Validator block loop tests, alone on one thread
         run: |
-          cargo test --locked -p postfiat-node --bin postfiat-node \
+          cargo test --release --locked -p postfiat-node --bin postfiat-node \
             validator_loop::tests -- --include-ignored --test-threads=1 --nocapture
       - name: Warn when the job comes close to its time limit
         if: always()
