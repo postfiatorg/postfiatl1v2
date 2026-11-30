@@ -119,7 +119,7 @@
     "crates/types/src/market_nav_asset_types.rs": "c7ad8d745bce6a2ed67a10162f4675cbaf0543304ddea5cb2602892a24cf59fc",
     "crates/ethereum-contracts/src/ERC20BridgeVaultL1.sol": "0ccced8deed6a10d1ec631c7b78cfa14dcf5b5490cf50a9ca4bfcd1cdc6aa08a",
     "crates/execution/src/vault_bridge_profile_resolution.rs": "8ffdb016183c6afce588c08625b00071bab0c231506d1065787a963c9962ae16",
-    "crates/node/src/execution_actions.rs": "91f0df3bdd5380e24d97667f846f0541e1989d8bb80567e90b1a8dcaac24c4dd"
+    "crates/node/src/execution_actions.rs": "fc2ceb2e5368a3a7d627695f79b17b778b99710347034719ca38d7fbed8a7570"
   },
   "systems": [
     {
@@ -1659,6 +1659,14 @@
     "sources": {
       "crates/execution/src/nav_vault_asset_execution.rs": "Re-pinned. Changed: the settlement conversion takes a rounding direction; redemption, NAV redeem settlement and market-ops finalize choose it by the activation height. The pfUSDC ingress markers and code are unchanged.",
       "crates/node/src/execution_actions.rs": "Re-pinned. Changed: the activation height is read from governance into the execution compatibility and passed to private-primary redemption. No statement source rule changes."
+    }
+  },
+  "fastpay_committee_rules_source_refresh": {
+    "date": "2026-11-30",
+    "branch": "scale/fastpay-committee-any-size",
+    "scope": "Re-pin of execution_actions.rs for the FastPay committee rules v1 gate (PR #365). No proof statement, route policy or ELF changed.",
+    "sources": {
+      "crates/node/src/execution_actions.rs": "Re-pinned. Adds the fastpay_committee_rules_v1_activation_height kind to the scheduled-after-amendment check and the current-value read, passes the gate into the execution compatibility builders and into the FastPay committee rotation. The ingress route policy selection is unchanged."
     }
   }
 }
