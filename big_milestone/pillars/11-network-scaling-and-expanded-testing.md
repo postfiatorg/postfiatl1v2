@@ -19,7 +19,7 @@ The founder made these. They are settled; the to-do items below are the work to 
 
 | # | Question | Decision |
 | --- | --- | --- |
-| 1 | When may a proposer start the next block? | Once enough validators have the last one (5 of 6). It keeps sending to the rest in the background. |
+| 1 | When may a proposer start the next block? | Once a quorum has the last one. A quorum is two thirds plus one: 5 of 6, 11 of 16. It keeps sending to the rest in the background. |
 | 2 | Who drives the chain? | The validators. Each runs its own block loop and its own timer to skip a dead proposer. The wallet proxy only forwards transactions. |
 | 3 | When are blocks made? | Whenever transactions are waiting, many per block. When idle, an empty heartbeat block every 5 minutes. |
 | 4 | How are late votes counted? | On chain. The next block carries the signed votes that arrived after the last certificate closed. |
@@ -33,14 +33,31 @@ The founder made these. They are settled; the to-do items below are the work to 
 
 Items marked **(mine)** are my suggestions, not something the founder or Domagoj asked for.
 
+## Order of work
+
+This order is **(mine)**. Each step lists what it waits on. No owner is assigned to any step yet; that is the one thing still open. Steps carry no dates by standing rule.
+
+| Step | Work | Sections | Waits on |
+| --- | --- | --- | --- |
+| STEP 1 | Close what is exposed today: the private security item, the fast payment key rotation, a stall alarm, a signed release from `main`, free disk on the validators. | 1 (alarm), 5, 6, 7.9 | Nothing. |
+| STEP 2 | Make the chain run itself: decisions 1, 2 and 3, the block clock, late votes on chain, and catch-up for a returning validator. One build. | 1, 2, 7.1, 7.2, 7.3, 7.7, 7.8 | Nothing. Starts alongside STEP 1. |
+| STEP 3 | Prove it on separate machines at 6, then 16. Explain the nine seconds. Run the switch-off tests. | 3, 4, 7.4, 7.5 | STEP 2. |
+| STEP 4 | Open the door: encrypted validator link with public addresses, the separate signer, adding and removing a validator live, the rehearsal as a stranger. | 5, 6, 7.6, 7.10, 7.11 | STEP 2 for the link; STEP 3 for the rehearsal. |
+| STEP 5 | Start the new chain with six. Seat outside voters. | 6 | Every box in section 6. |
+
+Following without voting (section 5) waits only on the signed release in STEP 1.
+
 ## 1. The chain must survive one validator going down — urgent
 
-- [ ] Build decision 1: a proposer starts the next block once 5 of 6 have the last one, and keeps sending to the rest in the background. Today it waits for all of them ([`transport_runtime.rs:3661`](https://github.com/postfiatorg/postfiatl1v2/blob/cade001b2/crates/node/src/transport_runtime.rs#L3661)).
+- [ ] Build decision 1: a proposer starts the next block once a quorum has the last one (5 of 6, 11 of 16), and keeps sending to the rest in the background. Today it waits for all of them ([`transport_runtime.rs:3661`](https://github.com/postfiatorg/postfiatl1v2/blob/cade001b2/crates/node/src/transport_runtime.rs#L3661)).
 - [ ] Have that change read independently. It is on the consensus path.
 - [ ] Build decision 2: each validator runs its own block loop and skips a dead proposer on its own timer. Today the wallet proxy does both.
+- [ ] Build decision 3 in the same loop: a block whenever transactions are waiting, many per block, and an empty heartbeat block every 5 minutes when idle.
+- [ ] A validator that was down pulls the blocks it missed when it returns. Without this, decision 1 only delays the stall: each proposer's list of blocks owed to the absent validator is capped at 1,024 jobs and errors past that (see 7.7).
 - [ ] Reduce the wallet proxy to forwarding transactions. Its proposer logic goes away ([`rpc-routing.js:804`](https://github.com/postfiatorg/postfiatl1v2/blob/cade001b2/wallet-proxy/rpc-routing.js#L804) and [`:911`](https://github.com/postfiatorg/postfiatl1v2/blob/cade001b2/wallet-proxy/rpc-routing.js#L911)).
-- [ ] An alarm when the chain makes no block for a set time. Nothing reports a stall today.
+- [ ] A stall alarm. Pass means: with the heartbeat running, the alarm fires when no block has been made for 10 minutes (two missed heartbeats), shown by stopping the block loop on a test network. The 10 minutes is **(mine)**. Nothing reports a stall today.
 - [ ] Rerun Domagoj's test from #357. Pass means: one validator off, the chain keeps making blocks, in 10 of 10 runs.
+- [ ] Long-absence test. Pass means: one validator off for more than 2,000 blocks, the chain never stops, and the validator is back in step within one heartbeat of returning.
 
 ## 2. Uptime must be measured fairly
 
@@ -85,6 +102,8 @@ These are the tests the chain has not had. Each one runs on a test network with 
 - [ ] Cut one validator off from half the others. The chain stays in one piece.
 - [ ] Run for several days under steady load with no restart. No stall, no growth that fills the disk or memory.
 - [ ] Switch off one observer, then two. One off: result accepted. Two off: no result, and nobody loses access.
+- [ ] Leave one validator off for more than 2,000 blocks, then bring it back. It catches up by itself (section 1).
+- [ ] Break one delivery between two validators on purpose. The proposer recovers with no hand repair (7.8).
 - [ ] Replay the chain from its first block on every release (built in [#354](https://github.com/postfiatorg/postfiatl1v2/pull/354); confirm it runs on the next release).
 
 ## 5. An outsider can follow the chain
@@ -109,14 +128,14 @@ The test for every item: would an outside operator hit this, or could an outside
 - [ ] **The guide works from an empty machine.** We have followed it ourselves, start to finish, on machines we do not otherwise control. Sections 5 and 7.11.
 - [ ] **We have told them what machine to buy, and it holds up.** Processor, memory, and disk that does not fill. Sections 7.4 and 7.5.
 - [ ] **Their signing key is not a plain file on an internet-facing machine,** or we have said plainly that it is. Section 7.10.
-- [ ] **One operator going down does not stop fast payments.** Section 7.9.
+- [ ] **One operator going down does not stop fast payments.** Section 7.9, both items.
 - [ ] **A validator can be added and removed while the chain runs.** Section 7.6.
 - [ ] **We find out about a stall before they do.** The alarm in section 1.
 - [ ] **One security item is closed.** It is tracked privately, not in this repository.
 
 **The rehearsal.** Before any stranger: we run the extra validators ourselves, on rented machines at other hosting companies, with no private access to them, using only the public guide. Then we break them on purpose with the tests in section 4. This is **(mine)**.
 
-**Can wait.** Many transactions per block (7.2) and the block clock (7.3) do not embarrass us in front of an operator on day one. They do limit how pay rules can be checked, so they cannot wait long.
+**Not a separate wait.** The heartbeat block (decision 3) and the block clock (7.3) are needed for the uptime rule to be checked at all, so they are built with section 1, before any outsider votes. Many transactions per block comes in the same build.
 
 ## 7. Structural issues found by reading the code
 
@@ -135,13 +154,15 @@ I read the code on `main` at `cade001b2` and looked at the six live validators, 
 
 **7.1 The wallet proxy runs the chain.** No validator starts a block on its own. The wallet proxy picks the proposer, hands it the transaction, and, when a proposer is dead, collects the "skip" votes and carries them to the next one ([`finality_view_recovery.rs:1`](https://github.com/postfiatorg/postfiatl1v2/blob/cade001b2/crates/node/src/finality_view_recovery.rs#L1), [`rpc-routing.js:958`](https://github.com/postfiatorg/postfiatl1v2/blob/cade001b2/wallet-proxy/rpc-routing.js#L958)). It needs private access to every validator to do this, and its validator list is a fixed setting. With outside validators, either each one gives our proxy that access or the chain cannot use their turn.
 
-- [ ] Decision 2 settles this. The work is in section 1.
+Decision 2 settles this. The work items are in section 1.
 
 **7.2 One transaction per block, and no blocks without a transaction.** The wallet path builds a block around a single transaction ([`rpc_cli.rs:3409`](https://github.com/postfiatorg/postfiatl1v2/blob/cade001b2/crates/node/src/rpc_cli.rs#L3409), `max_transactions: 1`). The live validators run no service that makes blocks on a timer. The chain has made 2,059 blocks since July. So the chain's speed is one transaction per block round, each transaction costs a full block of signatures, and on a quiet day there is nothing to measure uptime on.
 
-- [ ] Build decision 3: a block whenever transactions are waiting, many per block, and an empty heartbeat block every 5 minutes when idle.
+Decision 3 settles this. The work item is in section 1.
 
-**7.3 A block has no clock.** The block header carries no time ([`core_chain.rs:697`](https://github.com/postfiatorg/postfiatl1v2/blob/cade001b2/crates/types/src/core_chain.rs#L697)). With blocks made only on demand, counting blocks is not a measure of time. This is already on your list; it also blocks the 25-day and 14-day uptime rules from being checked on chain.
+**7.3 A block has no clock.** The block header carries no time ([`core_chain.rs:697`](https://github.com/postfiatorg/postfiatl1v2/blob/cade001b2/crates/types/src/core_chain.rs#L697)). With blocks made only on demand, counting blocks is not a measure of time. The founder's side already holds this item ("the clock in every block" in the [30 November brief](../HANDOFF-2026-11-30.md)). It also blocks the 25-day and 14-day uptime rules from being checked on chain.
+
+- [ ] Every block carries a time, and validators refuse a block whose time is out of bounds. Built with section 1.
 
 **7.4 The live chain is far slower than the lab numbers.** The last 40 block rounds started on validator-0 took a median of 9.3 seconds, from 6.7 to 21.1. The one-machine figure for six validators is 0.44. The live validators have 2 processors and 4 GB of memory; the test machine had 16 processors. At 25 validators the proposer alone used 2.6 processor-seconds per block on that test machine.
 
@@ -149,26 +170,26 @@ I read the code on `main` at `cade001b2` and looked at the six live validators, 
 - [ ] Put the provisional minimum in the guide: 4 processors, 8 GB, 200 GB (decision 8). Confirm it once the timing is explained.
 - [ ] Move our own six validators to that size.
 
-**7.5 Storage grows by about half a megabyte per block.** The state store on validator-0 is 1,043 MB at block 2,059. Most of a block is signatures. Validator-0's disk is 85% full with 11 GB free. At one block every three seconds that rate would be about 14 GB a day; this is a rough straight-line figure. Trimming old history exists only as a debug command.
+**7.5 Storage grows by about half a megabyte per block.** The state store on validator-0 is 1,043 MB at block 2,059. Most of a block is signatures. Validator-0's disk is 85% full with 11 GB free. Under decision 3 an idle day is 288 heartbeat blocks, about 150 MB. A busy chain is the risk: at one block every three seconds the same rate would be about 14 GB a day, which fills a 200 GB disk in two weeks. Both are rough straight-line figures. Trimming old history exists only as a debug command.
 
-- [ ] Measure growth per block under load, and decide what a validator may delete.
+- [ ] Measure growth per block under load. Pass means: a number for megabytes per block at 16 validators, and a 200 GB disk that lasts at least a year at the expected load, with trimming if needed.
 
 **7.6 Validators can only reach each other over our private network.** The validator link is plain TCP with signed messages and no encryption of its own. Today it runs inside a private WireGuard network that we operate. The list of peers is a file shipped with each release, so adding a validator means a new file on every machine and a restart.
 
-- [ ] Build decision 9: the validator link gets its own encryption, and each validator has a public address. Harden the open port.
+- [ ] Build decision 9: the validator link gets its own encryption, and each validator has a public address. Pass means: two validators with no private network between them finish a block, and a machine that is not in the validator set cannot make a validator do work on that port.
 - [ ] Add and remove a validator on a running test network without stopping it.
 
 **7.7 A validator that was down has no way to fetch what it missed.** Each proposer pushes its blocks to each peer and keeps a list of what it still owes. That list is capped at 1,024 jobs ([`transport_cli.rs:36`](https://github.com/postfiatorg/postfiatl1v2/blob/cade001b2/crates/node/src/transport_cli.rs#L36)); past the cap the proposer errors. Once section 1 is fixed and the chain keeps going with one validator down, this list grows for as long as that validator is away. This is my reading; nobody has tested a long absence.
 
-- [ ] The fix in section 1 includes a way for a returning validator to pull missed blocks.
+The work item and its test are in section 1.
 
 **7.8 One failed delivery can remove a proposer for good.** On 11 November a single lost acknowledgement took validator-2 out of block production. It was repaired by hand with the scripts in [`ops/devnet-2`](https://github.com/postfiatorg/postfiatl1v2/blob/cade001b2/ops/devnet-2/README.md). The code now treats that case as success; I did not test that. A delivery job that has been set aside as bad still counts as owed, so the proposer stays blocked until someone repairs it.
 
-- [ ] Test: break one delivery on purpose. The proposer recovers with no hand repair.
+- [ ] A delivery job that is set aside as bad stops counting as owed once a quorum has the block. The test is in section 4.
 
 **7.9 Fast payments have no spare validator today.** The fast payment signing set is validators 0 to 4, because validator-5's new key was never added. Five signatures are needed. So any one of those five going down stops fast payments. The tool that prepares a new signing set accepts only "5 of 6" ([`fastpay_committee_prepare.rs:7`](https://github.com/postfiatorg/postfiatl1v2/blob/cade001b2/crates/node/src/fastpay_committee_prepare.rs#L7)), and the signing set is a separate list from the validator set: changing a validator's key does not carry over.
 
-- [ ] Run the key rotation for validator-5 (already in section 6).
+- [ ] Run the fast payment committee rotation that adds validator-5's new key (open since 28 November). Pass means: fast payments still complete with any one validator switched off.
 - [ ] The signing set follows the validator set at any size, without a separate step.
 
 **7.10 The validators run with two "unsafe devnet" switches on.** One says the validator's signing key is a plain file. The code's own message is "production remote-signer/HSM custody is not implemented"; a separate signer process exists as an option and is not in use. The other is `--unsafe-devnet-json-storage`. The live store is the newer database, and I did not work out what that switch still changes there.
