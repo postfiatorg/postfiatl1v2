@@ -6189,4 +6189,503 @@ mod transport_batch_payload_tests {
             "{error}"
         );
     }
+
+    // ---- Encrypted validator link (docs/specs/validator-link-encryption-v1.md) ----
+
+    /// A copy of the fleet topology with `link_encryption` set, and optionally
+    /// one peer's port pointed elsewhere (at a capturing proxy). The stored
+    /// topology id does not change.
+    fn link_topology(
+        fleet: &ConsensusV2TransportFleet,
+        name: &str,
+        mode: &str,
+        port_override: Option<(&str, u16)>,
+    ) -> PathBuf {
+        let mut topology: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&fleet.topology_file).expect("read topology"))
+                .expect("parse topology");
+        topology["link_encryption"] = serde_json::json!(mode);
+        if let Some((node_id, port)) = port_override {
+            for peer in topology["peers"].as_array_mut().expect("peers") {
+                if peer["node_id"] == node_id {
+                    peer["p2p_port"] = serde_json::json!(port);
+                }
+            }
+        }
+        let path = fleet.root.join(format!("topology-{name}.json"));
+        std::fs::write(&path, serde_json::to_vec_pretty(&topology).expect("serialize"))
+            .expect("write topology");
+        path
+    }
+
+    fn link_peer_port(fleet: &ConsensusV2TransportFleet, node_id: &str) -> u16 {
+        read_topology_file(&fleet.topology_file)
+            .expect("topology")
+            .peer(node_id)
+            .expect("peer")
+            .p2p_port
+    }
+
+    fn serve_validator_with_topology(
+        fleet: &ConsensusV2TransportFleet,
+        index: usize,
+        topology_file: PathBuf,
+        connections: usize,
+        label: &str,
+    ) -> std::thread::JoinHandle<Result<TransportValidatorServeReport, String>> {
+        let data_dir = fleet.data_dirs[index].clone();
+        let vote_dir = data_dir.join(format!("{label}-transport-votes"));
+        let key_file = data_dir.join(VALIDATOR_KEYS_FILE);
+        let listener = fleet.listeners[index]
+            .try_clone()
+            .expect("clone reserved listener");
+        std::thread::spawn(move || {
+            let shutdown_requested = std::sync::atomic::AtomicBool::new(false);
+            crate::transport_runtime::transport_validator_serve_inner(
+                data_dir,
+                topology_file,
+                key_file,
+                vote_dir,
+                Some("127.0.0.1".to_string()),
+                connections,
+                15_000,
+                None,
+                true,
+                Some(TransportShieldedVerifierPrewarmReport {
+                    schema: "postfiat-transport-shielded-verifier-prewarm-v1".to_string(),
+                    requested: true,
+                    total_ms: 0.0,
+                    asset_orchard_swap_verifier_warm: true,
+                    asset_orchard_swap_verifier_ms: Some(0.0),
+                    asset_orchard_private_egress_verifier_warm: true,
+                    asset_orchard_private_egress_verifier_ms: Some(0.0),
+                    asset_orchard_private_egress_verifier_breakdown: None,
+                }),
+                Some(listener),
+                &shutdown_requested,
+            )
+        })
+    }
+
+    /// Height 1, view 0 proposer of a two-validator fleet and the other one.
+    fn link_fleet_roles(fleet: &ConsensusV2TransportFleet) -> (usize, usize) {
+        let proposer =
+            postfiat_ordering_fast::leader_for_view(&fleet.validators.validator_ids(), 1, 0)
+                .expect("proposer");
+        let proposer_index = fleet
+            .validators
+            .validator_ids()
+            .iter()
+            .position(|validator| validator == &proposer)
+            .expect("proposer index");
+        (proposer_index, 1 - proposer_index)
+    }
+
+    fn link_peer_health(proposer_dir: &Path, topology_file: &Path) -> Result<(usize, usize), String> {
+        let topology = read_topology_file(&topology_file.to_path_buf())?;
+        let local_status = status(NodeOptions {
+            data_dir: proposer_dir.to_path_buf(),
+        })
+        .map_err(|error| error.to_string())?;
+        let result = transport_authenticated_peer_health(proposer_dir, &topology, &local_status, 60_000);
+        clear_transport_vote_stream_pool_for_test(topology_file).expect("close pooled streams");
+        result
+    }
+
+    const LINK_TEST_RECIPIENT: &str = "pfeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
+    /// Peer health, then one certified height-1 round, from the proposer's
+    /// view of `topology_file`.
+    fn run_link_round(
+        fleet: &ConsensusV2TransportFleet,
+        proposer_index: usize,
+        topology_file: &Path,
+        label: &str,
+    ) -> TransportPeerCertifiedBatchRoundReport {
+        let proposer_dir = fleet.data_dirs[proposer_index].clone();
+        let batch = fleet.root.join(format!("{label}.batch.json"));
+        create_transfer_batch(BatchTransferOptions {
+            data_dir: proposer_dir.clone(),
+            key_file: Some(fleet.data_dirs[0].join("faucet_key.json")),
+            to: LINK_TEST_RECIPIENT.to_string(),
+            amount: 1_000_000,
+            batch_file: batch.clone(),
+        })
+        .expect("transfer batch");
+        let topology = read_topology_file(&topology_file.to_path_buf()).expect("topology");
+        let local_status = status(NodeOptions {
+            data_dir: proposer_dir.clone(),
+        })
+        .expect("proposer status");
+        let (authenticated, required) =
+            transport_authenticated_peer_health(&proposer_dir, &topology, &local_status, 60_000)
+                .expect("authenticated peer health over the link");
+        assert_eq!((authenticated, required), (1, 1));
+        let report =
+            transport_peer_certified_batch_round(TransportPeerCertifiedBatchRoundOptions {
+                data_dir: proposer_dir.clone(),
+                topology_file: topology_file.to_path_buf(),
+                batch_kind: Some("transparent".to_string()),
+                batch_file: batch,
+                key_file: proposer_dir.join(VALIDATOR_KEYS_FILE),
+                proposal_key_file: Some(proposer_dir.join(VALIDATOR_KEYS_FILE)),
+                require_local_proposer: true,
+                require_signed_proposal: true,
+                allow_peer_failures: false,
+                quorum_early_full_propagation: false,
+                artifact_dir: fleet.root.join(format!("{label}-artifacts")),
+                block_height: Some(1),
+                view: Some(0),
+                timeout_certificate_file: None,
+                timeout_ms: 15_000,
+                send_retries: 2,
+                retry_backoff_ms: 50,
+                vote_phase_deadline_ms: PEER_VOTE_PHASE_DEADLINE_MS,
+                local_apply_before_certified_send: false,
+                defer_certified_sends: false,
+                commit_processed_dir: None,
+                required_parent: None,
+            })
+            .expect("certified round over the link");
+        clear_transport_vote_stream_pool_for_test(topology_file).expect("close pooled streams");
+        report
+    }
+
+    fn assert_link_round_certified(
+        fleet: &ConsensusV2TransportFleet,
+        report: &TransportPeerCertifiedBatchRoundReport,
+    ) {
+        assert!(
+            report.round_ok,
+            "votes={} vote_failures={:?} send_failures={:?}",
+            report.certification.vote_count,
+            report.vote_request_failures,
+            report.send_failures
+        );
+        assert_eq!(report.certification.vote_count, 2);
+        assert!(report.send_failures.is_empty(), "{:?}", report.send_failures);
+        let statuses = fleet
+            .data_dirs
+            .iter()
+            .map(|data_dir| {
+                status(NodeOptions {
+                    data_dir: data_dir.clone(),
+                })
+            })
+            .collect::<io::Result<Vec<_>>>()
+            .expect("fleet statuses");
+        assert!(statuses.iter().all(|status| status.block_height == 1));
+        assert_eq!(statuses[0].block_tip_hash, statuses[1].block_tip_hash);
+        assert_eq!(statuses[0].state_root, statuses[1].state_root);
+    }
+
+    /// Forwards 127.0.0.1:<returned port> to `target` and keeps every byte
+    /// that passes in either direction.
+    fn spawn_capturing_proxy(
+        target: u16,
+    ) -> (u16, Arc<Mutex<Vec<u8>>>, Arc<std::sync::atomic::AtomicBool>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind proxy");
+        listener.set_nonblocking(true).expect("nonblocking proxy");
+        let port = listener.local_addr().expect("proxy address").port();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (captured_for_thread, stop_for_thread) = (Arc::clone(&captured), Arc::clone(&stop));
+        std::thread::spawn(move || {
+            while !stop_for_thread.load(Ordering::Acquire) {
+                let Ok((client, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                client.set_nonblocking(false).expect("blocking client");
+                let server = TcpStream::connect(("127.0.0.1", target)).expect("proxy dial");
+                for (mut from, mut to) in [
+                    (client.try_clone().unwrap(), server.try_clone().unwrap()),
+                    (server, client),
+                ] {
+                    let captured = Arc::clone(&captured_for_thread);
+                    std::thread::spawn(move || {
+                        let mut buffer = [0u8; 16 * 1024];
+                        while let Ok(read) = from.read(&mut buffer) {
+                            if read == 0 || to.write_all(&buffer[..read]).is_err() {
+                                break;
+                            }
+                            captured.lock().unwrap().extend_from_slice(&buffer[..read]);
+                        }
+                        let _ = to.shutdown(std::net::Shutdown::Write);
+                    });
+                }
+            }
+        });
+        (port, captured, stop)
+    }
+
+    #[test]
+    fn two_validators_certify_a_block_over_the_encrypted_link() {
+        let _guard = CONSENSUS_V2_TRANSPORT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        prewarm_shielded_verifier_cache("link round test").expect("prewarm");
+        let fleet = consensus_v2_transport_fleet("link-round", 2, None);
+        let (proposer_index, peer_index) = link_fleet_roles(&fleet);
+        let peer_id = format!("validator-{peer_index}");
+        let (proxy_port, captured, stop_proxy) =
+            spawn_capturing_proxy(link_peer_port(&fleet, &peer_id));
+        let server_topology = link_topology(&fleet, "server", "required", None);
+        let client_topology =
+            link_topology(&fleet, "client", "required", Some((&peer_id, proxy_port)));
+        let server = serve_validator_with_topology(&fleet, peer_index, server_topology, 2, "link");
+
+        let report = run_link_round(&fleet, proposer_index, &client_topology, "link-round");
+        let service = join_validator_service(server);
+        stop_proxy.store(true, Ordering::Release);
+
+        assert_link_round_certified(&fleet, &report);
+        assert!(service.rejected.is_empty(), "{:?}", service.rejected);
+        assert_eq!(service.connection_count, 2);
+        assert_eq!(service.accepted_health_count, 1);
+        assert_eq!(service.accepted_batch_count, 1);
+        let link = service.link.expect("link listener stats");
+        assert_eq!(link.mode, "required");
+        assert_eq!(link.link_sessions, 2);
+        assert_eq!(link.plaintext_sessions, 0);
+        assert_eq!(link.refused_at_handshake, 0);
+        // Everything the two validators said went through the proxy, and
+        // none of it is readable: no JSON schema names, no recipient.
+        let wire = captured.lock().unwrap().clone();
+        assert!(wire.len() > 20_000, "captured only {} bytes", wire.len());
+        assert!(wire.starts_with(postfiat_network::link::LINK_MAGIC));
+        for plaintext in [
+            b"postfiat-transport".as_slice(),
+            b"\"schema\"".as_slice(),
+            LINK_TEST_RECIPIENT.as_bytes(),
+        ] {
+            assert!(
+                !wire.windows(plaintext.len()).any(|window| window == plaintext),
+                "plaintext `{}` on the wire",
+                String::from_utf8_lossy(plaintext)
+            );
+        }
+        eprintln!(
+            "link round: certified height 1 with {} votes; {} bytes captured on the wire, no plaintext; listener stats {:?}",
+            report.certification.vote_count,
+            wire.len(),
+            link
+        );
+        std::fs::remove_dir_all(&fleet.root).expect("cleanup link fleet");
+    }
+
+    struct StrangerSigner(postfiat_crypto_provider::MlDsa65KeyPair);
+
+    impl postfiat_network::link::LinkSigner for StrangerSigner {
+        fn sign_link(&self, message: &[u8]) -> Result<Vec<u8>, String> {
+            postfiat_crypto_provider::ml_dsa_65_sign_with_context(
+                &self.0.private_key,
+                message,
+                postfiat_network::link::LINK_SIGNATURE_CONTEXT,
+            )
+            .map_err(|error| error.to_string())
+        }
+    }
+
+    /// One flooding connection from 127.0.0.66, a loopback address that is
+    /// not in the topology, so it is a stranger to the listener.
+    #[cfg(target_os = "linux")]
+    fn stranger_connect(target: u16) -> io::Result<TcpStream> {
+        let socket =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)?;
+        socket.bind(&std::net::SocketAddr::from(([127, 0, 0, 66], 0)).into())?;
+        socket.connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], target)).into(),
+            Duration::from_secs(2),
+        )?;
+        Ok(socket.into())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_flood_of_unauthenticated_connections_does_not_stop_a_link_round() {
+        use postfiat_network::link::{self as pflink, LinkConfig, LinkDomain, LinkSessionLimits};
+        let _guard = CONSENSUS_V2_TRANSPORT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        prewarm_shielded_verifier_cache("link flood test").expect("prewarm");
+        let fleet = consensus_v2_transport_fleet("link-flood", 2, None);
+        let (proposer_index, peer_index) = link_fleet_roles(&fleet);
+        let proposer_id = format!("validator-{proposer_index}");
+        let peer_id = format!("validator-{peer_index}");
+        let peer_port = link_peer_port(&fleet, &peer_id);
+        let topology_file = link_topology(&fleet, "required", "required", None);
+        let topology = read_topology_file(&topology_file).expect("topology");
+        let server = serve_validator_with_topology(&fleet, peer_index, topology_file.clone(), 2, "flood");
+
+        let peer_key = fleet
+            .key_file
+            .validators
+            .iter()
+            .find(|record| record.node_id == peer_id)
+            .map(|record| hex_to_bytes(&record.public_key_hex).expect("peer key"))
+            .expect("peer key record");
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let started = Instant::now();
+        let flooders = (0..4)
+            .map(|worker| {
+                let stop = Arc::clone(&stop);
+                let (proposer_id, peer_id, peer_key) =
+                    (proposer_id.clone(), peer_id.clone(), peer_key.clone());
+                let domain = LinkDomain {
+                    chain_id: topology.chain_id.clone(),
+                    genesis_hash: topology.genesis_hash.clone(),
+                    protocol_version: topology.protocol_version,
+                };
+                std::thread::spawn(move || {
+                    // A stranger claiming to be the proposer, with its own key.
+                    let signer = StrangerSigner(postfiat_crypto_provider::ml_dsa_65_keygen_from_seed(
+                        &[0x66; 32],
+                    ));
+                    let peer_keys = BTreeMap::from([(peer_id.clone(), peer_key)]);
+                    let mut held = Vec::new();
+                    let mut attempts = 0u64;
+                    while !stop.load(Ordering::Acquire) {
+                        attempts += 1;
+                        let Ok(mut stream) = stranger_connect(peer_port) else {
+                            continue;
+                        };
+                        match (attempts + worker) % 4 {
+                            // Connect and say nothing.
+                            0 if held.len() < 64 => held.push(stream),
+                            // Garbage.
+                            1 => {
+                                let _ = stream.write_all(&[0xA5; 4096]);
+                            }
+                            // A link header announcing a huge body.
+                            2 => {
+                                let mut header = pflink::LINK_MAGIC.to_vec();
+                                header.extend_from_slice(&[1, 1, 0xff, 0xff, 0xff, 0xff]);
+                                let _ = stream.write_all(&header);
+                            }
+                            // A complete, well-formed hello signed with the wrong key.
+                            _ => {
+                                let config = LinkConfig {
+                                    domain: &domain,
+                                    local_node_id: &proposer_id,
+                                    signer: &signer,
+                                    peer_keys: &peer_keys,
+                                    limits: LinkSessionLimits::default(),
+                                    handshake_timeout: Duration::from_secs(2),
+                                    max_clock_skew: pflink::DEFAULT_MAX_CLOCK_SKEW,
+                                };
+                                assert!(pflink::initiate(stream, &config, &peer_id).is_err());
+                            }
+                        }
+                    }
+                    attempts
+                })
+            })
+            .collect::<Vec<_>>();
+        std::thread::sleep(Duration::from_millis(300));
+
+        let report = run_link_round(&fleet, proposer_index, &topology_file, "link-flood");
+        let round_secs = started.elapsed().as_secs_f64();
+        stop.store(true, Ordering::Release);
+        let attempts: u64 = flooders
+            .into_iter()
+            .map(|flooder| flooder.join().expect("flooder"))
+            .sum();
+        let service = join_validator_service(server);
+
+        assert_link_round_certified(&fleet, &report);
+        assert!(service.rejected.is_empty(), "{:?}", service.rejected);
+        assert_eq!(service.connection_count, 2);
+        let link = service.link.expect("link listener stats");
+        assert_eq!(link.link_sessions, 2);
+        assert!(attempts > 100, "flood made only {attempts} connections");
+        assert!(
+            link.refused_at_admission + link.refused_at_handshake > 100,
+            "{link:?}"
+        );
+        // Two honest handshakes, plus the stranger source's failure budget
+        // (a burst of 8, earning back one per second).
+        let budget = 2 + 8 + round_secs.ceil() as u64 + 1;
+        assert!(
+            link.signature_checks <= budget,
+            "{} signature checks, budget {budget}",
+            link.signature_checks
+        );
+        eprintln!(
+            "link flood: {attempts} stranger connections over {round_secs:.1}s; round certified with {} votes; listener stats {link:?}",
+            report.certification.vote_count
+        );
+        std::fs::remove_dir_all(&fleet.root).expect("cleanup link flood fleet");
+    }
+
+    #[test]
+    fn mixed_mode_accepts_both_and_a_mixed_dialer_falls_back_to_a_plaintext_listener() {
+        let _guard = CONSENSUS_V2_TRANSPORT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        prewarm_shielded_verifier_cache("link mixed test").expect("prewarm");
+        let fleet = consensus_v2_transport_fleet("link-mixed", 2, None);
+        let (proposer_index, peer_index) = link_fleet_roles(&fleet);
+        let proposer_dir = fleet.data_dirs[proposer_index].clone();
+        let topology = |mode: &str| link_topology(&fleet, mode, mode, None);
+
+        // A mixed listener: one plaintext dialer and two link dialers, then a
+        // full round from a mixed dialer.
+        let server = serve_validator_with_topology(&fleet, peer_index, topology("mixed"), 5, "mixed");
+        for mode in ["off", "mixed", "required"] {
+            assert_eq!(
+                link_peer_health(&proposer_dir, &topology(mode)).expect(mode),
+                (1, 1),
+                "{mode} dialer to a mixed listener"
+            );
+        }
+        let report = run_link_round(&fleet, proposer_index, &topology("mixed"), "link-mixed");
+        assert_link_round_certified(&fleet, &report);
+        let service = join_validator_service(server);
+        assert!(service.rejected.is_empty(), "{:?}", service.rejected);
+        let link = service.link.expect("link listener stats");
+        assert_eq!(link.mode, "mixed");
+        assert_eq!(link.plaintext_sessions, 1);
+        assert_eq!(link.link_sessions, 4);
+
+        // A listener with the link off (as every earlier release): a mixed
+        // dialer is answered in plaintext and falls back.
+        let server = serve_validator_with_topology(&fleet, peer_index, topology("off"), 2, "off");
+        assert_eq!(link_peer_health(&proposer_dir, &topology("mixed")).expect("fallback"), (1, 1));
+        let service = join_validator_service(server);
+        assert!(service.link.is_none());
+        assert_eq!(service.accepted_health_count, 1);
+        assert_eq!(service.rejected.len(), 1, "the link hello, answered in plaintext");
+
+        // A required listener refuses a plaintext dialer and serves a link one.
+        let server =
+            serve_validator_with_topology(&fleet, peer_index, topology("required"), 1, "required");
+        let refused = link_peer_health(&proposer_dir, &topology("off"));
+        assert!(
+            refused.as_ref().map_or(true, |counts| counts.0 == 0),
+            "plaintext dialer to a required listener: {refused:?}"
+        );
+        assert_eq!(link_peer_health(&proposer_dir, &topology("required")).expect("link"), (1, 1));
+        let service = join_validator_service(server);
+        let link = service.link.expect("link listener stats");
+        assert_eq!((link.link_sessions, link.plaintext_sessions), (1, 0));
+        assert_eq!(link.refused_at_handshake, 1);
+        std::fs::remove_dir_all(&fleet.root).expect("cleanup link mixed fleet");
+    }
+
+    #[test]
+    fn only_a_required_link_may_bind_a_public_or_wildcard_address() {
+        use postfiat_network::link::LinkMode;
+        for host in ["0.0.0.0", "203.0.113.5", "::"] {
+            assert!(validate_transport_bind_host_for_link(host, LinkMode::Required).is_ok());
+            for mode in [LinkMode::Off, LinkMode::Mixed] {
+                let error = validate_transport_bind_host_for_link(host, mode).unwrap_err();
+                assert!(error.contains("link encryption `required`"), "{error}");
+            }
+        }
+        for mode in [LinkMode::Off, LinkMode::Mixed, LinkMode::Required] {
+            assert!(validate_transport_bind_host_for_link("10.77.0.3", mode).is_ok());
+            assert!(validate_transport_bind_host_for_link("127.0.0.1", mode).is_ok());
+        }
+    }
 }

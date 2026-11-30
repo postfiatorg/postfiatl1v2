@@ -631,8 +631,9 @@ pub(super) fn write_transport_hello(
     write_json_line(stream, hello)
 }
 
-pub(super) fn write_json_line<T: serde::Serialize>(
-    stream: &mut TcpStream,
+/// Writes one JSON line and flushes it (a link session sends on flush).
+pub(super) fn write_json_line<W: Write + ?Sized, T: serde::Serialize>(
+    stream: &mut W,
     value: &T,
 ) -> Result<(), String> {
     let json = serde_json::to_string(value)
@@ -645,6 +646,7 @@ pub(super) fn write_json_line<T: serde::Serialize>(
     stream
         .write_all(json.as_bytes())
         .and_then(|_| stream.write_all(b"\n"))
+        .and_then(|_| stream.flush())
         .map_err(|error| format!("transport write failed: {error}"))
 }
 
