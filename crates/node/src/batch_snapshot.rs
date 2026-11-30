@@ -2508,9 +2508,14 @@ fn deployment_transport_unit(
         return unit;
     }
     // As the rpc unit: the signer's socket instead of the key file and the
-    // file-signer acknowledgement, the socket's group, the signer first.
+    // file-signer acknowledgement, the socket's group, the signer first. The
+    // JSON-storage acknowledgement goes too: a validator on the transactional
+    // store past its activation height passes the startup storage check
+    // without it, and one that is not refuses to start
+    // (`require_transactional_or_unsafe_devnet_json_storage`).
     let signer_unit = format!("postfiat-{validator_id}-signer.service");
     let two_user = unit
+        .replacen(" --unsafe-devnet-json-storage", "", 1)
         .replacen(
             "\nAfter=network-online.target\n",
             &format!("\nAfter=network-online.target {signer_unit}\nRequires={signer_unit}\n"),
@@ -2534,7 +2539,9 @@ fn deployment_transport_unit(
             1,
         );
     debug_assert!(
-        !two_user.contains("--key-file") && !two_user.contains("--unsafe-devnet-file-signer")
+        !two_user.contains("--key-file")
+            && !two_user.contains("--unsafe-devnet-file-signer")
+            && !two_user.contains("--unsafe-devnet-json-storage")
     );
     two_user
 }
@@ -2585,7 +2592,8 @@ fn deployment_rpc_unit(
         return unit;
     }
     // The same unit, signing through the signer's socket: no key-file flag,
-    // the socket's group, and the signer started first.
+    // no JSON-storage acknowledgement (as the transport unit), the socket's
+    // group, and the signer started first.
     let key_file = data_dir.join("validator_keys.json");
     let key_file_flags = format!(
         "--finality-key-file {} --finality-proposal-key-file {}",
@@ -2594,6 +2602,7 @@ fn deployment_rpc_unit(
     );
     let signer_unit = format!("postfiat-{validator_id}-signer.service");
     let two_user = unit
+        .replacen(" --unsafe-devnet-json-storage", "", 1)
         .replacen(
             &format!(" postfiat-{validator_id}.service\n"),
             &format!(" postfiat-{validator_id}.service {signer_unit}\nRequires={signer_unit}\n"),
@@ -2615,6 +2624,7 @@ fn deployment_rpc_unit(
     debug_assert!(
         !two_user.contains("--finality-key-file")
             && !two_user.contains("--finality-proposal-key-file")
+            && !two_user.contains("--unsafe-devnet-json-storage")
     );
     two_user
 }
@@ -2739,6 +2749,16 @@ pub fn stage_deployment_validator_units(
         .iter()
         .map(|peer| peer.node_id.clone())
         .collect::<Vec<_>>();
+    if let Some(unknown) = options
+        .key_file_validators
+        .iter()
+        .find(|id| !validator_ids.contains(id))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("--key-file-validators names `{unknown}`, which is not in the topology"),
+        ));
+    }
     if validator_ids.windows(2).any(|pair| pair[0] >= pair[1]) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -2795,6 +2815,13 @@ pub fn stage_deployment_validator_units(
         let mut rows = Vec::with_capacity(topology.peers.len());
         for peer in &topology.peers {
             let validator_id = &peer.node_id;
+            // A validator named in `--key-file-validators` keeps its key-file
+            // units until it moves to the signer.
+            let signer_shape = if options.key_file_validators.contains(validator_id) {
+                DeploymentSignerShape::KeyFile
+            } else {
+                options.signer_shape
+            };
             let data_dir = PathBuf::from("/var/lib/postfiat").join(validator_id);
             let log_dir = PathBuf::from("/var/log/postfiat").join(validator_id);
             let rpc_unit_target = PathBuf::from(format!(
@@ -2842,10 +2869,10 @@ pub fn stage_deployment_validator_units(
                     &log_dir,
                     validator_id,
                     peer.rpc_port,
-                    options.signer_shape,
+                    signer_shape,
                 ),
             )?;
-            let signer_unit_file = match options.signer_shape {
+            let signer_unit_file = match signer_shape {
                 DeploymentSignerShape::KeyFile => None,
                 DeploymentSignerShape::TwoUser => {
                     let file = deployment_staged_root_path(
@@ -2876,7 +2903,7 @@ pub fn stage_deployment_validator_units(
                     &log_dir,
                     validator_id,
                     &peer.host,
-                    options.signer_shape,
+                    signer_shape,
                 ),
             )?;
 

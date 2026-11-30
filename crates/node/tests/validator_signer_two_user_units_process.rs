@@ -224,6 +224,7 @@ fn two_user_units_start_the_signer_rpc_and_transport_without_a_data_dir_key() {
         private_egress_circuit_metadata_file: inputs.join("private-egress.metadata.json"),
         output_dir: staged.clone(),
         signer_shape: DeploymentSignerShape::TwoUser,
+        key_file_validators: Vec::new(),
     })
     .expect("stage two-user units");
     let row = &report.validators[0];
