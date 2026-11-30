@@ -2739,10 +2739,16 @@ pub fn stage_deployment_validator_units(
     }
     let topology: NetworkTopology =
         read_json_file(&options.topology_file, "deployment stage topology")?;
-    if topology.peers.len() != 6 {
+    // Any validator set a BFT chain can run: four or more (one fault
+    // tolerated at four). The units are per validator; nothing below
+    // depends on the count.
+    if topology.peers.len() < 4 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "controlled-testnet deployment stage requires exactly six validators",
+            format!(
+                "deployment stage needs at least four validators, the topology has {}",
+                topology.peers.len()
+            ),
         ));
     }
     let validator_ids = topology

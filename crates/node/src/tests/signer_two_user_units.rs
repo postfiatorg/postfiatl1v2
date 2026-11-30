@@ -3,9 +3,18 @@ use super::*;
 /// Inputs for `stage_deployment_validator_units` with a six-validator
 /// private-overlay topology.
 pub(super) fn stage_inputs(root: &Path) -> DeploymentValidatorUnitsStageOptions {
+    stage_inputs_for(root, 6)
+}
+
+/// `stage_inputs` with `count` validators, peers in the validator set's text
+/// order (`validator-0`, `validator-1`, `validator-10`, ...).
+pub(super) fn stage_inputs_for(root: &Path, count: u16) -> DeploymentValidatorUnitsStageOptions {
     std::fs::create_dir_all(root).expect("stage test root");
     let topology_file = root.join("topology.json");
-    let peers = (0_u16..6)
+    let mut order = (0_u16..count).collect::<Vec<_>>();
+    order.sort_by_key(|index| format!("validator-{index}"));
+    let peers = order
+        .into_iter()
         .map(|index| {
             serde_json::json!({
                 "node_id": format!("validator-{index}"),
@@ -245,4 +254,52 @@ fn key_file_validators_keep_their_units_while_the_others_move() {
     assert!(error.to_string().contains("validator-9"), "{error}");
     assert!(!root.join("candidate").exists());
     std::fs::remove_dir_all(&root).expect("cleanup");
+}
+
+/// The packet stage takes any validator set from four up (it took exactly
+/// six before). Every validator gets its own signer, rpc and transport
+/// units, in the topology's text order.
+#[test]
+fn stage_writes_units_for_any_validator_count_from_four() {
+    for count in [4_u16, 11, 16, 25] {
+        let root = unique_test_dir(&format!("postfiat-stage-{count}"));
+        let mut options = stage_inputs_for(&root, count);
+        options.signer_shape = DeploymentSignerShape::TwoUser;
+        let report = stage_deployment_validator_units(options)
+            .unwrap_or_else(|error| panic!("stage {count}: {error}"));
+        let mut expected = (0..count)
+            .map(|index| format!("validator-{index}"))
+            .collect::<Vec<_>>();
+        expected.sort();
+        let ids = report
+            .validators
+            .iter()
+            .map(|row| row.validator_id.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, expected, "{count}");
+        let mut ports = std::collections::BTreeSet::new();
+        for row in &report.validators {
+            let id = &row.validator_id;
+            let signer = std::fs::read_to_string(row.signer_unit_file.as_ref().expect("signer"))
+                .expect("signer unit");
+            let rpc = std::fs::read_to_string(&row.rpc_unit_file).expect("rpc unit");
+            let transport = std::fs::read_to_string(&row.transport_unit_file).expect("unit");
+            assert!(signer.contains(&format!("/run/postfiat-signer/{id}.sock")));
+            assert!(transport.contains(&format!("--data-dir /var/lib/postfiat/{id} ")));
+            assert!(!rpc.contains("--unsafe-devnet") && !transport.contains("--unsafe-devnet"));
+            let port = rpc
+                .split(" --port ")
+                .nth(1)
+                .and_then(|rest| rest.split_whitespace().next())
+                .expect("rpc port")
+                .to_string();
+            assert!(ports.insert(port), "{count}: duplicate rpc port");
+        }
+        std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+    let root = unique_test_dir("postfiat-stage-3");
+    let error = stage_deployment_validator_units(stage_inputs_for(&root, 3))
+        .expect_err("three validators");
+    assert!(error.to_string().contains("at least four"), "{error}");
+    let _ = std::fs::remove_dir_all(&root);
 }
