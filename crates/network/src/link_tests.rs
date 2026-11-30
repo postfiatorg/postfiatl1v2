@@ -672,9 +672,9 @@ fn repeated_signature_failures_from_one_source_stop_its_verifications() {
 #[test]
 fn the_signer_accepts_only_link_message_shapes() {
     let hash = [7u8; HASH_BYTES];
-    let mut initiator = INITIATOR_SIGN_PREFIX.to_vec();
+    let mut initiator = LINK_INITIATOR_SIGN_PREFIX.to_vec();
     initiator.extend_from_slice(&hash);
-    let mut responder = RESPONDER_SIGN_PREFIX.to_vec();
+    let mut responder = LINK_RESPONDER_SIGN_PREFIX.to_vec();
     responder.extend_from_slice(&hash);
     assert!(is_link_signing_message(&initiator));
     assert!(is_link_signing_message(&responder));

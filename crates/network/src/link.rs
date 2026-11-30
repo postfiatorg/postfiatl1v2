@@ -56,8 +56,8 @@ pub const LINK_PROTOCOL_VERSION: u8 = 1;
 /// signs nothing under it but the two message shapes `is_link_signing_message`
 /// accepts.
 pub const LINK_SIGNATURE_CONTEXT: &[u8] = b"postfiat-l1-v2/transport-link/v1";
-const INITIATOR_SIGN_PREFIX: &[u8] = b"postfiat-link/v1 initiator hello\0";
-const RESPONDER_SIGN_PREFIX: &[u8] = b"postfiat-link/v1 responder hello\0";
+pub const LINK_INITIATOR_SIGN_PREFIX: &[u8] = b"postfiat-link/v1 initiator hello\0";
+pub const LINK_RESPONDER_SIGN_PREFIX: &[u8] = b"postfiat-link/v1 responder hello\0";
 const DOMAIN_LABEL: &[u8] = b"postfiat-link/v1 domain\0";
 const KEY_SCHEDULE_SALT_LABEL: &[u8] = b"postfiat-link/v1 handshake salt";
 const HKDF_LABEL_PREFIX: &[u8] = b"pflink1 ";
@@ -252,7 +252,7 @@ impl std::error::Error for LinkError {}
 /// The signer accepts exactly these messages under `LINK_SIGNATURE_CONTEXT`:
 /// one of the two role prefixes followed by a 32-byte transcript hash.
 pub fn is_link_signing_message(message: &[u8]) -> bool {
-    [INITIATOR_SIGN_PREFIX, RESPONDER_SIGN_PREFIX]
+    [LINK_INITIATOR_SIGN_PREFIX, LINK_RESPONDER_SIGN_PREFIX]
         .iter()
         .any(|prefix| message.len() == prefix.len() + HASH_BYTES && message.starts_with(prefix))
 }
@@ -691,7 +691,7 @@ pub fn initiate<S: LinkTransport>(
     hello.extend_from_slice(x25519_public.as_ref());
     hello.extend_from_slice(&mlkem_ek.into_bytes());
     let hello_hash = sha256(&[&hello]);
-    let signature = sign(config.signer, INITIATOR_SIGN_PREFIX, &hello_hash)?;
+    let signature = sign(config.signer, LINK_INITIATOR_SIGN_PREFIX, &hello_hash)?;
     hello.extend_from_slice(&signature);
     debug_assert_eq!(hello.len(), HEADER_BYTES + body_len);
     write_all_by(&mut stream, &hello, &deadline, "send initiator hello")?;
@@ -712,7 +712,7 @@ pub fn initiate<S: LinkTransport>(
     let th_kex = sha256(&[&hello, &reply[..kex_end]]);
     if !verify(
         &responder_key,
-        RESPONDER_SIGN_PREFIX,
+        LINK_RESPONDER_SIGN_PREFIX,
         &th_kex,
         responder_signature,
     ) {
@@ -1108,7 +1108,7 @@ fn respond_inner<S: LinkTransport>(
         guard.stats.signature_checks.fetch_add(1, Ordering::Relaxed);
         if !verify(
             initiator_key,
-            INITIATOR_SIGN_PREFIX,
+            LINK_INITIATOR_SIGN_PREFIX,
             &hello_hash,
             parsed.signature,
         ) {
@@ -1159,7 +1159,7 @@ fn respond_inner<S: LinkTransport>(
     reply.extend_from_slice(&ciphertext.into_bytes());
     let th_kex = sha256(&[&hello, &reply]);
     let secrets = handshake_secrets(&mlkem_secret, &x25519_secret, &th_kex)?;
-    let signature = sign(config.signer, RESPONDER_SIGN_PREFIX, &th_kex)?;
+    let signature = sign(config.signer, LINK_RESPONDER_SIGN_PREFIX, &th_kex)?;
     reply.extend_from_slice(&signature);
     let th_signed = sha256(&[&hello, &reply]);
     reply.extend_from_slice(hmac::sign(&secrets.responder_finished, &th_signed).as_ref());
@@ -1353,10 +1353,10 @@ impl<S: Read + Write> LinkSession<S> {
                     let content_type = body.pop().expect("content type byte");
                     match content_type {
                         CONTENT_DATA => {
-                            if self.plain_at == self.plain.len() {
-                                self.plain.clear();
-                                self.plain_at = 0;
-                            }
+                            // Drop what was already read so the buffer holds
+                            // at most the unread data of the current line.
+                            self.plain.drain(..self.plain_at);
+                            self.plain_at = 0;
                             self.plain.extend_from_slice(&body);
                             return Ok(true);
                         }
