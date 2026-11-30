@@ -268,13 +268,14 @@ fn rpc_serve_signs_a_finality_vote_through_the_signer_process() {
     // rpc-serve's own vote cache. These are disposable test-chain signatures.
     use postfiat_node::{SocketSigner, ValidatorSigner};
     let context = b"postfiat-l1-v2/block-certificate/v1";
-    // The guard signs only for this chain; a far height keeps the slot clear
-    // of rpc-serve's own votes.
+    // The guard signs only for this chain; a height well above the chain's
+    // keeps the slot clear of rpc-serve's own votes, and within the signer's
+    // allowance (28,800 steps above the highest round signed).
     let message = serde_json::json!([
         CHAIN_ID,
         local.genesis_hash,
         1,
-        1_000_000,
+        10_000,
         0,
         "b".repeat(96),
         "validator-0",
@@ -333,7 +334,7 @@ fn rpc_serve_signs_a_finality_vote_through_the_signer_process() {
         error.to_string().contains("validator_signer_double_sign"),
         "{error}"
     );
-    eprintln!("restart_refusal chain={CHAIN_ID} height=1000000 view=0 error={error}");
+    eprintln!("restart_refusal chain={CHAIN_ID} height=10000 view=0 error={error}");
 }
 
 /// The deployment shape with two OS users: the signer runs as user A and

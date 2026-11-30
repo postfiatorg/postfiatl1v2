@@ -756,7 +756,8 @@ fn moving_one_validator_to_its_signer_and_back_keeps_the_chain_going() {
     let (description, _) =
         postfiat_node::describe_validator_signer(&socket, Duration::from_secs(5))
             .expect("describe");
-    assert!(description.fastpay_entries >= 2, "{description:?}");
+    // The one input voted on the key file, imported from the lock table.
+    assert!(description.fastpay_entries >= 1, "{description:?}");
     assert!(description.highest_signed_height >= Some(finalized));
     // The input voted on the key file before the move: the signer refuses a
     // conflicting order, asked directly.
