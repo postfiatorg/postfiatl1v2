@@ -195,6 +195,45 @@ pub(super) fn validate_transport_envelope_auth(
     Ok(())
 }
 
+pub(super) fn transport_late_vote_relay_payload(
+    topology_id: &str,
+    late_votes: &[postfiat_types::LateBlockVote],
+) -> Result<Vec<u8>, String> {
+    serde_json::to_vec(&(TRANSPORT_LATE_VOTE_RELAY_SCHEMA, topology_id, late_votes))
+        .map_err(|error| format!("transport late vote relay payload serialization failed: {error}"))
+}
+
+/// A relay must come from a validator in the topology, signed by its
+/// transport key, and name this validator. The votes inside are each signed
+/// by their own validator and are checked in full before any block carries
+/// them (`block_clock.rs`).
+pub(super) fn validate_transport_late_vote_relay(
+    envelope: &TransportLateVoteRelayEnvelope,
+    data_dir: &Path,
+    topology: &NetworkTopology,
+    local_status: &StatusReport,
+) -> Result<(), String> {
+    if envelope.schema != TRANSPORT_LATE_VOTE_RELAY_SCHEMA
+        || envelope.topology_id != topology.topology_id
+        || envelope.frame.topic != TRANSPORT_LATE_VOTE_RELAY_TOPIC
+        || envelope.frame.to.as_deref() != Some(local_status.node_id.as_str())
+        || topology.peer(&envelope.frame.from).is_none()
+        || envelope.late_votes.is_empty()
+        || envelope.late_votes.len() > postfiat_node::block_clock::MAX_LATE_VOTES_PER_RELAY
+    {
+        return Err("transport late vote relay has invalid canonical fields".to_string());
+    }
+    let payload = transport_late_vote_relay_payload(&envelope.topology_id, &envelope.late_votes)?;
+    if !verify_message_payload(
+        &network_domain_from_topology(topology),
+        &envelope.frame,
+        &payload,
+    ) {
+        return Err("transport late vote relay payload binding mismatch".to_string());
+    }
+    validate_transport_envelope_auth(Some(&envelope.auth), data_dir, topology, &envelope.frame)
+}
+
 pub(super) fn transport_health_request_payload(
     topology_id: &str,
     nonce: &str,
@@ -1940,6 +1979,8 @@ pub(super) fn transport_hot_finality_reports(
             bridge_exit_root: proposal.bridge_exit_root.clone(),
             pftl_uniswap_receipt_root: proposal.pftl_uniswap_receipt_root.clone(),
             external_lane_export_root: proposal.external_lane_export_root.clone(),
+            block_time_ms: proposal.block_time_ms,
+            late_votes: proposal.late_votes.clone(),
             receipt_count: proposal.receipt_count,
             certificate_id: certificate.certificate_id.clone(),
             certificate: certificate.certificate.clone(),
@@ -2190,6 +2231,7 @@ mod transport_cli_tests {
             state_root: "22".repeat(48),
             block_height: 10,
             block_tip_hash: "33".repeat(48),
+            block_tip_time_ms: None,
             mempool_pending: 0,
             storage: None,
         }

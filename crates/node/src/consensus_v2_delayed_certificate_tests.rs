@@ -90,6 +90,8 @@ impl Fleet {
             bridge_exit_root: None,
             pftl_uniswap_receipt_root: None,
             external_lane_export_root: None,
+            block_time_ms: None,
+            late_votes: Vec::new(),
             receipt_count: 0,
             receipt_ids: Vec::new(),
             fastpay_pre_state_effects: Vec::new(),

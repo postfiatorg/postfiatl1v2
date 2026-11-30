@@ -2038,6 +2038,8 @@ fn assert_genesis_commitment_inventory_complete(genesis: &Genesis) {
         // Committed through the genesis hash; the live records are ledger state.
         external_lanes: _,
         external_lane_export_root_activation_height: _,
+        // Committed through the genesis hash; it changes block headers only.
+        block_clock_activation_height: _,
     } = genesis;
 }
 

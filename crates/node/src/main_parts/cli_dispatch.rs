@@ -19,6 +19,8 @@ use sha2::{Digest as Sha2Digest, Sha256};
 use zeroize::Zeroizing;
 
 #[cfg(test)]
+use postfiat_node::{init_consensus_v2, write_consensus_v2_topology};
+#[cfg(test)]
 use postfiat_consensus_cobalt::VALIDATOR_REGISTRY_OP_ROTATE_KEY;
 use postfiat_crypto_provider::{
     bytes_to_hex, hash_hex, hex_to_bytes, ml_dsa_65_sign_with_context,
@@ -107,7 +109,7 @@ use postfiat_node::{
     history_prune, history_prune_plan, history_prune_recover, history_status,
     import_history_archive_window, import_signed_snapshot,
     import_signed_snapshot_from_finalized_checkpoint, import_snapshot,
-    import_snapshot_from_finalized_checkpoint, init, init_consensus_v2, init_from_genesis_file,
+    import_snapshot_from_finalized_checkpoint, init, init_consensus_v2_with_block_clock, init_from_genesis_file,
     issuer_assets, issuer_nfts, live_consensus_v2_context, market_ops_operation_bundle,
     market_ops_status, mempool_state, metrics, navcoin_bridge_claims,
     navcoin_bridge_destination_consume, navcoin_bridge_export_debit, navcoin_bridge_import_return,
@@ -164,7 +166,8 @@ use postfiat_node::{
     verify_validator_registry_lifecycle_replay_bundle, verify_validator_registry_update_file,
     wallet_keygen, wallet_restore, wallet_sign_asset_transaction, wallet_sign_escrow_transaction,
     wallet_sign_offer_transaction, wallet_sign_transfer, wallet_test_vector,
-    write_consensus_v2_block_certificate_file, write_consensus_v2_topology, write_local_topology,
+    write_consensus_v2_block_certificate_file, write_consensus_v2_topology_with_block_clock,
+    write_local_topology,
     AccountAssetsOptions, AccountBridgeHoldsOptions, AccountEscrowsOptions, AccountLinesOptions,
     AccountNftsOptions, AccountOffersOptions, AccountTxIndexOptions, AccountTxQueryOptions,
     ApplyAmendmentOptions, ApplyBatchOptions, ApplyBatchTimingReport, AssetBridgeHoldsOptions,
@@ -660,6 +663,7 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
         | "issuer_nfts"
         | "receipts"
         | "blocks"
+        | "block-attendance"
         | "pfusdc-egress-witness"
         | "pfusdc-checkpoint-witness"
         | "pftl-uniswap-receipt-witness"

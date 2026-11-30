@@ -485,6 +485,7 @@ impl Fields<'_> {
             bridge_exit_root: self.optional_root("block.bridge_exit_root")?,
             pftl_uniswap_receipt_root: self.optional_root("block.pftl_uniswap_receipt_root")?,
             external_lane_export_root: self.optional_root("block.external_lane_export_root")?,
+            time_and_late_votes_root: self.optional_root("block.time_and_late_votes_root")?,
         })
     }
     fn qc(&mut self) -> io::Result<Option<ConsensusV2QcRef>> {
@@ -636,7 +637,8 @@ fn legacy_slot(public: &ValidatorPublicKey, context: &[u8], message: &[u8]) -> i
                 Some(
                     "postfiat.block_certificate_vote.message.v3"
                     | "postfiat.block_certificate_vote.message.v4"
-                    | "postfiat.block_certificate_vote.message.v5",
+                    | "postfiat.block_certificate_vote.message.v5"
+                    | "postfiat.block_certificate_vote.message.v6",
                 ),
             ) => {
                 let d = a[1]
@@ -646,8 +648,11 @@ fn legacy_slot(public: &ValidatorPublicKey, context: &[u8], message: &[u8]) -> i
                     .as_array()
                     .ok_or_else(|| malformed("invalid vote tail"))?;
                 // v3: 12 domain fields; v4 adds the PFTL-Uniswap receipt root;
-                // v5 adds the external-lane export root after both optional roots.
-                let expected = if a[0] == "postfiat.block_certificate_vote.message.v5" {
+                // v5 adds the external-lane export root after both optional roots;
+                // v6 adds the block time and late votes root after it.
+                let expected = if a[0] == "postfiat.block_certificate_vote.message.v6" {
+                    15
+                } else if a[0] == "postfiat.block_certificate_vote.message.v5" {
                     14
                 } else if a[0] == "postfiat.block_certificate_vote.message.v4" {
                     13
@@ -678,7 +683,9 @@ fn legacy_slot(public: &ValidatorPublicKey, context: &[u8], message: &[u8]) -> i
             | (15, Some("postfiat.block_proposal.signature-message.v3"))
             | (16, Some("postfiat.block_proposal.signature-message.v4"))
             // v5 nests (bridge-exit, PFTL-Uniswap, export) roots in one element.
-            | (15, Some("postfiat.block_proposal.signature-message.v5")) => {
+            | (15, Some("postfiat.block_proposal.signature-message.v5"))
+            // v6 nests four roots: the three of v5 and the time and late votes root.
+            | (15, Some("postfiat.block_proposal.signature-message.v6")) => {
                 (a.as_slice(), 1, 4, string(a, 7)?)
             }
             (12, _) => (a.as_slice(), 0, 3, string(a, 6)?),

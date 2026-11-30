@@ -1198,7 +1198,9 @@ fn handle_transport_validator_connection(
             .is_some_and(|schema| {
                 matches!(
                     schema.as_str(),
-                    TRANSPORT_BLOCK_VOTE_REQUEST_SCHEMA | TRANSPORT_BATCH_SCHEMA
+                    TRANSPORT_BLOCK_VOTE_REQUEST_SCHEMA
+                        | TRANSPORT_BATCH_SCHEMA
+                        | TRANSPORT_LATE_VOTE_RELAY_SCHEMA
                 )
             });
         let cached_identity_status = if uses_identity_only {
@@ -1465,6 +1467,28 @@ fn handle_transport_validator_connection(
                     break;
                 }
             },
+            TRANSPORT_LATE_VOTE_RELAY_SCHEMA => {
+                if let Err(error) = handle_transport_late_vote_relay_line(
+                    &mut stream,
+                    &data_dir,
+                    &topology,
+                    &local_status,
+                    &line,
+                ) {
+                    record_transport_validator_rejection(
+                        Some(&mut stream),
+                        &data_dir,
+                        &topology,
+                        &local_status,
+                        connection_index,
+                        "late_vote_relay",
+                        error,
+                        &event_writer,
+                        &shared_state,
+                    )?;
+                    break;
+                }
+            }
             other => {
                 record_transport_validator_rejection(
                     Some(&mut stream),
@@ -1542,6 +1566,132 @@ fn write_transport_validator_rejection_response(
         .and_then(|_| stream.write_all(b"\n"))
         .and_then(|_| stream.flush())
         .map_err(|error| format!("transport validator rejection response write failed: {error}"))
+}
+
+/// Keeps the relayed late votes in this validator's pool. Each vote is
+/// checked in full (signature, window, membership, not yet counted) only when
+/// a proposer picks it and when every voter checks that proposal.
+fn handle_transport_late_vote_relay_line(
+    stream: &mut TcpStream,
+    data_dir: &Path,
+    topology: &NetworkTopology,
+    local_status: &StatusReport,
+    line: &str,
+) -> Result<TransportLateVoteRelayAck, String> {
+    let envelope: TransportLateVoteRelayEnvelope = serde_json::from_str(line)
+        .map_err(|error| format!("transport late vote relay parse failed: {error}"))?;
+    validate_transport_late_vote_relay(&envelope, data_dir, topology, local_status)?;
+    let admitted =
+        postfiat_node::block_clock::admit_late_votes_to_pool(data_dir, &envelope.late_votes)
+            .map_err(|error| format!("transport late vote relay admit failed: {error}"))?;
+    let ack = TransportLateVoteRelayAck {
+        schema: TRANSPORT_LATE_VOTE_RELAY_ACK_SCHEMA.to_string(),
+        node_id: local_status.node_id.clone(),
+        request_message_id: envelope.frame.message_id,
+        received: envelope.late_votes.len(),
+        admitted,
+    };
+    write_json_line(stream, &ack)?;
+    Ok(ack)
+}
+
+/// Sends late votes to one validator over a fresh connection.
+fn transport_late_vote_relay_request(
+    data_dir: &Path,
+    topology: &NetworkTopology,
+    local_status: &StatusReport,
+    target: &str,
+    late_votes: &[postfiat_types::LateBlockVote],
+) -> Result<TransportLateVoteRelayAck, String> {
+    let peer = topology
+        .peer(target)
+        .ok_or_else(|| format!("late vote relay target `{target}` is not in topology"))?;
+    let peer_address = socket_address(&peer.host, peer.p2p_port);
+    let payload = transport_late_vote_relay_payload(&topology.topology_id, late_votes)?;
+    let frame = frame_message(
+        &network_domain_from_topology(topology),
+        local_status.node_id.clone(),
+        Some(target.to_string()),
+        TRANSPORT_LATE_VOTE_RELAY_TOPIC,
+        &payload,
+    )
+    .map_err(|error| format!("late vote relay frame failed: {error}"))?;
+    let auth = sign_transport_envelope_auth(data_dir, topology, &local_status.node_id, &frame)?;
+    let envelope = TransportLateVoteRelayEnvelope {
+        schema: TRANSPORT_LATE_VOTE_RELAY_SCHEMA.to_string(),
+        topology_id: topology.topology_id.clone(),
+        frame,
+        auth,
+        late_votes: late_votes.to_vec(),
+    };
+    let envelope_json = serde_json::to_string(&envelope)
+        .map_err(|error| format!("late vote relay serialization failed: {error}"))?;
+    let mut stream = connect_transport_stream(
+        &peer_address,
+        LATE_VOTE_RELAY_TIMEOUT_MS,
+        "late vote relay dial",
+    )?;
+    let (line, _, _) = transport_vote_exchange_on_stream(
+        &mut stream,
+        &envelope_json,
+        LATE_VOTE_RELAY_TIMEOUT_MS,
+        None,
+    )?;
+    let ack: TransportLateVoteRelayAck = serde_json::from_str(&line)
+        .map_err(|error| format!("late vote relay ack from `{target}` parse failed: {error}: {line}"))?;
+    if ack.schema != TRANSPORT_LATE_VOTE_RELAY_ACK_SCHEMA || ack.node_id != target {
+        return Err(format!("late vote relay ack from `{target}` is malformed"));
+    }
+    Ok(ack)
+}
+
+/// Where the round runner sends the late votes it receives.
+pub(super) struct LateVoteRelay {
+    pub(super) topology_file: PathBuf,
+    pub(super) local_status: StatusReport,
+    pub(super) targets: Vec<String>,
+}
+
+/// Keeps one late vote in the local pool and relays it to every other
+/// validator, in parallel and best effort. A validator that misses the relay
+/// can still be the next proposer; it then carries whatever its pool holds,
+/// and the vote is carried by a later proposer inside the window.
+fn relay_late_vote(
+    data_dir: &Path,
+    relay: &LateVoteRelay,
+    late_vote: postfiat_types::LateBlockVote,
+) {
+    let votes = [late_vote];
+    if let Err(error) = postfiat_node::block_clock::admit_late_votes_to_pool(data_dir, &votes) {
+        eprintln!("WARN late vote not kept in the local pool: {error}");
+    }
+    let topology = match read_topology_file(&relay.topology_file) {
+        Ok(topology) => topology,
+        Err(error) => {
+            eprintln!("WARN late vote relay skipped, topology unreadable: {error}");
+            return;
+        }
+    };
+    std::thread::scope(|scope| {
+        for target in &relay.targets {
+            let topology = &topology;
+            let votes = &votes;
+            scope.spawn(move || {
+                if let Err(error) = transport_late_vote_relay_request(
+                    data_dir,
+                    topology,
+                    &relay.local_status,
+                    target,
+                    votes,
+                ) {
+                    eprintln!(
+                        "WARN late vote of `{}` for block {} not relayed to `{target}`: {error}",
+                        votes[0].vote.validator, votes[0].block_height
+                    );
+                }
+            });
+        }
+    });
 }
 
 fn handle_transport_health_line(
@@ -3483,6 +3633,8 @@ pub(super) struct RoundBlockVoteRecordInput {
     pub(super) deadline: Instant,
     pub(super) observations: BTreeMap<String, BlockVoteObservation>,
     pub(super) late_vote_receiver: Option<mpsc::Receiver<TransportPeerVoteRequestOutcome>>,
+    /// From the block clock activation height on: where late votes go.
+    pub(super) late_vote_relay: Option<LateVoteRelay>,
 }
 
 /// Writes the height's vote record now when every request has answered, or
@@ -3534,19 +3686,42 @@ pub(super) fn finish_round_block_vote_record(mut input: RoundBlockVoteRecordInpu
                 .iter()
                 .any(|peer| !observations.contains_key(peer))
         };
+        let block_height = input.block_height;
         let mut take = |outcome: TransportPeerVoteRequestOutcome,
                         observations: &mut BTreeMap<String, BlockVoteObservation>| {
             let observation =
                 observe_block_vote_request(&outcome.target, &outcome.result, outcome.duration_ms);
+            // The late reply holds the validator's signed vote for this very
+            // block: the vote its certificate would have carried.
+            let late_vote = match (&observation.outcome, &outcome.result) {
+                (postfiat_node::block_vote_records::BlockVoteOutcome::Accepted, Ok(report))
+                    if report.response.vote.vote.validator == outcome.target
+                        && report.response.vote.block_height == block_height =>
+                {
+                    Some(postfiat_types::LateBlockVote {
+                        block_height,
+                        vote: report.response.vote.vote.clone(),
+                    })
+                }
+                _ => None,
+            };
             late.insert(outcome.target.clone());
             observations.insert(outcome.target, observation);
+            late_vote
+        };
+        let data_dir = input.data_dir.clone();
+        let relay = input.late_vote_relay.take();
+        let forward = |late_vote: Option<postfiat_types::LateBlockVote>| {
+            if let (Some(relay), Some(late_vote)) = (relay.as_ref(), late_vote) {
+                relay_late_vote(&data_dir, relay, late_vote);
+            }
         };
         loop {
             // VR-01: answers already received are taken first, also when the
             // writer runs at or after the deadline, so a vote that arrived
             // after the quorum is never classified as no answer.
             while let Ok(outcome) = receiver.try_recv() {
-                take(outcome, &mut input.observations);
+                forward(take(outcome, &mut input.observations));
             }
             if !missing(&input.observations) {
                 break;
@@ -3556,7 +3731,7 @@ pub(super) fn finish_round_block_vote_record(mut input: RoundBlockVoteRecordInpu
                 break;
             }
             match receiver.recv_timeout(remaining) {
-                Ok(outcome) => take(outcome, &mut input.observations),
+                Ok(outcome) => forward(take(outcome, &mut input.observations)),
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
@@ -3723,7 +3898,7 @@ pub(super) fn transport_peer_certified_batch_round(
     let expected_unsigned_proposal = proposal_with_timings.proposal;
     postfiat_node::check_operator_batch_submission(&expected_unsigned_proposal, &options.batch_file)
         .map_err(|error| format!("peer certified batch submission failed: {error}"))?;
-    let prevalidated_unsigned_proposal = expected_unsigned_proposal.clone();
+    let mut prevalidated_unsigned_proposal = expected_unsigned_proposal.clone();
     if let Some(block_height) = options.block_height {
         if expected_unsigned_proposal.block_height != block_height {
             return Err(format!(
@@ -3883,6 +4058,16 @@ pub(super) fn transport_peer_certified_batch_round(
             "peer certified batch round requires signed proposal; pass --proposal-key-file"
                 .to_string(),
         );
+    }
+    if proposal.block_time_ms != prevalidated_unsigned_proposal.block_time_ms
+        || proposal.late_votes != prevalidated_unsigned_proposal.late_votes
+    {
+        // A remote proposer chose its own block time and late votes: check
+        // them as every voter will, then hold the proposal to them.
+        postfiat_node::block_clock::check_proposal_block_clock(&options.data_dir, &proposal)
+            .map_err(|error| format!("remote proposal block clock refused: {error}"))?;
+        prevalidated_unsigned_proposal.block_time_ms = proposal.block_time_ms;
+        prevalidated_unsigned_proposal.late_votes = proposal.late_votes.clone();
     }
     let proposal_ms = monotonic_elapsed_ms(proposal_start);
 
@@ -4666,6 +4851,12 @@ pub(super) fn transport_peer_certified_batch_round(
             deadline: vote_requests_start + Duration::from_millis(options.timeout_ms),
             observations: vote_observations,
             late_vote_receiver,
+            late_vote_relay: postfiat_types::block_clock_active_at(&genesis, certification.block_height)
+                .then(|| LateVoteRelay {
+                    topology_file: options.topology_file.clone(),
+                    local_status: local_status.clone(),
+                    targets: targets.clone(),
+                }),
         })
     } else {
         "not_recorded:local_apply_missing".to_string()

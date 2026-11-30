@@ -477,6 +477,8 @@ fn train_a_account_tx_v6_fastpay_rows_and_tx_order_hash_lookup() {
             bridge_exit_root: None,
             pftl_uniswap_receipt_root: None,
             external_lane_export_root: None,
+            block_time_ms: None,
+            late_votes: Vec::new(),
             receipt_count: 0,
             certificate_id: "cert-1".to_string(),
             certificate: BlockCertificate {
@@ -537,6 +539,8 @@ fn train_a_account_tx_v6_fastpay_rows_and_tx_order_hash_lookup() {
             bridge_exit_root: None,
             pftl_uniswap_receipt_root: None,
             external_lane_export_root: None,
+            block_time_ms: None,
+            late_votes: Vec::new(),
             receipt_count: 0,
             certificate_id: "cert-2".to_string(),
             certificate: BlockCertificate {

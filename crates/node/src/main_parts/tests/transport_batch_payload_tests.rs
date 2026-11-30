@@ -223,6 +223,20 @@ mod transport_batch_payload_tests {
         validator_count: usize,
         storage_activation_height: Option<u64>,
     ) -> ConsensusV2TransportFleet {
+        consensus_v2_transport_fleet_with_block_clock(
+            label,
+            validator_count,
+            storage_activation_height,
+            None,
+        )
+    }
+
+    fn consensus_v2_transport_fleet_with_block_clock(
+        label: &str,
+        validator_count: usize,
+        storage_activation_height: Option<u64>,
+        block_clock_activation_height: Option<u64>,
+    ) -> ConsensusV2TransportFleet {
         let root = std::env::temp_dir().join(format!(
             "postfiat-{label}-{}-{}",
             std::process::id(),
@@ -234,14 +248,17 @@ mod transport_batch_payload_tests {
         let data_dirs = (0..validator_count)
             .map(|index| {
                 let data_dir = root.join(format!("validator-{index}"));
-                init_consensus_v2(InitConsensusV2Options {
-                    data_dir: data_dir.clone(),
-                    chain_id: "postfiat-consensus-v2-transport-test".to_string(),
-                    node_id: format!("validator-{index}"),
-                    validator_count: validator_count as u32,
-                    activation_height: 2,
-                    storage_activation_height,
-                })
+                init_consensus_v2_with_block_clock(
+                    InitConsensusV2Options {
+                        data_dir: data_dir.clone(),
+                        chain_id: "postfiat-consensus-v2-transport-test".to_string(),
+                        node_id: format!("validator-{index}"),
+                        validator_count: validator_count as u32,
+                        activation_height: 2,
+                        storage_activation_height,
+                    },
+                    block_clock_activation_height,
+                )
                 .expect("init validator");
                 data_dir
             })
@@ -301,16 +318,19 @@ mod transport_batch_payload_tests {
         }
         let topology_file = root.join("topology.json");
         let (base_port, listeners, rpc_listeners) = reserve_consensus_v2_test_ports(validator_count);
-        write_consensus_v2_topology(TopologyConsensusV2Options {
-            chain_id: "postfiat-consensus-v2-transport-test".to_string(),
-            validators: validator_count as u32,
-            base_port,
-            rpc_base_port: Some(base_port.saturating_add(100)),
-            hosts: Some(vec!["127.0.0.1".to_string(); validator_count]),
-            output_file: topology_file.clone(),
-            activation_height: 2,
-            storage_activation_height,
-        })
+        write_consensus_v2_topology_with_block_clock(
+            TopologyConsensusV2Options {
+                chain_id: "postfiat-consensus-v2-transport-test".to_string(),
+                validators: validator_count as u32,
+                base_port,
+                rpc_base_port: Some(base_port.saturating_add(100)),
+                hosts: Some(vec!["127.0.0.1".to_string(); validator_count]),
+                output_file: topology_file.clone(),
+                activation_height: 2,
+                storage_activation_height,
+            },
+            block_clock_activation_height,
+        )
         .expect("write topology");
         let (_, validators) =
             live_consensus_v2_context(&data_dirs[0]).expect("consensus context");
@@ -2574,6 +2594,7 @@ mod transport_batch_payload_tests {
             deadline: std::time::Instant::now(),
             observations,
             late_vote_receiver: None,
+            late_vote_relay: None,
         });
         assert_eq!(written, "written");
         let record = postfiat_node::block_vote_records::read_block_vote_record(&data_dir, 7)
@@ -2660,6 +2681,7 @@ mod transport_batch_payload_tests {
             deadline: std::time::Instant::now(),
             observations,
             late_vote_receiver: None,
+            late_vote_relay: None,
         });
         assert_eq!(written, "written");
         let record = postfiat_node::block_vote_records::read_block_vote_record(&data_dir, 8)
@@ -6014,6 +6036,7 @@ mod transport_batch_payload_tests {
             state_root: "state-root".to_string(),
             block_height: 6,
             block_tip_hash: "tip".to_string(),
+            block_tip_time_ms: None,
             mempool_pending: 0,
             storage: None,
         };
@@ -6189,4 +6212,6 @@ mod transport_batch_payload_tests {
             "{error}"
         );
     }
+
+    include!("block_clock_late_vote_tests.rs");
 }

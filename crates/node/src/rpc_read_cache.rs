@@ -481,6 +481,7 @@ fn is_in_process_standard_read_method(request: &RpcRequest) -> bool {
         | "account_tx"
         | "account_tx_index_status"
         | "block_vote_records"
+        | "block_attendance"
         | "validators"
         | "manifests"
         | "fee"
@@ -730,6 +731,25 @@ fn execute_in_process_standard_read(
                     "account_tx_index_status",
                     target,
                     "account transaction index status queried",
+                )],
+            )
+        }
+        "block_attendance" => {
+            let from_height = rpc_param_opt_u64(params, "from_height")?
+                .ok_or_else(|| "missing --from-height".to_string())?;
+            let report = postfiat_node::block_clock::block_attendance(
+                &dir,
+                from_height,
+                rpc_param_opt_u64(params, "to_height")?,
+            )
+            .map_err(|error| format!("rpc block_attendance failed: {error}"))?;
+            wrap(
+                serde_json::to_value(&report)
+                    .map_err(|e| format!("rpc block_attendance serialization failed: {e}"))?,
+                vec![RpcEvent::new(
+                    "block_attendance",
+                    from_height.to_string(),
+                    "block attendance queried",
                 )],
             )
         }

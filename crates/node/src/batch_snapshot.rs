@@ -117,6 +117,10 @@ pub(super) fn build_block_proposal_from_state<T: Serialize>(
         bridge_exit_root,
         pftl_uniswap_receipt_root,
         external_lane_export_root,
+        // Chosen by the proposer (`block_clock::stamp_block_proposal`), not
+        // derived from the batch; voters take them from the proposal they check.
+        block_time_ms: None,
+        late_votes: Vec::new(),
         receipt_count: receipt_ids.len() as u64,
         receipt_ids,
         fastpay_pre_state_effects: plan.fastpay_pre_state_effects,

@@ -356,6 +356,12 @@ pub struct Genesis {
     /// running chain. Absent, so existing genesis files and hashes are unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_lane_export_root_activation_height: Option<u64>,
+    /// Height from which every block header carries a block time and the late
+    /// votes for recent blocks (`block_clock_types.rs`). Set in genesis only, so
+    /// a new chain turns it on from block 1. Absent on every existing chain, so
+    /// their genesis bytes, hashes and blocks are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_clock_activation_height: Option<u64>,
 }
 
 impl Genesis {
@@ -374,6 +380,7 @@ impl Genesis {
             consensus_v2_activation_height: None,
             external_lanes: None,
             external_lane_export_root_activation_height: None,
+            block_clock_activation_height: None,
         }
     }
 
@@ -392,6 +399,7 @@ impl Genesis {
             consensus_v2_activation_height: None,
             external_lanes: None,
             external_lane_export_root_activation_height: None,
+            block_clock_activation_height: None,
         }
     }
 
@@ -430,6 +438,9 @@ impl Genesis {
         }
         if self.ordered_history_v2_activation_height == Some(0) {
             return Err("genesis ordered_history_v2_activation_height must be positive".to_string());
+        }
+        if self.block_clock_activation_height == Some(0) {
+            return Err("genesis block_clock_activation_height must be positive".to_string());
         }
         if let Some(lanes) = &self.external_lanes {
             validate_genesis_external_lanes(lanes, self.expected_native_supply_atoms())?;
@@ -633,6 +644,9 @@ pub struct StatusReport {
     pub state_root: String,
     pub block_height: u64,
     pub block_tip_hash: String,
+    /// The tip block's time, from the block clock activation height on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_tip_time_ms: Option<u64>,
     pub mempool_pending: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage: Option<StorageStatusReportV1>,
@@ -710,6 +724,14 @@ pub struct BlockHeader {
     pub pftl_uniswap_receipt_root: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_lane_export_root: Option<String>,
+    /// Milliseconds since the Unix epoch, set by the proposer. Present from
+    /// `Genesis::block_clock_activation_height` on, absent before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_time_ms: Option<u64>,
+    /// Signed votes for recent blocks that arrived after those blocks'
+    /// certificates closed. Attendance evidence only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub late_votes: Vec<LateBlockVote>,
     pub receipt_count: u64,
     pub certificate_id: String,
     pub certificate: BlockCertificate,

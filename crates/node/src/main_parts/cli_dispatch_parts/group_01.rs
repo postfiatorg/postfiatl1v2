@@ -54,14 +54,25 @@ fn run_cli_group_01(command: &str, flags: &[String]) -> Result<(), String> {
                         .map_err(|_| "--storage-activation-height must be a u64".to_string())
                 })
                 .transpose()?;
-            let report = init_consensus_v2(InitConsensusV2Options {
-                data_dir: PathBuf::from(data_dir),
-                chain_id: chain_id.to_string(),
-                node_id: node_id.to_string(),
-                validator_count,
-                activation_height,
-                storage_activation_height,
-            })
+            let block_clock_activation_height =
+                flag_value(flags, "--block-clock-activation-height")
+                    .map(|value| {
+                        value.parse::<u64>().map_err(|_| {
+                            "--block-clock-activation-height must be a u64".to_string()
+                        })
+                    })
+                    .transpose()?;
+            let report = init_consensus_v2_with_block_clock(
+                InitConsensusV2Options {
+                    data_dir: PathBuf::from(data_dir),
+                    chain_id: chain_id.to_string(),
+                    node_id: node_id.to_string(),
+                    validator_count,
+                    activation_height,
+                    storage_activation_height,
+                },
+                block_clock_activation_height,
+            )
             .map_err(|error| format!("init-consensus-v2 failed: {error}"))?;
             let json = report
                 .to_json()
@@ -152,16 +163,27 @@ fn run_cli_group_01(command: &str, flags: &[String]) -> Result<(), String> {
                 })
                 .transpose()?;
             let output_file = flag_value(flags, "--output").unwrap_or(DEFAULT_TOPOLOGY_FILE);
-            let topology = write_consensus_v2_topology(TopologyConsensusV2Options {
-                chain_id: chain_id.to_string(),
-                validators,
-                base_port,
-                rpc_base_port,
-                hosts,
-                output_file: PathBuf::from(output_file),
-                activation_height,
-                storage_activation_height,
-            })
+            let block_clock_activation_height =
+                flag_value(flags, "--block-clock-activation-height")
+                    .map(|value| {
+                        value.parse::<u64>().map_err(|_| {
+                            "--block-clock-activation-height must be a u64".to_string()
+                        })
+                    })
+                    .transpose()?;
+            let topology = write_consensus_v2_topology_with_block_clock(
+                TopologyConsensusV2Options {
+                    chain_id: chain_id.to_string(),
+                    validators,
+                    base_port,
+                    rpc_base_port,
+                    hosts,
+                    output_file: PathBuf::from(output_file),
+                    activation_height,
+                    storage_activation_height,
+                },
+                block_clock_activation_height,
+            )
             .map_err(|error| format!("topology-consensus-v2 failed: {error}"))?;
             let json = serde_json::to_string_pretty(&topology)
                 .map_err(|error| format!("topology serialization failed: {error}"))?;

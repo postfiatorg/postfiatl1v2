@@ -52,6 +52,10 @@ pub struct ConsensusV2BlockRef {
     /// external-lane export-root activation height on; absent before it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_lane_export_root: Option<String>,
+    /// `block_time_and_late_votes_root` of the block, from the block clock
+    /// activation height on; absent before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_and_late_votes_root: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

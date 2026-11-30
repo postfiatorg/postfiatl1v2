@@ -13,6 +13,12 @@ impl OwnedBlockEvidence {
             bridge_exit_root: block.header.bridge_exit_root.clone(),
             pftl_uniswap_receipt_root: block.header.pftl_uniswap_receipt_root.clone(),
             external_lane_export_root: block.header.external_lane_export_root.clone(),
+            block_time_ms: block.header.block_time_ms,
+            late_votes: block.header.late_votes.clone(),
+            time_and_late_votes_root: optional_time_and_late_votes_root(
+                block.header.block_time_ms,
+                &block.header.late_votes,
+            ),
             receipt_ids: block.receipt_ids.clone(),
             fastpay_pre_state_effects: block.fastpay_pre_state_effects.clone(),
         }
@@ -30,6 +36,12 @@ impl OwnedBlockEvidence {
             bridge_exit_root: proposal.bridge_exit_root.clone(),
             pftl_uniswap_receipt_root: proposal.pftl_uniswap_receipt_root.clone(),
             external_lane_export_root: proposal.external_lane_export_root.clone(),
+            block_time_ms: proposal.block_time_ms,
+            late_votes: proposal.late_votes.clone(),
+            time_and_late_votes_root: optional_time_and_late_votes_root(
+                proposal.block_time_ms,
+                &proposal.late_votes,
+            ),
             receipt_ids: proposal.receipt_ids.clone(),
             fastpay_pre_state_effects: proposal.fastpay_pre_state_effects.clone(),
         }
@@ -47,6 +59,7 @@ impl OwnedBlockEvidence {
             bridge_exit_root: self.bridge_exit_root.as_deref(),
             pftl_uniswap_receipt_root: self.pftl_uniswap_receipt_root.as_deref(),
             external_lane_export_root: self.external_lane_export_root.as_deref(),
+            time_and_late_votes_root: self.time_and_late_votes_root.clone(),
             receipt_ids: &self.receipt_ids,
             fastpay_pre_state_effects: &self.fastpay_pre_state_effects,
         }
@@ -65,6 +78,32 @@ pub(super) fn block_hash(
     evidence: &BlockEvidence<'_>,
     certificate_id: &str,
 ) -> io::Result<String> {
+    if let Some(time_and_late_votes_root) = evidence.time_and_late_votes_root.as_deref() {
+        let encoded = serde_json::to_vec(&(
+            "postfiat.block.v6",
+            genesis.chain_id.as_str(),
+            genesis_hash(genesis),
+            genesis.protocol_version,
+            evidence.height,
+            evidence.view,
+            evidence.parent_hash,
+            evidence.proposer,
+            evidence.batch_kind,
+            evidence.batch_id,
+            evidence.state_root,
+            (
+                evidence.bridge_exit_root,
+                evidence.pftl_uniswap_receipt_root,
+                evidence.external_lane_export_root,
+                time_and_late_votes_root,
+            ),
+            evidence.receipt_ids,
+            certificate_id,
+            evidence.fastpay_pre_state_effects,
+        ))
+        .map_err(invalid_data)?;
+        return Ok(hash_hex("postfiat.block.v6", &encoded));
+    }
     if let Some(external_lane_export_root) = evidence.external_lane_export_root {
         let encoded = serde_json::to_vec(&(
             "postfiat.block.v5",
@@ -1164,6 +1203,34 @@ pub(super) fn validate_block_timeout_vote_set(
 pub(super) fn block_proposal_signature_message(
     proposal: &BlockProposalFile,
 ) -> io::Result<Vec<u8>> {
+    if let Some(time_and_late_votes_root) = postfiat_types::block_time_and_late_votes_root_for(
+        proposal.block_time_ms,
+        &proposal.late_votes,
+    ) {
+        return serde_json::to_vec(&(
+            "postfiat.block_proposal.signature-message.v6",
+            proposal.chain_id.as_str(),
+            proposal.genesis_hash.as_str(),
+            proposal.protocol_version,
+            proposal.block_height,
+            proposal.view,
+            proposal.parent_hash.as_str(),
+            proposal.proposer.as_str(),
+            proposal.batch_kind.as_str(),
+            proposal.batch_id.as_str(),
+            proposal.payload_hash.as_str(),
+            proposal.state_root.as_str(),
+            (
+                proposal.bridge_exit_root.as_deref(),
+                proposal.pftl_uniswap_receipt_root.as_deref(),
+                proposal.external_lane_export_root.as_deref(),
+                time_and_late_votes_root.as_str(),
+            ),
+            proposal.receipt_ids.as_slice(),
+            proposal.fastpay_pre_state_effects.as_slice(),
+        ))
+        .map_err(invalid_data);
+    }
     if let Some(external_lane_export_root) = proposal.external_lane_export_root.as_deref() {
         return serde_json::to_vec(&(
             "postfiat.block_proposal.signature-message.v5",
@@ -1272,6 +1339,35 @@ pub(super) fn block_certificate_vote_message(
     accept: bool,
     registry_root: &str,
 ) -> io::Result<Vec<u8>> {
+    if let Some(time_and_late_votes_root) = evidence.time_and_late_votes_root.as_deref() {
+        return serde_json::to_vec(&(
+            "postfiat.block_certificate_vote.message.v6",
+            (
+                genesis.chain_id.as_str(),
+                genesis_hash(genesis),
+                genesis.protocol_version,
+                registry_root,
+                evidence.height,
+                evidence.view,
+                evidence.parent_hash,
+                evidence.proposer,
+                evidence.batch_kind,
+                evidence.batch_id,
+                evidence.state_root,
+                evidence.bridge_exit_root,
+                evidence.pftl_uniswap_receipt_root,
+                evidence.external_lane_export_root,
+                time_and_late_votes_root,
+            ),
+            (
+                evidence.receipt_ids,
+                evidence.fastpay_pre_state_effects,
+                validator,
+                accept,
+            ),
+        ))
+        .map_err(invalid_data);
+    }
     if let Some(external_lane_export_root) = evidence.external_lane_export_root {
         return serde_json::to_vec(&(
             "postfiat.block_certificate_vote.message.v5",

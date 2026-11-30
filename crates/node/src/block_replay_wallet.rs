@@ -285,6 +285,14 @@ pub(super) fn verify_blocks_from_store(
             &certificate_validator_registry,
             &certificate_validators,
         )?;
+        crate::block_clock::validate_replayed_block_clock(
+            &genesis,
+            &certificate_validator_registry,
+            block,
+            &blocks.blocks
+                [index.saturating_sub(postfiat_types::LATE_VOTE_WINDOW_BLOCKS as usize)..index],
+            history_base_height,
+        )?;
         let Some(archive_entry) = archive.find(&block.header.batch_kind, &block.header.batch_id)
         else {
             return Err(io::Error::new(
@@ -378,6 +386,7 @@ pub(super) fn verify_blocks_from_store(
                 || committed.parent_block_id != expected_parent
                 || committed.payload_hash != payload_hash
                 || committed.state_root != block.header.state_root
+                || committed.time_and_late_votes_root != block_evidence.time_and_late_votes_root
                 || commit.proposal.proposer != block.header.proposer
                 || commit.proposal.round.view != block.header.view
             {

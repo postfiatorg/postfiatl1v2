@@ -216,6 +216,7 @@ fn status_report_to_json_uses_strict_json_escaping() {
             state_root: "root".to_string(),
             block_height: 1,
             block_tip_hash: "tip".to_string(),
+            block_tip_time_ms: None,
             mempool_pending: 0,
             storage: None,
         };
