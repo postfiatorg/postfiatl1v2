@@ -1,7 +1,9 @@
 # The validator's signer: holds the key and the double-sign record, answers
-# only the node user's uid over /run/postfiat-signer/validator-0.sock.
-# Create the record once by hand (--initialize-state, plus --min-height for a
-# key that already signed); never put --initialize-state here.
+# only the node user's uid over /run/postfiat-signer/validator-0/signer.sock.
+# Create the record once by hand (--initialize-state, plus the node's
+# consensus marks for a key that already signed); never put
+# --initialize-state here. Type=notify: it reports ready once the socket
+# accepts. One runtime directory per validator.
 # See docs/runbooks/validator-signer-move.md.
 [Unit]
 Description=PostFiat validator signer validator-0
@@ -10,12 +12,13 @@ StartLimitIntervalSec=300
 StartLimitBurst=5
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=main
 User=postfiat-signer
 Group=postfiat-signer-clients
 EnvironmentFile=/etc/postfiat/signer/validator-0.env
-ExecStart=/opt/postfiat/bin/postfiat-node validator-signer-serve --key-file /var/lib/postfiat-signer/validator-0/validator_keys.json --state-dir /var/lib/postfiat-signer/validator-0/guard --chain-id CHAIN_ID --genesis-hash GENESIS_HASH --socket /run/postfiat-signer/validator-0.sock --socket-group postfiat-signer-clients --allow-peer-uid ${POSTFIAT_SIGNER_ALLOW_PEER_UID}
-RuntimeDirectory=postfiat-signer
+ExecStart=/opt/postfiat/bin/postfiat-node validator-signer-serve --key-file /var/lib/postfiat-signer/validator-0/validator_keys.json --state-dir /var/lib/postfiat-signer/validator-0/guard --chain-id CHAIN_ID --genesis-hash GENESIS_HASH --socket /run/postfiat-signer/validator-0/signer.sock --socket-group postfiat-signer-clients --allow-peer-uid ${POSTFIAT_SIGNER_ALLOW_PEER_UID}
+RuntimeDirectory=postfiat-signer/validator-0
 RuntimeDirectoryMode=0750
 StateDirectory=postfiat-signer/validator-0
 StateDirectoryMode=0700

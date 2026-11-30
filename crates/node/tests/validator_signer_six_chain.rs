@@ -144,7 +144,10 @@ fn path_map(chain: &LocalChain, index: usize) -> (Vec<(String, String)>, PathBuf
             path(&chain.topology),
         ),
         (format!("/var/lib/postfiat-signer/{id}"), path(&signer_dir)),
-        (format!("/run/postfiat-signer/{id}.sock"), path(&socket)),
+        (
+            format!("/run/postfiat-signer/{id}/signer.sock"),
+            path(&socket),
+        ),
         (
             format!("/var/lib/postfiat/{id}"),
             path(&chain.data_dir(index)),
