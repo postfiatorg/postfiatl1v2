@@ -36,8 +36,9 @@ Names used below: `<v>` is the validator id (for example `validator-5`),
   `/etc/postfiat/signer/<v>.env` (`postfiat`). Anyone else is refused before
   the request is read.
 - The signer signs only block votes, timeout votes, proposals, consensus-v2
-  votes and proposals, the transport envelope, and a current Task Node
-  challenge. It never returns the key.
+  votes and proposals, the transport envelope, a current Task Node challenge,
+  and FastPay and owned-lane votes, apply acknowledgements and fence
+  statuses. It never returns the key.
 - The signer keeps its own record of what it signed
   (`/var/lib/postfiat-signer/<v>/guard`). It writes the record to disk
   before it signs. It refuses:
@@ -50,32 +51,119 @@ Names used below: `<v>` is the validator id (for example `validator-5`),
     `validator_signer_double_sign`);
   - any other chain (`validator_signer_domain_refused`);
   - anything below the floor set when the record was created.
+- For FastPay and the owned lane the record is `guard/fastpay.wal`. The
+  signer gets the order, acknowledgement or status as JSON beside the bytes,
+  encodes it again itself and refuses unless the bytes match. It then
+  refuses (`validator_signer_double_sign`):
+  - a vote for an order on an owned input version (object id, version,
+    registry) it has already voted on for another order. This is the node's
+    own rule (`reserve_owned_input_locks`); owned-lane v2 and FastPay v3
+    transfers and unwraps share it. A v3 order's lock id must be the order's
+    own;
+  - a second, different terminal answer for one FastPay lock (an apply
+    acknowledgement or a fence status), or a confirmation of an order other
+    than the one it voted for under that lock;
+  - a new vote for a lock it has signed cancelled;
+  - a "not terminal" fence status at or above the height where it signed
+    that lock terminal.
 
-What it does not protect against:
+What it does not protect against. An attacker who controls the node (the
+`postfiat` user) but not the key can still:
 
+- **Consensus.** In every round (height, view) and phase this key has not
+  signed yet, at or above every round it has signed, get one prepare vote,
+  one precommit vote, one timeout vote and one block vote, for a block of its
+  choosing (and one proposal per round, as proposer). The signer does not
+  check that the block is valid, that a precommit follows a prepare
+  certificate, or that a prepare respects the lock: after this validator
+  precommitted block B at (h, v), the attacker can get a prepare and a
+  precommit for B' at (h, v+1). That is the "amnesia" fault. Two signatures
+  in different views do not prove the fault by themselves; showing it needs
+  the certificates of that height.
+  What that means: to finalize two different blocks at one height, two
+  precommit certificates must share at least 2q − n validators (4 of 6 at
+  quorum 5) that each precommitted both. Honest validators never do. So with
+  one compromised node the chain stays safe; with two or more it does not.
+  That is the same bound as a validator whose key is stolen. What the signer
+  adds is that the key cannot be taken away and used elsewhere, and that no
+  two different votes for one round ever exist.
+- **FastPay.** For every owned input version this key has not voted on, get
+  a vote on any order spending it. The signer does not check the owner's
+  signature, balances or the admission window; the certificate's owner
+  signature is checked when it is applied. It can also get one false terminal
+  answer for a lock this key has not answered yet, or a false "not terminal"
+  for a lock it has not signed terminal.
+- **Liveness.** Ask for a vote at a very high height. Every later vote below
+  it is refused, so this validator stops voting until the chain gets there.
+  The fix is a new key. Readiness shows `signer_highest_signed_height`; far
+  above the chain's height, this has happened.
+  A cheap bound does not work: a window above the last signed height is
+  climbed in steps, one request each; a limit per second of wall clock only
+  slows the climb. The real bound is the signer accepting a large jump only
+  with a finality certificate for the height below, which needs the signer
+  to know the validator set through every rotation. That is not built.
+- **Transport and Task Node.** Sign any transport envelope as this
+  validator, and bind this validator to a Task Node account with a current
+  challenge.
 - Root, or anyone who becomes `postfiat-signer`, can read the key.
-- A compromised node can still ask for a vote on any block in a round the
-  signer has not signed yet. The signer checks that it never signs two
-  different votes for one round. It does not check that a vote is the right
-  one: it does not hold the consensus lock or check certificates.
-- A compromised node can ask for a vote at a very high round. That raises the
-  floor and stops this validator from voting until the chain gets there. The
-  fix is a new key.
 
 What does not work through the signer yet:
 
-- **FastPay and the owned lane.** These still read
-  `<data-dir>/validator_keys.json` in rpc-serve: owned transfers and unwraps,
-  FastPay acknowledgements and fence statuses
-  (`load_owned_validator_secret_key`, `sign_for_fastpay_committee`). Once the
-  key has moved, that validator stops signing them.
-  The FastPay committee is validators 0 to 4, and it needs all five. **Moving
-  any of validators 0 to 4 stops FastPay for everyone.** validator-5 is not in
-  the committee. Move validator-5 first. Move 0 to 4 only once FastPay signs
-  through the signer, or when a FastPay outage is accepted.
+- **FastSwap (the FastLane service).** It signs its votes, new-round votes,
+  exit votes and checkpoint votes with the key file
+  (`load_validator_secret_key` in `crates/node/src/fastswap_service.rs`).
+  In signer mode that read is refused, so a moved validator does not take
+  part in FastSwap. FastSwap needs a quorum of its committee (5 of 6 in the
+  local tests; check `quorum` in `/var/lib/postfiat/<v>/fastswap-v1/committee.json`).
+  With quorum 5 of 6, **moving a second validator stops FastSwap.**
 - Governance, Ethereum checkpoint and external-lane votes signed with
   `--validator-key-file` on the command line. Run those as root against the
   signer's key file, then put nothing back in the data directory.
+
+## Order of moving the live six
+
+FastPay signs through the signer, so a moved validator keeps signing FastPay.
+What limits the order is the time a validator is stopped, and FastSwap.
+
+1. **validator-5 first.** It is not in the FastPay committee (its new key was
+   never added), so its move cannot affect FastPay.
+2. **Then 4, 3, 2, 1, 0, one at a time.** The FastPay committee is validators
+   0 to 4 and needs all five. While one of them is stopped (steps 3 to 6 of
+   the move), FastPay makes no payment. Once it is back on the signer it signs
+   again. Do the committee rotation that adds validator-5's key first
+   (`scale/fastpay-committee-any-size`, the validator-5 rotation runbook) and
+   any one stopped validator no longer stops FastPay.
+3. **validator-0 last.** Its RPC unit has a drop-in (step 1 of the move).
+4. **FastSwap.** Before moving a second validator, decide: FastSwap stops
+   (above), or wait until FastSwap signs through the signer.
+
+### FastPay checks after each move
+
+After step 7 of the move, with all six agreeing:
+
+```sh
+# 1. A small payment completes.
+pft fastpay send SENDER --to RECIPIENT --amount 1000 --operation-id move-<v>
+pft op status move-<v>          # completed, with the lock id
+```
+
+```sh
+# 2. The moved validator signed it: a signed fence status for that lock,
+#    confirmed once the next block anchors it.
+echo '{"version":"postfiat-local-rpc-v1","id":"f","method":"owned_fence_status","params":{"lock_id":"LOCK_ID"}}' \
+  | nc -q1 127.0.0.1 <rpc-port>
+#    "decision": {"confirmed": ...} and a non-empty "signature_hex".
+#    An error naming fastpay_fence_status_signer_unavailable means the signer refused or is down.
+
+# 3. The signer recorded it (root): the record grew.
+wc -l /var/lib/postfiat-signer/<v>/guard/fastpay.wal
+```
+
+If the moved validator is one of 0 to 4 and the payment does not complete,
+look in `journalctl -u postfiat-<v>-rpc.service` for `validator_signer_`. A
+`validator_signer_double_sign` there for a new payment is the signer refusing
+an order on an input it has already voted on: that is the rule working, not
+a fault of the move.
 
 ## Set up the signer on a fresh machine
 
@@ -148,7 +236,10 @@ six validators that starts in today's key-file setup:
 `moving_one_validator_to_its_signer_and_back_keeps_the_chain_going` in
 `crates/node/tests/validator_signer_six_chain.rs`. It runs the floor
 commands of step 4 exactly as written here. It does not run systemd, two
-Unix users, the signed deployment manifest or FastPay.
+Unix users or the signed deployment manifest. A FastPay payment with all six
+on the signer is tested separately
+(`six_signer_validators_complete_a_fastpay_payment_and_refuse_a_conflicting_order`);
+a FastPay payment during a move is not.
 
 ### 1. Stage a packet that moves this validator only
 
@@ -251,23 +342,39 @@ install -o postfiat-signer -g postfiat-signer -m 0600 \
 cmp /var/lib/postfiat/<v>/validator_keys.json /var/lib/postfiat-signer/<v>/validator_keys.json
 shred -u /var/lib/postfiat/<v>/validator_keys.json
 
+# The FastPay votes the key made before the move: a copy of the node's lock
+# table, imported into the signer's record so they count.
+install -d -o postfiat-signer -g postfiat-signer -m 0700 /var/lib/postfiat-signer/<v>/import
+for f in owned_locks.json owned_locks.wal; do
+  [ -e /var/lib/postfiat/<v>/$f ] && install -o postfiat-signer -m 0600 \
+    /var/lib/postfiat/<v>/$f /var/lib/postfiat-signer/<v>/import/$f
+done
+
 sudo -u postfiat-signer "$B" validator-signer-serve \
   --key-file /var/lib/postfiat-signer/<v>/validator_keys.json \
   --state-dir /var/lib/postfiat-signer/<v>/guard \
   --chain-id <chain-id> --genesis-hash <genesis-hash> \
   --initialize-state --min-height "$N" \
+  --import-owned-locks /var/lib/postfiat-signer/<v>/import \
   --socket /var/lib/postfiat-signer/<v>/initialize.sock \
   --allow-peer-uid "$(id -u postfiat)"
 # wait for the ready line, then Ctrl-C
 ```
+
+`--import-owned-locks` refuses a damaged lock table rather than skip it.
+Without it, the signer would not know about FastPay votes from before the
+move, and a compromised node could get a vote for a different order on an
+input this key already voted on.
 
 Checks:
 
 - `ls /var/lib/postfiat/<v>/validator_keys.json` finds nothing.
 - `sudo -u postfiat cat /var/lib/postfiat-signer/<v>/validator_keys.json`
   fails with `Permission denied`.
-- `ls -l /var/lib/postfiat-signer/<v>/guard` shows `lock` and `state.json`,
-  owned by `postfiat-signer`, mode `600`.
+- `ls -l /var/lib/postfiat-signer/<v>/guard` shows `lock`, `state.json` and
+  `fastpay.wal`, owned by `postfiat-signer`, mode `600`.
+- `wc -l /var/lib/postfiat-signer/<v>/guard/fastpay.wal` is at least 1 when
+  the node had FastPay locks.
 
 If the guard directory already exists from an earlier attempt, do not
 initialize again and do not delete it. Go to step 6.
