@@ -3338,11 +3338,29 @@ pub(super) fn fastpay_committee_rules_v1_require_signatures(
 /// - the members are exactly the active validators, each with its currently
 ///   registered key;
 /// - the committee has at least four members (one fault tolerated) and its
-///   quorum is the BFT quorum for its size.
+///   quorum is the BFT quorum for its size;
+/// - its order window is 1,000 to 1,000,000 blocks long.
 pub(super) fn verify_fastpay_committee_rules_v1(
     validators: &[String],
     registry: &ValidatorRegistry,
     bootstrap: &postfiat_types::FastPayRecoveryGovernanceBootstrapV1,
+) -> io::Result<()> {
+    verify_fastpay_committee_rules_v1_with_min_window(
+        validators,
+        registry,
+        bootstrap,
+        postfiat_execution::FASTPAY_COMMITTEE_MIN_WINDOW_BLOCKS_V1,
+    )
+}
+
+/// `verify_fastpay_committee_rules_v1` with another shortest window, for the
+/// prepare command's `--min-window-blocks` (test fixtures). The consensus
+/// path always uses `FASTPAY_COMMITTEE_MIN_WINDOW_BLOCKS_V1`.
+pub(super) fn verify_fastpay_committee_rules_v1_with_min_window(
+    validators: &[String],
+    registry: &ValidatorRegistry,
+    bootstrap: &postfiat_types::FastPayRecoveryGovernanceBootstrapV1,
+    min_window_blocks: u64,
 ) -> io::Result<()> {
     let refuse = |message: String| Err(io::Error::new(io::ErrorKind::PermissionDenied, message));
     let required = bft_quorum_threshold(validators.len()).map_err(invalid_data)?;
@@ -3363,6 +3381,19 @@ pub(super) fn verify_fastpay_committee_rules_v1(
         return refuse(format!(
             "fastpay_committee_rules_v1: a FastPay committee of {size} tolerates no fault; at \
              least 4 members are required"
+        ));
+    }
+    let window = committee
+        .new_orders_through_height
+        .saturating_sub(committee.valid_from_height)
+        .saturating_add(1);
+    if window < min_window_blocks.min(postfiat_execution::FASTPAY_COMMITTEE_MIN_WINDOW_BLOCKS_V1)
+        || window > postfiat_execution::FASTPAY_COMMITTEE_MAX_WINDOW_BLOCKS_V1
+    {
+        return refuse(format!(
+            "fastpay_committee_rules_v1: an order window of {window} blocks is outside {}..={}",
+            min_window_blocks.min(postfiat_execution::FASTPAY_COMMITTEE_MIN_WINDOW_BLOCKS_V1),
+            postfiat_execution::FASTPAY_COMMITTEE_MAX_WINDOW_BLOCKS_V1
         ));
     }
     let committee_quorum = bft_quorum_threshold(size).map_err(invalid_data)?;

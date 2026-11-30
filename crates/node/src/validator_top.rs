@@ -169,6 +169,31 @@ pub fn fastpay_committee_top_warning(status: &serde_json::Value) -> Option<TopWa
     })
 }
 
+/// A node whose `status` has no `fastpay_committee` report while it does
+/// have a FastPay committee runs a release that predates the health check:
+/// nothing would warn about drift or expiry, so say so.
+pub fn fastpay_committee_unchecked_warning(
+    status: &serde_json::Value,
+    committee: Option<&serde_json::Value>,
+) -> Option<TopWarning> {
+    if status.get("fastpay_committee").is_some() {
+        return None;
+    }
+    let epoch = committee?
+        .get("committee")
+        .and_then(|committee| committee.get("committee_epoch"))
+        .and_then(serde_json::Value::as_u64)?;
+    Some(TopWarning {
+        code: "FASTPAY_COMMITTEE_UNCHECKED".to_string(),
+        severity: "warn".to_string(),
+        message: format!(
+            "This node's release does not report FastPay committee health (committee epoch \
+             {epoch} is installed). Check it with `postfiat-node fastpay-committee-check` from a \
+             current release."
+        ),
+    })
+}
+
 pub fn validate_top_options(options: &ValidatorTopOptions) -> Result<(), String> {
     if !(MIN_TOP_REFRESH_MS..=MAX_TOP_REFRESH_MS).contains(&options.refresh_ms) {
         return Err(format!(
@@ -544,6 +569,21 @@ pub fn collect_top_snapshot(
         check_uptime_feed_fail_soft(options, &node_id, finalized_height, now_unix, &mut warnings);
 
     warnings.extend(fastpay_committee_top_warning(&status_val));
+    if status_val.get("fastpay_committee").is_none() {
+        // A release without the health field: ask whether a committee exists.
+        let committee = query_rpc_timed(
+            &options.rpc_host,
+            options.rpc_port,
+            "fastpay_recovery_committee",
+            options.rpc_timeout_ms,
+        )
+        .ok()
+        .map(|(value, _)| value);
+        warnings.extend(fastpay_committee_unchecked_warning(
+            &status_val,
+            committee.as_ref(),
+        ));
+    }
 
     if height_lag.is_some_and(|lag| lag > 5) {
         warnings.push(TopWarning {

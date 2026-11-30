@@ -326,6 +326,11 @@ pub const FASTPAY_COMMITTEE_SEVERITY_CRITICAL: &str = "critical";
 /// they give days of notice.
 pub const FASTPAY_COMMITTEE_EXPIRY_WARN_BLOCKS: u64 = 2_000;
 pub const FASTPAY_COMMITTEE_EXPIRY_CRITICAL_BLOCKS: u64 = 500;
+/// The same alarms when the FastPay committee rules v1 are not in force. A
+/// missed deadline is then permanent (no later epoch can be installed), so
+/// they start earlier. Operator settings, not protocol rules.
+pub const FASTPAY_COMMITTEE_EXPIRY_WARN_BLOCKS_WITHOUT_RULES_V1: u64 = 5_000;
+pub const FASTPAY_COMMITTEE_EXPIRY_CRITICAL_BLOCKS_WITHOUT_RULES_V1: u64 = 2_000;
 /// Fewest members with one fault tolerated (`n >= 3f + 1`, `f = 1`).
 pub const FASTPAY_COMMITTEE_MIN_FAULT_TOLERANT_SIZE: usize = 4;
 
@@ -337,6 +342,9 @@ pub struct FastPayCommitteeHealthSettingsV1 {
     pub expiry_warn_blocks: u64,
     /// Critical from this many blocks before it.
     pub expiry_critical_blocks: u64,
+    /// Both lead times when the committee rules v1 are not in force.
+    pub expiry_warn_blocks_without_rules_v1: u64,
+    pub expiry_critical_blocks_without_rules_v1: u64,
     /// The governed FastPay committee rules v1 are in force: a lapsed window
     /// can still be followed by a new epoch.
     pub committee_rules_v1_active: bool,
@@ -347,7 +355,23 @@ impl Default for FastPayCommitteeHealthSettingsV1 {
         Self {
             expiry_warn_blocks: FASTPAY_COMMITTEE_EXPIRY_WARN_BLOCKS,
             expiry_critical_blocks: FASTPAY_COMMITTEE_EXPIRY_CRITICAL_BLOCKS,
+            expiry_warn_blocks_without_rules_v1: FASTPAY_COMMITTEE_EXPIRY_WARN_BLOCKS_WITHOUT_RULES_V1,
+            expiry_critical_blocks_without_rules_v1:
+                FASTPAY_COMMITTEE_EXPIRY_CRITICAL_BLOCKS_WITHOUT_RULES_V1,
             committee_rules_v1_active: false,
+        }
+    }
+}
+
+impl FastPayCommitteeHealthSettingsV1 {
+    /// No expiry alarm, for reading a committee's membership only.
+    pub fn without_expiry(self) -> Self {
+        Self {
+            expiry_warn_blocks: 0,
+            expiry_critical_blocks: 0,
+            expiry_warn_blocks_without_rules_v1: 0,
+            expiry_critical_blocks_without_rules_v1: 0,
+            ..self
         }
     }
 }
@@ -723,23 +747,43 @@ pub fn fastpay_committee_health_v1(
     }
     if let (Some(through), Some(left)) = (orders_admitted_through_height, blocks_until_orders_stop)
     {
-        let severity = if left <= settings.expiry_critical_blocks {
+        // An installed epoch that starts after a gap: orders stop, then resume.
+        let after_gap = upcoming
+            .iter()
+            .filter(|next| next.valid_from_height > through.saturating_add(1))
+            .min_by_key(|next| next.valid_from_height);
+        let (warn_blocks, critical_blocks) = if settings.committee_rules_v1_active || after_gap.is_some() {
+            (settings.expiry_warn_blocks, settings.expiry_critical_blocks)
+        } else {
+            (
+                settings.expiry_warn_blocks_without_rules_v1,
+                settings.expiry_critical_blocks_without_rules_v1,
+            )
+        };
+        let severity = if left <= critical_blocks {
             Some(CRITICAL)
-        } else if left <= settings.expiry_warn_blocks {
+        } else if left <= warn_blocks {
             Some(WARN)
         } else {
             None
         };
         if let Some(severity) = severity {
-            findings.push((
-                severity,
-                FASTPAY_COMMITTEE_HEALTH_EXPIRING,
-                format!(
+            let message = match after_gap {
+                Some(next) => format!(
+                    "FastPay stops admitting orders after height {through}, {left} block(s) from \
+                     now, and resumes only at height {} when committee epoch {} starts: no \
+                     orders for {} block(s).",
+                    next.valid_from_height,
+                    next.committee_epoch,
+                    next.valid_from_height - through - 1
+                ),
+                None => format!(
                     "FastPay stops admitting orders after height {through}, {left} block(s) \
                      from now, and no later epoch is installed. Install the next epoch by \
                      block {through}. {lapse_note}"
                 ),
-            ));
+            };
+            findings.push((severity, FASTPAY_COMMITTEE_HEALTH_EXPIRING, message));
         }
     }
     if let Some(active) = &active {
@@ -2958,16 +3002,33 @@ mod fastpay_committee_health_review_365_tests {
     fn review_last_block_of_window_with_no_successor_is_critical() {
         let reg = keys(6, 0x10);
         let c = vec![committee(1, 11, 10_000, reg.clone())];
-        assert_eq!(health(&c, 7_000, &reg).state, "ok");
-        let warn = health(&c, 8_000, &reg);
+        // Without the rules v1 a missed deadline is permanent: alarms start
+        // 5000 and 2000 blocks ahead.
+        assert_eq!(health(&c, 4_999, &reg).state, "ok");
+        let warn = health(&c, 5_000, &reg);
         assert_eq!((warn.state.as_str(), warn.severity.as_str()), ("expiring", "warn"));
-        assert_eq!(warn.blocks_until_orders_stop, Some(2_000));
+        assert_eq!(health(&c, 8_000, &reg).severity, "critical");
         let last = health(&c, 10_000, &reg);
         assert_eq!((last.state.as_str(), last.severity.as_str()), ("expiring", "critical"));
         assert!(last.warning.unwrap().contains("Install the next epoch by block 10000"));
         let after = health(&c, 10_001, &reg);
         assert_eq!((after.state.as_str(), after.severity.as_str()), ("inactive", "critical"));
         assert!(after.warning.unwrap().contains("Without the FastPay committee rules v1"));
+        // With the rules v1: 2000 and 500 blocks ahead.
+        let rules = FastPayCommitteeHealthSettingsV1 {
+            committee_rules_v1_active: true,
+            ..Default::default()
+        };
+        let at = |height| {
+            fastpay_committee_health_v1(&c, height, &ids(&reg), &reg, rules).unwrap()
+        };
+        assert_eq!(at(7_999).state, "ok");
+        assert_eq!(at(8_000).severity, "warn");
+        assert_eq!(at(9_500).severity, "critical");
+        assert!(at(10_001)
+            .warning
+            .unwrap()
+            .contains("With the FastPay committee rules v1"));
         // A successor that starts right after the window clears the alarm.
         let c = vec![
             committee(1, 11, 10_000, reg.clone()),
@@ -2976,6 +3037,71 @@ mod fastpay_committee_health_review_365_tests {
         let covered = health(&c, 10_000, &reg);
         assert_eq!(covered.state, "ok");
         assert_eq!(covered.orders_admitted_through_height, Some(20_000));
+    }
+
+    /// Reviewer's probe (f): epoch 2 starts 100 blocks after epoch 1 ends.
+    /// The message names the gap instead of "no later epoch is installed".
+    #[test]
+    fn review_gap_before_next_epoch_is_named() {
+        let reg = keys(6, 0x10);
+        let c = vec![
+            committee(1, 11, 10_000, reg.clone()),
+            committee(2, 10_101, 30_000, reg.clone()),
+        ];
+        let h = health(&c, 9_000, &reg);
+        assert_eq!((h.state.as_str(), h.severity.as_str()), ("expiring", "warn"));
+        let warning = h.warning.unwrap();
+        assert!(warning.contains("resumes only at height 10101"), "{warning}");
+        assert!(warning.contains("no orders for 100 block(s)"), "{warning}");
+        assert!(!warning.contains("no later epoch is installed"), "{warning}");
+    }
+
+    /// Reviewer's probes (c), (d), (e) with assertions.
+    #[test]
+    fn review_admitted_removed_and_small_committees() {
+        let reg = keys(6, 0x10);
+        let ids6 = ids(&reg);
+        let settings = FastPayCommitteeHealthSettingsV1::default().without_expiry();
+        // (c) validator-6 admitted, in committee and registry: ok, 7 signers.
+        let mut r7 = reg.clone();
+        r7.push(("validator-6".into(), "aa".repeat(8)));
+        let h = fastpay_committee_health_v1(
+            &[committee(1, 11, 100_000, r7.clone())],
+            50,
+            &ids(&r7),
+            &r7,
+            settings,
+        )
+        .unwrap();
+        assert_eq!((h.state.as_str(), h.active.unwrap().eligible_signers), ("ok", 7));
+        // (d) validator-4 removed: no registry record, still a member: critical.
+        let five: Vec<String> = ids6.iter().filter(|i| *i != "validator-4").cloned().collect();
+        let reg5: Vec<(String, String)> =
+            reg.iter().filter(|(i, _)| i != "validator-4").cloned().collect();
+        let h = fastpay_committee_health_v1(
+            &[committee(1, 11, 100_000, reg.clone())],
+            50,
+            &five,
+            &reg5,
+            settings,
+        )
+        .unwrap();
+        assert_eq!(h.severity, "critical");
+        assert_eq!(h.active.unwrap().eligible_signers, 5);
+        // (e) sizes 1 to 3 critical, 4 ok.
+        for n in 1..=4 {
+            let r = keys(n, 0x10);
+            let h = fastpay_committee_health_v1(
+                &[committee(1, 1, 100_000, r.clone())],
+                50,
+                &ids(&r),
+                &r,
+                settings,
+            )
+            .unwrap();
+            let expected = if n < 4 { "critical" } else { "ok" };
+            assert_eq!(h.severity, expected, "n={n}");
+        }
     }
 
     #[test]

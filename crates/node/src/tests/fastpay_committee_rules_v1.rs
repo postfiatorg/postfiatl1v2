@@ -156,11 +156,20 @@ impl Chain {
         verify_batch_file: Option<PathBuf>,
         proposal_slot: Option<u64>,
     ) -> io::Result<serde_json::Value> {
+        self.prepare_through(None, verify_batch_file, proposal_slot)
+    }
+
+    fn prepare_through(
+        &self,
+        new_orders_through_height: Option<u64>,
+        verify_batch_file: Option<PathBuf>,
+        proposal_slot: Option<u64>,
+    ) -> io::Result<serde_json::Value> {
         fastpay_committee_prepare(FastPayCommitteePrepareOptions {
             data_dir: self.dir.clone(),
             registry_file: None,
             valid_from_height: None,
-            new_orders_through_height: None,
+            new_orders_through_height,
             verify_batch_file,
             proposal_slot,
             min_window_blocks: Some(1),
@@ -550,10 +559,10 @@ fn fastpay_rules_v1_refuse_minority_or_foreign_committee_installs() {
         receipts[0].code
     );
 
-    let chain = Chain::new("q1-new", 4, 100);
+    let chain = Chain::new("q1-new", 4, 1_100);
     chain.schedule_rules_v1(1);
     // The same attack.
-    let payload = epoch2_payload(&chain, attacker_keys(&chain), 101, 200);
+    let payload = epoch2_payload(&chain, attacker_keys(&chain), 1_101, 2_100);
     let error = quorum_one_batch(&chain, "q1", &payload).unwrap_err();
     assert!(
         error.to_string().contains("fastpay_committee_rules_v1"),
@@ -588,7 +597,7 @@ fn fastpay_rules_v1_refuse_minority_or_foreign_committee_installs() {
     eprintln!("rules-v1 | with rules: 3 of 4 signers, foreign keys: {error}");
     // Committee member IDs were already bound to the amendment's validator
     // set (`validate_payload_binding`); a subset is refused before signing.
-    let three = epoch2_payload(&chain, registered_keys(&chain)[..3].to_vec(), 101, 200);
+    let three = epoch2_payload(&chain, registered_keys(&chain)[..3].to_vec(), 1_101, 2_100);
     let error = chain.sign_install("three", &three, &[0, 1, 2]).unwrap_err();
     assert!(
         error.to_string().contains("payload binding is invalid"),
@@ -596,9 +605,9 @@ fn fastpay_rules_v1_refuse_minority_or_foreign_committee_installs() {
     );
     // A three-validator chain: its correctly built committee tolerates no
     // fault, so the rules refuse it and the prepare command does too.
-    let small = Chain::new("q1-small", 3, 100);
+    let small = Chain::new("q1-small", 3, 1_100);
     small.schedule_rules_v1(1);
-    let small_payload = epoch2_payload(&small, registered_keys(&small), 101, 200);
+    let small_payload = epoch2_payload(&small, registered_keys(&small), 1_101, 2_100);
     let error = small
         .sign_install("small", &small_payload, &[0, 1, 2])
         .unwrap_err();
@@ -749,8 +758,14 @@ fn fastpay_rules_v1_recover_a_lapsed_window_and_stop_deposits_meanwhile() {
             .contains("owned_deposit_no_fastpay_committee"),
         "{error}"
     );
-    let prepared = chain.prepare(None, None).expect("prepare after the lapse");
     let installing = chain.tip() + 1;
+    // The rules v1 need a window of at least 1000 blocks; the default (epoch
+    // 1's 8 blocks) is refused.
+    let short = chain.prepare(None, None).unwrap_err();
+    assert!(short.to_string().contains("the minimum is 1000"), "{short}");
+    let prepared = chain
+        .prepare_through(Some(installing + 1 + 999), None, None)
+        .expect("prepare after the lapse");
     assert_eq!(prepared["window_lapsed"], true);
     assert_eq!(prepared["record"]["valid_from_height"], installing + 1);
     let payload: postfiat_types::FastPayRecoveryGovernancePayloadV1 =
@@ -758,7 +773,9 @@ fn fastpay_rules_v1_recover_a_lapsed_window_and_stop_deposits_meanwhile() {
     let (batch, slot) = chain
         .sign_install("recover", &payload, &[0, 1, 2])
         .expect("assemble");
-    let verified = chain.prepare(Some(batch.clone()), Some(slot)).unwrap();
+    let verified = chain
+        .prepare_through(Some(installing + 1 + 999), Some(batch.clone()), Some(slot))
+        .unwrap();
     assert_eq!(
         verified["batch_verification"]["dry_run"],
         "fastpay_recovery_committee_rotated"
@@ -1079,4 +1096,97 @@ fn fastpay_prepare_refuses_short_windows_and_builds_schema_one_on_request() {
     let v2 = options(Some(1_200), Some(1), None).unwrap();
     assert_eq!(v2["record_schema"], 2);
     eprintln!("rules-v1 | window 101..101: {error}; schema-1 after schema-1: ok; default schema 2 dry run: {}", v2["dry_run"]);
+}
+
+/// Review item (e): with the rules v1, an order window outside 1000 to
+/// 1,000,000 blocks is refused at assembly and by the consensus apply path;
+/// exactly 1000 is accepted.
+#[test]
+fn fastpay_rules_v1_bound_the_order_window() {
+    let chain = Chain::new("window-bounds", 4, 1_100);
+    chain.schedule_rules_v1(1);
+    let keys = registered_keys(&chain);
+    for (label, through) in [("short", 1_101 + 998), ("long", 1_101 + 1_000_000)] {
+        let payload = epoch2_payload(&chain, keys.clone(), 1_101, through);
+        let error = chain.sign_install(label, &payload, &[0, 1, 2]).unwrap_err();
+        assert!(
+            error.to_string().contains("outside 1000..=1000000"),
+            "{error}"
+        );
+        eprintln!("rules-v1 | window {label} (1101..={through}): {error}");
+    }
+    // The apply path: assemble without the rules, then turn them on.
+    let unchecked = Chain::new("window-apply", 4, 1_100);
+    let payload = epoch2_payload(&unchecked, registered_keys(&unchecked), 1_101, 1_101);
+    let (batch, _) = unchecked
+        .sign_install("one-block", &payload, &[0, 1, 2])
+        .expect("assembles without the rules");
+    unchecked.schedule_rules_v1(unchecked.tip() + 1);
+    let error = unchecked.apply(&batch).unwrap_err();
+    assert!(
+        error.to_string().contains("outside 1000..=1000000"),
+        "{error}"
+    );
+    eprintln!("rules-v1 | one-block window on the apply path: {error}");
+    let payload = epoch2_payload(&chain, keys, 1_101, 1_101 + 999);
+    let (batch, _) = chain
+        .sign_install("exact", &payload, &[0, 1, 2])
+        .expect("1000 blocks");
+    assert_eq!(
+        chain.apply(&batch).unwrap()[0].code,
+        "fastpay_recovery_committee_rotated"
+    );
+}
+
+/// The reviewer's voter-path check: a validator asked to vote rebuilds the
+/// proposal, and with the rules active at the slot it refuses a quorum-1
+/// install.
+#[test]
+fn fastpay_rules_v1_voter_path_refuses_quorum_one_install() {
+    let chain = Chain::new("q1-voter", 4, 100);
+    let payload = epoch2_payload(&chain, attacker_keys(&chain), 101, 200);
+    let (batch, _) = quorum_one_batch(&chain, "q1", &payload).expect("assembles before the rules");
+    let before = crate::mempool_proposals::build_ordered_batch_proposal_with_timings(
+        &chain.store,
+        "governance",
+        &batch,
+        None,
+        None,
+    );
+    assert!(before.is_ok(), "{:?}", before.err());
+    chain.schedule_rules_v1(chain.tip() + 1);
+    let after = crate::mempool_proposals::build_ordered_batch_proposal_with_timings(
+        &chain.store,
+        "governance",
+        &batch,
+        None,
+        None,
+    );
+    let error = after.err().expect("the voter refuses");
+    assert!(
+        error.to_string().contains("fastpay_committee_rules_v1"),
+        "{error}"
+    );
+    eprintln!("rules-v1 | voter rebuild with rules: {error}");
+}
+
+/// `top` on a node whose release has no health field but has a committee.
+#[test]
+fn fastpay_top_warns_when_a_release_reports_no_committee_health() {
+    let old_status = serde_json::json!({ "node_id": "validator-0" });
+    let committee = serde_json::json!({ "committee": { "committee_epoch": 2 } });
+    let warning =
+        crate::validator_top::fastpay_committee_unchecked_warning(&old_status, Some(&committee))
+            .unwrap();
+    assert_eq!(
+        (warning.code.as_str(), warning.severity.as_str()),
+        ("FASTPAY_COMMITTEE_UNCHECKED", "warn")
+    );
+    assert!(crate::validator_top::fastpay_committee_unchecked_warning(&old_status, None).is_none());
+    let new_status = serde_json::json!({ "fastpay_committee": {} });
+    assert!(crate::validator_top::fastpay_committee_unchecked_warning(
+        &new_status,
+        Some(&committee)
+    )
+    .is_none());
 }

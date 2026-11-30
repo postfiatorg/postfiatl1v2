@@ -11,11 +11,7 @@ const SIZES: [usize; 6] = [4, 6, 7, 10, 16, 25];
 /// Health settings without the expiry lead time, for fixtures whose order
 /// windows are a few blocks long.
 fn quiet() -> postfiat_types::FastPayCommitteeHealthSettingsV1 {
-    postfiat_types::FastPayCommitteeHealthSettingsV1 {
-        expiry_warn_blocks: 0,
-        expiry_critical_blocks: 0,
-        committee_rules_v1_active: false,
-    }
+    postfiat_types::FastPayCommitteeHealthSettingsV1::default().without_expiry()
 }
 
 fn health_of(data_dir: &Path) -> postfiat_types::FastPayCommitteeHealthV1 {

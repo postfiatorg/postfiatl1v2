@@ -203,11 +203,14 @@ pub fn prepare_next_fastpay_committee(
             .checked_add(previous.new_orders_through_height - previous.valid_from_height)
             .ok_or("new_orders_through_height overflow")?,
     };
-    let min_window = inputs.min_window_blocks.max(
+    let mut min_window = inputs.min_window_blocks.max(
         policy
             .max_validity_blocks
             .saturating_add(policy.max_recovery_blocks),
     );
+    if inputs.committee_rules_v1_active {
+        min_window = min_window.max(postfiat_execution::FASTPAY_COMMITTEE_MIN_WINDOW_BLOCKS_V1);
+    }
     let window = new_orders_through
         .checked_sub(valid_from)
         .map(|blocks| blocks + 1)
@@ -217,6 +220,15 @@ pub fn prepare_next_fastpay_committee(
             "new_orders_through_height {new_orders_through} leaves a window of {window} block(s) \
              from {valid_from}; the minimum is {min_window} (FastPay would stop soon after the \
              epoch starts). Pass a later --new-orders-through"
+        ));
+    }
+    if inputs.committee_rules_v1_active
+        && window > postfiat_execution::FASTPAY_COMMITTEE_MAX_WINDOW_BLOCKS_V1
+    {
+        return Err(format!(
+            "a window of {window} blocks is longer than the {} the FastPay committee rules v1 \
+             accept. Pass an earlier --new-orders-through",
+            postfiat_execution::FASTPAY_COMMITTEE_MAX_WINDOW_BLOCKS_V1
         ));
     }
 
@@ -345,6 +357,7 @@ fn verify_fastpay_committee_batch(
     prepared: &postfiat_types::FastPayRecoveryGovernancePayloadV1,
     batch_file: &Path,
     proposal_slot: Option<u64>,
+    min_window_blocks: u64,
 ) -> io::Result<serde_json::Value> {
     let batch = read_governance_action_batch_file(batch_file)?;
     verify_governance_action_batch_id(genesis, &batch)?;
@@ -388,8 +401,11 @@ fn verify_fastpay_committee_batch(
     let signatures_checked = if signatures == 0 {
         false
     } else {
-        crate::consensus_artifacts::verify_fastpay_committee_rules_v1(
-            active, registry, bootstrap,
+        crate::consensus_artifacts::verify_fastpay_committee_rules_v1_with_min_window(
+            active,
+            registry,
+            bootstrap,
+            min_window_blocks,
         )?;
         verify_live_signed_governance_batch(genesis, governance, registry, &batch, slot)?;
         true
@@ -542,11 +558,7 @@ pub fn fastpay_committee_prepare(
         record.valid_from_height,
         &active,
         &registered,
-        postfiat_types::FastPayCommitteeHealthSettingsV1 {
-            expiry_warn_blocks: 0,
-            expiry_critical_blocks: 0,
-            ..settings
-        },
+        settings.without_expiry(),
     )
     .ok_or_else(|| refused("dry-run ledger has no FastPay committee"))?;
     if health_after.state != postfiat_types::FASTPAY_COMMITTEE_HEALTH_OK
@@ -575,6 +587,9 @@ pub fn fastpay_committee_prepare(
                 &prepared.payload,
                 batch_file,
                 options.proposal_slot,
+                options
+                    .min_window_blocks
+                    .unwrap_or(FASTPAY_COMMITTEE_MIN_WINDOW_BLOCKS),
             )
         })
         .transpose()?;
