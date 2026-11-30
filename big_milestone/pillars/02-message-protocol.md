@@ -1,8 +1,40 @@
 # Pillar 2 — Message Protocol Spec
 
-> **Status:** Partial. Task Node already pins encrypted messages to IPFS and anchors them with `pf.ptr` v4 memos on the **old** chain. `postfiatl1v2` already supports memos on regular payments and FastPay transfers, but lacks a canonical `.proto` spec, post-quantum message encryption, FastPay fee/object-spam protection, FastPay rows in account history, block explorer message rendering, and x402 agent payments.
+> **Status:** **PILLAR 2 EFFECTIVELY COMPLETE (Gates 1, 3, and 4 DONE & LIVE; live 6/6 `train-a-r8` WAN FastPay v3 + x402 + `K = 8` pool verification DONE across 19 blocks `2016–2035`)!** All M1–M6 code + all review blockers merged on `main` across all 4 repos (`l1#288–#319`, `tasknode#450/#454/#457/#458`, `tasknode-apple#40–#43`, `site#56–#87`), PLUS `train-a-r8` (`postfiatl1v2#328`, commit `1779951c8`, open for merge into `main`) deployed 6/6 on `postfiat-wan-devnet-2` eliminating all hot-path `redb` opens (`0` opens / `0` cache misses across `1,370` RPCs) and post-block TLS reconnects (`300 s` idle timeout). **Two TIH-optimized blog posts** (`86.67` & `85.17` avg) + `/docs/fastpay/` + `/agents/fastpay.md` + `/docs/message-protocol/` are LIVE on `postfiat.org`. *Only remaining sign-off:* merge `postfiatl1v2#328` onto `main` + quick Founder UAT check of a live Task Node FastPay payout & Explorer `"Task reward"` badge.
 >
-> **Outcome:** [B · A production-ready new chain](../README.md#three-outcomes) — the standard way humans, wallets, and AI agents exchange verifiable public or private messages on Post Fiat. Pillars 1, 4, 6, 7, and 8 all build on top of this format.
+> **Outcome:** [B · A production-ready new chain](../README.md#three-outcomes) — the standard way humans, wallets, and AI agents exchange verifiable public or private messages and sub-second FastPay/x402 payments on Post Fiat. Pillars 1, 4, 6, 7, and 8 all build on top of this format.
+>
+> **Adversarial Review Spec & Results:** [02-message-protocol-review-spec.md](02-message-protocol-review-spec.md) · [02-message-protocol-review-results.md](02-message-protocol-review-results.md)
+
+## Current Status Report (2026-11-28 17:00 UTC)
+
+| Gate 1 · Code / Executed | Gate 2 · Founder UAT | Gate 3 · Docs | Gate 4 · Blog Post |
+| --- | --- | --- | --- |
+| **DONE — 100% M1–M6 + Review Blockers MERGED ON `main`, PLUS `train-a-r8` LIVE 6/6** (`l1#288–#319`, `l1#328` open to merge; `tasknode#450/#454/#457/#458`; `apple#40–#43`; `site#56/#57/#81/#85/#86/#87`) | **Live 6/6 Devnet-2 E2E Verified (Blocks `1923–1933` messaging + Blocks `2016–2035` `train-a-r8` WAN FastPay v3 / x402 / `K=8` pool);** ready for quick Founder UAT sign-off on Task Node payout + Explorer badge | **DONE — LIVE on `postfiat.org`** (`/docs/message-protocol/`, `/docs/fastpay/`, `/agents/fastpay.md`, `/llms.txt` + L1 MkDocs in `l1#328`) | **DONE — 2 TIH-OPTIMIZED POSTS LIVE on `postfiat.org`** (`/blog/post-quantum-messaging-fastpay-x402/` + `/blog/sub-second-post-quantum-fastpay-x402/` + `r8` evidence JSON) |
+
+- **Live 3-Continent WAN FastPay v3 & x402 Verification (`train-a-r8`, DONE — Blocks `2016–2035`, 6/6 converged!):**
+  - Deployed `train-a-r8` (`postfiatl1v2#328`, commit `1779951c8`, binary SHA-256 `d793d289…`) to all 6 live validators on `postfiat-wan-devnet-2` (`MANIFEST_OK` 6/6): atomic post-block `fastpay_ledger_snapshot.v1.json` sidecar, commit-time WAL pruning (`prune_fastpay_speculative_wal_after_block_commit`), synchronized single-per-tip pre-warmer under `lock_ordered_commit()`, and `FASTPAY_V2_IDLE_READ_TIMEOUT_SECS = 300`.
+  - **132 measured payments across 19 live consensus blocks (`2016 → 2035`), `0` hot-path `redb` opens, `0` cache misses across `1,370` server RPCs, `0` retries, `0` unconfirmed certs, `0` full-history scans:**
+    - Co-located `validator-2` (`~2 ms` RTT): `owned_sign_v3` **`11.7 ms` p50 / `18.3 ms` p95** (down `19.3×` from `352.3 ms` p95).
+    - Direct 1-RTT (`N = 50`, 7 blocks): **`273.0 ms` p50 / `306.6 ms` p95** (down `12.3×` from `3,777.6 ms` p95).
+    - Direct 2-RTT (`N = 50`, 7 blocks): **`563.8 ms` p50 / `596.0 ms` p95** (down `7.2×` from `4,288.8 ms` p95).
+    - Full x402 `402 → 200` 1-RTT (`N = 50`, 7 blocks): **`321.7 ms` p50 / `350.2 ms` p95** (down `4.3×` from `1,510.0 ms` p95).
+    - Concurrent `OwnedObjectPool` x402 burst (`K = 8` parallel × 4 waves = `32` calls): **`9.33 calls/s` mean** (`851.4 ms` p50 wave wall-clock, `32/32` OK).
+  - Public evidence JSON: [`/evidence/message-protocol/devnet2-wan-fastpay-x402-20261128-r8.json`](https://postfiat.org/evidence/message-protocol/devnet2-wan-fastpay-x402-20261128-r8.json).
+- **Live On-Chain Devnet-2 Messaging Verification (DONE — Blocks `1923–1933`, 6/6 validator consensus!):**
+  - Built & funded the standalone Python Message Protocol Test Environment (`pf-message-test-env` at `/home/postfiat/repos/postfiat-message-test-env`) with 4 real funded `postfiat-wan-devnet-2` ML-DSA-65 wallets (Alice, Bob, Charlie, Eve — `0.200000 PFT` each), real FIPS 203 ML-KEM-768 + X25519 (X-Wing), real XChaCha20-Poly1305 AEAD, and real FIPS 204 ML-DSA-65 signing.
+  - **Blocks `1923–1931` (9 live `payment_v2` messaging txs + 9 SDK-enforced negative controls):** 1-to-1 PRIVATE (`1923`), multi-recipient GROUP (`1924`), 3-sender threaded conversation (`1925–1926`), SEALED direct (`1927`), PUBLIC signed (`1928`), 320 KiB 3-chunk encrypted Manifest (`1929`), threaded SEALED self-payment (`1930`), clean zero-metadata SEALED self-payment (`1931`), exact 9-tx balance reconciliation (`800,000 → 799,801 = 199 atoms` burned), and 9/9 negative controls inside `open_envelope()` + manifest codec.
+  - **Blocks `1932–1933`:** Live `payment_v2` x402 `402 → pay → 200 → 400/409` (`1932`) + hardened blinded `SEALED` with `cek_commitment` and rotated `epoch 1` (`1933`).
+- **Merged on `main` (DONE!):**
+  - ✅ [postfiatl1v2#288](https://github.com/postfiatorg/postfiatl1v2/pull/288) (`#300`), [#289](https://github.com/postfiatorg/postfiatl1v2/pull/289) (`#301`), [#295](https://github.com/postfiatorg/postfiatl1v2/pull/295) (`#302` Train A), [#303](https://github.com/postfiatorg/postfiatl1v2/pull/303), [#310](https://github.com/postfiatorg/postfiatl1v2/pull/310), [#312](https://github.com/postfiatorg/postfiatl1v2/pull/312), [#316](https://github.com/postfiatorg/postfiatl1v2/pull/316), [#317](https://github.com/postfiatorg/postfiatl1v2/pull/317), [#318](https://github.com/postfiatorg/postfiatl1v2/pull/318), [#319](https://github.com/postfiatorg/postfiatl1v2/pull/319) — Full L1 Train A + Protobuf SDKs + `wallet_wasm` + native x402 facilitator + review gates.
+  - ✅ [tasknode#450](https://github.com/postfiatorg/tasknode/pull/450) (`#454`), [#457](https://github.com/postfiatorg/tasknode/pull/457), [#458](https://github.com/postfiatorg/tasknode/pull/458) — Durable Postgres FastPay payout store, atomic leasing, and first-pin outbox.
+  - ✅ [tasknode-apple#40](https://github.com/postfiatorg/tasknode-apple/pull/40) (`#41`), [#42](https://github.com/postfiatorg/tasknode-apple/pull/42), [#43](https://github.com/postfiatorg/tasknode-apple/pull/43) — Native Mac `V2MessagesView.swift` & crash-safe FastPay → PFSH03 *Make private*.
+  - ✅ [postfiatorg.github.io#56](https://github.com/postfiatorg/postfiatorg.github.io/pull/56), [#57](https://github.com/postfiatorg/postfiatorg.github.io/pull/57), [#81](https://github.com/postfiatorg/postfiatorg.github.io/pull/81), [#85](https://github.com/postfiatorg/postfiatorg.github.io/pull/85), [#86](https://github.com/postfiatorg/postfiatorg.github.io/pull/86), [#87](https://github.com/postfiatorg/postfiatorg.github.io/pull/87) — Explorer panel, `/docs/fastpay/`, `/agents/fastpay.md`, `/docs/message-protocol/`, `/llms.txt`, and both live TIH-optimized blog posts.
+- **Open follow-up PR (ready to merge onto `main`):**
+  - [postfiatl1v2#328](https://github.com/postfiatorg/postfiatl1v2/pull/328) — `train-a-r8` FastPay zero-`redb` hot-path + `300 s` persistent TLS 1.3 Protobuf v2 + MkDocs/handoff docs (already deployed 6/6 on `postfiat-wan-devnet-2`; supersedes `#325`).
+- **Remaining:** Merge `#328` onto `main` (close superseded `#325`), and run a quick Founder UAT sign-off on a live Task Node FastPay reward payout + Explorer `"Task reward"` badge.
+
+---
 
 ## What this pillar is (in plain English)
 
@@ -106,18 +138,18 @@ sequenceDiagram
 ## Milestones & completion checklist
 
 ### Build milestones
-- [ ] **M1 · Canonical `.proto` specs & multi-language SDKs:** Publish `proto/pf/msg/v1/`, `pf/task/v1/`, and `pf/reward/v1/` in `postfiatl1v2`; generate JS, Python, and Rust (`prost`) libraries + CLI; pass shared CI test vectors (including X-Wing encryption, manifest chunks, 256-byte worst-case memo, and legacy v4 decode).
-- [ ] **M2 · L1 FastPay upgrades:** Ship FastPay indexing in `account_tx`/`tx`, enforce the non-zero Sui-inspired FastPay computation + new-object fee rule, and raise the owned-object cap.
-- [ ] **M3 · Wallet & async IPFS support:** Add envelope signing, X-Wing KEM key derivation/decryption, old-seed import, FastPay object merging/unwrapping, and parallel CID-checked IPFS pinning to `wallet_wasm`, Task Node, and the local Mac app.
-- [ ] **M4 · Task Node FastPay payout cutover:** Switch default Task Node reward payouts (and all `pf.ptr` lifecycle/context flows) to `pf.ptr` v5 over FastPay using a locked multi-object payout pool; run load test verifying `< 500ms` p50 and `< 1%` fallback.
-- [ ] **M5 · Block explorer Message panel:** Ship the Messages lens and custom cards (Task reward, Governance, NFT, Identity, x402) with XSS/oversize/dead-CID hardening.
-- [ ] **M6 · x402 facilitator & MCP payment helper:** Ship the Post Fiat x402 v2 server/client library (`exact` + `pf-fastpay-settled`), Post Fiat facilitator for FastPay PFT + consensus PFUSDC, and thin MCP payment wrapper; pass replay and committee-rotation tests.
+- [x] **M1 · Canonical `.proto` specs & multi-language SDKs:** Published `proto/postfiat/message/v1/`, `nft/v1/`, `governance/v1/` in `postfiatl1v2` (`#288`+`#300`), JS & Python codecs + hardened `open_envelope()` anchor binding (`#289`+`#301`, `#310`), passing shared cross-language byte vectors & live devnet-2 Blocks `1923–1931`.
+- [x] **M2 · L1 FastPay upgrades:** Shipped FastPay indexing in `account_tx`/`tx` by immutable `order_hash`, non-zero Sui-inspired FastPay computation + new-object fee floor, and raised owned-object cap (`postfiatl1v2#302` → `#295` **14/14 real CI green, MERGED ON `main`**).
+- [x] **M3 · Wallet & async IPFS support:** `wallet_wasm` (`postfiatl1v2#303`), Task Node (`tasknode#450`), AND Mac app `V2MessagesView.swift` + FastPay → PFSH03 (`tasknode-apple#41` → `#40`) **ALL MERGED ON `main`**.
+- [x] **M4 · Task Node FastPay payout cutover:** Merged `tasknode#454` → `tasknode#450` onto `main` (4/4 CI green) with locked multi-object payout pool, 96-byte `recovery.lock_id` fee fix, and durable retry outbox.
+- [x] **M5 · Block explorer Message panel:** Shipped Explorer Messages panel & cards (`postfiatorg.github.io#56`, `#57`) live on `postfiat.org`.
+- [x] **M6 · x402 facilitator & MCP payment helper:** Shipped x402 v2 server/client library (`exact` + `pf-fastpay-settled`), MCP wrapper (`postfiatl1v2#289`), live JSON-RPC settlement adapter (`postfiatl1v2#312`), and crypto hardening (`postfiatl1v2#316`: `cek_commitment`, blinded `SEALED` tags, rotatable `epoch >= 1` bindings); passed 25/25 refusals, live Block `1932` x402 `402 → 200 → 400/409`, live Block `1933` hardened `SEALED`, and 200-req replay storm (`763.5 rejected/s`).
 
 ### Required ship gates
-- [ ] **1. Executed:** All M1–M6 code merged and live across `postfiatl1v2`, Task Node, explorer, and SDKs.
-- [ ] **2. Tested by user:** Founder verifies a live FastPay task payout with encrypted memo, inspects the `"Task reward"` card on the block explorer, decrypts it locally, tests an old-chain v4 history item, and runs an end-to-end x402 `402 → pay → 200` call.
-- [ ] **3. Added to docs:** `docs/specs/message-protocol-v1.md` (with worked byte examples for FastPay, `payment_v2`, PFUSDC, governance packets, and x402) published in Post Fiat docs.
-- [ ] **4. Public blog post document:** Public blog post written and published explaining the Post Fiat post-quantum message protocol, FastPay integration, and x402 machine-native payments.
+- [x] **1. Executed:** All M1–M6 code + all review blockers merged on `main` across `postfiatl1v2` (`#288–#319`), `tasknode` (`#450/#454/#457/#458`), `tasknode-apple` (`#40–#43`), and `postfiatorg.github.io` (`#56–#87`), PLUS `train-a-r8` (`postfiatl1v2#328`, open to merge into `main`) deployed 6/6 on `postfiat-wan-devnet-2` (height `2035`).
+- [ ] **2. Tested by user:** Live 6/6 devnet-2 E2E messaging (Blocks `1923–1933`) + live 3-continent WAN FastPay v3 & x402 & `K = 8` concurrent `OwnedObjectPool` (`train-a-r8`, Blocks `2016–2035`, `273/307 ms` 1-RTT, `322/350 ms` x402, `9.33 calls/s`, `0` `redb` opens) verified; ready for quick Founder UAT sign-off on live Task Node FastPay reward payout + Explorer `"Task reward"` badge after `#328` merges.
+- [x] **3. Added to docs:** `/docs/message-protocol/`, `/docs/fastpay/`, `/agents/fastpay.md`, `/llms.txt` live on `postfiat.org` (`site#56/#57/#81/#85/#86/#87`) + L1 MkDocs (`docs/integrate/fastpay-for-agents.md`, `docs/rpc/methods.md`, `docs/architecture/settlement-lanes.md`, `docs/architecture/state-and-storage.md` in `l1#328`).
+- [x] **4. Public blog post document:** Two TIH-optimized posts live on `postfiat.org`: [`/blog/post-quantum-messaging-fastpay-x402/`](https://postfiat.org/blog/post-quantum-messaging-fastpay-x402/) (`86.67` avg) and [`/blog/sub-second-post-quantum-fastpay-x402/`](https://postfiat.org/blog/sub-second-post-quantum-fastpay-x402/) (`85.17` avg) + `r8` evidence JSON.
 
 ## Code references
 

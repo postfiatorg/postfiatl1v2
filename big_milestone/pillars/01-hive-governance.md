@@ -1,8 +1,27 @@
 # Pillar 1 — Hive Chat Governance Module
 
-> **Status:** Partial. Hive Chat, IPFS pinning, and pointer anchoring already exist in Task Node. What still needs to be built: the automatic protocol-state snapshot, the founder-triggered 30-minute governance session room, signed minutes with carry-over accountability, new-chain anchoring, and the explorer + public archive view.
+> **Status:** **DEPLOYED — READY FOR LIVE QUOTE & PAID DUAL-4×B200 QUALIFICATION RUN (`tasknode#467`, `484e88d`).** Real dual-host 4× NVIDIA B200 Vast.ai + pinned patched **DeepInfer** (`inferencekey/deepinfer-sm100-cu132` @ `6c4ae0ee…`) + **`deepseek-ai/DeepSeek-V4.1-Flash-1017`** (`1bae0e10…`) controller, 8-rank cross-host byte-parity verifier, `worker-hive` watchdog & **Stop GPU Run** teardown, Entry 001 verified baseline, and non-hardcoded `#hive-governance` UI are deployed live on `tasknode.postfiat.org` with `VAST_API_KEY`. Gate 2 remains **Pending** until a live paid dual-4×B200 run executes end-to-end and confirms 8/8 byte-identical receipts + confirmed Vast teardown.
 >
 > **Outcome:** [A · Post-human governance in public](../README.md#three-outcomes) — the public place where anyone can watch Post Fiat govern itself.
+
+## Current Status Report (2026-11-29 00:42 UTC)
+
+| Gate 1 · Code / Executed | Gate 2 · Founder UAT | Gate 3 · Docs | Gate 4 · Blog Post |
+| --- | --- | --- | --- |
+| **DEPLOYED ON PROD (`tasknode#467`, `484e88d`)** — Migration 173, live Vast.ai 2×4×B200 quoting (`VAST_API_KEY` active), portable DeepInfer + `DeepSeek-V4.1-Flash-1017` (`1bae0e10…`) runner, 8-rank parity verifier, `Stop GPU Run` watchdog teardown, Entry 001 baseline, clean `#hive-governance` UI | **Pending Paid Dual-4×B200 Run** (live free quote works now; execute 1 paid run + verify 8/8 parity + confirmed teardown) | **Guide LIVE** (`site#56`, `site#57` — update to document `#467` DeepInfer flow) | **Draft Merged** (`draft: true` in `site#57`; Nov 9 draft in `postfiatorg-governance/content/blog/replayable-governance.md`) |
+
+- **Merged on `main` (DONE!):**
+  - ✅ [tasknode#462](https://github.com/postfiatorg/tasknode/pull/462) — **Pillar 1 Production Wiring** (4/4 CI green): real canonical Pinata/IPFS pinning (`server/hive-governance-runtime.js`), single-block live L1 snapshot collector, on-chain `pf.ptr` v5 `GOVERNANCE` anchor verification (`confirm-anchor`), multi-channel Hive Chat switcher, `#hive-governance` Founder + Public Archive UI, and pre-loaded Session #1 One-Page Founder Brief (`shared/governance-session1-brief.js`).
+  - ✅ [tasknode#453](https://github.com/postfiatorg/tasknode/pull/453) → [tasknode#448](https://github.com/postfiatorg/tasknode/pull/448) — Multi-channel Hive Governance engine, Postgres migration `168_`, founder-only access guard, and verifier script merged onto `tasknode` `main` (4/4 CI green).
+  - ✅ [postfiatl1v2#300](https://github.com/postfiatorg/postfiatl1v2/pull/300) → [postfiatl1v2#288](https://github.com/postfiatorg/postfiatl1v2/pull/288) — Canonical `pf.governance.v1` protobuf schema & 48-byte SHA3-384 vectors merged onto `postfiatl1v2` `main` (11/11 real CI green).
+  - ✅ [tasknode-apple#41](https://github.com/postfiatorg/tasknode-apple/pull/41) → `#40` — Native Mac `V2HiveGovernanceView.swift` merged onto `main`.
+  - ✅ [postfiatorg.github.io#56](https://github.com/postfiatorg/postfiatorg.github.io/pull/56) & [#57](https://github.com/postfiatorg/postfiatorg.github.io/pull/57) — Explorer governance panel, **Gate #3 technical guide (LIVE!)**, and Gate #4 blog draft (`draft: true`) merged & deployed via GitHub Pages.
+- **Remaining to finish Pillar 1 (4/4 gates):**
+  1. Set Fly secrets/env (`TASKNODE_GOVERNANCE_FOUNDER_ACCOUNT_IDS` + `TASKNODE_HIVE_GOVERNANCE_MUTATIONS_ENABLED=true`) and deploy `tasknode` `main` to Fly (`tasknodeofficial-dev`).
+  2. Click **Governance → Start Governance Session → Load Session #1 Founder Brief** and run Session #1 (Founder UAT — Gate #2).
+  3. Drop real live session CID/tx hash into `content/blog/hive-governance-in-public.md` and flip `draft: false` (Gate #4).
+
+---
 
 ## What this pillar is (in plain English)
 

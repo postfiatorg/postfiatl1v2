@@ -1,5 +1,7 @@
 # Post Fiat — The Big Milestone
 
+> **Current status (30 November 2026):** read **[HANDOFF-2026-11-30.md](HANDOFF-2026-11-30.md)** first. It says what works for a user today, what is in review, and what is wrong or unproven. The 28 November sheet is kept at [PROGRESS.md](PROGRESS.md). Status boxes inside the pillar files are dated; the handoff is newer.
+
 > **What this is:** The master execution spec and milestone tracker for taking Post Fiat from zero to production. Every open founder decision across all 10 pillars has been resolved and locked in — **zero open questions remain**. Every pillar has concrete `[ ]` build milestones plus the four mandatory ship gates: **1) Executed, 2) Tested by user, 3) Added to docs, 4) Public blog post document**.
 
 ## The goal
@@ -50,12 +52,12 @@ Every pillar is complete **only** when all four ship gates are checked off:
 - [ ] **4. Public blog post document** — Public blog post published and linked from the session archive.
 
 ### Pillar 2 — [Message Protocol Spec](pillars/02-message-protocol.md)
-*Canonical protobuf + post-quantum X-Wing encryption + IPFS pinning, Sui-inspired FastPay fee & new-object spam protection, Task Node default FastPay payouts (`"Task reward"` badge on explorer), and x402 (+ MCP helper) agent payments.*
+*Canonical protobuf + post-quantum X-Wing encryption + IPFS pinning, Sui-inspired FastPay fee & new-object spam protection, zero-`redb` sub-second FastPay v3 hot path, Task Node default FastPay payouts (`"Task reward"` badge on explorer), and x402 (+ MCP helper) agent payments.*
 
-- [ ] **1. Executed** — `.proto` SDKs (JS/Python/Rust), L1 FastPay fees + `account_tx` history, Task Node FastPay payout cutover, Explorer Message panel, x402 facilitator + MCP helper.
-- [ ] **2. Tested by user** — Live FastPay reward payout verified on explorer, decrypted locally, legacy v4 history tested, and end-to-end x402 `402 → pay → 200` run.
-- [ ] **3. Added to docs** — `docs/specs/message-protocol-v1.md` with worked byte examples published.
-- [ ] **4. Public blog post document** — Public blog post explaining Post Fiat's post-quantum message protocol, FastPay, and x402.
+- [x] **1. Executed** — ALL M1–M6 code + all review blockers **MERGED on `main`** across all 4 repos (`l1#288`, `#289`, `#295`+`#302`, `#303`, `#310–#319`; `tasknode#450`+`#454`+`#457`+`#458`; `tasknode-apple#40–#43`; `site#56`, `#57`, `#81`, `#85`, `#86`, `#87`), PLUS **`train-a-r8` (`postfiatl1v2#328`, open for merge into `main`)** live 6/6 on `postfiat-wan-devnet-2` (height `2035`) with zero-`redb` post-block hot path + `300 s` persistent TLS 1.3 Protobuf v2.
+- [ ] **2. Tested by user** — **Live devnet-2 E2E 100% verified 6/6:** Messaging & x402 consensus (Blocks `1923–1933`) + live 3-continent WAN FastPay v3 & x402 (`train-a-r8`, Blocks `2016–2035`, 19 blocks, `132` measured payments, `0` `redb` opens / `0` cache misses across `1,370` RPCs: **`273 / 307 ms`** direct 1-RTT, **`564 / 596 ms`** 2-RTT, **`322 / 350 ms`** x402 `402→200`, **`11.7 / 18.3 ms`** co-located `v2`, **`9.33 calls/s`** across `K = 8` concurrent `OwnedObjectPool` calls). *Remaining for final checkmark:* merge `postfiatl1v2#328` onto `main` + 2-minute Founder UAT sign-off on live Task Node FastPay reward payout & Explorer `"Task reward"` badge.
+- [x] **3. Added to docs** — `/docs/message-protocol/`, `/docs/fastpay/`, `/agents/fastpay.md`, `/llms.txt` live on `postfiat.org` (`site#56`, `#57`, `#81`, `#85`, `#86`, `#87`), plus L1 MkDocs `fastpay-for-agents.md`, `rpc/methods.md`, `settlement-lanes.md`, `state-and-storage.md` (`l1#288`, `#328`).
+- [x] **4. Public blog post document** — **Two TIH-optimized blog posts LIVE on `postfiat.org`:** [Post-Quantum Messaging](https://postfiat.org/blog/post-quantum-messaging-fastpay-x402/) (TIH `86.67`, + [`devnet2-live-verification-20261127.json`](https://postfiat.org/evidence/message-protocol/devnet2-live-verification-20261127.json)) and [Sub-Second Post-Quantum Payments: FastPay v3 & x402](https://postfiat.org/blog/sub-second-post-quantum-fastpay-x402/) (TIH `85.17`, + [`devnet2-wan-fastpay-x402-20261128-r8.json`](https://postfiat.org/evidence/message-protocol/devnet2-wan-fastpay-x402-20261128-r8.json)).
 
 ### Pillar 3 — [Validator Rewards Program](pillars/03-validator-program.md)
 *Same `postfiat-node` binary for validator + RPC, signed releases, `postfiat-node upgrade`, `postfiat-node top` SSH dashboard, one "Run a Validator" docs page, active-liveness enforcement (95% / 14d grace), and `$20/mo` per-operator credit + Finance Hub/API keys (no stake/bond).*

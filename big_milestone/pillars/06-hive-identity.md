@@ -1,8 +1,27 @@
 # Pillar 6 — Hive Chat Identity on Chain
 
-> **Status:** Early. Deterministic Nostr keys, `@tasknode.postfiat.org` handles (NIP-05), and validator bindings currently live only in Task Node's Postgres database. `postfiatl1v2` does not yet have a native `identity_set` transaction, on-chain Nostr/handle indexes, `wallet_wasm` identity signing, or a first-party Nostr relay.
+> **Status:** Merging-Underway — Task Node browser Nostr signing guard ([`tasknode#448`](https://github.com/postfiatorg/tasknode/pull/448)+`#453`), `relay.postfiat.org` packaging ([`postfiatl1v2#289`](https://github.com/postfiatorg/postfiatl1v2/pull/289)+`#301`), `wallet_wasm` `identity_signing.rs` + unified v2 BIP-39 KDF ([`postfiatl1v2#303`](https://github.com/postfiatorg/postfiatl1v2/pull/303)), and Gate #3 Docs ([`site#57`](https://github.com/postfiatorg/postfiatorg.github.io/pull/57)) are **MERGED ON `main` & LIVE**! Remaining open: L1 Train B `identity_set` + 2-of-3 registrar ([`postfiatl1v2#307`](https://github.com/postfiatorg/postfiatl1v2/pull/307)), NIP-05 Registrar & Mint UI ([`tasknode#456`](https://github.com/postfiatorg/tasknode/pull/456)), and Mac SwiftUI view ([`tasknode-apple#40`](https://github.com/postfiatorg/tasknode-apple/pull/40) with `#41` merged in).
 >
 > **Outcome:** [A · Post-human governance in public](../README.md#three-outcomes) — letting anyone say *"I minted my Task Node identity"* and proving on chain that the person in Hive Chat, the validator operator, the NFT holder, and the NAVCoin issuer are the same key holder.
+
+## Current Status Report (2026-11-27 18:43 UTC)
+
+| Gate 1 · Code / Executed | Gate 2 · Founder UAT | Gate 3 · Docs | Gate 4 · Blog Post |
+| --- | --- | --- | --- |
+| **Signing guard, Relay & `wallet_wasm` MERGED ON `main`** (`tasknode#448`+`#453`, `l1#289`+`#301`, `l1#303`); remaining open: `l1#287`, `l1#307` Train B, `tasknode#456`, `apple#40` (`#41` merged in) | Not Started | **DONE — LIVE on postfiat.org** (`site#57`) | **Draft Ready** (`draft: true`, `site#57`) |
+
+- **Merged on `main`:** Spec locked & merged ([postfiatl1v2#285](https://github.com/postfiatorg/postfiatl1v2/pull/285)).
+- **Built & open in PRs (Waves 0–3 — 100% coded!):**
+  - [postfiatl1v2#307](https://github.com/postfiatorg/postfiatl1v2/pull/307) *(Wave 3 Lane 1B — **L1 Consensus Train B**, stacked on `#295`)* — Native `identity_set` (mint/update/link/unlink/rotate/revoke), BIP-340 & low-S DER secp256k1 helpers, compromised Nostr tombstones, 2-of-3 registrar handle reservations, and 6 read RPCs (`identity_resolve`, `identity_history`, etc.).
+  - [postfiatl1v2#303](https://github.com/postfiatorg/postfiatl1v2/pull/303) *(Wave 3 Lane 1-Wasm)* — `wallet_wasm` `identity_signing.rs` + unified v2 BIP-39 KDF (5/5 golden vectors passing).
+  - [tasknode#446](https://github.com/postfiatorg/tasknode/pull/446) & [#448](https://github.com/postfiatorg/tasknode/pull/448) *(**4/4 CI GREEN**)* — Browser Nostr signing guard v1 spec + implementation. *(Stacked fixes [#452](https://github.com/postfiatorg/tasknode/pull/452) and [#453](https://github.com/postfiatorg/tasknode/pull/453) both passed second-reader review LGTM.)*
+  - [tasknode#456](https://github.com/postfiatorg/tasknode/pull/456) *(Wave 3 Lane 4C)* — Migration `170_onchain_identity_registrar_v1.sql`, `/.well-known/nostr.json` NIP-05 responder, reserved-handle registrar, and *Mint Your Task Node Identity* modal + status card.
+  - [postfiatl1v2#289](https://github.com/postfiatorg/postfiatl1v2/pull/289) *(Wave 1 Lane 3)* — First-party `relay.postfiat.org` packaging.
+  - [tasknode-apple#41](https://github.com/postfiatorg/tasknode-apple/pull/41) *(Wave 3 Lane 6B — **5/5 CI GREEN**)* — Native Mac `V2IdentityView.swift`.
+  - [postfiatorg.github.io#57](https://github.com/postfiatorg/postfiatorg.github.io/pull/57) *(**1/1 CI GREEN**)* — Technical guide (Gate #3) & blog draft (`draft: true`, Gate #4).
+- **Not done yet:** Review & merge PRs, deploy Train B onto devnet-2, stand up live `relay.postfiat.org`, Founder UAT, and publish blog post.
+
+---
 
 ## What this pillar is (in plain English)
 

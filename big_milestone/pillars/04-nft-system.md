@@ -4,6 +4,25 @@
 >
 > **Outcome:** [B · A production-ready new chain](../README.md#three-outcomes) — satisfying the *"supports NFTs in a smart way"* chain readiness gate and moving historical Task Node NFTs onto post-quantum `postfiatl1v2`.
 
+## Current Status Report (2026-11-27 18:42 UTC)
+
+| Gate 1 · Code / Executed | Gate 2 · Founder UAT | Gate 3 · Docs | Gate 4 · Blog Post |
+| --- | --- | --- | --- |
+| **Schema, `wallet_wasm`, Task Node Migrator & Explorer MERGED ON `main`** (`l1#288`+`#300`, `l1#303`, `tasknode#450`+`#454`, `site#56`); **2 PRs in CI:** `l1#295` (Train A, `#302` merged in) & `apple#40` (`#41` merged in) | Not Started | **DONE — LIVE on postfiat.org** (`site#56`, `site#57`) | **Draft Ready** (`draft: true`, `site#57`) |
+
+- **Merged on `main`:**
+  - ✅ Base ML-DSA-65 NFT primitives + locked spec ([postfiatl1v2#285](https://github.com/postfiatorg/postfiatl1v2/pull/285)).
+  - ✅ [postfiatl1v2#300](https://github.com/postfiatorg/postfiatl1v2/pull/300) → [postfiatl1v2#288](https://github.com/postfiatorg/postfiatl1v2/pull/288) — Canonical `pf.nft.metadata.v1` schema & vectors.
+  - ✅ [postfiatl1v2#303](https://github.com/postfiatorg/postfiatl1v2/pull/303) — `crates/wallet_wasm/src/nft_signing.rs` ML-DSA-65 NFT signing & round-trip tests.
+  - ✅ [tasknode#454](https://github.com/postfiatorg/tasknode/pull/454) → [tasknode#450](https://github.com/postfiatorg/tasknode/pull/450) — Founder NFT inventory, burn-first migration tool, and dual-chain UI (4/4 CI green).
+  - ✅ [postfiatorg.github.io#56](https://github.com/postfiatorg/postfiatorg.github.io/pull/56) & [#57](https://github.com/postfiatorg/postfiatorg.github.io/pull/57) — Explorer NFT page, **Gate #3 technical guide (LIVE!)**, and blog draft (`draft: true`, Gate #4).
+- **In final CI:**
+  - [postfiatl1v2#295](https://github.com/postfiatorg/postfiatl1v2/pull/295) *(stacked fix [`#302`](https://github.com/postfiatorg/postfiatl1v2/pull/302) **MERGED into `#295`**)* — Keyed NFT storage lookups + `used_nft_serials` scaling fix + `NftBurnOperation.issuer` wiring in `wallet_wasm`.
+  - [tasknode-apple#40](https://github.com/postfiatorg/tasknode-apple/pull/40) *(stacked [`#41`](https://github.com/postfiatorg/tasknode-apple/pull/41) **5/5 green, MERGED into `#40`**)* — Native Mac `V2NFTsView.swift`.
+- **Not done yet:** Merge `#295` & `tasknode-apple#40` onto `main`, deploy Train A to devnet, run live `--execute` migration for historical Task Node NFTs, Founder UAT, and publish blog post.
+
+---
+
 ## Live migration record (2026-11-29)
 
 Before this date the tracker said the code gate was complete. It was merged, but it could not move an NFT:

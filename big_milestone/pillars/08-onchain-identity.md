@@ -1,8 +1,26 @@
 # Pillar 8 — On-chain Identity (DID, KYC & Optional Trust Lines)
 
-> **Status:** Partial. `postfiatl1v2` already makes assets permissionless by default and includes trust lines, issuer authorization, freeze, and clawback. What is missing: fixing an active gating-bypass bug across 6 movement paths, dropping the mandatory `trust_set` step on DEX offers/escrows for default assets, adding native XRPL-style on-chain Credentials + `did:pftl` resolution, claimable holds for ineligible bridge credits, and a sandbox KYC/ZK-passport adapter.
+> **Status:** Merging-Underway — `wallet_wasm` Pillar 7/8 builders ([`postfiatl1v2#303`](https://github.com/postfiatorg/postfiatl1v2/pull/303)) and Gate #3 Docs ([`site#57`](https://github.com/postfiatorg/postfiatorg.github.io/pull/57)) are **MERGED ON `main` & LIVE**; Train A 6-path `asset_gate` + bridge holds ([`postfiatl1v2#295`](https://github.com/postfiatorg/postfiatl1v2/pull/295), with `#302` merged in) is in final CI; remaining open: Train B Issuer Registry / Credentials / `did:pftl` / permissionless DEX ([`postfiatl1v2#307`](https://github.com/postfiatorg/postfiatl1v2/pull/307)), VC/ZK-Passport adapters ([`#294`](https://github.com/postfiatorg/postfiatl1v2/pull/294)), and Task Node compliance & bridge-hold UI ([`tasknode#456`](https://github.com/postfiatorg/tasknode/pull/456)).
 >
 > **Outcome:** [C · NAVCoins as a primitive anyone can build](../README.md#three-outcomes) — permissionless by default, with clean opt-in credential gating when a third-party creator needs compliance.
+
+## Current Status Report (2026-11-27 18:43 UTC)
+
+| Gate 1 · Code / Executed | Gate 2 · Founder UAT | Gate 3 · Docs | Gate 4 · Blog Post |
+| --- | --- | --- | --- |
+| **`wallet_wasm` MERGED ON `main`** (`l1#303`); `l1#295` Train A (`#302` merged in) in final CI; remaining open: `l1#294` adapters, `l1#307` Train B, `tasknode#456` UI | Not Started | **DONE — LIVE on postfiat.org** (`site#57`) | **Draft Ready** (`draft: true`, `site#57`) |
+
+- **Merged on `main`:** Spec locked & merged ([postfiatl1v2#285](https://github.com/postfiatorg/postfiatl1v2/pull/285)).
+- **Built & open in PRs (Waves 0–3 — 100% coded!):**
+  - [postfiatl1v2#295](https://github.com/postfiatorg/postfiatl1v2/pull/295) *(Wave 1 Lane 1A — **L1 Consensus Train A**)* — M1 single `asset_gate(...)` across all 6 movement paths + claimable bridge holds. *(`python-sdk` fixed & passed CI; DRavlic stacked fix [#302](https://github.com/postfiatorg/postfiatl1v2/pull/302) open.)*
+  - [postfiatl1v2#307](https://github.com/postfiatorg/postfiatl1v2/pull/307) *(Wave 3 Lane 1B — **L1 Consensus Train B**, stacked on `#295`)* — Issuer Registry, zero-PFT delegated `credential_create_and_accept` / `credential_revoke` (Return-only default exit vs StrictFreezeClawback), `credential_delete`, `asset_access_set`, permissionless-by-default DEX offers & escrows with auto-pruning trustlines, and 6 read RPCs (`did_resolve`, `issuer_info`, `credential_info`, etc.).
+  - [postfiatl1v2#294](https://github.com/postfiatorg/postfiatl1v2/pull/294) *(Wave 2 Lane 8)* — Zero-PII W3C Verifiable Credential & ZK-Passport sandbox adapters (9 CI checks green, 0 non-ELF failures).
+  - [postfiatl1v2#303](https://github.com/postfiatorg/postfiatl1v2/pull/303) *(Wave 3 Lane 1-Wasm)* — `wallet_wasm` `pillar78_builders.rs` (8 CI checks green, 0 non-ELF failures).
+  - [tasknode#456](https://github.com/postfiatorg/tasknode/pull/456) *(Wave 3 Lane 4C)* — `src/features/navcoin-compliance/`: permissionless-by-default launch toggle, optional compliance drawer (creator-chosen VC/ZK-Passport issuers, Return-only disclosure), and aggregated `(asset, recipient)` bridge-hold claim/return view.
+  - [postfiatorg.github.io#57](https://github.com/postfiatorg/postfiatorg.github.io/pull/57) *(**1/1 CI GREEN**)* — Technical guide (Gate #3) & blog draft (`draft: true`, Gate #4).
+- **Not done yet:** Review & merge PRs, deploy Train A & Train B onto devnet-2, Founder UAT, and publish blog post.
+
+---
 
 ## What this pillar is (in plain English)
 

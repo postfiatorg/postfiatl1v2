@@ -1,8 +1,24 @@
 # Pillar 9 — Finance Hub User Spec
 
-> **Status:** Partial. Finance Hub is already live inside Task Node (~60 company models + movers, earnings, model updates, and the Goodbrief macro roundup). What is missing: adding the Top-30 contributor tier (using the existing leaderboard), connecting validator access to [Pillar 3](03-validator-program.md)'s active-liveness state, unifying the landing screen into one daily **Today** page with search/watchlist/*"new since last visit"* markers, isolating Goodbrief HTML scripts safely, and replacing unsigned direct-DB publishing with a signed publish API.
+> **Status:** PR-Green — All core Finance Hub code, schemas, and docs are built and **CI GREEN** ([tasknode#446](https://github.com/postfiatorg/tasknode/pull/446) 4/4, [tasknode#447](https://github.com/postfiatorg/tasknode/pull/447) 4/4, [site#56](https://github.com/postfiatorg/postfiatorg.github.io/pull/56) & [#57](https://github.com/postfiatorg/postfiatorg.github.io/pull/57)); awaiting review/merge, Goodbrief rights check, live deployment, and Founder UAT.
 >
 > **Outcome:** [B · A production-ready new chain](../README.md#three-outcomes) — Finance Hub is the daily research reward that motivates outside validators to run `postfiatl1v2` and motivates contributors to do high-signal work on Task Node.
+
+## Current Status Report (2026-11-27 13:35 UTC)
+
+| Gate 1 · Code / Executed | Gate 2 · Founder UAT | Gate 3 · Docs | Gate 4 · Blog Post |
+| --- | --- | --- | --- |
+| **All PRs Open & CI Green** (`tasknode#446`, `tasknode#447`, `apple#41` **5/5 green**; fix PR `#452` 2nd-reader LGTM, `#455` new); Goodbrief rights check Not Started | Not Started | **PR Open & CI Green** (`site#56`) | **Draft Ready** (`draft: true`, `site#57`) |
+
+- **Merged on `main`:** Spec locked & merged ([postfiatl1v2#285](https://github.com/postfiatorg/postfiatl1v2/pull/285)).
+- **Built & open in PRs (Waves 0–3 — 100% coded!):**
+  - [tasknode#446](https://github.com/postfiatorg/tasknode/pull/446) *(Phase 0 C3 — **4/4 CI GREEN**)* — Frozen Finance Hub JSON contracts. *(Stacked fix [tasknode#452](https://github.com/postfiatorg/tasknode/pull/452) passed second-reader review LGTM.)*
+  - [tasknode#447](https://github.com/postfiatorg/tasknode/pull/447) *(Wave 1 Lane 5 — **4/4 CI GREEN**)* — Whole-bundle leak closure, strict `srcdoc` Goodbrief iframe sandbox, unified daily **Today** desk, signed Publish API, and daily Top-30 contributor snapshot. *(DRavlic opened stacked review fix [tasknode#455](https://github.com/postfiatorg/tasknode/pull/455) adding fail-closed access, one-step publication, and item restrictions on every route.)*
+  - [tasknode-apple#41](https://github.com/postfiatorg/tasknode-apple/pull/41) *(Wave 3 Lane 6B — **5/5 CI GREEN**)* — Native Mac `V2FinanceHubView.swift` (read-only Today / Goodbrief sandbox launcher).
+  - [postfiatorg.github.io#56](https://github.com/postfiatorg/postfiatorg.github.io/pull/56) & [#57](https://github.com/postfiatorg/postfiatorg.github.io/pull/57) *(**1/1 CI GREEN**)* — Finance Hub Access technical guide (Gate #3) & blog draft (`draft: true`, Gate #4).
+- **Not done yet:** Review & merge `#452` → `#446`, `#455` → `#447`, `#41`, `#56`/`#57`, confirm Goodbrief content-rights check, connect live Pillar 3 validator active-liveness state in production, Founder UAT (Gate #2), and publish blog post.
+
+---
 
 ## What this pillar is (in plain English)
 

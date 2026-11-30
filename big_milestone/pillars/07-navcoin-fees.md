@@ -1,8 +1,26 @@
 # Pillar 7 — Optional Deterministic Fees for NAVCoins
 
-> **Status:** Partial. Primary-market spreads (`issue_multiplier_bps`, `redeem_multiplier_bps`, capped at 500 bps) already exist and are shown in Task Node. What is missing: optional on-chain time-based and high-water-mark fee schedules, deterministic fee accrual inside epoch finalization, strict `N = floor(V × U / S)` consensus enforcement (preventing hidden fees), block explorer fee-transaction rendering, and the standalone NAVCoin SDK + guide.
+> **Status:** Merging-Underway — `wallet_wasm` Pillar 7/8 builders ([`postfiatl1v2#303`](https://github.com/postfiatorg/postfiatl1v2/pull/303)) and Gate #3 Docs + Explorer ([`site#56`](https://github.com/postfiatorg/postfiatorg.github.io/pull/56), [`#57`](https://github.com/postfiatorg/postfiatorg.github.io/pull/57)) are **MERGED ON `main` & LIVE**; remaining open: L1 Train B `NavFeeScheduleV1` + 120/120 vectors ([`postfiatl1v2#307`](https://github.com/postfiatorg/postfiatl1v2/pull/307)), Open NAVCoin SDK + CLI ([`#293`](https://github.com/postfiatorg/postfiatl1v2/pull/293)), FX Fix + Hyperliquid bridge ([`#294`](https://github.com/postfiatorg/postfiatl1v2/pull/294)), and Task Node opt-in fee UI ([`tasknode#456`](https://github.com/postfiatorg/tasknode/pull/456)).
 >
 > **Outcome:** [C · NAVCoins as a primitive anyone can build](../README.md#three-outcomes) — giving third-party NAVCoin builders an optional, deterministic, auditable fee primitive without forcing fee complexity or investment-fund framing onto every NAVCoin.
+
+## Current Status Report (2026-11-27 18:43 UTC)
+
+| Gate 1 · Code / Executed | Gate 2 · Founder UAT | Gate 3 · Docs | Gate 4 · Blog Post |
+| --- | --- | --- | --- |
+| **`wallet_wasm` MERGED ON `main`** (`l1#303`); remaining open: `l1#287`, `l1#293` SDK, `l1#294` FX/HL, `l1#307` Train B 120/120 vectors, `tasknode#456` UI | Not Started | **DONE — LIVE on postfiat.org** (`site#56`, `site#57`) | **Draft Ready** (`draft: true`, `site#57`) |
+
+- **Merged on `main`:** Spec locked & merged ([postfiatl1v2#285](https://github.com/postfiatorg/postfiatl1v2/pull/285)).
+- **Built & open in PRs (Waves 0–3 — 100% coded!):**
+  - [postfiatl1v2#307](https://github.com/postfiatorg/postfiatl1v2/pull/307) *(Wave 3 Lane 1B — **L1 Consensus Train B**, stacked on `#295`)* — Optional `NavFeeScheduleV1` with strict on-chain caps (`5%/yr`, `50%` HWM, `5%` spread, `1%` FX fix, `604_800`-block notice + cancel), atomic 4-step `u256` accrual in `nav_epoch_finalize`, universal `floor(V * 10^precision / S)`, **120/120 cross-language vectors passing in Rust**, and `nav_fee_schedule` / `nav_fee_history` RPCs.
+  - [postfiatl1v2#293](https://github.com/postfiatorg/postfiatl1v2/pull/293) *(Wave 2 Lane 7-SDK)* — Open NAVCoin SDK (Python + JS/TS + CLI) and 120 exact-atom vectors (9 CI checks green, 0 non-ELF failures).
+  - [postfiatl1v2#294](https://github.com/postfiatorg/postfiatl1v2/pull/294) *(Wave 2 Lane 8 — Near-term NAVCoin)* — Scheduled London-style `FxFixPacketV1` executor & Hyperliquid Solana reserve bridge (9 CI checks green, 0 non-ELF failures).
+  - [postfiatl1v2#303](https://github.com/postfiatorg/postfiatl1v2/pull/303) *(Wave 3 Lane 1-Wasm)* — `wallet_wasm` `pillar78_builders.rs` (8 CI checks green, 0 non-ELF failures).
+  - [tasknode#456](https://github.com/postfiatorg/tasknode/pull/456) *(Wave 3 Lane 4C)* — Strictly opt-in `src/features/navcoin-fees/` UI (zero hedge-fund clutter when off; cap enforcement, pending hike countdown + cancel).
+  - [postfiatorg.github.io#56](https://github.com/postfiatorg/postfiatorg.github.io/pull/56) & [#57](https://github.com/postfiatorg/postfiatorg.github.io/pull/57) *(**1/1 CI GREEN**)* — Explorer panel, technical guide (Gate #3), and blog draft (`draft: true`, Gate #4).
+- **Not done yet:** Review & merge PRs, deploy Train B onto devnet-2, Founder UAT, and publish blog post.
+
+---
 
 ## What this pillar is (in plain English)
 

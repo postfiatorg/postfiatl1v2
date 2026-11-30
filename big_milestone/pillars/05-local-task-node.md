@@ -1,8 +1,22 @@
 # Pillar 5 — The Task Node Local Experience
 
-> **Status:** In progress — live on `postfiat-wan-devnet-2`! The native SwiftUI + Rust Mac app (`tasknode-apple`, PR #39) is built and signed with a CDHash-pinned Seatbelt `TaskNodeProver` helper using post-quantum **PFSH03** (Binius, curve-free, ML-DSA-65). On Nov 26, 2026, all 6 live devnet validators rolled onto `pq-r3` (PR #280), ratified activation in Block 1910, and executed a full live Shield → Private Send → Scan/Receive → Unshield cycle from an M5 MacBook Pro in Blocks 1912–1914 (~10s prove, ~380 MiB peak RSS, 6/6 validator consensus). What remains: merging PRs #280/#444/#39, unifying recovery seed derivation with `pftl_pq_walletd`, switching submission from relay to direct public validator RPC, adding remaining native SwiftUI tabs (Hive, Finance Hub, NFTs, Governance), Developer ID notarization, and closing multi-model adversarial review.
+> **Status:** Gate #1 Code MERGED ON `main` — PFSH03 Mac private payments (`#39`), Direct-RPC + Unified BIP-39 KDF + Quorum (`#40`), Wave 3 one-click *Make private* + 6 native SwiftUI parity tabs (`#41 → #40`), and Gate #3 Docs (`site#57`) are **ALL MERGED ON `main` & LIVE**! Remaining: Apple Developer ID notarization, clean 8 GB MacBook Air benchmark & Founder UAT, and Gate #4 blog post publish.
 >
 > **Outcome:** [B · A production-ready new chain](../README.md#three-outcomes) — satisfying the *"privacy working locally on MacBooks in our Task Node app"* readiness gate.
+
+## Current Status Report (2026-11-27 18:58 UTC)
+
+| Gate 1 · Code / Executed | Gate 2 · Founder UAT | Gate 3 · Docs | Gate 4 · Blog Post |
+| --- | --- | --- | --- |
+| **ALL CODE MERGED ON `main`** (`l1#280`, `tasknode#444`, `apple#39`, `apple#41 → #40` 5/5 real checks green); Apple notarization Not Started | Live PFSH03 E2E proved (Blocks `1910–1914`); clean-Mac notarized beta Not Started | **DONE — LIVE on postfiat.org** (`site#57`) | **Draft Ready** (`draft: true`, `site#57`) |
+
+- **Merged on `main` & verified live:**
+  - ✅ [postfiatl1v2#280](https://github.com/postfiatorg/postfiatl1v2/pull/280), [tasknode#444](https://github.com/postfiatorg/tasknode/pull/444), and [tasknode-apple#39](https://github.com/postfiatorg/tasknode-apple/pull/39) — all 3 repos merged; live Shield → Private Send → Scan/Receive → Unshield proved on `postfiat-wan-devnet-2` (`pq-r3`, Blocks `1910–1914`, ~10s prove, ~380 MiB peak RSS). Status docs updated & merged in [postfiatl1v2#299](https://github.com/postfiatorg/postfiatl1v2/pull/299).
+  - ✅ [tasknode-apple#41](https://github.com/postfiatorg/tasknode-apple/pull/41) → [tasknode-apple#40](https://github.com/postfiatorg/tasknode-apple/pull/40) — Unified BIP-39 KDF + golden vectors, ML-DSA-65 light-client quorum verification, direct 2-RPC public validator default, HTTP/TCP leak-capture harness, deterministic one-click *Make private* (`FastPay -> PFSH03 Shield`) state machine + UI (`PqPrivateView.swift`), 62 passing Rust tests, verified UniFFI Swift bindings, and all 6 native SwiftUI parity views (`V2MessagesView`, `V2HiveGovernanceView`, `V2NFTsView`, `V2IdentityView`, `V2FinanceHubView`, `V2ParityContracts`) — **5/5 real CI checks green (`host-offline`, `build/build`, `app-ui`, `Linux checks`, `macOS vectors`), SQUASH-MERGED onto `main`**.
+  - ✅ [postfiatorg.github.io#57](https://github.com/postfiatorg/postfiatorg.github.io/pull/57) — **Gate #3 technical guide (LIVE!)** & blog draft (`draft: true`, Gate #4).
+- **Not done yet:** Apple Developer ID notarization, clean 8 GB MacBook Air benchmark & Founder UAT, and publish blog post.
+
+---
 
 ## What this pillar is (in plain English)
 

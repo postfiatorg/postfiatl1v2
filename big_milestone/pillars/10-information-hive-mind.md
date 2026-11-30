@@ -1,8 +1,24 @@
 # Pillar 10 — Information Hive Mind
 
-> **Status:** Early. Task Node already builds contributor diagnostic profiles (which map users' work to 5–10 companies/domains), Expert badges, capability profiles, and context documents, and migration `158_finance_agent.sql` defines initial per-company agent tables. What is missing: the two-phase triangulating interview agent, MNPI/confidentiality screening, the per-company claim pool & reviewer agent, Finance Hub coverage-universe matching, and accelerated alpha rewards.
+> **Status:** PR-Green — Information Hive Mind engine, MNPI firewall, company agents, claim clustering, alpha rewards & ROI UI ([tasknode#449](https://github.com/postfiatorg/tasknode/pull/449) **4/4 CI green**), and docs/blog ([site#57](https://github.com/postfiatorg/postfiatorg.github.io/pull/57) **CI green**) are open; live DB/LLM wiring, equity legal sign-off, and Founder UAT still ahead.
 >
 > **Outcome:** [A · Post-human governance in public](../README.md#three-outcomes) — turning the distributed knowledge of Post Fiat's contributors into sharper, corroborated research models and rewarding genuine alpha fast.
+
+## Current Status Report (2026-11-27 12:15 UTC)
+
+| Gate 1 · Code / Executed | Gate 2 · Founder UAT | Gate 3 · Docs | Gate 4 · Blog Post |
+| --- | --- | --- | --- |
+| **PR Open & 4/4 CI Green** (`tasknode#449`); live DB/bundle/ZDR LLM wiring & equity legal sign-off Not Started | Not Started | **PR Open & CI Green** (`site#57`) | **Draft Ready** (`draft: true`, `site#57`) |
+
+- **Merged on `main`:** Spec locked & merged ([postfiatl1v2#285](https://github.com/postfiatorg/postfiatl1v2/pull/285)).
+- **Built & open in PRs (Waves 0–2):**
+  - [tasknode#446](https://github.com/postfiatorg/tasknode/pull/446) *(Phase 0 C3 — **4/4 CI GREEN**)* — Shared coverage manifest & public company brief JSON schemas (zero gated target leakage).
+  - [tasknode#449](https://github.com/postfiatorg/tasknode/pull/449) *(Wave 2 Lane 5B — **4/4 CI GREEN**)* — Coverage universe matcher (crypto + perp megacap equities), hash-only RAM MNPI firewall (refused answers never stored), two-phase company research agents, claim clustering, accelerated alpha rewards & ROI dashboard UI.
+  - [postfiatorg.github.io#57](https://github.com/postfiatorg/postfiatorg.github.io/pull/57) *(**1/1 CI GREEN**)* — Technical guide (Gate #3) & blog draft (`draft: true`, Gate #4).
+- **Wave 3 work on disk:** No Wave 3 code lane required for Pillar 10.
+- **Not done yet:** Review & merge `#446`/`#449`/`#57`, wire live Postgres + Finance Hub public bundle + zero-data-retention (ZDR) LLM endpoint in production, obtain legal counsel sign-off before enabling `paid_interviews_enabled` on perp-backed equities, Founder UAT (Gate #2), and publish blog post.
+
+---
 
 ## What this pillar is (in plain English)
 
