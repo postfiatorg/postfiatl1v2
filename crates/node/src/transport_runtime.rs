@@ -924,6 +924,12 @@ pub(super) fn transport_validator_serve(
     )
 }
 
+/// The process-wide stop flag SIGTERM and SIGINT set for
+/// `transport-validator-serve`; the validator block loop stops on it too.
+pub(super) fn transport_validator_shutdown_flag() -> &'static std::sync::atomic::AtomicBool {
+    &TRANSPORT_VALIDATOR_SHUTDOWN_REQUESTED
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn transport_validator_serve_inner(
     data_dir: PathBuf,
@@ -1231,7 +1237,7 @@ fn handle_transport_validator_connection(
                     TRANSPORT_BLOCK_VOTE_REQUEST_SCHEMA
                         | TRANSPORT_BATCH_SCHEMA
                         | TRANSPORT_CATCH_UP_READ_REQUEST_SCHEMA
-                )
+                ) || crate::validator_loop::is_validator_loop_schema(&schema)
             });
         let cached_identity_status = if uses_identity_only {
             shared_state
@@ -1532,6 +1538,30 @@ fn handle_transport_validator_connection(
                         )?;
                         break;
                     }
+                }
+            }
+            // Transaction sharing and timeout votes of the validator block
+            // loop (validator_loop.rs).
+            other if crate::validator_loop::is_validator_loop_schema(other) => {
+                if let Err(error) = crate::validator_loop::handle_validator_loop_line(
+                    &mut stream,
+                    &data_dir,
+                    &topology,
+                    &local_status,
+                    &line,
+                ) {
+                    record_transport_validator_rejection(
+                        Some(&mut stream),
+                        &data_dir,
+                        &topology,
+                        &local_status,
+                        connection_index,
+                        other,
+                        error,
+                        &event_writer,
+                        &shared_state,
+                    )?;
+                    break;
                 }
             }
             other => {

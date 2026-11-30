@@ -67,6 +67,11 @@ fn run_serialized_rpc_mempool_submit(
             "submit PQ actions through private_action_submit",
         );
     }
+    // With a validator block loop running here, a finality submit admits the
+    // transaction and waits for the loop to finalise it.
+    if let Some(response) = validator_loop::rpc_submit_via_validator_loop(request, context) {
+        return response;
+    }
     let _mutation_guard = match context.mempool_mutation_lock.try_lock() {
         Ok(guard) => guard,
         Err(std::sync::TryLockError::WouldBlock) => {
