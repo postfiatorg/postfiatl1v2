@@ -27,8 +27,12 @@ use super::*;
 
 /// A peer more than this many blocks behind the local tip is no longer pushed
 /// the older blocks one job at a time; they are retired and the peer pulls
-/// them. With `CERTIFIED_SEND_OUTBOX_MAX_JOBS = 1024` this keeps every peer's
-/// share of the outbox below the bound up to 31 peers.
+/// them. Worst case one peer has 34 active jobs in an outbox: the 33 blocks
+/// from tip - 32 to the tip, and the block being added. With
+/// `CERTIFIED_SEND_OUTBOX_MAX_JOBS = 1024` that is (n - 1) x 34: 170 at 6
+/// validators, 510 at 16, 816 at 25, 1,020 at 31. At 32 validators or more a
+/// round can reach the bound; that does not lose the block (the round applies
+/// it and the peer pulls), but the window should then be lowered.
 pub(super) const CERTIFIED_SEND_MAX_PUSH_LAG_BLOCKS: u64 = 32;
 const CERTIFIED_DELIVERY_GATE_POLL_MS: u64 = 20;
 const CERTIFIED_DELIVERY_GATE_RESPAWN_MS: u64 = 250;
@@ -190,7 +194,10 @@ fn spawn_certified_send_target_worker(
 #[derive(Debug, Clone)]
 struct QuarantinedCertifiedSend {
     job_id: String,
+    /// None when neither the active job nor the record's job file can be read.
     block_height: Option<u64>,
+    /// The job directory still in the outbox root, if any.
+    active_job_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Default)]
@@ -213,9 +220,17 @@ fn read_certified_send_obligations(
     if !outbox_dir.exists() {
         return Ok(obligations);
     }
+    // Only canonical job directories: a staging directory (an interrupted
+    // enqueue or retirement) is not a job.
     let mut job_files = std::fs::read_dir(&outbox_dir)
         .map_err(|error| format!("certified send outbox read failed: {error}"))?
         .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(certified_send_job_id_is_canonical)
+        })
         .map(|entry| entry.path().join("job.json"))
         .filter(|path| path.is_file())
         .take(CERTIFIED_SEND_OUTBOX_MAX_JOBS + 1)
@@ -235,17 +250,15 @@ fn read_certified_send_obligations(
     let current_topology = read_topology_file(&topology_file.to_path_buf()).ok();
 
     let quarantine_dir = certified_send_quarantine_dir(data_dir);
+    // At most the bound per call: markers that are retired make room, so a
+    // node that once gathered more than the bound drains them over a few
+    // rounds instead of refusing every proposal.
     let mut quarantine_entries = if quarantine_dir.exists() {
         let entries = std::fs::read_dir(&quarantine_dir)
             .map_err(|error| format!("certified send quarantine read failed: {error}"))?
-            .take(CERTIFIED_SEND_OUTBOX_MAX_JOBS + 1)
+            .take(CERTIFIED_SEND_OUTBOX_MAX_JOBS)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| format!("certified send quarantine entry failed: {error}"))?;
-        if entries.len() > CERTIFIED_SEND_OUTBOX_MAX_JOBS {
-            return Err(format!(
-                "certified send outbox contains more than {CERTIFIED_SEND_OUTBOX_MAX_JOBS} quarantine entries"
-            ));
-        }
         entries
             .into_iter()
             .filter(|entry| entry.path().is_dir())
@@ -288,6 +301,7 @@ fn read_certified_send_obligations(
         obligations.quarantined.push(QuarantinedCertifiedSend {
             job_id,
             block_height: job.as_ref().map(|job| job.block_height),
+            active_job_file: active_job.map(|(job_file, _)| job_file.clone()),
         });
     }
     obligations.pending = jobs
@@ -358,17 +372,32 @@ fn peers_holding_owed_tip(
 
 /// Moves a job aside the way an interrupted enqueue is cleaned up: renamed to
 /// a staging directory, which the outbox already treats as disposable, then
-/// removed. A crash between the two leaves only an orphan staging directory.
-fn retire_lagging_certified_send_job(
+/// removed. The directory is checked first: one holding a file the outbox does
+/// not know (an operator's repair note, say) is left where it is, because a
+/// staging directory that fails the cleanup check would stop every later
+/// enqueue. Returns false when the job was left in place.
+fn retire_certified_send_job_dir(
     data_dir: &Path,
     job_file: &Path,
-    job: &DurableCertifiedSendJob,
-) -> Result<(), String> {
+    job_id: &str,
+) -> Result<bool, String> {
     let job_dir = job_file
         .parent()
         .ok_or_else(|| "certified send job has no parent directory".to_string())?;
+    if let Err(error) = validate_certified_send_disposable_job_dir(job_dir, job_id) {
+        static WARNED: std::sync::OnceLock<Mutex<BTreeSet<PathBuf>>> = std::sync::OnceLock::new();
+        let first = WARNED
+            .get_or_init(|| Mutex::new(BTreeSet::new()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(job_dir.to_path_buf());
+        if first {
+            eprintln!("WARN certified send job `{job_id}` left in place, not retired: {error}");
+        }
+        return Ok(false);
+    }
     let outbox_dir = certified_send_outbox_dir(data_dir);
-    let staging_dir = next_certified_send_staging_dir(&outbox_dir, &job.job_id)?;
+    let staging_dir = next_certified_send_staging_dir(&outbox_dir, job_id)?;
     std::fs::rename(job_dir, &staging_dir).map_err(|error| {
         format!(
             "certified send retire `{}` -> `{}` failed: {error}",
@@ -377,7 +406,38 @@ fn retire_lagging_certified_send_job(
         )
     })?;
     sync_certified_send_directory(&outbox_dir, "outbox directory after retire")?;
-    remove_certified_send_disposable_job_dir(&staging_dir, &job.job_id)
+    remove_certified_send_disposable_job_dir(&staging_dir, job_id)?;
+    Ok(true)
+}
+
+/// Moves a quarantine marker to `resolved-quarantine/`, which keeps it for the
+/// operator and takes it out of the count of jobs set aside.
+fn retire_certified_send_quarantine_marker(data_dir: &Path, job_id: &str) -> Result<(), String> {
+    let source = certified_send_quarantine_job_dir(data_dir, job_id);
+    let root = certified_send_resolved_quarantine_dir(data_dir);
+    std::fs::create_dir_all(&root).map_err(|error| {
+        format!(
+            "certified send resolved-quarantine root create `{}` failed: {error}",
+            root.display()
+        )
+    })?;
+    let destination = root.join(job_id);
+    let result = if destination.exists() {
+        std::fs::remove_dir_all(&source)
+    } else {
+        std::fs::rename(&source, &destination)
+    };
+    result.map_err(|error| {
+        format!(
+            "certified send quarantine retire `{}` failed: {error}",
+            source.display()
+        )
+    })?;
+    sync_certified_send_directory(
+        &certified_send_quarantine_dir(data_dir),
+        "quarantine directory after retire",
+    )?;
+    sync_certified_send_directory(&root, "resolved-quarantine directory after retire")
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
@@ -390,6 +450,12 @@ pub(super) struct CertifiedDeliveryGateReport {
     /// Validators known to hold the local tip, when this node owes it.
     pub(super) tip_holders: Option<usize>,
     pub(super) retired_jobs: usize,
+    /// Quarantine markers moved to `resolved-quarantine/`.
+    pub(super) retired_quarantine_markers: usize,
+    /// Jobs too old to push that hold unknown files and were left in place.
+    pub(super) unretirable_jobs: usize,
+    /// Markers whose job could not be read; they never block a proposal.
+    pub(super) unreadable_quarantine_markers: usize,
     pub(super) background_targets: Vec<String>,
     pub(super) waited_ms: f64,
     pub(super) outbox_resume_ms: f64,
@@ -405,6 +471,16 @@ pub(super) fn certified_delivery_quorum_gate(
     topology_file: &Path,
     wait_ms: u64,
 ) -> Result<CertifiedDeliveryGateReport, String> {
+    certified_delivery_quorum_check(data_dir, topology_file, wait_ms)?
+}
+
+/// The gate with its two failures apart: the outer Err is a fault reading the
+/// node's own records, the inner Err a refusal (no quorum holds an owed block).
+pub(super) fn certified_delivery_quorum_check(
+    data_dir: &Path,
+    topology_file: &Path,
+    wait_ms: u64,
+) -> Result<Result<CertifiedDeliveryGateReport, String>, String> {
     let start = Instant::now();
     let mut report = CertifiedDeliveryGateReport {
         schema: CERTIFIED_DELIVERY_GATE_SCHEMA.to_string(),
@@ -413,7 +489,7 @@ pub(super) fn certified_delivery_quorum_gate(
     let mut obligations = read_certified_send_obligations(data_dir, topology_file)?;
     if obligations.pending.is_empty() && obligations.quarantined.is_empty() {
         report.outbox_resume_ms = monotonic_elapsed_ms(start);
-        return Ok(report);
+        return Ok(Ok(report));
     }
     let store = postfiat_storage::NodeStore::new(data_dir);
     let mut tip = store
@@ -444,8 +520,40 @@ pub(super) fn certified_delivery_quorum_gate(
     report.quarantined = obligations.quarantined.len();
     report.local_tip_height = tip.height;
 
-    // Heights still owed. A marker whose job cannot be read is assumed to be
-    // for the tip: every job this node ever made is for a block at or below it.
+    let push_lag = certified_send_max_push_lag_blocks();
+    // Jobs set aside as bad. One whose job cannot be read (its record names a
+    // tombstone since compacted, say) has no height to check: it never blocks
+    // and its marker is moved to resolved-quarantine/. One too old to push is
+    // retired with its job directory, so markers never pile up to the bound.
+    let mut quarantined = Vec::with_capacity(obligations.quarantined.len());
+    for record in std::mem::take(&mut obligations.quarantined) {
+        let retire = match record.block_height {
+            None => {
+                report.unreadable_quarantine_markers =
+                    report.unreadable_quarantine_markers.saturating_add(1);
+                record.active_job_file.is_none()
+            }
+            Some(height) => height.saturating_add(push_lag) < tip.height,
+        };
+        let job_dir_gone = match (retire, record.active_job_file.as_ref()) {
+            (false, _) => false,
+            (true, None) => true,
+            (true, Some(job_file)) => match CertifiedSendJobClaim::try_claim(job_file) {
+                Some(_claim) => retire_certified_send_job_dir(data_dir, job_file, &record.job_id)?,
+                None => false,
+            },
+        };
+        if retire && job_dir_gone {
+            retire_certified_send_quarantine_marker(data_dir, &record.job_id)?;
+            report.retired_quarantine_markers = report.retired_quarantine_markers.saturating_add(1);
+        } else {
+            quarantined.push(record);
+        }
+    }
+    obligations.quarantined = quarantined;
+    report.quarantined = obligations.quarantined.len();
+
+    // Heights still owed, from pending jobs and set-aside jobs of known height.
     let owed_heights = obligations
         .pending
         .iter()
@@ -454,18 +562,17 @@ pub(super) fn certified_delivery_quorum_gate(
             obligations
                 .quarantined
                 .iter()
-                .map(|record| record.block_height.unwrap_or(tip.height)),
+                .filter_map(|record| record.block_height),
         )
         .collect::<BTreeSet<_>>();
     if let Some(above) = owed_heights.iter().find(|height| **height > tip.height) {
-        return Err(format!(
+        return Ok(Err(format!(
             "certified delivery owes block {above} above the local tip {}; refusing a new proposal",
             tip.height
-        ));
+        )));
     }
 
     // Peers far behind: retire their old per-block jobs; they pull instead.
-    let push_lag = certified_send_max_push_lag_blocks();
     let mut kept = Vec::with_capacity(obligations.pending.len());
     for (job_file, job) in std::mem::take(&mut obligations.pending) {
         let lagging = job.block_height.saturating_add(push_lag) < tip.height;
@@ -474,11 +581,16 @@ pub(super) fn certified_delivery_quorum_gate(
         let claim = (lagging && !obligations.marked_job_ids.contains(&job.job_id))
             .then(|| CertifiedSendJobClaim::try_claim(&job_file))
             .flatten();
-        if claim.is_some() {
-            retire_lagging_certified_send_job(data_dir, &job_file, &job)?;
-            report.retired_jobs = report.retired_jobs.saturating_add(1);
-        } else {
-            kept.push((job_file, job));
+        match claim {
+            None => kept.push((job_file, job)),
+            Some(_claim) => {
+                if retire_certified_send_job_dir(data_dir, &job_file, &job.job_id)? {
+                    report.retired_jobs = report.retired_jobs.saturating_add(1);
+                } else {
+                    // Below the tip, so it never blocks; left for the operator.
+                    report.unretirable_jobs = report.unretirable_jobs.saturating_add(1);
+                }
+            }
         }
     }
     obligations.pending = kept;
@@ -500,7 +612,7 @@ pub(super) fn certified_delivery_quorum_gate(
     if !owed_heights.contains(&tip.height) {
         // Everything owed is below the tip, so a quorum holds it.
         report.outbox_resume_ms = monotonic_elapsed_ms(start);
-        return Ok(report);
+        return Ok(Ok(report));
     }
 
     let active_validators = active_validator_ids_for_node(NodeOptions {
@@ -537,13 +649,13 @@ pub(super) fn certified_delivery_quorum_gate(
         }
         if Instant::now() >= deadline {
             report.waited_ms = monotonic_elapsed_ms(start);
-            return Err(format!(
+            return Ok(Err(format!(
                 "certified delivery: block {} is held by {holders} of {} validators, below the quorum of {quorum}; {} delivery job(s) still owed ({} set aside); refusing a new proposal",
                 tip.height,
                 active_validators.len(),
                 report.pending + report.quarantined,
                 report.quarantined,
-            ));
+            )));
         }
         std::thread::sleep(Duration::from_millis(CERTIFIED_DELIVERY_GATE_POLL_MS));
         // A worker stops at its first failure; start it again while waiting.
@@ -561,7 +673,7 @@ pub(super) fn certified_delivery_quorum_gate(
     }
     report.waited_ms = monotonic_elapsed_ms(start);
     report.outbox_resume_ms = report.waited_ms;
-    Ok(report)
+    Ok(Ok(report))
 }
 
 /// The tip block's identity when the only job left for it is set aside.
@@ -573,7 +685,7 @@ fn owed_tip_from_quarantine(
     obligations
         .quarantined
         .iter()
-        .filter(|record| record.block_height.unwrap_or(tip.height) == tip.height)
+        .filter(|record| record.block_height == Some(tip.height))
         .find_map(|record| {
             let candidates = [
                 certified_send_outbox_dir(data_dir)
