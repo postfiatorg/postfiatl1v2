@@ -22,6 +22,7 @@ up to --attempts times per height; a height that still fails is a stall.
 
 Usage: one-validator-off-local-check --bin target/debug/postfiat-node
            [--heights 40] [--off 3] [--work-dir DIR] [--attempts 3]
+           [--redb] [--catch-up-wait SECONDS]
 Exit code 0 only when every height was made, OFF caught up and voted.
 """
 import argparse
@@ -77,11 +78,13 @@ class Chain:
         self.procs = [None] * VALIDATORS
         self.base_port = free_base_port()
 
-    def create(self):
+    def create(self, redb=False):
         chain_id = "postfiat-one-validator-off-check"
+        self.redb = redb
+        storage = ["--storage-activation-height", "2"] if redb else []
         run(self.bin, "init-consensus-v2", "--data-dir", self.dirs[0], "--chain-id",
             chain_id, "--node-id", "validator-0", "--validators", str(VALIDATORS),
-            "--activation-height", "1")
+            "--activation-height", "1", *storage)
         shutil.copy2(os.path.join(self.dirs[0], "faucet_key.json"),
                      os.path.join(self.work, "faucet_key.json"))
         snapshot = os.path.join(self.work, "bootstrap-snapshot")
@@ -96,7 +99,45 @@ class Chain:
         run(self.bin, "topology-consensus-v2", "--chain-id", chain_id, "--validators",
             str(VALIDATORS), "--base-port", str(self.base_port), "--rpc-base-port",
             str(self.base_port + 100), "--hosts", ",".join(["127.0.0.1"] * VALIDATORS),
-            "--output", self.topology, "--activation-height", "1")
+            "--output", self.topology, "--activation-height", "1", *storage)
+
+    def activate_redb(self):
+        """After height 1: stop every service, build each replica's
+        transactional store at the shared tip (as the STO-07 test does), and
+        start them again."""
+        self.stop_all()
+        self.procs = [None] * VALIDATORS
+        for index in range(1, VALIDATORS):
+            tip = json.loads(run(self.bin, "status", "--data-dir", self.dirs[index]).stdout)
+            run(self.bin, "storage-rebuild-transactional", "--offline-confirmed", "--data-dir",
+                self.dirs[index], "--output-dir",
+                os.path.join(self.dirs[index], "transactional-generation-v1"),
+                "--expected-tip", tip["block_tip_hash"], "--expected-state-root",
+                tip["state_root"])
+        for index in range(VALIDATORS):
+            self.start(index)
+        for index in range(VALIDATORS):
+            storage = json.loads(
+                run(self.bin, "status", "--data-dir", self.dirs[index]).stdout).get("storage") or {}
+            if not storage.get("transactional_active", False) and index > 0:
+                print(f"validator-{index} storage after activation: {storage}")
+
+    def owed_to(self, target):
+        """Active delivery jobs each validator still owes `target`."""
+        owed = {}
+        for index in range(VALIDATORS):
+            root = os.path.join(self.dirs[index], "certified-send-outbox")
+            count = 0
+            if os.path.isdir(root):
+                for name in os.listdir(root):
+                    job = os.path.join(root, name, "job.json")
+                    if len(name) == 96 and os.path.isfile(job):
+                        with open(job) as handle:
+                            record = json.load(handle)
+                        if record.get("target") == target and not record.get("completed"):
+                            count += 1
+            owed[f"validator-{index}"] = count
+        return owed
 
     def start(self, index):
         ready = os.path.join(self.work, f"validator-{index}.ready.json")
@@ -153,7 +194,9 @@ class Chain:
                 return True
             if time.time() > deadline:
                 return False
-            time.sleep(0.25)
+            # `status` opens the store; on redb that contends with the running
+            # services, so ask less often there.
+            time.sleep(1.0 if getattr(self, "redb", False) else 0.25)
 
     @staticmethod
     def leader(height, view):
@@ -219,6 +262,9 @@ def main():
     parser.add_argument("--off", type=int, default=3)
     parser.add_argument("--attempts", type=int, default=3)
     parser.add_argument("--work-dir")
+    parser.add_argument("--redb", action="store_true",
+                        help="the transactional (redb) store from height 2, as devnet-2 runs")
+    parser.add_argument("--catch-up-wait", type=int, default=600)
     args = parser.parse_args()
     bin_path = os.path.abspath(args.bin)
     work = args.work_dir or f"/tmp/postfiat-one-validator-off-{time.time_ns()}"
@@ -227,10 +273,13 @@ def main():
     chain = Chain(bin_path, work)
     ok = True
     try:
-        chain.create()
+        chain.create(redb=args.redb)
         for index in range(VALIDATORS):
             chain.start(index)
         for height in range(1, args.heights + 1):
+            if height == 2 and args.redb:
+                chain.activate_redb()
+                print("transactional (redb) store activated after height 1")
             if height == 3:
                 chain.kill(args.off)
                 print(f"validator-{args.off} killed (SIGKILL) after height 2")
@@ -259,7 +308,9 @@ def main():
                   f"chain tip {last}")
             start = time.time()
             chain.start(args.off)
-            if chain.wait_for([args.off], last, 600):
+            owed = chain.owed_to(f"validator-{args.off}")
+            print(f"jobs still owed to validator-{args.off}: {owed} (most {max(owed.values())})")
+            if chain.wait_for([args.off], last, args.catch_up_wait):
                 print(f"validator-{args.off} reached height {last} on its own in "
                       f"{time.time() - start:.1f}s")
                 proposer, view, elapsed, made, detail = chain.round(last + 1, all_votes=True)
