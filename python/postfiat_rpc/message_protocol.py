@@ -2294,6 +2294,10 @@ def split_manifest_chunks(
     nonce_fn: Callable[[int], bytes] | None = None,
 ) -> tuple[Manifest, list[bytes]]:
     """Split payloads (up to 16 MiB) into chunk-index-bound blocks + canonical Manifest."""
+    # One owned snapshot must survive validation, nonce callbacks and the returned blocks.
+    payload = _immutable_bytes(payload, "payload")
+    header_bytes = _immutable_bytes(header_bytes, "header_bytes")
+    cek = _immutable_bytes(cek, "cek") if cek is not None else None
     if len(payload) > MAX_MANIFEST_PLAINTEXT_BYTES:
         raise MessageProtocolError(f"payload size {len(payload)} exceeds 16 MiB Manifest limit")
     encrypted = cipher_suite == CipherSuite.XWING_XCHACHA20_POLY1305
@@ -2311,6 +2315,7 @@ def split_manifest_chunks(
         if encrypted:
             assert cek is not None
             nonce = nonce_fn(idx) if nonce_fn is not None else os.urandom(AEAD_NONCE_BYTES)
+            nonce = _immutable_bytes(nonce, "aead_nonce")
             aad = compute_aad_context(chain_id, header_bytes, idx)
             block = xchacha20_poly1305_encrypt(cek, nonce, piece, aad)
         else:

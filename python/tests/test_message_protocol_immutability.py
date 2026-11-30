@@ -189,3 +189,29 @@ def test_repeated_fields_snapshot_lists_and_nested_buffers(kind):
     assert type(getattr(obj, kind)) is tuple
     assert len(getattr(obj, kind)) == 1
     assert obj.encode() == encoded
+
+
+def test_manifest_chunker_snapshots_inputs_before_nonce_callback():
+    payload, cek, header = b"p" * 9000, b"c" * 32, b"header"
+    split = lambda data, key, head, nonce_fn=lambda i: bytes([i]) * 24: mp.split_manifest_chunks(
+        data, chain_id="test", header_bytes=head, media_type="application/octet-stream",
+        inner_schema_name="pf.document.bundle.v1", cek=key, chunk_size_bytes=4096, nonce_fn=nonce_fn)
+    expected = split(payload, cek, header)
+    owned = bytearray(payload), bytearray(cek), bytearray(header)
+
+    def changing_nonce(i):
+        owned[0].extend(b"z" * 51000)
+        owned[1][0] ^= 1
+        owned[2][0] ^= 1
+        return bytes([i]) * 24
+
+    manifest, blocks = split(*owned, nonce_fn=changing_nonce)
+    assert (manifest, blocks) == expected and all(type(b) is bytes for b in blocks)
+    assert mp.reassemble_manifest_chunks(manifest, blocks, chain_id="test", header_bytes=header, cek=cek) == payload
+
+    owner = bytearray(payload)
+    manifest, blocks = mp.split_manifest_chunks(memoryview(owner), chain_id="test", header_bytes=header,
+        media_type="text/plain", inner_schema_name="pf.document.bundle.v1", cipher_suite=mp.CipherSuite.NONE)
+    owner[0] ^= 1
+    assert all(type(b) is bytes for b in blocks)
+    assert mp.reassemble_manifest_chunks(manifest, blocks, chain_id="test", header_bytes=header) == payload
