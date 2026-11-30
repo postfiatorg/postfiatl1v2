@@ -208,7 +208,7 @@ The work item and its test are in section 1.
 
 **7.9 Fast payments have no spare validator today.** The fast payment signing set is validators 0 to 4, because validator-5's new key was never added. Five signatures are needed. So any one of those five going down stops fast payments. The tool that prepares a new signing set accepts only "5 of 6" ([`fastpay_committee_prepare.rs:7`](https://github.com/postfiatorg/postfiatl1v2/blob/cade001b2/crates/node/src/fastpay_committee_prepare.rs#L7)), and the signing set is a separate list from the validator set: changing a validator's key does not carry over.
 
-- [ ] Run the fast payment committee rotation that adds validator-5's new key (open since 28 November). Pass means: fast payments still complete with any one validator switched off.
+- [x] The fast payment committee rotation that adds validator-5's new key. It was already installed on the live chain at block 1123, signed by all six, and takes effect at block 10,001 (read from the public snapshot at block 2062 on 30 November). Until block 10,001 validators 0 to 4 must all be up for fast payments. The next signing set must be installed by block 19,990.
 - [ ] The signing set follows the validator set at any size, without a separate step.
 
 **7.10 The validators run with two "unsafe devnet" switches on.** One says the validator's signing key is a plain file. The code's own message is "production remote-signer/HSM custody is not implemented"; a separate signer process exists as an option and is not in use. The other is `--unsafe-devnet-json-storage`. The live store is the newer database, and I did not work out what that switch still changes there.
@@ -224,6 +224,18 @@ The work item and its test are in section 1.
 
 - [ ] Make the supply a first-block setting, and prove a chain created with 100 billion PFT: every balance, fee, cap and total stays exact and nothing overflows (100 billion PFT is 10^17 atoms; the 64-bit limit is about 1.8 x 10^19).
 - [ ] Check every place that assumes the placeholder supply: faucet sizes, lane and bridge supply checks, wallet displays.
+
+**7.13 One validator can change any governance setting.** A governance change is accepted with whatever number of signatures it declares for itself. An independent reviewer showed it by test on 30 November: one validator alone scheduled an activation point, another moved it earlier, and one replaced another validator's registered key with a key it had made. Repeated, that lets one validator take over a quorum. Every change on the live chain so far was signed by five or six, so nothing has been abused. Tracked in [#382](https://github.com/postfiatorg/postfiatl1v2/issues/382).
+
+- [ ] Every governance change needs signatures from a quorum of the current validators, checked by every voter, behind its own activation point and on from block 1 of a new chain.
+
+**7.14 Removing or suspending any validator stops the chain.** The consensus code builds its validator list from the names the chain started with and fails on every node once one is missing. A validator admitted later never joins the list. Shown by test on 30 November. Until this is fixed, do not remove or suspend a validator on the test chain.
+
+- [ ] The validator list is the current set recorded on chain, for removal, suspension, admission and key change. This is also the "add and remove a validator on a running network" item in 7.6.
+
+**7.15 An honest validator can sign two conflicting fast payments across a change of signing set.** Its record of what it has signed is kept per signing set, so the same funds can be signed once under the old set and once under the new one. Shown by test on 30 November. The live chain's next change of signing set is at block 10,001.
+
+- [ ] One record of signed funds across signing sets.
 
 ## Not checked
 
