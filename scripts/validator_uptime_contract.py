@@ -64,13 +64,17 @@ _UTC_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
 
 def parse_utc(raw: str) -> dt.datetime:
-    """`YYYY-MM-DDTHH:MM:SSZ` only: no fraction, no offset, no other form (as the node)."""
+    """`YYYY-MM-DDTHH:MM:SSZ`, year 1970 to 9999, only: no fraction, no offset (as the node)."""
+    bad = f"`{raw}` is not a UTC timestamp of the form YYYY-MM-DDTHH:MM:SSZ from 1970 to 9999"
     if not isinstance(raw, str) or not _UTC_TIMESTAMP.fullmatch(raw):
-        raise ValueError(f"`{raw}` is not a UTC timestamp of the form YYYY-MM-DDTHH:MM:SSZ")
+        raise ValueError(bad)
     hour, minute, second = int(raw[11:13]), int(raw[14:16]), int(raw[17:19])
     if hour > 23 or minute > 59 or second > 59:
-        raise ValueError(f"`{raw}` is not a UTC timestamp of the form YYYY-MM-DDTHH:MM:SSZ")
-    day = parse_date(raw[:10])
+        raise ValueError(bad)
+    try:
+        day = parse_date(raw[:10])
+    except ValueError:
+        raise ValueError(bad) from None
     return dt.datetime(day.year, day.month, day.day, hour, minute, second, tzinfo=UTC)
 
 
@@ -79,10 +83,14 @@ def format_utc(value: dt.datetime) -> str:
 
 
 def parse_date(raw: str) -> dt.date:
-    """`YYYY-MM-DD` only (as the node)."""
-    if not isinstance(raw, str) or not _UTC_DATE.fullmatch(raw):
-        raise ValueError(f"`{raw}` is not a UTC date of the form YYYY-MM-DD")
-    return dt.date(int(raw[:4]), int(raw[5:7]), int(raw[8:10]))
+    """`YYYY-MM-DD`, year 1970 to 9999, only (as the node)."""
+    bad = f"`{raw}` is not a UTC date of the form YYYY-MM-DD from 1970 to 9999"
+    if not isinstance(raw, str) or not _UTC_DATE.fullmatch(raw) or int(raw[:4]) < 1970:
+        raise ValueError(bad)
+    try:
+        return dt.date(int(raw[:4]), int(raw[5:7]), int(raw[8:10]))
+    except ValueError:
+        raise ValueError(bad) from None
 
 
 def midnight(day: dt.date) -> dt.datetime:
@@ -298,8 +306,39 @@ ALGORITHM_ID = "ML-DSA-65"
 _PUBLIC_KEY_HEX = re.compile(r"[0-9a-f]{3904}")
 
 
+KEYSET_FIELDS = {"schema", "keyset_id", "chain", "threshold", "total_observers", "algorithm_id",
+                 "signing_context", "observers"}
+KEYSET_OBSERVER_FIELDS = {"observer_id", "region", "operator_group", "public_key_hex"}
+CHAIN_FIELDS = {"network", "chain_id", "genesis_hash"}
+
+
+def _keyset_file_shape(keyset: Any) -> str | None:
+    """Why the keyset is not a postfiat.observer_keyset.v1 file (exact fields and types), or None."""
+    if not isinstance(keyset, dict) or set(keyset) != KEYSET_FIELDS:
+        return "the keyset has other fields than the declared ones"
+    if not isinstance(keyset["chain"], dict) or set(keyset["chain"]) != CHAIN_FIELDS:
+        return "chain has other fields than network, chain_id and genesis_hash"
+    strings = [keyset[f] for f in ("schema", "keyset_id", "algorithm_id", "signing_context")]
+    strings += list(keyset["chain"].values())
+    if not isinstance(keyset["observers"], list):
+        return "observers is not a list"
+    for entry in keyset["observers"]:
+        if not isinstance(entry, dict) or set(entry) != KEYSET_OBSERVER_FIELDS:
+            return "an observer entry has other fields than the declared ones"
+        strings += list(entry.values())
+    if not all(isinstance(v, str) for v in strings):
+        return "a text field is not a string"
+    for field in ("threshold", "total_observers"):
+        if type(keyset[field]) is not int or keyset[field] < 0:
+            return f"{field} is not a whole number"
+    return None
+
+
 def validate_keyset(keyset: dict[str, Any]) -> None:
-    """Refuse a pinned keyset that is not the fixed 2-of-3 shape (validate_observer_keyset in the node)."""
+    """Refuse a pinned keyset that is not the fixed 2-of-3 shape (parse_observer_keyset in the node)."""
+    problem = _keyset_file_shape(keyset)
+    if problem is not None:
+        raise FeedRejected(f"observer keyset is not a postfiat.observer_keyset.v1 file: {problem}")
     shape = "observer keyset is not a 2-of-3 ML-DSA-65 postfiat.observer_keyset.v1"
     try:
         observers = keyset["observers"]
@@ -397,7 +436,9 @@ def reconcile(
     Each row is one observer's signed claim, copied whole. With three agreeing
     observers it is the one with the middle score, with two the lower score;
     ties go to the lower observer_id. An unknown score counts as the lowest. A
-    group smaller than `threshold` (the pinned keyset's threshold) is no agreement.
+    group smaller than `threshold` (the pinned keyset's threshold) is no agreement,
+    and a group of two is one only if both also share first_active_date and
+    recovery_floor_date.
     """
     by_validator: dict[str, list[tuple[str, dict[str, Any]]]] = {}
     for att in attestations:
@@ -410,6 +451,15 @@ def reconcile(
             groups.setdefault(json.dumps([claim[f] for f in AGREEMENT_FIELDS]), []).append((oid, claim))
         group = max(groups.values(), key=len)
         if len(group) < threshold:
+            no_quorum.append(vid)
+            continue
+        # With fewer than three, one claim is copied whole, so the dates it
+        # carries must be agreed as well: otherwise one observer would set them.
+        if len(group) < OBSERVER_COUNT and any(
+            (c["first_active_date"], c["recovery_floor_date"])
+            != (group[0][1]["first_active_date"], group[0][1]["recovery_floor_date"])
+            for _, c in group
+        ):
             no_quorum.append(vid)
             continue
         ordered = sorted(

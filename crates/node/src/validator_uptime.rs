@@ -394,9 +394,9 @@ fn digits(raw: &str) -> Option<i64> {
         .flatten()
 }
 
-/// `YYYY-MM-DD` to days since 1970-01-01.
+/// `YYYY-MM-DD`, year 1970 to 9999, to days since 1970-01-01.
 pub fn parse_utc_date(raw: &str) -> Result<i64, String> {
-    let bad = || format!("`{raw}` is not a UTC date of the form YYYY-MM-DD");
+    let bad = || format!("`{raw}` is not a UTC date of the form YYYY-MM-DD from 1970 to 9999");
     let parts: Vec<&str> = raw.split('-').collect();
     if raw.len() != 10 || parts.len() != 3 || parts[0].len() != 4 || parts[1].len() != 2 {
         return Err(bad());
@@ -406,6 +406,9 @@ pub fn parse_utc_date(raw: &str) -> Result<i64, String> {
         digits(parts[1]).ok_or_else(bad)?,
         digits(parts[2]).ok_or_else(bad)?,
     );
+    if year < 1970 {
+        return Err(bad());
+    }
     days_from_civil(year, month as u32, day as u32).map_err(|_| bad())
 }
 
@@ -414,9 +417,11 @@ pub fn format_utc_date(days: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-/// `YYYY-MM-DDTHH:MM:SSZ` to Unix seconds. No fraction, no offset.
+/// `YYYY-MM-DDTHH:MM:SSZ`, year 1970 to 9999, to Unix seconds. No fraction, no offset.
 pub fn parse_utc_timestamp(raw: &str) -> Result<i64, String> {
-    let bad = || format!("`{raw}` is not a UTC timestamp of the form YYYY-MM-DDTHH:MM:SSZ");
+    let bad = || {
+        format!("`{raw}` is not a UTC timestamp of the form YYYY-MM-DDTHH:MM:SSZ from 1970 to 9999")
+    };
     if raw.len() != 20 || !raw.ends_with('Z') || raw.as_bytes()[10] != b'T' {
         return Err(bad());
     }
@@ -785,6 +790,16 @@ fn check_policy_and_window(
     Ok((start, end))
 }
 
+/// Read a pinned keyset file: exactly the declared fields with their types,
+/// then the fixed 2-of-3 shape. Anything else is refused.
+pub fn parse_observer_keyset(raw: &[u8]) -> Result<ObserverKeysetV1, String> {
+    let keyset: ObserverKeysetV1 = serde_json::from_slice(raw).map_err(|error| {
+        format!("observer keyset is not a postfiat.observer_keyset.v1 file: {error}")
+    })?;
+    validate_observer_keyset(&keyset)?;
+    Ok(keyset)
+}
+
 pub fn validate_observer_keyset(keyset: &ObserverKeysetV1) -> Result<(), String> {
     if keyset.schema != OBSERVER_KEYSET_SCHEMA
         || keyset.threshold != UPTIME_QUORUM_THRESHOLD
@@ -812,6 +827,13 @@ pub fn validate_observer_keyset(keyset: &ObserverKeysetV1) -> Result<(), String>
             return Err(format!(
                 "observer keyset: `{}` repeats an id, a region, an operator group or a key",
                 entry.observer_id
+            ));
+        }
+        if !is_lowercase_hex_len(&entry.public_key_hex, ML_DSA_65_PUBLIC_KEY_BYTES * 2) {
+            return Err(format!(
+                "observer `{}` invalid ML-DSA-65 public key: not {} lowercase hex digits",
+                entry.observer_id,
+                ML_DSA_65_PUBLIC_KEY_BYTES * 2
             ));
         }
         let public_key = hex_to_bytes(&entry.public_key_hex).map_err(|error| {
@@ -972,7 +994,9 @@ fn check_attestation_itself(
 /// Each row is one observer's signed claim, copied whole: with three agreeing
 /// observers the one with the middle score, with two the lower score; ties go
 /// to the lower observer id; an unknown score counts as the lowest. A group
-/// smaller than `threshold` (the pinned keyset's threshold) is no agreement.
+/// smaller than `threshold` (the pinned keyset's threshold) is no agreement,
+/// and a group of two is one only if both also share `first_active_date` and
+/// `recovery_floor_date`.
 pub fn reconcile_validator_rows(
     attestations: &[&ObserverAttestationV1],
     threshold: usize,
@@ -1012,6 +1036,17 @@ pub fn reconcile_validator_rows(
             no_quorum.push(validator_id.to_string());
             continue;
         };
+        // With fewer than three, one claim is copied whole, so the dates it
+        // carries must be agreed as well: otherwise one observer would set them.
+        if group.len() < UPTIME_OBSERVER_COUNT
+            && group.iter().any(|(_, claim)| {
+                claim.first_active_date != group[0].1.first_active_date
+                    || claim.recovery_floor_date != group[0].1.recovery_floor_date
+            })
+        {
+            no_quorum.push(validator_id.to_string());
+            continue;
+        }
         group.sort_by_key(|(observer_id, claim)| {
             (
                 claim.mean_daily_participation_bps.map_or(-1, i64::from),
@@ -1459,15 +1494,54 @@ mod tests {
                 .collect()
         };
         let list = vectors["vectors"].as_array().expect("vectors");
-        assert_eq!(list.len(), 20);
+        assert_eq!(list.len(), 39);
         for vector in list {
             let name = vector["name"].as_str().expect("name");
             let expect = &vector["expect"];
-            let mut keyset = keyset.clone();
+            // The vector's pinned keyset: the fixture keyset as JSON, changed,
+            // then read the way a consumer reads its keyset file.
+            let mut pinned = serde_json::to_value(&keyset).expect("keyset");
             if let Some(threshold) = vector.get("keyset_threshold") {
-                keyset.threshold = threshold.as_u64().expect("threshold") as usize;
+                pinned["threshold"] = threshold.clone();
             }
+            fn step<'a>(
+                value: &'a mut serde_json::Value,
+                key: &serde_json::Value,
+            ) -> &'a mut serde_json::Value {
+                match key {
+                    serde_json::Value::String(k) => &mut value[k.as_str()],
+                    other => &mut value[other.as_u64().expect("index") as usize],
+                }
+            }
+            for change in vector
+                .get("keyset_changes")
+                .and_then(|c| c.as_array())
+                .into_iter()
+                .flatten()
+            {
+                let path = change["path"].as_array().expect("path");
+                let (last, parents) = path.split_last().expect("a path");
+                let mut target = &mut pinned;
+                for key in parents {
+                    target = step(target, key);
+                }
+                if change.get("remove").is_some() {
+                    target
+                        .as_object_mut()
+                        .expect("object")
+                        .remove(last.as_str().expect("key"));
+                } else if change.get("uppercase").is_some() {
+                    let slot = step(target, last);
+                    *slot = serde_json::Value::String(slot.as_str().expect("text").to_uppercase());
+                } else {
+                    *step(target, last) = change["set"].clone();
+                }
+            }
+            let keyset = parse_observer_keyset(&serde_json::to_vec(&pinned).expect("bytes"));
             let mut bundle = feed.clone();
+            if let Some(generated_at) = vector.get("generated_at") {
+                bundle.generated_at = generated_at.as_str().expect("generated_at").to_string();
+            }
             bundle.observer_attestations = vector["attestations"]
                 .as_array()
                 .expect("carried")
@@ -1497,7 +1571,9 @@ mod tests {
             let now = parse_utc_timestamp(vector["now"].as_str().expect("now")).expect("now");
             let last_accepted: BTreeMap<String, String> =
                 serde_json::from_value(vector["last_accepted"].clone()).expect("last_accepted");
-            let result = verify_validator_uptime_feed(&bundle, &keyset, now, &last_accepted);
+            let result = keyset.and_then(|keyset| {
+                verify_validator_uptime_feed(&bundle, &keyset, now, &last_accepted)
+            });
             if expect["outcome"] == "refused" {
                 let error = result.expect_err(name);
                 let reason = expect["reason"].as_str().expect("reason");
