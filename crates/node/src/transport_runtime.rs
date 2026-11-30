@@ -3658,17 +3658,14 @@ pub(super) fn transport_peer_certified_batch_round(
             "--send-retries must be <= {MAX_TRANSPORT_SEND_RETRIES}"
         ));
     }
-    let resumed_delivery = resume_durable_certified_send_outbox_pending_only(
+    // Decision 1 (30 November 2026): propose once a quorum, counting this
+    // node, holds every block this node still owes; the rest is delivered in
+    // the background. See certified_delivery_quorum.rs for why this is safe.
+    let resumed_delivery = certified_delivery_quorum_gate(
         &options.data_dir,
         &options.topology_file,
-        CERTIFIED_SEND_OUTBOX_MAX_JOBS,
+        options.vote_phase_deadline_ms,
     )?;
-    if !resumed_delivery.all_completed {
-        return Err(format!(
-            "certified delivery outbox still has {} pending job(s); refusing a new proposal",
-            resumed_delivery.pending
-        ));
-    }
     let shielded_verifier_prewarm = prewarm_shielded_verifier_cache("peer certified batch round")?;
     // One store open per round (STO-07); closed when the round returns.
     let _store_lease = postfiat_node::hold_transactional_store(&options.data_dir)?;
@@ -4534,9 +4531,11 @@ pub(super) fn transport_peer_certified_batch_round(
                 handles.push(scope.spawn(move || {
                     let send_start = Instant::now();
                     let result = match durable_job_file {
-                        Some(job_file) => {
-                            send_durable_certified_send_job(&job_file, &data_dir, &topology_file)
-                        }
+                        Some(job_file) => send_durable_certified_send_job_exclusive(
+                            &job_file,
+                            &data_dir,
+                            &topology_file,
+                        ),
                         None => transport_batch_send_with_retries(
                             data_dir,
                             topology_file,
