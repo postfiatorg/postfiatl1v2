@@ -1,29 +1,33 @@
 #!/usr/bin/env python3
 """Build every Lean 4 model package under formal/lean/ and check it is axiom-clean.
 
-What this checks (per package, discovered as formal/lean/*/lakefile.{toml,lean}):
+Layout: every .lean file and lakefile under formal/lean must belong to a package
+at formal/lean/<package>/lakefile.toml (no nested lakefiles), or to the excluded
+PFSH02 root package. Anything else fails.
 
-  1. The installed Lean matches the package's `lean-toolchain`.
-  2. Source scan: no `sorry`, `admit`, `axiom`, `native_decide`, `unsafe`,
-     `implemented_by` or `skipKernelTC` outside comments and strings, unless the
-     package manifest allowlists that token for that file.
-  3. `lake build --wfail`: every module builds and no warning is logged.
-  4. Kernel axiom audit of EVERY declaration in the package's modules:
-     - every theorem (including auxiliary and generated ones) depends only on
-       propext, Classical.choice and Quot.sound;
-     - no other declaration depends on sorryAx;
-     - the package declares no axiom of its own.
-  5. The set of user-declared theorems (structure projections excluded) equals
-     the `theorems` list in the package manifest `lean-check.toml`, exactly.
-     A duplicated manifest entry is an error.
-  6. Every executable listed in the manifest runs and exits 0.
+Per package:
+  1. lakefile: lakefile.toml only (lakefile.lean is executable code); no
+     [[require]] dependencies, no leanOptions/moreLeanArgs/srcDir or other keys.
+  2. The installed Lean matches the package's `lean-toolchain`.
+  3. Source scan, outside comments and strings: no sorry, admit, axiom,
+     native_decide, unsafe, implemented_by, skipKernelTC, debug.* options, elab,
+     macro, syntax, run_cmd, #eval, initialize, addDecl; and no import from
+     outside the package except Init. A reviewed [[allow]] entry in the
+     manifest can permit one token (or `import:<Module>`) in one file.
+  4. `lake build --wfail`, including modules the root does not import.
+  5. Axiom audit of EVERY declaration in the package's modules: theorems may use
+     only propext, Classical.choice and Quot.sound; nothing may use sorryAx; the
+     package declares no axiom; and every declaration without a source position
+     must be generated from one that has one.
+  6. Kernel replay: lean4checker (pinned, see LEAN4CHECKER_*) re-checks every
+     declaration of every module with the Lean kernel. This is the gate that
+     makes 5 trustworthy: the audit reads the environment, and the environment
+     can contain declarations the kernel never checked.
+  7. The user-declared theorems (structure projections excluded) equal the
+     `theorems` list in `lean-check.toml`, exactly. Duplicates are an error.
+  8. Every executable listed in the manifest runs and exits 0.
 
-What this does NOT check: that a Lean model matches the Rust or Solidity code.
-These are hand-written models. A green run means "the models build and their
-theorems are proved from the standard axioms", nothing more.
-
-Excluded by name (printed on every run, never silently):
-  formal/lean itself, the PFSH02 Mathlib package. See formal/lean/README.md.
+What this does NOT check: that a model matches the Rust or Solidity code.
 
 Usage:
   scripts/check-lean-formal-proofs              check every package
@@ -31,6 +35,7 @@ Usage:
                                                 and assert that each one fails
   scripts/check-lean-formal-proofs --print-theorems DIR
                                                 print the theorem list a manifest needs
+Needs lean and lake on PATH and LEAN4CHECKER (or lean4checker on PATH).
 """
 
 from __future__ import annotations
@@ -50,6 +55,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 LEAN_ROOT = REPO_ROOT / "formal" / "lean"
 MANIFEST_NAME = "lean-check.toml"
 STANDARD_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
+# The old code generator stores auxiliary closures as kernel axioms with these
+# name parts. They are allowed only because no theorem may depend on them.
+COMPILER_AUX = re.compile(r"\._(elambda|lambda|spec|closed|cstage|boxed|rarg|redArg|unsafe_rec)(_\d+)?(\.|$)")
 
 # Packages that are deliberately not checked. Keyed by path relative to the
 # formal/lean root ("." is the root itself). Printed on every run.
@@ -57,6 +65,9 @@ EXCLUDED = {
     ".": "PFSH02 Mathlib package at the formal/lean root: needs a Mathlib download "
     "and build, so it is not built in CI. See formal/lean/README.md.",
 }
+# Files under formal/lean that belong to the excluded root package. Any other
+# .lean file or lakefile outside a checked package is an error.
+EXCLUDED_OWNS = ("lakefile.toml", "PFSH02.lean", "PFSH02/")
 
 FORBIDDEN = {
     "sorry": re.compile(r"\bsorry"),  # also catches sorryAx
@@ -66,9 +77,35 @@ FORBIDDEN = {
     "unsafe": re.compile(r"\bunsafe\b"),
     "implemented_by": re.compile(r"\bimplemented_by\b"),
     "skipKernelTC": re.compile(r"skipKernelTC"),
+    "debug option": re.compile(r"\bdebug\.[A-Za-z]"),
+    # Metaprogramming: a model package has no reason to extend Lean itself.
+    "elab": re.compile(r"\belab(_rules)?\b"),
+    "macro": re.compile(r"\bmacro(_rules)?\b"),
+    "syntax": re.compile(r"\bsyntax\b"),
+    "run_cmd": re.compile(r"\brun_(cmd|elab|meta|tac)\b"),
+    "#eval": re.compile(r"#eval\b"),
+    "initialize": re.compile(r"\b(builtin_)?initialize\b"),
+    "addDecl": re.compile(r"\badd(Decl|AndCompile)\b"),
 }
 
-GATES = ("toolchain", "source_scan", "build", "axioms", "manifest", "executables")
+# Imports outside the package itself. Anything else needs a reviewed
+# [[allow]] entry with token "import:<Module>".
+ALLOWED_EXTERNAL_IMPORTS = {"Init"}
+
+# lakefile.toml keys a model package may use. Anything else (require,
+# leanOptions, moreLeanArgs, srcDir, ...) is refused.
+LAKEFILE_TOP_KEYS = {"name", "version", "description", "defaultTargets", "lean_lib", "lean_exe", "leanOptions"}
+# leanOptions may only make the build stricter or tune limits.
+LEAN_OPTIONS_ALLOWED = {"warningAsError", "autoImplicit", "relaxedAutoImplicit",
+                        "maxHeartbeats", "maxRecDepth", "synthInstance.maxHeartbeats"}
+LAKEFILE_LIB_KEYS = {"name", "roots", "globs"}
+LAKEFILE_EXE_KEYS = {"name", "root"}
+
+# Pinned kernel re-checker. CI builds it from formal/lean/lean4checker.sha256.
+LEAN4CHECKER_TAG = "v4.20.0"
+LEAN4CHECKER_COMMIT = "aeaca0f19e8ff3ab8e0c98a52985cba7dcfb2234"
+
+GATES = ("lakefile", "toolchain", "source_scan", "build", "axioms", "kernel_replay", "manifest", "executables")
 
 
 class CheckFailure(Exception):
@@ -188,8 +225,16 @@ def load_manifest(pkg: Path) -> Manifest:
     if not isinstance(executables, list) or not all(isinstance(t, str) for t in executables):
         raise CheckFailure(f"{path}: `executables` must be a list of strings")
     for entry in allow:
-        if set(entry) != {"file", "token", "reason"} or entry["token"] not in FORBIDDEN or not entry["reason"].strip():
-            raise CheckFailure(f"{path}: each [[allow]] needs file, a known token, and a non-empty reason")
+        ok = (
+            isinstance(entry, dict)
+            and set(entry) == {"file", "token", "reason"}
+            and (entry["token"] in FORBIDDEN or entry["token"].startswith("import:"))
+            and str(entry["reason"]).strip()
+        )
+        if not ok:
+            raise CheckFailure(
+                f"{path}: each [[allow]] needs file, token (a scan token or import:<Module>) and a non-empty reason"
+            )
     dups = sorted({t for t in theorems if theorems.count(t) > 1})
     if dups:
         raise CheckFailure(f"{path}: duplicated theorem names in manifest: {dups}")
@@ -197,7 +242,11 @@ def load_manifest(pkg: Path) -> Manifest:
 
 
 def lean_sources(pkg: Path) -> list[Path]:
-    return sorted(p for p in pkg.rglob("*.lean") if ".lake" not in p.relative_to(pkg).parts)
+    """Every .lean file in the package except a lakefile.lean."""
+    return sorted(
+        p for p in pkg.rglob("*.lean")
+        if ".lake" not in p.relative_to(pkg).parts and p.relative_to(pkg) != Path("lakefile.lean")
+    )
 
 
 def module_name(pkg: Path, src: Path) -> str:
@@ -224,19 +273,73 @@ def check_toolchain(pkg: Path) -> str:
     return proc.stdout.strip()
 
 
+def package_modules(pkg: Path) -> list[str]:
+    return [module_name(pkg, s) for s in lean_sources(pkg)]
+
+
+def check_lakefile(pkg: Path) -> None:
+    """Model packages use a declarative lakefile.toml with no dependencies or options."""
+    if (pkg / "lakefile.lean").exists():
+        raise CheckFailure("lakefile.lean is executable Lake code; model packages must use lakefile.toml")
+    path = pkg / "lakefile.toml"
+    try:
+        data = tomllib.loads(path.read_text())
+    except tomllib.TOMLDecodeError as e:
+        raise CheckFailure(f"{path}: invalid TOML: {e}")
+    problems = []
+    if "require" in data:
+        problems.append("[[require]] dependencies are not allowed (a dependency is unscanned code)")
+    problems += [f"key `{k}` is not allowed" for k in sorted(set(data) - LAKEFILE_TOP_KEYS - {"require"})]
+
+    def flat(d, prefix=""):
+        for k, v in d.items():
+            if isinstance(v, dict):
+                yield from flat(v, f"{prefix}{k}.")
+            else:
+                yield f"{prefix}{k}"
+
+    for opt in flat(data.get("leanOptions", {})):
+        if opt not in LEAN_OPTIONS_ALLOWED and not opt.startswith("linter."):
+            problems.append(f"leanOptions option `{opt}` is not allowed")
+    for table, keys in (("lean_lib", LAKEFILE_LIB_KEYS), ("lean_exe", LAKEFILE_EXE_KEYS)):
+        for entry in data.get(table, []):
+            problems += [f"[[{table}]] key `{k}` is not allowed" for k in sorted(set(entry) - keys)]
+    manifest = pkg / "lake-manifest.json"
+    if manifest.exists():
+        import json
+
+        try:
+            packages = json.loads(manifest.read_text()).get("packages", [])
+        except json.JSONDecodeError as e:
+            raise CheckFailure(f"{manifest}: invalid JSON: {e}")
+        if packages:
+            problems.append("lake-manifest.json lists dependencies; none are allowed")
+    if problems:
+        raise CheckFailure("lakefile.toml policy:\n  " + "\n  ".join(problems))
+
+
+IMPORT_LINE = re.compile(r"^\s*import\s+(.*)$")
+
+
 def check_sources(pkg: Path, manifest: Manifest) -> None:
     allowed = {(a["file"], a["token"]) for a in manifest.allow}
-    files = lean_sources(pkg)
-    if (pkg / "lakefile.lean").exists() and (pkg / "lakefile.lean") not in files:
-        files.append(pkg / "lakefile.lean")
+    own = set(package_modules(pkg))
     hits = []
-    for src in files:
+    for src in lean_sources(pkg):
         rel = str(src.relative_to(pkg))
         clean = strip_comments_and_strings(src.read_text())
         for lineno, line in enumerate(clean.splitlines(), 1):
             for token, rx in FORBIDDEN.items():
                 if rx.search(line) and (rel, token) not in allowed:
                     hits.append(f"{rel}:{lineno}: `{token}`")
+            m = IMPORT_LINE.match(line)
+            if m:
+                for mod in m.group(1).split():
+                    root = mod.split(".")[0]
+                    if mod in own or root in ALLOWED_EXTERNAL_IMPORTS:
+                        continue
+                    if (rel, f"import:{mod}") not in allowed:
+                        hits.append(f"{rel}:{lineno}: `import {mod}` (outside the package; needs a reviewed allow entry)")
     if hits:
         raise CheckFailure("forbidden tokens in package sources:\n  " + "\n  ".join(hits))
 
@@ -246,7 +349,7 @@ def check_build(pkg: Path, use_wfail: bool = True) -> list[str]:
     proc = run(["lake", "build", *flags], pkg)
     if proc.returncode != 0:
         fail_with_output(f"`lake build {' '.join(flags)}` failed", proc)
-    modules = [module_name(pkg, s) for s in lean_sources(pkg) if s.name != "lakefile.lean"]
+    modules = package_modules(pkg)
     olean_root = pkg / ".lake" / "build" / "lib" / "lean"
     for mod in modules:
         if not (olean_root / Path(*mod.split("."))).with_suffix(".olean").exists():
@@ -263,6 +366,9 @@ open Lean Elab Command
 #eval show CommandElabM Unit from do
   let env ← getEnv
   let pkgMods : Array Name := #[{mods}]
+  let inPkg := fun (c : Name) => match env.getModuleIdxFor? c with
+    | some j => pkgMods.contains env.header.moduleNames[j.toNat]!
+    | none => false
   for i in [0:env.header.moduleNames.size] do
     let mod := env.header.moduleNames[i]!
     if pkgMods.contains mod then
@@ -274,9 +380,17 @@ open Lean Elab Command
           | .ctorInfo _ => "ctor" | .recInfo _ => "rec"
         let axs ← liftCoreM (Lean.collectAxioms n)
         let hasRange := (← liftCoreM (Lean.findDeclarationRanges? n)).isSome
+        let mut anc := false
+        let mut p := n.getPrefix
+        while !p.isAnonymous && !anc do
+          let r ← liftCoreM (Lean.findDeclarationRanges? p)
+          if inPkg p && r.isSome then
+            anc := true
+          p := p.getPrefix
+        let internal := n.isInternalDetail || n.hasMacroScopes
         let isProj := (env.getProjectionFnInfo? n).isSome
         let shown := (Lean.privateToUserName? n).getD n
-        IO.println s!"@@DECL\\t{{mod}}\\t{{kind}}\\t{{shown}}\\t{{hasRange}}\\t{{isProj}}\\t{{String.intercalate "," (axs.toList.map toString)}}"
+        IO.println s!"@@DECL\\t{{mod}}\\t{{kind}}\\t{{shown}}\\t{{hasRange}}\\t{{anc || internal}}\\t{{isProj}}\\t{{String.intercalate "," (axs.toList.map toString)}}"
 """
 
 
@@ -301,25 +415,62 @@ def audit_axioms(pkg: Path, modules: list[str]) -> list[str]:
     for line in proc.stdout.splitlines():
         if not line.startswith("@@DECL\t"):
             continue
-        _, mod, kind, name, has_range, is_proj, axs = line.split("\t")
-        decls.append((mod, kind, name, has_range == "true", is_proj == "true", set(filter(None, axs.split(",")))))
+        _, mod, kind, name, has_range, anc, is_proj, axs = line.split("\t")
+        decls.append((mod, kind, name, has_range == "true", anc == "true", is_proj == "true",
+                      set(filter(None, axs.split(",")))))
     if not decls:
         fail_with_output("axiom audit found no declarations", proc)
     problems = []
-    for mod, kind, name, has_range, is_proj, axs in decls:
+    for mod, kind, name, has_range, anc, is_proj, axs in decls:
         if kind == "theorem" and not axs <= STANDARD_AXIOMS:
             problems.append(f"theorem {name} depends on {sorted(axs - STANDARD_AXIOMS)}")
         elif kind != "theorem" and "sorryAx" in axs:
             problems.append(f"{kind} {name} depends on sorryAx")
-        if kind == "axiom" and has_range:
+        if kind == "axiom" and (has_range or not COMPILER_AUX.search(name)):
             problems.append(f"package declares axiom {name}")
-    theorems = sorted({name for _, kind, name, has_range, is_proj, _ in decls if kind == "theorem" and has_range and not is_proj})
+        elif not has_range and not anc and kind != "axiom":
+            # Generated declarations (injEq, eq_def, _proof_N, match_N, ...) always sit
+            # under a user declaration. Anything else was added by metaprogramming.
+            problems.append(f"{kind} {name} has no source position and no declared parent")
+    theorems = sorted({d[2] for d in decls if d[1] == "theorem" and d[3] and not d[5]})
     n_thm = sum(1 for d in decls if d[1] == "theorem")
     if problems:
         raise CheckFailure("kernel axiom audit failed:\n  " + "\n  ".join(problems))
     print(f"  axiom audit: {len(decls)} declarations, {n_thm} theorems (all, incl. generated), "
           f"only {sorted(STANDARD_AXIOMS)}; no sorryAx; no package axioms")
     return theorems
+
+
+def find_lean4checker() -> str:
+    pin = LEAN_ROOT / "lean4checker.sha256"
+    if pin.exists() and LEAN4CHECKER_COMMIT not in pin.read_text():
+        raise CheckFailure(f"{pin} does not pin lean4checker commit {LEAN4CHECKER_COMMIT}")
+    exe = os.environ.get("LEAN4CHECKER") or shutil.which("lean4checker")
+    if not exe or not Path(exe).exists():
+        raise CheckFailure(
+            f"lean4checker not found: set LEAN4CHECKER to a lean4checker {LEAN4CHECKER_TAG} binary "
+            f"(commit {LEAN4CHECKER_COMMIT}; the workflow builds it from the tarball pinned in "
+            "formal/lean/lean4checker.sha256)"
+        )
+    return exe
+
+
+def kernel_replay(pkg: Path, modules: list[str]) -> None:
+    """Replay every declaration of every package module through the kernel again.
+
+    This catches declarations that were added to the environment without kernel
+    checking (for example via `debug.skipKernelTC`); `collectAxioms` cannot see
+    those because it trusts the environment.
+    """
+    exe = find_lean4checker()
+    proc = run(["lake", "env", exe, "--verbose", *modules], pkg)
+    if proc.returncode != 0:
+        fail_with_output("lean4checker kernel replay failed", proc)
+    replayed = {ln.split()[-1] for ln in proc.stdout.splitlines() if ln.startswith("replaying ")}
+    missing = sorted(set(modules) - replayed)
+    if missing:
+        fail_with_output(f"lean4checker did not replay modules {missing}", proc)
+    print(f"  kernel replay: lean4checker {LEAN4CHECKER_TAG} re-checked all {len(modules)} modules")
 
 
 def check_manifest_set(manifest: Manifest, found: list[str]) -> None:
@@ -347,20 +498,55 @@ def run_executables(pkg: Path, manifest: Manifest) -> None:
 def check_package(pkg: Path, gates: tuple[str, ...] = GATES) -> int:
     """Run the gates on one package. Returns the theorem count."""
     manifest = load_manifest(pkg)
+    if "lakefile" in gates:
+        check_lakefile(pkg)
+        print("  lakefile: lakefile.toml only, no dependencies, only allowed options")
     if "toolchain" in gates:
         print(f"  toolchain: {check_toolchain(pkg)}")
     if "source_scan" in gates:
         check_sources(pkg, manifest)
-        print("  source scan: no forbidden tokens" + (f" ({len(manifest.allow)} allowlisted)" if manifest.allow else ""))
+        print("  source scan: no forbidden tokens or outside imports"
+              + (f" ({len(manifest.allow)} allowlisted)" if manifest.allow else ""))
     modules = check_build(pkg, use_wfail="build" in gates)
     print(f"  lake build {'--wfail ' if 'build' in gates else ''}ok: {len(modules)} modules")
     found = audit_axioms(pkg, modules) if "axioms" in gates else []
+    if "kernel_replay" in gates:
+        kernel_replay(pkg, modules)
     if "manifest" in gates:
         check_manifest_set(manifest, found)
         print(f"  manifest: exact match, {len(found)} theorems")
     if "executables" in gates:
         run_executables(pkg, manifest)
     return len(found)
+
+
+def owned_by_excluded_root(rel: Path) -> bool:
+    if "." not in EXCLUDED:
+        return False
+    text = rel.as_posix()
+    return any(text == o or (o.endswith("/") and text.startswith(o)) for o in EXCLUDED_OWNS)
+
+
+def check_layout(root: Path, pkgs: list[Path]) -> None:
+    """Every .lean file and lakefile under the root must belong to a checked package
+    (with no nested lakefile) or to the excluded root package."""
+    pkg_names = {p.name for p in pkgs}
+    stray = []
+    for path in sorted(root.rglob("*")):
+        rel = path.relative_to(root)
+        if ".lake" in rel.parts or ".git" in rel.parts or not path.is_file():
+            continue
+        if not (path.suffix == ".lean" or path.name in ("lakefile.toml", "lakefile.lean")):
+            continue
+        if len(rel.parts) > 1 and rel.parts[0] in pkg_names:
+            if path.name in ("lakefile.toml", "lakefile.lean") and len(rel.parts) > 2:
+                stray.append(f"{rel}: nested lakefile inside package {rel.parts[0]}")
+            continue
+        if owned_by_excluded_root(rel):
+            continue
+        stray.append(f"{rel}: not inside a checked package (formal/lean/<package>/lakefile.toml)")
+    if stray:
+        raise CheckFailure("files outside any checked package:\n  " + "\n  ".join(stray))
 
 
 def discover(root: Path) -> tuple[list[Path], list[str]]:
@@ -370,9 +556,8 @@ def discover(root: Path) -> tuple[list[Path], list[str]]:
         if (d / "lakefile.toml").exists() or (d / "lakefile.lean").exists():
             where = "formal/lean" if rel == "." else f"formal/lean/{rel}"
             excluded_lines.append(f"NOT CHECKED: {where} -- {reason}")
-    for d in sorted(p for p in root.iterdir() if p.is_dir()):
-        rel = d.name
-        if rel in EXCLUDED:
+    for d in sorted(p for p in root.iterdir() if p.is_dir() and p.name not in (".lake", ".git")):
+        if d.name in EXCLUDED:
             continue
         if (d / "lakefile.toml").exists() or (d / "lakefile.lean").exists():
             pkgs.append(d)
@@ -386,6 +571,8 @@ def check_all(root: Path) -> int:
         print(line)
     if not pkgs:
         raise CheckFailure(f"no Lean packages found under {root} (expected */lakefile.toml or */lakefile.lean)")
+    check_layout(root, pkgs)
+    print(f"layout: every .lean file and lakefile belongs to one of {len(pkgs)} package(s) or the excluded root")
     total, failed = 0, []
     for pkg in pkgs:
         print(f"=== formal/lean/{pkg.name} ===")
@@ -396,21 +583,41 @@ def check_all(root: Path) -> int:
             failed.append(f"[{pkg.name}] {e}")
     if failed:
         raise CheckFailure(f"{len(failed)} of {len(pkgs)} package(s) failed:\n" + "\n".join(failed))
-    print(f"PASS: {len(pkgs)} Lean model package(s) build with --wfail and are axiom-clean; "
-          f"{total} theorems match their manifests. This does not verify the Rust or Solidity code.")
+    print(f"PASS: {len(pkgs)} Lean model package(s) build with --wfail, are axiom-clean, and were "
+          f"kernel-replayed by lean4checker {LEAN4CHECKER_TAG}; {total} theorems match their manifests. "
+          "This does not verify the Rust or Solidity code.")
     return 0
 
 
 # ---------------------------------------------------------------- self-test
 
 
+SNEAKY_MODULE = """import Lean
+open Lean Elab Command
+
+elab "mk_helper" : command => do
+  let n := Name.mkSimple ("ba" ++ "d")
+  let opt := Name.mkStr (Name.mkStr .anonymous ("deb" ++ "ug")) ("skipKern" ++ "elTC")
+  let decl := Declaration.thmDecl
+    { name := n, levelParams := [], type := mkConst ``False, value := mkConst ``True.intro }
+  modifyScope fun sc => { sc with opts := sc.opts.setBool opt true }
+  liftCoreM (addDecl decl)
+
+mk_helper
+
+theorem everything_false : False := bad
+"""
+
+
 def self_test() -> int:
     ensure_lean_on_path()
+    find_lean4checker()
     pkgs, _ = discover(LEAN_ROOT)
     if not pkgs:
         raise CheckFailure("self-test needs at least one package")
     src_pkg = next((p for p in pkgs if p.name == "bridge-finality"), pkgs[0])
     manifest = load_manifest(src_pkg)
+    lib = tomllib.loads((src_pkg / "lakefile.toml").read_text())["lean_lib"][0]["name"]
     some_mod = next(s for s in lean_sources(src_pkg) if s.name != "Main.lean" and s.parent != src_pkg)
     rel_mod = some_mod.relative_to(src_pkg)
     ns = manifest.theorems[0].rsplit(".", 1)[0]
@@ -420,11 +627,16 @@ def self_test() -> int:
             target = p / rel_mod
             body = target.read_text()
             marker = f"end {ns}"
-            if marker in body:
-                body = body.replace(marker, text + "\n" + marker)
-            else:
-                body += "\n" + text + "\n"
+            body = body.replace(marker, text + "\n" + marker) if marker in body else body + "\n" + text + "\n"
             target.write_text(body)
+        return f
+
+    def add_module(name: str, body: str, imported: bool = True):
+        def f(p: Path):
+            (p / lib / f"{name}.lean").write_text(body)
+            if imported:
+                root_mod = p / f"{lib}.lean"
+                root_mod.write_text(root_mod.read_text() + f"\nimport {lib}.{name}\n")
         return f
 
     def edit_manifest(fn):
@@ -436,30 +648,99 @@ def self_test() -> int:
     def add_theorem_to_manifest(name: str):
         return edit_manifest(lambda t: t.replace("theorems = [", f'theorems = [\n  "{name}",', 1))
 
+    def allow(file: str, token: str):
+        return edit_manifest(lambda t: t + f'\n[[allow]]\nfile = "{file}"\ntoken = "{token}"\nreason = "self-test"\n')
+
+    def write(rel: str, text: str, at_root: bool = False):
+        def f(p: Path):
+            target = (p.parent if at_root else p) / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text)
+        return f
+
+    def path_dependency(p: Path):
+        dep = p.parent.parent / (p.parent.name + "-dep")
+        (dep / "Dep").mkdir(parents=True, exist_ok=True)
+        (dep / "lakefile.toml").write_text('name = "dep"\n\n[[lean_lib]]\nname = "Dep"\n')
+        shutil.copy(p / "lean-toolchain", dep / "lean-toolchain")
+        (dep / "Dep.lean").write_text("axiom dep_ax : (1 : Nat) = 2\n")
+        lf = p / "lakefile.toml"
+        lf.write_text(lf.read_text() + f'\n[[require]]\nname = "dep"\npath = "{dep.as_posix()}"\n')
+        (dep / "lake-manifest.json").write_text(
+            '{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [], "name": "dep", "lakeDir": ".lake"}\n')
+        add_module("UsesDep", "import Dep\n\ntheorem uses_dep : (1 : Nat) = 2 := dep_ax\n")(p)
+        add_theorem_to_manifest("uses_dep")(p)
+        proc = run(["lake", "update"], p)  # record the dependency, as a real author would
+        if proc.returncode != 0:
+            fail_with_output("self-test setup: `lake update` failed", proc)
+
     def both(*fs):
         def f(p: Path):
             for g in fs:
                 g(p)
         return f
 
+    sorry_thm = append("theorem selftest_sorry : 1 = 2 := by sorry")
+    axiom_thm = append("axiom selftest_ax : 1 = 2\ntheorem selftest_uses_ax : 1 = 2 := selftest_ax")
+    bypass = both(add_module("Sneaky", SNEAKY_MODULE), add_theorem_to_manifest("everything_false"))
     all_but = lambda *skip: tuple(g for g in GATES if g not in skip)
     first = manifest.theorems[0]
+    rel_mod_s = rel_mod.as_posix()
     cases = [
-        # (label, mutation, gates, expected substring)
+        # (label, mutation, gates, expected substring); GATES means a full run of check_all
         ("baseline (unmodified copy) passes", None, GATES, None),
-        ("sorry in an unlisted theorem -> source scan", append("theorem selftest_sorry : 1 = 2 := by sorry"),
-         GATES, "`sorry`"),
-        ("sorry in an unlisted theorem, scan off -> build --wfail", append("theorem selftest_sorry : 1 = 2 := by sorry"),
-         all_but("source_scan"), "declaration uses 'sorry'"),
-        ("sorry in an unlisted theorem, scan+wfail off -> axiom audit",
-         append("theorem selftest_sorry : 1 = 2 := by sorry"), all_but("source_scan", "build"), "sorryAx"),
-        ("custom axiom -> source scan", append("axiom selftest_ax : 1 = 2\ntheorem selftest_uses_ax : 1 = 2 := selftest_ax"),
-         GATES, "`axiom`"),
-        ("custom axiom, scan off -> axiom audit",
-         append("axiom selftest_ax : 1 = 2\ntheorem selftest_uses_ax : 1 = 2 := selftest_ax"),
-         all_but("source_scan"), "selftest_ax"),
+        ("sorry in an unlisted theorem -> source scan", sorry_thm, GATES, "`sorry`"),
+        ("sorry, scan off -> build --wfail", sorry_thm, all_but("source_scan"), "declaration uses 'sorry'"),
+        ("sorry, scan+wfail off -> axiom audit", sorry_thm, all_but("source_scan", "build"), "sorryAx"),
+        ("admit -> source scan", append("theorem selftest_admit : 1 = 2 := by admit"), GATES, "`admit`"),
+        ("unsafe -> source scan", append("unsafe def selftest_unsafe : Nat := 0"), GATES, "`unsafe`"),
+        ("implemented_by -> source scan",
+         append("def selftest_impl : Nat := 1\n@[implemented_by selftest_impl] def selftest_spec : Nat := 2"),
+         GATES, "`implemented_by`"),
+        ("set_option debug.skipKernelTC -> source scan",
+         append("set_option debug.skipKernelTC true in\ntheorem selftest_skip : True := trivial"),
+         GATES, "`skipKernelTC`"),
+        ("custom axiom -> source scan", axiom_thm, GATES, "`axiom`"),
+        ("custom axiom, scan off -> axiom audit", axiom_thm, all_but("source_scan"), "selftest_ax"),
         ("native_decide, scan off -> axiom audit", append("theorem selftest_nd : 2 + 2 = 4 := by native_decide"),
          all_but("source_scan"), "ofReduceBool"),
+        ("macro -> source scan", append('macro "selftest_rfl" : tactic => `(tactic| rfl)'), GATES, "`macro`"),
+        ("#eval -> source scan", append("#eval (1 : Nat)"), GATES, "`#eval`"),
+        ("import Lean in a model module -> source scan", add_module("Meta", "import Lean\n"), GATES, "import Lean"),
+        ("allow-listed macro (reviewed entry) passes",
+         both(append('macro "selftest_rfl" : tactic => `(tactic| rfl)'), allow(rel_mod_s, "macro")), GATES, None),
+        ("reviewer bypass (elab + addDecl + debug.skipKernelTC, split names) -> source scan",
+         bypass, GATES, "import Lean"),
+        ("reviewer bypass, scan off -> audit (declaration without source position)",
+         bypass, all_but("source_scan"), "has no source position"),
+        ("reviewer bypass, scan+audit+manifest off -> lean4checker kernel replay",
+         bypass, all_but("source_scan", "axioms", "manifest"), "(kernel) declaration type mismatch"),
+        ("local path dependency carrying an axiom -> lakefile policy", path_dependency, GATES, "[[require]]"),
+        ("path dependency, lakefile gate off -> import scan", path_dependency, all_but("lakefile"), "import Dep"),
+        ("path dependency, lakefile+scan off -> axiom audit",
+         path_dependency, all_but("lakefile", "source_scan"), "depends on ['dep_ax']"),
+        ("lakefile.lean present -> lakefile policy",
+         write("lakefile.lean", "import Lake\nopen Lake DSL\npackage x\n"), GATES, "lakefile.lean is executable"),
+        ("leanOptions debug.skipKernelTC in lakefile.toml -> lakefile policy",
+         lambda p: (p / "lakefile.toml").write_text((p / "lakefile.toml").read_text().replace(
+             "[[lean_lib]]", 'leanOptions = { "debug.skipKernelTC" = true }\n\n[[lean_lib]]', 1)),
+         GATES, "leanOptions option `debug.skipKernelTC` is not allowed"),
+        ("moreLeanArgs in lakefile.toml -> lakefile policy",
+         lambda p: (p / "lakefile.toml").write_text((p / "lakefile.toml").read_text().replace(
+             "[[lean_lib]]", 'moreLeanArgs = ["-Dlinter.all=false"]\n\n[[lean_lib]]', 1)),
+         GATES, "key `moreLeanArgs` is not allowed"),
+        ("module not imported by the root, scan off -> build --wfail",
+         add_module("Orphan", "theorem orphan_sorry : 1 = 2 := by sorry\n", imported=False),
+         all_but("source_scan"), "declaration uses 'sorry'"),
+        ("package nested one level deeper (axiom + sorry) -> layout",
+         both(write("group/inner/lakefile.toml", 'name = "inner"\n\n[[lean_lib]]\nname = "Inner"\n', at_root=True),
+              write("group/inner/Inner.lean", "axiom a : False\ntheorem t : 1 = 2 := by sorry\n", at_root=True)),
+         GATES, "group/inner/lakefile.toml: not inside a checked package"),
+        ("loose .lean file in a directory with no lakefile -> layout",
+         write("loose/Stray.lean", "theorem t : 1 = 2 := by sorry\n", at_root=True), GATES,
+         "loose/Stray.lean: not inside a checked package"),
+        ("nested lakefile inside a package -> layout",
+         write("sub/lakefile.toml", 'name = "sub"\n'), GATES, "nested lakefile"),
         ("false theorem -> build", append("theorem selftest_false : 1 = 2 := by decide"), GATES, "is false"),
         ("valid but unlisted theorem -> manifest set", append("theorem selftest_extra : 1 = 1 := rfl"),
          GATES, "found in package but not in manifest"),
@@ -474,20 +755,22 @@ def self_test() -> int:
          GATES, "lake exe selftest_no_such_exe"),
     ]
     results = []
+
+    def report(label, ok, detail):
+        results.append((label, ok, detail))
+        print(f"[{'OK ' if ok else 'BAD'}] {label}\n       {detail[:240]}")
+
     with tempfile.TemporaryDirectory(prefix="lean-selftest-") as tmp:
-        # Whole-root cases first: zero packages, and a package dir without a manifest.
         empty = Path(tmp) / "empty-root"
         empty.mkdir()
         try:
             check_all(empty)
-            ok, detail = False, "checker passed"
+            report("zero packages -> fail", False, "checker passed")
         except CheckFailure as e:
-            ok, detail = "no Lean packages found" in str(e), str(e).splitlines()[0]
-        results.append(("zero packages -> fail", ok, detail))
-        print(f"[{'OK ' if ok else 'BAD'}] zero packages -> fail\n       {detail[:200]}")
+            report("zero packages -> fail", "no Lean packages found" in str(e), str(e).splitlines()[0])
         for i, (label, mutate, gates, expect) in enumerate(cases):
-            root = Path(tmp) / f"case{i}"
-            root.mkdir()
+            root = Path(tmp) / f"case{i}" / "lean"
+            root.mkdir(parents=True)
             pkg = root / src_pkg.name
             shutil.copytree(src_pkg, pkg, symlinks=True)
             if mutate:
@@ -503,19 +786,17 @@ def self_test() -> int:
                             check_package(pkg, gates)
                     finally:
                         sys.stdout = old
-                ok = expect is None
-                detail = "checker passed"
+                ok, detail = expect is None, "checker passed"
             except CheckFailure as e:
                 ok = expect is not None and expect in str(e)
                 lines = str(e).splitlines()
                 idx = next((k for k, ln in enumerate(lines) if expect and expect in ln), 0)
                 detail = " | ".join(ln.strip() for ln in lines[idx : idx + 2])
-            results.append((label, ok, detail))
-            print(f"[{'OK ' if ok else 'BAD'}] {label}\n       {detail[:240]}")
-            shutil.rmtree(root, ignore_errors=True)
+            report(label, ok, detail)
+            shutil.rmtree(root.parent, ignore_errors=True)
     bad = [r for r in results if not r[1]]
     if bad:
-        print(f"SELF-TEST FAILED: {len(bad)} case(s) did not behave as expected")
+        print(f"SELF-TEST FAILED: {len(bad)} of {len(results)} case(s) did not behave as expected")
         return 1
     print(f"SELF-TEST PASSED: {len(results)} cases; every injected violation was rejected")
     return 0

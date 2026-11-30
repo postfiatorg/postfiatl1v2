@@ -24,7 +24,7 @@ jobs:
   lean-models:
     name: Lean models build and are axiom-clean
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     env:
       LEAN_VERSION: "4.20.0"
     steps:
@@ -38,7 +38,21 @@ jobs:
           sha256sum -c "$GITHUB_WORKSPACE/formal/lean/lean-release.sha256"
           tar --zstd -xf "lean-${LEAN_VERSION}-linux.tar.zst"
           echo "$RUNNER_TEMP/lean-${LEAN_VERSION}-linux/bin" >> "$GITHUB_PATH"
-      - name: Check every formal/lean/*/ package (build --wfail, axiom audit, manifest, executables)
+      - name: Build lean4checker v4.20.0 from the pinned commit (sha256 in formal/lean/lean4checker.sha256)
+        run: |
+          cd "$RUNNER_TEMP"
+          # The tarball name in the sha256 file carries the pinned commit.
+          tarball="$(awk '{print $2}' "$GITHUB_WORKSPACE/formal/lean/lean4checker.sha256")"
+          commit="${tarball#lean4checker-}"
+          commit="${commit%.tar.gz}"
+          curl --fail --location --proto '=https' --tlsv1.2 -sS --output "$tarball" \
+            "https://github.com/leanprover/lean4checker/archive/${commit}.tar.gz"
+          sha256sum -c "$GITHUB_WORKSPACE/formal/lean/lean4checker.sha256"
+          mkdir lean4checker
+          tar -xzf "$tarball" -C lean4checker --strip-components=1
+          (cd lean4checker && lake build lean4checker)
+          echo "LEAN4CHECKER=$RUNNER_TEMP/lean4checker/.lake/build/bin/lean4checker" >> "$GITHUB_ENV"
+      - name: Check every formal/lean/*/ package (layout, lakefile, scan, build --wfail, axiom audit, kernel replay, manifest, executables)
         run: |
           lean --version
           scripts/check-lean-formal-proofs

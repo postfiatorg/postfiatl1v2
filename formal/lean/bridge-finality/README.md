@@ -8,10 +8,13 @@ code.
   `cade001b`.
 - Nothing links a model to its source. If the code changes, these files do not
   change or break.
-- A green CI run means: the models build with no warnings, every theorem is
-  proved from Lean's three standard axioms (`propext`, `Classical.choice`,
-  `Quot.sound`), and the theorem list matches `lean-check.toml`. It says nothing
-  about whether the models match the code.
+- A green CI run means: the models build with no warnings; every declaration in
+  every module was re-checked by the Lean 4.20.0 kernel through lean4checker
+  `v4.20.0` (commit `aeaca0f1`), replaying the compiled `.olean` files; every
+  theorem depends only on Lean's three standard axioms (`propext`,
+  `Classical.choice`, `Quot.sound`); and the theorem list matches
+  `lean-check.toml`. The Lean toolchain's own library (`Init`) is trusted, not
+  replayed. It says nothing about whether the models match the code.
 
 Run the checks with `scripts/check-lean-formal-proofs` from the repository root.
 
@@ -150,20 +153,60 @@ Both are safe only under a property of the SP1 guest that this package does not 
 
 ## The checker
 
-`scripts/check-lean-formal-proofs` finds every `formal/lean/*/lakefile.{toml,lean}`
-and, for each package:
+`scripts/check-lean-formal-proofs` finds every `formal/lean/*/lakefile.toml`. It
+fails if any `.lean` file or lakefile under `formal/lean` is outside a found package
+(a package nested deeper, loose files, a nested lakefile), except the excluded PFSH02
+root package. For each package it:
 
-1. checks the installed Lean against the package's `lean-toolchain`;
-2. rejects `sorry`, `admit`, `axiom`, `native_decide`, `unsafe`, `implemented_by`
-   and `skipKernelTC` outside comments and strings (a reviewed `[[allow]]` entry in
-   `lean-check.toml` can permit one token in one file);
-3. runs `lake build --wfail`;
-4. audits the axioms of every declaration in the package, not a list;
-5. compares the package's theorem names with `lean-check.toml`, exactly;
-6. runs each executable listed in `lean-check.toml`.
+1. requires `lakefile.toml` (not `lakefile.lean`, which is executable code), with no
+   `[[require]]` dependency and no options except strict ones such as
+   `warningAsError`;
+2. checks the installed Lean against the package's `lean-toolchain`;
+3. rejects, outside comments and strings: `sorry`, `admit`, `axiom`,
+   `native_decide`, `unsafe`, `implemented_by`, `skipKernelTC`, `debug.*` options,
+   `elab`, `macro`, `syntax`, `run_cmd`, `#eval`, `initialize`, `addDecl`, and any
+   import from outside the package except `Init` (so no `import Lean`). A reviewed
+   `[[allow]]` entry in `lean-check.toml` (file, token or `import:<Module>`, reason)
+   can permit one token in one file;
+4. runs `lake build --wfail`, including modules the root does not import;
+5. audits the axioms of every declaration in the package, and rejects any
+   declaration that has no source position unless it was generated from one that
+   has;
+6. replays every module through the kernel with lean4checker `v4.20.0` (commit
+   `aeaca0f19e8ff3ab8e0c98a52985cba7dcfb2234`, tarball sha256 in
+   `formal/lean/lean4checker.sha256`). This is the gate the guarantee rests on: step
+   5 reads the environment, and metaprogramming can put a declaration in the
+   environment that the kernel never checked;
+7. compares the package's theorem names with `lean-check.toml`, exactly;
+8. runs each executable listed in `lean-check.toml`.
 
-`scripts/check-lean-formal-proofs --self-test` injects each kind of violation into a
-temporary copy and asserts that the checker rejects it.
+To run it locally, set `LEAN4CHECKER` to a lean4checker binary built from that commit.
+
+`scripts/check-lean-formal-proofs --self-test` runs 36 cases on temporary copies.
+A baseline copy and a copy with an allow-listed `macro` must pass. Each of these
+must be rejected, by the gate named:
+
+- zero packages;
+- `sorry` (source scan; with the scan off, `--wfail`; with both off, the axiom audit);
+- `admit`, `unsafe`, `implemented_by`, `set_option debug.skipKernelTC`, `macro`,
+  `#eval`, `import Lean` (source scan);
+- a custom `axiom` (source scan; with the scan off, the axiom audit);
+- `native_decide` with the scan off (axiom audit);
+- the reviewer's bypass: an `elab` command that calls `addDecl` for `bad : False`
+  with proof `True.intro` under `debug.skipKernelTC`, with names built from split
+  strings, then `theorem everything_false : False := bad` listed in the manifest
+  (source scan; with the scan off, the audit's source-position rule; with the scan,
+  audit and manifest off, the lean4checker kernel replay);
+- a local path dependency that carries an axiom (lakefile policy; with that off, the
+  import scan; with both off, the axiom audit);
+- `lakefile.lean`; `leanOptions` with `debug.skipKernelTC`; `moreLeanArgs`
+  (lakefile policy);
+- a `sorry` in a module the root does not import, with the scan off (`--wfail`);
+- a package nested one level deeper, a loose `.lean` file, and a nested lakefile
+  inside a package (layout);
+- a false theorem (build); an unlisted theorem, a duplicated manifest name, a listed
+  name missing from the package, a missing manifest (manifest); a toolchain pin
+  mismatch (toolchain); a failing listed executable (executables).
 
 The PFSH02 Mathlib package at `formal/lean` itself is excluded by name and printed as
 `NOT CHECKED` on every run. It needs a Mathlib download and build. See
