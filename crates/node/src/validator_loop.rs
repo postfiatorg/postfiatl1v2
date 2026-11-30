@@ -55,8 +55,18 @@ const HEARTBEAT_FILE_REFRESH_MS: u64 = 1_000;
 /// than this. It is above one certified round, during which the loop does
 /// not refresh the file.
 const VALIDATOR_LOOP_STALE_AFTER_MS: u64 = 60_000;
-/// How long a finality RPC waits for the loop to finalise its transaction.
+/// How long a finality RPC waits for the loop to finalise its transaction,
+/// unless `POSTFIAT_VALIDATOR_LOOP_RPC_FINALITY_WAIT_MS` sets another value.
 const VALIDATOR_LOOP_RPC_FINALITY_WAIT_MS: u64 = 120_000;
+const VALIDATOR_LOOP_RPC_FINALITY_WAIT_ENV: &str = "POSTFIAT_VALIDATOR_LOOP_RPC_FINALITY_WAIT_MS";
+
+fn validator_loop_rpc_finality_wait_ms() -> u64 {
+    std::env::var(VALIDATOR_LOOP_RPC_FINALITY_WAIT_ENV)
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(VALIDATOR_LOOP_RPC_FINALITY_WAIT_MS)
+}
 const VALIDATOR_LOOP_RPC_FINALITY_POLL_MS: u64 = 50;
 /// Upper bound on the views of one height whose timeout votes are held.
 const MAX_TIMEOUT_VIEWS_HELD: usize = 64;
@@ -629,23 +639,23 @@ fn admit_shared_entries(
     ack: &mut ValidatorLoopAck,
 ) {
     let inbox = lookup_inbox(data_dir);
-    let record = |tx_id: &str, result: io::Result<()>, ack: &mut ValidatorLoopAck| {
-        match result {
-            Ok(()) => ack.admitted += 1,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => ack.already_known += 1,
-            Err(error) => {
-                ack.refused += 1;
-                if ack.detail.len() < 4 {
-                    ack.detail.push(format!("{tx_id}: {error}"));
-                }
-            }
-        }
-        if let Some(inbox) = inbox.as_ref() {
-            if let Ok(mut received) = inbox.received_tx_ids.lock() {
-                received.insert(tx_id.to_string());
+    let record = |tx_id: &str, result: io::Result<()>, ack: &mut ValidatorLoopAck| match result {
+        Ok(()) => ack.admitted += 1,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => ack.already_known += 1,
+        Err(error) => {
+            ack.refused += 1;
+            if ack.detail.len() < 4 {
+                ack.detail.push(format!("{tx_id}: {error}"));
             }
         }
     };
+    // Marked as received before admission: the loop must not push a
+    // peer's transaction on to every peer again.
+    if let Some(inbox) = inbox.as_ref() {
+        if let Ok(mut received) = inbox.received_tx_ids.lock() {
+            received.extend(mempool_tx_ids(entries));
+        }
+    }
     let data = data_dir.to_path_buf();
     for entry in &entries.pending {
         let result = admit_one(data_dir, &entry.transfer, |json| {
@@ -2089,7 +2099,8 @@ pub(crate) fn rpc_submit_via_validator_loop(
             }
         }
         let wait_start = Instant::now();
-        let deadline = Duration::from_millis(VALIDATOR_LOOP_RPC_FINALITY_WAIT_MS);
+        let wait_ms = validator_loop_rpc_finality_wait_ms();
+        let deadline = Duration::from_millis(wait_ms);
         let finality = loop {
             if let Some(finality) = confirmed_finality(&context.data_dir, &submit.tx_id) {
                 break finality;
@@ -2099,7 +2110,7 @@ pub(crate) fn rpc_submit_via_validator_loop(
                     "rpc_finality_timeout".to_string(),
                     format!(
                         "transaction `{}` was admitted but is not final after {} ms; it stays pending",
-                        submit.tx_id, VALIDATOR_LOOP_RPC_FINALITY_WAIT_MS
+                        submit.tx_id, wait_ms
                     ),
                 ));
             }

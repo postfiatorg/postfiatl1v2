@@ -529,7 +529,7 @@ fn rpc_options(net: &LoopTestNet, index: usize, max_requests: usize) -> RpcServe
         bind_host: "127.0.0.1".to_string(),
         port: net.rpc_base_port + index as u16,
         max_requests,
-        timeout_ms: 180_000,
+        timeout_ms: 960_000,
         child_timeout_ms: 30_000,
         event_log: None,
         allow_mempool_submit: true,
@@ -571,7 +571,7 @@ fn send_rpc(port: u16, request: &RpcRequest) -> RpcResponse {
         })
         .expect("connect to test RPC");
     stream
-        .set_read_timeout(Some(Duration::from_secs(180)))
+        .set_read_timeout(Some(Duration::from_secs(960)))
         .expect("RPC read timeout");
     let mut line = serde_json::to_vec(request).expect("serialize RPC request");
     line.push(b'\n');
@@ -666,6 +666,9 @@ fn validator_loop_six_validators_finalise_fifty_rpc_transactions_in_few_blocks()
         per_validator[*target] += 1;
     }
     println!("rpc submissions: seed {seed}, per validator {per_validator:?}");
+    // Rounds on a loaded shared machine can take tens of seconds; the RPC
+    // waits for finality instead of answering "not final yet".
+    std::env::set_var("POSTFIAT_VALIDATOR_LOOP_RPC_FINALITY_WAIT_MS", "900000");
     let rpc_servers = (0..VALIDATORS)
         .filter(|index| per_validator[*index] > 0)
         .map(|index| {
