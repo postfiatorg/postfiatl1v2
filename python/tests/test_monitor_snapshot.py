@@ -330,6 +330,83 @@ class MonitorSnapshotTest(unittest.TestCase):
         self.assertIn("proof_verify_latency_critical", critical["criticals"])
         self.assertNotIn("proof_verify_latency_warn", critical["warnings"])
 
+    NO_MEMPOOL = object()
+
+    def mempool_checks(self, *mempools: object) -> dict[str, object]:
+        monitors = []
+        for mempool in mempools:
+            monitor = self.monitor(mempool=mempool)
+            if mempool is self.NO_MEMPOOL:
+                del monitor["mempool"]
+            monitors.append(monitor)
+        return self.module["monitor_checks"](
+            monitors,
+            {
+                "doctor_ok": True,
+                "checks": {"chain_consistent": True, "registry_root_consistent": True},
+            },
+            {"passed": None, "endpoints": []},
+            self.args(),
+        )
+
+    def assert_mempool_unavailable(self, report: dict[str, object]) -> None:
+        self.assertEqual(report["status"], "critical")
+        self.assertIn("mempool_pending_unavailable", report["criticals"])
+        self.assertNotIn("mempool_pending_critical", report["criticals"])
+        self.assertNotIn("mempool_pending_warn", report["warnings"])
+
+    def test_mempool_pending_unavailable_or_invalid_is_critical(self) -> None:
+        for broken in (
+            {},
+            {"pending_count": None},
+            {"pending_count": True},
+            {"pending_count": False},
+            {"pending_count": -1},
+            {"pending_count": "3"},
+            {"pending_count": 3.0},
+        ):
+            with self.subTest(mempool=broken):
+                self.assert_mempool_unavailable(self.mempool_checks(broken))
+
+    def test_mempool_section_missing_or_not_object_is_critical(self) -> None:
+        for broken in (self.NO_MEMPOOL, None, [], 3):
+            label = "<no mempool key>" if broken is self.NO_MEMPOOL else broken
+            with self.subTest(mempool=label):
+                self.assert_mempool_unavailable(self.mempool_checks(broken))
+
+    def test_mempool_pending_unavailable_on_any_endpoint_skips_thresholds(self) -> None:
+        valid = {"pending_count": 0}
+        missing = {"pending_count": None}
+        for endpoints in ((valid, missing), (missing, valid)):
+            with self.subTest(endpoints=endpoints):
+                self.assert_mempool_unavailable(self.mempool_checks(*endpoints))
+        for high in ({"pending_count": 101}, {"pending_count": 1001}):
+            with self.subTest(high=high):
+                self.assert_mempool_unavailable(self.mempool_checks(high, {}))
+
+    def test_mempool_pending_thresholds_unchanged_for_valid_readings(self) -> None:
+        def pending(*counts: int) -> dict[str, object]:
+            return self.mempool_checks(*({"pending_count": count} for count in counts))
+
+        for counts in ((0,), (100,), (0, 100)):
+            with self.subTest(counts=counts):
+                report = pending(*counts)
+                self.assertEqual(report["status"], "ok")
+                self.assertEqual(report["warnings"], [])
+                self.assertEqual(report["criticals"], [])
+        for counts in ((101,), (1000,), (0, 101)):
+            with self.subTest(counts=counts):
+                report = pending(*counts)
+                self.assertEqual(report["status"], "warning")
+                self.assertEqual(report["warnings"], ["mempool_pending_warn"])
+                self.assertEqual(report["criticals"], [])
+        for counts in ((1001,), (100, 1001)):
+            with self.subTest(counts=counts):
+                report = pending(*counts)
+                self.assertEqual(report["status"], "critical")
+                self.assertEqual(report["criticals"], ["mempool_pending_critical"])
+                self.assertEqual(report["warnings"], [])
+
     def test_endpoint_monitor_reads_metrics_from_their_actual_sections(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
