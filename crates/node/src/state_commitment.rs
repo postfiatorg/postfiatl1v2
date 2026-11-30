@@ -2038,6 +2038,9 @@ fn assert_genesis_commitment_inventory_complete(genesis: &Genesis) {
         // Committed through the genesis hash; the live records are ledger state.
         external_lanes: _,
         external_lane_export_root_activation_height: _,
+        // Committed through the genesis hash; it changes only which signed
+        // governance actions are accepted, not any state encoding.
+        governance_bft_quorum_v1_activation_height: _,
     } = genesis;
 }
 

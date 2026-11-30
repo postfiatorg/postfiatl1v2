@@ -14,7 +14,7 @@ use postfiat_types::{
     ConsensusV2TimeoutCertificate, ConsensusV2TimeoutVote, CONSENSUS_V2_SAFETY_STATE_SCHEMA,
 };
 
-use crate::{atomic_write, genesis_hash, load_validator_pubkeys, NodeStore};
+use crate::{active_validator_pubkeys_for, atomic_write, genesis_hash, NodeStore};
 
 #[doc(hidden)]
 pub const CONSENSUS_V2_SAFETY_DIR: &str = "consensus-v2-safety";
@@ -55,7 +55,11 @@ pub fn live_consensus_v2_context(
                 .count() as u64,
         )
         .ok_or_else(|| invalid_data("consensus v2 committee epoch overflow"))?;
-    let validators = load_validator_pubkeys(data_dir)?
+    // The governed active set with its registered keys, as block replay
+    // derives it (`block_replay_wallet.rs`), not the genesis names: a removed,
+    // suspended, admitted or rotated validator is reflected from the height
+    // its registry update activates.
+    let validators = active_validator_pubkeys_for(data_dir, &governance)?
         .into_iter()
         .map(|(validator_id, public_key_hex)| ConsensusV2Validator {
             validator_id,

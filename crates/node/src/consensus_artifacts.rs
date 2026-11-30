@@ -3357,6 +3357,33 @@ pub(super) fn verify_signed_governance_batch(
         .iter()
         .filter(|update| update.activation_height < proposal_slot)
         .count() as u64;
+    let bft_quorum_v1 =
+        postfiat_types::governance_bft_quorum_v1_active(genesis, governance, proposal_slot);
+    let bft_required = bft_quorum_threshold(validators.len()).map_err(invalid_data)?;
+    // With the governance BFT quorum v1 every signed action needs a declared
+    // quorum of at least the BFT quorum of the active validators. The
+    // authorization-set check below then requires that many distinct valid
+    // signatures from them, one per supporter.
+    let require_bft = |label: &str, declared: usize, signed: usize| -> io::Result<()> {
+        if bft_quorum_v1 && (declared < bft_required || signed < bft_required) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "governance_bft_quorum_v1: {label} needs a declared quorum and signatures \
+                     from at least {bft_required} of the {} active validators (declared \
+                     {declared}, {signed} signed)",
+                    validators.len()
+                ),
+            ));
+        }
+        Ok(())
+    };
+    if bft_quorum_v1 && !batch.governance_agent_dry_runs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "governance_bft_quorum_v1: unsigned governance agent dry-run records are refused",
+        ));
+    }
     for amendment in &batch.amendments {
         if postfiat_types::solana_exit::is_decision(
             &amendment.kind,
@@ -3410,6 +3437,11 @@ pub(super) fn verify_signed_governance_batch(
                 "governance amendment validator set does not match the old active registry",
             ));
         }
+        require_bft(
+            "governance amendment",
+            amendment.quorum,
+            amendment.signed_authorizations.len(),
+        )?;
         verify_signed_governance_authorization_set(
             "governance amendment",
             &amendment.validators,
@@ -3436,6 +3468,11 @@ pub(super) fn verify_signed_governance_batch(
                 "validator registry update does not bind the old active registry",
             ));
         }
+        require_bft(
+            "validator registry update",
+            update.quorum,
+            update.signed_authorizations.len(),
+        )?;
         verify_signed_governance_authorization_set(
             "validator registry update",
             &update.validators,
@@ -3460,6 +3497,11 @@ pub(super) fn verify_signed_governance_batch(
                 "FastSwap governance bootstrap validator set does not match the old active registry",
             ));
         }
+        require_bft(
+            "FastSwap governance bootstrap",
+            amendment.quorum,
+            amendment.signed_authorizations.len(),
+        )?;
         verify_signed_governance_authorization_set(
             "FastSwap governance bootstrap",
             &amendment.validators,
@@ -3484,6 +3526,11 @@ pub(super) fn verify_signed_governance_batch(
                 "FastPay recovery bootstrap validator set does not match the active registry",
             ));
         }
+        require_bft(
+            "FastPay recovery governance bootstrap",
+            amendment.quorum,
+            amendment.signed_authorizations.len(),
+        )?;
         verify_signed_governance_authorization_set(
             "FastPay recovery governance bootstrap",
             &amendment.validators,
@@ -3527,6 +3574,11 @@ pub(super) fn verify_signed_governance_batch(
             crate::solana_exit_governance::require_unanimity(amendment, &validators)
                 .map_err(|message| io::Error::new(io::ErrorKind::PermissionDenied, message))?;
         }
+        require_bft(
+            "vault bridge route profile activation",
+            amendment.quorum,
+            amendment.signed_authorizations.len(),
+        )?;
         verify_signed_governance_authorization_set(
             "vault bridge route profile activation",
             &amendment.validators,
@@ -4672,7 +4724,7 @@ pub fn owned_apply_report(options: NodeOptions, cert_json: &str) -> io::Result<O
                 format!("owned-transfer cert parse failed: {error}"),
             )
         })?;
-    let validator_pks = load_validator_pubkeys(&options.data_dir)?;
+    let validator_pks = load_active_validator_pubkeys(&options.data_dir)?;
     let n = validator_pks.len();
     let quorum = bft_quorum_threshold(n).map_err(|error| {
         io::Error::new(
@@ -4743,7 +4795,7 @@ pub fn owned_unwrap_apply_report(
                 format!("owned-unwrap cert parse failed: {error}"),
             )
         })?;
-    let validator_pks = load_validator_pubkeys(&options.data_dir)?;
+    let validator_pks = load_active_validator_pubkeys(&options.data_dir)?;
     let n = validator_pks.len();
     let quorum = bft_quorum_threshold(n).map_err(|error| {
         io::Error::new(
@@ -4986,9 +5038,18 @@ pub(super) fn reserve_owned_input_locks(
 
     let locks_map = load_owned_input_locks(data_dir)?;
 
+    // A lock is on the object version, whatever committee or registry root it
+    // was taken under. Keys stay `{id}:{version}:{registry_id}` on disk, so
+    // existing lock files need no migration; the check matches every key with
+    // the `{id}:{version}:` prefix. Without this, an honest signer could vote
+    // for order A under one FastPay committee epoch and a conflicting order B
+    // on the same input version under the next epoch's new root.
     for input in inputs {
-        let key = format!("{}:{}:{}", input.id, input.version, registry_id);
-        if let Some(existing) = locks_map.get(&key) {
+        let prefix = format!("{}:{}:", input.id, input.version);
+        for (key, existing) in &locks_map {
+            if !owned_lock_key_matches(key, &prefix) {
+                continue;
+            }
             let existing_hash = existing.as_str().ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -5028,6 +5089,14 @@ pub(super) fn reserve_owned_input_locks(
     encoded.push(b'\n');
     append_owned_lock_wal(data_dir, &encoded)?;
     Ok(())
+}
+
+/// `key` is `{id}:{version}:{registry_id}` with this `{id}:{version}:` prefix.
+/// Object ids and versions contain no `:`, so the prefix cannot match a
+/// different object or version.
+fn owned_lock_key_matches(key: &str, prefix: &str) -> bool {
+    key.strip_prefix(prefix)
+        .is_some_and(|registry_id| !registry_id.is_empty() && !registry_id.contains(':'))
 }
 
 /// Load the legacy snapshot plus the append-only lock WAL. The WAL is the
@@ -5191,6 +5260,33 @@ pub(super) fn load_validator_pubkeys(
         .into_iter()
         .map(|record| (record.node_id, record.public_key_hex))
         .collect())
+}
+
+/// `(validator_id, public_key_hex)` of each validator in the governed active
+/// set, from the node's current registry. This follows removals,
+/// suspensions, admissions and key rotations; `load_validator_pubkeys` reads
+/// only the genesis names.
+pub(super) fn load_active_validator_pubkeys(
+    data_dir: &std::path::Path,
+) -> io::Result<Vec<(String, String)>> {
+    let governance = NodeStore::new(data_dir).read_governance()?;
+    active_validator_pubkeys_for(data_dir, &governance)
+}
+
+pub(super) fn active_validator_pubkeys_for(
+    data_dir: &std::path::Path,
+    governance: &GovernanceState,
+) -> io::Result<Vec<(String, String)>> {
+    let validators = active_validator_ids(governance)?;
+    let registry = read_validator_registry_file(&data_dir.join("validator_registry.json"))?;
+    validate_validator_registry_for_validators(&registry, &validators)?;
+    Ok(
+        validator_registry_subset_for_validators(&registry, &validators)?
+            .validators
+            .into_iter()
+            .map(|record| (record.node_id, record.public_key_hex))
+            .collect(),
+    )
 }
 
 /// Content-based fingerprint of the active validator registry. Changes across a

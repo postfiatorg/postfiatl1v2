@@ -1385,9 +1385,9 @@ fn validate_history_checkpoint_state(
         &checkpoint.governance,
         "history checkpoint",
     )?;
-    validate_validator_registry_for_count(
+    validate_validator_registry_for_validators(
         &checkpoint.validator_registry,
-        checkpoint.governance.active_validator_count,
+        &active_validator_ids(&checkpoint.governance)?,
     )
 }
 

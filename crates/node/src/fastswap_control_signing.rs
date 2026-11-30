@@ -256,7 +256,7 @@ fn registry_committee(
 ) -> io::Result<FastSwapCommitteeV1> {
     let governance = NodeStore::new(data_dir).read_governance()?;
     let active_ids = active_validator_ids(&governance)?;
-    let mut validators = load_validator_pubkeys(data_dir)?
+    let mut validators = active_validator_pubkeys_for(data_dir, &governance)?
         .into_iter()
         .filter(|(id, _)| active_ids.contains(id))
         .map(|(validator_id, public_key_hex)| {

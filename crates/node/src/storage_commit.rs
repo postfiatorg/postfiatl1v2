@@ -510,6 +510,22 @@ pub(super) fn validate_validator_registry_for_count(
     Ok(())
 }
 
+/// The registry is well formed and holds a record for every validator in
+/// `validators` (the governed active set). Unlike
+/// `validate_validator_registry_for_count`, it does not assume the active
+/// validators are the genesis names `validator-0..n-1`, so it holds after a
+/// validator is removed, suspended or admitted.
+pub(super) fn validate_validator_registry_for_validators(
+    registry: &ValidatorRegistry,
+    validators: &[String],
+) -> io::Result<()> {
+    validate_validator_registry(registry)?;
+    for node_id in validators {
+        validator_registry_record(registry, node_id)?;
+    }
+    Ok(())
+}
+
 pub(super) fn validator_registry_record<'a>(
     registry: &'a ValidatorRegistry,
     node_id: &str,

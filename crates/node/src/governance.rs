@@ -2779,6 +2779,7 @@ fn apply_governance_batch_internal(
     )?;
     if crate::solana_exit_governance::needs_signatures(&genesis, &batch, block_height)
         || (historical_replay.is_none() && !allow_unsigned_test_fixture)
+        || postfiat_types::governance_bft_quorum_v1_active(&genesis, &governance, block_height)
         || batch
             .amendments
             .iter()

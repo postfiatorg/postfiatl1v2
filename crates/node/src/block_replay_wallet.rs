@@ -91,7 +91,7 @@ pub(super) fn verify_blocks_from_store(
     let live_validator_registry = if policy == RegistryReplayPolicy::Historical {
         let registry =
             read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
-        validate_validator_registry_for_count(&registry, governance.active_validator_count)?;
+        validate_validator_registry_for_validators(&registry, &active_validator_ids(&governance)?)?;
         Some(registry)
     } else {
         None
@@ -1356,6 +1356,7 @@ pub(super) fn update_governance_for_certificate_replay(
         .amendments
         .iter()
         .any(|a| consensus_artifacts::requires_pq_registry(a, governance, block.header.height))
+        || postfiat_types::governance_bft_quorum_v1_active(genesis, governance, block.header.height)
     {
         verify_live_signed_governance_batch(
             genesis,
@@ -3368,6 +3369,11 @@ pub(super) fn replay_archived_payload(
                         block.header.height,
                     )
                 })
+                || postfiat_types::governance_bft_quorum_v1_active(
+                    genesis,
+                    state.governance,
+                    block.header.height,
+                )
             {
                 crate::consensus_artifacts::verify_signed_governance_batch(
                     genesis,

@@ -1634,7 +1634,7 @@ pub fn verify_finalized_checkpoint(
     let validator_ids = active_validator_ids(&governance)?;
     let validator_registry =
         read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
-    validate_validator_registry_for_count(&validator_registry, governance.active_validator_count)?;
+    validate_validator_registry_for_validators(&validator_registry, &validator_ids)?;
     verify_block_certificate_evidence(&genesis, checkpoint, &validator_registry, &validator_ids)?;
     let validators = validator_ids
         .iter()

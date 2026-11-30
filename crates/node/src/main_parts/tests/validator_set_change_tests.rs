@@ -1,0 +1,640 @@
+#[cfg(test)]
+mod validator_set_change_tests {
+    //! Validator set changes on a running local network with consensus v2
+    //! from block 2 (block 1 is a legacy certified round, as in the consensus
+    //! v2 transport fleet) and the real transport: remove a validator, admit a new
+    //! one, suspend and restore one, rotate a key. Each change is a signed
+    //! governance block; rounds continue across the boundary, and every active
+    //! node derives the same consensus v2 validator set at every height.
+
+    use super::*;
+    use postfiat_node::{
+        active_validator_ids_for_node, assemble_signed_validator_registry_update,
+        create_validator_registry_update, live_consensus_v2_context,
+        sign_validator_registry_update_authorization, validator_registry_root_report,
+        ValidatorRegistryAuthorizationSignOptions, ValidatorRegistryRootOptions,
+        ValidatorRegistryUpdateAssembleOptions, ValidatorRegistryUpdateOptions,
+    };
+    use postfiat_types::ValidatorRegistryEntry;
+    use std::io;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const CHAIN_ID: &str = "postfiat-validator-set-change-test";
+
+    struct Net {
+        root: PathBuf,
+        /// validator-0 to validator-6; validator-6 starts outside the set.
+        dirs: Vec<PathBuf>,
+        topology_file: PathBuf,
+        /// The topology with validator-6's address, written at admission.
+        full_topology: postfiat_network::NetworkTopology,
+        listeners: Vec<TcpListener>,
+        /// Current private key of each validator, by index.
+        keys: Vec<ValidatorKeyRecord>,
+    }
+
+    impl Drop for Net {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn reserve_ports(count: usize) -> (u16, Vec<TcpListener>) {
+        let seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .subsec_nanos() as u16;
+        for offset in 0..512u16 {
+            let base = 30_000u16 + ((seed.wrapping_add(offset * 11)) % 20_000);
+            let listeners = (0..count)
+                .map(|index| TcpListener::bind(("127.0.0.1", base + index as u16 * 2)))
+                .collect::<io::Result<Vec<_>>>();
+            if let Ok(listeners) = listeners {
+                return (base, listeners);
+            }
+        }
+        panic!("could not reserve {count} transport ports");
+    }
+
+    fn write_private_json<T: serde::Serialize>(path: &Path, value: &T) {
+        std::fs::write(path, serde_json::to_vec_pretty(value).expect("json")).expect("write");
+        #[cfg(unix)]
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).expect("mode");
+    }
+
+    fn net() -> Net {
+        let root = std::env::temp_dir().join(format!(
+            "postfiat-validator-set-change-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let dirs = (0..7)
+            .map(|index| root.join(format!("validator-{index}")))
+            .collect::<Vec<_>>();
+        for (index, dir) in dirs.iter().enumerate().take(6) {
+            init_consensus_v2(InitConsensusV2Options {
+                data_dir: dir.clone(),
+                chain_id: CHAIN_ID.to_string(),
+                node_id: format!("validator-{index}"),
+                validator_count: 6,
+                activation_height: 2,
+                storage_activation_height: None,
+            })
+            .expect("init validator");
+        }
+        let all: ValidatorKeyFile = serde_json::from_slice(
+            &std::fs::read(dirs[0].join(VALIDATOR_KEYS_FILE)).expect("keys"),
+        )
+        .expect("keys json");
+        let registry = std::fs::read(dirs[0].join(VALIDATOR_REGISTRY_FILE)).expect("registry");
+        let mut keys = all.validators.clone();
+        // validator-6: a key of its own, not yet registered.
+        let seventh = postfiat_crypto_provider::ml_dsa_65_keygen_from_seed(&[77; 32]);
+        let mut record = keys[0].clone();
+        record.node_id = "validator-6".to_string();
+        record.public_key_hex = bytes_to_hex(&seventh.public_key);
+        record.private_key_hex = bytes_to_hex(&seventh.private_key);
+        keys.push(record);
+        // One common initial state, as the consensus v2 transport fleet
+        // builds it: validator-0's genesis state exported and imported by the
+        // other five.
+        let snapshot = root.join("bootstrap-snapshot");
+        export_snapshot(SnapshotExportOptions {
+            data_dir: dirs[0].clone(),
+            snapshot_dir: snapshot.clone(),
+        })
+        .expect("export common state");
+        for (index, dir) in dirs.iter().enumerate().take(6).skip(1) {
+            std::fs::remove_dir_all(dir).expect("clear replica");
+            import_snapshot(SnapshotImportOptions {
+                data_dir: dir.clone(),
+                snapshot_dir: snapshot.clone(),
+                node_id: Some(format!("validator-{index}")),
+            })
+            .expect("import common state");
+        }
+        for (index, dir) in dirs.iter().enumerate().take(6) {
+            std::fs::write(dir.join(VALIDATOR_REGISTRY_FILE), &registry).expect("registry");
+            write_private_json(
+                &dir.join(VALIDATOR_KEYS_FILE),
+                &ValidatorKeyFile {
+                    validators: vec![keys[index].clone()],
+                },
+            );
+        }
+        let topology_file = root.join("topology.json");
+        let (base_port, listeners) = reserve_ports(7);
+        let _ = prewarm_shielded_verifier_cache("validator set change test");
+        let mut topology = write_consensus_v2_topology(TopologyConsensusV2Options {
+            chain_id: CHAIN_ID.to_string(),
+            validators: 6,
+            base_port,
+            rpc_base_port: Some(base_port.saturating_add(100)),
+            hosts: Some(vec!["127.0.0.1".to_string(); 6]),
+            output_file: topology_file.clone(),
+            activation_height: 2,
+            storage_activation_height: None,
+        })
+        .expect("topology");
+        // The seventh peer's address, added to the topology when admitted.
+        let mut peer = topology.peers[5].clone();
+        peer.node_id = "validator-6".to_string();
+        peer.p2p_port = base_port + 12;
+        peer.rpc_port = base_port + 112;
+        peer.p2p_address = format!("127.0.0.1:{}", base_port + 12);
+        topology.peers.push(peer);
+        let full_topology = topology;
+        Net {
+            root,
+            dirs,
+            topology_file,
+            full_topology,
+            listeners,
+            keys,
+        }
+    }
+
+    impl Net {
+        fn active(&self) -> Vec<String> {
+            active_validator_ids_for_node(NodeOptions {
+                data_dir: self.dirs[0].clone(),
+            })
+            .expect("active set")
+        }
+
+        fn index(id: &str) -> usize {
+            id.trim_start_matches("validator-").parse().expect("index")
+        }
+
+        fn height(&self) -> u64 {
+            status(NodeOptions {
+                data_dir: self.dirs[0].clone(),
+            })
+            .expect("status")
+            .block_height
+        }
+
+        fn key_file(&self, index: usize) -> PathBuf {
+            let path = self.root.join(format!("validator-{index}.key.json"));
+            write_private_json(
+                &path,
+                &ValidatorKeyFile {
+                    validators: vec![self.keys[index].clone()],
+                },
+            );
+            path
+        }
+
+        /// One certified round among the active validators, proposed by the
+        /// leader for the next height. Returns the proposer.
+        fn round(&self, kind: &str, batch_file: PathBuf) -> String {
+            let active = self.active();
+            let height = self.height() + 1;
+            let proposer =
+                postfiat_ordering_fast::leader_for_view(&active, height, 0).expect("leader");
+            let label = format!("h{height}");
+            let mut handles = Vec::new();
+            for id in &active {
+                if id == &proposer {
+                    continue;
+                }
+                let index = Self::index(id);
+                let data_dir = self.dirs[index].clone();
+                let topology_file = self.topology_file.clone();
+                let vote_dir = data_dir.join(format!("{label}-votes"));
+                let key_file = data_dir.join(VALIDATOR_KEYS_FILE);
+                let listener = self.listeners[index].try_clone().expect("listener");
+                handles.push(std::thread::spawn(move || {
+                    let shutdown = std::sync::atomic::AtomicBool::new(false);
+                    crate::transport_runtime::transport_validator_serve_inner(
+                        data_dir,
+                        topology_file,
+                        key_file,
+                        vote_dir,
+                        Some("127.0.0.1".to_string()),
+                        2,
+                        30_000,
+                        None,
+                        true,
+                        None,
+                        Some(listener),
+                        &shutdown,
+                    )
+                }));
+            }
+            let data_dir = self.dirs[Self::index(&proposer)].clone();
+            let topology = read_topology_file(&self.topology_file).expect("topology");
+            let local_status = status(NodeOptions {
+                data_dir: data_dir.clone(),
+            })
+            .expect("local status");
+            let (authenticated, required) =
+                crate::transport_runtime::transport_authenticated_peer_health(
+                    &data_dir,
+                    &topology,
+                    &local_status,
+                    60_000,
+                )
+                .unwrap_or_else(|error| panic!("peer health at {height}: {error}"));
+            assert_eq!(authenticated, active.len() - 1);
+            assert_eq!(required, active.len() - 1);
+            transport_peer_certified_batch_round(TransportPeerCertifiedBatchRoundOptions {
+                data_dir: data_dir.clone(),
+                topology_file: self.topology_file.clone(),
+                batch_kind: Some(kind.to_string()),
+                batch_file,
+                key_file: data_dir.join(VALIDATOR_KEYS_FILE),
+                proposal_key_file: Some(data_dir.join(VALIDATOR_KEYS_FILE)),
+                require_local_proposer: true,
+                require_signed_proposal: true,
+                allow_peer_failures: false,
+                quorum_early_full_propagation: false,
+                artifact_dir: self.root.join(format!("{label}-artifacts")),
+                block_height: Some(height),
+                view: Some(0),
+                timeout_certificate_file: None,
+                timeout_ms: 15_000,
+                send_retries: 2,
+                retry_backoff_ms: 50,
+                vote_phase_deadline_ms: PEER_VOTE_PHASE_DEADLINE_MS,
+                local_apply_before_certified_send: false,
+                defer_certified_sends: false,
+                commit_processed_dir: None,
+                required_parent: None,
+            })
+            .unwrap_or_else(|error| panic!("round at {height} by {proposer}: {error}"));
+            crate::transport_runtime::clear_transport_vote_stream_pool_for_test(
+                &self.topology_file,
+            )
+            .expect("close vote sessions");
+            for handle in handles {
+                let report = handle.join().expect("thread").expect("validator service");
+                assert!(report.rejected.is_empty(), "{:?}", report.rejected);
+            }
+            self.assert_agreement(height);
+            proposer
+        }
+
+        /// Every active node is at `height` with one tip and state root, and
+        /// derives the same consensus v2 domain and validator set.
+        fn assert_agreement(&self, height: u64) {
+            let active = self.active();
+            let mut seen = None;
+            for id in &active {
+                let dir = &self.dirs[Self::index(id)];
+                let report = status(NodeOptions {
+                    data_dir: dir.clone(),
+                })
+                .expect("status");
+                assert_eq!(report.block_height, height, "{id} height");
+                let (domain, validators) = live_consensus_v2_context(dir).expect("context");
+                let view = (
+                    report.block_tip_hash,
+                    report.state_root,
+                    serde_json::to_string(&domain).unwrap(),
+                    validators.validator_ids(),
+                    validators.quorum,
+                );
+                match &seen {
+                    None => seen = Some(view),
+                    Some(first) => assert_eq!(first, &view, "{id} disagrees at {height}"),
+                }
+            }
+            let (_, _, _, ids, quorum) = seen.unwrap();
+            assert_eq!(ids, active, "consensus v2 set is the governed active set");
+            assert_eq!(
+                quorum,
+                postfiat_ordering_fast::bft_quorum_threshold(active.len()).unwrap()
+            );
+        }
+
+        fn transfer_round(&self) -> String {
+            let height = self.height() + 1;
+            let proposer =
+                postfiat_ordering_fast::leader_for_view(&self.active(), height, 0).expect("leader");
+            let batch = self.root.join(format!("h{height}-transfer.batch.json"));
+            create_transfer_batch(BatchTransferOptions {
+                data_dir: self.dirs[Self::index(&proposer)].clone(),
+                key_file: Some(self.dirs[0].join("faucet_key.json")),
+                to: format!("pf{}", "a".repeat(40)),
+                amount: 1,
+                batch_file: batch.clone(),
+            })
+            .expect("transfer batch");
+            self.round("transparent", batch)
+        }
+
+        /// A signed registry update applied by a round: `op` on `subject`,
+        /// with the record before and after. Signed by every active validator.
+        fn registry_round(
+            &self,
+            op: &str,
+            subject: &str,
+            previous: Option<ValidatorRegistryEntry>,
+            new: Option<ValidatorRegistryEntry>,
+            new_validators: Vec<String>,
+        ) -> String {
+            let active = self.active();
+            let height = self.height() + 1;
+            let registry_path = self.dirs[0].join(VALIDATOR_REGISTRY_FILE);
+            let registry: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&registry_path).unwrap()).unwrap();
+            let mut after = registry.clone();
+            let records = after["validators"].as_array_mut().unwrap();
+            match op {
+                "remove" | "suspend" => records.retain(|r| r["node_id"] != subject),
+                "admit" | "reactivate" => {
+                    let entry = new.clone().unwrap();
+                    records.push(serde_json::json!({
+                        "node_id": entry.node_id,
+                        "algorithm_id": entry.algorithm_id,
+                        "public_key_hex": entry.public_key_hex,
+                    }))
+                }
+                "rotate_key" => {
+                    let record = records
+                        .iter_mut()
+                        .find(|r| r["node_id"] == subject)
+                        .unwrap();
+                    record["public_key_hex"] =
+                        serde_json::json!(new.clone().unwrap().public_key_hex);
+                }
+                _ => unreachable!(),
+            }
+            let after_file = self.root.join(format!("h{height}-registry-after.json"));
+            std::fs::write(&after_file, serde_json::to_vec(&after).unwrap()).unwrap();
+            let root_of = |file: Option<PathBuf>, validators: &[String]| {
+                validator_registry_root_report(ValidatorRegistryRootOptions {
+                    data_dir: self.dirs[0].clone(),
+                    registry_file: file,
+                    validators: validators.to_vec(),
+                })
+                .expect("registry root")
+                .registry_root
+            };
+            let previous_root = root_of(None, &active);
+            let new_root = root_of(Some(after_file), &new_validators);
+            let tag = format!("h{height}-{op}-{subject}");
+            let write_entry = |name: &str, entry: &Option<ValidatorRegistryEntry>| {
+                entry.as_ref().map(|entry| {
+                    let path = self.root.join(format!("{tag}-{name}.json"));
+                    std::fs::write(&path, serde_json::to_vec(entry).unwrap()).unwrap();
+                    path
+                })
+            };
+            let update_file = self.root.join(format!("{tag}.update.json"));
+            create_validator_registry_update(ValidatorRegistryUpdateOptions {
+                data_dir: self.dirs[0].clone(),
+                validators: active.clone(),
+                support: active.clone(),
+                activation_height: height,
+                previous_registry_root: previous_root,
+                new_registry_root: new_root,
+                previous_validators: active.clone(),
+                new_validators,
+                operation: op.to_string(),
+                subject_node_id: subject.to_string(),
+                previous_record_file: write_entry("previous", &previous),
+                new_record_file: write_entry("new", &new),
+                update_file: update_file.clone(),
+            })
+            .expect("registry update");
+            let authorizations = active
+                .iter()
+                .map(|id| {
+                    let file = self.root.join(format!("{tag}-{id}.auth.json"));
+                    sign_validator_registry_update_authorization(
+                        ValidatorRegistryAuthorizationSignOptions {
+                            data_dir: self.dirs[0].clone(),
+                            update_file: update_file.clone(),
+                            validator: id.clone(),
+                            validator_key_file: self.key_file(Self::index(id)),
+                            proposal_slot: height,
+                            expires_at_height: height + 6,
+                            authorization_file: file.clone(),
+                        },
+                    )
+                    .expect("sign registry update");
+                    file
+                })
+                .collect();
+            let signed = self.root.join(format!("{tag}.signed.json"));
+            assemble_signed_validator_registry_update(ValidatorRegistryUpdateAssembleOptions {
+                data_dir: self.dirs[0].clone(),
+                update_file,
+                authorization_files: authorizations,
+                proposal_slot: height,
+                output_file: signed.clone(),
+            })
+            .expect("assemble registry update");
+            let batch = self.root.join(format!("{tag}.batch.json"));
+            create_governance_batch(GovernanceBatchOptions {
+                data_dir: self.dirs[0].clone(),
+                amendment_file: None,
+                registry_update_file: Some(signed),
+                batch_file: batch.clone(),
+            })
+            .expect("governance batch");
+            self.round("governance", batch)
+        }
+
+        fn entry(&self, index: usize, active: bool) -> ValidatorRegistryEntry {
+            let key = &self.keys[index];
+            ValidatorRegistryEntry {
+                node_id: key.node_id.clone(),
+                algorithm_id: key.algorithm_id.clone(),
+                public_key_hex: key.public_key_hex.clone(),
+                active,
+            }
+        }
+
+        /// Brings `index` to validator-0's state (a node that was outside the
+        /// set has no blocks to vote on), with its own key.
+        fn sync_from_primary(&self, index: usize) {
+            let snapshot = self.root.join(format!("sync-{index}-{}", self.height()));
+            export_snapshot(SnapshotExportOptions {
+                data_dir: self.dirs[0].clone(),
+                snapshot_dir: snapshot.clone(),
+            })
+            .expect("export");
+            let _ = std::fs::remove_dir_all(&self.dirs[index]);
+            import_snapshot(SnapshotImportOptions {
+                data_dir: self.dirs[index].clone(),
+                snapshot_dir: snapshot,
+                node_id: Some(format!("validator-{index}")),
+            })
+            .expect("import");
+            std::fs::copy(
+                self.dirs[0].join(VALIDATOR_REGISTRY_FILE),
+                self.dirs[index].join(VALIDATOR_REGISTRY_FILE),
+            )
+            .expect("registry");
+            write_private_json(
+                &self.dirs[index].join(VALIDATOR_KEYS_FILE),
+                &ValidatorKeyFile {
+                    validators: vec![self.keys[index].clone()],
+                },
+            );
+        }
+    }
+
+    fn ids(list: &[usize]) -> Vec<String> {
+        let mut ids: Vec<String> = list.iter().map(|i| format!("validator-{i}")).collect();
+        ids.sort();
+        ids
+    }
+
+    #[test]
+    fn validator_set_changes_on_a_running_consensus_v2_network() {
+        let started = std::time::Instant::now();
+        let mut net = net();
+        net.transfer_round();
+        net.transfer_round();
+        assert_eq!(net.active(), ids(&[0, 1, 2, 3, 4, 5]));
+
+        // Remove validator-5: from the next block five validators, quorum 4.
+        let previous = net.entry(5, true);
+        let removed = ValidatorRegistryEntry {
+            active: false,
+            ..previous.clone()
+        };
+        net.registry_round(
+            "remove",
+            "validator-5",
+            Some(previous),
+            Some(removed),
+            ids(&[0, 1, 2, 3, 4]),
+        );
+        let at = net.height();
+        let mut proposers = Vec::new();
+        for _ in 0..5 {
+            proposers.push(net.transfer_round());
+        }
+        assert_eq!(net.active(), ids(&[0, 1, 2, 3, 4]));
+        assert!(!proposers.contains(&"validator-5".to_string()));
+        eprintln!(
+            "set-change | removed validator-5 at {at}; next 5 blocks by {proposers:?}, quorum 4"
+        );
+
+        // Admit validator-6: it gets the chain state, then votes and proposes.
+        let admitted = net.entry(6, true);
+        // Its address goes into every node's topology before the admission
+        // block, as an operator would distribute the new peer list.
+        std::fs::write(
+            &net.topology_file,
+            serde_json::to_vec_pretty(&net.full_topology).unwrap(),
+        )
+        .unwrap();
+        net.registry_round(
+            "admit",
+            "validator-6",
+            None,
+            Some(admitted),
+            ids(&[0, 1, 2, 3, 4, 6]),
+        );
+        let at = net.height();
+        net.sync_from_primary(6);
+        let mut proposers = Vec::new();
+        for _ in 0..6 {
+            proposers.push(net.transfer_round());
+        }
+        assert_eq!(net.active(), ids(&[0, 1, 2, 3, 4, 6]));
+        assert!(
+            proposers.contains(&"validator-6".to_string()),
+            "{proposers:?}"
+        );
+        eprintln!(
+            "set-change | admitted validator-6 at {at}; next 6 blocks by {proposers:?}, quorum 5"
+        );
+
+        // Suspend validator-2, then restore it.
+        let previous = net.entry(2, true);
+        let suspended = ValidatorRegistryEntry {
+            active: false,
+            ..previous.clone()
+        };
+        net.registry_round(
+            "suspend",
+            "validator-2",
+            Some(previous),
+            Some(suspended.clone()),
+            ids(&[0, 1, 3, 4, 6]),
+        );
+        let suspended_at = net.height();
+        net.transfer_round();
+        net.transfer_round();
+        assert_eq!(net.active(), ids(&[0, 1, 3, 4, 6]));
+        let restored = net.entry(2, true);
+        net.registry_round(
+            "reactivate",
+            "validator-2",
+            Some(suspended),
+            Some(restored),
+            ids(&[0, 1, 2, 3, 4, 6]),
+        );
+        let restored_at = net.height();
+        net.sync_from_primary(2);
+        for _ in 0..6 {
+            net.transfer_round();
+        }
+        assert_eq!(net.active(), ids(&[0, 1, 2, 3, 4, 6]));
+        eprintln!("set-change | suspended validator-2 at {suspended_at}, restored at {restored_at}; chain continued");
+
+        // Rotate validator-1's key; it votes with the new key afterwards.
+        let previous = net.entry(1, true);
+        let replacement = postfiat_crypto_provider::ml_dsa_65_keygen_from_seed(&[111; 32]);
+        let mut rotated = previous.clone();
+        rotated.public_key_hex = bytes_to_hex(&replacement.public_key);
+        net.registry_round(
+            "rotate_key",
+            "validator-1",
+            Some(previous),
+            Some(rotated.clone()),
+            ids(&[0, 1, 2, 3, 4, 6]),
+        );
+        let rotated_at = net.height();
+        net.keys[1].public_key_hex = bytes_to_hex(&replacement.public_key);
+        net.keys[1].private_key_hex = bytes_to_hex(&replacement.private_key);
+        write_private_json(
+            &net.dirs[1].join(VALIDATOR_KEYS_FILE),
+            &ValidatorKeyFile {
+                validators: vec![net.keys[1].clone()],
+            },
+        );
+        let mut proposers = Vec::new();
+        for _ in 0..6 {
+            proposers.push(net.transfer_round());
+        }
+        let (_, validators) = live_consensus_v2_context(&net.dirs[0]).unwrap();
+        let key = validators
+            .validators
+            .iter()
+            .find(|v| v.validator_id == "validator-1")
+            .unwrap()
+            .public_key_hex
+            .clone();
+        assert_eq!(key, rotated.public_key_hex);
+        assert!(
+            proposers.contains(&"validator-1".to_string()),
+            "{proposers:?}"
+        );
+        eprintln!("set-change | rotated validator-1's key at {rotated_at}; it proposed again under the new key");
+
+        // Every block replays from genesis.
+        let verified = verify_blocks(NodeOptions {
+            data_dir: net.dirs[0].clone(),
+        })
+        .expect("verify blocks");
+        assert!(verified.verified);
+        eprintln!(
+            "set-change | {} blocks, verify-blocks ok, {} ms",
+            verified.block_count,
+            started.elapsed().as_millis()
+        );
+    }
+}
