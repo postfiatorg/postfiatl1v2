@@ -133,15 +133,16 @@ What it does not protect against. An attacker who controls the node (the
 
 Limits of the record:
 
-- **It is never pruned.** About 400 bytes per FastPay payment input, kept on
-  disk and in memory (measured: see the PR). Pruning needs the signer to know
+- **It is never pruned.** A one-input FastPay vote adds 652 bytes on disk
+  (measured over 300 votes), and the same entries in memory; its
+  acknowledgement and fence status add a little more (not measured). Pruning needs the signer to know
   which input versions are final on the chain, and only the node can tell it
   that; a node that lies could then get a second vote for an input. So the
   record grows with use until the key is rotated.
 - **One sync per new order.** The signer writes and syncs its record before
   every new FastPay or FastSwap entry, one request at a time, so one
-  validator signs at most about one new order per disk sync (a few hundred
-  per second on this machine). Grouping several requests into one sync
+  validator signs at most about one new order per disk sync (about 1.3 ms
+  here, so roughly 800 new orders a second). Grouping several requests into one sync
   would lift that; it is not built.
 
 What does not go through the signer (operator commands that take
