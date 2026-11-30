@@ -262,6 +262,8 @@ def check_row(row: dict[str, Any], window_start: dt.date, window_end: dt.date) -
         label = f"{vid} {day['date']}"
         if day["signed_blocks"] > day["committed_blocks"]:
             raise ValueError(f"{label}: signed_blocks exceeds committed_blocks")
+        if day.get("on_time_blocks", 0) > day["signed_blocks"]:
+            raise ValueError(f"{label}: on_time_blocks exceeds signed_blocks")
         if (day["from_height"] is None) != (day["to_height"] is None):
             raise ValueError(f"{label}: from_height and to_height are set together")
         if day["from_height"] is None:
@@ -410,6 +412,12 @@ def check_attestation(
         raise ValueError("two validators share one key")
     for claim in att["validator_claims"]:
         check_row(claim, window_start.date(), window_end.date())
+        # Metric v2 (chains with the block clock) states on-time votes per day.
+        v2 = feed["window_spec"]["metric_version"] == METRIC_VERSION_V2
+        if any(("on_time_blocks" in day) != v2 for day in claim["days"]):
+            raise ValueError(
+                f"{claim['validator_id']}: on_time_blocks is on every day under metric v2 and on none under v1"
+            )
 
     # An unreadable memory entry is no reason to let the attestation count, nor
     # to let the served array name it: a plain drop, before any timing check.
@@ -476,6 +484,15 @@ def reconcile(
     return rows, no_quorum
 
 
+METRIC_VERSION_V1 = "accepted-votes-observer-brackets-v1"
+# Chains with the block clock only (decision D3): votes from the chain alone.
+METRIC_VERSION_V2 = "accepted-votes-observer-brackets-v2"
+CREDIT_SOURCES_BY_METRIC = {
+    METRIC_VERSION_V1: ["precommit_certificate", "prepare_certificate", "proposer_vote_record"],
+    METRIC_VERSION_V2: ["precommit_certificate", "prepare_certificate", "block_certificate", "late_vote_on_chain"],
+}
+
+
 def verify_feed(
     feed: dict[str, Any],
     *,
@@ -491,6 +508,9 @@ def verify_feed(
     if errors:
         path = ".".join(str(p) for p in errors[0].absolute_path) or "<root>"
         raise FeedRejected(f"schema: {path}: {errors[0].message}")
+    spec = feed["window_spec"]
+    if CREDIT_SOURCES_BY_METRIC.get(spec["metric_version"]) != spec["credit_sources"]:
+        raise FeedRejected("schema: window_spec.credit_sources do not belong to its metric_version")
     if feed["chain"] != keyset["chain"]:
         raise FeedRejected("feed is for another chain than the pinned keyset")
     if feed["quorum_policy"]["observer_keyset_id"] != keyset["keyset_id"]:

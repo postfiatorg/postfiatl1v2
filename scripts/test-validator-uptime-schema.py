@@ -71,6 +71,9 @@ FIXTURE_PATH = SCHEMA_DIR / "postfiat-validator-uptime-v1.fixture.json"
 KEYSET_SCHEMA_PATH = SCHEMA_DIR / "postfiat-observer-keyset-v1.schema.json"
 KEYSET_FIXTURE_PATH = SCHEMA_DIR / "postfiat-observer-keyset-v1.fixture.json"
 VECTORS_PATH = SCHEMA_DIR / "postfiat-validator-uptime-v1.freshness-vectors.json"
+# Metric v2 (chains with the block clock only, decision D3): its own fixture,
+# so the v1 fixture and vectors stay byte for byte what they were.
+METRIC_V2_FIXTURE_PATH = SCHEMA_DIR / "postfiat-validator-uptime-v1.metric-v2.fixture.json"
 
 def verify_signature(public_key_hex: str, message: bytes, signature_hex: str) -> bool:
     return ML_DSA_65.verify(bytes.fromhex(public_key_hex), message, bytes.fromhex(signature_hex), ctx=SIGNING_CONTEXT)
@@ -254,6 +257,52 @@ def sign_attestation(feed: dict[str, Any], att: dict[str, Any], key_label: str) 
     body = canonical_json_bytes(observer_claim_body(feed, att))
     att["claim_digest_sha256"] = hashlib.sha256(body).hexdigest()
     att["signature_hex"] = ML_DSA_65.sign(fixture_keypair(key_label)[1], body, ctx=SIGNING_CONTEXT, deterministic=True).hex()
+
+
+def build_metric_v2_fixture(feed: dict[str, Any]) -> dict[str, Any]:
+    """The v1 fixture under metric v2: every day also states its on-time votes
+    (here nine in ten of the signed ones), every observer signs again."""
+    v2 = copy.deepcopy(feed)
+    v2["window_spec"]["metric_version"] = "accepted-votes-observer-brackets-v2"
+    v2["window_spec"]["credit_sources"] = [
+        "precommit_certificate", "prepare_certificate", "block_certificate", "late_vote_on_chain",
+    ]
+    for att in v2["observer_attestations"]:
+        for claim in att["validator_claims"]:
+            for day in claim["days"]:
+                day["on_time_blocks"] = day["signed_blocks"] - day["signed_blocks"] // 10
+        sign_attestation(v2, att, att["observer_id"])
+    v2["validators"], _ = reconcile(v2["observer_attestations"])
+    return v2
+
+
+def run_metric_v2_tests(schema: Draft202012Validator, v2: dict[str, Any], keyset: dict[str, Any]) -> int:
+    now = parse_utc(v2["generated_at"]) + dt.timedelta(seconds=30)
+    check = lambda f: verify_feed(f, schema=schema, keyset=keyset, now_utc=now)  # noqa: E731
+    ok = check(v2)
+    assert len(ok["verified_observers"]) == 3 and not ok["rejected_observers"], ok
+    cases = 1
+    # A v1 credit list under the v2 name: each allowed alone, not the pair.
+    bad = copy.deepcopy(v2)
+    bad["window_spec"]["credit_sources"] = ["precommit_certificate", "prepare_certificate", "proposer_vote_record"]
+    expect_rejected("v2 with the v1 credit sources", lambda: check(bad))
+    cases += 1
+
+    def one_observer(edit: Any, reason: str) -> None:
+        bad = copy.deepcopy(v2)
+        att = bad["observer_attestations"][0]
+        edit(att["validator_claims"][0]["days"][0])
+        sign_attestation(bad, att, att["observer_id"])
+        # Served as the two good observers' rows, as a bundler would.
+        bad["validators"], _ = reconcile(bad["observer_attestations"][1:])
+        result = check(bad)
+        assert att["observer_id"] in result["rejected_observers"], result
+        assert reason in result["rejected_observers"][att["observer_id"]], result
+
+    one_observer(lambda day: day.pop("on_time_blocks"), "on_time_blocks is on every day under metric v2")
+    one_observer(lambda day: day.update(on_time_blocks=day["signed_blocks"] + 1), "on_time_blocks exceeds")
+    cases += 2
+    return cases
 
 
 def dump_fixture(obj: Any) -> str:
@@ -1118,8 +1167,9 @@ def main() -> int:
         FIXTURE_PATH.write_text(dump_fixture(feed), encoding="utf-8")
         KEYSET_FIXTURE_PATH.write_text(dump_fixture(keyset), encoding="utf-8")
         VECTORS_PATH.write_text(dump_fixture(build_vectors(feed)), encoding="utf-8")
-        print(f"wrote {FIXTURE_PATH.relative_to(ROOT)}, {KEYSET_FIXTURE_PATH.relative_to(ROOT)} "
-              f"and {VECTORS_PATH.relative_to(ROOT)}")
+        METRIC_V2_FIXTURE_PATH.write_text(dump_fixture(build_metric_v2_fixture(feed)), encoding="utf-8")
+        print(f"wrote {FIXTURE_PATH.relative_to(ROOT)}, {KEYSET_FIXTURE_PATH.relative_to(ROOT)}, "
+              f"{VECTORS_PATH.relative_to(ROOT)} and {METRIC_V2_FIXTURE_PATH.relative_to(ROOT)}")
         return 0
     if FIXTURE_PATH.read_text(encoding="utf-8") != dump_fixture(feed):
         raise AssertionError("the committed feed fixture is not the one this script builds; run --write-fixture")
@@ -1129,14 +1179,27 @@ def main() -> int:
     if VECTORS_PATH.read_text(encoding="utf-8") != dump_fixture(vectors):
         raise AssertionError("the committed freshness vectors are not the ones this script builds; run --write-fixture")
     Draft202012Validator(keyset_schema_json).validate(keyset)
+    metric_v2 = build_metric_v2_fixture(feed)
+    if METRIC_V2_FIXTURE_PATH.read_text(encoding="utf-8") != dump_fixture(metric_v2):
+        raise AssertionError("the committed metric v2 fixture is not the one this script builds; run --write-fixture")
+    v1_with_on_time = copy.deepcopy(feed)
+    att = v1_with_on_time["observer_attestations"][0]
+    att["validator_claims"][0]["days"][0]["on_time_blocks"] = 0
+    sign_attestation(v1_with_on_time, att, att["observer_id"])
+    v1_with_on_time["validators"], _ = reconcile(v1_with_on_time["observer_attestations"][1:])
+    rejected = verify_feed(v1_with_on_time, schema=schema, keyset=keyset,
+                           now_utc=parse_utc(feed["generated_at"]) + dt.timedelta(seconds=30))["rejected_observers"]
+    assert "on none under v1" in rejected.get(att["observer_id"], ""), rejected
 
     feed_cases = run_feed_tests(schema, feed, keyset)
+    metric_v2_cases = run_metric_v2_tests(schema, metric_v2, keyset) + 1
     vector_cases = run_vector_tests(schema, feed, keyset, vectors)
     lifecycle_checks = run_lifecycle_tests()
     print(
         f"validator_uptime_schema=ok fixture_validators={len(feed['validators'])} "
         f"observers={len(feed['observer_attestations'])} signatures=verified "
-        f"feed_cases={feed_cases} freshness_vectors={vector_cases} lifecycle_checks={lifecycle_checks}"
+        f"feed_cases={feed_cases} freshness_vectors={vector_cases} metric_v2_cases={metric_v2_cases} "
+        f"lifecycle_checks={lifecycle_checks}"
     )
     return 0
 

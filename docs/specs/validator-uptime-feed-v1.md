@@ -71,6 +71,39 @@ A block is scored against the validators of its own certificate (the `validators
 
 All arithmetic is in whole basis points. 95% is exactly 9500.
 
+### 2.4 Chains with the block clock: metric v2
+
+Everything above is metric v1. It applies to every chain whose genesis does not set `block_clock_activation_height`, including `postfiat-wan-devnet-2`, which can never set it. Metric v2 applies only to a chain whose blocks carry a time. An observer picks the metric from the chain: v2 when the blocks it reads carry `block_time_ms`.
+
+**What a block carries.** From the activation height on, every block has a time (`block_time_ms`) and a list of late votes (`late_votes`). Both are covered by the block id and by every vote for the block.
+
+- A voter refuses a block whose time is not later than its parent's, or is more than 10 seconds ahead of the voter's own clock. There is no lower bound, so a later view can propose a locked block again with its original time.
+- A validator whose clock runs 10 seconds or more behind the chain refuses every block and is scored absent. More than f such validators stop the chain. `status` and `top` warn from 5 seconds behind.
+
+**What a late vote is.** When a validator voted for a block but its vote is in none of that block's certificates, it signs an attendance vote: a signature, under its own signing context, over the chain id, the genesis hash, the height and the block id. It sends the vote itself to every validator. Each receiver checks the signature before keeping it.
+
+**When a late vote counts.** A later block may carry it if that block is the very next block, or if its time is at most the genesis `late_vote_window_ms` (30 seconds on a new chain) after the voted block's time. It may never be more than 64 blocks later. A vote that arrives after that is lost; it is not counted.
+
+**What every voter checks.** A voter refuses a block unless every late vote it carries:
+
+- is for a block in the window;
+- names that block's id;
+- comes from a validator in the committee at that block, signed with its key at that block (a later key rotation or removal changes nothing);
+- is not already carried by a block in between;
+- appears once, in height and validator order.
+
+A block carries at most (validators outside a quorum) times 64 late votes. A late vote may repeat a vote that is already in one node's copy of the block's certificate; it is still valid, and counts once.
+
+**The score.** `metric_version = "accepted-votes-observer-brackets-v2"`, with `credit_sources` `precommit_certificate`, `prepare_certificate`, `block_certificate` and `late_vote_on_chain`. A vote counts when it is in one of the block's certificates or a later block carries it as a late vote. No vote record is read. The 95% rule uses this present share (founder decision D2).
+
+**The on-time share.** Each day also states `on_time_blocks`: blocks whose own certificate holds the validator's vote. It is published beside `signed_blocks` and has no threshold of its own. It is on every day under v2 and on none under v1.
+
+**When a day is whole.** A block counts only once no later block can carry a late vote for it: a later block is more than the window after it, or 64 blocks later. A day is incomplete until every one of its blocks is settled.
+
+**What differs between sources.** Late votes and their carrying blocks are the same on every node. Which votes a node's copy of a certificate holds can differ when a block was committed at a different view on different nodes. A validator in one copy and in no late vote can then be present for one observer and absent for another. The two-of-three rule absorbs such a block.
+
+**Attendance read.** `postfiat-node block-attendance --from-height H [--to-height H]` and the `block_attendance` RPC give, per height and validator: in the certificate, late on chain (with the carrying height), pending (the window is still open) or absent, and per validator the present share and the on-time share over heights whose window has closed.
+
 ## 3. What an observer signs
 
 Each observer has its own ML-DSA-65 key (pure FIPS 204, never prehash; public key 1,952 bytes, signature 3,309 bytes). It signs with the context string
