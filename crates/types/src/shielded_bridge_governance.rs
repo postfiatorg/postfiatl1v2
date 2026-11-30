@@ -3368,3 +3368,15 @@ mod shielded_bridge_governance_tests {
         );
     }
 }
+
+/// The consensus v2 timeout-QC merge activation height of a chain: its
+/// genesis value, else the lowest unpaused governed one. Below it every node
+/// and replay applies the released timeout-certificate rule.
+pub fn consensus_v2_timeout_qc_merge_activation_height(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+) -> Option<u64> {
+    genesis
+        .consensus_v2_timeout_qc_merge_activation_height
+        .or_else(|| governance.consensus_v2_timeout_qc_merge_activation_height())
+}
