@@ -31,7 +31,8 @@ with tempfile.TemporaryDirectory(prefix="validator-receipt-vectors-") as folder:
             message = subprocess.run([node,"validator-receipt-make","--body-file",str(body_file),"--print-signing-message"], capture_output=True,text=True)
             ok = ok and message.returncode == 0 and message.stdout == vector["signing_message"] + "\n"
         else:
-            ok = result.returncode != 0 and result.stderr.strip().endswith("validator-receipt-check refused: " + expected)
+            # The node prints its existing usage help after the error line.
+            ok = result.returncode != 0 and result.stderr.splitlines()[0:1] == ["error: validator-receipt-check refused: " + expected]
         print(f'{"PASS" if ok else "FAIL"} {vector["name"]}: expected {expected}')
         failed += not ok
 print(f"{len(vectors)-failed} passed; {failed} failed")

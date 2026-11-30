@@ -47,6 +47,7 @@ def message(body):
 def old_sign(key, msg):
     if isinstance(key, ed25519.Ed25519PrivateKey):
         return key.sign(msg)
+    # Prehashed declares a 32-byte digest; it does not apply SHA-256 here.
     sig = key.sign(hashlib.sha512(msg).digest()[:32], ec.ECDSA(utils.Prehashed(hashes.SHA256())))
     r, s = utils.decode_dss_signature(sig)
     return utils.encode_dss_signature(r, min(s, ORDER-s))
