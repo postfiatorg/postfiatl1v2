@@ -11,7 +11,7 @@ The chain is built to keep going with one of six validators down: five votes mak
 ## What Domagoj measured ([#357](https://github.com/postfiatorg/postfiatl1v2/issues/357))
 
 - 10 runs, at 6, 10 and 12 validators. In all 10 the chain stalled for the full ten minutes.
-- In 8 runs one transfer got through first, in under two seconds. In the other 2, none did.
+- In 7 runs one transfer got through first, in under two seconds. In the other 3, none did.
 - On return, the next block came 0.46 to 0.81 seconds after the validator was ready.
 - Nothing alarms. Only the stuck proposer's own log shows errors. The other validators and the proxy log nothing about a stall.
 
