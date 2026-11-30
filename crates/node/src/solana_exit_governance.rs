@@ -294,13 +294,8 @@ pub(super) fn apply_decision(
 pub(super) fn numbered_parent_count(governance: &GovernanceState) -> Option<u32> {
     let count = governance.active_validator_count;
     let ids = &governance.active_validators;
-    (ids.is_empty()
-        || (ids.len() == count as usize
-            && ids
-                .iter()
-                .enumerate()
-                .all(|(i, id)| *id == format!("validator-{i}"))))
-    .then_some(count)
+    (ids.is_empty() || local_validator_ids(count).is_ok_and(|numbered| *ids == numbered))
+        .then_some(count)
 }
 
 /// Ordinary validator-set amendments replace the members with the numbered local set.

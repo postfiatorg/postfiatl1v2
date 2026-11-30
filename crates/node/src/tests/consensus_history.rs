@@ -1846,6 +1846,126 @@ fn block_proposer_reports_deterministic_local_status() {
     std::fs::remove_dir_all(data_dir).expect("cleanup block proposer data");
 }
 
+#[test]
+fn chains_of_more_than_ten_validators_start_in_one_validator_order() {
+    let root = std::env::temp_dir().join(format!(
+        "postfiat-more-than-ten-validators-{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    let counts = [6_u32, 11, 12, 16, 25];
+    let mut failures = Vec::new();
+    for count in counts {
+        if let Err(error) = init(InitOptions {
+            data_dir: root.join(format!("legacy-{count}")),
+            chain_id: "postfiat-local".to_string(),
+            node_id: "validator-0".to_string(),
+            validator_count: count,
+        }) {
+            failures.push(format!("init --validators {count}: {error}"));
+        }
+        if let Err(error) = init_consensus_v2(InitConsensusV2Options {
+            data_dir: root.join(format!("v2-{count}")),
+            chain_id: "postfiat-local".to_string(),
+            node_id: "validator-0".to_string(),
+            validator_count: count,
+            activation_height: 2,
+            storage_activation_height: None,
+        }) {
+            failures.push(format!("init-consensus-v2 --validators {count}: {error}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+
+    for count in counts {
+        let mut text_order = (0..count)
+            .map(|index| format!("validator-{index}"))
+            .collect::<Vec<_>>();
+        text_order.sort();
+        let legacy_dir = root.join(format!("legacy-{count}"));
+        let data_dir = root.join(format!("v2-{count}"));
+        for dir in [&legacy_dir, &data_dir] {
+            let active = active_validator_ids_for_node(NodeOptions {
+                data_dir: dir.clone(),
+            })
+            .expect("active validators");
+            assert_eq!(active, text_order, "{count} validators");
+            let registry = read_validator_registry_file(&dir.join(VALIDATOR_REGISTRY_FILE))
+                .expect("registry");
+            let registered = registry
+                .validators
+                .iter()
+                .map(|record| record.node_id.clone())
+                .collect::<Vec<_>>();
+            assert_eq!(registered, text_order, "{count} registry");
+        }
+        // Proposers take turns over the text-ordered set: every validator once per N heights.
+        let proposers = (1..=u64::from(count))
+            .map(|height| {
+                block_proposer(BlockProposerOptions {
+                    data_dir: data_dir.clone(),
+                    block_height: height,
+                    view: 0,
+                })
+                .expect("proposer")
+                .proposer
+            })
+            .collect::<Vec<_>>();
+        let mut expected = text_order[1..].to_vec();
+        expected.push(text_order[0].clone());
+        assert_eq!(proposers, expected, "{count} proposers");
+
+        let topology = write_consensus_v2_topology(TopologyConsensusV2Options {
+            chain_id: "postfiat-local".to_string(),
+            validators: count,
+            base_port: 40_000,
+            rpc_base_port: Some(41_000),
+            hosts: None,
+            output_file: root.join(format!("topology-{count}.json")),
+            activation_height: 2,
+            storage_activation_height: None,
+        })
+        .expect("topology");
+        let peers = topology
+            .peers
+            .iter()
+            .map(|peer| peer.node_id.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(peers, text_order, "{count} topology");
+        let last = topology
+            .peer(&format!("validator-{}", count - 1))
+            .expect("last validator");
+        assert_eq!(last.p2p_port, 40_000 + 2 * (count as u16 - 1));
+        assert_eq!(last.rpc_port, last.p2p_port + 1);
+
+        let snapshot_dir = root.join(format!("snapshot-{count}"));
+        export_snapshot(SnapshotExportOptions {
+            data_dir: data_dir.clone(),
+            snapshot_dir: snapshot_dir.clone(),
+        })
+        .expect("snapshot export");
+        let last_id = format!("validator-{}", count - 1);
+        let imported_dir = root.join(format!("imported-{count}"));
+        import_snapshot(SnapshotImportOptions {
+            data_dir: imported_dir.clone(),
+            snapshot_dir,
+            node_id: Some(last_id.clone()),
+        })
+        .unwrap_or_else(|error| panic!("snapshot-import {last_id}: {error}"));
+        let imported = status(NodeOptions {
+            data_dir: imported_dir.clone(),
+        })
+        .expect("imported status");
+        assert_eq!(imported.node_id, last_id);
+        assert!(verify_state(NodeOptions { data_dir: imported_dir })
+            .expect("verify imported state")
+            .verified);
+    }
+    std::fs::remove_dir_all(root).expect("cleanup more-than-ten validator data");
+}
+
 pub(super) fn write_split_validator_key_files(
     data_dir: &Path,
     validator_keys: &ValidatorKeyFile,

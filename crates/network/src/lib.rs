@@ -153,6 +153,9 @@ fn topology_from_hosts(
         });
     }
 
+    // Ports and hosts follow the validator number; the list itself is in text
+    // order, the order of every validator list (the same up to ten validators).
+    peers.sort_by(|left, right| left.node_id.cmp(&right.node_id));
     topology_with_peers(domain, peers)
 }
 
