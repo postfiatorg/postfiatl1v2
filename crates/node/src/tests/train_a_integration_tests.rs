@@ -458,6 +458,7 @@ fn train_a_account_tx_v6_fastpay_rows_and_tx_order_hash_lookup() {
         escrow_transactions: Vec::new(),
         nft_transactions: Vec::new(),
         offer_transactions: Vec::new(),
+        heartbeat_height: None,
     };
     let archive_1 = BatchArchiveEntry {
         batch_kind: BATCH_KIND_TRANSPARENT.to_string(),

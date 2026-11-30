@@ -558,6 +558,7 @@ pub(super) fn verify_archived_transparent_batch_id(
     batch: &TransactionBatch,
 ) -> io::Result<()> {
     verify_archived_payload_id(block, &batch.batch_id)?;
+    crate::mempool_proposals::require_heartbeat_batch_allowed(genesis, batch, block.header.height)?;
     let batch_domain = mempool_batch_domain(genesis);
     let reference = match reference_for_batch(&batch_domain, batch) {
         Ok(reference) => reference,

@@ -3378,6 +3378,39 @@ pub(super) fn build_ordered_batch_proposal_with_timings(
     }
 }
 
+/// The rule for heartbeat batches (`TransactionBatch::heartbeat_height`):
+/// accepted only from the genesis `heartbeat_block_activation_height` on,
+/// with consensus v2 active, and only at the height the batch names. Every
+/// other batch passes unchanged, so no existing block is affected.
+pub(crate) fn require_heartbeat_batch_allowed(
+    genesis: &Genesis,
+    batch: &TransactionBatch,
+    block_height: u64,
+) -> io::Result<()> {
+    let Some(heartbeat_height) = batch.heartbeat_height else {
+        return Ok(());
+    };
+    let active = genesis
+        .heartbeat_block_activation_height
+        .is_some_and(|activation| block_height >= activation)
+        && consensus_v2_active_at(genesis, block_height);
+    if !active {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("heartbeat batch at height {block_height} before heartbeat block activation"),
+        ));
+    }
+    if heartbeat_height != block_height {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "heartbeat batch for height {heartbeat_height} proposed at height {block_height}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn build_transparent_batch_proposal(
     store: &NodeStore,
     batch_file: &Path,
@@ -3412,6 +3445,7 @@ fn build_transparent_batch_proposal(
         .checked_add(1)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "block height overflow"))?;
     let parent_hash = chain_tip.block_hash.clone();
+    require_heartbeat_batch_allowed(&genesis, &batch, block_height)?;
     let _ = activate_due_validator_registry_updates_for_commit(
         store,
         &genesis,
@@ -3750,6 +3784,37 @@ fn build_bridge_batch_proposal(
 #[cfg(test)]
 mod burn5_tests {
     use super::*;
+
+    #[test]
+    fn heartbeat_batch_needs_genesis_activation_consensus_v2_and_its_own_height() {
+        let domain = postfiat_mempool_dag::MempoolBatchDomain {
+            chain_id: "postfiat-heartbeat-gate".to_string(),
+            genesis_hash: "ab".repeat(48),
+            protocol_version: 1,
+        };
+        let heartbeat = postfiat_mempool_dag::build_heartbeat_batch(&domain, 5)
+            .expect("heartbeat")
+            .batch;
+        let plain = postfiat_mempool_dag::build_transaction_batch(&domain, Vec::new())
+            .expect("plain")
+            .batch;
+        let mut genesis = Genesis::new("postfiat-heartbeat-gate");
+        // An existing chain: no activation, so a heartbeat batch is refused
+        // and every other batch passes as before.
+        assert!(require_heartbeat_batch_allowed(&genesis, &heartbeat, 5).is_err());
+        assert!(require_heartbeat_batch_allowed(&genesis, &plain, 5).is_ok());
+        genesis.heartbeat_block_activation_height = Some(3);
+        // Consensus v2 must be active too.
+        assert!(require_heartbeat_batch_allowed(&genesis, &heartbeat, 5).is_err());
+        genesis.consensus_v2_activation_height = Some(1);
+        assert!(require_heartbeat_batch_allowed(&genesis, &heartbeat, 5).is_ok());
+        // Only at the height it names, and not before activation.
+        assert!(require_heartbeat_batch_allowed(&genesis, &heartbeat, 6).is_err());
+        let early = postfiat_mempool_dag::build_heartbeat_batch(&domain, 2)
+            .expect("heartbeat 2")
+            .batch;
+        assert!(require_heartbeat_batch_allowed(&genesis, &early, 2).is_err());
+    }
 
     #[test]
     fn latest_tx_id_follows_execution_order() {

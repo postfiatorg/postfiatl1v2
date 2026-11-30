@@ -356,6 +356,13 @@ pub struct Genesis {
     /// running chain. Absent, so existing genesis files and hashes are unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_lane_export_root_activation_height: Option<u64>,
+    /// Height from which a transparent batch may be an empty heartbeat batch
+    /// (`TransactionBatch::heartbeat_height`), so an idle chain still makes a
+    /// block. Needs consensus v2 at that height. Absent on every existing
+    /// chain, so their genesis bytes and hash are unchanged and they never
+    /// accept a heartbeat batch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heartbeat_block_activation_height: Option<u64>,
 }
 
 impl Genesis {
@@ -374,6 +381,7 @@ impl Genesis {
             consensus_v2_activation_height: None,
             external_lanes: None,
             external_lane_export_root_activation_height: None,
+            heartbeat_block_activation_height: None,
         }
     }
 
@@ -392,6 +400,7 @@ impl Genesis {
             consensus_v2_activation_height: None,
             external_lanes: None,
             external_lane_export_root_activation_height: None,
+            heartbeat_block_activation_height: None,
         }
     }
 

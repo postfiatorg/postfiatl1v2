@@ -347,6 +347,15 @@ pub fn init_from_genesis_file(options: InitFromGenesisFileOptions) -> io::Result
 }
 
 pub fn init_consensus_v2(options: InitConsensusV2Options) -> io::Result<StatusReport> {
+    init_consensus_v2_with_heartbeat_activation(options, None)
+}
+
+/// `init_consensus_v2` with the genesis heartbeat block activation height
+/// set (`None` gives the same genesis as `init_consensus_v2`).
+pub fn init_consensus_v2_with_heartbeat_activation(
+    options: InitConsensusV2Options,
+    heartbeat_block_activation_height: Option<u64>,
+) -> io::Result<StatusReport> {
     if options.activation_height == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -358,6 +367,7 @@ pub fn init_consensus_v2(options: InitConsensusV2Options) -> io::Result<StatusRe
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     genesis.consensus_v2_activation_height = Some(options.activation_height);
     genesis.ordered_history_v2_activation_height = options.storage_activation_height;
+    genesis.heartbeat_block_activation_height = heartbeat_block_activation_height;
     genesis
         .validate()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
@@ -374,6 +384,17 @@ pub(super) fn init_with_genesis(
     genesis
         .validate()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    // Heartbeat batches are accepted only where consensus v2 is active.
+    if let Some(height) = genesis.heartbeat_block_activation_height {
+        if !consensus_v2_active_at(&genesis, height) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "genesis activates heartbeat blocks at height {height}, where consensus v2 is not active"
+                ),
+            ));
+        }
+    }
     // The export root needs consensus v2 at its activation height; otherwise
     // no block from that height on could be built.
     if let Some(height) = genesis.external_lane_export_root_activation_height {
@@ -645,6 +666,15 @@ pub fn write_local_topology(options: TopologyOptions) -> io::Result<NetworkTopol
 pub fn write_consensus_v2_topology(
     options: TopologyConsensusV2Options,
 ) -> io::Result<NetworkTopology> {
+    write_consensus_v2_topology_with_heartbeat_activation(options, None)
+}
+
+/// `write_consensus_v2_topology` for a genesis made by
+/// `init_consensus_v2_with_heartbeat_activation` with the same height.
+pub fn write_consensus_v2_topology_with_heartbeat_activation(
+    options: TopologyConsensusV2Options,
+    heartbeat_block_activation_height: Option<u64>,
+) -> io::Result<NetworkTopology> {
     if options.activation_height == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -655,6 +685,7 @@ pub fn write_consensus_v2_topology(
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     genesis.consensus_v2_activation_height = Some(options.activation_height);
     genesis.ordered_history_v2_activation_height = options.storage_activation_height;
+    genesis.heartbeat_block_activation_height = heartbeat_block_activation_height;
     genesis
         .validate()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
