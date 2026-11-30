@@ -3,7 +3,7 @@ import FastPayV3
 /-! ### Kernel axiom audit
 
 Every theorem in the package, by file. Each must depend only on Lean's standard axioms
-(`propext`, `Classical.choice`, `Quot.sound`). The list must match `manifest.json`. -/
+(`propext`, `Classical.choice`, `Quot.sound`). Every theorem name is also listed in `lean-check.toml`. -/
 
 -- Quorum: Quorum arithmetic and intersection (model)
 #print axioms FastPayV3.expectedQuorum_bft_bound

@@ -6,7 +6,7 @@ linked to the Rust code. Lean checks the theorems about the model; it does not c
 model matches the Rust. The model was written by reading the Rust, and it helped find three
 bugs in it (PR #366).
 
-- 82 theorems, kernel-checked, standard axioms only (`propext`, `Classical.choice`,
+- 82 public theorems (95 with private lemmas), kernel-checked, standard axioms only (`propext`, `Classical.choice`,
   `Quot.sound`). No `sorry`, `admit`, `native_decide` or custom axiom.
 - 27 executable model checks (`lake exe fastpay_v3_check`).
 - Lean `v4.20.0`, no Mathlib. Every warning is an error (`lakefile.toml`).
@@ -110,9 +110,12 @@ certificate and a successful attested cancel, so the theorems are not vacuous.
 ```bash
 cd formal/lean/fastpay-v3
 lake build                               # warnings are errors
-lake env lean FastPayV3/Verify.lean      # prints the axioms of every theorem in manifest.json
+lake env lean FastPayV3/Verify.lean      # prints the axioms of the headline theorems
 lake exe fastpay_v3_check                # 27 executable model checks
 ```
 
-`manifest.json` lists every theorem name; `FastPayV3/Verify.lean` prints the axioms of exactly
-that list.
+`lean-check.toml` lists every theorem name (95, including private lemmas) for
+`scripts/check-lean-formal-proofs` (PR #369), which builds with `--wfail`, audits the axioms of
+every declaration, replays every module with lean4checker `v4.20.0`, compares the theorem names
+as an exact set and runs `fastpay_v3_check`. Refresh the list with
+`scripts/check-lean-formal-proofs --print-theorems formal/lean/fastpay-v3`.
