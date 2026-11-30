@@ -631,8 +631,9 @@ pub(super) fn write_transport_hello(
     write_json_line(stream, hello)
 }
 
-pub(super) fn write_json_line<T: serde::Serialize>(
-    stream: &mut TcpStream,
+/// Writes one JSON line and flushes it (a link session sends on flush).
+pub(super) fn write_json_line<W: Write + ?Sized, T: serde::Serialize>(
+    stream: &mut W,
     value: &T,
 ) -> Result<(), String> {
     let json = serde_json::to_string(value)
@@ -645,6 +646,7 @@ pub(super) fn write_json_line<T: serde::Serialize>(
     stream
         .write_all(json.as_bytes())
         .and_then(|_| stream.write_all(b"\n"))
+        .and_then(|_| stream.flush())
         .map_err(|error| format!("transport write failed: {error}"))
 }
 
@@ -1715,6 +1717,15 @@ pub(super) fn certified_delivery_response(
         let target_peer = topology
             .peer(target)
             .ok_or("unknown certified delivery peer")?;
+        // This lookup is plaintext RPC, for peers on releases before the
+        // link. With the link required no such peer can be on the network,
+        // so it is never made.
+        if transport_link_mode(topology)? == postfiat_network::link::LinkMode::Required {
+            return Err(
+                "legacy duplicate block lookup is plaintext RPC and is not used with the validator link required"
+                    .into(),
+            );
+        }
         let address = socket_address(&target_peer.host, target_peer.rpc_port);
         let mut stream =
             connect_transport_stream(&address, 30_000, "legacy duplicate block lookup")?;
@@ -2224,6 +2235,7 @@ mod transport_cli_tests {
                     p2p_address: "/ip4/203.0.113.12/tcp/26652".to_string(),
                 },
             ],
+            link_encryption: Default::default(),
         }
     }
 

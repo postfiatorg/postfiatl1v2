@@ -107,6 +107,7 @@ struct TransportValidatorServeReadyReport<'a> {
     require_signed_proposal: bool,
     remote_proposal_routing: bool,
     shielded_verifier_prewarm: &'a TransportShieldedVerifierPrewarmReport,
+    link_encryption: &'static str,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -587,6 +588,10 @@ struct TransportValidatorServeReport {
     block_proposal_responses: Vec<TransportBlockProposalResponseEnvelope>,
     health_responses: Vec<TransportHealthResponseEnvelope>,
     rejected: Vec<TransportValidatorServeRejection>,
+    /// The validator link listener's mode and counters; absent when the
+    /// link is off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    link: Option<TransportLinkServeStats>,
     verified: bool,
 }
 
@@ -3984,8 +3989,10 @@ struct TransportCertifiedBatchLoopReport {
 
 mod certified_send_completed_index;
 mod transport_protocol;
+mod transport_link;
 mod transport_runtime;
 use certified_send_completed_index::*;
+use transport_link::*;
 use transport_protocol::*;
 use transport_runtime::*;
 
@@ -4079,6 +4086,7 @@ mod certified_send_durability_tests {
                     p2p_address: "127.0.0.1:26651".to_string(),
                 },
             ],
+            link_encryption: Default::default(),
         }
     }
 

@@ -4,6 +4,8 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use postfiat_crypto_provider::hash_hex;
 use serde::{Deserialize, Serialize};
 
+pub mod link;
+
 pub const CRATE_PURPOSE: &str = "local validator networking and message framing";
 pub const DEFAULT_BASE_PORT: u16 = 26_650;
 
@@ -30,6 +32,14 @@ pub struct NetworkTopology {
     pub genesis_hash: String,
     pub protocol_version: u32,
     pub peers: Vec<PeerInfo>,
+    /// Whether validator links run the encrypted handshake (`link::LinkMode`).
+    /// Absent means `off`, the plaintext protocol of earlier releases. It is
+    /// not part of `topology_id`: a network can move from `mixed` to
+    /// `required` one validator at a time without the id changing under the
+    /// signed transport envelopes. A peer's `host` is the address others dial;
+    /// with `required` it may be a public address.
+    #[serde(default, skip_serializing_if = "link::LinkMode::is_off")]
+    pub link_encryption: link::LinkMode,
 }
 
 impl NetworkTopology {
@@ -177,6 +187,7 @@ fn topology_with_peers(
         genesis_hash: domain.genesis_hash,
         protocol_version: domain.protocol_version,
         peers,
+        link_encryption: link::LinkMode::Off,
     })
 }
 

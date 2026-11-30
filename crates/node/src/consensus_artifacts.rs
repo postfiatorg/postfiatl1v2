@@ -5193,6 +5193,24 @@ pub(super) fn load_validator_pubkeys(
         .collect())
 }
 
+/// The consensus validator set (the genesis validator ids) with each one's
+/// registered key, read entry by entry from the applied validator registry,
+/// without the whole-registry validation `load_validator_pubkeys` does: the
+/// validator link uses it, and one malformed entry must affect only that
+/// validator.
+pub fn active_validator_registry_entries(
+    data_dir: &std::path::Path,
+) -> io::Result<Vec<ValidatorRegistryRecord>> {
+    let genesis = NodeStore::new(data_dir).read_genesis()?;
+    let expected_validators = local_validator_ids(genesis.validator_count)?;
+    let registry = read_validator_registry_file(&data_dir.join("validator_registry.json"))?;
+    Ok(registry
+        .validators
+        .into_iter()
+        .filter(|record| expected_validators.contains(&record.node_id))
+        .collect())
+}
+
 /// Content-based fingerprint of the active validator registry. Changes across a
 /// governed registry transition — which is what scopes owned-transfer locks and
 /// enables safe-unlock at the boundary (#4).
