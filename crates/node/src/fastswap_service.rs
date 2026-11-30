@@ -4802,11 +4802,10 @@ mod tests {
         fs::remove_dir_all(&fixture.root).expect("cleanup");
     }
 
-    /// A certified CONFIRM applies on every validator even when a later L1
-    /// change (here a freeze of the sender's line) would refuse the intent
-    /// at admission; an uncertified intent stays refused.
-    #[test]
-    fn certified_confirm_applies_and_catches_up_after_a_later_l1_freeze() {
+    /// The fixture with freeze-enabled assets the canonical ledger defines,
+    /// re-signed intents, and a ledger holding the sender's line, so that
+    /// ledger-aware admission accepts the intent.
+    fn gated_fixture() -> (Fixture, LedgerState) {
         let mut fixture = fixture();
         let mut ledger = LedgerState::empty();
         let issuer_key = ml_dsa_65_keygen_from_seed(&[31; 32]);
@@ -4890,6 +4889,15 @@ mod tests {
         ledger.trustlines.push(
             postfiat_types::TrustLine::new(&sender, &issuer, &asset_id, 1_000_000, 0).unwrap(),
         );
+        (fixture, ledger)
+    }
+
+    /// A certified CONFIRM applies on every validator even when a later L1
+    /// change (here a freeze of the sender's line) would refuse the intent
+    /// at admission; an uncertified intent stays refused.
+    #[test]
+    fn certified_confirm_applies_and_catches_up_after_a_later_l1_freeze() {
+        let (fixture, ledger) = gated_fixture();
         let open_validator = |name: &str, index: usize, ledger: &LedgerState| {
             let mut validator = FastSwapValidatorServiceV1::from_parts(
                 &fixture.root.join(name),
@@ -4977,6 +4985,154 @@ mod tests {
         );
         assert!(lagging.state.reservations.is_empty());
         drop(lagging);
+        drop(validators);
+        fs::remove_dir_all(&fixture.root).expect("cleanup");
+    }
+
+    /// RR01: a valid quorum-signed StopPrepare committed after five
+    /// validators applied a certified CONFIRM stops new preparation but not
+    /// the sixth validator's apply or a lagging replica's catch-up, with the
+    /// asset gate active or not.
+    #[test]
+    fn certified_confirm_completes_after_a_later_prepare_fence() {
+        let (fixture, ledger) = gated_fixture();
+        let open_validator = |name: &str, index: usize, gate: bool| {
+            let mut validator = FastSwapValidatorServiceV1::from_parts(
+                &fixture.root.join(name),
+                fixture.base.clone(),
+                fixture.committee.clone(),
+                format!("validator-{index}"),
+                fixture.validator_keys[index].clone(),
+                110,
+            )
+            .unwrap();
+            validator.gate_ledger = gate.then(|| Arc::new(ledger.clone()));
+            validator
+        };
+        let mut validators = (0..6)
+            .map(|index| open_validator(&format!("fence-{index}"), index, true))
+            .collect::<Vec<_>>();
+        let prepare = validators
+            .iter_mut()
+            .map(|validator| validator.prepare(&fixture.signed).unwrap())
+            .collect::<Vec<_>>();
+        let lock =
+            aggregate_fastswap_votes(&fixture.committee, prepare, FastSwapPhaseV1::Precommit)
+                .unwrap();
+        let commits = validators
+            .iter_mut()
+            .map(|validator| validator.commit(&lock).unwrap())
+            .collect::<Vec<_>>();
+        let decision =
+            aggregate_fastswap_votes(&fixture.committee, commits, FastSwapPhaseV1::Commit).unwrap();
+        let mut effects = validators[..5]
+            .iter_mut()
+            .map(|validator| validator.apply(&decision, &fixture.signed).unwrap())
+            .collect::<Vec<_>>();
+
+        // A valid five-signature StopPrepare for the policy epoch, accepted by
+        // the production control executor.
+        let policy_epoch = fixture
+            .base
+            .policy_snapshots
+            .values()
+            .next()
+            .unwrap()
+            .policy_epoch;
+        let fence = postfiat_types::FastLanePrepareFenceV1 {
+            committee_epoch: fixture.committee.domain.committee_epoch,
+            policy_epoch,
+            finalized_primary_height: 111,
+        };
+        let action = postfiat_types::FastLaneControlActionV1::StopPrepare {
+            fence: fence.clone(),
+        };
+        let digest = action.digest().unwrap();
+        let votes = (0..5)
+            .map(|index| {
+                let mut vote = postfiat_types::FastLaneControlVoteV1 {
+                    committee: fixture.committee.domain.clone(),
+                    action_digest: digest,
+                    validator_id: format!("validator-{index}"),
+                    signature: vec![],
+                };
+                vote.signature = ml_dsa_65_sign_with_context(
+                    &fixture.validator_keys[index],
+                    &vote.signing_bytes().unwrap(),
+                    postfiat_types::FASTLANE_CONTROL_CONTEXT_V1,
+                )
+                .unwrap();
+                vote
+            })
+            .collect();
+        let control = postfiat_types::FastLaneControlCertificateV1 { action, votes };
+        let mut canonical = ledger.clone();
+        canonical.fastswap_committees = vec![fixture.committee.clone()];
+        canonical.fastswap_policy_snapshots =
+            fixture.base.policy_snapshots.values().cloned().collect();
+        postfiat_execution::fastswap_control::execute_fastlane_control(
+            &mut canonical,
+            &control,
+            111,
+        )
+        .expect("valid certified StopPrepare");
+        let fence_validator = |validator: &mut FastSwapValidatorServiceV1| {
+            validator
+                .store
+                .persist_prepare_fence(
+                    &mut validator.state,
+                    fence.committee_epoch,
+                    fence.policy_epoch,
+                    fence.finalized_primary_height,
+                )
+                .unwrap();
+            validator.finalized_primary_height = 111;
+        };
+        let swap_id = fixture.signed.swap_id().unwrap();
+
+        // The fence still stops new preparation, gate active or not.
+        for gate in [true, false] {
+            let mut fresh = open_validator(&format!("fence-uncertified-{gate}"), 5, gate);
+            fence_validator(&mut fresh);
+            let refused = fresh.prepare(&fixture.signed).unwrap_err().to_string();
+            assert!(refused.contains("PolicyFenced"), "{refused}");
+            assert!(fresh.state.reservations.is_empty());
+        }
+
+        // The sixth validator applies the certified CONFIRM.
+        fence_validator(&mut validators[5]);
+        let sixth = validators[5].apply(&decision, &fixture.signed).unwrap();
+        assert_eq!(sixth.receipt_digest, effects[0].receipt_digest);
+        assert!(validators[5].state.reservations.is_empty());
+        assert!(
+            postfiat_execution::fastswap_checkpoint::fastlane_checkpoint_drain_ready(
+                &validators[5].state
+            )
+        );
+        effects.push(sixth);
+        aggregate_fastswap_votes(
+            &fixture.committee,
+            effects.clone(),
+            FastSwapPhaseV1::Effects,
+        )
+        .expect("all six validators certify the same effects");
+
+        // A replica that missed the swap catches up on the certified chain,
+        // gate active or not.
+        for gate in [true, false] {
+            let mut lagging = open_validator(&format!("fence-lagging-{gate}"), 5, gate);
+            fence_validator(&mut lagging);
+            let caught_up = lagging
+                .catch_up_confirm(&lock, &decision, &fixture.signed)
+                .unwrap();
+            assert_eq!(caught_up.effects_digest, effects[0].effects_digest);
+            assert_eq!(caught_up.receipt_digest, effects[0].receipt_digest);
+            assert_eq!(
+                lagging.status(swap_id).record.unwrap().status,
+                FastSwapLocalStatusV1::Applied
+            );
+            assert!(lagging.state.reservations.is_empty());
+        }
         drop(validators);
         fs::remove_dir_all(&fixture.root).expect("cleanup");
     }
