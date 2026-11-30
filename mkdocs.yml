@@ -216,6 +216,7 @@ nav:
           - Faucet Testnet Transactions: runbooks/faucet-testnet-transactions.md
           - Ingress Permit Activation: runbooks/ingress-permit-activation.md
           - External Lane Export Root Activation: runbooks/external-lane-export-root-activation.md
+          - NAVCoin Vault Safety v1 Activation: runbooks/navcoin-vault-safety-v1-activation.md
           - Lane Base Sepolia Dry Run: runbooks/lane-base-sepolia-dry-run.md
           - Prover Credit Alert: runbooks/prover-credit-alert.md
   - Security:

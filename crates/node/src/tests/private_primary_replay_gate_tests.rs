@@ -75,6 +75,7 @@ fn ar10_execute_redeem(archive_replay: bool) -> Receipt {
         0,
         &ar10_payload("postfiat-asset-orchard-private-primary-redeem-action-v1"),
         archive_replay,
+        postfiat_execution::AssetExecutionCompatibility::strict(),
     )
 }
 

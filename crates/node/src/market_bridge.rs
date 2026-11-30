@@ -70,6 +70,7 @@ pub fn export_market_ops_replay_bundle(
 ) -> io::Result<MarketOpsReplayBundle> {
     let store = NodeStore::new(options.data_dir);
     let ledger = store.read_ledger()?;
+    let governance = store.read_governance()?;
     let record = ledger
         .market_ops_envelope(&options.asset_id, options.epoch)
         .ok_or_else(|| {
@@ -118,6 +119,9 @@ pub fn export_market_ops_replay_bundle(
         parameter_hash: bytes_to_hex(&record.envelope.parameter_hash),
         previous_market_state_hash: bytes_to_hex(&record.envelope.previous_market_state_hash),
         expected_envelope_hash: record.envelope_hash.clone(),
+        requirement_rounding: market_ops_requirement_rounding_label(
+            market_ops_requirement_rounding_at(&governance, record.finalized_at_height),
+        ),
     };
     replay_market_ops_bundle_data(&bundle)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
@@ -202,6 +206,14 @@ pub fn market_ops_operation_bundle(
 
     let store = NodeStore::new(options.data_dir.clone());
     let ledger = store.read_ledger()?;
+    // The envelope is checked at the height it is finalized: use the rule of
+    // the next block. Across the activation height, rebuild the bundle.
+    let requirement_rounding = {
+        let genesis = store.read_genesis()?;
+        let governance = store.read_governance()?;
+        let tip = read_chain_tip_or_reconstruct_for_genesis(&store, &genesis)?;
+        market_ops_requirement_rounding_at(&governance, tip.height.saturating_add(1))
+    };
     let nav_asset = ledger.nav_asset(&options.asset_id).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
@@ -325,6 +337,7 @@ pub fn market_ops_operation_bundle(
         &reserve_packet,
         &template,
         &policy_inputs,
+        requirement_rounding,
     )
     .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     envelope
@@ -352,6 +365,7 @@ pub fn market_ops_operation_bundle(
         parameter_hash: bytes_to_hex(&envelope.parameter_hash),
         previous_market_state_hash: bytes_to_hex(&envelope.previous_market_state_hash),
         expected_envelope_hash: expected_envelope_hash.clone(),
+        requirement_rounding: market_ops_requirement_rounding_label(requirement_rounding),
     };
     replay_market_ops_bundle_data(&replay_bundle)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
@@ -1562,8 +1576,17 @@ pub fn navcoin_bridge_supply_status(
                         ),
                     )
                 })?;
+            let vault_safety_activation = match store.read_governance() {
+                Ok(governance) => governance.navcoin_vault_safety_v1_activation_height(),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error),
+            };
             Ok(NavcoinBridgeSupplyReadReport {
-                supply: pftl_uniswap_consensus_supply_status(&ledger, route)?,
+                supply: pftl_uniswap_consensus_supply_status(
+                    &ledger,
+                    route,
+                    vault_safety_activation,
+                )?,
                 spread_recipient: b23_route_spread_recipient(route),
                 funding_sequence: b23_route_funding_sequence(route),
             })
@@ -1788,6 +1811,7 @@ fn pftl_uniswap_consensus_export_packet_status_row(
 fn pftl_uniswap_consensus_supply_status(
     ledger: &LedgerState,
     route: &PftlUniswapConsensusRouteState,
+    navcoin_vault_safety_v1_activation_height: Option<u64>,
 ) -> io::Result<PftlUniswapSupplyStatusReport> {
     route
         .validate()
@@ -2017,6 +2041,7 @@ fn pftl_uniswap_consensus_supply_status(
         available_issue_atoms,
         available_redeem_atoms,
         reserve_backed_redeem_atoms: reserve_backed_nav_atoms,
+        navcoin_vault_safety_v1_activation_height,
         invariant_holds: live_supply_sum_atoms == route.authorized_valid_supply_atoms,
         ledger_hash: pftl_uniswap_route_state_hash(route),
     })

@@ -192,6 +192,39 @@ fn vault_bridge_atoms_to_nav_value(
     })
 }
 
+/// Rounding direction for a NAV-to-settlement conversion. Paying into the
+/// vault (subscribe, reserve, export, mint) rounds up; paying out of the vault
+/// (redemption, NAV redeem settlement) rounds down once
+/// `navcoin_vault_safety_v1` is active, so every remainder stays in the vault.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettlementRounding {
+    Ceil,
+    Floor,
+}
+
+impl SettlementRounding {
+    /// Base-value rounding of an outflow from the vault at `block_height`:
+    /// floor once `navcoin_vault_safety_v1` is active, the historical ceil
+    /// before it.
+    pub fn vault_outflow(compatibility: AssetExecutionCompatibility, block_height: u64) -> Self {
+        if compatibility.navcoin_vault_safety_v1_active(block_height) {
+            Self::Floor
+        } else {
+            Self::Ceil
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ceil => "ceil",
+            Self::Floor => "floor",
+        }
+    }
+}
+
+/// NAV value of `amount_atoms`, in settlement-asset atoms, rounded up. This is
+/// the amount the vault must receive for a subscription, reservation, export
+/// or vault-bridge mint.
 pub fn required_vault_bridge_settlement_atoms(
     amount_atoms: u64,
     nav_asset_precision: u8,
@@ -199,6 +232,28 @@ pub fn required_vault_bridge_settlement_atoms(
     nav_valuation_unit: &str,
     settlement_valuation_unit: &str,
     settlement_asset_precision: u8,
+) -> Result<u64, (&'static str, String)> {
+    vault_bridge_settlement_atoms(
+        amount_atoms,
+        nav_asset_precision,
+        nav_per_unit,
+        nav_valuation_unit,
+        settlement_valuation_unit,
+        settlement_asset_precision,
+        SettlementRounding::Ceil,
+    )
+}
+
+/// NAV value of `amount_atoms`, in settlement-asset atoms, with the given
+/// rounding. Ceil and floor differ by at most one atom.
+pub fn vault_bridge_settlement_atoms(
+    amount_atoms: u64,
+    nav_asset_precision: u8,
+    nav_per_unit: u64,
+    nav_valuation_unit: &str,
+    settlement_valuation_unit: &str,
+    settlement_asset_precision: u8,
+    rounding: SettlementRounding,
 ) -> Result<u64, (&'static str, String)> {
     let nav_asset_scale = 10_u128
         .checked_pow(nav_asset_precision.into())
@@ -237,13 +292,18 @@ pub fn required_vault_bridge_settlement_atoms(
         }
         _ => (raw, nav_asset_scale),
     };
-    let required = numerator.checked_add(denominator - 1).ok_or_else(|| {
-        (
-            "nav_settlement_overflow",
-            "nav settlement valuation-scale rounding would overflow".to_string(),
-        )
-    })? / denominator;
-    u64::try_from(required).map_err(|_| {
+    let value = match rounding {
+        SettlementRounding::Ceil => {
+            numerator.checked_add(denominator - 1).ok_or_else(|| {
+                (
+                    "nav_settlement_overflow",
+                    "nav settlement valuation-scale rounding would overflow".to_string(),
+                )
+            })? / denominator
+        }
+        SettlementRounding::Floor => numerator / denominator,
+    };
+    u64::try_from(value).map_err(|_| {
         (
             "nav_settlement_overflow",
             "nav settlement amount exceeds u64".to_string(),
@@ -599,13 +659,17 @@ fn apply_nav_redeem_vault_bridge_settlement(
                 "nav redeem asset definition is missing".to_string(),
             )
         })?;
-    let required_settlement_atoms = required_vault_bridge_settlement_atoms(
+    // The payout must equal the claim exactly. From navcoin_vault_safety_v1
+    // the claim rounds down, so a split redemption cannot be paid a
+    // rounded-up atom per part.
+    let required_settlement_atoms = vault_bridge_settlement_atoms(
         redemption.amount,
         nav_asset_definition.precision,
         redemption.nav_per_unit,
         &nav_asset.valuation_unit,
         &settlement_nav_asset.valuation_unit,
         settlement_family_asset.precision,
+        SettlementRounding::vault_outflow(compatibility, block_height),
     )?;
     if operation.settlement_amount_atoms != required_settlement_atoms {
         return Err((
@@ -4745,11 +4809,29 @@ fn checked_mul_div_floor(
     })
 }
 
+/// Settlement-asset value of `nav_amount_atoms` on a route, rounded up. Used
+/// for every inflow to the vault (reserve, subscribe, private issue, export).
 fn pftl_uniswap_v2_base_value(
     ledger: &LedgerState,
     route: &PftlUniswapConsensusRouteState,
     nav_asset: &NavTrackedAsset,
     nav_amount_atoms: u64,
+) -> Result<u64, (&'static str, String)> {
+    pftl_uniswap_v2_base_value_rounded(
+        ledger,
+        route,
+        nav_asset,
+        nav_amount_atoms,
+        SettlementRounding::Ceil,
+    )
+}
+
+fn pftl_uniswap_v2_base_value_rounded(
+    ledger: &LedgerState,
+    route: &PftlUniswapConsensusRouteState,
+    nav_asset: &NavTrackedAsset,
+    nav_amount_atoms: u64,
+    rounding: SettlementRounding,
 ) -> Result<u64, (&'static str, String)> {
     let native_definition = ledger
         .asset_definition(&route.native_nav_asset_id)
@@ -4775,13 +4857,14 @@ fn pftl_uniswap_v2_base_value(
                 "PFTL-Uniswap settlement asset must be NAV-registered".to_string(),
             )
         })?;
-    required_vault_bridge_settlement_atoms(
+    vault_bridge_settlement_atoms(
         nav_amount_atoms,
         native_definition.precision,
         nav_asset.nav_per_unit,
         &nav_asset.valuation_unit,
         &settlement_nav_asset.valuation_unit,
         settlement_definition.precision,
+        rounding,
     )
 }
 
@@ -5486,6 +5569,7 @@ pub fn apply_asset_orchard_private_primary_redeem_route_transition(
     ledger: &mut LedgerState,
     operation: &AssetOrchardPrivatePrimaryRedeemActionPayload,
     block_height: u64,
+    compatibility: AssetExecutionCompatibility,
 ) -> Result<(), (&'static str, String)> {
     let route_index = pftl_uniswap_route_index(ledger, &operation.route_id)?;
     let route = ledger.pftl_uniswap_routes[route_index].clone();
@@ -5544,8 +5628,14 @@ pub fn apply_asset_orchard_private_primary_redeem_route_transition(
         ));
     }
     ensure_pftl_uniswap_policy_pricing_fresh(&nav_asset, policy.max_nav_age_blocks, block_height)?;
-    let base_value =
-        pftl_uniswap_v2_base_value(ledger, &route, &nav_asset, operation.mint_amount_atoms)?;
+    // Same outflow rounding as the public redemption.
+    let base_value = pftl_uniswap_v2_base_value_rounded(
+        ledger,
+        &route,
+        &nav_asset,
+        operation.mint_amount_atoms,
+        SettlementRounding::vault_outflow(compatibility, block_height),
+    )?;
     let settlement_output = checked_mul_div_floor(
         base_value,
         policy.redeem_multiplier_bps,
@@ -5756,8 +5846,15 @@ fn apply_pftl_uniswap_primary_redeem(
         ));
     }
     ensure_pftl_uniswap_policy_pricing_fresh(&nav_asset, policy.max_nav_age_blocks, block_height)?;
-    let base_value =
-        pftl_uniswap_v2_base_value(ledger, &route, &nav_asset, operation.nav_amount_atoms)?;
+    // Paying out of the vault: floor from navcoin_vault_safety_v1, so split
+    // redemptions cannot collect a rounded-up atom each time.
+    let base_value = pftl_uniswap_v2_base_value_rounded(
+        ledger,
+        &route,
+        &nav_asset,
+        operation.nav_amount_atoms,
+        SettlementRounding::vault_outflow(compatibility, block_height),
+    )?;
     let settlement_output = checked_mul_div_floor(
         base_value,
         policy.redeem_multiplier_bps,
@@ -9300,6 +9397,7 @@ fn finalize_market_ops_envelope(
     ledger: &mut LedgerState,
     operation: &MarketOpsFinalizeOperation,
     block_height: u64,
+    compatibility: AssetExecutionCompatibility,
 ) -> Result<(), (&'static str, String)> {
     operation
         .envelope
@@ -9387,7 +9485,11 @@ fn finalize_market_ops_envelope(
         })?;
     ensure_market_ops_packets_fresh(ledger, &nav_asset, &packet, block_height)?;
 
-    let expected_envelope = recompute_market_ops_envelope(&operation.asset_id, &packet, operation)?;
+    let rounding = crate::market_policy::RequirementRounding::for_vault_safety_v1(
+        compatibility.navcoin_vault_safety_v1_active(block_height),
+    );
+    let expected_envelope =
+        recompute_market_ops_envelope(&operation.asset_id, &packet, operation, rounding)?;
     if expected_envelope != operation.envelope {
         return Err((
             "market_ops_envelope_mismatch",
@@ -9460,6 +9562,7 @@ fn recompute_market_ops_envelope(
     asset_id: &str,
     packet: &NavReservePacket,
     operation: &MarketOpsFinalizeOperation,
+    rounding: crate::market_policy::RequirementRounding,
 ) -> Result<MarketOpsEnvelope, (&'static str, String)> {
     let inputs = &operation.policy_inputs;
     let valid_global_supply_atoms = u128::from(packet.circulating_supply);
@@ -9471,25 +9574,28 @@ fn recompute_market_ops_envelope(
         inputs.unit_scale,
     )
     .map_err(|error| ("market_ops_policy_error", format!("{error}")))?;
-    let backing_capacity = crate::market_policy::compute_backing_capacity_with_unit_scale(
+    let backing_capacity = crate::market_policy::compute_backing_capacity_with_rounding(
         verified_net_assets_usd_e8,
         valid_global_supply_atoms,
         nav_floor.nav_floor_usd_e8,
         inputs.unit_scale,
+        rounding,
     )
     .map_err(|error| ("market_ops_policy_error", format!("{error}")))?;
-    let portfolio_floor_value_usd_e8 = crate::market_policy::mul_div_floor(
+    let portfolio_floor_value_usd_e8 = crate::market_policy::compute_portfolio_floor_value_usd_e8(
         valid_global_supply_atoms,
         nav_floor.nav_floor_usd_e8,
         inputs.unit_scale,
+        rounding,
     )
     .map_err(|error| ("market_ops_policy_error", format!("{error}")))?;
-    let alignment = crate::market_policy::compute_alignment_reserve_requirement(
+    let alignment = crate::market_policy::compute_alignment_reserve_requirement_with_rounding(
         portfolio_floor_value_usd_e8,
         &inputs.cost_to_restore_14d_usd_e8,
         &inputs.cost_to_restore_90d_usd_e8,
         to_alignment_params(&inputs.alignment_params),
         inputs.previous_required_alignment_reserve_usd_e8,
+        rounding,
     )
     .map_err(|error| ("market_ops_policy_error", format!("{error}")))?;
 

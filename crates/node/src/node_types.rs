@@ -1358,6 +1358,11 @@ pub struct MarketOpsReplayBundle {
     pub parameter_hash: String,
     pub previous_market_state_hash: String,
     pub expected_envelope_hash: String,
+    /// `vault_safe_v1` when the envelope's backing and alignment figures use
+    /// the `navcoin_vault_safety_v1` rounding (requirements rounded up).
+    /// Absent for the legacy rounding of every envelope finalized before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requirement_rounding: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

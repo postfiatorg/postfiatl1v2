@@ -170,7 +170,12 @@ def main():
     before=after_buy;newroute=buyroute
     # Existing product cash-in is B23 redemption into pooled family PFUSDC.
     # One B23 is burned ONLY inside this isolated canary ledger.
-    redeemed=1_000_000;gross=(redeemed*price+999999)//1_000_000
+    # Base value at the cash-in height: ceil before the governed
+    # navcoin_vault_safety_v1 height, floor from it.
+    activation=min((x['value'] for x in base['governance'].get('amendments',[])
+        if x.get('kind')=='navcoin_vault_safety_v1_activation_height' and x.get('value',0)>0),default=None)
+    redeemed=1_000_000;cash_in_height=h+7
+    gross=redeemed*price//1_000_000 if activation is not None and cash_in_height>=activation else (redeemed*price+999999)//1_000_000
     payout=gross*policy['redeem_multiplier_bps']//10000
     redeem=dict(operation='pftl_uniswap_primary_redeem',settlement_source_asset_id=None,
         owner=f.HOLDER,settlement_recipient=f.HOLDER,route_id=f.ROUTE_ID,
@@ -178,7 +183,7 @@ def main():
         nav_amount_atoms=redeemed,min_settlement_value_atoms=payout,
         route_epoch=advance['next_route_epoch'],policy_epoch=policy['policy_epoch'],policy_hash=policy['policy_hash'],
         pricing_nav_epoch=m['observation_epoch'],pricing_reserve_packet_hash=packet_hash,expires_at_height=h+20)
-    current=apply('cash-in',redeem,h+7,source=f.HOLDER,key=f.HOLDER_KEY)
+    current=apply('cash-in',redeem,cash_in_height,source=f.HOLDER,key=f.HOLDER_KEY)
     after=load(current)['ledger'];afterroute=item(after['pftl_uniswap_routes'],'route_id',f.ROUTE_ID)
     checks=dict(profile_switch_supply_unchanged=True,finalized_epoch=newnav['finalized_epoch']==m['observation_epoch'],
         market_buy=all(market_checks.values()),route_invariant=invariant(afterroute),
