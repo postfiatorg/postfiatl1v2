@@ -1711,7 +1711,7 @@ fn find_reproposal_batch(
                 Some((modified, entry.path()))
             })
             .collect::<Vec<_>>();
-        proposals.sort_by(|left, right| right.0.cmp(&left.0));
+        proposals.sort_by_key(|proposal| std::cmp::Reverse(proposal.0));
         for (_, proposal) in proposals
             .into_iter()
             .take(MAX_REPROPOSAL_REQUEST_FILES_SCANNED)
@@ -1927,11 +1927,14 @@ fn propose(
 // RPC: finality submits become "admit, then wait for the loop".
 // ---------------------------------------------------------------------------
 
+/// Admits one parsed transaction into the mempool of a data directory.
+type LoopAdmit = Box<dyn Fn(&Path) -> io::Result<()>>;
+
 struct LoopSubmit {
     tx_id: String,
     schema: &'static str,
     event: &'static str,
-    admit: Box<dyn Fn(&Path) -> io::Result<()>>,
+    admit: LoopAdmit,
 }
 
 fn parse_loop_submit(request: &RpcRequest) -> Option<Result<LoopSubmit, (String, String)>> {
