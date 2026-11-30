@@ -60,8 +60,8 @@ M = {
     ],
     # The clock window is gone; freshness is the cookie's time bucket.
     "no_clock_check": [
-        ("&[COOKIE_LABEL, &ip_bytes(source), &bucket.to_be_bytes(), nonce, th_hello],",
-         "&[COOKIE_LABEL, &ip_bytes(source), &0u64.to_be_bytes(), nonce, th_hello],"),
+        ("                &ip_bytes(source),\n                &bucket.to_be_bytes(),\n                nonce,",
+         "                &ip_bytes(source),\n                &0u64.to_be_bytes(),\n                nonce,"),
         ("                    &bucket.to_be_bytes()[..],",
          "                    &0u64.to_be_bytes()[..],"),
     ],
@@ -75,8 +75,8 @@ M = {
         ("    if !verify(\n        &responder_key,", "    if false && !verify(\n        &responder_key,"),
     ],
     "dialer_skips_responder_finished": [
-        ("if !hmac_verify(&secrets.responder_finished[..], &th_signed, responder_finished) {",
-         "if false {"),
+        ("    if !hmac_verify(\n        &secrets.responder_finished[..],",
+         "    if false && !hmac_verify(\n        &secrets.responder_finished[..],"),
     ],
     "listener_skips_initiator_finished": [
         ("    if !hmac_verify(\n        &secrets.initiator_finished[..],",
@@ -103,8 +103,8 @@ M = {
          "pub fn is_link_signing_message(message: &[u8]) -> bool {\n    return true;\n"),
     ],
     "finished_keys_same": [
-        ('expand_label(&responder_hs[..], b"finished", &[], &mut responder_finished[..])?;',
-         'expand_label(&initiator_hs[..], b"finished", &[], &mut responder_finished[..])?;'),
+        ("    expand_label(\n        &responder_hs[..],\n        b\"finished\",",
+         "    expand_label(\n        &initiator_hs[..],\n        b\"finished\","),
     ],
     "no_recv_limit": [
         ("if !self.within_limits(&self.recv, plaintext_len) {", "if false {"),
@@ -123,8 +123,8 @@ M = {
         ("if !guard.cookie_is_valid(source, echoed_nonce, &th_hello, echoed_cookie) {", "if false {"),
     ],
     "cookie_not_bound_to_source": [
-        ("&[COOKIE_LABEL, &ip_bytes(source), &bucket.to_be_bytes(), nonce, th_hello],",
-         "&[COOKIE_LABEL, &[0u8; 16], &bucket.to_be_bytes(), nonce, th_hello],"),
+        ("                COOKIE_LABEL,\n                &ip_bytes(source),\n",
+         "                COOKIE_LABEL,\n                &[0u8; 16],\n"),
         ("                    &ip_bytes(source)[..],", "                    &[0u8; 16][..],"),
     ],
     "no_peer_handshake_rate": [
@@ -161,7 +161,7 @@ M = {
         ("        while self.plain_at == self.plain.len() {", "        if self.plain_at == self.plain.len() {"),
     ],
     "cut_reads_as_clean_close": [
-        ("                Ok(0) => {\n                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, LINK_CUT_MESSAGE))\n                }",
+        ("                Ok(0) => {\n                    return Err(io::Error::new(\n                        io::ErrorKind::UnexpectedEof,\n                        LINK_CUT_MESSAGE,\n                    ))\n                }",
          "                Ok(0) => {\n                    self.peer_closed = true;\n                    return Ok(false);\n                }"),
     ],
 }
