@@ -107,6 +107,13 @@ jobs:
           cargo test -p postfiat-node --locked -- --exact --test-threads=1 \
             transport_batch_payload_tests::a_peer_refusing_past_the_retry_budget_is_asked_until_the_deadline_and_the_round_certifies \
             transport_batch_payload_tests::a_prepare_answered_8s_late_does_not_delay_an_early_quorum_round
+      - name: Validator set changes on a real-transport network, alone
+        # Remove, admit, suspend and restore, and rotate a key on a running
+        # consensus v2 network; its rounds have wall-clock timeouts.
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test --locked -p postfiat-node --bin postfiat-node -- --ignored --exact \
+            validator_set_change_tests::validator_set_changes_on_a_running_consensus_v2_network
       - name: Warn when the job comes close to its time limit
         # A warning only: this step never fails the job.
         if: always()

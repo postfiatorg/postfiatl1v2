@@ -31,7 +31,8 @@ use postfiat_network::{
 };
 use postfiat_node::{
     account, account_assets, account_bridge_holds, account_escrows, account_lines, account_nfts,
-    account_offers, account_tx, account_tx_index_status, active_validator_ids_for_node,
+    account_offers, account_tx, account_tx_index_status, active_validator_ids_for_block,
+    active_validator_ids_for_node,
     asset_bridge_holds, fastpay_fee_quote,
     admit_fastlane_primary_to_mempool, aggregate_block_certificate,
     aggregate_block_timeout_certificate, aggregate_prevalidated_verified_block_certificate,

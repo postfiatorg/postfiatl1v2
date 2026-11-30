@@ -705,3 +705,58 @@ fn owned_input_locks_hold_across_registry_roots() {
     .unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// The drafting tools ask for every declared validator before the gate and
+/// for the BFT quorum once the gate is active at the next block, so the
+/// gate's own first activation on a running chain is unanimous.
+#[test]
+fn governance_bft_ratify_tools_draft_at_the_bft_quorum_after_the_gate() {
+    let c = chain("ratify-draft", 6);
+    let draft = |label: &str| {
+        ratify_governance(RatifyGovernanceOptions {
+            data_dir: c.dir.clone(),
+            validators: c.validators.clone(),
+            support: c.validators.clone(),
+            kind: postfiat_types::GOVERNANCE_KIND_FASTPAY_FEE_V1_ACTIVATION_HEIGHT.to_string(),
+            value: 500,
+            activation_height: 0,
+            veto_until_height: 0,
+            paused: false,
+            amendment_file: c.root.join(format!("{label}.amendment.json")),
+        })
+        .unwrap()
+    };
+    let gate_draft = ratify_governance(RatifyGovernanceOptions {
+        data_dir: c.dir.clone(),
+        validators: c.validators.clone(),
+        support: c.validators.clone(),
+        kind: postfiat_types::GOVERNANCE_KIND_GOVERNANCE_BFT_QUORUM_V1_ACTIVATION_HEIGHT
+            .to_string(),
+        value: 10,
+        activation_height: 0,
+        veto_until_height: 0,
+        paused: false,
+        amendment_file: c.root.join("gate.amendment.json"),
+    })
+    .unwrap();
+    assert_eq!(gate_draft.quorum, 6, "the gate itself is drafted unanimous");
+    assert_eq!(draft("before").quorum, 6);
+    let next = tip(&c) + 1;
+    // Scheduled for a later block: not active at the next block yet.
+    schedule_gate(&c, next + 1);
+    assert_eq!(draft("scheduled").quorum, 6);
+    schedule_gate(&c, next);
+    assert_eq!(draft("active").quorum, 5, "⌊2·6/3⌋ + 1");
+    let set = ratify_validator_set(RatifyValidatorSetOptions {
+        data_dir: c.dir.clone(),
+        validators: c.validators.clone(),
+        support: c.validators[..5].to_vec(),
+        validator_count: 6,
+        activation_height: 0,
+        veto_until_height: 0,
+        paused: false,
+        amendment_file: c.root.join("set.amendment.json"),
+    })
+    .unwrap();
+    assert_eq!(set.quorum, 5);
+}

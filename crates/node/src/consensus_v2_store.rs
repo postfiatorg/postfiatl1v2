@@ -14,7 +14,10 @@ use postfiat_types::{
     ConsensusV2TimeoutCertificate, ConsensusV2TimeoutVote, CONSENSUS_V2_SAFETY_STATE_SCHEMA,
 };
 
-use crate::{active_validator_pubkeys_for, atomic_write, genesis_hash, NodeStore};
+use crate::{
+    active_validator_pubkeys_in, atomic_write, genesis_hash, validator_set_state_for_block,
+    NodeStore,
+};
 
 #[doc(hidden)]
 pub const CONSENSUS_V2_SAFETY_DIR: &str = "consensus-v2-safety";
@@ -26,7 +29,6 @@ pub fn live_consensus_v2_context(
 ) -> io::Result<(ConsensusV2Domain, ConsensusV2ValidatorSet)> {
     let store = NodeStore::new(data_dir);
     let genesis = store.read_genesis()?;
-    let governance = store.read_governance()?;
     let committed_height = match store.read_chain_tip() {
         Ok(tip) => {
             if tip.chain_id != genesis.chain_id
@@ -46,6 +48,12 @@ pub fn live_consensus_v2_context(
             .map_or(0, |block| block.header.height),
         Err(error) => return Err(error),
     };
+    // The committee of the next block: registry updates due at
+    // `committed_height + 1` are applied, as block replay and the voter do.
+    let next_height = committed_height
+        .checked_add(1)
+        .ok_or_else(|| invalid_data("consensus v2 next height overflow"))?;
+    let (governance, registry) = validator_set_state_for_block(&store, &genesis, next_height)?;
     let committee_epoch = 1u64
         .checked_add(
             governance
@@ -59,7 +67,7 @@ pub fn live_consensus_v2_context(
     // derives it (`block_replay_wallet.rs`), not the genesis names: a removed,
     // suspended, admitted or rotated validator is reflected from the height
     // its registry update activates.
-    let validators = active_validator_pubkeys_for(data_dir, &governance)?
+    let validators = active_validator_pubkeys_in(&registry, &governance)?
         .into_iter()
         .map(|(validator_id, public_key_hex)| ConsensusV2Validator {
             validator_id,

@@ -2,7 +2,10 @@ pub fn ratify_validator_set(options: RatifyValidatorSetOptions) -> io::Result<Go
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
     let domain = cobalt_domain(&genesis);
-    let config = EssentialSubsetConfig::all_of(options.validators);
+    let mut config = EssentialSubsetConfig::all_of(options.validators);
+    if let Some(quorum) = governance_bft_draft_quorum(&store, &genesis, config.validators.len())? {
+        config.quorum = quorum;
+    }
     let lifecycle = GovernanceAmendmentLifecycle {
         activation_height: options.activation_height,
         veto_until_height: options.veto_until_height,
@@ -33,6 +36,9 @@ pub fn ratify_governance(options: RatifyGovernanceOptions) -> io::Result<Governa
         || postfiat_types::external_lane_committee_amendment_parts(&options.kind).is_some()
     {
         config.quorum = postfiat_types::external_lane_amendment_threshold(config.validators.len());
+    }
+    if let Some(quorum) = governance_bft_draft_quorum(&store, &genesis, config.validators.len())? {
+        config.quorum = config.quorum.min(quorum);
     }
     if let Some(quorum) = solana_exit_draft_quorum(
         &store,
@@ -95,6 +101,34 @@ pub fn ratify_governance(options: RatifyGovernanceOptions) -> io::Result<Governa
     }
     write_amendment_file(&options.amendment_file, &amendment)?;
     Ok(amendment)
+}
+
+/// The quorum an amendment is drafted with once governance BFT quorum v1 is
+/// active at the next block, or `None` before it (the declared set's
+/// unanimity stays).
+///
+/// Before the gate a node accepts any declared quorum, so a drafted
+/// amendment is safe only when every declared validator signs it; the first
+/// activation of the gate on a running chain is therefore unanimous. From the
+/// gate on, every node refuses a governance action below ⌊2n/3⌋ + 1 of the
+/// active set, so the drafting tools ask for that many and one offline
+/// validator no longer blocks an activation.
+fn governance_bft_draft_quorum(
+    store: &NodeStore,
+    genesis: &Genesis,
+    validators: usize,
+) -> io::Result<Option<usize>> {
+    let next_height = next_block_height_from_chain_tip(store, genesis)?;
+    if !postfiat_types::governance_bft_quorum_v1_active(
+        genesis,
+        &store.read_governance()?,
+        next_height,
+    ) {
+        return Ok(None);
+    }
+    bft_quorum_threshold(validators)
+        .map(Some)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))
 }
 
 /// The quorum a Solana exit decision is drafted with under the second release, or `None` when
@@ -536,7 +570,10 @@ pub fn create_fastswap_governance_bootstrap(
         bytes_to_hex(&bootstrap_id.0)
     );
     let domain = cobalt_domain(&genesis);
-    let config = EssentialSubsetConfig::all_of(options.validators);
+    let mut config = EssentialSubsetConfig::all_of(options.validators);
+    if let Some(quorum) = governance_bft_draft_quorum(&store, &genesis, config.validators.len())? {
+        config.quorum = quorum;
+    }
     let lifecycle = GovernanceAmendmentLifecycle {
         activation_height: options.activation_height,
         veto_until_height: options.veto_until_height,
@@ -784,7 +821,10 @@ pub fn create_vault_bridge_route_profile_governance(
     }
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let domain = cobalt_domain(&genesis);
-    let config = EssentialSubsetConfig::all_of(options.validators);
+    let mut config = EssentialSubsetConfig::all_of(options.validators);
+    if let Some(quorum) = governance_bft_draft_quorum(&store, &genesis, config.validators.len())? {
+        config.quorum = quorum;
+    }
     let amendment = ratify_governance_amendment_with_lifecycle(
         &domain,
         &config,
@@ -903,7 +943,10 @@ pub fn create_validator_registry_update(
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
     let domain = cobalt_domain(&genesis);
-    let config = EssentialSubsetConfig::all_of(options.validators);
+    let mut config = EssentialSubsetConfig::all_of(options.validators);
+    if let Some(quorum) = governance_bft_draft_quorum(&store, &genesis, config.validators.len())? {
+        config.quorum = quorum;
+    }
     let previous_record = options
         .previous_record_file
         .as_deref()

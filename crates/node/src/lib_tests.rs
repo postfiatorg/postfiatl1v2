@@ -29,6 +29,7 @@ mod tests {
     mod fastpay_non_signer_anchor;
     mod signer_committee_rotation_dry_run;
     mod governance_bft_quorum;
+    mod live_committee_derivation;
     mod fastpay_commitment_versions;
     mod orchard_transfer_escrow;
     mod replicated_state_activation;

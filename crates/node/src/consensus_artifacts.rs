@@ -996,6 +996,19 @@ pub fn active_validator_ids_for_node(options: NodeOptions) -> io::Result<Vec<Str
     active_validator_ids(&governance)
 }
 
+/// Active validator ids that certify the block at `block_height`: the
+/// committed set with every validator registry update due at that height
+/// applied, exactly as voters and block replay derive it.
+pub fn active_validator_ids_for_block(
+    data_dir: &Path,
+    block_height: u64,
+) -> io::Result<Vec<String>> {
+    let store = NodeStore::new(data_dir);
+    let genesis = store.read_genesis()?;
+    let (governance, _) = validator_set_state_for_block(&store, &genesis, block_height)?;
+    active_validator_ids(&governance)
+}
+
 pub(super) fn active_validator_ids(governance: &GovernanceState) -> io::Result<Vec<String>> {
     if governance.active_validators.is_empty() {
         return local_validator_ids(governance.active_validator_count);
@@ -5277,11 +5290,18 @@ pub(super) fn active_validator_pubkeys_for(
     data_dir: &std::path::Path,
     governance: &GovernanceState,
 ) -> io::Result<Vec<(String, String)>> {
-    let validators = active_validator_ids(governance)?;
     let registry = read_validator_registry_file(&data_dir.join("validator_registry.json"))?;
-    validate_validator_registry_for_validators(&registry, &validators)?;
+    active_validator_pubkeys_in(&registry, governance)
+}
+
+pub(super) fn active_validator_pubkeys_in(
+    registry: &ValidatorRegistry,
+    governance: &GovernanceState,
+) -> io::Result<Vec<(String, String)>> {
+    let validators = active_validator_ids(governance)?;
+    validate_validator_registry_for_validators(registry, &validators)?;
     Ok(
-        validator_registry_subset_for_validators(&registry, &validators)?
+        validator_registry_subset_for_validators(registry, &validators)?
             .validators
             .into_iter()
             .map(|record| (record.node_id, record.public_key_hex))

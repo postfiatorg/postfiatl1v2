@@ -9,11 +9,12 @@ mod validator_set_change_tests {
 
     use super::*;
     use postfiat_node::{
-        active_validator_ids_for_node, assemble_signed_validator_registry_update,
-        create_validator_registry_update, live_consensus_v2_context,
-        sign_validator_registry_update_authorization, validator_registry_root_report,
-        ValidatorRegistryAuthorizationSignOptions, ValidatorRegistryRootOptions,
-        ValidatorRegistryUpdateAssembleOptions, ValidatorRegistryUpdateOptions,
+        active_validator_ids_for_block, active_validator_ids_for_node,
+        assemble_signed_validator_registry_update, create_validator_registry_update,
+        live_consensus_v2_context, sign_validator_registry_update_authorization,
+        validator_registry_root_report, ValidatorRegistryAuthorizationSignOptions,
+        ValidatorRegistryRootOptions, ValidatorRegistryUpdateAssembleOptions,
+        ValidatorRegistryUpdateOptions,
     };
     use postfiat_types::ValidatorRegistryEntry;
     use std::io;
@@ -129,7 +130,7 @@ mod validator_set_change_tests {
         }
         let topology_file = root.join("topology.json");
         let (base_port, listeners) = reserve_ports(7);
-        let _ = prewarm_shielded_verifier_cache("validator set change test");
+        prewarm_shielded_verifier_cache("validator set change test").expect("prewarm verifier");
         let mut topology = write_consensus_v2_topology(TopologyConsensusV2Options {
             chain_id: CHAIN_ID.to_string(),
             validators: 6,
@@ -160,11 +161,10 @@ mod validator_set_change_tests {
     }
 
     impl Net {
+        /// The committee of the next block: the committed set with every
+        /// registry update due at that height applied.
         fn active(&self) -> Vec<String> {
-            active_validator_ids_for_node(NodeOptions {
-                data_dir: self.dirs[0].clone(),
-            })
-            .expect("active set")
+            active_validator_ids_for_block(&self.dirs[0], self.height() + 1).expect("active set")
         }
 
         fn index(id: &str) -> usize {
@@ -221,7 +221,16 @@ mod validator_set_change_tests {
                         30_000,
                         None,
                         true,
-                        None,
+                        Some(TransportShieldedVerifierPrewarmReport {
+                            schema: "postfiat-transport-shielded-verifier-prewarm-v1".to_string(),
+                            requested: true,
+                            total_ms: 0.0,
+                            asset_orchard_swap_verifier_warm: true,
+                            asset_orchard_swap_verifier_ms: Some(0.0),
+                            asset_orchard_private_egress_verifier_warm: true,
+                            asset_orchard_private_egress_verifier_ms: Some(0.0),
+                            asset_orchard_private_egress_verifier_breakdown: None,
+                        }),
                         Some(listener),
                         &shutdown,
                     )
@@ -276,16 +285,28 @@ mod validator_set_change_tests {
                 let report = handle.join().expect("thread").expect("validator service");
                 assert!(report.rejected.is_empty(), "{:?}", report.rejected);
             }
-            self.assert_agreement(height);
+            self.assert_agreement(height, false);
             proposer
         }
 
-        /// Every active node is at `height` with one tip and state root, and
-        /// derives the same consensus v2 domain and validator set.
-        fn assert_agreement(&self, height: u64) {
+        /// Every node of the committee that certified `height` (and, with
+        /// `include_next`, every node of the next block's committee) is at
+        /// `height` with one tip and state root, and derives the same next
+        /// committee, consensus v2 domain and validator set. An admitted or
+        /// restored node joins the check once it has the chain state.
+        fn assert_agreement(&self, height: u64, include_next: bool) {
             let active = self.active();
+            let mut members = active_validator_ids_for_node(NodeOptions {
+                data_dir: self.dirs[0].clone(),
+            })
+            .expect("committed set");
+            if include_next {
+                members.extend(active.iter().cloned());
+                members.sort();
+                members.dedup();
+            }
             let mut seen = None;
-            for id in &active {
+            for id in &members {
                 let dir = &self.dirs[Self::index(id)];
                 let report = status(NodeOptions {
                     data_dir: dir.clone(),
@@ -293,7 +314,10 @@ mod validator_set_change_tests {
                 .expect("status");
                 assert_eq!(report.block_height, height, "{id} height");
                 let (domain, validators) = live_consensus_v2_context(dir).expect("context");
+                let next_committee =
+                    active_validator_ids_for_block(dir, height + 1).expect("next committee");
                 let view = (
+                    next_committee,
                     report.block_tip_hash,
                     report.state_root,
                     serde_json::to_string(&domain).unwrap(),
@@ -305,7 +329,7 @@ mod validator_set_change_tests {
                     Some(first) => assert_eq!(first, &view, "{id} disagrees at {height}"),
                 }
             }
-            let (_, _, _, ids, quorum) = seen.unwrap();
+            let (_, _, _, _, ids, quorum) = seen.unwrap();
             assert_eq!(ids, active, "consensus v2 set is the governed active set");
             assert_eq!(
                 quorum,
@@ -348,6 +372,10 @@ mod validator_set_change_tests {
             let records = after["validators"].as_array_mut().unwrap();
             match op {
                 "remove" | "suspend" => records.retain(|r| r["node_id"] != subject),
+                // A live node keeps a suspended validator's record on disk
+                // (roots are over the listed validators only, so a suspend
+                // is reflected without dropping it); a restore lists it again.
+                "admit" | "reactivate" if records.iter().any(|r| r["node_id"] == subject) => {}
                 "admit" | "reactivate" => {
                     let entry = new.clone().unwrap();
                     records.push(serde_json::json!({
@@ -490,6 +518,7 @@ mod validator_set_change_tests {
     }
 
     #[test]
+    #[ignore = "a real-transport network for about 20 minutes; CI runs it alone (rust-ci.yml)"]
     fn validator_set_changes_on_a_running_consensus_v2_network() {
         let started = std::time::Instant::now();
         let mut net = net();
@@ -499,15 +528,11 @@ mod validator_set_change_tests {
 
         // Remove validator-5: from the next block five validators, quorum 4.
         let previous = net.entry(5, true);
-        let removed = ValidatorRegistryEntry {
-            active: false,
-            ..previous.clone()
-        };
         net.registry_round(
             "remove",
             "validator-5",
             Some(previous),
-            Some(removed),
+            None,
             ids(&[0, 1, 2, 3, 4]),
         );
         let at = net.height();
@@ -539,6 +564,7 @@ mod validator_set_change_tests {
         );
         let at = net.height();
         net.sync_from_primary(6);
+        net.assert_agreement(at, true);
         let mut proposers = Vec::new();
         for _ in 0..6 {
             proposers.push(net.transfer_round());
@@ -579,6 +605,7 @@ mod validator_set_change_tests {
         );
         let restored_at = net.height();
         net.sync_from_primary(2);
+        net.assert_agreement(restored_at, true);
         for _ in 0..6 {
             net.transfer_round();
         }

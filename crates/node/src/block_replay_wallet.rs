@@ -1686,6 +1686,31 @@ pub(super) fn governance_with_due_validator_registry_activations(
     Ok(governance)
 }
 
+/// Governance and validator registry of the committee that certifies the
+/// block at `block_height`: the committed state with every registry update
+/// due at that height applied. This is the set block replay checks the
+/// certificate against (`activate_validator_registry_updates_for_height`), so
+/// a proposer, a voter and the consensus v2 domain all agree on it at a
+/// membership or key boundary.
+pub(super) fn validator_set_state_for_block(
+    store: &NodeStore,
+    genesis: &Genesis,
+    block_height: u64,
+) -> io::Result<(GovernanceState, ValidatorRegistry)> {
+    let mut governance = store.read_governance()?;
+    let due = activate_due_validator_registry_updates_for_commit(
+        store,
+        genesis,
+        &mut governance,
+        block_height,
+    )?;
+    let registry = match due.registry {
+        Some(registry) => registry,
+        None => read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?,
+    };
+    Ok((governance, registry))
+}
+
 pub(super) fn activate_due_validator_registry_updates_for_commit(
     store: &NodeStore,
     genesis: &Genesis,
