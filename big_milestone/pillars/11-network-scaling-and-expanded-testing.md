@@ -13,23 +13,41 @@ The chain works with our six validators when all six are up and close together. 
 
 The proposal is to start the new chain with our own six validators. That is a safe place to start, but it does not remove the first two problems. Both exist at six.
 
-Items marked **(decision)** are yours. Items marked **(mine)** are my suggestions, not something you or Domagoj asked for.
+## Decisions made (30 November 2026)
+
+The founder made these. They are settled; the to-do items below are the work to carry them out.
+
+| # | Question | Decision |
+| --- | --- | --- |
+| 1 | When may a proposer start the next block? | Once enough validators have the last one (5 of 6). It keeps sending to the rest in the background. |
+| 2 | Who drives the chain? | The validators. Each runs its own block loop and its own timer to skip a dead proposer. The wallet proxy only forwards transactions. |
+| 3 | When are blocks made? | Whenever transactions are waiting, many per block. When idle, an empty heartbeat block every 5 minutes. |
+| 4 | How are late votes counted? | On chain. The next block carries the signed votes that arrived after the last certificate closed. |
+| 5 | What if one observer goes quiet? | Two fresh observers that agree are enough. The stale one is ignored. |
+| 6 | How many validators at the start? | Six, all ours. |
+| 7 | What size is proven before an outsider gets a vote? | 16, on separate machines. |
+| 8 | What machine does a validator need? | 4 processors, 8 GB of memory, 200 GB of disk. Provisional until the live timing is explained and growth is measured. Our own six move to it. |
+| 9 | How does an outside validator connect? | The validator link gets its own encryption, and each validator has a public address. No private network of ours. |
+| 10 | Where is a validator's signing key kept? | With a separate signer process, not in the node's folder. Required. Our own six move to it first. |
+| 11 | What happens to #323, #324 and tasknode #460? | Closed. Decision 4 replaces them. |
+
+Items marked **(mine)** are my suggestions, not something the founder or Domagoj asked for.
 
 ## 1. The chain must survive one validator going down — urgent
 
-- [ ] **(decision)** Agree the rule: a proposer may start the next block once enough validators have the last one, and keeps sending to the rest in the background. Today it waits for all of them ([`transport_runtime.rs:3661`](https://github.com/postfiatorg/postfiatl1v2/blob/cade001b2/crates/node/src/transport_runtime.rs#L3661)).
-- [ ] Build that change and have it read independently. It is on the consensus path.
-- [ ] Validators skip a dead proposer on their own timer. Today the wallet proxy has to ask them.
-- [ ] Fix the wallet proxy so it moves to the next proposer ([`rpc-routing.js:804`](https://github.com/postfiatorg/postfiatl1v2/blob/cade001b2/wallet-proxy/rpc-routing.js#L804) and [`:911`](https://github.com/postfiatorg/postfiatl1v2/blob/cade001b2/wallet-proxy/rpc-routing.js#L911)).
+- [ ] Build decision 1: a proposer starts the next block once 5 of 6 have the last one, and keeps sending to the rest in the background. Today it waits for all of them ([`transport_runtime.rs:3661`](https://github.com/postfiatorg/postfiatl1v2/blob/cade001b2/crates/node/src/transport_runtime.rs#L3661)).
+- [ ] Have that change read independently. It is on the consensus path.
+- [ ] Build decision 2: each validator runs its own block loop and skips a dead proposer on its own timer. Today the wallet proxy does both.
+- [ ] Reduce the wallet proxy to forwarding transactions. Its proposer logic goes away ([`rpc-routing.js:804`](https://github.com/postfiatorg/postfiatl1v2/blob/cade001b2/wallet-proxy/rpc-routing.js#L804) and [`:911`](https://github.com/postfiatorg/postfiatl1v2/blob/cade001b2/wallet-proxy/rpc-routing.js#L911)).
 - [ ] An alarm when the chain makes no block for a set time. Nothing reports a stall today.
 - [ ] Rerun Domagoj's test from #357. Pass means: one validator off, the chain keeps making blocks, in 10 of 10 runs.
 
 ## 2. Uptime must be measured fairly
 
-- [ ] **(decision)** Choose how late votes are counted. The four choices are in the [timing page](03-validator-uptime-timing-problem.md#the-choices).
-- [ ] **(decision)** Choose what happens when one observer goes quiet. Today the whole result is refused after an hour, even when the other two agree.
-- [ ] Build the choice. Pass means: with all validators healthy, every one scores above 95% from all three observers.
-- [ ] Decide on pull requests [#323](https://github.com/postfiatorg/postfiatl1v2/pull/323), [#324](https://github.com/postfiatorg/postfiatl1v2/pull/324) and [tasknode#460](https://github.com/postfiatorg/tasknode/pull/460): merge, rework or close. Domagoj notes #323 must not merge alone.
+- [ ] Build decision 4: the next block carries the signed votes that arrived after the last certificate closed. Observers count from the chain only.
+- [ ] Build decision 5: a result is accepted when two fresh observers agree. Today the whole result is refused once one statement is an hour old.
+- [ ] Pass means: with all validators healthy, every one scores above 95% from all three observers.
+- [x] Close pull requests [#323](https://github.com/postfiatorg/postfiatl1v2/pull/323), [#324](https://github.com/postfiatorg/postfiatl1v2/pull/324) and [tasknode#460](https://github.com/postfiatorg/tasknode/pull/460) (decision 11). Closed 30 November. #324 also carried rollback and replica-readiness changes; any part still wanted goes into a new, smaller pull request.
 - [ ] Put the third observer at a third hosting company. Today there are two companies and one operator.
 
 ## 3. More than six validators
@@ -49,8 +67,8 @@ What Domagoj measured, all on one machine ([#356](https://github.com/postfiatorg
 
 Data sent per block grows with the square of the validator count: 2.2 MB at 6, 29.7 MB at 25.
 
-- [ ] **(decision)** Confirm the new chain starts with our six validators.
-- [ ] **(decision)** Set the size the chain must be proven at before outside validators are seated (12, 16 or 25).
+- [ ] The new chain starts with our six validators (decision 6).
+- [ ] Prove the chain at 16 validators on separate machines before any outsider gets a vote (decision 7).
 - [ ] Measure 6, 12, 16 and 25 with validators in different places. The one-machine numbers leave out network distance, which adds about three round trips per block.
 - [ ] Check block size and data use at that size against what an ordinary validator machine and connection can carry.
 - [ ] **(mine)** Add a test that creates a chain at 11, 12, 16 and 25 validators on every release, so the sorting fault cannot come back.
@@ -117,18 +135,19 @@ I read the code on `main` at `cade001b2` and looked at the six live validators, 
 
 **7.1 The wallet proxy runs the chain.** No validator starts a block on its own. The wallet proxy picks the proposer, hands it the transaction, and, when a proposer is dead, collects the "skip" votes and carries them to the next one ([`finality_view_recovery.rs:1`](https://github.com/postfiatorg/postfiatl1v2/blob/cade001b2/crates/node/src/finality_view_recovery.rs#L1), [`rpc-routing.js:958`](https://github.com/postfiatorg/postfiatl1v2/blob/cade001b2/wallet-proxy/rpc-routing.js#L958)). It needs private access to every validator to do this, and its validator list is a fixed setting. With outside validators, either each one gives our proxy that access or the chain cannot use their turn.
 
-- [ ] **(decision)** Validators make blocks and skip dead proposers themselves, with no outside coordinator. This is the larger form of the item in section 1.
+- [ ] Decision 2 settles this. The work is in section 1.
 
 **7.2 One transaction per block, and no blocks without a transaction.** The wallet path builds a block around a single transaction ([`rpc_cli.rs:3409`](https://github.com/postfiatorg/postfiatl1v2/blob/cade001b2/crates/node/src/rpc_cli.rs#L3409), `max_transactions: 1`). The live validators run no service that makes blocks on a timer. The chain has made 2,059 blocks since July. So the chain's speed is one transaction per block round, each transaction costs a full block of signatures, and on a quiet day there is nothing to measure uptime on.
 
-- [ ] **(decision)** Blocks on a steady beat, each carrying many transactions.
+- [ ] Build decision 3: a block whenever transactions are waiting, many per block, and an empty heartbeat block every 5 minutes when idle.
 
 **7.3 A block has no clock.** The block header carries no time ([`core_chain.rs:697`](https://github.com/postfiatorg/postfiatl1v2/blob/cade001b2/crates/types/src/core_chain.rs#L697)). With blocks made only on demand, counting blocks is not a measure of time. This is already on your list; it also blocks the 25-day and 14-day uptime rules from being checked on chain.
 
 **7.4 The live chain is far slower than the lab numbers.** The last 40 block rounds started on validator-0 took a median of 9.3 seconds, from 6.7 to 21.1. The one-machine figure for six validators is 0.44. The live validators have 2 processors and 4 GB of memory; the test machine had 16 processors. At 25 validators the proposer alone used 2.6 processor-seconds per block on that test machine.
 
 - [ ] Find where the nine seconds go on the live chain before trusting any size above six.
-- [ ] **(decision)** Set the minimum machine for a validator.
+- [ ] Put the provisional minimum in the guide: 4 processors, 8 GB, 200 GB (decision 8). Confirm it once the timing is explained.
+- [ ] Move our own six validators to that size.
 
 **7.5 Storage grows by about half a megabyte per block.** The state store on validator-0 is 1,043 MB at block 2,059. Most of a block is signatures. Validator-0's disk is 85% full with 11 GB free. At one block every three seconds that rate would be about 14 GB a day; this is a rough straight-line figure. Trimming old history exists only as a debug command.
 
@@ -136,7 +155,7 @@ I read the code on `main` at `cade001b2` and looked at the six live validators, 
 
 **7.6 Validators can only reach each other over our private network.** The validator link is plain TCP with signed messages and no encryption of its own. Today it runs inside a private WireGuard network that we operate. The list of peers is a file shipped with each release, so adding a validator means a new file on every machine and a restart.
 
-- [ ] **(decision)** How an outside validator connects: join our private network, or give the validator link its own encryption and a public address.
+- [ ] Build decision 9: the validator link gets its own encryption, and each validator has a public address. Harden the open port.
 - [ ] Add and remove a validator on a running test network without stopping it.
 
 **7.7 A validator that was down has no way to fetch what it missed.** Each proposer pushes its blocks to each peer and keeps a list of what it still owes. That list is capped at 1,024 jobs ([`transport_cli.rs:36`](https://github.com/postfiatorg/postfiatl1v2/blob/cade001b2/crates/node/src/transport_cli.rs#L36)); past the cap the proposer errors. Once section 1 is fixed and the chain keeps going with one validator down, this list grows for as long as that validator is away. This is my reading; nobody has tested a long absence.
@@ -154,7 +173,7 @@ I read the code on `main` at `cade001b2` and looked at the six live validators, 
 
 **7.10 The validators run with two "unsafe devnet" switches on.** One says the validator's signing key is a plain file. The code's own message is "production remote-signer/HSM custody is not implemented"; a separate signer process exists as an option and is not in use. The other is `--unsafe-devnet-json-storage`. The live store is the newer database, and I did not work out what that switch still changes there.
 
-- [ ] **(decision)** Where an outside validator's key must be kept.
+- [ ] Carry out decision 10: prove the separate signer process, move our own six to it, and write it into the guide as required.
 - [ ] Remove both switches from the validator's start command, or state what each still does.
 
 **7.11 Our validator machines are not clean validators.** Each data folder holds hundreds of leftover files from past operations. Other programs run on the same machines. The validator program asks outside operators for a machine that does only consensus; ours do not meet that. A memory leak in the read service on validator-5 was recorded as unfixed on 11 November; I did not recheck it.

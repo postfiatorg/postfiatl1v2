@@ -1,6 +1,6 @@
 # Validator timing: two problems
 
-> **Status:** two open items for the founder. **Problem A (the chain stops when one validator is down) needs urgent review.** Problem B (a slightly slow validator looks offline) is an open decision. Written 30 November 2026 from Domagoj's [30 November handoff](https://github.com/postfiatorg/postfiatl1v2/blob/main/docs/handoffs/2026-11-30___dravlic__outside_follower_path_read_servers_and_import_fix.md), issue [#357](https://github.com/postfiatorg/postfiatl1v2/issues/357) and the code on `main` at `cade001b2`.
+> **Status:** decided 30 November 2026. Problem A: a proposer moves on once 5 of 6 have the last block, and validators drive the chain themselves. Problem B: late votes are recorded on chain; two fresh observers are enough; #323, #324 and tasknode #460 are closed. The work is listed in [Network scaling and expanded testing](11-network-scaling-and-expanded-testing.md). Nothing is built yet. The analysis below is as written on 30 November from Domagoj's [30 November handoff](https://github.com/postfiatorg/postfiatl1v2/blob/main/docs/handoffs/2026-11-30___dravlic__outside_follower_path_read_servers_and_import_fix.md), issue [#357](https://github.com/postfiatorg/postfiatl1v2/issues/357) and the code on `main` at `cade001b2`.
 
 # Problem A. One validator down stops the chain — urgent
 
