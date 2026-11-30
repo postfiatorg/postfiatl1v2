@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Runs the pflink/1 ProVerif model and its two variants:
+#   pflink1          all primitives sound
+#   x25519-broken    the attacker learns every X25519 secret (a quantum attacker)
+#   mlkem-broken     the attacker learns every ML-KEM secret
+#   control-no-signature-check  the listener skips the dialer's signature:
+#                    a negative control; authentication must come out false
+#
+# ProVerif is not packaged in Debian or Ubuntu, so this builds ProVerif 2.05
+# from INRIA's source tarball inside a throwaway Debian container.
+#   PROVERIF_TARBALL_DIR: a directory holding proverif2.05.tar.gz
+#     (https://bblanche.gitlabpages.inria.fr/proverif/proverif2.05.tar.gz,
+#     sha256 4871f53c32ab4a04669a060c4886ba5d9080496963fb980a9a62d2c429ceabc4).
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+tarballs="${PROVERIF_TARBALL_DIR:?set PROVERIF_TARBALL_DIR to the directory holding proverif2.05.tar.gz}"
+echo "4871f53c32ab4a04669a060c4886ba5d9080496963fb980a9a62d2c429ceabc4  $tarballs/proverif2.05.tar.gz" | sha256sum -c - >/dev/null
+docker run --rm -v "$here":/model:ro -v "$tarballs":/src:ro debian:trixie bash -c '
+  set -e
+  apt-get update >/dev/null 2>&1
+  apt-get install -y -qq ocaml-nox ocaml-findlib make >/dev/null 2>&1
+  mkdir /b && cd /b && tar xzf /src/proverif2.05.tar.gz && cd proverif2.05
+  ./build >/dev/null 2>&1 || true
+  test -x ./proverif
+  mkdir /m
+  cp /model/pflink1.pv /m/pflink1.pv
+  sed -e "s/(\*LEAK_DH //; s/ LEAK_DH\*)//" /model/pflink1.pv > /m/x25519-broken.pv
+  sed -e "s/(\*LEAK_KEM //; s/ LEAK_KEM\*)//" /model/pflink1.pv > /m/mlkem-broken.pv
+  sed -e "s/if checksign(sigD, pkpeer) = (initprefix, thauth) (\*CONTROL\*) then/if true then/" /model/pflink1.pv > /m/control-no-signature-check.pv
+  grep -q "if true then" /m/control-no-signature-check.pv
+  for model in pflink1 x25519-broken mlkem-broken control-no-signature-check; do
+    echo "== $model"
+    ./proverif /m/$model.pv | grep -E "^(RESULT|Error)|^Verification summary" -A0
+  done
+'

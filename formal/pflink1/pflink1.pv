@@ -1,0 +1,182 @@
+(* pflink/1, the validator link handshake (crates/network/src/link.rs),
+   as a ProVerif model. Run with formal/pflink1/run.
+
+   Abstraction (the usual Dolev-Yao one):
+   - ML-DSA-65 is a perfect signature with message recovery; ML-KEM-768 a
+     perfect KEM; X25519 a perfect Diffie-Hellman group; SHA-256, HKDF and
+     HMAC are free constructors (random oracles). Byte layouts, lengths,
+     headers and versions are not modelled; the transcript hashes are.
+   - The attacker controls the network: it reads, drops, replays, reorders
+     and forges every message, and it runs its own registered validator C
+     (whose signing key it has).
+   - Source addresses are not modelled (the attacker can be anywhere), so
+     the cookie is modelled as a MAC under the listener's key over its nonce
+     and the hello, without the address and time bucket.
+   - Admission limits, rate limits and timeouts are not modelled (they are
+     availability measures).
+   Variants (made by run): X25519 broken (the attacker learns every X25519
+   secret: what a quantum computer would give it), ML-KEM broken (the
+   attacker learns every ML-KEM secret), and a negative control in which
+   the listener does not check the dialer's signature, where authentication
+   must fail. *)
+
+set traceDisplay = none.
+
+free c: channel.
+
+type skey.
+type pkey.
+type exponent.
+type G.
+type kdk.
+type kek.
+type nonce.
+type key.
+type id.
+
+(* ML-DSA-65 signatures. *)
+fun pk(skey): pkey.
+fun sign(bitstring, skey): bitstring.
+reduc forall m: bitstring, k: skey; checksign(sign(m, k), pk(k)) = m.
+
+(* X25519 *)
+const g: G [data].
+fun exp(G, exponent): G.
+equation forall x: exponent, y: exponent; exp(exp(g, x), y) = exp(exp(g, y), x).
+
+(* ML-KEM-768: a ciphertext and a shared secret from the public key and
+   the encapsulation randomness. *)
+fun kempk(kdk): kek.
+fun kemct(kek, nonce): bitstring.
+fun kemss(kek, nonce): key.
+reduc forall d: kdk, r: nonce; decaps(d, kemct(kempk(d), r)) = kemss(kempk(d), r).
+
+(* SHA-256 transcript hash; HKDF-Extract over ML-KEM secret || X25519
+   secret; Derive-Secret; HMAC-SHA-256. *)
+fun h(bitstring): bitstring.
+fun extract(key, G): key.
+fun derive(key, bitstring, bitstring): key.
+fun mac(key, bitstring): bitstring.
+
+(* Records, abstracted to authenticated encryption under the traffic key. *)
+fun senc(bitstring, key): bitstring.
+reduc forall m: bitstring, k: key; sdec(senc(m, k), k) = m.
+
+const domain, initprefix, respprefix: bitstring.
+const lbl_ihs, lbl_rhs, lbl_iap: bitstring.
+
+free A, B, C: id.
+table registry(id, pkey).
+
+(* A secret each side sends under the session's traffic key once the
+   handshake is done with an honest peer. *)
+free secretD, secretL: bitstring [private].
+
+event DialerAccepts(id, id, key).
+event DialerTerm(id, id, key).
+event ListenerAccepts(id, id, key).
+event ListenerTerm(id, id, key).
+
+(* Secrecy of the session key (and, because the long-term keys are given
+   to the attacker in phase 1, forward secrecy). *)
+query attacker(secretD).
+query attacker(secretL).
+(* Mutual authentication with injective agreement on the identities and
+   the session key. *)
+query a: id, b: id, k: key; inj-event(ListenerTerm(a, b, k)) ==> inj-event(DialerAccepts(a, b, k)).
+query a: id, b: id, k: key; inj-event(DialerTerm(a, b, k)) ==> inj-event(ListenerAccepts(a, b, k)).
+(* Sanity: honest sessions do complete. ProVerif must answer these with
+   "is false" (the event is reachable); "true" would mean the model is
+   vacuous. *)
+query a: id, b: id, k: key; event(DialerTerm(a, b, k)).
+query a: id, b: id, k: key; event(ListenerTerm(a, b, k)).
+
+let Dialer(me: id, skme: skey) =
+  in(c, peer: id);
+  if peer <> me then
+  get registry(=peer, pkpeer) in
+  new nD: nonce;
+  new x: exponent;
+  new d: kdk;
+  (*LEAK_DH out(c, x); LEAK_DH*)
+  (*LEAK_KEM out(c, d); LEAK_KEM*)
+  let m1 = (domain, me, peer, nD, exp(g, x), kempk(d)) in
+  out(c, m1);
+  (* Challenge *)
+  in(c, (nR: nonce, cookie: bitstring));
+  (* Auth: the signature covers the hello and the listener's challenge. *)
+  let thauth = h((m1, nR, cookie)) in
+  let sigD = sign((initprefix, thauth), skme) in
+  out(c, sigD);
+  (* Accept *)
+  in(c, (gy: G, ct: bitstring, sigL: bitstring, finL: bitstring));
+  let thkex = h((m1, nR, cookie, sigD, gy, ct)) in
+  if checksign(sigL, pkpeer) = (respprefix, thkex) then
+  let hs = extract(decaps(d, ct), exp(gy, x)) in
+  let rfk = derive(hs, lbl_rhs, thkex) in
+  if finL = mac(rfk, h((thkex, sigL))) then
+  let thfinal = h((thkex, sigL, finL)) in
+  let ifk = derive(hs, lbl_ihs, thkex) in
+  let traffic = derive(hs, lbl_iap, thfinal) in
+  event DialerAccepts(me, peer, traffic);
+  (* Finished *)
+  out(c, mac(ifk, thfinal));
+  if peer = A || peer = B then
+  event DialerTerm(me, peer, traffic);
+  out(c, senc(secretD, traffic)).
+
+let Listener(me: id, skme: skey, kc: key) =
+  in(c, m1: bitstring);
+  let (=domain, peer: id, =me, nD: nonce, gx: G, ek: kek) = m1 in
+  if peer <> me then
+  get registry(=peer, pkpeer) in
+  (* Challenge: a fresh nonce and a cookie; nothing expensive yet. *)
+  new nR: nonce;
+  let cookie = mac(kc, (nR, h(m1))) in
+  out(c, (nR, cookie));
+  (* Auth: the echoed challenge must be this one (it is, by construction:
+     the listener uses its own nR and cookie), then one signature check. *)
+  in(c, sigD: bitstring);
+  let thauth = h((m1, nR, cookie)) in
+  if checksign(sigD, pkpeer) = (initprefix, thauth) (*CONTROL*) then
+  (* Only now: key exchange and the listener's signature. *)
+  new y: exponent;
+  new r: nonce;
+  (*LEAK_DH out(c, y); LEAK_DH*)
+  (*LEAK_KEM out(c, r); LEAK_KEM*)
+  let ct = kemct(ek, r) in
+  let gy = exp(g, y) in
+  let hs = extract(kemss(ek, r), exp(gx, y)) in
+  let thkex = h((m1, nR, cookie, sigD, gy, ct)) in
+  let sigL = sign((respprefix, thkex), skme) in
+  let rfk = derive(hs, lbl_rhs, thkex) in
+  let finL = mac(rfk, h((thkex, sigL))) in
+  let thfinal = h((thkex, sigL, finL)) in
+  let ifk = derive(hs, lbl_ihs, thkex) in
+  let traffic = derive(hs, lbl_iap, thfinal) in
+  event ListenerAccepts(peer, me, traffic);
+  out(c, (gy, ct, sigL, finL));
+  (* Finished *)
+  in(c, finD: bitstring);
+  if finD = mac(ifk, thfinal) then
+  if peer = A || peer = B then
+  event ListenerTerm(peer, me, traffic);
+  out(c, senc(secretL, traffic)).
+
+process
+  new skA: skey;
+  new skB: skey;
+  new skC: skey;
+  new kcA: key;
+  new kcB: key;
+  insert registry(A, pk(skA));
+  insert registry(B, pk(skB));
+  insert registry(C, pk(skC));
+  out(c, (pk(skA), pk(skB), skC));
+  (
+      (!Dialer(A, skA))
+    | (!Dialer(B, skB))
+    | (!Listener(A, skA, kcA))
+    | (!Listener(B, skB, kcB))
+    | (phase 1; out(c, (skA, skB, kcA, kcB)))
+  )
