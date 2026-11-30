@@ -21,7 +21,7 @@ Where this text and the reference verifier differ, the verifier is right and thi
 
 ### 2.1 A day is a UTC day, dated by the observer
 
-Block headers carry no time, and the chain makes a block only when there is something to order. A window counted in blocks would take a year on a quiet chain and an hour in a burst. So every window in this contract is counted in UTC days, and an observer dates blocks by when it saw them:
+A window counted in blocks would take a year on a quiet chain and an hour in a burst. So every window in this contract is counted in UTC days, and an observer dates blocks by when it saw them. On a chain whose genesis sets `block_clock_activation_height`, every block also carries its own time (`block_time_ms`, see section 2.4); this version of the contract still dates blocks by the reads below:
 
 - An observer reads the finalized head at least every `max_observation_gap_seconds = 900`.
 - Blocks that appear between two consecutive reads on the same UTC day belong to that day.
@@ -32,31 +32,36 @@ This is `time_basis = "observer_brackets"`. Two honest observers can therefore d
 
 ### 2.2 The score counts every accepted vote
 
-`metric_version = "accepted-votes-observer-brackets-v1"`. For one validator and one UTC day:
+`metric_version = "accepted-votes-observer-brackets-v2"`. For one validator and one UTC day:
 
 - `committed_blocks`: blocks finalized that day while the validator was in the on-chain registry.
-- `signed_blocks`: those blocks for which the validator cast an accepted vote. A vote counts when any one of the three `credit_sources` shows it:
+- `signed_blocks`: those blocks for which the validator cast an accepted vote. A vote counts when any one of the four `credit_sources` shows it:
   1. `precommit_certificate`: the validator's vote is in the block's `consensus_v2_commit.precommit_qc.votes`;
   2. `prepare_certificate`: it is in `consensus_v2_commit.prepare_qc.votes`;
-  3. `proposer_vote_record`: the proposer's vote record for the block (`block_vote_records` RPC, schema `postfiat.block_vote_record.v1`) lists the validator with outcome `accepted` or `late_after_deadline`, for the same height and block hash.
+  3. `block_certificate`: it is in the block's `certificate.votes`;
+  4. `late_vote_on_chain`: a later block carries it in `late_votes`, with `block_height` equal to this block's height.
 - `participation_bps = floor(signed_blocks * 10000 / committed_blocks)` when the day is complete and `committed_blocks > 0`. Otherwise it is `null`.
 
 Real votes are counted, never committee membership. A day counts as observed only when it is complete and had at least one block. A day on which the chain made no block says nothing about a validator and is not counted for or against it.
 
+Every counted vote is on the chain and signed. An observer reads blocks only, from any source: a validator, a follower or a public read server all give the same count. Nothing is taken from a proposer's own records.
+
 **Why the certificates alone are not enough.** A certificate closes as soon as a quorum of votes is in, so a healthy validator that answers a moment later is left out. Measured on `postfiat-wan-devnet-2` over its last 400 blocks on 27 November 2026, with all six validators healthy:
 
-| Validator | In the precommit certificate | In either certificate | Accepted vote, proposer records (73 blocks with a record) |
-| --- | ---: | ---: | ---: |
-| validator-1 | 100.0% | 100.0% | 100.0% |
-| validator-4 | 99.8% | 99.8% | 100.0% |
-| validator-3 | 98.8% | 99.5% | 100.0% |
-| validator-0 | 96.2% | 97.0% | 100.0% |
-| validator-2 | 96.0% | 97.0% | 100.0% |
-| validator-5 | 90.2% | 95.2% | 97.3% |
+| Validator | In the precommit certificate | In either certificate |
+| --- | ---: | ---: |
+| validator-1 | 100.0% | 100.0% |
+| validator-4 | 99.8% | 99.8% |
+| validator-3 | 98.8% | 99.5% |
+| validator-0 | 96.2% | 97.0% |
+| validator-2 | 96.0% | 97.0% |
+| validator-5 | 90.2% | 95.2% |
 
-Counting certificates only would put a healthy validator below the 95% rule. The proposer's vote record lists every validator it asked and what came back, including a vote that arrived after the quorum had closed, so it shows the votes the certificates leave out.
+Late votes on chain close that gap. The validator that ran the round keeps listening after the certificate closes. Each vote that arrives late is that validator's signed vote for the block, the same vote the certificate would have held. It is passed to every validator, and the next block's proposer puts it in its block. Every voter checks each late vote before it votes for that block. Section 2.4 lists the checks.
 
-**What a vote record is worth.** It is the proposer's own statement, kept beside the block and never read by consensus. A proposer can only speak for the blocks it proposed, a share of 1/n. It could wrongly deny a vote there, which is the same power it already has over which votes enter its certificate; it could wrongly grant one, which lifts a dead validator's score by at most 1/n. A record is not signed, so where it comes from is the whole of its standing. An observer takes a record for a block only from that block's proposer: the observer is configured with each validator's own RPC by validator id (`--source validator-3=tcp://…`), asks that endpoint only about the blocks validator-3 proposed, and ignores a record any other endpoint offers. A source without a validator id gives blocks and certificates and never a vote record. For a block whose proposer the observer cannot reach, only the two certificates count. The bound of 1/n holds only under this rule; a record that carries each vote's signature, checkable by anyone, is the stronger form and is not in this version.
+On a chain without the block clock (such as `postfiat-wan-devnet-2`) there are no late votes, so this metric counts the certificates only.
+
+**The earlier metric.** `accepted-votes-observer-brackets-v1` also counted the proposer's vote record, an unsigned file kept beside the block. Statements signed under it still verify. New statements use v2.
 
 A block is scored against the validators of its own certificate (the `validators` list of its quorum certificate), not against the registry the observer read afterwards, so a registry change between two reads moves nobody's numerator or denominator for the blocks before it. Consumers refuse a `metric_version` they do not know.
 
@@ -70,6 +75,25 @@ A block is scored against the validators of its own certificate (the `validators
 - `liveness_met`: the validator is in the registry, and one of: `observed_days` is 0; the mean is at least `liveness_threshold_bps = 9500`; or the validator is outside its ramp-in and outside a recovery and has fewer than `min_observed_days = 25` observed days. The last case is "too few days to judge": liveness is not failed on a handful of days. Inside the ramp-in or a recovery every observed day counts from the first.
 
 All arithmetic is in whole basis points. 95% is exactly 9500.
+
+### 2.4 Block time and late votes on chain
+
+From the genesis setting `block_clock_activation_height` on (1 for a new chain), every block carries two more fields. Both are covered by the block hash and by every vote for the block. Before that height neither field exists, so existing chains are unchanged.
+
+**Block time.** `block_time_ms` is milliseconds since 1 January 1970 UTC, set by the proposer from its own clock. A voter refuses the block when the time is not later than the parent block's time, or when it is more than 10 seconds (`BLOCK_TIME_MAX_FUTURE_DRIFT_MS`) ahead of the voter's own clock. A proposer whose clock is behind its parent's time uses the parent's time plus 1 ms. Milliseconds, not seconds: blocks come faster than one a second, and whole seconds would push the chain clock ahead of real time.
+
+**Late votes.** `late_votes` lists signed votes for earlier blocks. A block at height H may carry a vote for any of the 16 heights before it (`LATE_VOTE_WINDOW_BLOCKS`). One block would be enough on a quiet chain. On a busy chain the next block can be proposed before a late vote reaches its proposer, and the vote would be lost for good. A voter refuses the block unless every late vote:
+
+- is for a height in the window;
+- comes from a validator in that block's validator set;
+- is not already in that block's certificates;
+- is not already carried by a block in between;
+- appears once, in height and validator order;
+- carries a valid signature by that validator over exactly that block.
+
+A block carries at most 256 late votes. Late votes never change which block is final or what it did.
+
+**Attendance read.** `postfiat-node block-attendance --from-height H [--to-height H]` and the `block_attendance` RPC give, for each height and validator, one of three answers: in the certificate, late on chain (with the height of the block that carries it), or absent. They read blocks only. Heights above `final_through_height` (tip minus 16) may still gain a late vote.
 
 ## 3. What an observer signs
 
