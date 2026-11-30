@@ -88,13 +88,24 @@
       ],
       "properties": {
         "metric_version": {
-          "const": "accepted-votes-observer-brackets-v1"
+          "enum": [
+            "accepted-votes-observer-brackets-v2",
+            "accepted-votes-observer-brackets-v1"
+          ]
         },
         "credit_sources": {
-          "const": [
-            "precommit_certificate",
-            "prepare_certificate",
-            "proposer_vote_record"
+          "enum": [
+            [
+              "precommit_certificate",
+              "prepare_certificate",
+              "block_certificate",
+              "late_vote_on_chain"
+            ],
+            [
+              "precommit_certificate",
+              "prepare_certificate",
+              "proposer_vote_record"
+            ]
           ]
         },
         "time_basis": {
