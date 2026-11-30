@@ -5715,7 +5715,7 @@ fn rpc_catch_up_call<T: DeserializeOwned>(
 ) -> Result<T, String> {
     if let Some(source) = options.transport_source.as_ref() {
         let result =
-            transport_catch_up_read(&options.data_dir, source, method, params, options.timeout_ms)
+            transport_catch_up_call(&options.data_dir, source, method, params, options.timeout_ms)
                 .map_err(|error| format!("rpc catch-up {method} failed: {error}"))?;
         return serde_json::from_value(result)
             .map_err(|error| format!("rpc catch-up {method} failed: {error}"));
