@@ -15,6 +15,7 @@ import copy
 import datetime as dt
 import hashlib
 import json
+import re
 from typing import Any, Callable
 
 # (public_key_hex, message, signature_hex) -> the signature verifies under the uptime context
@@ -58,8 +59,19 @@ class TimingDrop(ValueError):
 # --------------------------------------------------------------------------- time and bytes
 
 
+_UTC_TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
+_UTC_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+
+
 def parse_utc(raw: str) -> dt.datetime:
-    return dt.datetime.fromisoformat(raw.replace("Z", "+00:00")).astimezone(UTC)
+    """`YYYY-MM-DDTHH:MM:SSZ` only: no fraction, no offset, no other form (as the node)."""
+    if not isinstance(raw, str) or not _UTC_TIMESTAMP.fullmatch(raw):
+        raise ValueError(f"`{raw}` is not a UTC timestamp of the form YYYY-MM-DDTHH:MM:SSZ")
+    hour, minute, second = int(raw[11:13]), int(raw[14:16]), int(raw[17:19])
+    if hour > 23 or minute > 59 or second > 59:
+        raise ValueError(f"`{raw}` is not a UTC timestamp of the form YYYY-MM-DDTHH:MM:SSZ")
+    day = parse_date(raw[:10])
+    return dt.datetime(day.year, day.month, day.day, hour, minute, second, tzinfo=UTC)
 
 
 def format_utc(value: dt.datetime) -> str:
@@ -67,7 +79,10 @@ def format_utc(value: dt.datetime) -> str:
 
 
 def parse_date(raw: str) -> dt.date:
-    return dt.date.fromisoformat(raw)
+    """`YYYY-MM-DD` only (as the node)."""
+    if not isinstance(raw, str) or not _UTC_DATE.fullmatch(raw):
+        raise ValueError(f"`{raw}` is not a UTC date of the form YYYY-MM-DD")
+    return dt.date(int(raw[:4]), int(raw[5:7]), int(raw[8:10]))
 
 
 def midnight(day: dt.date) -> dt.datetime:
@@ -277,6 +292,43 @@ def check_row(row: dict[str, Any], window_start: dt.date, window_end: dt.date) -
 # --------------------------------------------------------------------------- the feed
 
 
+KEYSET_SCHEMA = "postfiat.observer_keyset.v1"
+OBSERVER_COUNT = 3
+ALGORITHM_ID = "ML-DSA-65"
+_PUBLIC_KEY_HEX = re.compile(r"[0-9a-f]{3904}")
+
+
+def validate_keyset(keyset: dict[str, Any]) -> None:
+    """Refuse a pinned keyset that is not the fixed 2-of-3 shape (validate_observer_keyset in the node)."""
+    shape = "observer keyset is not a 2-of-3 ML-DSA-65 postfiat.observer_keyset.v1"
+    try:
+        observers = keyset["observers"]
+        if (
+            keyset["schema"] != KEYSET_SCHEMA
+            or type(keyset["threshold"]) is not int
+            or keyset["threshold"] != QUORUM_THRESHOLD
+            or type(keyset["total_observers"]) is not int
+            or keyset["total_observers"] != OBSERVER_COUNT
+            or not isinstance(observers, list)
+            or len(observers) != OBSERVER_COUNT
+            or keyset["algorithm_id"] != ALGORITHM_ID
+            or keyset["signing_context"] != SIGNING_CONTEXT.decode()
+        ):
+            raise FeedRejected(shape)
+        seen: dict[str, set[Any]] = {f: set() for f in ("observer_id", "region", "operator_group", "public_key_hex")}
+        for entry in observers:
+            for field, values in seen.items():
+                if entry[field] in values:
+                    raise FeedRejected(
+                        f"observer keyset: `{entry['observer_id']}` repeats an id, a region, an operator group or a key"
+                    )
+                values.add(entry[field])
+            if not isinstance(entry["public_key_hex"], str) or not _PUBLIC_KEY_HEX.fullmatch(entry["public_key_hex"]):
+                raise FeedRejected(f"observer `{entry['observer_id']}` invalid ML-DSA-65 public key")
+    except (KeyError, TypeError) as exc:
+        raise FeedRejected(shape) from exc
+
+
 def check_attestation(
     feed: dict[str, Any],
     att: dict[str, Any],
@@ -308,6 +360,8 @@ def check_attestation(
     window_end = parse_utc(feed["window_spec"]["window_end"])
     if not window_end <= observed_at < window_end + DAY:
         raise ValueError("observed_at is outside the evaluation day of this window")
+    if att["finalized_height"] == 0 or not att["validator_claims"]:
+        raise ValueError("an attestation names a finalized height and at least one validator")
 
     ids = [c["validator_id"] for c in att["validator_claims"]]
     if ids != sorted(set(ids)):
@@ -318,12 +372,20 @@ def check_attestation(
     for claim in att["validator_claims"]:
         check_row(claim, window_start.date(), window_end.date())
 
+    # An unreadable memory entry is no reason to let the attestation count, nor
+    # to let the served array name it: a plain drop, before any timing check.
+    previous = last_accepted.get(att["observer_id"])
+    if previous is not None:
+        try:
+            previous_at = parse_utc(previous)
+        except ValueError:
+            raise ValueError("the last time accepted from this observer is not a UTC timestamp") from None
+
     if (observed_at - now_utc).total_seconds() > MAX_FUTURE_SKEW_SECONDS:
         raise TimingDrop("observed_at is in the future")
     if (now_utc - observed_at).total_seconds() > STALE_AFTER_SECONDS:
         raise TimingDrop("stale")
-    previous = last_accepted.get(att["observer_id"])
-    if previous is not None and observed_at < parse_utc(previous):
+    if previous is not None and observed_at < previous_at:
         raise TimingDrop("older than the last attestation accepted from this observer")
 
 
@@ -374,6 +436,7 @@ def verify_feed(
     last_accepted: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Section 4 of the spec. `schema` is a jsonschema Draft202012Validator for the feed schema."""
+    validate_keyset(keyset)
     errors = sorted(schema.iter_errors(feed), key=lambda err: list(err.absolute_path))
     if errors:
         path = ".".join(str(p) for p in errors[0].absolute_path) or "<root>"
@@ -382,8 +445,12 @@ def verify_feed(
         raise FeedRejected("feed is for another chain than the pinned keyset")
     if feed["quorum_policy"]["observer_keyset_id"] != keyset["keyset_id"]:
         raise FeedRejected("feed names another observer keyset than the pinned one")
-    window_start = parse_utc(feed["window_spec"]["window_start"])
-    window_end = parse_utc(feed["window_spec"]["window_end"])
+    try:
+        parse_utc(feed["generated_at"])
+        window_start = parse_utc(feed["window_spec"]["window_start"])
+        window_end = parse_utc(feed["window_spec"]["window_end"])
+    except ValueError as exc:
+        raise FeedRejected(f"schema: {exc}") from None
     if window_end != midnight(window_end.date()) or window_end - window_start != EVALUATION_HORIZON_DAYS * DAY:
         raise FeedRejected("the window is 30 whole UTC days")
     seen: set[str] = set()

@@ -596,6 +596,7 @@ def build_vectors(feed: dict[str, Any]) -> dict[str, Any]:
         "ap-northeast@02:20": (OBS_AP, "2026-11-27T02:20:00Z", False),
         "ap-northeast@02:50": (OBS_AP, "2026-11-27T02:50:00Z", False),
         "us-east-dissent@02:50": (OBS_US, "2026-11-27T02:50:00Z", True),
+        "us-east@01:42": (OBS_US, "2026-11-27T01:42:00Z", False),
     }
     attestations = {}
     for name, (base, observed_at, dissents) in pool_spec.items():
@@ -612,6 +613,11 @@ def build_vectors(feed: dict[str, Any]) -> dict[str, Any]:
             "claim_digest_sha256": att["claim_digest_sha256"],
             "signature_hex": att["signature_hex"],
         }
+    # The fixture's ap-northeast attestation with one hex digit of its signature changed.
+    forged = copy.deepcopy(attestations["ap-northeast@01:40"])
+    sig = forged["signature_hex"]
+    forged["signature_hex"] = ("0" if sig[0] != "0" else "1") + sig[1:]
+    attestations["ap-northeast-forged@01:40"] = forged
 
     all_three = [OBS_AP, OBS_EU, OBS_US]
     six = [f"validator-{i}" for i in range(6)]
@@ -620,9 +626,16 @@ def build_vectors(feed: dict[str, Any]) -> dict[str, Any]:
         return {v: special.get(v.replace("-", "_"), ids) for v in six if special.get(v.replace("-", "_"), ids)}
 
     def vector(name: str, carried: list[str], served_from: list[str], now: str, expect: dict[str, Any],
-               last_accepted: dict[str, str] | None = None) -> dict[str, Any]:
-        return {"name": name, "attestations": carried, "served_from": served_from, "now": now,
-                "last_accepted": last_accepted or {}, "expect": expect}
+               last_accepted: dict[str, str] | None = None, keyset_threshold: int | None = None) -> dict[str, Any]:
+        out = {"name": name, "attestations": carried, "served_from": served_from, "now": now,
+               "last_accepted": last_accepted or {}, "expect": expect}
+        if keyset_threshold is not None:
+            out["keyset_threshold"] = keyset_threshold
+        return out
+
+    served_mismatch = "the validators array is not what the verified signed claims give"
+    unreadable = "the last time accepted from this observer is not a UTC timestamp"
+    bad_keyset = "observer keyset is not a 2-of-3 ML-DSA-65 postfiat.observer_keyset.v1"
 
     fixture_three = ["us-east@01:38", "eu-central@01:39", "ap-northeast@01:40"]
     vectors = [
@@ -685,8 +698,63 @@ def build_vectors(feed: dict[str, Any]) -> dict[str, Any]:
         vector("served rows that no honest bundle of these attestations gives",
                ["us-east@01:38", "eu-central@02:20", "ap-northeast@02:20"],
                ["us-east@01:38", "eu-central@02:20"], "2026-11-27T02:40:00Z",
-               {"outcome": "refused"}),
+               {"outcome": "refused", "reason": served_mismatch}),
+        vector("a future-dated third is excused by the served-array rule",
+               ["us-east@01:42", "eu-central@01:39", "ap-northeast@01:40"],
+               ["us-east@01:42", "eu-central@01:39", "ap-northeast@01:40"], "2026-11-27T01:40:40Z",
+               {"outcome": "accepted", "verified_observers": [OBS_AP, OBS_EU],
+                "rejected_observers": {OBS_US: "observed_at is in the future"}, "validators_without_quorum": [],
+                "agreement": agree([OBS_AP, OBS_EU])}),
+        vector("a bundle older than the one accepted from one observer is still read on the other two",
+               fixture_three, fixture_three, "2026-11-27T01:40:40Z",
+               {"outcome": "accepted", "verified_observers": [OBS_AP, OBS_EU],
+                "rejected_observers": {OBS_US: "older than the last attestation accepted from this observer"},
+                "validators_without_quorum": [], "agreement": agree([OBS_AP, OBS_EU])},
+               last_accepted={OBS_US: "2026-11-27T01:39:30Z"}),
+        vector("an unreadable memory entry drops that observer outright: garbage",
+               fixture_three, fixture_three, "2026-11-27T01:40:40Z",
+               {"outcome": "refused", "reason": served_mismatch}, last_accepted={OBS_AP: "garbage"}),
+        vector("an unreadable memory entry drops that observer outright: an offset instead of Z",
+               fixture_three, fixture_three, "2026-11-27T01:40:40Z",
+               {"outcome": "refused", "reason": served_mismatch},
+               last_accepted={OBS_AP: "2026-11-27T01:40:20+00:00"}),
+        vector("an unreadable memory entry drops that observer outright: a date without a time",
+               fixture_three, fixture_three, "2026-11-27T01:40:40Z",
+               {"outcome": "refused", "reason": served_mismatch}, last_accepted={OBS_AP: "2026-11-28"}),
+        vector("an unreadable memory entry drops that observer; served rows without it are read",
+               fixture_three, ["us-east@01:38", "eu-central@01:39"], "2026-11-27T01:40:40Z",
+               {"outcome": "accepted", "verified_observers": [OBS_EU, OBS_US],
+                "rejected_observers": {OBS_AP: unreadable}, "validators_without_quorum": [],
+                "agreement": agree([OBS_EU, OBS_US])},
+               last_accepted={OBS_AP: "garbage"}),
+        vector("a stale observer with an unreadable memory entry is not excused",
+               ["us-east@01:38", "eu-central@02:20", "ap-northeast@02:20"],
+               ["us-east@01:38", "eu-central@02:20", "ap-northeast@02:20"], "2026-11-27T02:40:00Z",
+               {"outcome": "refused", "reason": served_mismatch}, last_accepted={OBS_US: "garbage"}),
+        vector("a keyset with threshold 0 is refused", ["ap-northeast-forged@01:40"], [], "2026-11-27T01:40:40Z",
+               {"outcome": "refused", "reason": bad_keyset}, keyset_threshold=0),
+        vector("a keyset with threshold 1 is refused", ["ap-northeast@01:40"], ["ap-northeast@01:40"],
+               "2026-11-27T01:40:40Z", {"outcome": "refused", "reason": bad_keyset}, keyset_threshold=1),
     ]
+    # Pin the bytes as well as the outcome, so two readers cannot each pass
+    # with different rows: the served array each test rebuilds, and for a read
+    # feed the source observer of each row and the rows acted on, byte for byte.
+    # These are computed here by the reference reader and frozen in the file.
+    pool_atts = {name: overlay_attestation(feed, entry) for name, entry in attestations.items()}
+    keyset = build_fixture()[1]
+    schema = Draft202012Validator(json.loads(SCHEMA_PATH.read_text(encoding="utf-8")))
+    for v in vectors:
+        served, _ = reconcile([pool_atts[n] for n in v["served_from"]])
+        v["served_sha256"] = hashlib.sha256(canonical_json_bytes(served)).hexdigest()
+        if v["expect"]["outcome"] == "refused":
+            continue
+        bundle = copy.deepcopy(feed)
+        bundle["observer_attestations"] = [pool_atts[n] for n in v["attestations"]]
+        bundle["validators"] = served
+        result = verify_feed(bundle, schema=schema, keyset=keyset, now_utc=parse_utc(v["now"]),
+                             last_accepted=v["last_accepted"])
+        v["expect"]["sources"] = {r["validator_id"]: r["source_observer_id"] for r in result["validators"]}
+        v["expect"]["rows_sha256"] = hashlib.sha256(canonical_json_bytes(result["validators"])).hexdigest()
     return {
         "schema": "postfiat-validator-uptime-v1.freshness-vectors",
         "about": "Spec section 4: two fresh observers that agree are enough; a stale observer is ignored. "
@@ -712,12 +780,21 @@ def run_vector_tests(schema: Draft202012Validator, feed: dict[str, Any], keyset:
     for vector in vectors["vectors"]:
         name, expect = vector["name"], vector["expect"]
         bundle = vector_feed(feed, vectors, vector)
-        run = lambda: verify_feed(bundle, schema=schema, keyset=keyset, now_utc=parse_utc(vector["now"]),  # noqa: E731
+        served = hashlib.sha256(canonical_json_bytes(bundle["validators"])).hexdigest()
+        assert served == vector["served_sha256"], f"{name}: served bytes {served}"
+        pinned = copy.deepcopy(keyset)
+        if "keyset_threshold" in vector:
+            pinned["threshold"] = vector["keyset_threshold"]
+        run = lambda: verify_feed(bundle, schema=schema, keyset=pinned, now_utc=parse_utc(vector["now"]),  # noqa: E731
                                   last_accepted=vector["last_accepted"])
         if expect["outcome"] == "refused":
-            expect_rejected(name, run)
-            print(f"  vector ok: {name}: refused")
-            continue
+            try:
+                run()
+            except FeedRejected as exc:
+                assert expect["reason"] in str(exc), f"{name}: {exc}"
+                print(f"  vector ok: {name}: refused: {exc}")
+                continue
+            raise AssertionError(f"expected the feed to be refused: {name}")
         result = run()
         outcome = "indeterminate" if result["indeterminate"] else "accepted"
         got = {
@@ -726,6 +803,8 @@ def run_vector_tests(schema: Draft202012Validator, feed: dict[str, Any], keyset:
             "rejected_observers": result["rejected_observers"],
             "validators_without_quorum": result["validators_without_quorum"],
             "agreement": {row["validator_id"]: row["agreeing_observer_ids"] for row in result["validators"]},
+            "sources": {row["validator_id"]: row["source_observer_id"] for row in result["validators"]},
+            "rows_sha256": hashlib.sha256(canonical_json_bytes(result["validators"])).hexdigest(),
         }
         assert got == expect, f"{name}: {got} != {expect}"
         if outcome == "indeterminate":

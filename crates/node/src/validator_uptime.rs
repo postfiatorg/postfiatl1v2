@@ -864,6 +864,15 @@ fn check_attestation(
 ) -> Result<i64, AttestationDrop> {
     let observed_at = check_attestation_itself(context, attestation, keyset, window)
         .map_err(AttestationDrop::Invalid)?;
+    // An unreadable memory entry is no reason to let the attestation count,
+    // nor to let the served array name it: a plain drop, before any timing check.
+    if let Some(previous) = last_accepted.get(&attestation.observer_id) {
+        parse_utc_timestamp(previous).map_err(|_| {
+            AttestationDrop::Invalid(
+                "the last time accepted from this observer is not a UTC timestamp".to_string(),
+            )
+        })?;
+    }
     check_attestation_timing(attestation, observed_at, now_unix, last_accepted)
         .map_err(AttestationDrop::Timing)?;
     Ok(observed_at)
@@ -1450,10 +1459,14 @@ mod tests {
                 .collect()
         };
         let list = vectors["vectors"].as_array().expect("vectors");
-        assert_eq!(list.len(), 11);
+        assert_eq!(list.len(), 20);
         for vector in list {
             let name = vector["name"].as_str().expect("name");
             let expect = &vector["expect"];
+            let mut keyset = keyset.clone();
+            if let Some(threshold) = vector.get("keyset_threshold") {
+                keyset.threshold = threshold.as_u64().expect("threshold") as usize;
+            }
             let mut bundle = feed.clone();
             bundle.observer_attestations = vector["attestations"]
                 .as_array()
@@ -1473,13 +1486,23 @@ mod tests {
                 .iter()
                 .map(|row| serde_json::to_value(row).expect("row"))
                 .collect();
+            // The served bytes are pinned: both readers rebuild the same array.
+            let served = canonical_json_bytes(&serde_json::Value::Array(bundle.validators.clone()))
+                .expect("served");
+            assert_eq!(
+                sha256_hex(&served),
+                vector["served_sha256"].as_str().expect("served_sha256"),
+                "{name}"
+            );
             let now = parse_utc_timestamp(vector["now"].as_str().expect("now")).expect("now");
             let last_accepted: BTreeMap<String, String> =
                 serde_json::from_value(vector["last_accepted"].clone()).expect("last_accepted");
             let result = verify_validator_uptime_feed(&bundle, &keyset, now, &last_accepted);
             if expect["outcome"] == "refused" {
-                assert!(result.is_err(), "{name}: {result:?}");
-                println!("vector ok: {name}: refused");
+                let error = result.expect_err(name);
+                let reason = expect["reason"].as_str().expect("reason");
+                assert!(error.contains(reason), "{name}: {error}");
+                println!("vector ok: {name}: refused: {error}");
                 continue;
             }
             let report = result.unwrap_or_else(|error| panic!("{name}: refused: {error}"));
@@ -1515,6 +1538,27 @@ mod tests {
                 })
                 .collect();
             assert_eq!(got, agreement, "{name}");
+            // The rows acted on are pinned too: the same source, the same bytes.
+            let sources: BTreeMap<String, String> =
+                serde_json::from_value(expect["sources"].clone()).expect("sources");
+            let got: BTreeMap<String, String> = report
+                .validators
+                .iter()
+                .map(|row| {
+                    (
+                        row.claim.validator_id.clone(),
+                        row.source_observer_id.clone(),
+                    )
+                })
+                .collect();
+            assert_eq!(got, sources, "{name}");
+            let rows =
+                canonical_json_bytes(&to_value(&report.validators).expect("rows")).expect("rows");
+            assert_eq!(
+                sha256_hex(&rows),
+                expect["rows_sha256"].as_str().expect("rows_sha256"),
+                "{name}"
+            );
             if report.indeterminate {
                 assert!(!report.allow_new_bindings && !report.allow_credit_grants);
                 assert!(!report.revoke_existing_access && report.validators.is_empty());
