@@ -274,7 +274,9 @@ fn reference_for_heartbeat(
 ) -> Result<BatchReference, AvailabilityError> {
     validate_domain(domain)?;
     if height == 0 {
-        return Err(AvailabilityError::new("heartbeat batch height must be positive"));
+        return Err(AvailabilityError::new(
+            "heartbeat batch height must be positive",
+        ));
     }
     let payload = serde_json::to_vec(&(
         domain.chain_id.as_str(),
