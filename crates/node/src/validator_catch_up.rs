@@ -152,8 +152,11 @@ pub(super) fn handle_transport_catch_up_read_line(
     {
         return Err("transport catch-up read request has invalid canonical fields".to_string());
     }
-    let payload =
-        transport_catch_up_read_payload(&request.topology_id, &request.method, &request.params_json)?;
+    let payload = transport_catch_up_read_payload(
+        &request.topology_id,
+        &request.method,
+        &request.params_json,
+    )?;
     if !verify_message_payload(
         &network_domain_from_topology(topology),
         &request.frame,
@@ -235,8 +238,9 @@ fn serve_transport_catch_up_read(
             to_value(serde_json::to_value(window))
         }
         "batch_archive" => {
-            let batch_kind = str_param("batch_kind")
-                .ok_or_else(|| "transport catch-up batch_archive requires batch_kind".to_string())?;
+            let batch_kind = str_param("batch_kind").ok_or_else(|| {
+                "transport catch-up batch_archive requires batch_kind".to_string()
+            })?;
             let batch_id = str_param("batch_id")
                 .ok_or_else(|| "transport catch-up batch_archive requires batch_id".to_string())?;
             let store = postfiat_storage::NodeStore::new(data_dir);
@@ -470,7 +474,8 @@ pub(super) fn validator_pull_catch_up_pass(
                     }
                 }
                 Err(error) => {
-                    pass.errors.push(format!("from `{}`: {error}", peer.node_id));
+                    pass.errors
+                        .push(format!("from `{}`: {error}", peer.node_id));
                     break;
                 }
             }

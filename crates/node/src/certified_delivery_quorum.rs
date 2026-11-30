@@ -337,7 +337,9 @@ fn peers_holding_owed_tip(
             &tip.block_hash,
         );
         let candidates = [
-            certified_send_outbox_dir(data_dir).join(&job_id).join("job.json"),
+            certified_send_outbox_dir(data_dir)
+                .join(&job_id)
+                .join("job.json"),
             certified_send_completed_dir(data_dir)
                 .join(&job_id)
                 .join("job.json"),
@@ -430,10 +432,9 @@ pub(super) fn certified_delivery_quorum_gate(
             data_dir: data_dir.to_path_buf(),
         })
         .map_err(|error| format!("certified delivery gate local status failed: {error}"))?;
-        ensure_durable_certified_send_local_block(data_dir, job_file, job, &local_status)
-            .map_err(|error| {
-                format!("certified delivery gate could not apply owed block locally: {error}")
-            })?;
+        ensure_durable_certified_send_local_block(data_dir, job_file, job, &local_status).map_err(
+            |error| format!("certified delivery gate could not apply owed block locally: {error}"),
+        )?;
         tip = store
             .read_chain_tip()
             .map_err(|error| format!("certified delivery gate chain tip read failed: {error}"))?;
@@ -442,14 +443,6 @@ pub(super) fn certified_delivery_quorum_gate(
     report.pending = obligations.pending.len();
     report.quarantined = obligations.quarantined.len();
     report.local_tip_height = tip.height;
-
-    let active_validators = active_validator_ids_for_node(NodeOptions {
-        data_dir: data_dir.to_path_buf(),
-    })
-    .map_err(|error| format!("certified delivery gate active validator read failed: {error}"))?;
-    let quorum = bft_quorum_threshold(active_validators.len())
-        .map_err(|error| format!("certified delivery gate quorum failed: {error}"))?;
-    report.quorum = quorum;
 
     // Heights still owed. A marker whose job cannot be read is assumed to be
     // for the tip: every job this node ever made is for a block at or below it.
@@ -509,6 +502,14 @@ pub(super) fn certified_delivery_quorum_gate(
         report.outbox_resume_ms = monotonic_elapsed_ms(start);
         return Ok(report);
     }
+
+    let active_validators = active_validator_ids_for_node(NodeOptions {
+        data_dir: data_dir.to_path_buf(),
+    })
+    .map_err(|error| format!("certified delivery gate active validator read failed: {error}"))?;
+    let quorum = bft_quorum_threshold(active_validators.len())
+        .map_err(|error| format!("certified delivery gate quorum failed: {error}"))?;
+    report.quorum = quorum;
 
     let owed_tip = obligations
         .pending
