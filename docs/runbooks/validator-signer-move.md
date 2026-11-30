@@ -51,7 +51,7 @@ Names used below: `<v>` is the validator id (for example `validator-5`),
     `validator_signer_double_sign`);
   - any other chain (`validator_signer_domain_refused`);
   - anything below the floor set when the record was created.
-- For FastPay and the owned lane the record is `guard/fastpay.wal`. The
+- For FastPay and the owned lane the record is `guard/lanes.wal`. The
   signer gets the order, acknowledgement or status as JSON beside the bytes,
   encodes it again itself and refuses unless the bytes match. It then
   refuses (`validator_signer_double_sign`):
@@ -66,6 +66,26 @@ Names used below: `<v>` is the validator id (for example `validator-5`),
   - a new vote for a lock it has signed cancelled;
   - a "not terminal" fence status at or above the height where it signed
     that lock terminal.
+- For FastSwap (the FastLane service) the same record holds the node's
+  FastSwap store rules (`apply_record` in `crates/storage/src/fastswap_store.rs`),
+  per key and committee epoch, and the signer refuses:
+  - a round-zero prepare whose swap already has other effects, or that
+    reserves an object version another swap or exit holds (a swap signed
+    cancelled releases its objects), or that comes after a recovery round, a
+    new-round vote or a cancel;
+  - a precommit vote at or below a round already precommitted for the swap,
+    or before its prepare;
+  - a commit vote below the highest precommit round, below its lock, or at
+    the lock's round with the other decision;
+  - a new-round vote that is not the next round, or that understates this
+    validator's highest round, lock or terminal answer;
+  - a second terminal answer for a swap (effects confirm vs cancel-apply);
+  - a second exit vote for an exit with other effects, or over an object a
+    swap holds;
+  - a checkpoint vote below a WAL sequence already signed for the same
+    previous checkpoint, or a different checkpoint at the same sequence;
+  - a control vote (`fastswap-control-vote-sign --signer-socket`) for a
+    different action at the same (committee epoch, kind, target).
 
 What it does not protect against. An attacker who controls the node (the
 `postfiat` user) but not the key can still:
@@ -102,28 +122,46 @@ What it does not protect against. An attacker who controls the node (the
   slows the climb. The real bound is the signer accepting a large jump only
   with a finality certificate for the height below, which needs the signer
   to know the validator set through every rotation. That is not built.
+- **FastSwap.** For every swap round and object this key has not signed
+  yet, get the vote the protocol allows next, for any intent: the signer
+  checks rounds, locks and object reservations, not the intent's owners,
+  policy or balances (the node does; certificates need a quorum).
 - **Transport and Task Node.** Sign any transport envelope as this
   validator, and bind this validator to a Task Node account with a current
   challenge.
 - Root, or anyone who becomes `postfiat-signer`, can read the key.
 
-What does not work through the signer yet:
+Limits of the record:
 
-- **FastSwap (the FastLane service).** It signs its votes, new-round votes,
-  exit votes and checkpoint votes with the key file
-  (`load_validator_secret_key` in `crates/node/src/fastswap_service.rs`).
-  In signer mode that read is refused, so a moved validator does not take
-  part in FastSwap. FastSwap needs a quorum of its committee (5 of 6 in the
-  local tests; check `quorum` in `/var/lib/postfiat/<v>/fastswap-v1/committee.json`).
-  With quorum 5 of 6, **moving a second validator stops FastSwap.**
-- Governance, Ethereum checkpoint and external-lane votes signed with
-  `--validator-key-file` on the command line. Run those as root against the
-  signer's key file, then put nothing back in the data directory.
+- **It is never pruned.** About 400 bytes per FastPay payment input, kept on
+  disk and in memory (measured: see the PR). Pruning needs the signer to know
+  which input versions are final on the chain, and only the node can tell it
+  that; a node that lies could then get a second vote for an input. So the
+  record grows with use until the key is rotated.
+- **One sync per new order.** The signer writes and syncs its record before
+  every new FastPay or FastSwap entry, one request at a time, so one
+  validator signs at most about one new order per disk sync (a few hundred
+  per second on this machine). Grouping several requests into one sync
+  would lift that; it is not built.
+
+What does not go through the signer (operator commands that take
+`--validator-key-file`; a process in signer mode refuses to read a key file):
+
+- governance amendment and validator-registry update authorizations
+  (`governance-authorization-sign`, `validator-registry-authorization-sign`), Cobalt
+  authority transitions (`cobalt-authority-transition-sign`), Ethereum and
+  external-lane checkpoint votes (`ethereum-checkpoint-vote-sign`,
+  `external-lane-checkpoint-sign`), and the key-rotation receipt (signed with
+  the new key). Run those
+  as root against the signer's key file, then put nothing back in the data
+  directory. They keep their own one-vote records where they have one.
+- `fastswap-control-vote-sign` takes `--signer-socket` instead and signs
+  through the signer.
 
 ## Order of moving the live six
 
-FastPay signs through the signer, so a moved validator keeps signing FastPay.
-What limits the order is the time a validator is stopped, and FastSwap.
+FastPay and FastSwap sign through the signer, so a moved validator keeps
+signing both. What limits the order is the time a validator is stopped.
 
 1. **validator-5 first.** It is not in the FastPay committee (its new key was
    never added), so its move cannot affect FastPay.
@@ -134,8 +172,10 @@ What limits the order is the time a validator is stopped, and FastSwap.
    (`scale/fastpay-committee-any-size`, the validator-5 rotation runbook) and
    any one stopped validator no longer stops FastPay.
 3. **validator-0 last.** Its RPC unit has a drop-in (step 1 of the move).
-4. **FastSwap.** Before moving a second validator, decide: FastSwap stops
-   (above), or wait until FastSwap signs through the signer.
+4. **FastSwap.** Its committee needs 5 of 6 (check `quorum` in
+   `/var/lib/postfiat/<v>/fastswap-v1/committee.json`). While one validator
+   is stopped the other five still make a quorum, so one move at a time
+   keeps FastSwap running.
 
 ### FastPay checks after each move
 
@@ -158,7 +198,26 @@ echo '{"version":"postfiat-local-rpc-v1","id":"f","method":"owned_fence_status",
 #    before and after the move; for it, check 1 is the FastPay check.
 
 # 3. The signer recorded it (root): the record grew.
-wc -l /var/lib/postfiat-signer/<v>/guard/fastpay.wal
+wc -l /var/lib/postfiat-signer/<v>/guard/lanes.wal
+```
+
+### FastSwap checks after each move
+
+```sh
+# 1. The moved validator signs FastSwap through its signer: a checkpoint
+#    status carries its signed checkpoint vote.
+echo '{"version":"postfiat-local-rpc-v1","id":"c","method":"fastswap_checkpoint_status","params":{}}' \
+  | nc -q1 127.0.0.1 <rpc-port>
+#    "vote": {"validator_id": "<v>", "signature": [...non-empty...]}.
+#    fastswap_unavailable naming validator_signer_ means the signer refused or is down.
+
+# 2. If FastSwap is in use, settle one swap as usual and check that its
+#    status on the moved validator is "applied":
+echo '{"version":"postfiat-local-rpc-v1","id":"s","method":"fastswap_status","params":{"swap_id":"SWAP_ID"}}' \
+  | nc -q1 127.0.0.1 <rpc-port>
+
+# 3. The signer recorded it (root): the record grew.
+wc -l /var/lib/postfiat-signer/<v>/guard/lanes.wal
 ```
 
 If the moved validator is one of 0 to 4 and the payment does not complete,
@@ -352,18 +411,30 @@ for f in owned_locks.json owned_locks.wal; do
     /var/lib/postfiat/<v>/$f /var/lib/postfiat-signer/<v>/import/$f
 done
 
+# The FastSwap votes it made before the move (skip on a validator with no
+# /var/lib/postfiat/<v>/fastswap-v1). Run as the node user, units stopped.
+sudo -u postfiat "$B" fastswap-signer-export --data-dir /var/lib/postfiat/<v> \
+  --validator-id <v> --output /var/lib/postfiat/<v>/fastswap-signer-export.json
+install -o postfiat-signer -m 0600 /var/lib/postfiat/<v>/fastswap-signer-export.json \
+  /var/lib/postfiat-signer/<v>/import/fastswap.json
+
 sudo -u postfiat-signer "$B" validator-signer-serve \
   --key-file /var/lib/postfiat-signer/<v>/validator_keys.json \
   --state-dir /var/lib/postfiat-signer/<v>/guard \
   --chain-id <chain-id> --genesis-hash <genesis-hash> \
   --initialize-state --min-height "$N" \
   --import-owned-locks /var/lib/postfiat-signer/<v>/import \
+  --import-fastswap-state /var/lib/postfiat-signer/<v>/import/fastswap.json \
   --socket /var/lib/postfiat-signer/<v>/initialize.sock \
   --allow-peer-uid "$(id -u postfiat)"
 # wait for the ready line, then Ctrl-C
 ```
 
 `--import-owned-locks` refuses a damaged lock table rather than skip it.
+`--import-fastswap-state` takes the export's swaps (rounds, locks, terminal
+answers), the objects they reserve or consumed, and the control votes
+`fastswap-control-vote-sign` recorded. Leave it out on a validator without
+FastSwap.
 Without it, the signer would not know about FastPay votes from before the
 move, and a compromised node could get a vote for a different order on an
 input this key already voted on.
@@ -374,8 +445,8 @@ Checks:
 - `sudo -u postfiat cat /var/lib/postfiat-signer/<v>/validator_keys.json`
   fails with `Permission denied`.
 - `ls -l /var/lib/postfiat-signer/<v>/guard` shows `lock`, `state.json` and
-  `fastpay.wal`, owned by `postfiat-signer`, mode `600`.
-- `wc -l /var/lib/postfiat-signer/<v>/guard/fastpay.wal` is at least 1 when
+  `lanes.wal`, owned by `postfiat-signer`, mode `600`.
+- `wc -l /var/lib/postfiat-signer/<v>/guard/lanes.wal` is at least 1 when
   the node had FastPay locks.
 
 If the guard directory already exists from an earlier attempt, do not

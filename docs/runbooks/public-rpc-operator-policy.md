@@ -89,7 +89,7 @@ signs with as the validator: block certificate, block timeout and
 consensus-v2 votes and the transport envelopes that carry them with the vote
 key, FastPay and owned-lane votes, apply acknowledgements and fence statuses
 with the vote key (only with the typed message as `payload_json`, checked
-against its own FastPay record, `guard/fastpay.wal`; see the
+against its own FastPay record, `guard/lanes.wal`; see the
 [separate signer guide](validator-signer-move.md#what-the-signer-protects)),
 and block and consensus-v2 proposals with the proposal key; any other
 context is refused. `describe` returns the public keys and the signer's uid;
