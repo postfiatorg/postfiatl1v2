@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""End-to-end regression for scripts/testnet-config-bundle above ten validators.
+
+`postfiat-node topology` lists peers in text order of their IDs (validator-10
+before validator-2) while the bundle builds its records in number order; the
+bundle must accept both orders, keep its manifest in number order (the local
+harness joins it by position) and give every validator its own host and ports.
+
+Runs the generator with a built node binary: POSTFIAT_NODE_BIN, or
+${CARGO_TARGET_DIR:-target}/debug/postfiat-node. Sizes: argv, default 12 25.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+BASE_PORT = 40000
+RPC_BASE_PORT = 41000
+
+
+def check(condition: bool, message: str) -> None:
+    if not condition:
+        raise AssertionError(message)
+
+
+def run_bundle(binary: Path, count: int, work: Path, hosts: list[str] | None) -> tuple[Path, Path]:
+    env = dict(
+        os.environ,
+        POSTFIAT_NODE_BIN=str(binary),
+        VALIDATORS=str(count),
+        CHAIN_ID="postfiat-bundle-regression",
+        BASE_PORT=str(BASE_PORT),
+        RPC_BASE_PORT=str(RPC_BASE_PORT),
+        HOSTS=",".join(hosts or []),
+        OUT_DIR=str(work / "bundles"),
+        PRIVATE_OUT_DIR=str(work / "private"),
+        TMPDIR=str(work),
+    )
+    result = subprocess.run(
+        [str(ROOT / "scripts/testnet-config-bundle")],
+        cwd=ROOT, env=env, capture_output=True, text=True, check=False,
+    )
+    check(result.returncode == 0, f"{count} validators: bundle exited {result.returncode}: {result.stderr.strip()}")
+    out = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line and " " not in line.split("=", 1)[0])
+    return Path(out["manifest"]), Path(out["local_private_material_dir"])
+
+
+def check_bundle(count: int, manifest_path: Path, private_dir: Path, hosts: list[str] | None) -> None:
+    bundle_dir = manifest_path.parent
+    manifest = json.loads(manifest_path.read_text())
+    check(manifest["status"] == "ready" and manifest["validators"] == count, f"{count}: manifest not ready")
+    check(manifest["chain"]["validator_count"] == count, f"{count}: chain validator_count")
+    body = {k: v for k, v in manifest.items() if k != "manifest_hash"}
+    check(len(manifest["manifest_hash"]) == 64 and body["files"], f"{count}: manifest hash or files missing")
+
+    by_id = {}
+    for i, peer in enumerate(manifest["network"]["peers"]):
+        node_id = f"validator-{i}"
+        host = hosts[i] if hosts else f"validator-{i}.testnet.local"
+        kind = "ip4" if hosts else "dns4"
+        expected = {
+            "node_id": node_id,
+            "host": host,
+            "p2p_port": BASE_PORT + 2 * i,
+            "rpc_port": RPC_BASE_PORT + i,
+            "p2p_address": f"/{kind}/{host}/tcp/{BASE_PORT + 2 * i}",
+        }
+        # Manifest peers stay in number order: position i is validator-i.
+        check(peer == expected, f"{count}: manifest peer {i} is {peer}, expected {expected}")
+        config = json.loads((bundle_dir / "validators" / f"{node_id}.json").read_text())
+        check(config["node"] == expected, f"{count}: validators/{node_id}.json node is {config['node']}")
+        keys = json.loads((private_dir / "validators" / node_id / "validator_keys.json").read_text())
+        check([k["node_id"] for k in keys["validators"]] == [node_id], f"{count}: split key file of {node_id}")
+        by_id[node_id] = expected
+    check(len(by_id) == count, f"{count}: {len(by_id)} manifest peers")
+
+    topology = json.loads((bundle_dir / "remote-topology.json").read_text())
+    peers = topology["peers"]
+    check([p["node_id"] for p in peers] == sorted(by_id), f"{count}: topology peers not in text order")
+    for peer in peers:
+        check(peer == by_id[peer["node_id"]], f"{count}: topology gives {peer['node_id']} {peer}")
+    check(manifest["network"]["topology_id"] == topology["topology_id"], f"{count}: topology_id")
+
+    listed = {f["path"]: f for f in manifest["files"]}
+    on_disk = sorted(str(p.relative_to(bundle_dir)) for p in bundle_dir.rglob("*") if p.is_file() and p.name != "bundle.json")
+    check(sorted(listed) == on_disk, f"{count}: manifest files differ from the bundle")
+    for rel in on_disk:
+        data = (bundle_dir / rel).read_bytes()
+        check(listed[rel]["sha256"] == hashlib.sha256(data).hexdigest() and listed[rel]["bytes"] == len(data), f"{count}: {rel}")
+        check("validator_keys" not in rel and "faucet_key" not in rel, f"{count}: private file {rel} in bundle")
+    check((bundle_dir / "runbook.md").is_file(), f"{count}: no runbook")
+
+
+def main() -> int:
+    target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
+    binary = Path(os.environ.get("POSTFIAT_NODE_BIN", target / "debug/postfiat-node")).resolve()
+    if not os.access(binary, os.X_OK):
+        print(f"no node binary at {binary}; build it or set POSTFIAT_NODE_BIN", file=sys.stderr)
+        return 2
+    sizes = [int(a) for a in sys.argv[1:]] or [12, 25]
+    failed = 0
+    for count in sizes:
+        hosts = [f"10.20.{i // 200}.{i % 200 + 1}" for i in range(count)] if count % 2 == 0 else None
+        with tempfile.TemporaryDirectory(prefix=f"pf-bundle-{count}-") as tmp:
+            try:
+                manifest, private_dir = run_bundle(binary, count, Path(tmp), hosts)
+                check_bundle(count, manifest, private_dir, hosts)
+                print(f"ok: {count} validators ({'ip4 hosts' if hosts else 'default hosts'}): manifest, configs, topology, keys")
+            except AssertionError as error:
+                failed += 1
+                print(f"FAIL: {error}", file=sys.stderr)
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

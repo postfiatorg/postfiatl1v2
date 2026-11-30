@@ -97,7 +97,9 @@ require_command git
 require_command date
 require_command wc
 require_command awk
-require_command cargo
+if [ -z "${POSTFIAT_NODE_BIN:-}" ]; then
+  require_command cargo
+fi
 
 require_positive_integer VALIDATORS "$VALIDATORS"
 require_positive_integer BASE_PORT "$BASE_PORT"
@@ -109,7 +111,15 @@ if [ "${#host_list[@]}" -ne "$VALIDATORS" ]; then
   exit 2
 fi
 
-cargo build -p postfiat-node >/dev/null
+# POSTFIAT_NODE_BIN names an already built node binary; without it, build one.
+if [ -z "${POSTFIAT_NODE_BIN:-}" ]; then
+  cargo build -p postfiat-node >/dev/null
+  POSTFIAT_NODE_BIN="${CARGO_TARGET_DIR:-target}/debug/postfiat-node"
+fi
+if [ ! -x "$POSTFIAT_NODE_BIN" ]; then
+  echo "POSTFIAT_NODE_BIN is not executable: $POSTFIAT_NODE_BIN" >&2
+  exit 1
+fi
 
 mkdir -p "$OUT_DIR"
 stamp="$(date -u +"%Y%m%dT%H%M%SZ")"
@@ -138,7 +148,7 @@ trap cleanup EXIT
 source_topology="$scratch/source-topology.json"
 source_node_dir="$key_material_dir/source-node"
 
-target/debug/postfiat-node topology \
+"$POSTFIAT_NODE_BIN" topology \
   --chain-id "$CHAIN_ID" \
   --validators "$VALIDATORS" \
   --base-port "$BASE_PORT" \
@@ -146,7 +156,7 @@ target/debug/postfiat-node topology \
 
 hosts_csv="$(IFS=,; printf '%s' "${host_list[*]}")"
 remote_topology="$bundle_dir/remote-topology.json"
-target/debug/postfiat-node topology \
+"$POSTFIAT_NODE_BIN" topology \
   --chain-id "$CHAIN_ID" \
   --hosts "$hosts_csv" \
   --base-port "$BASE_PORT" \
@@ -154,13 +164,13 @@ target/debug/postfiat-node topology \
   --output "$remote_topology" >/dev/null
 topology_hash="$(jq -r '.topology_id' "$remote_topology")"
 
-target/debug/postfiat-node init \
+"$POSTFIAT_NODE_BIN" init \
   --data-dir "$source_node_dir" \
   --chain-id "$CHAIN_ID" \
   --node-id "validator-0" \
   --validators "$VALIDATORS" >/dev/null
 
-target/debug/postfiat-node validator-keys \
+"$POSTFIAT_NODE_BIN" validator-keys \
   --data-dir "$source_node_dir" \
   --validators "$VALIDATORS" >/dev/null
 
@@ -273,8 +283,15 @@ done
 
 peers_json="$scratch/peers.json"
 jq -s '.' "$peer_records" >"$peers_json"
-jq -e --slurpfile expected "$peers_json" '.peers == $expected[0]' \
-  "$remote_topology" >/dev/null
+# The topology lists peers in text order of their IDs (validator-10 before
+# validator-2); compare by ID. The manifest keeps number order: the local
+# harness joins it with its per-validator reports by position.
+if ! jq -e --slurpfile expected "$peers_json" \
+  '(.peers | sort_by(.node_id)) == ($expected[0] | sort_by(.node_id))' \
+  "$remote_topology" >/dev/null; then
+  echo "remote topology peers differ from the bundle's validator hosts and ports" >&2
+  exit 1
+fi
 
 runbook="$bundle_dir/runbook.md"
 cat >"$runbook" <<EOF
