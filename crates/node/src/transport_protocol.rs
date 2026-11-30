@@ -234,6 +234,51 @@ pub(super) fn validate_transport_late_vote_relay(
     validate_transport_envelope_auth(Some(&envelope.auth), data_dir, topology, &envelope.frame)
 }
 
+pub(super) fn transport_block_clock_fields_payload(
+    topology_id: &str,
+    block_height: u64,
+    root: &str,
+) -> Result<Vec<u8>, String> {
+    serde_json::to_vec(&(
+        TRANSPORT_BLOCK_CLOCK_FIELDS_REQUEST_SCHEMA,
+        topology_id,
+        block_height,
+        root,
+    ))
+    .map_err(|error| format!("block clock fields request payload serialization failed: {error}"))
+}
+
+pub(super) fn validate_transport_block_clock_fields_request(
+    envelope: &TransportBlockClockFieldsRequestEnvelope,
+    data_dir: &Path,
+    topology: &NetworkTopology,
+    local_status: &StatusReport,
+) -> Result<(), String> {
+    if envelope.schema != TRANSPORT_BLOCK_CLOCK_FIELDS_REQUEST_SCHEMA
+        || envelope.topology_id != topology.topology_id
+        || envelope.frame.topic != TRANSPORT_BLOCK_CLOCK_FIELDS_REQUEST_TOPIC
+        || envelope.frame.to.as_deref() != Some(local_status.node_id.as_str())
+        || topology.peer(&envelope.frame.from).is_none()
+        || envelope.block_height == 0
+        || envelope.root.len() != 96
+    {
+        return Err("block clock fields request has invalid canonical fields".to_string());
+    }
+    let payload = transport_block_clock_fields_payload(
+        &envelope.topology_id,
+        envelope.block_height,
+        &envelope.root,
+    )?;
+    if !verify_message_payload(
+        &network_domain_from_topology(topology),
+        &envelope.frame,
+        &payload,
+    ) {
+        return Err("block clock fields request payload binding mismatch".to_string());
+    }
+    validate_transport_envelope_auth(Some(&envelope.auth), data_dir, topology, &envelope.frame)
+}
+
 pub(super) fn transport_health_request_payload(
     topology_id: &str,
     nonce: &str,
@@ -2262,6 +2307,7 @@ mod transport_cli_tests {
             block_height: 10,
             block_tip_hash: "33".repeat(48),
             block_tip_time_ms: None,
+            clock_warning: None,
             mempool_pending: 0,
             storage: None,
             fastpay_committee: None,

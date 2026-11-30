@@ -1589,6 +1589,10 @@ pub fn status(options: NodeOptions) -> io::Result<StatusReport> {
         block_height,
         block_tip_hash,
         block_tip_time_ms,
+        clock_warning: crate::block_clock::clock_warning(
+            block_tip_time_ms,
+            crate::block_clock::unix_now_ms(),
+        ),
         mempool_pending: mempool.len() as u64,
         storage: Some(storage),
         fastpay_committee: fastpay_committee_health_for_status(

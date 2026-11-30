@@ -2049,6 +2049,7 @@ fn assert_genesis_commitment_inventory_complete(genesis: &Genesis) {
         heartbeat_block_activation_height: _,
         // Committed through the genesis hash; it changes block headers only.
         block_clock_activation_height: _,
+        late_vote_window_ms: _,
     } = genesis;
 }
 

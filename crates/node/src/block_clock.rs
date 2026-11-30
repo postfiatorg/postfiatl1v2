@@ -1,36 +1,53 @@
 //! Block clock and late votes (decision 4 of 30 November 2026).
 //!
-//! From `Genesis::block_clock_activation_height` on, every block carries a
-//! time and the signed votes for recent blocks that arrived after those
-//! blocks' certificates closed. The rules, the proposer's choice of both, the
-//! pool a validator keeps of late votes it has heard of, and the attendance
-//! read live here. Hashing and signing of the new fields are in
-//! `consensus_artifacts.rs` (the `v6` encodings) and `consensus_v2_finality.rs`.
+//! From `Genesis::block_clock_activation_height` on (a consensus v2 chain
+//! only), every block carries a time and attendance votes for earlier blocks
+//! whose certificate closed without the voter. This module holds the rules,
+//! the proposer's choice of both, the pool of attendance votes a validator has
+//! been sent, and the attendance read. Hashing and signing of the new fields
+//! are in `consensus_artifacts.rs` (the `v6` encodings) and
+//! `consensus_v2_finality.rs`.
 //!
-//! How a late vote reaches the next proposer: the validator that runs a block
-//! round keeps listening for vote replies after the certificate closes (as it
-//! already did for the vote record). Each late reply holds that validator's
-//! signed vote for the block. The round runner keeps it in its own pool and
-//! relays it to every validator in the topology (`late_vote_relay` transport
-//! message). Every validator keeps the votes it is sent in its pool. Whoever
-//! proposes one of the next `LATE_VOTE_WINDOW_BLOCKS` blocks, at any view,
-//! includes the votes in its pool that are still valid.
+//! What every node checks depends only on data every node holds the same: the
+//! carrying block, the block ids and times of earlier blocks (both inside the
+//! consensus v2 block id), and the committee in force at the voted block,
+//! derived from the governance record of registry updates (`committee_at`).
+//! Nothing reads a node's own copy of a certificate, view or proposer: those
+//! can differ between nodes for the same committed block. A late vote that
+//! duplicates a certificate vote is therefore valid; the attendance read
+//! counts the validator once.
+//!
+//! How a late vote reaches a proposer: when a validator votes prepare for a
+//! block it notes the block id. When it applies that block and finds its vote
+//! in none of the block's certificates, it signs an attendance vote and sends
+//! it itself to every validator (`late_vote_relay`). Each receiver checks the
+//! signature before it keeps the vote. Any proposer whose block still falls in
+//! the window carries it. A leader that withholds it cannot stop the others.
 
 use super::*;
 use postfiat_types::{
-    block_clock_active_at, block_time_and_late_votes_root, LateBlockVote,
-    BLOCK_TIME_MAX_FUTURE_DRIFT_MS, LATE_VOTE_WINDOW_BLOCKS, MAX_LATE_VOTES_PER_BLOCK,
+    block_attendance_vote_message, block_clock_active_at, block_time_and_late_votes_root,
+    late_vote_window_ms, max_late_votes_per_block, LateBlockVote,
+    BLOCK_ATTENDANCE_SIGNATURE_CONTEXT, BLOCK_TIME_MAX_FUTURE_DRIFT_MS, LATE_VOTE_MAX_SPAN_BLOCKS,
 };
 
 pub const LATE_VOTE_POOL_DIR: &str = "late-vote-pool";
+pub const ATTENDANCE_VOTED_DIR: &str = "attendance-voted";
 pub const BLOCK_CLOCK_FIELDS_DIR: &str = "block-clock-fields";
-/// Pool entries further below the tip than this are deleted.
-const POOL_KEEP_BLOCKS: u64 = LATE_VOTE_WINDOW_BLOCKS * 4;
-/// Most pool entries one relay message may carry.
+/// Pool and cache entries further below the tip than this are deleted.
+const POOL_KEEP_BLOCKS: u64 = LATE_VOTE_MAX_SPAN_BLOCKS * 2;
+/// Most votes one relay message may carry.
 pub const MAX_LATE_VOTES_PER_RELAY: usize = 64;
+/// Most votes one sender may relay to this validator per minute.
+const MAX_RELAYED_VOTES_PER_SENDER_PER_MINUTE: u32 = 600;
+/// Most pool entries a proposer examines for one block.
+const MAX_POOL_CANDIDATES: usize = 4_096;
 /// Most heights one attendance read may cover.
 pub const MAX_ATTENDANCE_HEIGHTS: u64 = 2_000;
-const MAX_LATE_VOTE_FILE_BYTES: u64 = 64 * 1024;
+/// `status` warns when the tip's time is this far ahead of this machine's
+/// clock: at `BLOCK_TIME_MAX_FUTURE_DRIFT_MS` the validator refuses blocks.
+pub const CLOCK_BEHIND_WARNING_MS: u64 = 5_000;
+const MAX_POOL_FILE_BYTES: u64 = 64 * 1024;
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
@@ -59,16 +76,13 @@ pub(crate) fn validate_block_clock_presence(
             "block {height} omits its block time after the block clock activation height"
         ))),
         (true, Some(0)) => Err(invalid(format!("block {height} has block time zero"))),
-        (true, Some(_)) if late_votes.len() > MAX_LATE_VOTES_PER_BLOCK => Err(invalid(format!(
-            "block {height} carries {} late votes, more than {MAX_LATE_VOTES_PER_BLOCK}",
-            late_votes.len()
-        ))),
         (true, Some(_)) => Ok(()),
     }
 }
 
-/// True when `validator`'s vote for `block` is already in the block's own
-/// certificate: the legacy certificate or either consensus v2 QC.
+/// True when `validator`'s vote is in this copy of the block's certificates.
+/// Only the attendance read uses it: two nodes may hold different
+/// certificates for the same committed block (a view change), so no rule may.
 pub fn counted_in_certificate(block: &BlockRecord, validator: &str) -> bool {
     block
         .header
@@ -90,94 +104,205 @@ pub fn counted_in_certificate(block: &BlockRecord, validator: &str) -> bool {
             })
 }
 
-fn recent_block(recent: &[BlockRecord], height: u64) -> Option<&BlockRecord> {
-    recent.iter().find(|block| block.header.height == height)
+// --------------------------------------------------------------------------
+// The committee in force at a height (decision D5).
+
+/// The validators of the block at one height and their keys then.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Committee {
+    pub(crate) validators: Vec<String>,
+    keys: BTreeMap<String, (String, String)>,
 }
 
-/// One late vote on its own: inside the window of the block at `height`, from
-/// a member of the voted block's validator set, not already counted, not
-/// already carried by a block between, and a valid signature over exactly the
-/// voted block. Returns the voter's position in that set (for ordering).
-fn check_one_late_vote(
-    genesis: &Genesis,
+impl Committee {
+    fn position(&self, validator: &str) -> Option<usize> {
+        self.validators
+            .binary_search_by(|member| member.as_str().cmp(validator))
+            .ok()
+            .or_else(|| {
+                self.validators
+                    .iter()
+                    .position(|member| member == validator)
+            })
+    }
+
+    fn key(&self, validator: &str) -> Option<&(String, String)> {
+        self.keys.get(validator)
+    }
+}
+
+/// The committee in force at `height`: today's registry and validators with
+/// every registry update not yet in force at `height` undone. An update
+/// applies to blocks above its `activation_height`, and records the
+/// validators and the subject's key before it, so the state at `height` is
+/// read from the first such update; validators no update touches keep
+/// today's key. A rotation or removal after a block therefore changes nothing
+/// about who could vote for that block, and with which key.
+pub(crate) fn committee_at(
+    governance: &GovernanceState,
     registry: &ValidatorRegistry,
     height: u64,
+) -> io::Result<Committee> {
+    let mut later = governance
+        .validator_registry_updates
+        .iter()
+        .enumerate()
+        .filter(|(_, update)| update.activation_height >= height)
+        .collect::<Vec<_>>();
+    later.sort_by_key(|(index, update)| (update.activation_height, *index));
+    let validators = match later.first() {
+        Some((_, update)) => validator_registry_update_previous_validators(update),
+        None => active_validator_ids(governance)?,
+    };
+    let mut keys = BTreeMap::new();
+    for validator in &validators {
+        let earlier_record = later
+            .iter()
+            .find(|(_, update)| &update.subject_node_id == validator)
+            .map(|(_, update)| update.previous_record.clone());
+        let key = match earlier_record {
+            Some(Some(record)) => Some((record.algorithm_id, record.public_key_hex)),
+            Some(None) => None,
+            None => registry
+                .validators
+                .iter()
+                .find(|record| &record.node_id == validator)
+                .map(|record| (record.algorithm_id.clone(), record.public_key_hex.clone())),
+        };
+        if let Some(key) = key {
+            keys.insert(validator.clone(), key);
+        }
+    }
+    Ok(Committee { validators, keys })
+}
+
+/// Committees by height, read once per check.
+pub(crate) struct Committees<'a> {
+    governance: &'a GovernanceState,
+    registry: &'a ValidatorRegistry,
+    cache: BTreeMap<u64, Committee>,
+}
+
+impl<'a> Committees<'a> {
+    pub(crate) fn new(governance: &'a GovernanceState, registry: &'a ValidatorRegistry) -> Self {
+        Self {
+            governance,
+            registry,
+            cache: BTreeMap::new(),
+        }
+    }
+
+    fn at(&mut self, height: u64) -> io::Result<&Committee> {
+        if !self.cache.contains_key(&height) {
+            let committee = committee_at(self.governance, self.registry, height)?;
+            self.cache.insert(height, committee);
+        }
+        Ok(&self.cache[&height])
+    }
+}
+
+// --------------------------------------------------------------------------
+// The rules.
+
+fn recent_block(recent: &[BlockRecord], height: u64) -> Option<&BlockRecord> {
+    let first = recent.first()?.header.height;
+    let index = usize::try_from(height.checked_sub(first)?).ok()?;
+    recent
+        .get(index)
+        .filter(|block| block.header.height == height)
+        .or_else(|| recent.iter().find(|block| block.header.height == height))
+}
+
+/// The chain domain an attendance vote is signed in.
+pub(crate) struct ChainDomain {
+    chain_id: String,
+    genesis_hash: String,
+    window_ms: u64,
+}
+
+impl ChainDomain {
+    pub(crate) fn of(genesis: &Genesis) -> Self {
+        Self {
+            chain_id: genesis.chain_id.clone(),
+            genesis_hash: genesis_hash(genesis),
+            window_ms: late_vote_window_ms(genesis),
+        }
+    }
+}
+
+/// One attendance vote against the chain: the voted block is one this node
+/// holds, the id is that block's, the signer was a member then and the
+/// signature is good with its key then. Returns the signer's position in
+/// that committee, for ordering.
+fn check_attendance_vote(
+    domain: &ChainDomain,
+    committees: &mut Committees<'_>,
     recent: &[BlockRecord],
     late_vote: &LateBlockVote,
 ) -> io::Result<usize> {
     let voted_height = late_vote.block_height;
-    let validator = late_vote.vote.validator.as_str();
-    if voted_height == 0
-        || voted_height >= height
-        || height - voted_height > LATE_VOTE_WINDOW_BLOCKS
-    {
-        return Err(invalid(format!(
-            "late vote from `{validator}` for block {voted_height} is outside the {LATE_VOTE_WINDOW_BLOCKS}-block window of block {height}"
-        )));
-    }
+    let validator = late_vote.validator.as_str();
     let block = recent_block(recent, voted_height).ok_or_else(|| {
         invalid(format!(
             "late vote from `{validator}` names block {voted_height}, which this validator does not hold"
         ))
     })?;
-    let validators = &block.header.certificate.validators;
-    let index = validators
-        .iter()
-        .position(|member| member == validator)
-        .ok_or_else(|| {
-            invalid(format!(
-                "late vote from `{validator}`, who is not in the validator set of block {voted_height}"
-            ))
-        })?;
-    if counted_in_certificate(block, validator) {
+    if late_vote.block_id != block.header.block_hash {
         return Err(invalid(format!(
-            "late vote from `{validator}` for block {voted_height} is already in that block's certificate"
+            "late vote from `{validator}` names another block than block {voted_height}"
         )));
     }
-    for carrier in recent
-        .iter()
-        .filter(|carrier| carrier.header.height > voted_height && carrier.header.height < height)
-    {
-        if carrier.header.late_votes.iter().any(|carried| {
-            carried.block_height == voted_height && carried.vote.validator == validator
-        }) {
-            return Err(invalid(format!(
-                "late vote from `{validator}` for block {voted_height} is already carried by block {}",
-                carrier.header.height
-            )));
-        }
-    }
-    let context = format!("block {voted_height} late vote");
-    let registry_root = certificate_registry_root_or_legacy(
-        &block.header.certificate.registry_root,
-        registry,
-        validators,
-        &context,
-    )?;
-    verify_block_certificate_vote(
-        genesis,
-        block,
-        registry,
-        &late_vote.vote,
-        validator,
-        &registry_root,
-    )
-    .map_err(|error| {
+    let committee = committees.at(voted_height)?;
+    let index = committee.position(validator).ok_or_else(|| {
         invalid(format!(
-            "late vote from `{validator}` for block {voted_height} does not verify: {error}"
+            "late vote from `{validator}`, who is not in the validator set of block {voted_height}"
         ))
     })?;
+    let (algorithm_id, public_key_hex) = committee.key(validator).ok_or_else(|| {
+        invalid(format!(
+            "late vote from `{validator}`: no key for it at block {voted_height}"
+        ))
+    })?;
+    if &late_vote.algorithm_id != algorithm_id {
+        return Err(invalid(format!(
+            "late vote from `{validator}` for block {voted_height} has the wrong algorithm"
+        )));
+    }
+    let message = block_attendance_vote_message(
+        &domain.chain_id,
+        &domain.genesis_hash,
+        voted_height,
+        &late_vote.block_id,
+        validator,
+    );
+    let verified = hex_to_bytes(public_key_hex)
+        .ok()
+        .zip(hex_to_bytes(&late_vote.signature_hex).ok())
+        .is_some_and(|(public_key, signature)| {
+            ml_dsa_65_verify_with_context(
+                &public_key,
+                &message,
+                &signature,
+                BLOCK_ATTENDANCE_SIGNATURE_CONTEXT,
+            )
+        });
+    if !verified {
+        return Err(invalid(format!(
+            "late vote from `{validator}` for block {voted_height} does not verify"
+        )));
+    }
     Ok(index)
 }
 
 /// Every rule a block's time and late votes must meet. `recent` holds the
-/// ancestors of the block at `height`, in height order, at least the
-/// `LATE_VOTE_WINDOW_BLOCKS` before it (fewer near genesis). `voter_now_ms`
-/// is the checking validator's own clock when it is about to vote; a block
-/// that is applied or replayed is checked without it.
+/// ancestors of the block at `height` in height order: at least its parent,
+/// and back to the oldest block a late vote names. `voter_now_ms` is the
+/// checking validator's own clock when it is about to vote; a block that is
+/// applied or replayed is checked without it.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn validate_block_clock_rules(
     genesis: &Genesis,
-    registry: &ValidatorRegistry,
+    committees: &mut Committees<'_>,
     height: u64,
     recent: &[BlockRecord],
     block_time_ms: Option<u64>,
@@ -206,10 +331,67 @@ pub(crate) fn validate_block_clock_rules(
             )));
         }
     }
+    if late_votes.is_empty() {
+        return Ok(());
+    }
+    let carrier_committee = committees.at(height)?;
+    let validator_count = carrier_committee.validators.len();
+    let cap = max_late_votes_per_block(
+        validator_count,
+        bft_quorum_threshold(validator_count).map_err(invalid_data)?,
+    );
+    if late_votes.len() > cap {
+        return Err(invalid(format!(
+            "block {height} carries {} late votes, more than {cap}",
+            late_votes.len()
+        )));
+    }
+    let domain = ChainDomain::of(genesis);
+    // Votes the blocks in between already carried, read once.
+    let carried = recent
+        .iter()
+        .filter(|carrier| carrier.header.height < height)
+        .flat_map(|carrier| {
+            carrier.header.late_votes.iter().map(move |vote| {
+                (
+                    (vote.block_height, vote.validator.as_str()),
+                    carrier.header.height,
+                )
+            })
+        })
+        .collect::<HashMap<_, _>>();
     let mut last: Option<(u64, usize)> = None;
     for late_vote in late_votes {
-        let index = check_one_late_vote(genesis, registry, height, recent, late_vote)?;
-        let key = (late_vote.block_height, index);
+        let voted_height = late_vote.block_height;
+        let validator = late_vote.validator.as_str();
+        if voted_height == 0
+            || voted_height >= height
+            || height - voted_height > LATE_VOTE_MAX_SPAN_BLOCKS
+        {
+            return Err(invalid(format!(
+                "late vote from `{validator}` for block {voted_height} is outside the {LATE_VOTE_MAX_SPAN_BLOCKS}-block span of block {height}"
+            )));
+        }
+        if height != voted_height + 1 {
+            let voted_time =
+                recent_block(recent, voted_height).and_then(|block| block.header.block_time_ms);
+            let inside = voted_time.is_some_and(|voted_time| {
+                block_time_ms.saturating_sub(voted_time) <= domain.window_ms
+            });
+            if !inside {
+                return Err(invalid(format!(
+                    "late vote from `{validator}` for block {voted_height} arrives in block {height}, after the {} ms window",
+                    domain.window_ms
+                )));
+            }
+        }
+        if let Some(carrier) = carried.get(&(voted_height, validator)) {
+            return Err(invalid(format!(
+                "late vote from `{validator}` for block {voted_height} is already carried by block {carrier}"
+            )));
+        }
+        let index = check_attendance_vote(&domain, committees, recent, late_vote)?;
+        let key = (voted_height, index);
         if last.is_some_and(|last| key <= last) {
             return Err(invalid(format!(
                 "block {height} late votes are duplicated or not in height and validator order"
@@ -221,7 +403,7 @@ pub(crate) fn validate_block_clock_rules(
 }
 
 /// The ancestors a block at `height` is checked against: the parent, and back
-/// to the oldest height `voted_heights` names (bounded by the window). A block
+/// to the oldest height `voted_heights` names (bounded by the span). A block
 /// without late votes reads its parent only.
 pub(crate) fn recent_blocks_for(
     store: &NodeStore,
@@ -231,7 +413,7 @@ pub(crate) fn recent_blocks_for(
     if height <= 1 {
         return Ok(Vec::new());
     }
-    let oldest_allowed = height.saturating_sub(LATE_VOTE_WINDOW_BLOCKS).max(1);
+    let oldest_allowed = height.saturating_sub(LATE_VOTE_MAX_SPAN_BLOCKS).max(1);
     let first = voted_heights
         .into_iter()
         .filter(|voted| *voted >= oldest_allowed && *voted < height)
@@ -278,16 +460,26 @@ pub(crate) fn validate_proposal_block_clock(
             )));
         }
     }
+    let governance = store.read_governance()?;
+    let registry = current_registry(store)?;
     validate_block_clock_rules(
         genesis,
-        &current_registry(store)?,
+        &mut Committees::new(&governance, &registry),
         proposal.block_height,
         &recent,
         proposal.block_time_ms,
         &proposal.late_votes,
         voter_now_ms,
     )?;
-    remember_block_clock_fields(store.data_dir(), proposal)
+    // Kept so a later view can re-propose this block. Best effort: a full
+    // disk must not make a validator refuse a valid block.
+    if let Err(error) = remember_block_clock_fields(store.data_dir(), proposal) {
+        eprintln!(
+            "WARN block clock fields of block {} not kept: {error}",
+            proposal.block_height
+        );
+    }
+    Ok(())
 }
 
 /// `validate_proposal_block_clock` for a data directory, with this machine's
@@ -304,7 +496,8 @@ pub fn check_proposal_block_clock(data_dir: &Path, proposal: &BlockProposalFile)
 
 /// The check a validator runs on a certified block before it applies it. The
 /// quorum already signed the time and the late votes; this refuses a block
-/// that breaks a rule even so.
+/// that breaks a rule even so. It depends only on data every node holds the
+/// same, so a node that saw the block at another view than its peers agrees.
 pub(crate) fn validate_certified_block_clock(
     data_dir: &Path,
     genesis: &Genesis,
@@ -332,9 +525,11 @@ pub(crate) fn validate_certified_block_clock(
             .iter()
             .map(|late_vote| late_vote.block_height),
     )?;
+    let governance = store.read_governance()?;
+    let registry = current_registry(&store)?;
     validate_block_clock_rules(
         genesis,
-        &current_registry(&store)?,
+        &mut Committees::new(&governance, &registry),
         height,
         &recent,
         certificate.block_time_ms,
@@ -343,12 +538,13 @@ pub(crate) fn validate_certified_block_clock(
     )
 }
 
-/// The check `verify-blocks` runs on every stored block. A late vote for a
-/// block below the history checkpoint cannot be checked again (that block is
-/// gone); it was checked when the block was first applied.
+/// The check `verify-blocks` runs on every stored block, with the final
+/// governance and registry (the committee at each voted block is derived from
+/// them). A late vote for a block below the history checkpoint cannot be
+/// checked again (that block is gone); it was checked when first applied.
 pub(crate) fn validate_replayed_block_clock(
     genesis: &Genesis,
-    registry: &ValidatorRegistry,
+    committees: &mut Committees<'_>,
     block: &BlockRecord,
     recent: &[BlockRecord],
     history_base_height: u64,
@@ -370,7 +566,7 @@ pub(crate) fn validate_replayed_block_clock(
     }
     validate_block_clock_rules(
         genesis,
-        registry,
+        committees,
         block.header.height,
         recent,
         block.header.block_time_ms,
@@ -380,14 +576,20 @@ pub(crate) fn validate_replayed_block_clock(
 }
 
 // --------------------------------------------------------------------------
-// The proposer's choice.
+// The fields a later view must re-propose (finding 8).
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct BlockClockFields {
-    block_height: u64,
-    block_time_ms: u64,
-    late_votes: Vec<LateBlockVote>,
+pub struct BlockClockFields {
+    pub block_height: u64,
+    pub block_time_ms: u64,
+    pub late_votes: Vec<LateBlockVote>,
+}
+
+impl BlockClockFields {
+    pub fn root(&self) -> String {
+        block_time_and_late_votes_root(self.block_time_ms, &self.late_votes)
+    }
 }
 
 fn block_clock_fields_path(data_dir: &Path, height: u64, root: &str) -> PathBuf {
@@ -397,50 +599,80 @@ fn block_clock_fields_path(data_dir: &Path, height: u64, root: &str) -> PathBuf 
 }
 
 /// Keeps the time and late votes of a proposal this validator proposed or
-/// checked, under its root. A proposer at a later view whose timeout
+/// checked, under their root. A proposer at a later view whose timeout
 /// certificate fixes this block (by its root) must propose it again with the
 /// very same fields, and reads them here.
 fn remember_block_clock_fields(data_dir: &Path, proposal: &BlockProposalFile) -> io::Result<()> {
     let Some(block_time_ms) = proposal.block_time_ms else {
         return Ok(());
     };
-    let root = block_time_and_late_votes_root(block_time_ms, &proposal.late_votes);
-    let path = block_clock_fields_path(data_dir, proposal.block_height, &root);
-    if !path.exists() {
-        let fields = BlockClockFields {
+    keep_block_clock_fields(
+        data_dir,
+        &BlockClockFields {
             block_height: proposal.block_height,
             block_time_ms,
             late_votes: proposal.late_votes.clone(),
-        };
+        },
+    )
+    .map(|_| ())
+}
+
+/// Keeps fields a peer sent, after checking they hash to a root this node was
+/// asked for. Returns the root.
+pub fn keep_block_clock_fields(data_dir: &Path, fields: &BlockClockFields) -> io::Result<String> {
+    let root = fields.root();
+    let path = block_clock_fields_path(data_dir, fields.block_height, &root);
+    if !path.exists() {
         std::fs::create_dir_all(data_dir.join(BLOCK_CLOCK_FIELDS_DIR))?;
-        atomic_write(&path, serde_json::to_vec(&fields).map_err(invalid_data)?)?;
+        atomic_write(&path, serde_json::to_vec(fields).map_err(invalid_data)?)?;
     }
     prune_height_files(
         &data_dir.join(BLOCK_CLOCK_FIELDS_DIR),
-        proposal.block_height.saturating_sub(POOL_KEEP_BLOCKS),
+        fields.block_height.saturating_sub(POOL_KEEP_BLOCKS),
     );
-    Ok(())
+    Ok(root)
 }
 
-fn remembered_block_clock_fields(
+/// The fields this node kept for the block at `height` with this root.
+pub fn remembered_block_clock_fields(
     data_dir: &Path,
     height: u64,
     root: &str,
 ) -> io::Result<Option<BlockClockFields>> {
+    if root.len() != 96 || !root.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(invalid("block clock root must be 96 hex digits"));
+    }
     let path = block_clock_fields_path(data_dir, height, root);
     if !path.exists() {
         return Ok(None);
     }
     let fields: BlockClockFields = read_json_file(&path, "block clock fields")?;
-    if fields.block_height != height
-        || block_time_and_late_votes_root(fields.block_time_ms, &fields.late_votes) != root
-    {
+    if fields.block_height != height || fields.root() != root {
         return Err(invalid(format!(
             "remembered block clock fields `{}` do not match their name",
             path.display()
         )));
     }
     Ok(Some(fields))
+}
+
+/// The height and root of the block a timeout certificate fixes, when the
+/// next proposal must carry it with its block clock fields.
+pub fn required_block_clock_root(
+    timeout_certificate_file: Option<&Path>,
+    height: u64,
+) -> io::Result<Option<String>> {
+    let Some(path) = timeout_certificate_file else {
+        return Ok(None);
+    };
+    let certificate = read_block_timeout_certificate_file(path)?;
+    Ok(certificate
+        .consensus_v2_certificate
+        .as_ref()
+        .and_then(|certificate| certificate.high_qc.as_ref())
+        .map(|qc| &qc.block)
+        .filter(|block| block.height == height)
+        .and_then(|block| block.time_and_late_votes_root.clone()))
 }
 
 /// Deletes `h<height>-…` files below `below_height`; failures are ignored
@@ -465,12 +697,16 @@ fn prune_height_files(dir: &Path, below_height: u64) {
     }
 }
 
+// --------------------------------------------------------------------------
+// The proposer's choice.
+
 /// Sets the proposal's time and late votes from the activation height on:
 /// the time is this validator's clock, raised to one millisecond after the
-/// parent's time when the clock is behind it; the late votes are every vote
-/// in the pool that passes the rules, oldest height first. A proposal at a
-/// later view whose timeout certificate fixes the block re-uses that block's
-/// fields.
+/// parent's time when the clock is behind it; the late votes are the pool's
+/// votes that pass the rules and that this node's copy of the voted block
+/// does not already count, ordered by height and then by the voted block's
+/// validator order, cut at the per-block cap. A proposal at a later view
+/// whose timeout certificate fixes the block re-uses that block's fields.
 pub(crate) fn stamp_block_proposal(
     store: &NodeStore,
     genesis: &Genesis,
@@ -480,93 +716,195 @@ pub(crate) fn stamp_block_proposal(
     if !block_clock_active_at(genesis, proposal.block_height) {
         return Ok(());
     }
-    if let Some(path) = timeout_certificate_file {
-        let certificate = read_block_timeout_certificate_file(path)?;
-        if let Some(block) = certificate
-            .consensus_v2_certificate
-            .as_ref()
-            .and_then(|certificate| certificate.high_qc.as_ref())
-            .map(|qc| &qc.block)
-            .filter(|block| block.height == proposal.block_height)
-        {
-            if let Some(root) = block.time_and_late_votes_root.as_deref() {
-                let fields = remembered_block_clock_fields(
-                    store.data_dir(),
-                    proposal.block_height,
-                    root,
-                )?
-                .ok_or_else(|| {
-                    invalid(format!(
-                        "the timeout certificate fixes block {} with block time and late votes root {root}, which this validator never saw",
-                        proposal.block_height
-                    ))
-                })?;
-                proposal.block_time_ms = Some(fields.block_time_ms);
-                proposal.late_votes = fields.late_votes;
-                return Ok(());
-            }
-        }
+    if let Some(root) = required_block_clock_root(timeout_certificate_file, proposal.block_height)?
+    {
+        let fields = remembered_block_clock_fields(store.data_dir(), proposal.block_height, &root)?
+            .ok_or_else(|| {
+                invalid(format!(
+                    "the timeout certificate fixes block {} with block time and late votes root {root}, which this validator does not hold",
+                    proposal.block_height
+                ))
+            })?;
+        proposal.block_time_ms = Some(fields.block_time_ms);
+        proposal.late_votes = fields.late_votes;
+        return Ok(());
     }
-    let pool = read_late_vote_pool(store.data_dir())?;
-    let recent = recent_blocks_for(
-        store,
-        proposal.block_height,
-        pool.iter().map(|late_vote| late_vote.block_height),
-    )?;
+    let height = proposal.block_height;
+    let mut pool = read_late_vote_pool(store.data_dir())?;
+    pool.retain(|vote| {
+        vote.block_height < height && height - vote.block_height <= LATE_VOTE_MAX_SPAN_BLOCKS
+    });
+    pool.truncate(MAX_POOL_CANDIDATES);
+    let recent = recent_blocks_for(store, height, pool.iter().map(|vote| vote.block_height))?;
     let parent_time = recent
         .last()
-        .filter(|parent| parent.header.height + 1 == proposal.block_height)
+        .filter(|parent| parent.header.height + 1 == height)
         .and_then(|parent| parent.header.block_time_ms);
     let now = unix_now_ms();
     let block_time_ms = match parent_time {
         Some(parent_time) if now <= parent_time => parent_time.saturating_add(1),
         _ => now,
     };
+    let governance = store.read_governance()?;
     let registry = current_registry(store)?;
+    let mut committees = Committees::new(&governance, &registry);
     let mut chosen = Vec::new();
-    for late_vote in pool {
-        if let Ok(index) = check_one_late_vote(
-            genesis,
-            &registry,
-            proposal.block_height,
-            &recent,
-            &late_vote,
-        ) {
-            chosen.push(((late_vote.block_height, index), late_vote));
+    for vote in pool {
+        let counted = recent_block(&recent, vote.block_height)
+            .is_some_and(|block| counted_in_certificate(block, &vote.validator));
+        if counted {
+            continue;
         }
+        // Each candidate alone must pass every rule this block will be held to.
+        let single = std::slice::from_ref(&vote);
+        if validate_block_clock_rules(
+            genesis,
+            &mut committees,
+            height,
+            &recent,
+            Some(block_time_ms),
+            single,
+            None,
+        )
+        .is_err()
+        {
+            continue;
+        }
+        let index = committees
+            .at(vote.block_height)?
+            .position(&vote.validator)
+            .unwrap_or(usize::MAX);
+        chosen.push(((vote.block_height, index), vote));
     }
     chosen.sort_by_key(|(key, _)| *key);
     chosen.dedup_by(|right, left| right.0 == left.0);
-    chosen.truncate(MAX_LATE_VOTES_PER_BLOCK);
+    let validator_count = committees.at(height)?.validators.len();
+    chosen.truncate(max_late_votes_per_block(
+        validator_count,
+        bft_quorum_threshold(validator_count).map_err(invalid_data)?,
+    ));
     proposal.block_time_ms = Some(block_time_ms);
-    proposal.late_votes = chosen.into_iter().map(|(_, late_vote)| late_vote).collect();
-    remember_block_clock_fields(store.data_dir(), proposal)?;
+    proposal.late_votes = chosen.into_iter().map(|(_, vote)| vote).collect();
+    if let Err(error) = remember_block_clock_fields(store.data_dir(), proposal) {
+        eprintln!("WARN block clock fields of block {height} not kept: {error}");
+    }
     prune_height_files(
         &store.data_dir().join(LATE_VOTE_POOL_DIR),
-        proposal.block_height.saturating_sub(POOL_KEEP_BLOCKS),
+        height.saturating_sub(POOL_KEEP_BLOCKS),
     );
     Ok(())
 }
 
 // --------------------------------------------------------------------------
-// The late vote pool.
+// This validator's own attendance votes (finding 4).
 
-fn is_pool_name_part(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 128
-        && value.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' || byte == b'.'
-        })
-        && value != "."
-        && value != ".."
+fn attendance_voted_path(data_dir: &Path, height: u64, block_id: &str) -> PathBuf {
+    data_dir
+        .join(ATTENDANCE_VOTED_DIR)
+        .join(format!("h{height:020}-{block_id}"))
 }
 
-/// Admits signed late votes into this validator's pool after cheap checks
-/// (shape, size, a plausible height). The full check, signature included,
-/// runs when a proposer picks them and when every voter checks the proposal,
-/// so a bad vote here costs only disk. Returns how many were new.
+/// Notes that this validator voted prepare for `block_id` at `height`. Best
+/// effort: a failed write costs at most this one attendance vote.
+pub fn note_prepare_vote(data_dir: &Path, genesis: &Genesis, height: u64, block_id: &str) {
+    if !block_clock_active_at(genesis, height)
+        || block_id.len() != 96
+        || !block_id.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return;
+    }
+    let dir = data_dir.join(ATTENDANCE_VOTED_DIR);
+    let written = std::fs::create_dir_all(&dir)
+        .and_then(|()| atomic_write(attendance_voted_path(data_dir, height, block_id), b""));
+    if let Err(error) = written {
+        eprintln!("WARN prepare vote for block {height} not noted for attendance: {error}");
+    }
+    prune_height_files(&dir, height.saturating_sub(POOL_KEEP_BLOCKS));
+}
+
+/// After this validator applied the block at `height`: when it voted prepare
+/// for that very block and its vote is in none of the block's certificates,
+/// signs an attendance vote, keeps it in its own pool, and returns it for
+/// sending to every validator. `None` otherwise.
+pub fn own_attendance_after_apply(
+    data_dir: &Path,
+    key_file: &Path,
+    validator_id: &str,
+    height: u64,
+) -> io::Result<Option<LateBlockVote>> {
+    let store = NodeStore::new(data_dir);
+    let genesis = store.read_genesis()?;
+    if !block_clock_active_at(&genesis, height) {
+        return Ok(None);
+    }
+    let Some(block) = store
+        .read_blocks_window(Some(height), 1)?
+        .into_iter()
+        .next()
+    else {
+        return Ok(None);
+    };
+    if block.header.height != height
+        || counted_in_certificate(&block, validator_id)
+        || !attendance_voted_path(data_dir, height, &block.header.block_hash).exists()
+    {
+        return Ok(None);
+    }
+    let signer = validator_signer_for(key_file)?;
+    let key = signer.validator_key(BLOCK_ATTENDANCE_SIGNATURE_CONTEXT, Some(validator_id))?;
+    let message = block_attendance_vote_message(
+        &genesis.chain_id,
+        &genesis_hash(&genesis),
+        height,
+        &block.header.block_hash,
+        validator_id,
+    );
+    let signature = signer.sign(validator_id, BLOCK_ATTENDANCE_SIGNATURE_CONTEXT, &message)?;
+    let vote = LateBlockVote {
+        block_height: height,
+        block_id: block.header.block_hash.clone(),
+        validator: validator_id.to_string(),
+        algorithm_id: key.algorithm_id,
+        signature_hex: bytes_to_hex(&signature),
+    };
+    admit_late_votes_to_pool(data_dir, Some(validator_id), std::slice::from_ref(&vote))?;
+    Ok(Some(vote))
+}
+
+// --------------------------------------------------------------------------
+// The late vote pool (finding 2).
+
+static RELAY_BUDGET: std::sync::Mutex<BTreeMap<String, (u64, u32)>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+/// One minute of relay budget per sender.
+fn take_relay_budget(sender: &str, votes: usize) -> bool {
+    let minute = unix_now_ms() / 60_000;
+    let Ok(mut budget) = RELAY_BUDGET.lock() else {
+        return false;
+    };
+    let entry = budget.entry(sender.to_string()).or_insert((minute, 0));
+    if entry.0 != minute {
+        *entry = (minute, 0);
+    }
+    let votes = u32::try_from(votes).unwrap_or(u32::MAX);
+    if entry.1.saturating_add(votes) > MAX_RELAYED_VOTES_PER_SENDER_PER_MINUTE {
+        return false;
+    }
+    entry.1 += votes;
+    true
+}
+
+/// Keeps attendance votes in this validator's pool. When `sender` is given
+/// (a relay), each vote must be the sender's own. Every vote is checked in
+/// full before it is kept: the voted block is one this node holds (so no
+/// height above the tip), the block id is that block's, the signer was a
+/// member then, and the signature is good with its key then. A vote that
+/// fails is dropped; it cannot take the place of a real one. Returns how
+/// many were new.
 pub fn admit_late_votes_to_pool(
     data_dir: &Path,
+    sender: Option<&str>,
     late_votes: &[LateBlockVote],
 ) -> io::Result<usize> {
     if late_votes.len() > MAX_LATE_VOTES_PER_RELAY {
@@ -574,42 +912,61 @@ pub fn admit_late_votes_to_pool(
             "at most {MAX_LATE_VOTES_PER_RELAY} late votes are admitted at once"
         )));
     }
+    if let Some(sender) = sender {
+        if late_votes.iter().any(|vote| vote.validator != sender) {
+            return Err(invalid("a validator relays only its own attendance votes"));
+        }
+        if !take_relay_budget(sender, late_votes.len()) {
+            return Err(invalid(format!(
+                "`{sender}` relayed more than {MAX_RELAYED_VOTES_PER_SENDER_PER_MINUTE} votes this minute"
+            )));
+        }
+    }
     let store = NodeStore::new(data_dir);
-    let tip = store.read_chain_tip().map(|tip| tip.height).unwrap_or(0);
-    // Only votes of the current validators are kept, so the pool holds at
-    // most one file per validator for each height it keeps.
-    let members = store
-        .read_governance()
-        .and_then(|governance| active_validator_ids(&governance))
-        .unwrap_or_default();
+    let genesis = store.read_genesis()?;
+    let tip = store.read_chain_tip()?.height;
+    let wanted = late_votes
+        .iter()
+        .filter(|vote| {
+            vote.block_height >= 1
+                && vote.block_height <= tip
+                && vote.block_height.saturating_add(LATE_VOTE_MAX_SPAN_BLOCKS) >= tip
+                && block_clock_active_at(&genesis, vote.block_height)
+        })
+        .collect::<Vec<_>>();
+    if wanted.is_empty() {
+        return Ok(0);
+    }
+    let first = wanted
+        .iter()
+        .map(|vote| vote.block_height)
+        .min()
+        .unwrap_or(tip);
+    let recent = store.read_blocks_window(
+        Some(first),
+        usize::try_from(tip - first + 1).map_err(invalid_data)?,
+    )?;
+    let governance = store.read_governance()?;
+    let registry = current_registry(&store)?;
+    let mut committees = Committees::new(&governance, &registry);
+    let domain = ChainDomain::of(&genesis);
     let dir = data_dir.join(LATE_VOTE_POOL_DIR);
     std::fs::create_dir_all(&dir)?;
     prune_height_files(&dir, tip.saturating_sub(POOL_KEEP_BLOCKS));
     let mut admitted = 0;
-    for late_vote in late_votes {
-        let vote = &late_vote.vote;
-        if late_vote.block_height == 0
-            || late_vote.block_height.saturating_add(POOL_KEEP_BLOCKS) < tip
-            || late_vote.block_height > tip.saturating_add(LATE_VOTE_WINDOW_BLOCKS)
-            || !vote.accept
-            || !members.iter().any(|member| member == &vote.validator)
-            || !is_pool_name_part(&vote.validator)
-            || vote.vote_id.len() > 256
-            || vote.signature_hex.len() > 16 * 1024
-            || vote.public_key_hex.len() > 8 * 1024
-            || vote.registry_root.len() > 256
-            || vote.algorithm_id.len() > 64
-        {
+    for vote in wanted {
+        if check_attendance_vote(&domain, &mut committees, &recent, vote).is_err() {
             continue;
         }
+        // The name is the signer's id as the committee has it, never free text.
         let path = dir.join(format!(
             "h{:020}-{}.json",
-            late_vote.block_height, vote.validator
+            vote.block_height, vote.validator
         ));
         if path.exists() {
             continue;
         }
-        atomic_write(&path, serde_json::to_vec(late_vote).map_err(invalid_data)?)?;
+        atomic_write(&path, serde_json::to_vec(vote).map_err(invalid_data)?)?;
         admitted += 1;
     }
     Ok(admitted)
@@ -631,21 +988,44 @@ pub fn read_late_vote_pool(data_dir: &Path) -> io::Result<Vec<LateBlockVote>> {
         }
         if entry
             .metadata()
-            .map(|metadata| metadata.len() > MAX_LATE_VOTE_FILE_BYTES)
+            .map(|metadata| metadata.len() > MAX_POOL_FILE_BYTES)
             .unwrap_or(true)
         {
             continue;
         }
         if let Ok(bytes) = std::fs::read(&path) {
-            if let Ok(late_vote) = serde_json::from_slice::<LateBlockVote>(&bytes) {
-                votes.push(late_vote);
+            if let Ok(vote) = serde_json::from_slice::<LateBlockVote>(&bytes) {
+                votes.push(vote);
             }
         }
     }
     votes.sort_by(|left, right| {
-        (left.block_height, &left.vote.validator).cmp(&(right.block_height, &right.vote.validator))
+        (left.block_height, &left.validator).cmp(&(right.block_height, &right.validator))
     });
     Ok(votes)
+}
+
+// --------------------------------------------------------------------------
+// Clock offset (decision D4).
+
+/// How far this machine's clock is behind the tip block's time, when it is.
+/// A validator whose clock is more than `BLOCK_TIME_MAX_FUTURE_DRIFT_MS`
+/// behind refuses every block and is scored absent; more than f of them stall
+/// the chain. `status` warns from `CLOCK_BEHIND_WARNING_MS`.
+pub fn clock_behind_tip_ms(tip_time_ms: Option<u64>, now_ms: u64) -> Option<u64> {
+    tip_time_ms
+        .and_then(|tip| tip.checked_sub(now_ms))
+        .filter(|behind| *behind > 0)
+}
+
+pub fn clock_warning(tip_time_ms: Option<u64>, now_ms: u64) -> Option<String> {
+    clock_behind_tip_ms(tip_time_ms, now_ms)
+        .filter(|behind| *behind >= CLOCK_BEHIND_WARNING_MS)
+        .map(|behind| {
+            format!(
+                "this machine's clock is {behind} ms behind the last block's time; at {BLOCK_TIME_MAX_FUTURE_DRIFT_MS} ms it refuses every block and is scored absent"
+            )
+        })
 }
 
 // --------------------------------------------------------------------------
@@ -665,8 +1045,12 @@ pub struct HeightAttendance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub block_time_ms: Option<u64>,
     pub proposer: String,
+    /// False while a later block may still carry a late vote for this one.
+    pub window_closed: bool,
     pub in_certificate: Vec<String>,
     pub late_on_chain: Vec<LateAttendance>,
+    /// Not in the certificate and not carried yet, while the window is open.
+    pub pending: Vec<String>,
     pub absent: Vec<String>,
 }
 
@@ -677,9 +1061,14 @@ pub struct ValidatorAttendance {
     pub member_blocks: u64,
     pub in_certificate: u64,
     pub late_on_chain: u64,
+    pub pending: u64,
     pub absent: u64,
-    /// (in certificate + late on chain) / member blocks, in basis points.
+    /// (in certificate + late on chain) / closed member blocks, basis points:
+    /// the share the 95% rule uses (founder decision D2).
     pub present_bps: u64,
+    /// In certificate / closed member blocks, basis points: published beside
+    /// the present share, with no threshold of its own.
+    pub on_time_bps: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -689,19 +1078,43 @@ pub struct BlockAttendanceReport {
     pub from_height: u64,
     pub to_height: u64,
     pub tip_height: u64,
-    pub late_vote_window_blocks: u64,
-    /// Heights up to this one can no longer gain a late vote. Above it a
-    /// validator shown absent may still be carried by a later block.
-    pub final_through_height: u64,
+    pub late_vote_window_ms: u64,
+    pub late_vote_max_span_blocks: u64,
     pub validators: Vec<ValidatorAttendance>,
     pub heights: Vec<HeightAttendance>,
 }
 
-pub const BLOCK_ATTENDANCE_SCHEMA: &str = "postfiat.block_attendance.v1";
+pub const BLOCK_ATTENDANCE_SCHEMA: &str = "postfiat.block_attendance.v2";
 
-/// Per height and validator: in the block's certificate, carried later as a
-/// late vote, or absent. Reads blocks only, so a follower or read server that
-/// holds the blocks gives the same answer as a validator.
+/// Whether a later block may still carry a late vote for `block`, given the
+/// tip: the window is open until both the next block exists and either the
+/// tip's time is past the window or the span is used up.
+pub fn late_vote_window_closed(
+    block_height: u64,
+    block_time_ms: Option<u64>,
+    tip_height: u64,
+    tip_time_ms: Option<u64>,
+    window_ms: u64,
+) -> bool {
+    if tip_height <= block_height {
+        return false;
+    }
+    if tip_height >= block_height.saturating_add(LATE_VOTE_MAX_SPAN_BLOCKS) {
+        return true;
+    }
+    match (block_time_ms, tip_time_ms) {
+        (Some(time), Some(tip_time)) => tip_time.saturating_sub(time) > window_ms,
+        // Before the block clock only the next block could carry one.
+        _ => true,
+    }
+}
+
+/// Per height and validator: in the block's certificate (this node's copy),
+/// carried later as a late vote, pending while the window is open, or absent.
+/// A validator in both is counted once. Reads blocks only, so a follower or
+/// read server that holds the blocks gives the same late and absent answers
+/// as a validator; which certificate votes it shows can differ when nodes
+/// committed the same block at different views.
 pub fn block_attendance(
     data_dir: &Path,
     from_height: u64,
@@ -709,6 +1122,7 @@ pub fn block_attendance(
 ) -> io::Result<BlockAttendanceReport> {
     let store = NodeStore::new(data_dir);
     let genesis = store.read_genesis()?;
+    let window_ms = late_vote_window_ms(&genesis);
     let tip_height = store.read_chain_tip()?.height;
     if from_height == 0 {
         return Err(io::Error::new(
@@ -730,14 +1144,22 @@ pub fn block_attendance(
         ));
     }
     let last_read = to_height
-        .saturating_add(LATE_VOTE_WINDOW_BLOCKS)
+        .saturating_add(LATE_VOTE_MAX_SPAN_BLOCKS)
         .min(tip_height);
     let count = usize::try_from(last_read - from_height + 1).map_err(invalid_data)?;
     let blocks = store.read_blocks_window(Some(from_height), count)?;
+    let tip_time_ms = if last_read == tip_height {
+        blocks.last().and_then(|block| block.header.block_time_ms)
+    } else {
+        store
+            .read_blocks_window(Some(tip_height), 1)?
+            .first()
+            .and_then(|block| block.header.block_time_ms)
+    };
     let mut late: BTreeMap<(u64, String), u64> = BTreeMap::new();
     for carrier in &blocks {
-        for late_vote in &carrier.header.late_votes {
-            late.entry((late_vote.block_height, late_vote.vote.validator.clone()))
+        for vote in &carrier.header.late_votes {
+            late.entry((vote.block_height, vote.validator.clone()))
                 .or_insert(carrier.header.height);
         }
     }
@@ -748,13 +1170,22 @@ pub fn block_attendance(
         .filter(|block| block.header.height <= to_height)
     {
         let height = block.header.height;
+        let window_closed = late_vote_window_closed(
+            height,
+            block.header.block_time_ms,
+            tip_height,
+            tip_time_ms,
+            window_ms,
+        );
         let mut row = HeightAttendance {
             height,
             block_hash: block.header.block_hash.clone(),
             block_time_ms: block.header.block_time_ms,
             proposer: block.header.proposer.clone(),
+            window_closed,
             in_certificate: Vec::new(),
             late_on_chain: Vec::new(),
+            pending: Vec::new(),
             absent: Vec::new(),
         };
         for validator in &block.header.certificate.validators {
@@ -765,8 +1196,10 @@ pub fn block_attendance(
                     member_blocks: 0,
                     in_certificate: 0,
                     late_on_chain: 0,
+                    pending: 0,
                     absent: 0,
                     present_bps: 0,
+                    on_time_bps: 0,
                 });
             entry.member_blocks += 1;
             if counted_in_certificate(block, validator) {
@@ -778,6 +1211,9 @@ pub fn block_attendance(
                     validator: validator.clone(),
                     carried_in_height: *carrier,
                 });
+            } else if !window_closed {
+                entry.pending += 1;
+                row.pending.push(validator.clone());
             } else {
                 entry.absent += 1;
                 row.absent.push(validator.clone());
@@ -788,9 +1224,15 @@ pub fn block_attendance(
     let validators = summary
         .into_values()
         .map(|mut entry| {
+            let closed = entry.in_certificate + entry.late_on_chain + entry.absent;
             entry.present_bps = (entry.in_certificate + entry.late_on_chain)
                 .saturating_mul(10_000)
-                .checked_div(entry.member_blocks)
+                .checked_div(closed)
+                .unwrap_or(0);
+            entry.on_time_bps = entry
+                .in_certificate
+                .saturating_mul(10_000)
+                .checked_div(closed)
                 .unwrap_or(0);
             entry
         })
@@ -801,8 +1243,8 @@ pub fn block_attendance(
         from_height,
         to_height,
         tip_height,
-        late_vote_window_blocks: LATE_VOTE_WINDOW_BLOCKS,
-        final_through_height: tip_height.saturating_sub(LATE_VOTE_WINDOW_BLOCKS),
+        late_vote_window_ms: window_ms,
+        late_vote_max_span_blocks: LATE_VOTE_MAX_SPAN_BLOCKS,
         validators,
         heights,
     })

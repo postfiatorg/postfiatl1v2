@@ -11,20 +11,19 @@ and no governance key. The contract is docs/specs/validator-uptime-feed-v1.md.
            Needs no key. Anybody may run it.
   verify   Read a feed the way a consumer must and print the result.
 
-How a block gets its day: blocks that appear between two consecutive reads on
-the same UTC day belong to that day. If the head moved between two reads that
-straddle midnight, or two reads are more than 900 seconds apart, the blocks
-cannot be dated and the affected days are marked incomplete. Nothing is
-inferred for the time before the observer started. (Blocks of a chain with the
-block clock carry their own time; this version still dates them by the reads.)
+How a block gets its day: block headers carry no time. Blocks that appear
+between two consecutive reads on the same UTC day belong to that day. If the
+head moved between two reads that straddle midnight, or two reads are more than
+900 seconds apart, the blocks cannot be dated and the affected days are marked
+incomplete. Nothing is inferred for the time before the observer started.
 
-How a vote is counted, from the chain only: a validator is credited for a block
-when its vote is in one of the block's certificates (the consensus v2 precommit
-or prepare certificate, or the block certificate), or when a later block carries
-its signed vote for that block as a late vote (`late_votes` in the header, at
-most 16 blocks later). Every counted vote is a signature the validators checked
-before they voted for the block that carries it. Proposers' vote records are no
-longer read. Any source, a validator's or a read server's, gives the same count.
+How a vote is counted: a validator is credited for a block when its vote is in
+the block's precommit or prepare certificate, or when the proposer's vote
+record for that block lists it as accepted (also after the quorum closed).
+A vote record is unsigned, so it is taken only from the block's proposer: a
+source given as `validator-id=tcp://host:port` is that validator's own RPC, and
+only its records for the blocks it proposed count. A source without an id gives
+blocks and certificates, never vote records.
 
 Who is new: a validator that enters the registry while the observer runs is
 new from that day (the 30-day ramp-in). A validator already in the registry
@@ -59,10 +58,11 @@ RPC_VERSION = "postfiat-local-rpc-v1"
 MAX_OBSERVATION_GAP_SECONDS = 900
 BLOCKS_PAGE = 8
 VOTE_RECORDS_PAGE = 64
-# Per-block detail is kept for this many most recent days, so a late vote that a
-# later block carries can still be credited to the block it is for.
-LATE_VOTE_DETAIL_DAYS = 2
+# Vote records are fetched for blocks of this many most recent days; a proposer
+# that was unreachable gets that long to answer.
+VOTE_RECORD_RETRY_DAYS = 2
 MAX_REPLY_BYTES = 64 * 1024 * 1024
+CREDITED_OUTCOMES = {"accepted", "late_after_deadline"}
 
 QUORUM_POLICY = {
     "observer_count": 3,
@@ -74,8 +74,8 @@ QUORUM_POLICY = {
     "indeterminate_behavior": "block_new_bindings_and_credits_preserve_existing_access",
 }
 WINDOW_SPEC = {
-    "metric_version": "accepted-votes-observer-brackets-v2",
-    "credit_sources": ["precommit_certificate", "prepare_certificate", "block_certificate", "late_vote_on_chain"],
+    "metric_version": "accepted-votes-observer-brackets-v1",
+    "credit_sources": ["precommit_certificate", "prepare_certificate", "proposer_vote_record"],
     "time_basis": "observer_brackets",
     "max_observation_gap_seconds": MAX_OBSERVATION_GAP_SECONDS,
     "evaluation_horizon_days": contract.EVALUATION_HORIZON_DAYS,
@@ -104,7 +104,7 @@ class RpcError(ObserverError):
 class Source:
     """A read-only RPC endpoint: `tcp://host:port` (rpc-serve) or `http(s)://.../rpc` (the HTTP edge).
 
-    `validator-id=<endpoint>` is still accepted; the id is no longer used.
+    `validator-id=<endpoint>` says the endpoint is that validator's own RPC.
     """
 
     def __init__(self, spec: str, timeout: float = 20.0) -> None:
@@ -207,41 +207,13 @@ def block_committee(header: dict[str, Any]) -> list[str] | None:
 
 
 def certificate_voters(header: dict[str, Any]) -> set[str]:
-    """Validators whose vote is in one of the block's own certificates."""
     commit = header.get("consensus_v2_commit") or {}
     voters: set[str] = set()
-    for certificate in (commit.get("precommit_qc"), commit.get("prepare_qc"), header.get("certificate")):
-        for vote in (certificate or {}).get("votes", []):
+    for certificate in ("precommit_qc", "prepare_qc"):
+        for vote in (commit.get(certificate) or {}).get("votes", []):
             if isinstance(vote, dict) and isinstance(vote.get("validator"), str):
                 voters.add(vote["validator"])
     return voters
-
-
-def late_votes(header: dict[str, Any]) -> list[tuple[int, str]]:
-    """(height voted for, validator) for every late vote this block carries."""
-    found = []
-    for entry in header.get("late_votes") or []:
-        vote = entry.get("vote") if isinstance(entry, dict) else None
-        height = entry.get("block_height") if isinstance(entry, dict) else None
-        if isinstance(height, int) and isinstance(vote, dict) and isinstance(vote.get("validator"), str):
-            found.append((height, vote["validator"]))
-    return found
-
-
-def credit_late_votes(state: dict[str, Any], headers: list[dict[str, Any]]) -> None:
-    """Credit each carried late vote to the block it is for, if that block is still held in detail."""
-    held: dict[int, dict[str, Any]] = {}
-    for day in state["days"].values():
-        for height, block in day["blocks"].items():
-            held[int(height)] = block
-    for header in headers:
-        for height, vid in late_votes(header):
-            block = held.get(height)
-            if block is None or height >= header["height"] or vid not in block["registry"]:
-                continue
-            if vid not in block["credited"]:
-                block["credited"] = sorted(set(block["credited"]) | {vid})
-                block.setdefault("late", []).append(vid)
 
 
 # --------------------------------------------------------------------------- state
@@ -349,10 +321,8 @@ def poll(state: dict[str, Any] | None, sources: list[Source], network: str, now:
                         "proposer": header["proposer"],
                         "registry": members,
                         "credited": sorted(certificate_voters(header) & set(members)),
+                        "record": False,
                     }
-            # Late votes are credited from every block read, dated or not: the
-            # block they are for may be on a day this observer did date.
-            credit_late_votes(state, headers)
         else:
             day_entry(state, today)
 
@@ -372,8 +342,58 @@ def poll(state: dict[str, Any] | None, sources: list[Source], network: str, now:
     domain = (((tip or {}).get("consensus_v2_commit") or {}).get("precommit_qc") or {}).get("domain") or {}
     state["committee_epoch"] = domain.get("committee_epoch", state.get("committee_epoch", 0))
 
+    read_vote_records(state, sources, today)
     close_old_days(state, today)
     return state
+
+
+def read_vote_records(state: dict[str, Any], sources: list[Source], today: dt.date) -> None:
+    """Add the votes the certificates left out.
+
+    A record is unsigned. It is taken only from the source that is the block's
+    proposer, so one validator can speak for the blocks it proposed and for no
+    others.
+    """
+    wanted: dict[int, dict[str, Any]] = {}
+    for date_text, day in state["days"].items():
+        if (today - contract.parse_date(date_text)).days > VOTE_RECORD_RETRY_DAYS:
+            continue
+        for height, block in day["blocks"].items():
+            if not block["record"]:
+                wanted[int(height)] = block
+    if not wanted:
+        return
+    for source in sources:
+        proposer = getattr(source, "validator_id", None)
+        if proposer is None:
+            continue
+        heights = sorted(h for h, block in wanted.items() if not block["record"] and block["proposer"] == proposer)
+        index = 0
+        while index < len(heights):
+            start = heights[index]
+            try:
+                reply = source.call("block_vote_records", {"from_height": start, "limit": VOTE_RECORDS_PAGE})
+            except (OSError, ValueError, KeyError, ObserverError):
+                break  # unreachable, or a release without the method: certificates only for its blocks
+            for row in reply.get("records", []):
+                block = wanted.get(row.get("height"))
+                record = row.get("record")
+                if block is None or not record:
+                    continue
+                # The record must be about this very block, and this source must be its proposer.
+                if block["proposer"] != proposer or block["record"]:
+                    continue
+                if record.get("block_hash") != block["hash"] or record.get("proposer") != proposer:
+                    continue
+                voted = {
+                    entry["validator"]
+                    for entry in record.get("entries", [])
+                    if entry.get("outcome") in CREDITED_OUTCOMES and entry.get("validator") in block["registry"]
+                }
+                block["credited"] = sorted(set(block["credited"]) | voted)
+                block["record"] = True
+            while index < len(heights) and heights[index] < start + VOTE_RECORDS_PAGE:
+                index += 1
 
 
 def day_counts(day: dict[str, Any]) -> dict[str, Any]:
@@ -395,13 +415,13 @@ def day_counts(day: dict[str, Any]) -> dict[str, Any]:
 
 
 def close_old_days(state: dict[str, Any], today: dt.date) -> None:
-    """Keep per-block detail while a late vote may still arrive, then only the counts. Drop what left the window."""
+    """Keep per-block detail while a vote record may still arrive, then only the counts. Drop what left the window."""
     for date_text in sorted(state["days"]):
         age = (today - contract.parse_date(date_text)).days
         day = state["days"][date_text]
         if age > contract.EVALUATION_HORIZON_DAYS + 1:
             del state["days"][date_text]
-        elif age > LATE_VOTE_DETAIL_DAYS and day.get("counts") is None:
+        elif age > VOTE_RECORD_RETRY_DAYS and day.get("counts") is None:
             day["counts"] = day_counts(day)
             day["blocks"] = {}
 
@@ -596,7 +616,7 @@ def main(argv: list[str] | None = None) -> int:
 
     run = sub.add_parser("run", help="read the chain once and write one signed attestation")
     run.add_argument("--source", action="append", required=True,
-                     help="read-only RPC: tcp://host:port or https://host/rpc. Any follower, read server or validator gives the same count. Repeat for redundancy; the source furthest ahead gives the blocks")
+                     help="read-only RPC: tcp://host:port or https://host/rpc. Write validator-id=tcp://host:port for a validator's own RPC: only then do its vote records count, and only for the blocks it proposed. Repeat for every validator; the source furthest ahead gives the blocks")
     run.add_argument("--activation-file",
                      help="JSON object, validator id to first active date (YYYY-MM-DD), for validators already in the registry. Read only on the observer's first run")
     run.add_argument("--network", required=True, choices=["l1-devnet", "l1-testnet", "l1-mainnet"])

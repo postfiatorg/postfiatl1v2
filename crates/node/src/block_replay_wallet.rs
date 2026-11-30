@@ -197,6 +197,19 @@ pub(super) fn verify_blocks_from_store(
         }
     }
 
+    // Late votes are checked against the committee in force at each voted
+    // block, derived from the final governance record of registry updates
+    // and the final registry (decision D5), as on a live node.
+    let attendance_registry =
+        match read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE)) {
+            Ok(registry) => registry,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                read_validator_registry_replay_base(store)?
+            }
+            Err(error) => return Err(error),
+        };
+    let mut attendance_committees =
+        crate::block_clock::Committees::new(&governance, &attendance_registry);
     let mut block_archive_keys = HashSet::new();
     for (index, block) in blocks.blocks.iter().enumerate() {
         block_archive_keys.insert((
@@ -293,10 +306,10 @@ pub(super) fn verify_blocks_from_store(
         )?;
         crate::block_clock::validate_replayed_block_clock(
             &genesis,
-            &certificate_validator_registry,
+            &mut attendance_committees,
             block,
             &blocks.blocks
-                [index.saturating_sub(postfiat_types::LATE_VOTE_WINDOW_BLOCKS as usize)..index],
+                [index.saturating_sub(postfiat_types::LATE_VOTE_MAX_SPAN_BLOCKS as usize)..index],
             history_base_height,
         )?;
         let Some(archive_entry) = archive.find(&block.header.batch_kind, &block.header.batch_id)
