@@ -30,6 +30,9 @@ The founder made these. They are settled; the to-do items below are the work to 
 | 9 | How does an outside validator connect? | The validator link gets its own encryption, and each validator has a public address. No private network of ours. |
 | 10 | Where is a validator's signing key kept? | With a separate signer process, not in the node's folder. Required. Our own six move to it first. |
 | 11 | What happens to #323, #324 and tasknode #460? | Closed. Decision 4 replaces them. |
+| 12 | How long after a block may a late vote still count? | The block carrying it is stamped at most 30 seconds after the block it votes for, or it is the very next block. |
+| 13 | Does a validator that is always late count as present? | Yes. Its on-time share is published beside its present share. No second threshold for now. |
+| 14 | Two counted observers and the dates? | They must also agree on the first-active and recovery dates, or that validator gets no row. Built and merged in #363. |
 
 Items marked **(mine)** are my suggestions, not something the founder or Domagoj asked for.
 
