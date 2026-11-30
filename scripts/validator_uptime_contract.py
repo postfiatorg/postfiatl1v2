@@ -476,19 +476,6 @@ def reconcile(
     return rows, no_quorum
 
 
-# What counts as a vote, per metric version. v2 counts from the chain only:
-# the block's certificates and the late votes later blocks carry. v1 also took
-# the proposer's unsigned vote record; feeds signed under it still verify.
-CREDIT_SOURCES_BY_METRIC = {
-    "accepted-votes-observer-brackets-v2": [
-        "precommit_certificate", "prepare_certificate", "block_certificate", "late_vote_on_chain",
-    ],
-    "accepted-votes-observer-brackets-v1": [
-        "precommit_certificate", "prepare_certificate", "proposer_vote_record",
-    ],
-}
-
-
 def verify_feed(
     feed: dict[str, Any],
     *,
@@ -504,9 +491,6 @@ def verify_feed(
     if errors:
         path = ".".join(str(p) for p in errors[0].absolute_path) or "<root>"
         raise FeedRejected(f"schema: {path}: {errors[0].message}")
-    spec = feed["window_spec"]
-    if CREDIT_SOURCES_BY_METRIC.get(spec["metric_version"]) != spec["credit_sources"]:
-        raise FeedRejected("schema: window_spec.credit_sources do not belong to its metric_version")
     if feed["chain"] != keyset["chain"]:
         raise FeedRejected("feed is for another chain than the pinned keyset")
     if feed["quorum_policy"]["observer_keyset_id"] != keyset["keyset_id"]:

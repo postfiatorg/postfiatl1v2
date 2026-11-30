@@ -318,6 +318,36 @@ impl SignerGuard {
         if context == TRANSPORT_AUTH_CONTEXT || context == TASKNODE_VALIDATOR_BINDING_CONTEXT {
             return Ok(());
         }
+        // An attendance vote says "I verified this block" and nothing else:
+        // two of them for one height cannot finalize anything, so there is no
+        // slot. It must still be an attendance message for this guard's chain,
+        // signed as the key's own validator.
+        if context == postfiat_types::BLOCK_ATTENDANCE_SIGNATURE_CONTEXT {
+            let (domain, chain_id, genesis, height, block_id, validator): (
+                String,
+                String,
+                String,
+                u64,
+                String,
+                String,
+            ) = serde_json::from_slice(message).map_err(malformed)?;
+            if domain != postfiat_types::BLOCK_ATTENDANCE_MESSAGE_DOMAIN
+                || chain_id != self.state.domain.chain_id
+                || genesis != self.state.domain.genesis_hash
+                || height == 0
+                || block_id.len() != 96
+                || validator != public.node_id
+                || postfiat_types::block_attendance_vote_message(
+                    &chain_id, &genesis, height, &block_id, &validator,
+                ) != message
+            {
+                return Err(refusal(
+                    "validator_signer_domain_refused",
+                    "not an attendance vote of this validator on this chain",
+                ));
+            }
+            return Ok(());
+        }
         let slot = decode_slot(public, context, message)?;
         if slot.chain_id != self.state.domain.chain_id
             || slot.genesis != self.state.domain.genesis_hash

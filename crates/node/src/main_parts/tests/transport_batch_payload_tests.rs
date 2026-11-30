@@ -2594,7 +2594,6 @@ mod transport_batch_payload_tests {
             deadline: std::time::Instant::now(),
             observations,
             late_vote_receiver: None,
-            late_vote_relay: None,
         });
         assert_eq!(written, "written");
         let record = postfiat_node::block_vote_records::read_block_vote_record(&data_dir, 7)
@@ -2681,7 +2680,6 @@ mod transport_batch_payload_tests {
             deadline: std::time::Instant::now(),
             observations,
             late_vote_receiver: None,
-            late_vote_relay: None,
         });
         assert_eq!(written, "written");
         let record = postfiat_node::block_vote_records::read_block_vote_record(&data_dir, 8)
@@ -3054,6 +3052,13 @@ mod transport_batch_payload_tests {
         }
     }
 
+    thread_local! {
+        /// The block clock activation height of the next vote-phase fixture
+        /// this thread builds; `None` (the default) leaves it off.
+        static VOTE_PHASE_FIXTURE_BLOCK_CLOCK: std::cell::Cell<Option<u64>> =
+            const { std::cell::Cell::new(None) };
+    }
+
     fn vote_phase_round_fixture(
         tag: &str,
         proxies: &[(usize, ProxyVote, ProxyVote)],
@@ -3083,14 +3088,17 @@ mod transport_batch_payload_tests {
         let data_dirs = (0..validator_count)
             .map(|index| {
                 let data_dir = root.join(format!("validator-{index}"));
-                init_consensus_v2(InitConsensusV2Options {
-                    data_dir: data_dir.clone(),
-                    chain_id: chain_id.clone(),
-                    node_id: format!("validator-{index}"),
-                    validator_count: validator_count as u32,
-                    activation_height: 1,
-                    storage_activation_height: None,
-                })
+                init_consensus_v2_with_block_clock(
+                    InitConsensusV2Options {
+                        data_dir: data_dir.clone(),
+                        chain_id: chain_id.clone(),
+                        node_id: format!("validator-{index}"),
+                        validator_count: validator_count as u32,
+                        activation_height: 1,
+                        storage_activation_height: None,
+                    },
+                    VOTE_PHASE_FIXTURE_BLOCK_CLOCK.with(std::cell::Cell::get),
+                )
                 .expect("init validator");
                 data_dir
             })
@@ -3137,16 +3145,19 @@ mod transport_batch_payload_tests {
         let topology_file = root.join("topology.json");
         let (base_port, mut listeners, _rpc_listeners) =
             reserve_consensus_v2_test_ports(validator_count);
-        write_consensus_v2_topology(TopologyConsensusV2Options {
-            chain_id,
-            validators: validator_count as u32,
-            base_port,
-            rpc_base_port: Some(base_port.saturating_add(100)),
-            hosts: Some(vec!["127.0.0.1".to_string(); validator_count]),
-            output_file: topology_file.clone(),
-            activation_height: 1,
-            storage_activation_height: None,
-        })
+        write_consensus_v2_topology_with_block_clock(
+            TopologyConsensusV2Options {
+                chain_id,
+                validators: validator_count as u32,
+                base_port,
+                rpc_base_port: Some(base_port.saturating_add(100)),
+                hosts: Some(vec!["127.0.0.1".to_string(); validator_count]),
+                output_file: topology_file.clone(),
+                activation_height: 1,
+                storage_activation_height: None,
+            },
+            VOTE_PHASE_FIXTURE_BLOCK_CLOCK.with(std::cell::Cell::get),
+        )
         .expect("write topology");
         let (_, validators) = live_consensus_v2_context(&data_dirs[0]).expect("context");
         let validator_ids = validators.validator_ids();
@@ -6037,6 +6048,7 @@ mod transport_batch_payload_tests {
             block_height: 6,
             block_tip_hash: "tip".to_string(),
             block_tip_time_ms: None,
+            clock_warning: None,
             mempool_pending: 0,
             storage: None,
         };

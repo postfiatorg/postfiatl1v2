@@ -111,12 +111,11 @@
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         prewarm_shielded_verifier_cache("block clock late vote test").expect("prewarm");
-        // A new chain: the block clock is on from block 1.
+        // Consensus v2 from block 2 in this fleet; the block clock with it.
         let fleet =
-            consensus_v2_transport_fleet_with_block_clock("block-clock-late-votes", 6, None, Some(1));
+            consensus_v2_transport_fleet_with_block_clock("block-clock-late-votes", 6, None, Some(2));
         let ids = fleet.validators.validator_ids();
-        // validator-0 proposes no block below height 6, so it never puts its
-        // own vote in a certificate here; validator-2 proposes height 2 only.
+        // validator-0 proposes height 6; validator-2 proposes height 2 only.
         let slow = "validator-0";
         let off = "validator-2";
         for height in 1..=5 {
@@ -125,15 +124,12 @@
                 slow
             );
         }
-        assert_ne!(
-            postfiat_ordering_fast::leader_for_view(&ids, 5, 0).expect("leader"),
-            off
-        );
         let slow_index = 0;
         let off_index = 2;
 
         // Every reply from the slow validator reaches the others 1.5 s late,
-        // so a quorum of five always forms without it.
+        // so a quorum of five always forms without it. What it sends itself
+        // (its attendance votes) goes straight out.
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let slow_port = fleet.listeners[slow_index]
             .local_addr()
@@ -177,27 +173,74 @@
                 )
             }));
         }
-
-        // Heights 1 to 3, every validator up. Each round returns at quorum;
-        // the slow vote arrives afterwards and is relayed before the next
-        // round, as on an idle chain between heartbeat blocks.
-        for height in 1..=3 {
-            let report = block_clock_round(&fleet, height);
-            assert!(
-                !report
-                    .certification
-                    .validators
-                    .is_empty(),
-                "height {height}"
-            );
+        let settle = || {
             crate::transport_runtime::wait_for_pending_block_vote_records();
+            crate::transport_runtime::wait_for_pending_attendance_broadcasts();
+        };
+
+        // Heights 1 to 3, every validator up. The slow validator applies each
+        // block from the round's delivery, finds its vote in no certificate,
+        // and sends its own attendance vote to every validator.
+        for height in 1..=3 {
+            let _ = block_clock_round(&fleet, height);
+            settle();
         }
+
+        // Finding 2: the pool keeps only real votes, each from its own signer.
+        let voter_index = 1;
+        let voter_dir = fleet.data_dirs[voter_index].clone();
+        let pool = postfiat_node::block_clock::read_late_vote_pool(&voter_dir).expect("pool");
+        let real = pool
+            .iter()
+            .find(|vote| vote.block_height == 3 && vote.validator == slow)
+            .expect("the slow validator's vote for block 3 reached validator-1")
+            .clone();
+        std::fs::remove_file(
+            voter_dir
+                .join(postfiat_node::block_clock::LATE_VOTE_POOL_DIR)
+                .join(format!("h{:020}-{slow}.json", 3)),
+        )
+        .expect("clear the pool entry");
+        let mut forged = real.clone();
+        let flipped = if forged.signature_hex.starts_with('0') { "1" } else { "0" };
+        forged.signature_hex.replace_range(0..1, flipped);
+        assert_eq!(
+            postfiat_node::block_clock::admit_late_votes_to_pool(&voter_dir, Some(slow), &[forged])
+                .expect("admit forged"),
+            0,
+            "a forged vote is not kept"
+        );
+        let mut above_tip = real.clone();
+        above_tip.block_height = 4;
+        assert_eq!(
+            postfiat_node::block_clock::admit_late_votes_to_pool(&voter_dir, Some(slow), &[above_tip])
+                .expect("admit above the tip"),
+            0
+        );
+        assert!(
+            postfiat_node::block_clock::admit_late_votes_to_pool(
+                &voter_dir,
+                Some("validator-3"),
+                std::slice::from_ref(&real)
+            )
+            .is_err(),
+            "a validator relays only its own votes"
+        );
+        assert_eq!(
+            postfiat_node::block_clock::admit_late_votes_to_pool(
+                &voter_dir,
+                Some(slow),
+                std::slice::from_ref(&real)
+            )
+            .expect("admit the real vote"),
+            1,
+            "the forged vote did not take the real one's place"
+        );
 
         // Voters refuse a block whose time or late votes break a rule
         // (validator-1 votes; validator-4 proposes height 4).
-        let voter_index = 1;
         let baseline = propose_batch(BatchProposalOptions {
-            data_dir: fleet.data_dirs[voter_index].clone(),
+            data_dir: voter_dir.clone(),
             verify_block_log: false,
             batch_kind: Some("transparent".to_string()),
             batch_file: block_clock_batch(&fleet, 4),
@@ -208,56 +251,41 @@
             validator_id: None,
         })
         .expect("baseline proposal for height 4");
-        assert_eq!(baseline.late_votes.len(), 1, "{:?}", baseline.late_votes);
-        let slow_late_vote = baseline.late_votes[0].clone();
-        assert_eq!(
-            (slow_late_vote.block_height, slow_late_vote.vote.validator.as_str()),
-            (3, slow)
-        );
-        let parent_time = NodeStore::new(&fleet.data_dirs[voter_index])
+        assert_eq!(baseline.late_votes, vec![real.clone()]);
+        let parent_time = NodeStore::new(&voter_dir)
             .read_blocks_window(Some(3), 1)
             .expect("read block 3")[0]
             .header
             .block_time_ms
             .expect("block 3 has a time");
-        let counted_vote = NodeStore::new(&fleet.data_dirs[voter_index])
-            .read_blocks_window(Some(3), 1)
-            .expect("read block 3")[0]
-            .header
-            .certificate
-            .votes[0]
-            .clone();
         let mut cases: Vec<(&str, BlockProposalFile, &str)> = Vec::new();
-        let mut forged = baseline.clone();
-        let signature = &mut forged.late_votes[0].vote.signature_hex;
+        let mut bad = baseline.clone();
+        let signature = &mut bad.late_votes[0].signature_hex;
         let flipped = if signature.starts_with('0') { "1" } else { "0" };
         signature.replace_range(0..1, flipped);
-        cases.push(("forged", forged, "does not verify"));
-        let mut duplicated = baseline.clone();
-        duplicated.late_votes.push(slow_late_vote.clone());
-        cases.push(("duplicated", duplicated, "duplicated or not in height and validator order"));
-        let mut same_height = baseline.clone();
-        same_height.late_votes[0].block_height = 4;
-        cases.push(("wrong-height-current", same_height, "outside the 16-block window"));
-        let mut earlier_height = baseline.clone();
-        earlier_height.late_votes[0].block_height = 2;
-        cases.push(("wrong-height-earlier", earlier_height, "already carried by block 3"));
-        let mut non_member = baseline.clone();
-        non_member.late_votes[0].vote.validator = "validator-9".to_string();
-        cases.push(("non-member", non_member, "not in the validator set of block 3"));
-        let mut already_counted = baseline.clone();
-        already_counted.late_votes[0].vote = counted_vote;
-        cases.push(("already-counted", already_counted, "already in that block's certificate"));
-        let mut not_after_parent = baseline.clone();
-        not_after_parent.block_time_ms = Some(parent_time);
-        cases.push(("time-not-after-parent", not_after_parent, "is not after its parent's time"));
-        let mut far_future = baseline.clone();
-        far_future.block_time_ms = Some(postfiat_node::block_clock::unix_now_ms() + 60_000);
-        cases.push(("time-too-far-ahead", far_future, "ms ahead of this validator's clock"));
-        let mut no_time = baseline.clone();
-        no_time.block_time_ms = None;
-        no_time.late_votes.clear();
-        cases.push(("time-missing", no_time, "omits its block time"));
+        cases.push(("forged", bad, "does not verify"));
+        let mut bad = baseline.clone();
+        bad.late_votes.push(real.clone());
+        cases.push(("duplicated", bad, "duplicated or not in height and validator order"));
+        let mut bad = baseline.clone();
+        bad.late_votes[0].block_height = 4;
+        cases.push(("wrong-height-current", bad, "outside the 64-block span of block 4"));
+        let mut bad = baseline.clone();
+        bad.late_votes[0].block_height = 2;
+        cases.push(("wrong-height-earlier", bad, "already carried by block 3"));
+        let mut bad = baseline.clone();
+        bad.late_votes[0].validator = "validator-9".to_string();
+        cases.push(("non-member", bad, "not in the validator set of block 3"));
+        let mut bad = baseline.clone();
+        bad.block_time_ms = Some(parent_time);
+        cases.push(("time-not-after-parent", bad, "is not after its parent's time"));
+        let mut bad = baseline.clone();
+        bad.block_time_ms = Some(postfiat_node::block_clock::unix_now_ms() + 60_000);
+        cases.push(("time-too-far-ahead", bad, "ms ahead of this validator's clock"));
+        let mut bad = baseline.clone();
+        bad.block_time_ms = None;
+        bad.late_votes.clear();
+        cases.push(("time-missing", bad, "omits its block time"));
         for (label, proposal, expected) in &cases {
             let error = block_clock_vote_on(&fleet, voter_index, 4, proposal, label)
                 .expect_err("a voter must refuse this block");
@@ -268,7 +296,7 @@
         // Height 4 with everyone up; height 5 with validator-2 switched off,
         // so the quorum of five now needs the slow validator.
         let _ = block_clock_round(&fleet, 4);
-        crate::transport_runtime::wait_for_pending_block_vote_records();
+        settle();
         let closed_port = TcpListener::bind(("127.0.0.1", 0))
             .and_then(|listener| listener.local_addr())
             .expect("pick a closed port")
@@ -277,7 +305,12 @@
         clear_transport_vote_stream_pool_for_test(&fleet.topology_file)
             .expect("close persistent streams");
         let _ = block_clock_round(&fleet, 5);
-        crate::transport_runtime::wait_for_pending_block_vote_records();
+        settle();
+        // Height 6 (proposed by the slow validator itself) more than 30 s
+        // later closes the window of height 5.
+        std::thread::sleep(Duration::from_millis(postfiat_types::DEFAULT_LATE_VOTE_WINDOW_MS + 1_000));
+        let _ = block_clock_round(&fleet, 6);
+        settle();
 
         clear_transport_vote_stream_pool_for_test(&fleet.topology_file)
             .expect("close persistent streams");
@@ -291,22 +324,19 @@
             .read_blocks()
             .expect("read blocks")
             .blocks;
-        assert_eq!(blocks.len(), 5);
+        assert_eq!(blocks.len(), 6);
         let mut previous_time = 0;
         for block in &blocks {
             let header = &block.header;
-            let time = header.block_time_ms.expect("every block carries a time");
-            assert!(time > previous_time, "block {} time {time}", header.height);
-            previous_time = time;
             let carried = header
                 .late_votes
                 .iter()
-                .map(|late_vote| (late_vote.block_height, late_vote.vote.validator.clone()))
+                .map(|vote| (vote.block_height, vote.validator.clone()))
                 .collect::<Vec<_>>();
             eprintln!(
-                "BLOCK {} time_ms={} certificate={:?} late_votes={:?}",
+                "BLOCK {} time_ms={:?} certificate={:?} late_votes={:?}",
                 header.height,
-                time,
+                header.block_time_ms,
                 header
                     .certificate
                     .votes
@@ -316,61 +346,79 @@
                 carried
             );
             if header.height == 1 {
-                assert!(carried.is_empty());
-            } else {
-                assert_eq!(carried, vec![(header.height - 1, slow.to_string())]);
+                assert_eq!(header.block_time_ms, None, "before the block clock");
+                continue;
             }
-            assert_eq!(
-                postfiat_node::block_clock::counted_in_certificate(block, slow),
-                header.height == 5,
-                "the slow validator is in the certificate only once its vote is needed"
-            );
+            let time = header.block_time_ms.expect("every block from 2 carries a time");
+            assert!(time > previous_time, "block {} time {time}", header.height);
+            previous_time = time;
+            let expected = match header.height {
+                // Block 1 has no time: nothing for it can be carried.
+                2 => vec![],
+                3..=5 => vec![(header.height - 1, slow.to_string())],
+                // The slow validator was in block 5's certificate.
+                _ => vec![],
+            };
+            assert_eq!(carried, expected, "block {}", header.height);
         }
 
         // The attendance read, from blocks alone, on two validators.
         let attendance =
-            postfiat_node::block_clock::block_attendance(&fleet.data_dirs[1], 1, Some(4))
-                .expect("attendance 1..=4");
+            postfiat_node::block_clock::block_attendance(&fleet.data_dirs[1], 2, Some(4))
+                .expect("attendance 2..=4");
         eprintln!(
-            "ATTENDANCE 1..=4 {}",
+            "ATTENDANCE 2..=4 {}",
             serde_json::to_string(&attendance.validators).expect("json")
         );
         for row in &attendance.validators {
-            assert_eq!(row.member_blocks, 4, "{row:?}");
+            assert_eq!(row.member_blocks, 3, "{row:?}");
             assert_eq!(row.present_bps, 10_000, "{row:?}");
             if row.validator == slow {
-                assert_eq!((row.in_certificate, row.late_on_chain, row.absent), (0, 4, 0));
+                assert_eq!((row.in_certificate, row.late_on_chain, row.absent), (0, 3, 0));
+                assert_eq!(row.on_time_bps, 0);
             } else {
-                assert_eq!((row.in_certificate, row.late_on_chain, row.absent), (4, 0, 0));
+                assert_eq!((row.in_certificate, row.late_on_chain, row.absent), (3, 0, 0));
+                assert_eq!(row.on_time_bps, 10_000);
             }
         }
-        let with_outage =
-            postfiat_node::block_clock::block_attendance(&fleet.data_dirs[1], 1, Some(5))
-                .expect("attendance 1..=5");
+        let all = postfiat_node::block_clock::block_attendance(&fleet.data_dirs[1], 2, Some(6))
+            .expect("attendance 2..=6");
         eprintln!(
-            "ATTENDANCE 1..=5 {}",
-            serde_json::to_string(&with_outage.validators).expect("json")
+            "ATTENDANCE 2..=6 {}",
+            serde_json::to_string(&all.validators).expect("json")
         );
         let row = |validator: &str| {
-            with_outage
-                .validators
+            all.validators
                 .iter()
                 .find(|row| row.validator == validator)
                 .expect("validator row")
                 .clone()
         };
         let slow_row = row(slow);
-        assert_eq!((slow_row.in_certificate, slow_row.late_on_chain, slow_row.absent), (1, 4, 0));
+        assert_eq!(
+            (slow_row.in_certificate, slow_row.late_on_chain, slow_row.pending, slow_row.absent),
+            (2, 3, 0, 0)
+        );
         assert_eq!(slow_row.present_bps, 10_000);
+        assert_eq!(slow_row.on_time_bps, 4_000);
+        // Off at heights 5 and 6: absent at 5 (its window closed with block
+        // 6, 31 s later), pending at 6 (the tip).
         let off_row = row(off);
-        assert_eq!((off_row.in_certificate, off_row.late_on_chain, off_row.absent), (4, 0, 1));
-        assert_eq!(off_row.present_bps, 8_000);
-        assert_eq!(with_outage.heights[4].absent, vec![off.to_string()]);
+        assert_eq!(
+            (off_row.in_certificate, off_row.late_on_chain, off_row.pending, off_row.absent),
+            (3, 0, 1, 1)
+        );
+        assert_eq!(off_row.present_bps, 7_500);
+        let height_5 = &all.heights[3];
+        assert!(height_5.window_closed);
+        assert_eq!(height_5.absent, vec![off.to_string()]);
+        let height_6 = &all.heights[4];
+        assert!(!height_6.window_closed);
+        assert_eq!(height_6.pending, vec![off.to_string()]);
         let elsewhere =
-            postfiat_node::block_clock::block_attendance(&fleet.data_dirs[4], 1, Some(5))
+            postfiat_node::block_clock::block_attendance(&fleet.data_dirs[4], 2, Some(6))
                 .expect("attendance on validator-4");
-        assert_eq!(elsewhere.validators, with_outage.validators);
-        assert_eq!(elsewhere.heights, with_outage.heights);
+        assert_eq!(elsewhere.validators, all.validators);
 
         // Every stored block replays: hashes, certificates, times, late votes.
         for (index, data_dir) in fleet.data_dirs.iter().enumerate() {
@@ -383,4 +431,106 @@
             .unwrap_or_else(|error| panic!("verify-blocks on validator-{index}: {error}"));
         }
         std::fs::remove_dir_all(&fleet.root).expect("cleanup block clock fleet");
+    }
+
+    /// Finding 8: view 0 forms a prepare QC for block A (with its time and
+    /// late-votes root inside the block id) and then fails. View 1 must carry
+    /// A with the very same fields. Its leader lost its own copy of them, so
+    /// it fetches them from a peer, checked against the root the timeout
+    /// certificate names.
+    #[test]
+    fn a_view_change_on_a_block_clock_chain_re_proposes_the_locked_block_with_its_fields() {
+        let _guard = CONSENSUS_V2_TRANSPORT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        VOTE_PHASE_FIXTURE_BLOCK_CLOCK.with(|cell| cell.set(Some(1)));
+        let late = ProxyVote::Forward(Duration::from_secs(5));
+        let forward = ProxyVote::Forward(Duration::ZERO);
+        let fixture = vote_phase_round_fixture(
+            "view-1-block-clock",
+            &[(2, forward, late), (3, forward, late)],
+        );
+        VOTE_PHASE_FIXTURE_BLOCK_CLOCK.with(|cell| cell.set(None));
+        let (result, _, _) = run_vote_phase_round_with_sends(
+            &fixture,
+            UNIT_TIMEOUT_MS,
+            UNIT_SEND_RETRIES,
+            UNIT_RETRY_BACKOFF_MS,
+            true,
+            false,
+            3_000,
+            Duration::from_secs(30),
+        );
+        result
+            .expect("view-0 round still running")
+            .expect_err("view 0 misses its precommit quorum");
+        let view_0: BlockProposalFile = read_transport_json_file(
+            &fixture.artifact_dir.join("block-proposal.json"),
+            "view-0 proposal",
+        )
+        .expect("view-0 proposal");
+        let view_0_time = view_0.block_time_ms.expect("view 0 carries a time");
+        let block_a = fixture.artifact_dir.with_extension("batch.json");
+        spawn_vote_phase_validator(
+            fixture.data_dirs[fixture.proposer_index].clone(),
+            fixture.topology_file.clone(),
+            fixture
+                .proposer_listener
+                .try_clone()
+                .expect("clone proposer listener"),
+        );
+        let dir = fixture.artifact_dir.with_extension("view-1");
+        let (votes, refused) = timeout_votes(&fixture, &[0, 1, 2, 3, 4, 5], 0, &dir);
+        assert_eq!(votes.len(), 6, "{refused:?}");
+        let certificate = timeout_certificate(&fixture, 0, votes, &dir).expect("certificate");
+        let leader = height_1_leader(&fixture, 1);
+        let leader_dir = fixture.data_dirs[leader].clone();
+        // The view-1 leader lost what it kept; a peer still has it.
+        let _ = std::fs::remove_dir_all(
+            leader_dir.join(postfiat_node::block_clock::BLOCK_CLOCK_FIELDS_DIR),
+        );
+        // Wait out the time a fresh proposal would have used, so a re-proposal
+        // with a new time could not pass for the old one.
+        std::thread::sleep(Duration::from_millis(20));
+        let (result, _, _) = run_vote_phase_round_at(
+            &fixture,
+            &RoundSlot {
+                proposer_index: leader,
+                view: 1,
+                timeout_certificate_file: Some(certificate),
+                artifact_dir: dir.join("with-a"),
+                batch_file: Some(block_a),
+            },
+            UNIT_TIMEOUT_MS,
+            UNIT_SEND_RETRIES,
+            UNIT_RETRY_BACKOFF_MS,
+            true,
+            false,
+            PEER_VOTE_PHASE_DEADLINE_MS,
+            Duration::from_secs(40),
+        );
+        let report = result
+            .expect("view-1 round still running")
+            .expect("view 1 certifies block A");
+        assert!(report.round_ok, "{:?}", report.send_failures);
+        assert_height_1_final_everywhere(&fixture);
+        let block = NodeStore::new(&fixture.data_dirs[0])
+            .read_blocks_window(Some(1), 1)
+            .expect("read block 1")
+            .remove(0);
+        eprintln!(
+            "VIEW CHANGE: view-0 time {view_0_time}, committed block 1 at view {} time {:?}",
+            block.header.view, block.header.block_time_ms
+        );
+        assert_eq!(block.header.view, 1);
+        assert_eq!(block.header.block_time_ms, Some(view_0_time));
+        assert_eq!(block.header.late_votes, view_0.late_votes);
+        assert!(
+            leader_dir
+                .join(postfiat_node::block_clock::BLOCK_CLOCK_FIELDS_DIR)
+                .exists(),
+            "the leader fetched the fields from a peer"
+        );
+        clear_transport_vote_stream_pool_for_test(&fixture.topology_file)
+            .expect("close persistent streams");
     }

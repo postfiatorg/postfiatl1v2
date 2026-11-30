@@ -475,3 +475,50 @@ fn external_lane_export_witness_cost_inputs() {
         let _ = fs::remove_dir_all(&chain.data_dir);
     }
 }
+
+/// Finding 7: on a chain with the block clock the block id also binds the
+/// block's time and late votes. The lane export statement recomputes that id
+/// and still proves the export; a changed time no longer hashes to it.
+#[test]
+fn external_lane_export_proof_on_a_block_clock_chain() {
+    let chain = lane_chain_with_genesis("export-proof-clock", 86_400, Some(EXPORT_ROOT_HEIGHT), 4, |genesis| {
+        genesis.external_lanes.as_mut().expect("lanes")[0].policy.exports_enabled = true;
+        genesis.external_lane_export_root_activation_height = Some(EXPORT_ROOT_HEIGHT);
+        genesis.block_clock_activation_height = Some(EXPORT_ROOT_HEIGHT);
+    });
+    let receipt = admit_and_apply(&chain, &release_tx(&chain, "base-erc20", 1, ACCOUNT_RESERVE + 100_000, 1), "release");
+    assert!(receipt.accepted, "{receipt:?}");
+    let prior = header_at(&chain, tip_height(&chain)).block_hash;
+    let faucet = read_transfer_key_file(&chain.data_dir, None).expect("faucet key");
+    let tx = export_tx_at(
+        &chain,
+        "base-erc20",
+        10,
+        &base_recipient(),
+        &faucet.address,
+        faucet_sequence(&chain),
+    );
+    let receipts = apply_in_one_block(&chain, &[tx], "clock-export");
+    assert!(receipts[0].accepted, "{receipts:?}");
+    let input = proof_input(&chain, 0, &prior).expect("proof input");
+    let witness = &input.witness;
+    let header = &witness.block.header;
+    assert!(header.block_time_ms.is_some(), "the export block carries a time");
+    assert!(
+        header
+            .consensus_v2_commit
+            .as_ref()
+            .expect("commit")
+            .proposal
+            .block
+            .time_and_late_votes_root
+            .is_some()
+    );
+    let values = verify_external_lane_export_witness_v1(witness).expect("statement");
+    assert_eq!(values, input.expected_public_values);
+    let mut moved = witness.clone();
+    moved.block.header.block_time_ms = header.block_time_ms.map(|time| time + 1);
+    let error = refused(&moved, "time");
+    assert!(error.contains("time and late votes"), "{error}");
+    let _ = fs::remove_dir_all(&chain.data_dir);
+}

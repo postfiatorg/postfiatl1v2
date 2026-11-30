@@ -117,6 +117,7 @@ pub fn validator_signer_key_for_context(context: &[u8]) -> Option<ValidatorSigne
         CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT,
         TRANSPORT_AUTH_CONTEXT,
         TASKNODE_VALIDATOR_BINDING_CONTEXT,
+        postfiat_types::BLOCK_ATTENDANCE_SIGNATURE_CONTEXT,
     ]
     .contains(&context)
     {

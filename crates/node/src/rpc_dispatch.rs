@@ -3860,6 +3860,7 @@ mod rpc_cli_tests {
             block_height: 1,
             block_tip_hash: "c".repeat(96),
             block_tip_time_ms: None,
+            clock_warning: None,
             mempool_pending: 0,
             storage: None,
         };

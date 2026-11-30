@@ -384,6 +384,7 @@ fn main() {
     let result = run_cli(args.clone());
     // A round's vote record may still wait for late answers (SCT-08 item 4).
     transport_runtime::wait_for_pending_block_vote_records();
+    transport_runtime::wait_for_pending_attendance_broadcasts();
     let close_result =
         postfiat_storage::transactional::release_inactive_shared_transactional_stores()
             .map_err(|error| format!("transactional storage clean shutdown failed: {error}"));

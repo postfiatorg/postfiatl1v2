@@ -196,7 +196,7 @@ pub fn create_consensus_v2_prepare_vote(
     let (domain, validators) = live_consensus_v2_context(data_dir)?;
     let graph =
         read_consensus_v2_qc_graph_for_view(data_dir, &domain, &validators, proposal.round.view)?;
-    persist_consensus_v2_prepare_authorization_with(
+    let vote = persist_consensus_v2_prepare_authorization_with(
         data_dir,
         proposal,
         timeout_certificate,
@@ -212,7 +212,20 @@ pub fn create_consensus_v2_prepare_vote(
                 Some(proposal.block.clone()),
             )
         },
-    )
+    )?;
+    // With the block clock: note the block this validator voted for, so it
+    // can sign an attendance vote should its vote miss the certificate.
+    if proposal.block.time_and_late_votes_root.is_some() {
+        if let Ok(genesis) = crate::NodeStore::new(data_dir).read_genesis() {
+            crate::block_clock::note_prepare_vote(
+                data_dir,
+                &genesis,
+                proposal.round.height,
+                &proposal.block.block_id,
+            );
+        }
+    }
+    Ok(vote)
 }
 
 pub fn create_consensus_v2_precommit_vote(

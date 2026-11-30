@@ -1,16 +1,23 @@
 // Block clock and late votes (decision 4 of 30 November 2026).
 //
-// From `Genesis::block_clock_activation_height` on, every block carries:
+// From `Genesis::block_clock_activation_height` on (a consensus v2 chain
+// only), every block carries:
 //
 // - `block_time_ms`: the proposer's clock in milliseconds since the Unix
 //   epoch. A voter refuses a block whose time is not strictly greater than its
 //   parent's, or is more than `BLOCK_TIME_MAX_FUTURE_DRIFT_MS` ahead of the
-//   voter's own clock.
-// - `late_votes`: signed votes for recent blocks that reached a validator
-//   after that block's certificate closed. Each one is the very vote the
-//   validator signed for that block (the `BlockCertificateVote` of the block
-//   certificate), so it adds no new signing rule. They are attendance
-//   evidence only: they never change which block is final or what it did.
+//   voter's own clock. There is no lower bound: a proposer at a later view
+//   must be able to re-propose a locked block with its original time.
+// - `late_votes`: attendance votes for earlier blocks that the validator did
+//   not get into that block's certificate. An attendance vote is a signature,
+//   under its own ML-DSA context, over the chain, the height and the block id
+//   (the consensus v2 block id, which is the same at every view). It is
+//   attendance evidence only: it never changes which block is final or what
+//   it did.
+//
+// A late vote for block B counts when the block that carries it is the very
+// next block, or its time is at most `Genesis::late_vote_window_ms` after B's
+// time (founder decision D1, 30 s for a new chain).
 //
 // Milliseconds, not seconds: blocks are made in well under a second (0.44 s
 // median at six validators on one machine). With whole seconds, "strictly
@@ -20,24 +27,53 @@
 /// How far a block's time may be ahead of the voter's own clock.
 pub const BLOCK_TIME_MAX_FUTURE_DRIFT_MS: u64 = 10_000;
 
-/// A block at height `H` may carry late votes for heights `H - 16 ..= H - 1`.
-/// One block would be enough on an idle chain. On a busy chain the next block
-/// can be proposed before a late vote has travelled to its proposer, and the
-/// vote would be lost for good; a short window keeps it.
-pub const LATE_VOTE_WINDOW_BLOCKS: u64 = 16;
+/// The late-vote window of a new chain (founder decision D1): 30 seconds.
+pub const DEFAULT_LATE_VOTE_WINDOW_MS: u64 = 30_000;
 
-/// The most late votes one block carries. With 25 validators and quorum 17 a
-/// height can miss at most 8, so 16 heights miss at most 128.
-pub const MAX_LATE_VOTES_PER_BLOCK: usize = 256;
+/// The largest late-vote window a genesis may set.
+pub const MAX_LATE_VOTE_WINDOW_MS: u64 = 600_000;
 
-/// One validator's signed vote for the block at `block_height`, carried by a
-/// later block. `vote` is exactly the entry that block's certificate would
-/// have held had the vote arrived in time.
+/// However many blocks the time window spans, a late vote is carried at most
+/// this many blocks after the block it is for. It bounds what a validator
+/// reads to check a block, the per-block cap, and the history it must keep.
+pub const LATE_VOTE_MAX_SPAN_BLOCKS: u64 = 64;
+
+/// The ML-DSA context of an attendance vote. No other message is signed
+/// under it.
+pub const BLOCK_ATTENDANCE_SIGNATURE_CONTEXT: &[u8] = b"postfiat-l1-v2/block-attendance/v1";
+pub const BLOCK_ATTENDANCE_MESSAGE_DOMAIN: &str = "postfiat.block_attendance_vote.v1";
+
+/// A validator's signed statement that it verified the block `block_id` at
+/// `block_height`, carried by a later block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LateBlockVote {
     pub block_height: u64,
-    pub vote: BlockCertificateVote,
+    /// The block's id: its consensus v2 block id, the same at every view.
+    pub block_id: String,
+    pub validator: String,
+    pub algorithm_id: String,
+    pub signature_hex: String,
+}
+
+/// The bytes an attendance vote signs: chain, genesis, height, block id and
+/// the signer. No view, proposer or certificate: every node holds the same.
+pub fn block_attendance_vote_message(
+    chain_id: &str,
+    genesis_hash: &str,
+    block_height: u64,
+    block_id: &str,
+    validator: &str,
+) -> Vec<u8> {
+    serde_json::to_vec(&(
+        BLOCK_ATTENDANCE_MESSAGE_DOMAIN,
+        chain_id,
+        genesis_hash,
+        block_height,
+        block_id,
+        validator,
+    ))
+    .expect("attendance message serializes")
 }
 
 pub fn block_clock_active_at(genesis: &Genesis, height: u64) -> bool {
@@ -46,18 +82,32 @@ pub fn block_clock_active_at(genesis: &Genesis, height: u64) -> bool {
         .is_some_and(|activation| height >= activation)
 }
 
+/// The chain's late-vote window in milliseconds.
+pub fn late_vote_window_ms(genesis: &Genesis) -> u64 {
+    genesis
+        .late_vote_window_ms
+        .unwrap_or(DEFAULT_LATE_VOTE_WINDOW_MS)
+}
+
+/// The most late votes one block may carry: every validator outside a quorum,
+/// for every block the window can span. A proposer orders them by height and
+/// then by the voted block's validator order, so the cut is the same for all.
+pub fn max_late_votes_per_block(validator_count: usize, quorum: usize) -> usize {
+    validator_count.saturating_sub(quorum).max(1) * LATE_VOTE_MAX_SPAN_BLOCKS as usize
+}
+
 /// The commitment over a block's time and late votes. Every block hash,
 /// proposal hash, proposal signature and vote from the activation height on
 /// binds it, so changing either the time or a single late vote changes what
 /// the quorum signed.
 pub fn block_time_and_late_votes_root(block_time_ms: u64, late_votes: &[LateBlockVote]) -> String {
     let encoded = serde_json::to_vec(&(
-        "postfiat.block_time_and_late_votes.v1",
+        "postfiat.block_time_and_late_votes.v2",
         block_time_ms,
         late_votes,
     ))
     .expect("late votes serialize");
-    postfiat_crypto_provider::hash_hex("postfiat.block_time_and_late_votes.v1", &encoded)
+    postfiat_crypto_provider::hash_hex("postfiat.block_time_and_late_votes.v2", &encoded)
 }
 
 /// `block_time_and_late_votes_root` for a block with a time; `None` without one.

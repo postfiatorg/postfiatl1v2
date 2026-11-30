@@ -1,11 +1,10 @@
 """The uptime observer against a simulated chain, three weeks of it.
 
 Three observers read the same chain every ten minutes. The chain has a
-validator that is healthy but slow (left out of certificates; the next block
-carries its signed vote as a late vote), one that goes offline for good, and
-one that goes offline for three days and comes back. One observer has an
-outage of its own. Observers count from the chain only: nobody reads the
-proposers' vote records any more.
+validator that is healthy but slow (left out of certificates, present in the
+proposers' vote records), one that goes offline for good, and one that goes
+offline for three days and comes back. One observer cannot reach the vote
+records, and has an outage of its own.
 
 At the end the three sign with the real `postfiat-node`, the attestations are
 bundled into a feed, and the feed is read twice: by the node, and by the
@@ -69,18 +68,13 @@ class Chain:
     def __init__(self) -> None:
         self.blocks: list[dict] = []
         self.records: dict[int, dict] = {}
-        # Late votes for the last block, carried by the next one.
-        self.pending_late: list[dict] = []
         self.lock = threading.Lock()
         self.chain_id = "postfiat-observer-test-1"
         self.genesis_hash = hashlib.sha3_384(b"observer test genesis").hexdigest()
         self.add_block(set(VALIDATORS), set())  # height 1 exists before any observer starts
 
     def add_block(self, in_certificate: set[str], late: set[str]) -> None:
-        """One block: who is in its certificates, and who voted too late for them.
-
-        The late votes are carried by the next block, as on a chain with the block clock.
-        """
+        """One block: who is in its certificates, and who voted too late for them."""
         with self.lock:
             height = len(self.blocks) + 1
             proposer = VALIDATORS[height % len(VALIDATORS)]
@@ -96,12 +90,7 @@ class Chain:
                     "precommit_qc": {"votes": votes, "domain": {"committee_epoch": 3}},
                     "prepare_qc": {"votes": votes},
                 },
-                "late_votes": self.pending_late,
             })
-            self.pending_late = [
-                {"block_height": height, "vote": {"validator": v, "accept": True, "signature_hex": "ab"}}
-                for v in sorted(late)
-            ]
             self.records[height] = {
                 "schema": "postfiat.block_vote_record.v1",
                 "block_height": height,
@@ -130,7 +119,6 @@ class Chain:
                 assert limit <= 8, "the node serves at most 8 blocks a request"
                 return [{"header": b} for b in self.blocks[start - 1 : start - 1 + limit]]
             if method == "block_vote_records" and records:
-                raise AssertionError("an observer no longer reads vote records")
                 start, limit = params["from_height"], params.get("limit", 8)
                 return {"schema": "postfiat-block-vote-records-v1", "records": [
                     {"height": h, "available": h in self.records, "record": self.records.get(h)}
@@ -203,7 +191,7 @@ class ObserverSimulation(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.chain = Chain()
-        # A and B are given every validator's own RPC, C one read server: all three see the same chain.
+        # A and B read the vote records. C cannot reach them and sees certificates only.
         cls.sources = {"a": own_rpcs(cls.chain), "b": own_rpcs(cls.chain), "c": [InProcessSource(cls.chain, False)]}
         # The validators were ratified the day the observers started.
         activation = {v: START.date().isoformat() for v in VALIDATORS}
@@ -264,18 +252,15 @@ class ObserverSimulation(unittest.TestCase):
         self.assertEqual(days["2026-11-03"]["committed_blocks"], 72)
         self.assertEqual(self.rows["a"]["validator-0"]["observed_days"], 20 - 1 - 2 - 1)
 
-    def test_late_votes_on_chain_keep_a_slow_validator_whole_for_every_observer(self) -> None:
-        for name in "abc":
-            row = self.rows[name]["validator-1"]
-            self.assertEqual(row["mean_daily_participation_bps"], 10000, name)
-            self.assertEqual((row["access_state"], row["liveness_met"]), ("active", True), name)
-            some_day = next(d for d in row["days"] if d["date"] == "2026-11-03")
-            self.assertEqual((some_day["committed_blocks"], some_day["signed_blocks"]), (72, 72), name)
-        # What certificates alone would show: one block in five closes without it.
-        in_certificate = sum(
-            "validator-1" in {v["validator"] for v in b["consensus_v2_commit"]["precommit_qc"]["votes"]}
-            for b in self.chain.blocks)
-        self.assertLess(in_certificate * 10000 // len(self.chain.blocks), 9500)
+    def test_vote_records_keep_a_slow_validator_whole_and_certificates_alone_do_not(self) -> None:
+        with_records = self.rows["a"]["validator-1"]
+        self.assertEqual(with_records["mean_daily_participation_bps"], 10000)
+        self.assertEqual((with_records["access_state"], with_records["liveness_met"]), ("active", True))
+        certificates_only = self.rows["c"]["validator-1"]
+        self.assertLess(certificates_only["mean_daily_participation_bps"], 9500)
+        self.assertEqual(certificates_only["access_state"], "revoked", "what counting certificates alone would do to it")
+        some_day = next(d for d in certificates_only["days"] if d["date"] == "2026-11-03")
+        self.assertEqual((some_day["committed_blocks"], some_day["signed_blocks"]), (72, 58))
 
     def test_an_offline_validator_lapses_then_is_revoked_when_grace_runs_out(self) -> None:
         self.assertEqual(self.transitions("validator-2"), [
@@ -395,13 +380,13 @@ class ObserverSimulation(unittest.TestCase):
             rows = {row["validator_id"]: row for row in by_reference["validators"]}
             self.assertEqual({v: (r["access_state"], r["access_state_reason"]) for v, r in rows.items()}, {
                 "validator-0": ("active", "day0_ramp_in"),
-                # All three carry the slow validator: its late votes are on chain.
+                # A and B carry the slow validator; C, who saw certificates only, is outvoted.
                 "validator-1": ("active", "day0_ramp_in"),
                 "validator-2": ("revoked", "grace_expired"),
                 "validator-3": ("active", "day0_ramp_in"),
             })
             self.assertEqual(rows["validator-3"]["recovery_floor_date"], "2026-11-08")
-            self.assertEqual(len(rows["validator-1"]["agreeing_observer_ids"]), 3)
+            self.assertEqual(rows["validator-1"]["agreeing_observer_ids"], ["observer-eu-central-2", "observer-us-east-1"])
             self.assertEqual(len(rows["validator-0"]["agreeing_observer_ids"]), 3)
 
             # A changed byte in the served feed is refused by both.
@@ -443,39 +428,36 @@ class ObserverRefusals(unittest.TestCase):
         with self.assertRaisesRegex(observer.ObserverError, "does not follow"):
             observer.poll(json.loads(json.dumps(ahead)), [InProcessSource(forked, True)], "l1-testnet", START + 2 * STEP)
 
-    def test_a_late_vote_counts_for_the_block_it_names_once_a_later_block_carries_it(self) -> None:
+    def test_a_vote_record_counts_only_for_its_own_block_and_from_its_proposer(self) -> None:
         chain = Chain()
-        source = InProcessSource(chain, False)
+        source = InProcessSource(chain, True)
+        proposers = own_rpcs(chain)
         state = observer.poll(None, [source], "l1-testnet", dt.datetime(2026, 11, 2, 9, 0, tzinfo=UTC))
-        state = observer.poll(state, [source], "l1-testnet", dt.datetime(2026, 11, 2, 23, 55, tzinfo=UTC))
-        # A whole day begins. Three blocks close without validator-1; each next block carries its vote.
+        state = observer.poll(state, [InProcessSource(chain, False)], "l1-testnet", dt.datetime(2026, 11, 2, 23, 55, tzinfo=UTC))
+        # A whole day begins. Three blocks close without validator-1; the records say it voted late.
         now = dt.datetime(2026, 11, 3, 0, 5, tzinfo=UTC)
-        state = observer.poll(state, [source], "l1-testnet", now)
+        state = observer.poll(state, [InProcessSource(chain, False)], "l1-testnet", now)
         for _ in range(3):
             chain.add_block({"validator-0", "validator-2", "validator-3"}, {"validator-1"})
-        # Block 3 also carries nonsense: a vote naming a validator outside the
-        # block's set, and one naming its own height. Neither counts.
-        chain.blocks[2]["late_votes"] += [
-            {"block_height": 2, "vote": {"validator": "validator-9"}},
-            {"block_height": 3, "vote": {"validator": "validator-1"}},
-        ]
-        state = observer.poll(state, [source], "l1-testnet", now + STEP)
+        chain.records[2]["block_hash"] = "e" * 96          # about another block
+        chain.records[3]["proposer"] = "validator-0"        # not from the block's proposer
+        # A source that is nobody's own RPC, and a validator speaking for blocks
+        # it did not propose, add nothing: every record here is somebody else's.
+        elsewhere = [InProcessSource(chain, True), InProcessSource(chain, True, validator_id="validator-9")]
+        state = observer.poll(state, elsewhere, "l1-testnet", now + STEP)
         blocks = state["days"]["2026-11-03"]["blocks"]
-        # Blocks 2 and 3 are carried by blocks 3 and 4; block 4's vote is not on chain yet.
-        self.assertIn("validator-1", blocks["2"]["credited"])
-        self.assertIn("validator-1", blocks["3"]["credited"])
-        self.assertNotIn("validator-1", blocks["4"]["credited"])
-        self.assertNotIn("validator-9", blocks["2"]["credited"])
-        # The next block carries it, read on a later run: it is still credited, once.
-        chain.add_block(set(VALIDATORS), set())
-        state = observer.poll(json.loads(json.dumps(state)), [source], "l1-testnet", now + 2 * STEP)
+        self.assertEqual([blocks[h]["record"] for h in "234"], [False, False, False])
+        self.assertFalse(any("validator-1" in blocks[h]["credited"] for h in "234"))
+        state = observer.poll(json.loads(json.dumps(state)), proposers, "l1-testnet", now + STEP)
         blocks = state["days"]["2026-11-03"]["blocks"]
+        self.assertNotIn("validator-1", blocks["2"]["credited"])
+        self.assertNotIn("validator-1", blocks["3"]["credited"])
         self.assertIn("validator-1", blocks["4"]["credited"])
-        self.assertEqual(blocks["4"]["late"], ["validator-1"])
-        self.assertEqual(blocks["4"]["credited"].count("validator-1"), 1)
-        # A validator's own RPC and a read server give the same count.
-        again = observer.poll(None, own_rpcs(chain), "l1-testnet", dt.datetime(2026, 11, 2, 9, 0, tzinfo=UTC))
-        self.assertIsNotNone(again)
+        self.assertEqual([blocks[h]["record"] for h in "234"], [False, False, True])
+        # A record that arrives later is still taken, and never read twice.
+        chain.records[2]["block_hash"] = chain.blocks[1]["block_hash"]
+        state = observer.poll(json.loads(json.dumps(state)), proposers, "l1-testnet", now + 2 * STEP)
+        self.assertIn("validator-1", state["days"]["2026-11-03"]["blocks"]["2"]["credited"])
 
     def test_blocks_too_large_for_one_reply_are_read_in_smaller_pages(self) -> None:
         # On postfiat-wan-devnet-2, 6 of the 50 pages of 8 blocks below height 2059 exceed the node's 4 MiB

@@ -6331,6 +6331,7 @@ mod catch_up_source_not_ahead_tests {
             block_height: height,
             block_tip_hash: tip.to_string(),
             block_tip_time_ms: None,
+            clock_warning: None,
             mempool_pending: 0,
             storage: None,
         }
@@ -6390,6 +6391,7 @@ mod oversized_reply_tests {
             block_height: 1,
             block_tip_hash: "tip".to_string(),
             block_tip_time_ms: None,
+            clock_warning: None,
             mempool_pending: 0,
             storage: None,
         }

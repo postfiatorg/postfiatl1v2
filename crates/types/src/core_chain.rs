@@ -362,6 +362,10 @@ pub struct Genesis {
     /// their genesis bytes, hashes and blocks are unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub block_clock_activation_height: Option<u64>,
+    /// How long after a block its late votes still count (founder decision
+    /// D1). Only with the block clock; absent means 30 000 ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub late_vote_window_ms: Option<u64>,
 }
 
 impl Genesis {
@@ -381,6 +385,7 @@ impl Genesis {
             external_lanes: None,
             external_lane_export_root_activation_height: None,
             block_clock_activation_height: None,
+            late_vote_window_ms: None,
         }
     }
 
@@ -400,6 +405,7 @@ impl Genesis {
             external_lanes: None,
             external_lane_export_root_activation_height: None,
             block_clock_activation_height: None,
+            late_vote_window_ms: None,
         }
     }
 
@@ -439,8 +445,30 @@ impl Genesis {
         if self.ordered_history_v2_activation_height == Some(0) {
             return Err("genesis ordered_history_v2_activation_height must be positive".to_string());
         }
-        if self.block_clock_activation_height == Some(0) {
-            return Err("genesis block_clock_activation_height must be positive".to_string());
+        if let Some(activation) = self.block_clock_activation_height {
+            if activation == 0 {
+                return Err("genesis block_clock_activation_height must be positive".to_string());
+            }
+            // Late votes name the consensus v2 block id, the same at every view.
+            if self
+                .consensus_v2_activation_height
+                .is_none_or(|consensus| consensus > activation)
+            {
+                return Err(
+                    "genesis block_clock_activation_height needs consensus v2 active at or before it"
+                        .to_string(),
+                );
+            }
+        }
+        if let Some(window) = self.late_vote_window_ms {
+            if self.block_clock_activation_height.is_none()
+                || window == 0
+                || window > MAX_LATE_VOTE_WINDOW_MS
+            {
+                return Err(format!(
+                    "genesis late_vote_window_ms needs the block clock and must be 1..={MAX_LATE_VOTE_WINDOW_MS}"
+                ));
+            }
         }
         if let Some(lanes) = &self.external_lanes {
             validate_genesis_external_lanes(lanes, self.expected_native_supply_atoms())?;
@@ -647,6 +675,10 @@ pub struct StatusReport {
     /// The tip block's time, from the block clock activation height on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub block_tip_time_ms: Option<u64>,
+    /// Set when this machine's clock is behind the tip's time by 5 s or more
+    /// (decision D4): at 10 s it refuses every block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_warning: Option<String>,
     pub mempool_pending: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage: Option<StorageStatusReportV1>,
