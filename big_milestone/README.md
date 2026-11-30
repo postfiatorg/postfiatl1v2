@@ -1,6 +1,6 @@
 # Post Fiat — The Big Milestone
 
-> **Current status (30 November 2026):** read **[HANDOFF-2026-11-30.md](HANDOFF-2026-11-30.md)** first. It says what works for a user today, what is in review, and what is wrong or unproven. The 28 November sheet is kept at [PROGRESS.md](PROGRESS.md). Status boxes inside the pillar files are dated; the handoff is newer.
+> **Current status (30 November 2026):** read **[STATUS-2026-11-30.md](STATUS-2026-11-30.md)**. It says what works for a user today, what is in review, and what is wrong or unproven. The brief for Domagoj is [HANDOFF-2026-11-30.md](HANDOFF-2026-11-30.md). The 28 November sheet is kept at [PROGRESS.md](PROGRESS.md). Status boxes inside the pillar files are dated; the status page is newer.
 
 > **What this is:** The master execution spec and milestone tracker for taking Post Fiat from zero to production. Every open founder decision across all 10 pillars has been resolved and locked in — **zero open questions remain**. Every pillar has concrete `[ ]` build milestones plus the four mandatory ship gates: **1) Executed, 2) Tested by user, 3) Added to docs, 4) Public blog post document**.
 
