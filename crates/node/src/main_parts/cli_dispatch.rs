@@ -416,6 +416,7 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
     let flags = &args[1..];
 
     match command {
+        "transport-validator-node" => validator_loop::run_transport_validator_node_cli(flags),
         "init"
         | "init-consensus-v2"
         | "topology"
