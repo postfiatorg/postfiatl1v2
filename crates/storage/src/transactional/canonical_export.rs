@@ -17,7 +17,7 @@ const MAX_CANONICAL_EXPORT_BYTES: u64 = 2 * crate::MAX_BLOCK_LOG_FILE_BYTES;
 /// One record line: a current-state value of at most `MAX_CURRENT_STATE_BYTES`,
 /// at most doubled by escaping, plus its table, key and schema.
 const MAX_CANONICAL_EXPORT_LINE_BYTES: u64 = 2 * MAX_CURRENT_STATE_BYTES as u64 + 1024 * 1024;
-/// The footer is read from the file's tail; a valid footer is under 1 KiB.
+/// The footer is read from the file's tail; the writer emits a footer under 1 KiB.
 const CANONICAL_EXPORT_TAIL_BYTES: u64 = 64 * 1024;
 const MAX_CANONICAL_EXPORT_RECORDS: usize = 10_000_000;
 
@@ -395,10 +395,43 @@ fn export_integrity_failure(code: StorageErrorCode, detail: impl fmt::Display) -
     export_error(code, "storage_canonical_export_integrity_failure", detail)
 }
 
-/// Read and check an export file line by line. Memory holds one line (at most
-/// `MAX_CANONICAL_EXPORT_LINE_BYTES`) and the previous record's table and key,
-/// never the whole file; the checks and their order are those of the
-/// whole-file reader this replaced.
+#[derive(Default)]
+struct ExportRecordSummary {
+    meta_count: u64,
+    meta_records: Vec<(String, String)>,
+    table_counts: BTreeMap<String, u64>,
+}
+
+impl ExportRecordSummary {
+    fn observe(&mut self, table: &str, key: &str, canonical_json: String) {
+        // Unknown tables are still hashed and order-checked, but cannot grow
+        // the bookkeeping map. Only these five counts are checked below.
+        if matches!(
+            table,
+            BLOCKS_BY_HEIGHT_TABLE
+                | BLOCK_HEIGHT_BY_HASH_TABLE
+                | RECEIPTS_BY_ID_TABLE
+                | BATCH_ARCHIVE_TABLE
+                | ORDERED_BY_ORDINAL_TABLE
+        ) {
+            *self.table_counts.entry(table.to_owned()).or_default() += 1;
+        }
+        if table == META_TABLE {
+            self.meta_count += 1;
+            if self.meta_count == 1 {
+                self.meta_records.push((key.to_owned(), canonical_json));
+            }
+        }
+    }
+}
+
+/// Read and check an export file line by line. Retain one bounded line and its
+/// parsing storage, the previous table/key, the first metadata record and five
+/// table counters, never the whole file. This performs the same validity checks
+/// as the old reader, with a footer bounded to 64 KiB. For files the writer never
+/// produces, error selection can differ: the record limit is checked after the
+/// footer, an oversized single line fails the footer bound, and oversized
+/// padded footers are now refused.
 fn verify_canonical_export_file(path: &Path) -> StorageResult<CanonicalExportReceiptV1> {
     let mut file = fs::File::open(path).map_err(export_read_error)?;
     let length = file.metadata().map_err(export_read_error)?.len();
@@ -461,8 +494,7 @@ fn verify_canonical_export_file(path: &Path) -> StorageResult<CanonicalExportRec
     let mut record_count = 0_u64;
     let mut previous: Option<(String, String)> = None;
     let mut out_of_order = false;
-    let mut meta_records = Vec::new();
-    let mut table_counts = BTreeMap::<String, u64>::new();
+    let mut summary = ExportRecordSummary::default();
     loop {
         line.clear();
         let read = (&mut reader)
@@ -514,10 +546,7 @@ fn verify_canonical_export_file(path: &Path) -> StorageResult<CanonicalExportRec
         {
             out_of_order = true;
         }
-        *table_counts.entry(table.clone()).or_default() += 1;
-        if table == META_TABLE {
-            meta_records.push((key.clone(), canonical_json));
-        }
+        summary.observe(&table, &key, canonical_json);
         previous = Some((table, key));
     }
     if footer.record_count != record_count
@@ -534,14 +563,14 @@ fn verify_canonical_export_file(path: &Path) -> StorageResult<CanonicalExportRec
             "records are duplicated or not in canonical table/key order",
         ));
     }
-    if meta_records.len() != 1 || meta_records[0].0 != "store-meta-v1" {
+    if summary.meta_count != 1 || summary.meta_records[0].0 != "store-meta-v1" {
         return Err(export_integrity_failure(
             StorageErrorCode::CorruptRecord,
             "export does not contain exactly one metadata record",
         ));
     }
     let meta: TransactionalStoreMetaV1 =
-        serde_json::from_str(&meta_records[0].1).map_err(|error| {
+        serde_json::from_str(&summary.meta_records[0].1).map_err(|error| {
             export_error(
                 StorageErrorCode::CorruptRecord,
                 "storage_canonical_export_integrity_failure",
@@ -565,7 +594,8 @@ fn verify_canonical_export_file(path: &Path) -> StorageResult<CanonicalExportRec
                 "history base exceeds finalized height",
             )
         })?;
-    let count = |table: &str| -> u64 { table_counts.get(table).copied().unwrap_or_default() };
+    let count =
+        |table: &str| -> u64 { summary.table_counts.get(table).copied().unwrap_or_default() };
     if footer.finalized_height != meta.finalized_height
         || count(BLOCKS_BY_HEIGHT_TABLE) != retained_block_count
         || count(BLOCK_HEIGHT_BY_HASH_TABLE) != retained_block_count
@@ -585,4 +615,41 @@ fn verify_canonical_export_file(path: &Path) -> StorageResult<CanonicalExportRec
         record_count,
         records_sha3_384: footer.records_sha3_384,
     })
+}
+
+#[cfg(test)]
+mod summary_tests {
+    use super::*;
+
+    #[test]
+    fn canonical_export_summary_retains_only_first_meta() {
+        let mut summary = ExportRecordSummary::default();
+        for index in 0..1_000 {
+            summary.observe(META_TABLE, &format!("meta-{index}"), "x".repeat(1024));
+        }
+        assert_eq!(summary.meta_count, 1_000);
+        assert_eq!(summary.meta_records.len(), 1);
+        assert_eq!(summary.meta_records[0].0, "meta-0");
+    }
+
+    #[test]
+    fn canonical_export_summary_counts_only_checked_tables() {
+        let mut summary = ExportRecordSummary::default();
+        for index in 0..1_000 {
+            summary.observe(&format!("unknown-{index}"), "key", "null".into());
+        }
+        for table in [
+            BLOCKS_BY_HEIGHT_TABLE,
+            BLOCK_HEIGHT_BY_HASH_TABLE,
+            RECEIPTS_BY_ID_TABLE,
+            BATCH_ARCHIVE_TABLE,
+            ORDERED_BY_ORDINAL_TABLE,
+        ] {
+            summary.observe(table, "key-1", "null".into());
+            summary.observe(table, "key-2", "null".into());
+            assert_eq!(summary.table_counts.get(table), Some(&2));
+        }
+        assert_eq!(summary.table_counts.len(), 5);
+        assert!(summary.meta_records.is_empty());
+    }
 }

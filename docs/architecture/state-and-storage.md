@@ -63,9 +63,10 @@ and comparison. Each transactional rebuild also emits a deterministic
 `canonical-history.jsonl` audit export whose record count and SHA3-384 root are
 verified against the authenticated database; missing, corrupted, or substituted
 exports fail closed during independent verify-only. The export is streamed to
-and from its file, so memory does not grow with it; the file is bounded at twice
-the block log's bound (8 GiB). It is never read or written by proposal, voting,
-or finalized commit. The fixed-slot bitmap remains
+and from its file, removing the extra whole-export byte buffers; memory still
+grows with the store because its records are collected and sorted in memory.
+The file is bounded at twice the block log's bound (8 GiB). It is never read or
+written by proposal, voting, or finalized commit. The fixed-slot bitmap remains
 a superseded bounded-work experiment; neither JSONL surface is the selected
 primary finality-path store. Legacy heights retain their exact list-based state
 roots, and the transactional generation can be rebuilt or verified offline

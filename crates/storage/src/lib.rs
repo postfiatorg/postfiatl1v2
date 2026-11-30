@@ -3553,6 +3553,61 @@ mod tests {
     }
 
     #[test]
+    fn atomic_write_streamed_checked_removes_temp_on_write_error() {
+        let dir = unique_test_dir("postfiat-storage-streamed-write-error");
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("state.json");
+        fs::write(&target, b"old\n").unwrap();
+        let error = atomic_write_streamed_checked(
+            &target,
+            |file| {
+                file.write_all(b"partial\n")?;
+                Err::<(), _>(io::Error::other("injected write failure"))
+            },
+            |_| panic!("check must not run after a write failure"),
+        )
+        .expect_err("write failure must abort publication");
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert_eq!(fs::read(&target).unwrap(), b"old\n");
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            1,
+            "temporary file left behind"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn atomic_write_streamed_checked_removes_temp_on_check_failure() {
+        let dir = unique_test_dir("postfiat-storage-streamed-check-error");
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("state.json");
+        fs::write(&target, b"old\n").unwrap();
+        let error = atomic_write_streamed_checked(
+            &target,
+            |file| file.write_all(b"new\n"),
+            |temporary| {
+                assert_ne!(temporary, target);
+                assert_eq!(fs::read(temporary)?, b"new\n");
+                assert_eq!(fs::read(&target)?, b"old\n");
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "injected check failure",
+                ))
+            },
+        )
+        .expect_err("check failure must abort publication");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read(&target).unwrap(), b"old\n");
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            1,
+            "temporary file left behind"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn atomic_write_checked_removes_temp_and_preserves_target_on_check_failure() {
         let dir = std::env::temp_dir().join(format!(
             "postfiat-storage-atomic-check-test-{}",
