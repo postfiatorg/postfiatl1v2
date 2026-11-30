@@ -39,7 +39,7 @@ This order is **(mine)**. Each step lists what it waits on. No owner is assigned
 
 | Step | Work | Sections | Waits on |
 | --- | --- | --- | --- |
-| STEP 1 | Close what is exposed today: the private security item, the fast payment key rotation, a stall alarm, a signed release from `main`, free disk on the validators. | 1 (alarm), 5, 6, 7.9 | Nothing. |
+| STEP 1 | Close what is exposed today: the private security item, the fast payment key rotation, the first part of the stall alarm, a signed release from `main`, free disk on the validators. | 1 (alarm), 5, 6, 7.9 | Nothing. |
 | STEP 2 | Make the chain run itself: decisions 1, 2 and 3, the block clock, late votes on chain, and catch-up for a returning validator. One build. | 1, 2, 7.1, 7.2, 7.3, 7.7, 7.8 | Nothing. Starts alongside STEP 1. |
 | STEP 3 | Prove it on separate machines at 6, then 16. Explain the nine seconds. Run the switch-off tests. | 3, 4, 7.4, 7.5 | STEP 2. |
 | STEP 4 | Open the door: encrypted validator link with public addresses, the separate signer, adding and removing a validator live, the rehearsal as a stranger. | 5, 6, 7.6, 7.10, 7.11 | STEP 2 for the link; STEP 3 for the rehearsal. |
@@ -55,7 +55,7 @@ Following without voting (section 5) waits only on the signed release in STEP 1.
 - [ ] Build decision 3 in the same loop: a block whenever transactions are waiting, many per block, and an empty heartbeat block every 5 minutes when idle.
 - [ ] A validator that was down pulls the blocks it missed when it returns. Without this, decision 1 only delays the stall: each proposer's list of blocks owed to the absent validator is capped at 1,024 jobs and errors past that (see 7.7).
 - [ ] Reduce the wallet proxy to forwarding transactions. Its proposer logic goes away ([`rpc-routing.js:804`](https://github.com/postfiatorg/postfiatl1v2/blob/cade001b2/wallet-proxy/rpc-routing.js#L804) and [`:911`](https://github.com/postfiatorg/postfiatl1v2/blob/cade001b2/wallet-proxy/rpc-routing.js#L911)).
-- [ ] A stall alarm. Pass means: with the heartbeat running, the alarm fires when no block has been made for 10 minutes (two missed heartbeats), shown by stopping the block loop on a test network. The 10 minutes is **(mine)**. Nothing reports a stall today.
+- [ ] A stall alarm, in two parts. Now, on the live chain: an alert when any validator is unreachable, or when a submitted transaction is not final within 60 seconds. After the heartbeat exists: an alert when no block has been made for 10 minutes (two missed heartbeats), shown by stopping the block loop on a test network. The 60 seconds and the 10 minutes are **(mine)**. Nothing reports a stall today.
 - [ ] Rerun Domagoj's test from #357. Pass means: one validator off, the chain keeps making blocks, in 10 of 10 runs.
 - [ ] Long-absence test. Pass means: one validator off for more than 2,000 blocks, the chain never stops, and the validator is back in step within one heartbeat of returning.
 
@@ -98,8 +98,8 @@ These are the tests the chain has not had. Each one runs on a test network with 
 - [ ] Switch off a validator whose turn it is not. The chain keeps going.
 - [ ] Switch off two of six. The chain stops, loses nothing, and starts again when one returns.
 - [ ] Restart all validators one at a time, as in an upgrade. No stall.
-- [ ] Slow one validator down on purpose. Its score falls only when it is truly too slow under the rule chosen in section 2.
-- [ ] Cut one validator off from half the others. The chain stays in one piece.
+- [ ] Slow one validator down on purpose. Under decision 4 a vote counts if it reaches the proposer of the next block in time to be carried in it. Pass means: a validator delayed by less than that keeps a score above 95%, and one delayed past it falls below.
+- [ ] Cut one validator off from half the others. Pass means: no two validators ever hold different blocks at the same height, and the chain keeps making blocks.
 - [ ] Run for several days under steady load with no restart. No stall, no growth that fills the disk or memory.
 - [ ] Switch off one observer, then two. One off: result accepted. Two off: no result, and nobody loses access.
 - [ ] Leave one validator off for more than 2,000 blocks, then bring it back. It catches up by itself (section 1).
