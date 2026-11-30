@@ -60,6 +60,8 @@ Started 30 November 2026. Each piece is on its own branch and ends in a pull req
 | `scale/validator-link-encryption` | The validator link gets its own encryption and public addresses. | 7.6 | Building |
 | `scale/fastpay-committee-any-size` | Fast payment signing set at any size, following the validator set; the runbook for the validator-5 rotation. | 7.9 | Building |
 | `scale/signer-required-and-big-chain-test` | The separate signer as the default; the two "unsafe" switches; a release test at 11, 12, 16 and 25 validators. | 3, 7.10 | Building |
+| `scale/stall-alarm` | Stall alarm, part 1: alert when a validator does not answer or validators are on different blocks. | 1 | Running on the operator machine since 30 November. Pull request [#362](https://github.com/postfiatorg/postfiatl1v2/pull/362), awaiting an independent read. The alert message itself has not been fired. |
+| (private) | The security item in section 6. | 6 | Partly done 30 November. One step left, waiting on tonight's B24 update. |
 
 ## 1. The chain must survive one validator going down — urgent
 
