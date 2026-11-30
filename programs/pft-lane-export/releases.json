@@ -155,6 +155,38 @@
       "program_vkey": "0x00c35a84d5c14ed39d0b7e6ecd540d0a685b129e5665e429615105e85cea83a4",
       "cargo_lock_sha256": "09f4fcd95bf6183b89af51a3b1613d38e318562678538848e6cf4c9135a33a54",
       "expected": "programs/pft-lane-export/program-info.json"
+    },
+    {
+      "id": "pft-lane-export-v1-20261130-2",
+      "build_mode": "docker",
+      "build_command": "cargo prove build --docker --tag v6.3.1 --locked --workspace-directory <checkout> --output-directory elf",
+      "source_commit": "4330b75d7e4534b2ea0c940dc4002324a8f60cfd",
+      "workflow": ".github/workflows/pft-lane-export-identity.yml",
+      "reason": "PR #371 (block clock and late votes) changes crates/types, crates/ordering_fast and crates/pft_lane_proofs: the statement binds the block's time-and-late-votes root on block-clock chains",
+      "runs": [
+        {
+          "run_id": 46537808862,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "4330b75d7e4534b2ea0c940dc4002324a8f60cfd",
+          "artifact_id": 15435553070,
+          "artifact_digest": "sha256:ba676c99d3b74230aeb51b5e07b81f47ac44f7ed1b7285217f13eac1f174b52f"
+        },
+        {
+          "run_id": 46537804093,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "acaee4d2183f869e0ac7bbdcef5ce7da9b372ffb",
+          "artifact_id": 15435856547,
+          "artifact_digest": "sha256:cbd58a9f96fedcdd37d92c99b4d4d7dc8e518cb6f1f49d223d50cbbaa1e85f9d"
+        }
+      ],
+      "elf_sha256": "ef73da6679570641ddeddab6e9822c5b1695a6d039be9ff2df2870a56ec45dee",
+      "program_vkey": "0x007f5e4bfa5c18964b3ddb99f067a164b08d82831ea22c7678eb792f834bf5fd",
+      "cargo_lock_sha256": "09f4fcd95bf6183b89af51a3b1613d38e318562678538848e6cf4c9135a33a54",
+      "expected": "programs/pft-lane-export/program-info.json"
     }
   ]
 }

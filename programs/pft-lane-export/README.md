@@ -8,11 +8,12 @@ It has its own key. The pfUSDC egress program (`programs/pfusdc-egress`) binds a
 
 `elf/pft-lane-export-program` and `program-info.json` are the program's identity:
 
-- ELF sha256: `455ab8772d27405c4aa64a2dd121d4a50a0354ec0f084a74d86fc0b25e54b22b`
-- Verifying key: `0x00c35a84d5c14ed39d0b7e6ecd540d0a685b129e5665e429615105e85cea83a4`
+- ELF sha256: `ef73da6679570641ddeddab6e9822c5b1695a6d039be9ff2df2870a56ec45dee`
+- Verifying key: `0x007f5e4bfa5c18964b3ddb99f067a164b08d82831ea22c7678eb792f834bf5fd`
 
 `releases.json` records how they were produced, the latest release last:
 
+- **Block clock (`4330b75d7`, PR #371):** `pft-lane-export-identity` runs [46537804093](https://github.com/postfiatorg/postfiatl1v2/actions/runs/46537804093) (`pull_request`) and [46537808862](https://github.com/postfiatorg/postfiatl1v2/actions/runs/46537808862) (`workflow_dispatch`) at `4330b75d7`. The statement takes the block time-and-late-votes root from the finality-signed block id on block-clock chains, and the witness carries no late votes; `crates/types`, `crates/ordering_fast` and `crates/pft_lane_proofs` changed. Both runs built the same ELF and key. No proof has been generated and no verifier pins any lane export key.
 - **Main refresh (`9119f856e`):** `pft-lane-export-identity` runs [46518384852](https://github.com/postfiatorg/postfiatl1v2/actions/runs/46518384852) (`push`) and [46532476471](https://github.com/postfiatorg/postfiatl1v2/actions/runs/46532476471) (`workflow_dispatch`) at `9119f856e`. The guest source did not change; linked crate merges (#280, #295, #368) moved the ELF and key. All four clean-tree builds agreed byte-for-byte. No proof has been generated and no verifier pins any lane export key.
 
 - **25 November:** The synchronized dependency tree and refreshed guest/prover lockfiles produced this identity. Each hosted run built two byte-identical ELFs in clean source trees and derived the key from the ELF. All four builds agreed. The release record lists the exact checkout and authenticated artifact digest for each run. [Branch build](https://github.com/postfiatorg/postfiatl1v2/actions/runs/45697413500) · [Pull request merge build](https://github.com/postfiatorg/postfiatl1v2/actions/runs/45697995032)
