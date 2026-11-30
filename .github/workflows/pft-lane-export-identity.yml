@@ -3,12 +3,19 @@ name: pft-lane-export-identity
 # The lane export program's committed identity (programs/pft-lane-export:
 # elf/, program-info.json, releases.json). Each run builds the guest twice in
 # the pinned SP1 Docker image from two clean trees, requires byte-identical
-# ELFs, derives the verifying key, uploads both, and FAILS when the rebuilt
-# ELF's sha256 or the key differs from the committed program-info.json. No
-# path filter: the guest links crates/types, crates/pfusdc_proofs,
-# crates/ordering_fast, crates/consensus_cobalt, crates/mempool_dag,
-# crates/crypto_provider, third_party/fips204 and the root workspace manifest,
-# so any change may move the ELF.
+# ELFs, derives the verifying key, uploads both, and compares them with the
+# committed program-info.json. No path filter: the guest links crates/types,
+# crates/pfusdc_proofs, crates/pft_lane_proofs, crates/ordering_fast,
+# crates/consensus_cobalt, crates/mempool_dag, crates/crypto_provider and
+# third_party/fips204, so most changes there move the ELF.
+#
+# When the identity moved (programs/pft-lane-export/README.md, "Identity
+# policy"):
+# - pull request: a warning, the check passes. Two builds that differ still fail.
+# - push to main or token/phase3-base-half, workflow_dispatch, and the release
+#   (release-build calls this workflow): the check fails with the commands
+#   that record the new identity.
+# - once releases.json lists any verifier_pins entry, pull requests fail too.
 
 on:
   push:
@@ -17,6 +24,7 @@ on:
       - token/phase3-base-half
   pull_request:
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -119,12 +127,50 @@ jobs:
           committed=programs/pft-lane-export/program-info.json
           rebuilt_sha="$(jq -er .elf_sha256 "$root/report/program-info.json")"
           rebuilt_vkey="$(jq -er .program_vkey "$root/report/program-info.json")"
-          printf 'committed elf_sha256=%s program_vkey=%s\n' "$(jq -er .elf_sha256 "$committed")" "$(jq -er .program_vkey "$committed")"
+          committed_sha="$(jq -er .elf_sha256 "$committed")"
+          committed_vkey="$(jq -er .program_vkey "$committed")"
+          pins="$(jq -er '.verifier_pins | length' programs/pft-lane-export/releases.json)"
+          printf 'committed elf_sha256=%s program_vkey=%s\n' "$committed_sha" "$committed_vkey"
           printf 'rebuilt   elf_sha256=%s program_vkey=%s\n' "$rebuilt_sha" "$rebuilt_vkey"
-          test "$rebuilt_sha" = "$(jq -er .elf_sha256 "$committed")"
-          test "$rebuilt_vkey" = "$(jq -er .program_vkey "$committed")"
-          test "$(sha256sum programs/pft-lane-export/elf/pft-lane-export-program | cut -d' ' -f1)" = "$rebuilt_sha"
-          cmp programs/pft-lane-export/elf/pft-lane-export-program "$root/report/pft-lane-export-program"
+          printf 'verifier pins in releases.json: %s\n' "$pins"
+          if [ "$rebuilt_sha" = "$committed_sha" ] && [ "$rebuilt_vkey" = "$committed_vkey" ]; then
+            test "$(sha256sum programs/pft-lane-export/elf/pft-lane-export-program | cut -d' ' -f1)" = "$rebuilt_sha"
+            cmp programs/pft-lane-export/elf/pft-lane-export-program "$root/report/pft-lane-export-program"
+            echo "The committed lane export identity matches this tree." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          # Enforced everywhere except on a pull request while no verifier pins a lane export key.
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] && [ "$pins" -eq 0 ]; then
+            level=warning
+          else
+            level=error
+          fi
+          {
+            echo "## Lane export guest identity moved"
+            echo
+            echo "| | ELF sha256 | Verifying key |"
+            echo "|---|---|---|"
+            echo "| committed | \`$committed_sha\` | \`$committed_vkey\` |"
+            echo "| rebuilt | \`$rebuilt_sha\` | \`$rebuilt_vkey\` |"
+            echo
+            if [ "$pins" -gt 0 ]; then
+              echo "A verifier pins a lane export key (releases.json \`verifier_pins\`). This move needs a governed key rotation; do not merge or release it as a refresh."
+            elif [ "$level" = warning ]; then
+              echo "Nothing to do in this pull request: no verifier pins a lane export key. After the merge, the check on main fails until the new identity is recorded, and a release fails until it is."
+            else
+              echo "Record the new identity in a pull request against this commit:"
+              echo
+              echo "1. \`gh workflow run pft-lane-export-identity.yml --ref $GITHUB_REF_NAME\` for a second run on the same commit."
+              echo "2. \`scripts/refresh-pft-lane-export-identity --run $GITHUB_RUN_ID --run <second run id> --reason \"...\"\`"
+              echo "3. Add the dated README bullet, run \`scripts/test-proof-public-input-inventory\`, open the pull request and merge it."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          message="This tree builds ELF $rebuilt_sha with key $rebuilt_vkey; $committed names $committed_sha and $committed_vkey. See the run summary and programs/pft-lane-export/README.md, Identity policy."
+          echo "::$level file=$committed,title=Lane export guest identity moved::$message"
+          if [ "$level" = error ]; then
+            echo "Record it: gh workflow run pft-lane-export-identity.yml --ref $GITHUB_REF_NAME, then scripts/refresh-pft-lane-export-identity --run $GITHUB_RUN_ID --run <second run id> --reason \"...\""
+            exit 1
+          fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:

@@ -3,7 +3,8 @@ name: release-build
 # Builds the artifacts of a public release: the node for both architectures,
 # the unit bundle, the SBOM and the checksums. The release directory is
 # assembled only after the x86_64 node has replayed devnet-2 from its first
-# block. It signs nothing and publishes nothing. The release lead builds the
+# block and the committed lane export guest identity has been rebuilt and
+# matched. It signs nothing and publishes nothing. The release lead builds the
 # manifest from these artifacts and two of the three release signers sign it
 # offline (docs/release-process.md).
 
@@ -68,9 +69,16 @@ jobs:
           chmod +x candidate/postfiat-node-linux-x86_64
           scripts/release-replay-check candidate/postfiat-node-linux-x86_64 --work-dir "$RUNNER_TEMP/replay"
 
+  lane-export-identity:
+    # The release commit must build the committed lane export guest identity
+    # (programs/pft-lane-export/README.md, "Identity policy"). Record a moved
+    # identity on main with scripts/refresh-pft-lane-export-identity first.
+    name: lane export guest identity
+    uses: ./.github/workflows/pft-lane-export-identity.yml
+
   bundle:
     name: unit bundle, SBOM and checksums
-    needs: [node, replay]
+    needs: [node, replay, lane-export-identity]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:

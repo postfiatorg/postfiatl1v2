@@ -19,7 +19,19 @@ It has its own key. The pfUSDC egress program (`programs/pfusdc-egress`) binds a
 
 - **Workflow:** `pft-lane-export-identity`, runs 43226356342, 43227408081 and 43227528337 at `c1a8a7f7a`, `32c7db71b` and `2181cc42c`. The guest source did not change; the fence status merge `c1a8a7f7a` grew `crates/types`, which the guest links, and moved the ELF and the key. The first release (`e92f2004…`, key `0x000cef5b…0a81414`, run 42818337185 at `439803aaa`) is pinned by no verifier on any network; only the local fork rehearsal of 2026-11-10 used it.
 - **Builds:** each run built the guest twice from two clean trees in the pinned SP1 image `ghcr.io/succinctlabs/sp1@sha256:0942a27d…3400`, with `cargo prove build --docker --tag v6.3.1 --locked`. All six ELFs were byte-identical, and all three runs derived the same key.
-- **Rebuild check:** the workflow rebuilds the guest on every push and pull request and fails when the ELF or the key differs from `program-info.json`.
+- **Rebuild check:** the workflow rebuilds the guest twice on every push and pull request and fails when the two builds differ. What happens when the ELF or the key differs from `program-info.json` is the identity policy below.
+
+### Identity policy
+
+The guest links `crates/types`, `crates/pfusdc_proofs`, `crates/pft_lane_proofs`, `crates/ordering_fast`, `crates/consensus_cobalt`, `crates/mempool_dag`, `crates/crypto_provider` and `third_party/fips204`. Most changes to those crates move the ELF and the key, with no change to the guest. Many open pull requests change them at once.
+
+**While `verifier_pins` in `releases.json` is empty** (today), the identity is recorded on `main` and enforced at release:
+
+- **Pull request:** the check builds the guest twice and fails if the two ELFs differ. A moved identity is a warning in the run summary; the check passes. Nothing to record in the pull request.
+- **Push to `main`:** a moved identity fails the check, and the run summary gives the commands. Record it in a pull request of its own: run `gh workflow run pft-lane-export-identity.yml --ref main` for a second run on the same commit, then `scripts/refresh-pft-lane-export-identity --run PUSH_RUN_ID --run SECOND_RUN_ID --reason "..."`. It checks that both runs built the same ELF and key from this tree's guest lockfile and writes the ELF, `program-info.json`, a `releases.json` entry, the proof inventory entry and the identity lines above. Add a dated bullet to the list above, run `scripts/test-proof-public-input-inventory`, and merge.
+- **Release:** `release-build` runs this check on the tagged commit and builds no release directory when it fails. Before tagging, record the identity of the commit to be tagged as above (`docs/release-process.md`).
+
+**Once `verifier_pins` lists any entry**, every pull request that moves the identity fails, and the refresh script refuses. An entry is added when a verifier contract on any network other than a local fork or a local Anvil chain is constructed with a lane export key that this repository committed, in the same change that records its deployment. It is removed only when that verifier is retired on chain. From then on a moved ELF is a governed key rotation: the change merges only with the new identity recorded in it and a governed plan to move the pinned verifier to the new key (a new verifier or a governed key change, whichever the contract allows). The old key stays recorded in `releases.json` next to the new one.
 
 **No proof has been generated with this key yet.**
 
@@ -28,7 +40,7 @@ Before any verifier is constructed with this key, all of these must hold:
 1. This committed identity, unchanged.
 2. The program's entry in the proof public-input inventory (`docs/status/OPEN-SOURCE-PROOF-PUBLIC-INPUT-INVENTORY-20260716.json`).
 3. The identity check green on the commit being deployed.
-4. The verifier's `programVKey` taken from `program-info.json` and cross-checked in the deployment record.
+4. The verifier's `programVKey` taken from `program-info.json`, cross-checked in the deployment record, and the verifier added to `verifier_pins` in `releases.json`.
 5. Before production: at least one real SP1 proof generated with this program and verified against the versioned SP1 verifier. None exists yet.
 6. Before any verifier meant to last (anything beyond a rehearsal pair) is constructed with Succinct's `V6_1_0_SP1_VERIFIER_GROTH16` (`0xb69f2584CBcFf99a58C4e7002E8b89Af54a6f4e2` on Base Sepolia): one real proof of this program verified against that pinned verifier. It is the acceptance gate of the Base Sepolia dry run's `prove-and-release` stage. The repository's evidence that an SP1 6.3.1 Groth16 proof verifies against the v6.1.0 verifier (`docs/evidence/arc-mvp-20260828/deployments.md:107` and `conformance-test.log`) is for the Arc egress program only.
 
