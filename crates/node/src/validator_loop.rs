@@ -114,7 +114,9 @@ impl ValidatorLoopConfig {
             ));
         }
         if self.send_retries > MAX_TRANSPORT_SEND_RETRIES {
-            return Err(format!("--send-retries must be <= {MAX_TRANSPORT_SEND_RETRIES}"));
+            return Err(format!(
+                "--send-retries must be <= {MAX_TRANSPORT_SEND_RETRIES}"
+            ));
         }
         Ok(())
     }
@@ -276,7 +278,8 @@ fn send_validator_loop_message(
     let line = read_transport_line(&stream, "validator loop ack read")?;
     let _ = stream.shutdown(std::net::Shutdown::Both);
     if let Ok(error) = serde_json::from_str::<serde_json::Value>(&line) {
-        if error.get("schema").and_then(serde_json::Value::as_str) != Some(VALIDATOR_LOOP_ACK_SCHEMA)
+        if error.get("schema").and_then(serde_json::Value::as_str)
+            != Some(VALIDATOR_LOOP_ACK_SCHEMA)
         {
             return Err(format!(
                 "validator loop peer `{target}` refused: {}",
@@ -287,7 +290,10 @@ fn send_validator_loop_message(
     let ack: ValidatorLoopAck = serde_json::from_str(&line)
         .map_err(|error| format!("validator loop ack parse failed: {error}"))?;
     if ack.from != target || ack.to != local_node_id {
-        return Err(format!("validator loop ack from `{}` is misaddressed", ack.from));
+        return Err(format!(
+            "validator loop ack from `{}` is misaddressed",
+            ack.from
+        ));
     }
     Ok(ack)
 }
@@ -303,8 +309,12 @@ pub(crate) fn handle_validator_loop_line(
 ) -> Result<(), String> {
     let envelope: ValidatorLoopEnvelope = serde_json::from_str(line)
         .map_err(|error| format!("validator loop envelope parse failed: {error}"))?;
-    let topic = topic_for_schema(&envelope.schema)
-        .ok_or_else(|| format!("validator loop schema `{}` is not supported", envelope.schema))?;
+    let topic = topic_for_schema(&envelope.schema).ok_or_else(|| {
+        format!(
+            "validator loop schema `{}` is not supported",
+            envelope.schema
+        )
+    })?;
     if envelope.topology_id != topology.topology_id {
         return Err("validator loop envelope topology id mismatch".to_string());
     }
@@ -401,14 +411,24 @@ pub(crate) fn handle_validator_loop_line(
 fn mempool_tx_ids(mempool: &postfiat_types::MempoolState) -> Vec<String> {
     let mut ids = Vec::with_capacity(mempool.len());
     ids.extend(mempool.pending.iter().map(|entry| entry.tx_id.clone()));
-    ids.extend(mempool.pending_payment_v2.iter().map(|entry| entry.tx_id.clone()));
+    ids.extend(
+        mempool
+            .pending_payment_v2
+            .iter()
+            .map(|entry| entry.tx_id.clone()),
+    );
     ids.extend(
         mempool
             .pending_asset_transactions
             .iter()
             .map(|entry| entry.tx_id.clone()),
     );
-    ids.extend(mempool.pending_atomic_swaps.iter().map(|entry| entry.tx_id.clone()));
+    ids.extend(
+        mempool
+            .pending_atomic_swaps
+            .iter()
+            .map(|entry| entry.tx_id.clone()),
+    );
     ids.extend(
         mempool
             .pending_fastlane_primary
@@ -524,13 +544,46 @@ fn prune_committed_mempool_entries(data_dir: &Path) -> io::Result<usize> {
                 }
             }
             // Legacy JSON storage has no receipt index: one full read.
-            None => return reconcile_terminal_mempool_entries(data_dir),
+            None => {
+                committed = store
+                    .read_receipts()?
+                    .into_iter()
+                    .map(|receipt| receipt.tx_id)
+                    .filter(|tx_id| !tx_id.is_empty())
+                    .collect();
+                break;
+            }
         }
     }
     if committed.is_empty() {
         return Ok(0);
     }
     store.retain_mempool_tx_ids(|tx_id| !committed.contains(tx_id))
+}
+
+/// Attempts and the pause between them when admission meets a committed
+/// entry it cannot prune yet: a validator can see a block's ledger before its
+/// receipts, and for that moment the entry looks stale but is not known final.
+const STALE_ADMISSION_ATTEMPTS: usize = 20;
+const STALE_ADMISSION_PAUSE_MS: u64 = 100;
+
+/// Runs `admit`; on a "stale pending" refusal prunes committed entries and
+/// tries again, for at most `STALE_ADMISSION_ATTEMPTS` attempts.
+fn admit_with_stale_retry(data_dir: &Path, admit: impl Fn() -> io::Result<()>) -> io::Result<()> {
+    let mut attempt = 1;
+    loop {
+        match admit() {
+            Err(error)
+                if error.to_string().contains("stale pending")
+                    && attempt < STALE_ADMISSION_ATTEMPTS =>
+            {
+                attempt += 1;
+                prune_committed_mempool_entries(data_dir)?;
+                thread::sleep(Duration::from_millis(STALE_ADMISSION_PAUSE_MS));
+            }
+            other => return other,
+        }
+    }
 }
 
 fn admit_one<T: serde::Serialize>(
@@ -540,14 +593,7 @@ fn admit_one<T: serde::Serialize>(
 ) -> io::Result<()> {
     let json = serde_json::to_string(value)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    let first = admit(json.clone());
-    match &first {
-        Err(error) if error.to_string().contains("stale pending") => {
-            prune_committed_mempool_entries(data_dir)?;
-            admit(json)
-        }
-        _ => first,
-    }
+    admit_with_stale_retry(data_dir, || admit(json.clone()))
 }
 
 /// Admits each entry in order. Refusals are counted, not fatal: the sender
@@ -625,8 +671,8 @@ fn admit_shared_entries(
         record(&entry.tx_id, result, ack);
     }
     for entry in &entries.pending_fastlane_primary {
-        let result = admit_fastlane_primary_to_mempool(data_dir, entry.transaction.clone())
-            .map(|_| ());
+        let result =
+            admit_fastlane_primary_to_mempool(data_dir, entry.transaction.clone()).map(|_| ());
         record(&entry.tx_id, result, ack);
     }
     for entry in &entries.pending_escrow_transactions {
@@ -680,7 +726,10 @@ fn readmit_batch(data_dir: &Path, batch_file: &Path) {
         .transactions
         .into_iter()
         .map(|transfer| {
-            postfiat_types::MempoolEntry::new(postfiat_execution::transfer_tx_id(&transfer), transfer)
+            postfiat_types::MempoolEntry::new(
+                postfiat_execution::transfer_tx_id(&transfer),
+                transfer,
+            )
         })
         .collect();
     entries.pending_payment_v2 = batch
@@ -950,6 +999,9 @@ struct LoopState {
     proposed: BTreeSet<(u64, u64)>,
     timeout_sent_at: BTreeMap<(u64, u64), Instant>,
     leader_reshared: BTreeSet<(u64, u64)>,
+    /// Rounds whose timer was restarted once because this validator had
+    /// already prepare-voted on the proposal of that round.
+    timer_extended: BTreeSet<(u64, u64)>,
     verified_votes: BTreeMap<(u64, u64), BTreeMap<String, BlockTimeoutVoteFile>>,
     failed_aggregations: BTreeSet<(u64, u64, usize)>,
     shared_tx_ids: BTreeSet<String>,
@@ -1021,7 +1073,8 @@ pub(crate) fn run_validator_loop(
         .open(loop_dir.join(VALIDATOR_LOOP_EVENTS_FILE))
         .ok();
     let events = Arc::new(Mutex::new(events_file));
-    let peers = active_transport_targets(&config.data_dir, &topology, &local_status, "validator loop")?;
+    let peers =
+        active_transport_targets(&config.data_dir, &topology, &local_status, "validator loop")?;
     let inbox = register_inbox(&config.data_dir)?;
     let workers = PeerWorkers::start(
         &config.data_dir,
@@ -1064,6 +1117,7 @@ pub(crate) fn run_validator_loop(
         proposed: BTreeSet::new(),
         timeout_sent_at: BTreeMap::new(),
         leader_reshared: BTreeSet::new(),
+        timer_extended: BTreeSet::new(),
         verified_votes: BTreeMap::new(),
         failed_aggregations: BTreeSet::new(),
         shared_tx_ids: BTreeSet::new(),
@@ -1114,7 +1168,11 @@ pub(crate) fn run_validator_loop(
     result.map(|()| report)
 }
 
-fn enter_height(runtime: &mut LoopRuntime<'_>, state: &mut LoopState, height: u64) -> Result<(), String> {
+fn enter_height(
+    runtime: &mut LoopRuntime<'_>,
+    state: &mut LoopState,
+    height: u64,
+) -> Result<(), String> {
     let previous = state.height;
     state.height = height;
     state.view = 0;
@@ -1127,6 +1185,7 @@ fn enter_height(runtime: &mut LoopRuntime<'_>, state: &mut LoopState, height: u6
     state.proposed.retain(|(h, _)| *h >= height);
     state.timeout_sent_at.retain(|(h, _), _| *h >= height);
     state.leader_reshared.retain(|(h, _)| *h >= height);
+    state.timer_extended.retain(|(h, _)| *h >= height);
     state.verified_votes.retain(|(h, _), _| *h >= height);
     state.failed_aggregations.retain(|(h, _, _)| *h >= height);
     state.context = Some(height_context(&runtime.config.data_dir, height)?);
@@ -1178,20 +1237,17 @@ fn loop_tick(runtime: &mut LoopRuntime<'_>, state: &mut LoopState) -> Result<(),
         .as_ref()
         .ok_or_else(|| "validator loop height context missing".to_string())?;
     let pending = !mempool.is_empty();
-    let heartbeat_due =
-        state.last_block_at.elapsed() >= Duration::from_millis(runtime.config.heartbeat_interval_ms);
+    let heartbeat_due = state.last_block_at.elapsed()
+        >= Duration::from_millis(runtime.config.heartbeat_interval_ms);
     let block_expected = state.view > 0 || pending || heartbeat_due;
     if !block_expected {
         state.expected_since = None;
         return Ok(());
     }
     let consensus_v2_active = context.consensus_v2_active;
-    let leader = postfiat_ordering_fast::leader_for_view(
-        &context.validator_ids,
-        state.height,
-        state.view,
-    )
-    .map_err(|error| format!("validator loop leader selection failed: {error}"))?;
+    let leader =
+        postfiat_ordering_fast::leader_for_view(&context.validator_ids, state.height, state.view)
+            .map_err(|error| format!("validator loop leader selection failed: {error}"))?;
     let expected_since = *state.expected_since.get_or_insert_with(Instant::now);
     let round = (state.height, state.view);
     if leader == runtime.node_id && !state.proposed.contains(&round) {
@@ -1207,6 +1263,28 @@ fn loop_tick(runtime: &mut LoopRuntime<'_>, state: &mut LoopState) -> Result<(),
     }
     let timeout = Duration::from_millis(runtime.timeout_ms(state.view));
     let waited = expected_since.elapsed();
+    if waited >= timeout
+        && !state.timeout_sent_at.contains_key(&round)
+        && !state.timer_extended.contains(&round)
+        && prepared_in_round(&runtime.config.data_dir, round)
+    {
+        // This validator already voted for this view's proposal, so its
+        // proposer is alive and the round is under way. Give it one more
+        // full timeout before voting to leave the view: a view change while
+        // its commit is still being delivered would re-commit the same block
+        // at the next view under a different header.
+        state.timer_extended.insert(round);
+        state.expected_since = Some(Instant::now());
+        runtime.event(
+            "timer_extended",
+            serde_json::json!({
+                "height": state.height,
+                "view": state.view,
+                "waited_ms": waited.as_millis() as u64,
+            }),
+        );
+        return Ok(());
+    }
     if waited >= timeout {
         let resend_due = state
             .timeout_sent_at
@@ -1225,6 +1303,18 @@ fn loop_tick(runtime: &mut LoopRuntime<'_>, state: &mut LoopState) -> Result<(),
         runtime.workers.share(&leader, &mempool);
     }
     Ok(())
+}
+
+/// Whether this validator's durable safety record shows a prepare vote at
+/// exactly `round` (the proposal of that view reached it).
+fn prepared_in_round(data_dir: &Path, (height, view): (u64, u64)) -> bool {
+    let Ok((domain, _)) = live_consensus_v2_context(data_dir) else {
+        return false;
+    };
+    postfiat_node::read_consensus_v2_safety_state(data_dir, &domain, height)
+        .ok()
+        .and_then(|state| state.highest_prepare_round)
+        .is_some_and(|prepared| prepared.height == height && prepared.view == view)
 }
 
 fn absorb_inbox(runtime: &mut LoopRuntime<'_>, state: &mut LoopState) -> Result<(), String> {
@@ -1284,7 +1374,9 @@ fn absorb_inbox(runtime: &mut LoopRuntime<'_>, state: &mut LoopState) -> Result<
         {
             continue;
         }
-        if state.verified_votes.len() >= MAX_TIMEOUT_VIEWS_HELD && !state.verified_votes.contains_key(&key) {
+        if state.verified_votes.len() >= MAX_TIMEOUT_VIEWS_HELD
+            && !state.verified_votes.contains_key(&key)
+        {
             continue;
         }
         match postfiat_node::verify_block_timeout_vote_file(&runtime.config.data_dir, &vote) {
@@ -1328,7 +1420,10 @@ fn try_form_timeout_certificate(
         .rev()
         .collect::<Vec<_>>();
     for ((height, view), votes) in candidates {
-        if state.failed_aggregations.contains(&(height, view, votes.len())) {
+        if state
+            .failed_aggregations
+            .contains(&(height, view, votes.len()))
+        {
             continue;
         }
         let dir = runtime
@@ -1377,7 +1472,9 @@ fn try_form_timeout_certificate(
                 return Ok(());
             }
             Err(error) => {
-                state.failed_aggregations.insert((height, view, votes.len()));
+                state
+                    .failed_aggregations
+                    .insert((height, view, votes.len()));
                 runtime.event(
                     "certificate_aggregation_failed",
                     serde_json::json!({
@@ -1422,10 +1519,12 @@ fn adopt_certificate(
         }),
     );
     // Tell every peer, so a validator that missed some votes moves too.
-    runtime.workers.broadcast_timeout(&ValidatorLoopTimeoutBody {
-        votes: Vec::new(),
-        certificate: Some(certificate.clone()),
-    });
+    runtime
+        .workers
+        .broadcast_timeout(&ValidatorLoopTimeoutBody {
+            votes: Vec::new(),
+            certificate: Some(certificate.clone()),
+        });
     state.view = next_view;
     state.timeout_certificate = Some((certificate, path));
     state.view_entered = Instant::now();
@@ -1453,7 +1552,10 @@ fn send_timeout_vote(runtime: &mut LoopRuntime<'_>, state: &mut LoopState) -> Re
         block_height: state.height,
         view: state.view,
         high_qc_id: RPC_FINALITY_TIMEOUT_HIGH_QC_COMPAT.to_string(),
-        vote_file: dir.join(format!("own-{}.json", transport_artifact_component(&runtime.node_id))),
+        vote_file: dir.join(format!(
+            "own-{}.json",
+            transport_artifact_component(&runtime.node_id)
+        )),
     }) {
         Ok(vote) => vote,
         Err(error) => {
@@ -1472,7 +1574,11 @@ fn send_timeout_vote(runtime: &mut LoopRuntime<'_>, state: &mut LoopState) -> Re
         runtime.report.timeout_votes_signed += 1;
     }
     runtime.event(
-        if first { "timeout_vote" } else { "timeout_vote_resent" },
+        if first {
+            "timeout_vote"
+        } else {
+            "timeout_vote_resent"
+        },
         serde_json::json!({
             "height": state.height,
             "view": state.view,
@@ -1485,13 +1591,15 @@ fn send_timeout_vote(runtime: &mut LoopRuntime<'_>, state: &mut LoopState) -> Re
         .entry(round)
         .or_default()
         .insert(runtime.node_id.clone(), vote.clone());
-    runtime.workers.broadcast_timeout(&ValidatorLoopTimeoutBody {
-        votes: vec![vote],
-        certificate: state
-            .timeout_certificate
-            .as_ref()
-            .map(|(certificate, _)| certificate.clone()),
-    });
+    runtime
+        .workers
+        .broadcast_timeout(&ValidatorLoopTimeoutBody {
+            votes: vec![vote],
+            certificate: state
+                .timeout_certificate
+                .as_ref()
+                .map(|(certificate, _)| certificate.clone()),
+        });
     Ok(())
 }
 
@@ -1509,34 +1617,50 @@ fn find_reproposal_batch(
             let dir = entry.path();
             let name = entry.file_name().to_string_lossy().to_string();
             if name.starts_with(&format!("h{height}-")) {
-                candidates.push((dir.join("round").join("block-proposal.json"), dir.join("batch.json")));
+                candidates.push((
+                    dir.join("round").join("block-proposal.json"),
+                    dir.join("batch.json"),
+                ));
             }
         }
     }
     if let Ok(entries) = std::fs::read_dir(runtime.config.vote_dir.join("requests")) {
         let mut proposals = entries
             .flatten()
-            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".proposal.json"))
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".proposal.json")
+            })
             .filter_map(|entry| {
                 let modified = entry.metadata().and_then(|meta| meta.modified()).ok()?;
                 Some((modified, entry.path()))
             })
             .collect::<Vec<_>>();
         proposals.sort_by(|left, right| right.0.cmp(&left.0));
-        for (_, proposal) in proposals.into_iter().take(MAX_REPROPOSAL_REQUEST_FILES_SCANNED) {
+        for (_, proposal) in proposals
+            .into_iter()
+            .take(MAX_REPROPOSAL_REQUEST_FILES_SCANNED)
+        {
             let name = proposal.file_name()?.to_string_lossy().to_string();
             let stem = name.strip_suffix(".proposal.json")?.to_string();
-            candidates.push((proposal.clone(), proposal.with_file_name(format!("{stem}.batch.json"))));
+            candidates.push((
+                proposal.clone(),
+                proposal.with_file_name(format!("{stem}.batch.json")),
+            ));
         }
     }
-    candidates.into_iter().find_map(|(proposal_file, batch_file)| {
-        let proposal: BlockProposalFile =
-            serde_json::from_slice(&std::fs::read(&proposal_file).ok()?).ok()?;
-        (proposal.block_height == height
-            && proposal.payload_hash == payload_hash
-            && batch_file.is_file())
-        .then_some((batch_file, proposal.batch_kind))
-    })
+    candidates
+        .into_iter()
+        .find_map(|(proposal_file, batch_file)| {
+            let proposal: BlockProposalFile =
+                serde_json::from_slice(&std::fs::read(&proposal_file).ok()?).ok()?;
+            (proposal.block_height == height
+                && proposal.payload_hash == payload_hash
+                && batch_file.is_file())
+            .then_some((batch_file, proposal.batch_kind))
+        })
 }
 
 /// Writes the empty heartbeat batch for `height`. Returns false when the
@@ -1590,7 +1714,9 @@ fn propose(
         .and_then(|(certificate, _)| certificate.consensus_v2_certificate.as_ref())
         .and_then(|certificate| certificate.high_qc.as_ref())
         .map(|qc| qc.block.payload_hash.clone());
-    let (batch_kind, transaction_count, kind, reproposal) = if let Some(payload_hash) = required_payload {
+    let (batch_kind, transaction_count, kind, reproposal) = if let Some(payload_hash) =
+        required_payload
+    {
         // The certificate's prepare QC fixes the block of this view.
         match find_reproposal_batch(runtime, height, &payload_hash) {
             Some((source, batch_kind)) => {
@@ -1671,6 +1797,17 @@ fn propose(
     });
     let round_ms = started.elapsed().as_millis() as u64;
     let finalized = read_tip_height(&runtime.config.data_dir)? >= height;
+    let timings = result.as_ref().ok().map(|report| {
+        serde_json::json!({
+            "outbox_resume_ms": report.timings.outbox_resume_ms,
+            "proposal_ms": report.timings.proposal_ms,
+            "vote_requests_ms": report.timings.vote_requests_ms,
+            "certificate_ms": report.timings.certificate_ms,
+            "consensus_v2_precommit_votes_ms": report.timings.consensus_v2_precommit_votes_ms,
+            "local_apply_ms": report.timings.local_apply_ms,
+            "certified_sends_ms": report.timings.certified_sends_ms,
+        })
+    });
     match result {
         Ok(_) if finalized => {
             runtime.report.blocks_proposed += 1;
@@ -1685,6 +1822,7 @@ fn propose(
                     "kind": kind,
                     "transactions": transaction_count,
                     "round_ms": round_ms,
+                    "round_timings_ms": timings,
                 }),
             );
         }
@@ -1724,10 +1862,7 @@ struct LoopSubmit {
 }
 
 fn parse_loop_submit(request: &RpcRequest) -> Option<Result<LoopSubmit, (String, String)>> {
-    fn param<'a>(
-        request: &'a RpcRequest,
-        key: &str,
-    ) -> Result<&'a str, (String, String)> {
+    fn param<'a>(request: &'a RpcRequest, key: &str) -> Result<&'a str, (String, String)> {
         request
             .params
             .get(key)
@@ -1854,7 +1989,9 @@ pub(crate) fn rpc_submit_via_validator_loop(
     }
     let submit = match parse_loop_submit(request)? {
         Ok(submit) => submit,
-        Err((code, message)) => return Some(rpc_serve_error_response(&request.id, &code, &message)),
+        Err((code, message)) => {
+            return Some(rpc_serve_error_response(&request.id, &code, &message))
+        }
     };
     let total_start = Instant::now();
     let result = (|| -> Result<RpcResponse, (String, String)> {
@@ -1871,7 +2008,7 @@ pub(crate) fn rpc_submit_via_validator_loop(
                     )
                 })?;
                 let _ = prune_committed_mempool_entries(&context.data_dir);
-                (submit.admit)(&context.data_dir)
+                admit_with_stale_retry(&context.data_dir, || (submit.admit)(&context.data_dir))
             };
             mempool_submit_ms = monotonic_elapsed_ms(admit_start);
             match admitted {
@@ -2002,7 +2139,11 @@ pub(crate) fn run_transport_validator_node_cli(flags: &[String]) -> Result<(), S
         topology_file: topology_file.clone(),
         key_file: key_file.clone(),
         vote_dir: vote_dir.clone(),
-        heartbeat_interval_ms: parse_u64_flag(flags, "--heartbeat-ms", DEFAULT_HEARTBEAT_INTERVAL_MS)?,
+        heartbeat_interval_ms: parse_u64_flag(
+            flags,
+            "--heartbeat-ms",
+            DEFAULT_HEARTBEAT_INTERVAL_MS,
+        )?,
         view_timeout_ms: parse_u64_flag(flags, "--view-timeout-ms", DEFAULT_VIEW_TIMEOUT_MS)?,
         max_view_timeout_ms: parse_u64_flag(
             flags,
@@ -2015,7 +2156,11 @@ pub(crate) fn run_transport_validator_node_cli(flags: &[String]) -> Result<(), S
             "--max-block-transactions",
             postfiat_mempool_dag::MAX_BATCH_TRANSACTIONS as u64,
         )? as usize,
-        round_timeout_ms: parse_u64_flag(flags, "--round-timeout-ms", DEFAULT_LOOP_ROUND_TIMEOUT_MS)?,
+        round_timeout_ms: parse_u64_flag(
+            flags,
+            "--round-timeout-ms",
+            DEFAULT_LOOP_ROUND_TIMEOUT_MS,
+        )?,
         send_retries: parse_u64_flag(flags, "--send-retries", 2)? as usize,
         retry_backoff_ms: parse_u64_flag(flags, "--retry-backoff-ms", 50)?,
         quorum_early_full_propagation: !flag_present(flags, "--no-quorum-early-full-propagation"),
