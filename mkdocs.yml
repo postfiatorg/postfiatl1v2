@@ -229,6 +229,7 @@ nav:
       - Redaction Policy: security/redaction-policy.md
       - SEC-20260930-01 Closure: security/SEC-20260930-01-closure.md
       - Public History Publication: security/public-history-publication.md
+      - Two-Key Validator Receipt Research Specification (first draft): security/two-key-validator-receipt-research-spec.md
   - Governance:
       - Cobalt:
           - Cobalt: governance/cobalt.md
