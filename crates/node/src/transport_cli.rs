@@ -4079,6 +4079,7 @@ mod certified_send_durability_tests {
                     p2p_address: "127.0.0.1:26651".to_string(),
                 },
             ],
+            link_encryption: Default::default(),
         }
     }
 

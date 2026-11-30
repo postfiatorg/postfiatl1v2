@@ -3247,9 +3247,12 @@ dependencies = [
 name = "postfiat-network"
 version = "0.1.0"
 dependencies = [
+ "fips203",
  "postfiat-crypto-provider",
+ "ring",
  "serde",
  "serde_json",
+ "zeroize",
 ]
 
 [[package]]

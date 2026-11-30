@@ -11,6 +11,13 @@ publish = false
 path = "src/lib.rs"
 
 [dependencies]
+# ML-KEM-768 (FIPS 203) for the validator link. Same author and pinning policy
+# as the vendored fips204; this exact version is already in Cargo.lock.
+fips203 = { version = "=0.4.3", default-features = false, features = ["ml-kem-768", "default-rng"] }
 postfiat-crypto-provider = { path = "../crypto_provider" }
+# X25519, ChaCha20-Poly1305, HKDF/HMAC-SHA-256 for the validator link; the
+# node already links this exact version through rustls.
+ring = "=0.17.14"
 serde = { workspace = true }
 serde_json = { workspace = true }
+zeroize = { workspace = true }

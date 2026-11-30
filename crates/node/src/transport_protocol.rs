@@ -2224,6 +2224,7 @@ mod transport_cli_tests {
                     p2p_address: "/ip4/203.0.113.12/tcp/26652".to_string(),
                 },
             ],
+            link_encryption: Default::default(),
         }
     }
 
