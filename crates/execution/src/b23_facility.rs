@@ -63,6 +63,12 @@ fn b23_facility_credit_minted_inventory(
 ) -> Result<(), (&'static str, String)> {
     if let Some(index) = b23_facility_unique_route_index(ledger, &operation.asset_id)? {
         let route = &mut ledger.pftl_uniswap_routes[index];
+        if route.paused {
+            return Err((
+                "pftl_uniswap_route_paused",
+                "PFTL-Uniswap route is paused".to_string(),
+            ));
+        }
         route.authorized_valid_supply_atoms = route
             .authorized_valid_supply_atoms
             .checked_add(operation.amount)

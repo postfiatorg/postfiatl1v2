@@ -1159,6 +1159,100 @@ fn b23_mint_preserves_legacy_and_no_route_accounting() {
     }
 }
 
+#[test]
+fn b23_paused_route_rejects_nav_mint_at_nav() {
+    // Reproduces Lean counterexample NavcoinVault.paused_b23_credit_mints_supply_counterexample:
+    // minting new supply via NavMintAtNav into a paused B23 facility route MUST be refused.
+    let issuer_key = ml_dsa_65_keygen_from_seed(&[0x69; 32]);
+    let issuer = address_from_public_key(&issuer_key.public_key);
+    let (genesis, mut ledger, _, mut redeem) = facility_fixture_for_issuer(false, &issuer);
+    let owner = redeem.owner.clone();
+    enable_facility(&mut ledger, &mut redeem, &owner);
+    ledger.pftl_uniswap_routes[0].live_value_enabled = true;
+    ledger.pftl_uniswap_routes[0].paused = true;
+    let nav = ledger.pftl_uniswap_routes[0].native_nav_asset_id.clone();
+    ledger.nav_assets[0].circulating_supply = 3_000_000;
+    let before = ledger.clone();
+    let op = NavMintAtNavOperation {
+        issuer,
+        to: owner,
+        asset_id: nav,
+        amount: 1_000_000,
+        epoch: redeem.pricing_nav_epoch,
+        reserve_packet_hash: redeem.pricing_reserve_packet_hash,
+        settlement_asset_id: String::new(),
+        settlement_bucket_id: String::new(),
+        settlement_allocation_id: String::new(),
+        settlement_amount_atoms: 0,
+    };
+    let receipt = submit_asset(
+        &genesis,
+        &mut ledger,
+        &issuer_key,
+        NAV_MINT_AT_NAV_TRANSACTION_KIND,
+        AssetTransactionOperation::NavMintAtNav(op),
+    );
+    assert!(!receipt.accepted, "paused route must reject B23 mint");
+    assert_eq!(receipt.code, "pftl_uniswap_route_paused");
+    assert_eq!(
+        ledger.pftl_uniswap_routes[0].authorized_valid_supply_atoms,
+        before.pftl_uniswap_routes[0].authorized_valid_supply_atoms
+    );
+}
+
+#[test]
+fn split_redemption_uses_floor_base_value_and_cannot_extract_rounding_profit() {
+    // Reproduces Lean counterexamples NavcoinVault.primary_split_redemption_par_extracts_profit
+    // and primary_split_redemption_drains_principal_reserve_even_with_spread:
+    // at nav_per_unit = 1_000_001 with precision = 6, subscribing 100 atoms charges ceil = 101,
+    // while 100 separate 1-atom redemptions MUST each pay floor(1.000001) = 1 (total 100 <= 101),
+    // never ceil = 2 (total 200).
+    let subscribe_cost =
+        required_vault_bridge_settlement_atoms(100, 6, 1_000_001, "USD_E6", "USD_E6", 6)
+            .expect("subscribe ceil cost");
+    assert_eq!(subscribe_cost, 101);
+    let single_unit_redeem_base =
+        redeem_vault_bridge_settlement_atoms(1, 6, 1_000_001, "USD_E6", "USD_E6", 6)
+            .expect("redeem floor base value");
+    assert_eq!(single_unit_redeem_base, 1);
+    assert!(
+        single_unit_redeem_base * 100 <= subscribe_cost,
+        "100x 1-atom redemptions must never exceed 100-atom subscription cost"
+    );
+
+    // End-to-end execution check on primary redeem: 1-atom redemption at nav_per_unit = 1_000_001
+    // debits 1 atom from settlement_reserve_atoms, never 2.
+    let (genesis, mut ledger, key, mut redeem, _) = thousand_b23_fixture(false);
+    ledger.nav_assets[0].nav_per_unit = 1_000_001;
+    {
+        let policy = &mut ledger.pftl_uniswap_routes[0]
+            .v2
+            .as_mut()
+            .unwrap()
+            .primary_market_policy;
+        policy.min_order_atoms = 1;
+        policy.redeem_multiplier_bps = 10_000;
+        policy.policy_hash = policy.computed_hash();
+        redeem.policy_hash = policy.policy_hash.clone();
+    }
+    let reserve_before = ledger.pftl_uniswap_routes[0].settlement_reserve_atoms;
+    redeem.nav_amount_atoms = 1;
+    redeem.min_settlement_value_atoms = 1;
+    let receipt = submit_asset(
+        &genesis,
+        &mut ledger,
+        &key,
+        PFTL_UNISWAP_PRIMARY_REDEEM_TRANSACTION_KIND,
+        AssetTransactionOperation::PftlUniswapPrimaryRedeem(redeem),
+    );
+    assert!(receipt.accepted, "1-atom redeem: {receipt:?}");
+    let reserve_debited = reserve_before - ledger.pftl_uniswap_routes[0].settlement_reserve_atoms;
+    assert_eq!(
+        reserve_debited, 1,
+        "1-atom redemption must debit floor base_value (1), never ceil (2)"
+    );
+}
+
 include!("b23_facility_revision3_tests.rs");
 
 #[path = "b23_facility_atomic_tests.rs"]

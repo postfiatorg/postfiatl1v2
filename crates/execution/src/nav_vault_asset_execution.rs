@@ -251,6 +251,63 @@ pub fn required_vault_bridge_settlement_atoms(
     })
 }
 
+/// Floor-rounded base settlement value for primary-market redemptions so
+/// splitting a redemption into 1-atom orders can never extract positive
+/// rounding profit or drain `settlement_reserve_atoms` into spread accounts.
+pub fn redeem_vault_bridge_settlement_atoms(
+    amount_atoms: u64,
+    nav_asset_precision: u8,
+    nav_per_unit: u64,
+    nav_valuation_unit: &str,
+    settlement_valuation_unit: &str,
+    settlement_asset_precision: u8,
+) -> Result<u64, (&'static str, String)> {
+    let nav_asset_scale = 10_u128
+        .checked_pow(nav_asset_precision.into())
+        .ok_or_else(|| {
+            (
+                "nav_settlement_overflow",
+                "nav asset precision scale would overflow".to_string(),
+            )
+        })?;
+    let raw = u128::from(amount_atoms)
+        .checked_mul(u128::from(nav_per_unit))
+        .ok_or_else(|| {
+            (
+                "nav_settlement_overflow",
+                "nav redeem amount times nav_per_unit would overflow".to_string(),
+            )
+        })?;
+    let (numerator, denominator) = match (
+        valuation_unit_scale(nav_valuation_unit, settlement_asset_precision),
+        valuation_unit_scale(settlement_valuation_unit, settlement_asset_precision),
+    ) {
+        (Some(nav_scale), Some(settlement_scale)) if nav_scale != settlement_scale => {
+            let numerator = raw.checked_mul(settlement_scale).ok_or_else(|| {
+                (
+                    "nav_settlement_overflow",
+                    "nav settlement valuation-scale conversion would overflow".to_string(),
+                )
+            })?;
+            let denominator = nav_scale.checked_mul(nav_asset_scale).ok_or_else(|| {
+                (
+                    "nav_settlement_overflow",
+                    "nav settlement denominator scale would overflow".to_string(),
+                )
+            })?;
+            (numerator, denominator)
+        }
+        _ => (raw, nav_asset_scale),
+    };
+    let payout = numerator / denominator;
+    u64::try_from(payout).map_err(|_| {
+        (
+            "nav_settlement_overflow",
+            "nav settlement amount exceeds u64".to_string(),
+        )
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NavSubscriptionReserveOverlay {
     pub value_nav_units: u64,
@@ -4785,6 +4842,46 @@ fn pftl_uniswap_v2_base_value(
     )
 }
 
+fn pftl_uniswap_v2_redeem_base_value(
+    ledger: &LedgerState,
+    route: &PftlUniswapConsensusRouteState,
+    nav_asset: &NavTrackedAsset,
+    nav_amount_atoms: u64,
+) -> Result<u64, (&'static str, String)> {
+    let native_definition = ledger
+        .asset_definition(&route.native_nav_asset_id)
+        .ok_or_else(|| {
+            (
+                "missing_native_nav_asset",
+                "PFTL-Uniswap native asset definition is missing".to_string(),
+            )
+        })?;
+    let settlement_definition = ledger
+        .asset_definition(&route.settlement_asset_id)
+        .ok_or_else(|| {
+            (
+                "missing_settlement_asset",
+                "PFTL-Uniswap settlement asset definition is missing".to_string(),
+            )
+        })?;
+    let settlement_nav_asset = ledger
+        .nav_asset(&route.settlement_asset_id)
+        .ok_or_else(|| {
+            (
+                "missing_pftl_uniswap_settlement_nav_asset",
+                "PFTL-Uniswap settlement asset must be NAV-registered".to_string(),
+            )
+        })?;
+    redeem_vault_bridge_settlement_atoms(
+        nav_amount_atoms,
+        native_definition.precision,
+        nav_asset.nav_per_unit,
+        &nav_asset.valuation_unit,
+        &settlement_nav_asset.valuation_unit,
+        settlement_definition.precision,
+    )
+}
+
 fn apply_pftl_uniswap_order_reserve(
     ledger: &mut LedgerState,
     operation: &PftlUniswapOrderReserveOperation,
@@ -5544,8 +5641,12 @@ pub fn apply_asset_orchard_private_primary_redeem_route_transition(
         ));
     }
     ensure_pftl_uniswap_policy_pricing_fresh(&nav_asset, policy.max_nav_age_blocks, block_height)?;
-    let base_value =
-        pftl_uniswap_v2_base_value(ledger, &route, &nav_asset, operation.mint_amount_atoms)?;
+    let base_value = pftl_uniswap_v2_redeem_base_value(
+        ledger,
+        &route,
+        &nav_asset,
+        operation.mint_amount_atoms,
+    )?;
     let settlement_output = checked_mul_div_floor(
         base_value,
         policy.redeem_multiplier_bps,
@@ -5757,7 +5858,7 @@ fn apply_pftl_uniswap_primary_redeem(
     }
     ensure_pftl_uniswap_policy_pricing_fresh(&nav_asset, policy.max_nav_age_blocks, block_height)?;
     let base_value =
-        pftl_uniswap_v2_base_value(ledger, &route, &nav_asset, operation.nav_amount_atoms)?;
+        pftl_uniswap_v2_redeem_base_value(ledger, &route, &nav_asset, operation.nav_amount_atoms)?;
     let settlement_output = checked_mul_div_floor(
         base_value,
         policy.redeem_multiplier_bps,

@@ -467,8 +467,10 @@ pub fn compute_backing_capacity_with_unit_scale(
     if nav_floor_usd_e8 == 0 || unit_scale == 0 {
         return Err(MarketPolicyError::DivisionByZero);
     }
+    // Use ceil so backing_required_usd_e8 never understates the exact backing
+    // required by post_mint_backing_invariant_holds (net_assets * unit_scale >= supply * nav_floor).
     let backing_required_usd_e8 =
-        mul_div_floor(valid_global_supply_atoms, nav_floor_usd_e8, unit_scale)?;
+        mul_div_ceil(valid_global_supply_atoms, nav_floor_usd_e8, unit_scale)?;
     let verified_capacity_remaining_usd_e8 =
         verified_net_assets_usd_e8.saturating_sub(backing_required_usd_e8);
     let verified_capacity_remaining_atoms = mul_div_floor(
@@ -1498,5 +1500,56 @@ mod tests {
 
     fn fixed20(byte: u8) -> [u8; 20] {
         [byte; 20]
+    }
+
+    #[test]
+    fn compute_backing_capacity_never_violates_post_mint_invariant() {
+        // Reproduces Lean counterexample NavcoinVault.computeBackingCapacity_floor_violates_invariant_default_scale:
+        // at DEFAULT_UNIT_SCALE = 10^18 and $1.00 NAV floor (10^8), with A = 10^8 and S = 10^18 - 1,
+        // floor rounding of backing_required previously overstated remaining capacity as 10^10 atoms
+        // even though minting 2 atoms violates post_mint_backing_invariant_holds.
+        let net_assets_usd_e8 = 100_000_000_u128;
+        let supply_atoms = DEFAULT_UNIT_SCALE - 1;
+        let nav_floor_usd_e8 = 100_000_000_u128;
+        assert!(post_mint_backing_invariant_holds(
+            net_assets_usd_e8,
+            supply_atoms,
+            nav_floor_usd_e8,
+        )
+        .unwrap());
+        let capacity =
+            compute_backing_capacity(net_assets_usd_e8, supply_atoms, nav_floor_usd_e8).unwrap();
+        assert_eq!(capacity.backing_required_usd_e8, 100_000_000);
+        assert_eq!(capacity.verified_capacity_remaining_usd_e8, 0);
+        assert_eq!(capacity.verified_capacity_remaining_atoms, 0);
+        assert!(post_mint_backing_invariant_holds(
+            net_assets_usd_e8,
+            supply_atoms + capacity.verified_capacity_remaining_atoms,
+            nav_floor_usd_e8,
+        )
+        .unwrap());
+
+        // Sweep non-divisible edge cases across unit scales to verify soundness.
+        for (a, s, f, u) in [
+            (
+                100_000_001_u128,
+                DEFAULT_UNIT_SCALE - 1,
+                100_000_000_u128,
+                DEFAULT_UNIT_SCALE,
+            ),
+            (1_000_000, 999_999, 1_000_001, 1_000_000),
+            (500, 333, 3, 2),
+        ] {
+            if post_mint_backing_invariant_holds_with_unit_scale(a, s, f, u).unwrap() {
+                let cap = compute_backing_capacity_with_unit_scale(a, s, f, u).unwrap();
+                assert!(post_mint_backing_invariant_holds_with_unit_scale(
+                    a,
+                    s + cap.verified_capacity_remaining_atoms,
+                    f,
+                    u,
+                )
+                .unwrap());
+            }
+        }
     }
 }
