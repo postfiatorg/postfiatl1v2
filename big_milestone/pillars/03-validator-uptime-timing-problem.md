@@ -1,6 +1,59 @@
-# Validator uptime: a slightly slow validator looks offline
+# Validator timing: two problems
 
-> **Status:** open decision for the founder. Written 30 November 2026 from Domagoj's [30 November handoff](https://github.com/postfiatorg/postfiatl1v2/blob/main/docs/handoffs/2026-11-30___dravlic__outside_follower_path_read_servers_and_import_fix.md) (Job 3, three uptime observers) and the code on `main` at `cade001b2`.
+> **Status:** two open items for the founder. **Problem A (the chain stops when one validator is down) needs urgent review.** Problem B (a slightly slow validator looks offline) is an open decision. Written 30 November 2026 from Domagoj's [30 November handoff](https://github.com/postfiatorg/postfiatl1v2/blob/main/docs/handoffs/2026-11-30___dravlic__outside_follower_path_read_servers_and_import_fix.md), issue [#357](https://github.com/postfiatorg/postfiatl1v2/issues/357) and the code on `main` at `cade001b2`.
+
+# Problem A. One validator down stops the chain — urgent
+
+## In one paragraph
+
+The chain is built to keep going with one of six validators down: five votes make a block. In practice it stops. Domagoj switched off one validator, the one whose turn was next, and the chain made at most one more block in ten minutes. It started again within a second of the validator coming back. This is true on `main` and on the six live validators today. Starting the new chain with our own six does not avoid it.
+
+## What Domagoj measured ([#357](https://github.com/postfiatorg/postfiatl1v2/issues/357))
+
+- 10 runs, at 6, 10 and 12 validators. In all 10 the chain stalled for the full ten minutes.
+- In 8 runs one transfer got through first, in under two seconds. In the other 2, none did.
+- On return, the next block came 0.46 to 0.81 seconds after the validator was ready.
+- Nothing alarms. Only the stuck proposer's own log shows errors. The other validators and the proxy log nothing about a stall.
+
+## Why it stops: three separate causes
+
+| # | Cause | Where |
+| --- | --- | --- |
+| 1 | **A proposer will not start a block while it still owes an earlier block to any peer.** A dead peer can never receive it, so the debt never clears. Each attempt is refused with "certified delivery outbox still has 1 pending job(s); refusing a new proposal". | [`transport_runtime.rs:3661`](https://github.com/postfiatorg/postfiatl1v2/blob/cade001b2/crates/node/src/transport_runtime.rs#L3661) |
+| 2 | **The wallet proxy gives up instead of skipping the dead proposer.** When the proposer whose turn it is is not among the healthy majority, it returns an error and never asks the next one. | [`rpc-routing.js:804`](https://github.com/postfiatorg/postfiatl1v2/blob/cade001b2/wallet-proxy/rpc-routing.js#L804) |
+| 3 | **The proxy does not treat cause 1 as a reason to move on.** Its list of errors that allow skipping a proposer does not include the outbox refusal. | [`rpc-routing.js:911`](https://github.com/postfiatorg/postfiatl1v2/blob/cade001b2/wallet-proxy/rpc-routing.js#L911) |
+
+The turn order is `(height + view) mod n` over the validator names ([`ordering_fast/src/lib.rs:355`](https://github.com/postfiatorg/postfiatl1v2/blob/cade001b2/crates/ordering_fast/src/lib.rs#L355)). So the validator that takes over a missed turn is also first in line for the next height. It makes one block, owes it to the dead peer, and is stuck by cause 1.
+
+## What I read beyond his issue
+
+These are my readings of the code, not test results.
+
+- **Cause 1 is the deep one.** Fixing only the proxy would let each remaining validator make one block and then get stuck the same way. With five left, the chain would stop after a handful of blocks.
+- **Skipping a dead proposer is driven from outside.** A validator signs a "skip this turn" vote only when asked ([`block_finality.rs:3339`](https://github.com/postfiatorg/postfiatl1v2/blob/cade001b2/crates/node/src/block_finality.rs#L3339)). I found no timer inside the validator that does it on its own. Today the wallet proxy does the asking. If that holds, the chain's ability to recover depends on a web service we run.
+- **The rule in cause 1 is stricter than the chain's safety needs.** A block is final with five votes. Requiring delivery to all six before the next proposal turns "one may be down" into "none may be down".
+
+## What it touches
+
+- **Every user action:** transfers, swaps, NAVCoin, NFT moves, bridge deposits and withdrawals. All wait until the validator returns.
+- **The transition plan:** the ready list for Stage 2 says "a missed proposer turn no longer stalls the chain". That item is not met.
+- **Outside validators:** today all six are ours, so a stall lasts as long as it takes us to restart a machine. With outside operators, any one of them going offline stops the chain until they come back. Any one operator could also stop it on purpose.
+- **Upgrades:** restarting validators one at a time stalls the chain for each restart.
+
+## What needs review
+
+1. **Should a proposer wait on delivery to a dead peer at all?** The natural rule is: propose once a quorum has the earlier block, and keep retrying the rest in the background. This is a consensus-path change and needs the careful read.
+2. **Should validators skip a dead proposer on their own timer,** not only when the proxy asks?
+3. **The proxy fixes (causes 2 and 3)** are small, but worth little until cause 1 is settled.
+4. **A stall alarm.** Nothing reports a stopped chain today.
+
+Not measured by anyone: validators in different places (his test ran on one machine), and the live proxy's settings if they differ from the defaults.
+
+## The related fault that is fixed
+
+Above ten validators, chain creation failed: names were made in number order and checked in text order, where `validator-10` sorts before `validator-2`. Domagoj fixed it in [#353](https://github.com/postfiatorg/postfiatl1v2/pull/353) (merged). Chains of up to ten, including the live one, are byte-identical before and after.
+
+# Problem B. A slightly slow validator looks offline
 
 ## The problem in one paragraph
 
@@ -44,7 +97,7 @@ Neither one fixes the measurement. The first trusts an unsigned file. The second
 
 This part is my own reading, not a measurement. Quorum at 25 validators is 17. Every block can leave out the eight slowest. The same validators are slowest every time, because distance and hardware do not change. The transition plan seats more than six, so certificate-only scores will fall further.
 
-## What it touches
+## What Problem B touches
 
 - **Access:** Finance Hub and research API keys (lapse, then revoked after 14 days).
 - **Pay:** the monthly Task Node credit, and the validator pay in the transition plan, which promises three observers.
