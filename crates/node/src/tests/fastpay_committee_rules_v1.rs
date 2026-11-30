@@ -1162,7 +1162,7 @@ fn fastpay_rules_v1_voter_path_refuses_quorum_one_install() {
         None,
         None,
     );
-    let error = after.err().expect("the voter refuses");
+    let error = after.expect_err("the voter refuses");
     assert!(
         error.to_string().contains("fastpay_committee_rules_v1"),
         "{error}"
