@@ -28,6 +28,12 @@ lake exe cache get   # fetches prebuilt Mathlib v4.20.0 oleans
 lake build PFSH02
 ```
 
+**Not checked in CI.** `scripts/check-lean-formal-proofs` checks the packages in
+`formal/lean/*/` (for example `formal/lean/bridge-finality/`). It excludes this
+PFSH02 package by name, because it needs a Mathlib download and build, and prints a
+`NOT CHECKED: formal/lean` line on every run. Nothing in CI builds PFSH02 or audits
+its axioms.
+
 ## Honest Scope Boundary
 
 This formalization verifies the algebraic, combinatorial, Hilbert-space operator-norm,

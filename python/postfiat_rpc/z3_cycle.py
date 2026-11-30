@@ -95,6 +95,27 @@ class CycleError(ValueError):
     """Public, fail-closed diagnostic; never includes artifact contents."""
 
 
+
+VAULT_SAFETY_ACTIVATION_FIELD = "navcoin_vault_safety_v1_activation_height"
+
+
+def redeem_base_value(retired: int, nav_usd_1e8: int, quote: dict[str, Any],
+                      record: dict[str, Any]) -> int:
+    """Base value the chain debits for a primary redemption.
+
+    Before the governed ``navcoin_vault_safety_v1`` height it rounds up; from
+    it, down. The quote carries the height from the route's supply status
+    (absent while unset); the execution height is the record's
+    ``execution_height``, or its finalized height when that is not recorded.
+    """
+    activation = quote.get(VAULT_SAFETY_ACTIVATION_FIELD)
+    height = record.get("execution_height", record["finalized"]["height"])
+    numerator = retired * nav_usd_1e8
+    if activation is not None and uint(height, "redemption height") >= uint(
+            activation, "vault safety activation height", positive=True):
+        return numerator // 10**8
+    return (numerator + 10**8 - 1) // 10**8
+
 def require(condition: bool, message: str) -> None:
     if not condition:
         raise CycleError(message)
@@ -562,7 +583,8 @@ def _verify(packet: dict, root: Path) -> dict:
     redeem_bps = uint(redeem["redeem_multiplier_bps"], "redeem multiplier", positive=True)
     require(redeem_bps <= 10000, "redeem multiplier above par")
     same(redeem_nav, nav["nav_per_unit_usd_1e8"], "fresh NAV pricing")
-    same(redeem_base, (retired * redeem_nav + 10**8 - 1) // 10**8, "redeem NAV rounding")
+    same(redeem_base, redeem_base_value(retired, redeem_nav, redeem, records["redemption"]),
+         "redeem NAV rounding")
     same(output, redeem_base * redeem_bps // 10000, "redemption spread rounding")
     require(retired <= mint and redeem_base <= min(base, n["source_principal"]),
             "insufficient same-cycle/source capacity")

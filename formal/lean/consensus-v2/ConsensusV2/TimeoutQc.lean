@@ -24,9 +24,6 @@ Every theorem here is general: it holds for every list of timeout votes.
 
 namespace ConsensusV2
 
-/-- `omega` after unfolding the `Height` and `View` abbreviations. -/
-macro "nat_omega" : tactic => `(tactic| ((try simp only [Height, View] at *) <;> omega))
-
 /-! ## Rank order as natural-number facts -/
 
 theorem phase_eq_iff_toNat {a b : Phase} : a = b ↔ a.toNat = b.toNat := by
@@ -43,8 +40,8 @@ theorem qcRankLt_iff {a b : QcRef} : qcRankLt a b ↔
   unfold Round.lt Phase.lt
   rw [round_eq_iff]
   constructor
-  · intro h; nat_omega
-  · intro h; nat_omega
+  · intro h; ((try simp only [Height, View] at *) <;> omega)
+  · intro h; ((try simp only [Height, View] at *) <;> omega)
 
 theorem qcRankEq_iff {a b : QcRef} : qcRankEq a b ↔
     a.round.height = b.round.height ∧ a.round.view = b.round.view ∧
@@ -52,8 +49,8 @@ theorem qcRankEq_iff {a b : QcRef} : qcRankEq a b ↔
   unfold qcRankEq
   rw [round_eq_iff, phase_eq_iff_toNat]
   constructor
-  · intro h; nat_omega
-  · intro h; nat_omega
+  · intro h; ((try simp only [Height, View] at *) <;> omega)
+  · intro h; ((try simp only [Height, View] at *) <;> omega)
 
 theorem qcRankLe_iff {a b : QcRef} : qcRankLe a b ↔
     a.round.height < b.round.height ∨
@@ -63,43 +60,43 @@ theorem qcRankLe_iff {a b : QcRef} : qcRankLe a b ↔
   unfold Round.lt Phase.le
   rw [round_eq_iff]
   constructor
-  · intro h; nat_omega
-  · intro h; nat_omega
+  · intro h; ((try simp only [Height, View] at *) <;> omega)
+  · intro h; ((try simp only [Height, View] at *) <;> omega)
 
 theorem qcRankEq_refl (a : QcRef) : qcRankEq a a := ⟨rfl, rfl⟩
 
 theorem qcRankEq_symm {a b : QcRef} (h : qcRankEq a b) : qcRankEq b a := by
-  rw [qcRankEq_iff] at *; nat_omega
+  rw [qcRankEq_iff] at *; ((try simp only [Height, View] at *) <;> omega)
 
 theorem qcRankEq_trans {a b c : QcRef} (h1 : qcRankEq a b) (h2 : qcRankEq b c) :
     qcRankEq a c := by
-  rw [qcRankEq_iff] at *; nat_omega
+  rw [qcRankEq_iff] at *; ((try simp only [Height, View] at *) <;> omega)
 
 theorem qcRankEq_of_le_of_le {a b : QcRef} (h1 : qcRankLe a b) (h2 : qcRankLe b a) :
     qcRankEq a b := by
-  rw [qcRankLe_iff] at h1 h2; rw [qcRankEq_iff]; nat_omega
+  rw [qcRankLe_iff] at h1 h2; rw [qcRankEq_iff]; ((try simp only [Height, View] at *) <;> omega)
 
 theorem qcRankLe_of_le_of_eq {a b c : QcRef} (h1 : qcRankLe a b) (h2 : qcRankEq c b) :
     qcRankLe a c := by
-  rw [qcRankLe_iff] at *; rw [qcRankEq_iff] at h2; nat_omega
+  rw [qcRankLe_iff] at *; rw [qcRankEq_iff] at h2; ((try simp only [Height, View] at *) <;> omega)
 
 theorem qcRankLe_of_eq {a b : QcRef} (h : qcRankEq a b) : qcRankLe a b := by
-  rw [qcRankLe_iff]; rw [qcRankEq_iff] at h; nat_omega
+  rw [qcRankLe_iff]; rw [qcRankEq_iff] at h; ((try simp only [Height, View] at *) <;> omega)
 
 theorem qcRankLe_of_not_lt {a b : QcRef} (h : ¬ qcRankLt a b) : qcRankLe b a := by
-  rw [qcRankLt_iff] at h; rw [qcRankLe_iff]; nat_omega
+  rw [qcRankLt_iff] at h; rw [qcRankLe_iff]; ((try simp only [Height, View] at *) <;> omega)
 
 theorem qcRankLe_of_lt_of_le {a b c : QcRef} (h1 : qcRankLt a b) (h2 : qcRankLe b c) :
     qcRankLe a c := by
-  rw [qcRankLt_iff] at h1; rw [qcRankLe_iff] at *; nat_omega
+  rw [qcRankLt_iff] at h1; rw [qcRankLe_iff] at *; ((try simp only [Height, View] at *) <;> omega)
 
 theorem not_qcRankEq_of_lt_of_le {a b c : QcRef} (h1 : qcRankLt a b) (h2 : qcRankLe b c) :
     ¬ qcRankEq a c := by
-  rw [qcRankLt_iff] at h1; rw [qcRankLe_iff] at h2; rw [qcRankEq_iff]; nat_omega
+  rw [qcRankLt_iff] at h1; rw [qcRankLe_iff] at h2; rw [qcRankEq_iff]; ((try simp only [Height, View] at *) <;> omega)
 
 theorem qcRankEq_of_le_of_le_of_eq {r c m : QcRef} (h1 : qcRankLe r c) (h2 : qcRankLe c m)
     (h3 : qcRankEq r m) : qcRankEq r c := by
-  rw [qcRankLe_iff] at h1 h2; rw [qcRankEq_iff] at *; nat_omega
+  rw [qcRankLe_iff] at h1 h2; rw [qcRankEq_iff] at *; ((try simp only [Height, View] at *) <;> omega)
 
 /-- Two references of equal rank with equal certificate id and block are equal. -/
 theorem qcRef_eq_of_rank_cert_block {a b : QcRef} (hr : qcRankEq a b) (hc : a.certId = b.certId)

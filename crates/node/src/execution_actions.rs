@@ -579,6 +579,9 @@ pub(super) fn asset_execution_compatibility_for_genesis_and_governance(
         .with_fastpay_fee_v1_activation_height(governance.fastpay_fee_v1_activation_height())
         .with_nft_scaling_v1_activation_height(governance.nft_scaling_v1_activation_height())
         .with_asset_gate_v1_activation_height(governance.asset_gate_v1_activation_height())
+        .with_navcoin_vault_safety_v1_activation_height(
+            governance.navcoin_vault_safety_v1_activation_height(),
+        )
 }
 
 pub(super) fn asset_execution_compatibility_with_chain_activation(
@@ -616,6 +619,9 @@ pub(super) fn asset_execution_compatibility_with_chain_activation(
         .with_fastpay_fee_v1_activation_height(governance.fastpay_fee_v1_activation_height())
         .with_nft_scaling_v1_activation_height(governance.nft_scaling_v1_activation_height())
         .with_asset_gate_v1_activation_height(governance.asset_gate_v1_activation_height())
+        .with_navcoin_vault_safety_v1_activation_height(
+            governance.navcoin_vault_safety_v1_activation_height(),
+        )
 }
 
 pub(super) fn ensure_atomic_swap_batch_allowed(
@@ -2640,6 +2646,11 @@ pub(super) fn governance_amendment_lifecycle_rejection(
             "invalid_asset_gate_v1_activation_height",
             "asset-gate-v1",
         ),
+        (
+            postfiat_types::GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT,
+            "invalid_navcoin_vault_safety_v1_activation_height",
+            "navcoin-vault-safety-v1",
+        ),
     ] {
         if amendment.kind == kind && u64::from(amendment.value) <= block_height {
             return Some((
@@ -2850,6 +2861,10 @@ pub(super) fn governance_amendment_current_value(governance: &GovernanceState, k
             .unwrap_or(0),
         postfiat_types::GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT => governance
             .asset_gate_v1_activation_height()
+            .and_then(|height| u32::try_from(height).ok())
+            .unwrap_or(0),
+        postfiat_types::GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT => governance
+            .navcoin_vault_safety_v1_activation_height()
             .and_then(|height| u32::try_from(height).ok())
             .unwrap_or(0),
         kind if postfiat_types::is_pq_rehearsal_kind(kind) => governance
@@ -4274,6 +4289,7 @@ fn execute_shielded_batch_actions(
                     index,
                     action,
                     archive_replay,
+                    asset_execution_compatibility,
                 )
             }
         };
@@ -4769,6 +4785,7 @@ pub(super) fn execute_asset_orchard_private_primary_issue_action(
         payload,
         block_height,
         allow_legacy_non_nav_spread_supply_omission,
+        compatibility,
     ) {
         Ok(receipt) => receipt,
         Err(error) => Receipt::rejected(
@@ -4792,6 +4809,7 @@ pub(super) fn execute_asset_orchard_private_primary_redeem_action(
     index: usize,
     payload: &AssetOrchardPrivatePrimaryRedeemActionPayload,
     archive_replay: bool,
+    compatibility: AssetExecutionCompatibility,
 ) -> Receipt {
     // Redemption uses the same bounded archive supply calculation as issue;
     // current/live execution always keeps the strict spread-inclusive rule.
@@ -4820,6 +4838,7 @@ pub(super) fn execute_asset_orchard_private_primary_redeem_action(
         payload,
         block_height,
         allow_legacy_non_nav_spread_supply_omission,
+        compatibility,
     ) {
         Ok(receipt) => receipt,
         Err(error) => Receipt::rejected(

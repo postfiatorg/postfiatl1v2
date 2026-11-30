@@ -279,3 +279,18 @@ def test_inline_success_cannot_hide_rejected_original(tmp_path):
     record["receipts"]["claim_receipt"]["receipt"] = {"accepted": True}
     save(tmp_path, path, record)
     assert "must reference original" in z3.verify_manifest(build(tmp_path, layout))["error"]
+
+
+def test_redeem_base_value_follows_vault_safety_activation():
+    # Devnet-2 height 430: 1,000,000 atoms at NAV 0.90103113.
+    record = {"finalized": {"height": 430}}
+    assert z3.redeem_base_value(1_000_000, 90_103_113, {}, record) == 901_032
+    assert z3.redeem_base_value(
+        1_000_000, 90_103_113, {z3.VAULT_SAFETY_ACTIVATION_FIELD: 431}, record) == 901_032
+    assert z3.redeem_base_value(
+        1_000_000, 90_103_113, {z3.VAULT_SAFETY_ACTIVATION_FIELD: 430}, record) == 901_031
+    executed_before = {"finalized": {"height": 431}, "execution_height": 429}
+    assert z3.redeem_base_value(
+        1_000_000, 90_103_113, {z3.VAULT_SAFETY_ACTIVATION_FIELD: 430}, executed_before) == 901_032
+    with pytest.raises(z3.CycleError):
+        z3.redeem_base_value(1_000_000, 90_103_113, {z3.VAULT_SAFETY_ACTIVATION_FIELD: 0}, record)

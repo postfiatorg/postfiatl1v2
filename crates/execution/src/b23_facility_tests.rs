@@ -1163,3 +1163,6 @@ include!("b23_facility_revision3_tests.rs");
 
 #[path = "b23_facility_atomic_tests.rs"]
 mod atomic;
+
+#[path = "navcoin_vault_safety_tests.rs"]
+mod navcoin_vault_safety;

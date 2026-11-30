@@ -10,11 +10,9 @@ import ConsensusV2.BugHunt
 /-!
 # Axiom audit (`#print axioms`)
 
-One line per public theorem in the package, in the order of `lean-proofs.json` (the manifest
-`scripts/check-lean-formal-proofs` reads). Allowed axioms: `propext`, `Quot.sound`,
-`Classical.choice`. The package has no proof placeholders, declares no axioms of its own and
-uses no compiled-code decision procedure (the gate searches every `.lean` file for them).
-Keep this list and `lean-proofs.json` in step with the theorem declarations.
+One line per public theorem in the package, for reading the result by hand. The gate is
+`scripts/check-lean-formal-proofs`: it audits every declaration in the package and checks the
+theorem list in `lean-check.toml`. Allowed axioms: `propext`, `Quot.sound`, `Classical.choice`.
 -/
 
 -- Types.lean: Round and rank order basics

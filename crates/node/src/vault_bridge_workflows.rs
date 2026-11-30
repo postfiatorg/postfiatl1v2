@@ -3651,6 +3651,49 @@ fn replay_vault_bridge_reserve_bundle_data(
     Ok((source_root, counted_value_atoms, issued_supply_atoms))
 }
 
+/// Bundle label of the `navcoin_vault_safety_v1` requirement rounding.
+pub(super) const MARKET_OPS_REQUIREMENT_ROUNDING_VAULT_SAFE_V1: &str = "vault_safe_v1";
+
+/// The requirement rounding of an envelope finalized (or to be finalized) at
+/// `block_height`, from the governed activation height.
+pub(super) fn market_ops_requirement_rounding_at(
+    governance: &GovernanceState,
+    block_height: u64,
+) -> postfiat_execution::market_policy::RequirementRounding {
+    postfiat_execution::market_policy::RequirementRounding::for_vault_safety_v1(
+        AssetExecutionCompatibility::strict()
+            .with_navcoin_vault_safety_v1_activation_height(
+                governance.navcoin_vault_safety_v1_activation_height(),
+            )
+            .navcoin_vault_safety_v1_active(block_height),
+    )
+}
+
+pub(super) fn market_ops_requirement_rounding_label(
+    rounding: postfiat_execution::market_policy::RequirementRounding,
+) -> Option<String> {
+    match rounding {
+        postfiat_execution::market_policy::RequirementRounding::Legacy => None,
+        postfiat_execution::market_policy::RequirementRounding::VaultSafeV1 => {
+            Some(MARKET_OPS_REQUIREMENT_ROUNDING_VAULT_SAFE_V1.to_string())
+        }
+    }
+}
+
+fn market_ops_bundle_requirement_rounding(
+    bundle: &MarketOpsReplayBundle,
+) -> Result<postfiat_execution::market_policy::RequirementRounding, String> {
+    match bundle.requirement_rounding.as_deref() {
+        None => Ok(postfiat_execution::market_policy::RequirementRounding::Legacy),
+        Some(MARKET_OPS_REQUIREMENT_ROUNDING_VAULT_SAFE_V1) => {
+            Ok(postfiat_execution::market_policy::RequirementRounding::VaultSafeV1)
+        }
+        Some(other) => Err(format!(
+            "market ops replay bundle requirement_rounding `{other}` is not supported"
+        )),
+    }
+}
+
 pub(super) fn replay_market_ops_bundle_data(
     bundle: &MarketOpsReplayBundle,
 ) -> Result<String, String> {
@@ -3676,6 +3719,7 @@ pub(super) fn replay_market_ops_bundle_data(
         &bundle.reserve_packet,
         &bundle.envelope,
         &bundle.policy_inputs,
+        market_ops_bundle_requirement_rounding(bundle)?,
     )?;
     if expected != bundle.envelope {
         return Err(
@@ -3720,6 +3764,7 @@ pub(super) fn recompute_market_ops_replay_envelope(
     packet: &NavReservePacket,
     envelope: &MarketOpsEnvelope,
     inputs: &MarketOpsPolicyInputs,
+    rounding: postfiat_execution::market_policy::RequirementRounding,
 ) -> Result<MarketOpsEnvelope, String> {
     let valid_global_supply_atoms = u128::from(packet.circulating_supply);
     let verified_net_assets_usd_e8 = u128::from(packet.verified_net_assets);
@@ -3731,34 +3776,41 @@ pub(super) fn recompute_market_ops_replay_envelope(
     )
     .map_err(|error| format!("{error}"))?;
     let backing_capacity =
-        postfiat_execution::market_policy::compute_backing_capacity_with_unit_scale(
+        postfiat_execution::market_policy::compute_backing_capacity_with_rounding(
             verified_net_assets_usd_e8,
             valid_global_supply_atoms,
             nav_floor.nav_floor_usd_e8,
             inputs.unit_scale,
+            rounding,
         )
         .map_err(|error| format!("{error}"))?;
-    let portfolio_floor_value_usd_e8 = postfiat_execution::market_policy::mul_div_floor(
-        valid_global_supply_atoms,
-        nav_floor.nav_floor_usd_e8,
-        inputs.unit_scale,
-    )
-    .map_err(|error| format!("{error}"))?;
-    let alignment = postfiat_execution::market_policy::compute_alignment_reserve_requirement(
-        portfolio_floor_value_usd_e8,
-        &inputs.cost_to_restore_14d_usd_e8,
-        &inputs.cost_to_restore_90d_usd_e8,
-        postfiat_execution::market_policy::AlignmentReserveParams {
-            policy_min_usd_e8: inputs.alignment_params.policy_min_usd_e8,
-            min_alignment_bps: u128::from(inputs.alignment_params.min_alignment_bps),
-            stress_repeat_factor_14d: inputs.alignment_params.stress_repeat_factor_14d,
-            stress_repeat_factor_90d: inputs.alignment_params.stress_repeat_factor_90d,
-            stale_epochs_allowed: inputs.alignment_params.stale_epochs_allowed,
-            max_decay_per_epoch_bps: u128::from(inputs.alignment_params.max_decay_per_epoch_bps),
-        },
-        inputs.previous_required_alignment_reserve_usd_e8,
-    )
-    .map_err(|error| format!("{error}"))?;
+    let portfolio_floor_value_usd_e8 =
+        postfiat_execution::market_policy::compute_portfolio_floor_value_usd_e8(
+            valid_global_supply_atoms,
+            nav_floor.nav_floor_usd_e8,
+            inputs.unit_scale,
+            rounding,
+        )
+        .map_err(|error| format!("{error}"))?;
+    let alignment =
+        postfiat_execution::market_policy::compute_alignment_reserve_requirement_with_rounding(
+            portfolio_floor_value_usd_e8,
+            &inputs.cost_to_restore_14d_usd_e8,
+            &inputs.cost_to_restore_90d_usd_e8,
+            postfiat_execution::market_policy::AlignmentReserveParams {
+                policy_min_usd_e8: inputs.alignment_params.policy_min_usd_e8,
+                min_alignment_bps: u128::from(inputs.alignment_params.min_alignment_bps),
+                stress_repeat_factor_14d: inputs.alignment_params.stress_repeat_factor_14d,
+                stress_repeat_factor_90d: inputs.alignment_params.stress_repeat_factor_90d,
+                stale_epochs_allowed: inputs.alignment_params.stale_epochs_allowed,
+                max_decay_per_epoch_bps: u128::from(
+                    inputs.alignment_params.max_decay_per_epoch_bps,
+                ),
+            },
+            inputs.previous_required_alignment_reserve_usd_e8,
+            rounding,
+        )
+        .map_err(|error| format!("{error}"))?;
     let evidence_root =
         market_ops_evidence_root(&inputs.discount_observations, &inputs.premium_observations)?;
     let window_seconds = envelope

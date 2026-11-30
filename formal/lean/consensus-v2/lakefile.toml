@@ -1,8 +1,6 @@
 name = "consensus_v2"
 version = "0.1.0"
 defaultTargets = ["ConsensusV2", "consensus_v2_check"]
-# Every warning fails the build (the proof gate in scripts/check-lean-formal-proofs).
-leanOptions = { warningAsError = true }
 
 [[lean_lib]]
 name = "ConsensusV2"

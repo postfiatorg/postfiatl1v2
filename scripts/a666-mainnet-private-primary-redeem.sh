@@ -1,6 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# --settlement-output-atoms must be the EXACT output the chain computes at the
+# height the redemption executes; any other value is refused
+# (pftl_uniswap_private_redemption_unavailable) and nothing moves. The base
+# value rounds up before the governed navcoin_vault_safety_v1 height and down
+# from it. Compute it with
+#   scripts/navcoin-private-redeem-output --route-status STATUS.json \
+#     --nav-per-unit-usd-1e8 N --nav-amount-atoms N --first-height H --last-height H
+# which refuses a window that crosses the activation height.
+
 repo=$(cd "$(dirname "$0")/.." && pwd)
 phase_dir=
 workflow_id=

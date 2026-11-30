@@ -41,15 +41,14 @@ These hold for every input, with the hypotheses stated in each theorem:
 
 ## Counts
 
-`130` theorem declarations: `127` public ones are listed in `lean-proofs.json` and audited by `ConsensusV2/Verify.lean`; `3` are private helpers used by them.
+`130` theorem declarations (`127` public, `3` private helpers). All `130` are listed in `lean-check.toml`, and the checker requires that list to match the package exactly.
 
 ## Check it
 
 ```bash
-cd formal/lean/consensus-v2
-lake build                     # warnings are errors (lakefile.toml)
-lake env lean ConsensusV2/Verify.lean   # one `#print axioms` result per theorem in lean-proofs.json
-lake exe consensus_v2_check    # runs the executable model on the scenarios above
+scripts/check-lean-formal-proofs   # from the repository root; CI job lean-models
 ```
 
-Allowed axioms: `propext`, `Quot.sound`, `Classical.choice`. `scripts/check-lean-formal-proofs` reads `lean-proofs.json` once PR #369 lands.
+It reads `formal/lean/consensus-v2/lean-check.toml` and runs every gate: allowed `lakefile.toml` keys, the pinned toolchain, a source scan for forbidden tokens, `lake build --wfail`, an axiom audit of every declaration, a kernel replay with `lean4checker`, an exact theorem-list match, and the `consensus_v2_check` executable. Allowed axioms: `propext`, `Quot.sound`, `Classical.choice`.
+
+By hand: `lake build`, `lake env lean ConsensusV2/Verify.lean` (one `#print axioms` result per public theorem), `lake exe consensus_v2_check`.

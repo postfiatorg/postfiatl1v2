@@ -1,0 +1,60 @@
+name: lean-models
+
+# Builds the hand-written Lean 4 models under formal/lean/*/ and checks that they
+# are axiom-clean. This is NOT verification of the Rust or Solidity code: the models
+# are not mechanically linked to it, so code paths are deliberately not triggers.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "formal/lean/**"
+      - "scripts/check-lean-formal-proofs"
+      - ".github/workflows/lean-formal-verification.yml"
+  pull_request:
+    paths:
+      - "formal/lean/**"
+      - "scripts/check-lean-formal-proofs"
+      - ".github/workflows/lean-formal-verification.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  lean-models:
+    name: Lean models build and are axiom-clean
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      LEAN_VERSION: "4.20.0"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install Lean from the pinned release tarball (sha256 in formal/lean/lean-release.sha256)
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --fail --location --proto '=https' --tlsv1.2 -sS \
+            --output "lean-${LEAN_VERSION}-linux.tar.zst" \
+            "https://github.com/leanprover/lean4/releases/download/v${LEAN_VERSION}/lean-${LEAN_VERSION}-linux.tar.zst"
+          sha256sum -c "$GITHUB_WORKSPACE/formal/lean/lean-release.sha256"
+          tar --zstd -xf "lean-${LEAN_VERSION}-linux.tar.zst"
+          echo "$RUNNER_TEMP/lean-${LEAN_VERSION}-linux/bin" >> "$GITHUB_PATH"
+      - name: Build lean4checker v4.20.0 from the pinned commit (sha256 in formal/lean/lean4checker.sha256)
+        run: |
+          cd "$RUNNER_TEMP"
+          # The tarball name in the sha256 file carries the pinned commit.
+          tarball="$(awk '{print $2}' "$GITHUB_WORKSPACE/formal/lean/lean4checker.sha256")"
+          commit="${tarball#lean4checker-}"
+          commit="${commit%.tar.gz}"
+          curl --fail --location --proto '=https' --tlsv1.2 -sS --output "$tarball" \
+            "https://github.com/leanprover/lean4checker/archive/${commit}.tar.gz"
+          sha256sum -c "$GITHUB_WORKSPACE/formal/lean/lean4checker.sha256"
+          mkdir lean4checker
+          tar -xzf "$tarball" -C lean4checker --strip-components=1
+          (cd lean4checker && lake build lean4checker)
+          echo "LEAN4CHECKER=$RUNNER_TEMP/lean4checker/.lake/build/bin/lean4checker" >> "$GITHUB_ENV"
+      - name: Check every formal/lean/*/ package (layout, lakefile, scan, build --wfail, axiom audit, kernel replay, manifest, executables)
+        run: |
+          lean --version
+          scripts/check-lean-formal-proofs
+      - name: Self-test the checker (each injected violation must be rejected)
+        run: scripts/check-lean-formal-proofs --self-test
