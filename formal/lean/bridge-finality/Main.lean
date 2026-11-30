@@ -1,0 +1,304 @@
+import BridgeFinality
+
+open BridgeFinality.VerifierV2
+open BridgeFinality.ExportRefund
+open BridgeFinality.SolanaBridge
+
+private def isErr {E A : Type} [BEq E] (x : Except E A) (e : E) : Bool :=
+  match x with
+  | .error e' => e' == e
+  | .ok _ => false
+
+private def check (name : String) (cond : Bool) : IO Bool := do
+  if cond then
+    IO.println s!"  [PASS] {name}"
+    pure true
+  else
+    IO.println s!"  [FAIL] {name}"
+    pure false
+
+/-! ## Part A Executable Tests: V1 P0-01 Exploit vs V2 Rejection -/
+
+private def runPartATests : IO Bool := do
+  IO.println "=== Part A: PFTLReceiptFinalityVerifierV2 vs V1 P0-01 ==="
+  let mut ok := true
+
+  -- 1. V1 P0-01 exploit: forged committee + below-tip checkpoint poisons accepted set and mints
+  let v1s0 := VerifierV1State.init 100 50
+  let v1Guest : V1ReceiptPublicValues → Bool := fun pv => pv.committeeRootCommitment != 0
+  let v1Pv1 : V1ReceiptPublicValues := {
+    proofProgramVersion := 1
+    committeeRootCommitment := 99999 -- forged attacker committee!
+    priorCheckpointCommitment := 100
+    resultingCheckpointCommitment := 666 -- forged checkpoint below tip
+    finalizedHeight := 49
+    receiptCommitment := 9001
+    proofNullifier := 8001
+    mintAmountAtoms := 1000000
+  }
+  let v1Pv2 : V1ReceiptPublicValues := {
+    proofProgramVersion := 1
+    committeeRootCommitment := 99999
+    priorCheckpointCommitment := 666 -- chains off poisoned below-tip checkpoint!
+    resultingCheckpointCommitment := 667
+    finalizedHeight := 49
+    receiptCommitment := 9002
+    proofNullifier := 8002
+    mintAmountAtoms := 5000000
+  }
+  let v1ExploitOk : Bool :=
+    match v1VerifyAndAccept v1Guest v1s0 v1Pv1 with
+    | .ok s1 =>
+      match v1VerifyAndAccept v1Guest s1 v1Pv2 with
+      | .ok s2 =>
+        s1.latestFinalizedHeight == 50 &&
+        s1.acceptedCheckpointCommitment 666 &&
+        s2.acceptedReceiptCommitment 9002
+      | .error _ => false
+    | .error _ => false
+  ok := ok && (← check "V1 P0-01 exploit succeeds (forged committee + below-tip checkpoint chains mint)" v1ExploitOk)
+
+  -- 2. V2 rejects the exact same unauthenticated committee attack
+  let cfg : VerifierV2Config := {
+    programVKey := 1, pftlChainIdHash := 2, pftlGenesisHashCommitment := 3,
+    pftlProtocolVersion := 1, routeIdCommitment := 4, nativeNavAssetIdCommitment := 5,
+    settlementAssetIdCommitment := 6, destinationChainId := 1, controller := 7,
+    wrappedToken := 8, wrappedTokenRuntimeCodeHash := 9,
+    ancestryAnchorCommitment := 100, ancestryAnchorHeight := 50
+  }
+  let v2s0 := VerifierV2State.init cfg
+  let baseRec : ReceiptPublicValues := {
+    proofProgramVersion := 2, pftlChainIdHash := 2, pftlGenesisHashCommitment := 3,
+    pftlProtocolVersion := 1, ancestryRootCommitment := 100,
+    ancestrySegmentCommitment := 555, provenCommitteeRootCommitment := 777,
+    committeeRootCommitment := 777, routeIdCommitment := 4,
+    routeTrustClass := TRUST_CLASS_TRUSTLESS_FINALITY,
+    nativeNavAssetIdCommitment := 5, settlementAssetIdCommitment := 6,
+    acceptedReceiptCode := ACCEPTED_EXPORT_RECEIPT_CODE, packetDigest := 11,
+    destinationChainId := 1, controller := 7, wrappedToken := 8, recipient := 12,
+    mintAmountAtoms := 1000000, settlementValueAtoms := 1000000, packetNonce := 13,
+    deadline := 999, sourceHeight := 45,
+    priorCheckpointCommitment := 100, resultingCheckpointCommitment := 666,
+    finalizedHeight := 49, receiptIdentifier := 9001, proofNullifier := 8001
+  }
+  let forgedCommPv := { baseRec with committeeRootCommitment := 99999 }
+  let wrongRootPv := { baseRec with ancestryRootCommitment := 999 }
+  let v2RejectsForgedComm :=
+    isErr (v2VerifyAndAccept cfg (fun _ => true) v2s0 forgedCommPv) .committeeRootNotProven
+  let v2RejectsWrongRoot :=
+    isErr (v2VerifyAndAccept cfg (fun _ => true) v2s0 wrongRootPv) .wrongAncestryRoot
+  ok := ok && (← check "V2 rejects forged committee root (CommitteeRootNotProven)" v2RejectsForgedComm)
+  ok := ok && (← check "V2 rejects wrong ancestry root (WrongAncestryRoot)" v2RejectsWrongRoot)
+
+  -- 3. V2 non-advancing receipt does NOT record checkpoint 666 as canonical; replay rejected
+  let v2NonAdvOk : Bool :=
+    match v2VerifyAndAccept cfg (fun _ => true) v2s0 baseRec with
+    | .ok s1 =>
+      let notRecorded := s1.canonicalCheckpointHeight 666 == 0
+      let tipUnchanged := s1.pinnedTipHeight == 50 && s1.pinnedTipCommitment == 100
+      let countOne := s1.consumedReceiptCount == 1
+      let chainedRejected :=
+        isErr (v2VerifyAndAccept cfg (fun _ => true) s1
+          { baseRec with priorCheckpointCommitment := 666, receiptIdentifier := 9002, proofNullifier := 8002 })
+          .unknownPriorCheckpoint
+      let replayRejected :=
+        isErr (v2VerifyAndAccept cfg (fun _ => true) s1
+          { baseRec with proofNullifier := 8003 })
+          .receiptAlreadyConsumed
+      let nullifierReplayRejected :=
+        isErr (v2VerifyAndAccept cfg (fun _ => true) s1
+          { baseRec with receiptIdentifier := 9004 })
+          .proofAlreadyConsumed
+      notRecorded && tipUnchanged && countOne && chainedRejected && replayRejected && nullifierReplayRejected
+    | .error _ => false
+  ok := ok && (← check "V2 non-advancing proof leaves canonicalCheckpointHeight clean & blocks replay" v2NonAdvOk)
+
+  -- 4. V2 advanceCheckpoint strictly advances tip & rejects stale height
+  let cpPv : CheckpointPublicValues := {
+    proofProgramVersion := 2, pftlChainIdHash := 2, pftlGenesisHashCommitment := 3,
+    pftlProtocolVersion := 1, ancestryRootCommitment := 100,
+    ancestrySegmentCommitment := 556, provenCommitteeRootCommitment := 778,
+    committeeRootCommitment := 778, priorCheckpointCommitment := 100,
+    resultingCheckpointCommitment := 200, finalizedHeight := 60, proofNullifier := 8100
+  }
+  let v2AdvOk : Bool :=
+    match v2AdvanceCheckpoint cfg (fun _ => true) v2s0 cpPv with
+    | .ok s1 =>
+      let advanced := s1.pinnedTipCommitment == 200 && s1.pinnedTipHeight == 60 &&
+        s1.canonicalCheckpointHeight 200 == 60
+      let staleRejected :=
+        isErr (v2AdvanceCheckpoint cfg (fun _ => true) s1
+          { cpPv with priorCheckpointCommitment := 200, resultingCheckpointCommitment := 201,
+                      finalizedHeight := 60, proofNullifier := 8101 })
+          .staleCheckpoint
+      advanced && staleRejected
+    | .error _ => false
+  ok := ok && (← check "V2 advanceCheckpoint strictly advances tip & rejects equal/stale height" v2AdvOk)
+
+  -- 5. V2 edge case: canonicalCheckpointHeight overwrite if guest lacks height uniqueness
+  let edgeOverwriteOk : Bool :=
+    match v2VerifyAndAccept cfg (fun _ => true) v2s0
+      { baseRec with resultingCheckpointCommitment := 100, finalizedHeight := 75 } with
+    | .ok s1 => v2s0.canonicalCheckpointHeight 100 == 50 && s1.canonicalCheckpointHeight 100 == 75
+    | .error _ => false
+  ok := ok && (← check "V2 edge case: without guest height-uniqueness, line 353 overwrites canonicalCheckpointHeight" edgeOverwriteOk)
+
+  pure ok
+
+/-! ## Part B Executable Tests: Export/Refund Mutual Exclusion & Cancellation Race -/
+
+private def runPartBTests : IO Bool := do
+  IO.println "=== Part B: Cross-Chain Export/Refund Mutual Exclusion ==="
+  let mut ok := true
+
+  -- 1. Verified BFT_CHECKPOINT route: Export -> EthMint -> L1Consume -> L1Refund rejected
+  let s0 := JointBridgeState.init 1 .bftCheckpoint false 1000 1000 500 12
+  let consumePathOk : Bool :=
+    match l1ExportDebit s0 42 7 250 10 5000 5 with
+    | .ok s1 =>
+      match ethConsumeMint s1 42 4000 with
+      | .ok s2 =>
+        let ethCancelBlocked := isErr (ethCancelExpired s2 42 6000) .ethPacketAlreadyConsumed
+        let l1RefundBlockedBeforeConsume :=
+          isErr (l1RefundSource s2 42 (expectedNonConsumptionProofHash 1 42 15) 15) .missingEthCancelProof
+        match l1DestinationConsume s2 42 100 112 with
+        | .ok s3 =>
+          let l1RefundBlockedAfterConsume :=
+            isErr (l1RefundSource s3 42 (expectedNonConsumptionProofHash 1 42 15) 15) .missingEthCancelProof
+          let supplyConserved :=
+            s3.pftlSpendableSupply + s3.outstandingBridgeClaims + s3.ethereumSpendableSupply == 1000
+          ethCancelBlocked && l1RefundBlockedBeforeConsume && l1RefundBlockedAfterConsume && supplyConserved
+        | .error _ => false
+      | .error _ => false
+    | .error _ => false
+  ok := ok && (← check "BFT route: Export -> EthMint -> L1Consume blocks cancel & refund, conserves supply" consumePathOk)
+
+  -- 2. Verified BFT_CHECKPOINT route: Export -> EthCancel -> L1Refund -> EthMint & L1Consume rejected
+  let refundPathOk : Bool :=
+    match l1ExportDebit s0 43 8 250 10 5000 5 with
+    | .ok s1 =>
+      let cancelTooEarly := isErr (ethCancelExpired s1 43 5000) .ethCancelBeforeDeadline
+      let refundWithoutCancel :=
+        isErr (l1RefundSource s1 43 (expectedNonConsumptionProofHash 1 43 15) 15) .missingEthCancelProof
+      match ethCancelExpired s1 43 5001 with
+      | .ok s2 =>
+        let mintAfterCancel := isErr (ethConsumeMint s2 43 4999) .ethPacketAlreadyConsumed
+        match l1RefundSource s2 43 (expectedNonConsumptionProofHash 1 43 15) 15 with
+        | .ok s3 =>
+          let consumeAfterRefund :=
+            isErr (l1DestinationConsume s3 43 100 112) .missingEthConsumeProof
+          let supplyRestored := s3.pftlSpendableSupply == 1000 && s3.outstandingBridgeClaims == 0
+          cancelTooEarly && refundWithoutCancel && mintAfterCancel && consumeAfterRefund && supplyRestored
+        | .error _ => false
+      | .error _ => false
+    | .error _ => false
+  ok := ok && (← check "BFT route: Export -> EthCancel -> L1Refund blocks mint & consume, restores supply" refundPathOk)
+
+  -- 3. Bypassed verification (CONTROLLED route): cross-chain double-spend witness
+  let ctrl0 := JointBridgeState.init 1 .controlled false 100 100 50 12
+  let doubleSpendWitness : Bool :=
+    match l1ExportDebit ctrl0 42 7 10 10 50 5 with
+    | .ok s1 =>
+      match l1RefundSource s1 42 (expectedNonConsumptionProofHash 1 42 15) 15 with
+      | .ok s2 =>
+        match ethConsumeMint s2 42 40 with
+        | .ok s3 =>
+          (match s3.exportPackets 42 with
+           | some pkt => pkt.status == .sourceRefunded
+           | none => false) &&
+          s3.ethMinted 42 && s3.pftlSpendableSupply == 100 && s3.ethTotalMinted == 10
+        | .error _ => false
+      | .error _ => false
+    | .error _ => false
+  ok := ok && (← check "Bypassed/CONTROLLED route witnesses L1 refund + Eth mint cross-chain race" doubleSpendWitness)
+
+  pure ok
+
+/-! ## Part C Executable Tests: Solana Bridge Deposit & Cap Bound -/
+
+private def runPartCTests : IO Bool := do
+  IO.println "=== Part C: Solana Bridge Deposit, Epoch Binding & Cap Bound ==="
+  let mut ok := true
+
+  let anchor : SolanaLightClient := {
+    epoch := 10, validatorSetHash := 444, totalStake := 600,
+    knownKeyTableHash := 555, handoff := none
+  }
+  let pins : SolanaRoutePins := {
+    genesisHash := 111, routeBinding := 222, shredVersion := 3,
+    slotsPerEpoch := 100, recorderProgram := 333, vaultAddress := 777,
+    anchorSlot := 1000, anchor := anchor
+  }
+  let s0 := SolanaLedgerState.init pins 100 120 (some 1000) 999
+
+  -- 1. Verified epoch handoff 10 -> 11
+  let j11 : SolanaHandoffJournal := {
+    recorderProgram := 333, slot := 1105, shredVersion := 3, slotsPerEpoch := 100,
+    epoch := 11, predecessorSetHash := 444, nextSetHash := 445,
+    totalStake := 650, listedStake := some 610, keyTableHash := 555
+  }
+  let s1Opt := applyVerifiedHandoff (fun _ => true) s0.route j11
+  let handoffAndBatchOk : Bool :=
+    match s1Opt with
+    | .ok r1 =>
+      let s1 := { s0 with route := r1 }
+      let ev1 : SolanaDepositEvidence := {
+        programId := 777, slot := 1050, recipient := 101, amountAtoms := 30, depositId := 1
+      }
+      let ev2 : SolanaDepositEvidence := {
+        programId := 777, slot := 1110, recipient := 102, amountAtoms := 25, depositId := 2
+      }
+      let pv : SolanaDepositPublicValues := {
+        certificateSlot := 1120, validatorSetHash := 445, totalStake := 650,
+        shredVersion := 3, routeBinding := 222, receipts := [ev1, ev2]
+      }
+      -- Intra-batch duplicate rejected
+      let intraDupRejected :=
+        isErr (creditVerified (fun _ => true) s1 { pv with receipts := [ev1, ev1] })
+          .duplicateDeposit
+      -- Wrong validator set rejected
+      let badValSetRejected :=
+        isErr (creditVerified (fun _ => true) s1 { pv with validatorSetHash := 999 })
+          .validatorSetMismatch
+      -- Unauthenticated epoch rejected
+      let badEpochRejected :=
+        isErr (creditVerified (fun _ => true) s1 { pv with certificateSlot := 1250 })
+          .unauthenticatedCertificateEpoch
+      -- Valid batch succeeds: supply 100 -> 155, cap max(120, 155) = 155 <= 120 + 55
+      match creditVerified (fun _ => true) s1 pv with
+      | .ok s2 =>
+        let capCorrect := s2.issuedSupply == 155 && s2.navCap == 155
+        -- Cross-batch duplicate rejected
+        let crossDupRejected :=
+          isErr (creditVerified (fun _ => true) s2 { pv with receipts := [ev2] })
+            .duplicateDeposit
+        intraDupRejected && badValSetRejected && badEpochRejected && capCorrect && crossDupRejected
+      | .error _ => false
+    | .error _ => false
+  ok := ok && (← check "Solana handoff + valid batch cap bound + intra/cross-batch dup & epoch checks" handoffAndBatchOk)
+
+  -- 2. Atomic failure when pre-existing supply > cap (supply - cap > amount)
+  let sOver := SolanaLedgerState.init pins 150 120 (some 1000) 999
+  let evOver : SolanaDepositEvidence := {
+    programId := 777, slot := 1010, recipient := 101, amountAtoms := 20, depositId := 99
+  }
+  let pvOver : SolanaDepositPublicValues := {
+    certificateSlot := 1020, validatorSetHash := 444, totalStake := 600,
+    shredVersion := 3, routeBinding := 222, receipts := [evOver]
+  }
+  let atomicCapFail :=
+    isErr (creditVerified (fun _ => true) sOver pvOver) .proofBoundedNavCapExceeded
+  ok := ok && (← check "Solana batch fails atomically when supply - cap > amount" atomicCapFail)
+
+  pure ok
+
+def main : IO UInt32 := do
+  let a ← runPartATests
+  let b ← runPartBTests
+  let c ← runPartCTests
+  if a && b && c then
+    IO.println "\nALL BRIDGE-FINALITY EXECUTABLE CHECKS PASSED."
+    pure 0
+  else
+    IO.println "\nSOME CHECKS FAILED."
+    pure 1

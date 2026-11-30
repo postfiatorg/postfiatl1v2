@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export PATH="$HOME/.elan/bin:$PATH"
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+LEAN_ROOT="$REPO_ROOT/formal/lean"
+
+if ! command -v lake >/dev/null 2>&1 || ! command -v lean >/dev/null 2>&1; then
+  echo "error: Lean 4 (lake/lean) is required on PATH (install via elan)" >&2
+  exit 1
+fi
+
+echo "Using $(lean --version)"
+
+PACKAGES=(
+  "fastpay-v3:FastPayV3/Verify.lean:fastpay_v3_check:33"
+  "consensus-v2:ConsensusV2/Verify.lean:consensus_v2_check:37"
+  "navcoin-vault:NavcoinVault/Verify.lean:navcoin_vault_check:35"
+  "bridge-finality:BridgeFinality/Verify.lean:bridge_finality_check:26"
+)
+
+checked=0
+for entry in "${PACKAGES[@]}"; do
+  IFS=':' read -r pkg verify_file exe expected_count <<< "$entry"
+  if [ ! -d "$LEAN_ROOT/$pkg" ]; then
+    continue
+  fi
+  checked=$((checked + 1))
+  echo "=== Verifying formal/lean/$pkg ==="
+  (
+    cd "$LEAN_ROOT/$pkg"
+    lake build
+    axioms_output="$(lake env lean "$verify_file" 2>&1)"
+    python3 -c '
+import re, sys
+pkg = sys.argv[1]
+expected = int(sys.argv[2])
+text = sys.stdin.read()
+entries = re.findall(
+    r"'\''([^'\'']+)'\'' (depends on axioms: \[[^\]]+\]|does not depend on any axioms)",
+    text,
+    re.S,
+)
+allowed = {"propext", "Classical.choice", "Quot.sound"}
+bad = []
+for name, desc in entries:
+    if "depends on axioms:" in desc:
+        inside = re.search(r"\[([^\]]+)\]", desc).group(1)
+        axs = {a.strip() for a in inside.split(",") if a.strip()}
+        if not axs.issubset(allowed):
+            bad.append((name, sorted(axs)))
+if len(entries) < expected:
+    sys.exit(f"{pkg}: expected at least {expected} audited theorems, found {len(entries)}")
+if bad:
+    sys.exit(f"{pkg}: non-standard axioms detected: {bad}")
+print(f"[{pkg}] kernel axiom audit PASS: {len(entries)} theorems, 0 sorry, 0 custom axioms")
+' "$pkg" "$expected_count" <<< "$axioms_output"
+    lake exe "$exe"
+  )
+done
+
+echo "ALL LEAN 4 FORMAL VERIFICATION CHECKS PASSED ($checked packages)."
+if [ "$checked" -eq 0 ]; then
+  echo "error: no Lean 4 packages found under $LEAN_ROOT" >&2
+  exit 1
+fi

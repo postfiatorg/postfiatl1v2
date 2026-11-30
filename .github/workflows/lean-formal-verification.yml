@@ -1,0 +1,36 @@
+name: lean-formal-verification
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "formal/lean/**"
+      - "scripts/check-lean-formal-proofs"
+      - ".github/workflows/lean-formal-verification.yml"
+      - "crates/ordering_fast/**"
+      - "crates/execution/**"
+      - "crates/ethereum-contracts/**"
+  pull_request:
+    paths:
+      - "formal/lean/**"
+      - "scripts/check-lean-formal-proofs"
+      - ".github/workflows/lean-formal-verification.yml"
+      - "crates/ordering_fast/**"
+      - "crates/execution/**"
+      - "crates/ethereum-contracts/**"
+
+permissions:
+  contents: read
+
+jobs:
+  lean-proofs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install elan and Lean 4.20.0
+        run: |
+          curl https://elan.lean-lang.org/elan-init.sh -sSf | sh -s -- -y --default-toolchain leanprover/lean4:v4.20.0
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Build, axiom-audit, and run all Lean 4 formal verification packages
+        run: scripts/check-lean-formal-proofs
