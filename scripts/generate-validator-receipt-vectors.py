@@ -123,13 +123,19 @@ def main():
     nonminimal = bytes([der[0], der[1] + 1, der[2], der[3] + 1, 0]) + der[4:]
     add("secp_nonminimal_der", "invalid_old_signature",
         lambda v: v["receipt"].update(old_signature_hex=nonminimal.hex()), secp)
+    # Each refusal breaks one rule only: the same 33 key bytes, so the signatures
+    # stay valid, and the expected key is the changed string, so it matches.
+    def old_key_token(text):
+        def mutate(v):
+            v["receipt"]["body"]["old_master_public_key"] = text
+            v["expected_old_public_key"] = text
+        return mutate
     bad_token = bytearray(base58.b58decode(valid["receipt"]["body"]["old_master_public_key"], alphabet=ALPHABET))
     bad_token[-1] ^= 1
     add("bad_base58_checksum", "invalid_old_master_key",
-        lambda v: v["receipt"]["body"].update(old_master_public_key=base58.b58encode(bad_token, alphabet=ALPHABET).decode()))
+        old_key_token(base58.b58encode(bad_token, alphabet=ALPHABET).decode()))
     account_token = base58.b58encode_check(b"\x00" + master_public(old_keys[0]), alphabet=ALPHABET).decode()
-    add("wrong_token_type", "invalid_old_master_key",
-        lambda v: v["receipt"]["body"].update(old_master_public_key=account_token))
+    add("wrong_token_type", "invalid_old_master_key", old_key_token(account_token))
     add("uppercase_new_key_hex", "invalid_new_public_key",
         lambda v: v["receipt"]["body"].update(new_mldsa_public_key_hex=new_public.hex().upper()))
     # receipt_json is the exact input, not a parse-and-reserialize approximation.
@@ -137,11 +143,23 @@ def main():
     add("duplicate_json_keys", "invalid_receipt_json",
         lambda v: v.update(receipt_json=json.dumps(v["receipt"]).replace(
             '"version": 1', '"version": 1, "version": 1', 1)))
-    add("float_for_integer", "invalid_receipt_json",
-        lambda v: v["receipt"]["body"].update(deadline_ledger_seq=100.0))
+    def float_seq(v):
+        v["receipt"]["body"]["deadline_ledger_seq"] = 100.0
+        # JSON.parse would turn 100.0 into 100; the raw text keeps the float.
+        v["receipt_json"] = json.dumps(v["receipt"])
+        assert '"deadline_ledger_seq": 100.0' in v["receipt_json"]
+    add("float_for_integer", "invalid_receipt_json", float_seq)
+    # Both halves sign M built with the refused account, so only the account rule fails.
+    def resign_account(account):
+        def mutate(v):
+            body = v["receipt"]["body"]
+            body["tasknode_account"] = account
+            msg = message(body)
+            v["receipt"]["old_signature_hex"] = old_sign(old_keys[0], msg).hex()
+            v["receipt"]["new_signature_hex"] = ML_DSA_65.sign(new_secret, msg, ctx=CONTEXT).hex()
+        return mutate
     for name, account in (("account_at_sign", "acct@test"), ("account_space", "acct test")):
-        add(name, "invalid_tasknode_account",
-            lambda v, account=account: v["receipt"]["body"].update(tasknode_account=account))
+        add(name, "invalid_tasknode_account", resign_account(account))
     add("new_signature_empty_context", "invalid_new_signature",
         lambda v: v["receipt"].update(new_signature_hex=ML_DSA_65.sign(
             new_secret, message(v["receipt"]["body"]), ctx=b"").hex()))
