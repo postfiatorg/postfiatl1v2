@@ -4,7 +4,7 @@ use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
@@ -65,6 +65,9 @@ pub const ORDERED_COMMIT_JOURNAL_FILE: &str = "ordered_commit_journal.json";
 const MEMPOOL_MUTATION_LOCK_FILE: &str = ".mempool.mutation.lock";
 const ORDERED_COMMIT_MUTATION_LOCK_FILE: &str = ".ordered-commit.mutation.lock";
 const JSONL_LOCK_SUFFIX: &str = ".mutation.lock";
+/// How long an unlocked JSONL reader waits for the log's mutation lock after
+/// it saw the log and its head at two different moments of an append.
+const JSONL_READ_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 const ATOMIC_WRITE_TEMP_ATTEMPTS: u32 = 128;
 pub const MAX_STATE_FILE_BYTES: u64 = 256 * 1024 * 1024;
 /// The whole-file block log (`blocks.json`) of a legacy-layout directory.
@@ -1063,7 +1066,92 @@ impl NodeStore {
     /// Verify the keyed chain of an append file and return the accepted
     /// records. A legacy (untagged) prefix is upgraded in place after its
     /// records parse cleanly; any MAC mismatch is fatal.
+    ///
+    /// Reads take no lock. An append writes and syncs its record before it
+    /// replaces the head, so an unlocked read can see the log and the head
+    /// at two different moments. Only when the log and head disagree does
+    /// the read wait (bounded) for a shared hold on the log's mutation lock
+    /// and read once more; a disagreement that survives that read is
+    /// returned unchanged.
     fn read_jsonl_records<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &Path,
+        label: &str,
+    ) -> io::Result<Vec<T>> {
+        match self.read_jsonl_records_once(path, label) {
+            Err(error) if is_jsonl_tail_mismatch(&error) => {
+                match self.lock_jsonl_for_reread(path, JSONL_READ_LOCK_TIMEOUT)? {
+                    Some(_lock) => self.read_jsonl_records_once(path, label),
+                    None => Err(error),
+                }
+            }
+            result => result,
+        }
+    }
+
+    /// Wait up to `timeout` for a shared hold on the mutation lock of the
+    /// JSONL log at `path`. Returns `None` when the lock file is missing or
+    /// cannot be opened or locked, so the caller keeps its original error;
+    /// the read path never creates the lock file.
+    ///
+    /// The wait is a blocking `flock` on a helper thread, so the reader
+    /// queues in the kernel behind the current append instead of polling,
+    /// which back-to-back appends would starve. If the timeout passes first,
+    /// the helper releases the lock as soon as it gets it.
+    fn lock_jsonl_for_reread(
+        &self,
+        path: &Path,
+        timeout: Duration,
+    ) -> io::Result<Option<StorageMutationLock>> {
+        let lock_path = self.data_dir.join(Self::jsonl_lock_file_name(path)?);
+        let Ok(file) = File::open(&lock_path) else {
+            return Ok(None);
+        };
+        #[cfg(unix)]
+        {
+            let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+            let spawned = std::thread::Builder::new()
+                .name("jsonl-read-lock".to_owned())
+                .spawn(move || {
+                    let locked = loop {
+                        // SAFETY: `file` stays open for the returned lock's
+                        // lifetime and `flock` only observes its valid
+                        // borrowed descriptor.
+                        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) } == 0 {
+                            break Some(file);
+                        }
+                        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                            break None;
+                        }
+                    };
+                    // A reader that already timed out has dropped the
+                    // receiver; dropping `file` here releases the lock.
+                    let _ = sender.send(locked);
+                });
+            if spawned.is_err() {
+                return Ok(None);
+            }
+            match receiver.recv_timeout(timeout) {
+                Ok(Some(file)) => Ok(Some(StorageMutationLock { _file: file })),
+                Ok(None) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(None),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!(
+                        "storage_legacy_jsonl_head_busy: JSONL log `{}` stayed locked by a writer for {} ms while its head disagreed with the log; retry the read",
+                        path.display(),
+                        timeout.as_millis()
+                    ),
+                )),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (file, timeout);
+            Ok(None)
+        }
+    }
+
+    fn read_jsonl_records_once<T: serde::de::DeserializeOwned>(
         &self,
         path: &Path,
         label: &str,
@@ -1127,13 +1215,10 @@ impl NodeStore {
                 ));
             }
             if !line.ends_with(b"\n") {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "{label} `{}` has an unauthenticated partial JSONL suffix",
-                        path.display()
-                    ),
-                ));
+                return Err(jsonl_tail_mismatch(format!(
+                    "{label} `{}` has an unauthenticated partial JSONL suffix",
+                    path.display()
+                )));
             }
             complete_offset = complete_offset.saturating_add(read as u64);
             while matches!(line.last(), Some(b'\n' | b'\r')) {
@@ -1875,8 +1960,7 @@ impl NodeStore {
         {
             return Ok(());
         }
-        Err(io::Error::new(
-            io::ErrorKind::InvalidData,
+        Err(jsonl_tail_mismatch(
             format!(
                 "storage_legacy_jsonl_head_rollback: JSONL head `{}` does not match the authenticated log tail; possible rollback",
                 head_path.display()
@@ -1894,13 +1978,10 @@ impl NodeStore {
         previous_chain: &str,
     ) -> io::Result<()> {
         if complete_offset != file_len {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "JSONL log `{}` has unauthenticated trailing bytes",
-                    path.display()
-                ),
-            ));
+            return Err(jsonl_tail_mismatch(format!(
+                "JSONL log `{}` has unauthenticated trailing bytes",
+                path.display()
+            )));
         }
         let head_path = Self::jsonl_head_path(path);
         let bytes = match fs::read(&head_path) {
@@ -1920,8 +2001,7 @@ impl NodeStore {
                 return Ok(());
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
+                return Err(jsonl_tail_mismatch(
                     format!(
                         "storage_legacy_jsonl_head_missing: JSONL head `{}` is missing; possible tail rollback",
                         head_path.display()
@@ -1957,8 +2037,7 @@ impl NodeStore {
         {
             return Ok(());
         }
-        Err(io::Error::new(
-            io::ErrorKind::InvalidData,
+        Err(jsonl_tail_mismatch(
             format!(
                 "storage_legacy_jsonl_head_rollback: JSONL head `{}` does not match the authenticated log tail; possible rollback",
                 head_path.display()
@@ -2253,6 +2332,30 @@ fn filesystem_capacity(_path: &Path) -> io::Result<FilesystemCapacity> {
 #[derive(Debug)]
 pub struct StorageMutationLock {
     _file: File,
+}
+
+/// A JSONL log/head disagreement that an in-flight append can also produce.
+/// It displays as its original message, so the reason code is unchanged; it
+/// only lets [`NodeStore::read_jsonl_records`] re-read once under the lock.
+#[derive(Debug)]
+struct JsonlTailMismatch(String);
+
+impl std::fmt::Display for JsonlTailMismatch {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for JsonlTailMismatch {}
+
+fn jsonl_tail_mismatch(message: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, JsonlTailMismatch(message))
+}
+
+fn is_jsonl_tail_mismatch(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<JsonlTailMismatch>())
 }
 
 fn acquire_mutation_lock(data_dir: &Path, file_name: &str) -> io::Result<StorageMutationLock> {
@@ -2567,6 +2670,7 @@ mod tests {
         TRANSFER_TRANSACTION_KIND,
     };
     use std::sync::{Arc, Barrier};
+    use std::time::{Duration, Instant};
 
     #[test]
     fn state_value_size_check_includes_the_integrity_trailer() {
@@ -3692,6 +3796,268 @@ mod tests {
                 .to_string()
                 .contains("storage_legacy_jsonl_head_rollback"),
             "{error}"
+        );
+
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    /// The bounded wait of the read path's locked re-read (#333).
+    const READ_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+
+    /// Append `records` receipts, then put back the head written after the
+    /// first `head_records` of them: the log is ahead of its head, as it is
+    /// between an append's record sync and its head replace. Returns the
+    /// current head bytes.
+    fn receipt_log_ahead_of_head(dir: &Path, records: u64, head_records: u64) -> Vec<u8> {
+        let store = NodeStore::new(dir);
+        store.write_receipts(&[]).expect("write empty receipts");
+        let head_path = NodeStore::jsonl_head_path(&dir.join(RECEIPTS_APPEND_FILE));
+        let mut stale_head = Vec::new();
+        for index in 1..=records {
+            store
+                .append_receipt_record(&sample_receipt(&format!("tx-{index}"), "tesSUCCESS"))
+                .expect("append receipt");
+            if index == head_records {
+                stale_head = fs::read(&head_path).expect("read stale head");
+            }
+        }
+        let current_head = fs::read(&head_path).expect("read current head");
+        fs::write(&head_path, stale_head).expect("restore stale head");
+        current_head
+    }
+
+    fn receipt_lock(dir: &Path) -> StorageMutationLock {
+        let lock_name = NodeStore::jsonl_lock_file_name(&dir.join(RECEIPTS_APPEND_FILE))
+            .expect("receipt lock name");
+        acquire_mutation_lock(dir, &lock_name).expect("hold receipt append lock")
+    }
+
+    fn assert_head_rollback(error: &io::Error) {
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("storage_legacy_jsonl_head_rollback"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn jsonl_read_during_append_waits_for_the_head_then_succeeds() {
+        let dir = unique_test_dir("postfiat-storage-jsonl-mid-append-test");
+        let current_head = receipt_log_ahead_of_head(&dir, 2, 1);
+        let head_path = NodeStore::jsonl_head_path(&dir.join(RECEIPTS_APPEND_FILE));
+        // The "writer" holds the append lock with its record synced and its
+        // head not yet replaced.
+        let lock = receipt_lock(&dir);
+        let reader_dir = dir.clone();
+        let reader = std::thread::spawn(move || NodeStore::new(&reader_dir).read_receipts());
+        std::thread::sleep(Duration::from_millis(300));
+        fs::write(&head_path, current_head).expect("finish the append's head");
+        drop(lock);
+
+        let receipts = reader
+            .join()
+            .expect("reader thread")
+            .expect("a read racing an append must return the appended records");
+        let ids: Vec<_> = receipts
+            .iter()
+            .map(|receipt| receipt.tx_id.as_str())
+            .collect();
+        assert_eq!(ids, ["tx-1", "tx-2"]);
+
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn jsonl_crash_state_read_still_reports_rollback() {
+        let dir = unique_test_dir("postfiat-storage-jsonl-crash-state-test");
+        receipt_log_ahead_of_head(&dir, 2, 1);
+        let started = Instant::now();
+        let error = NodeStore::new(&dir)
+            .read_receipts()
+            .expect_err("a log ahead of its head with no writer must fail closed");
+        assert_head_rollback(&error);
+        assert!(
+            started.elapsed() < READ_LOCK_TIMEOUT,
+            "an unlocked log must not wait for the timeout"
+        );
+
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn jsonl_stale_head_still_reports_rollback_after_the_locked_reread() {
+        let dir = unique_test_dir("postfiat-storage-jsonl-stale-head-test");
+        receipt_log_ahead_of_head(&dir, 3, 1);
+        let lock = receipt_lock(&dir);
+        let reader_dir = dir.clone();
+        let reader = std::thread::spawn(move || NodeStore::new(&reader_dir).read_receipts());
+        std::thread::sleep(Duration::from_millis(300));
+        drop(lock);
+        let error = reader
+            .join()
+            .expect("reader thread")
+            .expect_err("a head two records behind must fail closed after the reread");
+        assert_head_rollback(&error);
+        fs::remove_dir_all(&dir).expect("cleanup");
+
+        // A head ahead of the log (deleted tail) is unchanged as well.
+        let dir = unique_test_dir("postfiat-storage-jsonl-head-ahead-test");
+        let current_head = receipt_log_ahead_of_head(&dir, 2, 2);
+        let path = dir.join(RECEIPTS_APPEND_FILE);
+        let raw = fs::read_to_string(&path).expect("read append log");
+        let first_line = raw.lines().next().expect("first record");
+        fs::write(&path, format!("{first_line}\n")).expect("delete authenticated tail");
+        fs::write(NodeStore::jsonl_head_path(&path), current_head).expect("head ahead");
+        assert_head_rollback(
+            &NodeStore::new(&dir)
+                .read_receipts()
+                .expect_err("a head ahead of the log must fail closed"),
+        );
+
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn jsonl_read_returns_head_busy_when_the_lock_outlives_the_timeout() {
+        let dir = unique_test_dir("postfiat-storage-jsonl-head-busy-test");
+        receipt_log_ahead_of_head(&dir, 2, 1);
+        let lock = receipt_lock(&dir);
+        let started = Instant::now();
+        let error = NodeStore::new(&dir)
+            .read_receipts()
+            .expect_err("a log held past the timeout must not be read");
+        let waited = started.elapsed();
+        drop(lock);
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
+        assert!(
+            error.to_string().contains("storage_legacy_jsonl_head_busy"),
+            "{error}"
+        );
+        assert!(waited >= READ_LOCK_TIMEOUT, "waited {waited:?}");
+        assert!(
+            waited < READ_LOCK_TIMEOUT + Duration::from_secs(2),
+            "waited {waited:?}"
+        );
+
+        // Once the writer is gone the same state is a plain rollback again.
+        assert_head_rollback(
+            &NodeStore::new(&dir)
+                .read_receipts()
+                .expect_err("no writer: rollback"),
+        );
+
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn jsonl_read_keeps_the_rollback_error_without_a_usable_lock_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = unique_test_dir("postfiat-storage-jsonl-no-lock-test");
+        receipt_log_ahead_of_head(&dir, 2, 1);
+        let lock_path = dir.join(
+            NodeStore::jsonl_lock_file_name(&dir.join(RECEIPTS_APPEND_FILE))
+                .expect("receipt lock name"),
+        );
+
+        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o000))
+            .expect("make lock unopenable");
+        if File::open(&lock_path).is_err() {
+            // Root opens mode-000 files, so this half only runs unprivileged.
+            assert_head_rollback(
+                &NodeStore::new(&dir)
+                    .read_receipts()
+                    .expect_err("unopenable lock: rollback"),
+            );
+        }
+
+        fs::remove_file(&lock_path).expect("remove lock file");
+        assert_head_rollback(
+            &NodeStore::new(&dir)
+                .read_receipts()
+                .expect_err("missing lock: rollback"),
+        );
+        assert!(
+            !lock_path.exists(),
+            "the read path must not create the mutation lock file"
+        );
+
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    /// #333 asks for a consistent view or a retryable error. Under 2,000
+    /// back-to-back appends every concurrent read must return a complete,
+    /// non-shrinking record list or `storage_legacy_jsonl_head_busy` (the
+    /// writer can keep winning the lock for the whole bound); a rollback or
+    /// any other log/head error fails the test, and a busy read must succeed
+    /// when the caller retries.
+    #[test]
+    fn jsonl_reads_concurrent_with_2000_appends_are_consistent_or_busy() {
+        const RECORDS: usize = 2000;
+        let dir = unique_test_dir("postfiat-storage-jsonl-stress-test");
+        let writer_store = NodeStore::new(&dir);
+        writer_store
+            .write_receipts(&[])
+            .expect("write empty receipts");
+        writer_store
+            .append_receipt_record(&sample_receipt("tx-0", "tesSUCCESS"))
+            .expect("first append");
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader_dir = dir.clone();
+        let reader_done = Arc::clone(&done);
+        let reader = std::thread::spawn(move || {
+            let store = NodeStore::new(&reader_dir);
+            let (mut reads, mut busy, mut retried_ok) = (0_u64, 0_u64, 0_u64);
+            let mut failures = Vec::new();
+            let mut last_len = 0_usize;
+            let mut after_busy = false;
+            loop {
+                let finished = reader_done.load(Ordering::Acquire);
+                reads += 1;
+                match store.read_receipts() {
+                    Ok(receipts) => {
+                        assert!(receipts.len() >= last_len, "records went backwards");
+                        last_len = receipts.len();
+                        retried_ok += u64::from(after_busy);
+                        after_busy = false;
+                    }
+                    Err(error)
+                        if error.kind() == io::ErrorKind::WouldBlock
+                            && error.to_string().contains("storage_legacy_jsonl_head_busy") =>
+                    {
+                        busy += 1;
+                        after_busy = true;
+                    }
+                    Err(error) => failures.push(error.to_string()),
+                }
+                // The loop only ends on a successful read after the writer
+                // stopped, so every busy read is followed by a good retry.
+                if finished && !after_busy {
+                    return (reads, busy, retried_ok, last_len, failures);
+                }
+            }
+        });
+        for index in 1..RECORDS {
+            writer_store
+                .append_receipt_record(&sample_receipt(&format!("tx-{index}"), "tesSUCCESS"))
+                .expect("append under concurrent reads");
+        }
+        done.store(true, Ordering::Release);
+        let (reads, busy, retried_ok, last_len, failures) = reader.join().expect("reader thread");
+        eprintln!(
+            "jsonl stress: {RECORDS} appends, {reads} concurrent reads, {} failed, {busy} busy, {retried_ok} busy retries succeeded",
+            failures.len()
+        );
+        assert!(reads > 1, "the reader must overlap the writer");
+        assert_eq!(last_len, RECORDS);
+        assert!(
+            failures.is_empty(),
+            "{} of {reads} reads failed; first: {}",
+            failures.len(),
+            failures[0]
         );
 
         fs::remove_dir_all(dir).expect("cleanup");
