@@ -4,13 +4,13 @@ namespace FastPayV3
 
 /-! ### Helper Primitives -/
 
-/-- Check policy validity (`FastPayRecoveryPolicyV1::validate`, `fastpay_recovery_types.rs:98`). -/
+/-- Check policy validity (`FastPayRecoveryPolicyV1::validate`, `fastpay_recovery_types.rs`). -/
 def validPolicy (p : RecoveryPolicyV1) : Bool :=
   p.activationHeight > 0 &&
   p.maxValidityBlocks > 0 &&
   p.maxRecoveryBlocks > 0
 
-/-- Check order recovery window (`FastPayOrderRecoveryV1::validate`, `fastpay_recovery_types.rs:398`). -/
+/-- Check order recovery window (`FastPayOrderRecoveryV1::validate`, `fastpay_recovery_types.rs`). -/
 def validRecoveryMeta (r : RecoveryMeta) (p : RecoveryPolicyV1) : Bool :=
   validPolicy p &&
   r.committeeEpoch > 0 &&
@@ -21,7 +21,7 @@ def validRecoveryMeta (r : RecoveryMeta) (p : RecoveryPolicyV1) : Bool :=
   r.recoveryClosesAtHeight - r.expiresAtHeight ≤ p.maxRecoveryBlocks
 
 /-- Check recovery domain, epoch, lock_id, and validity window
-    (`validate_fastpay_v3_recovery`, `owned_transfer_recovery.rs:147-173`). -/
+    (`validate_fastpay_v3_recovery`, `owned_transfer_recovery.rs`). -/
 def validateFastPayV3Recovery
     (order : FastPayOrderV3)
     (ctx : VerificationContext)
@@ -43,7 +43,7 @@ def hasDupValidatorIds : List ValidatorId → Bool
   | v :: rest => rest.contains v || hasDupValidatorIds rest
 
 /-- Verify validator votes (`validate_commitment_shape` + `verify_fastpay_votes_v3`,
-    `owned_transfer_recovery.rs:223-262`). -/
+    `owned_transfer_recovery.rs`). -/
 def verifyVotesAux
     (ctx : VerificationContext)
     (order : FastPayOrderV3)
@@ -66,7 +66,7 @@ def verifyVotesV3
   else verifyVotesAux ctx order votes 0
 
 /-- Verify a v3 certificate (`verify_owned_{transfer,unwrap}_certificate_v3`,
-    `owned_transfer_recovery.rs:334-434`). -/
+    `owned_transfer_recovery.rs`). -/
 def verifyCertificateV3
     (cert : FastPayCertificateV3)
     (ctx : VerificationContext)
@@ -82,7 +82,7 @@ def verifyCertificateV3
     else
       .ok valid
 
-/-- Check owned-object capacity (`ensure_owned_object_capacity`, `owned_transfer.rs:50-66`). -/
+/-- Check owned-object capacity (`ensure_owned_object_capacity`, `owned_transfer.rs`). -/
 def ensureOwnedObjectCapacity
     (current consumed created maxCap : Nat)
     : Except OwnedTransferError Unit :=
@@ -90,7 +90,7 @@ def ensureOwnedObjectCapacity
   else if current + (created - consumed) > maxCap then .error .resourceLimitExceeded
   else .ok ()
 
-/-- Check fence capacity (`ensure_fastpay_fence_capacity`, `owned_transfer_recovery.rs:576-581`). -/
+/-- Check fence capacity (`ensure_fastpay_fence_capacity`, `owned_transfer_recovery.rs`). -/
 def ensureFenceCapacity (s : LedgerState) (ctx : VerificationContext) : Except OwnedTransferError Unit :=
   if s.fences.length ≥ ctx.maxVersionFences then .error .resourceLimitExceeded
   else .ok ()
@@ -101,7 +101,7 @@ def isRefFenced (s : LedgerState) (ref : OwnedObjectRef) : Bool :=
     fence.inputs.any fun f => f.id == ref.id && f.version == ref.version
 
 /-- Reject if any input `(id, version)` is already fenced
-    (`ensure_fastpay_inputs_unfenced`, `owned_transfer_recovery.rs:583-598`). -/
+    (`ensure_fastpay_inputs_unfenced`, `owned_transfer_recovery.rs`). -/
 def ensureInputsUnfenced
     (s : LedgerState)
     (inputs : List OwnedObjectRef)
@@ -109,7 +109,7 @@ def ensureInputsUnfenced
   if inputs.any (isRefFenced s) then .error .versionFenced
   else .ok ()
 
-/-- Compute `next_versions` (`next_fastpay_versions`, `owned_transfer_recovery.rs:600-615`). -/
+/-- Compute `next_versions` (`next_fastpay_versions`, `owned_transfer_recovery.rs`). -/
 def nextVersions (inputs : List OwnedObjectRef) : List OwnedObjectRef :=
   inputs.map fun r => { r with version := r.version + 1 }
 
@@ -179,7 +179,7 @@ def consumeInputs
         .ok (rem', obj.value + restVal, asset)
 
 /-- Build validated output objects for a transfer, rejecting zero values,
-    mixed assets, and output ID collisions (`owned_transfer.rs:451-468,633-649`). -/
+    mixed assets, and output ID collisions (`owned_transfer.rs`). -/
 def buildOutputsAux
     (ctx : VerificationContext)
     (existingIds : List ObjectId)
@@ -202,7 +202,7 @@ def buildOutputsAux
         .ok ({ id := oid, version := 1, owner := spec.owner, value := spec.value, asset := spec.asset } :: tail)
 
 /-- Advance the version of each input object in place by `+1`
-    (`owned_transfer_recovery.rs:869-876`). -/
+    (`owned_transfer_recovery.rs`). -/
 def advanceObjectVersions (objs : List OwnedObject) (inputs : List OwnedObjectRef) : List OwnedObject :=
   objs.map fun o =>
     if inputs.any (fun r => r.id == o.id && r.version == o.version) then
@@ -218,7 +218,7 @@ def dedupBy {α β : Type} [DecidableEq β] (key : α → β) : List α → List
 
 /-! ### Core Owned-Object Settlement Operations -/
 
-/-- `wrap_to_owned` (`owned_transfer.rs:667-707`): debit native account balance
+/-- `wrap_to_owned` (`owned_transfer.rs`): debit native account balance
     and mint a fresh owned object of equal value. -/
 def wrapToOwned
     (s : LedgerState)
@@ -239,7 +239,7 @@ def wrapToOwned
       { id := objectId, version := 1, owner := owner, value := amount, asset := asset }
     .ok ({ s with accounts := accounts', ownedObjects := s.ownedObjects ++ [obj] }, obj)
 
-/-- `apply_owned_transfer` (`owned_transfer.rs:376-476`). -/
+/-- `apply_owned_transfer` (`owned_transfer.rs`). -/
 def applyOwnedTransfer
     (s : LedgerState)
     (inputs : List OwnedObjectRef)
@@ -261,7 +261,7 @@ def applyOwnedTransfer
     else
       .ok ({ s with ownedObjects := rem ++ created, burnedFees := s.burnedFees + fee }, created)
 
-/-- `apply_owned_unwrap` (`owned_transfer.rs:482-609`). -/
+/-- `apply_owned_unwrap` (`owned_transfer.rs`). -/
 def applyOwnedUnwrap
     (s : LedgerState)
     (inputs : List OwnedObjectRef)
@@ -299,7 +299,7 @@ def applyOwnedUnwrap
       .ok ({ s with accounts := accounts', ownedObjects := owned', burnedFees := s.burnedFees + fee }, changeObj)
 
 /-- Construct a `Confirmed` fence (`{transfer,unwrap}_confirmed_fence`,
-    `owned_transfer_recovery.rs:617-673`). -/
+    `owned_transfer_recovery.rs`). -/
 def makeConfirmedFence
     (cert : FastPayCertificateV3)
     (decisionHeight : Nat)
@@ -315,7 +315,7 @@ def makeConfirmedFence
     decidedAtHeight := decisionHeight
     nextVersions    := nextVersions cert.order.inputs }
 
-/-- Construct a `Cancelled` fence (`owned_transfer_recovery.rs:853-865`). -/
+/-- Construct a `Cancelled` fence (`owned_transfer_recovery.rs`). -/
 def makeCancelledFence
     (order : FastPayOrderV3)
     (decisionHeight : Nat)
@@ -331,7 +331,7 @@ def makeCancelledFence
     nextVersions    := nextVersions order.inputs }
 
 /-- Apply a certified v3 transfer at an explicit decision height & origin
-    (`apply_owned_transfer_certificate_v3_at_decision`, `owned_transfer_recovery.rs:452-479`). -/
+    (`apply_owned_transfer_certificate_v3_at_decision`, `owned_transfer_recovery.rs`). -/
 def applyOwnedTransferCertV3At
     (s : LedgerState)
     (cert : FastPayCertificateV3)
@@ -351,7 +351,7 @@ def applyOwnedTransferCertV3At
   | .unwrap .. => .error .invalidRecovery
 
 /-- Direct consensusless transfer certificate application
-    (`apply_owned_transfer_certificate_v3`, `owned_transfer_recovery.rs:436-450`). -/
+    (`apply_owned_transfer_certificate_v3`, `owned_transfer_recovery.rs`). -/
 def applyOwnedTransferCertV3
     (s : LedgerState)
     (cert : FastPayCertificateV3)
@@ -362,7 +362,7 @@ def applyOwnedTransferCertV3
     cert.order.recovery.validFromHeight .consensusless
 
 /-- Apply a certified v3 unwrap at an explicit decision height & origin
-    (`apply_owned_unwrap_certificate_v3_at_decision`, `owned_transfer_recovery.rs:497-524`). -/
+    (`apply_owned_unwrap_certificate_v3_at_decision`, `owned_transfer_recovery.rs`). -/
 def applyOwnedUnwrapCertV3At
     (s : LedgerState)
     (cert : FastPayCertificateV3)
@@ -382,7 +382,7 @@ def applyOwnedUnwrapCertV3At
   | .transfer .. => .error .invalidRecovery
 
 /-- Direct consensusless unwrap certificate application
-    (`apply_owned_unwrap_certificate_v3`, `owned_transfer_recovery.rs:481-495`). -/
+    (`apply_owned_unwrap_certificate_v3`, `owned_transfer_recovery.rs`). -/
 def applyOwnedUnwrapCertV3
     (s : LedgerState)
     (cert : FastPayCertificateV3)
@@ -393,7 +393,7 @@ def applyOwnedUnwrapCertV3
     cert.order.recovery.validFromHeight .consensusless
 
 /-- Validate owner admission of a signed v3 order (`validate_owned_{transfer,unwrap}_v3_admission`,
-    `owned_transfer_recovery.rs:264-332`). -/
+    `owned_transfer_recovery.rs`). -/
 def validateOrderV3Admission
     (s : LedgerState)
     (signed : SignedOrderV3)
@@ -412,12 +412,16 @@ def validateOrderV3Admission
       let _ ← applyOwnedUnwrap s inputs toAddr amount asset fee nonce signed.ownerPubkey ctx
       .ok ()
 
-/-! ### LIVE (Current Rust) Recovery State Machine — Faithful to `owned_transfer_recovery.rs:675-879` -/
+/-! ### LIVE Recovery State Machine (historical rules, before recovery v2 activation)
 
-/-- Exact model of `record_fastpay_recovery_reveal_v1` (`owned_transfer_recovery.rs:675-744`).
-    Faithfully reproduces:
-    - Capacity check BEFORE deduplication (line 689 vs 724)
-    - Deduplication keyed ONLY on `certificate_digest` (line 727), NOT on `(lock_id, order_digest)`. -/
+Hand-written model (not checked against Rust) of `record_fastpay_recovery_reveal_v1` and
+`execute_fastpay_recovery_decision_v1` in `crates/execution/src/owned_transfer_recovery.rs`
+as of `main` at commit `cade001b2`; this PR keeps those two functions unchanged and runs
+them before `fastpay_recovery_v2_activation_height`. -/
+
+/-- Hand-written model (not checked against Rust) of `record_fastpay_recovery_reveal_v1`:
+    - the capacity check runs before deduplication;
+    - deduplication is keyed only on `certificate_digest`, not on `(lock_id, order_digest)`. -/
 def recordRecoveryRevealLive
     (s : LedgerState)
     (cert : FastPayCertificateV3)
@@ -445,11 +449,11 @@ def recordRecoveryRevealLive
             certificate       := cert }
         .ok ({ s with reveals := s.reveals ++ [reveal] }, reveal)
 
-/-- Exact model of `execute_fastpay_recovery_decision_v1` (`owned_transfer_recovery.rs:746-879`).
-    Faithfully reproduces:
-    - Idempotent fence early return BEFORE request auth (lines 761-765)
-    - Filtering reveals ONLY by `reveal.lock_id == lock_id` (line 773)
-    - Deduplicating reveals by `certificate_digest` and returning `.invalidRecovery` if `> 1` (lines 775-779). -/
+/-- Hand-written model (not checked against Rust) of `execute_fastpay_recovery_decision_v1`:
+    - the idempotent fence return runs before any request authentication;
+    - reveals are filtered only by `reveal.lock_id == lock_id`;
+    - reveals are deduplicated by `certificate_digest`, and more than one is `.invalidRecovery`;
+    - a cancellation needs no validator evidence. -/
 def executeRecoveryDecisionLive
     (s : LedgerState)
     (req : RecoveryDecisionRequestV1)
@@ -490,23 +494,56 @@ def executeRecoveryDecisionLive
           .ok ({ s with ownedObjects := owned', fences := s.fences ++ [fence] }, fence)
         | _ => .error .invalidRecovery
 
-/-! ### FIXED Recovery State Machine -/
+/-! ### FIXED Recovery State Machine (recovery v2)
+
+Hand-written model (not checked against Rust) of `record_fastpay_recovery_reveal_v2` and
+`execute_fastpay_recovery_decision_v2` in `crates/execution/src/owned_transfer_recovery.rs`
+(PR #366). Not modelled: the input-count cap, the per-committee domain and epoch fields of an
+attestation, and the choice of the attesting committee (`fastpay_cancel_relevant_committees`);
+the model has one committee, the context's. -/
 
 /-- Whether two input reference lists share any `(id, version)`. -/
 def inputsOverlap (xs ys : List OwnedObjectRef) : Bool :=
   xs.any fun x => ys.any fun y => x.id == y.id && x.version == y.version
 
-/-- Whether any reveal in `s.reveals` touches any input `(id, version)` in `inputs`. -/
+/-- Whether any reveal in `s.reveals` touches any input `(id, version)` in `inputs`
+    (`reveals_overlap_inputs`). -/
 def anyRevealOverlapsInputs (s : LedgerState) (inputs : List OwnedObjectRef) : Bool :=
   s.reveals.any fun r => inputsOverlap r.certificate.order.inputs inputs
 
-/-- Fixed `record_fastpay_recovery_reveal_v1`:
-    1. Verifies window, unfenced inputs, and certificate BEFORE touching state.
-    2. Deduplicates by `lock_id` + `order_digest` BEFORE the capacity check:
-       - Same `(lock_id, order_digest)` with ANY valid quorum vote subset is idempotent!
-       - Same `lock_id` with a *conflicting* `order_digest` fails closed with `.invalidRecovery`
-         (and is impossible under honest quorum intersection!).
-    3. Checks reveal capacity only when actually inserting a new reveal. -/
+/-- `verify_fastpay_cancel_attestations_v1` for the one relevant committee (the context's):
+    at least `quorum` attestations, from distinct members, each for exactly this order's lock
+    id and inputs, each with a valid signature. Any bad attestation fails the request. -/
+def verifyCancelAttestations
+    (ctx : VerificationContext)
+    (order : FastPayOrderV3)
+    (atts : List CancelAttestation)
+    : Except OwnedTransferError Unit :=
+  if atts.length < ctx.quorum then .error (.insufficientQuorum atts.length ctx.quorum)
+  else if hasDupValidatorIds (atts.map (·.validatorId)) then .error .invalidRecovery
+  else if atts.all (fun a =>
+      ctx.committee.contains a.validatorId && a.lockId == order.lockId &&
+      a.inputs == order.inputs && ctx.verifyAttestationSig a.validatorId a.lockId a.inputs a.sig)
+  then .ok ()
+  else .error .invalidRecovery
+
+/-- `fastpay_replay_owner_matches`: an idempotent replay answers only the fence's owner — the
+    certificate's owner key (confirmed), or the key that owns every advanced object (cancelled). -/
+def replayOwnerMatches (s : LedgerState) (fence : VersionFenceV1) (owner : OwnerId) : Bool :=
+  match fence.decision with
+  | .confirmed _ _ =>
+    match fence.certificate with
+    | some cert => cert.ownerPubkey == owner
+    | none => false
+  | .cancelled =>
+    !fence.nextVersions.isEmpty &&
+    fence.nextVersions.all fun n =>
+      s.ownedObjects.any fun o => o.id == n.id && o.version == n.version && o.owner == owner
+
+/-- Model of `record_fastpay_recovery_reveal_v2`: window, fences, then one lookup of an
+    existing reveal with the same `(lock_id, order_digest)`; a new reveal at a full table is
+    refused before the certificate is verified; a duplicate is verified and then returns the
+    existing reveal unchanged. -/
 def recordRecoveryRevealFixed
     (s : LedgerState)
     (cert : FastPayCertificateV3)
@@ -518,30 +555,29 @@ def recordRecoveryRevealFixed
   else if currentHeight ≥ recMeta.recoveryClosesAtHeight then .error .expired
   else do
     ensureInputsUnfenced s cert.order.inputs
-    let _ ← verifyCertificateV3 cert ctx recMeta.expiresAtHeight
     let oDigest := orderDigest cert.order
-    let cDigest := certificateDigest cert
-    match s.reveals.find? (fun existing => existing.lockId == cert.order.lockId) with
-    | some existing =>
-      if existing.orderDigest == oDigest then .ok (s, existing)
-      else .error .invalidRecovery
-    | none =>
-      if s.reveals.length ≥ ctx.maxRecoveryReveals then .error .resourceLimitExceeded
-      else
+    let existing := s.reveals.find? (fun e => e.lockId == cert.order.lockId && e.orderDigest == oDigest)
+    if existing.isNone && s.reveals.length ≥ ctx.maxRecoveryReveals then .error .resourceLimitExceeded
+    else do
+      let _ ← verifyCertificateV3 cert ctx recMeta.expiresAtHeight
+      match existing with
+      | some e => .ok (s, e)
+      | none =>
         let reveal : RecoveryRevealV1 :=
           { lockId            := cert.order.lockId
             orderDigest       := oDigest
-            certificateDigest := cDigest
+            certificateDigest := certificateDigest cert
             revealedAtHeight  := currentHeight
             certificate       := cert }
         .ok ({ s with reveals := s.reveals ++ [reveal] }, reveal)
 
-/-- Fixed `execute_fastpay_recovery_decision_v1`:
-    1. Authenticates request recovery metadata & owner signature BEFORE idempotent fence replay.
-    2. Deduplicates reveals for `lock_id` by `order_digest` (not `certificate_digest`):
-       multiple valid quorum vote subsets of the SAME order never deadlock recovery!
-    3. Before executing `Cancelled`, verifies that NO reveal in `s.reveals` overlaps any input
-       `(id, version)` (blocking the cross-lock cancellation exploit!). -/
+/-- Model of `execute_fastpay_recovery_decision_v2`:
+    1. Authenticates the request (recovery fields, owner signature) before any lookup.
+    2. Answers an idempotent replay only for the fence's owner (`replayOwnerMatches`), and
+       confirms a revealed certificate only for a request signed by its owner key.
+    3. Deduplicates reveals for `lock_id` by `order_digest`.
+    4. Cancels only if no reveal spends an input and a quorum of cancel attestations for this
+       order's lock id and inputs verifies (`verifyCancelAttestations`). -/
 def executeRecoveryDecisionFixed
     (s : LedgerState)
     (req : RecoveryDecisionRequestV1)
@@ -554,17 +590,17 @@ def executeRecoveryDecisionFixed
   else if req.submittedAtHeight != currentHeight
        || currentHeight < order.recovery.recoveryClosesAtHeight then .error .notYetValid
   else do
-    -- Authenticate request before any state lookup / idempotent fence return (Fix 4)
     validateFastPayV3Recovery order ctx order.recovery.expiresAtHeight
     if !ctx.verifyOwnerSig req.signedOrder.ownerPubkey order req.signedOrder.ownerSig then
       .error .ownerAuthFailed
     else
       match s.fences.find? (fun f => f.lockId == order.lockId && f.inputs == inputs) with
-      | some existing => .ok (s, existing)
+      | some existing =>
+        if replayOwnerMatches s existing req.signedOrder.ownerPubkey then .ok (s, existing)
+        else .error .ownerAuthFailed
       | none => do
         ensureInputsUnfenced s inputs
         ensureFenceCapacity s ctx
-        -- Deduplicate reveals for this lockId by orderDigest, NOT certificateDigest (Fix 1)
         let filtered := s.reveals.filter (fun r => r.lockId == order.lockId)
         let revealed := dedupBy (·.orderDigest) filtered
         if revealed.length > 1 then .error .invalidRecovery
@@ -574,6 +610,8 @@ def executeRecoveryDecisionFixed
                 || reveal.certificate.order.operation != order.operation
                 || reveal.certificate.order.inputs != inputs then
               .error .invalidRecovery
+            else if reveal.certificate.ownerPubkey != req.signedOrder.ownerPubkey then
+              .error .ownerAuthFailed
             else
               let verHeight := reveal.certificate.order.recovery.expiresAtHeight
               match reveal.certificate.order.core.payload with
@@ -582,10 +620,10 @@ def executeRecoveryDecisionFixed
               | .unwrap .. =>
                 applyOwnedUnwrapCertV3At s reveal.certificate ctx verHeight currentHeight .orderedRecovery
           | [] =>
-            -- Block cross-lock cancellation when any revealed certificate touches these inputs (Fix 2)
             if anyRevealOverlapsInputs s inputs then .error .invalidRecovery
             else do
               validateOrderV3Admission s req.signedOrder ctx order.recovery.expiresAtHeight
+              verifyCancelAttestations ctx order req.cancelAttestations
               let fence := makeCancelledFence order currentHeight
               let owned' := advanceObjectVersions s.ownedObjects inputs
               .ok ({ s with ownedObjects := owned', fences := s.fences ++ [fence] }, fence)

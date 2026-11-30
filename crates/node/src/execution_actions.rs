@@ -585,6 +585,9 @@ pub(super) fn asset_execution_compatibility_for_genesis_and_governance(
         .with_fastpay_committee_rules_v1_activation_height(
             governance.fastpay_committee_rules_v1_activation_height(),
         )
+        .with_fastpay_recovery_v2_activation_height(
+            postfiat_types::fastpay_recovery_v2_activation_height(genesis, governance),
+        )
 }
 
 pub(super) fn asset_execution_compatibility_with_chain_activation(
@@ -627,6 +630,9 @@ pub(super) fn asset_execution_compatibility_with_chain_activation(
         )
         .with_fastpay_committee_rules_v1_activation_height(
             governance.fastpay_committee_rules_v1_activation_height(),
+        )
+        .with_fastpay_recovery_v2_activation_height(
+            postfiat_types::fastpay_recovery_v2_activation_height(genesis, governance),
         )
 }
 
@@ -2668,6 +2674,11 @@ pub(super) fn governance_amendment_lifecycle_rejection(
             "invalid_fastpay_committee_rules_v1_activation_height",
             "fastpay-committee-rules-v1",
         ),
+        (
+            postfiat_types::GOVERNANCE_KIND_FASTPAY_RECOVERY_V2_ACTIVATION_HEIGHT,
+            "invalid_fastpay_recovery_v2_activation_height",
+            "fastpay-recovery-v2",
+        ),
     ] {
         if amendment.kind == kind && u64::from(amendment.value) <= block_height {
             return Some((
@@ -2892,6 +2903,10 @@ pub(super) fn governance_amendment_current_value(governance: &GovernanceState, k
             .fastpay_committee_rules_v1_activation_height()
             .and_then(|height| u32::try_from(height).ok())
             .unwrap_or(0),
+        postfiat_types::GOVERNANCE_KIND_FASTPAY_RECOVERY_V2_ACTIVATION_HEIGHT => governance
+            .fastpay_recovery_v2_activation_height()
+            .and_then(|height| u32::try_from(height).ok())
+            .unwrap_or(0),
         kind if postfiat_types::is_pq_rehearsal_kind(kind) => governance
             .amendments
             .iter()
@@ -2946,6 +2961,7 @@ fn governance_amendment_has_materialized_current_value(kind: &str) -> bool {
             | postfiat_types::GOVERNANCE_KIND_CONSENSUS_V2_TIMEOUT_QC_MERGE_ACTIVATION_HEIGHT
             | postfiat_types::GOVERNANCE_KIND_GOVERNANCE_BFT_QUORUM_V1_ACTIVATION_HEIGHT
             | postfiat_types::GOVERNANCE_KIND_FASTPAY_COMMITTEE_RULES_V1_ACTIVATION_HEIGHT
+            | postfiat_types::GOVERNANCE_KIND_FASTPAY_RECOVERY_V2_ACTIVATION_HEIGHT
             | GOVERNANCE_KIND_SHIELDED_ATOMIC_BATCH_ACTIVATION_HEIGHT
             | GOVERNANCE_KIND_RECIPIENT_FORMAT_ACTIVATION_HEIGHT
             | GOVERNANCE_KIND_ASSET_ORCHARD_PRICING_ENFORCEMENT_ACTIVATION_HEIGHT

@@ -1,4 +1,4 @@
-import FastPayV3.StateMachine
+import FastPayV3.FixedSpec
 import FastPayV3.Quorum
 
 namespace FastPayV3
@@ -456,7 +456,10 @@ theorem consumeInputs_inputs_mem
                   · cases hci
                   · exact hsub_ci a hci
 
-/-! ### Core Safety Theorems: Fence Persistence, Exclusivity, No Double-Spend, Version Monotonicity -/
+/-! ### Safety invariants of the model: fence persistence, exclusivity, fenced inputs, version monotonicity
+
+These invariants also hold for the historical (pre-fix) rules; they are not evidence for
+the fix. -/
 
 /-- Every `applyOwnedTransferCertV3At` appends one fence, retires consumed inputs,
     preserves `NoDupObjectIds`, preserves `FencesPairwiseDisjoint`, and is version-monotone. -/
@@ -749,31 +752,8 @@ theorem stepFixed_safety
       cases h
       -- recordRecoveryRevealFixed does not touch ownedObjects or fences
       have hsame : pair.1.fences = s.fences ∧ pair.1.ownedObjects = s.ownedObjects := by
-        unfold recordRecoveryRevealFixed at hr
-        dsimp only at hr
-        split at hr
-        · cases hr
-        · split at hr
-          · cases hr
-          · cases hunf : ensureInputsUnfenced s cert.order.inputs with
-            | error e => simp [hunf, bind, Except.bind] at hr
-            | ok u =>
-              simp only [hunf, bind, Except.bind] at hr
-              cases hver : verifyCertificateV3 cert ctx cert.order.recovery.expiresAtHeight with
-              | error e => simp [hver] at hr
-              | ok k =>
-                simp only [hver] at hr
-                cases hfind : s.reveals.find? (fun e => e.lockId == cert.order.lockId) with
-                | some ex =>
-                  simp only [hfind] at hr
-                  split at hr
-                  · cases hr; exact ⟨rfl, rfl⟩
-                  · cases hr
-                | none =>
-                  simp only [hfind] at hr
-                  split at hr
-                  · cases hr
-                  · cases hr; exact ⟨rfl, rfl⟩
+        have ⟨_, ho, hf, _⟩ := recordRecoveryRevealFixed_frame hr
+        exact ⟨hf, ho⟩
       refine ⟨⟨[], by simp [hsame.1]⟩, fun hd => by rw [hsame.1]; exact hd, ?_⟩
       intro hnd
       rw [hsame.2]
@@ -788,85 +768,39 @@ theorem stepFixed_safety
     | ok pair =>
       simp only [hd, Except.map] at h
       cases h
-      unfold executeRecoveryDecisionFixed at hd
-      dsimp only at hd
-      split at hd
-      · cases hd
-      · split at hd
-        · cases hd
-        · cases hval : validateFastPayV3Recovery req.signedOrder.order ctx req.signedOrder.order.recovery.expiresAtHeight with
-          | error e => simp [hval, bind, Except.bind] at hd
-          | ok u =>
-            simp only [hval, bind, Except.bind] at hd
-            split at hd
-            · cases hd
-            · cases hfind : s.fences.find? (fun f => f.lockId == req.signedOrder.order.lockId && f.inputs == req.signedOrder.order.inputs) with
-              | some ex =>
-                simp only [hfind] at hd
-                cases hd
-                refine ⟨⟨[], by simp⟩, fun h => h, ?_⟩
-                intro hnd
-                refine ⟨hnd, ?_⟩
-                intro o ho o' ho' hoid
-                have heq := eq_of_mem_nodup_id hnd ho' ho hoid
-                rw [heq]; exact Nat.le_refl _
-              | none =>
-                simp only [hfind] at hd
-                cases hunf : ensureInputsUnfenced s req.signedOrder.order.inputs with
-                | error e => simp [hunf] at hd
-                | ok u1 =>
-                  simp only [hunf] at hd
-                  cases hfc : ensureFenceCapacity s ctx with
-                  | error e => simp [hfc] at hd
-                  | ok u2 =>
-                    simp only [hfc] at hd
-                    split at hd
-                    · cases hd
-                    · cases hrev : dedupBy (·.orderDigest) (s.reveals.filter (fun r => r.lockId == req.signedOrder.order.lockId)) with
-                      | nil =>
-                        simp only [hrev] at hd
-                        split at hd
-                        · cases hd
-                        · cases hadm : validateOrderV3Admission s req.signedOrder ctx req.signedOrder.order.recovery.expiresAtHeight with
-                          | error e => simp [hadm] at hd
-                          | ok u3 =>
-                            simp only [hadm] at hd
-                            cases hd
-                            refine ⟨⟨[makeCancelledFence req.signedOrder.order ch], rfl⟩, ?_, ?_⟩
-                            · intro hdisj
-                              exact fencesPairwiseDisjoint_append_one hdisj hunf
-                            · intro hnd
-                              refine ⟨?_, ?_⟩
-                              · unfold NoDupObjectIds
-                                rw [advanceObjectVersions_preserves_ids]
-                                exact hnd
-                              · intro o ho o' ho' hoid
-                                exact advanceObjectVersions_mono hnd ho ho' hoid
-                      | cons reveal rest =>
-                        cases rest with
-                        | cons r2 rs => simp [hrev] at hd
-                        | nil =>
-                          simp only [hrev] at hd
-                          split at hd
-                          · cases hd
-                          · cases hpay : reveal.certificate.order.core.payload with
-                            | transfer _ _ _ _ =>
-                              simp only [hpay] at hd
-                              have ⟨hf, hfinp, hunf', hnd_part⟩ := applyOwnedTransferCertV3At_safety hd
-                              refine ⟨⟨[pair.2], hf⟩, ?_, ?_⟩
-                              · intro hdisj
-                                rw [hf]
-                                exact fencesPairwiseDisjoint_append_one hdisj (by rw [hfinp]; exact hunf')
-                              · intro hnd
-                                have ⟨hnd', _, hmono⟩ := hnd_part hnd
-                                exact ⟨hnd', hmono⟩
-                            | unwrap _ _ _ _ _ _ =>
-                              simp only [hpay] at hd
-                              have ⟨hf, hfinp, hunf', hnd_part⟩ := applyOwnedUnwrapCertV3At_safety hd
-                              refine ⟨⟨[pair.2], hf⟩, ?_, hnd_part⟩
-                              intro hdisj
-                              rw [hf]
-                              exact fencesPairwiseDisjoint_append_one hdisj (by rw [hfinp]; exact hunf')
+      rcases executeRecoveryDecisionFixed_cases hd with
+        ⟨hs, _⟩ | ⟨reveal, _, _, happ | happ⟩ | ⟨hunf, _, _, _, _, hs⟩
+      · rw [hs]
+        refine ⟨⟨[], by simp⟩, fun h => h, ?_⟩
+        intro hnd
+        refine ⟨hnd, ?_⟩
+        intro o ho o' ho' hoid
+        have heq := eq_of_mem_nodup_id hnd ho' ho hoid
+        rw [heq]; exact Nat.le_refl _
+      · have ⟨hf, hfinp, hunf', hnd_part⟩ := applyOwnedTransferCertV3At_safety happ
+        refine ⟨⟨[pair.2], hf⟩, ?_, ?_⟩
+        · intro hdisj
+          rw [hf]
+          exact fencesPairwiseDisjoint_append_one hdisj (by rw [hfinp]; exact hunf')
+        · intro hnd
+          have ⟨hnd', _, hmono⟩ := hnd_part hnd
+          exact ⟨hnd', hmono⟩
+      · have ⟨hf, hfinp, hunf', hnd_part⟩ := applyOwnedUnwrapCertV3At_safety happ
+        refine ⟨⟨[pair.2], hf⟩, ?_, hnd_part⟩
+        intro hdisj
+        rw [hf]
+        exact fencesPairwiseDisjoint_append_one hdisj (by rw [hfinp]; exact hunf')
+      · rw [hs]
+        refine ⟨⟨[makeCancelledFence req.signedOrder.order ch], rfl⟩, ?_, ?_⟩
+        · intro hdisj
+          exact fencesPairwiseDisjoint_append_one hdisj hunf
+        · intro hnd
+          refine ⟨?_, ?_⟩
+          · unfold NoDupObjectIds
+            rw [advanceObjectVersions_preserves_ids]
+            exact hnd
+          · intro o ho o' ho' hoid
+            exact advanceObjectVersions_mono hnd ho ho' hoid
 
 /-- **Fence Persistence (Single Step):** Once an `(id, version)` is fenced, it remains fenced forever. -/
 theorem fenced_persistent_step
@@ -930,7 +864,7 @@ theorem no_conflicting_fences_for_ref
     rw [hov] at hno
     cases hno
 
-/-- **No Double-Spend on Fenced Transfer Inputs:**
+/-- **Fenced inputs reject certificates (model), transfer:**
     Once any input `(id, version)` of a valid transfer certificate is fenced,
     `applyOwnedTransferCertV3` unconditionally rejects with `.error .versionFenced`. -/
 theorem fenced_blocks_transfer_cert
@@ -949,7 +883,7 @@ theorem fenced_blocks_transfer_cert
     exact ⟨ref, href, hfenced⟩
   simp [ensureInputsUnfenced, hany]
 
-/-- **No Double-Spend on Fenced Unwrap Inputs:**
+/-- **Fenced inputs reject certificates (model), unwrap:**
     Once any input `(id, version)` of a valid unwrap certificate is fenced,
     `applyOwnedUnwrapCertV3` unconditionally rejects with `.error .versionFenced`. -/
 theorem fenced_blocks_unwrap_cert

@@ -883,6 +883,9 @@ pub struct AssetExecutionCompatibility {
     pub navcoin_vault_safety_v1_activation_height: Option<u64>,
     /// Refuse owned deposits when no FastPay committee admits orders now or later.
     pub fastpay_committee_rules_v1_activation_height: Option<u64>,
+    /// FastPay recovery v2 (`fastpay_recovery_v2_activation_height`, genesis
+    /// first, else governance). `None` keeps the historical recovery rules.
+    pub fastpay_recovery_v2_activation_height: Option<u64>,
 }
 
 /// Which external-lane inputs of an [`AssetExecutionCompatibility`] came
@@ -965,6 +968,7 @@ impl AssetExecutionCompatibility {
             asset_gate_v1_activation_height: None,
             navcoin_vault_safety_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
+            fastpay_recovery_v2_activation_height: None,
         }
     }
 
@@ -1002,6 +1006,7 @@ impl AssetExecutionCompatibility {
             asset_gate_v1_activation_height: None,
             navcoin_vault_safety_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
+            fastpay_recovery_v2_activation_height: None,
         }
     }
 
@@ -1039,6 +1044,7 @@ impl AssetExecutionCompatibility {
             asset_gate_v1_activation_height: None,
             navcoin_vault_safety_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
+            fastpay_recovery_v2_activation_height: None,
         }
     }
 
@@ -1076,6 +1082,7 @@ impl AssetExecutionCompatibility {
             asset_gate_v1_activation_height: None,
             navcoin_vault_safety_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
+            fastpay_recovery_v2_activation_height: None,
         }
     }
 
@@ -1113,6 +1120,7 @@ impl AssetExecutionCompatibility {
             asset_gate_v1_activation_height: None,
             navcoin_vault_safety_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
+            fastpay_recovery_v2_activation_height: None,
         }
     }
 
@@ -1345,6 +1353,19 @@ impl AssetExecutionCompatibility {
 
     pub fn fastpay_committee_rules_v1_active(&self, block_height: u64) -> bool {
         self.fastpay_committee_rules_v1_activation_height
+            .is_some_and(|a| a > 0 && block_height >= a)
+    }
+
+    pub const fn with_fastpay_recovery_v2_activation_height(
+        mut self,
+        activation_height: Option<u64>,
+    ) -> Self {
+        self.fastpay_recovery_v2_activation_height = activation_height;
+        self
+    }
+
+    pub fn fastpay_recovery_v2_active(&self, block_height: u64) -> bool {
+        self.fastpay_recovery_v2_activation_height
             .is_some_and(|a| a > 0 && block_height >= a)
     }
 }

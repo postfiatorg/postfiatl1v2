@@ -10,16 +10,16 @@ abbrev AssetId     := Nat
 abbrev DomainId    := Nat
 abbrev SigVal      := Nat
 
-/-- Native PFT asset identifier (`OWNED_NATIVE_ASSET = "PFT"` in `owned_transfer.rs:24`). -/
+/-- Native PFT asset identifier (`OWNED_NATIVE_ASSET = "PFT"` in `owned_transfer.rs`). -/
 def nativeAssetId : AssetId := 0
 
-/-- Account lane balance entry (`Account` in `account_owned_asset_types.rs:8`). -/
+/-- Account lane balance entry (`Account` in `account_owned_asset_types.rs`). -/
 structure AccountEntry where
   addr    : AddrId
   balance : Nat
   deriving Repr, DecidableEq
 
-/-- Owned-value UTXO (`OwnedObject` in `account_owned_asset_types.rs:24`). -/
+/-- Owned-value UTXO (`OwnedObject` in `account_owned_asset_types.rs`). -/
 structure OwnedObject where
   id      : ObjectId
   version : Nat
@@ -28,26 +28,26 @@ structure OwnedObject where
   asset   : AssetId
   deriving Repr, DecidableEq
 
-/-- Input reference at a specific version (`OwnedObjectRef` in `account_owned_asset_types.rs:36`). -/
+/-- Input reference at a specific version (`OwnedObjectRef` in `account_owned_asset_types.rs`). -/
 structure OwnedObjectRef where
   id      : ObjectId
   version : Nat
   deriving Repr, DecidableEq
 
-/-- Output specification (`OwnedOutputSpec` in `account_owned_asset_types.rs:44`). -/
+/-- Output specification (`OwnedOutputSpec` in `account_owned_asset_types.rs`). -/
 structure OwnedOutputSpec where
   owner : OwnerId
   value : Nat
   asset : AssetId
   deriving Repr, DecidableEq
 
-/-- Operation kind (`FastPayOperationKindV1` in `fastpay_recovery_types.rs:432`). -/
+/-- Operation kind (`FastPayOperationKindV1` in `fastpay_recovery_types.rs`). -/
 inductive OperationKind where
   | transfer
   | unwrap
   deriving Repr, DecidableEq
 
-/-- Recovery window policy (`FastPayRecoveryPolicyV1` in `fastpay_recovery_types.rs:58`). -/
+/-- Recovery window policy (`FastPayRecoveryPolicyV1` in `fastpay_recovery_types.rs`). -/
 structure RecoveryPolicyV1 where
   activationHeight  : Nat
   maxValidityBlocks : Nat
@@ -86,7 +86,7 @@ structure OrderCore where
   deriving Repr, DecidableEq
 
 /-- Collision-free structural model of the domain-separated SHA3-384 `lock_id`
-    (`fastpay_{transfer,unwrap}_lock_id_v1` in `fastpay_recovery_types.rs:1088-1100`).
+    (`fastpay_{transfer,unwrap}_lock_id_v1` in `fastpay_recovery_types.rs`).
     Using the canonical preimage directly gives provable injectivity with zero axioms. -/
 abbrev LockId := OrderCore
 
@@ -124,7 +124,7 @@ def FastPayOrderV3.recovery (o : FastPayOrderV3) : RecoveryMeta :=
 def expectedLockId (o : FastPayOrderV3) : LockId := o.core
 
 /-- Collision-free structural model of `fastpay_{transfer,unwrap}_order_digest_v3`
-    (`owned_transfer_recovery.rs:37-49`). Depends strictly on the full order
+    (`owned_transfer_recovery.rs`). Depends strictly on the full order
     (preimage + `lock_id`), independent of validator votes. -/
 abbrev OrderDigest := FastPayOrderV3
 
@@ -144,7 +144,7 @@ def insertVoteSorted (v : Vote) : List Vote → List Vote
     else h :: insertVoteSorted v t
 
 /-- Canonically sort votes by `validatorId` (mirrors `votes.sort_by(|l, r| l.validator_id.cmp(&r.validator_id))`
-    in `owned_transfer_recovery.rs:533,558`). -/
+    in `owned_transfer_recovery.rs`). -/
 def sortVotes : List Vote → List Vote
   | [] => []
   | h :: t => insertVoteSorted h (sortVotes t)
@@ -165,8 +165,8 @@ structure FastPayCertificateV3 where
   deriving Repr, DecidableEq
 
 /-- Collision-free structural model of `fastpay_{transfer,unwrap}_certificate_digest_v3`
-    (`owned_transfer_recovery.rs:526-574`).
-    Faithfully depends on `(orderDigest, ownerPubkey, ownerSig, sortVotes votes)`!
+    (`owned_transfer_recovery.rs`).
+    Depends on `(orderDigest, ownerPubkey, ownerSig, sortVotes votes)`.
     In particular:
     - Order-independent with respect to vote arrival order (via `sortVotes`), AND
     - Strictly dependent on the chosen quorum vote subset! -/
@@ -183,7 +183,7 @@ def certificateDigest (cert : FastPayCertificateV3) : CertDigest :=
     ownerSig    := cert.ownerSig
     sortedVotes := sortVotes cert.votes }
 
-/-- On-chain reveal record (`FastPayRecoveryRevealV1` in `fastpay_recovery_types.rs:778`). -/
+/-- On-chain reveal record (`FastPayRecoveryRevealV1` in `fastpay_recovery_types.rs`). -/
 structure RecoveryRevealV1 where
   lockId            : LockId
   orderDigest       : OrderDigest
@@ -192,19 +192,19 @@ structure RecoveryRevealV1 where
   certificate       : FastPayCertificateV3
   deriving Repr, DecidableEq
 
-/-- Terminal recovery decision (`FastPayRecoveryDecisionV1` in `fastpay_recovery_types.rs:841`). -/
+/-- Terminal recovery decision (`FastPayRecoveryDecisionV1` in `fastpay_recovery_types.rs`). -/
 inductive RecoveryDecisionV1 where
   | confirmed (orderDigest : OrderDigest) (certificateDigest : CertDigest)
   | cancelled
   deriving Repr, DecidableEq
 
-/-- Origin of a version fence (`FastPayFenceOriginV1` in `fastpay_recovery_types.rs:851`). -/
+/-- Origin of a version fence (`FastPayFenceOriginV1` in `fastpay_recovery_types.rs`). -/
 inductive FenceOriginV1 where
   | consensusless
   | orderedRecovery
   deriving Repr, DecidableEq
 
-/-- Terminal version fence (`FastPayVersionFenceV1` in `fastpay_recovery_types.rs:858`). -/
+/-- Terminal version fence (`FastPayVersionFenceV1` in `fastpay_recovery_types.rs`). -/
 structure VersionFenceV1 where
   operation       : OperationKind
   origin          : FenceOriginV1
@@ -217,13 +217,26 @@ structure VersionFenceV1 where
   nextVersions    : List OwnedObjectRef
   deriving Repr, DecidableEq
 
-/-- Ordered recovery decision request (`FastPayRecoveryDecisionRequestV1`). -/
-structure RecoveryDecisionRequestV1 where
-  submittedAtHeight : Nat
-  signedOrder       : SignedOrderV3
+/-- Validator cancel attestation (`FastPayCancelAttestationV1`, recovery v2): validator
+    `validatorId` states it holds no lock for any other order on `inputs` and has locked
+    them to `lockId`. The attesting committee is the context's committee; the Rust rule
+    that picks the one committee that can still certify the inputs
+    (`fastpay_cancel_relevant_committees`) is not modelled. -/
+structure CancelAttestation where
+  validatorId : ValidatorId
+  lockId      : LockId
+  inputs      : List OwnedObjectRef
+  sig         : SigVal
   deriving Repr, DecidableEq
 
-/-- Error enum matching `OwnedTransferError` (`owned_transfer.rs:27-48`). -/
+/-- Ordered recovery decision request (`FastPayRecoveryDecisionRequestV1`). -/
+structure RecoveryDecisionRequestV1 where
+  submittedAtHeight  : Nat
+  signedOrder        : SignedOrderV3
+  cancelAttestations : List CancelAttestation := []
+  deriving Repr, DecidableEq
+
+/-- Error enum matching `OwnedTransferError` (`owned_transfer.rs`). -/
 inductive OwnedTransferError where
   | emptyInputs
   | emptyOutputs
@@ -244,12 +257,12 @@ inductive OwnedTransferError where
   | versionFenced
   deriving Repr, DecidableEq
 
-/-- Exact Rust quorum formula (`FastPayRecoveryCommitteeV1::expected_quorum` in
-    `fastpay_recovery_types.rs:191-193`): `n - (n - 1) / 3` for `n > 0`. -/
+/-- Rust quorum formula (`FastPayRecoveryCommitteeV1::expected_quorum` in
+    `fastpay_recovery_types.rs`): `n - (n - 1) / 3` for `n > 0`. -/
 def expectedQuorum (validatorCount : Nat) : Nat :=
   if validatorCount = 0 then 0 else validatorCount - (validatorCount - 1) / 3
 
-/-- Verification context (`FastPayRecoveryVerificationContext` in `owned_transfer_recovery.rs:6`),
+/-- Verification context (`FastPayRecoveryVerificationContext` in `owned_transfer_recovery.rs`),
     parameterized by abstract signature verification functions (zero custom axioms). -/
 structure VerificationContext where
   committee          : List ValidatorId
@@ -262,6 +275,10 @@ structure VerificationContext where
   maxVersionFences   : Nat := 65536
   verifyOwnerSig     : OwnerId → FastPayOrderV3 → SigVal → Bool
   verifyValidatorSig : ValidatorId → FastPayOrderV3 → SigVal → Bool
+  /-- Cancel attestation signature check (abstract predicate, like the two above).
+      Defaults to rejecting every attestation. -/
+  verifyAttestationSig : ValidatorId → LockId → List OwnedObjectRef → SigVal → Bool :=
+    fun _ _ _ _ => false
   /-- Deterministic fresh output-ID generator (models `owned_output_id` hash). -/
   deriveOutputId     : OwnerId → Nat → Nat → OwnedOutputSpec → ObjectId
 

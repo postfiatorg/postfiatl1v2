@@ -302,12 +302,22 @@ pub fn execute_fastlane_primary_transaction_with_compatibility(
                 policy: &policy,
                 quorum: committee.quorum,
             };
-            match crate::record_fastpay_recovery_reveal_v1(
-                &mut prospective,
-                certificate.clone(),
-                context,
-                finalized_height,
-            ) {
+            let recorded = if compatibility.fastpay_recovery_v2_active(finalized_height) {
+                crate::record_fastpay_recovery_reveal_v2(
+                    &mut prospective,
+                    certificate.clone(),
+                    context,
+                    finalized_height,
+                )
+            } else {
+                crate::record_fastpay_recovery_reveal_v1(
+                    &mut prospective,
+                    certificate.clone(),
+                    context,
+                    finalized_height,
+                )
+            };
+            match recorded {
                 Ok(_) => {
                     *ledger = prospective;
                     Receipt::accepted(tx_id, "FastPay recovery certificate revealed")
@@ -321,6 +331,14 @@ pub fn execute_fastlane_primary_transaction_with_compatibility(
             }
         }
         FastLanePrimaryOperationV1::FastPayRecoveryDecision { request } => {
+            let recovery_v2 = compatibility.fastpay_recovery_v2_active(finalized_height);
+            if !recovery_v2 && !request.cancel_attestations.is_empty() {
+                return Receipt::rejected(
+                    tx_id,
+                    "fastpay_recovery_decision_rejected",
+                    "FastPay cancel attestations are not active at this height",
+                );
+            }
             let (policy, committee) = match fastpay_recovery_context(
                 ledger,
                 request.signed_order.domain(),
@@ -342,12 +360,22 @@ pub fn execute_fastlane_primary_transaction_with_compatibility(
                 policy: &policy,
                 quorum: committee.quorum,
             };
-            match crate::execute_fastpay_recovery_decision_v1(
-                &mut prospective,
-                request,
-                context,
-                finalized_height,
-            ) {
+            let decided = if recovery_v2 {
+                crate::execute_fastpay_recovery_decision_v2(
+                    &mut prospective,
+                    request,
+                    context,
+                    finalized_height,
+                )
+            } else {
+                crate::execute_fastpay_recovery_decision_v1(
+                    &mut prospective,
+                    request,
+                    context,
+                    finalized_height,
+                )
+            };
+            match decided {
                 Ok(fence) => {
                     *ledger = prospective;
                     match fence.decision {
@@ -811,6 +839,7 @@ mod tests {
                     schema: FASTPAY_RECOVERY_DECISION_REQUEST_SCHEMA_V1.to_string(),
                     submitted_at_height: 110,
                     signed_order: FastPaySignedOrderV1::Transfer(signed_order),
+                    cancel_attestations: Vec::new(),
                 },
             },
         };
@@ -854,6 +883,7 @@ mod tests {
                     schema: FASTPAY_RECOVERY_DECISION_REQUEST_SCHEMA_V1.to_string(),
                     submitted_at_height: 110,
                     signed_order: FastPaySignedOrderV1::Transfer(signed_order),
+                    cancel_attestations: Vec::new(),
                 },
             },
         };

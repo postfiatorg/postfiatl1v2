@@ -14,11 +14,11 @@ def revealBatchFixed (ctx : VerificationContext) (s : LedgerState)
     let (s', _) ← recordRecoveryRevealFixed s cert ctx h
     revealBatchFixed ctx s' rest
 
-/-- **Fixed Multi-Subset Reveal Idempotency:**
+/-- **Fixed Multi-Subset Reveal Idempotency (model):**
     Once a reveal for `(order.lockId, orderDigest order)` is recorded in `s.reveals`,
-    revealing ANY other valid certificate `cert` for the exact same `order` — regardless of
-    which quorum vote subset `cert.votes` uses, and even if `s.reveals.length ≥ ctx.maxRecoveryReveals` —
-    returns `.ok (s, existing)` without modifying state or adding duplicate entries! -/
+    revealing any other valid certificate `cert` for the same `order` — whichever quorum
+    vote subset `cert.votes` uses, and even if `s.reveals.length ≥ ctx.maxRecoveryReveals` —
+    returns `.ok (s, existing)` without changing state. -/
 theorem fixed_reveal_idempotent_multisubset
     {s : LedgerState} {cert : FastPayCertificateV3} {ctx : VerificationContext}
     {h k : Nat} {existing : RecoveryRevealV1}
@@ -26,14 +26,14 @@ theorem fixed_reveal_idempotent_multisubset
     (hh_lt : h < cert.order.recovery.recoveryClosesAtHeight)
     (hunf : ensureInputsUnfenced s cert.order.inputs = .ok ())
     (hver : verifyCertificateV3 cert ctx cert.order.recovery.expiresAtHeight = .ok k)
-    (hfind : s.reveals.find? (fun e => e.lockId == cert.order.lockId) = some existing)
-    (hsameOrder : existing.orderDigest = orderDigest cert.order) :
+    (hfind : s.reveals.find? (fun e => e.lockId == cert.order.lockId &&
+      e.orderDigest == orderDigest cert.order) = some existing) :
     recordRecoveryRevealFixed s cert ctx h = .ok (s, existing) := by
   unfold recordRecoveryRevealFixed
   dsimp only
   have hle : ¬ (h ≤ cert.order.recovery.expiresAtHeight) := by omega
   have hge : ¬ (h ≥ cert.order.recovery.recoveryClosesAtHeight) := by omega
-  simp [hle, hge, hunf, hver, hfind, hsameOrder, bind, Except.bind]
+  simp [hle, hge, hunf, hver, hfind, bind, Except.bind]
 
 /-- Helper: folding `revealBatchFixed` over arbitrarily many valid certificates for an already-revealed
     order leaves the state completely unchanged! -/
@@ -41,8 +41,8 @@ theorem revealBatchFixed_idempotent_tail
     {ctx : VerificationContext} {s : LedgerState} {order : FastPayOrderV3}
     {existing : RecoveryRevealV1} {batch : List (FastPayCertificateV3 × Nat)}
     (hunf : ensureInputsUnfenced s order.inputs = .ok ())
-    (hfind : s.reveals.find? (fun e => e.lockId == order.lockId) = some existing)
-    (hsameOrder : existing.orderDigest = orderDigest order)
+    (hfind : s.reveals.find? (fun e => e.lockId == order.lockId &&
+      e.orderDigest == orderDigest order) = some existing)
     (hbatch : ∀ item ∈ batch,
       item.1.order = order ∧
       item.2 > order.recovery.expiresAtHeight ∧
@@ -61,7 +61,6 @@ theorem revealBatchFixed_idempotent_tail
       · rw [hord]; exact hunf
       · rw [hord]; exact hver
       · rw [hord]; exact hfind
-      · rw [hord]; exact hsameOrder
     unfold revealBatchFixed
     simp only [hstep, bind, Except.bind]
     exact ih (fun x hx => hbatch x (List.Mem.tail _ hx))
@@ -98,7 +97,8 @@ theorem fixed_reveal_batch_multisubset_invariant
     s1.reveals.filter (fun r => r.lockId == order.lockId) = [rev0] := by
   intro rev0 s1
   subst hord0
-  have hfind0 : s0.reveals.find? (fun e => e.lockId == firstCert.order.lockId) = none := by
+  have hfind0 : s0.reveals.find? (fun e => e.lockId == firstCert.order.lockId &&
+      e.orderDigest == orderDigest firstCert.order) = none := by
     rw [List.find?_eq_none]
     intro r hr
     simp [hnoPrior r hr]
@@ -109,21 +109,24 @@ theorem fixed_reveal_batch_multisubset_invariant
     have hge : ¬ (h0 ≥ firstCert.order.recovery.recoveryClosesAtHeight) := by omega
     have hcap' : ¬ (s0.reveals.length ≥ ctx.maxRecoveryReveals) := by omega
     simp [hle, hge, hunf, hver0, hfind0, hcap', s1, rev0, bind, Except.bind]
-  have hfind1 : s1.reveals.find? (fun e => e.lockId == firstCert.order.lockId) = some rev0 := by
+  have hfind1 : s1.reveals.find? (fun e => e.lockId == firstCert.order.lockId &&
+      e.orderDigest == orderDigest firstCert.order) = some rev0 := by
     have : ∀ (xs : List RecoveryRevealV1),
         (∀ r ∈ xs, r.lockId ≠ firstCert.order.lockId) →
-        (xs ++ [rev0]).find? (fun e => e.lockId == firstCert.order.lockId) = some rev0 := by
+        (xs ++ [rev0]).find? (fun e => e.lockId == firstCert.order.lockId &&
+          e.orderDigest == orderDigest firstCert.order) = some rev0 := by
       intro xs hxs
       induction xs with
       | nil => simp [rev0]
       | cons x xs' ih =>
         have hne : x.lockId ≠ firstCert.order.lockId := hxs x (List.Mem.head _)
-        have hbeq : (x.lockId == firstCert.order.lockId) = false := by simp [hne]
+        have hbeq : (x.lockId == firstCert.order.lockId &&
+            x.orderDigest == orderDigest firstCert.order) = false := by simp [hne]
         simp only [List.cons_append, List.find?_cons, hbeq]
         exact ih (fun r hr => hxs r (List.Mem.tail _ hr))
     exact this s0.reveals hnoPrior
   have htail := revealBatchFixed_idempotent_tail
-    (s := s1) (order := firstCert.order) (existing := rev0) hunf hfind1 rfl hrest
+    (s := s1) (order := firstCert.order) (existing := rev0) hunf hfind1 hrest
   have hfilt0 : s0.reveals.filter (fun r => r.lockId == firstCert.order.lockId) = [] := by
     rw [List.filter_eq_nil_iff]
     intro r hr
@@ -216,7 +219,7 @@ private theorem applyOwnedUnwrap_with_reveals
 
 /-! ### Recovery Liveness Theorems (Confirmed & Cancelled Paths) -/
 
-/-- **Recovery Confirmation Liveness (Fixed Protocol):**
+/-- **Recovery confirmation liveness (fixed model):**
     For ANY valid expired transfer or unwrap order `order` whose inputs remain unfenced and
     applicable, after revealing ANY non-empty sequence `(firstCert, h0) :: rest` of valid
     quorum certificates for `order` (regardless of how many distinct quorum vote subsets are
@@ -341,7 +344,7 @@ theorem fixed_recovery_confirm_liveness
     simp [hne0, hinputsEmpty, hnotlt, hvalRec, hownerSig, hnoFenceMid, hunfMid, hfc, hdedup,
           rev0, hpay, hcertApp, bind, Except.bind]
 
-/-- **Recovery Cancellation Liveness (Fixed Protocol):**
+/-- **Recovery cancellation liveness (fixed model):**
     For ANY valid owner-signed expired order `signed` whose inputs are unfenced, pass admission,
     and have NO overlapping revealed certificate in `s0.reveals`, calling `executeRecoveryDecisionFixed`
     at ANY height `hDec ≥ signed.order.recovery.recoveryClosesAtHeight` SUCCEEDS, emits a terminal
@@ -356,10 +359,12 @@ theorem fixed_recovery_cancel_liveness
     (hfenceCap : s0.fences.length < ctx.maxVersionFences)
     (hnoFence : s0.fences.find? (fun f => f.lockId == signed.order.lockId && f.inputs == signed.order.inputs) = none)
     (hnoRevealForLock : ∀ r ∈ s0.reveals, r.lockId ≠ signed.order.lockId)
-    (hnoOverlapReveal : anyRevealOverlapsInputs s0 signed.order.inputs = false) :
+    (hnoOverlapReveal : anyRevealOverlapsInputs s0 signed.order.inputs = false)
+    (atts : List CancelAttestation)
+    (hatt : verifyCancelAttestations ctx signed.order atts = .ok ()) :
     ∃ sFinal fence,
       executeRecoveryDecisionFixed s0
-        { submittedAtHeight := hDec, signedOrder := signed }
+        { submittedAtHeight := hDec, signedOrder := signed, cancelAttestations := atts }
         ctx hDec = .ok (sFinal, fence) ∧
       fence.decision = .cancelled ∧
       fence.origin = .orderedRecovery ∧
@@ -397,11 +402,13 @@ theorem fixed_recovery_cancel_liveness
   unfold executeRecoveryDecisionFixed
   dsimp only
   simp [hne0, hinputsEmpty, hnotlt, hvalRec, hownerSig, hnoFence, hunf, hfc, hfilt, dedupBy,
-        hnoOverlapReveal, hadm, bind, Except.bind]
+        hnoOverlapReveal, hadm, hatt, bind, Except.bind]
 
-/-- **Fixed Protocol Blocks Bug #2 (Cross-Lock Cancellation Defense):**
-    If ANY reveal in `s.reveals` overlaps the inputs of an un-revealed shadow order `req`
-    (different `lockId`), `executeRecoveryDecisionFixed` rejects with `.error .invalidRecovery`! -/
+/-- **A revealed certificate blocks a cross-lock cancellation (model):**
+    if a reveal in `s.reveals` overlaps the inputs of an order `req` with a different `lockId`,
+    `executeRecoveryDecisionFixed` rejects with `.error .invalidRecovery`. This covers only
+    certificates already revealed; `Attestation.certified_payment_cannot_be_cancelled` covers
+    certificates not yet revealed (under the honest-quorum assumption). -/
 theorem fixed_blocks_cross_lock_cancellation
     {ctx : VerificationContext} {s : LedgerState} {req : RecoveryDecisionRequestV1}
     {ch : Nat} {rev : RecoveryRevealV1}
@@ -437,7 +444,7 @@ theorem fixed_blocks_cross_lock_cancellation
   simp [hsub, hne0, hinputsEmpty, hnotlt, hval, hsig, hnoFence, hunf, hfc, hfilt, dedupBy,
         hany, bind, Except.bind]
 
-/-! ### Concrete Verification of Fixed Protocol on the Exact 6-Validator Exploit Scenarios -/
+/-! ### Concrete checks of the fixed model on the 6-validator fixtures -/
 
 /-- On the exact `n = 6, q = 5` multi-subset scenario from `Bugs.live_multisubset_reveal_deadlock_6v`:
     - `recordRecoveryRevealFixed` accepts `certA_subset1`, treats `certA_subset2` idempotently
@@ -454,7 +461,7 @@ theorem fixed_6v_multisubset_succeeds :
       totalValue s2 = totalValue fixtureLedger := by
   refine ⟨_, _, _, _, rfl, rfl, rfl, rfl, rfl⟩
 
-/-- On the exact Bug #2 cross-lock cancellation scenario from `Bugs.live_cross_lock_cancellation_exploit`:
+/-- On the Bug 1 cross-lock cancellation fixture from `Bugs.live_cross_lock_cancellation_exploit`:
     - `recordRecoveryRevealFixed` records Bob's `certA_subset1`,
     - Alice's shadow order `orderB` is REJECTED with `.error .invalidRecovery`, AND
     - Bob's `orderA` subsequently CONFIRMS cleanly! -/

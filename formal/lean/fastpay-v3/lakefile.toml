@@ -2,6 +2,10 @@ name = "fastpay_v3"
 version = "0.1.0"
 defaultTargets = ["FastPayV3", "fastpay_v3_check"]
 
+# Strict gate: any warning (unused variable, deprecated lemma, `sorry`) fails the build.
+[leanOptions]
+warningAsError = true
+
 [[lean_lib]]
 name = "FastPayV3"
 

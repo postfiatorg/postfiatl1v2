@@ -76,7 +76,7 @@ def certA_subset2 : FastPayCertificateV3 :=
     ownerSig    := aliceId * 100 + 1
     votes       := [2, 3, 4, 5, 6].map fun v => { validatorId := v, sig := v * 1000 + 1 } }
 
-/-! ### BUG #1: Multi-Subset Quorum Certificate Reveal Griefing (Permanent Recovery Deadlock) -/
+/-! ### Bug 2 (counter-example, historical model): two quorum subsets of one order deadlock recovery -/
 
 /-- Helper: when a filtered reveal list has two elements with distinct `certificateDigest`s,
     `dedupBy (·.certificateDigest)` has length `> 1`. -/
@@ -91,7 +91,7 @@ private theorem dedupBy_two_ne_gt_one {α β : Type} [DecidableEq β] (key : α 
     `cert1, cert2` for the **exact same order** (`cert1.order = cert2.order`) with distinct
     canonical vote subsets (`sortVotes cert1.votes ≠ sortVotes cert2.votes`):
     - Both `recordRecoveryRevealLive` calls SUCCEED, AND
-    - `executeRecoveryDecisionLive` PERMANENTLY returns `.error .invalidRecovery` at every
+    - `executeRecoveryDecisionLive` returns `.error .invalidRecovery` at every
       height `hDec ≥ order.recovery.recoveryClosesAtHeight`! -/
 theorem live_multisubset_reveal_deadlock_general
     (ctx : VerificationContext)
@@ -214,11 +214,11 @@ theorem live_multisubset_reveal_deadlock_general
         bind, Except.bind]
 
 /-- **Counterexample Theorem (Concrete `n = 6, q = 5`):**
-    In the LIVE Rust implementation (`owned_transfer_recovery.rs:675-879`):
+    In the historical model (`recordRecoveryRevealLive`, `executeRecoveryDecisionLive`):
     1. `certA_subset1` (`{v1..v5}`) and `certA_subset2` (`{v2..v6}`) certify the **exact same
        order and `lock_id`**, yet have **distinct `certificateDigest`s**.
     2. BOTH certificates are accepted by `recordRecoveryRevealLive` during the reveal window.
-    3. Thereafter, `executeRecoveryDecisionLive` **PERMANENTLY rejects with `.invalidRecovery`**
+    3. Thereafter, `executeRecoveryDecisionLive` rejects with `.invalidRecovery`
        at EVERY height `hDec ≥ 120`, permanently deadlocking recovery and freezing Alice's/Bob's funds! -/
 theorem live_multisubset_reveal_deadlock_6v :
     certA_subset1.order = certA_subset2.order ∧
@@ -240,7 +240,7 @@ theorem live_multisubset_reveal_deadlock_6v :
   rcases hgen with ⟨s1, rev1, s2, rev2, h1, h2, hdec⟩
   exact ⟨s1, rev1, s2, rev2, h1, h2, fun hDec hh => hdec hDec hh (by omega)⟩
 
-/-! ### BUG #2: Cross-Lock Cancellation Exploit (Owner Cancels a Valid Revealed Quorum Certificate!) -/
+/-! ### Bug 1 (counter-example, historical model): cross-lock cancellation of a revealed certificate -/
 
 /-- Shadow Order B: Alice privately signs a SECOND order spending the SAME `(obj 42, v=1)`
     with a different nonce (`nonce = 2`, paying herself), giving `lockId B ≠ lockId A`,
@@ -264,8 +264,8 @@ def orderB : FastPayOrderV3 :=
 def signedOrderB : SignedOrderV3 :=
   { order := orderB, ownerPubkey := aliceId, ownerSig := aliceId * 100 + 2 }
 
-/-- **Counterexample Theorem (Bug #2 — Cross-Lock Cancellation Attack):**
-    In the LIVE Rust implementation (`owned_transfer_recovery.rs:769-878`):
+/-- **Counter-example (Bug 1, cross-lock cancellation; historical model):**
+    In the historical model (`executeRecoveryDecisionLive`):
     1. Bob has a valid 5-of-6 quorum certificate `certA_subset1` for `orderA` paying Bob 99 PFT
        from `(obj 42, v=1)`, and Bob reveals it on-chain at height 111 (`s0 → s1`).
     2. At height 120, Alice submits `executeRecoveryDecisionLive` for her un-voted shadow order
@@ -290,12 +290,12 @@ theorem live_cross_lock_cancellation_exploit :
   refine ⟨by decide, ?_⟩
   refine ⟨_, _, _, _, rfl, rfl, rfl, rfl, rfl⟩
 
-/-! ### BUG #3a: Reveal Capacity Check Before Idempotent Deduplication -/
+/-! ### Bug 3 (counter-example, historical model): capacity check before deduplication -/
 
-/-- **Counterexample Theorem (Bug #3a — Capacity Check Before Dedup):**
+/-- **Counter-example (Bug 3, capacity check before deduplication; historical model):**
     When `s.reveals.length = ctx.maxRecoveryReveals` and `certA_subset1` is ALREADY in `s.reveals`:
     - `recordRecoveryRevealLive` rejects re-submitting the identical certificate with
-      `.error .resourceLimitExceeded` (lines 689-691 run before lines 724-730),
+      `.error .resourceLimitExceeded` (the capacity check runs before the lookup),
     - whereas `recordRecoveryRevealFixed` returns `.ok (s, existing)` idempotently! -/
 theorem live_capacity_check_before_dedup_bug :
     let ctxCap1 : VerificationContext := { fixtureCtx6 with maxRecoveryReveals := 1 }

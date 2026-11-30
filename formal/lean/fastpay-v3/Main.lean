@@ -9,6 +9,11 @@ private def assertTrue (name : String) (cond : Bool) : IO Unit := do
     IO.eprintln s!"[FAIL] {name}"
     IO.Process.exit 1
 
+private def isError {α : Type} (r : Except OwnedTransferError α) (e : OwnedTransferError) : Bool :=
+  match r with
+  | .error e' => e' == e
+  | .ok _ => false
+
 private def makeCertForSubset (subset : List ValidatorId) : FastPayCertificateV3 :=
   { order       := orderA
     ownerPubkey := aliceId
@@ -16,10 +21,10 @@ private def makeCertForSubset (subset : List ValidatorId) : FastPayCertificateV3
     votes       := subset.map fun v => { validatorId := v, sig := v * 1000 + 1 } }
 
 def main : IO Unit := do
-  IO.println "=== FastPay v3 Formal Verification Executable Check Suite ==="
+  IO.println "=== FastPay v3 recovery model: executable checks (hand-written model, not the Rust code) ==="
   IO.println s!"Committee: n={fixtureCtx6.committee.length}, quorum={fixtureCtx6.quorum} (expectedQuorum 6 = {expectedQuorum 6})"
 
-  -- Test 1: Exact 6-validator multi-subset reveal griefing exploit (Live vs Fixed)
+  -- Test 1: Bug 2, two quorum subsets of one order (historical vs fixed model)
   IO.println "\n--- Test 1: 6-Validator Multi-Subset Reveal Griefing ({1..5} vs {2..6}) ---"
   assertTrue "Same order & lock_id across both subsets"
     (certA_subset1.order == certA_subset2.order &&
@@ -40,7 +45,7 @@ def main : IO Unit := do
         { submittedAtHeight := 120, signedOrder := signedOrderA }
       match executeRecoveryDecisionLive s2 reqA fixtureCtx6 120 with
       | .error .invalidRecovery =>
-        assertTrue "LIVE model PERMANENTLY DEADLOCKS with .invalidRecovery (Bug #1 confirmed)" true
+        assertTrue "LIVE model refuses the decision with .invalidRecovery (Bug 2 reproduced)" true
       | other =>
         assertTrue s!"LIVE model expected .invalidRecovery, got {repr other}" false
 
@@ -87,7 +92,7 @@ def main : IO Unit := do
     | .error e =>
       assertTrue s!"FIXED decision after 7-subset batch failed: {repr e}" false
 
-  -- Test 3: Bug #2 Cross-Lock Cancellation Exploit (Live vs Fixed)
+  -- Test 3: Bug 1, cross-lock cancellation over a revealed certificate (historical vs fixed model)
   IO.println "\n--- Test 3: Cross-Lock Cancellation Attack (Shadow Order B vs Revealed Cert A) ---"
   let reqA : RecoveryDecisionRequestV1 := { submittedAtHeight := 120, signedOrder := signedOrderA }
   let reqB : RecoveryDecisionRequestV1 := { submittedAtHeight := 120, signedOrder := signedOrderB }
@@ -96,7 +101,7 @@ def main : IO Unit := do
   | .ok (s1, _) =>
     match executeRecoveryDecisionLive s1 reqB fixtureCtx6 120 with
     | .ok (s2, fenceB) =>
-      assertTrue "LIVE model allows Alice's un-voted Order B to CANCEL over revealed Cert A (Bug #2 confirmed)"
+      assertTrue "LIVE model lets Alice's unvoted order B cancel over revealed certificate A (Bug 1 reproduced)"
         (fenceB.decision == .cancelled)
       match executeRecoveryDecisionLive s2 reqA fixtureCtx6 120 with
       | .error .versionFenced =>
@@ -121,7 +126,7 @@ def main : IO Unit := do
     | .error e =>
       assertTrue s!"FIXED confirm A failed: {repr e}" false
 
-  -- Test 4: Bug #3a Reveal Capacity Check Before Idempotent Dedup
+  -- Test 4: Bug 3, capacity check before deduplication
   IO.println "\n--- Test 4: Reveal Capacity Check Before Dedup (maxRecoveryReveals = 1) ---"
   let ctxCap1 : VerificationContext := { fixtureCtx6 with maxRecoveryReveals := 1 }
   match recordRecoveryRevealLive fixtureLedger certA_subset1 ctxCap1 111 with
@@ -129,7 +134,7 @@ def main : IO Unit := do
   | .ok (s1, rev1) =>
     match recordRecoveryRevealLive s1 certA_subset1 ctxCap1 112 with
     | .error .resourceLimitExceeded =>
-      assertTrue "LIVE model fails idempotent re-reveal at cap with .resourceLimitExceeded (Bug #3a confirmed)" true
+      assertTrue "LIVE model refuses a duplicate reveal at a full table with .resourceLimitExceeded (Bug 3 reproduced)" true
     | other =>
       assertTrue s!"LIVE model expected .resourceLimitExceeded, got {repr other}" false
     match recordRecoveryRevealFixed s1 certA_subset1 ctxCap1 112 with
@@ -183,10 +188,19 @@ def main : IO Unit := do
             payload := .transfer [{ id := changeId, version := 1 }]
               [{ owner := bobId, value := 47, asset := nativeAssetId }] 1 9 }
         let cancelOrder : FastPayOrderV3 := { core := cancelCore, lockId := cancelCore }
+        -- Five validators attest the cancellation (none voted for this order).
+        let attestCtx : VerificationContext :=
+          { fixtureCtx6 with verifyAttestationSig := fun v _ _ sig => sig == v * 7000 }
         let cancelReq : RecoveryDecisionRequestV1 :=
           { submittedAtHeight := 120
-            signedOrder := { order := cancelOrder, ownerPubkey := aliceId, ownerSig := aliceId * 100 + 9 } }
-        match executeRecoveryDecisionFixed sUnwrap cancelReq fixtureCtx6 120 with
+            signedOrder := { order := cancelOrder, ownerPubkey := aliceId, ownerSig := aliceId * 100 + 9 }
+            cancelAttestations := [1, 2, 3, 4, 5].map fun v =>
+              { validatorId := v, lockId := cancelOrder.lockId, inputs := cancelOrder.inputs, sig := v * 7000 } }
+        match executeRecoveryDecisionFixed sUnwrap { cancelReq with cancelAttestations := [] } attestCtx 120 with
+        | .error (.insufficientQuorum 0 5) =>
+          assertTrue "Cancel without attestations refused with .insufficientQuorum 0 5" true
+        | other => assertTrue s!"Unattested cancel expected .insufficientQuorum, got {repr other}" false
+        match executeRecoveryDecisionFixed sUnwrap cancelReq attestCtx 120 with
         | .error e => assertTrue s!"Cancel decision failed: {repr e}" false
         | .ok (sCancel, cancelFence) =>
           assertTrue "Abandoned lock cancelled cleanly & conserves totalValue"
@@ -194,4 +208,33 @@ def main : IO Unit := do
           let advancedOk := sCancel.ownedObjects.any (fun o => o.id == changeId && o.version == 2 && o.value == 48)
           assertTrue "Cancelled object version advanced strictly from 1 -> 2 with value 48 intact" advancedOk
 
-  IO.println "\n=== ALL FASTPAY V3 CHECKS PASSED (EXIT 0) ==="
+  -- Test 6: the reviewer's timing attack (shadow order B closes at 102, before A can be revealed)
+  IO.println "\n--- Test 6: Bug 1 timing variant, cancel before the reveal window opens ---"
+  let reqBEarly : RecoveryDecisionRequestV1 := { submittedAtHeight := 102, signedOrder := signedOrderBEarly }
+  match executeRecoveryDecisionLive fixtureLedger reqBEarly fixtureCtx6 102 with
+  | .ok (s1, fenceB) =>
+    assertTrue "LIVE model cancels shadow order B at 102 with no validator evidence"
+      (fenceB.decision == .cancelled)
+    assertTrue "LIVE model then fences Bob's certified A at 111"
+      (isError (recordRecoveryRevealLive s1 certA_subset1 fixtureCtx6 111) .versionFenced)
+  | .error e => assertTrue s!"LIVE timing attack unexpectedly refused: {repr e}" false
+  assertTrue "FIXED model refuses the unattested shadow cancel with .insufficientQuorum 0 5"
+    (isError (executeRecoveryDecisionFixed fixtureLedger reqBEarly fixtureCtx6 102) (.insufficientQuorum 0 5))
+  match recordRecoveryRevealFixed fixtureLedger certA_subset1 fixtureCtx6 111 with
+  | .ok (s1, _) =>
+    match executeRecoveryDecisionFixed s1 { submittedAtHeight := 120, signedOrder := signedOrderA } fixtureCtx6 120 with
+    | .ok (_, fenceA) =>
+      assertTrue "FIXED model then reveals and confirms Bob's A"
+        (fenceA.decision == .confirmed (orderDigest orderA) (certificateDigest certA_subset1))
+    | .error e => assertTrue s!"FIXED confirm A failed: {repr e}" false
+  | .error e => assertTrue s!"FIXED reveal A failed: {repr e}" false
+
+  -- Test 7: an honest attested cancellation (the satisfiability witness)
+  IO.println "\n--- Test 7: Honest attested cancellation of an unvoted order ---"
+  match executeRecoveryDecisionFixed witnessLedger witnessCancelC witnessCtx 102 with
+  | .ok (s', fence) =>
+    assertTrue "Attested cancel of order C succeeds and advances object 43 to version 2"
+      (fence.decision == .cancelled && s'.ownedObjects.any (fun o => o.id == 43 && o.version == 2))
+  | .error e => assertTrue s!"Attested cancel failed: {repr e}" false
+
+  IO.println "\n=== ALL FASTPAY V3 MODEL CHECKS PASSED (EXIT 0) ==="

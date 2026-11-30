@@ -1,4 +1,4 @@
-import FastPayV3.StateMachine
+import FastPayV3.FixedSpec
 
 namespace FastPayV3
 
@@ -406,98 +406,27 @@ theorem recordRecoveryRevealFixed_conserves
     {ch : Nat} {rev : RecoveryRevealV1}
     (h : recordRecoveryRevealFixed s cert ctx ch = .ok (s', rev)) :
     liveValue s' = liveValue s ∧ totalValue s' = totalValue s ∧ s'.burnedFees = s.burnedFees := by
-  unfold recordRecoveryRevealFixed at h
-  dsimp only at h
-  split at h
-  · cases h
-  · split at h
-    · cases h
-    · cases hunf : ensureInputsUnfenced s cert.order.inputs with
-      | error e => simp [hunf, bind, Except.bind] at h
-      | ok u =>
-        simp only [hunf, bind, Except.bind] at h
-        cases hver : verifyCertificateV3 cert ctx cert.order.recovery.expiresAtHeight with
-        | error e => simp [hver] at h
-        | ok k =>
-          simp only [hver] at h
-          cases hfind : s.reveals.find? (fun existing => existing.lockId == cert.order.lockId) with
-          | some existing =>
-            simp only [hfind] at h
-            split at h
-            · cases h; exact ⟨rfl, rfl, rfl⟩
-            · cases h
-          | none =>
-            simp only [hfind] at h
-            split at h
-            · cases h
-            · cases h
-              exact ⟨rfl, rfl, rfl⟩
+  have ⟨ha, ho, _, hb⟩ := recordRecoveryRevealFixed_frame h
+  unfold totalValue liveValue
+  rw [ha, ho, hb]
+  exact ⟨rfl, rfl, rfl⟩
 
-/-- `executeRecoveryDecisionFixed` strictly conserves total value across ALL branches
+/-- `executeRecoveryDecisionFixed` conserves total value in every branch
     (idempotent fence replay, confirmed transfer, confirmed unwrap, and cancelled version advance). -/
 theorem executeRecoveryDecisionFixed_conserves
     {s s' : LedgerState} {req : RecoveryDecisionRequestV1} {ctx : VerificationContext}
     {ch : Nat} {fence : VersionFenceV1}
     (h : executeRecoveryDecisionFixed s req ctx ch = .ok (s', fence)) :
     totalValue s' = totalValue s ∧ s.burnedFees ≤ s'.burnedFees := by
-  unfold executeRecoveryDecisionFixed at h
-  dsimp only at h
-  split at h
-  · cases h
-  · split at h
-    · cases h
-    · cases hval : validateFastPayV3Recovery req.signedOrder.order ctx req.signedOrder.order.recovery.expiresAtHeight with
-      | error e => simp [hval, bind, Except.bind] at h
-      | ok u =>
-        simp only [hval, bind, Except.bind] at h
-        split at h
-        · cases h
-        · cases hfind : s.fences.find? (fun f => f.lockId == req.signedOrder.order.lockId && f.inputs == req.signedOrder.order.inputs) with
-          | some existing =>
-            simp only [hfind] at h
-            cases h
-            exact ⟨rfl, Nat.le_refl _⟩
-          | none =>
-            simp only [hfind] at h
-            cases hunf : ensureInputsUnfenced s req.signedOrder.order.inputs with
-            | error e => simp [hunf] at h
-            | ok u1 =>
-              simp only [hunf] at h
-              cases hfc : ensureFenceCapacity s ctx with
-              | error e => simp [hfc] at h
-              | ok u2 =>
-                simp only [hfc] at h
-                split at h
-                · cases h
-                · cases hrev : dedupBy (·.orderDigest) (s.reveals.filter (fun r => r.lockId == req.signedOrder.order.lockId)) with
-                  | nil =>
-                    simp only [hrev] at h
-                    split at h
-                    · cases h
-                    · cases hadm : validateOrderV3Admission s req.signedOrder ctx req.signedOrder.order.recovery.expiresAtHeight with
-                      | error e => simp [hadm] at h
-                      | ok u3 =>
-                        simp only [hadm] at h
-                        cases h
-                        refine ⟨?_, Nat.le_refl _⟩
-                        unfold totalValue liveValue
-                        simp [advanceObjectVersions_sum]
-                  | cons reveal rest =>
-                    cases rest with
-                    | cons r2 rs => simp [hrev] at h
-                    | nil =>
-                      simp only [hrev] at h
-                      split at h
-                      · cases h
-                      · cases hpay : reveal.certificate.order.core.payload with
-                        | transfer _ _ _ _ =>
-                          simp only [hpay] at h
-                          have hc := applyOwnedTransferCertV3At_conserves h
-                          exact ⟨hc.2.1, by omega⟩
-                        | unwrap _ _ _ _ _ _ =>
-                          simp only [hpay] at h
-                          have hc := applyOwnedUnwrapCertV3At_conserves h
-                          exact ⟨hc.2.1, by omega⟩
+  rcases executeRecoveryDecisionFixed_cases h with ⟨rfl, _⟩ | ⟨reveal, _, _, happ | happ⟩ | ⟨_, _, _, _, _, rfl⟩
+  · exact ⟨rfl, Nat.le_refl _⟩
+  · have hc := applyOwnedTransferCertV3At_conserves happ
+    exact ⟨hc.2.1, by omega⟩
+  · have hc := applyOwnedUnwrapCertV3At_conserves happ
+    exact ⟨hc.2.1, by omega⟩
+  · refine ⟨?_, Nat.le_refl _⟩
+    unfold totalValue liveValue
+    simp [advanceObjectVersions_sum]
 
 /-! ### Unified Single-Step and Multi-Step Trace Conservation Theorems -/
 
@@ -575,5 +504,92 @@ theorem traceFixed_conserves
       have h1 := stepFixed_conserves hstep
       have h2 := ih h
       exact ⟨h2.1.trans h1.1, Nat.le_trans h1.2 h2.2⟩
+
+/-! ### The same invariants for the historical rules
+
+Conservation does not depend on the fix: the historical reveal and decision conserve value
+too. These two theorems are here so that the conservation results above are not read as
+evidence for the fix. -/
+
+theorem recordRecoveryRevealLive_conserves
+    {s s' : LedgerState} {cert : FastPayCertificateV3} {ctx : VerificationContext}
+    {ch : Nat} {rev : RecoveryRevealV1}
+    (h : recordRecoveryRevealLive s cert ctx ch = .ok (s', rev)) :
+    totalValue s' = totalValue s := by
+  unfold recordRecoveryRevealLive at h
+  dsimp only at h
+  split at h
+  · cases h
+  · split at h
+    · cases h
+    · cases hunf : ensureInputsUnfenced s cert.order.inputs with
+      | error e => simp [hunf, bind, Except.bind] at h
+      | ok u =>
+        simp only [hunf, bind, Except.bind] at h
+        split at h
+        · cases h
+        · cases hver : verifyCertificateV3 cert ctx cert.order.recovery.expiresAtHeight with
+          | error e => simp [hver] at h
+          | ok k =>
+            simp only [hver] at h
+            split at h
+            · cases h; rfl
+            · cases h; rfl
+
+theorem executeRecoveryDecisionLive_conserves
+    {s s' : LedgerState} {req : RecoveryDecisionRequestV1} {ctx : VerificationContext}
+    {ch : Nat} {fence : VersionFenceV1}
+    (h : executeRecoveryDecisionLive s req ctx ch = .ok (s', fence)) :
+    totalValue s' = totalValue s := by
+  unfold executeRecoveryDecisionLive at h
+  dsimp only at h
+  split at h
+  · cases h
+  · split at h
+    · cases h
+    · cases hfind : s.fences.find? (fun f => f.lockId == req.signedOrder.order.lockId &&
+          f.inputs == req.signedOrder.order.inputs) with
+      | some existing =>
+        simp only [hfind] at h
+        cases h
+        rfl
+      | none =>
+        simp only [hfind] at h
+        cases hunf : ensureInputsUnfenced s req.signedOrder.order.inputs with
+        | error e => simp [hunf, bind, Except.bind] at h
+        | ok u1 =>
+          simp only [hunf, bind, Except.bind] at h
+          cases hfc : ensureFenceCapacity s ctx with
+          | error e => simp [hfc] at h
+          | ok u2 =>
+            simp only [hfc] at h
+            split at h
+            · cases h
+            · cases hrev : dedupBy (·.certificateDigest)
+                  (s.reveals.filter (fun r => r.lockId == req.signedOrder.order.lockId)) with
+              | nil =>
+                simp only [hrev] at h
+                cases hadm : validateOrderV3Admission s req.signedOrder ctx
+                    req.signedOrder.order.recovery.expiresAtHeight with
+                | error e => simp [hadm] at h
+                | ok u3 =>
+                  simp only [hadm] at h
+                  cases h
+                  unfold totalValue liveValue
+                  simp [advanceObjectVersions_sum]
+              | cons reveal rest =>
+                cases rest with
+                | cons r2 rs => simp [hrev] at h
+                | nil =>
+                  simp only [hrev] at h
+                  split at h
+                  · cases h
+                  · cases hpay : reveal.certificate.order.core.payload with
+                    | transfer _ _ _ _ =>
+                      simp only [hpay] at h
+                      exact (applyOwnedTransferCertV3At_conserves h).2.1
+                    | unwrap _ _ _ _ _ _ =>
+                      simp only [hpay] at h
+                      exact (applyOwnedUnwrapCertV3At_conserves h).2.1
 
 end FastPayV3

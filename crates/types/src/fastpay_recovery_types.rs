@@ -1138,6 +1138,11 @@ pub struct FastPayRecoveryDecisionRequestV1 {
     pub schema: String,
     pub submitted_at_height: u64,
     pub signed_order: FastPaySignedOrderV1,
+    /// Validator cancel attestations (recovery v2). Omitted when empty, so a
+    /// request without them has the same JSON and the same canonical bytes,
+    /// and so the same transaction id, as before the field existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cancel_attestations: Vec<FastPayCancelAttestationV1>,
 }
 
 impl FastPayRecoveryDecisionRequestV1 {
@@ -1145,8 +1150,12 @@ impl FastPayRecoveryDecisionRequestV1 {
         if self.schema != FASTPAY_RECOVERY_DECISION_REQUEST_SCHEMA_V1
             || self.submitted_at_height == 0
             || self.signed_order.inputs().is_empty()
+            || self.cancel_attestations.len() > MAX_FASTPAY_RECOVERY_VALIDATORS
         {
             return Err("FastPay recovery decision request shape is invalid".to_string());
+        }
+        for attestation in &self.cancel_attestations {
+            attestation.validate_shape()?;
         }
         validate_lower_hex_len(
             "fastpay_recovery_decision.lock_id",
@@ -1163,6 +1172,109 @@ impl FastPayRecoveryDecisionRequestV1 {
         let order = self.signed_order.canonical_bytes()?;
         bytes.extend_from_slice(&(order.len() as u64).to_be_bytes());
         bytes.extend_from_slice(&order);
+        // Appended only when present: requests without attestations keep
+        // their historical bytes and transaction ids.
+        if !self.cancel_attestations.is_empty() {
+            bytes.extend_from_slice(FASTPAY_CANCEL_ATTESTATION_LIST_TAG_V1);
+            bytes.extend_from_slice(&(self.cancel_attestations.len() as u64).to_be_bytes());
+            for attestation in &self.cancel_attestations {
+                let signed = attestation.signing_bytes()?;
+                bytes.extend_from_slice(&(signed.len() as u64).to_be_bytes());
+                bytes.extend_from_slice(&signed);
+                fastpay_commit_text(&mut bytes, &attestation.signature_hex);
+            }
+        }
+        Ok(bytes)
+    }
+}
+
+pub const FASTPAY_CANCEL_ATTESTATION_SCHEMA_V1: &str = "postfiat-fastpay-cancel-attestation-v1";
+/// ML-DSA context of a cancel attestation. No other FastPay message uses it.
+pub const FASTPAY_CANCEL_ATTESTATION_CONTEXT_V1: &[u8] =
+    b"postfiat-l1-v2/fastpay-cancel-attestation/v1";
+/// First bytes of the signed encoding; no other FastPay encoding starts so.
+pub const FASTPAY_CANCEL_ATTESTATION_SIGNING_TAG_V1: &[u8] =
+    b"postfiat.fastpay.cancel-attestation.v1\0";
+const FASTPAY_CANCEL_ATTESTATION_LIST_TAG_V1: &[u8] =
+    b"postfiat.fastpay.recovery-decision-request.cancel-attestations.v1\0";
+
+/// One validator's signed statement about one FastPay lock: it holds no
+/// signed lock for any other order on `inputs` at these versions, and it has
+/// durably locked those inputs to `lock_id` in its own lock table, so it will
+/// never sign a conflicting order or another order's attestation on them.
+///
+/// The attestation is itself a lock. A validator signs a vote for an order
+/// only if it can lock the order's inputs to that order's lock id, and signs
+/// this attestation only if it can lock the inputs to `lock_id`. Two quorums
+/// of one committee share an honest validator, so a quorum certificate for a
+/// conflicting order and a quorum of these attestations cannot both exist.
+///
+/// After recovery v2 activates, a `Cancelled` decision needs a quorum of
+/// these from the one committee that can still certify or reveal an order
+/// on the inputs (see `execute_fastpay_recovery_decision_v1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FastPayCancelAttestationV1 {
+    pub schema: String,
+    /// Domain of the attesting committee (its registry root is the lock
+    /// table namespace the validator locked under).
+    pub domain: OwnedCertificateDomain,
+    pub committee_epoch: u64,
+    /// Lock id of the order being cancelled.
+    pub lock_id: String,
+    /// Exactly the cancelled order's inputs, in order.
+    pub inputs: Vec<OwnedObjectRef>,
+    pub validator_id: String,
+    pub signature_hex: String,
+}
+
+impl FastPayCancelAttestationV1 {
+    pub fn validate_signing_shape(&self) -> Result<(), String> {
+        if self.schema != FASTPAY_CANCEL_ATTESTATION_SCHEMA_V1
+            || self.domain.schema != OWNED_CERTIFICATE_DOMAIN_SCHEMA_V3
+            || self.committee_epoch == 0
+            || self.inputs.is_empty()
+            || self.inputs.len() > MAX_OWNED_INPUTS_PER_TRANSFER
+            || self.validator_id.is_empty()
+            || self.validator_id.len() > 256
+        {
+            return Err("FastPay cancel attestation shape is invalid".to_string());
+        }
+        validate_lower_hex_len("cancel_attestation.lock_id", &self.lock_id, 96)
+    }
+
+    pub fn validate_shape(&self) -> Result<(), String> {
+        self.validate_signing_shape()?;
+        if self.signature_hex.is_empty() {
+            return Err("FastPay cancel attestation signature is empty".to_string());
+        }
+        validate_lower_hex_max(
+            "cancel_attestation.signature_hex",
+            &self.signature_hex,
+            MAX_TRANSFER_SIGNATURE_HEX_LEN,
+        )
+    }
+
+    /// The canonical signed bytes: the tag, then every field but the
+    /// signature in declaration order; text is length-prefixed and integers
+    /// are big-endian.
+    pub fn signing_bytes(&self) -> Result<Vec<u8>, String> {
+        self.validate_signing_shape()?;
+        let mut bytes = FASTPAY_CANCEL_ATTESTATION_SIGNING_TAG_V1.to_vec();
+        fastpay_commit_text(&mut bytes, &self.schema);
+        fastpay_commit_text(&mut bytes, &self.domain.schema);
+        fastpay_commit_text(&mut bytes, &self.domain.chain_id);
+        fastpay_commit_text(&mut bytes, &self.domain.genesis_hash);
+        bytes.extend_from_slice(&self.domain.protocol_version.to_be_bytes());
+        fastpay_commit_text(&mut bytes, &self.domain.registry_id);
+        bytes.extend_from_slice(&self.committee_epoch.to_be_bytes());
+        fastpay_commit_text(&mut bytes, &self.lock_id);
+        bytes.extend_from_slice(&(self.inputs.len() as u64).to_be_bytes());
+        for input in &self.inputs {
+            fastpay_commit_text(&mut bytes, &input.id);
+            bytes.extend_from_slice(&input.version.to_be_bytes());
+        }
+        fastpay_commit_text(&mut bytes, &self.validator_id);
         Ok(bytes)
     }
 }

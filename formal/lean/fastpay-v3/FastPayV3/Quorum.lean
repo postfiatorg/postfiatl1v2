@@ -4,7 +4,7 @@ namespace FastPayV3
 
 /-! ### BFT Quorum Arithmetic -/
 
-/-- Exact Rust quorum formula (`expected_quorum` in `fastpay_recovery_types.rs:192`)
+/-- Rust quorum formula (`expected_quorum` in `fastpay_recovery_types.rs`)
     satisfies strict honest-quorum intersection `2q > n + f` whenever `n ≥ 3f + 1`. -/
 theorem expectedQuorum_bft_bound (n f : Nat) (h : n ≥ 3 * f + 1) :
     2 * expectedQuorum n > n + f := by
