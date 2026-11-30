@@ -139,6 +139,31 @@ pub struct ValidatorTopSnapshotV1 {
     pub warnings: Vec<TopWarning>,
 }
 
+/// The `status` report's FastPay committee health as a `top` warning: critical
+/// when FastPay is stopped or one more signer offline would stop it, warn for
+/// any other difference between the committee and the validator set.
+pub fn fastpay_committee_top_warning(status: &serde_json::Value) -> Option<TopWarning> {
+    let health = serde_json::from_value::<postfiat_types::FastPayCommitteeHealthV1>(
+        status.get("fastpay_committee")?.clone(),
+    )
+    .ok()?;
+    let code = match health.state.as_str() {
+        postfiat_types::FASTPAY_COMMITTEE_HEALTH_OK => return None,
+        postfiat_types::FASTPAY_COMMITTEE_HEALTH_STALLED => "FASTPAY_COMMITTEE_STALLED",
+        postfiat_types::FASTPAY_COMMITTEE_HEALTH_INACTIVE => "FASTPAY_COMMITTEE_INACTIVE",
+        _ => "FASTPAY_COMMITTEE_DRIFT",
+    };
+    let critical = health.state != postfiat_types::FASTPAY_COMMITTEE_HEALTH_DRIFT
+        || health.active.is_some() && health.spare_signers == 0;
+    Some(TopWarning {
+        code: code.to_string(),
+        severity: if critical { "critical" } else { "warn" }.to_string(),
+        message: health
+            .warning
+            .unwrap_or_else(|| format!("FastPay committee state {}", health.state)),
+    })
+}
+
 pub fn validate_top_options(options: &ValidatorTopOptions) -> Result<(), String> {
     if !(MIN_TOP_REFRESH_MS..=MAX_TOP_REFRESH_MS).contains(&options.refresh_ms) {
         return Err(format!(
@@ -512,6 +537,8 @@ pub fn collect_top_snapshot(
     // Panel 2, 3, 6 & 7: Optional 2-of-3 signed uptime feed check (fail-soft).
     let (reward_eligibility, height_lag, latest_day_bps, mean_30d_bps, last_voted_height) =
         check_uptime_feed_fail_soft(options, &node_id, finalized_height, now_unix, &mut warnings);
+
+    warnings.extend(fastpay_committee_top_warning(&status_val));
 
     if height_lag.is_some_and(|lag| lag > 5) {
         warnings.push(TopWarning {

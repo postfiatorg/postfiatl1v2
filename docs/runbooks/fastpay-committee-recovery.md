@@ -39,7 +39,17 @@ Epoch 1 still requires five signatures, and only validators 0–4 are eligible.
 Any additional signer outage stops new FastPay certificates. Validator-5 receives
 accepted FastPay effects through certified ordered blocks; it does not supply an
 epoch-1 acknowledgement. The replacement is a governed committee rotation,
-described below.
+described below. The step-by-step procedure for `postfiat-wan-devnet-2` is
+[FastPay committee epoch 2](fastpay-committee-epoch-2-rotation.md).
+
+`status` reports `fastpay_committee`: the committee admitting orders and the last
+installed one, each compared with the validator set and the registry keys.
+`state` is `ok`, `drift` (stale key, missing or extra member), `stalled` (fewer
+members able to sign than the quorum) or `inactive` (no committee admits orders
+at this height). `spare_signers` is how many more signers can be offline before
+FastPay stops. `top` shows any state other than `ok` as a warning, critical when
+FastPay is stopped or has no spare signer. `postfiat-node fastpay-committee-check
+--data-dir PATH` prints the same report and exits non-zero unless it is `ok`.
 
 ## Preparing the next committee
 
@@ -58,16 +68,26 @@ below that height. A node signs FastPay only when its committee entry equals its
 current `validator_registry.json` key.
 
 The read-only command below reads a data directory, builds epoch N+1 from the
-active validators' current registry keys (quorum 5 of 6), dry-runs the rotation
-against the next block and prints the record, its payload and the unsigned batch.
-It never signs and reads no key file. It refuses a key that is not the
-validator's current registered key, any committee other than 5 of 6, and a
-`--valid-from` other than the required start height. `--registry-file` takes member
-keys from a registry snapshot, and `--new-orders-through` overrides the default
-end height, which keeps the previous epoch's length.
+governed validator set and each validator's current registry key, dry-runs the
+rotation against the next block and prints the record, its payload and the
+unsigned batch. Any number of validators works. The quorum is the validator
+set's consensus quorum, two thirds plus one (`bft_quorum_threshold`): 3 of 4,
+5 of 6, 5 of 7, 7 of 10, 11 of 16, 17 of 25. FastPay's own rule,
+`n - floor((n - 1) / 3)`, gives the same number at every size, and the command
+refuses if they ever differ. It never signs and reads no key file. It refuses a
+key that is not the validator's current registered key and a `--valid-from`
+other than the required start height. `--registry-file` takes member keys from a
+registry snapshot, and `--new-orders-through` overrides the default end height,
+which keeps the previous epoch's length. The output also gives
+`health_now` and `health_after_rotation`; the second must be `ok`.
+
+`--verify-batch PATH` checks an assembled batch against the record prepared from
+the same node: it must carry only that rotation, its payload must be identical,
+and it must apply at the next block. A signed batch also needs `--proposal-slot H`,
+and every signature is checked against the current registry at that slot.
 
 ```bash
-postfiat-node fastpay-committee-prepare --data-dir PATH [--registry-file PATH] [--valid-from H] [--new-orders-through H]
+postfiat-node fastpay-committee-prepare --data-dir PATH [--registry-file PATH] [--valid-from H] [--new-orders-through H] [--verify-batch PATH [--proposal-slot H]]
 ```
 
 Save `payload` as the payload file and the amendment from `unsigned_transaction`.

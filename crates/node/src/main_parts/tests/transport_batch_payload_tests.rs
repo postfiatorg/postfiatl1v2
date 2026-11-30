@@ -6016,6 +6016,7 @@ mod transport_batch_payload_tests {
             block_tip_hash: "tip".to_string(),
             mempool_pending: 0,
             storage: None,
+            fastpay_committee: None,
         };
         let batch_json = r#"{"schema":"test-batch","batch_id":"batch-1"}"#;
         let proposal_json = serde_json::json!({

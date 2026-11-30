@@ -1098,6 +1098,8 @@ fn run_cli_group_04(command: &str, flags: &[String]) -> Result<(), String> {
                     registry_file: flag_value(flags, "--registry-file").map(PathBuf::from),
                     valid_from_height: optional_height("--valid-from")?,
                     new_orders_through_height: optional_height("--new-orders-through")?,
+                    verify_batch_file: flag_value(flags, "--verify-batch").map(PathBuf::from),
+                    proposal_slot: optional_height("--proposal-slot")?,
                 })
                 .map_err(|error| format!("fastpay-committee-prepare refused: {error}"))?;
             println!(
@@ -1106,6 +1108,25 @@ fn run_cli_group_04(command: &str, flags: &[String]) -> Result<(), String> {
                     format!("FastPay committee preparation serialization failed: {error}")
                 })?
             );
+            Ok(())
+        }
+        "fastpay-committee-check" => {
+            let data_dir = flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR);
+            let health = postfiat_node::fastpay_committee_check(Path::new(data_dir))
+                .map_err(|error| format!("fastpay-committee-check failed: {error}"))?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&health).map_err(|error| {
+                    format!("FastPay committee health serialization failed: {error}")
+                })?
+            );
+            if health.state != postfiat_types::FASTPAY_COMMITTEE_HEALTH_OK {
+                return Err(format!(
+                    "FastPay committee {}: {}",
+                    health.state,
+                    health.warning.unwrap_or_default()
+                ));
+            }
             Ok(())
         }
         "fastpay-admission-export" => {

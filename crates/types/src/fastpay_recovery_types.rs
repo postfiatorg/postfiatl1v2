@@ -309,6 +309,243 @@ impl FastPayRecoveryCommitteeV1 {
     }
 }
 
+pub const FASTPAY_COMMITTEE_HEALTH_SCHEMA_V1: &str = "postfiat-fastpay-committee-health-v1";
+pub const FASTPAY_COMMITTEE_HEALTH_OK: &str = "ok";
+pub const FASTPAY_COMMITTEE_HEALTH_DRIFT: &str = "drift";
+pub const FASTPAY_COMMITTEE_HEALTH_STALLED: &str = "stalled";
+pub const FASTPAY_COMMITTEE_HEALTH_INACTIVE: &str = "inactive";
+
+/// How one installed FastPay committee compares with the current validator
+/// set and registry keys. Read-only; never part of replicated state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FastPayCommitteeComparisonV1 {
+    pub committee_epoch: u64,
+    pub valid_from_height: u64,
+    pub new_orders_through_height: u64,
+    pub registry_root: String,
+    pub size: usize,
+    pub quorum: usize,
+    /// Members whose committee key is their currently registered key.
+    pub eligible_signers: usize,
+    /// Members in the validator set whose registered key has changed.
+    pub stale_key_members: Vec<String>,
+    /// Members no longer in the validator set.
+    pub members_not_in_validator_set: Vec<String>,
+    /// Validators in the set that are not members.
+    pub validators_not_in_committee: Vec<String>,
+    pub matches_validator_set: bool,
+}
+
+/// FastPay committee health at one height, shown by `status` and `top`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FastPayCommitteeHealthV1 {
+    pub schema: String,
+    pub height: u64,
+    /// `ok`, `drift`, `stalled` or `inactive`.
+    pub state: String,
+    pub validator_set_size: usize,
+    /// The committee admitting new orders at `height`, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<FastPayCommitteeComparisonV1>,
+    /// Eligible signers above the quorum in the active committee: how many
+    /// signers can be offline before FastPay stops.
+    pub spare_signers: usize,
+    /// The last installed committee (the active one or a future epoch).
+    pub latest: FastPayCommitteeComparisonV1,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+impl FastPayCommitteeComparisonV1 {
+    fn of(
+        committee: &FastPayRecoveryCommitteeV1,
+        validator_set: &std::collections::BTreeSet<&str>,
+        registered_keys: &[(String, String)],
+    ) -> Self {
+        let mut eligible_signers = 0;
+        let mut stale_key_members = Vec::new();
+        let mut members_not_in_validator_set = Vec::new();
+        for member in &committee.validators {
+            if !validator_set.contains(member.validator_id.as_str()) {
+                members_not_in_validator_set.push(member.validator_id.clone());
+                continue;
+            }
+            let current = registered_keys
+                .iter()
+                .find(|(id, _)| id == &member.validator_id);
+            if current.is_some_and(|(_, key)| key == &member.public_key_hex) {
+                eligible_signers += 1;
+            } else {
+                stale_key_members.push(member.validator_id.clone());
+            }
+        }
+        let validators_not_in_committee = validator_set
+            .iter()
+            .filter(|id| {
+                !committee
+                    .validators
+                    .iter()
+                    .any(|member| member.validator_id == **id)
+            })
+            .map(|id| (*id).to_string())
+            .collect::<Vec<_>>();
+        let matches_validator_set = stale_key_members.is_empty()
+            && members_not_in_validator_set.is_empty()
+            && validators_not_in_committee.is_empty();
+        Self {
+            committee_epoch: committee.committee_epoch,
+            valid_from_height: committee.valid_from_height,
+            new_orders_through_height: committee.new_orders_through_height,
+            registry_root: committee.registry_root.clone(),
+            size: committee.validators.len(),
+            quorum: committee.quorum,
+            eligible_signers,
+            stale_key_members,
+            members_not_in_validator_set,
+            validators_not_in_committee,
+            matches_validator_set,
+        }
+    }
+
+    fn differences(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.stale_key_members.is_empty() {
+            parts.push(format!("stale key: {}", self.stale_key_members.join(", ")));
+        }
+        if !self.members_not_in_validator_set.is_empty() {
+            parts.push(format!(
+                "not in validator set: {}",
+                self.members_not_in_validator_set.join(", ")
+            ));
+        }
+        if !self.validators_not_in_committee.is_empty() {
+            parts.push(format!(
+                "missing from committee: {}",
+                self.validators_not_in_committee.join(", ")
+            ));
+        }
+        parts.join("; ")
+    }
+}
+
+/// Compares the installed FastPay committees with the validator set and the
+/// registered keys at `height`. `None` when FastPay was never bootstrapped.
+/// The active committee is chosen as every FastPay read chooses it: the
+/// highest epoch whose order range contains `height`.
+pub fn fastpay_committee_health_v1(
+    committees: &[FastPayRecoveryCommitteeV1],
+    height: u64,
+    validator_set: &[String],
+    registered_keys: &[(String, String)],
+) -> Option<FastPayCommitteeHealthV1> {
+    let latest = committees.last()?;
+    let set = validator_set
+        .iter()
+        .map(String::as_str)
+        .collect::<std::collections::BTreeSet<_>>();
+    let active = committees
+        .iter()
+        .filter(|committee| {
+            committee.valid_from_height <= height && height <= committee.new_orders_through_height
+        })
+        .max_by_key(|committee| committee.committee_epoch)
+        .map(|committee| FastPayCommitteeComparisonV1::of(committee, &set, registered_keys));
+    let latest = FastPayCommitteeComparisonV1::of(latest, &set, registered_keys);
+    let spare_signers = active.as_ref().map_or(0, |active| {
+        active.eligible_signers.saturating_sub(active.quorum)
+    });
+    let follow_up = if latest.matches_validator_set {
+        if active
+            .as_ref()
+            .is_some_and(|active| active.committee_epoch == latest.committee_epoch)
+        {
+            String::new()
+        } else {
+            format!(
+                " Epoch {} matches the validator set and admits orders from height {}.",
+                latest.committee_epoch, latest.valid_from_height
+            )
+        }
+    } else {
+        format!(
+            " No installed epoch matches the validator set; prepare epoch {} with \
+             `postfiat-node fastpay-committee-prepare` and install it before height {}.",
+            latest.committee_epoch + 1,
+            latest.new_orders_through_height.saturating_add(1)
+        )
+    };
+    let (state, warning) = match &active {
+        None => {
+            let next = committees
+                .iter()
+                .filter(|committee| committee.valid_from_height > height)
+                .map(|committee| committee.valid_from_height)
+                .min();
+            let warning = match next {
+                Some(next) => format!(
+                    "FastPay admits no new orders at height {height}; the next committee \
+                     starts at height {next}."
+                ),
+                None => format!(
+                    "FastPay admits no new orders at height {height}: committee epoch {} \
+                     stopped at height {} and no later epoch is installed.",
+                    latest.committee_epoch, latest.new_orders_through_height
+                ),
+            };
+            (FASTPAY_COMMITTEE_HEALTH_INACTIVE, Some(warning))
+        }
+        Some(active) if active.eligible_signers < active.quorum => (
+            FASTPAY_COMMITTEE_HEALTH_STALLED,
+            Some(format!(
+                "FastPay is stopped: committee epoch {} has {} of {} members able to sign and \
+                 needs {} ({}).{follow_up}",
+                active.committee_epoch,
+                active.eligible_signers,
+                active.size,
+                active.quorum,
+                active.differences()
+            )),
+        ),
+        Some(active) if !active.matches_validator_set => (
+            FASTPAY_COMMITTEE_HEALTH_DRIFT,
+            Some(format!(
+                "FastPay committee epoch {} differs from the validator set ({}). {} of {} \
+                 members can sign, quorum {}, spare {}: {} more signer(s) offline stops \
+                 FastPay.{follow_up}",
+                active.committee_epoch,
+                active.differences(),
+                active.eligible_signers,
+                active.size,
+                active.quorum,
+                spare_signers,
+                spare_signers + 1
+            )),
+        ),
+        Some(_) if !latest.matches_validator_set => (
+            FASTPAY_COMMITTEE_HEALTH_DRIFT,
+            Some(format!(
+                "FastPay committee epoch {}, installed for heights {} to {}, differs from the \
+                 validator set ({}).{follow_up}",
+                latest.committee_epoch,
+                latest.valid_from_height,
+                latest.new_orders_through_height,
+                latest.differences()
+            )),
+        ),
+        Some(_) => (FASTPAY_COMMITTEE_HEALTH_OK, None),
+    };
+    Some(FastPayCommitteeHealthV1 {
+        schema: FASTPAY_COMMITTEE_HEALTH_SCHEMA_V1.to_string(),
+        height,
+        state: state.to_string(),
+        validator_set_size: set.len(),
+        active,
+        spare_signers,
+        latest,
+        warning,
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FastPayRecoveryGovernancePayloadV1 {

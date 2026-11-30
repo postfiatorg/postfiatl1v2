@@ -599,6 +599,7 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
         | "fastpay-recovery-governance-bootstrap"
         | "fastpay-recovery-governance-bootstrap-assemble"
         | "fastpay-committee-prepare"
+        | "fastpay-committee-check"
         | "fastpay-admission-export"
         | "fastswap-store-migrate"
         | "fastswap-signer-export"

@@ -1,14 +1,101 @@
 //! Read-only preparation of the next FastPay recovery committee record and
-//! its unsigned governance batch. Nothing here signs, writes or reads a key.
+//! its unsigned governance batch, a check of an assembled batch against that
+//! record, and the committee health shown by `status` and `top`. Nothing here
+//! signs, writes or reads a key.
 
 use super::*;
 
 pub const FASTPAY_COMMITTEE_PREPARE_SCHEMA_V1: &str = "postfiat-fastpay-committee-prepare-v1";
-const PREPARED_COMMITTEE_SIZE: usize = 6;
-const PREPARED_COMMITTEE_QUORUM: usize = 5;
 
 fn refused(message: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.to_string())
+}
+
+/// The FastPay quorum for `size` members, required to equal the consensus
+/// quorum for a validator set of the same size.
+///
+/// FastPay uses `n - floor((n - 1) / 3)` (`FastPayRecoveryCommitteeV1::expected_quorum`)
+/// and consensus `floor(2n / 3) + 1` (`bft_quorum_threshold`). The two are equal
+/// for every `n >= 1`; this check keeps a future change to either from making
+/// a committee that the validator set would not accept as a quorum.
+pub fn fastpay_committee_quorum_for_size(size: usize) -> Result<usize, String> {
+    let fastpay = postfiat_types::FastPayRecoveryCommitteeV1::expected_quorum(size)
+        .ok_or("a FastPay committee needs at least one member")?;
+    let consensus =
+        postfiat_ordering_fast::bft_quorum_threshold(size).map_err(|error| error.to_string())?;
+    if fastpay != consensus {
+        return Err(format!(
+            "FastPay quorum {fastpay} differs from consensus quorum {consensus} for {size} members"
+        ));
+    }
+    Ok(fastpay)
+}
+
+/// `(validator_id, public_key_hex)` of each active validator, from the node's
+/// current `validator_registry.json`. Unlike `load_validator_pubkeys` this
+/// follows the governed validator set, not the genesis validator names, so a
+/// validator admitted after genesis is included.
+pub(super) fn active_validator_registry_keys(
+    data_dir: &Path,
+    active_validators: &[String],
+) -> io::Result<Vec<(String, String)>> {
+    let registry = read_validator_registry_file(&data_dir.join(VALIDATOR_REGISTRY_FILE))?;
+    validate_validator_registry(&registry)?;
+    Ok(
+        validator_registry_subset_for_validators(&registry, active_validators)?
+            .validators
+            .into_iter()
+            .map(|record| (record.node_id, record.public_key_hex))
+            .collect(),
+    )
+}
+
+/// Health of the installed FastPay committees against the governed validator
+/// set and the registry keys, for `status`. `None` before FastPay is
+/// bootstrapped or when the registry cannot be read (status never fails on it).
+pub(super) fn fastpay_committee_health_for_status(
+    data_dir: &Path,
+    ledger: &LedgerState,
+    governance: &GovernanceState,
+    height: u64,
+) -> Option<postfiat_types::FastPayCommitteeHealthV1> {
+    if ledger.fastpay_recovery_committees.is_empty() {
+        return None;
+    }
+    let active = active_validator_ids(governance).ok()?;
+    let registered = active_validator_registry_keys(data_dir, &active).ok()?;
+    postfiat_types::fastpay_committee_health_v1(
+        &ledger.fastpay_recovery_committees,
+        height,
+        &active,
+        &registered,
+    )
+}
+
+/// `postfiat-node fastpay-committee-check`: the committee health of a data
+/// directory. Read-only.
+pub fn fastpay_committee_check(
+    data_dir: &Path,
+) -> io::Result<postfiat_types::FastPayCommitteeHealthV1> {
+    let store = NodeStore::new(data_dir);
+    let genesis = store.read_genesis()?;
+    let governance = store.read_governance()?;
+    let ledger = store.read_ledger()?;
+    let tip = read_chain_tip_or_reconstruct_for_genesis_read_only(&store, &genesis)?;
+    let active = active_validator_ids(&governance)?;
+    let registered = active_validator_registry_keys(data_dir, &active)?;
+    postfiat_types::fastpay_committee_health_v1(
+        &ledger.fastpay_recovery_committees,
+        tip.height,
+        &active,
+        &registered,
+    )
+    .ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            "no FastPay recovery committee is installed",
+        )
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,6 +106,10 @@ pub struct FastPayCommitteePrepareOptions {
     pub registry_file: Option<PathBuf>,
     pub valid_from_height: Option<u64>,
     pub new_orders_through_height: Option<u64>,
+    /// An assembled batch to check against the prepared record.
+    pub verify_batch_file: Option<PathBuf>,
+    /// The proposal slot the batch was signed for; needed to check signatures.
+    pub proposal_slot: Option<u64>,
 }
 
 pub struct FastPayCommitteeInputs<'a> {
@@ -115,11 +206,10 @@ pub fn prepare_next_fastpay_committee(
         new_orders_through,
         members,
     )?;
-    if committee.validators.len() != PREPARED_COMMITTEE_SIZE
-        || committee.quorum != PREPARED_COMMITTEE_QUORUM
-    {
+    let quorum = fastpay_committee_quorum_for_size(committee.validators.len())?;
+    if committee.quorum != quorum {
         return Err(format!(
-            "committee quorum is {} of {}; this command prepares only 5 of 6",
+            "committee quorum is {} of {}; the validator set's quorum is {quorum}",
             committee.quorum,
             committee.validators.len()
         ));
@@ -141,8 +231,72 @@ pub fn prepare_next_fastpay_committee(
     })
 }
 
+/// Checks an assembled FastPay rotation batch against the record prepared
+/// from this node's state: the batch carries only that rotation, its payload
+/// is byte-for-byte the prepared one, every signature checks against the
+/// current registry at `proposal_slot`, and it applies at the next block.
+fn verify_fastpay_committee_batch(
+    data_dir: &Path,
+    genesis: &Genesis,
+    governance: &GovernanceState,
+    ledger: &LedgerState,
+    next_block: u64,
+    prepared: &postfiat_types::FastPayRecoveryGovernancePayloadV1,
+    batch_file: &Path,
+    proposal_slot: Option<u64>,
+) -> io::Result<serde_json::Value> {
+    let batch = read_governance_action_batch_file(batch_file)?;
+    verify_governance_action_batch_id(genesis, &batch)?;
+    let [bootstrap] = batch.fastpay_recovery_bootstraps.as_slice() else {
+        return Err(refused(
+            "batch does not carry exactly one FastPay committee rotation",
+        ));
+    };
+    if &bootstrap.payload != prepared {
+        return Err(refused(
+            "batch carries a different FastPay committee or policy than the one prepared from \
+             this node's validator set and registry",
+        ));
+    }
+    bootstrap.validate_payload_binding().map_err(refused)?;
+    let signatures = bootstrap.amendment.signed_authorizations.len();
+    let signatures_checked = if signatures == 0 {
+        false
+    } else {
+        let slot = proposal_slot.ok_or_else(|| {
+            refused("the batch is signed; pass --proposal-slot to check its signatures")
+        })?;
+        let registry = read_validator_registry_file(&data_dir.join(VALIDATOR_REGISTRY_FILE))?;
+        verify_live_signed_governance_batch(genesis, governance, &registry, &batch, slot)?;
+        true
+    };
+    let mut dry_run = ledger.clone();
+    match postfiat_execution::execute_fastpay_recovery_governance_update_v1(
+        &mut dry_run,
+        bootstrap,
+        next_block,
+    )
+    .map_err(refused)?
+    {
+        postfiat_execution::FastPayRecoveryGovernanceOutcomeV1::CommitteeRotated => {}
+        other => return Err(refused(format!("unexpected dry-run outcome {other:?}"))),
+    }
+    Ok(serde_json::json!({
+        "batch_file": batch_file.display().to_string(),
+        "batch_id": batch.batch_id,
+        "payload_matches_prepared": true,
+        "signatures": signatures,
+        "signatures_required": bootstrap.amendment.quorum,
+        "signatures_checked": signatures_checked,
+        "proposal_slot": proposal_slot,
+        "dry_run": "CommitteeRotated",
+    }))
+}
+
 /// Reads a node data directory and prints-ready JSON: the record, its payload
-/// and the unsigned governance batch, dry-run against the next block.
+/// and the unsigned governance batch, dry-run against the next block, with the
+/// committee health before and after the rotation. With `verify_batch_file`,
+/// also checks an assembled batch against the prepared record.
 pub fn fastpay_committee_prepare(
     options: FastPayCommitteePrepareOptions,
 ) -> io::Result<serde_json::Value> {
@@ -172,11 +326,7 @@ pub fn fastpay_committee_prepare(
                 Ok((record.node_id, record.public_key_hex))
             })
             .collect::<io::Result<Vec<_>>>()?,
-        None => registered
-            .iter()
-            .filter(|(id, _)| active.contains(id))
-            .cloned()
-            .collect(),
+        None => registered.clone(),
     };
     let prepared = prepare_next_fastpay_committee(FastPayCommitteeInputs {
         ledger: &ledger,
@@ -201,21 +351,63 @@ pub fn fastpay_committee_prepare(
         &genesis,
         prepared.payload.clone(),
         active.clone(),
-        active,
+        active.clone(),
         0,
     )?;
     let bootstrap = &batch.fastpay_recovery_bootstraps[0];
+    let next_block = tip.height.saturating_add(1);
     let mut dry_run = ledger.clone();
     match postfiat_execution::execute_fastpay_recovery_governance_update_v1(
         &mut dry_run,
         bootstrap,
-        tip.height.saturating_add(1),
+        next_block,
     )
     .map_err(refused)?
     {
         postfiat_execution::FastPayRecoveryGovernanceOutcomeV1::CommitteeRotated => {}
         other => return Err(refused(format!("unexpected dry-run outcome {other:?}"))),
     }
+    let health_now = postfiat_types::fastpay_committee_health_v1(
+        &ledger.fastpay_recovery_committees,
+        tip.height,
+        &active,
+        &registered,
+    );
+    // The rotated ledger, read at the first height the new epoch admits orders.
+    let health_after = postfiat_types::fastpay_committee_health_v1(
+        &dry_run.fastpay_recovery_committees,
+        record.valid_from_height,
+        &active,
+        &registered,
+    )
+    .ok_or_else(|| refused("dry-run ledger has no FastPay committee"))?;
+    if health_after.state != postfiat_types::FASTPAY_COMMITTEE_HEALTH_OK
+        || health_after
+            .active
+            .as_ref()
+            .is_none_or(|active| active.committee_epoch != record.committee_epoch)
+    {
+        return Err(refused(format!(
+            "the prepared committee would not match the validator set at height {}: {:?}",
+            record.valid_from_height, health_after.warning
+        )));
+    }
+    let verification = options
+        .verify_batch_file
+        .as_deref()
+        .map(|batch_file| {
+            verify_fastpay_committee_batch(
+                &options.data_dir,
+                &genesis,
+                &governance,
+                &ledger,
+                next_block,
+                &prepared.payload,
+                batch_file,
+                options.proposal_slot,
+            )
+        })
+        .transpose()?;
     let replaced: Vec<&str> = record
         .validators
         .iter()
@@ -234,7 +426,13 @@ pub fn fastpay_committee_prepare(
         },
         "earliest_valid_from_height": prepared.earliest_valid_from_height,
         "replaced_member_keys": replaced,
+        "committee_size": record.validators.len(),
+        "quorum": record.quorum,
+        "fault_tolerance": record.validators.len() - record.quorum,
         "governance_signers_required": bootstrap.amendment.quorum,
+        "health_now": health_now,
+        "health_after_rotation": health_after,
+        "batch_verification": verification,
         "record": record,
         "payload": prepared.payload,
         "unsigned_transaction": batch,
@@ -374,27 +572,70 @@ mod tests {
             .contains("rotation window closed"));
     }
 
+    /// Any committee size prepares, with the validator set's consensus quorum
+    /// (`bft_quorum_threshold`). Epoch 1 has stale keys for the last member.
     #[test]
-    fn fastpay_committee_prepare_refuses_quorum_other_than_five_of_six() {
-        let (mut ledger, _, registered, _) = fixture();
-        let four: Vec<(String, String)> = registered[..4].to_vec();
-        let ids: Vec<String> = four.iter().map(|(id, _)| id.clone()).collect();
-        let previous = ledger.fastpay_recovery_committees.pop().unwrap();
-        ledger.fastpay_recovery_committees.push(
-            postfiat_types::FastPayRecoveryCommitteeV1::from_public_keys(
-                previous.chain_id,
-                previous.genesis_hash,
-                1,
-                1,
-                11,
-                10_000,
-                four.clone(),
-            )
-            .unwrap(),
-        );
-        let error = prepare_next_fastpay_committee(inputs(&ledger, &ids, &four, &four, 1115, None))
-            .unwrap_err();
-        assert!(error.contains("quorum is 3 of 4"), "{error}");
+    fn fastpay_committee_prepare_any_size_uses_consensus_quorum() {
+        for size in [1usize, 2, 3, 4, 5, 6, 7, 10, 16, 25] {
+            let ids: Vec<String> = (0..size)
+                .map(|index| format!("validator-{index}"))
+                .collect();
+            let registered: Vec<(String, String)> = ids
+                .iter()
+                .enumerate()
+                .map(|(index, id)| (id.clone(), key(100 + index as u8)))
+                .collect();
+            let mut epoch_one = registered.clone();
+            epoch_one[size - 1].1 = key(99);
+            let mut ledger = fixture().0;
+            ledger.fastpay_recovery_committees = vec![
+                postfiat_types::FastPayRecoveryCommitteeV1::from_public_keys(
+                    CHAIN.to_string(),
+                    "11".repeat(48),
+                    1,
+                    1,
+                    11,
+                    10_000,
+                    epoch_one,
+                )
+                .unwrap(),
+            ];
+            let prepared = prepare_next_fastpay_committee(inputs(
+                &ledger,
+                &ids,
+                &registered,
+                &registered,
+                1115,
+                None,
+            ))
+            .unwrap_or_else(|error| panic!("size {size}: {error}"));
+            let record = &prepared.payload.committee;
+            let consensus = postfiat_ordering_fast::bft_quorum_threshold(size).unwrap();
+            assert_eq!(record.validators.len(), size);
+            assert_eq!(record.quorum, consensus, "size {size}");
+            // Canonical member order is by ID text: validator-10 before validator-2.
+            let mut canonical = registered.clone();
+            canonical.sort();
+            assert_eq!(record.validator_public_keys(), canonical);
+        }
+    }
+
+    /// FastPay's quorum rule `n - floor((n - 1) / 3)` equals consensus's
+    /// `floor(2n / 3) + 1` at every committee size the types accept, and two
+    /// quorums always share more members than the fault bound.
+    #[test]
+    fn fastpay_quorum_equals_consensus_quorum_for_every_size() {
+        for size in 1..=postfiat_types::MAX_FASTPAY_RECOVERY_VALIDATORS {
+            let quorum = fastpay_committee_quorum_for_size(size).unwrap();
+            let faults = (size - 1) / 3;
+            assert_eq!(
+                quorum,
+                postfiat_ordering_fast::bft_quorum_threshold(size).unwrap()
+            );
+            assert_eq!(quorum, size - faults, "f members can be offline");
+            assert!(2 * quorum > size + faults, "quorum intersection at {size}");
+        }
+        assert!(fastpay_committee_quorum_for_size(0).is_err());
     }
 
     #[test]
@@ -450,6 +691,8 @@ mod tests {
             registry_file,
             valid_from_height: None,
             new_orders_through_height: None,
+            verify_batch_file: None,
+            proposal_slot: None,
         };
 
         let output = fastpay_committee_prepare(options(None)).unwrap();

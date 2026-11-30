@@ -3836,6 +3836,7 @@ mod rpc_cli_tests {
             block_tip_hash: "c".repeat(96),
             mempool_pending: 0,
             storage: None,
+            fastpay_committee: None,
         };
         let result = rpc_server_info_response(
             &status_report,

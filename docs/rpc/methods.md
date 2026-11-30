@@ -10,7 +10,7 @@ authorization inventory is
 
 | Method | Purpose |
 | --- | --- |
-| `status` | Node status, height, health, and service posture. |
+| `status` | Node status, height, health, and service posture. After FastPay is bootstrapped, `fastpay_committee` compares the FastPay committee with the validator set (`state`: `ok`, `drift`, `stalled` or `inactive`; `spare_signers`; `warning`). See [FastPay recovery](../runbooks/fastpay-committee-recovery.md#operational-limit). |
 | `server_info` | Server metadata and runtime information. |
 | `metrics` | Public node metrics. |
 | `ledger` | Current ledger state summary. |
