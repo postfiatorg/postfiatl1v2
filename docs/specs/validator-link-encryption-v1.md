@@ -398,10 +398,23 @@ cookie keys after the sessions (forward secrecy). It checks:
 - injective agreement on both identities and the key, in both directions.
 
 There are two variants: every X25519 secret given to the attacker (what a
-quantum attacker would have), and every ML-KEM secret given to it. The
-results are in the PR. The model does not cover byte layouts, lengths,
-versions, admission, timeouts or the record layer beyond authenticated
-encryption, and its primitives are ideal.
+quantum attacker would have), and every ML-KEM secret given to it. A
+negative control removes the listener's check of the dialer's signature.
+
+Results of ProVerif 2.05 on 30 November 2026:
+
+| Query | Model | X25519 broken | ML-KEM broken | Control |
+| --- | --- | --- | --- | --- |
+| dialer's secret stays secret (also after long-term keys leak) | true | true | true | true |
+| listener's secret stays secret (also after long-term keys leak) | true | true | true | **false** |
+| listener done => dialer agreed (injective) | true | true | true | **false** |
+| dialer done => listener agreed (injective) | true | true | true | true |
+| an honest session completes (must be false: reachable) | false | false | false | false |
+
+The control fails exactly the properties the removed check protects,
+which shows the model is not vacuous. The model does not cover byte
+layouts, lengths, versions, admission, timeouts or the record layer beyond
+authenticated encryption, and its primitives are ideal.
 
 ## Threat model
 
