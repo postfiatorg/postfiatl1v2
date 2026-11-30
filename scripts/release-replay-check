@@ -32,7 +32,8 @@ Exit codes (docs/release-process.md):
   5  the candidate refused the import, or imported another tip than the listed one
   6  the candidate's replay failed; the first differing height when it names one
   7  download cut off or failed after every attempt: archive or network, re-run
-  8  runner: candidate killed (SIGKILL, ...), disk or memory full, output not JSON: re-run
+  8  runner: candidate killed (SIGKILL, ...), disk or memory full, output not JSON: re-run;
+     a second 8 in a row points at the candidate's memory use
   9  the signed snapshot is older than the age limit
  10  the candidate crashed (another signal, or exit without an `error:` line)
 Each phase prints its wall time and peak memory.
@@ -153,8 +154,10 @@ def sha256_file(path: Path) -> str:
 def run_candidate(candidate: Path, args: list[str], phase: str, work: Path) -> tuple[dict, int]:
     """Run the candidate; return its JSON report and its own ru_maxrss.
 
-    Exit 5 and 6 only when the candidate itself reports the refusal (`error:`);
-    the runner's limits are 8 and a crash is 10."""
+    The candidate's own error line decides first: a named block is 6, another
+    refusal 5 (import) or 6 (replay). Disk or memory full counts as the runner
+    (8) only on that line or by a kill signal, not from earlier warnings; any
+    other crash is 10."""
     out_path, err_path = work / f"{phase}.out", work / f"{phase}.err"
     with out_path.open("w") as out, err_path.open("w") as err:
         proc = subprocess.Popen([str(candidate), *args], stdout=out, stderr=err)
@@ -165,10 +168,14 @@ def run_candidate(candidate: Path, args: list[str], phase: str, work: Path) -> t
         text = err_path.read_text(errors="replace")
         lines = [line for line in text.splitlines() if line.strip()]
         errors = [line for line in lines if line.startswith("error:")]
+        # Without an `error:` line the last line is the error (Rust's allocator abort).
         error = errors[0].removeprefix("error: ") if errors else lines[-1] if lines else f"exit {code}"
-        limit = RUNNER_LIMIT.search(text)
-        if limit:
-            raise Refusal(EXIT_RUNNER, phase, f"{RERUN_RUNNER} (the candidate hit a runner limit: {error})")
+        block = FIRST_BLOCK.search(error) if errors else None
+        if block:
+            raise Refusal(EXIT_BLOCK, phase, f"first differing height {block.group(1)}: {error}")
+        peak = f"candidate peak {peak_mib(usage.ru_maxrss):.0f} MiB"
+        if RUNNER_LIMIT.search(error):
+            raise Refusal(EXIT_RUNNER, phase, f"{RERUN_RUNNER} (the candidate hit a runner limit, {peak}: {error})")
         if code < 0:
             try:
                 name = signal.Signals(-code).name
@@ -176,13 +183,10 @@ def run_candidate(candidate: Path, args: list[str], phase: str, work: Path) -> t
                 name = "unknown"
             if -code in RUNNER_SIGNALS:
                 raise Refusal(EXIT_RUNNER, phase, f"{RERUN_RUNNER} (the candidate was killed by signal {-code} "
-                                                  f"({name}), as the OOM killer or a cancelled job does)")
+                                                  f"({name}), as the OOM killer or a cancelled job does; {peak})")
             raise Refusal(EXIT_CRASH, phase, f"the candidate crashed with signal {-code} ({name})")
         if not errors:
             raise Refusal(EXIT_CRASH, phase, f"the candidate crashed: exit {code} without a refusal: {error}")
-        block = FIRST_BLOCK.search(error)
-        if block:
-            raise Refusal(EXIT_BLOCK, phase, f"first differing height {block.group(1)}: {error}")
         raise Refusal(EXIT_IMPORT if phase == "import" else EXIT_BLOCK, phase, error)
     stdout = out_path.read_text(errors="replace")
     try:
@@ -232,7 +236,12 @@ def download_once(args: argparse.Namespace, work: Path) -> tuple[dict, Path, Pat
     size, announced = fetch(urllib.parse.urljoin(args.snapshot_url, tar_name), tar_path)
     key_path = Path(args.publisher_key_file) if args.publisher_key_file else work / PUBLISHER_KEY_NAME
     if not args.publisher_key_file:
-        fetch(args.publisher_key_url or urllib.parse.urljoin(args.snapshot_url, PUBLISHER_KEY_NAME), key_path)
+        try:
+            fetch(args.publisher_key_url or urllib.parse.urljoin(args.snapshot_url, PUBLISHER_KEY_NAME), key_path)
+        except BaseException:
+            # A retry may list another tar: do not keep this complete one beside it.
+            tar_path.unlink(missing_ok=True)
+            raise
     return latest, tar_path, key_path, f"{size} bytes" + (" as announced" if announced else ", size not announced")
 
 

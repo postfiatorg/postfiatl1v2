@@ -50,12 +50,18 @@ def behave(prefix):
     if os.environ.get(prefix + "_PANIC"):
         print("thread 'main' panicked at crates/node/src/main.rs:1:1:", file=sys.stderr)
         sys.exit(101)
+    if os.environ.get(prefix + "_ALLOC"):
+        # Rust's allocator abort: no `error:` line, then SIGABRT.
+        print("memory allocation of 1073741824 bytes failed", file=sys.stderr, flush=True)
+        os.abort()
     if os.environ.get(prefix + "_STDOUT"):
         print(os.environ[prefix + "_STDOUT"])
         sys.exit(0)
 def fail(message):
     # Like postfiat-node: warnings, then the error, then the usage text.
     print("warning: legacy state upgraded", file=sys.stderr)
+    if os.environ.get("STUB_WARNING"):
+        print(os.environ["STUB_WARNING"], file=sys.stderr)
     print("error: " + message, file=sys.stderr)
     print("usage:\n  postfiat-node verify-blocks [--data-dir PATH]", file=sys.stderr)
     print("Direct state mutation commands require POSTFIAT_ALLOW_DIRECT_STATE=1.", file=sys.stderr)
@@ -128,9 +134,11 @@ class ReleaseReplayCheckTests(unittest.TestCase):
     def write_latest(self) -> None:
         (self.archive / "latest.json").write_text(json.dumps(self.latest))
 
-    def serve(self, cut_tar: int = 0, redirect_tar: bool = False) -> str:
-        """Serve the archive over HTTP; cut the first `cut_tar` tar downloads in half."""
-        archive, left = self.archive, [cut_tar]
+    def serve(self, cut_tar: int = 0, redirect_tar: bool = False, fail_key_then_list: str | None = None) -> str:
+        """Serve the archive over HTTP; cut the first `cut_tar` tar downloads in half.
+
+        With `fail_key_then_list`, the first key download fails and latest.json then names that tar."""
+        archive, left, test = self.archive, [cut_tar], self
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, *args: object) -> None:
@@ -138,6 +146,14 @@ class ReleaseReplayCheckTests(unittest.TestCase):
 
             def do_GET(self) -> None:
                 name = self.path.lstrip("/")
+                if fail_key_then_list and name == "snapshot-publisher.public.json" \
+                        and test.latest["file"] != fail_key_then_list:
+                    test.latest["file"] = fail_key_then_list
+                    test.write_latest()
+                    self.send_response(503)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 if redirect_tar and name.endswith(".tar"):
                     self.send_response(302)
                     self.send_header("Location", f"http://localhost:{self.server.server_port}/{name}")
@@ -160,13 +176,14 @@ class ReleaseReplayCheckTests(unittest.TestCase):
         return f"http://127.0.0.1:{server.server_port}/latest.json"
 
     def run_check(self, *extra: str, env: dict[str, str] | None = None, key_sha256: str | None = None,
-                  url: str | None = None, work: str = "work") -> subprocess.CompletedProcess[str]:
+                  url: str | None = None, work: str = "work", key_file: bool = True) -> subprocess.CompletedProcess[str]:
         full_env = dict(os.environ, STUB_LOG=str(self.log), **(env or {}))
         pin = [] if key_sha256 == "default" else ["--publisher-key-sha256", key_sha256 or self.key_sha256]
+        key = ["--publisher-key-file", str(self.key_file)] if key_file else []
         return subprocess.run(
             [sys.executable, str(SCRIPT), str(self.candidate),
              "--snapshot-url", url or (self.archive / "latest.json").as_uri(),
-             "--publisher-key-file", str(self.key_file), *pin,
+             *key, *pin,
              "--work-dir", str(self.tmp / work), *extra],
             capture_output=True, text=True, env=full_env, timeout=60)
 
@@ -195,6 +212,15 @@ class ReleaseReplayCheckTests(unittest.TestCase):
         self.assertIn("FAIL download: archive or network, not the candidate: re-run the job", result.stderr)
         self.assertEqual(self.candidate_calls(), [])
 
+    def test_a_failed_attempt_leaves_no_tar_when_the_retry_lists_another(self) -> None:
+        newer = "postfiat-wan-devnet-2-h3-20261130T120020Z.tar"
+        (self.archive / newer).write_bytes((self.archive / self.latest["file"]).read_bytes())
+        result = self.run_check("--retry-pause-seconds", "0", key_file=False,
+                                url=self.serve(fail_key_then_list=newer))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("attempt 1 of 4 failed", result.stderr)
+        self.assertEqual(sorted(path.name for path in (self.tmp / "work").glob("*.tar")), [newer])
+
     def test_a_killed_candidate_is_the_runner(self) -> None:
         for phase, calls in (("IMPORT", ["snapshot-import-signed"]),
                              ("VERIFY", ["snapshot-import-signed", "verify-blocks"])):
@@ -212,6 +238,30 @@ class ReleaseReplayCheckTests(unittest.TestCase):
         self.assertEqual(result.returncode, 8, result.stdout + result.stderr)
         self.assertIn("FAIL replay: runner, not the candidate: re-run", result.stderr)
         self.assertIn(error, result.stderr)
+
+    def test_an_allocator_abort_is_the_runner(self) -> None:
+        result = self.run_check(env={"STUB_VERIFY_ALLOC": "1"})
+        self.assertEqual(result.returncode, 8, result.stdout + result.stderr)
+        self.assertIn("FAIL replay: runner, not the candidate: re-run", result.stderr)
+        self.assertIn("memory allocation of 1073741824 bytes failed", result.stderr)
+
+    def test_the_candidates_own_error_comes_before_a_runner_warning(self) -> None:
+        mismatch = f"block 2 ordered-history v2 replay state root {'ef' * 48} does not match header {STATE_ROOT}"
+        cases = (("memory-replay", "STUB_VERIFY_ERROR", mismatch, "Cannot allocate memory (os error 12)", 6,
+                  "FAIL replay: first differing height 2"),
+                 ("disk-replay", "STUB_VERIFY_ERROR", mismatch, "No space left on device (os error 28)", 6,
+                  "FAIL replay: first differing height 2"),
+                 ("memory-import", "STUB_IMPORT_ERROR", "signed snapshot manifest signature is invalid",
+                  "memory allocation of 4096 bytes failed", 5, "FAIL import: signed snapshot manifest"),
+                 ("disk-import", "STUB_IMPORT_ERROR", "signed snapshot manifest signature is invalid",
+                  "Disk quota exceeded (os error 122)", 5, "FAIL import: signed snapshot manifest"))
+        for name, variable, error, warning, code, line in cases:
+            with self.subTest(name):
+                result = self.run_check(env={variable: error, "STUB_WARNING": f"warning: cache skipped: {warning}"},
+                                        work=f"work-{name}")
+                self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+                self.assertIn(line, result.stderr)
+                self.assertNotIn("re-run", result.stderr)
 
     def test_output_that_is_not_json_is_the_runner(self) -> None:
         result = self.run_check(env={"STUB_IMPORT_STDOUT": "{\"chain_id\": \"postfiat-wan"})

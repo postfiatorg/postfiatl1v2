@@ -115,8 +115,8 @@ key holder's machine and are never in this repository.
    | 5 | the candidate refused the import (its `error:` line) or imported another tip | the candidate |
    | 6 | the candidate's replay failed; the first differing height when it names one | the candidate |
    | 7 | download cut off or failed four times | archive or network: **re-run** |
-   | 8 | candidate killed by SIGKILL/SIGTERM (the OOM killer, a cancelled job), disk or memory full, output not JSON | the runner: **re-run** |
-   | 9 | snapshot older than 7 days | the archive's exporter or the chain has stopped, not the candidate |
+   | 8 | candidate killed by SIGKILL/SIGTERM (the OOM killer, a cancelled job), disk or memory full on its error line, output not JSON | the runner: **re-run**; a second exit 8 in a row points at the candidate's memory use |
+   | 9 | snapshot older than 7 days | the archive's exporter has stopped, not the candidate (an idle chain is re-exported at the same height; the PASS line shows the height) |
    | 10 | the candidate crashed (another signal, or exited without an `error:` line) | the candidate |
 
    Only 7 and 8 mean "re-run, not the code" (Re-run failed jobs keeps the node
