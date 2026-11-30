@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Exact settlement output of a PRIVATE NAVCoin primary redemption.
+
+A private redemption carries its settlement output, and the chain requires
+that exact value (`pftl_uniswap_private_redemption_unavailable` otherwise;
+nothing moves). The base value rounds up before the governed
+`navcoin_vault_safety_v1` height and down from it, so the output must be built
+for the side of the height the redemption executes on. This tool refuses a
+window [first, last] that crosses the height: wait until the height has passed,
+or finish before it.
+
+  scripts/navcoin-private-redeem-output --route-status STATUS.json \\
+      --nav-per-unit-usd-1e8 N --nav-amount-atoms N \\
+      --first-height H --last-height H
+
+STATUS.json is the `navcoin_bridge_supply_status` result for the route (its
+`redeem_multiplier_bps` and, once set, `navcoin_vault_safety_v1_activation_height`).
+NAV is USD_1E8; native and settlement assets have --native-decimals and
+--settlement-decimals (default 6 each). Prints JSON with the output to pass as
+`--settlement-output-atoms`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+FIELD = "navcoin_vault_safety_v1_activation_height"
+NAV_SCALE = 10**8
+BPS = 10_000
+
+
+def rounding_for_window(activation: int | None, first: int, last: int) -> str:
+    if first > last:
+        raise ValueError("first height is after last height")
+    if activation is None or last < activation:
+        return "ceil"
+    if first >= activation:
+        return "floor"
+    raise ValueError(
+        f"window {first}..{last} crosses the vault safety activation height {activation}; "
+        "build the redemption for one side of it"
+    )
+
+
+def redeem_output(amount: int, nav: int, multiplier_bps: int, rounding: str,
+                  native_decimals: int = 6, settlement_decimals: int = 6) -> dict:
+    if amount <= 0 or nav <= 0 or not 0 < multiplier_bps <= BPS:
+        raise ValueError("amount, NAV and redeem multiplier must be positive; multiplier at most 10000")
+    numerator = amount * nav * 10**settlement_decimals
+    denominator = 10**native_decimals * NAV_SCALE
+    base = numerator // denominator if rounding == "floor" else -(-numerator // denominator)
+    output = base * multiplier_bps // BPS
+    if output <= 0:
+        raise ValueError("redemption output rounds to zero")
+    return {"base_value_atoms": base, "base_value_rounding": rounding,
+            "settlement_output_atoms": output, "redemption_spread_atoms": base - output}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--route-status", type=Path, required=True)
+    parser.add_argument("--nav-per-unit-usd-1e8", type=int, required=True)
+    parser.add_argument("--nav-amount-atoms", type=int, required=True)
+    parser.add_argument("--first-height", type=int, required=True)
+    parser.add_argument("--last-height", type=int, required=True)
+    parser.add_argument("--native-decimals", type=int, default=6)
+    parser.add_argument("--settlement-decimals", type=int, default=6)
+    args = parser.parse_args(argv)
+    status = json.loads(args.route_status.read_text())
+    activation = status.get(FIELD)
+    if activation is not None and (not isinstance(activation, int) or activation <= 0):
+        raise SystemExit(f"{FIELD} must be a positive integer")
+    try:
+        rounding = rounding_for_window(activation, args.first_height, args.last_height)
+        result = redeem_output(args.nav_amount_atoms, args.nav_per_unit_usd_1e8,
+                               int(status["redeem_multiplier_bps"]), rounding,
+                               args.native_decimals, args.settlement_decimals)
+    except ValueError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+    result[FIELD] = activation
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

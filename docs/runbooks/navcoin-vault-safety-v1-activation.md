@@ -57,13 +57,21 @@ It must exit 0. The release must replay devnet-2 from height 1 unchanged.
 ## Set the height through governance
 
 1. Pick `H` well after the block that will carry the amendment, so there is
-   time to stop if a check fails.
+   room to ship a fixing release if a check fails before `H`.
 2. Ratify the amendment:
 
    ```bash
    postfiat-node ratify-navcoin-vault-safety-v1-activation-height \
      --validators CSV --height H --amendment-file amendment.json
    ```
+
+   Treat `H` as the latest possible activation, not a fixed date. The notice
+   operators can rely on starts when the first amendment commits: from then
+   on a further amendment with a lower value could activate the rule from the
+   block after its own. So every validator, wallet, quote service and script
+   must already be on the new release before the first amendment is
+   submitted, and a second amendment of this kind should only ever be
+   proposed to bring a mistaken height forward on purpose.
 
 3. Sign it with `governance-authorization-sign` on each validator, assemble it
    with `governance-amendment-assemble`, and submit it through the governance
@@ -78,9 +86,17 @@ It must exit 0. The release must replay devnet-2 from height 1 unchanged.
 - `navcoin_bridge_supply_status` for each route reports
   `navcoin_vault_safety_v1_activation_height: H`. Clients read this field to
   pick the rounding.
-- Before `H`, a redemption quote in the wallet shows the old figure; its signed
-  minimum already uses the new rounding, which the chain accepts on both sides
-  of `H`.
+- Before `H`, a public redemption quote in the wallet shows the old figure; its
+  signed minimum already uses the new rounding, which the chain accepts on
+  both sides of `H`. This holds for public redemptions only.
+- A **private** redemption carries its exact output, and the chain requires
+  that exact value. It must be built for the side of `H` it executes on. A
+  mismatch is refused (`pftl_uniswap_private_redemption_unavailable`) and
+  nothing moves; rebuild it and submit again. The swap quote service stops a
+  ceil quote at `H - 1`. For `scripts/a666-mainnet-private-primary-redeem.sh`,
+  compute `--settlement-output-atoms` with
+  `scripts/navcoin-private-redeem-output`, which refuses a window that
+  crosses `H`.
 - After `H`, redeem an amount whose value is not a whole number of settlement
   atoms (for example 1,000,000 atoms at NAV 0.90103113). The route's
   `settlement_reserve_atoms` falls by the rounded-down value (901,031, not
@@ -93,6 +109,7 @@ It must exit 0. The release must replay devnet-2 from height 1 unchanged.
   `--paused` or a `--veto-until-height`. A paused amendment is refused
   (`governance_amendment_paused`).
 - **After the amendment's block:** the activation height is the lowest
-  nonzero committed value. A later amendment cannot move or cancel it. Stop
-  before `H` only with a release.
+  nonzero committed value. A later amendment can never move it later or cancel
+  it. It can move it earlier: a second amendment with a lower value (still
+  after its own block) wins. Stop before `H` only with a release.
 - **At or after `H`:** there is no way back short of a release.
