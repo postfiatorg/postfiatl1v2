@@ -561,6 +561,8 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
         "governance-amendment-replay-verify"
         | "governance-replay-build"
         | "operator-onboarding-keygen"
+        | "validator-receipt-make"
+        | "validator-receipt-check"
         | "operator-manifest-create"
         | "operator-manifest-verify"
         | "operator-attestation-create"
