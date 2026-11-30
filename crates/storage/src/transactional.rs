@@ -5424,7 +5424,34 @@ mod tests {
     fn main_layout_fastpay_store(
         label: &str,
     ) -> (TestDir, TransactionalStore, ChainTipState, String) {
+        fastpay_store_without_order_row(label, false)
+    }
+
+    fn raw_fastpay_marker(store: &TransactionalStore) -> Option<Vec<u8>> {
+        let TransactionalDatabase::ReadWrite(database) = &store.database else {
+            panic!("fixture store is writable");
+        };
+        let read = database.begin_read().expect("begin raw read");
+        let markers = read
+            .open_table(LOCAL_MIGRATIONS)
+            .expect("open local migrations");
+        let marker = markers
+            .get(FASTPAY_ORDER_BACKFILL_MARKER)
+            .expect("read marker")
+            .map(|value| value.value().to_vec());
+        marker
+    }
+
+    /// As `main_layout_fastpay_store`; with `old_writer`, the FastPay block
+    /// is left as the release without the order index writes it on a store
+    /// this code marked: anchor without its order row, marker unchanged
+    /// from before that block.
+    fn fastpay_store_without_order_row(
+        label: &str,
+        old_writer: bool,
+    ) -> (TestDir, TransactionalStore, ChainTipState, String) {
         let (dir, store) = committed_one_block(label);
+        let marker_before = raw_fastpay_marker(&store).expect("marker of the one-block store");
         let old_tip = next_tip(1);
         let old_commitment = store
             .meta()
@@ -5498,10 +5525,16 @@ mod tests {
                 let mut markers = transaction
                     .open_table(LOCAL_MIGRATIONS)
                     .expect("open local migrations");
-                assert!(markers
-                    .remove(FASTPAY_ORDER_BACKFILL_MARKER)
-                    .expect("remove marker")
-                    .is_some());
+                if old_writer {
+                    markers
+                        .insert(FASTPAY_ORDER_BACKFILL_MARKER, marker_before.as_slice())
+                        .expect("restore the earlier marker");
+                } else {
+                    assert!(markers
+                        .remove(FASTPAY_ORDER_BACKFILL_MARKER)
+                        .expect("remove marker")
+                        .is_some());
+                }
             }
             transaction.commit().expect("commit raw write");
         }
@@ -5648,6 +5681,44 @@ mod tests {
                 .history_index_count,
             2
         );
+    }
+
+    /// RR02: a store this code marked complete, then written by a release
+    /// without the order index (a FastPay anchor without its order row, the
+    /// marker left as it was), is detected at the next open and completed;
+    /// an ordinary reopen then scans nothing.
+    #[test]
+    fn an_old_writer_after_the_backfill_marker_is_detected_and_completed() {
+        let (dir, store, _, order_digest) =
+            fastpay_store_without_order_row("fastpay-backfill-old-writer", true);
+        let scan = store
+            .verify_logical_integrity()
+            .expect_err("the old writer's layout fails the integrity count");
+        assert_eq!(scan.code(), StorageErrorCode::CountMismatch);
+        drop(store);
+
+        let store = TransactionalStore::open(&dir.0).expect("reopen after the old writer");
+        let (scans, records_read, records_written) = fastpay_backfill_work(&store);
+        assert_eq!((scans, records_written), (1, 1));
+        assert!(records_read > 0);
+        assert!(store
+            .fastpay_order_index_entry(&order_digest)
+            .expect("read backfilled order row")
+            .is_some());
+        assert_eq!(
+            store
+                .verify_logical_integrity()
+                .expect("completed store passes the integrity count")
+                .history_index_count,
+            2
+        );
+        drop(store);
+
+        let store = TransactionalStore::open(&dir.0).expect("ordinary reopen");
+        assert_eq!(fastpay_backfill_work(&store), (0, 0, 0));
+        store
+            .verify_logical_integrity()
+            .expect("integrity after the ordinary reopen");
     }
 
     #[test]
