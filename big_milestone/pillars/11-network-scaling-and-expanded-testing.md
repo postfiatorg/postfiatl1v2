@@ -56,12 +56,12 @@ Started 30 November 2026. Each piece is on its own branch and ends in a pull req
 | `scale/quorum-delivery` | Proposer moves on at quorum; a returning validator pulls missed blocks; a bad delivery job stops blocking. | 1, 7.7, 7.8 | Building |
 | `scale/validator-loop` | Validators make blocks and skip a dead proposer themselves; many transactions per block; the 5-minute heartbeat. | 1, 7.1, 7.2 | Building |
 | `scale/block-clock-late-votes` | A time in every block; late votes carried in the next block; observers count from the chain. | 2, 7.3 | Building |
-| `scale/uptime-two-fresh-observers` | Two fresh observers that agree are enough. | 2 | Building |
+| `scale/uptime-two-fresh-observers` | Two fresh observers that agree are enough. | 2 | **Merged** ([#363](https://github.com/postfiatorg/postfiatl1v2/pull/363)) |
 | `scale/validator-link-encryption` | The validator link gets its own encryption and public addresses. | 7.6 | Building |
 | `scale/fastpay-committee-any-size` | Fast payment signing set at any size, following the validator set; the runbook for the validator-5 rotation. | 7.9 | Building |
 | `scale/signer-required-and-big-chain-test` | The separate signer as the default; the two "unsafe" switches; a release test at 11, 12, 16 and 25 validators. | 3, 7.10 | Building |
-| `scale/stall-alarm` | Stall alarm, part 1: alert when a validator does not answer or validators are on different blocks. | 1 | Running on the operator machine since 30 November. Pull request [#362](https://github.com/postfiatorg/postfiatl1v2/pull/362), awaiting an independent read. The alert message itself has not been fired. |
-| (private) | The security item in section 6. | 6 | Partly done 30 November. One step left, waiting on tonight's B24 update. |
+| `scale/stall-alarm` | Stall alarm, part 1: alert when a validator does not answer or validators are on different blocks. | 1 | **Merged** ([#362](https://github.com/postfiatorg/postfiatl1v2/pull/362)). Running on the operator machine. The alert message itself has not been fired. |
+| (private) | The security item in section 6. | 6 | Done on the live validators 30 November. Two follow-up decisions remain; see the private page. |
 
 ## 1. The chain must survive one validator going down — urgent
 
@@ -71,14 +71,14 @@ Started 30 November 2026. Each piece is on its own branch and ends in a pull req
 - [ ] Build decision 3 in the same loop: a block whenever transactions are waiting, many per block, and an empty heartbeat block every 5 minutes when idle.
 - [ ] A validator that was down pulls the blocks it missed when it returns. Without this, decision 1 only delays the stall: each proposer's list of blocks owed to the absent validator is capped at 1,024 jobs and errors past that (see 7.7).
 - [ ] Reduce the wallet proxy to forwarding transactions. Its proposer logic goes away ([`rpc-routing.js:804`](https://github.com/postfiatorg/postfiatl1v2/blob/cade001b2/wallet-proxy/rpc-routing.js#L804) and [`:911`](https://github.com/postfiatorg/postfiatl1v2/blob/cade001b2/wallet-proxy/rpc-routing.js#L911)).
-- [ ] A stall alarm, in two parts. Now, on the live chain: an alert when any validator is unreachable, or when a submitted transaction is not final within 60 seconds. After the heartbeat exists: an alert when no block has been made for 10 minutes (two missed heartbeats), shown by stopping the block loop on a test network. The 60 seconds and the 10 minutes are **(mine)**. Nothing reports a stall today.
+- [ ] A stall alarm, in two parts (part 1 merged 30 November, [#362](https://github.com/postfiatorg/postfiatl1v2/pull/362), and running; part 2 waits on the heartbeat). Now, on the live chain: an alert when any validator is unreachable, or when a submitted transaction is not final within 60 seconds. After the heartbeat exists: an alert when no block has been made for 10 minutes (two missed heartbeats), shown by stopping the block loop on a test network. The 60 seconds and the 10 minutes are **(mine)**. Nothing reports a stall today.
 - [ ] Rerun Domagoj's test from #357. Pass means: one validator off, the chain keeps making blocks, in 10 of 10 runs.
 - [ ] Long-absence test. Pass means: one validator off for more than 2,000 blocks, the chain never stops, and the validator is back in step within one heartbeat of returning.
 
 ## 2. Uptime must be measured fairly
 
 - [ ] Build decision 4: the next block carries the signed votes that arrived after the last certificate closed. Observers count from the chain only.
-- [ ] Build decision 5: a result is accepted when two fresh observers agree. Today the whole result is refused once one statement is an hour old.
+- [x] Build decision 5 (merged 30 November, [#363](https://github.com/postfiatorg/postfiatl1v2/pull/363), read twice by an independent agent): a result is accepted when two fresh observers agree. When only two are counted they must also agree on the first-active and recovery dates, or that validator gets no row. Not yet in Task Node (tasknode#487 open) and not in a release. Today the whole result is refused once one statement is an hour old.
 - [ ] Pass means: with all validators healthy, every one scores above 95% from all three observers.
 - [x] Close pull requests [#323](https://github.com/postfiatorg/postfiatl1v2/pull/323), [#324](https://github.com/postfiatorg/postfiatl1v2/pull/324) and [tasknode#460](https://github.com/postfiatorg/tasknode/pull/460) (decision 11). Closed 30 November. #324 also carried rollback and replica-readiness changes; any part still wanted goes into a new, smaller pull request.
 - [ ] Put the third observer at a third hosting company. Today there are two companies and one operator.
@@ -147,7 +147,7 @@ The test for every item: would an outside operator hit this, or could an outside
 - [ ] **One operator going down does not stop fast payments.** Section 7.9, both items.
 - [ ] **A validator can be added and removed while the chain runs.** Section 7.6.
 - [ ] **We find out about a stall before they do.** The alarm in section 1.
-- [ ] **One security item is closed.** It is tracked privately, not in this repository.
+- [x] **One security item is closed** on the live validators (30 November). It is tracked privately, not in this repository.
 
 **The rehearsal.** Before any stranger: we run the extra validators ourselves, on rented machines at other hosting companies, with no private access to them, using only the public guide. Then we break them on purpose with the tests in section 4. This is **(mine)**.
 
