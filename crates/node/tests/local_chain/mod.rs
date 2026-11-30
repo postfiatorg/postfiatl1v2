@@ -44,8 +44,33 @@ pub fn path(p: &Path) -> String {
     p.to_str().expect("UTF-8 path").to_string()
 }
 
+/// A temporary directory the validator signer accepts for its guard state:
+/// `TMPDIR` when it and every parent can be written only by this user or by
+/// root (sticky), otherwise `/tmp`. The signer refuses state under a
+/// directory another user could rename, so a group-writable `TMPDIR` would
+/// fail the test for the wrong reason.
+pub fn signer_safe_temp_dir() -> PathBuf {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    let safe = |dir: &Path| {
+        dir.canonicalize().is_ok_and(|dir| {
+            dir.ancestors().all(|path| {
+                std::fs::metadata(path).is_ok_and(|m| {
+                    (m.uid() == uid || m.uid() == 0)
+                        && (m.mode() & 0o022 == 0 || (m.uid() == 0 && m.mode() & 0o1000 != 0))
+                })
+            })
+        })
+    };
+    [std::env::temp_dir(), PathBuf::from("/tmp")]
+        .into_iter()
+        .find(|dir| safe(dir))
+        .expect("neither TMPDIR nor /tmp is safe for signer state")
+}
+
 pub fn unique_root(label: &str) -> PathBuf {
-    std::env::temp_dir().join(format!(
+    signer_safe_temp_dir().join(format!(
         "pf-{label}-{}-{}",
         std::process::id(),
         SystemTime::now()

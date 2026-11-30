@@ -45,26 +45,6 @@ const CHAIN_ID: &str = "validator-signer-six-chain";
 const RELEASE: &str = "release-signer-six-1";
 const VALIDATORS: usize = 6;
 
-fn require_temp_dir_custody_safe() {
-    use std::os::unix::fs::MetadataExt;
-    // SAFETY: geteuid has no preconditions and cannot fail.
-    let uid = unsafe { libc::geteuid() };
-    let dir = std::env::temp_dir()
-        .canonicalize()
-        .expect("canonical TMPDIR");
-    let safe = dir.ancestors().all(|path| {
-        fs::metadata(path).is_ok_and(|m| {
-            (m.uid() == uid || m.uid() == 0)
-                && (m.mode() & 0o022 == 0 || (m.uid() == 0 && m.mode() & 0o1000 != 0))
-        })
-    });
-    assert!(
-        safe,
-        "TMPDIR {} or a parent is writable by another user; the signer refuses guard state there",
-        dir.display()
-    );
-}
-
 fn exec_start(unit: &str, map: &[(String, String)]) -> Vec<String> {
     let line = unit
         .lines()
@@ -297,7 +277,6 @@ fn open_files(pid: u32) -> Vec<PathBuf> {
 #[test]
 #[ignore = "starts 18 processes; the signer needs a TMPDIR no other user can write; run with --ignored"]
 fn six_validators_finalize_through_their_own_signer_processes() {
-    require_temp_dir_custody_safe();
     let root = unique_root("signer-six");
     let mut chain = LocalChain::create(&root, CHAIN_ID, VALIDATORS as u32);
 
@@ -587,37 +566,61 @@ fn six_validators_finalize_through_their_own_signer_processes() {
     }
 }
 
-/// The runbook's floor commands (`docs/runbooks/validator-signer-move.md`,
-/// step 4), run as written with `B` and `D` set.
-const RUNBOOK_FLOOR: &str = r#"FIN=$("$B" status --data-dir "$D" | python3 -c 'import json,sys;print(json.load(sys.stdin)["block_height"])')
-LOCK=$(ls "$D/block_proposal_vote_locks" | sed -n 's/^\([0-9][0-9]*\)\..*/\1/p' | sort -n | tail -1)
-SAFE=$(ls "$D/consensus-v2-safety" 2>/dev/null | sed -n 's/.*height-\([0-9][0-9]*\)\.json$/\1/p' | sort -n | tail -1)
-N=$(( $(printf '%s\n' "$FIN" "${LOCK:-0}" "${SAFE:-0}" | sort -n | tail -1) + 1 ))
-echo "finalized=$FIN lock=$LOCK safety=$SAFE floor=$N""#;
+/// The runbook's export commands (`docs/runbooks/validator-signer-move.md`,
+/// step 4), run as written with `B`, `D`, `V` and `I` set: the node's
+/// recorded consensus rounds and a copy of its FastPay lock table.
+const RUNBOOK_EXPORT: &str = r#"set -e
+"$B" consensus-signer-export --data-dir "$D" --validator-id "$V" --output "$I/consensus.json"
+for f in owned_locks.json owned_locks.wal; do
+  [ -e "$D/$f" ] && cp "$D/$f" "$I/$f"
+done
+echo done"#;
+
+/// Runs the runbook's export into `import` for validator `index`.
+fn runbook_export(chain: &LocalChain, index: usize, import: &Path) {
+    let _ = fs::remove_dir_all(import);
+    fs::create_dir_all(import).expect("import dir");
+    fs::set_permissions(import, fs::Permissions::from_mode(0o700)).expect("mode");
+    let output = std::process::Command::new("bash")
+        .args(["-c", RUNBOOK_EXPORT])
+        .env("B", node_bin())
+        .env("D", chain.data_dir(index))
+        .env("V", &chain.validators[index])
+        .env("I", import)
+        .output()
+        .expect("run the runbook's export commands");
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// The signer arguments of the runbook's imports from `import`.
+fn import_args(import: &Path) -> Vec<String> {
+    vec![
+        "--import-consensus-marks".to_string(),
+        path(&import.join("consensus.json")),
+        "--import-owned-locks".to_string(),
+        path(import),
+    ]
+}
 
 /// Starts validator `index` from a packet row: its signer first when the row
-/// has one (`initialize` adds `--initialize-state` and `--min-height`, as the
-/// runbook's one-time step does), then transport and rpc.
+/// has one (with `signer_args` after the unit's own, such as the runbook's
+/// one-time `--initialize-state` and imports), then transport and rpc.
 fn start_from_units(
     chain: &mut LocalChain,
     row: &postfiat_node::DeploymentValidatorUnitsStageRow,
     index: usize,
-    initialize_floor: Option<u64>,
+    signer_args: &[String],
 ) {
     let (map, _, socket) = path_map(chain, index);
     let text = |file: &Path| fs::read_to_string(file).expect("unit");
     if let Some(signer_file) = &row.signer_unit_file {
         let mut args = exec_start(&text(signer_file), &map);
-        if let Some(floor) = initialize_floor {
-            args.extend(["--initialize-state".to_string(), "--min-height".to_string()]);
-            args.push(floor.to_string());
-            // As the runbook: the node's FastPay lock table (none here unless
-            // the validator signed FastPay before the move).
-            args.extend([
-                "--import-owned-locks".to_string(),
-                path(&chain.data_dir(index)),
-            ]);
-        }
+        args.extend(signer_args.iter().cloned());
         let _ = fs::remove_file(chain.rpc_ready_file(index));
         chain.spawn(&format!("signer-{index}"), &args, &[]);
         let probe = socket.clone();
@@ -665,21 +668,31 @@ fn finalize_until_voted(chain: &LocalChain, validator: &str, label: &str) -> u64
     panic!("{validator} did not vote in three blocks ({label})");
 }
 
-/// The runbook's move and rollback, rehearsed on a local chain of six
-/// validators that start the way the live six run today: key-file units
-/// (`--key-file-validators` with all six), the key in each data directory.
-/// validator-5 then moves: its two services stop, the floor comes from the
-/// runbook's own commands, the key moves out, the signer's record is
-/// created with that floor, and the units of a packet that moves validator-5
-/// only start it again. The other five keep running throughout. Then it rolls
-/// back to the key-file units. The chain must make blocks with validator-5's
-/// vote after the move and after the rollback.
+/// The runbook's move, rollback and second move, rehearsed on a local chain
+/// of six validators that start the way the live six run today: key-file
+/// units (`--key-file-validators` with all six), the key in each data
+/// directory, consensus v2 and FastPay. validator-5 votes on a FastPay order
+/// on its key file; then it moves: its two services stop, the runbook's
+/// export commands write its recorded consensus rounds and copy its FastPay
+/// lock table, the key moves out, the signer's record is created with both
+/// imports, and the units of a packet that moves validator-5 only start it
+/// again. The signer refuses a conflicting order for the input voted before
+/// the move, signs a new FastPay vote, and the chain makes blocks with its
+/// vote. It rolls back to the key-file units, which vote on blocks and on a
+/// FastPay order; it moves again with the exports imported into the
+/// existing record (add-only, no second initialization): the signer refuses
+/// a conflicting order for the input voted during the rollback and its
+/// highest signed height covers the rollback's blocks. The other five keep
+/// running throughout.
 #[test]
-#[ignore = "starts 19 processes; the signer needs a TMPDIR no other user can write; run with --ignored"]
+#[ignore = "starts 19 processes; run with --ignored"]
 fn moving_one_validator_to_its_signer_and_back_keeps_the_chain_going() {
-    require_temp_dir_custody_safe();
     let root = unique_root("signer-move");
-    let mut chain = LocalChain::create(&root, CHAIN_ID, VALIDATORS as u32);
+    let mut fixture = None;
+    let mut chain = LocalChain::create_with(&root, CHAIN_ID, VALIDATORS as u32, 3, |seed, keys| {
+        fixture = Some(prepare_fastpay(seed, keys, 4));
+    });
+    let fixture = fixture.expect("FastPay fixture");
     let all = chain.validators.clone();
     let today = stage(&chain, "packet-key-file", all.clone());
     let moving = stage(&chain, "packet-move-5", all[..5].to_vec());
@@ -701,37 +714,36 @@ fn moving_one_validator_to_its_signer_and_back_keeps_the_chain_going() {
     }
     for index in 0..VALIDATORS {
         chain.place_key_in_data_dir(index);
-        start_from_units(&mut chain, &today.validators[index], index, None);
+        start_from_units(&mut chain, &today.validators[index], index, &[]);
     }
     finalize_until_voted(&chain, &moved_id, "key-file");
+    let height = chain.tip(0).0;
+    let before_move = fixture.signed_order(&fixture.objects[0], "recipient-alice", height);
+    fastpay_vote(&chain, moved, &before_move)
+        .0
+        .expect("key-file FastPay vote before the move");
 
     // Steps 3 to 6 of the runbook for validator-5.
     chain.kill(&format!("rpc-{moved}"));
     chain.kill(&format!("transport-{moved}"));
-    let floor_output = std::process::Command::new("bash")
-        .args(["-c", RUNBOOK_FLOOR])
-        .env("B", node_bin())
-        .env("D", chain.data_dir(moved))
-        .output()
-        .expect("run the runbook's floor commands");
-    let floor_line = String::from_utf8_lossy(&floor_output.stdout)
-        .trim()
-        .to_string();
-    assert!(floor_output.status.success(), "{floor_line}");
-    let floor: u64 = floor_line
-        .rsplit_once("floor=")
-        .and_then(|(_, n)| n.parse().ok())
-        .unwrap_or_else(|| panic!("no floor in `{floor_line}`"));
+    let (_, signer_dir, socket) = path_map(&chain, moved);
+    let import = signer_dir.join("import");
+    runbook_export(&chain, moved, &import);
+    let export: postfiat_node::ConsensusSignerExportV1 =
+        serde_json::from_slice(&fs::read(import.join("consensus.json")).expect("export"))
+            .expect("consensus export");
     let finalized = chain.tip(moved).0;
-    assert!(floor > finalized, "{floor_line}");
-    eprintln!("runbook floor for {moved_id}: {floor_line}");
-    let (_, signer_dir, _) = path_map(&chain, moved);
+    assert_eq!(export.committed_height, finalized);
+    assert!(!export.marks.is_empty(), "{export:?}");
+    eprintln!("consensus export for {moved_id}: {export:?}");
     let data_key = chain.data_dir(moved).join("validator_keys.json");
     let signer_key = signer_dir.join("validator_keys.json");
     fs::copy(&data_key, &signer_key).expect("move key");
     fs::set_permissions(&signer_key, fs::Permissions::from_mode(0o600)).expect("key mode");
     fs::remove_file(&data_key).expect("remove the data-directory key");
-    start_from_units(&mut chain, &moving.validators[moved], moved, Some(floor));
+    let mut first = vec!["--initialize-state".to_string()];
+    first.extend(import_args(&import));
+    start_from_units(&mut chain, &moving.validators[moved], moved, &first);
     let custody = raw_rpc(
         chain.rpc_ports[moved],
         "private_readiness",
@@ -741,16 +753,54 @@ fn moving_one_validator_to_its_signer_and_back_keeps_the_chain_going() {
         custody["result"]["custody"]["validator_signer"], "socket",
         "{custody}"
     );
+    let (description, _) =
+        postfiat_node::describe_validator_signer(&socket, Duration::from_secs(5)).expect("describe");
+    assert!(description.fastpay_entries >= 2, "{description:?}");
+    assert!(description.highest_signed_height >= Some(finalized));
+    // The input voted on the key file before the move: the signer refuses a
+    // conflicting order, asked directly.
+    let conflict = |chain: &LocalChain, order: &postfiat_types::SignedOwnedTransferOrderV3| {
+        let (_, _, socket) = path_map(chain, moved);
+        let signer = SocketSigner::connect(&socket, Duration::from_secs(5)).expect("connect");
+        let error = signer
+            .sign_with_payload(
+                &chain.validators[moved],
+                postfiat_execution::OWNED_TRANSFER_CONTEXT_V3,
+                &postfiat_execution::owned_transfer_v3_signing_bytes(&order.order),
+                Some(&serde_json::to_string(&order.order).expect("json")),
+            )
+            .expect_err("a conflicting order");
+        assert!(
+            error.to_string().contains("validator_signer_double_sign"),
+            "{error}"
+        );
+        error
+    };
+    let height = chain.tip(0).0;
+    let refused = conflict(
+        &chain,
+        &fixture.signed_order(&fixture.objects[0], "recipient-mallory", height),
+    );
+    eprintln!("moved: conflicting order on the input voted before the move -> {refused}");
+    // FastPay through the signer during the move.
+    fastpay_vote(
+        &chain,
+        moved,
+        &fixture.signed_order(&fixture.objects[1], "recipient-bob", height),
+    )
+    .0
+    .expect("FastPay vote through the signer");
     let voted = finalize_until_voted(&chain, &moved_id, "moved");
-    assert!(voted >= floor);
+    assert!(voted > finalized);
 
-    // Rollback: stop the three, key back, key-file units.
+    // Rollback: stop the three, key back, key-file units. The key-file node
+    // votes on blocks and on a FastPay order the signer never sees.
     for label in ["rpc", "transport", "signer"] {
         chain.kill(&format!("{label}-{moved}"));
     }
     fs::copy(&signer_key, &data_key).expect("key back");
     fs::set_permissions(&data_key, fs::Permissions::from_mode(0o600)).expect("key mode");
-    start_from_units(&mut chain, &today.validators[moved], moved, None);
+    start_from_units(&mut chain, &today.validators[moved], moved, &[]);
     let custody = raw_rpc(
         chain.rpc_ports[moved],
         "private_readiness",
@@ -760,14 +810,36 @@ fn moving_one_validator_to_its_signer_and_back_keeps_the_chain_going() {
         custody["result"]["custody"]["validator_signer"], "plaintext_key_file",
         "{custody}"
     );
-    finalize_until_voted(&chain, &moved_id, "rolled-back");
+    let rolled_back = finalize_until_voted(&chain, &moved_id, "rolled-back");
+    let height = chain.tip(0).0;
+    fastpay_vote(
+        &chain,
+        moved,
+        &fixture.signed_order(&fixture.objects[2], "recipient-carol", height),
+    )
+    .0
+    .expect("key-file FastPay vote during the rollback");
 
-    // Moving again reuses the record: no second initialization.
+    // Moving again: export again and import into the existing record,
+    // add-only; no second initialization.
     for label in ["rpc", "transport"] {
         chain.kill(&format!("{label}-{moved}"));
     }
+    runbook_export(&chain, moved, &import);
     fs::remove_file(&data_key).expect("remove the data-directory key");
-    start_from_units(&mut chain, &moving.validators[moved], moved, None);
+    start_from_units(&mut chain, &moving.validators[moved], moved, &import_args(&import));
+    let (description, _) =
+        postfiat_node::describe_validator_signer(&socket, Duration::from_secs(5)).expect("describe");
+    assert!(
+        description.highest_signed_height >= Some(rolled_back),
+        "{description:?} rolled back at {rolled_back}"
+    );
+    let height = chain.tip(0).0;
+    let refused = conflict(
+        &chain,
+        &fixture.signed_order(&fixture.objects[2], "recipient-mallory", height),
+    );
+    eprintln!("moved again: conflicting order on the input voted during the rollback -> {refused}");
     finalize_until_voted(&chain, &moved_id, "moved-again");
 }
 
@@ -1085,7 +1157,7 @@ fn start_six(chain: &mut LocalChain, key_file: bool) {
     for index in 0..VALIDATORS {
         if key_file {
             chain.place_key_in_data_dir(index);
-            start_from_units(chain, &packet.validators[index], index, None);
+            start_from_units(chain, &packet.validators[index], index, &[]);
         } else {
             let (_, signer_dir, _) = path_map(chain, index);
             fs::rename(
@@ -1093,7 +1165,12 @@ fn start_six(chain: &mut LocalChain, key_file: bool) {
                 signer_dir.join("validator_keys.json"),
             )
             .expect("move key");
-            start_from_units(chain, &packet.validators[index], index, Some(1));
+            start_from_units(
+                chain,
+                &packet.validators[index],
+                index,
+                &["--initialize-state".to_string()],
+            );
         }
     }
 }
@@ -1109,7 +1186,6 @@ fn start_six(chain: &mut LocalChain, key_file: bool) {
 #[test]
 #[ignore = "starts 18 processes; the signer needs a TMPDIR no other user can write; run with --ignored"]
 fn six_signer_validators_complete_a_fastpay_payment_and_refuse_a_conflicting_order() {
-    require_temp_dir_custody_safe();
     let root = unique_root("signer-fastpay");
     let mut fixture = None;
     let mut chain = LocalChain::create_with(&root, CHAIN_ID, VALIDATORS as u32, 3, |seed, keys| {
