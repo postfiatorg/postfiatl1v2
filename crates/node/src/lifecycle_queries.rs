@@ -986,6 +986,8 @@ pub fn status(options: NodeOptions) -> io::Result<StatusReport> {
             block_tip_time_ms,
             crate::block_clock::unix_now_ms(),
         ),
+        late_vote_window_ms: postfiat_types::block_clock_active_at(&genesis, block_height)
+            .then(|| postfiat_types::late_vote_window_ms(&genesis)),
         mempool_pending: mempool.len() as u64,
         storage: Some(storage),
     })

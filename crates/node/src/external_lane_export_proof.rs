@@ -205,6 +205,11 @@ pub fn external_lane_export_proof_input(
         options.prior_checkpoint_block_id,
         &block,
     )?;
+    // The statement takes the block's time-and-late-votes root from the
+    // finality-signed block id; the late votes themselves (up to
+    // (n - quorum) x 64 signatures) stay out of the prover's input.
+    let mut block = block;
+    block.header.late_votes.clear();
     let witness = postfiat_types::ExternalLaneExportProofWitnessV1 {
         schema: postfiat_types::EXTERNAL_LANE_EXPORT_PROOF_WITNESS_SCHEMA_V1.to_string(),
         chain_id: genesis.chain_id.clone(),

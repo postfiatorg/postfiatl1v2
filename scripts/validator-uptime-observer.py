@@ -37,10 +37,14 @@ observer uses metric v2 instead (decision D3): it counts from the chain only,
 the block's certificates (consensus v2 precommit and prepare, and the block
 certificate) plus the signed late votes a later block carries for it, and it
 reads no vote record. It also states, per day, how many of the counted votes
-were on time (`on_time_blocks`, decision D2). A block counts only once no later
-block can still carry a late vote for it: a later block more than the late-vote
-window after it, or 64 blocks later. Until every block of a day is settled the
-day is incomplete. Every source that holds the blocks gives the same count.
+were on time (`on_time_blocks`, decision D2). A late vote for a block may be
+carried by any of the f + 1 blocks after it (f = (n - 1) / 3 for the block's
+n validators) or by any block within the chain's late-vote window after it
+(`late_vote_window_ms` in `status`), never more than 64 blocks later. A block
+counts only once both the f + 1 blocks exist and the tip is the window past it
+(or 64 blocks have passed). Until every block of a day is settled the day is
+incomplete. Late votes are the same from every source; which votes a source's
+copy of a certificate holds can differ after a view change.
 
 Signing and verifying are done by `postfiat-node` (observer-uptime-sign,
 observer-uptime-bundle, observer-uptime-verify).
@@ -83,12 +87,16 @@ QUORUM_POLICY = {
     "max_future_skew_seconds": contract.MAX_FUTURE_SKEW_SECONDS,
     "indeterminate_behavior": "block_new_bindings_and_credits_preserve_existing_access",
 }
-# Metric v2, chains with the block clock only. The window must equal the
-# chain's genesis `late_vote_window_ms` (30 000 for a new chain).
+# Metric v2, chains with the block clock only. The window comes from the
+# chain (`late_vote_window_ms` in `status`); the span is the node's constant.
 WINDOW_SPEC_V2_CREDIT_SOURCES = ["precommit_certificate", "prepare_certificate", "block_certificate", "late_vote_on_chain"]
 METRIC_V2 = "accepted-votes-observer-brackets-v2"
-LATE_VOTE_WINDOW_MS = 30_000
 LATE_VOTE_MAX_SPAN_BLOCKS = 64
+
+
+def late_vote_carrier_blocks(validator_count: int) -> int:
+    """f + 1 for a block's n validators, f = (n - 1) // 3; at most the span."""
+    return min((max(validator_count, 1) - 1) // 3 + 1, LATE_VOTE_MAX_SPAN_BLOCKS)
 WINDOW_SPEC = {
     "metric_version": "accepted-votes-observer-brackets-v1",
     "credit_sources": ["precommit_certificate", "prepare_certificate", "proposer_vote_record"],
@@ -240,7 +248,7 @@ def late_votes(header: dict[str, Any]) -> list[tuple[int, str]]:
     return found
 
 
-def apply_metric_v2(state: dict[str, Any], headers: list[dict[str, Any]]) -> None:
+def apply_metric_v2(state: dict[str, Any], headers: list[dict[str, Any]], window_ms: int) -> None:
     """Credit late votes to the blocks they are for, and settle blocks whose window has closed."""
     held: dict[int, dict[str, Any]] = {}
     for day in state["days"].values():
@@ -261,8 +269,9 @@ def apply_metric_v2(state: dict[str, Any], headers: list[dict[str, Any]]) -> Non
             continue
         time = block.get("time")
         tip_time = tip.get("block_time_ms")
+        blocks_passed = tip["height"] - height >= late_vote_carrier_blocks(len(block["registry"]))
         if tip["height"] - height >= LATE_VOTE_MAX_SPAN_BLOCKS or (
-            time is not None and tip_time is not None and tip_time - time > LATE_VOTE_WINDOW_MS
+            blocks_passed and time is not None and tip_time is not None and tip_time - time >= window_ms
         ):
             block["settled"] = True
 
@@ -397,7 +406,10 @@ def poll(state: dict[str, Any] | None, sources: list[Source], network: str, now:
                         "record": False,
                     }
             if state.get("metric_version") == METRIC_V2:
-                apply_metric_v2(state, headers)
+                window_ms = status.get("late_vote_window_ms")
+                if not isinstance(window_ms, int) or window_ms <= 0:
+                    raise ObserverError("a block clock chain's status names no late_vote_window_ms")
+                apply_metric_v2(state, headers, window_ms)
         else:
             day_entry(state, today)
 

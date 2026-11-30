@@ -32,6 +32,8 @@ const TRANSPORT_BLOCK_CLOCK_FIELDS_REQUEST_SCHEMA: &str =
 const TRANSPORT_BLOCK_CLOCK_FIELDS_RESPONSE_SCHEMA: &str =
     "postfiat-transport-block-clock-fields-response-v1";
 const TRANSPORT_BLOCK_CLOCK_FIELDS_REQUEST_TOPIC: &str = "block_clock_fields_request";
+/// One deadline for asking all peers at once, well inside a view timeout.
+const BLOCK_CLOCK_FIELDS_FETCH_DEADLINE_MS: u64 = 3_000;
 const MAX_TRANSPORT_FRAME_BYTES: u64 = postfiat_node::MAX_NODE_TRANSPORT_FRAME_BYTES;
 const MAX_TRANSPORT_PROPOSAL_REQUEST_DIRS: usize = 1_024;
 const PREWARM_SHIELDED_VERIFIER_ENV: &str = "POSTFIAT_PREWARM_SHIELDED_VERIFIER";

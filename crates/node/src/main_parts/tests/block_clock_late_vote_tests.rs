@@ -307,9 +307,12 @@
         let _ = block_clock_round(&fleet, 5);
         settle();
         // Height 6 (proposed by the slow validator itself) more than 30 s
-        // later closes the window of height 5.
+        // later, and height 7: with six validators f + 1 = 2, so height 5's
+        // window closes once both 30 s and two more blocks have passed.
         std::thread::sleep(Duration::from_millis(postfiat_types::DEFAULT_LATE_VOTE_WINDOW_MS + 1_000));
         let _ = block_clock_round(&fleet, 6);
+        settle();
+        let _ = block_clock_round(&fleet, 7);
         settle();
 
         clear_transport_vote_stream_pool_for_test(&fleet.topology_file)
@@ -324,7 +327,7 @@
             .read_blocks()
             .expect("read blocks")
             .blocks;
-        assert_eq!(blocks.len(), 6);
+        assert_eq!(blocks.len(), 7);
         let mut previous_time = 0;
         for block in &blocks {
             let header = &block.header;
@@ -401,8 +404,8 @@
         );
         assert_eq!(slow_row.present_bps, 10_000);
         assert_eq!(slow_row.on_time_bps, 4_000);
-        // Off at heights 5 and 6: absent at 5 (its window closed with block
-        // 6, 31 s later), pending at 6 (the tip).
+        // Off at heights 5 to 7: absent at 5 (31 s and two blocks later),
+        // pending at 6 (one block later only).
         let off_row = row(off);
         assert_eq!(
             (off_row.in_certificate, off_row.late_on_chain, off_row.pending, off_row.absent),
@@ -533,4 +536,100 @@
         );
         clear_transport_vote_stream_pool_for_test(&fixture.topology_file)
             .expect("close persistent streams");
+    }
+
+    /// Re-check item 3: a later view's proposer asks every peer at once for
+    /// the locked block's fields, with one deadline. Four of five peers hang
+    /// (accept and never answer, ahead of the good one in topology order);
+    /// one by one with 2 s + 2 s each would take 16 s.
+    #[test]
+    fn fetching_block_clock_fields_asks_all_peers_at_once_with_one_deadline() {
+        let _guard = CONSENSUS_V2_TRANSPORT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fleet =
+            consensus_v2_transport_fleet_with_block_clock("block-clock-fields-fetch", 6, None, Some(2));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        for index in 1..=4 {
+            let port = spawn_hanging_transport_peer(stop.clone());
+            point_validator_at(&fleet, &format!("validator-{index}"), port);
+        }
+        let holder = fleet.data_dirs[5].clone();
+        let fields = postfiat_node::block_clock::BlockClockFields {
+            block_height: 3,
+            block_time_ms: 1_796_000_000_000,
+            late_votes: Vec::new(),
+        };
+        let root = postfiat_node::block_clock::keep_block_clock_fields(&holder, &fields)
+            .expect("the holder keeps the fields");
+        let listener = fleet.listeners[5].try_clone().expect("listener");
+        let topology_file = fleet.topology_file.clone();
+        let serve_stop = stop.clone();
+        let server = std::thread::spawn(move || {
+            let _ = crate::transport_runtime::transport_validator_serve_inner(
+                holder.clone(),
+                topology_file,
+                holder.join(VALIDATOR_KEYS_FILE),
+                holder.join("fetch-votes"),
+                Some("127.0.0.1".to_string()),
+                100,
+                15_000,
+                None,
+                true,
+                Some(TransportShieldedVerifierPrewarmReport {
+                    schema: "postfiat-transport-shielded-verifier-prewarm-v1".to_string(),
+                    requested: true,
+                    total_ms: 0.0,
+                    asset_orchard_swap_verifier_warm: true,
+                    asset_orchard_swap_verifier_ms: Some(0.0),
+                    asset_orchard_private_egress_verifier_warm: true,
+                    asset_orchard_private_egress_verifier_ms: Some(0.0),
+                    asset_orchard_private_egress_verifier_breakdown: None,
+                }),
+                Some(listener),
+                &serve_stop,
+            );
+        });
+        let asker = fleet.data_dirs[0].clone();
+        let topology = read_topology_file(&fleet.topology_file).expect("topology");
+        let local_status = status(NodeOptions {
+            data_dir: asker.clone(),
+        })
+        .expect("status");
+        let started = Instant::now();
+        crate::transport_runtime::fetch_block_clock_fields_by_root(
+            &asker,
+            &topology,
+            &local_status,
+            3,
+            &root,
+            3_000,
+        )
+        .expect("the good peer answers");
+        let elapsed = started.elapsed();
+        eprintln!("FETCH with 4 hanging peers of 5: {} ms", elapsed.as_millis());
+        assert!(elapsed < Duration::from_millis(3_000), "{elapsed:?}");
+        assert_eq!(
+            postfiat_node::block_clock::remembered_block_clock_fields(&asker, 3, &root)
+                .expect("read")
+                .expect("kept"),
+            fields
+        );
+        // Nobody holds another root: the whole ask ends at the deadline.
+        let started = Instant::now();
+        let error = crate::transport_runtime::fetch_block_clock_fields_by_root(
+            &asker,
+            &topology,
+            &local_status,
+            3,
+            &"c".repeat(96),
+            3_000,
+        )
+        .expect_err("no peer has it");
+        let elapsed = started.elapsed();
+        eprintln!("FETCH nobody holds it: {} ms ({error})", elapsed.as_millis());
+        assert!(elapsed < Duration::from_millis(4_000), "{elapsed:?}");
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = server.join();
+        std::fs::remove_dir_all(&fleet.root).expect("cleanup");
     }

@@ -1731,7 +1731,8 @@ pub(super) fn wait_for_pending_attendance_broadcasts() {
 /// After this validator applied a block: if it voted for the block and its
 /// vote is in none of the block's certificates, it signs an attendance vote
 /// and sends it to every other validator itself (finding 4: no leader can
-/// withhold it). On its own thread; the caller never waits for it.
+/// withhold it). Reading, signing and sending all run on their own thread;
+/// the delivery handler that calls this never waits for any of it.
 pub(super) fn broadcast_own_attendance_after_apply(
     data_dir: &Path,
     key_file: &Path,
@@ -1739,23 +1740,24 @@ pub(super) fn broadcast_own_attendance_after_apply(
     local_status: &StatusReport,
     height: u64,
 ) {
-    let vote = match postfiat_node::block_clock::own_attendance_after_apply(
-        data_dir,
-        key_file,
-        &local_status.node_id,
-        height,
-    ) {
-        Ok(Some(vote)) => vote,
-        Ok(None) => return,
-        Err(error) => {
-            eprintln!("WARN attendance vote for block {height} not made: {error}");
-            return;
-        }
-    };
     let data_dir = data_dir.to_path_buf();
+    let key_file = key_file.to_path_buf();
     let topology = topology.clone();
     let local_status = local_status.clone();
     let handle = std::thread::spawn(move || {
+        let vote = match postfiat_node::block_clock::own_attendance_after_apply(
+            &data_dir,
+            &key_file,
+            &local_status.node_id,
+            height,
+        ) {
+            Ok(Some(vote)) => vote,
+            Ok(None) => return,
+            Err(error) => {
+                eprintln!("WARN attendance vote for block {height} not made: {error}");
+                return;
+            }
+        };
         let targets = topology
             .peers
             .iter()
@@ -1794,15 +1796,15 @@ pub(super) fn broadcast_own_attendance_after_apply(
 
 /// A proposer at a later view must re-propose the block its timeout
 /// certificate fixes with that block's own time and late votes. When this
-/// node never kept them, it asks every peer and keeps the first answer that
-/// hashes to the root the certificate names (finding 8).
+/// node never kept them, it asks every peer at once and keeps the first
+/// answer that hashes to the root the certificate names (finding 8).
 pub(super) fn fetch_block_clock_fields_if_missing(
     data_dir: &Path,
     topology: &NetworkTopology,
     local_status: &StatusReport,
     block_height: u64,
     timeout_certificate_file: Option<&Path>,
-    timeout_ms: u64,
+    deadline_ms: u64,
 ) -> Result<(), String> {
     let Some(root) =
         postfiat_node::block_clock::required_block_clock_root(timeout_certificate_file, block_height)
@@ -1816,35 +1818,81 @@ pub(super) fn fetch_block_clock_fields_if_missing(
     {
         return Ok(());
     }
-    let payload = transport_block_clock_fields_payload(&topology.topology_id, block_height, &root)?;
+    fetch_block_clock_fields_by_root(data_dir, topology, local_status, block_height, &root, deadline_ms)
+}
+
+/// Asks every peer in parallel for the fields with `root`, waits at most
+/// `deadline_ms` in all (dead or slow peers cost nothing extra), and keeps
+/// the first answer whose fields hash to `root`.
+pub(super) fn fetch_block_clock_fields_by_root(
+    data_dir: &Path,
+    topology: &NetworkTopology,
+    local_status: &StatusReport,
+    block_height: u64,
+    root: &str,
+    deadline_ms: u64,
+) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_millis(deadline_ms);
+    let payload = transport_block_clock_fields_payload(&topology.topology_id, block_height, root)?;
+    let (sender, receiver) = mpsc::channel();
+    let mut asked = 0usize;
     for peer in &topology.peers {
         if peer.node_id == local_status.node_id {
             continue;
         }
-        let answer = (|| {
-            let frame = frame_message(
-                &network_domain_from_topology(topology),
-                local_status.node_id.clone(),
-                Some(peer.node_id.clone()),
-                TRANSPORT_BLOCK_CLOCK_FIELDS_REQUEST_TOPIC,
-                &payload,
-            )
-            .map_err(|error| error.to_string())?;
-            let auth =
-                sign_transport_envelope_auth(data_dir, topology, &local_status.node_id, &frame)?;
-            let request = TransportBlockClockFieldsRequestEnvelope {
-                schema: TRANSPORT_BLOCK_CLOCK_FIELDS_REQUEST_SCHEMA.to_string(),
-                topology_id: topology.topology_id.clone(),
-                frame,
-                auth,
-                block_height,
-                root: root.clone(),
-            };
-            let json = serde_json::to_string(&request).map_err(|error| error.to_string())?;
-            let line = transport_one_shot_exchange(topology, &peer.node_id, &json, timeout_ms)?;
-            serde_json::from_str::<TransportBlockClockFieldsResponse>(&line)
-                .map_err(|error| format!("{error}: {line}"))
-        })();
+        asked += 1;
+        let (sender, data_dir, topology, local_status, payload, target, root) = (
+            sender.clone(),
+            data_dir.to_path_buf(),
+            topology.clone(),
+            local_status.clone(),
+            payload.clone(),
+            peer.node_id.clone(),
+            root.to_string(),
+        );
+        let _ = std::thread::spawn(move || {
+            let answer = (|| {
+                let frame = frame_message(
+                    &network_domain_from_topology(&topology),
+                    local_status.node_id.clone(),
+                    Some(target.clone()),
+                    TRANSPORT_BLOCK_CLOCK_FIELDS_REQUEST_TOPIC,
+                    &payload,
+                )
+                .map_err(|error| error.to_string())?;
+                let auth =
+                    sign_transport_envelope_auth(&data_dir, &topology, &local_status.node_id, &frame)?;
+                let request = TransportBlockClockFieldsRequestEnvelope {
+                    schema: TRANSPORT_BLOCK_CLOCK_FIELDS_REQUEST_SCHEMA.to_string(),
+                    topology_id: topology.topology_id.clone(),
+                    frame,
+                    auth,
+                    block_height,
+                    root,
+                };
+                let json = serde_json::to_string(&request).map_err(|error| error.to_string())?;
+                let remaining = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .max(1);
+                let line = transport_one_shot_exchange(
+                    &topology,
+                    &target,
+                    &json,
+                    u64::try_from(remaining).unwrap_or(u64::MAX),
+                )?;
+                serde_json::from_str::<TransportBlockClockFieldsResponse>(&line)
+                    .map_err(|error| format!("{error}: {line}"))
+            })();
+            let _ = sender.send(answer);
+        });
+    }
+    drop(sender);
+    for _ in 0..asked {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let Ok(answer) = receiver.recv_timeout(remaining) else {
+            break;
+        };
         let Ok(TransportBlockClockFieldsResponse {
             fields: Some(fields),
             ..
@@ -1859,7 +1907,7 @@ pub(super) fn fetch_block_clock_fields_if_missing(
         }
     }
     Err(format!(
-        "no peer holds the block clock fields of block {block_height} with root {root}"
+        "no peer gave the block clock fields of block {block_height} with root {root} within {deadline_ms} ms"
     ))
 }
 
@@ -1991,7 +2039,7 @@ fn handle_transport_block_proposal_line(
         local_status,
         required_parent.height.saturating_add(1),
         timeout_certificate_file.as_deref(),
-        LATE_VOTE_RELAY_TIMEOUT_MS,
+        BLOCK_CLOCK_FIELDS_FETCH_DEADLINE_MS,
     ) {
         eprintln!("WARN {error}");
     }
@@ -4038,7 +4086,7 @@ pub(super) fn transport_peer_certified_batch_round(
         &local_status,
         required_parent.height.saturating_add(1),
         options.timeout_certificate_file.as_deref(),
-        LATE_VOTE_RELAY_TIMEOUT_MS,
+        BLOCK_CLOCK_FIELDS_FETCH_DEADLINE_MS,
     ) {
         eprintln!("WARN {error}");
     }

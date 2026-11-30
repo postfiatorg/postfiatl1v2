@@ -6049,6 +6049,7 @@ mod transport_batch_payload_tests {
             block_tip_hash: "tip".to_string(),
             block_tip_time_ms: None,
             clock_warning: None,
+            late_vote_window_ms: None,
             mempool_pending: 0,
             storage: None,
         };

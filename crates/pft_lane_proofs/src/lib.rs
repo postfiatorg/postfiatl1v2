@@ -72,16 +72,14 @@ pub fn verify_external_lane_export_witness_v1(
     // to the signed block id. This recomputation restates that binding, so the
     // statement fails closed if the two ever diverge.
     // On a chain with the block clock the block id also binds the root over
-    // the block's time and late votes (a different block id domain); the
-    // header carries both fields, and the root is recomputed from them.
-    let time_root = postfiat_types::block_time_and_late_votes_root_for(
-        header.block_time_ms,
-        &header.late_votes,
-    );
-    if committed.time_and_late_votes_root != time_root {
-        return Err("finalized block does not commit the header's time and late votes".to_string());
+    // the block's time and late votes (a different block id domain). The
+    // statement does not use either, so it takes the root from the
+    // finality-signed block and the witness carries no late votes: nothing
+    // in the guest grows with the validator count.
+    if !header.late_votes.is_empty() {
+        return Err("the witness carries the block's late votes; strip them".to_string());
     }
-    let recomputed = match time_root {
+    let recomputed = match committed.time_and_late_votes_root.clone() {
         Some(time_root) => {
             postfiat_ordering_fast::consensus_v2_block_ref_with_time_and_late_votes_root(
                 &domain,
