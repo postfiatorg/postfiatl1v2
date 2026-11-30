@@ -915,18 +915,21 @@ impl FastSwapValidatorServiceV1 {
                 .map_err(store_error)?;
         }
         let receipt_digest = effects.receipt.digest().map_err(codec_error)?;
-        self.sign_vote(FastSwapVoteV1 {
-            domain: self.committee.domain.clone(),
-            swap_id: verified.swap_id,
-            phase: FastSwapPhaseV1::Effects,
-            round: verified.round,
-            decision: Some(FastSwapDecisionV1::Confirm),
-            justification_digest: Some(decision_digest),
-            effects_digest: verified.effects_digest,
-            receipt_digest: Some(receipt_digest),
-            validator_id: self.validator_id.clone(),
-            signature: Vec::new(),
-        })
+        self.sign_vote_with_effects(
+            FastSwapVoteV1 {
+                domain: self.committee.domain.clone(),
+                swap_id: verified.swap_id,
+                phase: FastSwapPhaseV1::Effects,
+                round: verified.round,
+                decision: Some(FastSwapDecisionV1::Confirm),
+                justification_digest: Some(decision_digest),
+                effects_digest: verified.effects_digest,
+                receipt_digest: Some(receipt_digest),
+                validator_id: self.validator_id.clone(),
+                signature: Vec::new(),
+            },
+            Some(&effects),
+        )
     }
 
     pub(crate) fn asset_control_apply(
@@ -996,18 +999,21 @@ impl FastSwapValidatorServiceV1 {
                 .apply_confirm(&mut self.state, effects.clone(), decision_digest)
                 .map_err(store_error)?;
         }
-        self.sign_vote(FastSwapVoteV1 {
-            domain: self.committee.domain.clone(),
-            swap_id: operation_id,
-            phase: FastSwapPhaseV1::Effects,
-            round: verified.round,
-            decision: Some(FastSwapDecisionV1::Confirm),
-            justification_digest: Some(decision_digest),
-            effects_digest: verified.effects_digest,
-            receipt_digest: Some(effects.receipt.digest().map_err(codec_error)?),
-            validator_id: self.validator_id.clone(),
-            signature: Vec::new(),
-        })
+        self.sign_vote_with_effects(
+            FastSwapVoteV1 {
+                domain: self.committee.domain.clone(),
+                swap_id: operation_id,
+                phase: FastSwapPhaseV1::Effects,
+                round: verified.round,
+                decision: Some(FastSwapDecisionV1::Confirm),
+                justification_digest: Some(decision_digest),
+                effects_digest: verified.effects_digest,
+                receipt_digest: Some(effects.receipt.digest().map_err(codec_error)?),
+                validator_id: self.validator_id.clone(),
+                signature: Vec::new(),
+            },
+            Some(&effects),
+        )
     }
 
     pub(crate) fn asset_control_catch_up(
@@ -1113,18 +1119,21 @@ impl FastSwapValidatorServiceV1 {
         self.store
             .apply_confirm(&mut self.state, prepared.effects.clone(), decision_digest)
             .map_err(store_error)?;
-        self.sign_vote(FastSwapVoteV1 {
-            domain: self.committee.domain.clone(),
-            swap_id: operation_id,
-            phase: FastSwapPhaseV1::Effects,
-            round: decision.round,
-            decision: Some(FastSwapDecisionV1::Confirm),
-            justification_digest: Some(decision_digest),
-            effects_digest,
-            receipt_digest: Some(prepared.effects.receipt.digest().map_err(codec_error)?),
-            validator_id: self.validator_id.clone(),
-            signature: Vec::new(),
-        })
+        self.sign_vote_with_effects(
+            FastSwapVoteV1 {
+                domain: self.committee.domain.clone(),
+                swap_id: operation_id,
+                phase: FastSwapPhaseV1::Effects,
+                round: decision.round,
+                decision: Some(FastSwapDecisionV1::Confirm),
+                justification_digest: Some(decision_digest),
+                effects_digest,
+                receipt_digest: Some(prepared.effects.receipt.digest().map_err(codec_error)?),
+                validator_id: self.validator_id.clone(),
+                signature: Vec::new(),
+            },
+            Some(&prepared.effects),
+        )
     }
 
     pub(crate) fn catch_up_confirm(
@@ -1240,18 +1249,21 @@ impl FastSwapValidatorServiceV1 {
             .apply_confirm(&mut self.state, prepared.effects.clone(), decision_digest)
             .map_err(store_error)?;
         let receipt_digest = prepared.effects.receipt.digest().map_err(codec_error)?;
-        self.sign_vote(FastSwapVoteV1 {
-            domain: self.committee.domain.clone(),
-            swap_id,
-            phase: FastSwapPhaseV1::Effects,
-            round: decision.round,
-            decision: Some(FastSwapDecisionV1::Confirm),
-            justification_digest: Some(decision_digest),
-            effects_digest,
-            receipt_digest: Some(receipt_digest),
-            validator_id: self.validator_id.clone(),
-            signature: Vec::new(),
-        })
+        self.sign_vote_with_effects(
+            FastSwapVoteV1 {
+                domain: self.committee.domain.clone(),
+                swap_id,
+                phase: FastSwapPhaseV1::Effects,
+                round: decision.round,
+                decision: Some(FastSwapDecisionV1::Confirm),
+                justification_digest: Some(decision_digest),
+                effects_digest,
+                receipt_digest: Some(receipt_digest),
+                validator_id: self.validator_id.clone(),
+                signature: Vec::new(),
+            },
+            Some(&prepared.effects),
+        )
     }
 
     pub(crate) fn cancel_apply(
@@ -1597,8 +1609,10 @@ impl FastSwapValidatorServiceV1 {
         self.sign_vote_with_effects(vote, None)
     }
 
-    /// A round-zero prepare sends its effects to the signer, which reserves
-    /// their consumed objects.
+    /// A round-zero prepare and an effects vote send their effects to the
+    /// signer: a prepare reserves their consumed objects; an effects vote
+    /// takes them, superseding any swap that held one (as the catch-up's
+    /// `supersede_partial` does).
     fn sign_vote_with_effects(
         &self,
         mut vote: FastSwapVoteV1,
@@ -1726,8 +1740,23 @@ pub(crate) fn fastswap_signer_export(
             }
         }
     }
+    // Applied exits: their objects are held by the exit.
+    let mut exits = Vec::new();
+    for effects in service.store.applied_exits().map_err(store_error)? {
+        let exit = hex(&effects.exit_id.0);
+        for key in &effects.consumed {
+            reservations.push((
+                hex(&key.object_id.0),
+                key.version,
+                format!("exit:{}:{exit}", effects.claim.committee.committee_epoch),
+            ));
+        }
+        exits.push((exit, hex(&effects.digest().map_err(codec_error)?.0)));
+    }
     reservations.sort();
     reservations.dedup();
+    exits.sort();
+    exits.dedup();
     Ok(postfiat_node::FastSwapSignerExportV1 {
         schema: postfiat_node::FASTSWAP_SIGNER_EXPORT_SCHEMA_V1.to_string(),
         validator_id: validator_id.to_string(),
@@ -1735,6 +1764,7 @@ pub(crate) fn fastswap_signer_export(
         swaps,
         reservations,
         controls: postfiat_node::fastswap_control_signing_records(data_dir, validator_id)?,
+        exits,
     })
 }
 

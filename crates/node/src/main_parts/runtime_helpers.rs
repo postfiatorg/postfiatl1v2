@@ -646,7 +646,8 @@ fn print_usage() {
   Plaintext transport listeners must bind only to loopback or a private overlay address; public and wildcard binds are rejected.
   Resident transport readiness markers: set POSTFIAT_TRANSPORT_VALIDATOR_READY_FILE or POSTFIAT_TRANSPORT_BLOCK_VOTE_READY_FILE to write a JSON ready file after prewarm and bind, before accepting client traffic.
   postfiat-node rpc-probe --port PORT [--host HOST] [--timeout-ms MS]
-  postfiat-node validator-signer-serve --key-file PATH [--proposal-key-file PATH] --state-dir PATH [--initialize-state [--min-height N] [--import-owned-locks DIR] [--import-fastswap-state FILE]] [--chain-id ID --genesis-hash HASH] --socket PATH [--socket-group NAME|GID] --allow-peer-uid UID [--allow-peer-uid UID ...] [--deadline-ms MS]
+  postfiat-node validator-signer-serve --key-file PATH [--proposal-key-file PATH] --state-dir PATH [--initialize-state] [--min-height N] [--import-consensus-marks FILE] [--import-owned-locks DIR] [--import-fastswap-state FILE] [--chain-id ID --genesis-hash HASH] --socket PATH [--socket-group NAME|GID] --allow-peer-uid UID [--allow-peer-uid UID ...] [--deadline-ms MS]
+  postfiat-node validator-signer-lower-marks --state-dir PATH --to-height N --reason TEXT
   postfiat-node rpc-serve [--unsafe-devnet-json-storage] [--data-dir PATH] [--spool-dir PATH] [--ready-file PATH] --port PORT [--bind-host HOST] [--max-requests N] [--timeout-ms MS] [--child-timeout-ms MS] [--event-log PATH] [--allow-mempool-submit] [--allow-mempool-submit-finality] [--finality-topology PATH] [--finality-key-file PATH [--finality-proposal-key-file PATH] | --finality-signer-socket PATH] [--finality-artifact-root PATH] [--finality-timeout-ms MS] [--finality-send-retries N] [--finality-retry-backoff-ms MS] [--finality-vote-phase-deadline-ms MS] [--finality-quorum-early-full-propagation] [--max-mempool-submit-per-peer N] [--max-mempool-submit-total N] [--allow-orchard-batch-create] [--max-orchard-batch-create-per-peer N] [--max-orchard-batch-create-total N] [--max-orchard-batch-create-concurrent N] [--max-child-dispatch-concurrent N] [--max-child-dispatch-per-peer N] [--allow-owned-lane | --disable-owned-lane] [--keep-alive]
   postfiat-node validator-receipt-make --body-file PATH --print-signing-message
   postfiat-node validator-receipt-make --body-file PATH --new-key-file PATH --validator-id NODE_ID --old-signature-file PATH --out PATH
@@ -796,6 +797,7 @@ fn print_usage() {
   postfiat-node fastswap-control-prepare [--data-dir PATH] --kind activate-committee --epoch N --committee-root HEX --control-file PATH
   postfiat-node fastswap-control-prepare [--data-dir PATH] --kind stop-prepare --policy-epoch N --control-file PATH
   postfiat-node fastswap-signer-export --data-dir PATH --validator-id NODE_ID --output PATH
+  postfiat-node consensus-signer-export --data-dir PATH --validator-id NODE_ID --output PATH
   postfiat-node fastswap-control-vote-sign [--data-dir PATH] --control-file PATH --validator NODE_ID (--validator-key-file PATH | --signer-socket PATH) --vote-file PATH
   postfiat-node fastswap-control-assemble [--data-dir PATH] --control-file PATH --vote-files CSV --certificate-file PATH
   postfiat-node validator-registry-root [--data-dir PATH] [--registry-file PATH] --validators CSV

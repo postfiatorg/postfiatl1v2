@@ -443,6 +443,7 @@ fn transport_validator_serve_writes_nothing_before_the_signer_answers() {
     let state_file = data_dir.join("node_state.json");
     let before = fs::read(&state_file).expect("node state");
     let output = Command::new(node_bin())
+        .env("POSTFIAT_VALIDATOR_SIGNER_PATIENCE_MS", "300")
         .args([
             "transport-validator-serve",
             "--unsafe-devnet-json-storage",

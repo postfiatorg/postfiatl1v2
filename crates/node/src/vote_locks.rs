@@ -90,6 +90,55 @@ pub(super) fn reserve_block_proposal_vote_lock(
     reserve_block_proposal_vote_lock_with_sync(store, genesis, target, validator, sync_directory)
 }
 
+/// The `(height, view)` of every block-proposal vote lock `validator`
+/// holds in `data_dir`: the rounds a node recorded voting (and, as a
+/// proposer, proposing) in, for `consensus-signer-export`.
+pub(crate) fn recorded_vote_lock_rounds(
+    data_dir: &Path,
+    validator: &str,
+) -> io::Result<Vec<(u64, u64)>> {
+    let directory = data_dir.join(BLOCK_PROPOSAL_VOTE_LOCK_DIR);
+    let entries = match fs::read_dir(&directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut rounds = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.') || !name.ends_with(".json") {
+            continue;
+        }
+        let value: serde_json::Value =
+            serde_json::from_slice(&fs::read(entry.path())?).map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("vote lock `{name}`: {error}"),
+                )
+            })?;
+        if value.get("validator").and_then(|v| v.as_str()) != Some(validator) {
+            continue;
+        }
+        let height = value
+            .get("block_height")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("vote lock `{name}` has no block height"),
+                )
+            })?;
+        let view = value
+            .get("view")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        rounds.push((height, view));
+    }
+    Ok(rounds)
+}
+
 /// Proposal hash this validator already reserved at (height, view), if any.
 /// Read only: a proposer checks its own slot before it signs anything.
 pub(super) fn recorded_block_proposal_vote_hash(

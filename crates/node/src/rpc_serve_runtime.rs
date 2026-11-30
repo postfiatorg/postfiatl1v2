@@ -114,6 +114,7 @@ fn rpc_serve_drain(
                     &options.data_dir,
                     &local_status.node_id,
                     Duration::from_millis(postfiat_node::VALIDATOR_SIGNER_DEFAULT_DEADLINE_MS),
+                    postfiat_node::validator_signer_register_patience(),
                 )
                 .map_err(|error| format!("rpc serve validator signer refused: {error}"))?,
             )
