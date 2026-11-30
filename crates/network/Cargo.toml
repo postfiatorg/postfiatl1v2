@@ -11,13 +11,20 @@ publish = false
 path = "src/lib.rs"
 
 [dependencies]
-# ML-KEM-768 (FIPS 203) for the validator link. Same author and pinning policy
-# as the vendored fips204; this exact version is already in Cargo.lock.
+# The validator link (src/link.rs). Each crate is pinned to the exact version
+# already in Cargo.lock, as fips204 is; x25519-dalek is the one new package
+# (its curve25519-dalek, rand_core and zeroize were already locked).
+# ChaCha20-Poly1305 records; zeroizes its key on drop.
+chacha20poly1305 = "=0.10.1"
+# ML-KEM-768 (FIPS 203). Same author and pinning policy as the vendored fips204.
 fips203 = { version = "=0.4.3", default-features = false, features = ["ml-kem-768", "default-rng"] }
+hkdf = "=0.12.4"
+hmac = "=0.12.1"
 postfiat-crypto-provider = { path = "../crypto_provider" }
-# X25519, ChaCha20-Poly1305, HKDF/HMAC-SHA-256 for the validator link; the
-# node already links this exact version through rustls.
-ring = "=0.17.14"
+rand_core = { version = "=0.6.4", features = ["getrandom"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
+# X25519 from fixed bytes (for the known-answer test) with zeroize on drop.
+x25519-dalek = { version = "=2.0.1", features = ["static_secrets"] }
 zeroize = { workspace = true }

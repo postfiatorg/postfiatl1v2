@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""Mutation test for the validator link (crates/network/src/link.rs).
+
+Each mutation removes or weakens one security property. The link tests must
+fail for every one of them ("KILLED"). The first 19 are the mutations of the
+first security review of PR #370, ported to the redesigned handshake; the
+rest cover what the redesign added (cookie, listener nonce, admission,
+record layer).
+
+Usage:
+    scripts/test-link-mutations [NAME ...]
+
+It copies the working tree's network crate into a scratch git worktree and
+builds there with its own target folder (a second checkout must not share a
+target folder with this one). Needs cargo and git; takes a while.
+"""
+
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+LINK = "crates/network/src/link.rs"
+COPY = [
+    "Cargo.toml",
+    "Cargo.lock",
+    "crates/network/Cargo.toml",
+    "crates/network/src/lib.rs",
+    LINK,
+    "crates/network/src/link_tests.rs",
+]
+TARGET = os.environ.get(
+    "LINK_MUTATION_TARGET_DIR", "/home/postfiat/var/scale-target-link-mutations"
+)
+
+M = {
+    # --- the 19 mutations of the first review, ported ---
+    "responder_sig_omits_M1": [
+        ("let signature = sign(config.signer, LINK_RESPONDER_SIGN_PREFIX, &th_kex)?;",
+         "let signature = sign(config.signer, LINK_RESPONDER_SIGN_PREFIX, &sha256(&[&accept]))?;"),
+        ("        LINK_RESPONDER_SIGN_PREFIX,\n        &th_kex,",
+         "        LINK_RESPONDER_SIGN_PREFIX,\n        &sha256(&[&accept[..kex_end]]),"),
+    ],
+    "initiator_sig_omits_ephemerals_and_ids": [
+        ("let th_auth = sha256(&[&hello, &challenge, &auth]);",
+         "let th_auth = sha256(&[&hello[..HEADER_BYTES + 32], &challenge, &auth]);"),
+        ("let th_auth = sha256(&[&hello, &echoed_challenge, &auth[..signed_len]]);",
+         "let th_auth = sha256(&[&hello[..HEADER_BYTES + 32], &echoed_challenge, &auth[..signed_len]]);"),
+    ],
+    "same_key_both_directions": [
+        ('derive_secret(master, b"r ap traffic", th_final)',
+         'derive_secret(master, b"i ap traffic", th_final)'),
+    ],
+    # The replay cache is gone; replay protection is the echo check plus the
+    # listener nonce inside the dialer's signature (both mutated below).
+    "no_replay_protection": [
+        ("if echoed != &challenge[HEADER_BYTES..] {", "if false {"),
+    ],
+    # The clock window is gone; freshness is the cookie's time bucket.
+    "no_clock_check": [
+        ("&[COOKIE_LABEL, &ip_bytes(source), &bucket.to_be_bytes(), nonce, th_hello],",
+         "&[COOKIE_LABEL, &ip_bytes(source), &0u64.to_be_bytes(), nonce, th_hello],"),
+        ("                    &bucket.to_be_bytes()[..],",
+         "                    &0u64.to_be_bytes()[..],"),
+    ],
+    "no_responder_id_check": [
+        ("if parsed.responder_id != config.local_node_id {", "if false {"),
+    ],
+    "no_self_id_check": [
+        ("if parsed.initiator_id == config.local_node_id {", "if false {"),
+    ],
+    "dialer_skips_responder_sig": [
+        ("    if !verify(\n        &responder_key,", "    if false && !verify(\n        &responder_key,"),
+    ],
+    "dialer_skips_responder_finished": [
+        ("if !hmac_verify(&secrets.responder_finished[..], &th_signed, responder_finished) {",
+         "if false {"),
+    ],
+    "listener_skips_initiator_finished": [
+        ("    if !hmac_verify(\n        &secrets.initiator_finished[..],",
+         "    if false && !hmac_verify(\n        &secrets.initiator_finished[..],"),
+    ],
+    "constant_nonce": [
+        ("*byte ^= seq;", "let _ = seq; *byte ^= 0;"),
+    ],
+    "aad_empty": [
+        ("encrypt_in_place(&nonce, &head, &mut body)", "encrypt_in_place(&nonce, &[], &mut body)"),
+        ("decrypt_in_place(&nonce, &head, &mut body)", "decrypt_in_place(&nonce, &[], &mut body)"),
+    ],
+    "ikm_mlkem_only": [
+        ("    ikm[32..].copy_from_slice(x25519_secret);\n", "    let _ = x25519_secret;\n"),
+    ],
+    "ikm_x25519_only": [
+        ("    ikm[..32].copy_from_slice(mlkem_secret);\n", "    let _ = mlkem_secret;\n"),
+    ],
+    "no_failure_budget": [
+        ("        entry.tokens >= 1.0\n", "        true\n"),
+    ],
+    "signer_shape_any": [
+        ("pub fn is_link_signing_message(message: &[u8]) -> bool {\n",
+         "pub fn is_link_signing_message(message: &[u8]) -> bool {\n    return true;\n"),
+    ],
+    "finished_keys_same": [
+        ('expand_label(&responder_hs[..], b"finished", &[], &mut responder_finished[..])?;',
+         'expand_label(&initiator_hs[..], b"finished", &[], &mut responder_finished[..])?;'),
+    ],
+    "no_recv_limit": [
+        ("if !self.within_limits(&self.recv, plaintext_len) {", "if false {"),
+    ],
+    "no_domain_check": [
+        ("if parsed.domain_hash != config.domain.hash() {", "if false {"),
+    ],
+    # --- the redesign ---
+    "initiator_sig_omits_listener_nonce": [
+        ("let th_auth = sha256(&[&hello, &challenge, &auth]);",
+         "let th_auth = sha256(&[&hello, &auth]);"),
+        ("let th_auth = sha256(&[&hello, &echoed_challenge, &auth[..signed_len]]);",
+         "let th_auth = sha256(&[&hello, &auth[..signed_len]]);"),
+    ],
+    "no_cookie_check": [
+        ("if !guard.cookie_is_valid(source, echoed_nonce, &th_hello, echoed_cookie) {", "if false {"),
+    ],
+    "cookie_not_bound_to_source": [
+        ("&[COOKIE_LABEL, &ip_bytes(source), &bucket.to_be_bytes(), nonce, th_hello],",
+         "&[COOKIE_LABEL, &[0u8; 16], &bucket.to_be_bytes(), nonce, th_hello],"),
+        ("                    &ip_bytes(source)[..],", "                    &[0u8; 16][..],"),
+    ],
+    "no_peer_handshake_rate": [
+        ("        if state.tokens < 1.0 {", "        if false {"),
+    ],
+    "no_session_cap_per_peer": [
+        ("while state.sessions.len() >= self.limits.max_sessions_per_peer.max(1) {", "while false {"),
+    ],
+    "no_group_cap": [
+        ("let victim = if in_group >= self.limits.max_preauth_per_group.max(1) {",
+         "let victim = if false {"),
+    ],
+    "no_preauth_eviction": [
+        ("} else if table.untrusted() >= self.limits.max_preauth.max(1) {", "} else if false {"),
+    ],
+    "no_trusted_lane": [
+        ("if trusted && table.trusted < self.limits.max_preauth_trusted {", "if false {"),
+    ],
+    "no_v4_mapped_normalisation": [
+        ("    match normalize_ip(ip) {\n        IpAddr::V4(v4) => {\n            out[0] = 4;",
+         "    match ip {\n        IpAddr::V4(v4) => {\n            out[0] = 4;"),
+    ],
+    "membership_change_keeps_sessions": [
+        ("let keep = peer_keys\n                .get(peer)", "let keep = true || peer_keys\n                .get(peer)"),
+    ],
+    "no_request_deadline": [
+        ("if let Some(deadline) = line_deadline {", "if let Some(deadline) = None::<Instant> {"),
+    ],
+    "close_payload_ignored": [
+        ("if !body.is_empty() {\n                                return Err(self.poison(\"close record carries data\"));",
+         "if false {\n                                return Err(self.poison(\"close record carries data\"));"),
+    ],
+    "empty_record_reads_as_end": [
+        ("        while self.plain_at == self.plain.len() {", "        if self.plain_at == self.plain.len() {"),
+    ],
+    "cut_reads_as_clean_close": [
+        ("                Ok(0) => {\n                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, LINK_CUT_MESSAGE))\n                }",
+         "                Ok(0) => {\n                    self.peer_closed = true;\n                    return Ok(false);\n                }"),
+    ],
+}
+
+
+def run(cmd, cwd, **kwargs):
+    return subprocess.run(cmd, cwd=cwd, **kwargs)
+
+
+def main():
+    names = sys.argv[1:] or list(M)
+    scratch = tempfile.mkdtemp(prefix="link-mutations-")
+    shutil.rmtree(scratch)
+    run(["git", "worktree", "add", "-q", "--detach", scratch, "HEAD"], ROOT, check=True)
+    env = dict(os.environ, CARGO_TARGET_DIR=TARGET, CARGO_PROFILE_DEV_DEBUG="0",
+               CARGO_PROFILE_TEST_DEBUG="0")
+    try:
+        for path in COPY:
+            shutil.copyfile(os.path.join(ROOT, path), os.path.join(scratch, path))
+        original = open(os.path.join(scratch, LINK)).read()
+        baseline = run(["cargo", "test", "-q", "-p", "postfiat-network", "--offline", "link"],
+                       scratch, env=env, capture_output=True, text=True, timeout=3600)
+        print("baseline:", "PASS" if baseline.returncode == 0 else "FAIL")
+        if baseline.returncode != 0:
+            print(baseline.stdout[-3000:] + baseline.stderr[-3000:])
+            return 1
+        survived = 0
+        for name in names:
+            source = original
+            ok = True
+            for before, after in M[name]:
+                if source.count(before) != 1:
+                    print(f"{name}: PATTERN NOT FOUND ({source.count(before)}): {before[:70]!r}")
+                    ok = False
+                    break
+                source = source.replace(before, after)
+            if not ok:
+                survived += 1
+                continue
+            open(os.path.join(scratch, LINK), "w").write(source)
+            result = run(["cargo", "test", "-q", "-p", "postfiat-network", "--offline", "link"],
+                         scratch, env=env, capture_output=True, text=True, timeout=3600)
+            out = result.stdout + result.stderr
+            killers = [line.replace("---- ", "").split(" ")[0]
+                       for line in out.splitlines() if line.startswith("---- ")]
+            if "error[" in out:
+                status = "COMPILE_ERROR"
+            elif result.returncode != 0:
+                status = "KILLED"
+            else:
+                status = "SURVIVED"
+                survived += 1
+            print(f"{name}: {status} {killers}", flush=True)
+        open(os.path.join(scratch, LINK), "w").write(original)
+        print(f"{len(names) - survived} of {len(names)} killed")
+        return 1 if survived else 0
+    finally:
+        run(["git", "worktree", "remove", "--force", scratch], ROOT)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
