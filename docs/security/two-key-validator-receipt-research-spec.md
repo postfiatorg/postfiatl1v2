@@ -1,7 +1,12 @@
 # Two-Key Validator Receipt: Security Model and Proofs
 
-**Status:** First draft, 30 November 2026. **Not checked.** No second session
-has re-derived these proofs, no machine check has been run, and the Text
+**Status:** First draft, 30 November 2026, corrected after one independent
+proof check. **Not yet checked as corrected.** The round-1 check re-derived
+L1 to L7 and T1 to T6 and found no forged receipt. It reported six points
+(P01 to P06): a game restriction stated as harmless, a wrong note about the
+deadline ledger, two overstated summaries, a missing cost in the reductions and
+two wrong rows in Section 8. This revision corrects them. No session has yet
+re-checked the corrections, no machine check has been run, and the Text
 Improvement Harness has not scored this text. Until those steps are recorded
 here, read every "proof" below as a proposed argument, not as an established
 result.
@@ -35,15 +40,25 @@ This paper states a model with twelve numbered assumptions, defines the signed
 bytes exactly, and gives six claims with proofs. In short: when both keys are
 honest, a receipt is accepted only if the holder of the old key and the holder
 of the new key each signed exactly its `M`, except with the probability of
-forging a signature (T1, T3); signatures the old key made for XRPL objects,
-domain attestations or Task Node challenges cannot serve as the old half (T2);
-a receipt is bound to its chain, round and expiry (T4); changing any signed
-field invalidates it unless the key holders also signed the changed statement
+forging a signature (T1, T3); other-protocol signatures (old-key signatures
+over XRPL objects, domain attestations or Task Node challenges, and new-key
+signatures under other contexts) do not authorize a receipt message that the
+key's holder never signed (T2, T3b); a receipt is bound to its chain, round and
+expiry (T4); changing signed fields cannot produce an accepted receipt
+retaining an original honest key unless that retained key's holder also signed
+the changed message, except with the stated forgery or collision probability
 (T5); and the consumer rule gives at most one seat and one back-pay count per
-old key, independently of arrival order (T6). It also states what is **not**
-claimed. The most important limit: a valid receipt shows that the holder
-*signed* `M`, not that the holder *understood* `M`. An operator who signs a
-message handed over by someone else can give away the seat.
+old key, independently of arrival order (T6). The proofs work in a
+chosen-message game in which every signing query that could be a receipt
+message comes with its body (D11); the collision steps of T4 and T6(d) need
+those bodies, and the paper proves nothing for opaque receipt-prefixed
+messages signed without one. It also states what is **not** claimed. The most
+important limit: a valid receipt shows that the holder *signed* `M`, not that
+the holder *understood* `M`. An operator who signs a message handed over by
+someone else can give away the seat. Another: the check never compares the
+deadline ledger hash and sequence a receipt names with the consumer's own, so
+an accepted receipt does not show that the ledger it names is the consumer's
+deadline ledger, or that it is finalized.
 
 ## 1. The problem in plain words
 
@@ -76,14 +91,21 @@ stops working.
 | Party | What it holds | What it can do |
 | --- | --- | --- |
 | Honest operator | The secret of one old master key `K` and of one new ML-DSA-65 key `P`. | Prints `M` from its own body file, checks the readable summary, signs `M` with `validator-keys sign` on the old machine, signs `M` with the new key through `validator-receipt-make`, and publishes the receipt. |
-| Attacker | Every public value: all public keys, all published receipts, the old ledger history, the vectors, the code. Its own keys, as many as it likes. | Can ask any operator to sign any byte string with the old key through `validator-keys sign` (a chosen-message oracle). Can ask any new key to sign any `(context, message)` pair (a stronger oracle than reality gives). Can submit any bytes to any consumer. Cannot read a secret key of an honest operator (Assumption A11). |
-| Helper | Nothing secret. | Hands an operator a message to sign. In the model, an operator signing a helper's message is exactly one oracle query by the attacker. |
+| Attacker | Every public value: all public keys, all published receipts, the old ledger history, the vectors, the code. Its own keys, as many as it likes. | Can ask any operator to sign any byte string with the old key through `validator-keys sign` (a chosen-message oracle). Can ask any new key to sign any `(context, message)` pair (a stronger oracle than reality gives). In the game (D11), an old-key query beginning with the receipt prefix and a new-key query under `ctx*` must come with a valid body for that message. Can submit any bytes to any consumer. Cannot read a secret key of an honest operator (Assumption A11). |
+| Helper | Nothing secret. | Hands an operator a message to sign. In the model, an operator signing a helper's message is exactly one oracle query by the attacker; if the message begins with the receipt prefix, the game also requires the helper's body for it (D11). |
 | Consumer | Its own pinned chain ID `c*`, genesis round `r*`, list of old master keys and deadline close time `N` (Assumption A12). | Runs the check (Definition D8) with those values, then applies the consumer rule (Definition D10). Examples: the genesis registry builder, Task Node. |
 
-The model gives the attacker more power than reality: it chooses every message
-that any honest key signs (with one bookkeeping rule, D11). The claims are stated in terms of *which messages
-were signed*, so this extra power costs nothing in the statements and makes the
-proofs cover every way an honest key could be induced to sign.
+D11 is a body-aware chosen-message game. The attacker chooses its oracle
+inputs, but receipt-prefixed old-key queries and new-key queries under `ctx*`
+must include a valid body witness. This is a restriction of the game, not a
+check performed by `validator-keys sign`, which signs any text it is given.
+T1 and T3's fresh-message arguments, and T5's comparison of two supplied
+receipt bodies, do not require that restriction. The body-level collision
+reductions given here for T4 and T6(d) additionally require the relevant
+signing-query bodies to be available. They are not proofs for unrestricted
+opaque-message signing interactions, such as an operator signing a
+receipt-prefixed text that a helper assembled around an opaque 32-byte digest
+without handing over any body.
 
 ### 2.2 Assumptions
 
@@ -299,10 +321,13 @@ under honest `K` and adds `X` to `Q_old(K)`; `O_new(P, ctx, X)` returns an
 ML-DSA-65 signature on `(ctx, X)` under honest `P` and adds `(ctx, X)` to
 `Q_new(P)`. When a query to `O_old` is a string beginning with the receipt
 prefix, or a query to `O_new` has context `ctx*`, the attacker also hands the
-challenger a body `b_X` with `M(b_X) = X`, and the challenger records it. This
-models how such messages arise (the maker prints `M` from a body; a helper who
-hands over an `M` computed it from a body) and is used only by the collision
-steps, which need both preimages. The attacker outputs a finite list of
+challenger a body `b_X` with `M(b_X) = X`, and the challenger records it. The
+challenger checks that the supplied body passes D8 step 3 and that
+`M(b_X) = X`. Availability of this body is an explicit witness requirement of
+this game. It is satisfied when the body used to prepare the message is
+supplied with the query; it does not follow merely from signing
+receipt-prefixed text, from A8, or from collision resistance. The collision
+reductions below use these recorded witnesses. The attacker outputs a finite list of
 receipts and expectations; "the attacker outputs `R` with property X" means
 that some receipt in the list has X. Everything a consumer receives is treated
 as attacker output: the attacker sees every honest receipt and decides what the
@@ -398,7 +423,15 @@ work; the old signature is checked before the new one.*
 
 Lemmas L1 to L7 are tools. Claims T1 to T6 are the results. Every probability
 is over the game of D11. `τ` and `q` are the attacker's running time and number
-of queries; the reductions add only the time to generate keys and run `Check`.
+of queries. Let `ℓ` be the number of output pairs. In each bound, `τ'`
+upper-bounds the full reduction time: the attacker's time, generation of the
+other keys, local answers to all non-challenge signing queries, validation and
+storage of required witnesses, and checking and searching all `ℓ` output pairs
+and relevant query records. The reduction forwards at most `q` queries to its
+challenge oracle. All collision-finder bounds (`ε_CR`) likewise include their
+complete simulation and search time. Scanning the entire output list requires
+time but no additional output-index guessing factor in the success
+probability.
 
 - **L1 (hex).** On strings of exactly `2k` characters from `0-9a-f`, lowercase
   hex decoding is a bijection onto `k`-byte strings.
@@ -409,7 +442,7 @@ of queries; the reductions add only the time to generate keys and run `Check`.
   encoding is injective and no encoding is a proper prefix of another. Hence a
   concatenation of such encodings, in a fixed order of fixed kinds, determines
   each item.
-- **L4 (`M` determines the body).** If `b ≠ b'` are bodies that pass D8 step 3
+- **L4 (equal `M` exhibits a collision).** If `b ≠ b'` are bodies that pass D8 step 3
   and `M(b) = M(b')`, then `00 18 || L || B(b)` and `00 18 || L || B(b')` are
   two different strings with the same SHA-256 digest.
 - **L5 (prefix disjointness).** For every body `b`, `M(b)` differs from every
@@ -438,8 +471,10 @@ messages of the forms A9 (ii) to (v), call them `Q_other(K)`, and the rest.
 Then, except with the probability of T1, every valid receipt for honest `K` has
 `M(b) ∈ Q_old(K) \ Q_other(K)`: its `M` was signed through `validator-keys
 sign` as text beginning with the receipt prefix, which by A8 means it was signed
-as a receipt. No signature over an XRPL object, a domain attestation, a Task
-Node challenge or the earlier binary `fork_message` is a valid old half.
+as a receipt. Other-protocol signatures alone cannot authorize a receipt whose
+exact `M` the old-key holder never signed, except with T1's probability. If the
+holder also signed `M`, this theorem establishes message authorization, not
+which signing call produced a particular accepted signature byte string.
 
 **T3 (new-key binding).** For every attacker,
 
@@ -484,9 +519,11 @@ Then, except with probability
    statement itself;
 3. if `b'.P = P`, then `(ctx*, M(b')) ∈ Q_new(P)`.
 
-In particular, if neither holder signed any receipt message other than `M(b)`,
-every valid `R'` with a changed signed field shares neither key with `R`: the
-signatures in `R` are worthless for any changed statement.
+In particular, if neither original holder signed any other receipt message, an
+accepted receipt with a different body cannot retain either original key,
+except with the stated probability. This is a retained-key authentication
+guarantee. It makes no universal claim about reusing particular signature bytes
+under attacker-chosen replacement keys.
 
 **T6 (the consumer rule).** For every finite set `V` of receipts:
 
@@ -519,7 +556,10 @@ These are limits of the design, not gaps in the proofs.
   first 16 hex digits of SHA-256 of the new key) with your own inputs. If the
   operator also signs its own receipt and the consumer receives both, T6 turns
   the conflict into `HOLD`, so the helper is not paid; if the operator signs
-  only the helper's message, the helper wins.
+  only the helper's message, the helper wins. If the helper hands over only a
+  receipt-prefixed text and no body, that query lies outside the game of D11
+  (Section 2.1), and T4 and T6(d) say nothing about it; that is a limit of the
+  proofs, listed in Section 8.
 - **Key compromise.** If an old master key's secret leaks, A11 fails for that
   key and the thief can make receipts. If the true operator also signs, T6
   gives `HOLD`; otherwise the thief is admitted.
@@ -527,6 +567,11 @@ These are limits of the design, not gaps in the proofs.
   establish that a key is registered, unrevoked or still held by the historical
   operator, or that the receipt was submitted before the deadline. Those facts
   belong to the consumer's pinned history.
+- **The deadline ledger.** The check never compares the deadline ledger hash
+  `h` and sequence `s` a receipt names with anything the consumer holds. A
+  receipt with the right chain, round and old key and an expiry above `N` is
+  accepted whatever ledger it names. Tying a receipt to the consumer's real
+  deadline ledger needs checks outside D8 (Section 5.5).
 - **Same person.** A receipt shows that the holder of `K` and the holder of `P`
   each signed `M`. It does not show that they are one person, nor anyone's legal
   identity. Two cooperating people can make a receipt.
@@ -624,7 +669,8 @@ property used here.
   examples are `STX\0`, `SMT\0`, `VAL\0`, `PRP\0`, `MAN\0`, `CLM\0`, and the
   ledger-header prefix `LWR\0`, which also begins with `L`. (This is stated from
   the reviews and from knowledge of `rippled`'s `HashPrefix` definitions; this
-  draft did not re-open that source.) Any framed message `X` has
+  draft did not re-open that source. The round-1 proof check read
+  `HashPrefix.h` at rippled 3.2.0 and found this four-byte form; Section 7.) Any framed message `X` has
   `X[3] = 0x00 ≠ 0x32 = M[3]`.
 - (iii) A domain attestation begins with `[domain-attestation-blob:`, so
   `X[0] = '[' = 0x5B ≠ 0x4C`.
@@ -683,16 +729,22 @@ and `j` is chosen independently of the attacker's view, so for each `i`,
 `Pr[W_i and j = i] = Pr[W_i] / n_Σ`. `B_Σ` wins at least when `W_j` happens, so
 `Pr[B_Σ wins] ≥ Σ_{i ∈ I_Σ} Pr[W_i and j = i] = (1/n_Σ) · Σ_{i ∈ I_Σ} Pr[W_i]`.
 Since `Pr[B_Σ wins] ≤ ε_Σ(τ', q)`, we get
-`Σ_{i ∈ I_Σ} Pr[W_i] ≤ n_Σ · ε_Σ(τ', q)`, where `τ'` is the attacker's time plus
-key generation and one run of Check. Summing over the two schemes and using the union bound above:
+`Σ_{i ∈ I_Σ} Pr[W_i] ≤ n_Σ · ε_Σ(τ', q)`, where `τ'` is the full reduction time
+of Section 4: it includes generating the other keys, answering every
+non-challenge query locally, keeping the query records, and running Check on
+all `ℓ` output pairs, not one. If `n_Σ = 0`, `I_Σ` is empty, no guessing
+reduction is run for that scheme, and its sum is zero. Summing
+over the two schemes and using the union bound above:
 `Pr[W] ≤ n_Ed · ε_Ed + n_secp · ε_secp`. ∎
 
 *Remark (key substitution).* For some signature schemes, given a signature on
 `X` under `K`, one can construct a different key `K'` under which the same
-signature verifies on `X`. This does not help here: a receipt naming `K'` must
-carry a signature on `M(b')` with `b'.K = K'`, and by L4 that is a different
-message from any `M(b)` naming `K`, unless SHA-256 collides. The key is inside
-the signed message.
+signature verifies on `X`. Binding the public key into `M` prevents relabelling
+a receipt with a different key while keeping the same signed message, unless
+SHA-256 collides (L4: a body naming `K'` and a body naming `K` with the same
+`M` exhibit a collision). T1 protects a fixed honest old key, and T5 states the
+corresponding retained-key guarantees. These arguments do not by themselves
+prove general signature robustness under attacker-chosen replacement keys.
 
 ### 5.3 Proof of T2 (no cross-protocol reuse)
 
@@ -710,9 +762,12 @@ Let `R` be valid for some `E` with body `b` and honest old key `K`.
 
 For the secp256k1 digest path the same argument applies through A9: a digest
 signature over `SHA512Half(X)` with `X` framed by a hash prefix is `Sign(sk, X)`
-with `X ∈ Q_other(K)`, and step 3 excludes `M(b) = X`. A signature `σ` that is
-valid for both `X` and `M(b)` with `X ≠ M(b)` is still a forgery on `M(b)`, and
-T1 bounds it. ∎
+with `X ∈ Q_other(K)`. L5 excludes `X = M(b)`. If a signature obtained for `X`
+also verifies on `M(b)` and `M(b) ∉ Q_old(K)`, it is a fresh-message forgery
+bounded by T1. If `M(b)` was also queried, T1 makes no signature-provenance
+claim; the valid receipt is already authorized at the message level. (L5 is a
+statement about messages; it does not by itself make the two SHA512Half digests
+differ.) ∎
 
 The argument depends on the list in A9 being complete. A signing use of old
 master keys that is missing from that list, and that can produce text beginning
@@ -727,21 +782,25 @@ Identical in structure to T1, with ML-DSA-65 and A3.
    generates all other keys itself.
 2. It answers `O_new(P_j, ctx, X)` with `Sign*(ctx, X)` and other queries itself.
    The view is distributed as in the game.
-3. On output `(R, E)` it runs Check. If Check accepts with `b.P = P_j` and
-   `(ctx*, M(b)) ∉ Q_new(P_j)`, it outputs `(ctx*, M(b), σ_new)`.
+3. When the attacker outputs its list, run `Check` on each `(R, E)`. For the
+   first accepted pair with `b.P = P_j` and `(ctx*, M(b)) ∉ Q_new(P_j)`, output
+   `(ctx*, M(b), σ_new)`. If none exists, fail.
 
 Check accepted, so D8 step 6 accepted: `ML-DSA.Verify(P_j, M(b), σ_new, ctx*)`
 holds (under A6, A7), which is verification of the pair `(ctx*, M(b))` in A3.
 The pair was never queried, so the output is a valid forgery. The guess of `j`
-costs a factor `n_new`, as in T1: `Pr ≤ n_new · ε_ML(τ', q)`.
+costs a factor `n_new`, as in T1: `Pr ≤ n_new · ε_ML(τ', q)`, with `τ'` the
+full reduction time of Section 4, including the scan of all `ℓ` output pairs.
+If `n_new = 0` the event is empty and the bound is zero.
 
 *T3b.* Let `σ` be a signature that the holder of `P` made on `(ctx', X)` with
 `ctx' ≠ ctx*`. For `σ` to be a valid new half of a receipt with body `b`, Check
 requires `ML-DSA.Verify(P, M(b), σ, ctx*)`. By L6, `(ctx*, M(b)) ≠ (ctx', X)`
 as pairs and as FIPS 204 internal messages. So, unless `(ctx*, M(b))` is itself
 in `Q_new(P)`, this is a forgery on a fresh pair, bounded by the first part.
-By A10 the only pairs with `ctx*` in `Q_new(P)` are receipt messages the maker
-signed. ∎
+This fresh-pair statement holds under A3 whichever application made the
+queries. A10 adds only a gloss on provenance: if it holds, every `ctx*` pair in
+`Q_new(P)` is a receipt message that the maker signed. ∎
 
 ### 5.5 Proof of T4 (chain, round and expiry binding)
 
@@ -765,12 +824,21 @@ probabilities add to the bound. ∎
 
 (b) D8 step 4 refuses `e ≤ N` (`receipt_expired`). If Check accepts, `e > N`.
 If `K` is honest, T1 gives `M(b) ∈ Q_old(K)` except with its probability: the
-holder signed the string `M(b)`. Any body the holder had in mind when signing
-that string, say `b_X` with `M(b_X) = M(b)`, equals `b` by L4 unless SHA-256
-collides. So the holder signed a statement with this `e`. ∎
+holder signed the string `M(b)`. In the game of D11 that query carries a
+recorded body `b_X` with `M(b_X) = M(b)`, and `b_X = b` by L4 unless SHA-256
+collides (the reduction holds `b_X` and receives `b`). So the holder signed a
+statement with this `e`. This attribution step needs the recorded body; for a
+receipt-prefixed text signed without one, only `e > N` and T1's message-level
+statement remain. ∎
 
-Note what T4 does not say: it does not say the deadline ledger `(h, s)` is
-finalized or that `N` is its close time. Those are A12.
+T4 authenticates the signed values `h`, `s` and `e`, and, when `N` is
+supplied, establishes `e > N`. It does not establish that `(h, s)` names a
+finalized ledger or that `N` is that ledger's close time. A12's correct pinned
+`N` alone does not establish either fact, because D8 does not compare `h` or
+`s` with consumer expectations. A consumer requiring this association must
+independently pin the deadline ledger hash, sequence and close time, check the
+receipt's hash and sequence against them, and establish any required inclusion
+by the deadline. Those checks are outside D8 and this theorem.
 
 ### 5.6 Proof of T5 (tamper evidence)
 
@@ -797,7 +865,7 @@ What a change to each part of the receipt does:
 | Change | Result | Why |
 | --- | --- | --- |
 | `schema` or `domain` | refused | constants (D8 steps 2 and 3) |
-| any of the ten signed fields | accepted only if the holder of each honest key it names signed the new `M` | T5 |
+| any of the ten signed fields | accepted only if the holder of each honest key it names signed the new `M` | T1 and T3; T5 for an original key that is kept |
 | the old key, keeping the new key | refused unless the new key's holder signed the new `M` | T5 item 3 |
 | JSON whitespace, key order, escapes | same body, same `M`, same `receipt_id` | D1 |
 | signature encoding (hex case) or a second valid signature on the same `M` | same statement | signatures are not signed fields and are outside `receipt_id` |
@@ -868,24 +936,29 @@ first-wins branch: arrival order does not appear anywhere.*
 
 ## 6. How the claims fit together
 
-T1 and T3 are the two halves. T2 and T3b say that the halves cannot be
-borrowed from other protocols. L4 is what makes each half cover every field:
-the message determines the body. T4 and T5 follow from T1, T3 and L4. T6 adds
-the consumer's rule and uses T1, T3 and L4 again for griefing resistance.
+T1 and T3 are the two halves. T2 and T3b say that other-protocol signatures do
+not authorize an unqueried receipt message; they do not say which signing call
+produced a particular signature once the holder has also signed `M`. Under A4,
+L4 makes `M` computationally binding to all ten body values; L4 is a collision
+extractor, not an unconditional inverse for `M`. T4 and T5 follow from T1, T3
+and L4. T4(a), the attribution step of T4(b) and T6(d) also need the query
+bodies that the game of D11 records. T6 adds the consumer's rule and uses T1,
+T3 and L4 again for griefing resistance.
 
 | Claim | Uses | Assumptions |
 | --- | --- | --- |
 | T1 | D6, D8, L7 | A1, A2, A6, A7, A9 (digest path), A11 |
 | T2 | T1, L5 | as T1, plus A8, A9 |
-| T3 | D7, D8 | A3, A6, A7, A11; T3b also L6 and A10 |
-| T4 | T1, L2, L4 | as T1, plus A4 |
+| T3 | D7, D8 | A3, A6, A7, A11; T3b also L6 (A10 supports only the maker-provenance gloss, not the fresh-pair statement) |
+| T4 | T1, L2, L4; D11: available query-body witnesses | as T1, plus A4 |
 | T5 | T1, T3, L4 | as T1 and T3, plus A4 |
 | T6 (a), (b), (c) | D10 only | none |
-| T6 (d) | T1, T3, L4 | as T1 and T3, plus A4 and A10 |
+| T6 (d) | T1, T3, L4; D11: available query-body witnesses; its signing-history premise | as T1 and T3, plus A4 (A8 and A10 make the premise plausible; they do not replace it) |
 
 A5 is used by no proof (it is a necessary condition of A2). A12 is used by no
 proof; it decides whether a consumer's accepted receipts are the ones it meant
-to accept.
+to accept. A12 does not cover the deadline ledger hash and sequence, which
+Check never compares (Section 5.5).
 
 ## 7. Evidence
 
@@ -901,6 +974,8 @@ and none of it checks the proofs above.
 | Stdlib re-implementation by the reviewer (base58check, CBOR, SHA-256, reference Ed25519, secp256k1 ECDSA over SHA512Half with strict DER and low-S), written from the specification | Rebuilt `M` and `H` byte for byte for the 3 valid vectors before the fix round and the 4 after it; verified the old signatures; old-key results as expected for all 38 vectors. | ML-DSA. |
 | A second stdlib rebuild made while drafting this paper | Rebuilt `M` and `H` for the 4 valid vectors on `main` and the 4 in #359, 8 of 8 equal; `M` is 119 bytes for the empty account, matching D5's lower bound. The script is kept outside the repository. | Signatures. |
 | Task Node `validator-identity.js` at `0c15d27`, as reported by the #352 author | Accepted the old-key half of the three valid vectors of that time, with its own base58 and signature code. | The new half, `H`, or any refusal rule. Task Node cannot check a whole receipt yet. |
+| Independent proof check, round 1, of this paper at `f9676079e` (read, 30 November 2026) | Re-derived L1 to L7 and T1 to T6 from sketches written before the proof bodies (the lemma read saw the first sentences of the lemma proofs). Found no forged receipt; reported six points, P01 to P06, corrected in this revision. Read `validator_receipt.rs` and `genesis_registry.rs` at `844d3edd2`, the locked `ecdsa`/`k256`/`der` sources, `validator-keys-tool` at `4c0fb75`, rippled 3.2.0 `HashPrefix.h` and `SecretKey.cpp`, Task Node's `validator-identity.js` at `0c15d27` and FIPS 204 Algorithms 2 and 3. | That the corrections are right: no session has re-checked them. No Rust build, CLI run or `validator-keys` interoperability run. |
+| The same check's independent probes (tested) | 38 of 38 vectors gave their expected outcome in an independent reference checker; for the 4 accepted vectors, `H` and `M` were rebuilt byte for byte and **both** halves verified (ML-DSA-65 with `dilithium-py` and the FIPS context); changing each of the 9 variable body fields changed `M`; an accepted vector was still accepted against an independently pinned deadline ledger sequence different from the one it names (P02); all 4,096 sets of triples over 3 old keys, 2 new keys and 2 accounts gave D10's properties. | Finite cases only. None of it proves L4, T6 or A6 and A7, and the deadline-ledger run concerns the independent checker; Rust's missing comparison was established by reading. |
 
 The vectors were generated with Python libraries (`cryptography`,
 `dilithium-py`, `cbor2`, `base58`) and the repository's pure-Python
@@ -919,15 +994,16 @@ nor used as a premise.
 | A1 Ed25519 EUF-CMA (classical) | Assumption | T1, T2, T4, T5, T6(d) for Ed25519 keys. Note: a quantum computer breaks it. |
 | A2 hash-then-sign secp256k1 with SHA512Half EUF-CMA (classical) | Assumption; known ECDSA proofs are in idealized models (generic group or random oracle) | Same as A1, for secp256k1 keys. |
 | A3 ML-DSA-65 EUF-CMA with context | Assumption | T3, T5 item 3, T6(d): someone could bind another person's new key and put its owner on hold. |
-| A4 SHA-256 collision resistance | Assumption | L4 and every claim that uses it: two bodies could share one `M`. |
+| A4 SHA-256 collision resistance | Assumption | The computational body-binding consequences used by T4, T5 and T6(d) lose their collision-probability guarantee. L4 itself still holds: different bodies with equal `M` explicitly exhibit a SHA-256 collision. |
 | A5 SHA-512Half collision resistance | Assumption, used by no proof | A2, and with it everything A2 supports for secp256k1 keys. |
-| A6 implementation matches D1 to D8 | Assumption, tested by the vectors and by two independent byte-for-byte rebuilds of `M` and `H` | Any claim, depending on the deviation. |
-| A7 libraries implement the named algorithms | Assumption, tested by the vectors | As A6. |
+| A6 implementation matches D1 to D8 | Assumption, tested by the vectors and by three independent byte-for-byte rebuilds of `M` and `H` | Any claim, depending on the deviation. |
+| A7 libraries implement the named algorithms | Assumption, tested by the vectors and by an independent verification of both halves of the 4 accepted vectors | As A6. |
 | A8 nobody signs the receipt prefix for another purpose | Assumption about operator behaviour and other software | T2's conclusion "signed as a receipt"; the hypotheses of T4(a) and T6(d). |
 | A9 the list of old-key signing uses is complete | Assumption; built from the specification and two reviews, not from a full audit of `rippled` | T2 for any missing use that can emit the receipt prefix. |
-| A10 `ctx*` is used only by the maker | Assumption; checked by search on 30 November 2026 only | T3b. |
+| A10 `ctx*` is used only by the maker | Assumption; checked by search on 30 November 2026 only | The assertion that every `ctx*` signing query came from the receipt maker can fail. T3 and T3b's fresh-pair guarantees still hold under A3; T6(d) still requires its explicit signing-history premise. |
 | A11 honest keys stay secret | Assumption | All claims for the leaked key (see "What is not claimed"). |
-| A12 consumer inputs are correct and pinned | Assumption | T4's meaning and T6: a consumer with the wrong round admits the wrong receipts. |
+| A12 consumer inputs are correct and pinned | Assumption | T4's meaning and T6: a consumer with the wrong round admits the wrong receipts. Even when it holds, it says nothing about the deadline ledger hash and sequence a receipt names: Check does not compare them (Section 5.5). |
+| The game of D11: receipt-prefixed and `ctx*` signing queries come with their bodies | Restriction of the model, not an assumption about real tools; `validator-keys sign` signs any text | T4(a), the attribution step of T4(b) and T6(d) have no proof for opaque receipt-prefixed messages signed without a body. T1, T3, T5 and the message-level part of T2 do not use it. |
 | Completeness: every honestly made receipt is accepted | Conjecture, tested by 4 accepted vectors and make/check round trips | Honest operators refused; no security loss. |
 | `validator-keys sign` output passes D6 | Conjecture, from reading source, not from a recorded run | Honest operators refused. |
 | The consumer rule D10 is implemented as written | Not built: no consumer implements it yet | T6 describes the rule, not any code. |
@@ -1005,11 +1081,18 @@ hold. This paper does not say how long that is.
    being reasonable?
 7. **Task Node as a full consumer.** Task Node must check both halves and
    enforce D10; until then T6(d) does not hold there.
+8. **The deadline ledger.** Should a consumer, or a later check version, take
+   the expected deadline ledger hash and sequence and compare them with `h`
+   and `s`? Today nothing does (Section 5.5).
+9. **Signing without a body.** Can T4 and T6(d) be proven for an opaque
+   receipt-prefixed text that an operator signs without any body (Section 2.1),
+   or should the specification tell operators never to sign such text?
 
 ## 11. Next steps
 
-1. A second session re-derives every proof from Sections 2 to 4 only, without
-   reading Section 5, and records any disagreement.
+1. Round 1 of the independent proof check is done (P01 to P06, corrected in
+   this revision). A further round checks these corrections, again without
+   relying on this paper's proofs, and records any disagreement.
 2. A machine check where one applies (open question 2).
 3. The Text Improvement Harness full score, as required by the repository's
    research-specification pipeline. Only then can this document be locked.
