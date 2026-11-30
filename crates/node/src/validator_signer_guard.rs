@@ -104,7 +104,13 @@ pub(super) struct SignerGuard {
 }
 
 mod fastpay;
+mod fastswap;
 pub(crate) use fastpay::is_fastpay_context;
+pub(crate) use fastswap::is_fastswap_context;
+pub use fastswap::{
+    FastSwapSignerExportSwapV1, FastSwapSignerExportV1, FastSwapSigningPayloadV1,
+    FASTSWAP_SIGNER_EXPORT_SCHEMA_V1,
+};
 
 fn owned_private(metadata: &std::fs::Metadata, directory: bool) -> io::Result<()> {
     // SAFETY: geteuid has no preconditions.

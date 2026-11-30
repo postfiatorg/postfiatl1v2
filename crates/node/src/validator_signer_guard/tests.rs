@@ -972,7 +972,7 @@ pub(super) mod fastpay_rule {
         let first = order("obj-6", 1, "alice");
         vote(&mut guard, &first).unwrap();
         drop(guard);
-        let wal = d.state().join("fastpay.wal");
+        let wal = d.state().join("lanes.wal");
         let mut bytes = std::fs::read(&wal).unwrap();
         bytes.extend_from_slice(b"{\"schema\":\"torn");
         std::fs::write(&wal, &bytes).unwrap();
@@ -1025,4 +1025,433 @@ fn imported_owned_locks_refuse_a_conflicting_order_after_the_move() {
             Some(&serde_json::to_string(&voted).unwrap()),
         )
         .unwrap();
+}
+
+mod fastswap_rule {
+    use super::*;
+    use postfiat_types::*;
+
+    fn domain() -> FastSwapCommitteeDomainV1 {
+        FastSwapCommitteeDomainV1 {
+            chain: FastSwapChainDomainV1 {
+                chain_id: "guard-test".into(),
+                genesis_hash: FastSwapOpaqueHashV1([0xaa; 48]),
+                protocol_version: 1,
+            },
+            fastswap_schema_version: FASTSWAP_SCHEMA_VERSION_V1,
+            committee_epoch: 2,
+            committee_root: FastSwapCommitteeRootV1([7; 48]),
+            validator_count: 6,
+            quorum: 5,
+        }
+    }
+
+    fn object(id: u8, version: u64) -> FastObjectKeyV1 {
+        FastObjectKeyV1 {
+            object_id: FastObjectIdV1([id; 32]),
+            version,
+        }
+    }
+
+    fn effects(swap: u8, objects: &[FastObjectKeyV1], code: &str) -> FastSwapEffectsV1 {
+        FastSwapEffectsV1 {
+            domain: domain(),
+            swap_id: FastSwapIdV1([swap; 48]),
+            policy_hash: FastSwapPolicyHashV1([3; 48]),
+            decision: FastSwapDecisionV1::Confirm,
+            consumed: objects.to_vec(),
+            created: Vec::new(),
+            fee_burns: Vec::new(),
+            receipt: FastSwapReceiptV1 {
+                swap_id: FastSwapIdV1([swap; 48]),
+                accepted: true,
+                code: code.into(),
+                consumed_count: objects.len() as u16,
+                created_count: 0,
+            },
+        }
+    }
+
+    fn vote(
+        effects: &FastSwapEffectsV1,
+        phase: FastSwapPhaseV1,
+        round: u64,
+        decision: FastSwapDecisionV1,
+    ) -> FastSwapVoteV1 {
+        FastSwapVoteV1 {
+            domain: domain(),
+            swap_id: effects.swap_id,
+            phase,
+            round,
+            decision: Some(decision),
+            justification_digest: None,
+            effects_digest: effects.digest().unwrap(),
+            receipt_digest: (phase == FastSwapPhaseV1::Effects)
+                .then(|| effects.receipt.digest().unwrap()),
+            validator_id: "validator-0".into(),
+            signature: Vec::new(),
+        }
+    }
+
+    fn sign(
+        guard: &mut SignerGuard,
+        context: &[u8],
+        message: Vec<u8>,
+        payload: FastSwapSigningPayloadV1,
+    ) -> Result<(), String> {
+        guard
+            .reserve_fastswap(
+                &public(),
+                context,
+                &message,
+                Some(&serde_json::to_string(&payload).unwrap()),
+            )
+            .map_err(|error| error.to_string())
+    }
+
+    fn sign_vote(
+        guard: &mut SignerGuard,
+        vote: &FastSwapVoteV1,
+        effects: Option<&FastSwapEffectsV1>,
+    ) -> Result<(), String> {
+        sign(
+            guard,
+            FASTSWAP_VOTE_CONTEXT_V1,
+            vote.signing_bytes().unwrap(),
+            FastSwapSigningPayloadV1::Vote {
+                vote: vote.clone(),
+                effects: effects.cloned(),
+            },
+        )
+    }
+
+    fn prepare(guard: &mut SignerGuard, effects: &FastSwapEffectsV1) -> Result<(), String> {
+        sign_vote(
+            guard,
+            &vote(
+                effects,
+                FastSwapPhaseV1::Precommit,
+                0,
+                FastSwapDecisionV1::Confirm,
+            ),
+            Some(effects),
+        )
+    }
+
+    fn new_round(
+        guard: &mut SignerGuard,
+        effects: &FastSwapEffectsV1,
+        target: u64,
+        highest: u64,
+        lock: Option<(u64, FastSwapDecisionV1)>,
+    ) -> Result<(), String> {
+        let vote = FastSwapNewRoundVoteV1 {
+            domain: domain(),
+            swap_id: effects.swap_id,
+            target_round: target,
+            highest_voted_round: highest,
+            locked_round: lock.map(|(round, _)| round),
+            locked_value: lock.map(|(_, value)| value),
+            locked_certificate_digest: lock.map(|_| FastSwapCertificateDigestV1([9; 48])),
+            terminal_decision: None,
+            terminal_certificate_digest: None,
+            effects_digest: effects.digest().unwrap(),
+            validator_id: "validator-0".into(),
+            signature: Vec::new(),
+        };
+        sign(
+            guard,
+            FASTSWAP_VOTE_CONTEXT_V1,
+            vote.signing_bytes().unwrap(),
+            FastSwapSigningPayloadV1::NewRound { vote },
+        )
+    }
+
+    fn refused(result: Result<(), String>, code: &str) {
+        let error = result.expect_err("refused");
+        assert!(error.contains(code), "{error}");
+    }
+
+    /// One swap per object version and one effects digest per swap, across a
+    /// restart; a swap signed cancelled releases its objects.
+    #[test]
+    fn prepare_reserves_objects_until_the_swap_is_signed_cancelled() {
+        let d = Directory::new();
+        let mut guard = d.open(true);
+        let first = effects(1, &[object(1, 1), object(2, 1)], "fastswap_applied");
+        prepare(&mut guard, &first).unwrap();
+        prepare(&mut guard, &first).unwrap();
+        drop(guard);
+        let mut guard = d.open(false);
+        let other = effects(2, &[object(2, 1)], "fastswap_applied");
+        refused(prepare(&mut guard, &other), "validator_signer_double_sign");
+        let same_swap_other_effects = effects(1, &[object(1, 1)], "fastswap_applied");
+        refused(
+            prepare(&mut guard, &same_swap_other_effects),
+            "validator_signer_double_sign",
+        );
+        sign_vote(
+            &mut guard,
+            &vote(
+                &first,
+                FastSwapPhaseV1::CancelApply,
+                0,
+                FastSwapDecisionV1::Cancel,
+            ),
+            None,
+        )
+        .unwrap();
+        prepare(&mut guard, &other).unwrap();
+        // Confirm after cancel is refused; a cancelled swap is not prepared again.
+        refused(
+            sign_vote(
+                &mut guard,
+                &vote(
+                    &first,
+                    FastSwapPhaseV1::Effects,
+                    0,
+                    FastSwapDecisionV1::Confirm,
+                ),
+                None,
+            ),
+            "validator_signer_double_sign",
+        );
+        refused(prepare(&mut guard, &first), "validator_signer_double_sign");
+        // A payload that does not encode the message is refused.
+        let honest = vote(
+            &other,
+            FastSwapPhaseV1::Precommit,
+            0,
+            FastSwapDecisionV1::Confirm,
+        );
+        refused(
+            sign(
+                &mut guard,
+                FASTSWAP_VOTE_CONTEXT_V1,
+                vote(
+                    &first,
+                    FastSwapPhaseV1::Precommit,
+                    0,
+                    FastSwapDecisionV1::Confirm,
+                )
+                .signing_bytes()
+                .unwrap(),
+                FastSwapSigningPayloadV1::Vote {
+                    vote: honest,
+                    effects: Some(other.clone()),
+                },
+            ),
+            "validator_signer_message_invalid",
+        );
+    }
+
+    /// Precommit rounds only go up, commit locks never go back or flip,
+    /// and new-round votes advance one at a time without understating the
+    /// lock: the node's FastSwap store rules.
+    #[test]
+    fn rounds_and_locks_follow_the_node_rules() {
+        let d = Directory::new();
+        let mut guard = d.open(true);
+        let swap = effects(4, &[object(4, 1)], "fastswap_applied");
+        let at = |phase, round, decision| vote(&swap, phase, round, decision);
+        use FastSwapDecisionV1::{Cancel, Confirm};
+        use FastSwapPhaseV1::{Commit, Precommit};
+        refused(
+            sign_vote(&mut guard, &at(Precommit, 1, Cancel), None),
+            "validator_signer_double_sign",
+        );
+        prepare(&mut guard, &swap).unwrap();
+        sign_vote(&mut guard, &at(Commit, 0, Confirm), None).unwrap();
+        refused(
+            sign_vote(&mut guard, &at(Commit, 0, Cancel), None),
+            "validator_signer_double_sign",
+        );
+        refused(
+            new_round(&mut guard, &swap, 1, 0, None),
+            "validator_signer_double_sign",
+        );
+        new_round(&mut guard, &swap, 1, 0, Some((0, Confirm))).unwrap();
+        refused(
+            new_round(&mut guard, &swap, 3, 0, Some((0, Confirm))),
+            "validator_signer_double_sign",
+        );
+        sign_vote(&mut guard, &at(Precommit, 1, Cancel), None).unwrap();
+        refused(
+            sign_vote(&mut guard, &at(Precommit, 1, Confirm), None),
+            "validator_signer_double_sign",
+        );
+        refused(prepare(&mut guard, &swap), "validator_signer_double_sign");
+        drop(guard);
+        let mut guard = d.open(false);
+        refused(
+            sign_vote(&mut guard, &at(Commit, 0, Confirm), None),
+            "validator_signer_double_sign",
+        );
+        sign_vote(&mut guard, &at(Commit, 1, Cancel), None).unwrap();
+        refused(
+            new_round(&mut guard, &swap, 2, 1, Some((0, Confirm))),
+            "validator_signer_double_sign",
+        );
+        new_round(&mut guard, &swap, 2, 1, Some((1, Cancel))).unwrap();
+    }
+
+    /// An exit and a swap never hold the same object version.
+    #[test]
+    fn exit_and_swap_reservations_exclude_each_other() {
+        let d = Directory::new();
+        let mut guard = d.open(true);
+        let swap = effects(5, &[object(5, 1)], "fastswap_applied");
+        prepare(&mut guard, &swap).unwrap();
+        let exit_effects = FastLaneExitEffectsV1 {
+            exit_id: FastLaneExitIdV1([6; 48]),
+            consumed: vec![object(5, 1)],
+            claim: FastLaneExitClaimV1 {
+                exit_claim_id: FastSwapExitClaimIdV1([6; 48]),
+                committee: domain(),
+                owner_pubkey: vec![1, 2, 3],
+                destination_address: "pf-destination".into(),
+                asset_id: FastAssetIdV1([8; 48]),
+                asset_rule_hash: FastAssetRuleHashV1([8; 48]),
+                amount_atoms: 10,
+            },
+        };
+        let exit_vote = FastLaneExitVoteV1 {
+            committee: domain(),
+            exit_id: exit_effects.exit_id,
+            effects_digest: exit_effects.digest().unwrap(),
+            validator_id: "validator-0".into(),
+            signature: Vec::new(),
+        };
+        refused(
+            sign(
+                &mut guard,
+                FASTLANE_EXIT_VOTE_CONTEXT_V1,
+                exit_vote.signing_bytes().unwrap(),
+                FastSwapSigningPayloadV1::Exit {
+                    vote: exit_vote.clone(),
+                    effects: exit_effects.clone(),
+                },
+            ),
+            "validator_signer_double_sign",
+        );
+    }
+
+    /// Checkpoints: the WAL sequence never goes back for one previous
+    /// checkpoint, and one checkpoint per sequence. Control votes: one
+    /// action per (epoch, kind, target).
+    #[test]
+    fn checkpoint_and_control_votes_keep_one_answer_per_slot() {
+        let d = Directory::new();
+        let mut guard = d.open(true);
+        let checkpoint = |sequence: u64, root: u8| FastLaneCheckpointVoteV1 {
+            checkpoint: FastLaneCheckpointV1 {
+                previous_checkpoint_id: None,
+                committee: domain(),
+                live_object_root: FastSwapOpaqueHashV1([root; 48]),
+                live_object_totals: Vec::new(),
+                exit_claim_root: FastSwapOpaqueHashV1([0; 48]),
+                exit_claim_totals: Vec::new(),
+                pending_fee_burn_totals: Vec::new(),
+                terminal_root: FastSwapOpaqueHashV1([0; 48]),
+                highest_wal_sequence: sequence,
+                active_policy_hashes: Vec::new(),
+                imported_deposit_root: FastSwapOpaqueHashV1([0; 48]),
+                redeemed_exit_claim_root: FastSwapOpaqueHashV1([0; 48]),
+                drain_ready: false,
+                fenced_policy_epochs: Vec::new(),
+            },
+            validator_id: "validator-0".into(),
+            signature: Vec::new(),
+        };
+        let sign_checkpoint = |guard: &mut SignerGuard, vote: FastLaneCheckpointVoteV1| {
+            sign(
+                guard,
+                FASTLANE_CHECKPOINT_CONTEXT_V1,
+                vote.signing_bytes().unwrap(),
+                FastSwapSigningPayloadV1::Checkpoint { vote },
+            )
+        };
+        sign_checkpoint(&mut guard, checkpoint(10, 1)).unwrap();
+        sign_checkpoint(&mut guard, checkpoint(10, 1)).unwrap();
+        refused(
+            sign_checkpoint(&mut guard, checkpoint(10, 2)),
+            "validator_signer_double_sign",
+        );
+        refused(
+            sign_checkpoint(&mut guard, checkpoint(9, 1)),
+            "validator_signer_stale_round",
+        );
+        sign_checkpoint(&mut guard, checkpoint(11, 2)).unwrap();
+
+        let control = |height: u64| {
+            let action = FastLaneControlActionV1::StopPrepare {
+                fence: FastLanePrepareFenceV1 {
+                    committee_epoch: 2,
+                    policy_epoch: 7,
+                    finalized_primary_height: height,
+                },
+            };
+            let vote = FastLaneControlVoteV1 {
+                committee: domain(),
+                action_digest: action.digest().unwrap(),
+                validator_id: "validator-0".into(),
+                signature: Vec::new(),
+            };
+            (vote, action)
+        };
+        let sign_control =
+            |guard: &mut SignerGuard,
+             (vote, action): (FastLaneControlVoteV1, FastLaneControlActionV1)| {
+                sign(
+                    guard,
+                    FASTLANE_CONTROL_CONTEXT_V1,
+                    vote.signing_bytes().unwrap(),
+                    FastSwapSigningPayloadV1::Control { vote, action },
+                )
+            };
+        sign_control(&mut guard, control(100)).unwrap();
+        sign_control(&mut guard, control(100)).unwrap();
+        refused(
+            sign_control(&mut guard, control(101)),
+            "validator_signer_double_sign",
+        );
+    }
+
+    /// The node's state, imported at initialization, counts at once.
+    #[test]
+    fn imported_fastswap_state_refuses_a_conflicting_prepare() {
+        let d = Directory::new();
+        let mut guard = d.open(true);
+        let swap = effects(7, &[object(7, 1)], "fastswap_applied");
+        let export = FastSwapSignerExportV1 {
+            schema: FASTSWAP_SIGNER_EXPORT_SCHEMA_V1.to_string(),
+            validator_id: "validator-0".into(),
+            committee_epoch: 2,
+            swaps: vec![FastSwapSignerExportSwapV1 {
+                swap_id: bytes_to_hex(&swap.swap_id.0),
+                effects_digest: bytes_to_hex(&swap.digest().unwrap().0),
+                highest_precommit_round: 0,
+                highest_new_round_vote: 0,
+                lock: None,
+                terminal: None,
+            }],
+            reservations: vec![(
+                bytes_to_hex(&[7; 32]),
+                1,
+                format!("swap:2:{}", bytes_to_hex(&swap.swap_id.0)),
+            )],
+            controls: Vec::new(),
+        };
+        assert_eq!(
+            guard.import_fastswap_state(&[public()], &export).unwrap(),
+            3
+        );
+        drop(guard);
+        let mut guard = d.open(false);
+        refused(
+            prepare(&mut guard, &effects(8, &[object(7, 1)], "fastswap_applied")),
+            "validator_signer_double_sign",
+        );
+        prepare(&mut guard, &swap).unwrap();
+    }
 }

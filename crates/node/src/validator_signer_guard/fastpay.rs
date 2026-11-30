@@ -27,14 +27,16 @@ use super::*;
 use std::collections::HashMap;
 
 const SCHEMA: &str = "postfiat.validator-signer.fastpay.v1";
-pub(super) const FASTPAY_WAL: &str = "fastpay.wal";
+/// One record for every lane the signer guards (FastPay, the owned lane,
+/// FastSwap); keys are prefixed by lane.
+pub(super) const FASTPAY_WAL: &str = "lanes.wal";
 /// One FastPay record holds at most this many entries (a v3 order is bounded
 /// by its input count; the node allows far fewer).
 const MAX_ENTRIES_PER_RECORD: usize = 4_096;
 const MAX_RECORD_BYTES: usize = 1024 * 1024;
 
 /// Record entries: `(key, value)`.
-type Entries = Vec<(String, String)>;
+pub(super) type Entries = Vec<(String, String)>;
 
 pub(crate) fn is_fastpay_context(context: &[u8]) -> bool {
     [
@@ -70,7 +72,7 @@ pub(super) struct FastPayLedger {
 }
 
 impl FastPayLedger {
-    /// Opens (or creates) `<guard>/fastpay.wal` under the guard's exclusive
+    /// Opens (or creates) `<guard>/lanes.wal` under the guard's exclusive
     /// lock. A final line without its newline was never followed by a
     /// signature (the append is synced before signing) and is cut off; any
     /// other unreadable or tampered line refuses to open.
@@ -111,29 +113,21 @@ impl FastPayLedger {
                     format!("{FASTPAY_WAL} line {} fails its checksum", index + 1),
                 ));
             }
+            // A later record replaces an earlier value: FastSwap round and
+            // lock marks advance. FastPay entries are written once.
             for (key, value) in record.entries {
-                match entries.get(&key) {
-                    Some(existing) if existing != &value => {
-                        return Err(refusal(
-                            "validator_signer_state_invalid",
-                            format!("{FASTPAY_WAL} holds two values for `{key}`"),
-                        ))
-                    }
-                    _ => {
-                        entries.insert(key, value);
-                    }
-                }
+                entries.insert(key, value);
             }
         }
         Ok(Self { file, entries })
     }
 
-    fn get(&self, key: &str) -> Option<&String> {
+    pub(super) fn get(&self, key: &str) -> Option<&String> {
         self.entries.get(key)
     }
 
     /// Encodes one record, refusing (without writing) one that is too large.
-    fn encode(new: Entries) -> io::Result<(Vec<u8>, Entries)> {
+    pub(super) fn encode(new: Entries) -> io::Result<(Vec<u8>, Entries)> {
         if new.len() > MAX_ENTRIES_PER_RECORD {
             return Err(malformed("too many FastPay entries in one request"));
         }
@@ -151,7 +145,7 @@ impl FastPayLedger {
     }
 
     /// Appends one encoded record and syncs it. Only then may the caller sign.
-    fn append(&mut self, line: &[u8], entries: Entries) -> io::Result<()> {
+    pub(super) fn append(&mut self, line: &[u8], entries: Entries) -> io::Result<()> {
         self.file.write_all(line)?;
         self.file.sync_data()?;
         for (key, value) in entries {
@@ -353,7 +347,7 @@ fn decode(context: &[u8], message: &[u8], payload: &str) -> io::Result<Claim> {
 }
 
 /// The FastPay record's key for one signing key: a short digest of it.
-fn key_tag(public: &ValidatorPublicKey) -> io::Result<String> {
+pub(super) fn key_tag(public: &ValidatorPublicKey) -> io::Result<String> {
     let digest = hash_hex(
         "postfiat.validator-signer.fastpay-key.v1",
         &hex_to_bytes(&public.public_key_hex).map_err(malformed)?,
