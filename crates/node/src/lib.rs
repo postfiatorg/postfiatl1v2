@@ -274,6 +274,7 @@ use postfiat_types::{
 use postfiat_types::{AtomicSwapAuthorization, AtomicSwapLeg, UnsignedAtomicSwapTransaction};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
+pub mod block_clock;
 pub mod block_vote_records;
 pub mod cobalt_authority_certificate;
 pub mod cobalt_e5_live_drill;
@@ -689,3 +690,6 @@ pub mod validator_uptime;
 
 #[cfg(test)]
 include!("lib_tests.rs");
+#[cfg(test)]
+#[path = "block_format_golden_tests.rs"]
+mod block_format_golden_tests;

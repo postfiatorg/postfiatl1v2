@@ -3533,6 +3533,13 @@ fn propose_batch_with_optional_required_parent(
         options.verify_block_log,
     )?;
     timings.timeout_evidence_ms = node_timing_elapsed_ms(stage_start);
+    // The proposer's own choices: the block time and the late votes.
+    crate::block_clock::stamp_block_proposal(
+        &store,
+        &store.read_genesis()?,
+        &mut proposal,
+        options.timeout_certificate_file.as_deref(),
+    )?;
 
     if let Some(key_file) = options.key_file.as_ref() {
         check_operator_batch_submission(&proposal, &options.batch_file)?;

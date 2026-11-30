@@ -2047,6 +2047,8 @@ fn assert_genesis_commitment_inventory_complete(genesis: &Genesis) {
         fastpay_recovery_v2_activation_height: _,
         // Committed through the genesis hash.
         heartbeat_block_activation_height: _,
+        // Committed through the genesis hash; it changes block headers only.
+        block_clock_activation_height: _,
     } = genesis;
 }
 

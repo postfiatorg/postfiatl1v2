@@ -2291,6 +2291,28 @@ pub(super) fn prepare_ordered_commit_timed<T: Serialize>(
         ));
     }
 
+    // The block time and late votes are the proposer's choice: a replayed
+    // block carries them in its header, a certified block in its certificate
+    // file (signed through the certificate's votes), and a block this node
+    // certifies alone takes its own clock and carries no late votes.
+    let (block_time_ms, late_votes) = if let Some(replay) = historical_replay {
+        (
+            replay.block.header.block_time_ms,
+            replay.block.header.late_votes.clone(),
+        )
+    } else if let Some(certificate) = plan.external_certificate {
+        (certificate.block_time_ms, certificate.late_votes.clone())
+    } else if postfiat_types::block_clock_active_at(plan.genesis, height) {
+        (Some(crate::block_clock::unix_now_ms()), Vec::new())
+    } else {
+        (None, Vec::new())
+    };
+    crate::block_clock::validate_block_clock_presence(
+        plan.genesis,
+        height,
+        block_time_ms,
+        &late_votes,
+    )?;
     let block_evidence = BlockEvidence {
         height,
         view,
@@ -2302,6 +2324,7 @@ pub(super) fn prepare_ordered_commit_timed<T: Serialize>(
         bridge_exit_root: evidence_bridge_exit_root.as_deref(),
         pftl_uniswap_receipt_root: evidence_pftl_uniswap_receipt_root.as_deref(),
         external_lane_export_root: evidence_external_lane_export_root.as_deref(),
+        time_and_late_votes_root: optional_time_and_late_votes_root(block_time_ms, &late_votes),
         receipt_ids: &receipt_ids,
         fastpay_pre_state_effects: plan.fastpay_pre_state_effects,
     };
@@ -2384,6 +2407,8 @@ pub(super) fn prepare_ordered_commit_timed<T: Serialize>(
             || commit.proposal.block.bridge_exit_root != evidence_bridge_exit_root
             || commit.proposal.block.pftl_uniswap_receipt_root != evidence_pftl_uniswap_receipt_root
             || commit.proposal.block.external_lane_export_root != evidence_external_lane_export_root
+            || commit.proposal.block.time_and_late_votes_root
+                != block_evidence.time_and_late_votes_root
             || commit.precommit_qc.phase != postfiat_types::ConsensusV2Phase::Precommit
             || commit.precommit_qc.block.as_ref() != Some(&commit.proposal.block)
         {
@@ -2417,6 +2442,8 @@ pub(super) fn prepare_ordered_commit_timed<T: Serialize>(
             bridge_exit_root: evidence_bridge_exit_root,
             pftl_uniswap_receipt_root: evidence_pftl_uniswap_receipt_root,
             external_lane_export_root: evidence_external_lane_export_root,
+            block_time_ms,
+            late_votes,
             receipt_count: receipt_ids.len() as u64,
             certificate_id,
             certificate,
@@ -3427,8 +3454,20 @@ pub(super) struct BlockEvidence<'a> {
     pub(super) bridge_exit_root: Option<&'a str>,
     pub(super) pftl_uniswap_receipt_root: Option<&'a str>,
     pub(super) external_lane_export_root: Option<&'a str>,
+    /// `block_time_and_late_votes_root` from the block clock activation height
+    /// on. Every hash and signed message below binds it when present.
+    pub(super) time_and_late_votes_root: Option<String>,
     pub(super) receipt_ids: &'a [String],
     pub(super) fastpay_pre_state_effects: &'a [postfiat_types::FastPayVersionFenceV1],
+}
+
+/// The root over a block's time and late votes, or `None` for a block without
+/// a time (before the block clock activation height).
+pub(super) fn optional_time_and_late_votes_root(
+    block_time_ms: Option<u64>,
+    late_votes: &[postfiat_types::LateBlockVote],
+) -> Option<String> {
+    postfiat_types::block_time_and_late_votes_root_for(block_time_ms, late_votes)
 }
 
 impl<'a> BlockEvidence<'a> {
@@ -3444,6 +3483,10 @@ impl<'a> BlockEvidence<'a> {
             bridge_exit_root: block.header.bridge_exit_root.as_deref(),
             pftl_uniswap_receipt_root: block.header.pftl_uniswap_receipt_root.as_deref(),
             external_lane_export_root: block.header.external_lane_export_root.as_deref(),
+            time_and_late_votes_root: optional_time_and_late_votes_root(
+                block.header.block_time_ms,
+                &block.header.late_votes,
+            ),
             receipt_ids: &block.receipt_ids,
             fastpay_pre_state_effects: &block.fastpay_pre_state_effects,
         }
@@ -3461,6 +3504,9 @@ pub(super) struct OwnedBlockEvidence {
     pub(super) bridge_exit_root: Option<String>,
     pub(super) pftl_uniswap_receipt_root: Option<String>,
     pub(super) external_lane_export_root: Option<String>,
+    pub(super) block_time_ms: Option<u64>,
+    pub(super) late_votes: Vec<postfiat_types::LateBlockVote>,
+    pub(super) time_and_late_votes_root: Option<String>,
     pub(super) receipt_ids: Vec<String>,
     pub(super) fastpay_pre_state_effects: Vec<postfiat_types::FastPayVersionFenceV1>,
 }

@@ -608,10 +608,10 @@ fn print_usage() {
         r#"usage:
   postfiat-node init [--data-dir PATH] [--chain-id ID] [--node-id ID] [--validators N] [--native-supply-atoms N] [--faucet-key-output PATH | --faucet-account-file PATH]
   postfiat-node init --genesis-file PATH [--data-dir PATH] [--node-id ID] [--faucet-key-output PATH | --faucet-account-file PATH]
-  postfiat-node init-consensus-v2 [--data-dir PATH] [--chain-id ID] [--node-id ID] [--validators N] [--native-supply-atoms N] --activation-height N [--storage-activation-height N] [--heartbeat-activation-height N] [--faucet-key-output PATH | --faucet-account-file PATH]
+  postfiat-node init-consensus-v2 [--data-dir PATH] [--chain-id ID] [--node-id ID] [--validators N] [--native-supply-atoms N] --activation-height N [--storage-activation-height N] [--heartbeat-activation-height N] [--block-clock-activation-height N] [--faucet-key-output PATH | --faucet-account-file PATH]
   postfiat-node topology [--chain-id ID] [--validators N] [--native-supply-atoms N] [--base-port PORT] [--hosts CSV --rpc-base-port PORT] [--output PATH]
   postfiat-node topology --genesis-file PATH [--base-port PORT] [--hosts CSV --rpc-base-port PORT] [--output PATH]
-  postfiat-node topology-consensus-v2 [--chain-id ID] [--validators N] [--native-supply-atoms N] [--base-port PORT] [--hosts CSV --rpc-base-port PORT] --activation-height N [--storage-activation-height N] [--output PATH] [--heartbeat-activation-height N]
+  postfiat-node topology-consensus-v2 [--chain-id ID] [--validators N] [--native-supply-atoms N] [--base-port PORT] [--hosts CSV --rpc-base-port PORT] --activation-height N [--storage-activation-height N] [--heartbeat-activation-height N] [--block-clock-activation-height N] [--output PATH]
   postfiat-node validator-keys [--data-dir PATH] [--validators N]
   postfiat-node validator-key-stage [--data-dir PATH] --source-key-file PATH --validator-id NODE_ID [--source-validator-id NODE_ID] [--replace]
   postfiat-node validate-local-keys [--data-dir PATH] [--validators N] [--local-only]
@@ -901,6 +901,7 @@ fn print_usage() {
   postfiat-node rpc --method account_nfts [--data-dir PATH] --account ADDRESS [--include-burned] [--limit N]
   postfiat-node rpc --method issuer_nfts [--data-dir PATH] --issuer ADDRESS [--collection-id ID] [--include-burned] [--limit N]
   postfiat-node blocks [--data-dir PATH] [--from-height HEIGHT] [--limit N]
+  postfiat-node block-attendance [--data-dir PATH] --from-height HEIGHT [--to-height HEIGHT]
   postfiat-node block-vote [--data-dir PATH] [--key-file PATH] [--validator ID] [--height N] [--proposal-file PATH --batch-file PATH] [--timeout-certificate-file PATH] --vote-file PATH [--skip-block-log-verify]
   postfiat-node block-vote-equivocation [--data-dir PATH] --first-proposal-file PATH --second-proposal-file PATH --first-vote-file PATH --second-vote-file PATH --evidence-file PATH
   postfiat-node block-vote-equivocation-verify [--data-dir PATH] --first-proposal-file PATH --second-proposal-file PATH --first-vote-file PATH --second-vote-file PATH --evidence-file PATH

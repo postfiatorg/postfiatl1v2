@@ -4693,6 +4693,8 @@ mod tests {
                 bridge_exit_root: None,
                 pftl_uniswap_receipt_root: None,
                 external_lane_export_root: None,
+                block_time_ms: None,
+                late_votes: Vec::new(),
                 receipt_count: receipt_ids.len() as u64,
                 certificate_id: "certificate-1".to_owned(),
                 certificate: BlockCertificate {

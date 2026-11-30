@@ -298,6 +298,31 @@ pub(super) fn run_rpc(flags: &[String]) -> Result<(), String> {
                 )],
             )
         }
+        "block_attendance" => {
+            let from_height = flag_value(flags, "--from-height")
+                .ok_or("missing --from-height")?
+                .parse::<u64>()
+                .map_err(|_| "--from-height must be a u64".to_string())?;
+            let to_height = flag_value(flags, "--to-height")
+                .map(|value| {
+                    value
+                        .parse::<u64>()
+                        .map_err(|_| "--to-height must be a u64".to_string())
+                })
+                .transpose()?;
+            let report =
+                postfiat_node::block_clock::block_attendance(&data_dir, from_height, to_height)
+                    .map_err(|error| format!("rpc block_attendance failed: {error}"))?;
+            print_rpc_success(
+                id,
+                &report,
+                vec![RpcEvent::new(
+                    "block_attendance",
+                    from_height.to_string(),
+                    "block attendance queried",
+                )],
+            )
+        }
         "block_vote_records" => {
             let from_height = flag_value(flags, "--from-height")
                 .ok_or("missing --from-height")?
@@ -3835,6 +3860,7 @@ mod rpc_cli_tests {
             state_root: "b".repeat(96),
             block_height: 1,
             block_tip_hash: "c".repeat(96),
+            block_tip_time_ms: None,
             mempool_pending: 0,
             storage: None,
             fastpay_committee: None,

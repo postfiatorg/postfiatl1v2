@@ -4586,6 +4586,7 @@ fn rpc_serve_method_allowed_with_owned_lane(
             | "account_tx"
             | "account_tx_index_status"
             | "block_vote_records"
+            | "block_attendance"
             | "fee"
             | "transfer_fee_quote"
             | "atomic_swap_fee_quote"
@@ -6380,6 +6381,7 @@ mod catch_up_source_not_ahead_tests {
             state_root: state_root.to_string(),
             block_height: height,
             block_tip_hash: tip.to_string(),
+            block_tip_time_ms: None,
             mempool_pending: 0,
             storage: None,
             fastpay_committee: None,
@@ -6439,6 +6441,7 @@ mod oversized_reply_tests {
             state_root: "state-root".to_string(),
             block_height: 1,
             block_tip_hash: "tip".to_string(),
+            block_tip_time_ms: None,
             mempool_pending: 0,
             storage: None,
             fastpay_committee: None,

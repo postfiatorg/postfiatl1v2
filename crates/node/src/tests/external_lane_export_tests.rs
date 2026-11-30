@@ -1717,6 +1717,7 @@ fn external_lane_block_encodings_without_the_export_root_hash_as_on_main() {
                 bridge_exit_root,
                 pftl_uniswap_receipt_root,
                 external_lane_export_root: None,
+                time_and_late_votes_root: None,
                 receipt_ids: &receipt_ids,
                 fastpay_pre_state_effects: effects,
             };
