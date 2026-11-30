@@ -213,6 +213,14 @@ jobs:
         run: |
           cargo test --release --locked -p postfiat-privacy-binius --lib -- --exact --test-threads=1 \
             tests::fail_fast_dos_rejects_bad_sig_bad_pow_and_aborts_siblings
+      - name: Canonical export past 512 MiB, optimized
+        # Importing a full signed snapshot of devnet-2 writes and re-verifies a
+        # canonical export larger than 512 MiB. The test moves 540 MiB several
+        # times, so the debug suite ignores it and it runs here in a release build.
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test --release --locked -p postfiat-storage --lib \
+            canonical_jsonl_export_of_a_store_past_512_mib_is_written_and_reverified -- --ignored
       - name: Warn when the job comes close to its time limit
         # A warning only: this step never fails the job.
         if: always()
