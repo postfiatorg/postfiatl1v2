@@ -1,0 +1,213 @@
+# Bridge finality: hand-written Lean 4 models
+
+This package holds three hand-written Lean 4 models of Post Fiat bridge logic, and
+theorems about those models. It is **not** a verification of the Rust or Solidity
+code.
+
+- The models were written by hand from the source files named below, at commit
+  `cade001b`.
+- Nothing links a model to its source. If the code changes, these files do not
+  change or break.
+- A green CI run means: the models build with no warnings; every declaration in
+  every module was re-checked by the Lean 4.20.0 kernel through lean4checker
+  `v4.20.0` (commit `aeaca0f1`), replaying the compiled `.olean` files; every
+  theorem depends only on Lean's three standard axioms (`propext`,
+  `Classical.choice`, `Quot.sound`); and the theorem list matches
+  `lean-check.toml`. The Lean toolchain's own library (`Init`) is trusted, not
+  replayed. It says nothing about whether the models match the code.
+
+Run the checks with `scripts/check-lean-formal-proofs` from the repository root.
+
+## What is modelled
+
+| File | Written from (commit `cade001b`) |
+| --- | --- |
+| `BridgeFinality/VerifierV2.lean` | `crates/ethereum-contracts/src/PFTLReceiptFinalityVerifierV2.sol` (`constructor`, `verifyAndAccept`, `advanceCheckpoint`, `_requireAncestry`, `_advanceTipIfStrictlyGreater`, `_requireReceiptBindings`); `PFTLReceiptFinalityVerifierV1.sol` (`verifyAndAccept`, `_recordCheckpoint`) for one example |
+| `BridgeFinality/ExportRefund.lean` | `crates/bridge/src/lib.rs`; `crates/execution/src/nav_vault_asset_execution.rs` (`apply_pftl_uniswap_export_debit`, `_destination_consume`, `_refund_source`, `_return_import`); `crates/execution/src/pftl_uniswap_ethereum_verification.rs` (`verify_destination_consume`, `verify_source_refund`, `verify_return_import`); `crates/ethereum-contracts/src/PFTLUniswapPrimaryMarketV2.sol` (`consumeMintOnly`, `cancelExpiredPacket`, `burnForPftlReturn`) |
+| `BridgeFinality/SolanaBridge.lean` | `crates/types/src/solana_bridge.rs` (`SolanaLightClient::validate`, `slot_epoch`, `client_at`, `apply_verified_handoff`, `successor_from`); `crates/execution/src/solana_bridge.rs` (`apply_proof`, `credit_verified`) |
+
+**Not covered at all:** the live B24 contracts under `ops/b24-replacement/contracts`.
+They are a different contract set.
+
+## Assumptions built into the theorems
+
+- **The SP1 guests are sound.** `ProofSound` (Part A) and `HandoffProofSound`
+  (Part C) are hypotheses, not results. The package does not check any guest.
+- **Ethereum event proofs are correct and final** (Part B). On BFT_CHECKPOINT
+  routes L1 reads the Ethereum-side flags (`ethMinted`, `ethCancelled`,
+  `ethReturnBurned`) directly. The checkpoint and receipt-proof code is not
+  modelled.
+- Hashes and addresses are natural numbers. Heights and amounts are unbounded
+  `Nat`, not `uint64` / `uint256` / `u64`.
+
+## Checks in the code that the models leave out
+
+**V2 verifier contract**
+- `block.chainid` checks (constructor and per receipt).
+- `controller.code.length != 0`.
+- `wrappedToken.codehash == wrappedTokenRuntimeCodeHash` (constructor and per receipt).
+- Ten of the eleven non-zero checks in the second block of `_requireReceiptBindings`
+  (`routeConfigDigestCommitment`, `multiplierPolicyCommitment`,
+  `committeeTransitionCommitment`, `finalizedBlockCommitment`,
+  `finalizedStateRootCommitment`, `pricingNavEpoch`,
+  `pricingReservePacketHashCommitment`, `sourceWalletCommitment`,
+  `sourceReceiptRootCommitment`, `sourceReceiptHashCommitment`). Only
+  `committeeRootCommitment` is modelled. The fields themselves are absent.
+- `_requireBounds` (proof and public-value size limits) and the `sp1Verifier`
+  non-zero check.
+- The canonical ABI encoding check (`NonCanonicalPublicValues`).
+- The SP1 verification call. `proofOk` is an arbitrary predicate.
+
+**Primary market contract**
+- `mintPaused`.
+- The separate `consumedSourcePacket` and `consumedSourceReceipt` replay keys.
+  The model has one per-packet key.
+- The packet notional cap, byte-format checks and return nonces.
+- `isReceiptAccepted` is reduced to "the L1 packet exists".
+
+**L1 Rust (Part B)**
+- Operator authorization on CONTROLLED routes. The model has no operator.
+
+**Solana (Part C)**
+- Route activation and expiry heights, route supersession, the profile-hash check,
+  proof-kind and key selection, proof size bounds.
+- The real epoch schedule (`EpochSchedule::custom` with warmup and a minimum
+  power-of-two `slots_per_epoch`). The model uses `slot / slotsPerEpoch`.
+- Journal byte formats (`PFSOLHP1` / `PFSOLHP2`, the warmup byte, deposit journal
+  decoding) and the rule that `PFSOLHP1` is only accepted before the release key.
+- The recomputed `solana_deposit_route_binding`.
+- Supply and cap come from model fields, not `bridge_supply_after_claim` and
+  `nav.circulating_supply`.
+- Asset gate, trustline and hold settlement, secondary routes.
+- The live-path history insert uses a `historyEnabled` flag; Rust tests
+  `!epoch_history.is_empty()`.
+
+## Known limits of specific theorems
+
+- `solana_batch_fails_atomically_when_supply_exceeds_cap` is "atomic" only because
+  the model is a pure function. The scratch-ledger rollback in
+  `crates/execution/src/solana_bridge.rs` is not modelled.
+- `depositProofOk` is never constrained. The cap theorems bound growth by the
+  amount the batch claims, not by a proven deposit.
+- `ValidAncestrySegment` does not tie the committee to the checkpoint height, so a
+  stale-committee attack cannot be expressed in Part A.
+- `acceptedReceipts` in `VerifierV2State` is a model-only ghost log. The contract
+  has no such log. (A model-only receipt counter and its theorem were removed.)
+- `l1_supply_conservation` is an L1 bookkeeping identity. It does not mention
+  `ethTotalMinted` and does not rule out a double spend by itself.
+- The executable checks in `Main.lean` (`bridge_finality_check`) run the model
+  against itself on fixed inputs. They do not touch the Rust or Solidity code.
+
+## The theorems, by weight
+
+59 theorems in total. `lean-check.toml` lists all of them in these groups.
+
+**Results over every reachable state or trace (17).** These carry the real content,
+under the assumptions above.
+- Part A: `v2_inductive_committee_ancestry_soundness`, `v2_pinned_tip_is_canonical`
+  (both assume `ProofSound`); `v2_tip_height_monotone`; `v2_no_receipt_replay`,
+  `v2_no_nullifier_replay`; `v2_canonical_height_immutable_under_height_uniqueness`
+  (assumes `ProofSound` and `CheckpointHeightUnique`).
+- Part B: `l1_destination_consumed_absorbing`, `l1_source_refunded_absorbing`,
+  `l1_export_refund_mutual_exclusion`, `eth_mint_cancel_mutual_exclusion`,
+  `l1_supply_conservation` (L1 only), `bft_route_no_refund_and_eth_mint`,
+  `bft_route_refund_blocks_future_eth_mint`, and
+  **`bft_route_cross_chain_supply_bound`**: on a BFT_CHECKPOINT route with
+  `allowUnverifiedReplay = false`, every reachable state satisfies
+  `pftlSpendableSupply + ethTotalMinted ≤ initialPftlSupply + ethTotalBurned`.
+  L1 spendable supply plus the wrapped supply still outstanding on Ethereum never
+  exceeds the initial supply.
+- Part C: `solana_no_duplicate_deposit_credit`,
+  `solana_epoch_authenticated_validator_binding` (assumes `HandoffProofSound`),
+  `solana_batch_cap_bound` (one call, by induction over the batch).
+
+**One-step restatements of a guard (5).** Each follows from unfolding one function:
+`v2_rejects_unauthenticated_committee`, `v2_non_advancing_does_not_record_checkpoint`,
+`v2_advanceCheckpoint_strictly_increases_tip`, `solana_single_receipt_cap_bound`,
+`solana_batch_fails_atomically_when_supply_exceeds_cap`.
+
+**Worked examples (4).** One concrete trace each:
+- `v1_p0_01_forge_checkpoint_and_accept_unauthenticated_committee`: the V1 P0-01
+  defect in the V1 model.
+- `v2_canonical_height_overwrite_without_height_uniqueness`: hardening note A.
+- `v2_verifyAndAccept_can_advance_from_non_tip_prior`: hardening note B.
+- `controlled_route_model_without_eth_check_breaks_supply_bound`: with the Ethereum
+  proof check off, refund plus mint gives `100 + 10 > 100`. This only shows the
+  supply bound depends on that check. The real CONTROLLED route is rehearsal-only
+  and operator-attested, and the model has no operator, so the example says nothing
+  about it.
+
+**Lemmas (33).** The rest: elimination lemmas, invariant init/step/reachable, and list
+sums.
+
+## Hardening notes on the V2 contract
+
+Both are safe only under a property of the SP1 guest that this package does not check.
+
+- **A, issue #372.** `_advanceTipIfStrictlyGreater` overwrites
+  `canonicalCheckpointHeight[resulting]` without checking it is zero. Safe only if
+  the guest binds each checkpoint commitment to exactly one height.
+- **B, issue #373.** `verifyAndAccept` can advance the tip from an older canonical
+  checkpoint, not the current tip. Safe only if the guest guarantees a single linear
+  chain above the anchor.
+
+## The checker
+
+`scripts/check-lean-formal-proofs` finds every `formal/lean/*/lakefile.toml`. It
+fails if any `.lean` file or lakefile under `formal/lean` is outside a found package
+(a package nested deeper, loose files, a nested lakefile), except the excluded PFSH02
+root package. For each package it:
+
+1. requires `lakefile.toml` (not `lakefile.lean`, which is executable code), with no
+   `[[require]]` dependency and no options except strict ones such as
+   `warningAsError`;
+2. checks the installed Lean against the package's `lean-toolchain`;
+3. rejects, outside comments and strings: `sorry`, `admit`, `axiom`,
+   `native_decide`, `unsafe`, `implemented_by`, `skipKernelTC`, `debug.*` options,
+   `elab`, `macro`, `syntax`, `run_cmd`, `#eval`, `initialize`, `addDecl`, and any
+   import from outside the package except `Init` (so no `import Lean`). A reviewed
+   `[[allow]]` entry in `lean-check.toml` (file, token or `import:<Module>`, reason)
+   can permit one token in one file;
+4. runs `lake build --wfail`, including modules the root does not import;
+5. audits the axioms of every declaration in the package, and rejects any
+   declaration that has no source position unless it was generated from one that
+   has;
+6. replays every module through the kernel with lean4checker `v4.20.0` (commit
+   `aeaca0f19e8ff3ab8e0c98a52985cba7dcfb2234`, tarball sha256 in
+   `formal/lean/lean4checker.sha256`). This is the gate the guarantee rests on: step
+   5 reads the environment, and metaprogramming can put a declaration in the
+   environment that the kernel never checked;
+7. compares the package's theorem names with `lean-check.toml`, exactly;
+8. runs each executable listed in `lean-check.toml`.
+
+To run it locally, set `LEAN4CHECKER` to a lean4checker binary built from that commit.
+
+`scripts/check-lean-formal-proofs --self-test` runs 36 cases on temporary copies.
+A baseline copy and a copy with an allow-listed `macro` must pass. Each of these
+must be rejected, by the gate named:
+
+- zero packages;
+- `sorry` (source scan; with the scan off, `--wfail`; with both off, the axiom audit);
+- `admit`, `unsafe`, `implemented_by`, `set_option debug.skipKernelTC`, `macro`,
+  `#eval`, `import Lean` (source scan);
+- a custom `axiom` (source scan; with the scan off, the axiom audit);
+- `native_decide` with the scan off (axiom audit);
+- the reviewer's bypass: an `elab` command that calls `addDecl` for `bad : False`
+  with proof `True.intro` under `debug.skipKernelTC`, with names built from split
+  strings, then `theorem everything_false : False := bad` listed in the manifest
+  (source scan; with the scan off, the audit's source-position rule; with the scan,
+  audit and manifest off, the lean4checker kernel replay);
+- a local path dependency that carries an axiom (lakefile policy; with that off, the
+  import scan; with both off, the axiom audit);
+- `lakefile.lean`; `leanOptions` with `debug.skipKernelTC`; `moreLeanArgs`
+  (lakefile policy);
+- a `sorry` in a module the root does not import, with the scan off (`--wfail`);
+- a package nested one level deeper, a loose `.lean` file, and a nested lakefile
+  inside a package (layout);
+- a false theorem (build); an unlisted theorem, a duplicated manifest name, a listed
+  name missing from the package, a missing manifest (manifest); a toolchain pin
+  mismatch (toolchain); a failing listed executable (executables).
+
+The PFSH02 Mathlib package at `formal/lean` itself is excluded by name and printed as
+`NOT CHECKED` on every run. It needs a Mathlib download and build. See
+`formal/lean/README.md`.

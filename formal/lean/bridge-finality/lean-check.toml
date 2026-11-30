@@ -1,0 +1,80 @@
+# Manifest read by scripts/check-lean-formal-proofs.
+#
+# `theorems` must list EVERY user-declared theorem in this package (structure
+# projections excluded), fully qualified. The checker compares this list with the
+# theorems it finds in the compiled package and fails on any difference, or on a
+# duplicated entry. To print the current list:
+#   scripts/check-lean-formal-proofs --print-theorems formal/lean/bridge-finality
+#
+# The grouping below is documentation only. See README.md for what each group means.
+
+executables = ["bridge_finality_check"]
+
+theorems = [
+  # --- Results over every reachable state or trace (under the stated assumptions) ---
+  "BridgeFinality.VerifierV2.v2_inductive_committee_ancestry_soundness",
+  "BridgeFinality.VerifierV2.v2_pinned_tip_is_canonical",
+  "BridgeFinality.VerifierV2.v2_tip_height_monotone",
+  "BridgeFinality.VerifierV2.v2_no_receipt_replay",
+  "BridgeFinality.VerifierV2.v2_no_nullifier_replay",
+  "BridgeFinality.VerifierV2.v2_canonical_height_immutable_under_height_uniqueness",
+  "BridgeFinality.ExportRefund.l1_destination_consumed_absorbing",
+  "BridgeFinality.ExportRefund.l1_source_refunded_absorbing",
+  "BridgeFinality.ExportRefund.l1_export_refund_mutual_exclusion",
+  "BridgeFinality.ExportRefund.eth_mint_cancel_mutual_exclusion",
+  "BridgeFinality.ExportRefund.l1_supply_conservation",
+  "BridgeFinality.ExportRefund.bft_route_no_refund_and_eth_mint",
+  "BridgeFinality.ExportRefund.bft_route_refund_blocks_future_eth_mint",
+  "BridgeFinality.ExportRefund.bft_route_cross_chain_supply_bound",
+  "BridgeFinality.SolanaBridge.solana_no_duplicate_deposit_credit",
+  "BridgeFinality.SolanaBridge.solana_epoch_authenticated_validator_binding",
+  "BridgeFinality.SolanaBridge.solana_batch_cap_bound",
+
+  # --- One-step restatements of a guard in one function ---
+  "BridgeFinality.VerifierV2.v2_rejects_unauthenticated_committee",
+  "BridgeFinality.VerifierV2.v2_non_advancing_does_not_record_checkpoint",
+  "BridgeFinality.VerifierV2.v2_advanceCheckpoint_strictly_increases_tip",
+  "BridgeFinality.SolanaBridge.solana_single_receipt_cap_bound",
+  "BridgeFinality.SolanaBridge.solana_batch_fails_atomically_when_supply_exceeds_cap",
+
+  # --- Worked examples (one concrete trace) ---
+  "BridgeFinality.VerifierV2.v1_p0_01_forge_checkpoint_and_accept_unauthenticated_committee",
+  "BridgeFinality.VerifierV2.v2_canonical_height_overwrite_without_height_uniqueness",
+  "BridgeFinality.VerifierV2.v2_verifyAndAccept_can_advance_from_non_tip_prior",
+  "BridgeFinality.ExportRefund.controlled_route_model_without_eth_check_breaks_supply_bound",
+
+  # --- Lemmas used by the results above ---
+  "BridgeFinality.VerifierV2.requireAncestry_ok_iff",
+  "BridgeFinality.VerifierV2.advanceTipIfStrictlyGreater_ok",
+  "BridgeFinality.VerifierV2.v2VerifyAndAccept_elim",
+  "BridgeFinality.VerifierV2.v2AdvanceCheckpoint_elim",
+  "BridgeFinality.VerifierV2.v2_invariant_init",
+  "BridgeFinality.VerifierV2.v2_invariant_step",
+  "BridgeFinality.VerifierV2.v2_invariant_reachable",
+  "BridgeFinality.VerifierV2.v2_step_tip_monotone",
+  "BridgeFinality.VerifierV2.v2_step_consumed_monotone",
+  "BridgeFinality.VerifierV2.v2_trace_consumed_monotone",
+  "BridgeFinality.ExportRefund.joint_step_terminal_packet_preserved",
+  "BridgeFinality.ExportRefund.joint_trace_terminal_packet_preserved",
+  "BridgeFinality.ExportRefund.joint_invariant_init",
+  "BridgeFinality.ExportRefund.joint_invariant_step",
+  "BridgeFinality.ExportRefund.joint_invariant_reachable",
+  "BridgeFinality.ExportRefund.lsum_congr",
+  "BridgeFinality.ExportRefund.lsum_le",
+  "BridgeFinality.ExportRefund.lsum_update",
+  "BridgeFinality.ExportRefund.wDebited_congr",
+  "BridgeFinality.ExportRefund.wConsumed_congr",
+  "BridgeFinality.ExportRefund.wMintedPending_congr",
+  "BridgeFinality.ExportRefund.wBurned_congr",
+  "BridgeFinality.ExportRefund.wImported_congr",
+  "BridgeFinality.ExportRefund.bft_supply_inv_init",
+  "BridgeFinality.ExportRefund.bft_supply_inv_step",
+  "BridgeFinality.ExportRefund.bft_supply_inv_reachable",
+  "BridgeFinality.SolanaBridge.noDupIds_imp_pairwise",
+  "BridgeFinality.SolanaBridge.pairwise_imp_noDupIds",
+  "BridgeFinality.SolanaBridge.creditBatchLoop_properties",
+  "BridgeFinality.SolanaBridge.successorFrom_epoch_eq",
+  "BridgeFinality.SolanaBridge.solana_invariant_init",
+  "BridgeFinality.SolanaBridge.solana_invariant_step",
+  "BridgeFinality.SolanaBridge.solana_invariant_reachable",
+]
