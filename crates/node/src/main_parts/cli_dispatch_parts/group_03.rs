@@ -640,6 +640,7 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                         .transpose()
                         .map_err(|_| "--min-height must be a u64".to_string())?,
                     import_owned_locks: flag_value(flags, "--import-owned-locks").map(PathBuf::from),
+                    import_fastswap_state: flag_value(flags, "--import-fastswap-state").map(PathBuf::from),
                     key_file,
                     proposal_key_file: flag_value(flags, "--proposal-key-file").map(PathBuf::from),
                     socket: socket.clone(),
@@ -2813,15 +2814,14 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
             let control_file =
                 flag_value(flags, "--control-file").ok_or("missing --control-file")?;
             let validator = flag_value(flags, "--validator").ok_or("missing --validator")?;
-            let validator_key_file =
-                flag_value(flags, "--validator-key-file").ok_or("missing --validator-key-file")?;
             let vote_file = flag_value(flags, "--vote-file").ok_or("missing --vote-file")?;
             let vote = postfiat_node::fastswap_control_vote_sign(
                 postfiat_node::FastSwapControlVoteSignOptions {
                     data_dir: PathBuf::from(data_dir),
                     control_file: PathBuf::from(control_file),
                     validator: validator.to_string(),
-                    validator_key_file: PathBuf::from(validator_key_file),
+                    validator_key_file: flag_value(flags, "--validator-key-file").map(PathBuf::from),
+                    signer_socket: flag_value(flags, "--signer-socket").map(PathBuf::from),
                     vote_file: PathBuf::from(vote_file),
                 },
             )

@@ -598,6 +598,7 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
         | "fastpay-committee-prepare"
         | "fastpay-admission-export"
         | "fastswap-store-migrate"
+        | "fastswap-signer-export"
         | "fastswap-committee-migrate"
         | "vault-bridge-route-profile-governance"
         | "vault-bridge-route-profile-governance-assemble"

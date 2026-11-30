@@ -26,6 +26,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+pub use crate::validator_signer_guard::{
+    FastSwapSignerExportSwapV1, FastSwapSignerExportV1, FastSwapSigningPayloadV1,
+    FASTSWAP_SIGNER_EXPORT_SCHEMA_V1,
+};
+
 pub const VALIDATOR_SIGNER_REQUEST_SCHEMA: &str = "postfiat.validator_signer.request.v1";
 pub const VALIDATOR_SIGNER_RESPONSE_SCHEMA: &str = "postfiat.validator_signer.response.v1";
 /// The largest messages signed are proposals. Measured on the 1,168 blocks of
@@ -112,7 +117,9 @@ pub enum ValidatorSignerKey {
 /// the validator key). With the proposal key: block proposal signatures and
 /// consensus-v2 proposals. Every other context is refused.
 pub fn validator_signer_key_for_context(context: &[u8]) -> Option<ValidatorSignerKey> {
-    if crate::validator_signer_guard::is_fastpay_context(context) {
+    if crate::validator_signer_guard::is_fastpay_context(context)
+        || crate::validator_signer_guard::is_fastswap_context(context)
+    {
         return Some(ValidatorSignerKey::Vote);
     }
     if [
@@ -421,6 +428,10 @@ pub struct ValidatorSignerServeOptions {
     /// `owned_locks.wal`), written into the signer's FastPay record so the
     /// votes the key made before the move count.
     pub import_owned_locks: Option<PathBuf>,
+    /// `--import-fastswap-state FILE`, first use only: the node's FastSwap
+    /// state as `postfiat-node fastswap-signer-export` wrote it, so FastSwap
+    /// votes made before the move count.
+    pub import_fastswap_state: Option<PathBuf>,
     pub key_file: PathBuf,
     /// Defaults to `key_file`.
     pub proposal_key_file: Option<PathBuf>,
@@ -550,6 +561,15 @@ impl HeldKeys {
                         })?;
                         if crate::validator_signer_guard::is_fastpay_context(context.as_bytes()) {
                             guard.reserve_fastpay(
+                                &public,
+                                context.as_bytes(),
+                                &message,
+                                request.payload_json.as_deref(),
+                            )?;
+                        } else if crate::validator_signer_guard::is_fastswap_context(
+                            context.as_bytes(),
+                        ) {
+                            guard.reserve_fastswap(
                                 &public,
                                 context.as_bytes(),
                                 &message,
@@ -720,6 +740,24 @@ pub fn validator_signer_serve(
             .map(ValidatorPublicKey::from)
             .collect::<Vec<_>>();
         guard.import_owned_locks(&vote_keys, &locks)?;
+    }
+    if let Some(file) = &options.import_fastswap_state {
+        if !options.initialize_state {
+            return Err(signer_error(
+                io::ErrorKind::InvalidInput,
+                "validator_signer_state_invalid",
+                "--import-fastswap-state goes with --initialize-state",
+            ));
+        }
+        let export: crate::validator_signer_guard::FastSwapSignerExportV1 =
+            serde_json::from_slice(&std::fs::read(file)?).map_err(invalid_data)?;
+        let vote_keys = vote
+            .keys
+            .validators
+            .iter()
+            .map(ValidatorPublicKey::from)
+            .collect::<Vec<_>>();
+        guard.import_fastswap_state(&vote_keys, &export)?;
     }
     let keys = Arc::new(HeldKeys {
         vote,
@@ -1386,6 +1424,7 @@ mod validator_signer_tests {
             genesis_hash: Some("a".repeat(96)),
             min_height: None,
             import_owned_locks: None,
+            import_fastswap_state: None,
             key_file: key,
             proposal_key_file: None,
             socket: socket.clone(),
@@ -1605,6 +1644,7 @@ mod validator_signer_tests {
             genesis_hash: Some("a".repeat(96)),
             min_height: None,
             import_owned_locks: None,
+            import_fastswap_state: None,
             key_file: key.clone(),
             proposal_key_file: None,
             socket: socket.clone(),
@@ -1886,6 +1926,16 @@ mod validator_signer_tests {
         summary("key_file_in_process", file_times);
         summary("socket_new_order_with_sync", new_times);
         summary("socket_repeat_no_write", repeat_times);
+        let record_bytes = std::fs::metadata(root.join("guard").join("lanes.wal"))
+            .expect("lane record")
+            .len();
+        let (description, _) =
+            describe_validator_signer(&socket, Duration::from_secs(5)).expect("describe");
+        eprintln!(
+            "fastpay_record_growth orders={rounds} entries={} bytes={record_bytes} bytes_per_order={}",
+            description.fastpay_entries,
+            record_bytes / rounds as u64
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
