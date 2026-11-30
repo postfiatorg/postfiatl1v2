@@ -762,6 +762,10 @@ pub struct StatusReport {
     /// (decision D4): at 10 s it refuses every block.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clock_warning: Option<String>,
+    /// The chain's late-vote window, from the block clock activation height
+    /// on; observers read it here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub late_vote_window_ms: Option<u64>,
     pub mempool_pending: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage: Option<StorageStatusReportV1>,

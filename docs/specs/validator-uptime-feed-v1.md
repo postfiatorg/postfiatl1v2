@@ -82,27 +82,34 @@ Everything above is metric v1. It applies to every chain whose genesis does not 
 
 **What a late vote is.** When a validator voted for a block but its vote is in none of that block's certificates, it signs an attendance vote: a signature, under its own signing context, over the chain id, the genesis hash, the height and the block id. It sends the vote itself to every validator. Each receiver checks the signature before keeping it.
 
-**When a late vote counts.** A later block may carry it if that block is the very next block, or if its time is at most the genesis `late_vote_window_ms` (30 seconds on a new chain) after the voted block's time. It may never be more than 64 blocks later. A vote that arrives after that is lost; it is not counted.
+**When a late vote counts.** A later block may carry a late vote for block B if either is true:
+
+- it is one of the f + 1 blocks after B, where f = (n − 1) / 3 for the n validators at B (2 blocks at 6 validators, 6 at 16, 9 at 25); or
+- its time is at most the genesis `late_vote_window_ms` (30 seconds on a new chain) after B's time.
+
+It may never be more than 64 blocks after B. A vote that arrives after that is lost; it is not counted. The f + 1 rule means one dishonest proposer cannot hide a rival's vote: f + 1 leaders in a row include an honest one.
+
+**What this costs on a quiet chain.** With a heartbeat block every 5 minutes, a late vote can arrive up to f + 1 heartbeats after its block and still count. So up to f + 1 heartbeat intervals of absence are counted as present: 10 minutes at 6 validators, 30 minutes at 16. The node signs an attendance vote only for a block it voted for. An operator who changes the code can sign for blocks it never saw, within the same bound.
 
 **What every voter checks.** A voter refuses a block unless every late vote it carries:
 
-- is for a block in the window;
+- is for a block it may carry under the rule above;
 - names that block's id;
 - comes from a validator in the committee at that block, signed with its key at that block (a later key rotation or removal changes nothing);
 - is not already carried by a block in between;
 - appears once, in height and validator order.
 
-A block carries at most (validators outside a quorum) times 64 late votes. A late vote may repeat a vote that is already in one node's copy of the block's certificate; it is still valid, and counts once.
+A block carries at most (validators outside a quorum) times 64 late votes: the f + 1 blocks and the time window never reach past 64 blocks. A late vote may repeat a vote that is already in one node's copy of the block's certificate; it is still valid, and counts once.
 
 **The score.** `metric_version = "accepted-votes-observer-brackets-v2"`, with `credit_sources` `precommit_certificate`, `prepare_certificate`, `block_certificate` and `late_vote_on_chain`. A vote counts when it is in one of the block's certificates or a later block carries it as a late vote. No vote record is read. The 95% rule uses this present share (founder decision D2).
 
 **The on-time share.** Each day also states `on_time_blocks`: blocks whose own certificate holds the validator's vote. It is published beside `signed_blocks` and has no threshold of its own. It is on every day under v2 and on none under v1.
 
-**When a day is whole.** A block counts only once no later block can carry a late vote for it: a later block is more than the window after it, or 64 blocks later. A day is incomplete until every one of its blocks is settled.
+**When a day is whole.** A block counts only once no later block can carry a late vote for it: both its f + 1 blocks exist and the tip's time is the window or more after it, or 64 blocks have passed. A day is incomplete until every one of its blocks is settled. The observer reads the window from the chain (`late_vote_window_ms` in `status`).
 
 **What differs between sources.** Late votes and their carrying blocks are the same on every node. Which votes a node's copy of a certificate holds can differ when a block was committed at a different view on different nodes. A validator in one copy and in no late vote can then be present for one observer and absent for another. The two-of-three rule absorbs such a block.
 
-**Attendance read.** `postfiat-node block-attendance --from-height H [--to-height H]` and the `block_attendance` RPC give, per height and validator: in the certificate, late on chain (with the carrying height), pending (the window is still open) or absent, and per validator the present share and the on-time share over heights whose window has closed.
+**Attendance read.** `postfiat-node block-attendance --from-height H [--to-height H]` and the `block_attendance` RPC give, per height and validator: in the certificate, late on chain (with the carrying height), pending (a later block may still carry a late vote for it: until both the f + 1 blocks and the time window have passed) or absent, and per validator the present share and the on-time share over heights whose window has closed.
 
 ## 3. What an observer signs
 

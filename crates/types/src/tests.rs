@@ -238,6 +238,7 @@ fn status_report_to_json_uses_strict_json_escaping() {
             block_tip_hash: "tip".to_string(),
             block_tip_time_ms: None,
             clock_warning: None,
+            late_vote_window_ms: None,
             mempool_pending: 0,
             storage: None,
             fastpay_committee: None,

@@ -176,25 +176,70 @@ pub(crate) fn committee_at(
     Ok(Committee { validators, keys })
 }
 
-/// Committees by height, read once per check.
+/// Committees by height, read once per check. A live node derives them
+/// from governance and its registry; `verify-blocks` records the committee it
+/// replayed each block with (`replayed`).
 pub(crate) struct Committees<'a> {
-    governance: &'a GovernanceState,
-    registry: &'a ValidatorRegistry,
+    source: Option<(&'a GovernanceState, &'a ValidatorRegistry)>,
     cache: BTreeMap<u64, Committee>,
 }
 
 impl<'a> Committees<'a> {
     pub(crate) fn new(governance: &'a GovernanceState, registry: &'a ValidatorRegistry) -> Self {
         Self {
-            governance,
-            registry,
+            source: Some((governance, registry)),
             cache: BTreeMap::new(),
         }
     }
 
+    /// Committees recorded during a replay, one per replayed block.
+    pub(crate) fn replayed() -> Self {
+        Self {
+            source: None,
+            cache: BTreeMap::new(),
+        }
+    }
+
+    /// Records the committee a replay verified the block at `height` with;
+    /// keeps only those a later block can still name.
+    pub(crate) fn record(
+        &mut self,
+        height: u64,
+        validators: &[String],
+        registry: &ValidatorRegistry,
+    ) {
+        let keys = validators
+            .iter()
+            .filter_map(|validator| {
+                registry
+                    .validators
+                    .iter()
+                    .find(|record| &record.node_id == validator)
+                    .map(|record| {
+                        (
+                            validator.clone(),
+                            (record.algorithm_id.clone(), record.public_key_hex.clone()),
+                        )
+                    })
+            })
+            .collect();
+        self.cache.insert(
+            height,
+            Committee {
+                validators: validators.to_vec(),
+                keys,
+            },
+        );
+        let oldest = height.saturating_sub(LATE_VOTE_MAX_SPAN_BLOCKS);
+        self.cache.retain(|kept, _| *kept >= oldest);
+    }
+
     fn at(&mut self, height: u64) -> io::Result<&Committee> {
         if !self.cache.contains_key(&height) {
-            let committee = committee_at(self.governance, self.registry, height)?;
+            let (governance, registry) = self
+                .source
+                .ok_or_else(|| invalid(format!("no replayed committee for block {height}")))?;
+            let committee = committee_at(governance, registry, height)?;
             self.cache.insert(height, committee);
         }
         Ok(&self.cache[&height])
@@ -372,18 +417,22 @@ pub(crate) fn validate_block_clock_rules(
                 "late vote from `{validator}` for block {voted_height} is outside the {LATE_VOTE_MAX_SPAN_BLOCKS}-block span of block {height}"
             )));
         }
-        if height != voted_height + 1 {
-            let voted_time =
-                recent_block(recent, voted_height).and_then(|block| block.header.block_time_ms);
-            let inside = voted_time.is_some_and(|voted_time| {
-                block_time_ms.saturating_sub(voted_time) <= domain.window_ms
-            });
-            if !inside {
-                return Err(invalid(format!(
-                    "late vote from `{validator}` for block {voted_height} arrives in block {height}, after the {} ms window",
-                    domain.window_ms
-                )));
-            }
+        let voted_time =
+            recent_block(recent, voted_height).and_then(|block| block.header.block_time_ms);
+        let voted_members = committees.at(voted_height)?.validators.len();
+        if !postfiat_types::late_vote_admissible(
+            voted_height,
+            voted_time,
+            voted_members,
+            height,
+            block_time_ms,
+            domain.window_ms,
+        ) {
+            return Err(invalid(format!(
+                "late vote from `{validator}` for block {voted_height} arrives in block {height}, after both the {} blocks and the {} ms window",
+                postfiat_types::late_vote_carrier_blocks(voted_members),
+                domain.window_ms
+            )));
         }
         if let Some(carrier) = carried.get(&(voted_height, validator)) {
             return Err(invalid(format!(
@@ -925,6 +974,15 @@ pub fn admit_late_votes_to_pool(
     let store = NodeStore::new(data_dir);
     let genesis = store.read_genesis()?;
     let tip = store.read_chain_tip()?.height;
+    let dir = data_dir.join(LATE_VOTE_POOL_DIR);
+    let slot = |vote: &LateBlockVote| {
+        dir.join(format!(
+            "h{:020}-{}.json",
+            vote.block_height, vote.validator
+        ))
+    };
+    // Cheap checks first: height in range, a plain validator id, the slot
+    // still free. Only then read the voted blocks and verify signatures.
     let wanted = late_votes
         .iter()
         .filter(|vote| {
@@ -932,37 +990,33 @@ pub fn admit_late_votes_to_pool(
                 && vote.block_height <= tip
                 && vote.block_height.saturating_add(LATE_VOTE_MAX_SPAN_BLOCKS) >= tip
                 && block_clock_active_at(&genesis, vote.block_height)
+                && is_plain_validator_id(&vote.validator)
+                && !slot(vote).exists()
         })
         .collect::<Vec<_>>();
     if wanted.is_empty() {
         return Ok(0);
     }
-    let first = wanted
+    let mut voted_blocks = Vec::new();
+    for height in wanted
         .iter()
         .map(|vote| vote.block_height)
-        .min()
-        .unwrap_or(tip);
-    let recent = store.read_blocks_window(
-        Some(first),
-        usize::try_from(tip - first + 1).map_err(invalid_data)?,
-    )?;
+        .collect::<BTreeSet<_>>()
+    {
+        voted_blocks.extend(store.read_blocks_window(Some(height), 1)?);
+    }
     let governance = store.read_governance()?;
     let registry = current_registry(&store)?;
     let mut committees = Committees::new(&governance, &registry);
     let domain = ChainDomain::of(&genesis);
-    let dir = data_dir.join(LATE_VOTE_POOL_DIR);
     std::fs::create_dir_all(&dir)?;
     prune_height_files(&dir, tip.saturating_sub(POOL_KEEP_BLOCKS));
     let mut admitted = 0;
     for vote in wanted {
-        if check_attendance_vote(&domain, &mut committees, &recent, vote).is_err() {
+        if check_attendance_vote(&domain, &mut committees, &voted_blocks, vote).is_err() {
             continue;
         }
-        // The name is the signer's id as the committee has it, never free text.
-        let path = dir.join(format!(
-            "h{:020}-{}.json",
-            vote.block_height, vote.validator
-        ));
+        let path = slot(vote);
         if path.exists() {
             continue;
         }
@@ -970,6 +1024,15 @@ pub fn admit_late_votes_to_pool(
         admitted += 1;
     }
     Ok(admitted)
+}
+
+/// A validator id that is safe as part of a file name.
+fn is_plain_validator_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
 /// Every vote in the pool; unreadable entries are skipped.
@@ -1086,12 +1149,14 @@ pub struct BlockAttendanceReport {
 
 pub const BLOCK_ATTENDANCE_SCHEMA: &str = "postfiat.block_attendance.v2";
 
-/// Whether a later block may still carry a late vote for `block`, given the
-/// tip: the window is open until both the next block exists and either the
-/// tip's time is past the window or the span is used up.
+/// Whether no later block can carry a late vote for `block` any more, given
+/// the tip: the span is used up, or both the f + 1 blocks after it exist and
+/// the tip's time is the window or more after it (a later block has a later
+/// time). Before the block clock no block carries late votes at all.
 pub fn late_vote_window_closed(
     block_height: u64,
     block_time_ms: Option<u64>,
+    validator_count: usize,
     tip_height: u64,
     tip_time_ms: Option<u64>,
     window_ms: u64,
@@ -1102,9 +1167,10 @@ pub fn late_vote_window_closed(
     if tip_height >= block_height.saturating_add(LATE_VOTE_MAX_SPAN_BLOCKS) {
         return true;
     }
+    let blocks_passed =
+        tip_height - block_height >= postfiat_types::late_vote_carrier_blocks(validator_count);
     match (block_time_ms, tip_time_ms) {
-        (Some(time), Some(tip_time)) => tip_time.saturating_sub(time) > window_ms,
-        // Before the block clock only the next block could carry one.
+        (Some(time), Some(tip_time)) => blocks_passed && tip_time.saturating_sub(time) >= window_ms,
         _ => true,
     }
 }
@@ -1173,6 +1239,7 @@ pub fn block_attendance(
         let window_closed = late_vote_window_closed(
             height,
             block.header.block_time_ms,
+            block.header.certificate.validators.len(),
             tip_height,
             tip_time_ms,
             window_ms,

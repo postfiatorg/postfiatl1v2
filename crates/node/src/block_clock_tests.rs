@@ -243,25 +243,82 @@ fn the_block_clock_needs_consensus_v2_and_follows_its_activation_height() {
 }
 
 #[test]
-fn a_late_vote_counts_in_the_next_block_or_within_the_time_window() {
-    let mut chain = Chain::new();
-    chain.push(100_000, Vec::new());
-    // Blocks 2.. are 20 s apart: block 3 is 40 s after block 1.
-    chain.push(120_000, Vec::new());
-    // The very next block: always counts.
-    chain.check_at(120_000 + 1, &[]).expect("an empty block");
-    let mut next = Chain::new();
-    next.push(100_000, Vec::new());
-    next.check_at(100_000 + 10 * WINDOW, &[next.slow(1)])
-        .expect("the next block counts whatever its time");
-    // Block 3 at 130 000 ms: block 1 + 30 000 ms, exactly the window.
-    chain
-        .check_at(130_000, &[chain.slow(1)])
-        .expect("inside the window");
+fn a_late_vote_counts_in_the_f_plus_one_next_blocks_or_within_the_time_window() {
+    // Four validators: f = 1, so the two blocks after a block may always
+    // carry its late votes; later blocks only inside the 30 s window.
+    assert_eq!(postfiat_types::late_vote_carrier_blocks(4), 2);
+    let mut slow_chain = Chain::new();
+    slow_chain.push(100_000, Vec::new());
+    slow_chain.push(400_000, Vec::new());
+    // Block 3, ten minutes after block 1: the second block after it.
+    slow_chain
+        .check_at(700_000, &[slow_chain.slow(1)])
+        .expect("within the f + 1 blocks, whatever the time");
+    slow_chain.push(700_000, Vec::new());
     refused(
-        chain.check_at(130_001, &[chain.slow(1)]),
-        "after the 30000 ms window",
+        slow_chain.check_at(900_000, &[slow_chain.slow(1)]),
+        "after both the 2 blocks and the 30000 ms window",
     );
+    let mut fast = Chain::new();
+    fast.push(100_000, Vec::new());
+    fast.push(101_000, Vec::new());
+    fast.push(102_000, Vec::new());
+    fast.check_at(130_000, &[fast.slow(1)])
+        .expect("the third block after, exactly at the window");
+    refused(
+        fast.check_at(130_001, &[fast.slow(1)]),
+        "after both the 2 blocks and the 30000 ms window",
+    );
+}
+
+#[test]
+fn the_f_plus_one_rule_grows_with_the_committee() {
+    assert_eq!(postfiat_types::late_vote_carrier_blocks(1), 1);
+    assert_eq!(postfiat_types::late_vote_carrier_blocks(6), 2);
+    assert_eq!(postfiat_types::late_vote_carrier_blocks(16), 6);
+    assert_eq!(postfiat_types::late_vote_carrier_blocks(25), 9);
+    assert_eq!(
+        postfiat_types::late_vote_carrier_blocks(1_000),
+        LATE_VOTE_MAX_SPAN_BLOCKS
+    );
+}
+
+#[test]
+fn no_late_vote_is_carried_more_than_64_blocks_after_its_block() {
+    // Finding 7 of the re-check: one block every millisecond, so the time
+    // window admits every height; only the span refuses the oldest.
+    let mut chain = Chain::new();
+    for height in 1..=LATE_VOTE_MAX_SPAN_BLOCKS + 1 {
+        chain.push(100_000 + height, Vec::new());
+    }
+    let carrier = chain.blocks.len() as u64 + 1;
+    assert_eq!(carrier, LATE_VOTE_MAX_SPAN_BLOCKS + 2);
+    let time = chain.next_time();
+    // Block 2 is exactly 64 blocks back: admitted.
+    chain
+        .check_at(time, &[chain.slow(2)])
+        .expect("64 blocks back");
+    // Block 1 is 65 blocks back, 65 ms earlier: refused by the span alone.
+    refused(
+        chain.check_at(time, &[chain.slow(1)]),
+        "outside the 64-block span of block 66",
+    );
+    assert!(!postfiat_types::late_vote_admissible(
+        1,
+        Some(100_001),
+        4,
+        66,
+        time,
+        WINDOW
+    ));
+    assert!(postfiat_types::late_vote_admissible(
+        2,
+        Some(100_002),
+        4,
+        66,
+        time,
+        WINDOW
+    ));
 }
 
 #[test]
@@ -531,39 +588,22 @@ fn the_vote_root_binds_the_time_and_every_late_vote() {
 }
 
 #[test]
-fn the_attendance_window_reports_pending_until_it_closes() {
-    // Finding 9.
-    assert!(!late_vote_window_closed(
-        10,
-        Some(100_000),
-        10,
-        Some(100_000),
-        WINDOW
-    ));
-    assert!(!late_vote_window_closed(
-        10,
-        Some(100_000),
-        11,
-        Some(130_000),
-        WINDOW
-    ));
-    assert!(late_vote_window_closed(
-        10,
-        Some(100_000),
-        11,
-        Some(130_001),
-        WINDOW
-    ));
-    assert!(late_vote_window_closed(
-        10,
-        Some(100_000),
-        10 + LATE_VOTE_MAX_SPAN_BLOCKS,
-        Some(100_100),
-        WINDOW
-    ));
+fn the_attendance_window_reports_pending_until_both_rules_have_passed() {
+    // Finding 9 and the f + 1 rule: four validators, f + 1 = 2.
+    let closed = |tip: u64, tip_time: u64| {
+        late_vote_window_closed(10, Some(100_000), 4, tip, Some(tip_time), WINDOW)
+    };
+    assert!(!closed(10, 100_000), "the tip itself");
+    assert!(!closed(11, 400_000), "time passed, one block of two");
+    assert!(!closed(12, 129_999), "two blocks passed, time not");
+    assert!(closed(12, 130_000), "both passed");
     assert!(
-        late_vote_window_closed(10, None, 11, None, WINDOW),
-        "before the clock only the next block"
+        closed(10 + LATE_VOTE_MAX_SPAN_BLOCKS, 100_100),
+        "the span used up"
+    );
+    assert!(
+        late_vote_window_closed(10, None, 4, 11, None, WINDOW),
+        "before the clock nothing carries a late vote"
     );
 }
 
@@ -620,4 +660,191 @@ fn when_a_late_vote_misses_the_window() {
     assert!(carried(500, 29_000) && !carried(500, 31_000));
     // At 0.1 s a block the 64-block span, not the 30 s window, ends it: 6.4 s.
     assert!(carried(100, 6_000) && !carried(100, 10_000));
+}
+
+fn ids(indexes: &[usize]) -> Vec<String> {
+    indexes
+        .iter()
+        .map(|index| format!("validator-{index}"))
+        .collect()
+}
+
+/// A registry update record with only the fields `committee_at` reads.
+fn registry_update(
+    subject: &str,
+    activation_height: u64,
+    previous: &[usize],
+    next: &[usize],
+    old_seed: Option<u8>,
+    new_seed: Option<u8>,
+) -> ValidatorRegistryUpdateRecord {
+    let mut update = rotation(subject, activation_height, old_seed, new_seed);
+    update.update_id = format!("{subject}-{activation_height}-{old_seed:?}-{new_seed:?}");
+    update.previous_validators = ids(previous);
+    update.new_validators = ids(next);
+    update
+}
+
+fn key_of(committee: &Committee, validator: &str) -> Option<String> {
+    committee.key(validator).map(|(_, key)| key.clone())
+}
+
+#[test]
+fn committee_at_covers_admission_reactivation_and_two_updates_at_one_height() {
+    // Admission: validator-4 joins at height 10 (in force from block 11).
+    let mut governance = GovernanceState::new(5);
+    let mut registry = ValidatorRegistry {
+        validators: (0..5)
+            .map(|index| record(&format!("validator-{index}"), seed_of(index)))
+            .collect(),
+    };
+    governance.validator_registry_updates.push(registry_update(
+        "validator-4",
+        10,
+        &[0, 1, 2, 3],
+        &[0, 1, 2, 3, 4],
+        None,
+        Some(seed_of(4)),
+    ));
+    let at_10 = committee_at(&governance, &registry, 10).expect("committee");
+    assert_eq!(
+        at_10.validators,
+        ids(&[0, 1, 2, 3]),
+        "not yet a member at block 10"
+    );
+    assert_eq!(key_of(&at_10, "validator-4"), None);
+    let at_11 = committee_at(&governance, &registry, 11).expect("committee");
+    assert_eq!(at_11.validators, ids(&[0, 1, 2, 3, 4]));
+    assert_eq!(
+        key_of(&at_11, "validator-4"),
+        Some(record("validator-4", seed_of(4)).public_key_hex)
+    );
+
+    // Reactivation: validator-3 leaves at 20 and comes back with a new key at 30.
+    governance.validator_registry_updates.push(registry_update(
+        "validator-3",
+        20,
+        &[0, 1, 2, 3, 4],
+        &[0, 1, 2, 4],
+        Some(seed_of(3)),
+        None,
+    ));
+    governance.validator_registry_updates.push(registry_update(
+        "validator-3",
+        30,
+        &[0, 1, 2, 4],
+        &[0, 1, 2, 3, 4],
+        None,
+        Some(90),
+    ));
+    registry.validators[3] = record("validator-3", 90);
+    let before = committee_at(&governance, &registry, 15).expect("committee");
+    assert_eq!(
+        key_of(&before, "validator-3"),
+        Some(record("validator-3", seed_of(3)).public_key_hex)
+    );
+    let away = committee_at(&governance, &registry, 25).expect("committee");
+    assert_eq!(away.validators, ids(&[0, 1, 2, 4]));
+    assert_eq!(key_of(&away, "validator-3"), None);
+    let back = committee_at(&governance, &registry, 31).expect("committee");
+    assert_eq!(
+        key_of(&back, "validator-3"),
+        Some(record("validator-3", 90).public_key_hex)
+    );
+
+    // Two updates at one height: validator-1 rotates twice at 40, and
+    // validator-2 once. Block 40 still sees both original keys.
+    governance.validator_registry_updates.push(registry_update(
+        "validator-1",
+        40,
+        &[0, 1, 2, 3, 4],
+        &[0, 1, 2, 3, 4],
+        Some(seed_of(1)),
+        Some(91),
+    ));
+    governance.validator_registry_updates.push(registry_update(
+        "validator-2",
+        40,
+        &[0, 1, 2, 3, 4],
+        &[0, 1, 2, 3, 4],
+        Some(seed_of(2)),
+        Some(92),
+    ));
+    governance.validator_registry_updates.push(registry_update(
+        "validator-1",
+        40,
+        &[0, 1, 2, 3, 4],
+        &[0, 1, 2, 3, 4],
+        Some(91),
+        Some(93),
+    ));
+    registry.validators[1] = record("validator-1", 93);
+    registry.validators[2] = record("validator-2", 92);
+    let at_40 = committee_at(&governance, &registry, 40).expect("committee");
+    assert_eq!(
+        key_of(&at_40, "validator-1"),
+        Some(record("validator-1", seed_of(1)).public_key_hex)
+    );
+    assert_eq!(
+        key_of(&at_40, "validator-2"),
+        Some(record("validator-2", seed_of(2)).public_key_hex)
+    );
+    let at_41 = committee_at(&governance, &registry, 41).expect("committee");
+    assert_eq!(
+        key_of(&at_41, "validator-1"),
+        Some(record("validator-1", 93).public_key_hex)
+    );
+    assert_eq!(
+        key_of(&at_41, "validator-2"),
+        Some(record("validator-2", 92).public_key_hex)
+    );
+}
+
+#[test]
+fn a_replayed_committee_is_the_one_each_block_was_verified_with() {
+    // Finding 9 of the re-check: verify-blocks records the committee it
+    // replayed each block with; it never mixes in a later registry.
+    let chain = three_blocks();
+    let mut committees = Committees::replayed();
+    for block in &chain.blocks {
+        committees.record(
+            block.header.height,
+            &block.header.certificate.validators,
+            &chain.registry,
+        );
+    }
+    // The carrying block (height 4) was replayed with the same committee.
+    committees.record(
+        4,
+        &chain.blocks[0].header.certificate.validators,
+        &chain.registry,
+    );
+    let vote = chain.slow(3);
+    validate_block_clock_rules(
+        &chain.genesis,
+        &mut committees,
+        4,
+        &chain.blocks,
+        Some(chain.next_time()),
+        std::slice::from_ref(&vote),
+        None,
+    )
+    .expect("the replayed committee verifies the vote");
+    let mut empty = Committees::replayed();
+    let error = validate_block_clock_rules(
+        &chain.genesis,
+        &mut empty,
+        4,
+        &chain.blocks,
+        Some(chain.next_time()),
+        &[vote],
+        None,
+    )
+    .expect_err("no committee recorded");
+    assert!(
+        error
+            .to_string()
+            .contains("no replayed committee for block"),
+        "{error}"
+    );
 }

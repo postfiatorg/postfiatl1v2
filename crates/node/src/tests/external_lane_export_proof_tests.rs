@@ -516,9 +516,29 @@ fn external_lane_export_proof_on_a_block_clock_chain() {
     );
     let values = verify_external_lane_export_witness_v1(witness).expect("statement");
     assert_eq!(values, input.expected_public_values);
+    assert!(header.late_votes.is_empty(), "the witness carries no late votes");
+    // A witness that carries late votes is refused: the guest never hashes them.
+    let mut with_votes = witness.clone();
+    with_votes.block.header.late_votes.push(postfiat_types::LateBlockVote {
+        block_height: header.height - 1,
+        block_id: "a".repeat(96),
+        validator: "validator-0".to_string(),
+        algorithm_id: "ML-DSA-65".to_string(),
+        signature_hex: "00".repeat(3_309),
+    });
+    assert!(refused(&with_votes, "late votes").contains("strip them"));
+    // A changed time root no longer hashes to the finalized block id.
     let mut moved = witness.clone();
-    moved.block.header.block_time_ms = header.block_time_ms.map(|time| time + 1);
-    let error = refused(&moved, "time");
-    assert!(error.contains("time and late votes"), "{error}");
+    moved
+        .block
+        .header
+        .consensus_v2_commit
+        .as_mut()
+        .expect("commit")
+        .proposal
+        .block
+        .time_and_late_votes_root = Some("b".repeat(96));
+    let error = refused(&moved, "time root");
+    assert!(!error.is_empty(), "{error}");
     let _ = fs::remove_dir_all(&chain.data_dir);
 }

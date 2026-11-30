@@ -2308,6 +2308,7 @@ mod transport_cli_tests {
             block_tip_hash: "33".repeat(48),
             block_tip_time_ms: None,
             clock_warning: None,
+            late_vote_window_ms: None,
             mempool_pending: 0,
             storage: None,
             fastpay_committee: None,

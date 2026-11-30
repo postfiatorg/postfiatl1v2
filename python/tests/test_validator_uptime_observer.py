@@ -572,6 +572,12 @@ class ClockChain(Chain):
         self.pending_late: list[dict] = []
         super().__init__()
 
+    def handle(self, method: str, params: dict, records: bool) -> object:
+        reply = super().handle(method, params, records)
+        if method == "status":
+            reply = {**reply, "late_vote_window_ms": 30_000}
+        return reply
+
     def add_block(self, in_certificate: set[str], late: set[str], at: dt.datetime | None = None) -> None:
         super().add_block(in_certificate, set())
         block = self.blocks[-1]
@@ -676,3 +682,26 @@ class MetricV2Observer(unittest.TestCase):
             self.assertEqual(envelope["window_spec"]["metric_version"], "accepted-votes-observer-brackets-v2")
             days = envelope["attestation"]["validator_claims"][0]["days"]
             self.assertTrue(all("on_time_blocks" in day for day in days), days)
+
+    def test_on_a_heartbeat_chain_a_late_vote_may_come_f_plus_one_blocks_later(self) -> None:
+        # Four validators, f + 1 = 2: on a chain with a block every 5 minutes
+        # the vote for block A may come in either of the next two blocks, so A
+        # stays unsettled until the second one exists.
+        chain = ClockChain()
+        source = InProcessSource(chain, False)
+        state = observer.poll(None, [source], "l1-testnet", dt.datetime(2026, 11, 2, 23, 50, tzinfo=UTC))
+        now = dt.datetime(2026, 11, 3, 0, 5, tzinfo=UTC)
+        state = observer.poll(state, [source], "l1-testnet", now)
+        chain.add_block(set(VALIDATORS) - {"validator-1"}, set(), at=now)
+        a = str(len(chain.blocks))
+        chain.add_block(set(VALIDATORS), set(), at=now + dt.timedelta(minutes=5))
+        state = observer.poll(state, [source], "l1-testnet", now + dt.timedelta(minutes=6))
+        self.assertFalse(state["days"]["2026-11-03"]["blocks"][a]["settled"], "one heartbeat later")
+        # The second block after A carries validator-1's late vote for A.
+        chain.add_block(set(VALIDATORS), set(), at=now + dt.timedelta(minutes=10))
+        chain.blocks[-1]["late_votes"] = [{"block_height": int(a), "block_id": chain.blocks[int(a) - 1]["block_hash"],
+                                           "validator": "validator-1", "algorithm_id": "ML-DSA-65", "signature_hex": "ab"}]
+        state = observer.poll(state, [source], "l1-testnet", now + dt.timedelta(minutes=11))
+        block = state["days"]["2026-11-03"]["blocks"][a]
+        self.assertIn("validator-1", block["credited"])
+        self.assertTrue(block["settled"], "two heartbeats later and past the window")

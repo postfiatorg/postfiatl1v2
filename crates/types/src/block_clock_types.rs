@@ -15,9 +15,12 @@
 //   attendance evidence only: it never changes which block is final or what
 //   it did.
 //
-// A late vote for block B counts when the block that carries it is the very
-// next block, or its time is at most `Genesis::late_vote_window_ms` after B's
-// time (founder decision D1, 30 s for a new chain).
+// A late vote for block B counts when the block that carries it is one of the
+// f + 1 blocks after B (f = (n - 1) / 3 for the n validators at B), or its time
+// is at most `Genesis::late_vote_window_ms` after B's time (founder decisions
+// D1 and of 1 December: 30 s for a new chain). Either admits it; never more
+// than `LATE_VOTE_MAX_SPAN_BLOCKS` blocks after B. f + 1 consecutive leaders
+// include an honest one, so one Byzantine proposer cannot hide a rival's vote.
 //
 // Milliseconds, not seconds: blocks are made in well under a second (0.44 s
 // median at six validators on one machine). With whole seconds, "strictly
@@ -82,6 +85,34 @@ pub fn block_clock_active_at(genesis: &Genesis, height: u64) -> bool {
         .is_some_and(|activation| height >= activation)
 }
 
+/// How many blocks after a block may carry its late votes regardless of time:
+/// f + 1, with f = (n - 1) / 3 the fault tolerance of the n validators at the
+/// voted block. Never more than the span.
+pub fn late_vote_carrier_blocks(validator_count: usize) -> u64 {
+    let f = validator_count.saturating_sub(1) / 3;
+    u64::try_from(f + 1)
+        .unwrap_or(u64::MAX)
+        .min(LATE_VOTE_MAX_SPAN_BLOCKS)
+}
+
+/// Whether a block at `carrier_height` with time `carrier_time_ms` may carry
+/// a late vote for the block at `voted_height` (time `voted_time_ms`, absent
+/// before the block clock) whose committee has `validator_count` members.
+pub fn late_vote_admissible(
+    voted_height: u64,
+    voted_time_ms: Option<u64>,
+    validator_count: usize,
+    carrier_height: u64,
+    carrier_time_ms: u64,
+    window_ms: u64,
+) -> bool {
+    if carrier_height <= voted_height || carrier_height - voted_height > LATE_VOTE_MAX_SPAN_BLOCKS {
+        return false;
+    }
+    carrier_height - voted_height <= late_vote_carrier_blocks(validator_count)
+        || voted_time_ms.is_some_and(|voted| carrier_time_ms.saturating_sub(voted) <= window_ms)
+}
+
 /// The chain's late-vote window in milliseconds.
 pub fn late_vote_window_ms(genesis: &Genesis) -> u64 {
     genesis
@@ -90,8 +121,10 @@ pub fn late_vote_window_ms(genesis: &Genesis) -> u64 {
 }
 
 /// The most late votes one block may carry: every validator outside a quorum,
-/// for every block the window can span. A proposer orders them by height and
-/// then by the voted block's validator order, so the cut is the same for all.
+/// for every block a late vote can come from (the f + 1 blocks and the time
+/// window together never reach past `LATE_VOTE_MAX_SPAN_BLOCKS`). A proposer
+/// orders them by height and then by the voted block's validator order, so
+/// the cut is the same for all.
 pub fn max_late_votes_per_block(validator_count: usize, quorum: usize) -> usize {
     validator_count.saturating_sub(quorum).max(1) * LATE_VOTE_MAX_SPAN_BLOCKS as usize
 }
