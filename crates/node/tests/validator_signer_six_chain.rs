@@ -91,6 +91,77 @@ fn environment(file: &Path, map: &[(String, String)]) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Stages the release packet for this chain under `<root>/<name>`.
+fn stage(
+    chain: &LocalChain,
+    name: &str,
+    key_file_validators: Vec<String>,
+) -> postfiat_node::DeploymentValidatorUnitsStageReport {
+    let inputs = chain.root.join(format!("{name}-inputs"));
+    fs::create_dir_all(&inputs).expect("inputs");
+    fs::copy(node_bin(), inputs.join("postfiat-node")).expect("binary input");
+    for file in ["swap.metadata.json", "private-egress.metadata.json"] {
+        fs::write(inputs.join(file), b"{}").expect("metadata input");
+    }
+    let report = stage_deployment_validator_units(DeploymentValidatorUnitsStageOptions {
+        release_id: RELEASE.to_string(),
+        topology_file: chain.topology.clone(),
+        binary_file: inputs.join("postfiat-node"),
+        swap_circuit_metadata_file: inputs.join("swap.metadata.json"),
+        private_egress_circuit_metadata_file: inputs.join("private-egress.metadata.json"),
+        output_dir: chain.root.join(name),
+        signer_shape: DeploymentSignerShape::default(),
+        key_file_validators,
+    })
+    .expect("stage the units");
+    fs::remove_file(inputs.join("postfiat-node")).expect("drop the binary copy");
+    report
+}
+
+/// The packet's host paths for validator `index` mapped onto the chain's
+/// root, with one OS user standing for both: the socket group is this
+/// user's group and the allowed peer uid is this uid. Returns the map, the
+/// signer's directory (`0700`) and its socket.
+fn path_map(chain: &LocalChain, index: usize) -> (Vec<(String, String)>, PathBuf, PathBuf) {
+    // SAFETY: geteuid and getegid have no preconditions and cannot fail.
+    let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    let id = &chain.validators[index];
+    let signer_dir = chain.root.join("signer").join(id);
+    fs::create_dir_all(&signer_dir).expect("signer dir");
+    for directory in [&chain.root.join("signer"), &signer_dir] {
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).expect("mode");
+    }
+    let log_dir = chain.root.join("log").join(id);
+    fs::create_dir_all(&log_dir).expect("log dir");
+    let socket = signer_dir.join(format!("{id}.sock"));
+    let map = vec![
+        (
+            format!("/opt/postfiat/releases/{RELEASE}/postfiat-node"),
+            node_bin(),
+        ),
+        (
+            format!("/etc/postfiat/releases/{RELEASE}/topology.json"),
+            path(&chain.topology),
+        ),
+        (format!("/var/lib/postfiat-signer/{id}"), path(&signer_dir)),
+        (format!("/run/postfiat-signer/{id}.sock"), path(&socket)),
+        (
+            format!("/var/lib/postfiat/{id}"),
+            path(&chain.data_dir(index)),
+        ),
+        (format!("/var/log/postfiat/{id}"), path(&log_dir)),
+        (
+            "--socket-group postfiat-signer-clients".to_string(),
+            format!("--socket-group {egid}"),
+        ),
+        (
+            "${POSTFIAT_SIGNER_ALLOW_PEER_UID}".to_string(),
+            euid.to_string(),
+        ),
+    ];
+    (map, signer_dir, socket)
+}
+
 struct Validator {
     signer_args: Vec<String>,
     transport_args: Vec<String>,
@@ -228,28 +299,7 @@ fn six_validators_finalize_through_their_own_signer_processes() {
     let mut chain = LocalChain::create(&root, CHAIN_ID, VALIDATORS as u32);
 
     // The release packet in the default shape, from this chain's topology.
-    let inputs = root.join("inputs");
-    fs::create_dir_all(&inputs).expect("inputs");
-    fs::copy(node_bin(), inputs.join("postfiat-node")).expect("binary input");
-    for name in ["swap.metadata.json", "private-egress.metadata.json"] {
-        fs::write(inputs.join(name), b"{}").expect("metadata input");
-    }
-    let report = stage_deployment_validator_units(DeploymentValidatorUnitsStageOptions {
-        release_id: RELEASE.to_string(),
-        topology_file: chain.topology.clone(),
-        binary_file: inputs.join("postfiat-node"),
-        swap_circuit_metadata_file: inputs.join("swap.metadata.json"),
-        private_egress_circuit_metadata_file: inputs.join("private-egress.metadata.json"),
-        output_dir: root.join("packet"),
-        signer_shape: DeploymentSignerShape::default(),
-        key_file_validators: Vec::new(),
-    })
-    .expect("stage the default units");
-    fs::remove_file(inputs.join("postfiat-node")).expect("drop the binary copy");
-
-    // SAFETY: geteuid and getegid have no preconditions and cannot fail.
-    let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
-    let release_dir = format!("/etc/postfiat/releases/{RELEASE}");
+    let report = stage(&chain, "packet", Vec::new());
     let mut validators = Vec::new();
     for (index, row) in report.validators.iter().enumerate() {
         let id = &chain.validators[index];
@@ -272,41 +322,9 @@ fn six_validators_finalize_through_their_own_signer_processes() {
             assert!(unit.contains(&format!("Requires=postfiat-{id}-signer.service")));
         }
         // The key leaves the chain's key directory for the signer's own.
-        let signer_dir = root.join("signer").join(id);
-        fs::create_dir_all(&signer_dir).expect("signer dir");
-        for directory in [&root.join("signer"), &signer_dir] {
-            fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).expect("mode");
-        }
+        let (map, signer_dir, socket) = path_map(&chain, index);
         let key_file = signer_dir.join("validator_keys.json");
         fs::rename(chain.key_file(index), &key_file).expect("move key");
-        let log_dir = root.join("log").join(id);
-        fs::create_dir_all(&log_dir).expect("log dir");
-        let socket = signer_dir.join(format!("{id}.sock"));
-        let map = vec![
-            (
-                format!("/opt/postfiat/releases/{RELEASE}/postfiat-node"),
-                node_bin(),
-            ),
-            (
-                format!("{release_dir}/topology.json"),
-                path(&chain.topology),
-            ),
-            (format!("/var/lib/postfiat-signer/{id}"), path(&signer_dir)),
-            (format!("/run/postfiat-signer/{id}.sock"), path(&socket)),
-            (
-                format!("/var/lib/postfiat/{id}"),
-                path(&chain.data_dir(index)),
-            ),
-            (format!("/var/log/postfiat/{id}"), path(&log_dir)),
-            (
-                "--socket-group postfiat-signer-clients".to_string(),
-                format!("--socket-group {egid}"),
-            ),
-            (
-                "${POSTFIAT_SIGNER_ALLOW_PEER_UID}".to_string(),
-                euid.to_string(),
-            ),
-        ];
         let signer_args = exec_start(&signer_unit, &map);
         assert_eq!(signer_args[1], "validator-signer-serve");
         assert!(signer_args.contains(&chain.genesis_hash), "{signer_args:?}");
@@ -564,4 +582,182 @@ fn six_validators_finalize_through_their_own_signer_processes() {
             vote.phase, vote.round.height, vote.round.view
         );
     }
+}
+
+/// The runbook's floor commands (`docs/runbooks/validator-signer-move.md`,
+/// step 4), run as written with `B` and `D` set.
+const RUNBOOK_FLOOR: &str = r#"FIN=$("$B" status --data-dir "$D" | python3 -c 'import json,sys;print(json.load(sys.stdin)["block_height"])')
+LOCK=$(ls "$D/block_proposal_vote_locks" | sed -n 's/^\([0-9][0-9]*\)\..*/\1/p' | sort -n | tail -1)
+SAFE=$(ls "$D/consensus-v2-safety" 2>/dev/null | sed -n 's/.*height-\([0-9][0-9]*\)\.json$/\1/p' | sort -n | tail -1)
+N=$(( $(printf '%s\n' "$FIN" "${LOCK:-0}" "${SAFE:-0}" | sort -n | tail -1) + 1 ))
+echo "finalized=$FIN lock=$LOCK safety=$SAFE floor=$N""#;
+
+/// Starts validator `index` from a packet row: its signer first when the row
+/// has one (`initialize` adds `--initialize-state` and `--min-height`, as the
+/// runbook's one-time step does), then transport and rpc.
+fn start_from_units(
+    chain: &mut LocalChain,
+    row: &postfiat_node::DeploymentValidatorUnitsStageRow,
+    index: usize,
+    initialize_floor: Option<u64>,
+) {
+    let (map, _, socket) = path_map(chain, index);
+    let text = |file: &Path| fs::read_to_string(file).expect("unit");
+    if let Some(signer_file) = &row.signer_unit_file {
+        let mut args = exec_start(&text(signer_file), &map);
+        if let Some(floor) = initialize_floor {
+            args.extend(["--initialize-state".to_string(), "--min-height".to_string()]);
+            args.push(floor.to_string());
+        }
+        let _ = fs::remove_file(chain.rpc_ready_file(index));
+        chain.spawn(&format!("signer-{index}"), &args, &[]);
+        let probe = socket.clone();
+        chain.wait_for("signer", Duration::from_secs(60), || {
+            SocketSigner::connect(&probe, Duration::from_millis(200)).is_ok()
+        });
+    }
+    for file in [
+        chain.transport_ready_file(index),
+        chain.rpc_ready_file(index),
+    ] {
+        let _ = fs::remove_file(file);
+    }
+    let transport_args = exec_start(&text(&row.transport_unit_file), &map);
+    let transport_env = environment(&row.transport_environment_file, &map);
+    chain.spawn(
+        &format!("transport-{index}"),
+        &transport_args,
+        &transport_env,
+    );
+    let rpc_args = exec_start(&text(&row.rpc_unit_file), &map);
+    let rpc_env = environment(&row.rpc_environment_file, &map);
+    chain.spawn(&format!("rpc-{index}"), &rpc_args, &rpc_env);
+    let ready = [
+        chain.transport_ready_file(index),
+        chain.rpc_ready_file(index),
+    ];
+    chain.wait_for("transport and rpc", Duration::from_secs(600), || {
+        ready.iter().all(|file| file.is_file())
+    });
+}
+
+/// Finalizes up to three blocks until `validator` has a vote in one;
+/// returns that block's height.
+fn finalize_until_voted(chain: &LocalChain, validator: &str, label: &str) -> u64 {
+    for round in 1..=3 {
+        let (finality, tip) = chain.finalize_transfer(&format!("{label}-{round}"), 1_000);
+        wait_tips_rpc(chain, &tip);
+        let signers = all_signers(&finality);
+        eprintln!("{label}: height={} signers={signers:?}", tip.0);
+        if signers.contains(validator) {
+            return tip.0;
+        }
+    }
+    panic!("{validator} did not vote in three blocks ({label})");
+}
+
+/// The runbook's move and rollback, rehearsed on a local chain of six
+/// validators that start the way the live six run today: key-file units
+/// (`--key-file-validators` with all six), the key in each data directory.
+/// validator-5 then moves: its two services stop, the floor comes from the
+/// runbook's own commands, the key moves out, the signer's record is
+/// created with that floor, and the units of a packet that moves validator-5
+/// only start it again. The other five keep running throughout. Then it rolls
+/// back to the key-file units. The chain must make blocks with validator-5's
+/// vote after the move and after the rollback.
+#[test]
+#[ignore = "starts 19 processes; the signer needs a TMPDIR no other user can write; run with --ignored"]
+fn moving_one_validator_to_its_signer_and_back_keeps_the_chain_going() {
+    require_temp_dir_custody_safe();
+    let root = unique_root("signer-move");
+    let mut chain = LocalChain::create(&root, CHAIN_ID, VALIDATORS as u32);
+    let all = chain.validators.clone();
+    let today = stage(&chain, "packet-key-file", all.clone());
+    let moving = stage(&chain, "packet-move-5", all[..5].to_vec());
+    let moved = 5;
+    let moved_id = all[moved].clone();
+    for (index, (before, after)) in today.validators.iter().zip(&moving.validators).enumerate() {
+        let read = |file: &Path| fs::read(file).expect("unit");
+        if index == moved {
+            assert!(before.signer_unit_file.is_none() && after.signer_unit_file.is_some());
+        } else {
+            // The validators that do not move keep their units byte for byte.
+            assert_eq!(read(&before.rpc_unit_file), read(&after.rpc_unit_file));
+            assert_eq!(
+                read(&before.transport_unit_file),
+                read(&after.transport_unit_file)
+            );
+            assert!(after.signer_unit_file.is_none());
+        }
+    }
+    for index in 0..VALIDATORS {
+        chain.place_key_in_data_dir(index);
+        start_from_units(&mut chain, &today.validators[index], index, None);
+    }
+    finalize_until_voted(&chain, &moved_id, "key-file");
+
+    // Steps 3 to 6 of the runbook for validator-5.
+    chain.kill(&format!("rpc-{moved}"));
+    chain.kill(&format!("transport-{moved}"));
+    let floor_output = std::process::Command::new("bash")
+        .args(["-c", RUNBOOK_FLOOR])
+        .env("B", node_bin())
+        .env("D", chain.data_dir(moved))
+        .output()
+        .expect("run the runbook's floor commands");
+    let floor_line = String::from_utf8_lossy(&floor_output.stdout)
+        .trim()
+        .to_string();
+    assert!(floor_output.status.success(), "{floor_line}");
+    let floor: u64 = floor_line
+        .rsplit_once("floor=")
+        .and_then(|(_, n)| n.parse().ok())
+        .unwrap_or_else(|| panic!("no floor in `{floor_line}`"));
+    let finalized = chain.tip(moved).0;
+    assert!(floor > finalized, "{floor_line}");
+    eprintln!("runbook floor for {moved_id}: {floor_line}");
+    let (_, signer_dir, _) = path_map(&chain, moved);
+    let data_key = chain.data_dir(moved).join("validator_keys.json");
+    let signer_key = signer_dir.join("validator_keys.json");
+    fs::copy(&data_key, &signer_key).expect("move key");
+    fs::set_permissions(&signer_key, fs::Permissions::from_mode(0o600)).expect("key mode");
+    fs::remove_file(&data_key).expect("remove the data-directory key");
+    start_from_units(&mut chain, &moving.validators[moved], moved, Some(floor));
+    let custody = raw_rpc(
+        chain.rpc_ports[moved],
+        "private_readiness",
+        serde_json::json!({}),
+    );
+    assert_eq!(
+        custody["result"]["custody"]["validator_signer"], "socket",
+        "{custody}"
+    );
+    let voted = finalize_until_voted(&chain, &moved_id, "moved");
+    assert!(voted >= floor);
+
+    // Rollback: stop the three, key back, key-file units.
+    for label in ["rpc", "transport", "signer"] {
+        chain.kill(&format!("{label}-{moved}"));
+    }
+    fs::copy(&signer_key, &data_key).expect("key back");
+    fs::set_permissions(&data_key, fs::Permissions::from_mode(0o600)).expect("key mode");
+    start_from_units(&mut chain, &today.validators[moved], moved, None);
+    let custody = raw_rpc(
+        chain.rpc_ports[moved],
+        "private_readiness",
+        serde_json::json!({}),
+    );
+    assert_eq!(
+        custody["result"]["custody"]["validator_signer"], "plaintext_key_file",
+        "{custody}"
+    );
+    finalize_until_voted(&chain, &moved_id, "rolled-back");
+
+    // Moving again reuses the record: no second initialization.
+    for label in ["rpc", "transport"] {
+        chain.kill(&format!("{label}-{moved}"));
+    }
+    fs::remove_file(&data_key).expect("remove the data-directory key");
+    start_from_units(&mut chain, &moving.validators[moved], moved, None);
+    finalize_until_voted(&chain, &moved_id, "moved-again");
 }

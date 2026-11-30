@@ -143,6 +143,13 @@ One validator at a time. The validator is stopped from step 3 to step 6.
 While it is stopped the chain may not make blocks (issue #357: one validator
 down stops the chain). Keep that window short and make no transfers in it.
 
+This move, the rollback and a second move are rehearsed on a local chain of
+six validators that starts in today's key-file setup:
+`moving_one_validator_to_its_signer_and_back_keeps_the_chain_going` in
+`crates/node/tests/validator_signer_six_chain.rs`. It runs the floor
+commands of step 4 exactly as written here. It does not run systemd, two
+Unix users, the signed deployment manifest or FastPay.
+
 ### 1. Stage a packet that moves this validator only
 
 Stage the release with every validator that has not moved yet in
