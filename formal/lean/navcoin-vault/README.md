@@ -17,7 +17,7 @@ lake exe navcoin_vault_check           # executable checks on concrete values
 At the time of writing: 39 theorems listed in `NavcoinVault/Verify.lean`, all
 depending only on `propext`, `Classical.choice` and `Quot.sound`; 45 passing
 checks; no `sorry`, `admit`, `native_decide` or custom `axiom`.
-`lean-check.json` holds these figures for the repository checker.
+`lean-check.toml` lists every theorem for the repository checker (`scripts/check-lean-formal-proofs` from PR #369); 87 theorems, all gates pass.
 
 ## Scope: what this does and does not show
 
