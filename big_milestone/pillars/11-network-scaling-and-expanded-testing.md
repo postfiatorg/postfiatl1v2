@@ -47,6 +47,20 @@ This order is **(mine)**. Each step lists what it waits on. No owner is assigned
 
 Following without voting (section 5) waits only on the signed release in STEP 1.
 
+## Work in progress
+
+Started 30 November 2026. Each piece is on its own branch and ends in a pull request. A box in the sections below is ticked only when the work is merged and its test has passed. An independent read comes before every merge.
+
+| Branch | What it builds | Sections | State |
+| --- | --- | --- | --- |
+| `scale/quorum-delivery` | Proposer moves on at quorum; a returning validator pulls missed blocks; a bad delivery job stops blocking. | 1, 7.7, 7.8 | Building |
+| `scale/validator-loop` | Validators make blocks and skip a dead proposer themselves; many transactions per block; the 5-minute heartbeat. | 1, 7.1, 7.2 | Building |
+| `scale/block-clock-late-votes` | A time in every block; late votes carried in the next block; observers count from the chain. | 2, 7.3 | Building |
+| `scale/uptime-two-fresh-observers` | Two fresh observers that agree are enough. | 2 | Building |
+| `scale/validator-link-encryption` | The validator link gets its own encryption and public addresses. | 7.6 | Building |
+| `scale/fastpay-committee-any-size` | Fast payment signing set at any size, following the validator set; the runbook for the validator-5 rotation. | 7.9 | Building |
+| `scale/signer-required-and-big-chain-test` | The separate signer as the default; the two "unsafe" switches; a release test at 11, 12, 16 and 25 validators. | 3, 7.10 | Building |
+
 ## 1. The chain must survive one validator going down — urgent
 
 - [ ] Build decision 1: a proposer starts the next block once a quorum has the last one (5 of 6, 11 of 16), and keeps sending to the rest in the background. Today it waits for all of them ([`transport_runtime.rs:3661`](https://github.com/postfiatorg/postfiatl1v2/blob/cade001b2/crates/node/src/transport_runtime.rs#L3661)).
