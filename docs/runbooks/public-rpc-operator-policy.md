@@ -4,9 +4,17 @@ Status: controlled-testnet policy, 2026-05-13.
 
 This runbook is the source of truth for exposing PostFiat L1 RPC. Validator
 processes never bind their plaintext RPC listener to a public or wildcard
-address. Public clients terminate TLS and authenticate at a separately managed
-edge, which forwards to the validator's loopback listener. Signed write
-admission and Orchard batch creation remain explicit, bounded opt-ins.
+address. Validator admission clients terminate TLS and authenticate at a
+separately managed edge, which forwards to the validator's loopback listener.
+Signed write admission and Orchard batch creation remain explicit, bounded opt-ins.
+
+**Read-only deployment update, 2026-11-30:** the Foundation reports public
+HTTPS read endpoints and TCP port 27700 proxies to loopback read replicas,
+not to validator admission. These serve only the public read allowlist;
+[RPC Overview](../rpc/overview.md#public-devnet-2-reads-2026-11-30) lists them.
+Raw TCP followers check block certificates and resulting tip/root; the
+transport provides neither privacy nor availability guarantees. The public
+read service does not relax the validator listener or write-admission rules.
 
 ## Default Service
 

@@ -53,6 +53,12 @@ fn run_cli_group_04(command: &str, flags: &[String]) -> Result<(), String> {
             println!("{json}");
             Ok(())
         }
+        "validator-receipt-make" | "validator-receipt-check" => {
+            let result = postfiat_node::validator_receipt::run_cli(command, flags)
+                .map_err(|reason| format!("{command} refused: {reason}"))?;
+            println!("{result}");
+            Ok(())
+        }
         "operator-onboarding-keygen" => {
             let validator_id =
                 flag_value(flags, "--validator-id").ok_or("missing --validator-id")?;
