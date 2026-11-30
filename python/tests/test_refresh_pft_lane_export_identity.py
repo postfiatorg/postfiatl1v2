@@ -119,6 +119,50 @@ class RefreshTests(unittest.TestCase):
         with self.assertRaises(refresh.RefreshError):
             refresh.load_build(build)
 
+    def test_missing_or_null_verifier_pins_fails_closed(self):
+        path = self.tmp / "programs/pft-lane-export/releases.json"
+        for value in ("__missing__", None, {}, "none"):
+            releases = json.loads((ROOT / "programs/pft-lane-export/releases.json").read_text())
+            if value == "__missing__":
+                releases.pop("verifier_pins", None)
+            else:
+                releases["verifier_pins"] = value
+            path.write_text(json.dumps(releases, indent=2) + "\n")
+            with self.assertRaisesRegex(refresh.RefreshError, "verifier_pins must be a list"):
+                refresh.apply(self.tmp, [self.report(1), self.report(2)], "r", "20990101")
+
+    def test_duplicate_run_ids_are_refused(self):
+        b1 = self.report(1)
+        b2 = self.report(2)
+        with self.assertRaisesRegex(refresh.RefreshError, "distinct runs"):
+            refresh.apply(self.tmp, [b1, b1, b2], "r", "20990101")
+
+    def test_same_day_release_id_gets_suffix(self):
+        existing_date = "20990101"
+        refresh.apply(self.tmp, [self.report(1), self.report(2)], "first", existing_date)
+        other_elf = b"\x7fELF second guest"
+        other_key = "0x00" + "cd" * 31
+        refresh.apply(self.tmp, [self.report(3, elf=other_elf, key=other_key),
+                                 self.report(4, elf=other_elf, key=other_key)], "second", existing_date)
+        ids = [r["id"] for r in json.loads((self.tmp / "programs/pft-lane-export/releases.json").read_text())["releases"]]
+        self.assertEqual(ids[-2:], [f"pft-lane-export-v1-{existing_date}", f"pft-lane-export-v1-{existing_date}-2"])
+
+    def test_readme_validation_failure_leaves_earlier_files_untouched(self):
+        program = self.tmp / "programs/pft-lane-export"
+        old_elf = (program / "elf/pft-lane-export-program").read_bytes()
+        old_info = (program / "program-info.json").read_text()
+        old_releases = (program / "releases.json").read_text()
+        (program / "README.md").write_text("# missing identity lines\n")
+        with self.assertRaisesRegex(refresh.RefreshError, "README"):
+            refresh.apply(self.tmp, [self.report(1), self.report(2)], "r", "20990101")
+        self.assertEqual((program / "elf/pft-lane-export-program").read_bytes(), old_elf)
+        self.assertEqual((program / "program-info.json").read_text(), old_info)
+        self.assertEqual((program / "releases.json").read_text(), old_releases)
+
+    def test_invalid_date_is_refused(self):
+        with self.assertRaisesRegex(refresh.RefreshError, "invalid --date"):
+            refresh.apply(self.tmp, [self.report(1), self.report(2)], "r", "2099-01-01")
+
 
 if __name__ == "__main__":
     unittest.main()

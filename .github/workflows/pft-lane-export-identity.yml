@@ -25,6 +25,12 @@ on:
   pull_request:
   workflow_dispatch:
   workflow_call:
+    inputs:
+      enforce:
+        description: Fail on moved identity even if caller is pull_request
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -121,6 +127,8 @@ jobs:
           cat "$root/report/program-info.json"
           (cd "$root/report" && sha256sum pft-lane-export-program program-info.json > SHA256SUMS)
       - name: Compare with the committed identity
+        env:
+          WORKFLOW_CALL_ENFORCE: ${{ inputs.enforce }}
         run: |
           set -euo pipefail
           root="$RUNNER_TEMP/pft-lane-export-identity"
@@ -129,7 +137,7 @@ jobs:
           rebuilt_vkey="$(jq -er .program_vkey "$root/report/program-info.json")"
           committed_sha="$(jq -er .elf_sha256 "$committed")"
           committed_vkey="$(jq -er .program_vkey "$committed")"
-          pins="$(jq -er '.verifier_pins | length' programs/pft-lane-export/releases.json)"
+          pins="$(jq -er 'if (.verifier_pins | type) == "array" then (.verifier_pins | length) else error("verifier_pins must be an array") end' programs/pft-lane-export/releases.json)"
           printf 'committed elf_sha256=%s program_vkey=%s\n' "$committed_sha" "$committed_vkey"
           printf 'rebuilt   elf_sha256=%s program_vkey=%s\n' "$rebuilt_sha" "$rebuilt_vkey"
           printf 'verifier pins in releases.json: %s\n' "$pins"
@@ -140,7 +148,8 @@ jobs:
             exit 0
           fi
           # Enforced everywhere except on a pull request while no verifier pins a lane export key.
-          if [ "$GITHUB_EVENT_NAME" = pull_request ] && [ "$pins" -eq 0 ]; then
+          # workflow_call callers (such as release-build) enforce by default via WORKFLOW_CALL_ENFORCE=true.
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] && [ "$pins" -eq 0 ] && [ "$WORKFLOW_CALL_ENFORCE" != "true" ]; then
             level=warning
           else
             level=error
@@ -157,18 +166,30 @@ jobs:
               echo "A verifier pins a lane export key (releases.json \`verifier_pins\`). This move needs a governed key rotation; do not merge or release it as a refresh."
             elif [ "$level" = warning ]; then
               echo "Nothing to do in this pull request: no verifier pins a lane export key. After the merge, the check on main fails until the new identity is recorded, and a release fails until it is."
+            elif [ "$WORKFLOW_CALL_ENFORCE" = "true" ]; then
+              echo "Record the new identity on main before cutting this release:"
+              echo
+              echo "1. Trigger two runs of \`pft-lane-export-identity.yml\` on the target commit (\`gh workflow run pft-lane-export-identity.yml --ref main\`)."
+              echo "2. \`scripts/refresh-pft-lane-export-identity --run <first run id> --run <second run id> --reason \"...\"\`"
+              echo "3. Add the README bullet, run \`scripts/test-proof-public-input-inventory\`, open the pull request and merge it."
             else
               echo "Record the new identity in a pull request against this commit:"
               echo
               echo "1. \`gh workflow run pft-lane-export-identity.yml --ref $GITHUB_REF_NAME\` for a second run on the same commit."
               echo "2. \`scripts/refresh-pft-lane-export-identity --run $GITHUB_RUN_ID --run <second run id> --reason \"...\"\`"
-              echo "3. Add the dated README bullet, run \`scripts/test-proof-public-input-inventory\`, open the pull request and merge it."
+              echo "3. Add the README bullet, run \`scripts/test-proof-public-input-inventory\`, open the pull request and merge it."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
           message="This tree builds ELF $rebuilt_sha with key $rebuilt_vkey; $committed names $committed_sha and $committed_vkey. See the run summary and programs/pft-lane-export/README.md, Identity policy."
           echo "::$level file=$committed,title=Lane export guest identity moved::$message"
           if [ "$level" = error ]; then
-            echo "Record it: gh workflow run pft-lane-export-identity.yml --ref $GITHUB_REF_NAME, then scripts/refresh-pft-lane-export-identity --run $GITHUB_RUN_ID --run <second run id> --reason \"...\""
+            if [ "$pins" -gt 0 ]; then
+              echo "A verifier pins a lane export key (releases.json verifier_pins). Perform a governed key rotation instead of a refresh."
+            elif [ "$WORKFLOW_CALL_ENFORCE" = "true" ]; then
+              echo "Record it on main first with two pft-lane-export-identity.yml runs and scripts/refresh-pft-lane-export-identity --run <id1> --run <id2> --reason \"...\"."
+            else
+              echo "Record it: gh workflow run pft-lane-export-identity.yml --ref $GITHUB_REF_NAME, then scripts/refresh-pft-lane-export-identity --run $GITHUB_RUN_ID --run <second run id> --reason \"...\""
+            fi
             exit 1
           fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
