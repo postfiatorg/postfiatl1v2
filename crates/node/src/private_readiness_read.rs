@@ -88,6 +88,8 @@ pub struct PrivateReadinessSignerSocket {
     /// `None` when the signer did not answer.
     pub registry_readable: Option<bool>,
     pub double_sign_protection: Option<bool>,
+    /// The highest consensus height the signer reports having signed at.
+    pub highest_signed_height: Option<u64>,
 }
 
 /// The validator signer of the serving process. `PlaintextKeyFile` is
@@ -123,6 +125,10 @@ impl PrivateValidatorSigner {
 pub struct PrivateReadinessCustody {
     /// Fresh signer description; absent/false never attests durable protection.
     pub signer_double_sign_protection: Option<bool>,
+    /// The highest consensus height the signer reports having signed at;
+    /// far above the chain's tip, its floor has been pushed out of reach.
+    #[serde(default)]
+    pub signer_highest_signed_height: Option<u64>,
     /// With the socket signer: validator key files still present in the
     /// serving data directory (`PRIVATE_READINESS_DATA_DIR_KEY_FILES`). The
     /// serving user could read such a copy and sign outside the signer's guard.
@@ -482,6 +488,7 @@ fn readiness_custody(
     Ok(PrivateReadinessCustody {
         signer_double_sign_protection: signer_socket
             .and_then(|socket| socket.double_sign_protection),
+        signer_highest_signed_height: signer_socket.and_then(|socket| socket.highest_signed_height),
         data_dir_key_files,
         published_by: if service.is_some() {
             "rpc_serve"

@@ -1810,12 +1810,6 @@ fn handle_rpc_serve_connection(
                 "rpc_protocol_error",
                 "owned_fence_status requires lock_id",
             )
-        } else if context.finality_signer_socket.is_some() {
-            rpc_serve_error_response(
-                &id,
-                postfiat_node::FASTPAY_FENCE_STATUS_SIGNER_UNAVAILABLE,
-                "rpc-serve signs through a validator signer socket and holds no FastPay committee key; the signer process does not sign fence statuses",
-            )
         } else {
             match postfiat_node::owned_fence_status_v3(
                 NodeOptions {

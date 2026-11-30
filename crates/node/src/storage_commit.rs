@@ -1599,6 +1599,8 @@ pub(super) fn write_validator_key_file(path: &Path, key_file: &ValidatorKeyFile)
 }
 
 pub(super) fn read_validator_key_file(path: &Path) -> io::Result<ValidatorKeyFile> {
+    // No code path of a process in signer (socket) mode reads a key file.
+    crate::validator_signer::refuse_key_file_in_socket_mode(path)?;
     validate_private_file_permissions(path, "validator key file")?;
     let key_file = read_json_file(path, "validator key file")?;
     validate_validator_key_file(&key_file)?;

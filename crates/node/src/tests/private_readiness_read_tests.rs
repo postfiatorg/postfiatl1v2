@@ -505,6 +505,7 @@
         ] {
             let custody = PrivateReadinessCustody {
                 signer_double_sign_protection: None,
+                signer_highest_signed_height: None,
                 data_dir_key_files: Vec::new(),
                 published_by: "rpc_serve".to_string(),
                 store_backend: backend.as_str().to_string(),
@@ -532,6 +533,7 @@
                        signer_key_matches: Option<bool>,
                        validator_registry_readable: Option<bool>| PrivateReadinessCustody {
             signer_double_sign_protection: Some(true),
+            signer_highest_signed_height: None,
             data_dir_key_files: Vec::new(),
             published_by: "rpc_serve".to_string(),
             store_backend: "transactional".to_string(),
@@ -571,6 +573,7 @@
     fn private_readiness_reports_an_unreadable_registry_apart_from_a_key_mismatch() {
         let custody = PrivateReadinessCustody {
             signer_double_sign_protection: Some(true),
+            signer_highest_signed_height: None,
             data_dir_key_files: Vec::new(),
             published_by: "rpc_serve".to_string(),
             store_backend: "transactional".to_string(),
