@@ -163,7 +163,9 @@ fn two_user_units_start_the_signer_rpc_and_transport_without_a_data_dir_key() {
             .as_nanos()
     ));
     let mut children = Children(Vec::new(), root.clone());
-    // The packet stage takes the controlled testnet's six validators.
+    // The packet stage takes the controlled testnet's six validators. The
+    // two-user units carry no --unsafe-devnet-json-storage, so the chain is on
+    // the transactional store from height 1.
     let data_dir = root.join("node");
     init_consensus_v2(InitConsensusV2Options {
         data_dir: data_dir.clone(),
@@ -171,7 +173,7 @@ fn two_user_units_start_the_signer_rpc_and_transport_without_a_data_dir_key() {
         node_id: "validator-0".to_string(),
         validator_count: 6,
         activation_height: 1,
-        storage_activation_height: None,
+        storage_activation_height: Some(1),
     })
     .expect("init chain");
     let signer_dir = root.join("signer");
@@ -207,7 +209,7 @@ fn two_user_units_start_the_signer_rpc_and_transport_without_a_data_dir_key() {
         hosts: Some(vec!["127.0.0.1".to_string(); 6]),
         output_file: topology.clone(),
         activation_height: 1,
-        storage_activation_height: None,
+        storage_activation_height: Some(1),
     })
     .expect("topology");
     let inputs = root.join("inputs");
