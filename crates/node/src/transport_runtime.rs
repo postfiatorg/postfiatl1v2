@@ -419,14 +419,18 @@ fn handle_transport_batch_service_line(
             ack
         }
         // Release 6.4's duplicate checks; a conflicting duplicate keeps main's error code.
-        Err(error) => transport_batch_apply_error_ack(
-            data_dir,
-            topology,
-            &local_status.node_id,
-            &envelope,
-            &state_after,
-            &error,
-        )?,
+        Err(error) => {
+            // Sent a block well above its tip: this validator missed blocks.
+            nudge_validator_catch_up_if_behind(data_dir, certificate.block_height);
+            transport_batch_apply_error_ack(
+                data_dir,
+                topology,
+                &local_status.node_id,
+                &envelope,
+                &state_after,
+                &error,
+            )?
+        }
     };
     write_json_line(stream, &ack)?;
     Ok(ack)
@@ -901,6 +905,8 @@ pub(super) fn transport_validator_serve(
             None
         }
     };
+    // A validator coming back pulls the blocks it missed before it votes.
+    request_validator_catch_up(&data_dir);
     transport_validator_serve_inner(
         data_dir,
         topology_file,
@@ -963,6 +969,14 @@ pub(super) fn transport_validator_serve_inner(
         clear_transport_ready_file(ready_file, "transport validator service")?;
     }
     let event_writer = Arc::new(Mutex::new(event_writer));
+    // Pull catch-up runs beside the service and stops with it.
+    let _catch_up_worker = ValidatorCatchUpWorker::start(
+        data_dir.clone(),
+        topology.clone(),
+        local_status.node_id.clone(),
+        vote_dir.join("catch-up"),
+        timeout_ms,
+    )?;
     let shared_state = Arc::new(Mutex::new(TransportValidatorServeSharedState::default()));
     let active_streams = Arc::new(Mutex::new(BTreeMap::<u64, TcpStream>::new()));
     let in_flight_slots = Arc::new((
@@ -1199,7 +1213,9 @@ fn handle_transport_validator_connection(
             .is_some_and(|schema| {
                 matches!(
                     schema.as_str(),
-                    TRANSPORT_BLOCK_VOTE_REQUEST_SCHEMA | TRANSPORT_BATCH_SCHEMA
+                    TRANSPORT_BLOCK_VOTE_REQUEST_SCHEMA
+                        | TRANSPORT_BATCH_SCHEMA
+                        | TRANSPORT_CATCH_UP_READ_REQUEST_SCHEMA
                 )
             });
         let cached_identity_status = if uses_identity_only {
@@ -1459,6 +1475,29 @@ fn handle_transport_validator_connection(
                         &local_status,
                         connection_index,
                         "health_request",
+                        error,
+                        &event_writer,
+                        &shared_state,
+                    )?;
+                    break;
+                }
+            },
+            TRANSPORT_CATCH_UP_READ_REQUEST_SCHEMA => match handle_transport_catch_up_read_line(
+                &mut stream,
+                &data_dir,
+                &topology,
+                &local_status,
+                &line,
+            ) {
+                Ok(_) => {}
+                Err(error) => {
+                    record_transport_validator_rejection(
+                        Some(&mut stream),
+                        &data_dir,
+                        &topology,
+                        &local_status,
+                        connection_index,
+                        "catch_up_read_request",
                         error,
                         &event_writer,
                         &shared_state,
@@ -1937,7 +1976,11 @@ fn handle_transport_block_vote_line(
             block_height: Some(envelope.block_height),
             vote_file: vote_file.clone(),
         })
-        .map_err(|error| format!("transport block vote signing failed: {error}"))?
+        .map_err(|error| {
+            // Asked to vote well above its tip: this validator missed blocks.
+            nudge_validator_catch_up_if_behind(data_dir, envelope.block_height);
+            format!("transport block vote signing failed: {error}")
+        })?
     };
     timings.vote_creation_ms = monotonic_elapsed_ms(stage_start);
     timings.block_vote_breakdown = vote_with_timings.timings;

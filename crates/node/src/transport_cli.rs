@@ -3989,10 +3989,12 @@ mod certified_delivery_quorum;
 mod certified_send_completed_index;
 mod transport_protocol;
 mod transport_runtime;
+mod validator_catch_up;
 use certified_delivery_quorum::*;
 use certified_send_completed_index::*;
 use transport_protocol::*;
 use transport_runtime::*;
+use validator_catch_up::*;
 
 #[cfg(test)]
 mod validator_serving_summary_property_tests {
