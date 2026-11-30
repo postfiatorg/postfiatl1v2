@@ -129,7 +129,10 @@ validators have finalized past it. A floor can only refuse more requests: a valu
 until the chain passes it, never safety. Key-set changes require their own
 reviewed transition. A process allowed on the socket can still raise a floor
 out of reach, for example by one vote near the maximum height: nothing resets a
-floor, so recovery from such poisoning is rotating the validator key. This is a
+floor, so recovery from such poisoning is rotating the validator key. For
+consensus-v2 votes the guard also keeps the node's cross-phase rule: no
+prepare, precommit or timeout vote below a round any of them already signed,
+and one timeout vote per round. This is a
 signing-slot guard, not the consensus lock/QC state machine: it does not prove
 that a new round's vote is justified. The signer user/root can still compromise custody.
 
@@ -197,10 +200,17 @@ secret scan. Governance readiness and rollout approval are separate.
 
 #### Two-user units
 
-`deployment-validator-units-stage --signer-shape two-user` writes the two-user
-shape into the release packet (`deployment_signer_unit`, `deployment_rpc_unit`
-and `deployment_transport_unit` in `crates/node/src/batch_snapshot.rs`).
-Without the option the packet keeps the single-user units, byte for byte.
+`deployment-validator-units-stage` writes the two-user shape into the release
+packet by default (`deployment_signer_unit`, `deployment_rpc_unit` and
+`deployment_transport_unit` in `crates/node/src/batch_snapshot.rs`).
+`--signer-shape key-file` keeps the single-user units, byte for byte, for local
+test networks; `--key-file-validators ID,...` keeps them for the named
+validators only, so validators move one at a time. The two-user rpc and
+transport units carry neither `--unsafe-devnet-file-signer` nor
+`--unsafe-devnet-json-storage`: on the transactional store past its activation
+height the storage check passes without the second, and a validator that is
+not there refuses to start. The step-by-step move, with rollback, is
+[Run a validator with a separate signer](validator-signer-move.md).
 
 - `postfiat-<validator>-signer.service` runs `validator-signer-serve` as
   `postfiat-signer` (group `postfiat-signer-clients`) with the key file and the
@@ -237,9 +247,9 @@ through by design. The key therefore moves out of the data directory, and
 readiness no longer reports `validator_key_copy_in_data_dir`
 (`crates/node/tests/validator_signer_two_user_units_process.rs` starts the
 three processes from the generated units on a local chain). That test checks
-startup and readiness only: it does not make the transport process sign
-anything through the socket, so the qualification run must show such a
-signature (a certified round with the signer).
+startup and readiness only. `crates/node/tests/validator_signer_six_chain.rs`
+starts six validators from the generated units, each with its own signer, and
+finalizes blocks; it also stops one signer and restarts it.
 
 Order on a validator (the deploy sheet uses the same steps, word for word). `shred -u` in the sheet's move is best effort on a journaled filesystem; the search step and the checker's `--search-root` find files, not freed blocks.
 

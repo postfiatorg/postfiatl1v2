@@ -1,8 +1,11 @@
 # Deploy sheet template: two-user validator signer
 
-Copy into a release's `DEPLOY-SHEET.md` when its packet is staged with
-`deployment-validator-units-stage --signer-shape two-user`. The units and the
-rules are on the [operator page](public-rpc-operator-policy.md#two-user-units).
+Copy into a release's `DEPLOY-SHEET.md` when its packet moves a validator to
+the signer (`deployment-validator-units-stage` writes that shape by default;
+`--key-file-validators` keeps the others as they are). The units and the
+rules are on the [operator page](public-rpc-operator-policy.md#two-user-units);
+the full move with checks and rollback is
+[Run a validator with a separate signer](validator-signer-move.md).
 Replace `<validator>`, `<release>`, `<chain-id>`, `<genesis-hash>` and `N`.
 
 The signer serves both rpc-serve and `transport-validator-serve`, so the key
