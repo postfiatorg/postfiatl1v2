@@ -77,13 +77,28 @@ These are the tests the chain has not had. Each one runs on a test network with 
 - [ ] A third hosting company for the test. Domagoj needs a machine for this.
 - [ ] Fix the clash where `top` on a follower briefly blocks catch-up (`storage_writer_busy`).
 
-## 6. Before any outside validator is seated
+## 6. The bar before anyone who is not us runs a validator
 
-- [ ] Every item in section 1 is ticked.
-- [ ] The uptime rule in section 2 is chosen and built.
-- [ ] The chain is proven at the size chosen in section 3.
-- [ ] One security item is closed. It is tracked privately, not in this repository.
-- [ ] The FastPay committee rotation that brings validator-5's new key back into the signing set (open since 28 November).
+The test for every item: would an outside operator hit this, or could an outside operator cause it?
+
+**Safe to open early: following without voting.** A machine that only follows the chain cannot stop it or split it. This needs section 5 and nothing else.
+
+**Must be true before an outsider gets a vote:**
+
+- [ ] **No single operator can stop the chain,** by going offline or on purpose. Sections 1, 7.1 and 7.7.
+- [ ] **A healthy operator is never scored as offline.** Section 2. Their pay and access depend on it.
+- [ ] **An operator can join without giving us access to their machine** and without joining our private network. Sections 7.1 and 7.6.
+- [ ] **The guide works from an empty machine.** We have followed it ourselves, start to finish, on machines we do not otherwise control. Sections 5 and 7.11.
+- [ ] **We have told them what machine to buy, and it holds up.** Processor, memory, and disk that does not fill. Sections 7.4 and 7.5.
+- [ ] **Their signing key is not a plain file on an internet-facing machine,** or we have said plainly that it is. Section 7.10.
+- [ ] **One operator going down does not stop fast payments.** Section 7.9.
+- [ ] **A validator can be added and removed while the chain runs.** Section 7.6.
+- [ ] **We find out about a stall before they do.** The alarm in section 1.
+- [ ] **One security item is closed.** It is tracked privately, not in this repository.
+
+**The rehearsal.** Before any stranger: we run the extra validators ourselves, on rented machines at other hosting companies, with no private access to them, using only the public guide. Then we break them on purpose with the tests in section 4. This is **(mine)**.
+
+**Can wait.** Many transactions per block (7.2) and the block clock (7.3) do not embarrass us in front of an operator on day one. They do limit how pay rules can be checked, so they cannot wait long.
 
 ## 7. Structural issues found by reading the code
 
