@@ -1693,6 +1693,25 @@ class PostFiatRpcClient:
             raise RpcProtocolError("block_vote_records result has no records list")
         return result
 
+    def block_attendance(self, *, from_height: int, to_height: int | None = None) -> dict[str, Any]:
+        """Per height and validator, read from blocks alone.
+
+        Each validator of a block is in its certificate, carried by a later
+        block as a signed late vote, or absent. Heights above
+        `final_through_height` may still gain a late vote.
+        """
+        if from_height < 1:
+            raise ValueError("from_height must be at least 1")
+        params: dict[str, Any] = {"from_height": from_height}
+        if to_height is not None:
+            params["to_height"] = to_height
+        result = self._call("block_attendance", params)
+        if not isinstance(result, dict) or result.get("schema") != "postfiat.block_attendance.v1":
+            raise RpcProtocolError("block_attendance result has wrong schema")
+        if not isinstance(result.get("validators"), list) or not isinstance(result.get("heights"), list):
+            raise RpcProtocolError("block_attendance result has no validators or heights list")
+        return result
+
     def account_tx_index_status(self) -> AccountTxIndexStatus:
         result = self._call("account_tx_index_status")
         if not isinstance(result, dict):
