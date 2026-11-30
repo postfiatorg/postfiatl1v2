@@ -622,6 +622,7 @@ mod private_action_six_validator_tests {
                             asset_orchard_private_egress_verifier_ms: Some(0.0),
                             asset_orchard_private_egress_verifier_breakdown: None,
                         }),
+                        false,
                         Some(listener),
                         &shutdown,
                     )
