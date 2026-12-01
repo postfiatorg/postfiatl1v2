@@ -149,9 +149,7 @@ Merged in [#364](https://github.com/postfiatorg/postfiatl1v2/pull/364) (separate
 
 ### Track E. Chain creation
 
-**E1. The supply is a first-block setting.** Today the code only accepts 1,000 PFT (`GENESIS_NATIVE_SUPPLY_ATOMS` in `crates/types/src/core_chain.rs`). The real chain needs 100 billion.
-
-Done when: a chain created with 100 billion PFT passes the full test suite, and every place that assumes the placeholder is found and fixed (faucet sizes, lane and bridge supply checks, wallet displays). Not started.
+**E1. The supply is a first-block setting.** Merged in [#391](https://github.com/postfiatorg/postfiatl1v2/pull/391) (15/15 CI green, 2,225-block release replay check pass, lossless BigInt WASM/JS/proxy handling and rebuilt wallet bundles).
 
 **E2. Chain creation writes no spendable key into a validator's folder, and the `faucet` command is not in a release build.** Merged in [#390](https://github.com/postfiatorg/postfiatl1v2/pull/390) (15/15 CI green).
 
