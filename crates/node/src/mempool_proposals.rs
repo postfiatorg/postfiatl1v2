@@ -2696,13 +2696,20 @@ fn offer_transaction_amount(transaction: &SignedOfferTransaction) -> u64 {
     }
 }
 
-/// Serialized size of `value` when embedded as an escaped JSON string inside a
-/// transport envelope.
+/// Serialized size of `value` when pretty-printed inside a `TransactionBatch`
+/// array field and then embedded as an escaped JSON string inside a transport
+/// envelope.
 fn escaped_json_entry_bytes<T: serde::Serialize>(value: &T) -> io::Result<usize> {
-    let raw = serde_json::to_string(value).map_err(invalid_data)?;
-    serde_json::to_string(&raw)
-        .map(|escaped| escaped.len().saturating_add(2))
-        .map_err(invalid_data)
+    let pretty = serde_json::to_string_pretty(value).map_err(invalid_data)?;
+    let newlines = pretty.bytes().filter(|&b| b == b'\n').count();
+    let escaped_pretty = serde_json::to_string(&pretty).map_err(invalid_data)?;
+    // Each line of `pretty` receives 4 spaces of indentation inside a
+    // pretty-printed `TransactionBatch` array, plus `,\n` (3 escaped bytes).
+    let indent_bytes = newlines.saturating_add(1).saturating_mul(4);
+    Ok(escaped_pretty
+        .len()
+        .saturating_add(indent_bytes)
+        .saturating_add(3))
 }
 
 /// Drops pending mempool entries that cannot execute on top of the current
@@ -2914,8 +2921,9 @@ pub fn create_mempool_batch_with_max_bytes(
     let mut remaining_escrow_transactions = Vec::new();
     let mut remaining_nft_transactions = Vec::new();
     let mut remaining_offer_transactions = Vec::new();
-    // Account for empty batch JSON envelope overhead when tracking escaped byte size.
-    let mut used_bytes: usize = 512;
+    // Account for empty pretty-printed batch JSON envelope overhead when
+    // tracking escaped byte size.
+    let mut used_bytes: usize = 1024;
     let mut selected_count: usize = 0;
     let mut byte_limit_reached = false;
 

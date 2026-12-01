@@ -82,6 +82,9 @@ const MAX_SHARED_ENTRIES_PER_PEER: usize = 16;
 const MAX_RECEIVED_TX_IDS: usize = 16_384;
 /// Default serialized byte cap per proposed block batch (below the 4 MB transport frame limit).
 pub(crate) const DEFAULT_MAX_BLOCK_BYTES: usize = 2_000_000;
+/// Maximum configurable `--max-block-bytes`, reserving over 1 MB of transport
+/// frame headroom for proposals, QCs, TCs, and envelope framing.
+pub(crate) const MAX_VALIDATOR_LOOP_BLOCK_BYTES: usize = 3_000_000;
 /// Serialized byte cap per tx-share message (below the 4 MB transport frame limit).
 const MAX_SHARE_BODY_BYTES: usize = 2_000_000;
 /// How many past heights of timeout/round artifacts to keep on disk.
@@ -139,12 +142,9 @@ impl ValidatorLoopConfig {
                 postfiat_mempool_dag::MAX_BATCH_TRANSACTIONS
             ));
         }
-        if self.max_block_bytes == 0
-            || (self.max_block_bytes as u64) >= postfiat_node::MAX_NODE_TRANSPORT_FRAME_BYTES
-        {
+        if self.max_block_bytes == 0 || self.max_block_bytes > MAX_VALIDATOR_LOOP_BLOCK_BYTES {
             return Err(format!(
-                "--max-block-bytes must be in 1..{}",
-                postfiat_node::MAX_NODE_TRANSPORT_FRAME_BYTES
+                "--max-block-bytes must be in 1..={MAX_VALIDATOR_LOOP_BLOCK_BYTES}"
             ));
         }
         if self.send_retries > MAX_TRANSPORT_SEND_RETRIES {
@@ -805,8 +805,10 @@ fn admit_with_stale_retry(data_dir: &Path, admit: impl Fn() -> io::Result<()>) -
                     && attempt < STALE_ADMISSION_ATTEMPTS =>
             {
                 attempt += 1;
-                postfiat_node::prune_unexecutable_mempool_entries(data_dir)?;
-                thread::sleep(Duration::from_millis(STALE_ADMISSION_PAUSE_MS));
+                let removed = postfiat_node::prune_unexecutable_mempool_entries(data_dir)?;
+                if removed == 0 {
+                    thread::sleep(Duration::from_millis(STALE_ADMISSION_PAUSE_MS));
+                }
             }
             other => return other,
         }
@@ -1413,11 +1415,12 @@ fn prune_old_loop_artifacts(loop_dir: &Path, current_height: u64) {
 }
 
 fn run_heartbeat_refresher(
-    data_dir: PathBuf,
-    node_id: String,
-    height: Arc<AtomicU64>,
-    view: Arc<AtomicU64>,
-    stop: Arc<AtomicBool>,
+    data_dir: &Path,
+    node_id: &str,
+    height: &AtomicU64,
+    view: &AtomicU64,
+    stop: &AtomicBool,
+    shutdown: &AtomicBool,
 ) {
     let pid = std::process::id();
     let refresh = Duration::from_millis(HEARTBEAT_FILE_REFRESH_MS);
@@ -1425,14 +1428,14 @@ fn run_heartbeat_refresher(
     let mut last_write = Instant::now()
         .checked_sub(refresh)
         .unwrap_or_else(Instant::now);
-    while !stop.load(Ordering::Acquire) {
+    while !stop.load(Ordering::Acquire) && !shutdown.load(Ordering::Acquire) {
         if last_write.elapsed() >= refresh {
             last_write = Instant::now();
             write_heartbeat(
-                &data_dir,
+                data_dir,
                 &ValidatorLoopHeartbeat {
                     schema: "postfiat-validator-loop-heartbeat-v1".to_string(),
-                    node_id: node_id.clone(),
+                    node_id: node_id.to_string(),
                     pid,
                     unix_ms: unix_ms(),
                     height: height.load(Ordering::Acquire),
@@ -1441,6 +1444,34 @@ fn run_heartbeat_refresher(
             );
         }
         thread::sleep(step);
+    }
+}
+
+/// RAII guard that stops and joins the background heartbeat-refresh and
+/// shared-entry admission threads, clears `heartbeat.json`, and unregisters
+/// the inbox on both normal exit and panic unwind.
+struct LoopLifecycleGuard<'scope> {
+    data_dir: PathBuf,
+    inbox: Arc<ValidatorLoopInbox>,
+    heartbeat_stop: Arc<AtomicBool>,
+    heartbeat_refresher: Option<thread::ScopedJoinHandle<'scope, ()>>,
+    admission_stop: Arc<AtomicBool>,
+    admission: Option<thread::ScopedJoinHandle<'scope, ()>>,
+}
+
+impl Drop for LoopLifecycleGuard<'_> {
+    fn drop(&mut self) {
+        self.heartbeat_stop.store(true, Ordering::Release);
+        if let Some(handle) = self.heartbeat_refresher.take() {
+            let _ = handle.join();
+        }
+        clear_heartbeat(&self.data_dir);
+        unregister_inbox(&self.data_dir);
+        self.admission_stop.store(true, Ordering::Release);
+        self.inbox.shared_entries_ready.notify_all();
+        if let Some(handle) = self.admission.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -1472,13 +1503,6 @@ pub(crate) fn run_validator_loop(
         config.heartbeat_interval_ms,
         local_status.block_height,
     )?;
-    let admission_stop = Arc::new(AtomicBool::new(false));
-    let admission = {
-        let inbox = Arc::clone(&inbox);
-        let stop = Arc::clone(&admission_stop);
-        let data_dir = config.data_dir.clone();
-        thread::spawn(move || run_shared_entry_admission(&data_dir, &inbox, &stop))
-    };
     let heartbeat_height = Arc::new(AtomicU64::new(local_status.block_height.saturating_add(1)));
     let heartbeat_view = Arc::new(AtomicU64::new(0));
     write_heartbeat(
@@ -1492,98 +1516,111 @@ pub(crate) fn run_validator_loop(
             view: 0,
         },
     );
-    let heartbeat_stop = Arc::new(AtomicBool::new(false));
-    let heartbeat_refresher = {
-        let data_dir = config.data_dir.clone();
-        let node_id = local_status.node_id.clone();
-        let height = Arc::clone(&heartbeat_height);
-        let view = Arc::clone(&heartbeat_view);
-        let stop = Arc::clone(&heartbeat_stop);
-        thread::spawn(move || run_heartbeat_refresher(data_dir, node_id, height, view, stop))
-    };
-    let workers = PeerWorkers::start(
-        &config.data_dir,
-        &topology,
-        &local_status.node_id,
-        &peers,
-        config.round_timeout_ms,
-        Arc::clone(&events),
-    );
-    let mut runtime = LoopRuntime {
-        config: &config,
-        node_id: local_status.node_id.clone(),
-        loop_dir,
-        events,
-        workers,
-        inbox,
-        heartbeat_height,
-        heartbeat_view,
-        report: ValidatorLoopReport {
+    thread::scope(|scope| {
+        let admission_stop = Arc::new(AtomicBool::new(false));
+        let admission = {
+            let inbox = Arc::clone(&inbox);
+            let stop = Arc::clone(&admission_stop);
+            let data_dir = config.data_dir.clone();
+            scope.spawn(move || run_shared_entry_admission(&data_dir, &inbox, &stop))
+        };
+        let heartbeat_stop = Arc::new(AtomicBool::new(false));
+        let heartbeat_refresher = {
+            let data_dir = config.data_dir.clone();
+            let node_id = local_status.node_id.clone();
+            let height = Arc::clone(&heartbeat_height);
+            let view = Arc::clone(&heartbeat_view);
+            let stop = Arc::clone(&heartbeat_stop);
+            scope.spawn(move || {
+                run_heartbeat_refresher(&data_dir, &node_id, &height, &view, &stop, shutdown);
+            })
+        };
+        let lifecycle = LoopLifecycleGuard {
+            data_dir: config.data_dir.clone(),
+            inbox: Arc::clone(&inbox),
+            heartbeat_stop,
+            heartbeat_refresher: Some(heartbeat_refresher),
+            admission_stop,
+            admission: Some(admission),
+        };
+        let workers = PeerWorkers::start(
+            &config.data_dir,
+            &topology,
+            &local_status.node_id,
+            &peers,
+            config.round_timeout_ms,
+            Arc::clone(&events),
+        );
+        let mut runtime = LoopRuntime {
+            config: &config,
             node_id: local_status.node_id.clone(),
-            ..ValidatorLoopReport::default()
-        },
-    };
-    runtime.event(
-        "started",
-        serde_json::json!({
-            "height": local_status.block_height,
-            "heartbeat_ms": config.heartbeat_interval_ms,
-            "view_timeout_ms": config.view_timeout_ms,
-            "max_view_timeout_ms": config.max_view_timeout_ms,
-            "max_block_transactions": config.max_block_transactions,
-            "max_block_bytes": config.max_block_bytes,
-        }),
-    );
-    let now = Instant::now();
-    let mut state = LoopState {
-        height: 0,
-        view: 0,
-        consecutive_failures: 0,
-        timeout_certificate: None,
-        view_entered: now,
-        expected_since: None,
-        last_block_at: now,
-        proposed: BTreeSet::new(),
-        timeout_sent_at: BTreeMap::new(),
-        leader_reshared: BTreeSet::new(),
-        timer_extended: BTreeSet::new(),
-        verified_votes: BTreeMap::new(),
-        failed_aggregations: BTreeSet::new(),
-        shared_tx_ids: BTreeSet::new(),
-        context: None,
-    };
-    let poll = Duration::from_millis(config.poll_ms);
-    let mut result = Ok(());
-    while !shutdown.load(Ordering::Acquire) {
-        if let Err(error) = loop_tick(&mut runtime, &mut state) {
-            runtime.event("tick_error", serde_json::json!({ "error": error }));
+            loop_dir,
+            events,
+            workers,
+            inbox,
+            heartbeat_height,
+            heartbeat_view,
+            report: ValidatorLoopReport {
+                node_id: local_status.node_id.clone(),
+                ..ValidatorLoopReport::default()
+            },
+        };
+        runtime.event(
+            "started",
+            serde_json::json!({
+                "height": local_status.block_height,
+                "heartbeat_ms": config.heartbeat_interval_ms,
+                "view_timeout_ms": config.view_timeout_ms,
+                "max_view_timeout_ms": config.max_view_timeout_ms,
+                "max_block_transactions": config.max_block_transactions,
+                "max_block_bytes": config.max_block_bytes,
+            }),
+        );
+        let now = Instant::now();
+        let mut state = LoopState {
+            height: 0,
+            view: 0,
+            consecutive_failures: 0,
+            timeout_certificate: None,
+            view_entered: now,
+            expected_since: None,
+            last_block_at: now,
+            proposed: BTreeSet::new(),
+            timeout_sent_at: BTreeMap::new(),
+            leader_reshared: BTreeSet::new(),
+            timer_extended: BTreeSet::new(),
+            verified_votes: BTreeMap::new(),
+            failed_aggregations: BTreeSet::new(),
+            shared_tx_ids: BTreeSet::new(),
+            context: None,
+        };
+        let poll = Duration::from_millis(config.poll_ms);
+        let mut result = Ok(());
+        while !shutdown.load(Ordering::Acquire) {
+            if let Err(error) = loop_tick(&mut runtime, &mut state) {
+                runtime.event("tick_error", serde_json::json!({ "error": error }));
+            }
+            runtime.sync_heartbeat_position(state.height, state.view);
+            thread::sleep(poll);
         }
-        runtime.sync_heartbeat_position(state.height, state.view);
-        thread::sleep(poll);
-    }
-    heartbeat_stop.store(true, Ordering::Release);
-    let _ = heartbeat_refresher.join();
-    clear_heartbeat(&config.data_dir);
-    unregister_inbox(&config.data_dir);
-    admission_stop.store(true, Ordering::Release);
-    runtime.inbox.shared_entries_ready.notify_all();
-    let _ = admission.join();
-    runtime.report.final_height = match read_tip_height(&config.data_dir) {
-        Ok(height) => height,
-        Err(error) => {
-            result = Err(error);
-            0
-        }
-    };
-    runtime.event(
-        "stopped",
-        serde_json::to_value(&runtime.report).unwrap_or_default(),
-    );
-    let LoopRuntime {
-        workers, report, ..
-    } = runtime;
-    workers.stop();
-    result.map(|()| report)
+        drop(lifecycle);
+        runtime.report.final_height = match read_tip_height(&config.data_dir) {
+            Ok(height) => height,
+            Err(error) => {
+                result = Err(error);
+                0
+            }
+        };
+        runtime.event(
+            "stopped",
+            serde_json::to_value(&runtime.report).unwrap_or_default(),
+        );
+        let LoopRuntime {
+            workers, report, ..
+        } = runtime;
+        workers.stop();
+        result.map(|()| report)
+    })
 }
 
 fn enter_height(
@@ -2003,6 +2040,12 @@ fn adopt_certificate(
             certificate: Some(certificate.clone()),
         });
     state.view = next_view;
+    state
+        .verified_votes
+        .retain(|(h, v), _| *h > state.height || (*h == state.height && *v >= next_view));
+    state
+        .failed_aggregations
+        .retain(|(h, v, _)| *h > state.height || (*h == state.height && *v >= next_view));
     runtime.sync_heartbeat_position(state.height, next_view);
     state.timeout_certificate = Some((certificate, path));
     state.view_entered = Instant::now();
@@ -2537,9 +2580,11 @@ fn request_carries_proxy_round_skip_params(request: &RpcRequest) -> bool {
     {
         return true;
     }
-    if let Some(view) = params.get("view") {
-        if view.as_u64() != Some(0) {
-            return true;
+    for key in ["proxy_consensus_view", "view"] {
+        if let Some(view) = params.get(key) {
+            if view.as_u64() != Some(0) {
+                return true;
+            }
         }
     }
     false
@@ -2787,7 +2832,10 @@ pub(crate) fn run_transport_validator_node_cli(flags: &[String]) -> Result<(), S
     )?;
     let shutdown = transport_runtime::transport_validator_shutdown_flag();
     let loop_handle = thread::spawn(move || run_validator_loop(config, shutdown));
+    let mut first_pass = true;
     let serve_result = loop {
+        let catch_up_on_start = first_pass;
+        first_pass = false;
         let result = transport_runtime::transport_validator_serve_inner(
             data_dir.clone(),
             topology_file.clone(),
@@ -2799,7 +2847,7 @@ pub(crate) fn run_transport_validator_node_cli(flags: &[String]) -> Result<(), S
             event_log.clone(),
             require_signed_proposal,
             None,
-            true,
+            catch_up_on_start,
             #[cfg(test)]
             None,
             shutdown,

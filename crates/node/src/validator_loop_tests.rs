@@ -1100,32 +1100,70 @@ fn byte_capped_mempool_batch_keeps_remaining_entries_and_chunks_by_bytes() {
     );
 
     // Restore the 5 pending faucet transfers (seq 1..=5) and verify a byte
-    // limit fitting two transactions takes two and keeps three.
+    // limit fitting two pretty-printed escaped transactions takes two, keeps
+    // three, and writes a batch whose actual pretty-printed escaped JSON fits
+    // strictly inside the cap and well below the 4 MB transport frame limit.
     NodeStore::new(&data_dir)
         .write_mempool(&full_mempool)
         .expect("restore mempool");
-    let tx_escaped = serde_json::to_string(
-        &serde_json::to_string(&full_mempool.pending[0].transfer).expect("raw"),
-    )
-    .expect("escaped")
-    .len()
-        + 2;
+    let pretty_one =
+        serde_json::to_string_pretty(&full_mempool.pending[0].transfer).expect("pretty");
+    let newlines = pretty_one.bytes().filter(|&b| b == b'\n').count();
+    let tx_escaped =
+        serde_json::to_string(&pretty_one).expect("escaped").len() + (newlines + 1) * 4 + 3;
+    let two_tx_limit = 1024 + tx_escaped * 2;
     let batch_file_two = root.join("batch-two.json");
     let batch_two = postfiat_node::create_mempool_batch_with_max_bytes(
         MempoolBatchOptions {
             data_dir: data_dir.clone(),
-            batch_file: batch_file_two,
+            batch_file: batch_file_two.clone(),
             max_transactions: 10,
         },
-        Some(512 + tx_escaped * 2),
+        Some(two_tx_limit),
     )
     .expect("two-tx byte-capped batch");
     assert_eq!(batch_two.transaction_count(), 2);
+    let written_batch_json = std::fs::read_to_string(&batch_file_two).expect("read written batch");
+    let embedded_escaped_bytes = serde_json::to_string(&written_batch_json)
+        .expect("escape batch_json")
+        .len();
+    assert!(
+        embedded_escaped_bytes <= two_tx_limit,
+        "pretty-printed escaped batch_json ({embedded_escaped_bytes} B) exceeded cap ({two_tx_limit} B)"
+    );
+    assert!(
+        (embedded_escaped_bytes as u64) < postfiat_node::MAX_NODE_TRANSPORT_FRAME_BYTES,
+        "embedded batch_json must stay well below 4 MB transport frame limit"
+    );
     let remaining_after_two = NodeStore::new(&data_dir).read_mempool().expect("mempool");
     assert_eq!(
         remaining_after_two.len(),
         3,
         "remaining transactions must stay in mempool after byte cap"
+    );
+
+    // Config validation enforces headroom below the 4 MB transport frame limit.
+    let mut cfg = ValidatorLoopConfig {
+        data_dir: data_dir.clone(),
+        topology_file: root.join("topology.json"),
+        key_file: data_dir.join(VALIDATOR_KEYS_FILE),
+        vote_dir: data_dir.join("votes"),
+        heartbeat_interval_ms: 1_000,
+        view_timeout_ms: 1_000,
+        max_view_timeout_ms: 4_000,
+        poll_ms: 50,
+        max_block_transactions: 64,
+        max_block_bytes: MAX_VALIDATOR_LOOP_BLOCK_BYTES,
+        round_timeout_ms: 1_000,
+        send_retries: 0,
+        retry_backoff_ms: 10,
+        quorum_early_full_propagation: true,
+    };
+    assert!(cfg.validate().is_ok());
+    cfg.max_block_bytes = MAX_VALIDATOR_LOOP_BLOCK_BYTES + 1;
+    assert!(
+        cfg.validate().is_err(),
+        "max_block_bytes above headroom cap must be rejected"
     );
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -1773,7 +1811,7 @@ fn rpc_refuses_legacy_finality_and_proxy_skip_while_validator_loop_is_live() {
         ready_file: data_dir.join("runtime/rpc-ready.json"),
         bind_host: "127.0.0.1".to_string(),
         port,
-        max_requests: 4,
+        max_requests: 5,
         timeout_ms: 15_000,
         child_timeout_ms: 15_000,
         event_log: None,
@@ -1844,6 +1882,20 @@ fn rpc_refuses_legacy_finality_and_proxy_skip_while_validator_loop_is_live() {
     assert!(!r3.ok);
     assert_eq!(
         r3.error.as_ref().map(|e| e.code.as_str()),
+        Some("rpc_validator_loop_active")
+    );
+
+    let r3b = send_rpc(
+        port,
+        &RpcRequest::new(
+            "skip-proxy-view",
+            "mempool_submit_signed_transfer_finality",
+            serde_json::json!({ "signed_transfer_json": "{}", "proxy_consensus_view": 1 }),
+        ),
+    );
+    assert!(!r3b.ok);
+    assert_eq!(
+        r3b.error.as_ref().map(|e| e.code.as_str()),
         Some("rpc_validator_loop_active")
     );
 
@@ -2033,7 +2085,67 @@ fn dos_hardening_unverified_cert_fair_queue_vote_eviction_and_artifact_pruning()
     assert!(verified_votes.contains_key(&(1, 1)));
     assert!(!verified_votes.contains_key(&(1, 10 + MAX_TIMEOUT_VIEWS_HELD as u64 - 1)));
 
-    // 4. Old timeout and round directories beyond retention window are cleaned up.
+    // 4. Advancing past 64 views at one height prunes older verified_votes and
+    //    failed_aggregations so view 64 votes are still admitted.
+    state.height = 1;
+    state.view = 0;
+    state.verified_votes.clear();
+    state.failed_aggregations.clear();
+    for view in 0..(MAX_TIMEOUT_VIEWS_HELD as u64) {
+        assert!(insert_verified_timeout_vote_bounded(
+            &mut state.verified_votes,
+            dummy_vote(view)
+        ));
+        state.failed_aggregations.insert((1, view, 1));
+    }
+    assert_eq!(state.verified_votes.len(), MAX_TIMEOUT_VIEWS_HELD);
+    let cert_view_63 = BlockTimeoutCertificateFile {
+        schema: "postfiat.block_timeout_certificate.v1".to_string(),
+        chain_id: "postfiat-vloop-unit".to_string(),
+        genesis_hash: "00".repeat(32),
+        protocol_version: 1,
+        block_height: 1,
+        view: (MAX_TIMEOUT_VIEWS_HELD as u64) - 1,
+        hotstuff_certificate_id: "hs-63".to_string(),
+        certificate_id: "tc-63".to_string(),
+        certificate: postfiat_node::BlockTimeoutCertificate {
+            validators: vec!["validator-0".to_string()],
+            quorum: 1,
+            registry_root: "00".repeat(32),
+            high_qc_id: String::new(),
+            votes: Vec::new(),
+        },
+        consensus_v2_certificate: None,
+        consensus_v2_high_qcs: Vec::new(),
+    };
+    adopt_certificate(
+        &mut runtime,
+        &mut state,
+        cert_view_63,
+        loop_dir.join("tc-63.json"),
+        "test",
+    );
+    assert_eq!(state.view, MAX_TIMEOUT_VIEWS_HELD as u64);
+    assert!(
+        state.verified_votes.is_empty(),
+        "adopt_certificate must prune votes from views below next_view"
+    );
+    assert!(
+        state.failed_aggregations.is_empty(),
+        "adopt_certificate must prune failed aggregations from views below next_view"
+    );
+    assert!(
+        insert_verified_timeout_vote_bounded(
+            &mut state.verified_votes,
+            dummy_vote(MAX_TIMEOUT_VIEWS_HELD as u64)
+        ),
+        "view 64 vote must be admitted after advancing past 64 views"
+    );
+    assert!(state
+        .verified_votes
+        .contains_key(&(1, MAX_TIMEOUT_VIEWS_HELD as u64)));
+
+    // 5. Old timeout and round directories beyond retention window are cleaned up.
     let old_to = loop_dir.join("timeouts").join("h1").join("v0");
     let keep_to = loop_dir.join("timeouts").join("h20").join("v0");
     let old_rd = loop_dir.join("rounds").join("h2-v0-123");
@@ -2047,6 +2159,79 @@ fn dos_hardening_unverified_cert_fair_queue_vote_eviction_and_artifact_pruning()
     assert!(!old_rd.exists());
     assert!(keep_rd.exists());
 
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn loop_lifecycle_guard_clears_heartbeat_and_inbox_on_panic_unwind() {
+    let root = fresh_temp_dir("lifecycle-panic");
+    let data_dir = init_single_validator_chain(&root, 4, Some(1));
+    std::fs::create_dir_all(validator_loop_dir(&data_dir)).expect("loop dir");
+    let inbox = register_inbox(&data_dir, 300_000, 0).expect("register inbox");
+    let heartbeat_height = Arc::new(AtomicU64::new(1));
+    let heartbeat_view = Arc::new(AtomicU64::new(0));
+    write_heartbeat(
+        &data_dir,
+        &ValidatorLoopHeartbeat {
+            schema: "postfiat-validator-loop-heartbeat-v1".to_string(),
+            node_id: "validator-0".to_string(),
+            pid: std::process::id(),
+            unix_ms: unix_ms(),
+            height: 1,
+            view: 0,
+        },
+    );
+    assert!(validator_loop_is_live(&data_dir));
+    assert!(lookup_inbox(&data_dir).is_some());
+
+    let shutdown = AtomicBool::new(false);
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        thread::scope(|scope| {
+            let admission_stop = Arc::new(AtomicBool::new(false));
+            let admission = {
+                let inbox = Arc::clone(&inbox);
+                let stop = Arc::clone(&admission_stop);
+                let dir = data_dir.clone();
+                scope.spawn(move || run_shared_entry_admission(&dir, &inbox, &stop))
+            };
+            let heartbeat_stop = Arc::new(AtomicBool::new(false));
+            let heartbeat_refresher = {
+                let dir = data_dir.clone();
+                let height = Arc::clone(&heartbeat_height);
+                let view = Arc::clone(&heartbeat_view);
+                let stop = Arc::clone(&heartbeat_stop);
+                let shutdown_ref = &shutdown;
+                scope.spawn(move || {
+                    run_heartbeat_refresher(
+                        &dir,
+                        "validator-0",
+                        &height,
+                        &view,
+                        &stop,
+                        shutdown_ref,
+                    )
+                })
+            };
+            let _guard = LoopLifecycleGuard {
+                data_dir: data_dir.clone(),
+                inbox: Arc::clone(&inbox),
+                heartbeat_stop,
+                heartbeat_refresher: Some(heartbeat_refresher),
+                admission_stop,
+                admission: Some(admission),
+            };
+            panic!("simulated loop_tick panic");
+        });
+    }));
+    assert!(panicked.is_err());
+    assert!(
+        !validator_loop_is_live(&data_dir),
+        "heartbeat.json must be cleared after loop panic unwind"
+    );
+    assert!(
+        lookup_inbox(&data_dir).is_none(),
+        "inbox must be unregistered after loop panic unwind"
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 
