@@ -1259,6 +1259,8 @@ fn handle_transport_validator_connection(
                     TRANSPORT_BLOCK_VOTE_REQUEST_SCHEMA
                         | TRANSPORT_BATCH_SCHEMA
                         | TRANSPORT_CATCH_UP_READ_REQUEST_SCHEMA
+                        | TRANSPORT_LATE_VOTE_RELAY_SCHEMA
+                        | TRANSPORT_BLOCK_CLOCK_FIELDS_REQUEST_SCHEMA
                 ) || crate::validator_loop::is_validator_loop_schema(&schema)
             });
         let cached_identity_status = if uses_identity_only {
@@ -1345,6 +1347,15 @@ fn handle_transport_validator_connection(
                 &line,
             ) {
                 Ok(ack) => {
+                    if ack.applied && !ack.already_applied {
+                        broadcast_own_attendance_after_apply(
+                            &data_dir,
+                            &key_file,
+                            &topology,
+                            &local_status,
+                            ack.state.block_height,
+                        );
+                    }
                     {
                         let mut writer = event_writer.lock().map_err(|_| {
                             "transport validator service event log lock poisoned".to_string()
@@ -1562,6 +1573,50 @@ fn handle_transport_validator_connection(
                     }
                 }
             }
+            TRANSPORT_BLOCK_CLOCK_FIELDS_REQUEST_SCHEMA => {
+                if let Err(error) = handle_transport_block_clock_fields_line(
+                    &mut stream,
+                    &data_dir,
+                    &topology,
+                    &local_status,
+                    &line,
+                ) {
+                    record_transport_validator_rejection(
+                        Some(&mut stream),
+                        &data_dir,
+                        &topology,
+                        &local_status,
+                        connection_index,
+                        "block_clock_fields_request",
+                        error,
+                        &event_writer,
+                        &shared_state,
+                    )?;
+                    break;
+                }
+            }
+            TRANSPORT_LATE_VOTE_RELAY_SCHEMA => {
+                if let Err(error) = handle_transport_late_vote_relay_line(
+                    &mut stream,
+                    &data_dir,
+                    &topology,
+                    &local_status,
+                    &line,
+                ) {
+                    record_transport_validator_rejection(
+                        Some(&mut stream),
+                        &data_dir,
+                        &topology,
+                        &local_status,
+                        connection_index,
+                        "late_vote_relay",
+                        error,
+                        &event_writer,
+                        &shared_state,
+                    )?;
+                    break;
+                }
+            }
             // Transaction sharing and timeout votes of the validator block
             // loop (validator_loop.rs).
             other if crate::validator_loop::is_validator_loop_schema(other) => {
@@ -1663,6 +1718,317 @@ fn write_transport_validator_rejection_response(
         .and_then(|_| stream.write_all(b"\n"))
         .and_then(|_| stream.flush())
         .map_err(|error| format!("transport validator rejection response write failed: {error}"))
+}
+
+/// Keeps a validator's own relayed attendance votes in this validator's
+/// pool. Each vote must be the sender's own and is verified in full before it
+/// is kept (`block_clock::admit_late_votes_to_pool`).
+fn handle_transport_late_vote_relay_line(
+    stream: &mut TcpStream,
+    data_dir: &Path,
+    topology: &NetworkTopology,
+    local_status: &StatusReport,
+    line: &str,
+) -> Result<TransportLateVoteRelayAck, String> {
+    let envelope: TransportLateVoteRelayEnvelope = serde_json::from_str(line)
+        .map_err(|error| format!("transport late vote relay parse failed: {error}"))?;
+    validate_transport_late_vote_relay(&envelope, data_dir, topology, local_status)?;
+    let admitted = postfiat_node::block_clock::admit_late_votes_to_pool(
+        data_dir,
+        Some(&envelope.frame.from),
+        &envelope.late_votes,
+    )
+    .map_err(|error| format!("transport late vote relay admit failed: {error}"))?;
+    let ack = TransportLateVoteRelayAck {
+        schema: TRANSPORT_LATE_VOTE_RELAY_ACK_SCHEMA.to_string(),
+        node_id: local_status.node_id.clone(),
+        request_message_id: envelope.frame.message_id,
+        received: envelope.late_votes.len(),
+        admitted,
+    };
+    write_json_line(stream, &ack)?;
+    Ok(ack)
+}
+
+/// Answers a later view's proposer with the block clock fields this node
+/// kept for a block (`block_clock::remembered_block_clock_fields`). The
+/// asker checks they hash to the root its timeout certificate names.
+fn handle_transport_block_clock_fields_line(
+    stream: &mut TcpStream,
+    data_dir: &Path,
+    topology: &NetworkTopology,
+    local_status: &StatusReport,
+    line: &str,
+) -> Result<(), String> {
+    let request: TransportBlockClockFieldsRequestEnvelope = serde_json::from_str(line)
+        .map_err(|error| format!("transport block clock fields request parse failed: {error}"))?;
+    validate_transport_block_clock_fields_request(&request, data_dir, topology, local_status)?;
+    let fields = postfiat_node::block_clock::remembered_block_clock_fields(
+        data_dir,
+        request.block_height,
+        &request.root,
+    )
+    .map_err(|error| format!("block clock fields read failed: {error}"))?;
+    write_json_line(
+        stream,
+        &TransportBlockClockFieldsResponse {
+            schema: TRANSPORT_BLOCK_CLOCK_FIELDS_RESPONSE_SCHEMA.to_string(),
+            node_id: local_status.node_id.clone(),
+            fields,
+        },
+    )
+}
+
+/// Sends one signed envelope to one validator over a fresh connection and
+/// returns its one-line answer.
+fn transport_one_shot_exchange(
+    topology: &NetworkTopology,
+    target: &str,
+    envelope_json: &str,
+    timeout_ms: u64,
+) -> Result<String, String> {
+    let peer = topology
+        .peer(target)
+        .ok_or_else(|| format!("target `{target}` is not in topology"))?;
+    let peer_address = socket_address(&peer.host, peer.p2p_port);
+    let mut stream = connect_transport_stream(&peer_address, timeout_ms, "one-shot dial")?;
+    let (line, _, _) =
+        transport_vote_exchange_on_stream(&mut stream, envelope_json, timeout_ms, None)?;
+    Ok(line)
+}
+
+/// Sends this validator's own attendance votes to one validator.
+fn transport_late_vote_relay_request(
+    data_dir: &Path,
+    topology: &NetworkTopology,
+    local_status: &StatusReport,
+    target: &str,
+    late_votes: &[postfiat_types::LateBlockVote],
+) -> Result<TransportLateVoteRelayAck, String> {
+    let payload = transport_late_vote_relay_payload(&topology.topology_id, late_votes)?;
+    let frame = frame_message(
+        &network_domain_from_topology(topology),
+        local_status.node_id.clone(),
+        Some(target.to_string()),
+        TRANSPORT_LATE_VOTE_RELAY_TOPIC,
+        &payload,
+    )
+    .map_err(|error| format!("late vote relay frame failed: {error}"))?;
+    let auth = sign_transport_envelope_auth(data_dir, topology, &local_status.node_id, &frame)?;
+    let envelope = TransportLateVoteRelayEnvelope {
+        schema: TRANSPORT_LATE_VOTE_RELAY_SCHEMA.to_string(),
+        topology_id: topology.topology_id.clone(),
+        frame,
+        auth,
+        late_votes: late_votes.to_vec(),
+    };
+    let envelope_json = serde_json::to_string(&envelope)
+        .map_err(|error| format!("late vote relay serialization failed: {error}"))?;
+    let line =
+        transport_one_shot_exchange(topology, target, &envelope_json, LATE_VOTE_RELAY_TIMEOUT_MS)?;
+    let ack: TransportLateVoteRelayAck = serde_json::from_str(&line)
+        .map_err(|error| format!("late vote relay ack from `{target}` parse failed: {error}: {line}"))?;
+    if ack.schema != TRANSPORT_LATE_VOTE_RELAY_ACK_SCHEMA || ack.node_id != target {
+        return Err(format!("late vote relay ack from `{target}` is malformed"));
+    }
+    Ok(ack)
+}
+
+static PENDING_ATTENDANCE_BROADCASTS: Mutex<Vec<std::thread::JoinHandle<()>>> =
+    Mutex::new(Vec::new());
+
+/// Joins attendance broadcasts still running (tests and the CLI before exit).
+pub(super) fn wait_for_pending_attendance_broadcasts() {
+    let handles = match PENDING_ATTENDANCE_BROADCASTS.lock() {
+        Ok(mut pending) => std::mem::take(&mut *pending),
+        Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
+    };
+    for handle in handles {
+        let _ = handle.join();
+    }
+}
+
+/// After this validator applied a block: if it voted for the block and its
+/// vote is in none of the block's certificates, it signs an attendance vote
+/// and sends it to every other validator itself (finding 4: no leader can
+/// withhold it). Reading, signing and sending all run on their own thread;
+/// the delivery handler that calls this never waits for any of it.
+pub(super) fn broadcast_own_attendance_after_apply(
+    data_dir: &Path,
+    key_file: &Path,
+    topology: &NetworkTopology,
+    local_status: &StatusReport,
+    height: u64,
+) {
+    let data_dir = data_dir.to_path_buf();
+    let key_file = key_file.to_path_buf();
+    let topology = topology.clone();
+    let local_status = local_status.clone();
+    let handle = std::thread::spawn(move || {
+        let vote = match postfiat_node::block_clock::own_attendance_after_apply(
+            &data_dir,
+            &key_file,
+            &local_status.node_id,
+            height,
+        ) {
+            Ok(Some(vote)) => vote,
+            Ok(None) => return,
+            Err(error) => {
+                eprintln!("WARN attendance vote for block {height} not made: {error}");
+                return;
+            }
+        };
+        let targets = topology
+            .peers
+            .iter()
+            .map(|peer| peer.node_id.clone())
+            .filter(|node_id| node_id != &local_status.node_id)
+            .collect::<Vec<_>>();
+        let votes = [vote];
+        std::thread::scope(|scope| {
+            for target in &targets {
+                let (data_dir, topology, local_status, votes) =
+                    (&data_dir, &topology, &local_status, &votes);
+                scope.spawn(move || {
+                    if let Err(error) = transport_late_vote_relay_request(
+                        data_dir,
+                        topology,
+                        local_status,
+                        target,
+                        votes,
+                    ) {
+                        eprintln!(
+                            "WARN attendance vote for block {} not sent to `{target}`: {error}",
+                            votes[0].block_height
+                        );
+                    }
+                });
+            }
+        });
+    });
+    let mut pending = match PENDING_ATTENDANCE_BROADCASTS.lock() {
+        Ok(pending) => pending,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    pending.retain(|handle| !handle.is_finished());
+    pending.push(handle);
+}
+
+/// A proposer at a later view must re-propose the block its timeout
+/// certificate fixes with that block's own time and late votes. When this
+/// node never kept them, it asks every peer at once and keeps the first
+/// answer that hashes to the root the certificate names (finding 8).
+pub(super) fn fetch_block_clock_fields_if_missing(
+    data_dir: &Path,
+    topology: &NetworkTopology,
+    local_status: &StatusReport,
+    block_height: u64,
+    timeout_certificate_file: Option<&Path>,
+    deadline_ms: u64,
+) -> Result<(), String> {
+    let Some(root) =
+        postfiat_node::block_clock::required_block_clock_root(timeout_certificate_file, block_height)
+            .map_err(|error| format!("timeout certificate read failed: {error}"))?
+    else {
+        return Ok(());
+    };
+    if postfiat_node::block_clock::remembered_block_clock_fields(data_dir, block_height, &root)
+        .map_err(|error| error.to_string())?
+        .is_some()
+    {
+        return Ok(());
+    }
+    fetch_block_clock_fields_by_root(data_dir, topology, local_status, block_height, &root, deadline_ms)
+}
+
+/// Asks every peer in parallel for the fields with `root`, waits at most
+/// `deadline_ms` in all (dead or slow peers cost nothing extra), and keeps
+/// the first answer whose fields hash to `root`.
+pub(super) fn fetch_block_clock_fields_by_root(
+    data_dir: &Path,
+    topology: &NetworkTopology,
+    local_status: &StatusReport,
+    block_height: u64,
+    root: &str,
+    deadline_ms: u64,
+) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_millis(deadline_ms);
+    let payload = transport_block_clock_fields_payload(&topology.topology_id, block_height, root)?;
+    let (sender, receiver) = mpsc::channel();
+    let mut asked = 0usize;
+    for peer in &topology.peers {
+        if peer.node_id == local_status.node_id {
+            continue;
+        }
+        asked += 1;
+        let (sender, data_dir, topology, local_status, payload, target, root) = (
+            sender.clone(),
+            data_dir.to_path_buf(),
+            topology.clone(),
+            local_status.clone(),
+            payload.clone(),
+            peer.node_id.clone(),
+            root.to_string(),
+        );
+        let _ = std::thread::spawn(move || {
+            let answer = (|| {
+                let frame = frame_message(
+                    &network_domain_from_topology(&topology),
+                    local_status.node_id.clone(),
+                    Some(target.clone()),
+                    TRANSPORT_BLOCK_CLOCK_FIELDS_REQUEST_TOPIC,
+                    &payload,
+                )
+                .map_err(|error| error.to_string())?;
+                let auth =
+                    sign_transport_envelope_auth(&data_dir, &topology, &local_status.node_id, &frame)?;
+                let request = TransportBlockClockFieldsRequestEnvelope {
+                    schema: TRANSPORT_BLOCK_CLOCK_FIELDS_REQUEST_SCHEMA.to_string(),
+                    topology_id: topology.topology_id.clone(),
+                    frame,
+                    auth,
+                    block_height,
+                    root,
+                };
+                let json = serde_json::to_string(&request).map_err(|error| error.to_string())?;
+                let remaining = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .max(1);
+                let line = transport_one_shot_exchange(
+                    &topology,
+                    &target,
+                    &json,
+                    u64::try_from(remaining).unwrap_or(u64::MAX),
+                )?;
+                serde_json::from_str::<TransportBlockClockFieldsResponse>(&line)
+                    .map_err(|error| format!("{error}: {line}"))
+            })();
+            let _ = sender.send(answer);
+        });
+    }
+    drop(sender);
+    for _ in 0..asked {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let Ok(answer) = receiver.recv_timeout(remaining) else {
+            break;
+        };
+        let Ok(TransportBlockClockFieldsResponse {
+            fields: Some(fields),
+            ..
+        }) = answer
+        else {
+            continue;
+        };
+        if fields.block_height == block_height && fields.root() == root {
+            postfiat_node::block_clock::keep_block_clock_fields(data_dir, &fields)
+                .map_err(|error| format!("block clock fields keep failed: {error}"))?;
+            return Ok(());
+        }
+    }
+    Err(format!(
+        "no peer gave the block clock fields of block {block_height} with root {root} within {deadline_ms} ms"
+    ))
 }
 
 fn handle_transport_health_line(
@@ -1787,6 +2153,16 @@ fn handle_transport_block_proposal_line(
         None => None,
     };
     let required_parent = RequiredBlockParent::from(&envelope.required_parent);
+    if let Err(error) = fetch_block_clock_fields_if_missing(
+        data_dir,
+        topology,
+        local_status,
+        required_parent.height.saturating_add(1),
+        timeout_certificate_file.as_deref(),
+        BLOCK_CLOCK_FIELDS_FETCH_DEADLINE_MS,
+    ) {
+        eprintln!("WARN {error}");
+    }
     let unsigned = propose_batch_with_required_parent_with_timings(
         BatchProposalOptions {
             data_dir: data_dir.to_path_buf(),
@@ -3932,6 +4308,16 @@ pub(super) fn transport_peer_certified_batch_round(
         block_hash: local_status.block_tip_hash.clone(),
         state_root: local_status.state_root.clone(),
     });
+    if let Err(error) = fetch_block_clock_fields_if_missing(
+        &options.data_dir,
+        &topology,
+        &local_status,
+        required_parent.height.saturating_add(1),
+        options.timeout_certificate_file.as_deref(),
+        BLOCK_CLOCK_FIELDS_FETCH_DEADLINE_MS,
+    ) {
+        eprintln!("WARN {error}");
+    }
     let unsigned_proposal_options = BatchProposalOptions {
         data_dir: options.data_dir.clone(),
         verify_block_log: false,
@@ -3952,7 +4338,7 @@ pub(super) fn transport_peer_certified_batch_round(
     let expected_unsigned_proposal = proposal_with_timings.proposal;
     postfiat_node::check_operator_batch_submission(&expected_unsigned_proposal, &options.batch_file)
         .map_err(|error| format!("peer certified batch submission failed: {error}"))?;
-    let prevalidated_unsigned_proposal = expected_unsigned_proposal.clone();
+    let mut prevalidated_unsigned_proposal = expected_unsigned_proposal.clone();
     if let Some(block_height) = options.block_height {
         if expected_unsigned_proposal.block_height != block_height {
             return Err(format!(
@@ -4112,6 +4498,16 @@ pub(super) fn transport_peer_certified_batch_round(
             "peer certified batch round requires signed proposal; pass --proposal-key-file"
                 .to_string(),
         );
+    }
+    if proposal.block_time_ms != prevalidated_unsigned_proposal.block_time_ms
+        || proposal.late_votes != prevalidated_unsigned_proposal.late_votes
+    {
+        // A remote proposer chose its own block time and late votes: check
+        // them as every voter will, then hold the proposal to them.
+        postfiat_node::block_clock::check_proposal_block_clock(&options.data_dir, &proposal)
+            .map_err(|error| format!("remote proposal block clock refused: {error}"))?;
+        prevalidated_unsigned_proposal.block_time_ms = proposal.block_time_ms;
+        prevalidated_unsigned_proposal.late_votes = proposal.late_votes.clone();
     }
     let proposal_ms = monotonic_elapsed_ms(proposal_start);
 

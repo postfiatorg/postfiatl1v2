@@ -2512,3 +2512,229 @@ fn signer_registration_stays_active_across_multiple_serve_passes() {
     drop(guards);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn heartbeat_blocks_compose_with_block_clock_pre_and_post_activation_and_reject_tampered_clock() {
+    let root = fresh_temp_dir("heartbeat-block-clock");
+    let data_dir = root.join("v0");
+    let topology_file = root.join("topology.json");
+    let chain_id = "postfiat-heartbeat-block-clock-test";
+    let status0 = postfiat_node::init_consensus_v2_with_native_supply_and_activations(
+        InitConsensusV2Options {
+            data_dir: data_dir.clone(),
+            chain_id: chain_id.to_string(),
+            node_id: "validator-0".to_string(),
+            validator_count: 1,
+            activation_height: 1,
+            storage_activation_height: None,
+        },
+        postfiat_types::GENESIS_NATIVE_SUPPLY_ATOMS,
+        Some(1),
+        Some(2),
+    )
+    .expect("init with both heartbeat and block_clock activations");
+    let topology = postfiat_node::write_consensus_v2_topology_with_native_supply_and_activations(
+        TopologyConsensusV2Options {
+            chain_id: chain_id.to_string(),
+            validators: 1,
+            base_port: 45_150,
+            rpc_base_port: None,
+            hosts: None,
+            output_file: topology_file.clone(),
+            activation_height: 1,
+            storage_activation_height: None,
+        },
+        postfiat_types::GENESIS_NATIVE_SUPPLY_ATOMS,
+        Some(1),
+        Some(2),
+    )
+    .expect("write topology with both activations");
+    assert_eq!(status0.genesis_hash, topology.genesis_hash);
+    validator_keys(ValidatorKeysOptions {
+        data_dir: data_dir.clone(),
+        validators: 1,
+        local_only: false,
+    })
+    .expect("validator keys");
+
+    let apply_heartbeat_at = |height: u64| -> (PathBuf, BlockCertificateFile) {
+        let hb_batch = root.join(format!("hb-{height}.json"));
+        assert!(write_heartbeat_batch(&data_dir, height, &hb_batch).expect("write heartbeat"));
+        let p_file = root.join(format!("p-{height}.json"));
+        let proposal = propose_batch(BatchProposalOptions {
+            data_dir: data_dir.clone(),
+            verify_block_log: false,
+            batch_kind: Some("transparent".to_string()),
+            batch_file: hb_batch.clone(),
+            key_file: Some(data_dir.join(VALIDATOR_KEYS_FILE)),
+            validator_id: Some("validator-0".to_string()),
+            view: Some(0),
+            timeout_certificate_file: None,
+            proposal_file: p_file.clone(),
+        })
+        .expect("propose heartbeat");
+        let v_file = root.join(format!("v-{height}.json"));
+        create_block_vote(BlockVoteOptions {
+            data_dir: data_dir.clone(),
+            verify_block_log: false,
+            key_file: data_dir.join(VALIDATOR_KEYS_FILE),
+            validator_id: Some("validator-0".to_string()),
+            batch_file: Some(hb_batch.clone()),
+            proposal_file: Some(p_file.clone()),
+            timeout_certificate_file: None,
+            block_height: Some(height),
+            vote_file: v_file.clone(),
+        })
+        .expect("vote heartbeat");
+        let v2_prop = create_consensus_v2_proposal_for_block(
+            &data_dir,
+            &proposal,
+            None,
+            &data_dir.join(VALIDATOR_KEYS_FILE),
+        )
+        .expect("v2 prop");
+        let prep_vote = create_consensus_v2_prepare_vote(
+            &data_dir,
+            &v2_prop,
+            None,
+            &data_dir.join(VALIDATOR_KEYS_FILE),
+            "validator-0",
+        )
+        .expect("prep vote");
+        let prep_qc = certify_and_persist_consensus_v2_votes(
+            &data_dir,
+            v2_prop.round,
+            postfiat_types::ConsensusV2Phase::Prepare,
+            Some(v2_prop.block.clone()),
+            vec![prep_vote],
+        )
+        .expect("prep qc");
+        let precommit_vote = create_consensus_v2_precommit_vote(
+            &data_dir,
+            &prep_qc,
+            &data_dir.join(VALIDATOR_KEYS_FILE),
+            "validator-0",
+        )
+        .expect("precommit vote");
+        let precommit_qc = certify_and_persist_consensus_v2_votes(
+            &data_dir,
+            v2_prop.round,
+            postfiat_types::ConsensusV2Phase::Precommit,
+            Some(v2_prop.block.clone()),
+            vec![precommit_vote],
+        )
+        .expect("precommit qc");
+        let v2_commit = assemble_consensus_v2_commit(
+            &data_dir,
+            &proposal,
+            v2_prop,
+            None,
+            prep_qc,
+            precommit_qc,
+        )
+        .expect("v2 commit");
+        let c_file = root.join(format!("c-{height}.json"));
+        let mut cert = aggregate_block_certificate(BlockCertificateOptions {
+            data_dir: data_dir.clone(),
+            verify_block_log: false,
+            batch_file: Some(hb_batch.clone()),
+            proposal_file: Some(p_file),
+            timeout_certificate_file: None,
+            block_height: Some(height),
+            vote_files: vec![v_file],
+            certificate_file: c_file.clone(),
+        })
+        .expect("cert");
+        cert.consensus_v2_commit = Some(v2_commit);
+        cert.block_hash = Some(
+            cert.consensus_v2_commit
+                .as_ref()
+                .expect("commit")
+                .proposal
+                .block
+                .block_id
+                .clone(),
+        );
+        write_consensus_v2_block_certificate_file(&c_file, &cert).expect("write cert");
+        apply_batch(ApplyBatchOptions {
+            data_dir: data_dir.clone(),
+            batch_file: hb_batch.clone(),
+            certificate_file: Some(c_file),
+        })
+        .expect("apply heartbeat");
+        (hb_batch, cert)
+    };
+
+    // Height 1: heartbeat active, block clock not yet active.
+    let (_hb1, cert1) = apply_heartbeat_at(1);
+    assert_eq!(cert1.block_time_ms, None);
+    assert!(cert1.late_votes.is_empty());
+
+    // Height 2: both heartbeat and block clock active.
+    let (hb2, cert2) = apply_heartbeat_at(2);
+    let block2_time = cert2
+        .block_time_ms
+        .expect("height 2 must carry block_time_ms");
+    assert!(block2_time > 0);
+    assert!(cert2.late_votes.is_empty());
+
+    let store = NodeStore::new(&data_dir);
+    let blocks = store.read_blocks().expect("read blocks");
+    assert_eq!(blocks.blocks.len(), 2);
+    assert_eq!(blocks.blocks[0].header.block_time_ms, None);
+    assert_eq!(blocks.blocks[1].header.block_time_ms, Some(block2_time));
+
+    verify_blocks(NodeOptions {
+        data_dir: data_dir.clone(),
+    })
+    .expect("verify_blocks succeeds across heartbeat + block_clock activation boundary");
+
+    // A tampered block_time_ms on an already-applied certificate must be rejected.
+    let mut tampered = cert2.clone();
+    tampered.block_time_ms = Some(block2_time.saturating_add(1));
+    let err = postfiat_node::verify_consensus_v2_already_applied_certificate(
+        &data_dir,
+        &blocks.blocks[1],
+        &tampered,
+    )
+    .expect_err("tampered block_time_ms must be rejected");
+    assert!(
+        err.to_string().contains("block clock fields differ"),
+        "unexpected error: {err}"
+    );
+    let hb2_json = std::fs::read_to_string(&hb2).expect("read hb2");
+    let frame = frame_message(
+        &network_domain_from_topology(&topology),
+        "validator-0".to_string(),
+        Some("validator-0".to_string()),
+        "batch",
+        hb2_json.as_bytes(),
+    )
+    .expect("frame");
+    let state_after = status(NodeOptions {
+        data_dir: data_dir.clone(),
+    })
+    .expect("status");
+    let env_tampered = TransportBatchEnvelope {
+        schema: TRANSPORT_BATCH_SCHEMA.to_string(),
+        topology_id: topology.topology_id.clone(),
+        batch_kind: "transparent".to_string(),
+        frame,
+        auth: None,
+        payload_json: hb2_json,
+        certificate_json: Some(serde_json::to_string(&tampered).expect("tampered json")),
+    };
+    assert!(
+        transport_already_applied_ack(
+            &data_dir,
+            &topology,
+            "validator-0",
+            &env_tampered,
+            &state_after,
+        )
+        .is_err(),
+        "transport_already_applied_ack must reject tampered block_time_ms"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -2768,6 +2768,12 @@ pub fn create_block_vote_for_verified_proposal(
         governance_with_due_validator_registry_activations(&store, &genesis, proposal.block_height)?;
     validate_bridge_exit_root_activation(&proposal, &genesis, &governance)?;
     validate_external_lane_export_root_activation(&proposal, &genesis, &governance)?;
+    crate::block_clock::validate_proposal_block_clock(
+        &store,
+        &genesis,
+        &proposal,
+        Some(crate::block_clock::unix_now_ms()),
+    )?;
     let validators = active_validator_ids(&governance)?;
     let proposal_hash = block_proposal_hash(&proposal)?;
     let target = BlockVoteTarget {
@@ -2799,6 +2805,12 @@ pub fn read_block_vote_for_verified_proposal(
         governance_with_due_validator_registry_activations(&store, &genesis, proposal.block_height)?;
     validate_bridge_exit_root_activation(proposal, &genesis, &governance)?;
     validate_external_lane_export_root_activation(proposal, &genesis, &governance)?;
+    crate::block_clock::validate_block_clock_presence(
+        &genesis,
+        proposal.block_height,
+        proposal.block_time_ms,
+        &proposal.late_votes,
+    )?;
     let validators = active_validator_ids(&governance)?;
     let proposal_hash = block_proposal_hash(proposal)?;
     let target = BlockVoteTarget {
@@ -3081,6 +3093,12 @@ pub(crate) fn aggregate_prevalidated_proposal_block_certificate(
         governance_with_due_validator_registry_activations(&store, &genesis, proposal.block_height)?;
     validate_bridge_exit_root_activation(proposal, &genesis, &governance)?;
     validate_external_lane_export_root_activation(proposal, &genesis, &governance)?;
+    crate::block_clock::validate_block_clock_presence(
+        &genesis,
+        proposal.block_height,
+        proposal.block_time_ms,
+        &proposal.late_votes,
+    )?;
     let validators = active_validator_ids(&governance)?;
     let expected_proposer =
         leader_for_view(&validators, proposal.block_height, proposal.view).map_err(invalid_data)?;
@@ -3202,6 +3220,8 @@ fn aggregate_block_certificate_for_target(
         certificate,
         fastpay_pre_state_effects: target.evidence.fastpay_pre_state_effects,
         consensus_v2_commit: None,
+        block_time_ms: target.evidence.block_time_ms,
+        late_votes: target.evidence.late_votes,
     };
     write_block_certificate_file(&options.certificate_file, &certificate_file)?;
     Ok(certificate_file)
@@ -3246,6 +3266,8 @@ pub fn reconstruct_block_certificate_from_archive(
         certificate: block.header.certificate.clone(),
         fastpay_pre_state_effects: block.fastpay_pre_state_effects.clone(),
         consensus_v2_commit: block.header.consensus_v2_commit.clone(),
+        block_time_ms: block.header.block_time_ms,
+        late_votes: block.header.late_votes.clone(),
     };
     verify_external_block_certificate(
         &genesis,
@@ -3761,6 +3783,13 @@ pub fn verify_consensus_v2_already_applied_certificate(
     {
         return Err(err(
             "incoming consensus v2 commit does not match legacy certificate envelope",
+        ));
+    }
+    if certificate.block_time_ms != stored_block.header.block_time_ms
+        || certificate.late_votes != stored_block.header.late_votes
+    {
+        return Err(err(
+            "incoming consensus v2 certificate block clock fields differ from stored block",
         ));
     }
     let (governance, registry) =
@@ -4469,6 +4498,11 @@ fn block_vote_target_with_timings(
         )?;
         let mut comparable_proposal = proposal.clone();
         comparable_proposal.signature = None;
+        // The time and late votes are the proposer's choice, not derived from
+        // the batch: they are checked on their own below, before the vote.
+        let mut expected = expected;
+        expected.block_time_ms = proposal.block_time_ms;
+        expected.late_votes = proposal.late_votes.clone();
         if expected != comparable_proposal {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -4515,6 +4549,12 @@ fn block_vote_target_with_timings(
         )?;
         validate_bridge_exit_root_activation(&proposal, genesis, &governance)?;
         validate_external_lane_export_root_activation(&proposal, genesis, &governance)?;
+        crate::block_clock::validate_proposal_block_clock(
+            store,
+            genesis,
+            &proposal,
+            Some(crate::block_clock::unix_now_ms()),
+        )?;
         timings.governance_ms = node_timing_elapsed_ms(stage_start);
 
         let stage_start = std::time::Instant::now();
@@ -4722,6 +4762,8 @@ mod bridge_exit_root_activation_tests {
             bridge_exit_root: root,
             pftl_uniswap_receipt_root: None,
             external_lane_export_root: None,
+            block_time_ms: None,
+            late_votes: Vec::new(),
             receipt_count: 0,
             receipt_ids: Vec::new(),
             fastpay_pre_state_effects: Vec::new(),
@@ -4979,6 +5021,8 @@ mod external_lane_export_root_entry_point_tests {
             bridge_exit_root: None,
             pftl_uniswap_receipt_root: None,
             external_lane_export_root: root.then(postfiat_types::bridge_exit_empty_root_v1),
+            block_time_ms: None,
+            late_votes: Vec::new(),
             receipt_count: 0,
             receipt_ids: Vec::new(),
             fastpay_pre_state_effects: Vec::new(),
@@ -5443,6 +5487,11 @@ fn block_proposal_hash(proposal: &BlockProposalFile) -> io::Result<String> {
         bridge_exit_root: proposal.bridge_exit_root.as_deref(),
         pftl_uniswap_receipt_root: proposal.pftl_uniswap_receipt_root.as_deref(),
         external_lane_export_root: proposal.external_lane_export_root.as_deref(),
+        time_and_late_votes_root: postfiat_types::block_time_and_late_votes_root_for(
+            proposal.block_time_ms,
+            &proposal.late_votes,
+        )
+        .as_deref(),
         receipt_ids: &proposal.receipt_ids,
         fastpay_pre_state_effects: &proposal.fastpay_pre_state_effects,
     })
@@ -5571,6 +5620,7 @@ fn block_proposal_hash_from_evidence(
         bridge_exit_root: evidence.bridge_exit_root,
         pftl_uniswap_receipt_root: evidence.pftl_uniswap_receipt_root,
         external_lane_export_root: evidence.external_lane_export_root,
+        time_and_late_votes_root: evidence.time_and_late_votes_root.as_deref(),
         receipt_ids: evidence.receipt_ids,
         fastpay_pre_state_effects: evidence.fastpay_pre_state_effects,
     })
@@ -5591,11 +5641,38 @@ struct BlockProposalHashInput<'a> {
     bridge_exit_root: Option<&'a str>,
     pftl_uniswap_receipt_root: Option<&'a str>,
     external_lane_export_root: Option<&'a str>,
+    time_and_late_votes_root: Option<&'a str>,
     receipt_ids: &'a [String],
     fastpay_pre_state_effects: &'a [postfiat_types::FastPayVersionFenceV1],
 }
 
 fn block_proposal_hash_fields(fields: BlockProposalHashInput<'_>) -> io::Result<String> {
+    if let Some(time_and_late_votes_root) = fields.time_and_late_votes_root {
+        let encoded = serde_json::to_vec(&(
+            "postfiat.block_proposal.v6",
+            fields.chain_id,
+            fields.genesis_hash,
+            fields.protocol_version,
+            fields.block_height,
+            fields.view,
+            fields.parent_hash,
+            fields.proposer,
+            fields.batch_kind,
+            fields.batch_id,
+            fields.payload_hash,
+            fields.state_root,
+            (
+                fields.bridge_exit_root,
+                fields.pftl_uniswap_receipt_root,
+                fields.external_lane_export_root,
+                time_and_late_votes_root,
+            ),
+            fields.receipt_ids,
+            fields.fastpay_pre_state_effects,
+        ))
+        .map_err(invalid_data)?;
+        return Ok(hash_hex("postfiat.block_proposal.v6", &encoded));
+    }
     if let Some(external_lane_export_root) = fields.external_lane_export_root {
         let encoded = serde_json::to_vec(&(
             "postfiat.block_proposal.v5",

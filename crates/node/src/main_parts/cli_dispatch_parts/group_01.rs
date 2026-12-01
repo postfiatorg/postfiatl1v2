@@ -114,6 +114,14 @@ fn run_cli_group_01(command: &str, flags: &[String]) -> Result<(), String> {
                         .map_err(|_| "--heartbeat-activation-height must be a u64".to_string())
                 })
                 .transpose()?;
+            let block_clock_activation_height =
+                flag_value(flags, "--block-clock-activation-height")
+                    .map(|value| {
+                        value.parse::<u64>().map_err(|_| {
+                            "--block-clock-activation-height must be a u64".to_string()
+                        })
+                    })
+                    .transpose()?;
             let options = InitConsensusV2Options {
                 data_dir: PathBuf::from(data_dir),
                 chain_id: chain_id.to_string(),
@@ -122,10 +130,11 @@ fn run_cli_group_01(command: &str, flags: &[String]) -> Result<(), String> {
                 activation_height,
                 storage_activation_height,
             };
-            let report = postfiat_node::init_chain_consensus_v2_with_native_supply_and_heartbeat_activation(
+            let report = init_chain_consensus_v2_with_native_supply_and_activations(
                 options,
                 native_supply_atoms.unwrap_or(postfiat_types::GENESIS_NATIVE_SUPPLY_ATOMS),
                 heartbeat_activation_height,
+                block_clock_activation_height,
                 faucet,
             )
             .map_err(|error| format!("init-consensus-v2 failed: {error}"))?;
@@ -264,6 +273,14 @@ fn run_cli_group_01(command: &str, flags: &[String]) -> Result<(), String> {
                         .map_err(|_| "--heartbeat-activation-height must be a u64".to_string())
                 })
                 .transpose()?;
+            let block_clock_activation_height =
+                flag_value(flags, "--block-clock-activation-height")
+                    .map(|value| {
+                        value.parse::<u64>().map_err(|_| {
+                            "--block-clock-activation-height must be a u64".to_string()
+                        })
+                    })
+                    .transpose()?;
             let options = TopologyConsensusV2Options {
                 chain_id: chain_id.to_string(),
                 validators,
@@ -274,10 +291,11 @@ fn run_cli_group_01(command: &str, flags: &[String]) -> Result<(), String> {
                 activation_height,
                 storage_activation_height,
             };
-            let topology = postfiat_node::write_consensus_v2_topology_with_native_supply_and_heartbeat_activation(
+            let topology = write_consensus_v2_topology_with_native_supply_and_activations(
                 options,
                 native_supply_atoms.unwrap_or(postfiat_types::GENESIS_NATIVE_SUPPLY_ATOMS),
                 heartbeat_activation_height,
+                block_clock_activation_height,
             )
             .map_err(|error| format!("topology-consensus-v2 failed: {error}"))?;
             let json = serde_json::to_string_pretty(&topology)

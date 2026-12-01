@@ -383,6 +383,16 @@ pub struct Genesis {
     /// accept a heartbeat batch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heartbeat_block_activation_height: Option<u64>,
+    /// Height from which every block header carries a block time and the late
+    /// votes for recent blocks (`block_clock_types.rs`). Set in genesis only, so
+    /// a new chain turns it on from block 1. Absent on every existing chain, so
+    /// their genesis bytes, hashes and blocks are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_clock_activation_height: Option<u64>,
+    /// How long after a block its late votes still count (founder decision
+    /// D1). Only with the block clock; absent means 30 000 ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub late_vote_window_ms: Option<u64>,
 }
 
 /// The earliest of the genesis option and the governed height; one-way.
@@ -438,6 +448,8 @@ impl Genesis {
             governance_bft_quorum_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
             heartbeat_block_activation_height: None,
+            block_clock_activation_height: None,
+            late_vote_window_ms: None,
         }
     }
 
@@ -460,6 +472,8 @@ impl Genesis {
             governance_bft_quorum_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
             heartbeat_block_activation_height: None,
+            block_clock_activation_height: None,
+            late_vote_window_ms: None,
         }
     }
 
@@ -513,6 +527,31 @@ impl Genesis {
         }
         if self.fastpay_recovery_v2_activation_height == Some(0) {
             return Err("genesis fastpay_recovery_v2_activation_height must be positive".to_string());
+        }
+        if let Some(activation) = self.block_clock_activation_height {
+            if activation == 0 {
+                return Err("genesis block_clock_activation_height must be positive".to_string());
+            }
+            // Late votes name the consensus v2 block id, the same at every view.
+            if self
+                .consensus_v2_activation_height
+                .is_none_or(|consensus| consensus > activation)
+            {
+                return Err(
+                    "genesis block_clock_activation_height needs consensus v2 active at or before it"
+                        .to_string(),
+                );
+            }
+        }
+        if let Some(window) = self.late_vote_window_ms {
+            if self.block_clock_activation_height.is_none()
+                || window == 0
+                || window > MAX_LATE_VOTE_WINDOW_MS
+            {
+                return Err(format!(
+                    "genesis late_vote_window_ms needs the block clock and must be 1..={MAX_LATE_VOTE_WINDOW_MS}"
+                ));
+            }
         }
         if let Some(lanes) = &self.external_lanes {
             validate_genesis_external_lanes(lanes, self.expected_native_supply_atoms())?;
@@ -716,6 +755,17 @@ pub struct StatusReport {
     pub state_root: String,
     pub block_height: u64,
     pub block_tip_hash: String,
+    /// The tip block's time, from the block clock activation height on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_tip_time_ms: Option<u64>,
+    /// Set when this machine's clock is behind the tip's time by 5 s or more
+    /// (decision D4): at 10 s it refuses every block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_warning: Option<String>,
+    /// The chain's late-vote window, from the block clock activation height
+    /// on; observers read it here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub late_vote_window_ms: Option<u64>,
     pub mempool_pending: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage: Option<StorageStatusReportV1>,
@@ -797,6 +847,14 @@ pub struct BlockHeader {
     pub pftl_uniswap_receipt_root: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_lane_export_root: Option<String>,
+    /// Milliseconds since the Unix epoch, set by the proposer. Present from
+    /// `Genesis::block_clock_activation_height` on, absent before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_time_ms: Option<u64>,
+    /// Signed votes for recent blocks that arrived after those blocks'
+    /// certificates closed. Attendance evidence only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub late_votes: Vec<LateBlockVote>,
     pub receipt_count: u64,
     pub certificate_id: String,
     pub certificate: BlockCertificate,

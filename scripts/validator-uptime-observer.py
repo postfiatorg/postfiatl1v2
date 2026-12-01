@@ -32,6 +32,20 @@ when the observer first starts is not: its activation day comes from
 be older than the ramp-in, so a restarted observer never hands out a new
 ramp-in.
 
+On a chain with the block clock (its headers carry `block_time_ms`) the
+observer uses metric v2 instead (decision D3): it counts from the chain only,
+the block's certificates (consensus v2 precommit and prepare, and the block
+certificate) plus the signed late votes a later block carries for it, and it
+reads no vote record. It also states, per day, how many of the counted votes
+were on time (`on_time_blocks`, decision D2). A late vote for a block may be
+carried by any of the f + 1 blocks after it (f = (n - 1) / 3 for the block's
+n validators) or by any block within the chain's late-vote window after it
+(`late_vote_window_ms` in `status`), never more than 64 blocks later. A block
+counts only once both the f + 1 blocks exist and the tip is the window past it
+(or 64 blocks have passed). Until every block of a day is settled the day is
+incomplete. Late votes are the same from every source; which votes a source's
+copy of a certificate holds can differ after a view change.
+
 Signing and verifying are done by `postfiat-node` (observer-uptime-sign,
 observer-uptime-bundle, observer-uptime-verify).
 """
@@ -73,6 +87,16 @@ QUORUM_POLICY = {
     "max_future_skew_seconds": contract.MAX_FUTURE_SKEW_SECONDS,
     "indeterminate_behavior": "block_new_bindings_and_credits_preserve_existing_access",
 }
+# Metric v2, chains with the block clock only. The window comes from the
+# chain (`late_vote_window_ms` in `status`); the span is the node's constant.
+WINDOW_SPEC_V2_CREDIT_SOURCES = ["precommit_certificate", "prepare_certificate", "block_certificate", "late_vote_on_chain"]
+METRIC_V2 = "accepted-votes-observer-brackets-v2"
+LATE_VOTE_MAX_SPAN_BLOCKS = 64
+
+
+def late_vote_carrier_blocks(validator_count: int) -> int:
+    """f + 1 for a block's n validators, f = (n - 1) // 3; at most the span."""
+    return min((max(validator_count, 1) - 1) // 3 + 1, LATE_VOTE_MAX_SPAN_BLOCKS)
 WINDOW_SPEC = {
     "metric_version": "accepted-votes-observer-brackets-v1",
     "credit_sources": ["precommit_certificate", "prepare_certificate", "proposer_vote_record"],
@@ -206,6 +230,52 @@ def block_committee(header: dict[str, Any]) -> list[str] | None:
     return None
 
 
+def all_certificate_voters(header: dict[str, Any]) -> set[str]:
+    """Metric v2: the consensus v2 certificates and the block certificate."""
+    voters = certificate_voters(header)
+    for vote in (header.get("certificate") or {}).get("votes", []):
+        if isinstance(vote, dict) and isinstance(vote.get("validator"), str):
+            voters.add(vote["validator"])
+    return voters
+
+
+def late_votes(header: dict[str, Any]) -> list[tuple[int, str]]:
+    """(height voted for, validator) of every late vote a block carries."""
+    found = []
+    for entry in header.get("late_votes") or []:
+        if isinstance(entry, dict) and isinstance(entry.get("block_height"), int) and isinstance(entry.get("validator"), str):
+            found.append((entry["block_height"], entry["validator"]))
+    return found
+
+
+def apply_metric_v2(state: dict[str, Any], headers: list[dict[str, Any]], window_ms: int) -> None:
+    """Credit late votes to the blocks they are for, and settle blocks whose window has closed."""
+    held: dict[int, dict[str, Any]] = {}
+    for day in state["days"].values():
+        for height, block in day["blocks"].items():
+            held[int(height)] = block
+    for header in headers:
+        for height, vid in late_votes(header):
+            block = held.get(height)
+            if block is None or height >= header["height"] or vid not in block["registry"]:
+                continue
+            if vid not in block["credited"]:
+                block["credited"] = sorted(set(block["credited"]) | {vid})
+    if not headers:
+        return
+    tip = headers[-1]
+    for height, block in held.items():
+        if block.get("settled", True) or tip["height"] <= height:
+            continue
+        time = block.get("time")
+        tip_time = tip.get("block_time_ms")
+        blocks_passed = tip["height"] - height >= late_vote_carrier_blocks(len(block["registry"]))
+        if tip["height"] - height >= LATE_VOTE_MAX_SPAN_BLOCKS or (
+            blocks_passed and time is not None and tip_time is not None and tip_time - time >= window_ms
+        ):
+            block["settled"] = True
+
+
 def certificate_voters(header: dict[str, Any]) -> set[str]:
     commit = header.get("consensus_v2_commit") or {}
     voters: set[str] = set()
@@ -306,6 +376,16 @@ def poll(state: dict[str, Any] | None, sources: list[Source], network: str, now:
                 if header["parent_hash"] != parent:
                     raise ObserverError(f"block {header['height']} does not follow the block this observer saw last")
                 parent = header["block_hash"]
+            has_timed = any(h.get("block_time_ms") is not None for h in headers)
+            has_untimed = any(h.get("block_time_ms") is None for h in headers)
+            if has_timed and has_untimed:
+                raise ObserverError("a single poll mixed blocks with and without block_time_ms; start a new observer state")
+            if has_timed and state.get("metric_version") != METRIC_V2:
+                if any(day["blocks"] for day in state["days"].values()):
+                    raise ObserverError("the chain started carrying block times after this observer began; start a new observer state")
+                state["metric_version"] = METRIC_V2
+            if has_untimed and state.get("metric_version") == METRIC_V2:
+                raise ObserverError("a block clock chain served a block without a time")
             if last_poll.date() != today:
                 # The head moved across midnight: these blocks cannot be dated.
                 mark_incomplete(state, last_poll.date(), today)
@@ -316,6 +396,18 @@ def poll(state: dict[str, Any] | None, sources: list[Source], network: str, now:
                     # certificate. Several blocks of one read may fall on
                     # either side of a registry change.
                     members = block_committee(header) or sorted(registry)
+                    if state.get("metric_version") == METRIC_V2:
+                        on_time = sorted(all_certificate_voters(header) & set(members))
+                        day["blocks"][str(header["height"])] = {
+                            "hash": header["block_hash"],
+                            "proposer": header["proposer"],
+                            "registry": members,
+                            "credited": on_time,
+                            "on_time": on_time,
+                            "time": header.get("block_time_ms"),
+                            "settled": False,
+                        }
+                        continue
                     day["blocks"][str(header["height"])] = {
                         "hash": header["block_hash"],
                         "proposer": header["proposer"],
@@ -323,10 +415,23 @@ def poll(state: dict[str, Any] | None, sources: list[Source], network: str, now:
                         "credited": sorted(certificate_voters(header) & set(members)),
                         "record": False,
                     }
+            if state.get("metric_version") == METRIC_V2:
+                window_ms = status.get("late_vote_window_ms")
+                if isinstance(window_ms, bool) or not isinstance(window_ms, int) or window_ms <= 0:
+                    raise ObserverError("a block clock chain's status names no late_vote_window_ms")
+                apply_metric_v2(state, headers, window_ms)
         else:
             day_entry(state, today)
 
     tip = fetch_blocks(source, tip_height, tip_height)[0] if tip_height >= 1 else None
+    # The metric follows the chain: v2 where blocks carry a time (decision D3).
+    clock = tip is not None and tip.get("block_time_ms") is not None
+    if state.get("metric_version") == METRIC_V2 and not clock and tip is not None:
+        raise ObserverError("a block clock chain served a block without a time")
+    if clock and state.get("metric_version") != METRIC_V2:
+        if any(day["blocks"] for day in state["days"].values()):
+            raise ObserverError("the chain started carrying block times after this observer began; start a new observer state")
+        state["metric_version"] = METRIC_V2
     state["last_poll_at"] = contract.format_utc(now)
     state["last_height"] = tip_height
     state["last_block_hash"] = tip["block_hash"] if tip else ""
@@ -342,7 +447,8 @@ def poll(state: dict[str, Any] | None, sources: list[Source], network: str, now:
     domain = (((tip or {}).get("consensus_v2_commit") or {}).get("precommit_qc") or {}).get("domain") or {}
     state["committee_epoch"] = domain.get("committee_epoch", state.get("committee_epoch", 0))
 
-    read_vote_records(state, sources, today)
+    if state.get("metric_version") != METRIC_V2:
+        read_vote_records(state, sources, today)
     close_old_days(state, today)
     return state
 
@@ -401,17 +507,24 @@ def day_counts(day: dict[str, Any]) -> dict[str, Any]:
         return day["counts"]
     heights = sorted(int(h) for h in day["blocks"])
     validators: dict[str, dict[str, int]] = {}
+    v2 = any("on_time" in block for block in day["blocks"].values())
     for block in day["blocks"].values():
         for vid in block["registry"]:
-            entry = validators.setdefault(vid, {"committed": 0, "signed": 0})
+            entry = validators.setdefault(vid, {"committed": 0, "signed": 0, "on_time": 0} if v2 else {"committed": 0, "signed": 0})
             entry["committed"] += 1
             if vid in block["credited"]:
                 entry["signed"] += 1
-    return {
+            if v2 and vid in block["on_time"]:
+                entry["on_time"] += 1
+    counts = {
         "from_height": heights[0] if heights else None,
         "to_height": heights[-1] if heights else None,
         "validators": validators,
     }
+    if v2:
+        # A day is whole only once no later block can carry a late vote for it.
+        counts["settled"] = all(block.get("settled", True) for block in day["blocks"].values())
+    return counts
 
 
 def close_old_days(state: dict[str, Any], today: dt.date) -> None:
@@ -421,7 +534,11 @@ def close_old_days(state: dict[str, Any], today: dt.date) -> None:
         day = state["days"][date_text]
         if age > contract.EVALUATION_HORIZON_DAYS + 1:
             del state["days"][date_text]
-        elif age > VOTE_RECORD_RETRY_DAYS and day.get("counts") is None:
+        elif (
+            age > VOTE_RECORD_RETRY_DAYS
+            and day.get("counts") is None
+            and all(block.get("settled", True) for block in day["blocks"].values())
+        ):
             day["counts"] = day_counts(day)
             day["blocks"] = {}
 
@@ -431,6 +548,7 @@ def close_old_days(state: dict[str, Any], today: dt.date) -> None:
 
 def days_for(state: dict[str, Any], vid: str, first_active: dt.date, today: dt.date) -> list[dict[str, Any]]:
     window_start = today - contract.EVALUATION_HORIZON_DAYS * contract.DAY
+    v2 = state.get("metric_version") == METRIC_V2
     out, date = [], max(first_active, window_start)
     while date < today:
         day = state["days"].get(date.isoformat())
@@ -438,10 +556,12 @@ def days_for(state: dict[str, Any], vid: str, first_active: dt.date, today: dt.d
             # The observer was not running: it knows nothing about this day.
             out.append({"date": date.isoformat(), "complete": False, "from_height": None, "to_height": None,
                         "committed_blocks": 0, "signed_blocks": 0, "participation_bps": None})
+            if v2:
+                out[-1]["on_time_blocks"] = 0
         else:
             counts = day_counts(day)
-            mine = counts["validators"].get(vid, {"committed": 0, "signed": 0})
-            complete = bool(day["complete"])
+            mine = counts["validators"].get(vid, {"committed": 0, "signed": 0, "on_time": 0})
+            complete = bool(day["complete"]) and counts.get("settled", True)
             committed, signed = mine["committed"], mine["signed"]
             out.append({
                 "date": date.isoformat(),
@@ -452,6 +572,8 @@ def days_for(state: dict[str, Any], vid: str, first_active: dt.date, today: dt.d
                 "signed_blocks": signed,
                 "participation_bps": signed * 10000 // committed if complete and committed else None,
             })
+            if v2:
+                out[-1]["on_time_blocks"] = mine.get("on_time", 0)
         date += contract.DAY
     return out
 
@@ -506,6 +628,11 @@ def attest(state: dict[str, Any], rows: list[dict[str, Any]], keyset_id: str, ke
     today = now.date()
     window_spec = {
         **WINDOW_SPEC,
+        **(
+            {"metric_version": METRIC_V2, "credit_sources": WINDOW_SPEC_V2_CREDIT_SOURCES}
+            if state.get("metric_version") == METRIC_V2
+            else {}
+        ),
         "window_start": contract.format_utc(contract.midnight(today - contract.EVALUATION_HORIZON_DAYS * contract.DAY)),
         "window_end": contract.format_utc(contract.midnight(today)),
     }
