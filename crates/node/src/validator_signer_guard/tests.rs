@@ -1379,25 +1379,62 @@ pub(super) mod fastpay_rule {
         assert!(error.contains("validator_signer_double_sign"), "{error}");
     }
 
-    /// Review R-B: the registry id comes from the order, as in the node's own
-    /// lock table (`<object>:<version>:<registry>`). A second order on one
-    /// input under another registry id is signed, exactly as the key-file
-    /// node signs it; a certificate verifies only under the committee whose
-    /// registry root equals the order's registry id
-    /// (`fastlane_primary.rs`), so the second vote counts only across a
-    /// registry change. `input_key` is the one place to drop the registry.
     #[test]
-    fn a_second_registry_id_follows_the_node_lock_table() {
+    fn changing_committee_preserves_the_owned_input_reservation() {
         let d = Directory::new();
         let guard = d.open(true);
-        vote(&guard, &order("obj-r2", 1, "alice")).unwrap();
-        let mut other = order("obj-r2", 1, "mallory");
+        vote(&guard, &order("object", 1, "alice")).unwrap();
+        drop(guard);
+        let guard = d.open(false);
+        let mut other = order("object", 1, "bob");
         other.domain.registry_id = "s".repeat(96);
         other.recovery.lock_id = types::fastpay_transfer_lock_id_v1(&other);
-        vote(&guard, &other).unwrap();
-        // Under the first registry id the input stays taken.
-        let error = vote(&guard, &order("obj-r2", 1, "mallory")).unwrap_err();
-        assert!(error.contains("validator_signer_double_sign"), "{error}");
+        assert!(vote(&guard, &other)
+            .unwrap_err()
+            .contains("validator_signer_double_sign"));
+        vote(&guard, &order("object", 2, "bob")).unwrap();
+    }
+
+    #[test]
+    fn legacy_owned_input_history_is_checked_across_committees() {
+        let d = Directory::new();
+        drop(d.open(true));
+        let wal = d.state().join("lanes.wal");
+        let signer = fastpay::key_tag(&public()).unwrap();
+        let legacy = |committee: &str, identity: &str| {
+            let schema = "postfiat.validator-signer.fastpay.v1";
+            let entries = vec![(format!("in|{signer}|{committee}|coin|2"), identity)];
+            let digest = hash_hex(schema, &serde_json::to_vec(&entries).unwrap());
+            format!(
+                "{}\n",
+                serde_json::json!({ "schema": schema, "entries": entries, "digest": digest })
+            )
+        };
+        let first = order("coin", 2, "alice");
+        let prior = legacy("old", &first.recovery.lock_id);
+        std::fs::write(&wal, &prior).unwrap();
+        let guard = d.open(false);
+        vote(&guard, &first).unwrap();
+        assert!(vote(&guard, &order("coin", 2, "bob")).is_err());
+        drop(guard);
+        std::fs::write(&wal, prior + &legacy("later", "different")).unwrap();
+        assert!(SignerGuard::open(&d.state(), false, vec!["test-key".into()], None, None).is_err());
+    }
+
+    #[test]
+    fn a_conflicting_import_leaves_the_owned_vote_table_unchanged() {
+        let d = Directory::new();
+        let guard = d.open(true);
+        let mut locks = serde_json::Map::new();
+        locks.insert("coin:2:first".into(), "one".into());
+        locks.insert("coin:2:second".into(), "two".into());
+        assert!(guard.import_owned_locks(&[public()], &locks).is_err());
+        assert_eq!(guard.fastpay_entries(), 0);
+        locks.insert("coin:2:second".into(), "one".into());
+        assert_eq!(
+            guard.import_owned_locks(&[public()], &locks).unwrap(),
+            ImportCount { read: 2, added: 1 }
+        );
     }
 
     /// Review R-C: an acknowledgement is not a terminal answer, so a later
