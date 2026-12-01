@@ -253,12 +253,14 @@ signing both. What limits the order is the time a validator is stopped.
 
 1. **validator-5 first.** It is not in the FastPay committee (its new key was
    never added), so its move cannot affect FastPay.
-2. **Then 4, 3, 2, 1, 0, one at a time.** The FastPay committee is validators
-   0 to 4 and needs all five. While one of them is stopped (steps 3 to 6 of
-   the move), FastPay makes no payment. Once it is back on the signer it signs
-   again. Do the committee rotation that adds validator-5's key first
-   (`scale/fastpay-committee-any-size`, the validator-5 rotation runbook) and
-   any one stopped validator no longer stops FastPay.
+2. **Then 4, 3, 2, 1, 0, one at a time.** Until height 10000 the FastPay
+   committee in force (epoch 1) signs with validators 0 to 4 and needs all
+   five. While one of them is stopped (steps 3 to 6 of the move), FastPay
+   makes no payment. Once it is back on the signer it signs again. Epoch 2,
+   installed at block 1123, carries validator-5's current key and admits
+   orders from height 10001; from then on one stopped validator no longer
+   stops FastPay ([FastPay committee: the next epoch](fastpay-committee-next-epoch.md),
+   merged as #365).
 3. **validator-0 last.** Its RPC unit has a drop-in (step 1 of the move).
 4. **FastSwap.** Its committee needs 5 of 6 (check `quorum` in
    `/var/lib/postfiat/<v>/fastswap-v1/committee.json`). While one validator
@@ -416,6 +418,9 @@ For a new validator whose key has never signed.
 One validator at a time. The validator is stopped from step 3 to step 6.
 While it is stopped the chain may not make blocks (issue #357: one validator
 down stops the chain). Keep that window short and make no transfers in it.
+#377 removes that stall: once every validator runs a release that includes it,
+a proposer needs only a quorum to hold its blocks
+([Quorum delivery rollout](quorum-delivery-rollout.md)).
 
 This move, the rollback and a second move are rehearsed on a local chain of
 six validators that starts in today's key-file setup:

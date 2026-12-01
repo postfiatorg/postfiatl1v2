@@ -52,7 +52,8 @@ scripts/testnet-validator-doctor \
 
 Green means the local node is running, state verification passes, the active
 registry root is available, partial-history retention is ready, key-file
-permissions are tight, retained account-history index status is visible, and
+permissions are tight, no spendable `faucet_key.json` is in the data directory
+(a critical since #390), retained account-history index status is visible, and
 observed validators are height/root consistent.
 
 For the controlled live fleet:

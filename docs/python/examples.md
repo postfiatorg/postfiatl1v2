@@ -60,6 +60,11 @@ funding = request_faucet_pft(
 print(funding.tx_id)
 ```
 
+`request_faucet_pft()` signs with `<data_dir>/faucet_key.json` and takes no
+faucet key path. Chains created since #390, `scripts/devnet-up` included, keep
+the faucet key outside every data directory; there, fund the wallet with the
+CLI flow of the [faucet runbook](../runbooks/faucet-testnet-transactions.md).
+
 ## Send Transparent PFT
 
 ```python
