@@ -618,8 +618,6 @@ mod fastpay_recovery_node;
 pub mod fastpay_rpc_v2;
 mod fastswap_control_signing;
 pub use consensus_artifacts::tx_finality_proof_id_for_domain;
-#[cfg(test)]
-use consensus_artifacts::write_signed_transfer_file;
 pub use consensus_artifacts::*;
 #[allow(unused_imports)]
 use consensus_artifacts::{

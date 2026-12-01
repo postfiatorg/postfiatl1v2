@@ -1496,8 +1496,13 @@ pub(crate) fn run_validator_loop(
         .open(loop_dir.join(VALIDATOR_LOOP_EVENTS_FILE))
         .ok();
     let events = Arc::new(Mutex::new(events_file));
-    let peers =
-        active_transport_targets(&config.data_dir, &topology, &local_status, "validator loop")?;
+    let peers = active_transport_targets(
+        &config.data_dir,
+        &topology,
+        &local_status,
+        local_status.block_height.saturating_add(1),
+        "validator loop",
+    )?;
     let inbox = register_inbox(
         &config.data_dir,
         config.heartbeat_interval_ms,
