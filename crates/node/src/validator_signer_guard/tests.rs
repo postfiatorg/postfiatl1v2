@@ -1432,8 +1432,16 @@ pub(super) mod fastpay_rule {
         let guard = d.open(true);
         let first = order("coin", 2, "alice");
         vote(&guard, &first).unwrap();
-        // Non-input fence status retains v1 schema while owned-input votes emit v2.
-        sign_status(&guard, &status(&first.recovery.lock_id, None, 10)).unwrap();
+        // Terminal fence status (non-input) retains v1 schema while owned-input votes emit v2.
+        let confirmed = types::FastPayRecoveryDecisionV1::Confirmed {
+            order_digest: postfiat_execution::fastpay_transfer_order_digest_v3(&first),
+            certificate_digest: "c".repeat(96),
+        };
+        sign_status(
+            &guard,
+            &status(&first.recovery.lock_id, Some(confirmed), 10),
+        )
+        .unwrap();
         drop(guard);
 
         let wal_path = d.state().join("lanes.wal");
