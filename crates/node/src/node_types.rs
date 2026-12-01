@@ -1,3 +1,21 @@
+/// Where chain creation places the genesis faucet account's key material.
+/// Chain creation never writes a spendable key inside the validator's data
+/// directory.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum GenesisFaucetKeyTarget {
+    /// Generate an ephemeral keypair, record only the public account in
+    /// `faucet_account.json`, zeroize the secret, and write no key file.
+    #[default]
+    None,
+    /// Generate a new keypair and write the private key file (mode 0600) to
+    /// this path, which must be outside `data_dir` and must not already exist.
+    WriteOutsideDataDir(PathBuf),
+    /// Read an existing public-only JSON account file (refusing any file
+    /// containing `private_key_hex`) and assign the genesis faucet balance to
+    /// its validated ML-DSA-65 public key and derived address.
+    PublicAccountFile(PathBuf),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InitOptions {
     pub data_dir: PathBuf,

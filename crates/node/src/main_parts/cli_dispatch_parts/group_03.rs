@@ -1026,11 +1026,18 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
             println!("{json}");
             Ok(())
         }
+        #[cfg(debug_assertions)]
         "faucet" => {
-            let data_dir = flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR);
-            let key_file = faucet_key(NodeOptions {
-                data_dir: PathBuf::from(data_dir),
-            })
+            let key_file = if flag_present(flags, "--key-file") {
+                let path = flag_value(flags, "--key-file")
+                    .ok_or_else(|| "--key-file requires a path".to_string())?;
+                faucet_key_from_file(Path::new(path))
+            } else {
+                let data_dir = flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR);
+                faucet_key(NodeOptions {
+                    data_dir: PathBuf::from(data_dir),
+                })
+            }
             .map_err(|error| format!("faucet failed: {error}"))?;
             let json = serde_json::to_string_pretty(&key_file)
                 .map_err(|error| format!("faucet serialization failed: {error}"))?;

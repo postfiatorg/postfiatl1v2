@@ -1231,11 +1231,75 @@ pub(super) fn next_pending_sender_sequence(
     })
 }
 
+fn atomic_write_private_key_bytes(path: &Path, contents: &[u8]) -> io::Result<()> {
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if let Some(parent) = path.parent().filter(|value| !value.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let parent = path
+        .parent()
+        .filter(|value| !value.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid key file path"))?;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0u128, |duration| duration.as_nanos());
+    let mut temporary = None;
+    let mut file = None;
+    for attempt in 0..64u32 {
+        let candidate = parent.join(format!(
+            ".{file_name}.{}.{nonce}.{attempt}.tmp",
+            std::process::id()
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        match options.open(&candidate) {
+            Ok(opened) => {
+                temporary = Some(candidate);
+                file = Some(opened);
+                break;
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    let (temporary, mut file) = match (temporary, file) {
+        (Some(temporary), Some(file)) => (temporary, file),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "failed to create unique temporary key file",
+            ));
+        }
+    };
+    if let Err(error) = file.write_all(contents).and_then(|()| file.sync_all()) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
+    drop(file);
+    if let Err(error) = std::fs::rename(&temporary, path) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
+    #[cfg(unix)]
+    if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    set_private_file_permissions(path)
+}
+
 pub(super) fn write_key_file(path: &Path, key_file: &DevKeyFile) -> io::Result<()> {
     validate_dev_key_file(key_file)?;
-    let json = serde_json::to_string_pretty(key_file).map_err(invalid_data)?;
-    atomic_write(path, format!("{json}\n"))?;
-    set_private_file_permissions(path)
+    let mut bytes = Zeroizing::new(serde_json::to_vec_pretty(key_file).map_err(invalid_data)?);
+    bytes.push(b'\n');
+    atomic_write_private_key_bytes(path, &bytes)
 }
 
 pub(super) fn read_key_file(path: &Path) -> io::Result<DevKeyFile> {

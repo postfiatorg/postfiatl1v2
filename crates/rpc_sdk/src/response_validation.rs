@@ -401,8 +401,19 @@ fn validate_local_key_result(
             ));
         }
     }
-    expect_bool_eq(result, "faucet_key_valid", true)?;
-    expect_bool_eq(result, "faucet_key_permissions_valid", true)?;
+    let faucet_key_present = match result.get("faucet_key_present") {
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| invalid_result("faucet_key_present", "expected boolean value"))?,
+        None => true,
+    };
+    if faucet_key_present {
+        expect_bool_eq(result, "faucet_key_valid", true)?;
+        expect_bool_eq(result, "faucet_key_permissions_valid", true)?;
+    } else {
+        expect_bool_eq(result, "faucet_key_valid", false)?;
+        expect_bool_eq(result, "faucet_key_permissions_valid", false)?;
+    }
     clean_string_field(result, "faucet_address")?;
     expect_bool_eq(result, "validator_keys_valid", true)?;
     expect_bool_eq(result, "validator_key_permissions_valid", true)?;

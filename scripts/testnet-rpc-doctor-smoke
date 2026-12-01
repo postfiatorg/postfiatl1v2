@@ -72,9 +72,16 @@ if [ -z "$faucet_address" ] || [ "$faucet_address" = "null" ]; then
   exit 1
 fi
 
+faucet_key_file="$(jq -r '.private_key_policy.faucet_key_file' "$HARNESS_REPORT")"
+if [ -z "$faucet_key_file" ] || [ "$faucet_key_file" = "null" ] || [ ! -f "$faucet_key_file" ]; then
+  echo "missing outside faucet key file in local harness report" >&2
+  exit 1
+fi
+
 account_tx_batch_file="$LOG_DIR/account-tx-funding.batch.json"
 target/debug/postfiat-node batch-transfer \
   --data-dir "$BASE_DIR/$node_id" \
+  --key-file "$faucet_key_file" \
   --to "$ACCOUNT_TX_RECIPIENT" \
   --amount "$ACCOUNT_TX_AMOUNT" \
   --batch-file "$account_tx_batch_file" >"$LOG_DIR/account-tx-funding.batch.out"

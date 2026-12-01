@@ -25,7 +25,7 @@ def node(*args):
     return json.loads(proc.stdout)
 
 
-def deposit(fixture, chain, work, data, certify):
+def deposit(fixture, chain, work, data, faucet_key, certify):
     store = data[0]
     issuer = read_public_record(store/"faucet_account.json")["address"]
     validators = ",".join(path.name for path in data)
@@ -38,7 +38,7 @@ def deposit(fixture, chain, work, data, certify):
     def asset(height, operation):
         quote = node("asset-fee-quote", "--data-dir", store, "--source", issuer, "--operation-json", json.dumps(operation))
         quote_file = write_json(work/f"quote-{height}.json", quote)
-        tx = node("wallet-sign-asset-transaction", "--key-file", store/"faucet_key.json", "--quote-file", quote_file)
+        tx = node("wallet-sign-asset-transaction", "--key-file", faucet_key, "--quote-file", quote_file)
         signed = write_json(work/f"signed-{height}.json", tx)
         batch = work/f"batch-{height}.json"
         node("signed-asset-batch", "--data-dir", store, "--batch-file", batch, "--signed-asset-transaction-files", signed)
@@ -115,7 +115,8 @@ def main():
         work = Path(tmp)
         data = [work / f"validator-{n}" for n in range(6)]
         common = ["--chain-id", chain, "--validators", "6", "--activation-height", "1"]
-        initial = node("init-consensus-v2", *common, "--node-id", "validator-0", "--data-dir", data[0])
+        faucet_key = work / "faucet_key.json"
+        initial = node("init-consensus-v2", *common, "--node-id", "validator-0", "--data-dir", data[0], "--faucet-key-output", faucet_key)
         if fixture:
             registry = lambda p: {v["public_key_hex"] for v in read_public_record(p)["validators"]}
             fresh = registry(data[0]/"validator_registry.json")
@@ -133,7 +134,7 @@ def main():
              "--hosts", ",".join(["127.0.0.1"]*6), "--output", topology)
         destination = "pf" + ("3" if fixture else "a")*40
         batch = work/"transfer.json"
-        node("batch-transfer", "--data-dir", data[1], "--key-file", data[0]/"faucet_key.json",
+        node("batch-transfer", "--data-dir", data[1], "--key-file", faucet_key,
              "--to", destination, "--amount", "100000", "--batch-file", batch)
         servers = []
         try:
@@ -178,7 +179,7 @@ def main():
                                   height=points[0][0], tip=points[0][1], root=points[0][2],
                                   tx=points[0][3], atoms=100000, quorum=checked["quorum"])))
             if fixture:
-                deposit(fixture, chain, work, data, certify)
+                deposit(fixture, chain, work, data, faucet_key, certify)
         finally:
             for proc in servers:
                 proc.terminate()

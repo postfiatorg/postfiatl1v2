@@ -3,6 +3,7 @@ set -euo pipefail
 
 VALIDATORS="${VALIDATORS:-4}"
 BASE_DIR="${BASE_DIR:-devnet/local}"
+FAUCET_KEY_FILE="${FAUCET_KEY_FILE:-$BASE_DIR/faucet_key.json}"
 LOG_DIR="${LOG_DIR:-devnet/logs}"
 CONFIG_DIR="${CONFIG_DIR:-devnet/configs}"
 CHAIN_ID="${CHAIN_ID:-postfiat-local}"
@@ -35,7 +36,8 @@ target/debug/postfiat-node init \
   --data-dir "$BASE_DIR/node0" \
   --chain-id "$CHAIN_ID" \
   --node-id "validator-0" \
-  --validators "$VALIDATORS" >"$LOG_DIR/validator-0.init.log"
+  --validators "$VALIDATORS" \
+  --faucet-key-output "$FAUCET_KEY_FILE" >"$LOG_DIR/validator-0.init.log"
 
 target/debug/postfiat-node validator-keys \
   --data-dir "$BASE_DIR/node0" \
@@ -55,7 +57,6 @@ for ((i = 1; i < VALIDATORS; i++)); do
   cp "$BASE_DIR/node0/shielded.json" "$node_dir/shielded.json"
   cp "$BASE_DIR/node0/bridge.json" "$node_dir/bridge.json"
   cp "$BASE_DIR/node0/faucet_account.json" "$node_dir/faucet_account.json"
-  copy_private_file "$BASE_DIR/node0/faucet_key.json" "$node_dir/faucet_key.json"
   copy_private_file "$BASE_DIR/node0/validator_keys.json" "$node_dir/validator_keys.json"
   # The copied state files carry node0's integrity tags, so each node needs
   # node0's integrity key (as scripts/testnet-local-harness does).

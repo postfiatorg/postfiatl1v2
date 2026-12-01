@@ -3586,6 +3586,10 @@ pub fn faucet_key(options: NodeOptions) -> io::Result<DevKeyFile> {
     read_key_file(&options.data_dir.join(FAUCET_KEY_FILE))
 }
 
+pub fn faucet_key_from_file(path: &Path) -> io::Result<DevKeyFile> {
+    read_key_file(path)
+}
+
 fn ensure_wallet_output_paths_distinct(key_file: &Path, backup_file: &Path) -> io::Result<()> {
     // Resolve existing ancestors too, so new output files reached through a
     // symlinked directory compare equal. Do not create anything during preflight.

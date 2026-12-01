@@ -164,11 +164,13 @@ remote_topology="$bundle_dir/remote-topology.json"
   --output "$remote_topology" >/dev/null
 topology_hash="$(jq -r '.topology_id' "$remote_topology")"
 
+faucet_key_file="$key_material_dir/faucet_key.json"
 "$POSTFIAT_NODE_BIN" init \
   --data-dir "$source_node_dir" \
   --chain-id "$CHAIN_ID" \
   --node-id "validator-0" \
-  --validators "$VALIDATORS" >/dev/null
+  --validators "$VALIDATORS" \
+  --faucet-key-output "$faucet_key_file" >/dev/null
 
 "$POSTFIAT_NODE_BIN" validator-keys \
   --data-dir "$source_node_dir" \
@@ -187,8 +189,7 @@ for ((i = 0; i < VALIDATORS; i++)); do
     --arg node_id "$node_id" \
     '{validators: [.validators[] | select(.node_id == $node_id)]}' \
     "$source_node_dir/validator_keys.json" >"$node_key_dir/validator_keys.json"
-  cp "$source_node_dir/faucet_key.json" "$node_key_dir/faucet_key.json"
-  chmod 600 "$node_key_dir/validator_keys.json" "$node_key_dir/faucet_key.json"
+  chmod 600 "$node_key_dir/validator_keys.json"
   jq -e \
     --arg node_id "$node_id" \
     '.validators | length == 1 and .[0].node_id == $node_id and (.[0].private_key_hex | length > 0)' \
@@ -211,7 +212,6 @@ for ((i = 0; i < VALIDATORS; i++)); do
   log_dir="$REMOTE_LOG_ROOT/$node_id"
   service_name="postfiat-$node_id"
   key_file="$data_dir/validator_keys.json"
-  faucet_key_file="$data_dir/faucet_key.json"
   p2p_address="$(multiaddr_for_host "$host" "$p2p_port")"
 
   jq -cn \
@@ -241,7 +241,6 @@ for ((i = 0; i < VALIDATORS; i++)); do
     --arg data_dir "$data_dir" \
     --arg log_dir "$log_dir" \
     --arg key_file "$key_file" \
-    --arg faucet_key_file "$faucet_key_file" \
     --arg binary_path "$BINARY_PATH" \
     --argjson p2p_port "$p2p_port" \
     --argjson rpc_port "$rpc_port" \
@@ -264,8 +263,7 @@ for ((i = 0; i < VALIDATORS; i++)); do
         validator_registry: "\($data_dir)/validator_registry.json",
         validator_registry_genesis: "\($data_dir)/validator_registry_genesis.json",
         topology: "\($data_dir)/remote-topology.json",
-        validator_keys: $key_file,
-        faucet_key: $faucet_key_file
+        validator_keys: $key_file
       },
       service: {
         name: $service_name,
@@ -275,7 +273,7 @@ for ((i = 0; i < VALIDATORS; i++)); do
       },
       private_key_policy: {
         included_in_bundle: false,
-        required_files: [$key_file, $faucet_key_file],
+        required_files: [$key_file],
         install_mode: "operator-local-or-secure-channel"
       }
     }' >"$config_path"
@@ -319,24 +317,24 @@ the bundle on the local CTO machine at:
 
 - \`$key_material_dir\`
 
-That directory now contains two forms of key material:
+That directory contains separated key material:
 
 - \`source-node/validator_keys.json\`: combined internal MVP validator key set.
 - \`validators/validator-N/validator_keys.json\`: split private key file containing only validator-N's own key.
-- \`validators/validator-N/faucet_key.json\`: faucet key copy for controlled internal testnet use.
+- \`faucet_key.json\`: genesis faucet key stored outside every validator data directory for controlled internal testnet funding only. Do not copy or install it into any validator's data directory.
 
-Each validator runtime still requires:
+Each validator runtime requires only its own:
 
 - \`validator_keys.json\`
-- \`faucet_key.json\`
 
 Install private files only through an operator-local or secure channel and set mode \`600\`.
 The controlled testnet certified-round driver can assemble a certificate from
 split per-validator key files supplied to one operator process. Normal receiving
 validators only need their own \`validator_keys.json\` file and can apply externally
 certified batches. Do not install the combined \`source-node/validator_keys.json\`
-file on runtime validators; distributed vote collection remains the next step
-before no operator process needs access to the full split-key set.
+file or any spendable \`faucet_key.json\` on runtime validators; distributed vote
+collection remains the next step before no operator process needs access to the
+full split-key set.
 
 ## Per Validator Setup
 
@@ -347,7 +345,6 @@ sudo mkdir -p $REMOTE_DATA_ROOT/validator-N $REMOTE_LOG_ROOT/validator-N
 sudo cp genesis.json governance.json ledger.json blocks.json batch_archive.json mempool.json ordered_batches.json receipts.json shielded.json bridge.json faucet_account.json validator_registry.json validator_registry_genesis.json remote-topology.json $REMOTE_DATA_ROOT/validator-N/
 printf '{\n  "node_id": "validator-N",\n  "status": "initialized",\n  "last_run_unix": 0\n}\n' | sudo tee $REMOTE_DATA_ROOT/validator-N/node_state.json >/dev/null
 sudo install -m 600 validator_keys.json $REMOTE_DATA_ROOT/validator-N/validator_keys.json
-sudo install -m 600 faucet_key.json $REMOTE_DATA_ROOT/validator-N/faucet_key.json
 $BINARY_PATH status --data-dir $REMOTE_DATA_ROOT/validator-N
 $BINARY_PATH run --data-dir $REMOTE_DATA_ROOT/validator-N
 \`\`\`
@@ -380,7 +377,7 @@ jq -n \
   --arg key_material_dir "$key_material_dir" \
   --arg per_validator_key_material_dir "$per_validator_key_material_dir" \
   --arg validator_keys_source "$source_node_dir/validator_keys.json" \
-  --arg faucet_key_source "$source_node_dir/faucet_key.json" \
+  --arg faucet_key_source "$faucet_key_file" \
   --arg topology_id "$topology_hash" \
   --arg git_revision "$(git rev-parse HEAD)" \
   --arg git_branch "$(git branch --show-current 2>/dev/null || true)" \
@@ -416,7 +413,7 @@ jq -n \
     },
     private_key_policy: {
       included_in_bundle: false,
-      required_per_validator: ["validator_keys.json", "faucet_key.json"],
+      required_per_validator: ["validator_keys.json"],
       install_mode: "operator-local-or-secure-channel",
       local_private_material_dir: $key_material_dir,
       combined_validator_keys_source: $validator_keys_source,

@@ -556,3 +556,73 @@ fn certified_asset_ops_refuses_prepare_only_with_batch_only_before_overwriting()
     );
     std::fs::remove_dir_all(root).expect("remove fixture");
 }
+
+#[test]
+fn cli_init_and_faucet_release_gate_behave_as_specified() {
+    let root = std::env::temp_dir().join(format!(
+        "postfiat-cli-init-faucet-gate-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time")
+            .as_nanos()
+    ));
+    let data_dir = root.join("validator-0");
+    let data_dir_str = data_dir.to_str().expect("utf-8 data_dir");
+    let conflict = run_cli(vec![
+        "init".to_string(),
+        "--data-dir".to_string(),
+        data_dir_str.to_string(),
+        "--faucet-key-output".to_string(),
+        root.join("k.json").to_str().expect("utf-8").to_string(),
+        "--faucet-account-file".to_string(),
+        root.join("a.json").to_str().expect("utf-8").to_string(),
+    ])
+    .expect_err("mutually exclusive faucet flags must fail");
+    assert!(conflict.contains("--faucet-key-output") && conflict.contains("--faucet-account-file"));
+    assert!(!data_dir.exists());
+
+    run_cli(vec![
+        "init".to_string(),
+        "--data-dir".to_string(),
+        data_dir_str.to_string(),
+        "--chain-id".to_string(),
+        "postfiat-cli-e2".to_string(),
+        "--node-id".to_string(),
+        "validator-0".to_string(),
+        "--validators".to_string(),
+        "1".to_string(),
+    ])
+    .expect("cli init without faucet flags");
+    assert!(data_dir.join("faucet_account.json").is_file());
+    assert!(std::fs::symlink_metadata(data_dir.join("faucet_key.json")).is_err());
+
+    #[cfg(not(debug_assertions))]
+    {
+        let cli_err = run_cli(vec![
+            "faucet".to_string(),
+            "--data-dir".to_string(),
+            data_dir_str.to_string(),
+        ])
+        .expect_err("release cli must exclude faucet");
+        assert_eq!(cli_err, "unknown command `faucet`");
+
+        let rpc_err = run_rpc(&[
+            "--method".to_string(),
+            "faucet".to_string(),
+            "--data-dir".to_string(),
+            data_dir_str.to_string(),
+        ])
+        .expect_err("release rpc must exclude faucet");
+        assert_eq!(rpc_err, "unknown rpc method `faucet`");
+
+        assert!(FAUCET_USAGE_LINE.is_empty());
+    }
+
+    #[cfg(debug_assertions)]
+    {
+        assert!(FAUCET_USAGE_LINE.contains("postfiat-node faucet"));
+    }
+
+    let _ = std::fs::remove_dir_all(root);
+}

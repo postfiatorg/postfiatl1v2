@@ -597,12 +597,18 @@ fn print_rpc_error(id: &str, code: &str, message: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(debug_assertions)]
+const FAUCET_USAGE_LINE: &str = "  postfiat-node faucet [--data-dir PATH | --key-file PATH]\n";
+#[cfg(not(debug_assertions))]
+const FAUCET_USAGE_LINE: &str = "";
+
 fn print_usage() {
+    let faucet_usage = FAUCET_USAGE_LINE;
     eprintln!(
         r#"usage:
-  postfiat-node init [--data-dir PATH] [--chain-id ID] [--node-id ID] [--validators N]
-  postfiat-node init --genesis-file PATH [--data-dir PATH] [--node-id ID]
-  postfiat-node init-consensus-v2 [--data-dir PATH] [--chain-id ID] [--node-id ID] [--validators N] --activation-height N
+  postfiat-node init [--data-dir PATH] [--chain-id ID] [--node-id ID] [--validators N] [--faucet-key-output PATH | --faucet-account-file PATH]
+  postfiat-node init --genesis-file PATH [--data-dir PATH] [--node-id ID] [--faucet-key-output PATH | --faucet-account-file PATH]
+  postfiat-node init-consensus-v2 [--data-dir PATH] [--chain-id ID] [--node-id ID] [--validators N] --activation-height N [--faucet-key-output PATH | --faucet-account-file PATH]
   postfiat-node topology [--validators N] [--base-port PORT] [--hosts CSV --rpc-base-port PORT] [--output PATH]
   postfiat-node topology-consensus-v2 [--validators N] [--base-port PORT] [--hosts CSV --rpc-base-port PORT] --activation-height N [--storage-activation-height N] [--output PATH]
   postfiat-node validator-keys [--data-dir PATH] [--validators N]
@@ -691,8 +697,7 @@ fn print_usage() {
   postfiat-node vault-bridge-withdrawal-relay-bundle [--data-dir PATH] --asset-id ASSET_ID --redemption-id ID --bundle DIR [--overwrite] [--pftl-finalized-height HEIGHT] [--evm-chain-id CHAIN_ID --verifier-address ADDRESS] [--signatures-file SIGNATURES_JSON]
   postfiat-node vault-bridge-export-reserve-packet [--data-dir PATH] --asset-id ASSET_ID --epoch N --bundle DIR [--overwrite]
   postfiat-node vault-bridge-replay-reserve-packet --bundle DIR
-  postfiat-node faucet [--data-dir PATH]
-  postfiat-node wallet-keygen [--chain-id ID] (--master-seed-hex HEX | --master-seed-hex-file PATH) [--account-index N] --key-file PATH --backup-file PATH [--overwrite]
+{faucet_usage}  postfiat-node wallet-keygen [--chain-id ID] (--master-seed-hex HEX | --master-seed-hex-file PATH) [--account-index N] --key-file PATH --backup-file PATH [--overwrite]
   postfiat-node wallet-restore --backup-file PATH --key-file PATH [--overwrite]
   postfiat-node wallet-sign-transfer --key-file PATH --quote-file QUOTE_JSON
   postfiat-node wallet-sign-transfer --key-file PATH --chain-id ID --genesis-hash HASH --protocol-version N --to ADDRESS --amount AMOUNT --fee FEE --sequence N
