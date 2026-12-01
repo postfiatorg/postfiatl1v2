@@ -20,11 +20,6 @@ ASSET_ORCHARD_SWAP_ACTION_SCHEMA,
 DEFAULT_ASSET_ORCHARD_LOCAL_SERVICE_READINESS_TIMEOUT_MS,
 DEFAULT_ASSET_ORCHARD_LOCAL_SERVICE_URL,
 DEFAULT_RPC_FLEET,
-ENABLE_FINALITY_RESPONDER_READ_CACHE,
-ENABLE_FIRST_READY_SEQUENCED_READ,
-ENABLE_PROPOSER_ROUTING,
-ENABLE_RPC_PARENT_WAIT_FINALITY_ROUTE,
-ENABLE_RPC_PARENT_WAIT_SEQUENCED_READ_ROUTE,
 ENABLE_UPSTREAM_KEEPALIVE,
 ETHEREUM_USDC_TOKEN,
 FASTPAY_BROADCAST_METHODS,
@@ -36,7 +31,6 @@ FASTPAY_REQUIRE_PRIMARY_SUCCESS,
 FASTPAY_ROUTE_RETRY_MS,
 FASTPAY_ROUTE_TIMEOUT_MS,
 FINALITY_METHODS,
-FIRST_READY_SEQUENCED_READ_PROPOSERS,
 INJECT_RPC_CAPS,
 LEGACY_A651_ETH_TOKEN,
 LEGACY_A651_UNISWAP_POOL_ID,
@@ -69,18 +63,12 @@ NAVSWAP_TRANSPARENT_PLANNER_INPUTS_SCHEMA,
 NAVSWAP_WALLET_ACTION_BATCH_PREPARE_SCHEMA,
 NAVSWAP_WALLET_ACTION_PREPARE_SCHEMA,
 NAVSWAP_WALLET_ACTION_SCHEMA,
-OPTIMISTIC_CACHED_FINALITY_ROUTE,
 PFUSDC_ASSET_ID,
-PREFERRED_SEQUENCED_READ_VALIDATORS,
-PROPOSER_READY_RETRY_MS,
-PROPOSER_ROUTE_CACHE_MS,
-PROPOSER_ROUTE_RETRY_MS,
-PROPOSER_ROUTE_TIMEOUT_MS,
 RPC_CAPS,
 RPC_FLEET,
+RPC_FLEET_CONFIGURED,
 RPC_HOST,
 RPC_PORT,
-SEQUENCED_ACCOUNT_METHODS,
 SHIELDED_NAVSWAP_EGRESS_POLICY_ID,
 SHIELDED_NAVSWAP_EGRESS_SCHEMA,
 SHIELDED_NAVSWAP_INGRESS_SCHEMA,
@@ -123,7 +111,7 @@ os,
 path,
 server,
 wss } = runtime;
-    let { fastpayFleetStatusCache,fastpayFleetStatusInFlight,latestFinalizedReadCache,preferredSequencedReadIndex,proposerRouteCache,shieldedCertifierLoopState } = runtime;
+    let { fastpayFleetStatusCache,fastpayFleetStatusInFlight,shieldedCertifierLoopState } = runtime;
     const annotateNavswapIdempotency = (...args) => runtime.annotateNavswapIdempotency(...args);
     const assertNoShieldedPrivateMaterial = (...args) => runtime.assertNoShieldedPrivateMaterial(...args);
     const assertVaultBridgeEvidenceMatches = (...args) => runtime.assertVaultBridgeEvidenceMatches(...args);
@@ -391,28 +379,8 @@ wss } = runtime;
         return FINALITY_METHODS.has(method);
     }
 
-    function isSequencedAccountMethod(method) {
-        return SEQUENCED_ACCOUNT_METHODS.has(method);
-    }
-
     function isFastpayBroadcastMethod(method) {
         return FASTPAY_BROADCAST_METHODS.has(method);
-    }
-
-    function shouldUseFirstReadySequencedRead() {
-        if (ENABLE_FIRST_READY_SEQUENCED_READ) return true;
-        const proposer = proposerRouteCache?.selection?.route?.proposer;
-        return typeof proposer === 'string' && FIRST_READY_SEQUENCED_READ_PROPOSERS.has(proposer);
-    }
-
-    function deterministicProposer(validators, height, view = 0) {
-        if (!Array.isArray(validators) || validators.length === 0) {
-            throw new Error('validator set must be nonempty');
-        }
-        const sorted = [...validators].sort();
-        const count = BigInt(sorted.length);
-        const index = Number((BigInt(height) % count + BigInt(view) % count) % count);
-        return sorted[index];
     }
 
     function bftQuorumThreshold(validatorCount) {
@@ -423,21 +391,35 @@ wss } = runtime;
         return new Promise((resolve) => setTimeout(resolve, ms));
     }
 
+    function createBeforeWriteError(error) {
+        if (error && typeof error === 'object' && error.beforeWrite === true) {
+            return error;
+        }
+        const copy = new Error(error?.message || String(error));
+        if (error?.code !== undefined) copy.code = error.code;
+        if (error?.transportClass !== undefined) copy.transportClass = error.transportClass;
+        copy.beforeWrite = true;
+        return copy;
+    }
+
     function rpcTcpRequestOneShotLine(host, port, request, timeoutMs = TCP_TIMEOUT_MS) {
         return new Promise((resolve, reject) => {
             const tcp = net.connect(port, host);
             let buffer = '';
             let settled = false;
             let tcpClosed = false;
+            let wrote = false;
             const timer = setTimeout(() => {
                 if (!settled && !tcpClosed) {
                     settled = true;
                     tcp.destroy();
-                    reject(rpcTransportError('rpc_timeout', `RPC timeout from ${host}:${port}`));
+                    const timeoutError = rpcTransportError('rpc_timeout', `RPC timeout from ${host}:${port}`);
+                    reject(wrote ? timeoutError : createBeforeWriteError(timeoutError));
                 }
             }, timeoutMs);
 
             tcp.on('connect', () => {
+                wrote = true;
                 tcp.write(stringifyJsonWithBigInts(request) + '\n');
             });
             tcp.on('data', (chunk) => {
@@ -459,7 +441,7 @@ wss } = runtime;
                 if (!settled) {
                     settled = true;
                     clearTimeout(timer);
-                    reject(e);
+                    reject(wrote ? e : createBeforeWriteError(e));
                 }
             });
             tcp.on('close', () => {
@@ -467,7 +449,8 @@ wss } = runtime;
                 if (!settled) {
                     settled = true;
                     clearTimeout(timer);
-                    reject(rpcTransportError('rpc_connection_closed', `RPC connection closed by ${host}:${port}`));
+                    const closedError = rpcTransportError('rpc_connection_closed', `RPC connection closed by ${host}:${port}`);
+                    reject(wrote ? closedError : createBeforeWriteError(closedError));
                 }
             });
         });
@@ -548,7 +531,7 @@ wss } = runtime;
         }
 
         close() {
-            this._rejectCurrentAndQueue(rpcTransportError('rpc_connection_closed', `RPC connection closed for ${this.host}:${this.port}`));
+            this._rejectCurrentAndQueue(rpcTransportError('rpc_connection_closed', `RPC connection closed for ${this.host}:${this.port}`), false);
             this._clearConnectTimer();
             if (this.socket) {
                 this.socket.destroy();
@@ -689,15 +672,16 @@ wss } = runtime;
             // An error/timeout can be followed by a delayed close after a new
             // connection has started. Old events cannot evict the new socket.
             if (this.socket !== socket) return;
+            const failedBeforeConnect = this.connecting;
             this._clearConnectTimer();
             this.connecting = false;
             this.socket = null;
             this.buffer = '';
             socket.destroy();
-            this._rejectCurrentAndQueue(error);
+            this._rejectCurrentAndQueue(error, failedBeforeConnect);
         }
 
-        _rejectCurrentAndQueue(error) {
+        _rejectCurrentAndQueue(error, markQueuedBeforeWrite = false) {
             if (this.current) {
                 clearTimeout(this.current.timer);
                 this.current.reject(error);
@@ -706,7 +690,7 @@ wss } = runtime;
             const queued = this.queue.splice(0);
             for (const item of queued) {
                 if (item.timer) clearTimeout(item.timer);
-                item.reject(error);
+                item.reject(markQueuedBeforeWrite ? createBeforeWriteError(error) : error);
             }
         }
     }
@@ -806,669 +790,93 @@ wss } = runtime;
         fastpayFleetStatusInFlight = null;
     }
 
-    function chooseProposerEndpointFromStatuses(fleetStatuses) {
-        const okStatuses = fleetStatuses.filter((entry) => entry.ok);
-        if (okStatuses.length === 0) {
-            throw new Error('no reachable validators for proposer routing');
-        }
-        const groups = new Map();
-        for (const entry of okStatuses) {
-            const key = [
-                entry.status.block_height,
-                entry.status.block_tip_hash,
-                entry.status.state_root,
-            ].join('|');
-            if (!groups.has(key)) groups.set(key, []);
-            groups.get(key).push(entry);
-        }
-        const groupsBySize = [...groups.values()].sort((a, b) => b.length - a.length);
-        const majority = groupsBySize[0];
-        const quorum = bftQuorumThreshold(fleetStatuses.length);
-        if (majority.length < quorum) {
-            throw new Error(`fleet is not converged enough for proposer routing: got ${majority.length}, need ${quorum}`);
-        }
-        const currentHeight = majority[0].status.block_height;
-        const nextHeight = Number(currentHeight) + 1;
-        const validators = fleetStatuses.map((entry) => entry.endpoint.validatorId);
-        const proposer = deterministicProposer(validators, nextHeight, 0);
-        const endpoint = fleetStatuses.find((entry) => entry.endpoint.validatorId === proposer)?.endpoint;
-        const proposerInMajority = majority.some((entry) => entry.endpoint.validatorId === proposer);
-        if (!endpoint || !proposerInMajority) {
-            throw new Error(`deterministic proposer ${proposer} is not in the converged majority`);
-        }
-        return {
-            endpoint,
-            route: {
-                routed: true,
-                proposer,
-                height: nextHeight,
-                view: 0,
-                quorum,
-                converged_count: majority.length,
-                required_current_height: Number(currentHeight),
-                required_state_root: majority[0].status.state_root || null,
-                required_parent_hash: majority[0].status.block_tip_hash || null,
-            },
-        };
+    const ENDPOINT_UNHEALTHY_COOLDOWN_MS = Number.isFinite(runtime.ENDPOINT_UNHEALTHY_COOLDOWN_MS)
+        ? runtime.ENDPOINT_UNHEALTHY_COOLDOWN_MS
+        : 5_000;
+    const unhealthyEndpoints = new Map();
+    let forwardRoundRobinIndex = 0;
+
+    function endpointAddressKey(endpoint) {
+        return `${endpoint.host}:${endpoint.port}`;
     }
 
-    async function chooseProposerEndpointWithRetry(fleet, options = {}) {
-        const timeoutMs = options.timeoutMs ?? PROPOSER_ROUTE_TIMEOUT_MS;
-        const retryMs = options.retryMs ?? PROPOSER_ROUTE_RETRY_MS;
-        const collectStatuses = options.collectStatuses || collectFleetStatuses;
-        const started = Date.now();
-        let attempts = 0;
+    function isEndpointHealthy(endpoint, now = upstreamClockMs()) {
+        const key = endpointAddressKey(endpoint);
+        const until = unhealthyEndpoints.get(key);
+        if (until === undefined) return true;
+        if (until <= now) {
+            unhealthyEndpoints.delete(key);
+            return true;
+        }
+        return false;
+    }
+
+    function markEndpointUnhealthy(endpoint, now = upstreamClockMs()) {
+        unhealthyEndpoints.set(endpointAddressKey(endpoint), now + ENDPOINT_UNHEALTHY_COOLDOWN_MS);
+    }
+
+    function markEndpointHealthy(endpoint) {
+        unhealthyEndpoints.delete(endpointAddressKey(endpoint));
+    }
+
+    function clearUnhealthyEndpoints() {
+        unhealthyEndpoints.clear();
+        forwardRoundRobinIndex = 0;
+    }
+
+    function orderedForwardCandidates(fleet = RPC_FLEET, now = upstreamClockMs()) {
+        if (!Array.isArray(fleet) || fleet.length === 0) {
+            throw new Error('no RPC endpoints configured');
+        }
+        const start = forwardRoundRobinIndex % fleet.length;
+        forwardRoundRobinIndex = (start + 1) % fleet.length;
+        const rotated = [...fleet.slice(start), ...fleet.slice(0, start)];
+        const healthy = rotated.filter((endpoint) => isEndpointHealthy(endpoint, now));
+        return healthy.length > 0 ? healthy : rotated;
+    }
+
+    function failoverCandidatesForEndpoint(preferredEndpoint, fleet = RPC_FLEET, now = upstreamClockMs()) {
+        if (!RPC_FLEET_CONFIGURED) {
+            return [preferredEndpoint || { validatorId: 'primary', host: RPC_HOST, port: RPC_PORT }];
+        }
+        if (!Array.isArray(fleet) || fleet.length === 0) {
+            throw new Error('no RPC endpoints configured');
+        }
+        if (!preferredEndpoint) {
+            return orderedForwardCandidates(fleet, now);
+        }
+        const preferredKey = endpointAddressKey(preferredEndpoint);
+        const startIndex = fleet.findIndex((entry) => endpointAddressKey(entry) === preferredKey);
+        const rotated = startIndex >= 0
+            ? [...fleet.slice(startIndex), ...fleet.slice(0, startIndex)]
+            : [preferredEndpoint, ...fleet];
+        const rest = rotated.slice(1);
+        const restHealthy = rest.filter((entry) => isEndpointHealthy(entry, now));
+        return restHealthy.length > 0
+            ? [rotated[0], ...restHealthy]
+            : (isEndpointHealthy(rotated[0], now) ? [rotated[0]] : rotated);
+    }
+
+    async function rpcForwardLine(request, timeoutMs = TCP_TIMEOUT_MS, channel = 'default', preferredEndpoint = null) {
+        const candidates = failoverCandidatesForEndpoint(preferredEndpoint, RPC_FLEET);
         let lastError = null;
-
-        while (true) {
-            attempts += 1;
-            const fleetStatuses = await collectStatuses(fleet, attempts);
+        for (const endpoint of candidates) {
             try {
-                const selected = chooseProposerEndpointFromStatuses(fleetStatuses);
-                selected.route.route_attempts = attempts;
-                selected.route.route_wait_ms = Date.now() - started;
-                return selected;
+                const line = await rpcTcpRequestLine(endpoint.host, endpoint.port, request, timeoutMs, channel);
+                markEndpointHealthy(endpoint);
+                return { line, endpoint };
             } catch (error) {
-                lastError = error;
-                if (Date.now() - started >= timeoutMs) {
-                    throw new Error(`${lastError.message || lastError} after ${attempts} route attempt(s)`);
+                // Fail over only when TCP connect failed before any request bytes
+                // were written. Once bytes are written, keep single-shot semantics.
+                if (RPC_FLEET_CONFIGURED && error && error.beforeWrite === true) {
+                    markEndpointUnhealthy(endpoint);
+                    lastError = error;
+                    continue;
                 }
-                await sleep(Math.max(0, retryMs));
+                throw error;
             }
         }
-    }
-
-    function invalidateProposerRouteCache() {
-        proposerRouteCache = null;
-    }
-
-    function rememberFinalizedReadEndpoint(line, selection) {
-        if (!selection?.endpoint) return null;
-        try {
-            const response = JSON.parse(line);
-            if (response.ok !== true) return null;
-            const header = response.result?.finality?.block?.header || {};
-            const height = Number(header.height);
-            const stateRoot = header.state_root || null;
-            if (!Number.isFinite(height) || !stateRoot) return null;
-            latestFinalizedReadCache = {
-                cached_at_ms: Date.now(),
-                endpoint: selection.endpoint,
-                height,
-                state_root: stateRoot,
-            };
-            return latestFinalizedReadCache;
-        } catch (e) {
-            return null;
-        }
-    }
-
-    function proposerEndpointForHeight(height, view = 0) {
-        const validators = RPC_FLEET.map((entry) => entry.validatorId);
-        const proposer = deterministicProposer(validators, height, view);
-        const endpoint = RPC_FLEET.find((entry) => entry.validatorId === proposer);
-        if (!endpoint) {
-            throw new Error(`deterministic proposer ${proposer} is not in RPC_FLEET`);
-        }
-        return { proposer, endpoint };
-    }
-
-    function finalityFailureCanAdvanceView(line) {
-        try {
-            const response = JSON.parse(line);
-            if (response?.ok === true) return false;
-            const code = response?.error?.code;
-            // A proposer that already signed in this view (a run that failed
-            // after signing) can never finish it; only the next view can.
-            if (code === 'rpc_finality_view_spent') return true;
-            // `rpc_finality_view_must_repropose`: the view must carry the
-            // timeout certificate's block. It stays usable for that block, and
-            // timing it out would spend it, so the error goes to the client.
-            if (code !== 'rpc_finality_submit_failed') return false;
-            // Nodes without those two codes (release 6.4 and earlier) send
-            // every failure under this one; 6.4 reports a spent view as its
-            // own vote-lock conflict.
-            return /(?:vote request|vote workers|quorum|certificate|transport|timed out|connection|view spent|conflicting block proposal vote already recorded)/i
-                .test(String(response.error.message || ''));
-        } catch (_) {
-            return false;
-        }
-    }
-
-    function exactParentStatus(entry, route) {
-        if (!entry?.ok || !entry.status) return false;
-        if (Number(entry.status.block_height) !== Number(route.required_current_height)) return false;
-        if (route.required_state_root && entry.status.state_root !== route.required_state_root) return false;
-        if (route.required_parent_hash && entry.status.block_tip_hash !== route.required_parent_hash) return false;
-        return true;
-    }
-
-    async function collectFinalityTimeoutVotes(request, route, view, options = {}) {
-        const fleet = options.fleet || RPC_FLEET;
-        const statusCollector = options.collectStatuses || collectFleetStatuses;
-        const requester = options.requester || rpcTcpRequest;
-        const quorum = bftQuorumThreshold(fleet.length);
-        const statuses = await statusCollector(fleet, { channel: 'finality-recovery-status' });
-        const exactParent = statuses.filter((entry) => exactParentStatus(entry, route));
-        if (exactParent.length < quorum) {
-            throw new Error(
-                `finality recovery parent is not held by quorum: got ${exactParent.length}, need ${quorum}`,
-            );
-        }
-        const blockHeight = Number(route.height);
-        const timeoutRequests = exactParent.map(async (entry) => {
-            const response = await requester(entry.endpoint.host, entry.endpoint.port, {
-                version: 'postfiat-local-rpc-v1',
-                id: `${request.id}-timeout-v${view}-${entry.endpoint.validatorId}`,
-                method: 'consensus_v2_timeout_vote',
-                params: {
-                    block_height: blockHeight,
-                    view,
-                    proxy_required_current_height: Number(route.required_current_height),
-                    proxy_required_state_root: route.required_state_root,
-                    proxy_required_parent_hash: route.required_parent_hash,
-                    proxy_readiness_timeout_ms: PROPOSER_ROUTE_TIMEOUT_MS,
-                },
-            }, options.timeoutMs || TCP_TIMEOUT_MS, 'finality-timeout');
-            if (response?.ok !== true || !response.result) {
-                throw new Error(response?.error?.message || 'timeout vote request failed');
-            }
-            const vote = response.result;
-            const validator = vote?.vote?.validator;
-            if (vote.schema !== 'postfiat.block_timeout_vote.v1'
-                || Number(vote.block_height) !== blockHeight
-                || Number(vote.view) !== view
-                || validator !== entry.endpoint.validatorId
-                || vote?.consensus_v2_vote?.validator !== validator) {
-                throw new Error(`invalid timeout vote from ${entry.endpoint.validatorId}`);
-            }
-            return { validator, vote };
-        });
-        const settled = await Promise.allSettled(timeoutRequests);
-        const byValidator = new Map();
-        for (const result of settled) {
-            if (result.status === 'fulfilled') {
-                byValidator.set(result.value.validator, result.value.vote);
-            }
-        }
-        if (byValidator.size < quorum) {
-            throw new Error(
-                `finality recovery collected ${byValidator.size} distinct timeout votes, need ${quorum}`,
-            );
-        }
-        return [...byValidator.entries()]
-            .sort(([left], [right]) => left.localeCompare(right))
-            .slice(0, quorum)
-            .map(([, vote]) => vote);
-    }
-
-    async function recoverFinalityAcrossViews(request, route, options = {}) {
-        if (!route || !Number.isFinite(Number(route.height))) {
-            throw new Error('finality recovery requires an exact proposer route');
-        }
-        const fleet = options.fleet || RPC_FLEET;
-        const requestLine = options.requestLine || rpcTcpRequestLine;
-        const maxRecoveryViews = Math.min(
-            fleet.length - 1,
-            Number.isInteger(options.maxRecoveryViews) ? options.maxRecoveryViews : fleet.length - 1,
-        );
-        let lastLine = options.initialLine || null;
-        let lastError = options.initialError || null;
-        for (let timedOutView = 0; timedOutView < maxRecoveryViews; timedOutView += 1) {
-            const votes = await collectFinalityTimeoutVotes(request, route, timedOutView, options);
-            const recoveryView = timedOutView + 1;
-            const { proposer, endpoint } = proposerEndpointForHeight(route.height, recoveryView);
-            const recoveryRoute = {
-                ...route,
-                proposer,
-                view: recoveryView,
-                recovery_from_view: timedOutView,
-                route_source: 'signed_timeout_recovery',
-            };
-            const compressedVotes = require('zlib')
-                .gzipSync(Buffer.from(JSON.stringify(votes), 'utf8'), { level: 1 })
-                .toString('base64');
-            const voteChunks = compressedVotes.match(/.{1,4000}/g) || [];
-            const timeoutVoteParams = {
-                proxy_timeout_votes_encoding: 'gzip-base64-chunks-v1',
-                proxy_timeout_votes_chunk_count: voteChunks.length,
-            };
-            voteChunks.forEach((chunk, index) => {
-                timeoutVoteParams[`proxy_timeout_votes_chunk_${String(index).padStart(4, '0')}`] = chunk;
-            });
-            const params = {
-                ...(request.params || {}),
-                proxy_consensus_view: recoveryView,
-                ...timeoutVoteParams,
-            };
-            const outbound = requestWithProxyReadiness({ ...request, params }, recoveryRoute);
-            try {
-                lastLine = await requestLine(
-                    endpoint.host,
-                    endpoint.port,
-                    outbound,
-                    options.timeoutMs || TCP_TIMEOUT_MS,
-                    'finality-recovery',
-                );
-                if (!finalityFailureCanAdvanceView(lastLine)) {
-                    return { line: lastLine, route: recoveryRoute, endpoint };
-                }
-                lastError = null;
-            } catch (error) {
-                lastError = error;
-                lastLine = null;
-            }
-        }
-        if (lastLine) return { line: lastLine, route };
-        throw lastError || new Error('finality recovery exhausted its bounded view window');
-    }
-
-    function primeNextProposerRouteCache(route, options = {}) {
-        if (!route || route.route_kind || !Number.isFinite(Number(route.height))) {
-            return null;
-        }
-        const nextHeight = Number(route.height) + 1;
-        const { proposer, endpoint } = proposerEndpointForHeight(nextHeight);
-        const routeSource = options.routeSource || 'post_finality_cache';
-        proposerRouteCache = {
-            cached_at_ms: Date.now(),
-            selection: {
-                endpoint,
-                route: {
-                    routed: true,
-                    proposer,
-                    height: nextHeight,
-                    view: 0,
-                    quorum: bftQuorumThreshold(RPC_FLEET.length),
-                    converged_count: RPC_FLEET.length,
-                    route_attempts: 0,
-                    route_wait_ms: 0,
-                    route_source: routeSource,
-                    required_current_height: options.requiredCurrentHeight ?? null,
-                    required_state_root: options.requiredStateRoot || null,
-                    required_parent_hash: options.requiredParentHash || null,
-                },
-            },
-        };
-        if (options.warmReadiness === true) {
-            startCachedSelectionReadinessProbe(proposerRouteCache.selection, options);
-        }
-        return proposerRouteCache.selection;
-    }
-
-    function primeNextProposerRouteCacheFromResponse(line, route, options = {}) {
-        if (!route) return null;
-        try {
-            const response = JSON.parse(line);
-            if (response.ok === true) {
-                const header = response.result?.finality?.block?.header || {};
-                const finalizedHeight = Number(header.height || route.height);
-                return primeNextProposerRouteCache(route, {
-                    ...options,
-                    routeSource: response.result?.certified_sends_deferred === true
-                        ? 'post_finality_deferred_cache'
-                        : 'post_finality_cache',
-                    requiredCurrentHeight: Number.isFinite(finalizedHeight) ? finalizedHeight : null,
-                    requiredStateRoot: header.state_root || null,
-                    requiredParentHash: header.block_hash || null,
-                });
-            } else {
-                invalidateProposerRouteCache();
-            }
-        } catch (e) {
-            invalidateProposerRouteCache();
-        }
-        return null;
-    }
-
-    function cachedSelection(selection, routeKind = null, cacheHit = false, cacheAgeMs = null) {
-        const route = { ...selection.route };
-        if (routeKind) route.route_kind = routeKind;
-        route.route_cache_hit = cacheHit;
-        if (cacheAgeMs !== null) route.route_cache_age_ms = cacheAgeMs;
-        return {
-            endpoint: selection.endpoint,
-            route,
-        };
-    }
-
-    function endpointStatusMeetsRoute(status, route) {
-        const requiredHeight = Number(route.required_current_height);
-        if (!Number.isFinite(requiredHeight)) return true;
-        const observedHeight = Number(status?.block_height);
-        if (!Number.isFinite(observedHeight) || observedHeight !== requiredHeight) {
-            return false;
-        }
-        if (
-            route.required_state_root
-            && status?.state_root !== route.required_state_root
-        ) {
-            return false;
-        }
-        if (
-            route.required_parent_hash
-            && status?.block_tip_hash !== route.required_parent_hash
-        ) {
-            return false;
-        }
-        return true;
-    }
-
-    function endpointStatusMeetsSequencedReadRoute(status, route) {
-        const requiredHeight = Number(route.required_current_height);
-        if (!Number.isFinite(requiredHeight)) return true;
-        const observedHeight = Number(status?.block_height);
-        if (!Number.isFinite(observedHeight) || observedHeight < requiredHeight) {
-            return false;
-        }
-        if (
-            observedHeight === requiredHeight
-            && route.required_state_root
-            && status?.state_root !== route.required_state_root
-        ) {
-            return false;
-        }
-        return true;
-    }
-
-    async function waitForCachedSelectionReady(selection, options = {}) {
-        const route = selection.route || {};
-        if (!Number.isFinite(Number(route.required_current_height))) {
-            return { waitMs: 0, attempts: 0, observedStatus: null };
-        }
-        const requirementKey = [
-            route.required_current_height,
-            route.required_state_root || '',
-            route.required_parent_hash || '',
-        ].join('|');
-        if (selection.ready_requirement_key === requirementKey) {
-            return {
-                waitMs: 0,
-                attempts: 0,
-                observedStatus: selection.ready_observed_status || null,
-            };
-        }
-        const timeoutMs = options.timeoutMs ?? PROPOSER_ROUTE_TIMEOUT_MS;
-        const retryMs = options.readyRetryMs ?? PROPOSER_READY_RETRY_MS;
-        const statusRequester = options.statusRequester || (async (endpoint) => {
-            const response = await rpcTcpRequest(endpoint.host, endpoint.port, {
-                version: 'postfiat-local-rpc-v1',
-                id: `proxy-ready-${endpoint.validatorId}`,
-                method: 'status',
-                params: {},
-            }, 8000);
-            if (!response.ok || !response.result) {
-                throw new Error(response.error?.message || `status failed for ${endpoint.validatorId}`);
-            }
-            return response.result;
-        });
-        const started = Date.now();
-        let attempts = 0;
-        let lastError = null;
-        let observedStatus = null;
-
-        while (true) {
-            attempts += 1;
-            try {
-                observedStatus = await statusRequester(selection.endpoint, attempts);
-                if (endpointStatusMeetsRoute(observedStatus, route)) {
-                    selection.ready_requirement_key = requirementKey;
-                    selection.ready_observed_status = observedStatus;
-                    return {
-                        waitMs: Date.now() - started,
-                        attempts,
-                        observedStatus,
-                    };
-                }
-                lastError = new Error(
-                    `${selection.endpoint.validatorId} at height ${observedStatus?.block_height}, `
-                    + `need exact parent height ${route.required_current_height}`,
-                );
-            } catch (error) {
-                lastError = error;
-            }
-            if (Date.now() - started >= timeoutMs) {
-                throw new Error(
-                    `cached proposer ${selection.endpoint.validatorId} not ready: `
-                    + `${lastError?.message || lastError} after ${attempts} attempt(s)`,
-                );
-            }
-            await sleep(Math.max(0, retryMs));
-        }
-    }
-
-    function startCachedSelectionReadinessProbe(selection, options = {}) {
-        if (!selection || selection.ready_in_flight) return;
-        if (selection.ready_requirement_key) return;
-        selection.ready_in_flight = waitForCachedSelectionReady(selection, options)
-            .catch((error) => {
-                selection.ready_error = error?.message || String(error);
-            })
-            .finally(() => {
-                selection.ready_in_flight = null;
-            });
-    }
-
-    async function firstReadyEndpointForRoute(fleet, route, options = {}) {
-        const statusMeetsRoute = options.statusMeetsRoute || endpointStatusMeetsRoute;
-        const statusRequester = options.statusRequester || (async (endpoint) => {
-            const response = await rpcTcpRequest(endpoint.host, endpoint.port, {
-                version: 'postfiat-local-rpc-v1',
-                id: `proxy-read-ready-${endpoint.validatorId}`,
-                method: 'status',
-                params: {},
-            }, 8000);
-            if (!response.ok || !response.result) {
-                throw new Error(response.error?.message || `status failed for ${endpoint.validatorId}`);
-            }
-            return response.result;
-        });
-
-        return new Promise((resolve) => {
-            let pending = fleet.length;
-            let resolved = false;
-            for (const endpoint of fleet) {
-                statusRequester(endpoint)
-                    .then((status) => {
-                        if (!resolved && statusMeetsRoute(status, route)) {
-                            resolved = true;
-                            resolve({ endpoint, status });
-                        }
-                    })
-                    .catch(() => {})
-                    .finally(() => {
-                        pending -= 1;
-                        if (!resolved && pending === 0) {
-                            resolve(null);
-                        }
-                    });
-            }
-        });
-    }
-
-    function preferredSequencedReadEndpoint(fleet) {
-        const preferred = PREFERRED_SEQUENCED_READ_VALIDATORS
-            .map((validatorId) => fleet.find((endpoint) => endpoint.validatorId === validatorId))
-            .filter(Boolean);
-        const candidates = preferred.length > 0 ? preferred : fleet;
-        if (candidates.length === 0) {
-            throw new Error('no sequenced read RPC endpoints configured');
-        }
-        const selected = candidates[preferredSequencedReadIndex % candidates.length];
-        preferredSequencedReadIndex += 1;
-        return selected;
-    }
-
-    async function chooseSequencedAccountReadEndpoint(fleet, options = {}) {
-        const now = Date.now();
-        if (
-            proposerRouteCache
-            && Number.isFinite(PROPOSER_ROUTE_CACHE_MS)
-            && PROPOSER_ROUTE_CACHE_MS > 0
-            && now - proposerRouteCache.cached_at_ms <= PROPOSER_ROUTE_CACHE_MS
-            && Number.isFinite(Number(proposerRouteCache.selection.route?.required_current_height))
-        ) {
-            const route = proposerRouteCache.selection.route;
-            if (ENABLE_RPC_PARENT_WAIT_SEQUENCED_READ_ROUTE) {
-                const started = Date.now();
-                const ready = await firstReadyEndpointForRoute(fleet, route, {
-                    ...options,
-                    statusMeetsRoute: endpointStatusMeetsSequencedReadRoute,
-                });
-                if (ready) {
-                    return {
-                        endpoint: ready.endpoint,
-                        route: {
-                            ...route,
-                            route_kind: 'sequenced_account_read',
-                            read_validator: ready.endpoint.validatorId,
-                            route_cache_hit: true,
-                            route_cache_age_ms: now - proposerRouteCache.cached_at_ms,
-                            route_wait_ms: Date.now() - started,
-                            route_attempts: 1,
-                            ready_observed_height: ready.status?.block_height ?? null,
-                            ready_observed_state_root: ready.status?.state_root || null,
-                            readiness_check: 'proxy_min_height_sequenced_read_route',
-                            read_source: 'first_ready_min_height',
-                        },
-                    };
-                }
-            }
-            if (
-                ENABLE_FINALITY_RESPONDER_READ_CACHE
-                &&
-                latestFinalizedReadCache
-                && now - latestFinalizedReadCache.cached_at_ms <= PROPOSER_ROUTE_CACHE_MS
-                && Number(latestFinalizedReadCache.height) === Number(route.required_current_height)
-                && latestFinalizedReadCache.state_root === route.required_state_root
-            ) {
-                return {
-                    endpoint: latestFinalizedReadCache.endpoint,
-                    route: {
-                        ...route,
-                        route_kind: 'sequenced_account_read',
-                        read_validator: latestFinalizedReadCache.endpoint.validatorId,
-                        route_cache_hit: true,
-                        route_cache_age_ms: now - latestFinalizedReadCache.cached_at_ms,
-                        route_wait_ms: 0,
-                        route_attempts: 0,
-                        ready_observed_height: latestFinalizedReadCache.height,
-                        ready_observed_state_root: latestFinalizedReadCache.state_root,
-                        read_source: 'finality_response_endpoint',
-                    },
-                };
-            }
-            const started = Date.now();
-            const timeoutMs = options.timeoutMs ?? PROPOSER_ROUTE_TIMEOUT_MS;
-            const retryMs = options.readyRetryMs ?? PROPOSER_READY_RETRY_MS;
-            let attempts = 0;
-            while (true) {
-                attempts += 1;
-                const ready = await firstReadyEndpointForRoute(fleet, proposerRouteCache.selection.route, options);
-                if (ready) {
-                    if (!options.skipBackgroundReadinessProbe) {
-                        startCachedSelectionReadinessProbe(proposerRouteCache.selection, options);
-                    }
-                    const route = {
-                        ...proposerRouteCache.selection.route,
-                        route_kind: 'sequenced_account_read',
-                        read_validator: ready.endpoint.validatorId,
-                        route_cache_hit: true,
-                        route_cache_age_ms: now - proposerRouteCache.cached_at_ms,
-                        route_wait_ms: Date.now() - started,
-                        route_attempts: attempts,
-                        ready_observed_height: ready.status?.block_height ?? null,
-                        ready_observed_state_root: ready.status?.state_root || null,
-                        read_source: 'first_ready_parent',
-                    };
-                    return { endpoint: ready.endpoint, route };
-                }
-                if (Date.now() - started >= timeoutMs) {
-                    invalidateProposerRouteCache();
-                    break;
-                }
-                await sleep(Math.max(0, retryMs));
-            }
-        }
-
-        if (ENABLE_RPC_PARENT_WAIT_SEQUENCED_READ_ROUTE) {
-            const endpoint = preferredSequencedReadEndpoint(fleet);
-            return {
-                endpoint,
-                route: {
-                    routed: true,
-                    route_kind: 'sequenced_account_read',
-                    read_validator: endpoint.validatorId,
-                    route_source: 'preferred_current_read',
-                    route_cache_hit: false,
-                    route_wait_ms: 0,
-                    route_attempts: 0,
-                    read_source: 'preferred_current_read',
-                },
-            };
-        }
-
-        return chooseProposerEndpointCached(fleet, {
-            ...options,
-            routeKind: 'sequenced_account_read',
-        });
-    }
-
-    async function chooseProposerEndpointCached(fleet, options = {}) {
-        const routeKind = options.routeKind || null;
-        const now = Date.now();
-        if (
-            proposerRouteCache
-            && Number.isFinite(PROPOSER_ROUTE_CACHE_MS)
-            && PROPOSER_ROUTE_CACHE_MS > 0
-            && now - proposerRouteCache.cached_at_ms <= PROPOSER_ROUTE_CACHE_MS
-        ) {
-            try {
-                if (
-                    (ENABLE_RPC_PARENT_WAIT_FINALITY_ROUTE || OPTIMISTIC_CACHED_FINALITY_ROUTE)
-                    && routeKind === null
-                    && Number.isFinite(Number(proposerRouteCache.selection.route?.required_current_height))
-                ) {
-                    startCachedSelectionReadinessProbe(proposerRouteCache.selection, options);
-                    const selected = cachedSelection(
-                        proposerRouteCache.selection,
-                        null,
-                        true,
-                        now - proposerRouteCache.cached_at_ms,
-                    );
-                    selected.route.route_wait_ms = 0;
-                    selected.route.route_attempts = 0;
-                    selected.route.readiness_check = ENABLE_RPC_PARENT_WAIT_FINALITY_ROUTE
-                        ? 'rpc_parent_wait_finality_route'
-                        : 'optimistic_cached_finality_route';
-                    return selected;
-                }
-                const ready = await waitForCachedSelectionReady(proposerRouteCache.selection, options);
-                const selected = cachedSelection(
-                    proposerRouteCache.selection,
-                    routeKind,
-                    true,
-                    now - proposerRouteCache.cached_at_ms,
-                );
-                selected.route.route_wait_ms = ready.waitMs;
-                selected.route.route_attempts = ready.attempts;
-                selected.route.ready_observed_height = ready.observedStatus?.block_height ?? null;
-                selected.route.ready_observed_state_root = ready.observedStatus?.state_root || null;
-                return selected;
-            } catch (error) {
-                invalidateProposerRouteCache();
-            }
-        }
-
-        const selected = await chooseProposerEndpointWithRetry(fleet, options);
-        proposerRouteCache = {
-            cached_at_ms: Date.now(),
-            selection: {
-                endpoint: selected.endpoint,
-                route: { ...selected.route },
-            },
-        };
-        return cachedSelection(selected, routeKind, false, 0);
+        throw lastError || rpcTransportError('rpc_unreachable', 'no reachable RPC validators');
     }
 
     function convergedFleetGroup(fleetStatuses) {
@@ -1557,21 +965,17 @@ wss } = runtime;
         if (['owned_sign', 'owned_unwrap_sign', 'owned_sign_v3', 'owned_unwrap_sign_v3'].includes(method)) {
             throw new Error(`${method} requires request-aware routing`);
         }
-        if (!ENABLE_PROPOSER_ROUTING || !isFinalityMethod(method)) {
-            if (ENABLE_PROPOSER_ROUTING && isSequencedAccountMethod(method)) {
-                if (shouldUseFirstReadySequencedRead()) {
-                    return chooseSequencedAccountReadEndpoint(RPC_FLEET);
-                }
-                return chooseProposerEndpointCached(RPC_FLEET, {
-                    routeKind: 'sequenced_account_read',
-                });
-            }
+        if (!RPC_FLEET_CONFIGURED) {
             return {
                 endpoint: { validatorId: 'primary', host: RPC_HOST, port: RPC_PORT },
                 route: null,
             };
         }
-        return chooseProposerEndpointCached(RPC_FLEET);
+        const candidates = orderedForwardCandidates(RPC_FLEET);
+        return {
+            endpoint: candidates[0],
+            route: null,
+        };
     }
 
     function addProxyRouteEvent(line, route) {
@@ -1580,21 +984,13 @@ wss } = runtime;
             const response = parseJsonWithBigInts(line);
             if (!Array.isArray(response.events)) response.events = [];
             const subject = route.read_validator || route.proposer || route.validator || route.route_kind || 'proxy';
-            let message;
-            if (route.route_kind === 'fastpay_vote') {
-                message = `FastPay vote request routed to ${route.validator} at height ${route.height}`;
-            } else if (route.route_kind === 'sequenced_account_read') {
-                const readValidator = route.read_validator || route.proposer;
-                message = `sequenced account read routed to ${readValidator} for parent height ${route.required_current_height || route.height}`;
-            } else {
-                message = `finality request routed to ${route.proposer} for height ${route.height} view ${route.view}`;
-            }
+            const message = route.route_kind === 'fastpay_vote'
+                ? `FastPay vote request routed to ${route.validator} at height ${route.height}`
+                : `request routed to ${subject}`;
             response.events.unshift({
                 event_type: route.route_kind === 'fastpay_vote'
                     ? 'proxy_fastpay_vote_route'
-                    : route.route_kind === 'sequenced_account_read'
-                        ? 'proxy_sequence_read_route'
-                        : 'proxy_proposer_route',
+                    : 'proxy_rpc_route',
                 subject,
                 message,
             });
@@ -2106,30 +1502,6 @@ wss } = runtime;
         subscription.timer = setInterval(() => poll('interval'), params.interval_ms);
         setImmediate(() => poll('initial'));
         return subscription;
-    }
-
-    function requestWithProxyReadiness(request, route) {
-        if (
-            !route
-            || !isFinalityMethod(request.method)
-            || !Number.isFinite(Number(route.required_current_height))
-        ) {
-            return request;
-        }
-        const params = (
-            request.params
-            && typeof request.params === 'object'
-            && !Array.isArray(request.params)
-        ) ? { ...request.params } : {};
-        params.proxy_required_current_height = Number(route.required_current_height);
-        if (route.required_state_root) {
-            params.proxy_required_state_root = route.required_state_root;
-        }
-        if (route.required_parent_hash) {
-            params.proxy_required_parent_hash = route.required_parent_hash;
-        }
-        params.proxy_readiness_timeout_ms = PROPOSER_ROUTE_TIMEOUT_MS;
-        return { ...request, params };
     }
 
     function normalizeFastpayBroadcastRequest(request) {
@@ -2719,53 +2091,34 @@ wss } = runtime;
 addProxyRouteEvent,
 bftQuorumThreshold,
 broadcastFastpayMutation,
-cachedSelection,
 canonicalReadResult,
 chooseOwnedVoteEndpoint,
-chooseProposerEndpointCached,
-chooseProposerEndpointFromStatuses,
-chooseProposerEndpointWithRetry,
-chooseSequencedAccountReadEndpoint,
 clearFastpayFleetStatusCache,
+clearUnhealthyEndpoints,
 closeUpstreamRpcConnections,
 collectFastpayFleetStatuses,
-collectFinalityTimeoutVotes,
 collectFleetStatuses,
 conciseRpcError,
 convergedFleetGroup,
-deterministicProposer,
-endpointStatusMeetsRoute,
-endpointStatusMeetsSequencedReadRoute,
-exactParentStatus,
 fetchWalletSnapshot,
-finalityFailureCanAdvanceView,
-firstReadyEndpointForRoute,
 firstStructuredFastpayResult,
-invalidateProposerRouteCache,
 isFastpayBroadcastMethod,
 isFastpayCertificateApplyMethod,
 isFinalityMethod,
-isSequencedAccountMethod,
+markEndpointHealthy,
+markEndpointUnhealthy,
 normalizeFastpayBroadcastRequest,
 normalizeWalletSubscriptionParams,
-preferredSequencedReadEndpoint,
-primeNextProposerRouteCache,
-primeNextProposerRouteCacheFromResponse,
-proposerEndpointForHeight,
 readFleetRpcMajority,
 readGroupKey,
-recoverFinalityAcrossViews,
-rememberFinalizedReadEndpoint,
-requestWithProxyReadiness,
 resolveRpcTarget,
 responseEnvelope,
+rpcForwardLine,
 rpcTcpRequest,
 rpcTcpRequestLine,
 rpcTcpRequestOneShotLine,
 sendWalletNotification,
-shouldUseFirstReadySequencedRead,
 sleep,
-startCachedSelectionReadinessProbe,
 startFastpayCertificateRecovery,
 startFastpayRouteWarmup,
 startWalletSubscription,
@@ -2773,7 +2126,6 @@ stopWalletSubscription,
 upstreamEndpointKey,
 upstreamRpcConnection,
 upstreamRpcConnections,
-waitForCachedSelectionReady,
 waitForFastpayConvergedGroup,
 walletSnapshotDigest };
 }

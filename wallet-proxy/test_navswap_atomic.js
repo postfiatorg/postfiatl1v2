@@ -10,17 +10,17 @@ process.env.PFUSDC_ASSET_ID = PFUSDC_ASSET_ID;
 process.env.A651_ASSET_ID = A651_ASSET_ID;
 
 const atomicModule = require('./navswap-atomic');
+const serverExports = require('./server');
 const {
+  FINALITY_TCP_TIMEOUT_MS,
   RPC_CAPS,
   atomicRpcProxyError,
   executeNavswapCapabilities,
   executeNavswapQuote,
   executeNavswapRun,
   isFinalityMethod,
-  isSequencedAccountMethod,
   parseListenHost,
-  requestWithProxyReadiness,
-} = require('./server');
+} = serverExports;
 
 const OWNER_0 = `pf${'1'.repeat(40)}`;
 const OWNER_1 = `pf${'2'.repeat(40)}`;
@@ -264,13 +264,11 @@ function fakeRuntime(handler, overrides = {}) {
     RPC_HOST: 'primary.test',
     RPC_PORT: 27650,
     TCP_TIMEOUT_MS: 1000,
-    requestWithProxyReadiness(request) {
-      return request;
-    },
+    FINALITY_TCP_TIMEOUT_MS: 120_000,
     async resolveRpcTarget() {
       return {
         endpoint: RPC_FLEET[0],
-        route: { routed: true, required_current_height: 999 },
+        route: null,
       };
     },
     async rpcTcpRequest(host, port, request, timeoutMs) {
@@ -487,31 +485,18 @@ async function testFinalityIsSingleShotAndPreservesExactPins() {
   );
 }
 
-async function testWrappedFinalityTransportRoutesToDeterministicProposer() {
-  const proposer = RPC_FLEET[4];
+async function testWrappedFinalityTransportForwardsToResolvedEndpoint() {
+  const target = RPC_FLEET[4];
   let routedMethod = null;
-  let observedRoute = null;
   const harness = fakeRuntime(
     (request) => finalityResponse(request),
     {
       async resolveRpcTarget(method) {
         routedMethod = method;
         return {
-          endpoint: proposer,
-          route: {
-            routed: true,
-            route_kind: 'finality_proposer',
-            proposer: proposer.validatorId,
-            height: 882,
-            view: 0,
-            required_current_height: 881,
-            required_state_root: PARENT_ROOT,
-          },
+          endpoint: target,
+          route: null,
         };
-      },
-      requestWithProxyReadiness(request, route) {
-        observedRoute = route;
-        return request;
       },
     },
   );
@@ -528,38 +513,27 @@ async function testWrappedFinalityTransportRoutesToDeterministicProposer() {
   assert.strictEqual(result.mutation_policy, 'single_shot_no_retry');
   assert.strictEqual(routedMethod, atomicModule.ATOMIC_FINALITY_METHOD);
   assert.strictEqual(harness.calls.length, 1);
-  assert.strictEqual(harness.calls[0].host, proposer.host);
-  assert.strictEqual(harness.calls[0].port, proposer.port);
+  assert.strictEqual(harness.calls[0].host, target.host);
+  assert.strictEqual(harness.calls[0].port, target.port);
+  assert.strictEqual(harness.calls[0].timeoutMs, 120_000);
   assert.notStrictEqual(harness.calls[0].host, RPC_FLEET[0].host);
-  assert.strictEqual(observedRoute.proposer, proposer.validatorId);
-  assert.strictEqual(result.proxy_route.proposer, proposer.validatorId);
+  assert.strictEqual(result.proxy_route, null);
 }
 
-async function testSuccessfulAtomicFinalityPrimesNextProposerRoute() {
-  const remembered = [];
-  const primed = [];
-  const proposer = RPC_FLEET[4];
+async function testSuccessfulAtomicFinalityClearsFastpayFleetStatusCache() {
+  let cleared = 0;
+  const target = RPC_FLEET[4];
   const harness = fakeRuntime(
     (request) => finalityResponse(request),
     {
       async resolveRpcTarget() {
         return {
-          endpoint: proposer,
-          route: {
-            routed: true,
-            proposer: proposer.validatorId,
-            height: 882,
-            required_current_height: 881,
-            required_state_root: PARENT_ROOT,
-          },
+          endpoint: target,
+          route: null,
         };
       },
-      rememberFinalizedReadEndpoint(line, selection) {
-        remembered.push({ response: JSON.parse(line), selection });
-      },
-      primeNextProposerRouteCacheFromResponse(line, route, options) {
-        primed.push({ response: JSON.parse(line), route, options });
-        return { endpoint: RPC_FLEET[5] };
+      clearFastpayFleetStatusCache() {
+        cleared += 1;
       },
     },
   );
@@ -567,13 +541,7 @@ async function testSuccessfulAtomicFinalityPrimesNextProposerRoute() {
   const result = await harness.api.executeAtomicNavswapRun(runBody());
 
   assert.strictEqual(result.ok, true);
-  assert.strictEqual(result.next_proposer_route_cache_primed, true);
-  assert.strictEqual(remembered.length, 1);
-  assert.strictEqual(remembered[0].selection.endpoint, proposer);
-  assert.strictEqual(remembered[0].response.result.tx_id, TX_ID);
-  assert.strictEqual(primed.length, 1);
-  assert.strictEqual(primed[0].route.proposer, proposer.validatorId);
-  assert.deepStrictEqual(primed[0].options, { warmReadiness: true });
+  assert.strictEqual(cleared, 1);
 }
 
 async function testFinalitySuccessBindsBothSignedLegsAndDomain() {
@@ -683,9 +651,11 @@ async function testCapabilitiesDeclareFinalityOnlyAndNoTrustlineOperation() {
 }
 
 function testProxyRoutingAndRawDenial() {
-  assert.strictEqual(isSequencedAccountMethod(atomicModule.ATOMIC_QUOTE_METHOD), true);
   assert.strictEqual(isFinalityMethod(atomicModule.ATOMIC_FINALITY_METHOD), true);
   assert.strictEqual(isFinalityMethod(atomicModule.ATOMIC_RAW_SUBMIT_METHOD), false);
+  assert.strictEqual(FINALITY_TCP_TIMEOUT_MS, 120_000);
+  assert.strictEqual(serverExports.requestWithProxyReadiness, undefined);
+  assert.strictEqual(serverExports.isSequencedAccountMethod, undefined);
   assert.strictEqual(RPC_CAPS.atomic_swap_fee_quote_enabled, true);
   assert.strictEqual(RPC_CAPS.mempool_submit_atomic_swap_finality_enabled, true);
   assert.strictEqual(RPC_CAPS.mempool_submit_atomic_swap_enabled, false);
@@ -722,28 +692,17 @@ function testProxyRoutingAndRawDenial() {
   assert.strictEqual(finalityPairError.code, 'atomic_navswap_pair_not_supported');
 }
 
-function testProxyReadinessNeverRewritesAtomicParentTuple() {
-  const request = {
-    version: 'postfiat-local-rpc-v1',
-    id: 'atomic-run-1',
-    method: atomicModule.ATOMIC_FINALITY_METHOD,
-    params: {
-      signed_atomic_swap_transaction_json: JSON.stringify(signedTransaction()),
-      proxy_required_current_height: 881,
-      proxy_required_parent_hash: PARENT_HASH,
-      proxy_required_state_root: PARENT_ROOT,
-      proxy_readiness_timeout_ms: 1234,
-    },
-  };
-  const route = {
-    required_current_height: 999,
-    required_state_root: '9'.repeat(96),
-  };
-  assert.strictEqual(requestWithProxyReadiness(request, route), request);
-  assert.strictEqual(request.params.proxy_required_current_height, 881);
-  assert.strictEqual(request.params.proxy_required_parent_hash, PARENT_HASH);
-  assert.strictEqual(request.params.proxy_required_state_root, PARENT_ROOT);
-  assert.strictEqual(request.params.proxy_readiness_timeout_ms, 1234);
+async function testAtomicFinalityPreservesQuoteBindingWithoutProxyReadinessRewrite() {
+  const { api, calls } = fakeRuntime((request) => finalityResponse(request));
+  const result = await api.executeAtomicNavswapRun(runBody({
+    proxy_readiness_timeout_ms: 1234,
+  }));
+  assert.strictEqual(result.ok, true);
+  assert.strictEqual(calls.length, 1);
+  assert.strictEqual(calls[0].request.params.proxy_required_current_height, 881);
+  assert.strictEqual(calls[0].request.params.proxy_required_parent_hash, PARENT_HASH);
+  assert.strictEqual(calls[0].request.params.proxy_required_state_root, PARENT_ROOT);
+  assert.strictEqual(calls[0].request.params.proxy_readiness_timeout_ms, 1234);
 }
 
 function testDirectRpcRejectsPrivateMaterial() {
@@ -802,15 +761,15 @@ async function main() {
   await testConfiguredPairRejectsThirdAssetBeforeForwarding();
   await testPrivateMaterialFailsBeforeForwarding();
   await testFinalityIsSingleShotAndPreservesExactPins();
-  await testWrappedFinalityTransportRoutesToDeterministicProposer();
-  await testSuccessfulAtomicFinalityPrimesNextProposerRoute();
+  await testWrappedFinalityTransportForwardsToResolvedEndpoint();
+  await testSuccessfulAtomicFinalityClearsFastpayFleetStatusCache();
   await testFinalitySuccessBindsBothSignedLegsAndDomain();
   await testFinalityTransportErrorIsUnknownAndNeverRetried();
   await testTerminalStaleIsReturnedWithoutRetry();
   await testMalformedSuccessIsUnknownAndNeverRetried();
   await testCapabilitiesDeclareFinalityOnlyAndNoTrustlineOperation();
   testProxyRoutingAndRawDenial();
-  testProxyReadinessNeverRewritesAtomicParentTuple();
+  await testAtomicFinalityPreservesQuoteBindingWithoutProxyReadinessRewrite();
   testDirectRpcRejectsPrivateMaterial();
   await testServerHttpDelegatesUseAtomicBranch();
   console.log('navswap atomic proxy tests passed');
