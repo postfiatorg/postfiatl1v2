@@ -50,6 +50,7 @@ fn tx_finality_from_store(
     tx_id: String,
     audit: Option<impl FnOnce() -> io::Result<BlockVerificationReport>>,
 ) -> io::Result<TxFinalityReport> {
+    let _store_lease = store.transactional_store_lease()?;
     let genesis = store.read_genesis()?;
     let history = match audit.is_some() {
         false => keyed_finality_history(&store, &tx_id)?,
@@ -424,6 +425,15 @@ fn keyed_finality_history(store: &NodeStore, tx_id: &str) -> io::Result<Option<F
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid history range"))?;
     let (tip_hash, tip_state_root) = match block_count {
         0 => ("genesis".to_string(), String::new()),
+        _ if occurrences.is_empty()
+            && !meta.finalized_block_hash.is_empty()
+            && !meta.finalized_state_root.is_empty() =>
+        {
+            (
+                meta.finalized_block_hash.clone(),
+                meta.finalized_state_root.clone(),
+            )
+        }
         _ => {
             let tip = transactional.block(meta.finalized_height)?.ok_or_else(|| {
                 io::Error::new(
@@ -941,6 +951,8 @@ fn fastpay_order_tx_finality_from_store(
                 .cloned()?;
             Some((b, effect, entry.effect_index as u64))
         })
+    } else if store.transactional_storage_active()? {
+        None
     } else {
         let blocks = store.read_blocks()?;
         blocks.blocks.into_iter().find_map(|b| {

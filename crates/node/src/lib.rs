@@ -455,6 +455,10 @@ mod state_commitment;
 mod state_commitment_governance;
 mod storage_vote_guard;
 mod store_lease;
+pub use fastpay_recovery_node::{
+    read_transactional_tip_sidecar, reconcile_transactional_tip_sidecar,
+    transactional_database_present,
+};
 pub use state_commitment::global_issued_asset_supply;
 #[allow(unused_imports)]
 use state_commitment::{
