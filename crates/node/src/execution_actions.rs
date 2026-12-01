@@ -1268,6 +1268,7 @@ pub(super) fn execute_governance_batch(
         block_height,
         false,
         &[],
+        None,
     )
 }
 
@@ -1287,6 +1288,7 @@ pub(super) fn execute_archived_governance_batch(
         block_height,
         true,
         &[],
+        None,
     )
 }
 
@@ -1308,6 +1310,7 @@ pub(super) fn execute_ledgerless_archived_governance_batch(
         block_height,
         true,
         &[],
+        None,
     )
 }
 
@@ -1319,6 +1322,7 @@ pub(super) fn execute_governance_batch_with_replay(
     block_height: u64,
     historical_replay: bool,
     orchard_balances: &[postfiat_types::AssetOrchardAssetBalance],
+    registry: Option<&ValidatorRegistry>,
 ) -> Vec<Receipt> {
     let genesis_lanes = genesis.map(Genesis::external_lanes);
     // Fixed before any action executes, as the batch verification sees it.
@@ -1676,6 +1680,15 @@ pub(super) fn execute_governance_batch_with_replay(
                 update.update_id.clone(),
                 "validator_registry_update_pending",
                 "another validator registry update is pending",
+            ));
+        } else if let Some(reason) = one_pending_registry_update
+            .then(|| gated_registry_update_refusal(registry, update, block_height))
+            .flatten()
+        {
+            receipts.push(Receipt::rejected(
+                update.update_id.clone(),
+                "validator_registry_update_cannot_activate",
+                reason,
             ));
         } else {
             registry_update_recorded = true;
@@ -2246,6 +2259,49 @@ pub(super) fn execute_governance_batch_with_replay(
 /// second update is refused while one is pending, because applying both in
 /// sequence fails the second one's previous-root check and no node could
 /// commit the activation block.
+/// Governance BFT quorum v1: the furthest a validator registry update may
+/// be scheduled after the block that records it. A pending update blocks
+/// every other one until it activates, so this bounds how long a mistaken
+/// height can hold registry maintenance. Tools and tests schedule a few
+/// blocks ahead; 100,000 blocks leaves room for any announced notice period
+/// while ruling out the unreachable heights (`u64::MAX`). Blocks are made on
+/// demand, so in time this is about 28 hours at one block a second and far
+/// longer on a quiet chain: it is a bound, not a recovery path.
+pub const GOVERNANCE_BFT_REGISTRY_UPDATE_HORIZON_BLOCKS: u64 = 100_000;
+
+/// Governance BFT quorum v1: why `update`, recorded at `block_height`, could
+/// not activate, or `None`. It must activate within the horizon, and applied
+/// to `registry` (the registry current at `block_height`; one update is
+/// pending at a time, so it is the one the update will meet) it must pass
+/// the activation checks: previous root, resulting registry and the new root
+/// it declares. Without a registry only the horizon is checked.
+pub(super) fn gated_registry_update_refusal(
+    registry: Option<&ValidatorRegistry>,
+    update: &ValidatorRegistryUpdateRecord,
+    block_height: u64,
+) -> Option<String> {
+    if update.activation_height
+        > block_height.saturating_add(GOVERNANCE_BFT_REGISTRY_UPDATE_HORIZON_BLOCKS)
+    {
+        return Some(format!(
+            "governance_bft_quorum_v1: validator registry update `{}` activates at block {}, \
+             more than {} blocks ahead of block {block_height}",
+            update.update_id,
+            update.activation_height,
+            GOVERNANCE_BFT_REGISTRY_UPDATE_HORIZON_BLOCKS
+        ));
+    }
+    let mut projected = registry?.clone();
+    apply_verified_validator_registry_update_to_registry_inner(
+        &mut projected,
+        update,
+        update.activation_height,
+        "governance_bft_quorum_v1: projected",
+    )
+    .err()
+    .map(|error| error.to_string())
+}
+
 pub(super) fn pending_validator_registry_update(
     governance: &GovernanceState,
     block_height: u64,

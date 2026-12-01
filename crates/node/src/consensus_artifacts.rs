@@ -3438,6 +3438,7 @@ pub(super) fn verify_fastpay_committee_rules_v1_with_min_window(
 /// could commit that block.
 fn verify_one_pending_validator_registry_update(
     governance: &GovernanceState,
+    registry: &ValidatorRegistry,
     batch: &GovernanceActionBatch,
     proposal_slot: u64,
 ) -> io::Result<()> {
@@ -3458,6 +3459,16 @@ fn verify_one_pending_validator_registry_update(
                 pending.update_id, pending.activation_height
             ),
         ));
+    }
+    // The update takes the only pending slot: it must be able to activate.
+    for update in &batch.validator_registry_updates {
+        if let Some(reason) = crate::execution_actions::gated_registry_update_refusal(
+            Some(registry),
+            update,
+            proposal_slot,
+        ) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, reason));
+        }
     }
     Ok(())
 }
@@ -3496,7 +3507,7 @@ pub(super) fn verify_signed_governance_batch(
     if !batch.validator_registry_updates.is_empty()
         && postfiat_types::governance_bft_quorum_v1_active(genesis, governance, proposal_slot)
     {
-        verify_one_pending_validator_registry_update(governance, batch, proposal_slot)?;
+        verify_one_pending_validator_registry_update(governance, registry, batch, proposal_slot)?;
     }
     match crate::cobalt_handoff::verify_governance_authority_batch(
         genesis,

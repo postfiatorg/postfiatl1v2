@@ -1477,6 +1477,19 @@ fn signed_rotation_batch(
     signers: &[usize],
     tag: &str,
 ) -> io::Result<PathBuf> {
+    signed_rotation_batch_to_root(c, validator_index, activation_height, signers, tag, None)
+}
+
+/// As `signed_rotation_batch`, declaring `new_root` (when given) instead of
+/// the root the rotation produces.
+fn signed_rotation_batch_to_root(
+    c: &C,
+    validator_index: usize,
+    activation_height: u64,
+    signers: &[usize],
+    tag: &str,
+    new_root: Option<String>,
+) -> io::Result<PathBuf> {
     let registry = read_validator_registry_file(&c.dir.join(VALIDATOR_REGISTRY_FILE)).unwrap();
     let mut rotated = registry.clone();
     let record = &mut rotated.validators[validator_index];
@@ -1501,7 +1514,8 @@ fn signed_rotation_batch(
         ValidatorRegistryUpdateRequest {
             activation_height,
             previous_registry_root: validator_registry_root(&registry, &c.validators).unwrap(),
-            new_registry_root: validator_registry_root(&rotated, &c.validators).unwrap(),
+            new_registry_root: new_root
+                .unwrap_or_else(|| validator_registry_root(&rotated, &c.validators).unwrap()),
             previous_trust_graph_root: None,
             new_trust_graph_root: None,
             trust_graph_transition_id: None,
@@ -1702,4 +1716,102 @@ fn registry_update_pending_rule_is_inactive_below_the_gate() {
             .len(),
         2
     );
+}
+
+/// Second read of #401: a pending update with a well-formed but wrong new
+/// registry root was recorded, failed at its activation block, and the
+/// one-pending rule then refused every correction. With the gate the update
+/// is projected onto the current registry at admission and must produce the
+/// root it declares; a corrected update is then accepted and activates.
+#[test]
+fn governance_bft_refuses_a_registry_update_whose_root_does_not_follow() {
+    let c = chain("pending-bad-root", 6);
+    let bad_root = Some("aa".repeat(48));
+    // Assembled before the gate: below it nothing changes.
+    let bad =
+        signed_rotation_batch_to_root(&c, 4, 3, &[0, 1, 2, 3, 4], "bad-root", bad_root.clone())
+            .unwrap();
+    schedule_gate(&c, 1);
+    let error = signed_rotation_batch_to_root(&c, 4, 3, &[0, 1, 2, 3, 4], "bad-draft", bad_root)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("new validator registry root mismatch"), "{error}");
+    let error = apply_batch_file(&c, bad.clone()).unwrap_err().to_string();
+    assert!(error.contains("new validator registry root mismatch"), "{error}");
+    assert_eq!(tip(&c), 0);
+    // Execution refuses it too, should it arrive unverified.
+    let mut governance = c.store.read_governance().unwrap();
+    let receipts = execute_with_registry(&c, &mut governance, &bad, 1);
+    assert_eq!(receipts[0].code, "validator_registry_update_cannot_activate");
+    assert!(receipts[0].message.contains("new validator registry root mismatch"));
+    assert!(governance.validator_registry_updates.is_empty());
+    assert!(c
+        .store
+        .read_governance()
+        .unwrap()
+        .validator_registry_updates
+        .is_empty());
+
+    // The correct update is admitted and activates at block 3.
+    let good = signed_rotation_batch(&c, 4, 3, &[0, 1, 2, 3, 4], "good-root").unwrap();
+    let receipts = apply_batch_file(&c, good).unwrap();
+    assert!(receipts.iter().all(|r| r.accepted), "{receipts:?}");
+    for tag in ["bad-root-filler-2", "bad-root-activation-3"] {
+        let (batch_file, _) = signed_amendment_batch(
+            &c,
+            postfiat_types::GOVERNANCE_KIND_FASTPAY_FEE_V1_ACTIVATION_HEIGHT,
+            500,
+            5,
+            &[0, 1, 2, 3, 5],
+            tag,
+        )
+        .unwrap();
+        apply_batch_file(&c, batch_file).unwrap_or_else(|e| panic!("{tag}: {e}"));
+    }
+    assert_eq!(tip(&c), 3);
+    let rotated_4 = ml_dsa_65_keygen_from_seed(&[184; 32]);
+    assert_eq!(registry_key(&c, 4), bytes_to_hex(&rotated_4.public_key));
+}
+
+/// Second read of #401: an update scheduled at `u64::MAX` stayed pending
+/// forever and blocked every later registry change. With the gate an
+/// activation height more than the horizon ahead is refused at admission.
+#[test]
+fn governance_bft_refuses_a_registry_update_beyond_the_horizon() {
+    let c = chain("pending-horizon", 6);
+    let far = signed_rotation_batch(&c, 4, u64::MAX, &[0, 1, 2, 3, 4], "far").unwrap();
+    schedule_gate(&c, 1);
+    let error = apply_batch_file(&c, far.clone()).unwrap_err().to_string();
+    assert!(error.contains("blocks ahead"), "{error}");
+    let mut governance = c.store.read_governance().unwrap();
+    let receipts = execute_with_registry(&c, &mut governance, &far, 1);
+    assert_eq!(receipts[0].code, "validator_registry_update_cannot_activate");
+    assert!(governance.validator_registry_updates.is_empty());
+    let error = signed_rotation_batch(&c, 4, 2 + 100_000, &[0, 1, 2, 3, 4], "past-horizon")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("blocks ahead"), "{error}");
+    let edge = signed_rotation_batch(&c, 4, 1 + 100_000, &[0, 1, 2, 3, 4], "at-horizon").unwrap();
+    let receipts = apply_batch_file(&c, edge).unwrap();
+    assert!(receipts.iter().all(|r| r.accepted), "{receipts:?}");
+}
+
+/// Executes the batch file as a block does, with the current registry.
+fn execute_with_registry(
+    c: &C,
+    governance: &mut GovernanceState,
+    batch_file: &Path,
+    height: u64,
+) -> Vec<Receipt> {
+    let registry = read_validator_registry_file(&c.dir.join(VALIDATOR_REGISTRY_FILE)).unwrap();
+    crate::execution_actions::execute_governance_batch_with_replay(
+        governance,
+        None,
+        Some(&c.genesis),
+        &read_governance_action_batch_file(batch_file).unwrap(),
+        height,
+        false,
+        &[],
+        Some(&registry),
+    )
 }

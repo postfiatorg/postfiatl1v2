@@ -2841,8 +2841,11 @@ fn apply_governance_batch_internal(
     crate::solana_exit_governance::verify_rotation_interlock(
         &genesis, &governance, &ledger, parent_numbered_count, &batch, block_height,
     )?;
-    if crate::solana_exit_governance::needs_signatures(&genesis, &batch, block_height)
-        || (historical_replay.is_none() && !allow_unsigned_test_fixture)
+    let verified_registry = if crate::solana_exit_governance::needs_signatures(
+        &genesis,
+        &batch,
+        block_height,
+    ) || (historical_replay.is_none() && !allow_unsigned_test_fixture)
         || postfiat_types::governance_bft_quorum_v1_active(&genesis, &governance, block_height)
         || consensus_artifacts::fastpay_committee_rules_v1_require_signatures(
             &governance,
@@ -2864,7 +2867,10 @@ fn apply_governance_batch_internal(
             &batch,
             block_height,
         )?;
-    }
+        Some(registry)
+    } else {
+        None
+    };
     verify_storage_commitment_action_readiness(&store, &genesis, &batch, &chain_tip)?;
     ensure_governance_batch_lifecycle_ready(&genesis, &batch, block_height)?;
     let receipts = crate::execution_actions::execute_governance_batch_with_replay(
@@ -2875,6 +2881,7 @@ fn apply_governance_batch_internal(
         block_height,
         false,
         shielded.asset_orchard_balances(),
+        verified_registry.as_ref(),
     );
     let consensus_proposal = build_block_proposal_from_state(BlockProposalPlan {
         genesis: &genesis,
