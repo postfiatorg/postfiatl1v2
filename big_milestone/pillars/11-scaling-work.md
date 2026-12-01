@@ -52,6 +52,8 @@ Facts newer than the item notes further down. Read these first.
 | Lean proof checker with an independent re-check of compiled proofs | [#369](https://github.com/postfiatorg/postfiatl1v2/pull/369) |
 | Chain creation above ten validators | [#353](https://github.com/postfiatorg/postfiatl1v2/pull/353) |
 | Provisional minimum validator machine in the validator guide (`4 processors, 8 GB, 200 GB`) | [postfiatorg.github.io#94](https://github.com/postfiatorg/postfiatorg.github.io/pull/94) |
+| Lane export fingerprint recorded for `main`; warning on pull requests, enforced on `main` and at release (E3) | [#380](https://github.com/postfiatorg/postfiatl1v2/pull/380) |
+| Consensus v2 timeout QC merge behind activation point, with general Lean proofs (B6) | [#367](https://github.com/postfiatorg/postfiatl1v2/pull/367) |
 
 ## The work, in order
 
@@ -128,8 +130,7 @@ Start: [#366](https://github.com/postfiatorg/postfiatl1v2/pull/366). The fix is 
 - After a change of signing set, cancels can be blocked for a long window, or for good.
 - A cancel does not fit in one transaction above about 20 members.
 
-**B6. Consensus timeout fix.**
-Start: [#367](https://github.com/postfiatorg/postfiatl1v2/pull/367). Passed its second review. Merge once its checks pass on the updated branch.
+**B6. Consensus timeout fix.** Merged in [#367](https://github.com/postfiatorg/postfiatl1v2/pull/367).
 
 ### Track C. Uptime is measured fairly
 
@@ -182,7 +183,7 @@ Done when: a chain created with 100 billion PFT passes the full test suite, and 
 
 **E2. Chain creation writes no spendable key into a validator's folder, and the `faucet` command is not in a release build.** Not started.
 
-**E3. The red check on `main`.** [#380](https://github.com/postfiatorg/postfiatl1v2/pull/380). Fix its own failing check, record the fingerprint `main` builds now, and apply the per-release rule.
+**E3. The red check on `main`.** Merged in [#380](https://github.com/postfiatorg/postfiatl1v2/pull/380).
 
 ### Track F. Validators reach each other without our private network
 
