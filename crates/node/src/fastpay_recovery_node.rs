@@ -2368,12 +2368,14 @@ pub fn owned_cancel_attest_v3_typed(
         signature_hex: String::new(),
     };
     let signing_bytes = attestation.signing_bytes().map_err(fastpay_invalid_data)?;
+    let payload_json = serde_json::to_string(&attestation).map_err(fastpay_invalid_data)?;
     let signature = sign_for_fastpay_committee(
         &options.data_dir,
         &committee,
         validator_id,
         &signing_bytes,
         postfiat_types::FASTPAY_CANCEL_ATTESTATION_CONTEXT_V1,
+        &payload_json,
     )?;
     // Same lock table and key as a vote: refuses if any input is locked to a
     // different order, and is durable before the signature is returned.

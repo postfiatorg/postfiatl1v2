@@ -2050,6 +2050,7 @@ mod validator_signer_tests {
             postfiat_execution::OWNED_UNWRAP_CONTEXT_V3,
             postfiat_execution::FASTPAY_APPLY_ACK_CONTEXT_V1,
             postfiat_types::FASTPAY_FENCE_STATUS_CONTEXT_V2,
+            postfiat_types::FASTPAY_CANCEL_ATTESTATION_CONTEXT_V1,
             postfiat_execution::OWNED_TRANSFER_CONTEXT,
             postfiat_execution::OWNED_UNWRAP_CONTEXT,
         ] {
@@ -2096,6 +2097,57 @@ mod validator_signer_tests {
         let (description, _) =
             describe_validator_signer(&socket, Duration::from_secs(5)).expect("describe");
         assert_eq!(description.fastpay_entries, 2);
+        // Cancel attestation over the socket: allowed on a fresh input, refused
+        // when another lock already holds that input.
+        let cancel_ctx = postfiat_types::FASTPAY_CANCEL_ATTESTATION_CONTEXT_V1;
+        let fresh_order = fastpay_order("obj-2", "alice");
+        let cancel_fresh = postfiat_types::FastPayCancelAttestationV1 {
+            schema: postfiat_types::FASTPAY_CANCEL_ATTESTATION_SCHEMA_V1.to_string(),
+            domain: fresh_order.domain.clone(),
+            committee_epoch: 1,
+            lock_id: fresh_order.recovery.lock_id.clone(),
+            inputs: fresh_order.inputs.clone(),
+            validator_id: "validator-0".to_string(),
+            signature_hex: String::new(),
+        };
+        let cancel_bytes = cancel_fresh.signing_bytes().expect("cancel bytes");
+        let cancel_sig = signer
+            .sign_with_payload(
+                "validator-0",
+                cancel_ctx,
+                &cancel_bytes,
+                Some(&serde_json::to_string(&cancel_fresh).expect("cancel json")),
+            )
+            .expect("cancel attestation");
+        assert!(ml_dsa_65_verify_with_context(
+            &public,
+            &cancel_bytes,
+            &cancel_sig,
+            cancel_ctx
+        ));
+        let cancel_conflict = postfiat_types::FastPayCancelAttestationV1 {
+            schema: postfiat_types::FASTPAY_CANCEL_ATTESTATION_SCHEMA_V1.to_string(),
+            domain: conflict.domain.clone(),
+            committee_epoch: 1,
+            lock_id: conflict.recovery.lock_id.clone(),
+            inputs: conflict.inputs.clone(),
+            validator_id: "validator-0".to_string(),
+            signature_hex: String::new(),
+        };
+        let cancel_err = signer
+            .sign_with_payload(
+                "validator-0",
+                cancel_ctx,
+                &cancel_conflict.signing_bytes().expect("conflict bytes"),
+                Some(&serde_json::to_string(&cancel_conflict).expect("conflict json")),
+            )
+            .unwrap_err();
+        assert!(
+            cancel_err
+                .to_string()
+                .contains("validator_signer_double_sign"),
+            "{cancel_err}"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
