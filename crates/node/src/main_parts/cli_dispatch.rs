@@ -295,7 +295,7 @@ use postfiat_node::faucet_key;
 #[cfg(debug_assertions)]
 use postfiat_node::faucet_key_from_file;
 #[cfg(test)]
-use postfiat_node::{init, init_consensus_v2};
+use postfiat_node::{init, init_consensus_v2, write_consensus_v2_topology};
 use postfiat_ordering_fast::bft_quorum_threshold;
 use postfiat_privacy_orchard::{AssetOrchardSwapProvingKey, AssetOrchardSwapVerifyingKey};
 use postfiat_rpc_sdk::{
