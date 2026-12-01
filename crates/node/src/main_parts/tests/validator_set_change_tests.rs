@@ -20,9 +20,15 @@ mod validator_set_change_tests {
     use std::io;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     const CHAIN_ID: &str = "postfiat-validator-set-change-test";
+    /// A voter's service serves until its round has finished. How many
+    /// connections a round opens depends on timing: the proposer dials a new
+    /// one whenever a pooled stream has gone stale or slow.
+    const ROUND_CONNECTION_BUDGET: usize = 100_000;
 
     struct Net {
         root: PathBuf,
@@ -200,6 +206,7 @@ mod validator_set_change_tests {
             let proposer =
                 postfiat_ordering_fast::leader_for_view(&active, height, 0).expect("leader");
             let label = format!("h{height}");
+            let shutdown = Arc::new(AtomicBool::new(false));
             let mut handles = Vec::new();
             for id in &active {
                 if id == &proposer {
@@ -211,15 +218,15 @@ mod validator_set_change_tests {
                 let vote_dir = data_dir.join(format!("{label}-votes"));
                 let key_file = data_dir.join(VALIDATOR_KEYS_FILE);
                 let listener = self.listeners[index].try_clone().expect("listener");
+                let shutdown = Arc::clone(&shutdown);
                 handles.push(std::thread::spawn(move || {
-                    let shutdown = std::sync::atomic::AtomicBool::new(false);
                     crate::transport_runtime::transport_validator_serve_inner(
                         data_dir,
                         topology_file,
                         key_file,
                         vote_dir,
                         Some("127.0.0.1".to_string()),
-                        2,
+                        ROUND_CONNECTION_BUDGET,
                         30_000,
                         None,
                         true,
@@ -255,35 +262,39 @@ mod validator_set_change_tests {
                 .unwrap_or_else(|error| panic!("peer health at {height}: {error}"));
             assert_eq!(authenticated, active.len() - 1);
             assert_eq!(required, active.len() - 1);
-            transport_peer_certified_batch_round(TransportPeerCertifiedBatchRoundOptions {
-                data_dir: data_dir.clone(),
-                topology_file: self.topology_file.clone(),
-                batch_kind: Some(kind.to_string()),
-                batch_file,
-                key_file: data_dir.join(VALIDATOR_KEYS_FILE),
-                proposal_key_file: Some(data_dir.join(VALIDATOR_KEYS_FILE)),
-                require_local_proposer: true,
-                require_signed_proposal: true,
-                allow_peer_failures: false,
-                quorum_early_full_propagation: false,
-                artifact_dir: self.root.join(format!("{label}-artifacts")),
-                block_height: Some(height),
-                view: Some(0),
-                timeout_certificate_file: None,
-                timeout_ms: 15_000,
-                send_retries: 2,
-                retry_backoff_ms: 50,
-                vote_phase_deadline_ms: PEER_VOTE_PHASE_DEADLINE_MS,
-                local_apply_before_certified_send: false,
-                defer_certified_sends: false,
-                commit_processed_dir: None,
-                required_parent: None,
-            })
-            .unwrap_or_else(|error| panic!("round at {height} by {proposer}: {error}"));
+            let round =
+                transport_peer_certified_batch_round(TransportPeerCertifiedBatchRoundOptions {
+                    data_dir: data_dir.clone(),
+                    topology_file: self.topology_file.clone(),
+                    batch_kind: Some(kind.to_string()),
+                    batch_file,
+                    key_file: data_dir.join(VALIDATOR_KEYS_FILE),
+                    proposal_key_file: Some(data_dir.join(VALIDATOR_KEYS_FILE)),
+                    require_local_proposer: true,
+                    require_signed_proposal: true,
+                    allow_peer_failures: false,
+                    quorum_early_full_propagation: false,
+                    artifact_dir: self.root.join(format!("{label}-artifacts")),
+                    block_height: Some(height),
+                    view: Some(0),
+                    timeout_certificate_file: None,
+                    timeout_ms: 15_000,
+                    send_retries: 2,
+                    retry_backoff_ms: 50,
+                    vote_phase_deadline_ms: PEER_VOTE_PHASE_DEADLINE_MS,
+                    local_apply_before_certified_send: false,
+                    defer_certified_sends: false,
+                    commit_processed_dir: None,
+                    required_parent: None,
+                });
+            // The round has finished: close the proposer's pooled streams, then
+            // stop the services.
             crate::transport_runtime::clear_transport_vote_stream_pool_for_test(
                 &self.topology_file,
             )
             .expect("close vote sessions");
+            shutdown.store(true, Ordering::Release);
+            round.unwrap_or_else(|error| panic!("round at {height} by {proposer}: {error}"));
             for handle in handles {
                 let report = handle.join().expect("thread").expect("validator service");
                 assert!(report.rejected.is_empty(), "{:?}", report.rejected);
