@@ -16,12 +16,13 @@
 //!   round 0, a new-round vote, a cancel or a supersede (`round-zero prepare
 //!   is forbidden after recovery or terminal state`).
 //! - **Precommit vote, round r > 0**: after a prepare of the same swap and
-//!   effects, and r above every precommit round signed for the swap
-//!   (`duplicate or stale precommit vote`).
-//! - **Commit vote (decision lock)**: after a prepare of the same effects; r
-//!   not below the highest precommit round (`stale decision lock round`);
-//!   not below the lock, and at the lock's round only with its decision
-//!   (`conflicting decision lock`).
+//!   effects, not superseded, and r above every precommit round signed for the
+//!   swap (`duplicate or stale precommit vote`).
+//! - **Commit vote (decision lock)**: after a prepare of the same effects, not
+//!   superseded; r not below the highest precommit round (`stale decision lock
+//!   round`); not below the lock, and at the lock's round only with its
+//!   decision (`conflicting decision lock`). Raises the highest precommit round
+//!   to at least r, matching `FastSwapWalRecordV1::DecisionLock`.
 //! - **New-round vote**: the target is above the last target signed and
 //!   above every precommit round (`invalid new-round advance`; the node
 //!   steps by one, the signer allows a skip, which signs nothing twice), and
@@ -32,8 +33,10 @@
 //! - **Effects and cancel-apply votes**: one terminal answer per swap
 //!   (confirm with one effects and receipt digest, or cancel); confirm after
 //!   cancel or cancel after confirm is refused (`confirm after cancel
-//!   tombstone`). An effects vote carries its effects; their consumed objects
-//!   are held by this swap from then on.
+//!   tombstone`), and a superseded swap cannot receive an effects vote. An
+//!   effects vote carries its effects; their consumed objects are held by this
+//!   swap from then on, and an already-confirmed swap's consumed objects can
+//!   never be superseded.
 //! - **Exit vote**: one effects digest per exit; its consumed object versions
 //!   may hold no other swap's or exit's reservation (`exit and swap
 //!   reservation are mutually exclusive`).
@@ -137,6 +140,10 @@ pub struct FastSwapSignerExportSwapV1 {
     pub lock: Option<(u64, String)>,
     /// `confirm|<effects>|<receipt>` or `cancel`.
     pub terminal: Option<String>,
+    /// True when the swap's partial state was superseded by another confirmed
+    /// swap (`FastSwapLocalStatusV1::Superseded`).
+    #[serde(default)]
+    pub superseded: bool,
 }
 
 fn hex48(bytes: &[u8; 48]) -> String {
@@ -456,6 +463,11 @@ fn fastswap_vote(
             Ok(())
         }
         FastSwapPhaseV1::Precommit => {
+            if superseded {
+                return Err(refuse(format!(
+                    "swap {swap} was superseded; precommit vote is forbidden"
+                )));
+            }
             if prepared.is_none() {
                 return Err(refuse("precommit vote before prepare"));
             }
@@ -470,6 +482,11 @@ fn fastswap_vote(
             Ok(())
         }
         FastSwapPhaseV1::Commit => {
+            if superseded {
+                return Err(refuse(format!(
+                    "swap {swap} was superseded; commit vote is forbidden"
+                )));
+            }
             if prepared.is_none() {
                 return Err(refuse("decision lock before prepare"));
             }
@@ -485,6 +502,9 @@ fn fastswap_vote(
                     return Err(refuse(format!("swap {swap}: conflicting decision lock")));
                 }
             }
+            if precommit.is_none_or(|round| vote.round > round) {
+                marks.set(format!("fsp|{base}"), vote.round.to_string());
+            }
             marks.set(
                 lock_key,
                 format!("{}|{}", vote.round, decision_name(decision)),
@@ -494,6 +514,11 @@ fn fastswap_vote(
         FastSwapPhaseV1::Effects | FastSwapPhaseV1::CancelApply => {
             let answer = match (vote.phase, decision) {
                 (FastSwapPhaseV1::Effects, FastSwapDecisionV1::Confirm) => {
+                    if superseded {
+                        return Err(refuse(format!(
+                            "swap {swap} was superseded; effects vote is forbidden"
+                        )));
+                    }
                     digest_matches("effects")?;
                     let receipt = vote
                         .receipt_digest
@@ -582,8 +607,8 @@ fn reserve_object(
     Ok(())
 }
 
-/// An applied swap's consumed object: another swap holding it is
-/// superseded; an exit holding it is a conflict.
+/// An applied swap's consumed object: another non-terminal swap holding it is
+/// superseded; an already-confirmed swap or an exit holding it is a conflict.
 fn supersede_holder(
     marks: &mut Marks<'_>,
     k: &str,
@@ -600,8 +625,19 @@ fn supersede_holder(
                     object.version
                 )));
             };
-            let winner = holder_swap(holder).unwrap_or(holder).to_string();
-            marks.set(format!("fsx|{k}|{losing}"), winner);
+            let winner = holder_swap(holder).unwrap_or(holder);
+            if losing != winner {
+                if let Some(terminal) = marks.get(&format!("fst|{k}|{losing}")) {
+                    if terminal.as_str() != "cancel" {
+                        return Err(refuse(format!(
+                            "object {} v{} was already confirmed by swap {losing}; cannot supersede a confirmed swap",
+                            bytes_to_hex(&object.object_id.0),
+                            object.version
+                        )));
+                    }
+                }
+                marks.set(format!("fsx|{k}|{losing}"), winner.to_string());
+            }
         }
     }
     marks.set(key, holder.to_string());
@@ -724,10 +760,45 @@ pub(crate) fn export_keys<'a>(
     Ok(keys)
 }
 
+/// Whether an existing `fso` holder swap has already been released (cancelled
+/// or superseded) in either the signer's ledger or the incoming export, and is
+/// not confirmed in either.
+fn imported_holder_released(
+    ledger: &FastPayLedger,
+    incoming: &std::collections::HashMap<String, String>,
+    k: &str,
+    holder: &str,
+) -> bool {
+    let Some(swap) = holder_swap(holder) else {
+        return false;
+    };
+    let fst_key = format!("fst|{k}|{swap}");
+    let fsx_key = format!("fsx|{k}|{swap}");
+    let confirmed = ledger.get(&fst_key).is_some_and(|v| v.as_str() != "cancel")
+        || incoming
+            .get(&fst_key)
+            .is_some_and(|v| v.as_str() != "cancel");
+    if confirmed {
+        return false;
+    }
+    ledger.get(&fst_key).map(String::as_str) == Some("cancel")
+        || incoming.get(&fst_key).map(String::as_str) == Some("cancel")
+        || ledger.get(&fsx_key).is_some()
+        || incoming.get(&fsx_key).is_some()
+}
+
 /// Merges one imported value into a recorded one: round marks take the
-/// higher value, a lock the higher round (one value per round), everything
-/// else must be equal.
-fn merge_imported(key: &str, existing: &str, imported: &str) -> io::Result<Option<String>> {
+/// higher value, a lock the higher round (one value per round), superseded
+/// marks keep the existing provenance, an object reservation may move to a new
+/// holder only if the existing holder swap is already released (cancelled or
+/// superseded, never active or confirmed), and everything else must be equal.
+fn merge_imported(
+    key: &str,
+    existing: &str,
+    imported: &str,
+    ledger: &FastPayLedger,
+    incoming: &std::collections::HashMap<String, String>,
+) -> io::Result<Option<String>> {
     let kind = key.split('|').next().unwrap_or_default();
     let conflict = || {
         refusal(
@@ -765,6 +836,18 @@ fn merge_imported(key: &str, existing: &str, imported: &str) -> io::Result<Optio
             }
             Ok((new.0 > old.0).then(|| imported.to_string()))
         }
+        "fsx" => Ok(None),
+        "fso" => {
+            if existing == imported {
+                return Ok(None);
+            }
+            let k = key.split('|').nth(1).ok_or_else(|| malformed("fso key"))?;
+            if imported_holder_released(ledger, incoming, k, existing) {
+                Ok(Some(imported.to_string()))
+            } else {
+                Err(conflict())
+            }
+        }
         _ if existing == imported => Ok(None),
         _ => Err(conflict()),
     }
@@ -787,6 +870,41 @@ impl SignerGuard {
             let k = key_tag(public)?;
             for swap in &export.swaps {
                 let base = format!("{k}|{}", swap.swap_id);
+                let confirm_terminal = swap
+                    .terminal
+                    .as_deref()
+                    .is_some_and(|value| value != "cancel");
+                if swap.superseded && confirm_terminal {
+                    return Err(refusal(
+                        "validator_signer_state_invalid",
+                        format!(
+                            "the FastSwap import marks swap {} as both confirmed and superseded",
+                            swap.swap_id
+                        ),
+                    ));
+                }
+                if swap.superseded
+                    && ledger
+                        .get(&format!("fst|{base}"))
+                        .is_some_and(|value| value.as_str() != "cancel")
+                {
+                    return Err(refusal(
+                        "validator_signer_state_invalid",
+                        format!(
+                            "the FastSwap import supersedes swap {}, which the signer already confirmed",
+                            swap.swap_id
+                        ),
+                    ));
+                }
+                if confirm_terminal && ledger.get(&format!("fsx|{base}")).is_some() {
+                    return Err(refusal(
+                        "validator_signer_state_invalid",
+                        format!(
+                            "the FastSwap import confirms swap {}, which the signer already marked superseded",
+                            swap.swap_id
+                        ),
+                    ));
+                }
                 entries.push((format!("fsw|{base}"), swap.effects_digest.clone()));
                 entries.push((
                     format!("fsp|{base}"),
@@ -803,6 +921,9 @@ impl SignerGuard {
                 }
                 if let Some(terminal) = &swap.terminal {
                     entries.push((format!("fst|{base}"), terminal.clone()));
+                }
+                if swap.superseded {
+                    entries.push((format!("fsx|{base}"), "superseded".to_string()));
                 }
             }
             for (exit, digest) in &export.exits {
@@ -824,16 +945,46 @@ impl SignerGuard {
                 ));
             }
         }
-        let read = entries.len();
-        let mut fresh = Vec::new();
-        for (key, value) in entries {
-            match ledger.get(&key) {
-                None => fresh.push((key, value)),
-                Some(existing) => {
-                    if let Some(merged) = merge_imported(&key, existing, &value)? {
-                        fresh.push((key, merged));
+        let mut incoming_releases = std::collections::HashMap::new();
+        for (key, value) in &entries {
+            if key.starts_with("fst|") || key.starts_with("fsx|") {
+                if let Some(previous) = incoming_releases.insert(key.clone(), value.clone()) {
+                    if previous != *value {
+                        return Err(refusal(
+                            "validator_signer_state_invalid",
+                            format!("the FastSwap import has conflicting entries for {key}"),
+                        ));
                     }
                 }
+            }
+        }
+        for (key, value) in &incoming_releases {
+            if let Some(rest) = key.strip_prefix("fst|") {
+                if value.as_str() != "cancel"
+                    && incoming_releases.contains_key(&format!("fsx|{rest}"))
+                {
+                    return Err(refusal(
+                        "validator_signer_state_invalid",
+                        format!(
+                            "the FastSwap import marks {rest} as both confirmed and superseded"
+                        ),
+                    ));
+                }
+            }
+        }
+        let read = entries.len();
+        let mut fresh = Vec::new();
+        let mut staged = std::collections::HashMap::new();
+        for (key, value) in entries {
+            let merged = match staged.get(&key).or_else(|| ledger.get(&key)) {
+                None => Some(value),
+                Some(existing) => {
+                    merge_imported(&key, existing, &value, &ledger, &incoming_releases)?
+                }
+            };
+            if let Some(next) = merged {
+                staged.insert(key.clone(), next.clone());
+                fresh.push((key, next));
             }
         }
         let added = fresh.len();
