@@ -4,8 +4,8 @@
 //! signature is made.
 //!
 //! The rule mirrors the node's lock table (`reserve_owned_input_locks` in
-//! `consensus_artifacts.rs`): for one owned input `(object id, version,
-//! registry id)` the key signs at most one order. Owned-lane v2 transfers and
+//! `consensus_artifacts.rs`): across committees, for one owned input
+//! `(object id, version)` the key signs at most one order. Owned-lane v2 transfers and
 //! unwraps and FastPay v3 transfers and unwraps share one table, so a transfer
 //! and an unwrap cannot both get a vote for the same input version. An order
 //! is identified as the node identifies it: a v2 order by its order hash, a v3
@@ -37,7 +37,8 @@
 use super::*;
 use std::collections::HashMap;
 
-const SCHEMA: &str = "postfiat.validator-signer.fastpay.v1";
+const LEGACY_SCHEMA: &str = "postfiat.validator-signer.fastpay.v1";
+const SCHEMA: &str = "postfiat.validator-signer.fastpay.v2";
 /// One record for every lane the signer guards (FastPay, the owned lane,
 /// FastSwap); keys are prefixed by lane.
 pub(super) const FASTPAY_WAL: &str = "lanes.wal";
@@ -76,9 +77,9 @@ struct Record {
     digest: String,
 }
 
-fn record_digest(entries: &[(String, String)]) -> io::Result<String> {
+fn record_digest(schema: &str, entries: &[(String, String)]) -> io::Result<String> {
     Ok(hash_hex(
-        SCHEMA,
+        schema,
         &serde_json::to_vec(entries).map_err(malformed)?,
     ))
 }
@@ -161,7 +162,9 @@ impl FastPayLedger {
                     format!("{FASTPAY_WAL} line {}: {error}", index + 1),
                 )
             })?;
-            if record.schema != SCHEMA || record.digest != record_digest(&record.entries)? {
+            if !matches!(record.schema.as_str(), SCHEMA | LEGACY_SCHEMA)
+                || record.digest != record_digest(&record.schema, &record.entries)?
+            {
                 return Err(refusal(
                     "validator_signer_state_invalid",
                     format!("{FASTPAY_WAL} line {} fails its checksum", index + 1),
@@ -170,6 +173,19 @@ impl FastPayLedger {
             // A later record replaces an earlier value: FastSwap round and
             // lock marks advance. FastPay entries are written once.
             for (key, value) in record.entries {
+                let key = if record.schema == LEGACY_SCHEMA && key.starts_with("in|") {
+                    legacy_input_key(&key)?
+                } else {
+                    key
+                };
+                if key.starts_with("input|")
+                    && entries.get(&key).is_some_and(|prior| prior != &value)
+                {
+                    return Err(refusal(
+                        "validator_signer_state_invalid",
+                        "conflicting owned input votes in lane history",
+                    ));
+                }
                 entries.insert(key, value);
             }
         }
@@ -185,9 +201,16 @@ impl FastPayLedger {
         if new.len() > MAX_ENTRIES_PER_RECORD {
             return Err(malformed("too many FastPay entries in one request"));
         }
+        // Older signers must refuse a journal whose input reservations they
+        // cannot interpret. Other lane record types retain their old encoding.
+        let schema = if new.iter().any(|(key, _)| key.starts_with("input|")) {
+            SCHEMA
+        } else {
+            LEGACY_SCHEMA
+        };
         let record = Record {
-            schema: SCHEMA.to_string(),
-            digest: record_digest(&new)?,
+            schema: schema.to_string(),
+            digest: record_digest(schema, &new)?,
             entries: new,
         };
         let mut line = serde_json::to_vec(&record).map_err(malformed)?;
@@ -220,7 +243,6 @@ enum Claim {
     Order {
         chain_id: String,
         genesis_hash: String,
-        registry_id: String,
         inputs: Vec<(String, u64)>,
         identity: String,
         /// v3 only: the lock id and the order digest.
@@ -262,12 +284,31 @@ impl Terminal {
     }
 }
 
-/// The record key of one owned input version for one signing key. Today it
-/// includes the registry id, as the node's lock table does
-/// (`<object id>:<version>:<registry id>`); keying by object and version
-/// only is this one function.
-fn input_key(key: &str, registry_id: &str, id: &str, version: u64) -> String {
-    format!("in|{key}|{registry_id}|{id}|{version}")
+fn input_key(key: &str, id: &str, version: u64) -> String {
+    format!("input|{key}|{id}|{version}")
+}
+
+// Version 1 embedded the registry in each input key and did not escape
+// separators. Refuse ambiguous historical data before allowing further votes.
+fn legacy_input_key(encoded: &str) -> io::Result<String> {
+    let invalid = || {
+        refusal(
+            "validator_signer_state_invalid",
+            "ambiguous or malformed historical owned input key",
+        )
+    };
+    let mut fields = encoded.split('|');
+    let (Some("in"), Some(key), Some(_registry), Some(id), Some(version), None) = (
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+    ) else {
+        return Err(invalid());
+    };
+    Ok(input_key(key, id, version.parse().map_err(|_| invalid())?))
 }
 
 fn parse<T: serde::de::DeserializeOwned>(payload: &str, what: &str) -> io::Result<T> {
@@ -299,7 +340,6 @@ fn decode(context: &[u8], message: &[u8], payload: &str) -> io::Result<Claim> {
         return Ok(Claim::Order {
             chain_id: order.domain.chain_id.clone(),
             genesis_hash: order.domain.genesis_hash.clone(),
-            registry_id: order.domain.registry_id.clone(),
             inputs: inputs(&order.inputs),
             identity: order_hash("postfiat.owned-order-hash.v2"),
             lock: None,
@@ -311,7 +351,6 @@ fn decode(context: &[u8], message: &[u8], payload: &str) -> io::Result<Claim> {
         return Ok(Claim::Order {
             chain_id: order.domain.chain_id.clone(),
             genesis_hash: order.domain.genesis_hash.clone(),
-            registry_id: order.domain.registry_id.clone(),
             inputs: inputs(&order.inputs),
             identity: order_hash("postfiat.owned-unwrap-order-hash.v2"),
             lock: None,
@@ -326,7 +365,6 @@ fn decode(context: &[u8], message: &[u8], payload: &str) -> io::Result<Claim> {
         return Ok(Claim::Order {
             chain_id: order.domain.chain_id.clone(),
             genesis_hash: order.domain.genesis_hash.clone(),
-            registry_id: order.domain.registry_id.clone(),
             inputs: inputs(&order.inputs),
             identity: order.recovery.lock_id.clone(),
             lock: Some((
@@ -344,7 +382,6 @@ fn decode(context: &[u8], message: &[u8], payload: &str) -> io::Result<Claim> {
         return Ok(Claim::Order {
             chain_id: order.domain.chain_id.clone(),
             genesis_hash: order.domain.genesis_hash.clone(),
-            registry_id: order.domain.registry_id.clone(),
             inputs: inputs(&order.inputs),
             identity: order.recovery.lock_id.clone(),
             lock: Some((
@@ -415,7 +452,8 @@ impl SignerGuard {
         locks: &serde_json::Map<String, serde_json::Value>,
     ) -> io::Result<ImportCount> {
         let mut ledger = self.lanes()?;
-        let mut entries = Vec::new();
+        let mut fresh = BTreeMap::new();
+        let mut read = 0;
         for public in vote_keys {
             let key = key_tag(public)?;
             for (lock, identity) in locks {
@@ -423,7 +461,7 @@ impl SignerGuard {
                     .as_str()
                     .ok_or_else(|| malformed(format!("owned lock `{lock}` is not a string")))?;
                 let mut parts = lock.rsplitn(3, ':');
-                let (Some(registry), Some(version), Some(id)) =
+                let (Some(_registry), Some(version), Some(id)) =
                     (parts.next(), parts.next(), parts.next())
                 else {
                     return Err(malformed(format!(
@@ -431,23 +469,23 @@ impl SignerGuard {
                     )));
                 };
                 let version: u64 = version.parse().map_err(malformed)?;
-                entries.push((input_key(&key, registry, id, version), identity.to_string()));
+                read += 1;
+                let key = input_key(&key, id, version);
+                match ledger.get(&key).or_else(|| fresh.get(&key)) {
+                    Some(existing) if existing != identity => {
+                        return Err(refusal(
+                            "validator_signer_state_invalid",
+                            "an imported owned lock names another order for the same input version",
+                        ))
+                    }
+                    Some(_) => {}
+                    None => {
+                        fresh.insert(key, identity.to_string());
+                    }
+                }
             }
         }
-        let read = entries.len();
-        if entries
-            .iter()
-            .any(|(key, value)| ledger.get(key).is_some_and(|existing| existing != value))
-        {
-            return Err(refusal(
-                "validator_signer_state_invalid",
-                "an imported owned lock names another order than the signer's record",
-            ));
-        }
-        let fresh = entries
-            .into_iter()
-            .filter(|(key, _)| ledger.get(key).is_none())
-            .collect::<Vec<_>>();
+        let fresh: Vec<_> = fresh.into_iter().collect();
         let added = fresh.len();
         for chunk in fresh.chunks(MAX_ENTRIES_PER_RECORD) {
             self.append_lanes(&mut ledger, chunk.to_vec())?;
@@ -506,7 +544,6 @@ impl SignerGuard {
         };
         match claim {
             Claim::Order {
-                registry_id,
                 inputs,
                 identity,
                 lock,
@@ -536,7 +573,7 @@ impl SignerGuard {
                     }
                 }
                 for (id, version) in inputs {
-                    let input_key = input_key(&key, &registry_id, &id, version);
+                    let input_key = input_key(&key, &id, version);
                     match ledger.get(&input_key) {
                         Some(existing) if *existing != identity => {
                             return Err(double_sign(format!(

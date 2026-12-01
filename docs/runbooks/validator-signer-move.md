@@ -74,11 +74,11 @@ Names used below: `<v>` is the validator id (for example `validator-5`),
     stop it at the ready line, and start the unit.
 - If `lanes.wal` is missing the signer does not start
   (`lanes.wal is missing`): it is created once, when the record is created.
+- The signer reads version 1 lane records and checks their input reservations across registry roots. Conflicting or ambiguous historical input records stop startup and require operator investigation. New owned-input reservations use version 2. Older signer binaries refuse to reopen a journal containing a version 2 record. Keep the complete journal when moving or restoring the signer.
 - For FastPay and the owned lane, the signer gets the order, acknowledgement
   or status as JSON beside the bytes, encodes it again itself and refuses
   unless the bytes match. It then refuses (`validator_signer_double_sign`):
-  - a vote for an order on an owned input version (object id, version,
-    registry id) it has already voted on for another order. This is the
+  - a vote for an order on an owned input version (object id, version) it has already voted on for another order. This is the
     node's own rule (`reserve_owned_input_locks`); owned-lane v2 and FastPay
     v3 transfers and unwraps share it. A v3 order's lock id must be the
     order's own;
@@ -163,10 +163,8 @@ What it does not protect against. An attacker who controls the node (the
 - **FastPay.** For every owned input version this key has not voted on, get
   a vote on any order spending it. The signer does not check the owner's
   signature, balances or the admission window; the certificate's owner
-  signature is checked when it is applied. The registry id is the order's,
-  as in the node's own lock table: a second order on one input under
-  another registry id is signed, and counts only under a committee whose
-  registry root is that id, that is across a registry change. It can also
+  signature is checked when it is applied. The input reservation survives changes of committee and registry root.
+  It can also
   get one false terminal answer for a lock this key has not answered yet,
   or a false "not terminal" for a lock it has not signed terminal.
 - **FastSwap.** For every swap round and object this key has not signed
