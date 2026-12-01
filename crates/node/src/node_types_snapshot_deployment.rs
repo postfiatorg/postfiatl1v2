@@ -340,10 +340,16 @@ pub struct ValidatorKeyFile {
     pub validators: Vec<ValidatorKeyRecord>,
 }
 
+fn default_faucet_key_present() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalKeyValidationReport {
     pub schema: String,
     pub node_id: String,
+    #[serde(default = "default_faucet_key_present")]
+    pub faucet_key_present: bool,
     pub faucet_key_valid: bool,
     pub faucet_key_permissions_valid: bool,
     pub faucet_address: String,

@@ -44,7 +44,7 @@ PUBLIC_STATE_FILES = [
     "remote-topology.json",
     "node_state.json",
 ]
-PRIVATE_KEY_FILES = ["validator_keys.json", "faucet_key.json"]
+PRIVATE_KEY_FILES = ["validator_keys.json"]
 
 
 def utc_stamp() -> str:
@@ -510,6 +510,7 @@ def collect_validator(
         for name in PUBLIC_STATE_FILES
     }
     private_files = {name: private_file_permissions(data_dir / name) for name in PRIVATE_KEY_FILES}
+    faucet_key_in_data_dir = os.path.lexists(data_dir / "faucet_key.json")
     missing_public = [name for name, report in public_files.items() if not report["exists"]]
     unsafe_private = [
         name
@@ -520,9 +521,12 @@ def collect_validator(
         summary["criticals"].append("required_state_file_missing")
     if unsafe_private:
         summary["criticals"].append("private_key_file_permissions_unsafe")
+    if faucet_key_in_data_dir:
+        summary["criticals"].append("spendable_faucet_key_present_in_validator_dir")
     summary["files"] = {
         "required_public": public_files,
         "private_key_file_permissions": private_files,
+        "spendable_faucet_key_present": faucet_key_in_data_dir,
     }
 
     node = str(args.node_bin)
@@ -743,6 +747,7 @@ def collect_validator(
             key_summary = {
                 "schema": keys_report.get("schema"),
                 "node_id": keys_report.get("node_id"),
+                "faucet_key_present": keys_report.get("faucet_key_present"),
                 "faucet_key_valid": keys_report.get("faucet_key_valid"),
                 "faucet_key_permissions_valid": keys_report.get("faucet_key_permissions_valid"),
                 "validator_keys_valid": keys_report.get("validator_keys_valid"),
@@ -786,6 +791,7 @@ def collect_validator(
         "data_dir_not_world_writable": data_permissions["world_writable"] is False,
         "required_public_files_present": not missing_public,
         "private_key_files_not_group_or_world_accessible": not unsafe_private,
+        "no_spendable_faucet_key_in_data_dir": not faucet_key_in_data_dir,
         "status_running": status_subset.get("status") == "running",
         "state_verified": state_subset.get("verified") is True,
         "block_log_verified": state_subset.get("block_log_verified") is True,

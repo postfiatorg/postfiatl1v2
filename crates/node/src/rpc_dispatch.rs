@@ -206,6 +206,7 @@ pub(super) fn run_rpc(flags: &[String]) -> Result<(), String> {
                 vec![RpcEvent::new("ledger", target, "ledger queried")],
             )
         }
+        #[cfg(debug_assertions)]
         "faucet" => {
             let key = faucet_key(NodeOptions { data_dir })
                 .map_err(|error| format!("rpc faucet failed: {error}"))?;

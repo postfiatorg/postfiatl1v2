@@ -597,10 +597,18 @@ fn print_rpc_error(id: &str, code: &str, message: &str) -> Result<(), String> {
     Ok(())
 }
 
-const USAGE: &str = r#"usage:
-  postfiat-node init [--data-dir PATH] [--chain-id ID] [--node-id ID] [--validators N]
-  postfiat-node init --genesis-file PATH [--data-dir PATH] [--node-id ID]
-  postfiat-node init-consensus-v2 [--data-dir PATH] [--chain-id ID] [--node-id ID] [--validators N] --activation-height N
+#[cfg(debug_assertions)]
+const FAUCET_USAGE_LINE: &str = "  postfiat-node faucet [--data-dir PATH | --key-file PATH]\n";
+#[cfg(not(debug_assertions))]
+const FAUCET_USAGE_LINE: &str = "";
+
+fn usage_text() -> String {
+    let faucet_usage = FAUCET_USAGE_LINE;
+    format!(
+        r#"usage:
+  postfiat-node init [--data-dir PATH] [--chain-id ID] [--node-id ID] [--validators N] [--faucet-key-output PATH | --faucet-account-file PATH]
+  postfiat-node init --genesis-file PATH [--data-dir PATH] [--node-id ID] [--faucet-key-output PATH | --faucet-account-file PATH]
+  postfiat-node init-consensus-v2 [--data-dir PATH] [--chain-id ID] [--node-id ID] [--validators N] --activation-height N [--faucet-key-output PATH | --faucet-account-file PATH]
   postfiat-node topology [--validators N] [--base-port PORT] [--hosts CSV --rpc-base-port PORT] [--output PATH]
   postfiat-node topology-consensus-v2 [--validators N] [--base-port PORT] [--hosts CSV --rpc-base-port PORT] --activation-height N [--storage-activation-height N] [--output PATH]
   postfiat-node validator-keys [--data-dir PATH] [--validators N]
@@ -689,8 +697,7 @@ const USAGE: &str = r#"usage:
   postfiat-node vault-bridge-withdrawal-relay-bundle [--data-dir PATH] --asset-id ASSET_ID --redemption-id ID --bundle DIR [--overwrite] [--pftl-finalized-height HEIGHT] [--evm-chain-id CHAIN_ID --verifier-address ADDRESS] [--signatures-file SIGNATURES_JSON]
   postfiat-node vault-bridge-export-reserve-packet [--data-dir PATH] --asset-id ASSET_ID --epoch N --bundle DIR [--overwrite]
   postfiat-node vault-bridge-replay-reserve-packet --bundle DIR
-  postfiat-node faucet [--data-dir PATH]
-  postfiat-node wallet-keygen [--chain-id ID] (--master-seed-hex HEX | --master-seed-hex-file PATH) [--account-index N] --key-file PATH --backup-file PATH [--overwrite]
+{faucet_usage}  postfiat-node wallet-keygen [--chain-id ID] (--master-seed-hex HEX | --master-seed-hex-file PATH) [--account-index N] --key-file PATH --backup-file PATH [--overwrite]
   postfiat-node wallet-restore --backup-file PATH --key-file PATH [--overwrite]
   postfiat-node wallet-sign-transfer --key-file PATH --quote-file QUOTE_JSON
   postfiat-node wallet-sign-transfer --key-file PATH --chain-id ID --genesis-hash HASH --protocol-version N --to ADDRESS --amount AMOUNT --fee FEE --sequence N
@@ -764,6 +771,7 @@ const USAGE: &str = r#"usage:
   postfiat-node ratify-nft-scaling-v1-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH
   postfiat-node ratify-asset-gate-v1-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH
   postfiat-node ratify-navcoin-vault-safety-v1-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH
+  postfiat-node ratify-governance-bft-quorum-v1-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH
       (execution gates for the rejected-transaction fee, require-memo and recipient-format rules; the original kinds are stored but no longer gate execution)
   postfiat-node ratify-vault-bridge-route-authority-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH
   postfiat-node ratify-replicated-state-v2-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH
@@ -1004,8 +1012,10 @@ const USAGE: &str = r#"usage:
   postfiat-node rpc --method METHOD [--id ID] [--data-dir PATH] [method flags]
   postfiat-node rpc --request-file PATH [--data-dir PATH]
 
-Direct state mutation commands require POSTFIAT_ALLOW_DIRECT_STATE=1 and are debug-only; ordered batch and mempool commands are the normal path."#;
+Direct state mutation commands require POSTFIAT_ALLOW_DIRECT_STATE=1 and are debug-only; ordered batch and mempool commands are the normal path."#
+    )
+}
 
 fn print_usage() {
-    eprintln!("{USAGE}");
+    eprintln!("{}", usage_text());
 }

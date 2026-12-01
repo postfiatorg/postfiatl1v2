@@ -1,8 +1,34 @@
+fn parse_genesis_faucet_key_target(flags: &[String]) -> Result<GenesisFaucetKeyTarget, String> {
+    let key_output_present = flag_present(flags, "--faucet-key-output");
+    let account_file_present = flag_present(flags, "--faucet-account-file");
+    if key_output_present && account_file_present {
+        return Err(
+            "use at most one of --faucet-key-output or --faucet-account-file".to_string(),
+        );
+    }
+    if key_output_present {
+        let path = flag_value(flags, "--faucet-key-output")
+            .ok_or_else(|| "missing value for --faucet-key-output".to_string())?;
+        return Ok(GenesisFaucetKeyTarget::WriteOutsideDataDir(PathBuf::from(
+            path,
+        )));
+    }
+    if account_file_present {
+        let path = flag_value(flags, "--faucet-account-file")
+            .ok_or_else(|| "missing value for --faucet-account-file".to_string())?;
+        return Ok(GenesisFaucetKeyTarget::PublicAccountFile(PathBuf::from(
+            path,
+        )));
+    }
+    Ok(GenesisFaucetKeyTarget::None)
+}
+
 fn run_cli_group_01(command: &str, flags: &[String]) -> Result<(), String> {
     match command {
         "init" => {
             let data_dir = flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR);
             let node_id = flag_value(flags, "--node-id").unwrap_or(DEFAULT_NODE_ID);
+            let faucet = parse_genesis_faucet_key_target(flags)?;
             let report = if let Some(genesis_file) = flag_value(flags, "--genesis-file") {
                 if flag_present(flags, "--chain-id") || flag_present(flags, "--validators") {
                     return Err(
@@ -10,23 +36,29 @@ fn run_cli_group_01(command: &str, flags: &[String]) -> Result<(), String> {
                             .to_string(),
                     );
                 }
-                init_from_genesis_file(InitFromGenesisFileOptions {
-                    data_dir: PathBuf::from(data_dir),
-                    node_id: node_id.to_string(),
-                    genesis_file: PathBuf::from(genesis_file),
-                })
+                init_chain_from_genesis_file(
+                    InitFromGenesisFileOptions {
+                        data_dir: PathBuf::from(data_dir),
+                        node_id: node_id.to_string(),
+                        genesis_file: PathBuf::from(genesis_file),
+                    },
+                    faucet,
+                )
             } else {
                 let chain_id = flag_value(flags, "--chain-id").unwrap_or(DEFAULT_CHAIN_ID);
                 let validator_count = flag_value(flags, "--validators")
                     .unwrap_or("1")
                     .parse::<u32>()
                     .map_err(|_| "--validators must be a u32".to_string())?;
-                init(InitOptions {
-                    data_dir: PathBuf::from(data_dir),
-                    chain_id: chain_id.to_string(),
-                    node_id: node_id.to_string(),
-                    validator_count,
-                })
+                init_chain(
+                    InitOptions {
+                        data_dir: PathBuf::from(data_dir),
+                        chain_id: chain_id.to_string(),
+                        node_id: node_id.to_string(),
+                        validator_count,
+                    },
+                    faucet,
+                )
             }
             .map_err(|error| format!("init failed: {error}"))?;
             let json = report
@@ -39,6 +71,7 @@ fn run_cli_group_01(command: &str, flags: &[String]) -> Result<(), String> {
             let data_dir = flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR);
             let chain_id = flag_value(flags, "--chain-id").unwrap_or(DEFAULT_CHAIN_ID);
             let node_id = flag_value(flags, "--node-id").unwrap_or(DEFAULT_NODE_ID);
+            let faucet = parse_genesis_faucet_key_target(flags)?;
             let validator_count = flag_value(flags, "--validators")
                 .unwrap_or("1")
                 .parse::<u32>()
@@ -54,14 +87,17 @@ fn run_cli_group_01(command: &str, flags: &[String]) -> Result<(), String> {
                         .map_err(|_| "--storage-activation-height must be a u64".to_string())
                 })
                 .transpose()?;
-            let report = init_consensus_v2(InitConsensusV2Options {
-                data_dir: PathBuf::from(data_dir),
-                chain_id: chain_id.to_string(),
-                node_id: node_id.to_string(),
-                validator_count,
-                activation_height,
-                storage_activation_height,
-            })
+            let report = init_chain_consensus_v2(
+                InitConsensusV2Options {
+                    data_dir: PathBuf::from(data_dir),
+                    chain_id: chain_id.to_string(),
+                    node_id: node_id.to_string(),
+                    validator_count,
+                    activation_height,
+                    storage_activation_height,
+                },
+                faucet,
+            )
             .map_err(|error| format!("init-consensus-v2 failed: {error}"))?;
             let json = report
                 .to_json()

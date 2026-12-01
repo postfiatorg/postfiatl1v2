@@ -124,6 +124,11 @@ jq -e '.schema == "postfiat-testnet-local-harness-v1" and .harness_ok == true' \
   "$HARNESS_REPORT" >/dev/null
 
 bundle_dir="$(jq -r '.bundle.path' "$HARNESS_REPORT")"
+faucet_key_file="$(jq -r '.private_key_policy.faucet_key_file' "$HARNESS_REPORT")"
+if [ -z "$faucet_key_file" ] || [ "$faucet_key_file" = "null" ] || [ ! -f "$faucet_key_file" ]; then
+  echo "missing outside faucet key file in local harness report" >&2
+  exit 1
+fi
 topology="$bundle_dir/remote-topology.json"
 private_dir="$BASE_DIR/private-validator-keys"
 route_dir="$LOG_DIR/proposer-routing"
@@ -240,6 +245,7 @@ for ((round = 1; round <= ROUNDS; round++)); do
 
   target/debug/postfiat-node batch-transfer \
     --data-dir "$source_data_dir" \
+    --key-file "$faucet_key_file" \
     --to "$TO" \
     --amount "$((AMOUNT + round - 1))" \
     --batch-file "$batch_file" >"$LOG_DIR/batch-transfer-round-$round.json"

@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import hashlib
+import io
 import json
 import pathlib
 import re
@@ -37,6 +38,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 PROGRAM = "programs/pft-lane-export"
@@ -62,6 +64,19 @@ def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def parse_utc_timestamp(value: object, context: str) -> datetime.datetime:
+    require(isinstance(value, str) and value.strip() != "", f"{context}: missing timestamp")
+    raw = value.strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        parsed = datetime.datetime.fromisoformat(raw)
+    except ValueError:
+        raise RefreshError(f"refresh-pft-lane-export-identity: {context}: invalid timestamp '{value}'")
+    require(parsed.tzinfo is not None, f"{context}: timestamp must include UTC offset")
+    return parsed.astimezone(datetime.timezone.utc)
+
+
 def write_json(path: pathlib.Path, value: object) -> None:
     path.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
 
@@ -81,28 +96,49 @@ def fetch_run(repo: str, run_id: int, into: pathlib.Path) -> dict:
     require(run.get("status") == "completed", f"run {run_id} has not completed")
     head_repo = (run.get("head_repository") or {}).get("full_name")
     require(head_repo == repo, f"run {run_id} head_repository '{head_repo}' does not match '{repo}'")
-    jobs = gh_json("api", f"repos/{repo}/actions/runs/{run_id}/jobs")["jobs"]
+    require(run.get("event") in ("push", "workflow_dispatch"), f"run {run_id} must build a pushed or dispatched commit")
+    attempt = run["run_attempt"]
+    jobs = gh_json("api", f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs")["jobs"]
     steps = [step for job in jobs for step in job.get("steps", []) if step["name"] == BUILD_STEP]
     require(len(steps) == 1 and steps[0]["conclusion"] == "success",
             f"run {run_id}: the step '{BUILD_STEP}' did not succeed")
-    artifacts = [a for a in gh_json("api", f"repos/{repo}/actions/runs/{run_id}/artifacts")["artifacts"]
+    artifacts_resp = gh_json("api", f"repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100")
+    all_artifacts = artifacts_resp.get("artifacts", [])
+    require(artifacts_resp.get("total_count", len(all_artifacts)) == len(all_artifacts),
+            f"run {run_id}: artifact list was truncated; start a fresh workflow run")
+    artifacts = [a for a in all_artifacts
                  if a["name"] == ARTIFACT and not a.get("expired", False)]
     require(len(artifacts) >= 1, f"run {run_id} has no live {ARTIFACT} artifact")
-    if run.get("run_attempt", 1) == 1:
-        require(len(artifacts) == 1, f"run {run_id} has multiple live {ARTIFACT} artifacts on attempt 1")
-        artifact = artifacts[0]
-    else:
-        artifact = max(artifacts, key=lambda a: (a.get("created_at", ""), a["id"]))
+    require(len(artifacts) == 1, f"run {run_id} has ambiguous artifacts; start a fresh workflow run")
+    artifact = artifacts[0]
+    build_job = next(job for job in jobs if any(step["name"] == BUILD_STEP for step in job.get("steps", [])))
+    started_at = parse_utc_timestamp(build_job.get("started_at"), f"run {run_id} job started_at")
+    created_at = parse_utc_timestamp(artifact.get("created_at"), f"run {run_id} artifact created_at")
+    completed_at = parse_utc_timestamp(build_job.get("completed_at"), f"run {run_id} job completed_at")
+    require(started_at <= created_at <= completed_at,
+            f"run {run_id}: artifact does not belong to build attempt {attempt}")
+    digest = artifact.get("digest")
+    archive = subprocess.run(["gh", "api", f"repos/{repo}/actions/artifacts/{artifact['id']}/zip"],
+                             check=True, stdout=subprocess.PIPE).stdout
     target = into / f"run-{run_id}"
-    subprocess.run(["gh", "run", "download", str(run_id), "-R", repo, "-n", ARTIFACT, "-D", str(target)],
-                   check=True)
+    unpack_report(archive, digest, target)
     return {
         "run_id": run_id,
+        "head_sha": run["head_sha"],
         "attempt": run["run_attempt"],
         "artifact_id": artifact["id"],
-        "artifact_digest": artifact["digest"],
+        "artifact_digest": digest,
         "dir": target,
     }
+
+
+def unpack_report(archive: bytes, digest: str, target: pathlib.Path) -> None:
+    require(digest == f"sha256:{sha256(archive)}", "download differs from the recorded artifact digest")
+    with zipfile.ZipFile(io.BytesIO(archive)) as report:
+        target.mkdir()
+        for name in ("pft-lane-export-program", "program-info.json", "SHA256SUMS"):
+            require(report.namelist().count(name) == 1, f"artifact must contain exactly one {name}")
+            (target / name).write_bytes(report.read(name))
 
 
 def load_build(fetched: dict) -> dict:
@@ -131,6 +167,7 @@ def load_build(fetched: dict) -> dict:
             f"run {run_id}: program-info has no key")
     require(isinstance(info.get("source_commit"), str) and re.fullmatch(r"[0-9a-f]{40}", info["source_commit"]) is not None,
             f"run {run_id}: program-info has invalid source_commit")
+    require(info["source_commit"] == fetched["head_sha"], f"run {run_id}: source_commit differs from GitHub run head")
     return {**fetched, "elf": elf, "info": info}
 
 
@@ -150,6 +187,18 @@ def apply(root: pathlib.Path, builds: list[dict], reason: str, date: str) -> dic
     require(reason.strip() != "", "give a --reason")
     expected_lock = sha256((program / "Cargo.lock").read_bytes())
     expected_toml = sha256((program / "Cargo.toml").read_bytes())
+    toplevel = subprocess.check_output(
+        ["git", "-C", str(root), "rev-parse", "--show-toplevel"], text=True
+    ).strip()
+    require(pathlib.Path(toplevel).resolve() == root.resolve(),
+            "target root is not the top level of its git repository")
+    dirty_tracked = subprocess.run(
+        ["git", "-C", str(root), "diff", "--quiet", "HEAD"],
+        capture_output=True,
+    )
+    require(dirty_tracked.returncode == 0,
+            "this checkout has uncommitted tracked modifications; commit or revert them before refreshing")
+    source = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
     first = builds[0]
     for build in builds:
         binfo = build["info"]
@@ -161,8 +210,7 @@ def apply(root: pathlib.Path, builds: list[dict], reason: str, date: str) -> dic
                 f"run {build['run_id']}: used another SP1 image than releases.json")
         require(binfo.get("build_command") == BUILD_COMMAND,
                 f"run {build['run_id']}: used another build command")
-        require(isinstance(binfo.get("source_commit"), str) and re.fullmatch(r"[0-9a-f]{40}", binfo["source_commit"]) is not None,
-                f"run {build['run_id']}: invalid source_commit")
+        require(binfo["source_commit"] == source, f"run {build['run_id']}: source_commit differs from this checkout")
         require(binfo.get("cargo_lock_sha256") == expected_lock,
                 "the runs built another programs/pft-lane-export/Cargo.lock than this tree's")
         require(binfo.get("cargo_toml_sha256") == expected_toml,
@@ -243,6 +291,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--date", default=datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d"))
     args = parser.parse_args(argv)
     require(shutil.which("gh") is not None, "needs the GitHub CLI (gh)")
+    require(shutil.which("git") is not None, "needs git")
+    require(len(args.runs) >= 2 and len(set(args.runs)) == len(args.runs),
+            "give at least two distinct runs")
     with tempfile.TemporaryDirectory() as tmp:
         builds = [load_build(fetch_run(args.repo, run_id, pathlib.Path(tmp))) for run_id in args.runs]
         info = apply(ROOT, builds, args.reason, args.date)
