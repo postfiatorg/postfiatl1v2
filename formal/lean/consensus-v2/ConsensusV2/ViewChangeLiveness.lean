@@ -396,4 +396,109 @@ theorem prepare_vote_ok_if_tc_reports_lock
   · exact Round.le_of_lt hlt
   · rw [heq]; exact Round.le_refl _
 
+/-! ## General Timeout-QC Liveness Theorems -/
+
+/-- **General timeout-QC liveness (`highestTimeoutQcFixed`):**
+    In any `SystemExecution` (arbitrary `n, q, f` with `2 * q > n + f` and `|Byz| ≤ f`),
+    whenever every QC reference reported by `votes` is backed by an authentic `Prepare` QC,
+    the merged timeout-QC rule `highestTimeoutQcFixed` never refuses the vote set. -/
+theorem highestTimeoutQcFixed_ok_of_authentic_prepare_qcs (exec : SystemExecution)
+    {votes : List TimeoutVote}
+    (hauth : ∀ r ∈ reportedQcs votes,
+      ∃ qc, exec.AuthenticQC qc ∧ qc.toRef? = some r ∧ qc.phase = .prepare) :
+    ∃ res, highestTimeoutQcFixed votes = .ok res := by
+  apply highestTimeoutQcFixed_ok_of_single_block
+  rintro ⟨x, hx, y, hy, _, hyx, hblk⟩
+  rcases hauth x hx with ⟨qcX, hauthX, hrefX, hpX⟩
+  rcases hauth y hy with ⟨qcY, hauthY, hrefY, hpY⟩
+  have toF : ∀ (q : QC) (r : QcRef), q.toRef? = some r →
+      q.round = r.round ∧ q.phase = r.phase ∧ q.block = some r.block := by
+    intro q r h
+    unfold QC.toRef? at h
+    cases hb : q.block with
+    | none => rw [hb] at h; cases h
+    | some b =>
+      rw [hb] at h; simp only [Option.map_some, Option.some.injEq] at h
+      rw [← h]; exact ⟨rfl, rfl, rfl⟩
+  have hX := toF qcX x hrefX
+  have hY := toF qcY y hrefY
+  exact hblk (same_view_prepare_qc_unique exec hauthY hauthX
+    (hY.1.trans hyx.1) hX.1 hpY hpX hY.2.2 hX.2.2)
+
+/-- **Protocol-level timeout-certificate liveness (`verifyTimeoutCertificate`):**
+    In any `SystemExecution`, given a QC graph whose resolved certificates are authentic and
+    any canonical quorum of verified timeout votes matching `(round, phase)`, there exists a
+    `highQc` such that `verifyTimeoutCertificate` accepts the resulting timeout certificate. -/
+theorem verifyTimeoutCertificate_ok_of_authentic_votes (exec : SystemExecution)
+    {graph : QcGraph} {round : Round} {phase : Phase} {votes : List TimeoutVote} {certId : CertId}
+    (hgraph : ∀ r qc, graph.resolveVerified r = .ok qc → exec.AuthenticQC qc)
+    (hlen : votes.length ≥ exec.c.quorum)
+    (hasc : isStrictlyAscending (votes.map (·.validator)) = true)
+    (hvotes : ∀ vt ∈ votes,
+      verifyTimeoutVote exec.c graph vt = .ok () ∧ vt.round = round ∧ vt.phase = phase) :
+    ∃ highQc, verifyTimeoutCertificate exec.c graph
+      { round := round, phase := phase, highQc := highQc, votes := votes, certId := certId } = .ok () := by
+  have hreported_auth : ∀ r ∈ reportedQcs votes,
+      ∃ qc, exec.AuthenticQC qc ∧ qc.toRef? = some r ∧ qc.phase = .prepare := by
+    intro r hr
+    rcases mem_reportedQcs.mp hr with ⟨vt, hvt_in, hvt_hq⟩
+    have hvok := (hvotes vt hvt_in).1
+    unfold verifyTimeoutVote at hvok
+    simp only [bind, Except.bind, pure, Except.pure] at hvok
+    split at hvok
+    · cases hvok
+    · split at hvok
+      · cases hvok
+      · rw [hvt_hq] at hvok
+        dsimp only at hvok
+        cases hres : graph.resolveVerified r with
+        | error e => rw [hres] at hvok; cases hvok
+        | ok cert =>
+          rw [hres] at hvok
+          dsimp only at hvok
+          split at hvok
+          · cases hvok
+          · rename_i hcond
+            have hphase : cert.phase = .prepare := by
+              by_cases hp : cert.phase = .prepare
+              · exact hp
+              · exfalso; apply hcond; simp [bne_iff_ne.mpr hp]
+            have href : cert.toRef? = some r := by
+              unfold QcGraph.resolveVerified at hres
+              cases hf : graph.find? (fun qc => qc.certId == r.certId) with
+              | none => rw [hf] at hres; cases hres
+              | some q =>
+                rw [hf] at hres
+                dsimp only at hres
+                split at hres
+                · rename_i hbeq
+                  injection hres with hq
+                  subst hq
+                  exact beq_iff_eq.mp hbeq
+                · cases hres
+            exact ⟨cert, hgraph r cert hres, href, hphase⟩
+  rcases highestTimeoutQcFixed_ok_of_authentic_prepare_qcs exec hreported_auth with ⟨highQc, hhigh⟩
+  refine ⟨highQc, ?_⟩
+  let tc : TimeoutCertificate :=
+    { round := round, phase := phase, highQc := highQc, votes := votes, certId := certId }
+  have hchk : ∀ vs : List TimeoutVote,
+      (∀ vt ∈ vs, verifyTimeoutVote exec.c graph vt = .ok () ∧ vt.round = round ∧ vt.phase = phase) →
+      checkTimeoutVotes exec.c graph tc vs = .ok () := by
+    intro vs
+    induction vs with
+    | nil => intro _; rfl
+    | cons v rest ih =>
+      intro hvs
+      rcases hvs v List.mem_cons_self with ⟨hvok, hvr, hvp⟩
+      unfold checkTimeoutVotes
+      rw [hvok]
+      simp only [tc, hvr, hvp, bne_self_eq_false, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
+      exact ih (fun vt hvt => hvs vt (List.mem_cons_of_mem _ hvt))
+  change verifyTimeoutCertificate exec.c graph tc = .ok ()
+  unfold verifyTimeoutCertificate
+  have hnot_lt : ¬ (tc.votes.length < exec.c.quorum) := Nat.not_lt.mpr hlen
+  simp only [tc, hnot_lt, ↓reduceIte, hasc, Bool.not_true, Bool.false_eq_true]
+  rw [hchk votes hvotes, hhigh]
+  simp
+
 end ConsensusV2
