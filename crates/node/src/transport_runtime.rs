@@ -1793,7 +1793,8 @@ fn transport_one_shot_exchange(
     let peer_address = socket_address(&peer.host, peer.p2p_port);
     let mut stream = connect_transport_stream(&peer_address, timeout_ms, "one-shot dial")?;
     let (line, _, _) =
-        transport_vote_exchange_on_stream(&mut stream, envelope_json, timeout_ms, None)?;
+        transport_vote_exchange_on_stream(&mut stream, envelope_json, timeout_ms, None)
+            .map_err(TransportVoteExchangeError::into_message)?;
     Ok(line)
 }
 
