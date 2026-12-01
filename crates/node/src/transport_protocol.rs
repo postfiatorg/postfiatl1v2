@@ -636,7 +636,25 @@ pub(super) fn transport_block_proposal_response_payload(
     })
 }
 
-pub(super) fn read_transport_line(stream: &TcpStream, context: &str) -> Result<String, String> {
+pub(super) enum TransportLineReadError {
+    /// The peer closed or reset the connection before sending any response bytes.
+    PeerClosed(String),
+    /// A read timeout, framing violation, or other non-stale read failure occurred.
+    Other(String),
+}
+
+impl TransportLineReadError {
+    pub(super) fn into_message(self) -> String {
+        match self {
+            Self::PeerClosed(message) | Self::Other(message) => message,
+        }
+    }
+}
+
+pub(super) fn read_transport_line_detailed(
+    stream: &TcpStream,
+    context: &str,
+) -> Result<String, TransportLineReadError> {
     let mut reader = BufReader::new(stream);
     let mut bytes = Vec::new();
     let limit = MAX_TRANSPORT_FRAME_BYTES + 1;
@@ -644,19 +662,45 @@ pub(super) fn read_transport_line(stream: &TcpStream, context: &str) -> Result<S
         .by_ref()
         .take(limit)
         .read_until(b'\n', &mut bytes)
-        .map_err(|error| format!("{context} failed: {error}"))?;
+        .map_err(|error| {
+            let message = format!("{context} failed: {error}");
+            if bytes.is_empty()
+                && matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::NotConnected
+                        | std::io::ErrorKind::UnexpectedEof
+                )
+            {
+                TransportLineReadError::PeerClosed(message)
+            } else {
+                TransportLineReadError::Other(message)
+            }
+        })?;
     if read == 0 {
-        return Err(format!("{context} returned empty frame"));
+        return Err(TransportLineReadError::PeerClosed(format!(
+            "{context} returned empty frame"
+        )));
     }
     if bytes.len() as u64 > MAX_TRANSPORT_FRAME_BYTES {
-        return Err(format!(
+        return Err(TransportLineReadError::Other(format!(
             "{context} exceeded {MAX_TRANSPORT_FRAME_BYTES} bytes"
-        ));
+        )));
     }
     if !bytes.ends_with(b"\n") {
-        return Err(format!("{context} missing newline terminator"));
+        return Err(TransportLineReadError::Other(format!(
+            "{context} missing newline terminator"
+        )));
     }
-    String::from_utf8(bytes).map_err(|error| format!("{context} was not UTF-8: {error}"))
+    String::from_utf8(bytes).map_err(|error| {
+        TransportLineReadError::Other(format!("{context} was not UTF-8: {error}"))
+    })
+}
+
+pub(super) fn read_transport_line(stream: &TcpStream, context: &str) -> Result<String, String> {
+    read_transport_line_detailed(stream, context).map_err(TransportLineReadError::into_message)
 }
 
 pub(super) fn read_rpc_line<R: BufRead>(reader: &mut R, context: &str) -> Result<String, String> {

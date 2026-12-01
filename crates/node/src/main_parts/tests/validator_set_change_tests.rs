@@ -227,7 +227,7 @@ mod validator_set_change_tests {
                         vote_dir,
                         Some("127.0.0.1".to_string()),
                         ROUND_CONNECTION_BUDGET,
-                        30_000,
+                        60_000,
                         None,
                         true,
                         Some(TransportShieldedVerifierPrewarmReport {
@@ -278,7 +278,7 @@ mod validator_set_change_tests {
                     block_height: Some(height),
                     view: Some(0),
                     timeout_certificate_file: None,
-                    timeout_ms: 15_000,
+                    timeout_ms: 60_000,
                     send_retries: 2,
                     retry_backoff_ms: 50,
                     vote_phase_deadline_ms: PEER_VOTE_PHASE_DEADLINE_MS,

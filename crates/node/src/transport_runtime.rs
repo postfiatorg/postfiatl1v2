@@ -3003,7 +3003,8 @@ fn transport_authenticated_health_request(
         Some(mut stream) => {
             let cached_result = (|| {
                 let (line, _, _) =
-                    transport_vote_exchange_on_stream(&mut stream, &request_json, timeout_ms, None)?;
+                    transport_vote_exchange_on_stream(&mut stream, &request_json, timeout_ms, None)
+                        .map_err(TransportVoteExchangeError::into_message)?;
                 let response: TransportHealthResponseEnvelope = serde_json::from_str(&line)
                     .map_err(|error| format!("transport health response parse failed: {error}"))?;
                 validate_transport_health_response(
@@ -3029,7 +3030,8 @@ fn transport_authenticated_health_request(
     };
     set_stream_timeout(&stream, timeout_ms)?;
     let (line, _, _) =
-        transport_vote_exchange_on_stream(&mut stream, &request_json, timeout_ms, None)?;
+        transport_vote_exchange_on_stream(&mut stream, &request_json, timeout_ms, None)
+            .map_err(TransportVoteExchangeError::into_message)?;
     let response: TransportHealthResponseEnvelope = serde_json::from_str(&line)
         .map_err(|error| format!("transport health response parse failed: {error}"))?;
     validate_transport_health_response(
@@ -3218,16 +3220,37 @@ pub(super) fn clear_transport_vote_stream_pool_for_test(
     Ok(())
 }
 
+fn write_transport_frame_io(stream: &mut TcpStream, frame_json: &str) -> std::io::Result<()> {
+    stream
+        .write_all(frame_json.as_bytes())
+        .and_then(|_| stream.write_all(b"\n"))
+        .and_then(|_| stream.flush())
+}
+
 fn write_transport_frame(
     stream: &mut TcpStream,
     frame_json: &str,
     context: &str,
 ) -> Result<(), String> {
-    stream
-        .write_all(frame_json.as_bytes())
-        .and_then(|_| stream.write_all(b"\n"))
-        .and_then(|_| stream.flush())
+    write_transport_frame_io(stream, frame_json)
         .map_err(|error| format!("{context} write failed: {error}"))
+}
+
+enum TransportVoteExchangeError {
+    /// The pooled stream was stale or closed by the peer before returning a
+    /// response, so falling back to a fresh connection is safe.
+    StaleStream(String),
+    /// The exchange failed due to a read/write timeout, elapsed deadline, or
+    /// other non-stale error; do not silently resend on a second connection.
+    Failed(String),
+}
+
+impl TransportVoteExchangeError {
+    fn into_message(self) -> String {
+        match self {
+            Self::StaleStream(message) | Self::Failed(message) => message,
+        }
+    }
 }
 
 /// Socket timeout for the next operation of a vote request: `timeout_ms`,
@@ -3251,14 +3274,46 @@ fn transport_vote_exchange_on_stream(
     envelope_json: &str,
     timeout_ms: u64,
     deadline: Option<Instant>,
-) -> Result<(String, f64, f64), String> {
-    set_stream_timeout(stream, vote_request_step_timeout_ms(timeout_ms, deadline)?)?;
+) -> Result<(String, f64, f64), TransportVoteExchangeError> {
+    let write_timeout_ms = vote_request_step_timeout_ms(timeout_ms, deadline)
+        .map_err(TransportVoteExchangeError::Failed)?;
+    set_stream_timeout(stream, write_timeout_ms).map_err(|error| {
+        if write_timeout_ms == 0 {
+            TransportVoteExchangeError::Failed(error)
+        } else {
+            TransportVoteExchangeError::StaleStream(error)
+        }
+    })?;
     let write_start = Instant::now();
-    write_transport_frame(stream, envelope_json, "transport block vote request")?;
+    write_transport_frame_io(stream, envelope_json).map_err(|error| {
+        let message = format!("transport block vote request write failed: {error}");
+        if matches!(
+            error.kind(),
+            std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::NotConnected
+                | std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::WriteZero
+        ) {
+            TransportVoteExchangeError::StaleStream(message)
+        } else {
+            TransportVoteExchangeError::Failed(message)
+        }
+    })?;
     let transport_write_ms = monotonic_elapsed_ms(write_start);
-    set_stream_timeout(stream, vote_request_step_timeout_ms(timeout_ms, deadline)?)?;
+    let read_timeout_ms = vote_request_step_timeout_ms(timeout_ms, deadline)
+        .map_err(TransportVoteExchangeError::Failed)?;
+    set_stream_timeout(stream, read_timeout_ms).map_err(TransportVoteExchangeError::Failed)?;
     let read_start = Instant::now();
-    let line = read_transport_line(stream, "transport block vote response read")?;
+    let line = read_transport_line_detailed(stream, "transport block vote response read").map_err(
+        |error| match error {
+            TransportLineReadError::PeerClosed(message) => {
+                TransportVoteExchangeError::StaleStream(message)
+            }
+            TransportLineReadError::Other(message) => TransportVoteExchangeError::Failed(message),
+        },
+    )?;
     let transport_read_ms = monotonic_elapsed_ms(read_start);
     Ok((line, transport_write_ms, transport_read_ms))
 }
@@ -3291,9 +3346,15 @@ fn transport_block_vote_request_exchange(
                         .insert(peer_address.to_string(), stream);
                     return Ok((line, 0.0, transport_write_ms, transport_read_ms));
                 }
-                Err(_) => {
+                Err(TransportVoteExchangeError::StaleStream(_)) => {
                     // Stale pooled streams are expected during rolling deploys and
                     // idle timeout closes. Drop the stream and use the one-shot path.
+                }
+                Err(TransportVoteExchangeError::Failed(error)) => {
+                    // Post-write read timeouts, elapsed deadlines, and protocol errors
+                    // must not silently redial and resend a non-idempotent vote request.
+                    // The stream was already removed from the pool and is dropped here.
+                    return Err(error);
                 }
             }
         }
@@ -3307,7 +3368,8 @@ fn transport_block_vote_request_exchange(
     )?;
     let transport_connect_ms = monotonic_elapsed_ms(connect_start);
     let (line, transport_write_ms, transport_read_ms) =
-        transport_vote_exchange_on_stream(&mut stream, envelope_json, timeout_ms, deadline)?;
+        transport_vote_exchange_on_stream(&mut stream, envelope_json, timeout_ms, deadline)
+            .map_err(TransportVoteExchangeError::into_message)?;
     if pool_enabled {
         transport_vote_stream_pool()
             .lock()
