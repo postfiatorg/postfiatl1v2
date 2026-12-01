@@ -12,32 +12,37 @@ export function isValidAddress(addr) {
 
 // 1 PFT = 1,000,000 atoms (PFTL_PRECISION)
 const PFTL_PRECISION = 1_000_000n;
+const PFTL_DECIMALS = 6;
 
 // Fixed en-US grouping: the browser locale would change what the number reads
 // as ("5.000" in de-DE), and the wrap Max/Half fills strip only ",".
 export function formatBalance(raw) {
   if (raw === null || raw === undefined) return '0';
   const n = BigInt(raw);
-  const pft = n / PFTL_PRECISION;
-  const remainder = n % PFTL_PRECISION;
+  const sign = n < 0n ? '-' : '';
+  const abs = n < 0n ? -n : n;
+  const pft = abs / PFTL_PRECISION;
+  const remainder = abs % PFTL_PRECISION;
   if (remainder === 0n) {
-    return pft.toLocaleString('en-US');
+    return `${sign}${pft.toLocaleString('en-US')}`;
   }
   // Show fractional PFT (e.g. "1.5" for 1,500,000 atoms)
-  const fracStr = remainder.toString().padStart(6, '0');
+  const fracStr = remainder.toString().padStart(PFTL_DECIMALS, '0');
   const trimmed = fracStr.replace(/0+$/, '');
-  return `${pft.toLocaleString('en-US')}.${trimmed}`;
+  return `${sign}${pft.toLocaleString('en-US')}.${trimmed}`;
 }
 
 // Amount fields take a plain decimal (no grouping, '.' as the decimal
 // point), so a value a MAX button writes must not use the display format.
 export function formatAmountInput(raw, decimals = 6) {
   const n = BigInt(raw ?? 0);
+  const sign = n < 0n ? '-' : '';
+  const abs = n < 0n ? -n : n;
   const scale = 10n ** BigInt(decimals);
   const fraction = decimals > 0
-    ? (n % scale).toString().padStart(decimals, '0').replace(/0+$/, '')
+    ? (abs % scale).toString().padStart(decimals, '0').replace(/0+$/, '')
     : '';
-  return fraction ? `${n / scale}.${fraction}` : `${n / scale}`;
+  return fraction ? `${sign}${abs / scale}.${fraction}` : `${sign}${abs / scale}`;
 }
 
 export function formatAssetBalance(assetId, raw) {
@@ -45,17 +50,76 @@ export function formatAssetBalance(assetId, raw) {
   return formatBalance(raw);
 }
 
-// Convert PFT (human-readable) to atoms for RPC submission
-export function pftToAtoms(pftValue) {
-  const num = parseFloat(pftValue);
-  if (isNaN(num) || num <= 0) return 0;
-  return Math.round(num * 1_000_000);
+// Parse a decimal PFT input (string, number, or bigint) into exact BigInt atoms
+// using pure base-10 string arithmetic (no parseFloat/Math.round precision loss
+// above Number.MAX_SAFE_INTEGER / 9.007B PFT). Returns null on invalid input.
+export function parsePftToAtomsBigInt(pftValue, { allowZero = false, allowNegative = false } = {}) {
+  if (pftValue === null || pftValue === undefined) return null;
+  if (typeof pftValue === 'bigint') {
+    if (pftValue < 0n && !allowNegative) return null;
+    if (pftValue === 0n && !allowZero) return null;
+    return pftValue * PFTL_PRECISION;
+  }
+  let rawText;
+  if (typeof pftValue === 'number') {
+    if (!Number.isFinite(pftValue)) return null;
+    rawText = String(pftValue);
+  } else if (typeof pftValue === 'string') {
+    rawText = pftValue.trim();
+  } else {
+    return null;
+  }
+  if (!rawText) return null;
+
+  let negative = false;
+  if (rawText.startsWith('-')) {
+    if (!allowNegative) return null;
+    negative = true;
+    rawText = rawText.slice(1);
+  } else if (rawText.startsWith('+')) {
+    rawText = rawText.slice(1);
+  }
+
+  const match = rawText.match(/^(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/);
+  if (!match) return null;
+
+  const intPart = match[1] || '';
+  const fracPart = match[2] || match[3] || '';
+  const exp = match[4] ? Number.parseInt(match[4], 10) : 0;
+  if (!Number.isSafeInteger(exp)) return null;
+
+  const digits = intPart + fracPart;
+  if (!digits || /^0+$/.test(digits)) {
+    return allowZero ? 0n : null;
+  }
+
+  const atomPos = intPart.length + exp + PFTL_DECIMALS;
+  let atoms;
+  if (atomPos >= digits.length) {
+    atoms = BigInt(digits + '0'.repeat(atomPos - digits.length));
+  } else if (atomPos >= 0) {
+    const wholeAtoms = digits.slice(0, atomPos) || '0';
+    const roundDigit = digits[atomPos];
+    atoms = BigInt(wholeAtoms) + (roundDigit >= '5' ? 1n : 0n);
+  } else {
+    atoms = atomPos === -1 && digits[0] >= '5' ? 1n : 0n;
+  }
+
+  if (atoms === 0n) {
+    return allowZero ? 0n : null;
+  }
+  return negative ? -atoms : atoms;
 }
 
-// Convert atoms to PFT for display
+// Convert PFT (human-readable) to exact BigInt atoms for RPC submission.
+export function pftToAtoms(pftValue) {
+  return parsePftToAtomsBigInt(pftValue) ?? 0n;
+}
+
+// Convert atoms to an exact decimal PFT string (lossless up to full u64 / 100B+ PFT).
 export function atomsToPft(raw) {
-  if (raw === null || raw === undefined) return 0;
-  return Number(BigInt(raw)) / 1_000_000;
+  if (raw === null || raw === undefined) return '0';
+  return formatAmountInput(raw, PFTL_DECIMALS);
 }
 
 export function copyToClipboard(text) {

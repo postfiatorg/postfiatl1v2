@@ -324,7 +324,17 @@ pub(super) fn record_asset_orchard_private_egress_state_apply_timing(
 }
 
 pub fn init(options: InitOptions) -> io::Result<StatusReport> {
-    let genesis = Genesis::try_new_with_validator_count(options.chain_id, options.validator_count)
+    init_with_native_supply(options, postfiat_types::GENESIS_NATIVE_SUPPLY_ATOMS)
+}
+
+pub fn init_with_native_supply(
+    options: InitOptions,
+    native_supply_atoms: u64,
+) -> io::Result<StatusReport> {
+    let genesis = Genesis::new_with_validator_count(options.chain_id, options.validator_count)
+        .with_native_supply_atoms(native_supply_atoms);
+    genesis
+        .validate()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     init_with_genesis(options.data_dir, options.node_id, genesis)
 }
@@ -338,7 +348,14 @@ pub fn init_from_genesis_file(options: InitFromGenesisFileOptions) -> io::Result
 }
 
 pub fn init_consensus_v2(options: InitConsensusV2Options) -> io::Result<StatusReport> {
-    let genesis = build_consensus_v2_genesis_for_init(&options)?;
+    init_consensus_v2_with_native_supply(options, postfiat_types::GENESIS_NATIVE_SUPPLY_ATOMS)
+}
+
+pub fn init_consensus_v2_with_native_supply(
+    options: InitConsensusV2Options,
+    native_supply_atoms: u64,
+) -> io::Result<StatusReport> {
+    let genesis = build_consensus_v2_genesis_for_init(&options, native_supply_atoms)?;
     init_with_genesis(options.data_dir, options.node_id, genesis)
 }
 
@@ -346,7 +363,18 @@ pub fn init_chain(
     options: InitOptions,
     faucet: GenesisFaucetKeyTarget,
 ) -> io::Result<StatusReport> {
-    let genesis = Genesis::try_new_with_validator_count(options.chain_id, options.validator_count)
+    init_chain_with_native_supply(options, postfiat_types::GENESIS_NATIVE_SUPPLY_ATOMS, faucet)
+}
+
+pub fn init_chain_with_native_supply(
+    options: InitOptions,
+    native_supply_atoms: u64,
+    faucet: GenesisFaucetKeyTarget,
+) -> io::Result<StatusReport> {
+    let genesis = Genesis::new_with_validator_count(options.chain_id, options.validator_count)
+        .with_native_supply_atoms(native_supply_atoms);
+    genesis
+        .validate()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     init_with_genesis_and_faucet(options.data_dir, options.node_id, genesis, faucet)
 }
@@ -365,7 +393,19 @@ pub fn init_chain_consensus_v2(
     options: InitConsensusV2Options,
     faucet: GenesisFaucetKeyTarget,
 ) -> io::Result<StatusReport> {
-    let genesis = build_consensus_v2_genesis_for_init(&options)?;
+    init_chain_consensus_v2_with_native_supply(
+        options,
+        postfiat_types::GENESIS_NATIVE_SUPPLY_ATOMS,
+        faucet,
+    )
+}
+
+pub fn init_chain_consensus_v2_with_native_supply(
+    options: InitConsensusV2Options,
+    native_supply_atoms: u64,
+    faucet: GenesisFaucetKeyTarget,
+) -> io::Result<StatusReport> {
+    let genesis = build_consensus_v2_genesis_for_init(&options, native_supply_atoms)?;
     init_with_genesis_and_faucet(options.data_dir, options.node_id, genesis, faucet)
 }
 
@@ -380,7 +420,10 @@ fn read_genesis_file_for_init(genesis_file: &Path) -> io::Result<Genesis> {
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))
 }
 
-fn build_consensus_v2_genesis_for_init(options: &InitConsensusV2Options) -> io::Result<Genesis> {
+fn build_consensus_v2_genesis_for_init(
+    options: &InitConsensusV2Options,
+    native_supply_atoms: u64,
+) -> io::Result<Genesis> {
     if options.activation_height == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -388,8 +431,8 @@ fn build_consensus_v2_genesis_for_init(options: &InitConsensusV2Options) -> io::
         ));
     }
     let mut genesis =
-        Genesis::try_new_with_validator_count(options.chain_id.clone(), options.validator_count)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        Genesis::new_with_validator_count(options.chain_id.clone(), options.validator_count)
+            .with_native_supply_atoms(native_supply_atoms);
     genesis.consensus_v2_activation_height = Some(options.activation_height);
     genesis.ordered_history_v2_activation_height = options.storage_activation_height;
     genesis
@@ -919,7 +962,17 @@ pub fn validate_local_keys(options: ValidatorKeysOptions) -> io::Result<LocalKey
 }
 
 pub fn write_local_topology(options: TopologyOptions) -> io::Result<NetworkTopology> {
-    let genesis = Genesis::try_new_with_validator_count(options.chain_id, options.validators)
+    write_local_topology_with_native_supply(options, postfiat_types::GENESIS_NATIVE_SUPPLY_ATOMS)
+}
+
+pub fn write_local_topology_with_native_supply(
+    options: TopologyOptions,
+    native_supply_atoms: u64,
+) -> io::Result<NetworkTopology> {
+    let genesis = Genesis::new_with_validator_count(options.chain_id, options.validators)
+        .with_native_supply_atoms(native_supply_atoms);
+    genesis
+        .validate()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     write_topology_for_genesis(
         genesis,
@@ -931,8 +984,48 @@ pub fn write_local_topology(options: TopologyOptions) -> io::Result<NetworkTopol
     )
 }
 
+/// Writes a network topology bound to the domain and validator count of a
+/// genesis file, preserving custom native supply and external lanes.
+pub fn write_topology_from_genesis_file(
+    options: TopologyFromGenesisFileOptions,
+) -> io::Result<NetworkTopology> {
+    let json = std::fs::read_to_string(&options.genesis_file).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "read genesis file {}: {error}",
+                options.genesis_file.display()
+            ),
+        )
+    })?;
+    let genesis = Genesis::from_json(&json)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+    genesis
+        .validate()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let validators = genesis.validator_count;
+    write_topology_for_genesis(
+        genesis,
+        validators,
+        options.base_port,
+        options.rpc_base_port,
+        options.hosts,
+        options.output_file,
+    )
+}
+
 pub fn write_consensus_v2_topology(
     options: TopologyConsensusV2Options,
+) -> io::Result<NetworkTopology> {
+    write_consensus_v2_topology_with_native_supply(
+        options,
+        postfiat_types::GENESIS_NATIVE_SUPPLY_ATOMS,
+    )
+}
+
+pub fn write_consensus_v2_topology_with_native_supply(
+    options: TopologyConsensusV2Options,
+    native_supply_atoms: u64,
 ) -> io::Result<NetworkTopology> {
     if options.activation_height == 0 {
         return Err(io::Error::new(
@@ -940,8 +1033,8 @@ pub fn write_consensus_v2_topology(
             "consensus v2 activation height must be positive",
         ));
     }
-    let mut genesis = Genesis::try_new_with_validator_count(options.chain_id, options.validators)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let mut genesis = Genesis::new_with_validator_count(options.chain_id, options.validators)
+        .with_native_supply_atoms(native_supply_atoms);
     genesis.consensus_v2_activation_height = Some(options.activation_height);
     genesis.ordered_history_v2_activation_height = options.storage_activation_height;
     genesis

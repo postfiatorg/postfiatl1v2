@@ -1,6 +1,11 @@
 'use strict';
 
 const { rpcTransportError } = require('./rpc-transport-errors');
+const {
+    parseJsonPreservingUnsafeIntegers,
+    parseJsonWithBigInts,
+    stringifyJsonWithBigInts,
+} = require('./json-exact');
 
 function create(runtime) {
     const { A651_ASSET_ID,
@@ -433,7 +438,7 @@ wss } = runtime;
             }, timeoutMs);
 
             tcp.on('connect', () => {
-                tcp.write(JSON.stringify(request) + '\n');
+                tcp.write(stringifyJsonWithBigInts(request) + '\n');
             });
             tcp.on('data', (chunk) => {
                 buffer += chunk.toString('utf8');
@@ -513,9 +518,9 @@ wss } = runtime;
     function underRequestId(request, line) {
         if (typeof request?.id !== 'string') return line;
         try {
-            const response = JSON.parse(line);
+            const response = parseJsonWithBigInts(line);
             if (response === null || typeof response !== 'object' || !nodePlaceholderError(response)) return line;
-            return JSON.stringify({ ...response, id: request.id });
+            return stringifyJsonWithBigInts({ ...response, id: request.id });
         } catch (_) {
             return line;
         }
@@ -593,7 +598,7 @@ wss } = runtime;
                 }
             }, item.timeoutMs);
             try {
-                this.socket.write(JSON.stringify(item.request) + '\n');
+                this.socket.write(stringifyJsonWithBigInts(item.request) + '\n');
             } catch (error) {
                 clearTimeout(item.timer);
                 this.current = null;
@@ -735,7 +740,7 @@ wss } = runtime;
     async function rpcTcpRequest(host, port, request, timeoutMs = TCP_TIMEOUT_MS, channel = 'default') {
         const line = await rpcTcpRequestLine(host, port, request, timeoutMs, channel);
         try {
-            return JSON.parse(line);
+            return parseJsonPreservingUnsafeIntegers(line);
         } catch (e) {
             throw rpcTransportError('rpc_invalid_json', `invalid JSON from ${host}:${port}`);
         }
@@ -1572,7 +1577,7 @@ wss } = runtime;
     function addProxyRouteEvent(line, route) {
         if (!route) return line;
         try {
-            const response = JSON.parse(line);
+            const response = parseJsonWithBigInts(line);
             if (!Array.isArray(response.events)) response.events = [];
             const subject = route.read_validator || route.proposer || route.validator || route.route_kind || 'proxy';
             let message;
@@ -1594,7 +1599,7 @@ wss } = runtime;
                 message,
             });
             response.proxy_route = route;
-            return JSON.stringify(response);
+            return stringifyJsonWithBigInts(response);
         } catch (e) {
             return line;
         }
@@ -2128,7 +2133,7 @@ wss } = runtime;
     }
 
     function normalizeFastpayBroadcastRequest(request) {
-        const normalized = JSON.parse(JSON.stringify(request));
+        const normalized = parseJsonWithBigInts(stringifyJsonWithBigInts(request));
         if (!normalized.params || typeof normalized.params !== 'object') {
             normalized.params = {};
         }

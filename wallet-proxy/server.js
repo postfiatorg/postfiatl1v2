@@ -19,6 +19,7 @@ const {
 } = require('./native-session');
 const { createPrivateActions } = require('./private-actions');
 const { PUBLIC_READ_CACHE_METHODS, createPublicReadCache } = require('./public-read-cache');
+const { parseJsonWithBigInts, stringifyJsonWithBigInts } = require('./json-exact');
 const {
     handleRetiredLegacyRoute,
     legacyShieldedCertificationEnabled,
@@ -1472,7 +1473,7 @@ wss.on('connection', (ws, req) => {
         // S3.2: Validate JSON before forwarding to TCP
         let parsed;
         try {
-            parsed = JSON.parse(msg);
+            parsed = parseJsonWithBigInts(msg);
         } catch (e) {
             ws.send(JSON.stringify({
                 version: 'postfiat-local-rpc-v1',
@@ -1765,10 +1766,10 @@ wss.on('connection', (ws, req) => {
             const originalOutbound = requestWithProxyReadiness(parsed, target.route);
             const outbound = compactFastpayVoteRequest(originalOutbound);
             if (PUBLIC_READ_CACHE_METHODS.has(parsed.method)) {
-                const response = await publicReadCache.read(parsed.method, parsed.params, parsed.id, async () => JSON.parse(
+                const response = await publicReadCache.read(parsed.method, parsed.params, parsed.id, async () => parseJsonWithBigInts(
                     await rpcTcpRequestLine(target.endpoint.host, target.endpoint.port, outbound, TCP_TIMEOUT_MS, 'default'),
                 ), `${target.endpoint.host}:${target.endpoint.port}`);
-                ws.send(addProxyRouteEvent(JSON.stringify(response), target.route));
+                ws.send(addProxyRouteEvent(stringifyJsonWithBigInts(response), target.route));
                 return;
             }
             let line = await rpcTcpRequestLine(
