@@ -1043,33 +1043,71 @@ impl SocketSigner {
     }
 }
 
-fn exchange(
-    socket: &Path,
-    deadline: Duration,
-    request: &ValidatorSignerRequest,
-) -> io::Result<(ValidatorSignerResponse, u32)> {
-    let deadline = Instant::now() + deadline;
-    let mut stream = UnixStream::connect(socket).map_err(|error| {
-        signer_error(
-            io::ErrorKind::NotConnected,
-            "validator_signer_unreachable",
-            format!("connect failed: {error}"),
-        )
-    })?;
-    let peer_uid = unix_peer_uid(&stream)?;
-    let body = serde_json::to_vec(request).map_err(invalid_data)?;
-    stream.set_write_timeout(Some(deadline.saturating_duration_since(Instant::now())))?;
-    write_frame(&mut stream, &body).map_err(|error| match error.kind() {
-        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
-            signer_error(io::ErrorKind::TimedOut, "validator_signer_timeout", error)
+/// Writes one request frame and reads the response frame before `deadline`.
+/// When the server refuses a connection before reading the request (for
+/// example, a disallowed peer uid or the connection limit), it writes its
+/// refusal frame and closes the socket immediately; `write_frame` can then
+/// observe `BrokenPipe` or `ConnectionReset` while the refusal frame is
+/// already queued to be read. In that case try `read_frame`, falling back to
+/// the original write error if no response frame was sent.
+fn exchange_frame(
+    stream: &mut UnixStream,
+    request_body: &[u8],
+    max_response_bytes: usize,
+    deadline: Instant,
+) -> io::Result<Vec<u8>> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(signer_error(
+            io::ErrorKind::TimedOut,
+            "validator_signer_timeout",
+            "request deadline passed",
+        ));
+    }
+    stream.set_write_timeout(Some(remaining))?;
+    match write_frame(stream, request_body) {
+        Ok(()) => read_frame(stream, max_response_bytes, deadline),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+            ) =>
+        {
+            read_frame(stream, max_response_bytes, deadline).map_err(|_| {
+                signer_error(
+                    io::ErrorKind::BrokenPipe,
+                    "validator_signer_unreachable",
+                    error,
+                )
+            })
         }
-        _ => signer_error(
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) =>
+        {
+            Err(signer_error(
+                io::ErrorKind::TimedOut,
+                "validator_signer_timeout",
+                error,
+            ))
+        }
+        Err(error) => Err(signer_error(
             io::ErrorKind::BrokenPipe,
             "validator_signer_unreachable",
             error,
-        ),
-    })?;
-    let body = read_frame(&mut stream, VALIDATOR_SIGNER_MAX_RESPONSE_BYTES, deadline)?;
+        )),
+    }
+}
+
+fn exchange_on_stream(
+    stream: &mut UnixStream,
+    deadline: Instant,
+    request: &ValidatorSignerRequest,
+) -> io::Result<ValidatorSignerResponse> {
+    let body = serde_json::to_vec(request).map_err(invalid_data)?;
+    let body = exchange_frame(stream, &body, VALIDATOR_SIGNER_MAX_RESPONSE_BYTES, deadline)?;
     let response: ValidatorSignerResponse = serde_json::from_slice(&body).map_err(|error| {
         signer_error(
             io::ErrorKind::InvalidData,
@@ -1095,6 +1133,24 @@ fn exchange(
             failure.message,
         ));
     }
+    Ok(response)
+}
+
+fn exchange(
+    socket: &Path,
+    deadline: Duration,
+    request: &ValidatorSignerRequest,
+) -> io::Result<(ValidatorSignerResponse, u32)> {
+    let deadline = Instant::now() + deadline;
+    let mut stream = UnixStream::connect(socket).map_err(|error| {
+        signer_error(
+            io::ErrorKind::NotConnected,
+            "validator_signer_unreachable",
+            format!("connect failed: {error}"),
+        )
+    })?;
+    let peer_uid = unix_peer_uid(&stream)?;
+    let response = exchange_on_stream(&mut stream, deadline, request)?;
     Ok((response, peer_uid))
 }
 
@@ -1694,9 +1750,9 @@ mod validator_signer_tests {
 
     fn raw_request(socket: &Path, body: &[u8]) -> ValidatorSignerResponse {
         let mut stream = UnixStream::connect(socket).expect("connect");
-        write_frame(&mut stream, body).expect("write");
-        let body = read_frame(
+        let body = exchange_frame(
             &mut stream,
+            body,
             VALIDATOR_SIGNER_MAX_RESPONSE_BYTES,
             Instant::now() + Duration::from_secs(10),
         )
@@ -2427,6 +2483,85 @@ mod validator_signer_tests {
             "{error}"
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn early_server_refusal_before_client_write_returns_refusal_instead_of_broken_pipe() {
+        let refusal = ValidatorSignerResponse::refusal(
+            "validator_signer_peer_refused",
+            "peer uid 42 is not allowed",
+        );
+        let refusal_body = serde_json::to_vec(&refusal).expect("refusal json");
+        let request = ValidatorSignerRequest {
+            schema: VALIDATOR_SIGNER_REQUEST_SCHEMA.to_string(),
+            method: "describe".to_string(),
+            validator_id: None,
+            context: None,
+            message_hex: None,
+            payload_json: None,
+        };
+        let request_body = serde_json::to_vec(&request).expect("request json");
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        // 1. Server writes the refusal frame and closes the stream before the
+        // client starts writing (simulating the SO_PEERCRED fast-reject race).
+        let (mut client, mut server) = UnixStream::pair().expect("pair");
+        write_frame(&mut server, &refusal_body).expect("server refusal write");
+        drop(server);
+        let raw = exchange_frame(
+            &mut client,
+            &request_body,
+            VALIDATOR_SIGNER_MAX_RESPONSE_BYTES,
+            deadline,
+        )
+        .expect("exchange_frame should read the queued refusal after BrokenPipe");
+        let decoded: ValidatorSignerResponse = serde_json::from_slice(&raw).expect("response json");
+        assert_eq!(decoded, refusal);
+
+        // 2. Production client path (`exchange_on_stream`) also returns the
+        // structured refusal instead of `validator_signer_unreachable`.
+        let (mut client, mut server) = UnixStream::pair().expect("pair");
+        write_frame(&mut server, &refusal_body).expect("server refusal write");
+        drop(server);
+        let error = exchange_on_stream(&mut client, deadline, &request)
+            .expect_err("refused peer should return structured refusal");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+        assert!(
+            error
+                .to_string()
+                .starts_with("validator_signer_peer_refused: peer uid 42 is not allowed"),
+            "{error}"
+        );
+
+        // 3. Mid-write race: client already queued unread bytes before the
+        // server writes its refusal and closes without reading them.
+        let (mut client, mut server) = UnixStream::pair().expect("pair");
+        client.write_all(&[0u8; 4]).expect("partial client write");
+        write_frame(&mut server, &refusal_body).expect("server refusal write");
+        drop(server);
+        let raw = exchange_frame(
+            &mut client,
+            &request_body,
+            VALIDATOR_SIGNER_MAX_RESPONSE_BYTES,
+            deadline,
+        )
+        .expect("exchange_frame should still read the queued refusal");
+        let decoded: ValidatorSignerResponse = serde_json::from_slice(&raw).expect("response json");
+        assert_eq!(decoded, refusal);
+
+        // 4. If the server closes without writing a response frame, the
+        // original write failure is preserved as `validator_signer_unreachable`.
+        let (mut client, server) = UnixStream::pair().expect("pair");
+        drop(server);
+        let error = exchange_on_stream(&mut client, deadline, &request)
+            .expect_err("closed socket without refusal must fail");
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe, "{error}");
+        assert!(
+            error
+                .to_string()
+                .starts_with("validator_signer_unreachable"),
+            "{error}"
+        );
     }
 
     #[test]
