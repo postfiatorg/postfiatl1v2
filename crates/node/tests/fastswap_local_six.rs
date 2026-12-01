@@ -41,7 +41,7 @@ impl Harness {
             .duration_since(UNIX_EPOCH)
             .expect("system clock before epoch")
             .as_nanos();
-        let root = std::env::temp_dir().join(format!(
+        let root = signer_safe_temp_dir().join(format!(
             "postfiat-fastswap-local-six-{}-{nanos}",
             std::process::id()
         ));
@@ -74,7 +74,12 @@ impl Drop for Harness {
 }
 
 fn node_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_postfiat-node")
+    // `POSTFIAT_LOCAL_CHAIN_NODE` runs a given build (the release candidate).
+    static BIN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    BIN.get_or_init(|| {
+        std::env::var("POSTFIAT_LOCAL_CHAIN_NODE")
+            .unwrap_or_else(|_| env!("CARGO_BIN_EXE_postfiat-node").to_string())
+    })
 }
 
 fn copy_dir(source: &Path, destination: &Path) {
@@ -849,4 +854,664 @@ fn fastswap_local_six_process_hundred_warm_wallet_operations_meet_gate() {
         cold_ms <= 5_000,
         "cold first swap {cold_ms}ms exceeded 5000ms"
     );
+}
+
+/// Starts validator `index` as the signer shape does: its own
+/// `validator-signer-serve` holding the key (outside the data directory),
+/// and `rpc-serve --finality-signer-socket`, so every FastSwap vote goes
+/// through the signer. `initialize` creates the signer's record.
+fn spawn_signer(
+    harness: &mut Harness,
+    index: usize,
+    genesis_hash: &str,
+    initialize: bool,
+    import: Option<&Path>,
+) -> PathBuf {
+    let signer_dir = harness
+        .root
+        .join("signer")
+        .join(format!("validator-{index}"));
+    let socket = signer_dir.join("signer.sock");
+    let _ = fs::remove_file(&socket);
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    let mut args = vec![
+        "validator-signer-serve".to_string(),
+        "--key-file".to_string(),
+        signer_dir.join("validator_keys.json").display().to_string(),
+        "--state-dir".to_string(),
+        signer_dir.join("guard").display().to_string(),
+        "--chain-id".to_string(),
+        CHAIN_ID.to_string(),
+        "--genesis-hash".to_string(),
+        genesis_hash.to_string(),
+        "--socket".to_string(),
+        socket.display().to_string(),
+        "--allow-peer-uid".to_string(),
+        euid.to_string(),
+    ];
+    if initialize {
+        args.push("--initialize-state".to_string());
+    }
+    if let Some(file) = import {
+        args.push("--import-fastswap-state".to_string());
+        args.push(file.display().to_string());
+    }
+    let stderr = fs::File::create(
+        harness
+            .root
+            .join(format!("validator-{index}.signer.stderr")),
+    )
+    .expect("signer stderr");
+    let child = Command::new(node_bin())
+        .args(&args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(stderr))
+        .spawn()
+        .expect("spawn signer");
+    harness.children.push(child);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while postfiat_node::SocketSigner::connect(&socket, Duration::from_millis(200)).is_err() {
+        assert!(Instant::now() < deadline, "signer {index} did not start");
+        thread::sleep(Duration::from_millis(25));
+    }
+    socket
+}
+
+fn spawn_node_with_signer(
+    harness: &mut Harness,
+    index: usize,
+    port: u16,
+    socket: &Path,
+) -> PathBuf {
+    let data_dir = harness.node(index);
+    let ready = harness
+        .root
+        .join(format!("validator-{index}.rpc.ready.json"));
+    let _ = fs::remove_file(&ready);
+    let stderr = fs::File::create(harness.root.join(format!("validator-{index}.rpc.stderr")))
+        .expect("create RPC stderr");
+    let child = Command::new(node_bin())
+        .args([
+            "rpc-serve",
+            "--unsafe-devnet-json-storage",
+            "--data-dir",
+            data_dir.to_str().expect("data dir UTF-8"),
+            "--spool-dir",
+            harness
+                .root
+                .join(format!("validator-{index}.spool"))
+                .to_str()
+                .expect("spool UTF-8"),
+            "--ready-file",
+            ready.to_str().expect("ready UTF-8"),
+            "--bind-host",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+            "--max-requests",
+            "100000",
+            "--timeout-ms",
+            "30000",
+            "--child-timeout-ms",
+            "30000",
+            "--finality-signer-socket",
+            socket.to_str().expect("socket UTF-8"),
+            "--keep-alive",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(stderr))
+        .spawn()
+        .expect("spawn FastSwap RPC node");
+    harness.children.push(child);
+    ready
+}
+
+/// Six validators, each signing FastSwap only through its own signer
+/// process (no key in any data directory), settle a swap in three waves and
+/// replicate it to all six. After validator-2's signer is killed and
+/// restarted, that signer itself refuses a round-zero prepare of a second
+/// swap on the first swap's objects and a commit vote that flips the
+/// first swap's lock. `POSTFIAT_FASTSWAP_LATENCY=1` also settles more swaps
+/// and prints the wallet's wave timings.
+#[test]
+#[ignore = "six-process FastSwap through validator signers; run with --ignored --nocapture"]
+fn fastswap_local_six_through_signers_refuses_a_conflict_after_a_signer_restart() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut harness = Harness::new();
+    fs::set_permissions(&harness.root, fs::Permissions::from_mode(0o700)).expect("root mode");
+    let seed_dir = harness.root.join("seed");
+    init(InitOptions {
+        data_dir: seed_dir.clone(),
+        chain_id: CHAIN_ID.to_owned(),
+        node_id: "validator-0".to_owned(),
+        validator_count: VALIDATORS as u32,
+    })
+    .expect("initialize six-validator seed");
+    let swaps = if std::env::var_os("POSTFIAT_FASTSWAP_LATENCY").is_some() {
+        21
+    } else {
+        2
+    };
+    let (base, committee, intents, owner_0, owner_1) = fixture(&seed_dir, swaps);
+    seed_canonical_fastswap(&seed_dir, &base, &committee);
+    let genesis_hash = NodeStore::new(&seed_dir)
+        .read_chain_tip()
+        .expect("chain tip")
+        .genesis_hash;
+    let keys: ValidatorKeyFile =
+        serde_json::from_slice(&fs::read(seed_dir.join("validator_keys.json")).expect("keys"))
+            .expect("keys json");
+    for index in 0..VALIDATORS {
+        let id = format!("validator-{index}");
+        let data_dir = harness.node(index);
+        copy_dir(&seed_dir, &data_dir);
+        rewrite_node_identity(&data_dir, &id);
+        fs::remove_file(data_dir.join("validator_keys.json")).expect("no key in the data dir");
+        let signer_dir = harness.root.join("signer").join(&id);
+        fs::create_dir_all(&signer_dir).expect("signer dir");
+        for directory in [harness.root.join("signer"), signer_dir.clone()] {
+            fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).expect("mode");
+        }
+        let record = keys
+            .validators
+            .iter()
+            .find(|record| record.node_id == id)
+            .expect("key")
+            .clone();
+        let file = signer_dir.join("validator_keys.json");
+        fs::write(
+            &file,
+            serde_json::to_vec(&ValidatorKeyFile {
+                validators: vec![record],
+            })
+            .expect("json"),
+        )
+        .expect("write key");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).expect("key mode");
+    }
+
+    let base_port = free_base_port();
+    let ports = (0..VALIDATORS)
+        .map(|index| base_port + index as u16)
+        .collect::<Vec<_>>();
+    let mut sockets = Vec::new();
+    for (index, port) in ports.iter().enumerate() {
+        let socket = spawn_signer(&mut harness, index, &genesis_hash, true, None);
+        let ready = spawn_node_with_signer(&mut harness, index, *port, &socket);
+        wait_for_file(&ready, Duration::from_secs(30));
+        sockets.push(socket);
+    }
+    for index in 0..VALIDATORS {
+        assert!(!harness.node(index).join("validator_keys.json").exists());
+    }
+    let endpoints = ports
+        .iter()
+        .enumerate()
+        .map(|(index, port)| (format!("validator-{index}"), format!("127.0.0.1:{port}")))
+        .collect::<BTreeMap<_, _>>();
+    let transport = TcpFastSwapTransportV1::new(endpoints, Duration::from_secs(20))
+        .expect("FastSwap TCP transport");
+
+    let mut intents = intents.into_iter();
+    let first = wallet_dual_sign_fastswap_intent(&owner_0, &owner_1, intents.next().unwrap())
+        .expect("first intent");
+    // A second swap over the first swap's objects: same parties and inputs,
+    // another nonce, so another swap id.
+    let mut conflicting_intent = first.intent.clone();
+    conflicting_intent.nonce[0] ^= 0xff;
+    let conflicting = wallet_dual_sign_fastswap_intent(&owner_0, &owner_1, conflicting_intent)
+        .expect("conflicting intent");
+    let conflicting_effects =
+        preview_fastswap(&conflicting, &committee, &transport).expect("conflicting preview");
+    assert_ne!(conflicting.swap_id().unwrap(), first.swap_id().unwrap());
+
+    let mut settlements = Vec::new();
+    let mut settle = |signed: &SignedFastSwapIntentV1| {
+        let expected = preview_fastswap(signed, &committee, &transport).expect("preview");
+        let mut session = FastSwapWalletSessionV1::new(
+            SwapSettlementModeV1::FastSwapV1,
+            signed.clone(),
+            expected.clone(),
+        )
+        .expect("session");
+        let started = Instant::now();
+        let terminal = drive_fastswap_three_wave(&mut session, &committee, &transport, |_| Ok(()))
+            .expect("three-wave settlement through the signers");
+        let elapsed = started.elapsed().as_millis();
+        assert!(terminal.effects.receipt.accepted);
+        reconcile_fastswap_replication(&mut session, &committee, &transport, |_| Ok(()))
+            .expect("replication");
+        let timings = session.last_timings.as_ref().expect("timings");
+        settlements.push((
+            elapsed,
+            timings.prepare_qc_ms,
+            timings.decision_qc_ms,
+            timings.effects_qc_ms,
+        ));
+        (session, expected)
+    };
+    let (session, expected) = settle(&first);
+    for validator in &committee.validators {
+        let status = transport
+            .call(
+                &validator.validator_id,
+                &fastswap_status_request(
+                    format!("signer-status-{}", validator.validator_id),
+                    hex48(&first.swap_id().unwrap().0),
+                ),
+            )
+            .expect("status")
+            .result_as::<FastSwapStatusResponseV1>()
+            .expect("status response");
+        assert_eq!(
+            status.record.as_ref().map(|record| record.status),
+            Some(FastSwapLocalStatusV1::Applied),
+            "{}",
+            validator.validator_id
+        );
+    }
+    assert_conserved(&base, &first, &expected);
+    eprintln!(
+        "fastswap signer: first swap settled and applied on all six, every vote from a signer"
+    );
+
+    // validator-2's signer restarts; its record survives.
+    let restarted = 2;
+    // Children are pushed signer, rpc-serve, per validator.
+    let signer_child = restarted * 2;
+    harness.children[signer_child].kill().expect("kill signer");
+    harness.children[signer_child].wait().expect("wait signer");
+    let socket = spawn_signer(&mut harness, restarted, &genesis_hash, false, None);
+    let signer = postfiat_node::SocketSigner::connect(&socket, Duration::from_secs(5))
+        .expect("restarted signer");
+    let id = format!("validator-{restarted}");
+    let prepare = FastSwapVoteV1 {
+        domain: committee.domain.clone(),
+        swap_id: conflicting.swap_id().unwrap(),
+        phase: postfiat_types::FastSwapPhaseV1::Precommit,
+        round: 0,
+        decision: Some(FastSwapDecisionV1::Confirm),
+        justification_digest: None,
+        effects_digest: conflicting_effects.digest().unwrap(),
+        receipt_digest: None,
+        validator_id: id.clone(),
+        signature: Vec::new(),
+    };
+    let payload = serde_json::to_string(&postfiat_node::FastSwapSigningPayloadV1::Vote {
+        vote: prepare.clone(),
+        effects: Some(conflicting_effects.clone()),
+    })
+    .unwrap();
+    let refused = signer
+        .sign_with_payload(
+            &id,
+            postfiat_types::FASTSWAP_VOTE_CONTEXT_V1,
+            &prepare.signing_bytes().unwrap(),
+            Some(&payload),
+        )
+        .expect_err("a second swap over the same objects");
+    assert!(
+        refused.to_string().contains("validator_signer_double_sign"),
+        "{refused}"
+    );
+    eprintln!("fastswap signer: after a restart, validator-{restarted}'s signer refuses a round-zero prepare of another swap on the same objects -> {refused}");
+    let lock = session.lock_qc.as_ref().expect("LockQC").votes[0].clone();
+    let flip = FastSwapVoteV1 {
+        phase: postfiat_types::FastSwapPhaseV1::Commit,
+        decision: Some(FastSwapDecisionV1::Cancel),
+        justification_digest: Some(session.lock_qc.as_ref().unwrap().digest().unwrap()),
+        receipt_digest: None,
+        validator_id: id.clone(),
+        signature: Vec::new(),
+        ..lock
+    };
+    let payload = serde_json::to_string(&postfiat_node::FastSwapSigningPayloadV1::Vote {
+        vote: flip.clone(),
+        effects: None,
+    })
+    .unwrap();
+    let refused = signer
+        .sign_with_payload(
+            &id,
+            postfiat_types::FASTSWAP_VOTE_CONTEXT_V1,
+            &flip.signing_bytes().unwrap(),
+            Some(&payload),
+        )
+        .expect_err("a commit that flips the lock");
+    assert!(
+        refused.to_string().contains("validator_signer_double_sign"),
+        "{refused}"
+    );
+    eprintln!(
+        "fastswap signer: and a commit vote cancelling the swap it locked confirm -> {refused}"
+    );
+
+    // The validator keeps working after the restart.
+    for intent in intents.take(swaps - 1) {
+        let signed = wallet_dual_sign_fastswap_intent(&owner_0, &owner_1, intent).expect("intent");
+        settle(&signed);
+    }
+    let mut totals = settlements.iter().map(|row| row.0).collect::<Vec<_>>();
+    totals.sort_unstable();
+    eprintln!(
+        "FASTSWAP_SIGNER_SIX_PASS swaps={} settlement_ms_p50={} settlement_ms_max={} first_wave_ms={:?}",
+        settlements.len(),
+        totals[totals.len() / 2],
+        totals[totals.len() - 1],
+        settlements.iter().map(|row| (row.1, row.2, row.3)).collect::<Vec<_>>()
+    );
+}
+
+/// Moving one validator with FastSwap state to its signer: six validators on
+/// key files settle a swap; validator-5 stops, its FastSwap state is
+/// exported (`fastswap-signer-export`) and imported when its signer's record
+/// is created, and it restarts on the signer. Its signer then refuses a
+/// second swap over the first swap's objects at once, and the next swap
+/// settles with validator-5 voting through the signer.
+#[test]
+#[ignore = "six-process FastSwap move with import; run with --ignored --nocapture"]
+fn fastswap_local_six_moves_one_validator_with_its_fastswap_state() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut harness = Harness::new();
+    fs::set_permissions(&harness.root, fs::Permissions::from_mode(0o700)).expect("root mode");
+    let seed_dir = harness.root.join("seed");
+    init(InitOptions {
+        data_dir: seed_dir.clone(),
+        chain_id: CHAIN_ID.to_owned(),
+        node_id: "validator-0".to_owned(),
+        validator_count: VALIDATORS as u32,
+    })
+    .expect("initialize six-validator seed");
+    let (base, committee, intents, owner_0, owner_1) = fixture(&seed_dir, 2);
+    seed_canonical_fastswap(&seed_dir, &base, &committee);
+    let genesis_hash = NodeStore::new(&seed_dir)
+        .read_chain_tip()
+        .expect("chain tip")
+        .genesis_hash;
+    for index in 0..VALIDATORS {
+        copy_dir(&seed_dir, &harness.node(index));
+        rewrite_node_identity(&harness.node(index), &format!("validator-{index}"));
+    }
+    let base_port = free_base_port();
+    let ports = (0..VALIDATORS)
+        .map(|index| base_port + index as u16)
+        .collect::<Vec<_>>();
+    for (index, port) in ports.iter().enumerate() {
+        let ready = spawn_node(&mut harness, index, *port, 100_000);
+        wait_for_file(&ready, Duration::from_secs(30));
+    }
+    let endpoints = ports
+        .iter()
+        .enumerate()
+        .map(|(index, port)| (format!("validator-{index}"), format!("127.0.0.1:{port}")))
+        .collect::<BTreeMap<_, _>>();
+    let transport = TcpFastSwapTransportV1::new(endpoints, Duration::from_secs(20))
+        .expect("FastSwap TCP transport");
+    let mut intents = intents.into_iter();
+    let first = wallet_dual_sign_fastswap_intent(&owner_0, &owner_1, intents.next().unwrap())
+        .expect("first intent");
+    let mut conflicting_intent = first.intent.clone();
+    conflicting_intent.nonce[0] ^= 0xff;
+    let conflicting = wallet_dual_sign_fastswap_intent(&owner_0, &owner_1, conflicting_intent)
+        .expect("conflicting intent");
+    let conflicting_effects =
+        preview_fastswap(&conflicting, &committee, &transport).expect("conflicting preview");
+    let settle = |signed: &SignedFastSwapIntentV1, transport: &TcpFastSwapTransportV1| {
+        let expected = preview_fastswap(signed, &committee, transport).expect("preview");
+        let mut session = FastSwapWalletSessionV1::new(
+            SwapSettlementModeV1::FastSwapV1,
+            signed.clone(),
+            expected,
+        )
+        .expect("session");
+        let terminal = drive_fastswap_three_wave(&mut session, &committee, transport, |_| Ok(()))
+            .expect("three-wave settlement");
+        assert!(terminal.effects.receipt.accepted);
+        reconcile_fastswap_replication(&mut session, &committee, transport, |_| Ok(()))
+            .expect("replication");
+        terminal
+    };
+    settle(&first, &transport);
+
+    // Move validator-5: stop it, export its FastSwap state, move the key,
+    // create the signer's record with the import, start it on the signer.
+    let moved = 5;
+    let id = format!("validator-{moved}");
+    let child = moved;
+    harness.children[child].kill().expect("stop validator-5");
+    harness.children[child].wait().expect("wait validator-5");
+    let data_dir = harness.node(moved);
+    let export = harness.root.join("validator-5.fastswap-export.json");
+    let output = Command::new(node_bin())
+        .args([
+            "fastswap-signer-export",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--validator-id",
+            &id,
+            "--output",
+            export.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run fastswap-signer-export");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    eprintln!(
+        "fastswap move: {}",
+        String::from_utf8_lossy(&output.stdout).trim()
+    );
+    let keys: ValidatorKeyFile =
+        serde_json::from_slice(&fs::read(data_dir.join("validator_keys.json")).expect("keys"))
+            .expect("keys json");
+    let signer_dir = harness.root.join("signer").join(&id);
+    fs::create_dir_all(&signer_dir).expect("signer dir");
+    for directory in [harness.root.join("signer"), signer_dir.clone()] {
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).expect("mode");
+    }
+    let record = keys
+        .validators
+        .iter()
+        .find(|record| record.node_id == id)
+        .expect("key")
+        .clone();
+    let key_file = signer_dir.join("validator_keys.json");
+    fs::write(
+        &key_file,
+        serde_json::to_vec(&ValidatorKeyFile {
+            validators: vec![record],
+        })
+        .expect("json"),
+    )
+    .expect("write key");
+    fs::set_permissions(&key_file, fs::Permissions::from_mode(0o600)).expect("key mode");
+    fs::remove_file(data_dir.join("validator_keys.json")).expect("no key in the data dir");
+    let socket = spawn_signer(&mut harness, moved, &genesis_hash, true, Some(&export));
+    let ready = spawn_node_with_signer(&mut harness, moved, ports[moved], &socket);
+    wait_for_file(&ready, Duration::from_secs(30));
+    // A new transport: the old one holds a connection to the stopped process.
+    drop(transport);
+    let transport = TcpFastSwapTransportV1::new(
+        ports
+            .iter()
+            .enumerate()
+            .map(|(index, port)| (format!("validator-{index}"), format!("127.0.0.1:{port}")))
+            .collect(),
+        Duration::from_secs(20),
+    )
+    .expect("FastSwap TCP transport");
+
+    let signer =
+        postfiat_node::SocketSigner::connect(&socket, Duration::from_secs(5)).expect("signer");
+    let prepare = FastSwapVoteV1 {
+        domain: committee.domain.clone(),
+        swap_id: conflicting.swap_id().unwrap(),
+        phase: postfiat_types::FastSwapPhaseV1::Precommit,
+        round: 0,
+        decision: Some(FastSwapDecisionV1::Confirm),
+        justification_digest: None,
+        effects_digest: conflicting_effects.digest().unwrap(),
+        receipt_digest: None,
+        validator_id: id.clone(),
+        signature: Vec::new(),
+    };
+    let payload = serde_json::to_string(&postfiat_node::FastSwapSigningPayloadV1::Vote {
+        vote: prepare.clone(),
+        effects: Some(conflicting_effects.clone()),
+    })
+    .unwrap();
+    let refused = signer
+        .sign_with_payload(
+            &id,
+            postfiat_types::FASTSWAP_VOTE_CONTEXT_V1,
+            &prepare.signing_bytes().unwrap(),
+            Some(&payload),
+        )
+        .expect_err("a second swap over objects voted on before the move");
+    assert!(
+        refused.to_string().contains("validator_signer_double_sign"),
+        "{refused}"
+    );
+    eprintln!("fastswap move: validator-5's new signer refuses a prepare over objects it voted on before the move -> {refused}");
+
+    let entries = |socket: &Path| {
+        postfiat_node::describe_validator_signer(socket, Duration::from_secs(5))
+            .expect("describe")
+            .0
+            .fastpay_entries
+    };
+    let before = entries(&socket);
+    let second = wallet_dual_sign_fastswap_intent(&owner_0, &owner_1, intents.next().unwrap())
+        .expect("second intent");
+    // The moved validator's own round-zero prepare, through its signer.
+    let own_prepare = transport
+        .call(
+            &id,
+            &postfiat_rpc_sdk::fastswap_prepare_request(
+                "moved-prepare",
+                serde_json::to_string(&second).unwrap(),
+            ),
+        )
+        .expect("prepare RPC")
+        .result_as::<FastSwapVoteV1>()
+        .expect("validator-5 prepares through its signer");
+    assert_eq!(own_prepare.validator_id, id);
+    let terminal = settle(&second, &transport);
+    let after = entries(&socket);
+    assert!(
+        after > before,
+        "validator-5's signer recorded no vote for the second swap"
+    );
+    eprintln!("fastswap move: validator-5's signer record went from {before} to {after} entries with the second swap");
+    let voters = terminal
+        .lock_qc
+        .votes
+        .iter()
+        .chain(&terminal.decision_qc.votes)
+        .chain(&terminal.effects_qc.votes)
+        .map(|vote| vote.validator_id.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    eprintln!("fastswap move: second swap settled after the move; voters {voters:?}");
+    let status = transport
+        .call(
+            &id,
+            &fastswap_status_request("moved-status", hex48(&second.swap_id().unwrap().0)),
+        )
+        .expect("status")
+        .result_as::<FastSwapStatusResponseV1>()
+        .expect("status response");
+    assert_eq!(
+        status.record.as_ref().map(|record| record.status),
+        Some(FastSwapLocalStatusV1::Applied)
+    );
+}
+
+/// The latency comparison for the signer test: the same settlements on six
+/// validators that sign FastSwap with key files. Run with
+/// `--ignored --nocapture`; it prints the wave timings.
+#[test]
+#[ignore = "latency comparison; run with --ignored --nocapture"]
+fn fastswap_local_six_settlement_latency_on_key_files() {
+    let mut harness = Harness::new();
+    let seed_dir = harness.root.join("seed");
+    init(InitOptions {
+        data_dir: seed_dir.clone(),
+        chain_id: CHAIN_ID.to_owned(),
+        node_id: "validator-0".to_owned(),
+        validator_count: VALIDATORS as u32,
+    })
+    .expect("initialize six-validator seed");
+    let swaps = 21;
+    let (base, committee, intents, owner_0, owner_1) = fixture(&seed_dir, swaps);
+    seed_canonical_fastswap(&seed_dir, &base, &committee);
+    for index in 0..VALIDATORS {
+        copy_dir(&seed_dir, &harness.node(index));
+        rewrite_node_identity(&harness.node(index), &format!("validator-{index}"));
+    }
+    let base_port = free_base_port();
+    let ports = (0..VALIDATORS)
+        .map(|index| base_port + index as u16)
+        .collect::<Vec<_>>();
+    for (index, port) in ports.iter().enumerate() {
+        let ready = spawn_node(&mut harness, index, *port, 100_000);
+        wait_for_file(&ready, Duration::from_secs(30));
+    }
+    let transport = TcpFastSwapTransportV1::new(
+        ports
+            .iter()
+            .enumerate()
+            .map(|(index, port)| (format!("validator-{index}"), format!("127.0.0.1:{port}")))
+            .collect(),
+        Duration::from_secs(20),
+    )
+    .expect("FastSwap TCP transport");
+    let mut settlements = Vec::new();
+    for intent in intents {
+        let signed = wallet_dual_sign_fastswap_intent(&owner_0, &owner_1, intent).expect("intent");
+        let expected = preview_fastswap(&signed, &committee, &transport).expect("preview");
+        let mut session =
+            FastSwapWalletSessionV1::new(SwapSettlementModeV1::FastSwapV1, signed, expected)
+                .expect("session");
+        let started = Instant::now();
+        drive_fastswap_three_wave(&mut session, &committee, &transport, |_| Ok(()))
+            .expect("settlement");
+        settlements.push(started.elapsed().as_millis());
+        reconcile_fastswap_replication(&mut session, &committee, &transport, |_| Ok(()))
+            .expect("replication");
+    }
+    settlements.sort_unstable();
+    eprintln!(
+        "FASTSWAP_KEY_FILE_SIX swaps={} settlement_ms_p50={} settlement_ms_max={}",
+        settlements.len(),
+        settlements[settlements.len() / 2],
+        settlements[settlements.len() - 1],
+    );
+}
+
+/// A temporary directory the validator signer accepts for its guard state:
+/// `TMPDIR` when it and every parent can be written only by this user or by
+/// root (sticky), otherwise `/tmp`. The signer refuses state under a
+/// directory another user could rename, so a group-writable `TMPDIR` would
+/// fail the test for the wrong reason.
+fn signer_safe_temp_dir() -> PathBuf {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    let safe = |dir: &Path| {
+        dir.canonicalize().is_ok_and(|dir| {
+            dir.ancestors().all(|path| {
+                std::fs::metadata(path).is_ok_and(|m| {
+                    (m.uid() == uid || m.uid() == 0)
+                        && (m.mode() & 0o022 == 0 || (m.uid() == 0 && m.mode() & 0o1000 != 0))
+                })
+            })
+        })
+    };
+    [std::env::temp_dir(), PathBuf::from("/tmp")]
+        .into_iter()
+        .find(|dir| safe(dir))
+        .expect("neither TMPDIR nor /tmp is safe for signer state")
 }

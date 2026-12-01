@@ -1,5 +1,11 @@
 //! Signer-owned, persist-before-sign round floors. Never restore or delete this
 //! state while its keys remain usable. The RPC user must not be able to write it.
+//!
+//! Two records live in the guard directory, each behind its own lock so that
+//! consensus signing never waits on a FastPay or FastSwap disk sync:
+//! `state.json` (consensus round marks, replaced atomically) and `lanes.wal`
+//! (FastPay, owned-lane and FastSwap entries, appended). Transport and Task
+//! Node binding signatures take neither lock.
 use super::*;
 use postfiat_ordering_fast::{
     consensus_v2_proposal_signing_bytes, consensus_v2_timeout_vote_signing_bytes,
@@ -15,16 +21,86 @@ use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::{Mutex, MutexGuard};
 
 const MAX_STATE_BYTES: u64 = 1024 * 1024;
 const MAX_FAMILIES: usize = 512;
 const SCHEMA: &str = "postfiat.validator-signer.guard.v2";
+/// Height (and view) steps the signer lets consensus requests advance:
+/// the allowance refills at this rate per second of wall-clock time, up to
+/// `ALLOWANCE_CAP` steps. A chain slower than this many blocks a second never
+/// meets the limit; a validator back from a downtime shorter than
+/// `ALLOWANCE_CAP / ALLOWANCE_STEPS_PER_SECOND` seconds catches up at once.
+/// One request cannot push the floor out of reach (`--lower-marks` repairs
+/// one that was pushed).
+pub(crate) const ALLOWANCE_STEPS_PER_SECOND: u64 = 8;
+pub(crate) const ALLOWANCE_CAP: u64 = ALLOWANCE_STEPS_PER_SECOND * 3_600;
+/// The mark an import or a lowering writes: no real message digest equals
+/// it, so the marked round itself is refused and every later round allowed.
+const IMPORTED_MARK_DOMAIN: &str = "postfiat.validator-signer.imported-mark.v1";
+const LOWERED_JOURNAL: &str = "lowered.journal";
 
 fn refusal(code: &str, detail: impl std::fmt::Display) -> io::Error {
     io::Error::other(format!("{code}: {detail}"))
 }
 fn malformed(detail: impl std::fmt::Display) -> io::Error {
     refusal("validator_signer_message_invalid", detail)
+}
+fn unavailable() -> io::Error {
+    refusal(
+        "validator_signer_state_unavailable",
+        "a persistence failure requires operator inspection and restart",
+    )
+}
+
+/// Unit tests only: inject a failing disk sync, count syncs, and set the
+/// clock. Production builds have no such hooks.
+#[cfg(test)]
+pub(super) mod faults {
+    use std::cell::Cell;
+    thread_local! {
+        pub(crate) static FAIL_SYNC: Cell<bool> = const { Cell::new(false) };
+        pub(crate) static SYNCS: Cell<u64> = const { Cell::new(0) };
+        pub(crate) static NOW_MS: Cell<Option<u64>> = const { Cell::new(None) };
+    }
+}
+
+/// Every durable write of the guard goes through here: the caller signs only
+/// after it returns `Ok`.
+fn sync_file(file: &File, data_only: bool) -> io::Result<()> {
+    #[cfg(test)]
+    {
+        if faults::FAIL_SYNC.with(std::cell::Cell::get) {
+            return Err(io::Error::other("injected sync failure"));
+        }
+        faults::SYNCS.with(|syncs| syncs.set(syncs.get() + 1));
+    }
+    if data_only {
+        file.sync_data()
+    } else {
+        file.sync_all()
+    }
+}
+
+fn sync_directory(directory: &Path) -> io::Result<()> {
+    sync_file(&File::open(directory)?, false)
+}
+
+fn now_ms() -> u64 {
+    #[cfg(test)]
+    if let Some(now) = faults::NOW_MS.with(std::cell::Cell::get) {
+        return now;
+    }
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+fn imported_mark() -> String {
+    hash_hex(IMPORTED_MARK_DOMAIN, b"")
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -35,6 +111,37 @@ struct Mark {
     message: String,
 }
 
+/// The consensus allowance: `milli_steps / 1000` steps left at `at_ms`.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Allowance {
+    milli_steps: u64,
+    at_ms: u64,
+}
+
+impl Allowance {
+    fn full(now: u64) -> Self {
+        Self {
+            milli_steps: ALLOWANCE_CAP * 1_000,
+            at_ms: now,
+        }
+    }
+    fn at(self, now: u64) -> Self {
+        let elapsed = now.saturating_sub(self.at_ms);
+        Self {
+            milli_steps: self
+                .milli_steps
+                .saturating_add(elapsed.saturating_mul(ALLOWANCE_STEPS_PER_SECOND))
+                .min(ALLOWANCE_CAP * 1_000),
+            at_ms: now.max(self.at_ms),
+        }
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct State {
@@ -43,10 +150,34 @@ struct State {
     /// The one chain domain this guard signs for; any other is refused, so a
     /// caller cannot open new families or set floors for invented chains.
     domain: GuardDomain,
-    /// The operator's initialization floor: every consensus request below
-    /// this height is refused as stale. Set only at initialization.
+    /// The operator's floor: every consensus request below this height is
+    /// refused as stale. Set at initialization; a restart may only raise it.
     min_height: Option<u64>,
     families: BTreeMap<String, Mark>,
+    /// `lanes.wal` was created (at initialization, or once by the first
+    /// start of this version on an older guard). From then on a missing
+    /// `lanes.wal` refuses to open instead of starting an empty record.
+    #[serde(default, skip_serializing_if = "is_false")]
+    lanes_record: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    allowance: Option<Allowance>,
+}
+
+impl State {
+    /// The highest consensus round this guard has marked or floored.
+    fn top(&self) -> (u64, u64) {
+        let floor = self.min_height.map(|height| (height - 1, u64::MAX));
+        let marked = self
+            .families
+            .values()
+            .map(|mark| (mark.height, mark.view))
+            .max();
+        match (floor, marked) {
+            (Some(floor), Some(marked)) => floor.max(marked),
+            (Some(round), None) | (None, Some(round)) => round,
+            (None, None) => (0, 0),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,9 +228,82 @@ pub(super) mod test_roots {
 pub(super) struct SignerGuard {
     directory: PathBuf,
     _lock: File,
-    state: State,
-    poisoned: bool,
+    /// Fixed at open; FastPay and FastSwap read it without the consensus lock.
+    domain: GuardDomain,
+    consensus: Mutex<State>,
+    /// FastPay, owned-lane and FastSwap record (`fastpay.rs`, `fastswap.rs`).
+    lanes: Mutex<fastpay::FastPayLedger>,
+    consensus_poisoned: AtomicBool,
+    lanes_poisoned: AtomicBool,
 }
+
+mod fastpay;
+mod fastswap;
+pub(crate) use fastpay::is_fastpay_context;
+pub(crate) use fastswap::export_keys as fastswap_export_keys;
+pub(crate) use fastswap::is_fastswap_context;
+pub use fastswap::{
+    FastSwapSignerExportSwapV1, FastSwapSignerExportV1, FastSwapSigningPayloadV1,
+    FASTSWAP_SIGNER_EXPORT_SCHEMA_V1,
+};
+
+/// The consensus rounds a node recorded signing, as
+/// `postfiat-node consensus-signer-export` writes them, for
+/// `validator-signer-serve --import-consensus-marks`.
+pub const CONSENSUS_SIGNER_EXPORT_SCHEMA_V1: &str = "postfiat-consensus-signer-export-v1";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConsensusSignerExportV1 {
+    pub schema: String,
+    pub validator_id: String,
+    pub chain_id: String,
+    pub genesis_hash: String,
+    /// The node's committed height. Every round at or below it is refused
+    /// in every family: the node may have signed there and kept no record
+    /// (a vote on a stored block, a legacy timeout vote).
+    pub committed_height: u64,
+    /// The highest round the node recorded signing, per family.
+    pub marks: Vec<ConsensusSignerMarkV1>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConsensusSignerMarkV1 {
+    /// `block_vote`, `block_proposal`, `block_timeout`, `v2_proposal`,
+    /// `v2_prepare`, `v2_precommit` or `v2_timeout` (both phases).
+    pub family: String,
+    pub height: u64,
+    pub view: u64,
+}
+
+/// The signing contexts and phases of one exported family name.
+pub(crate) fn consensus_families(name: &str) -> Option<&'static [(&'static [u8], &'static str)]> {
+    Some(match name {
+        "block_vote" => &[(BLOCK_CERTIFICATE_SIGNATURE_CONTEXT, "legacy")],
+        "block_proposal" => &[(BLOCK_PROPOSAL_SIGNATURE_CONTEXT, "legacy")],
+        "block_timeout" => &[(BLOCK_TIMEOUT_SIGNATURE_CONTEXT, "legacy")],
+        "v2_proposal" => &[(CONSENSUS_V2_PROPOSAL_CONTEXT, "proposal")],
+        "v2_prepare" => &[(CONSENSUS_V2_VOTE_CONTEXT, "prepare")],
+        "v2_precommit" => &[(CONSENSUS_V2_VOTE_CONTEXT, "precommit")],
+        "v2_timeout" => &[
+            (CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT, "prepare"),
+            (CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT, "precommit"),
+        ],
+        _ => return None,
+    })
+}
+
+/// Every family name, for a committed-height floor over all of them.
+pub(crate) const CONSENSUS_FAMILY_NAMES: [&str; 7] = [
+    "block_vote",
+    "block_proposal",
+    "block_timeout",
+    "v2_proposal",
+    "v2_prepare",
+    "v2_precommit",
+    "v2_timeout",
+];
 
 fn owned_private(metadata: &std::fs::Metadata, directory: bool) -> io::Result<()> {
     // SAFETY: geteuid has no preconditions.
@@ -117,10 +321,168 @@ fn owned_private(metadata: &std::fs::Metadata, directory: bool) -> io::Result<()
     Ok(())
 }
 
+/// Checks the guard directory and its ancestors, and returns its canonical
+/// path.
+fn checked_directory(directory: &Path) -> io::Result<PathBuf> {
+    owned_private(&std::fs::symlink_metadata(directory)?, true)?;
+    let directory = directory.canonicalize()?;
+    // Otherwise a different user could rename the guard directory through
+    // a writable parent and substitute a fresh state at the configured path.
+    // A root-owned sticky temporary directory protects its owned children.
+    let uid = unsafe { libc::geteuid() }; // SAFETY: no preconditions.
+    for parent in directory.ancestors().skip(1) {
+        #[cfg(test)]
+        if test_roots::stops_above(&directory, parent) {
+            break;
+        }
+        let metadata = std::fs::metadata(parent)?;
+        let safe_sticky = metadata.uid() == 0 && metadata.mode() & 0o1000 != 0;
+        if (metadata.uid() != uid && metadata.uid() != 0)
+            || (metadata.mode() & 0o022 != 0 && !safe_sticky)
+        {
+            return Err(refusal(
+                "validator_signer_state_permissions",
+                "state ancestor permits another user to replace custody",
+            ));
+        }
+    }
+    Ok(directory)
+}
+
+/// Takes the guard's exclusive lock; a running signer holds it.
+fn take_lock(directory: &Path, create: bool) -> io::Result<File> {
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(create)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(directory.join("lock"))?;
+    owned_private(&lock.metadata()?, false)?;
+    lock.try_lock()
+        .map_err(|error| refusal("validator_signer_state_locked", error))?;
+    // Under the lock no writer is live: a `state.<pid>.<ns>.tmp` left by a
+    // crash before its rename was never committed state.
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("state.") && name.ends_with(".tmp") {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(lock)
+}
+
+/// Reads and checks `state.json`.
+fn read_state(directory: &Path) -> io::Result<State> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(directory.join("state.json"))?;
+    owned_private(&file.metadata()?, false)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_STATE_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_STATE_BYTES {
+        return Err(refusal("validator_signer_state_invalid", "state too large"));
+    }
+    let sealed: SealedState =
+        serde_json::from_slice(&bytes).map_err(|e| refusal("validator_signer_state_invalid", e))?;
+    let encoded = serde_json::to_vec(&sealed.state).map_err(malformed)?;
+    if sealed.digest != hash_hex(SCHEMA, &encoded)
+        || sealed.state.schema != SCHEMA
+        || !valid_domain(
+            &sealed.state.domain.chain_id,
+            &sealed.state.domain.genesis_hash,
+        )
+        || sealed.state.min_height == Some(0)
+        || sealed.state.families.len() > MAX_FAMILIES
+        || sealed.state.families.iter().any(|(family, mark)| {
+            family.len() != 96 || mark.message.len() != 96 || mark.height == 0
+        })
+    {
+        return Err(refusal(
+            "validator_signer_state_invalid",
+            "checksum, key set or state shape differs",
+        ));
+    }
+    Ok(sealed.state)
+}
+
+/// Writes `state` as `state.json` atomically and syncs file and directory.
+fn write_state(directory: &Path, state: &State) -> io::Result<()> {
+    let encoded = serde_json::to_vec(state).map_err(malformed)?;
+    let bytes = serde_json::to_vec(&SealedState {
+        state: state.clone(),
+        digest: hash_hex(SCHEMA, &encoded),
+    })
+    .map_err(malformed)?;
+    if bytes.len() as u64 > MAX_STATE_BYTES {
+        return Err(refusal("validator_signer_state_invalid", "state too large"));
+    }
+    // The lock serializes writers. A stale temporary from a crash is never
+    // read as state, nor does it replace the last committed state on open.
+    let temporary = directory.join(format!(
+        "state.{}.{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(malformed)?
+            .as_nanos()
+    ));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&temporary)?;
+    file.write_all(&bytes)?;
+    sync_file(&file, false)?;
+    std::fs::rename(&temporary, directory.join("state.json"))?;
+    sync_directory(directory)
+}
+
+/// What an import added and what it found already recorded.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ImportCount {
+    pub(crate) read: usize,
+    pub(crate) added: usize,
+}
+
 impl SignerGuard {
     pub(super) fn available(&self) -> bool {
-        !self.poisoned
+        !self.consensus_poisoned.load(AtomicOrdering::SeqCst)
+            && !self.lanes_poisoned.load(AtomicOrdering::SeqCst)
     }
+
+    fn consensus(&self) -> io::Result<MutexGuard<'_, State>> {
+        if self.consensus_poisoned.load(AtomicOrdering::SeqCst) {
+            return Err(unavailable());
+        }
+        self.consensus.lock().map_err(|_| unavailable())
+    }
+
+    fn lanes(&self) -> io::Result<MutexGuard<'_, fastpay::FastPayLedger>> {
+        if self.lanes_poisoned.load(AtomicOrdering::SeqCst) {
+            return Err(unavailable());
+        }
+        self.lanes.lock().map_err(|_| unavailable())
+    }
+
+    /// Appends one lane record; a failure poisons the lane record.
+    fn append_lanes(
+        &self,
+        ledger: &mut fastpay::FastPayLedger,
+        new: fastpay::Entries,
+    ) -> io::Result<()> {
+        let (line, entries) = fastpay::FastPayLedger::encode(new)?;
+        if let Err(error) = ledger.append(&line, entries) {
+            self.lanes_poisoned.store(true, AtomicOrdering::SeqCst);
+            return Err(refusal("validator_signer_state_unavailable", error));
+        }
+        Ok(())
+    }
+
     pub(super) fn open(
         directory: &Path,
         initialize: bool,
@@ -133,12 +495,6 @@ impl SignerGuard {
         if keys.is_empty() {
             return Err(refusal("validator_signer_state_invalid", "no signing keys"));
         }
-        if min_height.is_some() && !initialize {
-            return Err(refusal(
-                "validator_signer_state_invalid",
-                "a round floor is set only with --initialize-state",
-            ));
-        }
         if min_height == Some(0)
             || domain
                 .as_ref()
@@ -149,168 +505,193 @@ impl SignerGuard {
                 "the domain needs a chain id and a 96-hex genesis hash; a floor a nonzero height",
             ));
         }
-        let Some(configured) = domain.clone().or_else(|| {
-            (!initialize).then(|| GuardDomain {
-                chain_id: String::new(),
-                genesis_hash: String::new(),
-            })
-        }) else {
+        if initialize && domain.is_none() {
             return Err(refusal(
                 "validator_signer_state_invalid",
                 "--initialize-state needs --chain-id and --genesis-hash",
             ));
-        };
+        }
         if initialize {
             // An explicit first-use operation. Existing or missing restart state
             // is never silently reset. Do not keep this flag in a service unit.
             use std::os::unix::fs::DirBuilderExt;
             std::fs::DirBuilder::new().mode(0o700).create(directory)?;
         }
-        owned_private(&std::fs::symlink_metadata(directory)?, true)?;
-        let directory = directory.canonicalize()?;
-        // Otherwise a different user could rename the guard directory through
-        // a writable parent and substitute a fresh state at the configured path.
-        // A root-owned sticky temporary directory protects its owned children.
-        let uid = unsafe { libc::geteuid() }; // SAFETY: no preconditions.
-        for parent in directory.ancestors().skip(1) {
-            #[cfg(test)]
-            if test_roots::stops_above(&directory, parent) {
-                break;
-            }
-            let metadata = std::fs::metadata(parent)?;
-            let safe_sticky = metadata.uid() == 0 && metadata.mode() & 0o1000 != 0;
-            if (metadata.uid() != uid && metadata.uid() != 0)
-                || (metadata.mode() & 0o022 != 0 && !safe_sticky)
-            {
-                return Err(refusal(
-                    "validator_signer_state_permissions",
-                    "state ancestor permits another user to replace custody",
-                ));
-            }
-        }
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(initialize)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(directory.join("lock"))?;
-        owned_private(&lock.metadata()?, false)?;
-        lock.try_lock()
-            .map_err(|error| refusal("validator_signer_state_locked", error))?;
-        // Under the lock no writer is live: a `state.<pid>.<ns>.tmp` left by a
-        // crash before its rename was never committed state.
-        for entry in std::fs::read_dir(&directory)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with("state.") && name.ends_with(".tmp") {
-                std::fs::remove_file(entry.path())?;
-            }
-        }
-        let state = State {
-            schema: SCHEMA.into(),
-            keys,
-            domain: configured,
-            min_height,
-            families: BTreeMap::new(),
-        };
-        let mut guard = Self {
-            directory: directory.to_path_buf(),
-            _lock: lock,
-            state,
-            poisoned: false,
-        };
-        if initialize {
-            guard.persist(&guard.state)?;
-            File::open(directory.parent().unwrap_or_else(|| Path::new(".")))?.sync_all()?;
+        let directory = checked_directory(directory)?;
+        let lock = take_lock(&directory, initialize)?;
+        let now = now_ms();
+        let (mut state, ledger) = if initialize {
+            let configured = domain.clone().expect("checked above");
+            let ledger = fastpay::FastPayLedger::create(&directory)?;
+            let state = State {
+                schema: SCHEMA.into(),
+                keys,
+                domain: configured,
+                min_height,
+                families: BTreeMap::new(),
+                lanes_record: true,
+                allowance: Some(Allowance::full(now)),
+            };
+            write_state(&directory, &state)?;
+            sync_directory(directory.parent().unwrap_or_else(|| Path::new(".")))?;
+            (state, ledger)
         } else {
-            let file = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(directory.join("state.json"))?;
-            owned_private(&file.metadata()?, false)?;
-            let mut bytes = Vec::new();
-            file.take(MAX_STATE_BYTES + 1).read_to_end(&mut bytes)?;
-            if bytes.len() as u64 > MAX_STATE_BYTES {
-                return Err(refusal("validator_signer_state_invalid", "state too large"));
-            }
-            let sealed: SealedState = serde_json::from_slice(&bytes)
-                .map_err(|e| refusal("validator_signer_state_invalid", e))?;
-            let encoded = serde_json::to_vec(&sealed.state).map_err(malformed)?;
-            if sealed.digest != hash_hex(SCHEMA, &encoded)
-                || sealed.state.schema != SCHEMA
-                || sealed.state.keys != guard.state.keys
-                || !valid_domain(
-                    &sealed.state.domain.chain_id,
-                    &sealed.state.domain.genesis_hash,
-                )
-                || sealed.state.min_height == Some(0)
-                || sealed.state.families.len() > MAX_FAMILIES
-                || sealed.state.families.iter().any(|(family, mark)| {
-                    family.len() != 96 || mark.message.len() != 96 || mark.height == 0
-                })
-            {
+            let mut state = read_state(&directory)?;
+            if state.keys != keys {
                 return Err(refusal(
                     "validator_signer_state_invalid",
                     "checksum, key set or state shape differs",
                 ));
             }
-            if domain.is_some_and(|domain| domain != sealed.state.domain) {
+            if domain.is_some_and(|domain| domain != state.domain) {
                 return Err(refusal(
                     "validator_signer_state_domain_mismatch",
                     "the guard state belongs to another chain id or genesis hash",
                 ));
             }
-            guard.state = sealed.state;
+            let ledger = if state.lanes_record {
+                fastpay::FastPayLedger::open(&directory)?
+            } else {
+                // Once, on a guard an older version created: from now on a
+                // missing record refuses to start.
+                let ledger = fastpay::FastPayLedger::open_or_create(&directory)?;
+                state.lanes_record = true;
+                write_state(&directory, &state)?;
+                ledger
+            };
+            if let Some(height) = min_height {
+                // A restart may raise the floor, never lower it.
+                if state.min_height.is_none_or(|floor| height > floor) {
+                    state.min_height = Some(height);
+                    write_state(&directory, &state)?;
+                }
+            }
+            (state, ledger)
+        };
+        if state.allowance.is_none() {
+            state.allowance = Some(Allowance::full(now));
         }
-        Ok(guard)
+        Ok(Self {
+            domain: state.domain.clone(),
+            directory,
+            _lock: lock,
+            consensus: Mutex::new(state),
+            lanes: Mutex::new(ledger),
+            consensus_poisoned: AtomicBool::new(false),
+            lanes_poisoned: AtomicBool::new(false),
+        })
+    }
+
+    /// The highest consensus height this key has signed at (or was floored
+    /// at by an import). A height far above the chain's tip means a caller
+    /// pushed the floor out of reach.
+    pub(super) fn highest_signed_height(&self) -> Option<u64> {
+        let state = self.consensus.lock().ok()?;
+        state.families.values().map(|mark| mark.height).max()
+    }
+
+    /// Entries in the lane record (`describe` and tests).
+    pub(super) fn fastpay_entries(&self) -> usize {
+        self.lanes.lock().map_or(0, |ledger| ledger.len())
     }
 
     fn persist(&self, state: &State) -> io::Result<()> {
-        let encoded = serde_json::to_vec(state).map_err(malformed)?;
-        let bytes = serde_json::to_vec(&SealedState {
-            state: state.clone(),
-            digest: hash_hex(SCHEMA, &encoded),
-        })
-        .map_err(malformed)?;
-        if bytes.len() as u64 > MAX_STATE_BYTES {
-            return Err(refusal("validator_signer_state_invalid", "state too large"));
+        write_state(&self.directory, state)
+    }
+
+    /// Writes the node's recorded consensus rounds into the marks: each
+    /// family is raised to its recorded round, and to the committed height,
+    /// never lowered. The marked round itself is refused afterwards (the
+    /// signer does not know the message the node signed there); every later
+    /// round is allowed.
+    pub(crate) fn import_consensus_marks(
+        &self,
+        vote: &[ValidatorPublicKey],
+        proposal: &[ValidatorPublicKey],
+        export: &ConsensusSignerExportV1,
+    ) -> io::Result<ImportCount> {
+        validate_consensus_export(export, &self.domain, vote)?;
+        let mut state = self.consensus()?;
+        let mut next = state.clone();
+        let imported = imported_mark();
+        let mut count = ImportCount::default();
+        let mut rounds = Vec::new();
+        if export.committed_height > 0 {
+            for name in CONSENSUS_FAMILY_NAMES {
+                rounds.push((name, export.committed_height, u64::MAX));
+            }
         }
-        // The lock serializes writers. A stale temporary from a crash is never
-        // read as state, nor does it replace the last committed state on open.
-        let temporary = self.directory.join(format!(
-            "state.{}.{}.tmp",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_err(malformed)?
-                .as_nanos()
-        ));
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&temporary)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        std::fs::rename(&temporary, self.directory.join("state.json"))?;
-        File::open(&self.directory)?.sync_all()
+        for mark in &export.marks {
+            rounds.push((mark.family.as_str(), mark.height, mark.view));
+        }
+        for (name, height, view) in rounds {
+            let families = consensus_families(name)
+                .ok_or_else(|| malformed(format!("unknown consensus family `{name}`")))?;
+            for (context, phase) in families {
+                let keys = match validator_signer_key_for_context(context) {
+                    Some(ValidatorSignerKey::Proposal) => proposal,
+                    _ => vote,
+                };
+                for public in keys.iter().filter(|key| key.node_id == export.validator_id) {
+                    count.read += 1;
+                    let slot = Slot {
+                        chain_id: self.domain.chain_id.clone(),
+                        genesis: self.domain.genesis_hash.clone(),
+                        height,
+                        view,
+                        phase: (*phase).to_string(),
+                    };
+                    let public_bytes = hex_to_bytes(&public.public_key_hex).map_err(malformed)?;
+                    let family = family_id(&public_bytes, context, &slot, phase)?;
+                    let raise = next
+                        .families
+                        .get(&family)
+                        .is_none_or(|old| (old.height, old.view) <= (height, view));
+                    if raise {
+                        if !next.families.contains_key(&family)
+                            && next.families.len() >= MAX_FAMILIES
+                        {
+                            return Err(refusal(
+                                "validator_signer_state_full",
+                                "signing family limit reached; no history is discarded",
+                            ));
+                        }
+                        next.families.insert(
+                            family,
+                            Mark {
+                                height,
+                                view,
+                                message: imported.clone(),
+                            },
+                        );
+                        count.added += 1;
+                    }
+                }
+            }
+        }
+        if count.read == 0 {
+            return Err(refusal(
+                "validator_signer_import_empty",
+                format!(
+                    "the consensus export names validator `{}` and no family; nothing would be imported",
+                    export.validator_id
+                ),
+            ));
+        }
+        if let Err(error) = self.persist(&next) {
+            self.consensus_poisoned.store(true, AtomicOrdering::SeqCst);
+            return Err(refusal("validator_signer_state_unavailable", error));
+        }
+        *state = next;
+        Ok(count)
     }
 
     pub(super) fn reserve(
-        &mut self,
+        &self,
         public: &ValidatorPublicKey,
         context: &[u8],
         message: &[u8],
     ) -> io::Result<()> {
-        if self.poisoned {
-            return Err(refusal(
-                "validator_signer_state_unavailable",
-                "a persistence failure requires operator inspection and restart",
-            ));
-        }
         // Transport authentication has no consensus slot and cannot be used as
         // a vote/proposal signature under another ML-DSA context.
         // A Task Node binding proof has no consensus slot either; the signer
@@ -319,19 +700,14 @@ impl SignerGuard {
             return Ok(());
         }
         let slot = decode_slot(public, context, message)?;
-        if slot.chain_id != self.state.domain.chain_id
-            || slot.genesis != self.state.domain.genesis_hash
-        {
+        if slot.chain_id != self.domain.chain_id || slot.genesis != self.domain.genesis_hash {
             return Err(refusal(
                 "validator_signer_domain_refused",
                 "request names a chain id or genesis hash this guard does not sign for",
             ));
         }
-        if self
-            .state
-            .min_height
-            .is_some_and(|floor| slot.height < floor)
-        {
+        let mut state = self.consensus()?;
+        if state.min_height.is_some_and(|floor| slot.height < floor) {
             return Err(refusal(
                 "validator_signer_stale_round",
                 "request is below the initialized round floor",
@@ -340,23 +716,14 @@ impl SignerGuard {
         // Committee changes, key aliases and protocol-version changes cannot
         // create a second signing family for the same key, chain and phase.
         let public_bytes = hex_to_bytes(&public.public_key_hex).map_err(malformed)?;
-        let family = hash_hex(
-            "postfiat.validator-signer.family.v1",
-            &serde_json::to_vec(&(
-                &public_bytes,
-                context,
-                &slot.chain_id,
-                &slot.genesis,
-                &slot.phase,
-            ))
-            .map_err(malformed)?,
-        );
+        let family = family_id(&public_bytes, context, &slot, &slot.phase)?;
         let mark = Mark {
             height: slot.height,
             view: slot.view,
             message: hash_hex("postfiat.validator-signer.message.v1", message),
         };
-        if let Some(old) = self.state.families.get(&family) {
+        refuse_cross_phase_regression(&state, &public_bytes, context, &slot, &family)?;
+        if let Some(old) = state.families.get(&family) {
             if (mark.height, mark.view) < (old.height, old.view) {
                 return Err(refusal(
                     "validator_signer_stale_round",
@@ -373,21 +740,232 @@ impl SignerGuard {
                     ))
                 };
             }
-        } else if self.state.families.len() >= MAX_FAMILIES {
+        } else if state.families.len() >= MAX_FAMILIES {
             return Err(refusal(
                 "validator_signer_state_full",
                 "signing family limit reached; no history is discarded",
             ));
         }
-        let mut next = self.state.clone();
+        let now = now_ms();
+        let allowance = state
+            .allowance
+            .unwrap_or_else(|| Allowance::full(now))
+            .at(now);
+        let cost = advance_cost(state.top(), (slot.height, slot.view));
+        let left = allowance
+            .milli_steps
+            .checked_sub(cost.saturating_mul(1_000))
+            .ok_or_else(|| {
+                refusal(
+                    "validator_signer_advance_refused",
+                    format!(
+                        "height {} view {} is {cost} steps above the highest round signed; \
+                         {} are allowed now (the allowance refills {ALLOWANCE_STEPS_PER_SECOND} a second)",
+                        slot.height,
+                        slot.view,
+                        allowance.milli_steps / 1_000
+                    ),
+                )
+            })?;
+        let mut next = state.clone();
         next.families.insert(family, mark);
+        next.allowance = Some(Allowance {
+            milli_steps: left,
+            at_ms: allowance.at_ms,
+        });
         if let Err(error) = self.persist(&next) {
-            self.poisoned = true;
+            self.consensus_poisoned.store(true, AtomicOrdering::SeqCst);
             return Err(refusal("validator_signer_state_unavailable", error));
         }
-        self.state = next;
+        *state = next;
         Ok(())
     }
+}
+
+/// Steps a request at `round` advances past `top`: the heights it climbs
+/// plus its view at the new height, or the views it climbs at the same
+/// height. Nothing for a round at or below the top.
+fn advance_cost(top: (u64, u64), round: (u64, u64)) -> u64 {
+    if round.0 > top.0 {
+        (round.0 - top.0).saturating_add(round.1)
+    } else if round.0 == top.0 && round.1 > top.1 {
+        round.1 - top.1
+    } else {
+        0
+    }
+}
+
+fn validate_consensus_export(
+    export: &ConsensusSignerExportV1,
+    domain: &GuardDomain,
+    vote: &[ValidatorPublicKey],
+) -> io::Result<()> {
+    if export.schema != CONSENSUS_SIGNER_EXPORT_SCHEMA_V1 {
+        return Err(malformed("not a consensus signer export"));
+    }
+    if export.chain_id != domain.chain_id || export.genesis_hash != domain.genesis_hash {
+        return Err(refusal(
+            "validator_signer_domain_refused",
+            "the consensus export belongs to another chain id or genesis hash",
+        ));
+    }
+    if !vote.iter().any(|key| key.node_id == export.validator_id) {
+        return Err(refusal(
+            "validator_signer_import_empty",
+            format!(
+                "the consensus export is for `{}`, a validator whose key this signer does not hold",
+                export.validator_id
+            ),
+        ));
+    }
+    if export
+        .marks
+        .iter()
+        .any(|mark| mark.height == 0 || consensus_families(&mark.family).is_none())
+    {
+        return Err(malformed(
+            "a consensus export mark has no height or an unknown family",
+        ));
+    }
+    Ok(())
+}
+
+/// The node's `require_consensus_v2_monotone_round` and its one timeout
+/// per round (`authorize_consensus_v2_timeout_vote`), kept by the signer:
+/// a consensus-v2 prepare, precommit or timeout vote is refused below a
+/// round any of the four vote families (prepare and precommit votes,
+/// prepare-phase and precommit-phase timeouts) of this key and chain has
+/// already signed, and a second timeout vote for one round is refused
+/// whatever its phase. Proposals and the legacy block contexts keep their
+/// own family only.
+fn refuse_cross_phase_regression(
+    state: &State,
+    public_bytes: &[u8],
+    context: &[u8],
+    slot: &Slot,
+    family: &str,
+) -> io::Result<()> {
+    if context != CONSENSUS_V2_VOTE_CONTEXT && context != CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT {
+        return Ok(());
+    }
+    let round = (slot.height, slot.view);
+    for sibling_context in [CONSENSUS_V2_VOTE_CONTEXT, CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT] {
+        for phase in ["prepare", "precommit"] {
+            let sibling = family_id(public_bytes, sibling_context, slot, phase)?;
+            if sibling == family {
+                continue;
+            }
+            let Some(mark) = state.families.get(&sibling) else {
+                continue;
+            };
+            if (mark.height, mark.view) > round {
+                return Err(refusal(
+                    "validator_signer_stale_round",
+                    "request is below a round another consensus-v2 vote phase already signed",
+                ));
+            }
+            if context == CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT
+                && sibling_context == CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT
+                && (mark.height, mark.view) == round
+            {
+                return Err(refusal(
+                    "validator_signer_double_sign",
+                    "a timeout vote for this round was already signed in the other phase",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One family the lowering changed: `(family, old height, old view)`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LoweredMarkV1 {
+    pub family: String,
+    pub height: u64,
+    pub view: u64,
+}
+
+/// `validator-signer-lower-marks`: with the signer stopped, lowers every
+/// consensus mark above `to_height` to `to_height` (the whole height stays
+/// refused), lowers a floor above `to_height + 1`, refills the allowance,
+/// and appends what it changed to `lowered.journal` before it writes the
+/// state. For a floor a caller pushed out of reach. Lowering below a height
+/// the key really signed at lets it sign there twice: `to_height` must be at
+/// or above the chain's committed height.
+pub fn lower_validator_signer_marks(
+    directory: &Path,
+    to_height: u64,
+    reason: &str,
+) -> io::Result<Vec<LoweredMarkV1>> {
+    if to_height == 0 || reason.trim().is_empty() {
+        return Err(refusal(
+            "validator_signer_state_invalid",
+            "--to-height must be nonzero and --reason given",
+        ));
+    }
+    let next_height = to_height.checked_add(1).ok_or_else(|| {
+        refusal(
+            "validator_signer_state_invalid",
+            "--to-height must be less than u64::MAX",
+        )
+    })?;
+    let directory = checked_directory(directory)?;
+    let _lock = take_lock(&directory, false)?;
+    let mut state = read_state(&directory)?;
+    let imported = imported_mark();
+    let mut lowered = Vec::new();
+    for (family, mark) in &mut state.families {
+        if mark.height > to_height {
+            lowered.push(LoweredMarkV1 {
+                family: family.clone(),
+                height: mark.height,
+                view: mark.view,
+            });
+            *mark = Mark {
+                height: to_height,
+                view: u64::MAX,
+                message: imported.clone(),
+            };
+        }
+    }
+    let old_floor = state.min_height;
+    if state.min_height.is_some_and(|floor| floor > next_height) {
+        state.min_height = Some(next_height);
+    }
+    state.allowance = Some(Allowance::full(now_ms()));
+    let entry = serde_json::json!({
+        "schema": "postfiat-validator-signer-lowered-v1",
+        "at_unix_ms": now_ms(),
+        "uid": unsafe { libc::getuid() }, // SAFETY: getuid has no preconditions.
+        "to_height": to_height,
+        "reason": reason,
+        "old_min_height": old_floor,
+        "lowered": lowered,
+    });
+    let mut line = serde_json::to_vec(&entry).map_err(malformed)?;
+    line.push(b'\n');
+    let mut journal = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(directory.join(LOWERED_JOURNAL))?;
+    owned_private(&journal.metadata()?, false)?;
+    journal.write_all(&line)?;
+    sync_file(&journal, false)?;
+    sync_directory(&directory)?;
+    write_state(&directory, &state)?;
+    Ok(lowered)
+}
+
+/// The durable signing family of one key, context, chain and phase.
+fn family_id(public_bytes: &[u8], context: &[u8], slot: &Slot, phase: &str) -> io::Result<String> {
+    Ok(hash_hex(
+        "postfiat.validator-signer.family.v1",
+        &serde_json::to_vec(&(public_bytes, context, &slot.chain_id, &slot.genesis, phase))
+            .map_err(malformed)?,
+    ))
 }
 
 struct Slot {

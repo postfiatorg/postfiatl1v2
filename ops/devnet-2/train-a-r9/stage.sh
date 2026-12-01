@@ -1,6 +1,9 @@
 #!/bin/bash
 # Stage train-a-r9 from the binary in bin/. Same recipe as the earlier trains:
 # units and env files are the previous release's with the release name changed.
+# The live six still sign with key files, so the packet is staged in that
+# shape (`--signer-shape key-file`); the default is now the separate signer
+# (docs/runbooks/validator-signer-move.md).
 set -euo pipefail
 source /home/postfiat/var/train-a-r9/env
 test -x "$B" && test -s "$EVID/source-revision"
@@ -9,7 +12,7 @@ SHA=$(cut -d" " -f1 "$EVID/binary.sha256")
 rev=$(cat "$EVID/source-revision")
 genesis=$(jq -re .genesis_hash "$OC/deployment-manifest.json")
 rm -rf "$S"
-"$B" deployment-validator-units-stage --release-id "$REL" --topology-file "$OC/topology.json" --binary-file "$B" --swap-circuit-metadata-file "$OC/swap.metadata.json" --private-egress-circuit-metadata-file "$OC/private-egress.metadata.json" --output-dir "$S" > "$STAGE_ROOT/stage.json"
+"$B" deployment-validator-units-stage --release-id "$REL" --topology-file "$OC/topology.json" --binary-file "$B" --swap-circuit-metadata-file "$OC/swap.metadata.json" --private-egress-circuit-metadata-file "$OC/private-egress.metadata.json" --output-dir "$S" --signer-shape key-file > "$STAGE_ROOT/stage.json"
 for n in {0..5}; do
   for name in "postfiat-validator-$n.service" "postfiat-validator-$n-rpc.service" "validator-$n.rpc.env" "validator-$n.transport.env"; do
     case "$name" in *.service) olddir=$OU; newdir=$U;; *) olddir=$OC; newdir=$C;; esac

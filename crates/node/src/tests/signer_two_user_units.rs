@@ -3,9 +3,18 @@ use super::*;
 /// Inputs for `stage_deployment_validator_units` with a six-validator
 /// private-overlay topology.
 pub(super) fn stage_inputs(root: &Path) -> DeploymentValidatorUnitsStageOptions {
+    stage_inputs_for(root, 6)
+}
+
+/// `stage_inputs` with `count` validators, peers in the validator set's text
+/// order (`validator-0`, `validator-1`, `validator-10`, ...).
+pub(super) fn stage_inputs_for(root: &Path, count: u16) -> DeploymentValidatorUnitsStageOptions {
     std::fs::create_dir_all(root).expect("stage test root");
     let topology_file = root.join("topology.json");
-    let peers = (0_u16..6)
+    let mut order = (0_u16..count).collect::<Vec<_>>();
+    order.sort_by_key(|index| format!("validator-{index}"));
+    let peers = order
+        .into_iter()
         .map(|index| {
             serde_json::json!({
                 "node_id": format!("validator-{index}"),
@@ -45,6 +54,7 @@ pub(super) fn stage_inputs(root: &Path) -> DeploymentValidatorUnitsStageOptions 
         private_egress_circuit_metadata_file: root.join("private-egress.metadata.json"),
         output_dir: root.join("candidate"),
         signer_shape: DeploymentSignerShape::KeyFile,
+        key_file_validators: Vec::new(),
     }
 }
 
@@ -55,11 +65,13 @@ fn sha256_file(path: &Path) -> String {
         .collect()
 }
 
-/// The default (single-user) units, byte for byte as before the two-user
+/// The key-file (single-user) units, byte for byte as before the two-user
 /// shape existed: the digests were measured on `5a69b481a`, the RPC unit's
 /// again after the finality vote deadline and explicit owned-lane switches were added.
+/// The live validators run these until they move to the signer; the shape is
+/// no longer the default and is asked for with `--signer-shape key-file`.
 #[test]
-fn default_stage_writes_the_single_user_units_unchanged() {
+fn key_file_stage_writes_the_single_user_units_unchanged() {
     let root = unique_test_dir("postfiat-two-user-default");
     let report = stage_deployment_validator_units(stage_inputs(&root)).expect("stage");
     let row = &report.validators[0];
@@ -83,11 +95,11 @@ fn default_stage_writes_the_single_user_units_unchanged() {
     std::fs::remove_dir_all(root).expect("cleanup");
 }
 
-/// Every validator's default transport unit, byte for byte as before the
+/// Every validator's key-file transport unit, byte for byte as before the
 /// transport process could sign through the signer: the digests were
 /// measured on `2ef121d54`.
 #[test]
-fn default_stage_writes_every_transport_unit_unchanged() {
+fn key_file_stage_writes_every_transport_unit_unchanged() {
     let root = unique_test_dir("postfiat-two-user-default-transport");
     let report = stage_deployment_validator_units(stage_inputs(&root)).expect("stage");
     let digests = report
@@ -129,7 +141,7 @@ fn two_user_stage_writes_a_signer_unit_and_an_rpc_unit_without_key_files() {
     assert_eq!(
         signer,
         format!(
-            "[Unit]\nDescription=PostFiat L1 validator signer validator-0\nBefore=postfiat-validator-0.service postfiat-validator-0-rpc.service\nStartLimitIntervalSec=300\nStartLimitBurst=5\n\n[Service]\nType=simple\nUser=postfiat-signer\nGroup=postfiat-signer-clients\nEnvironmentFile=/etc/postfiat/signer/validator-0.env\nExecStartPre={verify}\nExecStart={binary} validator-signer-serve --key-file /var/lib/postfiat-signer/validator-0/validator_keys.json --state-dir /var/lib/postfiat-signer/validator-0/guard --chain-id postfiat-stage-test --genesis-hash {genesis} --socket /run/postfiat-signer/validator-0.sock --socket-group postfiat-signer-clients --allow-peer-uid ${{POSTFIAT_SIGNER_ALLOW_PEER_UID}}\nRuntimeDirectory=postfiat-signer\nRuntimeDirectoryMode=0750\nStateDirectory=postfiat-signer/validator-0\nStateDirectoryMode=0700\n{hardening}PrivateNetwork=true\nUMask=0077\nLimitCORE=0\nTasksMax=64\nKillMode=control-group\nRestart=on-failure\nRestartSec=5\nTimeoutStopSec=30\n\n[Install]\nWantedBy=multi-user.target\n",
+            "[Unit]\nDescription=PostFiat L1 validator signer validator-0\nBefore=postfiat-validator-0.service postfiat-validator-0-rpc.service\nStartLimitIntervalSec=300\nStartLimitBurst=5\n\n[Service]\nType=notify\nNotifyAccess=main\nUser=postfiat-signer\nGroup=postfiat-signer-clients\nEnvironmentFile={release}/validator-0.signer.env\nEnvironmentFile=/etc/postfiat/signer/validator-0.env\nExecStartPre={verify}\nExecStart={binary} validator-signer-serve --key-file /var/lib/postfiat-signer/validator-0/validator_keys.json --state-dir /var/lib/postfiat-signer/validator-0/guard --chain-id postfiat-stage-test --genesis-hash {genesis} --socket /run/postfiat-signer/validator-0/signer.sock --socket-group postfiat-signer-clients --allow-peer-uid ${{POSTFIAT_SIGNER_ALLOW_PEER_UID}}\nRuntimeDirectory=postfiat-signer/validator-0\nRuntimeDirectoryMode=0750\nStateDirectory=postfiat-signer/validator-0\nStateDirectoryMode=0700\n{hardening}PrivateNetwork=true\nUMask=0077\nLimitCORE=0\nTasksMax=64\nKillMode=control-group\nRestart=on-failure\nRestartSec=5\nTimeoutStopSec=30\n\n[Install]\nWantedBy=multi-user.target\n",
             genesis = "11".repeat(48),
         )
     );
@@ -137,7 +149,7 @@ fn two_user_stage_writes_a_signer_unit_and_an_rpc_unit_without_key_files() {
         "\nAfter=network-online.target postfiat-validator-0.service postfiat-validator-0-signer.service\nRequires=postfiat-validator-0-signer.service\n"
     ));
     assert!(rpc.contains("\nUser=postfiat\nGroup=postfiat\nSupplementaryGroups=postfiat-signer-clients\n"));
-    assert!(rpc.contains(" --finality-signer-socket /run/postfiat-signer/validator-0.sock "));
+    assert!(rpc.contains(" --finality-signer-socket /run/postfiat-signer/validator-0/signer.sock "));
     assert!(rpc.contains(hardening));
     for unit in [&signer, &rpc] {
         assert!(!unit.contains("--finality-key-file"));
@@ -159,9 +171,10 @@ fn two_user_stage_writes_a_signer_unit_and_an_rpc_unit_without_key_files() {
             "postfiat-validator-0.service postfiat-validator-0-signer.service\nRequires=postfiat-validator-0-signer.service\n",
         )
         .replace("Group=postfiat\n", "Group=postfiat\nSupplementaryGroups=postfiat-signer-clients\n")
+        .replace(" --unsafe-devnet-json-storage", "")
         .replace(
             "--finality-key-file /var/lib/postfiat/validator-0/validator_keys.json --finality-proposal-key-file /var/lib/postfiat/validator-0/validator_keys.json",
-            "--finality-signer-socket /run/postfiat-signer/validator-0.sock",
+            "--finality-signer-socket /run/postfiat-signer/validator-0/signer.sock",
         );
     assert_eq!(rpc, rewritten);
     // The transport unit signs through the same socket: no key file and no
@@ -175,22 +188,180 @@ fn two_user_stage_writes_a_signer_unit_and_an_rpc_unit_without_key_files() {
         )
         .replace("Group=postfiat\n", "Group=postfiat\nSupplementaryGroups=postfiat-signer-clients\n")
         .replace(" --unsafe-devnet-file-signer", "")
+        .replace(" --unsafe-devnet-json-storage", "")
         .replace(
             "--key-file /var/lib/postfiat/validator-0/validator_keys.json",
-            "--finality-signer-socket /run/postfiat-signer/validator-0.sock",
+            "--finality-signer-socket /run/postfiat-signer/validator-0/signer.sock",
         );
     assert_eq!(transport, rewritten);
-    assert!(transport.contains(" --finality-signer-socket /run/postfiat-signer/validator-0.sock "));
+    assert!(transport.contains(" --finality-signer-socket /run/postfiat-signer/validator-0/signer.sock "));
     assert!(!transport.contains("--key-file"));
     assert!(!transport.contains("--unsafe-devnet-file-signer"));
     assert!(!transport.contains("validator_keys.json"));
+    // Neither "unsafe devnet" switch is left in a two-user validator unit.
+    for unit in [&signer, &rpc, &transport] {
+        assert!(!unit.contains("--unsafe-devnet"), "{unit}");
+    }
     for (two_user, single) in [
         (&row.rpc_environment_file, &default_row.rpc_environment_file),
         (&row.transport_environment_file, &default_row.transport_environment_file),
-        (&row.runtime_bindings_file, &default_row.runtime_bindings_file),
     ] {
         assert_eq!(std::fs::read(two_user).unwrap(), std::fs::read(single).unwrap());
     }
+    // The manifest binds the signer unit and its staged environment too.
+    let services = |file: &std::path::Path| {
+        let bindings: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        bindings["validators"][0]["services"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|service| {
+                (
+                    service["service_id"].as_str().unwrap().to_string(),
+                    service["service_unit_file"].as_str().unwrap().to_string(),
+                    service["environment_file"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let two_user_services = services(&row.runtime_bindings_file);
+    assert_eq!(
+        two_user_services[1],
+        (
+            "signer".to_string(),
+            "/etc/systemd/system/postfiat-validator-0-signer.service".to_string(),
+            format!("{release}/validator-0.signer.env"),
+        )
+    );
+    assert_eq!(
+        two_user_services
+            .iter()
+            .map(|(id, _, _)| id.as_str())
+            .collect::<Vec<_>>(),
+        ["rpc", "signer", "transport"]
+    );
+    assert_eq!(
+        services(&default_row.runtime_bindings_file)
+            .iter()
+            .map(|(id, _, _)| id.as_str())
+            .collect::<Vec<_>>(),
+        ["rpc", "transport"]
+    );
     std::fs::remove_dir_all(root).expect("cleanup");
     std::fs::remove_dir_all(default_root).expect("cleanup");
+}
+
+/// Decision 10 of the network-scaling milestone: the separate signer is the
+/// default shape; the key file is asked for by name.
+#[test]
+fn the_separate_signer_is_the_default_shape() {
+    assert_eq!(DeploymentSignerShape::default(), DeploymentSignerShape::TwoUser);
+}
+
+/// Moving one validator at a time: `--key-file-validators` keeps the named
+/// validators' units byte for byte in the key-file shape while the rest get
+/// the signer.
+#[test]
+fn key_file_validators_keep_their_units_while_the_others_move() {
+    let root = unique_test_dir("postfiat-two-user-mixed");
+    let mut options = stage_inputs(&root);
+    options.signer_shape = DeploymentSignerShape::TwoUser;
+    options.key_file_validators = (0..5).map(|index| format!("validator-{index}")).collect();
+    let report = stage_deployment_validator_units(options).expect("stage");
+    for (index, row) in report.validators.iter().enumerate() {
+        let transport = std::fs::read_to_string(&row.transport_unit_file).expect("unit");
+        if index < 5 {
+            assert!(row.signer_unit_file.is_none(), "{}", row.validator_id);
+            assert_eq!(
+                sha256_file(&row.transport_unit_file),
+                PINNED_DEFAULT_TRANSPORT_UNITS[index]
+            );
+        } else {
+            assert!(row.signer_unit_file.is_some());
+            assert!(transport.contains("--finality-signer-socket /run/postfiat-signer/validator-5/signer.sock"));
+            assert!(!transport.contains("--unsafe-devnet"));
+        }
+    }
+    std::fs::remove_dir_all(&root).expect("cleanup");
+
+    let root = unique_test_dir("postfiat-two-user-mixed-unknown");
+    let mut options = stage_inputs(&root);
+    options.signer_shape = DeploymentSignerShape::TwoUser;
+    options.key_file_validators = vec!["validator-9".to_string()];
+    let error = stage_deployment_validator_units(options).expect_err("unknown validator");
+    assert!(error.to_string().contains("validator-9"), "{error}");
+    assert!(!root.join("candidate").exists());
+    std::fs::remove_dir_all(&root).expect("cleanup");
+}
+
+/// The packet stage takes any validator set from four up (it took exactly
+/// six before). Every validator gets its own signer, rpc and transport
+/// units, in the topology's text order.
+#[test]
+fn stage_writes_units_for_any_validator_count_from_four() {
+    for count in [4_u16, 11, 16, 25] {
+        let root = unique_test_dir(&format!("postfiat-stage-{count}"));
+        let mut options = stage_inputs_for(&root, count);
+        options.signer_shape = DeploymentSignerShape::TwoUser;
+        let report = stage_deployment_validator_units(options)
+            .unwrap_or_else(|error| panic!("stage {count}: {error}"));
+        let mut expected = (0..count)
+            .map(|index| format!("validator-{index}"))
+            .collect::<Vec<_>>();
+        expected.sort();
+        let ids = report
+            .validators
+            .iter()
+            .map(|row| row.validator_id.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, expected, "{count}");
+        let mut ports = std::collections::BTreeSet::new();
+        for row in &report.validators {
+            let id = &row.validator_id;
+            let signer = std::fs::read_to_string(row.signer_unit_file.as_ref().expect("signer"))
+                .expect("signer unit");
+            let rpc = std::fs::read_to_string(&row.rpc_unit_file).expect("rpc unit");
+            let transport = std::fs::read_to_string(&row.transport_unit_file).expect("unit");
+            assert!(signer.contains(&format!("/run/postfiat-signer/{id}/signer.sock")));
+            assert!(transport.contains(&format!("--data-dir /var/lib/postfiat/{id} ")));
+            assert!(!rpc.contains("--unsafe-devnet") && !transport.contains("--unsafe-devnet"));
+            let port = rpc
+                .split(" --port ")
+                .nth(1)
+                .and_then(|rest| rest.split_whitespace().next())
+                .expect("rpc port")
+                .to_string();
+            assert!(ports.insert(port), "{count}: duplicate rpc port");
+        }
+        std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+    let root = unique_test_dir("postfiat-stage-3");
+    let error = stage_deployment_validator_units(stage_inputs_for(&root, 3))
+        .expect_err("three validators");
+    assert!(error.to_string().contains("at least four"), "{error}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The check that a signer-shape unit names no key file and no unsafe flag
+/// and requires its signer runs in release builds too: staging fails rather
+/// than write a unit that signs from a key file.
+#[test]
+fn a_signer_shape_unit_with_a_key_file_or_no_signer_is_refused() {
+    let signer = "postfiat-validator-0-signer.service";
+    let good = format!(
+        "[Unit]\nAfter=x {signer}\nRequires={signer}\n[Service]\nExecStart=/bin/node transport-validator-serve --finality-signer-socket /run/s.sock\n"
+    );
+    crate::batch_snapshot::require_signer_shape_unit(&good, signer, &["--key-file"]).unwrap();
+    let keyed = good.replace("--finality-signer-socket /run/s.sock", "--key-file /k.json");
+    assert!(crate::batch_snapshot::require_signer_shape_unit(&keyed, signer, &["--key-file"]).is_err());
+    let unsafe_flag = format!("{good} --unsafe-devnet-json-storage");
+    assert!(crate::batch_snapshot::require_signer_shape_unit(
+        &unsafe_flag,
+        signer,
+        &["--unsafe-devnet-json-storage"]
+    )
+    .is_err());
+    let unrequired = good.replace(&format!("Requires={signer}\n"), "");
+    assert!(crate::batch_snapshot::require_signer_shape_unit(&unrequired, signer, &[]).is_err());
 }

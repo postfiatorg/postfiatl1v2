@@ -1957,13 +1957,43 @@ fn fastpay_apply_response(
     .map_err(invalid_data)
 }
 
+/// Signs a FastPay message for `committee` as `validator_id`. With a validator
+/// signer registered for `data_dir` the signer process signs after checking
+/// `payload_json` against the message and against its own durable FastPay
+/// record (`validator_signer_guard/fastpay.rs`); the signature is checked to
+/// come from the committee's key for this validator. Otherwise the key file
+/// signs, which socket mode refuses to read.
 fn sign_for_fastpay_committee(
     data_dir: &std::path::Path,
     committee: &postfiat_types::FastPayRecoveryCommitteeV1,
     validator_id: &str,
     message: &[u8],
     context: &[u8],
+    payload_json: &str,
 ) -> io::Result<Vec<u8>> {
+    if let Some(signer) = crate::registered_validator_signer_for_data_dir(data_dir) {
+        // The signer verified its signature under the key it described. That
+        // key must be this member's key in the replicated committee and this
+        // validator's record in the current validator registry
+        // (`validator_registry.json`, whatever the genesis validator count),
+        // so a validator admitted after genesis signs here too.
+        let (_, committee_key) = committee
+            .validator_public_keys()
+            .into_iter()
+            .find(|(id, _)| id == validator_id)
+            .ok_or_else(|| fastpay_invalid_data("local signer is not in the FastPay committee"))?;
+        let described =
+            crate::ValidatorSigner::validator_key(&*signer, context, Some(validator_id))?;
+        let registry =
+            read_validator_registry_file(&data_dir.join(crate::VALIDATOR_REGISTRY_FILE))?;
+        let registered = validator_registry_record(&registry, validator_id)?;
+        if described.public_key_hex != committee_key || registered.public_key_hex != committee_key {
+            return Err(fastpay_invalid_data(
+                "the validator signer's key does not match the replicated FastPay committee and the current registry",
+            ));
+        }
+        return signer.sign_with_payload(validator_id, context, message, Some(payload_json));
+    }
     let public_key = local_fastpay_signer_public_key(data_dir, committee, validator_id)?;
     let secret_key = load_owned_validator_secret_key(data_dir, validator_id)?;
     let signature = ml_dsa_65_sign_with_context(&secret_key, message, context)
@@ -2157,6 +2187,7 @@ pub fn owned_sign_v3_typed(
         validator_id,
         &signing_bytes,
         postfiat_execution::OWNED_TRANSFER_CONTEXT_V3,
+        &serde_json::to_string(&signed.order).map_err(invalid_data)?,
     )?;
     reserve_owned_input_locks(
         &options.data_dir,
@@ -2238,6 +2269,7 @@ pub fn owned_unwrap_sign_v3(
         validator_id,
         &signing_bytes,
         postfiat_execution::OWNED_UNWRAP_CONTEXT_V3,
+        &serde_json::to_string(&signed.order).map_err(invalid_data)?,
     )?;
     reserve_owned_input_locks(
         &options.data_dir,
@@ -2297,6 +2329,7 @@ fn fastpay_ack_for_fence(
         validator_id,
         &signing_bytes,
         postfiat_execution::FASTPAY_APPLY_ACK_CONTEXT_V1,
+        &serde_json::to_string(&acknowledgement).map_err(invalid_data)?,
     )?);
     acknowledgement
         .validate_shape()
@@ -2994,12 +3027,14 @@ fn certified_fastpay_fence(
 /// speculative journal or the mempool. The caller chooses only the lock; the
 /// validator is the serving node and every signed byte comes from that state.
 ///
-/// The FastPay committee key is the validator key in
-/// `<data-dir>/validator_keys.json`, read by `sign_for_fastpay_committee` in
-/// this process. In socket mode (`rpc-serve --finality-signer-socket`, the
-/// two-user shape) the key belongs to the signer process, which signs only
-/// consensus and transport contexts, so this read refuses with
-/// `fastpay_fence_status_signer_unavailable` instead of reading a key file.
+/// The FastPay committee key is the validator key. With a validator signer
+/// registered for the data directory (`rpc-serve --finality-signer-socket`)
+/// the signer process signs the status after checking it against its own
+/// FastPay record; a signer that refuses or does not answer is reported as
+/// `fastpay_fence_status_signer_unavailable`. Otherwise the key file
+/// `<data-dir>/validator_keys.json` signs in this process; a process in
+/// socket mode without a registered signer refuses by the same name instead
+/// of reading a key file.
 ///
 /// Cost: under the ordered-commit lock, one ledger read and one anchor lookup
 /// (one index read; a block-log scan on legacy storage); then, outside it,
@@ -3012,9 +3047,13 @@ pub fn owned_fence_status_v3(
     lock_id: &str,
 ) -> io::Result<postfiat_types::FastPayFenceStatusV2> {
     validate_hex_string("FastPay lock ID", lock_id, Some(96))?;
-    crate::validator_signer::refuse_key_file_in_socket_mode(
-        &options.data_dir.join(VALIDATOR_KEYS_FILE),
-    )
+    if crate::registered_validator_signer_for_data_dir(&options.data_dir).is_none() {
+        crate::validator_signer::refuse_key_file_in_socket_mode(
+            &options.data_dir.join(VALIDATOR_KEYS_FILE),
+        )
+    } else {
+        Ok(())
+    }
     .map_err(|error| {
         io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -3096,13 +3135,28 @@ pub fn owned_fence_status_v3(
     // does not hold up block commits.
     drop(commit_lock);
     let signing_bytes = status.signing_bytes().map_err(fastpay_invalid_data)?;
-    status.signature_hex = bytes_to_hex(&sign_for_fastpay_committee(
-        &options.data_dir,
-        &committee,
-        validator_id,
-        &signing_bytes,
-        postfiat_types::FASTPAY_FENCE_STATUS_CONTEXT_V2,
-    )?);
+    let payload = serde_json::to_string(&status).map_err(invalid_data)?;
+    status.signature_hex = bytes_to_hex(
+        &sign_for_fastpay_committee(
+            &options.data_dir,
+            &committee,
+            validator_id,
+            &signing_bytes,
+            postfiat_types::FASTPAY_FENCE_STATUS_CONTEXT_V2,
+            &payload,
+        )
+        .map_err(|error| {
+            // A signer that refuses or does not answer: the read names it.
+            if crate::registered_validator_signer_for_data_dir(&options.data_dir).is_some() {
+                io::Error::new(
+                    error.kind(),
+                    format!("{FASTPAY_FENCE_STATUS_SIGNER_UNAVAILABLE}: {error}"),
+                )
+            } else {
+                error
+            }
+        })?,
+    );
     status.validate_shape().map_err(fastpay_invalid_data)?;
     let mut cache = fastpay_fence_status_cache()
         .lock()

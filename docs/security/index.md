@@ -90,7 +90,10 @@ From the [security policy](https://github.com/postfiatorg/postfiatl1v2/blob/main
   See the [signer policy](../runbooks/public-rpc-operator-policy.md#validator-signer-process).
 - File-signer mode needs `--unsafe-devnet-file-signer`. Long-running validator
   and RPC services on JSON/JSONL or not-yet-activated storage need
-  `--unsafe-devnet-json-storage`; that flag does not select the storage backend.
+  `--unsafe-devnet-json-storage`; that flag does not select the storage backend
+  and is read nowhere else, so past the storage activation height it changes
+  nothing. Generated units in the default (separate signer) shape carry
+  neither flag ([move guide](../runbooks/validator-signer-move.md)).
   The devnet uses transactional `redb`. G5 offline qualification passed for
   the October 21 binary on October 23, and G6 was then open
   ([State And Storage](../architecture/state-and-storage.md)); whether either

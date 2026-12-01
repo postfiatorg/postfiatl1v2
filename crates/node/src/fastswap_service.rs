@@ -41,12 +41,21 @@ const FASTSWAP_DIRECTORY: &str = "fastswap-v1";
 const FASTSWAP_BASE_STATE: &str = "base-state.json";
 const FASTSWAP_COMMITTEE: &str = "committee.json";
 
+/// Who signs as this validator: the key file read into this process, the
+/// validator signer process (`--finality-signer-socket`), or nobody (the
+/// offline export for the signer, `fastswap-signer-export`).
+pub(crate) enum FastSwapSigningKeyV1 {
+    File(Vec<u8>),
+    Signer(std::sync::Arc<postfiat_node::SocketSigner>),
+    Unavailable,
+}
+
 pub(crate) struct FastSwapValidatorServiceV1 {
     store: FastSwapStore,
     state: FastLaneStateV1,
     committee: FastSwapCommitteeV1,
     validator_id: String,
-    secret_key: Vec<u8>,
+    key: FastSwapSigningKeyV1,
     finalized_primary_height: u64,
     activation_height: u64,
     committee_active: bool,
@@ -58,7 +67,20 @@ pub(crate) struct FastSwapValidatorServiceV1 {
 }
 
 impl FastSwapValidatorServiceV1 {
+    /// Opens the service. With a validator signer registered for `data_dir`
+    /// every FastSwap signature goes through it and no key file is read;
+    /// otherwise the key file signs.
     pub(crate) fn open(data_dir: &Path, validator_id: &str) -> io::Result<Self> {
+        Self::open_with(data_dir, validator_id, true)
+    }
+
+    /// The state only, for `fastswap-signer-export`: no key is read and
+    /// nothing can be signed.
+    pub(crate) fn open_without_key(data_dir: &Path, validator_id: &str) -> io::Result<Self> {
+        Self::open_with(data_dir, validator_id, false)
+    }
+
+    fn open_with(data_dir: &Path, validator_id: &str, signing: bool) -> io::Result<Self> {
         let directory = data_dir.join(FASTSWAP_DIRECTORY);
         let node_store = NodeStore::new(data_dir);
         let ledger = node_store.read_ledger()?;
@@ -69,26 +91,50 @@ impl FastSwapValidatorServiceV1 {
         if committee.validate().is_err() || committee.domain != base.committee {
             return Err(invalid_data("FastSwap committee/base-state mismatch"));
         }
-        let secret_key = load_validator_secret_key(data_dir, validator_id)?;
         let validator = committee
             .validators
             .iter()
             .find(|validator| validator.validator_id == validator_id)
             .ok_or_else(|| invalid_data("local validator is absent from FastSwap committee"))?;
-        let self_check = postfiat_crypto_provider::ml_dsa_65_sign_with_context(
-            &secret_key,
-            b"fastswap-key-self-check-v1",
-            FASTSWAP_VOTE_CONTEXT_V1,
-        )
-        .map_err(|error| invalid_data(&format!("FastSwap key self-check sign failed: {error}")))?;
-        if !postfiat_crypto_provider::ml_dsa_65_verify_with_context(
-            &validator.public_key,
-            b"fastswap-key-self-check-v1",
-            &self_check,
-            FASTSWAP_VOTE_CONTEXT_V1,
-        ) {
-            return Err(invalid_data("FastSwap local key does not match committee"));
-        }
+        let key = if !signing {
+            FastSwapSigningKeyV1::Unavailable
+        } else if let Some(signer) =
+            postfiat_node::registered_validator_signer_for_data_dir(data_dir)
+        {
+            let described = postfiat_node::ValidatorSigner::validator_key(
+                &*signer,
+                FASTSWAP_VOTE_CONTEXT_V1,
+                Some(validator_id),
+            )?;
+            if hex_to_bytes(&described.public_key_hex)
+                .map_err(|_| invalid_data("signer key hex"))?
+                != validator.public_key
+            {
+                return Err(invalid_data(
+                    "the validator signer's key does not match the FastSwap committee",
+                ));
+            }
+            FastSwapSigningKeyV1::Signer(signer)
+        } else {
+            let secret_key = load_validator_secret_key(data_dir, validator_id)?;
+            let self_check = postfiat_crypto_provider::ml_dsa_65_sign_with_context(
+                &secret_key,
+                b"fastswap-key-self-check-v1",
+                FASTSWAP_VOTE_CONTEXT_V1,
+            )
+            .map_err(|error| {
+                invalid_data(&format!("FastSwap key self-check sign failed: {error}"))
+            })?;
+            if !postfiat_crypto_provider::ml_dsa_65_verify_with_context(
+                &validator.public_key,
+                b"fastswap-key-self-check-v1",
+                &self_check,
+                FASTSWAP_VOTE_CONTEXT_V1,
+            ) {
+                return Err(invalid_data("FastSwap local key does not match committee"));
+            }
+            FastSwapSigningKeyV1::File(secret_key)
+        };
         if !ledger
             .fastswap_committees
             .iter()
@@ -188,7 +234,7 @@ impl FastSwapValidatorServiceV1 {
             state,
             committee,
             validator_id: validator_id.to_owned(),
-            secret_key,
+            key,
             finalized_primary_height,
             activation_height,
             committee_active,
@@ -367,7 +413,7 @@ impl FastSwapValidatorServiceV1 {
             state,
             committee,
             validator_id,
-            secret_key,
+            key: FastSwapSigningKeyV1::File(secret_key),
             finalized_primary_height,
             activation_height: 0,
             committee_active: true,
@@ -485,18 +531,21 @@ impl FastSwapValidatorServiceV1 {
                 )
                 .map_err(store_error)?;
         }
-        self.sign_vote(FastSwapVoteV1 {
-            domain: self.committee.domain.clone(),
-            swap_id: prepared.swap_id,
-            phase: FastSwapPhaseV1::Precommit,
-            round: 0,
-            decision: Some(FastSwapDecisionV1::Confirm),
-            justification_digest: None,
-            effects_digest,
-            receipt_digest: None,
-            validator_id: self.validator_id.clone(),
-            signature: Vec::new(),
-        })
+        self.sign_vote_with_effects(
+            FastSwapVoteV1 {
+                domain: self.committee.domain.clone(),
+                swap_id: prepared.swap_id,
+                phase: FastSwapPhaseV1::Precommit,
+                round: 0,
+                decision: Some(FastSwapDecisionV1::Confirm),
+                justification_digest: None,
+                effects_digest,
+                receipt_digest: None,
+                validator_id: self.validator_id.clone(),
+                signature: Vec::new(),
+            },
+            Some(&prepared.effects),
+        )
     }
 
     pub(crate) fn asset_control_prepare(
@@ -568,18 +617,21 @@ impl FastSwapValidatorServiceV1 {
                 )
                 .map_err(store_error)?;
         }
-        self.sign_vote(FastSwapVoteV1 {
-            domain: self.committee.domain.clone(),
-            swap_id: operation_id,
-            phase: FastSwapPhaseV1::Precommit,
-            round: 0,
-            decision: Some(FastSwapDecisionV1::Confirm),
-            justification_digest: None,
-            effects_digest,
-            receipt_digest: None,
-            validator_id: self.validator_id.clone(),
-            signature: Vec::new(),
-        })
+        self.sign_vote_with_effects(
+            FastSwapVoteV1 {
+                domain: self.committee.domain.clone(),
+                swap_id: operation_id,
+                phase: FastSwapPhaseV1::Precommit,
+                round: 0,
+                decision: Some(FastSwapDecisionV1::Confirm),
+                justification_digest: None,
+                effects_digest,
+                receipt_digest: None,
+                validator_id: self.validator_id.clone(),
+                signature: Vec::new(),
+            },
+            Some(&prepared.effects),
+        )
     }
 
     pub(crate) fn asset_control_preview(
@@ -863,18 +915,21 @@ impl FastSwapValidatorServiceV1 {
                 .map_err(store_error)?;
         }
         let receipt_digest = effects.receipt.digest().map_err(codec_error)?;
-        self.sign_vote(FastSwapVoteV1 {
-            domain: self.committee.domain.clone(),
-            swap_id: verified.swap_id,
-            phase: FastSwapPhaseV1::Effects,
-            round: verified.round,
-            decision: Some(FastSwapDecisionV1::Confirm),
-            justification_digest: Some(decision_digest),
-            effects_digest: verified.effects_digest,
-            receipt_digest: Some(receipt_digest),
-            validator_id: self.validator_id.clone(),
-            signature: Vec::new(),
-        })
+        self.sign_vote_with_effects(
+            FastSwapVoteV1 {
+                domain: self.committee.domain.clone(),
+                swap_id: verified.swap_id,
+                phase: FastSwapPhaseV1::Effects,
+                round: verified.round,
+                decision: Some(FastSwapDecisionV1::Confirm),
+                justification_digest: Some(decision_digest),
+                effects_digest: verified.effects_digest,
+                receipt_digest: Some(receipt_digest),
+                validator_id: self.validator_id.clone(),
+                signature: Vec::new(),
+            },
+            Some(&effects),
+        )
     }
 
     pub(crate) fn asset_control_apply(
@@ -944,18 +999,21 @@ impl FastSwapValidatorServiceV1 {
                 .apply_confirm(&mut self.state, effects.clone(), decision_digest)
                 .map_err(store_error)?;
         }
-        self.sign_vote(FastSwapVoteV1 {
-            domain: self.committee.domain.clone(),
-            swap_id: operation_id,
-            phase: FastSwapPhaseV1::Effects,
-            round: verified.round,
-            decision: Some(FastSwapDecisionV1::Confirm),
-            justification_digest: Some(decision_digest),
-            effects_digest: verified.effects_digest,
-            receipt_digest: Some(effects.receipt.digest().map_err(codec_error)?),
-            validator_id: self.validator_id.clone(),
-            signature: Vec::new(),
-        })
+        self.sign_vote_with_effects(
+            FastSwapVoteV1 {
+                domain: self.committee.domain.clone(),
+                swap_id: operation_id,
+                phase: FastSwapPhaseV1::Effects,
+                round: verified.round,
+                decision: Some(FastSwapDecisionV1::Confirm),
+                justification_digest: Some(decision_digest),
+                effects_digest: verified.effects_digest,
+                receipt_digest: Some(effects.receipt.digest().map_err(codec_error)?),
+                validator_id: self.validator_id.clone(),
+                signature: Vec::new(),
+            },
+            Some(&effects),
+        )
     }
 
     pub(crate) fn asset_control_catch_up(
@@ -1061,18 +1119,21 @@ impl FastSwapValidatorServiceV1 {
         self.store
             .apply_confirm(&mut self.state, prepared.effects.clone(), decision_digest)
             .map_err(store_error)?;
-        self.sign_vote(FastSwapVoteV1 {
-            domain: self.committee.domain.clone(),
-            swap_id: operation_id,
-            phase: FastSwapPhaseV1::Effects,
-            round: decision.round,
-            decision: Some(FastSwapDecisionV1::Confirm),
-            justification_digest: Some(decision_digest),
-            effects_digest,
-            receipt_digest: Some(prepared.effects.receipt.digest().map_err(codec_error)?),
-            validator_id: self.validator_id.clone(),
-            signature: Vec::new(),
-        })
+        self.sign_vote_with_effects(
+            FastSwapVoteV1 {
+                domain: self.committee.domain.clone(),
+                swap_id: operation_id,
+                phase: FastSwapPhaseV1::Effects,
+                round: decision.round,
+                decision: Some(FastSwapDecisionV1::Confirm),
+                justification_digest: Some(decision_digest),
+                effects_digest,
+                receipt_digest: Some(prepared.effects.receipt.digest().map_err(codec_error)?),
+                validator_id: self.validator_id.clone(),
+                signature: Vec::new(),
+            },
+            Some(&prepared.effects),
+        )
     }
 
     pub(crate) fn catch_up_confirm(
@@ -1188,18 +1249,21 @@ impl FastSwapValidatorServiceV1 {
             .apply_confirm(&mut self.state, prepared.effects.clone(), decision_digest)
             .map_err(store_error)?;
         let receipt_digest = prepared.effects.receipt.digest().map_err(codec_error)?;
-        self.sign_vote(FastSwapVoteV1 {
-            domain: self.committee.domain.clone(),
-            swap_id,
-            phase: FastSwapPhaseV1::Effects,
-            round: decision.round,
-            decision: Some(FastSwapDecisionV1::Confirm),
-            justification_digest: Some(decision_digest),
-            effects_digest,
-            receipt_digest: Some(receipt_digest),
-            validator_id: self.validator_id.clone(),
-            signature: Vec::new(),
-        })
+        self.sign_vote_with_effects(
+            FastSwapVoteV1 {
+                domain: self.committee.domain.clone(),
+                swap_id,
+                phase: FastSwapPhaseV1::Effects,
+                round: decision.round,
+                decision: Some(FastSwapDecisionV1::Confirm),
+                justification_digest: Some(decision_digest),
+                effects_digest,
+                receipt_digest: Some(receipt_digest),
+                validator_id: self.validator_id.clone(),
+                signature: Vec::new(),
+            },
+            Some(&prepared.effects),
+        )
     }
 
     pub(crate) fn cancel_apply(
@@ -1453,13 +1517,16 @@ impl FastSwapValidatorServiceV1 {
                 .map_err(store_error)?;
             effects
         };
-        self.sign_exit_vote(FastLaneExitVoteV1 {
-            committee: self.committee.domain.clone(),
-            exit_id,
-            effects_digest: effects.digest().map_err(codec_error)?,
-            validator_id: self.validator_id.clone(),
-            signature: Vec::new(),
-        })
+        self.sign_exit_vote(
+            FastLaneExitVoteV1 {
+                committee: self.committee.domain.clone(),
+                exit_id,
+                effects_digest: effects.digest().map_err(codec_error)?,
+                validator_id: self.validator_id.clone(),
+                signature: Vec::new(),
+            },
+            &effects,
+        )
     }
 
     pub(crate) fn checkpoint_status(
@@ -1479,12 +1546,11 @@ impl FastSwapValidatorServiceV1 {
             validator_id: self.validator_id.clone(),
             signature: Vec::new(),
         };
-        vote.signature = ml_dsa_65_sign_with_context(
-            &self.secret_key,
-            &vote.signing_bytes().map_err(codec_error)?,
+        vote.signature = self.sign_message(
             FASTLANE_CHECKPOINT_CONTEXT_V1,
-        )
-        .map_err(|error| invalid_data(&format!("FastLane checkpoint signing failed: {error}")))?;
+            &vote.signing_bytes().map_err(codec_error)?,
+            || postfiat_node::FastSwapSigningPayloadV1::Checkpoint { vote: vote.clone() },
+        )?;
         Ok(FastLaneCheckpointStatusV1 {
             schema: "postfiat-fastlane-checkpoint-status-v1".to_owned(),
             checkpoint,
@@ -1513,13 +1579,53 @@ impl FastSwapValidatorServiceV1 {
         Ok(())
     }
 
-    fn sign_vote(&self, mut vote: FastSwapVoteV1) -> io::Result<FastSwapVoteV1> {
-        vote.signature = ml_dsa_65_sign_with_context(
-            &self.secret_key,
-            &vote.signing_bytes().map_err(codec_error)?,
+    /// Signs `message` under `context` as this validator. Through the
+    /// validator signer the typed message goes along, and the signer checks
+    /// it against its own FastSwap record before signing.
+    fn sign_message(
+        &self,
+        context: &[u8],
+        message: &[u8],
+        payload: impl FnOnce() -> postfiat_node::FastSwapSigningPayloadV1,
+    ) -> io::Result<Vec<u8>> {
+        match &self.key {
+            FastSwapSigningKeyV1::File(secret_key) => {
+                ml_dsa_65_sign_with_context(secret_key, message, context)
+                    .map_err(|error| invalid_data(&format!("FastSwap signing failed: {error}")))
+            }
+            FastSwapSigningKeyV1::Signer(signer) => {
+                let payload = serde_json::to_string(&payload())
+                    .map_err(|error| invalid_data(&format!("FastSwap payload: {error}")))?;
+                signer.sign_with_payload(&self.validator_id, context, message, Some(&payload))
+            }
+            FastSwapSigningKeyV1::Unavailable => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "FastSwap service opened without a signing key",
+            )),
+        }
+    }
+
+    fn sign_vote(&self, vote: FastSwapVoteV1) -> io::Result<FastSwapVoteV1> {
+        self.sign_vote_with_effects(vote, None)
+    }
+
+    /// A round-zero prepare and an effects vote send their effects to the
+    /// signer: a prepare reserves their consumed objects; an effects vote
+    /// takes them, superseding any swap that held one (as the catch-up's
+    /// `supersede_partial` does).
+    fn sign_vote_with_effects(
+        &self,
+        mut vote: FastSwapVoteV1,
+        effects: Option<&postfiat_types::FastSwapEffectsV1>,
+    ) -> io::Result<FastSwapVoteV1> {
+        vote.signature = self.sign_message(
             FASTSWAP_VOTE_CONTEXT_V1,
-        )
-        .map_err(|error| invalid_data(&format!("FastSwap vote signing failed: {error}")))?;
+            &vote.signing_bytes().map_err(codec_error)?,
+            || postfiat_node::FastSwapSigningPayloadV1::Vote {
+                vote: vote.clone(),
+                effects: effects.cloned(),
+            },
+        )?;
         self.store
             .persist_vote_artifact(&vote)
             .map_err(store_error)?;
@@ -1530,27 +1636,138 @@ impl FastSwapValidatorServiceV1 {
         &self,
         mut vote: FastSwapNewRoundVoteV1,
     ) -> io::Result<FastSwapNewRoundVoteV1> {
-        vote.signature = ml_dsa_65_sign_with_context(
-            &self.secret_key,
-            &vote.signing_bytes().map_err(codec_error)?,
+        vote.signature = self.sign_message(
             FASTSWAP_VOTE_CONTEXT_V1,
-        )
-        .map_err(|error| invalid_data(&format!("FastSwap new-round signing failed: {error}")))?;
+            &vote.signing_bytes().map_err(codec_error)?,
+            || postfiat_node::FastSwapSigningPayloadV1::NewRound { vote: vote.clone() },
+        )?;
         self.store
             .persist_new_round_vote_artifact(&vote)
             .map_err(store_error)?;
         Ok(vote)
     }
 
-    fn sign_exit_vote(&self, mut vote: FastLaneExitVoteV1) -> io::Result<FastLaneExitVoteV1> {
-        vote.signature = ml_dsa_65_sign_with_context(
-            &self.secret_key,
-            &vote.signing_bytes().map_err(codec_error)?,
+    fn sign_exit_vote(
+        &self,
+        mut vote: FastLaneExitVoteV1,
+        effects: &postfiat_types::FastLaneExitEffectsV1,
+    ) -> io::Result<FastLaneExitVoteV1> {
+        vote.signature = self.sign_message(
             FASTLANE_EXIT_VOTE_CONTEXT_V1,
-        )
-        .map_err(|error| invalid_data(&format!("FastLane exit vote signing failed: {error}")))?;
+            &vote.signing_bytes().map_err(codec_error)?,
+            || postfiat_node::FastSwapSigningPayloadV1::Exit {
+                vote: vote.clone(),
+                effects: effects.clone(),
+            },
+        )?;
         Ok(vote)
     }
+}
+
+/// The FastSwap state the validator signer imports when a validator moves
+/// to it: every swap this validator prepared with its round, new-round,
+/// lock and terminal marks, every object reservation, and the control votes
+/// `fastswap-control-vote-sign` recorded. Opens the store without a key.
+pub(crate) fn fastswap_signer_export(
+    data_dir: &Path,
+    validator_id: &str,
+) -> io::Result<postfiat_node::FastSwapSignerExportV1> {
+    let service = FastSwapValidatorServiceV1::open_without_key(data_dir, validator_id)?;
+    let epoch = service.committee.domain.committee_epoch;
+    let hex = |bytes: &[u8]| postfiat_crypto_provider::bytes_to_hex(bytes);
+    let decision = |value: FastSwapDecisionV1| match value {
+        FastSwapDecisionV1::Confirm => "confirm",
+        FastSwapDecisionV1::Cancel => "cancel",
+    };
+    let mut swaps = Vec::new();
+    for (swap_id, record) in &service.state.swaps {
+        let tombstone = service.state.terminal_tombstones.get(swap_id);
+        let terminal = match tombstone.map(|row| row.decision) {
+            Some(FastSwapDecisionV1::Cancel) => Some("cancel".to_string()),
+            _ if tombstone.is_some() || record.status == FastSwapLocalStatusV1::Applied => service
+                .store
+                .applied_effects(*swap_id)
+                .map_err(store_error)?
+                .map(|effects| -> io::Result<String> {
+                    Ok(format!(
+                        "confirm|{}|{}",
+                        hex(&record.effects_digest.0),
+                        hex(&effects.receipt.digest().map_err(codec_error)?.0)
+                    ))
+                })
+                .transpose()?,
+            _ => None,
+        };
+        swaps.push(postfiat_node::FastSwapSignerExportSwapV1 {
+            swap_id: hex(&swap_id.0),
+            effects_digest: hex(&record.effects_digest.0),
+            highest_precommit_round: record.highest_precommit_round,
+            highest_new_round_vote: record.highest_new_round_vote,
+            lock: record
+                .decision_lock_round
+                .zip(record.decision_lock_value)
+                .map(|(round, value)| (round, decision(value).to_string())),
+            terminal,
+            superseded: record.status == FastSwapLocalStatusV1::Superseded,
+        });
+    }
+    // Live reservations, and the objects applied swaps consumed: the store
+    // drops a reservation once its swap applies, but the signer must still
+    // refuse another swap over those object versions.
+    let mut reservations = service
+        .state
+        .reservations
+        .iter()
+        .map(|(key, reservation)| {
+            (
+                hex(&key.object_id.0),
+                key.version,
+                format!("swap:{epoch}:{}", hex(&reservation.swap_id.0)),
+            )
+        })
+        .collect::<Vec<_>>();
+    for swap_id in service.state.swaps.keys() {
+        if let Some(effects) = service
+            .store
+            .applied_effects(*swap_id)
+            .map_err(store_error)?
+        {
+            for key in &effects.consumed {
+                reservations.push((
+                    hex(&key.object_id.0),
+                    key.version,
+                    format!("swap:{epoch}:{}", hex(&swap_id.0)),
+                ));
+            }
+        }
+    }
+    // Applied exits: their objects are held by the exit.
+    let mut exits = Vec::new();
+    for effects in service.store.applied_exits().map_err(store_error)? {
+        let exit = hex(&effects.exit_id.0);
+        for key in &effects.consumed {
+            reservations.push((
+                hex(&key.object_id.0),
+                key.version,
+                format!("exit:{}:{exit}", effects.claim.committee.committee_epoch),
+            ));
+        }
+        exits.push((exit, hex(&effects.digest().map_err(codec_error)?.0)));
+    }
+    reservations.sort();
+    reservations.dedup();
+    exits.sort();
+    exits.dedup();
+    Ok(postfiat_node::FastSwapSignerExportV1 {
+        schema: postfiat_node::FASTSWAP_SIGNER_EXPORT_SCHEMA_V1.to_string(),
+        validator_id: validator_id.to_string(),
+        committee_epoch: epoch,
+        swaps,
+        reservations,
+        controls: postfiat_node::fastswap_control_signing_records(data_dir, validator_id)?,
+        exits,
+        checkpoint_floor: Some(service.store.highest_wal_sequence()),
+    })
 }
 
 fn verify_migrated_committee_base(
@@ -1764,7 +1981,11 @@ fn read_fastlane_base_state(path: &Path) -> io::Result<FastLaneStateV1> {
     postfiat_storage::fastswap_store::decode_fastlane_state_file(&bytes).map_err(store_error)
 }
 
+/// FastSwap signs with the key file in this process. A process in validator
+/// signer (socket) mode refuses to read it, so FastSwap does not run there
+/// (`validator_signer_file_refused_in_socket_mode`).
 fn load_validator_secret_key(data_dir: &Path, validator_id: &str) -> io::Result<Vec<u8>> {
+    postfiat_node::refuse_key_file_in_socket_mode(&data_dir.join("validator_keys.json"))?;
     let file: serde_json::Value = read_bounded_json(&data_dir.join("validator_keys.json"))?;
     let private_key_hex = file
         .get("validators")

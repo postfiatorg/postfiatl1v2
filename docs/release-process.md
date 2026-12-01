@@ -136,6 +136,28 @@ key holder's machine and are never in this repository.
    On 30 November it took 18 minutes for 2,059 blocks on the build machine
    (import 13 minutes at 2.5 GiB, replay 6 minutes at 1.6 GiB); the job's
    limit is 90 minutes.
+
+   The `local-chains` job runs real chains with the x86_64 candidate on one
+   machine, over loopback. It creates chains of 11, 12, 16 and 25 validators
+   and finalizes three transfer blocks on each; every validator must reach the
+   same tip, and the proposers must take turns in the validator set's text
+   order. Chains above ten validators could not be created before
+   [#353](https://github.com/postfiatorg/postfiatl1v2/pull/353); with that fix
+   reverted the test fails at once with `required validator keys must be
+   sorted unique`. Then six validators run from the generated units, each
+   signing through its own signer process, finalize blocks, lose one signer
+   and get it back. A failure in either stops the release. To run them by hand
+   on the binary that will be signed:
+
+   ```sh
+   POSTFIAT_LOCAL_CHAIN_NODE=$PWD/release/postfiat-node-linux-x86_64 \
+     cargo test --locked -p postfiat-node --test large_validator_chains -- --ignored --nocapture
+   POSTFIAT_LOCAL_CHAIN_NODE=$PWD/release/postfiat-node-linux-x86_64 \
+     cargo test --locked -p postfiat-node --test validator_signer_six_chain -- --ignored --nocapture
+   ```
+
+   Limits: one machine, so no network distance; three blocks per size; the
+   aarch64 binary is not run.
 4. The release lead builds the unsigned manifest from the release directory.
    `--release-sequence` is one more than the last release of the chain; the
    checkpoint is a finalized block the signers have checked on their own nodes.

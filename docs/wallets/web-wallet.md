@@ -481,10 +481,15 @@ as `malformed`); the Python check is
 `postfiat_rpc.fastpay_fence_status.verify_fence_status_quorum`, with an
 ML-DSA verifier supplied by the caller. Both run the same acceptance vectors,
 `crates/types/test-vectors/fastpay_fence_status_acceptance_v2.json`. A
-validator whose rpc-serve signs through the signer socket answers
+validator whose signer refuses or does not answer replies
 `fastpay_fence_status_signer_unavailable` and does not count.
 
-The limitation is FastPay-wide, not this read alone: no FastPay transfer or unwrap vote, signed apply acknowledgement or fence status can be signed on the two-user signer shape: rpc-serve signs all of them with the validator key file (`sign_for_fastpay_committee`, `crates/node/src/fastpay_recovery_node.rs`; `crates/node/src/consensus_artifacts.rs`), which it cannot read there, and the signer process signs only consensus and transport contexts. Enough validators on that shape and FastPay collects no vote or acknowledgement quorum at all, not only no terminal-status quorum. This lasts until the signer process gets a design that lets it check certified-state evidence itself; a key copy readable by rpc-serve would make the old paths work and defeat the isolation.
+On the two-user signer shape every FastPay transfer and unwrap vote, apply
+acknowledgement and fence status is signed by the signer process, which keeps
+its own durable record and refuses a second order for an owned input version
+it has voted on, a second terminal answer for a lock, and a "not terminal"
+status after a terminal one (`crates/node/src/validator_signer_guard/fastpay.rs`;
+[separate signer guide](../runbooks/validator-signer-move.md)).
 
 ## FastPay Funding
 

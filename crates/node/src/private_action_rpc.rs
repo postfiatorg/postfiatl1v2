@@ -237,6 +237,7 @@ fn rpc_serve_readiness_service(
             signer: postfiat_node::PrivateValidatorSigner::Socket,
             signer_socket: Some(postfiat_node::PrivateReadinessSignerSocket {
                 double_sign_protection: described.as_ref().map(|(description, _)| description.durable_double_sign_protection),
+                highest_signed_height: described.as_ref().and_then(|(description, _)| description.highest_signed_height),
                 path: socket.clone(),
                 peer_uid,
                 key_matches,

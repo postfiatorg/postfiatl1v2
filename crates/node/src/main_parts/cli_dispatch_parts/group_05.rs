@@ -3051,14 +3051,28 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
                 )?),
                 output_dir: PathBuf::from(required("--output-dir")?),
                 signer_shape: match flag_value(flags, "--signer-shape") {
-                    None | Some("key-file") => DeploymentSignerShape::KeyFile,
-                    Some("two-user") => DeploymentSignerShape::TwoUser,
+                    None | Some("two-user") => DeploymentSignerShape::TwoUser,
+                    Some("key-file") => {
+                        eprintln!(
+                            "deployment-validator-units-stage: --signer-shape key-file keeps the validator key in the data directory; use it for local test networks only"
+                        );
+                        DeploymentSignerShape::KeyFile
+                    }
                     Some(other) => {
                         return Err(format!(
                             "--signer-shape must be key-file or two-user, not `{other}`"
                         ))
                     }
                 },
+                key_file_validators: flag_value(flags, "--key-file-validators")
+                    .map(|list| {
+                        list.split(',')
+                            .map(str::trim)
+                            .filter(|id| !id.is_empty())
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
             })
             .map_err(|error| format!("deployment-validator-units-stage failed: {error}"))?;
             let json = serde_json::to_string_pretty(&report).map_err(|error| {

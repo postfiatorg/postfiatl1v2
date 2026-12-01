@@ -1131,6 +1131,61 @@ fn run_cli_group_04(command: &str, flags: &[String]) -> Result<(), String> {
             );
             Ok(())
         }
+        "fastswap-signer-export" => {
+            // Offline only, with the validator's units stopped: the FastSwap
+            // state the validator signer imports at initialization
+            // (`validator-signer-serve --initialize-state --import-fastswap-state`).
+            let data_dir = flag_value(flags, "--data-dir").ok_or("missing --data-dir")?;
+            let validator_id =
+                flag_value(flags, "--validator-id").ok_or("missing --validator-id")?;
+            let output = flag_value(flags, "--output").ok_or("missing --output")?;
+            let export =
+                crate::fastswap_service::fastswap_signer_export(Path::new(data_dir), validator_id)
+                    .map_err(|error| format!("fastswap-signer-export failed: {error}"))?;
+            let json = serde_json::to_vec_pretty(&export)
+                .map_err(|error| format!("FastSwap export serialization failed: {error}"))?;
+            std::fs::write(output, json)
+                .map_err(|error| format!("write `{output}` failed: {error}"))?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "validator_id": export.validator_id,
+                    "committee_epoch": export.committee_epoch,
+                    "swaps": export.swaps.len(),
+                    "exits": export.exits.len(),
+                    "checkpoint_floor": export.checkpoint_floor,
+                    "reservations": export.reservations.len(),
+                    "controls": export.controls.len(),
+                    "output": output,
+                })
+            );
+            Ok(())
+        }
+        "consensus-signer-export" => {
+            // Offline, with the validator's units stopped: the consensus
+            // rounds the node recorded signing, which the validator signer
+            // imports (`validator-signer-serve --import-consensus-marks`).
+            let data_dir = flag_value(flags, "--data-dir").ok_or("missing --data-dir")?;
+            let validator_id =
+                flag_value(flags, "--validator-id").ok_or("missing --validator-id")?;
+            let output = flag_value(flags, "--output").ok_or("missing --output")?;
+            let export = postfiat_node::consensus_signer_export(Path::new(data_dir), validator_id)
+                .map_err(|error| format!("consensus-signer-export failed: {error}"))?;
+            let json = serde_json::to_vec_pretty(&export)
+                .map_err(|error| format!("consensus export serialization failed: {error}"))?;
+            std::fs::write(output, json)
+                .map_err(|error| format!("write `{output}` failed: {error}"))?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "validator_id": export.validator_id,
+                    "committed_height": export.committed_height,
+                    "marks": export.marks,
+                    "output": output,
+                })
+            );
+            Ok(())
+        }
         "fastswap-store-migrate" => {
             // Offline only: both validator units must be stopped first (the
             // store lock check below cannot see a unit that has not opened it).

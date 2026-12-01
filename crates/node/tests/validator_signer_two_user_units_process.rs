@@ -163,7 +163,9 @@ fn two_user_units_start_the_signer_rpc_and_transport_without_a_data_dir_key() {
             .as_nanos()
     ));
     let mut children = Children(Vec::new(), root.clone());
-    // The packet stage takes the controlled testnet's six validators.
+    // The packet stage takes the controlled testnet's six validators. The
+    // two-user units carry no --unsafe-devnet-json-storage, so the chain is on
+    // the transactional store from height 1.
     let data_dir = root.join("node");
     init_consensus_v2(InitConsensusV2Options {
         data_dir: data_dir.clone(),
@@ -171,7 +173,7 @@ fn two_user_units_start_the_signer_rpc_and_transport_without_a_data_dir_key() {
         node_id: "validator-0".to_string(),
         validator_count: 6,
         activation_height: 1,
-        storage_activation_height: None,
+        storage_activation_height: Some(1),
     })
     .expect("init chain");
     let signer_dir = root.join("signer");
@@ -207,7 +209,7 @@ fn two_user_units_start_the_signer_rpc_and_transport_without_a_data_dir_key() {
         hosts: Some(vec!["127.0.0.1".to_string(); 6]),
         output_file: topology.clone(),
         activation_height: 1,
-        storage_activation_height: None,
+        storage_activation_height: Some(1),
     })
     .expect("topology");
     let inputs = root.join("inputs");
@@ -224,6 +226,7 @@ fn two_user_units_start_the_signer_rpc_and_transport_without_a_data_dir_key() {
         private_egress_circuit_metadata_file: inputs.join("private-egress.metadata.json"),
         output_dir: staged.clone(),
         signer_shape: DeploymentSignerShape::TwoUser,
+        key_file_validators: Vec::new(),
     })
     .expect("stage two-user units");
     let row = &report.validators[0];
@@ -257,7 +260,7 @@ fn two_user_units_start_the_signer_rpc_and_transport_without_a_data_dir_key() {
             path(&signer_dir),
         ),
         (
-            "/run/postfiat-signer/validator-0.sock".to_string(),
+            "/run/postfiat-signer/validator-0/signer.sock".to_string(),
             path(&signer_dir.join("validator-0.sock")),
         ),
         ("/var/lib/postfiat/validator-0".to_string(), path(&data_dir)),
@@ -440,6 +443,7 @@ fn transport_validator_serve_writes_nothing_before_the_signer_answers() {
     let state_file = data_dir.join("node_state.json");
     let before = fs::read(&state_file).expect("node state");
     let output = Command::new(node_bin())
+        .env("POSTFIAT_VALIDATOR_SIGNER_PATIENCE_MS", "300")
         .args([
             "transport-validator-serve",
             "--unsafe-devnet-json-storage",

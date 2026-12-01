@@ -87,7 +87,11 @@ at the batch cap and at most 6.2 KB on devnet-2 so far, sent as hex) with a dead
 (`--deadline-ms`, default 5000). It signs under the contexts rpc-serve
 signs with as the validator: block certificate, block timeout and
 consensus-v2 votes and the transport envelopes that carry them with the vote
-key, and block and consensus-v2 proposals with the proposal key; any other
+key, FastPay and owned-lane votes, apply acknowledgements and fence statuses
+with the vote key (only with the typed message as `payload_json`, checked
+against its own FastPay record, `guard/lanes.wal`; see the
+[separate signer guide](validator-signer-move.md#what-the-signer-protects)),
+and block and consensus-v2 proposals with the proposal key; any other
 context is refused. `describe` returns the public keys and the signer's uid;
 no answer contains key material.
 
@@ -96,7 +100,8 @@ messages by their signing context, binds the validator identity to the held key,
 and persists a round floor and message digest before signing. Identical retries
 at that floor are allowed; a different message at the same height/view and any
 older round are refused. Prepare and precommit, and votes and timeouts, have
-separate floors. Key aliases, committee changes and protocol version changes
+separate floors, and no consensus-v2 vote is signed below a round any other
+vote phase has signed. Key aliases, committee changes and protocol version changes
 cannot reset a floor. The guard signs for one chain domain, fixed at
 initialization: a request naming another chain id or genesis hash is refused
 (`validator_signer_domain_refused`) and leaves nothing in the state. Transport
@@ -118,18 +123,22 @@ only). Opening the state removes `state.*.tmp` files a crash left before rename.
 Never delete, restore an older copy of, or initialize a replacement guard for
 usable keys. An empty guard cannot reconstruct past votes, so a key that already
 signed (an existing validator moving from `--finality-key-file` to the socket)
-is initialized with a floor: add `--min-height <N>` to the initialization. Every
-consensus round below `N` is then refused as `validator_signer_stale_round`, also after restart; the floor is set
-only at initialization. To choose `N`, stop the old signer and rpc-serve first,
-then take the larger of the store's finalized height plus one (`status`) and the
-highest height in the store's vote-lock index (`block_proposal_vote_locks`)
-plus one. That index holds block votes only: if the old signer may have voted or
-timed out on a height that is not final yet, read the tip after the other
-validators have finalized past it. A floor can only refuse more requests: a value too high costs liveness
-until the chain passes it, never safety. Key-set changes require their own
-reviewed transition. A process allowed on the socket can still raise a floor
-out of reach, for example by one vote near the maximum height: nothing resets a
-floor, so recovery from such poisoning is rotating the validator key. This is a
+is initialized with the node's own records: `consensus-signer-export` writes
+the committed height and the exact rounds the node recorded signing (vote
+locks, consensus-v2 safety files), and `--import-consensus-marks` writes them
+into the guard. The recorded round itself is then refused and the next view
+allowed; everything at or below the committed height is refused, also after
+restart. Imports are add-only and also work on an existing guard (a second
+move after a rollback); `--min-height` may be given on a restart to raise the
+floor, never to lower it. Key-set changes require their own reviewed
+transition. A process allowed on the socket can push a floor ahead only as
+far as the guard's allowance (28,800 steps, refilling at 8 a second);
+`validator-signer-lower-marks`, with the signer stopped, lowers a pushed floor
+and journals it. See
+[Run a validator with a separate signer](validator-signer-move.md). For
+consensus-v2 votes the guard also keeps the node's cross-phase rule: no
+prepare, precommit or timeout vote below a round any of them already signed,
+and one timeout vote per round. This is a
 signing-slot guard, not the consensus lock/QC state machine: it does not prove
 that a new round's vote is justified. The signer user/root can still compromise custody.
 
@@ -144,13 +153,13 @@ back to a key file, and rpc-serve does not read `<data-dir>/validator_keys.json`
 
 Deployment shape: three units and two users. The signer unit runs as its own
 user (for example `postfiat-signer`) and owns the key file (`0600`) and a
-socket directory such as `/run/postfiat-signer` (`0750`, group
+socket directory such as `/run/postfiat-signer/<validator>` (`0750`, group
 `postfiat-signer-clients`, which the serving user is a member of). It passes
 `--socket-group postfiat-signer-clients`, so the socket is `0660` in that
 group, and `--allow-peer-uid` with the clients' uid. The RPC and transport units
 run as `postfiat`, cannot read
 the key file, and pass `--finality-signer-socket
-/run/postfiat-signer/<validator>.sock`. Start the signer first. Readiness
+/run/postfiat-signer/<validator>/signer.sock`. Start the signer first. Readiness
 reports `validator_signer_same_user` when the signer and RPC run as one user.
 It also reports `signer_double_sign_protection`; false or absent yields
 `validator_signer_guard_unavailable`. RPC startup refuses an unguarded signer.
@@ -197,16 +206,24 @@ secret scan. Governance readiness and rollout approval are separate.
 
 #### Two-user units
 
-`deployment-validator-units-stage --signer-shape two-user` writes the two-user
-shape into the release packet (`deployment_signer_unit`, `deployment_rpc_unit`
-and `deployment_transport_unit` in `crates/node/src/batch_snapshot.rs`).
-Without the option the packet keeps the single-user units, byte for byte.
+`deployment-validator-units-stage` writes the two-user shape into the release
+packet by default (`deployment_signer_unit`, `deployment_rpc_unit` and
+`deployment_transport_unit` in `crates/node/src/batch_snapshot.rs`).
+`--signer-shape key-file` keeps the single-user units, byte for byte, for local
+test networks; `--key-file-validators ID,...` keeps them for the named
+validators only, so validators move one at a time. The two-user rpc and
+transport units carry neither `--unsafe-devnet-file-signer` nor
+`--unsafe-devnet-json-storage`: on the transactional store past its activation
+height the storage check passes without the second, and a validator that is
+not there refuses to start. The step-by-step move, with rollback, is
+[Run a validator with a separate signer](validator-signer-move.md).
 
 - `postfiat-<validator>-signer.service` runs `validator-signer-serve` as
   `postfiat-signer` (group `postfiat-signer-clients`) with the key file and the
   guard under `/var/lib/postfiat-signer/<validator>` (`0700`), the topology's
   chain id and genesis hash, and the socket
-  `/run/postfiat-signer/<validator>.sock` (directory `0750`). It allows the uid
+  `/run/postfiat-signer/<validator>/signer.sock` (its own runtime directory,
+  `0750`; `Type=notify`, ready once the socket accepts). It allows the uid
   in `POSTFIAT_SIGNER_ALLOW_PEER_UID`, read from the host file
   `/etc/postfiat/signer/<validator>.env`. It has no capabilities and no
   network, and it never initializes the guard. One signer process serves both
@@ -237,9 +254,9 @@ through by design. The key therefore moves out of the data directory, and
 readiness no longer reports `validator_key_copy_in_data_dir`
 (`crates/node/tests/validator_signer_two_user_units_process.rs` starts the
 three processes from the generated units on a local chain). That test checks
-startup and readiness only: it does not make the transport process sign
-anything through the socket, so the qualification run must show such a
-signature (a certified round with the signer).
+startup and readiness only. `crates/node/tests/validator_signer_six_chain.rs`
+starts six validators from the generated units, each with its own signer, and
+finalizes blocks; it also stops one signer and restarts it.
 
 Order on a validator (the deploy sheet uses the same steps, word for word). `shred -u` in the sheet's move is best effort on a journaled filesystem; the search step and the checker's `--search-root` find files, not freed blocks.
 
@@ -247,8 +264,8 @@ Order on a validator (the deploy sheet uses the same steps, word for word). `shr
 2. Stop both old units, `postfiat-<validator>.service` and `postfiat-<validator>-rpc.service`: both sign with the key.
 3. Search for other copies of the key that `postfiat` can read, outside the signer's directory; the move is complete only when the search finds nothing.
 4. Move the key to `/var/lib/postfiat-signer/<validator>/validator_keys.json` (`0600`, owned by `postfiat-signer`); no copy stays in the data directory.
-5. Choose the floor `N` by the rule above, with both old units stopped.
-6. Initialize the guard once as `postfiat-signer` with `--initialize-state --min-height N` and a throwaway `--socket` under the signer's directory; stop it after its ready line.
+5. With both old units stopped, export the node's records (`consensus-signer-export`, a copy of the FastPay lock table, `fastswap-signer-export`).
+6. Initialize the guard once as `postfiat-signer` with `--initialize-state` and the three imports and a throwaway `--socket` under the signer's directory; compare the printed counts with the exports; stop it after its ready line.
 7. Start the signer unit, then the transport and rpc units.
 8. Run the deployment check.
 9. Read `private_readiness` and record `custody_reasons`.

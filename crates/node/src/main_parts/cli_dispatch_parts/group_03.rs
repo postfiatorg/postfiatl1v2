@@ -639,6 +639,9 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                         .map(str::parse::<u64>)
                         .transpose()
                         .map_err(|_| "--min-height must be a u64".to_string())?,
+                    import_owned_locks: flag_value(flags, "--import-owned-locks").map(PathBuf::from),
+                    import_fastswap_state: flag_value(flags, "--import-fastswap-state").map(PathBuf::from),
+                    import_consensus_marks: flag_value(flags, "--import-consensus-marks").map(PathBuf::from),
                     key_file,
                     proposal_key_file: flag_value(flags, "--proposal-key-file").map(PathBuf::from),
                     socket: socket.clone(),
@@ -654,9 +657,35 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                         "describe": description,
                     });
                     println!("{ready}");
+                    if let Err(error) = postfiat_node::notify_systemd_ready() {
+                        eprintln!("validator-signer-serve: systemd notify failed: {error}");
+                    }
                 },
             )
             .map_err(|error| format!("validator-signer-serve failed: {error}"))
+        }
+        "validator-signer-lower-marks" => {
+            // Offline, with the signer stopped (it holds the guard lock), as
+            // the signer user: the node user cannot open the guard directory.
+            let state_dir = flag_value(flags, "--state-dir").ok_or("missing --state-dir")?;
+            let to_height = flag_value(flags, "--to-height")
+                .ok_or("missing --to-height")?
+                .parse::<u64>()
+                .map_err(|_| "--to-height must be a u64".to_string())?;
+            let reason = flag_value(flags, "--reason").ok_or("missing --reason")?;
+            let lowered =
+                postfiat_node::lower_validator_signer_marks(Path::new(state_dir), to_height, reason)
+                    .map_err(|error| format!("validator-signer-lower-marks failed: {error}"))?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "schema": "postfiat-validator-signer-lowered-v1",
+                    "to_height": to_height,
+                    "lowered": lowered,
+                    "journal": Path::new(state_dir).join("lowered.journal").display().to_string(),
+                })
+            );
+            Ok(())
         }
         "validator-keys" => {
             let data_dir = flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR);
@@ -2817,15 +2846,14 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
             let control_file =
                 flag_value(flags, "--control-file").ok_or("missing --control-file")?;
             let validator = flag_value(flags, "--validator").ok_or("missing --validator")?;
-            let validator_key_file =
-                flag_value(flags, "--validator-key-file").ok_or("missing --validator-key-file")?;
             let vote_file = flag_value(flags, "--vote-file").ok_or("missing --vote-file")?;
             let vote = postfiat_node::fastswap_control_vote_sign(
                 postfiat_node::FastSwapControlVoteSignOptions {
                     data_dir: PathBuf::from(data_dir),
                     control_file: PathBuf::from(control_file),
                     validator: validator.to_string(),
-                    validator_key_file: PathBuf::from(validator_key_file),
+                    validator_key_file: flag_value(flags, "--validator-key-file").map(PathBuf::from),
+                    signer_socket: flag_value(flags, "--signer-socket").map(PathBuf::from),
                     vote_file: PathBuf::from(vote_file),
                 },
             )

@@ -26,6 +26,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+pub use crate::validator_signer_guard::{
+    lower_validator_signer_marks, ConsensusSignerExportV1, ConsensusSignerMarkV1,
+    FastSwapSignerExportSwapV1, FastSwapSignerExportV1, FastSwapSigningPayloadV1, LoweredMarkV1,
+    CONSENSUS_SIGNER_EXPORT_SCHEMA_V1, FASTSWAP_SIGNER_EXPORT_SCHEMA_V1,
+};
+
 pub const VALIDATOR_SIGNER_REQUEST_SCHEMA: &str = "postfiat.validator_signer.request.v1";
 pub const VALIDATOR_SIGNER_RESPONSE_SCHEMA: &str = "postfiat.validator_signer.response.v1";
 /// The largest messages signed are proposals. Measured on the 1,168 blocks of
@@ -106,10 +112,17 @@ pub enum ValidatorSignerKey {
 
 /// The message kinds rpc-serve signs as its validator, by ML-DSA context.
 /// With the vote key: block certificate votes, block timeout votes,
-/// consensus-v2 prepare, precommit and timeout votes, and the transport
-/// envelope that carries them to peers. With the proposal key: block proposal
-/// signatures and consensus-v2 proposals. Every other context is refused.
+/// consensus-v2 prepare, precommit and timeout votes, the transport
+/// envelope that carries them to peers, and FastPay and owned-lane votes,
+/// apply acknowledgements and fence statuses (the FastPay committee key is
+/// the validator key). With the proposal key: block proposal signatures and
+/// consensus-v2 proposals. Every other context is refused.
 pub fn validator_signer_key_for_context(context: &[u8]) -> Option<ValidatorSignerKey> {
+    if crate::validator_signer_guard::is_fastpay_context(context)
+        || crate::validator_signer_guard::is_fastswap_context(context)
+    {
+        return Some(ValidatorSignerKey::Vote);
+    }
     if [
         BLOCK_CERTIFICATE_SIGNATURE_CONTEXT,
         BLOCK_TIMEOUT_SIGNATURE_CONTEXT,
@@ -227,6 +240,11 @@ pub struct ValidatorSignerRequest {
     pub context: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_hex: Option<String>,
+    /// FastPay and owned-lane contexts only: the typed message as JSON. The
+    /// signer re-encodes it, requires the signed bytes, and checks its own
+    /// FastPay record against it before signing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_json: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -238,6 +256,15 @@ pub struct ValidatorSignerDescription {
     pub proposal_keys: Vec<ValidatorPublicKey>,
     #[serde(default)]
     pub durable_double_sign_protection: bool,
+    /// Entries in the signer's FastPay record (input versions and locks it
+    /// has signed for).
+    #[serde(default)]
+    pub fastpay_entries: usize,
+    /// The highest consensus height the signer has signed at. Far above the
+    /// chain's tip, a caller has pushed the floor out of reach (see the
+    /// separate-signer guide).
+    #[serde(default)]
+    pub highest_signed_height: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -394,9 +421,21 @@ pub struct ValidatorSignerServeOptions {
     /// they must equal the domain stored in the guard state.
     pub chain_id: Option<String>,
     pub genesis_hash: Option<String>,
-    /// `--min-height`, first use only: for a key that already signed, every
-    /// consensus round below this height is refused as stale.
+    /// `--min-height`: every consensus round below this height is refused.
+    /// Set at initialization; on a restart it may only raise the floor.
     pub min_height: Option<u64>,
+    /// `--import-owned-locks DIR`: a copy of the node's FastPay and
+    /// owned-lane lock table (`owned_locks.json`, `owned_locks.wal`), written
+    /// into the signer's record so the votes the key made before the move
+    /// count. Add-only: also on an existing record.
+    pub import_owned_locks: Option<PathBuf>,
+    /// `--import-fastswap-state FILE`: the node's FastSwap state as
+    /// `postfiat-node fastswap-signer-export` wrote it. Add-only.
+    pub import_fastswap_state: Option<PathBuf>,
+    /// `--import-consensus-marks FILE`: the consensus rounds the node
+    /// recorded signing, as `postfiat-node consensus-signer-export` wrote
+    /// them. Raise-only.
+    pub import_consensus_marks: Option<PathBuf>,
     pub key_file: PathBuf,
     /// Defaults to `key_file`.
     pub proposal_key_file: Option<PathBuf>,
@@ -414,7 +453,8 @@ pub struct ValidatorSignerServeOptions {
 struct HeldKeys {
     vote: KeyFileSigner,
     proposal: KeyFileSigner,
-    guard: Mutex<crate::validator_signer_guard::SignerGuard>,
+    /// Has its own locks: one for consensus marks, one for the lane record.
+    guard: crate::validator_signer_guard::SignerGuard,
 }
 
 impl HeldKeys {
@@ -439,11 +479,9 @@ impl HeldKeys {
             pid: std::process::id(),
             vote_keys: public(&self.vote),
             proposal_keys: public(&self.proposal),
-            durable_double_sign_protection: self
-                .guard
-                .lock()
-                .map(|guard| guard.available())
-                .unwrap_or(false),
+            durable_double_sign_protection: self.guard.available(),
+            fastpay_entries: self.guard.fastpay_entries(),
+            highest_signed_height: self.guard.highest_signed_height(),
         }
     }
 
@@ -507,16 +545,29 @@ impl HeldKeys {
                 let signed = signer
                     .validator_key(context.as_bytes(), Some(validator_id))
                     .and_then(|public| {
-                        self.guard
-                            .lock()
-                            .map_err(|_| {
-                                signer_error(
-                                    io::ErrorKind::Other,
-                                    "validator_signer_state_unavailable",
-                                    "guard lock poisoned",
-                                )
-                            })?
-                            .reserve(&public, context.as_bytes(), &message)?;
+                        // Transport and binding signatures take no guard
+                        // lock; consensus and lane requests take only their
+                        // own record's lock.
+                        let guard = &self.guard;
+                        if crate::validator_signer_guard::is_fastpay_context(context.as_bytes()) {
+                            guard.reserve_fastpay(
+                                &public,
+                                context.as_bytes(),
+                                &message,
+                                request.payload_json.as_deref(),
+                            )?;
+                        } else if crate::validator_signer_guard::is_fastswap_context(
+                            context.as_bytes(),
+                        ) {
+                            guard.reserve_fastswap(
+                                &public,
+                                context.as_bytes(),
+                                &message,
+                                request.payload_json.as_deref(),
+                            )?;
+                        } else {
+                            guard.reserve(&public, context.as_bytes(), &message)?;
+                        }
                         signer
                             .sign(validator_id, context.as_bytes(), &message)
                             .map(|signature| (public, signature))
@@ -655,6 +706,77 @@ pub fn validator_signer_serve(
             ))
         }
     };
+    // Every import file is read and checked before the guard directory is
+    // created or opened: a wrong path or a damaged file creates nothing.
+    let vote_keys = vote
+        .keys
+        .validators
+        .iter()
+        .map(ValidatorPublicKey::from)
+        .collect::<Vec<_>>();
+    let proposal_keys = proposal
+        .keys
+        .validators
+        .iter()
+        .map(ValidatorPublicKey::from)
+        .collect::<Vec<_>>();
+    let owned_locks = options
+        .import_owned_locks
+        .as_deref()
+        .map(|path| {
+            let metadata = std::fs::metadata(path).map_err(|error| {
+                signer_error(
+                    error.kind(),
+                    "validator_signer_state_invalid",
+                    format!(
+                        "--import-owned-locks directory `{}` is unreadable: {error}",
+                        path.display()
+                    ),
+                )
+            })?;
+            if !metadata.is_dir() {
+                return Err(signer_error(
+                    io::ErrorKind::InvalidInput,
+                    "validator_signer_state_invalid",
+                    format!(
+                        "--import-owned-locks path `{}` is not a directory",
+                        path.display()
+                    ),
+                ));
+            }
+            crate::consensus_artifacts::load_owned_input_locks_for_snapshot(path)
+        })
+        .transpose()?;
+    let fastswap_export = options
+        .import_fastswap_state
+        .as_deref()
+        .map(
+            |file| -> io::Result<crate::validator_signer_guard::FastSwapSignerExportV1> {
+                let export = serde_json::from_slice(&std::fs::read(file)?).map_err(invalid_data)?;
+                crate::validator_signer_guard::fastswap_export_keys(&vote_keys, &export)?;
+                Ok(export)
+            },
+        )
+        .transpose()?;
+    let consensus_export = options
+        .import_consensus_marks
+        .as_deref()
+        .map(|file| -> io::Result<crate::validator_signer_guard::ConsensusSignerExportV1> {
+            let export: crate::validator_signer_guard::ConsensusSignerExportV1 =
+                serde_json::from_slice(&std::fs::read(file)?).map_err(invalid_data)?;
+            if !vote_keys.iter().any(|key| key.node_id == export.validator_id) {
+                return Err(signer_error(
+                    io::ErrorKind::InvalidInput,
+                    "validator_signer_import_empty",
+                    format!(
+                        "the consensus export is for `{}`, a validator whose key this signer does not hold",
+                        export.validator_id
+                    ),
+                ));
+            }
+            Ok(export)
+        })
+        .transpose()?;
     let guard = crate::validator_signer_guard::SignerGuard::open(
         &options.state_dir,
         options.initialize_state,
@@ -662,10 +784,38 @@ pub fn validator_signer_serve(
         domain,
         options.min_height,
     )?;
+    if let Some(export) = &consensus_export {
+        let count = guard.import_consensus_marks(&vote_keys, &proposal_keys, export)?;
+        eprintln!(
+            "validator-signer-serve: consensus marks: read {} families, raised {} (committed height {})",
+            count.read, count.added, export.committed_height
+        );
+    }
+    if let Some(locks) = &owned_locks {
+        let count = guard.import_owned_locks(&vote_keys, locks)?;
+        eprintln!(
+            "validator-signer-serve: owned locks: {} in the copy, {} entries read, {} added",
+            locks.len(),
+            count.read,
+            count.added
+        );
+    }
+    if let Some(export) = &fastswap_export {
+        let count = guard.import_fastswap_state(&vote_keys, export)?;
+        eprintln!(
+            "validator-signer-serve: FastSwap: {} swaps, {} exits, {} reservations, {} controls in the export; {} entries read, {} added",
+            export.swaps.len(),
+            export.exits.len(),
+            export.reservations.len(),
+            export.controls.len(),
+            count.read,
+            count.added
+        );
+    }
     let keys = Arc::new(HeldKeys {
         vote,
         proposal,
-        guard: Mutex::new(guard),
+        guard,
     });
     let group = options
         .socket_group
@@ -707,6 +857,29 @@ pub fn validator_signer_serve(
     for handle in handles {
         let _ = handle.join();
     }
+    Ok(())
+}
+
+/// Tells systemd (`Type=notify`) the signer is ready: sends `READY=1` to
+/// `$NOTIFY_SOCKET` when it is set. Without it, nothing happens.
+pub fn notify_systemd_ready() -> io::Result<()> {
+    let Some(target) = std::env::var_os("NOTIFY_SOCKET") else {
+        return Ok(());
+    };
+    let socket = std::os::unix::net::UnixDatagram::unbound()?;
+    let target = target.to_string_lossy().into_owned();
+    if let Some(name) = target.strip_prefix('@') {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::linux::net::SocketAddrExt;
+            let address = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes())?;
+            socket.send_to_addr(b"READY=1", &address)?;
+            return Ok(());
+        }
+        #[cfg(not(target_os = "linux"))]
+        return Err(io::Error::other(format!("abstract NOTIFY_SOCKET {name}")));
+    }
+    socket.send_to(b"READY=1", target)?;
     Ok(())
 }
 
@@ -914,6 +1087,7 @@ pub fn tasknode_binding_proof_via_socket(
         validator_id: Some(validator_id.to_string()),
         context: Some(String::from_utf8_lossy(TASKNODE_VALIDATOR_BINDING_CONTEXT).into_owned()),
         message_hex: Some(bytes_to_hex(challenge.as_bytes())),
+        payload_json: None,
     };
     let (response, _) = exchange(socket, deadline, &request)?;
     match (response.public_key_hex, response.signature_hex) {
@@ -940,6 +1114,7 @@ pub fn tasknode_binding_proof_from_key_file(
 ) -> io::Result<TasknodeBindingProof> {
     let refuse =
         |detail: &str| signer_error(io::ErrorKind::InvalidInput, "tasknode_bind_refused", detail);
+    refuse_key_file_in_socket_mode(key_file)?;
     validate_tasknode_challenge(challenge, now_unix).map_err(refuse)?;
     {
         use std::os::unix::fs::MetadataExt;
@@ -1000,6 +1175,7 @@ pub fn describe_validator_signer(
         validator_id: None,
         context: None,
         message_hex: None,
+        payload_json: None,
     };
     let (response, peer_uid) = exchange(socket, deadline, &request)?;
     let description = response.describe.ok_or_else(|| {
@@ -1052,6 +1228,20 @@ impl ValidatorSigner for SocketSigner {
     /// Signs over the socket and checks the answer: the public key the signer
     /// described and a signature that verifies under it.
     fn sign(&self, validator_id: &str, context: &[u8], message: &[u8]) -> io::Result<Vec<u8>> {
+        self.sign_with_payload(validator_id, context, message, None)
+    }
+}
+
+impl SocketSigner {
+    /// `sign` with the typed message a FastPay or owned-lane context needs
+    /// (`ValidatorSignerRequest::payload_json`).
+    pub fn sign_with_payload(
+        &self,
+        validator_id: &str,
+        context: &[u8],
+        message: &[u8],
+        payload_json: Option<&str>,
+    ) -> io::Result<Vec<u8>> {
         let expected = self.validator_key(context, Some(validator_id))?;
         let request = ValidatorSignerRequest {
             schema: VALIDATOR_SIGNER_REQUEST_SCHEMA.to_string(),
@@ -1059,6 +1249,7 @@ impl ValidatorSigner for SocketSigner {
             validator_id: Some(validator_id.to_string()),
             context: Some(String::from_utf8_lossy(context).into_owned()),
             message_hex: Some(bytes_to_hex(message)),
+            payload_json: payload_json.map(str::to_string),
         };
         let (response, _) = exchange(&self.socket, self.deadline, &request)?;
         if response.public_key_hex.as_deref() != Some(expected.public_key_hex.as_str()) {
@@ -1240,17 +1431,164 @@ fn description_holds_key(
     Ok(())
 }
 
+/// The consensus rounds the node in `data_dir` recorded signing as
+/// `validator_id`, for `validator-signer-serve --import-consensus-marks`:
+/// its committed height, the rounds of its block-proposal vote locks (votes,
+/// and a proposer's own proposals, legacy and consensus v2) and the highest
+/// prepare, precommit and timeout rounds of its consensus-v2 safety files.
+/// Read-only; run with the validator's units stopped.
+pub fn consensus_signer_export(
+    data_dir: &Path,
+    validator_id: &str,
+) -> io::Result<ConsensusSignerExportV1> {
+    let store = NodeStore::new(data_dir);
+    let genesis = store.read_genesis()?;
+    let genesis_hash = genesis_hash(&genesis);
+    let committed_height = status(NodeOptions {
+        data_dir: data_dir.to_path_buf(),
+    })?
+    .block_height;
+    let mut marks = Vec::new();
+    let mark = |family: &str, height: u64, view: u64| ConsensusSignerMarkV1 {
+        family: family.to_string(),
+        height,
+        view,
+    };
+    if let Some((height, view)) =
+        crate::vote_locks::recorded_vote_lock_rounds(data_dir, validator_id)?
+            .into_iter()
+            .max()
+    {
+        for family in ["block_vote", "block_proposal", "v2_proposal"] {
+            marks.push(mark(family, height, view));
+        }
+    }
+    let [prepare, precommit, timeout] =
+        recorded_consensus_v2_rounds(data_dir, &genesis.chain_id, &genesis_hash)?;
+    for (family, round) in [
+        ("v2_prepare", prepare),
+        ("v2_precommit", precommit),
+        ("v2_timeout", timeout),
+    ] {
+        if let Some(round) = round {
+            marks.push(mark(family, round.height, round.view));
+        }
+    }
+    if let Some(round) = prepare {
+        // A proposer prepares its own proposal: no other proposal at or
+        // below that round.
+        marks.push(mark("v2_proposal", round.height, round.view));
+    }
+    Ok(ConsensusSignerExportV1 {
+        schema: CONSENSUS_SIGNER_EXPORT_SCHEMA_V1.to_string(),
+        validator_id: validator_id.to_string(),
+        chain_id: genesis.chain_id,
+        genesis_hash,
+        committed_height,
+        marks,
+    })
+}
+
+/// The highest height the node's own records say this validator signed at
+/// (vote locks and consensus-v2 safety files), or `None`.
+pub fn node_recorded_signed_height(data_dir: &Path, validator_id: &str) -> io::Result<Option<u64>> {
+    let store = NodeStore::new(data_dir);
+    let genesis = store.read_genesis()?;
+    let genesis_hash = genesis_hash(&genesis);
+    let locks = crate::vote_locks::recorded_vote_lock_rounds(data_dir, validator_id)?
+        .into_iter()
+        .map(|(height, _)| height)
+        .max();
+    let rounds = recorded_consensus_v2_rounds(data_dir, &genesis.chain_id, &genesis_hash)?;
+    Ok(rounds
+        .into_iter()
+        .flatten()
+        .map(|round| round.height)
+        .chain(locks)
+        .max())
+}
+
+/// How far the signer's highest signed height may trail the node's own
+/// records: the node records a round before it asks the signer, so a few
+/// rounds in flight (or refused) are normal. A signer further behind was
+/// restored from an older copy, or is not the one this key signed with.
+pub const VALIDATOR_SIGNER_BEHIND_SLACK: u64 = 64;
+
+/// Refuses a signer whose highest signed height is more than
+/// `VALIDATOR_SIGNER_BEHIND_SLACK` below what the node itself recorded.
+pub fn refuse_validator_signer_behind(
+    description: &ValidatorSignerDescription,
+    node_highest: Option<u64>,
+) -> io::Result<()> {
+    let Some(node_highest) = node_highest else {
+        return Ok(());
+    };
+    let signer = description.highest_signed_height.unwrap_or(0);
+    if signer.saturating_add(VALIDATOR_SIGNER_BEHIND_SLACK) < node_highest {
+        return Err(signer_error(
+            io::ErrorKind::InvalidData,
+            "validator_signer_state_behind",
+            format!(
+                "the signer's highest signed height is {signer}, the node recorded signing at {node_highest}: \
+                 the signer state is older than the key's history (restored from a copy, or another signer). \
+                 Never run two signers for one key; import the node's consensus marks \
+                 (`consensus-signer-export`, then `--import-consensus-marks`) only if this is the key's one signer"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// How long `register_validator_signer_socket` keeps trying to reach a
+/// signer that is not answering yet (starting, or restarting):
+/// `POSTFIAT_VALIDATOR_SIGNER_PATIENCE_MS`, 60 s by default.
+pub fn validator_signer_register_patience() -> Duration {
+    std::env::var("POSTFIAT_VALIDATOR_SIGNER_PATIENCE_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .map_or(Duration::from_secs(60), Duration::from_millis)
+}
+
 /// Connects `rpc-serve` over `data_dir` to the signer at `socket`: the signer
 /// must answer `describe` and hold, for both roles, the key the validator
-/// registry records for `node_id`. Nothing is registered on a refusal.
+/// registry records for `node_id`, and must not be behind the node's own
+/// records. A signer that does not answer yet is retried with backoff for
+/// `patience`; a key or state refusal is final.
+/// Nothing is registered on a refusal.
 pub fn register_validator_signer_socket(
     socket: &Path,
     data_dir: &Path,
     node_id: &str,
     deadline: Duration,
+    patience: Duration,
 ) -> io::Result<SocketSignerRegistration> {
-    let signer = SocketSigner::connect(socket, deadline)?;
+    let started = Instant::now();
+    let mut backoff = Duration::from_millis(100);
+    let signer = loop {
+        match SocketSigner::connect(socket, deadline) {
+            Ok(signer) => break signer,
+            Err(error)
+                if started.elapsed() < patience
+                    && error
+                        .to_string()
+                        .starts_with("validator_signer_unreachable") =>
+            {
+                eprintln!(
+                    "validator signer at {} not answering yet ({error}); retrying in {} ms",
+                    socket.display(),
+                    backoff.as_millis()
+                );
+                std::thread::sleep(backoff);
+                backoff = (backoff * 2).min(Duration::from_secs(2));
+            }
+            Err(error) => return Err(error),
+        }
+    };
     validator_signer_holds_registered_key(signer.description(), data_dir, node_id)?;
+    refuse_validator_signer_behind(
+        signer.description(),
+        node_recorded_signed_height(data_dir, node_id)?,
+    )?;
     let signer = Arc::new(signer);
     let (socket, data_dir) = (canonical(socket), canonical(data_dir));
     registry_lock(socket_signers()).insert(socket.clone(), signer.clone());
@@ -1308,6 +1646,9 @@ mod validator_signer_tests {
             chain_id: Some("signer-test".to_string()),
             genesis_hash: Some("a".repeat(96)),
             min_height: None,
+            import_owned_locks: None,
+            import_fastswap_state: None,
+            import_consensus_marks: None,
             key_file: key,
             proposal_key_file: None,
             socket: socket.clone(),
@@ -1482,6 +1823,8 @@ mod validator_signer_tests {
             uid: current_euid(),
             pid: std::process::id(),
             durable_double_sign_protection: true,
+            fastpay_entries: 0,
+            highest_signed_height: None,
             vote_keys: vec![ValidatorPublicKey::from(key)],
             proposal_keys: vec![ValidatorPublicKey::from(key)],
         };
@@ -1524,6 +1867,9 @@ mod validator_signer_tests {
             chain_id: Some("signer-test".to_string()),
             genesis_hash: Some("a".repeat(96)),
             min_height: None,
+            import_owned_locks: None,
+            import_fastswap_state: None,
+            import_consensus_marks: None,
             key_file: key.clone(),
             proposal_key_file: None,
             socket: socket.clone(),
@@ -1645,6 +1991,7 @@ mod validator_signer_tests {
                 validator_id: Some("validator-0".to_string()),
                 context: Some("postfiat-l1-v2/tx/v1".to_string()),
                 message_hex: Some(bytes_to_hex(message)),
+                payload_json: None,
             })
             .expect("json")
             .as_slice(),
@@ -1657,56 +2004,162 @@ mod validator_signer_tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// The FastPay committee key is read in the serving process; the signer
-    /// process signs only consensus and transport contexts. So in socket
-    /// mode the fence status read refuses by name before it reads a key file,
-    /// and the signer refuses the fence status context if asked directly.
-    #[test]
-    fn validator_signer_socket_mode_refuses_fastpay_fence_status_by_name() {
-        let root = temp_root("fence-status");
-        let (socket, _) = serve(&root, vec![current_euid()], 5_000);
-        let data_dir = root.join("node");
-        std::fs::create_dir_all(&data_dir).expect("data dir");
-        let signer =
-            Arc::new(SocketSigner::connect(&socket, Duration::from_secs(5)).expect("connect"));
-        registry_lock(data_dir_signers()).insert(canonical(&data_dir), signer);
-        let refused = crate::owned_fence_status_v3(
-            NodeOptions {
-                data_dir: data_dir.clone(),
+    fn fastpay_order(input: &str, to: &str) -> postfiat_types::OwnedTransferOrderV3 {
+        let mut order = postfiat_types::OwnedTransferOrderV3 {
+            domain: postfiat_types::OwnedCertificateDomain {
+                schema: postfiat_types::OWNED_CERTIFICATE_DOMAIN_SCHEMA_V3.to_string(),
+                chain_id: "signer-test".to_string(),
+                genesis_hash: "a".repeat(96),
+                protocol_version: 1,
+                registry_id: "b".repeat(96),
             },
-            "validator-0",
-            &"22".repeat(48),
-        )
-        .expect_err("socket mode refuses");
-        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
-        assert_eq!(
-            crate::fastpay_fence_status_error_code(&refused.to_string()),
-            Some(crate::FASTPAY_FENCE_STATUS_SIGNER_UNAVAILABLE),
-            "{refused}"
+            recovery: postfiat_types::FastPayOrderRecoveryV1 {
+                schema: postfiat_types::FASTPAY_ORDER_RECOVERY_SCHEMA_V1.to_string(),
+                committee_epoch: 1,
+                lock_id: String::new(),
+                valid_from_height: 2,
+                expires_at_height: 6,
+                recovery_closes_at_height: 10,
+            },
+            inputs: vec![postfiat_types::OwnedObjectRef {
+                id: input.to_string(),
+                version: 1,
+            }],
+            outputs: vec![postfiat_types::OwnedOutputSpec {
+                owner_pubkey_hex: to.to_string(),
+                value: 99,
+                asset: "PFT".to_string(),
+            }],
+            fee: 1,
+            nonce: 1,
+            memos: Vec::new(),
+        };
+        order.recovery.lock_id = postfiat_types::fastpay_transfer_lock_id_v1(&order);
+        order
+    }
+
+    /// FastPay and owned-lane contexts sign with the vote key, only with the
+    /// typed payload, and the signer process keeps one order per input
+    /// version itself.
+    #[test]
+    fn fastpay_votes_sign_through_the_socket_and_a_conflicting_order_is_refused() {
+        let root = temp_root("fastpay");
+        let (socket, record) = serve(&root, vec![current_euid()], 5_000);
+        for context in [
+            postfiat_execution::OWNED_TRANSFER_CONTEXT_V3,
+            postfiat_execution::OWNED_UNWRAP_CONTEXT_V3,
+            postfiat_execution::FASTPAY_APPLY_ACK_CONTEXT_V1,
+            postfiat_types::FASTPAY_FENCE_STATUS_CONTEXT_V2,
+            postfiat_execution::OWNED_TRANSFER_CONTEXT,
+            postfiat_execution::OWNED_UNWRAP_CONTEXT,
+        ] {
+            assert_eq!(
+                validator_signer_key_for_context(context),
+                Some(ValidatorSignerKey::Vote)
+            );
+        }
+        let signer = SocketSigner::connect(&socket, Duration::from_secs(5)).expect("connect");
+        let context = postfiat_execution::OWNED_TRANSFER_CONTEXT_V3;
+        let first = fastpay_order("obj-1", "alice");
+        let bytes = postfiat_execution::owned_transfer_v3_signing_bytes(&first);
+        let error = signer.sign("validator-0", context, &bytes).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("validator_signer_payload_missing"),
+            "{error}"
         );
-        registry_lock(data_dir_signers()).remove(&canonical(&data_dir));
-        assert_eq!(
-            validator_signer_key_for_context(postfiat_types::FASTPAY_FENCE_STATUS_CONTEXT_V2),
-            None
+        let payload = serde_json::to_string(&first).expect("json");
+        let signature = signer
+            .sign_with_payload("validator-0", context, &bytes, Some(&payload))
+            .expect("vote");
+        let public = hex_to_bytes(&record.public_key_hex).expect("public key");
+        assert!(ml_dsa_65_verify_with_context(
+            &public, &bytes, &signature, context
+        ));
+        signer
+            .sign_with_payload("validator-0", context, &bytes, Some(&payload))
+            .expect("the identical vote again");
+        let conflict = fastpay_order("obj-1", "mallory");
+        let error = signer
+            .sign_with_payload(
+                "validator-0",
+                context,
+                &postfiat_execution::owned_transfer_v3_signing_bytes(&conflict),
+                Some(&serde_json::to_string(&conflict).expect("json")),
+            )
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("validator_signer_double_sign"),
+            "{error}"
         );
-        let direct = raw_request(
-            &socket,
-            serde_json::to_vec(&ValidatorSignerRequest {
-                schema: VALIDATOR_SIGNER_REQUEST_SCHEMA.to_string(),
-                method: "sign".to_string(),
-                validator_id: Some("validator-0".to_string()),
-                context: Some(
-                    String::from_utf8(postfiat_types::FASTPAY_FENCE_STATUS_CONTEXT_V2.to_vec())
-                        .expect("ascii"),
-                ),
-                message_hex: Some(bytes_to_hex(b"fence status")),
-            })
-            .expect("json")
-            .as_slice(),
-        );
-        assert_eq!(
-            direct.error.expect("refusal").code,
-            "validator_signer_context_refused"
+        let (description, _) =
+            describe_validator_signer(&socket, Duration::from_secs(5)).expect("describe");
+        assert_eq!(description.fastpay_entries, 2);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Signature latency over the socket for FastPay votes: each new order
+    /// appends and syncs one record before signing; a repeat does not write.
+    /// Run with `--ignored --nocapture`; it prints the numbers.
+    #[test]
+    #[ignore = "latency measurement; run with --ignored --nocapture"]
+    fn fastpay_signature_latency_over_the_socket() {
+        let root = temp_root("fastpay-latency");
+        let (socket, _) = serve(&root, vec![current_euid()], 5_000);
+        let (key_path, _) = key_file(&root, "file.json", "validator-0");
+        let file_signer = KeyFileSigner::open(&key_path).expect("key file signer");
+        let signer = SocketSigner::connect(&socket, Duration::from_secs(5)).expect("connect");
+        let context = postfiat_execution::OWNED_TRANSFER_CONTEXT_V3;
+        let rounds = 300;
+        let orders = (0..rounds)
+            .map(|index| fastpay_order(&format!("obj-{index}"), "alice"))
+            .collect::<Vec<_>>();
+        let summary = |label: &str, mut micros: Vec<u128>| {
+            micros.sort_unstable();
+            let mean = micros.iter().sum::<u128>() / micros.len() as u128;
+            eprintln!(
+                "fastpay_signature_latency {label}: n={} p50_us={} p95_us={} p99_us={} mean_us={mean}",
+                micros.len(),
+                micros[micros.len() / 2],
+                micros[micros.len() * 95 / 100],
+                micros[micros.len() * 99 / 100],
+            );
+        };
+        let mut file_times = Vec::new();
+        let mut new_times = Vec::new();
+        let mut repeat_times = Vec::new();
+        for order in &orders {
+            let bytes = postfiat_execution::owned_transfer_v3_signing_bytes(order);
+            let payload = serde_json::to_string(order).expect("json");
+            let started = Instant::now();
+            file_signer
+                .sign("validator-0", context, &bytes)
+                .expect("file sign");
+            file_times.push(started.elapsed().as_micros());
+            let started = Instant::now();
+            signer
+                .sign_with_payload("validator-0", context, &bytes, Some(&payload))
+                .expect("socket sign, new order");
+            new_times.push(started.elapsed().as_micros());
+            let started = Instant::now();
+            signer
+                .sign_with_payload("validator-0", context, &bytes, Some(&payload))
+                .expect("socket sign, repeat");
+            repeat_times.push(started.elapsed().as_micros());
+        }
+        summary("key_file_in_process", file_times);
+        summary("socket_new_order_with_sync", new_times);
+        summary("socket_repeat_no_write", repeat_times);
+        let record_bytes = std::fs::metadata(root.join("guard").join("lanes.wal"))
+            .expect("lane record")
+            .len();
+        let (description, _) =
+            describe_validator_signer(&socket, Duration::from_secs(5)).expect("describe");
+        eprintln!(
+            "fastpay_record_growth orders={rounds} entries={} bytes={record_bytes} bytes_per_order={}",
+            description.fastpay_entries,
+            record_bytes / rounds as u64
         );
         let _ = std::fs::remove_dir_all(root);
     }
@@ -1747,6 +2200,7 @@ mod validator_signer_tests {
                                     .into_owned(),
                             ),
                             message_hex: Some(bytes_to_hex(&message)),
+                            payload_json: None,
                         })
                         .expect("json");
                         barrier.wait();
@@ -1791,6 +2245,7 @@ mod validator_signer_tests {
                 validator_id: Some("validator-0".to_string()),
                 context: Some(String::from_utf8_lossy(context).into_owned()),
                 message_hex: Some(bytes_to_hex(&serde_json::to_vec(&message).expect("json"))),
+                payload_json: None,
             })
             .expect("json");
             raw_request(&socket, &request)
@@ -1875,6 +2330,7 @@ mod validator_signer_tests {
                 validator_id: Some("validator-0".to_string()),
                 context: Some(String::from_utf8_lossy(CONSENSUS_V2_VOTE_CONTEXT).into_owned()),
                 message_hex: Some("00".to_string()),
+                payload_json: None,
             })
             .expect("json")
             .as_slice(),
@@ -1950,6 +2406,57 @@ mod validator_signer_tests {
                 .to_string()
                 .starts_with("validator_signer_unreachable"),
             "{error}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn import_owned_locks_rejects_missing_or_non_directory_path() {
+        let root = temp_root("import-owned-locks-missing");
+        let (key, _) = key_file(&root, "vote.json", "validator-0");
+        let state_dir = root.join("guard");
+        let missing_dir = root.join("does-not-exist");
+        let make_options = |import_path: PathBuf| ValidatorSignerServeOptions {
+            state_dir: state_dir.clone(),
+            initialize_state: true,
+            chain_id: Some("signer-test".to_string()),
+            genesis_hash: Some("a".repeat(96)),
+            min_height: None,
+            import_owned_locks: Some(import_path),
+            import_fastswap_state: None,
+            import_consensus_marks: None,
+            key_file: key.clone(),
+            proposal_key_file: None,
+            socket: root.join("signer.sock"),
+            allowed_peer_uids: vec![current_euid()],
+            socket_group: None,
+            deadline_ms: 5_000,
+            max_connections: Some(1),
+        };
+        let error = validator_signer_serve(make_options(missing_dir), |_| {})
+            .expect_err("nonexistent --import-owned-locks directory must fail");
+        assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
+        assert!(
+            error.to_string().contains("validator_signer_state_invalid"),
+            "{error}"
+        );
+        assert!(
+            !state_dir.exists(),
+            "failed import must not create guard state"
+        );
+
+        let regular_file = root.join("owned_locks.json");
+        std::fs::write(&regular_file, b"{}").expect("write regular file");
+        let error = validator_signer_serve(make_options(regular_file), |_| {})
+            .expect_err("regular file --import-owned-locks path must fail");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+        assert!(
+            error.to_string().contains("validator_signer_state_invalid"),
+            "{error}"
+        );
+        assert!(
+            !state_dir.exists(),
+            "failed import must not create guard state"
         );
         let _ = std::fs::remove_dir_all(root);
     }

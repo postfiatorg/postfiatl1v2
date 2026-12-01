@@ -479,7 +479,9 @@ fn verify_open(
     validator_id: &str,
     next: &FastSwapCommitteeV1,
 ) -> Result<String, String> {
-    let service = FastSwapValidatorServiceV1::open(data_dir, validator_id)
+    // The check reads the state only, so it opens without a key: on a
+    // validator that signs through the separate signer there is none here.
+    let service = FastSwapValidatorServiceV1::open_without_key(data_dir, validator_id)
         .map_err(|error| format!("post-migration service open failed: {error}"))?;
     let capabilities = service.capabilities();
     if capabilities.committee != next.domain || !capabilities.enabled {
