@@ -99,16 +99,22 @@ fn spawn_replica(data_dir: &Path, extra: &[&str]) -> Result<Replica, String> {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn replica");
+    // Read stderr while the replica runs: a refusal prints its error and the
+    // usage text, more than a pipe holds, and a replica blocked writing to a
+    // full pipe would neither exit nor become ready.
+    let mut pipe = child.stderr.take().expect("replica stderr");
+    let stderr = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut pipe, &mut bytes);
+        String::from_utf8_lossy(&bytes).into_owned()
+    });
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
         if ready.metadata().is_ok_and(|metadata| metadata.len() > 0) {
             return Ok(Replica { child, port });
         }
         if let Some(status) = child.try_wait().expect("poll replica") {
-            let mut stderr = String::new();
-            if let Some(mut pipe) = child.stderr.take() {
-                let _ = std::io::Read::read_to_string(&mut pipe, &mut stderr);
-            }
+            let stderr = stderr.join().expect("replica stderr reader");
             return Err(format!("replica exited with {status}: {stderr}"));
         }
         thread::sleep(Duration::from_millis(20));
