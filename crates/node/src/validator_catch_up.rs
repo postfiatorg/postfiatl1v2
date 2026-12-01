@@ -1230,6 +1230,9 @@ fn validator_pull_catch_up_pass(
         .read_chain_tip()
         .map(|tip| tip.height)
         .unwrap_or(0);
+    if pass.applied_blocks > 0 {
+        crate::validator_loop::note_tip_height_observed(data_dir, local_height);
+    }
     // f and the peers that count come from the trusted active validator set
     // that certifies this node's next block, never from the address book: a
     // partial topology must not lower f, and a peer that is not an active

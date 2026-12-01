@@ -23,6 +23,7 @@ mod tests {
     mod consensus_history;
     mod atomic_swap_consensus;
     mod fastpay_payment_safety;
+    mod owned_lock_wal_format;
     mod fastpay_recovery_committee_read_tests;
     mod owned_objects_cursor_tests;
     mod owned_objects_inventory_revision_tests;
@@ -46,6 +47,7 @@ mod tests {
     mod transfer_fee_quote_pending_recipient;
     mod signer_two_user_units;
     mod genesis_external_lane_tests;
+    mod genesis_native_supply_100b_tests;
     mod init_faucet_key_target_tests;
     mod external_lane_amendment_tests;
     mod validator_registry_continuation_tests;

@@ -357,11 +357,11 @@ use mempool_proposals::{
 };
 pub use mempool_proposals::{
     admit_fastlane_primary_to_mempool, check_operator_batch_submission, create_mempool_batch,
-    create_signed_asset_transaction_batch, create_transfer_batch,
-    fastlane_primary_receipt_is_success, mempool_state, propose_batch,
+    create_mempool_batch_with_max_bytes, create_signed_asset_transaction_batch,
+    create_transfer_batch, fastlane_primary_receipt_is_success, mempool_state, propose_batch,
     propose_batch_with_required_parent_with_timings, propose_batch_with_timings,
-    recipient_address_error_code, reconcile_terminal_mempool_entries,
-    submit_signed_asset_transaction_json_to_mempool,
+    prune_unexecutable_mempool_entries, recipient_address_error_code,
+    reconcile_terminal_mempool_entries, submit_signed_asset_transaction_json_to_mempool,
     submit_signed_escrow_transaction_json_to_mempool,
     submit_signed_nft_transaction_json_to_mempool, submit_signed_offer_transaction_json_to_mempool,
     submit_signed_payment_v2_json_to_mempool, submit_signed_transfer_json_to_mempool,
@@ -617,6 +617,7 @@ mod fastpay_committee_prepare;
 mod fastpay_recovery_node;
 pub mod fastpay_rpc_v2;
 mod fastswap_control_signing;
+pub use consensus_artifacts::tx_finality_proof_id_for_domain;
 pub use consensus_artifacts::*;
 #[allow(unused_imports)]
 use consensus_artifacts::{

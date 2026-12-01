@@ -1,7 +1,7 @@
 # RPC Method Inventory
 
 Status: code-derived inventory
-Date: 2026-11-27
+Date: 2026-11-30
 Report: `docs/runbooks/rpc-method-inventory.json`
 
 This inventory is generated from Rust SDK method constants, node RPC dispatch,
@@ -14,13 +14,13 @@ method lacks an explicit posture.
 
 ## Summary
 
-- Total methods observed: 175
+- Total methods observed: 176
 - Read-only public methods: 92
 - Public cryptographically authorized protocol mutations: 12
 - Controlled write gated methods: 17
 - Privacy-alpha gated methods: 4
 - Private action admission methods: 2
-- Owned-lane methods (switchable): 8
+- Owned-lane methods (switchable): 9
 - Operator/local-only methods: 40
 - Unclassified methods: 0
 - Classification checks: PASS
@@ -171,6 +171,7 @@ method lacks an explicit posture.
 | owned-unwrap-sign | operator_or_local_only | no | no | yes | no | no |  |
 | owned_apply | owned_lane_gated | yes | no | no | no | yes |  |
 | owned_apply_v3 | owned_lane_gated | yes | no | no | no | yes |  |
+| owned_cancel_attest_v3 | owned_lane_gated | yes | no | no | no | yes |  |
 | owned_certificate | read_only_public | yes | no | no | yes | yes |  |
 | owned_fence_status | read_only_public | yes | no | yes | no | yes | this validator's ML-DSA-signed FastPay fence status for a lock, from certified blocks only; typed refusal in signer-socket mode |
 | owned_objects | read_only_public | yes | no | yes | yes | yes |  |

@@ -107,8 +107,8 @@ use postfiat_node::{
     history_prune, history_prune_plan, history_prune_recover, history_status,
     import_history_archive_window, import_signed_snapshot,
     import_signed_snapshot_from_finalized_checkpoint, import_snapshot,
-    import_snapshot_from_finalized_checkpoint, init_chain, init_chain_consensus_v2,
-    init_chain_from_genesis_file,
+    import_snapshot_from_finalized_checkpoint, init_chain, init_chain_from_genesis_file,
+    init_chain_with_native_supply,
     issuer_assets, issuer_nfts, live_consensus_v2_context, market_ops_operation_bundle,
     market_ops_status, mempool_state, metrics, navcoin_bridge_claims,
     navcoin_bridge_destination_consume, navcoin_bridge_export_debit, navcoin_bridge_import_return,
@@ -124,7 +124,8 @@ use postfiat_node::{
     orchard_wallet_scan, owned_apply, owned_apply_report, owned_apply_v3, owned_certificate_domain,
     owned_certificate_v3, owned_objects, owned_recovery_capabilities_v3, owned_recovery_status_v3,
     fastpay_wal_export_v1,
-    owned_safe_unlock, owned_sign, owned_sign_v3, owned_unwrap_apply, owned_unwrap_apply_report,
+    owned_cancel_attest_v3, owned_safe_unlock, owned_sign, owned_sign_v3, owned_unwrap_apply,
+    owned_unwrap_apply_report,
     owned_unwrap_apply_v3, owned_unwrap_sign, owned_unwrap_sign_v3, pftl_uniswap_receipt_witness,
     pfusdc_checkpoint_witness, pfusdc_egress_witness, propose_batch, external_lane_export_proof_input, write_external_lane_export_proof_input, ExternalLaneExportProofInputOptions,
     propose_batch_with_required_parent_with_timings, ratify_governance, ratify_solana_exit_decision,
@@ -165,7 +166,8 @@ use postfiat_node::{
     verify_validator_registry_lifecycle_replay_bundle, verify_validator_registry_update_file,
     wallet_keygen, wallet_restore, wallet_sign_asset_transaction, wallet_sign_escrow_transaction,
     wallet_sign_offer_transaction, wallet_sign_transfer, wallet_test_vector,
-    write_consensus_v2_block_certificate_file, write_consensus_v2_topology, write_local_topology,
+    write_consensus_v2_block_certificate_file, write_local_topology,
+    write_local_topology_with_native_supply, write_topology_from_genesis_file,
     AccountAssetsOptions, AccountBridgeHoldsOptions, AccountEscrowsOptions, AccountLinesOptions,
     AccountNftsOptions, AccountOffersOptions, AccountTxIndexOptions, AccountTxQueryOptions,
     ApplyAmendmentOptions, ApplyBatchOptions, ApplyBatchTimingReport, AssetBridgeHoldsOptions,
@@ -254,7 +256,8 @@ use postfiat_node::{
     StorageActivationTemplateOptions, StorageCancellationRatificationOptions,
     StorageBackendConfigureOptions, StorageCancellationBatchOptions,
     StorageCancellationTemplateOptions, StorageMigrationOptions,
-    SnapshotPublisherKeyExportOptions, TopologyConsensusV2Options, TopologyOptions,
+    SnapshotPublisherKeyExportOptions, TopologyConsensusV2Options, TopologyFromGenesisFileOptions,
+    TopologyOptions,
     TransferFeeQuoteOptions, TransferFeeQuoteReport, TransferOptions, TxFinalityQueryOptions,
     TxFinalityReport, ValidatorKeyFile, ValidatorKeyRecord, ValidatorKeyStageOptions,
     ValidatorKeysOptions, ValidatorRegistry, ValidatorRegistryAuthorizationSignOptions,
@@ -292,7 +295,7 @@ use postfiat_node::faucet_key;
 #[cfg(debug_assertions)]
 use postfiat_node::faucet_key_from_file;
 #[cfg(test)]
-use postfiat_node::{init, init_consensus_v2};
+use postfiat_node::{init, init_consensus_v2, write_consensus_v2_topology};
 use postfiat_ordering_fast::bft_quorum_threshold;
 use postfiat_privacy_orchard::{AssetOrchardSwapProvingKey, AssetOrchardSwapVerifyingKey};
 use postfiat_rpc_sdk::{
@@ -424,6 +427,7 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
     let flags = &args[1..];
 
     match command {
+        "transport-validator-node" => validator_loop::run_transport_validator_node_cli(flags),
         "init"
         | "init-consensus-v2"
         | "topology"
@@ -526,6 +530,7 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
         | "ratify-navcoin-vault-safety-v1-activation-height"
         | "ratify-governance-bft-quorum-v1-activation-height"
         | "ratify-fastpay-committee-rules-v1-activation-height"
+        | "ratify-fastpay-recovery-v2-activation-height"
         | "ratify-orchard-aware-bridge-claim-activation-height"
         | "ratify-pfusdc-source-series-activation-height"
         | "ratify-solana-exit-open"

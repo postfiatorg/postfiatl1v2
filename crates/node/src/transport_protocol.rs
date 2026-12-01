@@ -1067,6 +1067,14 @@ pub(super) fn validate_transport_batch_envelope(
     Ok(())
 }
 
+fn is_valid_empty_heartbeat_batch(batch_kind: &str, payload_json: &str) -> bool {
+    if batch_kind != "transparent" {
+        return false;
+    }
+    serde_json::from_str::<postfiat_types::TransactionBatch>(payload_json)
+        .is_ok_and(|batch| batch.heartbeat_height.is_some() && batch.is_empty())
+}
+
 pub(super) fn validate_transport_batch_ack(
     ack: &TransportBatchAck,
     topology: &NetworkTopology,
@@ -1094,7 +1102,9 @@ pub(super) fn validate_transport_batch_ack(
     if ack.certificate_attached != envelope.certificate_json.is_some() {
         return Err("transport batch ack certificate attachment mismatch".to_string());
     }
-    if !ack.applied || ack.receipt_count == 0 {
+    let empty_heartbeat =
+        is_valid_empty_heartbeat_batch(&envelope.batch_kind, &envelope.payload_json);
+    if !ack.applied || (ack.receipt_count == 0 && !empty_heartbeat) {
         return Err("transport batch ack did not apply payload".to_string());
     }
     if ack.accepted_count.checked_add(ack.rejected_count) != Some(ack.receipt_count) {
@@ -1782,24 +1792,50 @@ pub(super) fn transport_already_applied_ack(
         || certificate.chain_id != state_after.chain_id
         || certificate.genesis_hash != state_after.genesis_hash
         || certificate.protocol_version != state_after.protocol_version
-        || header.certificate_id != certificate.certificate_id
-        || header.certificate != certificate.certificate
-        || header.view != certificate.view
-        || header.proposer != certificate.proposer
-        || header.consensus_v2_commit != certificate.consensus_v2_commit
+        || certificate.block_height != header.height
         || certificate
             .block_hash
             .as_ref()
             .is_some_and(|hash| hash != &header.block_hash)
-        || certificate
-            .consensus_v2_commit
-            .as_ref()
-            .is_some_and(|commit| {
-                let reference = &commit.proposal.block;
-                reference.height != header.height
-                    || reference.block_id != header.block_hash
-                    || reference.state_root != header.state_root
-            })
+    {
+        return Err(format!(
+            "already-applied batch `{batch_id}` conflicts with certified height/hash"
+        ));
+    }
+    if let Some(stored_commit) = header.consensus_v2_commit.as_ref() {
+        let incoming_commit = certificate.consensus_v2_commit.as_ref().ok_or_else(|| {
+            format!("already-applied batch `{batch_id}` conflicts with certified height/hash")
+        })?;
+        let reference = &incoming_commit.proposal.block;
+        if reference != &stored_commit.proposal.block
+            || reference.height != header.height
+            || reference.block_id != header.block_hash
+            || reference.state_root != header.state_root
+        {
+            return Err(format!(
+                "already-applied batch `{batch_id}` conflicts with certified height/hash"
+            ));
+        }
+        let cert_differs = header.certificate_id != certificate.certificate_id
+            || header.certificate != certificate.certificate
+            || header.view != certificate.view
+            || header.proposer != certificate.proposer
+            || header.consensus_v2_commit != certificate.consensus_v2_commit;
+        if cert_differs {
+            postfiat_node::verify_consensus_v2_already_applied_certificate(
+                data_dir,
+                &block,
+                &certificate,
+            )
+            .map_err(|_| {
+                format!("already-applied batch `{batch_id}` conflicts with certified height/hash")
+            })?;
+        }
+    } else if header.certificate_id != certificate.certificate_id
+        || header.certificate != certificate.certificate
+        || header.view != certificate.view
+        || header.proposer != certificate.proposer
+        || certificate.consensus_v2_commit.is_some()
     {
         return Err(format!(
             "already-applied batch `{batch_id}` conflicts with certified height/hash"
@@ -1814,8 +1850,10 @@ pub(super) fn transport_already_applied_ack(
             "already-applied batch `{batch_id}` conflicts with current height/root"
         ));
     }
+    let empty_heartbeat =
+        is_valid_empty_heartbeat_batch(&envelope.batch_kind, &envelope.payload_json);
     let receipt_count = block.receipt_ids.len() as u64;
-    if receipt_count == 0 {
+    if receipt_count == 0 && !empty_heartbeat {
         return Err(format!(
             "already-applied batch `{batch_id}` has no recorded receipts"
         ));
@@ -1845,7 +1883,9 @@ pub(super) fn transport_already_applied_ack(
     {
         return Err("certified delivery payload conflicts with stored batch".into());
     }
-    let receipts = if let Some(db) = transactional {
+    let receipts = if block.receipt_ids.is_empty() {
+        Vec::new()
+    } else if let Some(db) = transactional {
         block
             .receipt_ids
             .iter()
@@ -1992,31 +2032,15 @@ pub(super) fn transport_hot_tx_finality_proof_id(
     receipt_index: u64,
     block: &BlockRecord,
 ) -> Result<String, String> {
-    if block.fastpay_pre_state_effects.is_empty() {
-        let encoded = serde_json::to_vec(&(
-            topology.chain_id.as_str(),
-            topology.genesis_hash.as_str(),
-            topology.protocol_version,
-            receipt,
-            receipt_index,
-            &block.header,
-            &block.receipt_ids,
-        ))
-        .map_err(|error| format!("transport hot finality proof encode failed: {error}"))?;
-        return Ok(hash_hex("postfiat.tx_finality.v1", &encoded));
-    }
-    let encoded = serde_json::to_vec(&(
+    postfiat_node::tx_finality_proof_id_for_domain(
         topology.chain_id.as_str(),
         topology.genesis_hash.as_str(),
         topology.protocol_version,
         receipt,
         receipt_index,
-        &block.header,
-        &block.receipt_ids,
-        &block.fastpay_pre_state_effects,
-    ))
-    .map_err(|error| format!("transport hot finality proof encode failed: {error}"))?;
-    Ok(hash_hex("postfiat.tx_finality.v2", &encoded))
+        block,
+    )
+    .map_err(|error| format!("transport hot finality proof encode failed: {error}"))
 }
 
 pub(super) fn write_transport_batch_payload(

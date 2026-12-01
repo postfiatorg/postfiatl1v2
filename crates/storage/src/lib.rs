@@ -575,13 +575,49 @@ impl NodeStore {
         self.write_mempool_unlocked(mempool)
     }
 
-    fn write_mempool_unlocked(&self, mempool: &MempoolState) -> io::Result<()> {
+    pub fn write_mempool_unlocked(&self, mempool: &MempoolState) -> io::Result<()> {
         self.write_json(self.data_dir.join(MEMPOOL_FILE), mempool)
     }
 
-    fn lock_mempool_mutation(&self) -> io::Result<StorageMutationLock> {
+    pub fn lock_mempool_mutation(&self) -> io::Result<StorageMutationLock> {
         self.ensure_writable()?;
         acquire_mutation_lock(&self.data_dir, MEMPOOL_MUTATION_LOCK_FILE)
+    }
+
+    /// Drops every pending entry whose tx id `keep` rejects, reading and
+    /// writing the mempool under its mutation lock so an entry admitted
+    /// meanwhile by another process is not lost. Returns how many it dropped.
+    pub fn retain_mempool_tx_ids(&self, mut keep: impl FnMut(&str) -> bool) -> io::Result<usize> {
+        let _lock = self.lock_mempool_mutation()?;
+        let mut mempool = self.read_mempool()?;
+        let before = mempool.len();
+        mempool.pending.retain(|entry| keep(&entry.tx_id));
+        mempool
+            .pending_payment_v2
+            .retain(|entry| keep(&entry.tx_id));
+        mempool
+            .pending_asset_transactions
+            .retain(|entry| keep(&entry.tx_id));
+        mempool
+            .pending_atomic_swaps
+            .retain(|entry| keep(&entry.tx_id));
+        mempool
+            .pending_fastlane_primary
+            .retain(|entry| keep(&entry.tx_id));
+        mempool
+            .pending_escrow_transactions
+            .retain(|entry| keep(&entry.tx_id));
+        mempool
+            .pending_nft_transactions
+            .retain(|entry| keep(&entry.tx_id));
+        mempool
+            .pending_offer_transactions
+            .retain(|entry| keep(&entry.tx_id));
+        let removed = before.saturating_sub(mempool.len());
+        if removed > 0 {
+            self.write_mempool_unlocked(&mempool)?;
+        }
+        Ok(removed)
     }
 
     pub fn read_mempool(&self) -> io::Result<MempoolState> {
@@ -595,6 +631,7 @@ impl NodeStore {
     pub fn append_mempool_entry(&self, entry: MempoolEntry) -> io::Result<()> {
         let _lock = self.lock_mempool_mutation()?;
         let mut mempool = self.read_mempool()?;
+        refuse_duplicate_mempool_tx_id(&mempool, &entry.tx_id)?;
         mempool.pending.push(entry);
         self.write_mempool_unlocked(&mempool)
     }
@@ -602,6 +639,7 @@ impl NodeStore {
     pub fn append_mempool_payment_v2_entry(&self, entry: MempoolPaymentV2Entry) -> io::Result<()> {
         let _lock = self.lock_mempool_mutation()?;
         let mut mempool = self.read_mempool()?;
+        refuse_duplicate_mempool_tx_id(&mempool, &entry.tx_id)?;
         mempool.pending_payment_v2.push(entry);
         self.write_mempool_unlocked(&mempool)
     }
@@ -612,6 +650,7 @@ impl NodeStore {
     ) -> io::Result<()> {
         let _lock = self.lock_mempool_mutation()?;
         let mut mempool = self.read_mempool()?;
+        refuse_duplicate_mempool_tx_id(&mempool, &entry.tx_id)?;
         mempool.pending_asset_transactions.push(entry);
         self.write_mempool_unlocked(&mempool)
     }
@@ -622,6 +661,7 @@ impl NodeStore {
     ) -> io::Result<()> {
         let _lock = self.lock_mempool_mutation()?;
         let mut mempool = self.read_mempool()?;
+        refuse_duplicate_mempool_tx_id(&mempool, &entry.tx_id)?;
         mempool.pending_atomic_swaps.push(entry);
         self.write_mempool_unlocked(&mempool)
     }
@@ -632,6 +672,7 @@ impl NodeStore {
     ) -> io::Result<()> {
         let _lock = self.lock_mempool_mutation()?;
         let mut mempool = self.read_mempool()?;
+        refuse_duplicate_mempool_tx_id(&mempool, &entry.tx_id)?;
         mempool.pending_fastlane_primary.push(entry);
         self.write_mempool_unlocked(&mempool)
     }
@@ -642,6 +683,7 @@ impl NodeStore {
     ) -> io::Result<()> {
         let _lock = self.lock_mempool_mutation()?;
         let mut mempool = self.read_mempool()?;
+        refuse_duplicate_mempool_tx_id(&mempool, &entry.tx_id)?;
         mempool.pending_escrow_transactions.push(entry);
         self.write_mempool_unlocked(&mempool)
     }
@@ -652,6 +694,7 @@ impl NodeStore {
     ) -> io::Result<()> {
         let _lock = self.lock_mempool_mutation()?;
         let mut mempool = self.read_mempool()?;
+        refuse_duplicate_mempool_tx_id(&mempool, &entry.tx_id)?;
         mempool.pending_nft_transactions.push(entry);
         self.write_mempool_unlocked(&mempool)
     }
@@ -662,6 +705,7 @@ impl NodeStore {
     ) -> io::Result<()> {
         let _lock = self.lock_mempool_mutation()?;
         let mut mempool = self.read_mempool()?;
+        refuse_duplicate_mempool_tx_id(&mempool, &entry.tx_id)?;
         mempool.pending_offer_transactions.push(entry);
         self.write_mempool_unlocked(&mempool)
     }
@@ -2356,6 +2400,48 @@ fn is_jsonl_tail_mismatch(error: &io::Error) -> bool {
     error
         .get_ref()
         .is_some_and(|inner| inner.is::<JsonlTailMismatch>())
+}
+
+/// Two admissions of one transaction can both pass their "already
+/// pending" check before either appends (two peers pushing it at once). The
+/// append, under the mempool lock, refuses the second.
+fn refuse_duplicate_mempool_tx_id(mempool: &MempoolState, tx_id: &str) -> io::Result<()> {
+    let duplicate = mempool.pending.iter().any(|entry| entry.tx_id == tx_id)
+        || mempool
+            .pending_payment_v2
+            .iter()
+            .any(|entry| entry.tx_id == tx_id)
+        || mempool
+            .pending_asset_transactions
+            .iter()
+            .any(|entry| entry.tx_id == tx_id)
+        || mempool
+            .pending_atomic_swaps
+            .iter()
+            .any(|entry| entry.tx_id == tx_id)
+        || mempool
+            .pending_fastlane_primary
+            .iter()
+            .any(|entry| entry.tx_id == tx_id)
+        || mempool
+            .pending_escrow_transactions
+            .iter()
+            .any(|entry| entry.tx_id == tx_id)
+        || mempool
+            .pending_nft_transactions
+            .iter()
+            .any(|entry| entry.tx_id == tx_id)
+        || mempool
+            .pending_offer_transactions
+            .iter()
+            .any(|entry| entry.tx_id == tx_id);
+    if duplicate {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("transaction `{tx_id}` is already pending"),
+        ));
+    }
+    Ok(())
 }
 
 fn acquire_mutation_lock(data_dir: &Path, file_name: &str) -> io::Result<StorageMutationLock> {

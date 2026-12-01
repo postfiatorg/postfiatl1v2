@@ -220,11 +220,78 @@ pub(super) fn tx_finality_proof_id(
     receipt_index: u64,
     block: &BlockRecord,
 ) -> io::Result<String> {
+    let g_hash = genesis_hash(genesis);
+    tx_finality_proof_id_for_domain(
+        genesis.chain_id.as_str(),
+        g_hash.as_str(),
+        genesis.protocol_version,
+        receipt,
+        receipt_index,
+        block,
+    )
+}
+
+/// Computes the finality proof identifier for one receipt in `block`.
+/// For consensus-v2 blocks, hashes only round-invariant block fields so two
+/// nodes holding the same block committed in different views produce the same
+/// `proof_id`. Pre-v2 blocks keep their original encoding.
+pub fn tx_finality_proof_id_for_domain(
+    chain_id: &str,
+    genesis_hash_hex: &str,
+    protocol_version: u32,
+    receipt: &Receipt,
+    receipt_index: u64,
+    block: &BlockRecord,
+) -> io::Result<String> {
+    if block.header.consensus_v2_commit.is_some() {
+        #[derive(Serialize)]
+        struct ConsensusV2TxFinalityProofPayload<'a> {
+            chain_id: &'a str,
+            genesis_hash: &'a str,
+            protocol_version: u32,
+            receipt: &'a Receipt,
+            receipt_index: u64,
+            height: u64,
+            parent_hash: &'a str,
+            batch_kind: &'a str,
+            batch_id: &'a str,
+            state_root: &'a str,
+            bridge_exit_root: Option<&'a str>,
+            pftl_uniswap_receipt_root: Option<&'a str>,
+            external_lane_export_root: Option<&'a str>,
+            receipt_count: u64,
+            block_hash: &'a str,
+            receipt_ids: &'a [String],
+            fastpay_pre_state_effects: &'a [postfiat_types::FastPayVersionFenceV1],
+        }
+        let header = &block.header;
+        let payload = ConsensusV2TxFinalityProofPayload {
+            chain_id,
+            genesis_hash: genesis_hash_hex,
+            protocol_version,
+            receipt,
+            receipt_index,
+            height: header.height,
+            parent_hash: header.parent_hash.as_str(),
+            batch_kind: header.batch_kind.as_str(),
+            batch_id: header.batch_id.as_str(),
+            state_root: header.state_root.as_str(),
+            bridge_exit_root: header.bridge_exit_root.as_deref(),
+            pftl_uniswap_receipt_root: header.pftl_uniswap_receipt_root.as_deref(),
+            external_lane_export_root: header.external_lane_export_root.as_deref(),
+            receipt_count: header.receipt_count,
+            block_hash: header.block_hash.as_str(),
+            receipt_ids: &block.receipt_ids,
+            fastpay_pre_state_effects: &block.fastpay_pre_state_effects,
+        };
+        let encoded = serde_json::to_vec(&payload).map_err(invalid_data)?;
+        return Ok(hash_hex("postfiat.tx_finality.v3", &encoded));
+    }
     if block.fastpay_pre_state_effects.is_empty() {
         let encoded = serde_json::to_vec(&(
-            genesis.chain_id.as_str(),
-            genesis_hash(genesis),
-            genesis.protocol_version,
+            chain_id,
+            genesis_hash_hex,
+            protocol_version,
             receipt,
             receipt_index,
             &block.header,
@@ -234,9 +301,9 @@ pub(super) fn tx_finality_proof_id(
         return Ok(hash_hex("postfiat.tx_finality.v1", &encoded));
     }
     let encoded = serde_json::to_vec(&(
-        genesis.chain_id.as_str(),
-        genesis_hash(genesis),
-        genesis.protocol_version,
+        chain_id,
+        genesis_hash_hex,
+        protocol_version,
         receipt,
         receipt_index,
         &block.header,
@@ -5180,12 +5247,17 @@ pub(super) fn reserve_owned_input_locks(
         .open(&guard_path)?;
     guard.lock()?;
 
-    let locks_map = load_owned_input_locks(data_dir)?;
+    let (locks_map, upgraded) = load_owned_input_locks_with_format(data_dir)?;
+    if !upgraded && !locks_map.is_empty() {
+        // One-way upgrade of a v1 file on first open, before any signature:
+        // from here on a release that reads only v1 refuses this file.
+        append_owned_lock_wal(data_dir, &owned_lock_wal_v2_marker()?)?;
+    }
 
     // A lock is on the object version, whatever committee or registry root it
-    // was taken under. Keys stay `{id}:{version}:{registry_id}` on disk, so
-    // existing lock files need no migration; the check matches every key with
-    // the `{id}:{version}:` prefix. Without this, an honest signer could vote
+    // was taken under. Keys stay `{id}:{version}:{registry_id}` on disk; the
+    // check matches every key with the `{id}:{version}:` prefix, and the v2
+    // schema keeps releases that match the exact key only from reading them. Without this, an honest signer could vote
     // for order A under one FastPay committee epoch and a conflicting order B
     // on the same input version under the next epoch's new root.
     for input in inputs {
@@ -5223,7 +5295,7 @@ pub(super) fn reserve_owned_input_locks(
     }
 
     let record = serde_json::json!({
-        "schema": "postfiat-owned-lock-wal-v1",
+        "schema": OWNED_LOCK_WAL_SCHEMA_V2,
         "operation": operation,
         "registry_id": registry_id,
         "order_hash": order_hash,
@@ -5243,12 +5315,28 @@ fn owned_lock_key_matches(key: &str, prefix: &str) -> bool {
         .is_some_and(|registry_id| !registry_id.is_empty() && !registry_id.contains(':'))
 }
 
+/// Node FastPay lock WAL record schemas. Releases before locks held across
+/// committee registry roots wrote v1 and look a lock up under its exact root
+/// only. This release writes v2, which those releases refuse, so a node moved
+/// back to one fails closed instead of signing the same input version under
+/// another root. A v1 file is upgraded one way on first open
+/// (`reserve_owned_input_locks`); a v1 record after a v2 one is refused.
+const OWNED_LOCK_WAL_SCHEMA_V1: &str = "postfiat-owned-lock-wal-v1";
+const OWNED_LOCK_WAL_SCHEMA_V2: &str = "postfiat-owned-lock-wal-v2";
+
 /// Load the legacy snapshot plus the append-only lock WAL. The WAL is the
 /// persist-before-sign path; the snapshot remains readable for rolling upgrade
 /// compatibility. Any conflicting or corrupt durable record fails closed.
 fn load_owned_input_locks(
     data_dir: &std::path::Path,
 ) -> io::Result<serde_json::Map<String, serde_json::Value>> {
+    load_owned_input_locks_with_format(data_dir).map(|(locks, _)| locks)
+}
+
+/// The locks and whether the WAL is already in the v2 format.
+fn load_owned_input_locks_with_format(
+    data_dir: &std::path::Path,
+) -> io::Result<(serde_json::Map<String, serde_json::Value>, bool)> {
     let lock_path = data_dir.join("owned_locks.json");
     let mut locks = match std::fs::read_to_string(&lock_path) {
         Ok(text) => serde_json::from_str::<serde_json::Value>(&text)
@@ -5273,9 +5361,10 @@ fn load_owned_input_locks(
     let wal_path = data_dir.join("owned_locks.wal");
     let wal = match std::fs::read(&wal_path) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(locks),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((locks, false)),
         Err(error) => return Err(error),
     };
+    let mut upgraded = false;
     let ends_with_newline = wal.last().copied() == Some(b'\n');
     let lines: Vec<&[u8]> = wal.split(|byte| *byte == b'\n').collect();
     for (index, line) in lines.iter().enumerate() {
@@ -5293,13 +5382,24 @@ fn load_owned_input_locks(
                 format!("owned_locks.wal line {} parse failed: {error}", index + 1),
             )
         })?;
-        if record.get("schema").and_then(serde_json::Value::as_str)
-            != Some("postfiat-owned-lock-wal-v1")
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("owned_locks.wal line {} has unsupported schema", index + 1),
-            ));
+        match record.get("schema").and_then(serde_json::Value::as_str) {
+            Some(OWNED_LOCK_WAL_SCHEMA_V2) => upgraded = true,
+            Some(OWNED_LOCK_WAL_SCHEMA_V1) if !upgraded => {}
+            Some(OWNED_LOCK_WAL_SCHEMA_V1) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "owned_locks.wal line {} is a v1 record after the v2 upgrade",
+                        index + 1
+                    ),
+                ));
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("owned_locks.wal line {} has unsupported schema", index + 1),
+                ));
+            }
         }
         let entries = record
             .get("entries")
@@ -5335,7 +5435,7 @@ fn load_owned_input_locks(
             }
         }
     }
-    Ok(locks)
+    Ok((locks, upgraded))
 }
 
 fn append_owned_lock_wal(data_dir: &std::path::Path, record: &[u8]) -> io::Result<()> {
@@ -5387,6 +5487,32 @@ pub(super) fn load_owned_input_locks_for_snapshot(
     data_dir: &std::path::Path,
 ) -> io::Result<serde_json::Map<String, serde_json::Value>> {
     load_owned_input_locks(data_dir)
+}
+
+/// The WAL a snapshot exports next to the merged `owned_locks.json`: empty
+/// when there are no locks and the file was never upgraded (as before),
+/// otherwise the single v2 marker record, so the restored directory keeps
+/// the one-way format and a release that reads only v1 refuses it.
+pub(super) fn owned_locks_wal_for_snapshot(data_dir: &std::path::Path) -> io::Result<Vec<u8>> {
+    let (locks, upgraded) = load_owned_input_locks_with_format(data_dir)?;
+    if upgraded || !locks.is_empty() {
+        owned_lock_wal_v2_marker()
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+/// A v2 WAL record without entries: written once when a v1 file is
+/// upgraded and as the WAL of an exported snapshot holding locks.
+fn owned_lock_wal_v2_marker() -> io::Result<Vec<u8>> {
+    let record = serde_json::json!({
+        "schema": OWNED_LOCK_WAL_SCHEMA_V2,
+        "operation": "upgrade-from-v1",
+        "entries": {},
+    });
+    let mut encoded = serde_json::to_vec(&record).map_err(invalid_data)?;
+    encoded.push(b'\n');
+    Ok(encoded)
 }
 
 #[cfg(test)]

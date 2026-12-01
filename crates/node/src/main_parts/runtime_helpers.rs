@@ -606,11 +606,12 @@ fn print_usage() {
     let faucet_usage = FAUCET_USAGE_LINE;
     eprintln!(
         r#"usage:
-  postfiat-node init [--data-dir PATH] [--chain-id ID] [--node-id ID] [--validators N] [--faucet-key-output PATH | --faucet-account-file PATH]
+  postfiat-node init [--data-dir PATH] [--chain-id ID] [--node-id ID] [--validators N] [--native-supply-atoms N] [--faucet-key-output PATH | --faucet-account-file PATH]
   postfiat-node init --genesis-file PATH [--data-dir PATH] [--node-id ID] [--faucet-key-output PATH | --faucet-account-file PATH]
-  postfiat-node init-consensus-v2 [--data-dir PATH] [--chain-id ID] [--node-id ID] [--validators N] --activation-height N [--faucet-key-output PATH | --faucet-account-file PATH]
-  postfiat-node topology [--validators N] [--base-port PORT] [--hosts CSV --rpc-base-port PORT] [--output PATH]
-  postfiat-node topology-consensus-v2 [--validators N] [--base-port PORT] [--hosts CSV --rpc-base-port PORT] --activation-height N [--storage-activation-height N] [--output PATH]
+  postfiat-node init-consensus-v2 [--data-dir PATH] [--chain-id ID] [--node-id ID] [--validators N] [--native-supply-atoms N] --activation-height N [--storage-activation-height N] [--heartbeat-activation-height N] [--faucet-key-output PATH | --faucet-account-file PATH]
+  postfiat-node topology [--chain-id ID] [--validators N] [--native-supply-atoms N] [--base-port PORT] [--hosts CSV --rpc-base-port PORT] [--output PATH]
+  postfiat-node topology --genesis-file PATH [--base-port PORT] [--hosts CSV --rpc-base-port PORT] [--output PATH]
+  postfiat-node topology-consensus-v2 [--chain-id ID] [--validators N] [--native-supply-atoms N] [--base-port PORT] [--hosts CSV --rpc-base-port PORT] --activation-height N [--storage-activation-height N] [--output PATH] [--heartbeat-activation-height N]
   postfiat-node validator-keys [--data-dir PATH] [--validators N]
   postfiat-node validator-key-stage [--data-dir PATH] --source-key-file PATH --validator-id NODE_ID [--source-validator-id NODE_ID] [--replace]
   postfiat-node validate-local-keys [--data-dir PATH] [--validators N] [--local-only]
@@ -637,6 +638,8 @@ fn print_usage() {
   postfiat-node transport-batch-send [--data-dir PATH] --topology PATH --to NODE_ID [--batch-kind transparent|governance|shielded|bridge] --batch-file PATH --certificate-file PATH [--timeout-ms MS] [--send-retries N] [--retry-backoff-ms MS]
   postfiat-node transport-block-vote-listen [--unsafe-devnet-file-signer] [--unsafe-devnet-json-storage] [--data-dir PATH] --topology PATH --key-file PATH --vote-dir PATH [--bind-host HOST] [--max-requests N] [--timeout-ms MS] [--allow-unsigned-proposal]
   postfiat-node transport-validator-serve [--unsafe-devnet-json-storage] [--data-dir PATH] --topology PATH (--unsafe-devnet-file-signer --key-file PATH | --finality-signer-socket PATH) --vote-dir PATH [--bind-host HOST] [--max-connections N] [--timeout-ms MS] [--event-log PATH] [--allow-unsigned-proposal]
+  postfiat-node transport-validator-node [--unsafe-devnet-json-storage] [--data-dir PATH] --topology PATH (--unsafe-devnet-file-signer --key-file PATH | --finality-signer-socket PATH) --vote-dir PATH [--bind-host HOST] [--max-connections N] [--timeout-ms MS] [--event-log PATH] [--heartbeat-ms MS (default 300000)] [--view-timeout-ms MS (default 30000; doubles per view)] [--max-view-timeout-ms MS (default 300000)] [--poll-ms MS] [--max-block-transactions N (default 1024)] [--max-block-bytes BYTES (default 2000000)] [--round-timeout-ms MS] [--send-retries N] [--retry-backoff-ms MS] [--no-quorum-early-full-propagation]
+      (transport-validator-serve plus the validator block loop: shares submitted transactions with every validator, proposes a block with many transactions on its turn, an empty heartbeat block after --heartbeat-ms idle, and signs and gathers timeout votes to skip a dead proposer; no outside coordinator)
   postfiat-node transport-block-vote-request [--data-dir PATH] --topology PATH --to NODE_ID [--batch-kind transparent|governance|shielded|bridge] --batch-file PATH --proposal-file PATH [--timeout-certificate-file PATH] --vote-file PATH --height N [--timeout-ms MS]
   postfiat-node transport-certified-batch-round [--data-dir PATH] --topology PATH [--batch-kind transparent|governance|shielded|bridge] --batch-file PATH --validator-key-dir PATH --artifact-dir PATH [--height N] [--view N] [--timeout-certificate-file PATH] [--timeout-ms MS] [--send-retries N] [--retry-backoff-ms MS]
   postfiat-node transport-peer-certified-batch-round [--data-dir PATH] --topology PATH [--batch-kind transparent|governance|shielded|bridge] --batch-file PATH --key-file PATH [--proposal-key-file PATH] [--require-local-proposer] [--allow-unsigned-proposal] [--allow-peer-failures] [--quorum-early-full-propagation] [--local-apply-before-certified-send] [--defer-certified-sends] --artifact-dir PATH [--height N] [--view N] [--timeout-certificate-file PATH] [--timeout-ms MS] [--send-retries N] [--retry-backoff-ms MS]
@@ -773,6 +776,7 @@ fn print_usage() {
   postfiat-node ratify-navcoin-vault-safety-v1-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH
   postfiat-node ratify-governance-bft-quorum-v1-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH
   postfiat-node ratify-fastpay-committee-rules-v1-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH
+  postfiat-node ratify-fastpay-recovery-v2-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH
       (execution gates for the rejected-transaction fee, require-memo and recipient-format rules; the original kinds are stored but no longer gate execution)
   postfiat-node ratify-vault-bridge-route-authority-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH
   postfiat-node ratify-replicated-state-v2-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH

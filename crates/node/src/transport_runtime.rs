@@ -394,6 +394,7 @@ fn handle_transport_batch_service_line(
     .map_err(|error| format!("transport batch service post-apply status failed: {error}"))?;
     let ack = match apply_result {
         Ok(result) => {
+            crate::validator_loop::note_tip_height_observed(data_dir, state_after.block_height);
             let storage_work = result
                 .local_apply_breakdown
                 .as_ref()
@@ -856,6 +857,62 @@ fn accept_transport_connections_bounded<T: Send + 'static>(
     Ok(accepted)
 }
 
+pub(super) struct TransportValidatorServeProcessGuards {
+    _signer_registration: Option<postfiat_node::SocketSignerRegistration>,
+    #[cfg(target_os = "linux")]
+    _receipt_reader: Option<postfiat_node::validator_receipt_reader::Service>,
+}
+
+/// Resets the shutdown flag, installs signal handlers, registers the separate
+/// finality signer socket (when used), and starts the Linux receipt reader
+/// once for the lifetime of a validator process.
+pub(super) fn prepare_transport_validator_serve_process(
+    data_dir: &Path,
+    signer_socket: Option<&Path>,
+) -> Result<TransportValidatorServeProcessGuards, String> {
+    TRANSPORT_VALIDATOR_SHUTDOWN_REQUESTED.store(false, Ordering::Release);
+    install_transport_validator_signal_handlers()?;
+    // `--finality-signer-socket`: before anything is served the signer must
+    // answer and hold the validator's registered key. The registration maps
+    // the socket path (`key_file` here) and the data directory to the
+    // signer, so block votes, proposals, consensus-v2 votes and envelope
+    // authentication all sign through it, and lives until the service stops.
+    let signer_registration = match signer_socket {
+        Some(socket) => {
+            // Read-only, as rpc-serve: nothing is written before the signer
+            // has answered.
+            let local_status = status(NodeOptions {
+                data_dir: data_dir.to_path_buf(),
+            })
+            .map_err(|error| format!("transport validator service status failed: {error}"))?;
+            Some(
+                postfiat_node::register_validator_signer_socket(
+                    socket,
+                    data_dir,
+                    &local_status.node_id,
+                    Duration::from_millis(postfiat_node::VALIDATOR_SIGNER_DEFAULT_DEADLINE_MS),
+                    postfiat_node::validator_signer_register_patience(),
+                )
+                .map_err(|error| format!("transport validator signer refused: {error}"))?,
+            )
+        }
+        None => None,
+    };
+    #[cfg(target_os = "linux")]
+    let receipt_reader = match postfiat_node::validator_receipt_reader::Service::start(data_dir) {
+        Ok(service) => Some(service),
+        Err(error) => {
+            eprintln!("validator receipt reader unavailable: {error}");
+            None
+        }
+    };
+    Ok(TransportValidatorServeProcessGuards {
+        _signer_registration: signer_registration,
+        #[cfg(target_os = "linux")]
+        _receipt_reader: receipt_reader,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn transport_validator_serve(
     data_dir: PathBuf,
@@ -869,42 +926,7 @@ pub(super) fn transport_validator_serve(
     require_signed_proposal: bool,
     signer_socket: Option<PathBuf>,
 ) -> Result<TransportValidatorServeReport, String> {
-    TRANSPORT_VALIDATOR_SHUTDOWN_REQUESTED.store(false, Ordering::Release);
-    install_transport_validator_signal_handlers()?;
-    // `--finality-signer-socket`: before anything is served the signer must
-    // answer and hold the validator's registered key. The registration maps
-    // the socket path (`key_file` here) and the data directory to the
-    // signer, so block votes, proposals, consensus-v2 votes and envelope
-    // authentication all sign through it, and lives until the service stops.
-    let _signer_registration = match &signer_socket {
-        Some(socket) => {
-            // Read-only, as rpc-serve: nothing is written before the signer
-            // has answered.
-            let local_status = status(NodeOptions {
-                data_dir: data_dir.clone(),
-            })
-            .map_err(|error| format!("transport validator service status failed: {error}"))?;
-            Some(
-                postfiat_node::register_validator_signer_socket(
-                    socket,
-                    &data_dir,
-                    &local_status.node_id,
-                    Duration::from_millis(postfiat_node::VALIDATOR_SIGNER_DEFAULT_DEADLINE_MS),
-                    postfiat_node::validator_signer_register_patience(),
-                )
-                .map_err(|error| format!("transport validator signer refused: {error}"))?,
-            )
-        }
-        None => None,
-    };
-    #[cfg(target_os = "linux")]
-    let _receipt_reader = match postfiat_node::validator_receipt_reader::Service::start(&data_dir) {
-        Ok(service) => Some(service),
-        Err(error) => {
-            eprintln!("validator receipt reader unavailable: {error}");
-            None
-        }
-    };
+    let _guards = prepare_transport_validator_serve_process(&data_dir, signer_socket.as_deref())?;
     transport_validator_serve_inner(
         data_dir,
         topology_file,
@@ -922,6 +944,12 @@ pub(super) fn transport_validator_serve(
         None,
         &TRANSPORT_VALIDATOR_SHUTDOWN_REQUESTED,
     )
+}
+
+/// The process-wide stop flag SIGTERM and SIGINT set for
+/// `transport-validator-serve`; the validator block loop stops on it too.
+pub(super) fn transport_validator_shutdown_flag() -> &'static std::sync::atomic::AtomicBool {
+    &TRANSPORT_VALIDATOR_SHUTDOWN_REQUESTED
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1231,7 +1259,7 @@ fn handle_transport_validator_connection(
                     TRANSPORT_BLOCK_VOTE_REQUEST_SCHEMA
                         | TRANSPORT_BATCH_SCHEMA
                         | TRANSPORT_CATCH_UP_READ_REQUEST_SCHEMA
-                )
+                ) || crate::validator_loop::is_validator_loop_schema(&schema)
             });
         let cached_identity_status = if uses_identity_only {
             shared_state
@@ -1532,6 +1560,30 @@ fn handle_transport_validator_connection(
                         )?;
                         break;
                     }
+                }
+            }
+            // Transaction sharing and timeout votes of the validator block
+            // loop (validator_loop.rs).
+            other if crate::validator_loop::is_validator_loop_schema(other) => {
+                if let Err(error) = crate::validator_loop::handle_validator_loop_line(
+                    &mut stream,
+                    &data_dir,
+                    &topology,
+                    &local_status,
+                    &line,
+                ) {
+                    record_transport_validator_rejection(
+                        Some(&mut stream),
+                        &data_dir,
+                        &topology,
+                        &local_status,
+                        connection_index,
+                        other,
+                        error,
+                        &event_writer,
+                        &shared_state,
+                    )?;
+                    break;
                 }
             }
             other => {
@@ -1914,6 +1966,39 @@ fn handle_transport_block_vote_line(
     let stage_start = Instant::now();
     validate_signed_proposal_policy(&envelope.proposal_json, require_signed_proposal)?;
     timings.signed_proposal_policy_ms = monotonic_elapsed_ms(stage_start);
+
+    // Local prepare-vote policy: while the validator block loop is running,
+    // refuse to prepare-vote on a fresh empty heartbeat block before the
+    // voter's minimum heartbeat interval has elapsed. Never applied to
+    // precommits, high_qc re-proposals, replay, or catch-up.
+    let is_precommit = envelope.consensus_v2.as_ref().is_some_and(|request| {
+        request.phase == postfiat_types::ConsensusV2Phase::Precommit
+    });
+    if !is_precommit {
+        let is_high_qc_reproposal = envelope.consensus_v2.as_ref().is_some_and(|request| {
+            request.proposal.valid_qc.is_some()
+                || request
+                    .timeout_certificate
+                    .as_ref()
+                    .is_some_and(|tc| tc.high_qc.is_some())
+        }) || envelope
+            .timeout_certificate_json
+            .as_deref()
+            .and_then(|json| serde_json::from_str::<BlockTimeoutCertificateFile>(json).ok())
+            .and_then(|tc| tc.consensus_v2_certificate)
+            .is_some_and(|tc| tc.high_qc.is_some());
+        if !is_high_qc_reproposal {
+            let is_empty_heartbeat_batch = envelope.batch_kind == "transparent"
+                && serde_json::from_str::<postfiat_types::TransactionBatch>(&envelope.batch_json)
+                    .is_ok_and(|batch| batch.heartbeat_height.is_some() && batch.is_empty());
+            if is_empty_heartbeat_batch {
+                crate::validator_loop::check_heartbeat_prepare_vote_allowed(
+                    data_dir,
+                    envelope.block_height,
+                )?;
+            }
+        }
+    }
 
     let stage_start = Instant::now();
     let request_dir = vote_dir.join("requests");
