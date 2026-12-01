@@ -2362,6 +2362,7 @@ fn run_cli_group_04(command: &str, flags: &[String]) -> Result<(), String> {
                 work_dir,
                 max_blocks,
                 timeout_ms,
+                transport_source: None,
             };
             let report = if command == "rpc-catch-up-certified-delta" {
                 let expected_height = flag_value(flags, "--expected-height")

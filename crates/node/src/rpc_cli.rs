@@ -5004,6 +5004,10 @@ struct RpcCatchUpOptions {
     work_dir: PathBuf,
     max_blocks: usize,
     timeout_ms: u64,
+    /// A peer validator reached over the validator link instead of an RPC
+    /// port (validator pull catch-up, `validator_catch_up.rs`). The reads and
+    /// every check on them are the same.
+    transport_source: Option<TransportCatchUpSource>,
 }
 
 #[derive(Debug, Clone)]
@@ -5058,6 +5062,7 @@ fn archive_window_backfill(
         work_dir: options.work_dir.clone(),
         max_blocks: DEFAULT_RPC_CATCH_UP_MAX_BLOCKS,
         timeout_ms: options.timeout_ms,
+        transport_source: None,
     };
     let source_status: StatusReport = rpc_catch_up_call(
         &rpc_options,
@@ -5702,6 +5707,13 @@ fn rpc_catch_up_call<T: DeserializeOwned>(
     params: serde_json::Value,
     id: &str,
 ) -> Result<T, String> {
+    if let Some(source) = options.transport_source.as_ref() {
+        let result =
+            transport_catch_up_call(&options.data_dir, source, method, params, options.timeout_ms)
+                .map_err(|error| format!("rpc catch-up {method} failed: {error}"))?;
+        return serde_json::from_value(result)
+            .map_err(|error| format!("rpc catch-up {method} failed: {error}"));
+    }
     let request = RpcRequest::new(id, method, params);
     let mut stream = TcpStream::connect((options.source_host.as_str(), options.source_rpc_port))
         .map_err(|error| {

@@ -1856,15 +1856,16 @@ fn enqueue_durable_certified_send_job(
         return Err(error);
     }
 
+    let outbox_max_jobs = certified_send_outbox_max_jobs();
     let queued_jobs = std::fs::read_dir(&outbox_dir)
         .map_err(|error| format!("certified send outbox read failed: {error}"))?
         .filter_map(Result::ok)
         .filter(|entry| entry.path().join("job.json").is_file())
-        .take(CERTIFIED_SEND_OUTBOX_MAX_JOBS + 1)
+        .take(outbox_max_jobs + 1)
         .count();
-    if queued_jobs >= CERTIFIED_SEND_OUTBOX_MAX_JOBS {
+    if queued_jobs >= outbox_max_jobs {
         return Err(format!(
-            "certified send outbox reached bounded capacity {CERTIFIED_SEND_OUTBOX_MAX_JOBS}"
+            "certified send outbox reached bounded capacity {outbox_max_jobs}"
         ));
     }
 
@@ -2338,11 +2339,11 @@ fn ensure_durable_certified_send_local_block(
         ));
     }
 
+    // One block, not the whole log: a returning peer can be owed many old jobs.
     let blocks = postfiat_storage::NodeStore::new(data_dir)
-        .read_blocks()
+        .read_blocks_window(Some(job.block_height), 1)
         .map_err(|error| format!("certified send source block history read failed: {error}"))?;
     let block = blocks
-        .blocks
         .iter()
         .find(|block| block.header.height == job.block_height)
         .ok_or_else(|| {
@@ -2502,6 +2503,8 @@ fn resume_durable_certified_send_outbox(
 /// `compact_completed_with_index` afterwards — the round runtime does so
 /// after client-visible finality so retention bookkeeping never delays
 /// proposal or finality, and reports it in the same round telemetry.
+/// The round itself now uses `certified_delivery_quorum_gate`.
+#[cfg_attr(not(test), allow(dead_code))]
 fn resume_durable_certified_send_outbox_pending_only(
     data_dir: &Path,
     topology_file: &Path,
@@ -2673,7 +2676,7 @@ fn resume_durable_certified_send_outbox_with_maintenance(
             continue;
         }
         attempted = attempted.saturating_add(1);
-        match send_durable_certified_send_job(&job_file, data_dir, topology_file) {
+        match send_durable_certified_send_job_exclusive(&job_file, data_dir, topology_file) {
             Ok(report) => {
                 completed = completed.saturating_add(1);
                 targets.push(DurableCertifiedSendResumeTargetReport {
@@ -2735,7 +2738,7 @@ fn spawn_deferred_certified_batch_send(
     std::thread::Builder::new()
         .name(format!("certified-send-{target_component}"))
         .spawn(move || {
-            let result = send_durable_certified_send_job(
+            let result = send_durable_certified_send_job_exclusive(
                 &job_file_owned,
                 &data_dir,
                 &topology_file,
@@ -3982,12 +3985,16 @@ struct TransportCertifiedBatchLoopReport {
 }
 
 
+mod certified_delivery_quorum;
 mod certified_send_completed_index;
 mod transport_protocol;
 mod transport_runtime;
+mod validator_catch_up;
+use certified_delivery_quorum::*;
 use certified_send_completed_index::*;
 use transport_protocol::*;
 use transport_runtime::*;
+use validator_catch_up::*;
 
 #[cfg(test)]
 mod validator_serving_summary_property_tests {

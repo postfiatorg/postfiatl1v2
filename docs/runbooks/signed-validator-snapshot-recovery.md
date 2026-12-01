@@ -19,6 +19,10 @@ Status: controlled-testnet operator procedure
     unresolved in [#320](https://github.com/postfiatorg/postfiatl1v2/issues/320)
     (read 30 November). Use full history, not the historical pruned-role design.
 
+Use it also for a validator whose pull catch-up logs that no peer still holds
+the blocks it needs (history pruned on every peer); see
+[Quorum delivery rollout](quorum-delivery-rollout.md).
+
 This procedure replaces manual validator-directory copying. It preserves the
 chain state and mempool policy while excluding validator keys, faucet private
 keys, leases, sockets, logs, RPC spool files, and the certified-send outbox.

@@ -419,14 +419,18 @@ fn handle_transport_batch_service_line(
             ack
         }
         // Release 6.4's duplicate checks; a conflicting duplicate keeps main's error code.
-        Err(error) => transport_batch_apply_error_ack(
-            data_dir,
-            topology,
-            &local_status.node_id,
-            &envelope,
-            &state_after,
-            &error,
-        )?,
+        Err(error) => {
+            // Sent a block above its tip + 1: this validator lacks its parent.
+            nudge_validator_catch_up(data_dir, certificate.block_height);
+            transport_batch_apply_error_ack(
+                data_dir,
+                topology,
+                &local_status.node_id,
+                &envelope,
+                &state_after,
+                &error,
+            )?
+        }
     };
     write_json_line(stream, &ack)?;
     Ok(ack)
@@ -912,6 +916,8 @@ pub(super) fn transport_validator_serve(
         event_log,
         require_signed_proposal,
         None,
+        // A validator coming back pulls the blocks it missed before it votes.
+        true,
         #[cfg(test)]
         None,
         &TRANSPORT_VALIDATOR_SHUTDOWN_REQUESTED,
@@ -930,6 +936,7 @@ pub(super) fn transport_validator_serve_inner(
     event_log: Option<PathBuf>,
     require_signed_proposal: bool,
     prewarmed_for_test: Option<TransportShieldedVerifierPrewarmReport>,
+    catch_up_on_start: bool,
     #[cfg(test)] listener_for_test: Option<TcpListener>,
     shutdown_signal: &std::sync::atomic::AtomicBool,
 ) -> Result<TransportValidatorServeReport, String> {
@@ -963,7 +970,19 @@ pub(super) fn transport_validator_serve_inner(
         clear_transport_ready_file(ready_file, "transport validator service")?;
     }
     let event_writer = Arc::new(Mutex::new(event_writer));
-    let shared_state = Arc::new(Mutex::new(TransportValidatorServeSharedState::default()));
+    // Pull catch-up runs beside the service and stops with it.
+    let _catch_up_worker = ValidatorCatchUpWorker::start(
+        data_dir.clone(),
+        topology.clone(),
+        local_status.node_id.clone(),
+        vote_dir.join("catch-up"),
+        timeout_ms,
+        catch_up_on_start,
+    )?;
+    let shared_state = Arc::new(Mutex::new(TransportValidatorServeSharedState {
+        identity_status: Some(local_status.clone()),
+        ..Default::default()
+    }));
     let active_streams = Arc::new(Mutex::new(BTreeMap::<u64, TcpStream>::new()));
     let in_flight_slots = Arc::new((
         Mutex::new(TRANSPORT_VALIDATOR_MAX_IN_FLIGHT.min(max_connections)),
@@ -1186,7 +1205,17 @@ fn handle_transport_validator_connection(
         let read_start = Instant::now();
         let line_result = read_transport_line(&stream, "transport validator service read");
         let transport_read_ms = monotonic_elapsed_ms(read_start);
-        store_lease = postfiat_node::hold_transactional_store(&data_dir)?;
+        // A catch-up read takes the store only inside its own handler, after
+        // it is admitted and for as long as it builds its answer: the node's
+        // rpc-serve, a separate process, must get the store between reads.
+        let catch_up_request = line_result
+            .as_ref()
+            .ok()
+            .and_then(|line| transport_envelope_schema(line).ok())
+            .is_some_and(|schema| schema == TRANSPORT_CATCH_UP_READ_REQUEST_SCHEMA);
+        if !catch_up_request {
+            store_lease = postfiat_node::hold_transactional_store(&data_dir)?;
+        }
         // A full status read decodes the whole ledger. Batch and block-vote validation only
         // uses identity fields from it (node id, chain id, genesis hash, protocol
         // version), which are fixed for a data directory, so vote requests reuse
@@ -1199,7 +1228,9 @@ fn handle_transport_validator_connection(
             .is_some_and(|schema| {
                 matches!(
                     schema.as_str(),
-                    TRANSPORT_BLOCK_VOTE_REQUEST_SCHEMA | TRANSPORT_BATCH_SCHEMA
+                    TRANSPORT_BLOCK_VOTE_REQUEST_SCHEMA
+                        | TRANSPORT_BATCH_SCHEMA
+                        | TRANSPORT_CATCH_UP_READ_REQUEST_SCHEMA
                 )
             });
         let cached_identity_status = if uses_identity_only {
@@ -1212,6 +1243,8 @@ fn handle_transport_validator_connection(
             None
         };
         let local_status = match cached_identity_status {
+            // Reads use the identity fields only, and never touch the store here.
+            Some(identity_status) if catch_up_request => identity_status,
             Some(identity_status) => {
                 // status() recovers an interrupted ordered commit before reading;
                 // keep that guarantee ahead of vote creation.
@@ -1466,6 +1499,41 @@ fn handle_transport_validator_connection(
                     break;
                 }
             },
+            TRANSPORT_CATCH_UP_READ_REQUEST_SCHEMA => {
+                let answer =
+                    transport_catch_up_read_answer(&data_dir, &topology, &local_status, &line);
+                // Close the store before writing: redb allows one process at a
+                // time, and a slow reader must not hold it from rpc-serve.
+                drop(store_lease.take());
+                match answer {
+                    Ok(response_line) => {
+                        if let Err(error) = write_transport_frame(
+                            &mut stream,
+                            &response_line,
+                            "transport catch-up read response",
+                        ) {
+                            if transport_connection_idle_or_closed(&error) {
+                                break;
+                            }
+                            return Err(error);
+                        }
+                    }
+                    Err(error) => {
+                        record_transport_validator_rejection(
+                            Some(&mut stream),
+                            &data_dir,
+                            &topology,
+                            &local_status,
+                            connection_index,
+                            "catch_up_read_request",
+                            error,
+                            &event_writer,
+                            &shared_state,
+                        )?;
+                        break;
+                    }
+                }
+            }
             other => {
                 record_transport_validator_rejection(
                     Some(&mut stream),
@@ -1937,7 +2005,11 @@ fn handle_transport_block_vote_line(
             block_height: Some(envelope.block_height),
             vote_file: vote_file.clone(),
         })
-        .map_err(|error| format!("transport block vote signing failed: {error}"))?
+        .map_err(|error| {
+            // Asked to vote on a block whose parent it lacks: pull it.
+            nudge_validator_catch_up(data_dir, envelope.block_height);
+            format!("transport block vote signing failed: {error}")
+        })?
     };
     timings.vote_creation_ms = monotonic_elapsed_ms(stage_start);
     timings.block_vote_breakdown = vote_with_timings.timings;
@@ -2557,6 +2629,7 @@ pub(super) fn certified_delivery_witness(
     Ok(witnesses)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn transport_authenticated_peer_health(
     data_dir: &Path,
     topology: &NetworkTopology,
@@ -2603,6 +2676,62 @@ pub(super) fn transport_authenticated_peer_health(
             .collect::<Vec<_>>();
         return Err(format!(
             "authenticated transport health reached {authenticated}/{required} remote validators: {}",
+            failures.join("; ")
+        ));
+    }
+    Ok((authenticated, required))
+}
+
+/// Like `transport_authenticated_peer_health`, but ready once enough peers
+/// answer for a quorum with this node (decision 1, 30 November 2026): one
+/// validator down must not stop a node from proposing.
+pub(super) fn transport_authenticated_peer_health_quorum(
+    data_dir: &Path,
+    topology: &NetworkTopology,
+    local_status: &StatusReport,
+    timeout_ms: u64,
+) -> Result<(usize, usize), String> {
+    let targets = active_transport_targets(
+        data_dir,
+        topology,
+        local_status,
+        local_status.block_height.saturating_add(1),
+        "transport health",
+    )?;
+    let required = targets.len();
+    let outcomes = std::thread::scope(|scope| {
+        targets
+            .iter()
+            .map(|target| {
+                scope.spawn(move || {
+                    transport_authenticated_health_request(
+                        data_dir,
+                        topology,
+                        local_status,
+                        target,
+                        timeout_ms,
+                    )
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .map_err(|_| "transport health worker panicked".to_string())?
+            })
+            .collect::<Vec<_>>()
+    });
+    let authenticated = outcomes.iter().filter(|outcome| outcome.is_ok()).count();
+    let quorum = bft_quorum_threshold(required + 1)
+        .map_err(|error| format!("transport health quorum failed: {error}"))?;
+    if authenticated + 1 < quorum {
+        let failures = outcomes
+            .into_iter()
+            .filter_map(Result::err)
+            .collect::<Vec<_>>();
+        return Err(format!(
+            "authenticated transport health reached {authenticated}/{required} remote validators, below a quorum of {quorum} with this node: {}",
             failures.join("; ")
         ));
     }
@@ -3676,17 +3805,14 @@ pub(super) fn transport_peer_certified_batch_round(
             "--send-retries must be <= {MAX_TRANSPORT_SEND_RETRIES}"
         ));
     }
-    let resumed_delivery = resume_durable_certified_send_outbox_pending_only(
+    // Decision 1 (30 November 2026): propose once a quorum, counting this
+    // node, holds every block this node still owes; the rest is delivered in
+    // the background. See certified_delivery_quorum.rs for why this is safe.
+    let resumed_delivery = certified_delivery_quorum_gate(
         &options.data_dir,
         &options.topology_file,
-        CERTIFIED_SEND_OUTBOX_MAX_JOBS,
+        options.vote_phase_deadline_ms,
     )?;
-    if !resumed_delivery.all_completed {
-        return Err(format!(
-            "certified delivery outbox still has {} pending job(s); refusing a new proposal",
-            resumed_delivery.pending
-        ));
-    }
     let shielded_verifier_prewarm = prewarm_shielded_verifier_cache("peer certified batch round")?;
     // One store open per round (STO-07); closed when the round returns.
     let _store_lease = postfiat_node::hold_transactional_store(&options.data_dir)?;
@@ -4407,6 +4533,7 @@ pub(super) fn transport_peer_certified_batch_round(
         unresolved_vote_targets.clone()
     };
     let mut durable_job_files = BTreeMap::new();
+    let mut enqueue_failures = BTreeMap::<String, String>::new();
     let expected_block_hash = if options.local_apply_before_certified_send {
         let block_hash = durable_certified_send_expected_block_hash(
             &topology,
@@ -4423,7 +4550,10 @@ pub(super) fn transport_peer_certified_batch_round(
             );
         }
         for target in &certified_send_targets {
-            let job_file = enqueue_durable_certified_send_job(
+            // The block is certified: a bookkeeping failure here (the outbox
+            // bound, say) must not stop it being applied. The peer misses one
+            // push and pulls the block instead.
+            match enqueue_durable_certified_send_job(
                 &options.data_dir,
                 &topology,
                 &local_status.node_id,
@@ -4438,8 +4568,18 @@ pub(super) fn transport_peer_certified_batch_round(
                 options.timeout_ms,
                 options.send_retries,
                 options.retry_backoff_ms,
-            )?;
-            durable_job_files.insert(target.clone(), job_file);
+            ) {
+                Ok(job_file) => {
+                    durable_job_files.insert(target.clone(), job_file);
+                }
+                Err(error) => {
+                    eprintln!(
+                        "WARN certified block {} not queued for `{target}`: {error}",
+                        certification.block_height
+                    );
+                    enqueue_failures.insert(target.clone(), error);
+                }
+            }
         }
         Some(block_hash)
     } else {
@@ -4500,6 +4640,61 @@ pub(super) fn transport_peer_certified_batch_round(
     if options.defer_certified_sends {
         for target in &certified_send_targets {
             let send_start = Instant::now();
+            if let Some(error) = enqueue_failures.get(target) {
+                send_failures.push(TransportPeerFailureReport {
+                    to: target.clone(),
+                    error: format!("certified send not queued: {error}"),
+                });
+                // Even when the durable outbox is full, attempt a best-effort
+                // non-durable background send from a stable copy of the batch
+                // and certificate so peers still receive the certified block.
+                let fallback_dir = options
+                    .data_dir
+                    .join("certified-send-fallback")
+                    .join(format!(
+                        "h{}-{}-{}",
+                        certification.block_height,
+                        transport_artifact_component(target),
+                        std::process::id()
+                    ));
+                if std::fs::create_dir_all(&fallback_dir).is_ok() {
+                    let fallback_batch = fallback_dir.join("batch.json");
+                    let fallback_cert = fallback_dir.join("certificate.json");
+                    if std::fs::copy(&options.batch_file, &fallback_batch).is_ok()
+                        && std::fs::copy(&certificate_file, &fallback_cert).is_ok()
+                    {
+                        let data_dir = options.data_dir.clone();
+                        let topology_file = options.topology_file.clone();
+                        let target_id = target.clone();
+                        let batch_kind = Some(certification.batch_kind.clone());
+                        let timeout_ms = options.timeout_ms;
+                        let send_retries = options.send_retries;
+                        let retry_backoff_ms = options.retry_backoff_ms;
+                        let _ = std::thread::Builder::new()
+                            .name(format!(
+                                "certified-send-fallback-{}",
+                                transport_artifact_component(target)
+                            ))
+                            .spawn(move || {
+                                let _ = transport_batch_send_with_retries(
+                                    data_dir,
+                                    topology_file,
+                                    target_id,
+                                    batch_kind,
+                                    fallback_batch,
+                                    Some(fallback_cert),
+                                    timeout_ms,
+                                    send_retries,
+                                    retry_backoff_ms,
+                                );
+                                let _ = std::fs::remove_dir_all(&fallback_dir);
+                            });
+                    } else {
+                        let _ = std::fs::remove_dir_all(&fallback_dir);
+                    }
+                }
+                continue;
+            }
             let job_file = durable_job_files.get(target).ok_or_else(|| {
                 format!("durable certified send job missing for target `{target}`")
             })?;
@@ -4553,9 +4748,11 @@ pub(super) fn transport_peer_certified_batch_round(
                 handles.push(scope.spawn(move || {
                     let send_start = Instant::now();
                     let result = match durable_job_file {
-                        Some(job_file) => {
-                            send_durable_certified_send_job(&job_file, &data_dir, &topology_file)
-                        }
+                        Some(job_file) => send_durable_certified_send_job_exclusive(
+                            &job_file,
+                            &data_dir,
+                            &topology_file,
+                        ),
                         None => transport_batch_send_with_retries(
                             data_dir,
                             topology_file,
@@ -5235,7 +5432,7 @@ pub(super) fn transport_peer_certified_batch_loop(
             })
             .map_err(|error| format!("peer certified batch loop health status failed: {error}"))?;
             validate_status_matches_topology(&current_status, &topology)?;
-            authenticated_health = match transport_authenticated_peer_health(
+            authenticated_health = match transport_authenticated_peer_health_quorum(
                 &options.data_dir,
                 &topology,
                 &current_status,
@@ -5843,12 +6040,13 @@ pub(super) fn recover_published_committed_batch_sources(
     if published_sources.is_empty() {
         return Ok(true);
     }
-    let resumed = resume_durable_certified_send_outbox(
-        data_dir,
-        topology_file,
-        CERTIFIED_SEND_OUTBOX_MAX_JOBS,
-    )?;
-    if !resumed.all_completed {
+    // The same rule as a new proposal: a quorum must hold every block this
+    // node owes. Waiting for every peer stopped the loop for as long as one
+    // peer was down.
+    if let Err(refusal) =
+        certified_delivery_quorum_check(data_dir, topology_file, PEER_VOTE_PHASE_DEADLINE_MS)?
+    {
+        eprintln!("WARN peer certified batch loop recovery waits: {refusal}");
         return Ok(false);
     }
     for batch_file in published_sources {

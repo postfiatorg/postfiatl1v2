@@ -103,6 +103,7 @@ mod transport_batch_payload_tests {
                         asset_orchard_private_egress_verifier_ms: Some(0.0),
                         asset_orchard_private_egress_verifier_breakdown: None,
                     }),
+                    false,
                     Some(listener),
                     &shutdown_requested,
                 )
@@ -1285,6 +1286,7 @@ mod transport_batch_payload_tests {
                     asset_orchard_private_egress_verifier_ms: Some(0.0),
                     asset_orchard_private_egress_verifier_breakdown: None,
                 }),
+                false,
                 Some(listener),
                 &shutdown_requested,
             )
@@ -2200,6 +2202,7 @@ mod transport_batch_payload_tests {
                         asset_orchard_private_egress_verifier_ms: Some(0.0),
                         asset_orchard_private_egress_verifier_breakdown: None,
                     }),
+                    false,
                     Some(listener),
                     &stop,
                 )
@@ -2422,6 +2425,7 @@ mod transport_batch_payload_tests {
                         asset_orchard_private_egress_verifier_ms: Some(0.0),
                         asset_orchard_private_egress_verifier_breakdown: None,
                     }),
+                    false,
                     Some(listener),
                     &stop,
                 )
@@ -3213,6 +3217,7 @@ mod transport_batch_payload_tests {
                     asset_orchard_private_egress_verifier_ms: Some(0.0),
                     asset_orchard_private_egress_verifier_breakdown: None,
                 }),
+                false,
                 Some(listener),
                 &shutdown_requested,
             )
@@ -5590,6 +5595,7 @@ mod transport_batch_payload_tests {
                         asset_orchard_private_egress_verifier_ms: Some(0.0),
                         asset_orchard_private_egress_verifier_breakdown: None,
                     }),
+                    false,
                     Some(listener),
                     &shutdown_requested,
                 )
