@@ -62,8 +62,22 @@ remote destination, an rsync option, or a deletion operation.
   advance. Hosts whose row omits `signer_unit_file` keep the two-unit key-file
   sequence unchanged, and one stage report may mix key-file and signer-unit
   hosts (see [Run a validator with a separate signer](validator-signer-move.md)).
-  Note that the remote committee-roster check still inspects
-  `/var/lib/postfiat/<validator>/validator_keys.json` on each host.
+- The remote committee-roster check supports key-file hosts, already-migrated
+  two-user hosts, and mixed fleets. On a key-file host, it requires
+  `/var/lib/postfiat/<validator>/validator_keys.json` with
+  `postfiat-<validator>-signer.service` inactive, runs
+  `postfiat-node validate-local-keys --local-only`, and matches the key against
+  the active validator registry. On a two-user host, it requires no
+  `validator_keys.json` under `/var/lib/postfiat/<validator>`, checks
+  `postfiat-signer` ownership and permissions on
+  `/var/lib/postfiat-signer/<validator>` (`0700`),
+  `/var/lib/postfiat-signer/<validator>/validator_keys.json` (`0600`), and
+  `/run/postfiat-signer/<validator>/signer.sock` (`0660`), verifies that
+  `postfiat-<validator>-signer.service` is active on a release binary, checks
+  the node's `node_id`, queries the live signer `describe` RPC as `postfiat`,
+  and matches the on-disk signer key file and live signer vote/proposal keys
+  against the active validator registry. It never prints or transmits private
+  key material, and fails closed if both key files exist or neither exists.
 - A successful apply records local health and six-node RPC convergence. A
   failed copy, manifest check, restart, or convergence check does not advance
   rollout state.

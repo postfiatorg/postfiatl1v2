@@ -507,6 +507,393 @@ def fleet_convergence(
     raise AssertionError("unreachable fleet convergence retry state")
 
 
+_COMMITTEE_ROSTER_PROBE_PY = """\
+import json
+import os
+import pathlib
+import pwd
+import stat
+import subprocess
+import sys
+
+(
+    binary,
+    data_dir,
+    signer_dir,
+    signer_socket,
+    node_id,
+    expected_raw,
+    signer_active_raw,
+    signer_pid_raw,
+    signer_binary_ok_raw,
+    signer_user,
+    peer_user,
+) = sys.argv[1:]
+expected = int(expected_raw)
+signer_active = int(signer_active_raw)
+signer_pid = int(signer_pid_raw)
+signer_binary_ok = int(signer_binary_ok_raw)
+
+registry_response = json.loads(
+    subprocess.run(
+        [binary, 'rpc', '--method', 'validators', '--data-dir', data_dir],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+)
+registry = registry_response.get('result', {})
+registry_records = registry.get('validators', [])
+matching_registry = [
+    record
+    for record in registry_records
+    if isinstance(record, dict) and record.get('node_id') == node_id
+]
+registry_record = matching_registry[0] if len(matching_registry) == 1 else None
+
+
+def emit(signer_mode, local_signer_valid, local_signer_matches_registry, error=None):
+    report = {
+        'schema': 'postfiat-safe-rollout-committee-roster-v1',
+        'node_id': node_id,
+        'signer_mode': signer_mode,
+        'local_signer_valid': bool(local_signer_valid),
+        'local_signer_matches_registry': bool(local_signer_matches_registry),
+        'registry_root': registry.get('registry_root'),
+        'registry_validator_count': registry.get('validator_count'),
+        'registry_validator_ids': [
+            record.get('node_id')
+            for record in registry_records
+            if isinstance(record, dict)
+        ],
+    }
+    if error:
+        report['signer_check_error'] = error
+    print(json.dumps(report, sort_keys=True))
+    sys.exit(0)
+
+
+data_path = pathlib.Path(data_dir)
+signer_path = pathlib.Path(signer_dir)
+data_key = data_path / 'validator_keys.json'
+signer_key = signer_path / 'validator_keys.json'
+
+data_dir_key_files = []
+for walk_root, walk_dirs, walk_files in os.walk(data_dir):
+    for name in walk_files + walk_dirs:
+        if name == 'validator_keys.json':
+            data_dir_key_files.append(os.path.join(walk_root, name))
+
+has_data_key = os.path.lexists(data_key)
+has_any_data_key = has_data_key or bool(data_dir_key_files)
+has_signer_key = os.path.lexists(signer_key)
+
+if has_any_data_key and has_signer_key:
+    emit(
+        'ambiguous',
+        False,
+        False,
+        'both data-dir and signer-dir validator_keys.json exist',
+    )
+
+if not has_any_data_key and not has_signer_key:
+    emit(
+        'missing',
+        False,
+        False,
+        'neither data-dir nor signer-dir validator_keys.json exists',
+    )
+
+if has_any_data_key:
+    if not has_data_key:
+        emit(
+            'missing',
+            False,
+            False,
+            'expected top-level data-dir validator_keys.json is missing',
+        )
+    if signer_active == 1:
+        emit(
+            'ambiguous',
+            False,
+            False,
+            'signer service is active while data-dir validator_keys.json exists',
+        )
+    local = json.loads(
+        subprocess.run(
+            [
+                binary,
+                'validate-local-keys',
+                '--data-dir',
+                data_dir,
+                '--validators',
+                str(expected),
+                '--local-only',
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+    )
+    private_file = json.loads(data_key.read_text(encoding='utf-8'))
+    private_records = private_file.get('validators', [])
+    matching_local = [
+        record
+        for record in private_records
+        if isinstance(record, dict) and record.get('node_id') == node_id
+    ]
+    local_record = matching_local[0] if len(matching_local) == 1 else None
+    local_signer_valid = (
+        local.get('node_id') == node_id
+        and local.get('validator_keys_valid') is True
+        and local.get('validator_key_permissions_valid') is True
+        and local.get('validator_key_count') == 1
+        and local.get('required_validator_count') == 1
+        and len(private_records) == 1
+    )
+    local_signer_matches_registry = (
+        local_record is not None
+        and registry_record is not None
+        and isinstance(local_record.get('public_key_hex'), str)
+        and bool(local_record.get('public_key_hex'))
+        and local_record.get('public_key_hex') == registry_record.get('public_key_hex')
+        and isinstance(local_record.get('algorithm_id'), str)
+        and bool(local_record.get('algorithm_id'))
+        and local_record.get('algorithm_id') == registry_record.get('algorithm_id')
+    )
+    emit('key-file', local_signer_valid, local_signer_matches_registry)
+
+# Two-user signer host: validator_keys.json exists only under signer_dir.
+if signer_active != 1 or signer_pid <= 0 or signer_binary_ok != 1:
+    emit('two-user', False, False, 'signer service is not active on a release binary')
+
+status_report = json.loads(
+    subprocess.run(
+        [binary, 'status', '--data-dir', data_dir],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+)
+if status_report.get('node_id') != node_id:
+    emit('two-user', False, False, 'data-dir node_id does not match validator')
+
+try:
+    signer_uid = pwd.getpwnam(signer_user).pw_uid
+except KeyError:
+    emit('two-user', False, False, 'signer Unix user does not exist')
+
+try:
+    dir_stat = os.lstat(signer_dir)
+    key_stat = os.lstat(signer_key)
+    sock_stat = os.lstat(signer_socket)
+except OSError:
+    emit('two-user', False, False, 'signer directory, key file, or socket is missing')
+
+dir_ok = (
+    stat.S_ISDIR(dir_stat.st_mode)
+    and dir_stat.st_uid == signer_uid
+    and stat.S_IMODE(dir_stat.st_mode) == 0o700
+)
+key_ok = (
+    stat.S_ISREG(key_stat.st_mode)
+    and key_stat.st_uid == signer_uid
+    and stat.S_IMODE(key_stat.st_mode) == 0o600
+)
+sock_ok = (
+    stat.S_ISSOCK(sock_stat.st_mode)
+    and sock_stat.st_uid == signer_uid
+    and stat.S_IMODE(sock_stat.st_mode) == 0o660
+)
+if not (dir_ok and key_ok and sock_ok):
+    emit(
+        'two-user',
+        False,
+        False,
+        'signer directory, key file, or socket permissions/ownership invalid',
+    )
+
+try:
+    private_file = json.loads(signer_key.read_text(encoding='utf-8'))
+except (OSError, json.JSONDecodeError):
+    emit('two-user', False, False, 'signer validator_keys.json is unreadable or invalid JSON')
+
+private_records = (
+    private_file.get('validators') if isinstance(private_file, dict) else None
+)
+if (
+    not isinstance(private_records, list)
+    or len(private_records) != 1
+    or not isinstance(private_records[0], dict)
+):
+    emit(
+        'two-user',
+        False,
+        False,
+        'signer validator_keys.json must contain exactly one validator record',
+    )
+
+local_record = private_records[0]
+file_key_valid = (
+    local_record.get('node_id') == node_id
+    and isinstance(local_record.get('algorithm_id'), str)
+    and bool(local_record.get('algorithm_id'))
+    and isinstance(local_record.get('public_key_hex'), str)
+    and bool(local_record.get('public_key_hex'))
+    and isinstance(local_record.get('private_key_hex'), str)
+    and bool(local_record.get('private_key_hex'))
+)
+if not file_key_valid:
+    emit(
+        'two-user',
+        False,
+        False,
+        'signer validator_keys.json record is incomplete or wrong node_id',
+    )
+
+describe_code = (
+    "import json, socket, struct, sys\\n"
+    "req = json.dumps({'schema': 'postfiat.validator_signer.request.v1', 'method': 'describe'}).encode('utf-8')\\n"
+    "with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:\\n"
+    "    s.settimeout(5.0)\\n"
+    "    s.connect(sys.argv[1])\\n"
+    "    s.sendall(struct.pack('>I', len(req)) + req)\\n"
+    "    hdr = b''\\n"
+    "    while len(hdr) < 4:\\n"
+    "        chunk = s.recv(4 - len(hdr))\\n"
+    "        if not chunk:\\n"
+    "            raise RuntimeError('eof reading header')\\n"
+    "        hdr += chunk\\n"
+    "    n = struct.unpack('>I', hdr)[0]\\n"
+    "    if n == 0 or n > 1048576:\\n"
+    "        raise RuntimeError('invalid response length')\\n"
+    "    body = b''\\n"
+    "    while len(body) < n:\\n"
+    "        chunk = s.recv(n - len(body))\\n"
+    "        if not chunk:\\n"
+    "            raise RuntimeError('eof reading body')\\n"
+    "        body += chunk\\n"
+    "print(body.decode('utf-8'))\\n"
+)
+try:
+    describe_proc = subprocess.run(
+        [
+            'runuser',
+            '-u',
+            peer_user,
+            '--',
+            sys.executable,
+            '-c',
+            describe_code,
+            signer_socket,
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    describe_resp = json.loads(describe_proc.stdout)
+except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+    emit('two-user', False, False, 'signer socket describe failed')
+
+desc = describe_resp.get('describe') if isinstance(describe_resp, dict) else None
+if (
+    not isinstance(describe_resp, dict)
+    or describe_resp.get('schema') != 'postfiat.validator_signer.response.v1'
+    or describe_resp.get('ok') is not True
+    or not isinstance(desc, dict)
+):
+    emit('two-user', False, False, 'signer describe response was rejected or malformed')
+
+
+def single_key_tuple(records):
+    if not isinstance(records, list) or len(records) != 1 or not isinstance(records[0], dict):
+        return None
+    rec = records[0]
+    nid, alg, pub = rec.get('node_id'), rec.get('algorithm_id'), rec.get('public_key_hex')
+    if not all(isinstance(val, str) and bool(val) for val in (nid, alg, pub)):
+        return None
+    return (nid, alg, pub)
+
+
+file_tuple = (
+    local_record['node_id'],
+    local_record['algorithm_id'],
+    local_record['public_key_hex'],
+)
+vote_tuple = single_key_tuple(desc.get('vote_keys'))
+proposal_tuple = single_key_tuple(desc.get('proposal_keys'))
+registry_tuple = (
+    (
+        registry_record.get('node_id'),
+        registry_record.get('algorithm_id'),
+        registry_record.get('public_key_hex'),
+    )
+    if isinstance(registry_record, dict)
+    else None
+)
+local_signer_valid = (
+    desc.get('uid') == signer_uid
+    and desc.get('pid') == signer_pid
+    and desc.get('durable_double_sign_protection') is True
+    and vote_tuple == file_tuple
+    and proposal_tuple == file_tuple
+)
+local_signer_matches_registry = (
+    local_signer_valid
+    and registry_tuple is not None
+    and file_tuple == registry_tuple
+)
+error = None
+if not local_signer_valid:
+    error = 'live signer describe metadata or loaded keys do not match signer key file'
+elif not local_signer_matches_registry:
+    error = 'signer key does not match active validator registry'
+emit('two-user', local_signer_valid, local_signer_matches_registry, error)
+"""
+
+
+def _committee_roster_remote_script(validator_id: str, expected_count: int) -> str:
+    service = f"postfiat-{validator_id}.service"
+    signer_service = f"postfiat-{validator_id}-signer.service"
+    data_dir = f"/var/lib/postfiat/{validator_id}"
+    signer_dir = f"/var/lib/postfiat-signer/{validator_id}"
+    signer_socket = f"/run/postfiat-signer/{validator_id}/signer.sock"
+    return (
+        "set -eu\n"
+        f"active_pid=$(systemctl show --property=MainPID --value {shlex.quote(service)})\n"
+        'case "$active_pid" in \'\'|*[!0-9]*|0) exit 97;; esac\n'
+        'active_binary=$(readlink -f "/proc/$active_pid/exe")\n'
+        'case "$active_binary" in /opt/postfiat/releases/*/postfiat-node) ;; *) exit 98;; esac\n'
+        'test -x "$active_binary"\n'
+        "signer_active=0\n"
+        "signer_pid=0\n"
+        "signer_binary_ok=0\n"
+        f"if systemctl is-active --quiet {shlex.quote(signer_service)} 2>/dev/null; then\n"
+        "  signer_active=1\n"
+        f"  signer_pid=$(systemctl show --property=MainPID --value {shlex.quote(signer_service)})\n"
+        '  case "$signer_pid" in\n'
+        "    ''|*[!0-9]*|0) signer_pid=0 ;;\n"
+        "    *)\n"
+        '      signer_binary=$(readlink -f "/proc/$signer_pid/exe" 2>/dev/null || true)\n'
+        '      case "$signer_binary" in\n'
+        "        /opt/postfiat/releases/*/postfiat-node)\n"
+        '          if test -x "$signer_binary"; then signer_binary_ok=1; fi\n'
+        "          ;;\n"
+        "      esac\n"
+        "      ;;\n"
+        "  esac\n"
+        "fi\n"
+        f"python3 - \"$active_binary\" {shlex.quote(data_dir)} "
+        f"{shlex.quote(signer_dir)} {shlex.quote(signer_socket)} "
+        f"{shlex.quote(validator_id)} {expected_count} "
+        '"$signer_active" "$signer_pid" "$signer_binary_ok" '
+        "postfiat-signer postfiat <<'PY'\n"
+        f"{_COMMITTEE_ROSTER_PROBE_PY}"
+        "PY\n"
+    )
+
+
 def verify_remote_committee_rosters(
     runner: Runner,
     inventory: Sequence[InventoryEntry],
@@ -517,69 +904,8 @@ def verify_remote_committee_rosters(
     expected_ids = [row.validator_id for row in inventory]
     reports: list[dict[str, Any]] = []
     for row in inventory:
-        service = f"postfiat-{row.validator_id}.service"
-        data_dir = f"/var/lib/postfiat/{row.validator_id}"
-        remote_script = (
-            "set -eu\n"
-            f"active_pid=$(systemctl show --property=MainPID --value {shlex.quote(service)})\n"
-            "case \"$active_pid\" in ''|*[!0-9]*|0) exit 97;; esac\n"
-            "active_binary=$(readlink -f \"/proc/$active_pid/exe\")\n"
-            "case \"$active_binary\" in /opt/postfiat/releases/*/postfiat-node) ;; *) exit 98;; esac\n"
-            "test -x \"$active_binary\"\n"
-            f"python3 - \"$active_binary\" {shlex.quote(data_dir)} "
-            f"{shlex.quote(row.validator_id)} {expected_count} <<'PY'\n"
-            "import json\n"
-            "import pathlib\n"
-            "import subprocess\n"
-            "import sys\n"
-            "binary, data_dir, node_id, expected_raw = sys.argv[1:]\n"
-            "expected = int(expected_raw)\n"
-            "local = json.loads(subprocess.run(\n"
-            "    [binary, 'validate-local-keys', '--data-dir', data_dir,\n"
-            "     '--validators', str(expected), '--local-only'],\n"
-            "    check=True, capture_output=True, text=True,\n"
-            ").stdout)\n"
-            "registry_response = json.loads(subprocess.run(\n"
-            "    [binary, 'rpc', '--method', 'validators', '--data-dir', data_dir],\n"
-            "    check=True, capture_output=True, text=True,\n"
-            ").stdout)\n"
-            "registry = registry_response.get('result', {})\n"
-            "private_file = json.loads(\n"
-            "    (pathlib.Path(data_dir) / 'validator_keys.json').read_text()\n"
-            ")\n"
-            "private_records = private_file.get('validators', [])\n"
-            "registry_records = registry.get('validators', [])\n"
-            "local_record = next(\n"
-            "    (record for record in private_records if record.get('node_id') == node_id),\n"
-            "    None,\n"
-            ")\n"
-            "registry_record = next(\n"
-            "    (record for record in registry_records if record.get('node_id') == node_id),\n"
-            "    None,\n"
-            ")\n"
-            "report = {\n"
-            "    'schema': 'postfiat-safe-rollout-committee-roster-v1',\n"
-            "    'node_id': node_id,\n"
-            "    'local_signer_valid': (\n"
-            "        local.get('validator_keys_valid') is True\n"
-            "        and local.get('validator_key_permissions_valid') is True\n"
-            "        and local.get('validator_key_count') == 1\n"
-            "        and local.get('required_validator_count') == 1\n"
-            "    ),\n"
-            "    'local_signer_matches_registry': (\n"
-            "        local_record is not None\n"
-            "        and registry_record is not None\n"
-            "        and local_record.get('public_key_hex')\n"
-            "            == registry_record.get('public_key_hex')\n"
-            "    ),\n"
-            "    'registry_root': registry.get('registry_root'),\n"
-            "    'registry_validator_count': registry.get('validator_count'),\n"
-            "    'registry_validator_ids': [\n"
-            "        record.get('node_id') for record in registry_records\n"
-            "    ],\n"
-            "}\n"
-            "print(json.dumps(report, sort_keys=True))\n"
-            "PY\n"
+        remote_script = _committee_roster_remote_script(
+            row.validator_id, expected_count
         )
         result = runner.run(
             ["ssh", "-o", "BatchMode=yes", _ssh_target(row, user), "bash", "-s"],
@@ -591,6 +917,10 @@ def verify_remote_committee_rosters(
             raise SafetyError(
                 f"committee-roster validation returned invalid JSON for {row.validator_id}"
             ) from error
+        if not isinstance(report, dict):
+            raise SafetyError(
+                f"committee-roster validation returned non-object JSON for {row.validator_id}"
+            )
         expected = {
             "schema": "postfiat-safe-rollout-committee-roster-v1",
             "node_id": row.validator_id,
@@ -600,13 +930,19 @@ def verify_remote_committee_rosters(
             "registry_validator_ids": expected_ids,
         }
         observed = {key: report.get(key) for key in expected}
-        if observed != expected:
+        signer_mode = report.get("signer_mode")
+        signer_mode_valid = signer_mode is None or signer_mode in {"key-file", "two-user"}
+        if observed != expected or not signer_mode_valid:
+            detail = report.get("signer_check_error") or signer_mode
+            suffix = f" ({detail})" if detail else ""
             raise SafetyError(
-                f"incomplete or invalid committee roster on {row.validator_id}: "
+                f"incomplete or invalid committee roster on {row.validator_id}{suffix}: "
                 f"expected {expected}, observed {observed}"
             )
         reports.append(observed)
         reports[-1]["registry_root"] = report.get("registry_root")
+        if signer_mode is not None:
+            reports[-1]["signer_mode"] = signer_mode
     roots = {report.get("registry_root") for report in reports}
     if None in roots or "" in roots or len(roots) != 1:
         raise SafetyError(f"validator registry roots are incomplete or divergent: {roots}")
