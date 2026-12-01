@@ -478,10 +478,6 @@ pub(crate) fn recent_blocks_for(
     store.read_blocks_window(Some(first), count)
 }
 
-fn current_registry(store: &NodeStore) -> io::Result<ValidatorRegistry> {
-    read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))
-}
-
 /// The check a voter runs on a proposal before it signs anything for it.
 pub(crate) fn validate_proposal_block_clock(
     store: &NodeStore,
@@ -514,9 +510,8 @@ pub(crate) fn validate_proposal_block_clock(
             )));
         }
     }
-    let governance =
-        governance_with_due_validator_registry_activations(store, genesis, proposal.block_height)?;
-    let registry = current_registry(store)?;
+    let (governance, registry) =
+        validator_set_state_for_block(store, genesis, proposal.block_height)?;
     validate_block_clock_rules(
         genesis,
         &mut Committees::new(&governance, &registry),
@@ -580,8 +575,7 @@ pub(crate) fn validate_certified_block_clock(
             .iter()
             .map(|late_vote| late_vote.block_height),
     )?;
-    let governance = governance_with_due_validator_registry_activations(&store, genesis, height)?;
-    let registry = current_registry(&store)?;
+    let (governance, registry) = validator_set_state_for_block(&store, genesis, height)?;
     validate_block_clock_rules(
         genesis,
         &mut Committees::new(&governance, &registry),
@@ -816,8 +810,7 @@ pub(crate) fn stamp_block_proposal(
         Some(parent_time) if now <= parent_time => parent_time.saturating_add(1),
         _ => now,
     };
-    let governance = governance_with_due_validator_registry_activations(store, genesis, height)?;
-    let registry = current_registry(store)?;
+    let (governance, registry) = validator_set_state_for_block(store, genesis, height)?;
     let mut committees = Committees::new(&governance, &registry);
     let mut chosen = Vec::new();
     for vote in pool {
@@ -1027,8 +1020,10 @@ pub fn admit_late_votes_to_pool(
     {
         voted_blocks.extend(store.read_blocks_window(Some(height), 1)?);
     }
-    let governance = store.read_governance()?;
-    let registry = current_registry(&store)?;
+    let next_height = tip
+        .checked_add(1)
+        .ok_or_else(|| invalid("block height overflow"))?;
+    let (governance, registry) = validator_set_state_for_block(&store, &genesis, next_height)?;
     let mut committees = Committees::new(&governance, &registry);
     let domain = ChainDomain::of(&genesis);
     std::fs::create_dir_all(&dir)?;
