@@ -434,8 +434,8 @@ fn resolve_path_without_creating(path: &Path) -> io::Result<PathBuf> {
                 return Ok(resolved);
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                if let Ok(metadata) = std::fs::symlink_metadata(ancestor)
-                    && metadata.file_type().is_symlink()
+                if std::fs::symlink_metadata(ancestor)
+                    .is_ok_and(|metadata| metadata.file_type().is_symlink())
                 {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
@@ -574,12 +574,18 @@ fn read_public_faucet_account_file(path: &Path, faucet_balance: u64) -> io::Resu
     ))
 }
 
+enum FaucetKeyWrite<'a> {
+    None,
+    OutsideDataDir(&'a Path, &'a DevKeyFile),
+    LegacyTestFixture(&'a Path, &'a DevKeyFile),
+}
+
 fn finish_init_with_genesis(
     data_dir: PathBuf,
     node_id: String,
     genesis: Genesis,
     faucet_account: Account,
-    faucet_key_write: Option<(&Path, &DevKeyFile)>,
+    faucet_key_write: FaucetKeyWrite<'_>,
 ) -> io::Result<StatusReport> {
     let store = NodeStore::new(&data_dir);
     let state = NodeState::initialized(node_id);
@@ -591,9 +597,15 @@ fn finish_init_with_genesis(
     renew_inventory_incarnation(&data_dir)?;
     store.write_ledger(&genesis_ledger_state(&genesis, faucet_account.clone())?)?;
     write_faucet_account_file(&data_dir.join(FAUCET_ACCOUNT_FILE), &faucet_account)?;
-    if let Some((key_path, faucet_key)) = faucet_key_write {
-        ensure_faucet_key_path_outside_data_dir(&data_dir, key_path)?;
-        write_key_file(key_path, faucet_key)?;
+    match faucet_key_write {
+        FaucetKeyWrite::None => {}
+        FaucetKeyWrite::OutsideDataDir(key_path, faucet_key) => {
+            ensure_faucet_key_path_outside_data_dir(&data_dir, key_path)?;
+            write_key_file(key_path, faucet_key)?;
+        }
+        FaucetKeyWrite::LegacyTestFixture(key_path, faucet_key) => {
+            write_key_file(key_path, faucet_key)?;
+        }
     }
     ensure_validator_keys(&store, genesis.validator_count)?;
     ensure_validator_registry_genesis(&store)?;
@@ -651,7 +663,13 @@ pub(super) fn init_with_genesis_and_faucet(
                 Some(faucet_key.public_key_hex.clone()),
             );
             faucet_key.private_key_hex.zeroize();
-            finish_init_with_genesis(data_dir, node_id, genesis, faucet_account, None)
+            finish_init_with_genesis(
+                data_dir,
+                node_id,
+                genesis,
+                faucet_account,
+                FaucetKeyWrite::None,
+            )
         }
         GenesisFaucetKeyTarget::WriteOutsideDataDir(key_path) => {
             preflight_faucet_key_output_path(&data_dir, &key_path)?;
@@ -666,14 +684,20 @@ pub(super) fn init_with_genesis_and_faucet(
                 node_id,
                 genesis,
                 faucet_account,
-                Some((&key_path, &faucet_key)),
+                FaucetKeyWrite::OutsideDataDir(&key_path, &faucet_key),
             );
             faucet_key.private_key_hex.zeroize();
             result
         }
         GenesisFaucetKeyTarget::PublicAccountFile(account_path) => {
             let faucet_account = read_public_faucet_account_file(&account_path, faucet_balance)?;
-            finish_init_with_genesis(data_dir, node_id, genesis, faucet_account, None)
+            finish_init_with_genesis(
+                data_dir,
+                node_id,
+                genesis,
+                faucet_account,
+                FaucetKeyWrite::None,
+            )
         }
     }
 }
@@ -696,7 +720,7 @@ pub(super) fn init_with_genesis(
         node_id,
         genesis,
         faucet_account,
-        Some((&faucet_key_path, &faucet_key)),
+        FaucetKeyWrite::LegacyTestFixture(&faucet_key_path, &faucet_key),
     );
     faucet_key.private_key_hex.zeroize();
     result

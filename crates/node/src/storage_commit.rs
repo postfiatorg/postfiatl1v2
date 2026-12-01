@@ -1206,14 +1206,11 @@ pub(super) fn next_pending_sender_sequence(
 }
 
 fn atomic_write_private_key_bytes(path: &Path, contents: &[u8]) -> io::Result<()> {
-    use std::io::Write;
     #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
 
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
+    if let Some(parent) = path.parent().filter(|value| !value.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
     }
     let parent = path
         .parent()
@@ -1233,7 +1230,7 @@ fn atomic_write_private_key_bytes(path: &Path, contents: &[u8]) -> io::Result<()
             ".{file_name}.{}.{nonce}.{attempt}.tmp",
             std::process::id()
         ));
-        let mut options = fs::OpenOptions::new();
+        let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
         options.mode(0o600);
@@ -1257,16 +1254,16 @@ fn atomic_write_private_key_bytes(path: &Path, contents: &[u8]) -> io::Result<()
         }
     };
     if let Err(error) = file.write_all(contents).and_then(|()| file.sync_all()) {
-        let _ = fs::remove_file(&temporary);
+        let _ = std::fs::remove_file(&temporary);
         return Err(error);
     }
     drop(file);
-    if let Err(error) = fs::rename(&temporary, path) {
-        let _ = fs::remove_file(&temporary);
+    if let Err(error) = std::fs::rename(&temporary, path) {
+        let _ = std::fs::remove_file(&temporary);
         return Err(error);
     }
     #[cfg(unix)]
-    if let Ok(dir) = fs::File::open(parent) {
+    if let Ok(dir) = std::fs::File::open(parent) {
         let _ = dir.sync_all();
     }
     set_private_file_permissions(path)
@@ -1274,7 +1271,7 @@ fn atomic_write_private_key_bytes(path: &Path, contents: &[u8]) -> io::Result<()
 
 pub(super) fn write_key_file(path: &Path, key_file: &DevKeyFile) -> io::Result<()> {
     validate_dev_key_file(key_file)?;
-    let mut bytes = zeroize::Zeroizing::new(serde_json::to_vec_pretty(key_file).map_err(invalid_data)?);
+    let mut bytes = Zeroizing::new(serde_json::to_vec_pretty(key_file).map_err(invalid_data)?);
     bytes.push(b'\n');
     atomic_write_private_key_bytes(path, &bytes)
 }
