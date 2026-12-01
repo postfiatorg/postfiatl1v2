@@ -76,7 +76,7 @@ This is the most important track. Founder decisions 1, 2 and 3.
 
 **A3. The wallet proxy only forwards transactions.** Remove its proposer choice and its round-skipping (`wallet-proxy/rpc-routing.js`). Waits on A2.
 
-**A4. Stall alarm, part 2.** Alert when no block has been made for two heartbeat intervals. Waits on A2.
+**A4. Stall alarm, part 2.** Merged in [#414](https://github.com/postfiatorg/postfiatl1v2/pull/414) (`ops/chain-watch` tracks `height_since`, alerts after two heartbeat intervals with `--heartbeat-seconds 0` opt-out for pre-heartbeat chains, 17 unit tests in CI, 16/16 CI green).
 
 ### Track B. No single validator can take over or stop the chain
 
