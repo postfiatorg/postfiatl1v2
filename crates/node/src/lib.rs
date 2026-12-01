@@ -617,8 +617,6 @@ mod fastpay_committee_prepare;
 mod fastpay_recovery_node;
 pub mod fastpay_rpc_v2;
 mod fastswap_control_signing;
-#[cfg(test)]
-use consensus_artifacts::{load_validator_pubkeys, write_signed_transfer_file};
 pub use consensus_artifacts::*;
 #[allow(unused_imports)]
 use consensus_artifacts::{
@@ -639,8 +637,8 @@ use consensus_artifacts::{
     decode_ml_dsa_65_public_key_hex, decode_ml_dsa_65_signature_hex,
     display_relative_artifact_path, governance_action_batch_id_matches_genesis_hash,
     governance_genesis_bundle_hash, governance_replay_path_reference, invalid_data,
-    load_active_validator_pubkeys, local_validator_ids,
-    mempool_batch_domain, operator_cobalt_trust_binding_from_options, operator_manifest_hash,
+    load_active_validator_pubkeys, local_validator_ids, mempool_batch_domain,
+    operator_cobalt_trust_binding_from_options, operator_manifest_hash,
     operator_manifest_signing_payload, operator_manifest_signing_payload_bytes,
     ordered_shielded_mint_creator, read_amendment_file, read_batch_file,
     read_bounded_json_text_file, read_bridge_action_batch_file, read_governance_action_batch_file,
@@ -670,6 +668,8 @@ use consensus_artifacts::{
     write_validator_registry_update_file, BlockVoteTarget, GovernanceGenesisBundleHashPayload,
     OperatorManifestHashPayload, OperatorManifestSigningPayload,
 };
+#[cfg(test)]
+use consensus_artifacts::{load_validator_pubkeys, write_signed_transfer_file};
 pub use consensus_v2_finality::*;
 pub use consensus_v2_store::*;
 pub use ethereum_checkpoint_signing::*;
