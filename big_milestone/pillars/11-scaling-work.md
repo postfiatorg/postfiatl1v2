@@ -111,7 +111,7 @@ Found on 30 November by review. Issue [#382](https://github.com/postfiatorg/post
 
 **B2. The validator list comes from the chain, not from the names the chain started with.** Merged in [#386](https://github.com/postfiatorg/postfiatl1v2/pull/386) (real-transport `validator_set_changes_on_a_running_consensus_v2_network` passed for remove, admit, suspend/restore, and key rotation; live-chain committee derivation verified via 2,225-block `release-replay-check`).
 
-**B3. One record of signed funds across fast payment signing sets.** Local node signer merged in [#386](https://github.com/postfiatorg/postfiatl1v2/pull/386); matching separate-signer change open in [#389](https://github.com/postfiatorg/postfiatl1v2/pull/389) (approved, CI running).
+**B3. One record of signed funds across fast payment signing sets.** Merged: local node signer in [#386](https://github.com/postfiatorg/postfiatl1v2/pull/386), separate signer in [#389](https://github.com/postfiatorg/postfiatl1v2/pull/389) (with WAL v2 one-way upgrade note, 15/15 CI green).
 
 **B4. Fast payment signing set at any size.**
 Start: [#365](https://github.com/postfiatorg/postfiatl1v2/pull/365). Reviewed twice; text corrected to match the real chain. Needs its final re-check, then merge. The signing-set install rule in it relies on B1 to be safe.
