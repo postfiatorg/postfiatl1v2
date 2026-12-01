@@ -114,8 +114,9 @@ lake env lean FastPayV3/Verify.lean      # prints the axioms of the headline the
 lake exe fastpay_v3_check                # 27 executable model checks
 ```
 
-`lean-check.toml` lists every theorem name (95, including private lemmas) for
-`scripts/check-lean-formal-proofs` (PR #369), which builds with `--wfail`, audits the axioms of
-every declaration, replays every module with lean4checker `v4.20.0`, compares the theorem names
-as an exact set and runs `fastpay_v3_check`. Refresh the list with
-`scripts/check-lean-formal-proofs --print-theorems formal/lean/fastpay-v3`.
+`lean-check.toml` pins the SHA-256 fingerprint of every theorem statement (95, including private
+lemmas) and every transitively referenced package-local definition (359) for
+`scripts/check-lean-formal-proofs` (PR #369). The checker builds with `--wfail`, audits the axioms
+of every declaration, replays every module with lean4checker `v4.20.0`, verifies every theorem and
+definition fingerprint as an exact match, and runs `fastpay_v3_check`. Refresh the manifest tables
+with `scripts/check-lean-formal-proofs --print-theorems formal/lean/fastpay-v3`.

@@ -14,3 +14,7 @@
 /wallet-proxy/ @goodalexander
 /.github/workflows/ @goodalexander
 /SECURITY.md @goodalexander
+/scripts/check-lean-formal-proofs @goodalexander
+/formal/lean/**/lean-check.toml @goodalexander
+/formal/lean/lean-release.sha256 @goodalexander
+/formal/lean/lean4checker.sha256 @goodalexander
