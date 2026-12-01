@@ -31,7 +31,7 @@ use postfiat_network::{
 };
 use postfiat_node::{
     account, account_assets, account_bridge_holds, account_escrows, account_lines, account_nfts,
-    account_offers, account_tx, account_tx_index_status, active_validator_ids_for_node,
+    account_offers, account_tx, account_tx_index_status, active_validator_ids_for_block,
     asset_bridge_holds, fastpay_fee_quote,
     admit_fastlane_primary_to_mempool, aggregate_block_certificate,
     aggregate_block_timeout_certificate, aggregate_prevalidated_verified_block_certificate,
@@ -516,6 +516,7 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
         | "ratify-nft-scaling-v1-activation-height"
         | "ratify-asset-gate-v1-activation-height"
         | "ratify-navcoin-vault-safety-v1-activation-height"
+        | "ratify-governance-bft-quorum-v1-activation-height"
         | "ratify-orchard-aware-bridge-claim-activation-height"
         | "ratify-pfusdc-source-series-activation-height"
         | "ratify-solana-exit-open"

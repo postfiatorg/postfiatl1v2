@@ -88,10 +88,19 @@ pub(super) fn verify_blocks_from_store(
         .as_ref()
         .map(|checkpoint| checkpoint.ordered_batches.len())
         .unwrap_or(0);
+    let current_height = history_base_height
+        .checked_add(blocks.blocks.len() as u64)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "block height overflow"))?;
     let live_validator_registry = if policy == RegistryReplayPolicy::Historical {
-        let registry =
-            read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
-        validate_validator_registry_for_count(&registry, governance.active_validator_count)?;
+        let next_height = current_height
+            .checked_add(1)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "block height overflow"))?;
+        let (next_governance, registry) =
+            validator_set_state_for_block(store, &genesis, next_height)?;
+        validate_validator_registry_for_validators(
+            &registry,
+            &active_validator_ids(&next_governance)?,
+        )?;
         Some(registry)
     } else {
         None
@@ -108,9 +117,6 @@ pub(super) fn verify_blocks_from_store(
             .or_default() += 1;
     }
     let mut block_receipt_counts = HashMap::<String, usize>::new();
-    let current_height = history_base_height
-        .checked_add(blocks.blocks.len() as u64)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "block height overflow"))?;
     let policy = match policy {
         RegistryReplayPolicy::PinnedOrdered(pins) => RegistryReplayPolicy::PinnedOrdered(
             &pins[..pins.partition_point(|pin| pin.height <= current_height)],
@@ -1356,6 +1362,7 @@ pub(super) fn update_governance_for_certificate_replay(
         .amendments
         .iter()
         .any(|a| consensus_artifacts::requires_pq_registry(a, governance, block.header.height))
+        || postfiat_types::governance_bft_quorum_v1_active(genesis, governance, block.header.height)
     {
         verify_live_signed_governance_batch(
             genesis,
@@ -1683,6 +1690,120 @@ pub(super) fn governance_with_due_validator_registry_activations(
         block_height,
     )?;
     Ok(governance)
+}
+
+/// Governance and validator registry of the committee that certifies the
+/// block at `block_height`: the committed state with every registry update
+/// due at that height applied. This is the set block replay checks the
+/// certificate against (`activate_validator_registry_updates_for_height`), so
+/// a proposer, a voter and the consensus v2 domain all agree on it at a
+/// membership or key boundary.
+pub(super) fn validator_set_state_for_block(
+    store: &NodeStore,
+    genesis: &Genesis,
+    block_height: u64,
+) -> io::Result<(GovernanceState, ValidatorRegistry)> {
+    let mut governance = store.read_governance()?;
+    let due = activate_due_validator_registry_updates_for_commit(
+        store,
+        genesis,
+        &mut governance,
+        block_height,
+    )?;
+    let registry = match due.registry {
+        Some(registry) => registry,
+        None => read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?,
+    };
+    Ok((governance, registry))
+}
+
+/// Reconstructs the validator registry that certified `block_height` from the
+/// persisted live registry and `governance`.
+///
+/// On the block where a validator registry update activates
+/// (`update.activation_height == block_height`), `live_validator_registry_after_due_updates`
+/// applies the update to `validator_registry.json` during commit while
+/// `governance.active_validators` still records the committee that certified
+/// `block_height` (updates take effect in consensus at `block_height + 1`).
+/// Reversing any already-applied updates with `activation_height >= block_height`
+/// yields the exact certifying registry of `block_height`.
+pub(super) fn validator_registry_for_committed_block(
+    live_registry: &ValidatorRegistry,
+    governance: &GovernanceState,
+    block_height: u64,
+) -> io::Result<ValidatorRegistry> {
+    let applied_prefix_len = applied_validator_registry_update_prefix_len(
+        live_registry,
+        &governance.validator_registry_updates,
+    );
+    let mut registry = live_registry.clone();
+    for update in governance.validator_registry_updates[..applied_prefix_len]
+        .iter()
+        .rev()
+    {
+        if update.activation_height < block_height
+            || !validator_registry_update_effect_already_reflected(&registry, update)
+        {
+            continue;
+        }
+        match update.operation.as_str() {
+            VALIDATOR_REGISTRY_OP_ADMIT | VALIDATOR_REGISTRY_OP_REACTIVATE => {
+                registry
+                    .validators
+                    .retain(|record| record.node_id != update.subject_node_id);
+            }
+            VALIDATOR_REGISTRY_OP_REMOVE | VALIDATOR_REGISTRY_OP_SUSPEND => {
+                let previous_record = update.previous_record.as_ref().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "validator registry update missing previous record",
+                    )
+                })?;
+                if !registry
+                    .validators
+                    .iter()
+                    .any(|record| record.node_id == update.subject_node_id)
+                {
+                    registry
+                        .validators
+                        .push(validator_registry_record_from_entry(previous_record));
+                }
+            }
+            VALIDATOR_REGISTRY_OP_ROTATE_KEY => {
+                let previous_record = update.previous_record.as_ref().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "validator registry update missing previous record",
+                    )
+                })?;
+                if let Some(record) = registry
+                    .validators
+                    .iter_mut()
+                    .find(|record| record.node_id == update.subject_node_id)
+                {
+                    *record = validator_registry_record_from_entry(previous_record);
+                }
+            }
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unsupported validator registry update operation `{other}`"),
+                ));
+            }
+        }
+        sort_validator_registry_records(&mut registry.validators);
+        let previous_validators = validator_registry_update_previous_validators(update);
+        let previous_root = validator_registry_root(&registry, &previous_validators)?;
+        if previous_root != update.previous_registry_root {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "validator registry rollback at block {block_height} does not match previous_registry_root"
+                ),
+            ));
+        }
+    }
+    Ok(registry)
 }
 
 pub(super) fn activate_due_validator_registry_updates_for_commit(
@@ -3368,6 +3489,11 @@ pub(super) fn replay_archived_payload(
                         block.header.height,
                     )
                 })
+                || postfiat_types::governance_bft_quorum_v1_active(
+                    genesis,
+                    state.governance,
+                    block.header.height,
+                )
             {
                 crate::consensus_artifacts::verify_signed_governance_batch(
                     genesis,

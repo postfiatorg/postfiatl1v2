@@ -2552,8 +2552,14 @@ pub(super) fn transport_authenticated_peer_health(
     local_status: &StatusReport,
     timeout_ms: u64,
 ) -> Result<(usize, usize), String> {
-    let targets =
-        active_transport_targets(data_dir, topology, local_status, "transport health")?;
+    // Health checks the peers of the next block: the committed tip plus one.
+    let targets = active_transport_targets(
+        data_dir,
+        topology,
+        local_status,
+        local_status.block_height.saturating_add(1),
+        "transport health",
+    )?;
     let required = targets.len();
     let outcomes = std::thread::scope(|scope| {
         targets
@@ -3293,6 +3299,7 @@ pub(super) fn transport_certified_batch_round(
         &options.data_dir,
         &topology,
         &local_status,
+        certification.block_height,
         "transport certified batch round",
     )?;
 
@@ -3891,6 +3898,7 @@ pub(super) fn transport_peer_certified_batch_round(
         &options.data_dir,
         &topology,
         &local_status,
+        proposal.block_height,
         "peer certified batch round",
     )?;
     let target_peer_count = targets.len();

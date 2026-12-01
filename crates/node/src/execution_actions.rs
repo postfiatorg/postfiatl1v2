@@ -2641,6 +2641,11 @@ pub(super) fn governance_amendment_lifecycle_rejection(
             "invalid_navcoin_vault_safety_v1_activation_height",
             "navcoin-vault-safety-v1",
         ),
+        (
+            postfiat_types::GOVERNANCE_KIND_GOVERNANCE_BFT_QUORUM_V1_ACTIVATION_HEIGHT,
+            "invalid_governance_bft_quorum_v1_activation_height",
+            "governance-bft-quorum-v1",
+        ),
     ] {
         if amendment.kind == kind && u64::from(amendment.value) <= block_height {
             return Some((
@@ -2849,6 +2854,10 @@ pub(super) fn governance_amendment_current_value(governance: &GovernanceState, k
             .unwrap_or(0),
         postfiat_types::GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT => governance
             .navcoin_vault_safety_v1_activation_height()
+            .and_then(|height| u32::try_from(height).ok())
+            .unwrap_or(0),
+        postfiat_types::GOVERNANCE_KIND_GOVERNANCE_BFT_QUORUM_V1_ACTIVATION_HEIGHT => governance
+            .governance_bft_quorum_v1_activation_height()
             .and_then(|height| u32::try_from(height).ok())
             .unwrap_or(0),
         kind if postfiat_types::is_pq_rehearsal_kind(kind) => governance

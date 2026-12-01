@@ -1631,10 +1631,24 @@ pub fn verify_finalized_checkpoint(
     verify_archived_payload(&genesis, checkpoint, archive_entry)?;
 
     let governance = store.read_governance()?;
+    let next_height = checkpoint
+        .header
+        .height
+        .checked_add(1)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "block height overflow"))?;
+    let (next_governance, live_validator_registry) =
+        validator_set_state_for_block(&store, &genesis, next_height)?;
+    validate_validator_registry_for_validators(
+        &live_validator_registry,
+        &active_validator_ids(&next_governance)?,
+    )?;
     let validator_ids = active_validator_ids(&governance)?;
-    let validator_registry =
-        read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
-    validate_validator_registry_for_count(&validator_registry, governance.active_validator_count)?;
+    let validator_registry = validator_registry_for_committed_block(
+        &live_validator_registry,
+        &governance,
+        checkpoint.header.height,
+    )?;
+    validate_validator_registry_for_validators(&validator_registry, &validator_ids)?;
     verify_block_certificate_evidence(&genesis, checkpoint, &validator_registry, &validator_ids)?;
     let validators = validator_ids
         .iter()

@@ -3286,7 +3286,8 @@ pub fn create_block_timeout_vote(
     )?;
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
-    let governance = store.read_governance()?;
+    let (governance, registry) =
+        validator_set_state_for_block(&store, &genesis, options.block_height)?;
     let validators = active_validator_ids(&governance)?;
     let signer = validator_signer_for(&options.key_file)?;
     let key_record =
@@ -3304,7 +3305,6 @@ pub fn create_block_timeout_vote(
         ));
     }
 
-    let registry = read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
     let registry_root = validator_registry_root(&registry, &validators)?;
     let registry_record = validator_registry_record(&registry, &key_record.node_id)?;
     if key_record.algorithm_id != registry_record.algorithm_id {
@@ -3411,9 +3411,9 @@ pub fn aggregate_block_timeout_certificate(
     }
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
-    let governance = store.read_governance()?;
+    let (governance, registry) =
+        validator_set_state_for_block(&store, &genesis, options.block_height)?;
     let validators = active_validator_ids(&governance)?;
-    let registry = read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
     let mut votes_by_validator = HashMap::<String, BlockTimeoutVote>::new();
     let mut consensus_v2_votes_by_validator =
         HashMap::<String, postfiat_types::ConsensusV2TimeoutVote>::new();
@@ -3626,10 +3626,10 @@ pub fn verify_block_timeout_certificate_file(
     }
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
-    let governance = store.read_governance()?;
-    let validators = active_validator_ids(&governance)?;
-    let registry = read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
     let certificate = read_block_timeout_certificate_file(&options.certificate_file)?;
+    let (governance, registry) =
+        validator_set_state_for_block(&store, &genesis, certificate.block_height)?;
+    let validators = active_validator_ids(&governance)?;
     verify_block_timeout_certificate_material(&genesis, &registry, &validators, &certificate)?;
     verify_consensus_v2_timeout_extension(&options.data_dir, &genesis, &certificate)?;
     Ok(certificate)
@@ -3727,12 +3727,12 @@ fn build_block_vote_equivocation_evidence(
     })?;
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
-    let governance = store.read_governance()?;
-    let validators = active_validator_ids(&governance)?;
-    let registry = read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
 
     let first_proposal = read_block_proposal_file(&options.first_proposal_file)?;
     let second_proposal = read_block_proposal_file(&options.second_proposal_file)?;
+    let (governance, registry) =
+        validator_set_state_for_block(&store, &genesis, first_proposal.block_height)?;
+    let validators = active_validator_ids(&governance)?;
     validate_block_vote_equivocation_proposal(&first_proposal, &genesis, &validators)?;
     verify_block_proposal_signature_if_present(&store, &first_proposal)?;
     validate_block_vote_equivocation_proposal(&second_proposal, &genesis, &validators)?;
