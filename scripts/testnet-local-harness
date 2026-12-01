@@ -138,6 +138,12 @@ if [ -z "$key_material_dir" ] || [ ! -d "$key_material_dir/source-node" ]; then
   exit 1
 fi
 
+faucet_key_file="$key_material_dir/faucet_key.json"
+if [ ! -f "$faucet_key_file" ]; then
+  echo "bundle generation did not produce outside faucet key file: $faucet_key_file" >&2
+  exit 1
+fi
+
 jq -e \
   --argjson validators "$VALIDATORS" \
   '.schema == "postfiat-testnet-config-bundle-v1" and .status == "ready" and .validators == $validators and (.network.peers | length) == $validators and .private_key_policy.included_in_bundle == false' \
@@ -158,8 +164,12 @@ for ((i = 0; i < VALIDATORS; i++)); do
   cp "$bundle_dir/remote-topology.json" "$node_dir/remote-topology.json"
   copy_private_file "$key_material_dir/source-node/.integrity.key" "$node_dir/.integrity.key"
   copy_private_file "$key_material_dir/source-node/validator_keys.json" "$node_dir/validator_keys.json"
-  copy_private_file "$key_material_dir/source-node/faucet_key.json" "$node_dir/faucet_key.json"
   write_node_state "$node_dir/node_state.json" "$node_id"
+
+  if [ -e "$node_dir/faucet_key.json" ] || [ -L "$node_dir/faucet_key.json" ]; then
+    echo "validator data dir unexpectedly contains faucet_key.json: $node_dir" >&2
+    exit 1
+  fi
 
   "$POSTFIAT_NODE_BIN" storage-integrity-migrate-legacy \
     --data-dir "$node_dir" \
@@ -184,7 +194,7 @@ for ((i = 0; i < VALIDATORS; i++)); do
   jq -e \
     --arg node_id "$node_id" \
     --argjson validators "$VALIDATORS" \
-    '.schema == "postfiat-local-key-validation-v1" and .node_id == $node_id and .faucet_key_valid == true and .validator_keys_valid == true and .required_validator_count == $validators and .validator_key_count >= $validators' \
+    '.schema == "postfiat-local-key-validation-v1" and .node_id == $node_id and .faucet_key_present == false and .validator_keys_valid == true and .required_validator_count == $validators and .validator_key_count >= $validators' \
     "$node_log_dir/keys.json" >/dev/null
 
   status_files+=("$node_log_dir/status.json")
@@ -208,6 +218,7 @@ jq -n \
   --arg bundle_dir "$bundle_dir" \
   --arg manifest "$manifest" \
   --arg key_material_dir "$key_material_dir" \
+  --arg faucet_key_file "$faucet_key_file" \
   --argjson validators "$VALIDATORS" \
   --slurpfile bundle "$manifest" \
   --slurpfile statuses "$statuses_bundle" \
@@ -231,7 +242,8 @@ jq -n \
       },
       private_key_policy: {
         included_in_report: false,
-        source_dir: $key_material_dir
+        source_dir: $key_material_dir,
+        faucet_key_file: $faucet_key_file
       },
       converged: (
         ([$status_list[].state_root] | unique | length) == 1
@@ -240,7 +252,7 @@ jq -n \
       ),
       all_running: all($status_list[]; .status == "running"),
       state_verified_all: all($state_list[]; .schema == "postfiat-state-verification-v1" and .verified == true),
-      local_keys_valid_all: all($key_list[]; .schema == "postfiat-local-key-validation-v1" and .faucet_key_valid == true and .validator_keys_valid == true),
+      local_keys_valid_all: all($key_list[]; .schema == "postfiat-local-key-validation-v1" and .faucet_key_present == false and .validator_keys_valid == true),
       validator_summaries: [
         range(0; $validators) as $i
         | {
@@ -254,7 +266,7 @@ jq -n \
             block_tip_hash: $status_list[$i].block_tip_hash,
             state_verified: $state_list[$i].verified,
             keys_valid: (
-              $key_list[$i].faucet_key_valid == true
+              $key_list[$i].faucet_key_present == false
               and $key_list[$i].validator_keys_valid == true
             )
           }

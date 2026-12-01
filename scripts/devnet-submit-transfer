@@ -3,6 +3,7 @@ set -euo pipefail
 
 VALIDATORS="${VALIDATORS:-4}"
 BASE_DIR="${BASE_DIR:-devnet/local}"
+FAUCET_KEY_FILE="${FAUCET_KEY_FILE:-$BASE_DIR/faucet_key.json}"
 LOG_DIR="${LOG_DIR:-devnet/logs}"
 BATCH_DIR="${BATCH_DIR:-devnet/local/batches}"
 TO="${TO:-pfrecipient000000000000000000000000000000}"
@@ -15,6 +16,7 @@ batch_file="$BATCH_DIR/batch-$(date +%s%N).json"
 
 target/debug/postfiat-node batch-transfer \
   --data-dir "$BASE_DIR/node0" \
+  --key-file "$FAUCET_KEY_FILE" \
   --to "$TO" \
   --amount "$AMOUNT" \
   --batch-file "$batch_file" >"$LOG_DIR/batch-create.log"

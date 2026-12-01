@@ -344,6 +344,8 @@ pub struct ValidatorKeyFile {
 pub struct LocalKeyValidationReport {
     pub schema: String,
     pub node_id: String,
+    #[serde(default)]
+    pub faucet_key_present: bool,
     pub faucet_key_valid: bool,
     pub faucet_key_permissions_valid: bool,
     pub faucet_address: String,

@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -60,6 +61,26 @@ def check_bundle(count: int, manifest_path: Path, private_dir: Path, hosts: list
     body = {k: v for k, v in manifest.items() if k != "manifest_hash"}
     check(len(manifest["manifest_hash"]) == 64 and body["files"], f"{count}: manifest hash or files missing")
 
+    check(
+        manifest["private_key_policy"]["required_per_validator"] == ["validator_keys.json"],
+        f"{count}: required_per_validator must be ['validator_keys.json']",
+    )
+    check(
+        not os.path.lexists(private_dir / "source-node" / "faucet_key.json"),
+        f"{count}: source-node must not contain faucet_key.json",
+    )
+    faucet_key_path = private_dir / "faucet_key.json"
+    check(faucet_key_path.is_file(), f"{count}: missing private_dir/faucet_key.json")
+    faucet_mode = stat.S_IMODE(faucet_key_path.stat().st_mode)
+    check(faucet_mode == 0o600, f"{count}: faucet_key.json mode {oct(faucet_mode)}, expected 0o600")
+    faucet_key = json.loads(faucet_key_path.read_text())
+    faucet_account = json.loads((bundle_dir / "faucet_account.json").read_text())
+    check(
+        faucet_key["address"] == faucet_account["address"]
+        and faucet_key["public_key_hex"] == faucet_account["public_key_hex"],
+        f"{count}: private_dir/faucet_key.json does not match bundle faucet_account.json",
+    )
+
     by_id = {}
     for i, peer in enumerate(manifest["network"]["peers"]):
         node_id = f"validator-{i}"
@@ -76,6 +97,15 @@ def check_bundle(count: int, manifest_path: Path, private_dir: Path, hosts: list
         check(peer == expected, f"{count}: manifest peer {i} is {peer}, expected {expected}")
         config = json.loads((bundle_dir / "validators" / f"{node_id}.json").read_text())
         check(config["node"] == expected, f"{count}: validators/{node_id}.json node is {config['node']}")
+        check("faucet_key" not in config["paths"], f"{count}: {node_id} config paths leaked faucet_key")
+        check(
+            config["private_key_policy"]["required_files"] == [config["paths"]["validator_keys"]],
+            f"{count}: {node_id} required_files must only require validator_keys.json",
+        )
+        check(
+            not os.path.lexists(private_dir / "validators" / node_id / "faucet_key.json"),
+            f"{count}: validators/{node_id} must not contain faucet_key.json",
+        )
         keys = json.loads((private_dir / "validators" / node_id / "validator_keys.json").read_text())
         check([k["node_id"] for k in keys["validators"]] == [node_id], f"{count}: split key file of {node_id}")
         by_id[node_id] = expected
@@ -98,6 +128,120 @@ def check_bundle(count: int, manifest_path: Path, private_dir: Path, hosts: list
     check((bundle_dir / "runbook.md").is_file(), f"{count}: no runbook")
 
 
+def check_init_and_faucet_surface(binary: Path) -> None:
+    with tempfile.TemporaryDirectory(prefix="pf-init-faucet-surface-") as tmp:
+        work = Path(tmp)
+        default_dir = work / "node-default"
+        init_proc = subprocess.run(
+            [
+                str(binary),
+                "init",
+                "--data-dir",
+                str(default_dir),
+                "--chain-id",
+                "postfiat-e2-check",
+                "--node-id",
+                "validator-0",
+                "--validators",
+                "1",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        check(
+            init_proc.returncode == 0,
+            f"default init exited {init_proc.returncode}: {init_proc.stderr.strip()}",
+        )
+        check(
+            (default_dir / "faucet_account.json").is_file(),
+            "default init must write faucet_account.json",
+        )
+        check(
+            not os.path.lexists(default_dir / "faucet_key.json"),
+            "default init must not write faucet_key.json into data_dir",
+        )
+        init_status = json.loads(init_proc.stdout)
+
+        inside_dir = work / "node-inside"
+        inside_proc = subprocess.run(
+            [
+                str(binary),
+                "init",
+                "--data-dir",
+                str(inside_dir),
+                "--chain-id",
+                "postfiat-e2-check",
+                "--node-id",
+                "validator-0",
+                "--validators",
+                "1",
+                "--faucet-key-output",
+                str(inside_dir / "faucet_key.json"),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        check(
+            inside_proc.returncode != 0,
+            "init --faucet-key-output inside data_dir must fail",
+        )
+        check(
+            not os.path.lexists(inside_dir),
+            "failed init --faucet-key-output inside data_dir must not create data_dir",
+        )
+
+        if init_status.get("build_profile") == "release":
+            cli_faucet = subprocess.run(
+                [str(binary), "faucet", "--data-dir", str(default_dir)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            check(
+                cli_faucet.returncode != 0,
+                "release binary must reject `postfiat-node faucet`",
+            )
+            cli_output = cli_faucet.stdout + cli_faucet.stderr
+            check(
+                "unknown command" in cli_output and "faucet" in cli_output,
+                f"unexpected release `faucet` output: {cli_output!r}",
+            )
+
+            rpc_faucet = subprocess.run(
+                [str(binary), "rpc", "--method", "faucet", "--data-dir", str(default_dir)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            check(
+                rpc_faucet.returncode != 0,
+                "release binary must reject `postfiat-node rpc --method faucet`",
+            )
+            rpc_output = rpc_faucet.stdout + rpc_faucet.stderr
+            check(
+                "unknown rpc method" in rpc_output and "faucet" in rpc_output,
+                f"unexpected release `rpc --method faucet` output: {rpc_output!r}",
+            )
+
+            help_proc = subprocess.run(
+                [str(binary), "--help"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            check(
+                help_proc.returncode == 0,
+                f"release `--help` exited {help_proc.returncode}: {help_proc.stderr.strip()}",
+            )
+            help_text = help_proc.stdout + help_proc.stderr
+            check(
+                "postfiat-node faucet" not in help_text,
+                "release `--help` must exclude `postfiat-node faucet`",
+            )
+
+
 def main() -> int:
     target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
     binary = Path(os.environ.get("POSTFIAT_NODE_BIN", target / "debug/postfiat-node")).resolve()
@@ -106,6 +250,12 @@ def main() -> int:
         return 2
     sizes = [int(a) for a in sys.argv[1:]] or [12, 25]
     failed = 0
+    try:
+        check_init_and_faucet_surface(binary)
+        print("ok: init no-faucet-key-in-data-dir and release faucet exclusion checks")
+    except AssertionError as error:
+        failed += 1
+        print(f"FAIL: {error}", file=sys.stderr)
     for count in sizes:
         hosts = [f"10.20.{i // 200}.{i % 200 + 1}" for i in range(count)] if count % 2 == 0 else None
         with tempfile.TemporaryDirectory(prefix=f"pf-bundle-{count}-") as tmp:

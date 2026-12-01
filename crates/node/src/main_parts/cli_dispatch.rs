@@ -91,7 +91,7 @@ use postfiat_node::{
     export_market_ops_replay_bundle, export_signed_snapshot,
     export_signed_snapshot_from_finalized_checkpoint, export_snapshot,
     export_snapshot_from_finalized_checkpoint, export_snapshot_publisher_public_key,
-    export_vault_bridge_reserve_replay_bundle, external_lane_info, faucet_key, fx_fix_info, fx_fix_list, fx_fix_quote,
+    export_vault_bridge_reserve_replay_bundle, external_lane_info, fx_fix_info, fx_fix_list, fx_fix_quote,
     fx_fix_reservation_info, asset_orchard_action_status, asset_orchard_pricing_claim,
     asset_orchard_private_egress_binding, AssetOrchardPairReadOptions, private_account_lines,
     private_pool_page, private_pool_snapshot, PrivateAccountLinesOptions, PrivatePoolPageOptions,
@@ -107,7 +107,8 @@ use postfiat_node::{
     history_prune, history_prune_plan, history_prune_recover, history_status,
     import_history_archive_window, import_signed_snapshot,
     import_signed_snapshot_from_finalized_checkpoint, import_snapshot,
-    import_snapshot_from_finalized_checkpoint, init, init_consensus_v2, init_from_genesis_file,
+    import_snapshot_from_finalized_checkpoint, init_chain, init_chain_consensus_v2,
+    init_chain_from_genesis_file,
     issuer_assets, issuer_nfts, live_consensus_v2_context, market_ops_operation_bundle,
     market_ops_status, mempool_state, metrics, navcoin_bridge_claims,
     navcoin_bridge_destination_consume, navcoin_bridge_export_debit, navcoin_bridge_import_return,
@@ -198,6 +199,7 @@ use postfiat_node::{
     EthereumCheckpointObserveOptions, EthereumCheckpointVoteSignOptions,
     EthereumReceiptProofBuildOptions, ExpectedBatchCommitIdentity,
     FastPayRecoveryGovernanceBootstrapOptions, FastSwapGovernanceBootstrapOptions,
+    GenesisFaucetKeyTarget,
     GovernanceAgentEvidenceLineageAuditOptions, GovernanceAgentGate10_1Options,
     GovernanceAgentGate10_5Options, GovernanceAgentGate14Options, GovernanceAgentGate15Options,
     GovernanceAgentGate3_5Options, GovernanceAgentGate3_6Options, GovernanceAgentGate7_5Options,
@@ -285,6 +287,12 @@ use postfiat_node::{
     DEFAULT_GOVERNANCE_AGENT_MODEL_REQUEST_FILE, MAX_READ_QUERY_LIMIT, VALIDATOR_KEYS_FILE,
     VALIDATOR_REGISTRY_FILE,
 };
+#[cfg(any(debug_assertions, test))]
+use postfiat_node::faucet_key;
+#[cfg(debug_assertions)]
+use postfiat_node::faucet_key_from_file;
+#[cfg(test)]
+use postfiat_node::{init, init_consensus_v2};
 use postfiat_ordering_fast::bft_quorum_threshold;
 use postfiat_privacy_orchard::{AssetOrchardSwapProvingKey, AssetOrchardSwapVerifyingKey};
 use postfiat_rpc_sdk::{
@@ -467,7 +475,6 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
         | "block-proposer"
         | "private-action-resolve"
         | "metrics"
-        | "faucet"
         | "owned-apply"
         | "owned-sign"
         | "checkpoint-pending"
@@ -561,6 +568,8 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
         | "validator-registry-update-apply"
         | "validator-registry-lifecycle-replay-verify"
         | "governance-replay-verify" => run_cli_group_03(command, flags),
+        #[cfg(debug_assertions)]
+        "faucet" => run_cli_group_03(command, flags),
         "governance-amendment-replay-verify"
         | "governance-replay-build"
         | "operator-onboarding-keygen"

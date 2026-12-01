@@ -42,6 +42,7 @@ mod tests {
     mod transfer_fee_quote_pending_recipient;
     mod signer_two_user_units;
     mod genesis_external_lane_tests;
+    mod init_faucet_key_target_tests;
     mod external_lane_amendment_tests;
     mod validator_registry_continuation_tests;
     mod solana_exit;

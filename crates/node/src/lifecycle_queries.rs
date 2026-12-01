@@ -1,4 +1,5 @@
 use super::*;
+use zeroize::Zeroize;
 
 pub const DEFAULT_FAUCET_BALANCE: u64 = postfiat_types::GENESIS_NATIVE_SUPPLY_ATOMS;
 pub const FAUCET_KEY_FILE: &str = "faucet_key.json";
@@ -332,21 +333,54 @@ pub fn init(options: InitOptions) -> io::Result<StatusReport> {
 /// The file is parsed with unknown fields refused and validated (lane rules
 /// included) before anything is written.
 pub fn init_from_genesis_file(options: InitFromGenesisFileOptions) -> io::Result<StatusReport> {
-    let json = std::fs::read_to_string(&options.genesis_file).map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!(
-                "read genesis file {}: {error}",
-                options.genesis_file.display()
-            ),
-        )
-    })?;
-    let genesis = Genesis::from_json(&json)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+    let genesis = read_genesis_file_for_init(&options.genesis_file)?;
     init_with_genesis(options.data_dir, options.node_id, genesis)
 }
 
 pub fn init_consensus_v2(options: InitConsensusV2Options) -> io::Result<StatusReport> {
+    let genesis = build_consensus_v2_genesis_for_init(&options)?;
+    init_with_genesis(options.data_dir, options.node_id, genesis)
+}
+
+pub fn init_chain(
+    options: InitOptions,
+    faucet: GenesisFaucetKeyTarget,
+) -> io::Result<StatusReport> {
+    let genesis = Genesis::try_new_with_validator_count(options.chain_id, options.validator_count)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    init_with_genesis_and_faucet(options.data_dir, options.node_id, genesis, faucet)
+}
+
+/// Initialises a data directory from a genesis file without writing any
+/// spendable faucet key into `data_dir`.
+pub fn init_chain_from_genesis_file(
+    options: InitFromGenesisFileOptions,
+    faucet: GenesisFaucetKeyTarget,
+) -> io::Result<StatusReport> {
+    let genesis = read_genesis_file_for_init(&options.genesis_file)?;
+    init_with_genesis_and_faucet(options.data_dir, options.node_id, genesis, faucet)
+}
+
+pub fn init_chain_consensus_v2(
+    options: InitConsensusV2Options,
+    faucet: GenesisFaucetKeyTarget,
+) -> io::Result<StatusReport> {
+    let genesis = build_consensus_v2_genesis_for_init(&options)?;
+    init_with_genesis_and_faucet(options.data_dir, options.node_id, genesis, faucet)
+}
+
+fn read_genesis_file_for_init(genesis_file: &Path) -> io::Result<Genesis> {
+    let json = std::fs::read_to_string(genesis_file).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("read genesis file {}: {error}", genesis_file.display()),
+        )
+    })?;
+    Genesis::from_json(&json)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))
+}
+
+fn build_consensus_v2_genesis_for_init(options: &InitConsensusV2Options) -> io::Result<Genesis> {
     if options.activation_height == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -354,21 +388,17 @@ pub fn init_consensus_v2(options: InitConsensusV2Options) -> io::Result<StatusRe
         ));
     }
     let mut genesis =
-        Genesis::try_new_with_validator_count(options.chain_id, options.validator_count)
+        Genesis::try_new_with_validator_count(options.chain_id.clone(), options.validator_count)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     genesis.consensus_v2_activation_height = Some(options.activation_height);
     genesis.ordered_history_v2_activation_height = options.storage_activation_height;
     genesis
         .validate()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-    init_with_genesis(options.data_dir, options.node_id, genesis)
+    Ok(genesis)
 }
 
-pub(super) fn init_with_genesis(
-    data_dir: PathBuf,
-    node_id: String,
-    genesis: Genesis,
-) -> io::Result<StatusReport> {
+fn validate_genesis_for_init(genesis: &Genesis) -> io::Result<u64> {
     // Refuse an invalid genesis (such as duplicate lane ids) before anything,
     // including the data directory, is created.
     genesis
@@ -377,7 +407,7 @@ pub(super) fn init_with_genesis(
     // The export root needs consensus v2 at its activation height; otherwise
     // no block from that height on could be built.
     if let Some(height) = genesis.external_lane_export_root_activation_height {
-        if !consensus_v2_active_at(&genesis, height) {
+        if !consensus_v2_active_at(genesis, height) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
@@ -386,17 +416,153 @@ pub(super) fn init_with_genesis(
             ));
         }
     }
+    genesis
+        .genesis_faucet_balance_atoms()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
+}
+
+fn resolve_path_without_creating(path: &Path) -> io::Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    let mut ancestor = absolute.as_path();
+    let mut missing = Vec::new();
+    loop {
+        match std::fs::canonicalize(ancestor) {
+            Ok(mut resolved) => {
+                for component in missing.into_iter().rev() {
+                    resolved.push(component);
+                }
+                return Ok(resolved);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let name = ancestor.file_name().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "unresolvable output path")
+                })?;
+                missing.push(name.to_os_string());
+                ancestor = ancestor.parent().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "output path has no parent")
+                })?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn preflight_faucet_key_output_path(data_dir: &Path, key_path: &Path) -> io::Result<()> {
+    if key_path.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "faucet key output path must not be empty",
+        ));
+    }
+    let resolved_data_dir = resolve_path_without_creating(data_dir)?;
+    let resolved_key = resolve_path_without_creating(key_path)?;
+    if resolved_key == resolved_data_dir || resolved_key.starts_with(&resolved_data_dir) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "faucet key output `{}` must be outside validator data directory `{}`",
+                key_path.display(),
+                data_dir.display()
+            ),
+        ));
+    }
+    if std::fs::symlink_metadata(key_path).is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "faucet key output `{}` already exists; choose a new path outside the validator data directory",
+                key_path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn read_public_faucet_account_file(path: &Path, faucet_balance: u64) -> io::Result<Account> {
+    let text = read_bounded_json_text_file(path, "faucet account file")?;
+    let value: serde_json::Value = serde_json::from_str(&text).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid faucet account file `{}`: {error}", path.display()),
+        )
+    })?;
+    let object = value.as_object().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "faucet account file `{}` must be a JSON object",
+                path.display()
+            ),
+        )
+    })?;
+    if object.get("private_key_hex").is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "faucet account file `{}` must not contain private_key_hex",
+                path.display()
+            ),
+        ));
+    }
+    let public_key_hex = object
+        .get("public_key_hex")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "faucet account file `{}` is missing public_key_hex",
+                    path.display()
+                ),
+            )
+        })?
+        .to_string();
+    let public_key = hex_to_bytes(&public_key_hex).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("faucet account file public_key_hex has invalid hex: {error}"),
+        )
+    })?;
+    ml_dsa_65_validate_public_key(&public_key).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("faucet account file public_key_hex is invalid ML-DSA-65: {error}"),
+        )
+    })?;
+    let derived_address = address_from_public_key(&public_key);
+    if let Some(address_value) = object.get("address") {
+        let address = address_value.as_str().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "faucet account file address must be a string",
+            )
+        })?;
+        if address != derived_address {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "faucet account file address `{address}` does not match derived address `{derived_address}`"
+                ),
+            ));
+        }
+    }
+    Ok(Account::new(
+        derived_address,
+        faucet_balance,
+        Some(public_key_hex),
+    ))
+}
+
+fn finish_init_with_genesis(
+    data_dir: PathBuf,
+    node_id: String,
+    genesis: Genesis,
+    faucet_account: Account,
+    faucet_key_write: Option<(&Path, &DevKeyFile)>,
+) -> io::Result<StatusReport> {
     let store = NodeStore::new(&data_dir);
     let state = NodeState::initialized(node_id);
-    let faucet_key = create_dev_key_file()?;
-    let faucet_balance = genesis
-        .genesis_faucet_balance_atoms()
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-    let faucet_account = Account::new(
-        faucet_key.address.clone(),
-        faucet_balance,
-        Some(faucet_key.public_key_hex.clone()),
-    );
     let shielded = pq_payment_fixture::genesis_shielded_state(&genesis)?;
     store.init(&genesis, &state)?;
     if shielded.pq_fixture.is_some() {
@@ -405,7 +571,9 @@ pub(super) fn init_with_genesis(
     renew_inventory_incarnation(&data_dir)?;
     store.write_ledger(&genesis_ledger_state(&genesis, faucet_account.clone())?)?;
     write_faucet_account_file(&data_dir.join(FAUCET_ACCOUNT_FILE), &faucet_account)?;
-    write_key_file(&data_dir.join(FAUCET_KEY_FILE), &faucet_key)?;
+    if let Some((key_path, faucet_key)) = faucet_key_write {
+        write_key_file(key_path, faucet_key)?;
+    }
     ensure_validator_keys(&store, genesis.validator_count)?;
     ensure_validator_registry_genesis(&store)?;
     if genesis.ordered_history_v2_activation_height.is_some() {
@@ -444,6 +612,73 @@ pub(super) fn init_with_genesis(
         transactional.verify_and_mark_full_integrity()?;
     }
     status(NodeOptions { data_dir })
+}
+
+pub(super) fn init_with_genesis_and_faucet(
+    data_dir: PathBuf,
+    node_id: String,
+    genesis: Genesis,
+    faucet: GenesisFaucetKeyTarget,
+) -> io::Result<StatusReport> {
+    let faucet_balance = validate_genesis_for_init(&genesis)?;
+    match faucet {
+        GenesisFaucetKeyTarget::None => {
+            let mut faucet_key = create_dev_key_file()?;
+            let faucet_account = Account::new(
+                faucet_key.address.clone(),
+                faucet_balance,
+                Some(faucet_key.public_key_hex.clone()),
+            );
+            faucet_key.private_key_hex.zeroize();
+            finish_init_with_genesis(data_dir, node_id, genesis, faucet_account, None)
+        }
+        GenesisFaucetKeyTarget::WriteOutsideDataDir(key_path) => {
+            preflight_faucet_key_output_path(&data_dir, &key_path)?;
+            let mut faucet_key = create_dev_key_file()?;
+            let faucet_account = Account::new(
+                faucet_key.address.clone(),
+                faucet_balance,
+                Some(faucet_key.public_key_hex.clone()),
+            );
+            let result = finish_init_with_genesis(
+                data_dir,
+                node_id,
+                genesis,
+                faucet_account,
+                Some((&key_path, &faucet_key)),
+            );
+            faucet_key.private_key_hex.zeroize();
+            result
+        }
+        GenesisFaucetKeyTarget::PublicAccountFile(account_path) => {
+            let faucet_account = read_public_faucet_account_file(&account_path, faucet_balance)?;
+            finish_init_with_genesis(data_dir, node_id, genesis, faucet_account, None)
+        }
+    }
+}
+
+pub(super) fn init_with_genesis(
+    data_dir: PathBuf,
+    node_id: String,
+    genesis: Genesis,
+) -> io::Result<StatusReport> {
+    let faucet_balance = validate_genesis_for_init(&genesis)?;
+    let mut faucet_key = create_dev_key_file()?;
+    let faucet_account = Account::new(
+        faucet_key.address.clone(),
+        faucet_balance,
+        Some(faucet_key.public_key_hex.clone()),
+    );
+    let faucet_key_path = data_dir.join(FAUCET_KEY_FILE);
+    let result = finish_init_with_genesis(
+        data_dir,
+        node_id,
+        genesis,
+        faucet_account,
+        Some((&faucet_key_path, &faucet_key)),
+    );
+    faucet_key.private_key_hex.zeroize();
+    result
 }
 
 /// The height-zero ledger: the faucet holds the native supply minus the
@@ -583,9 +818,17 @@ pub fn validate_local_keys(options: ValidatorKeysOptions) -> io::Result<LocalKey
     let state = store.read_node_state()?;
     let faucet_key_path = options.data_dir.join(FAUCET_KEY_FILE);
     let validator_key_path = options.data_dir.join(VALIDATOR_KEYS_FILE);
-    validate_private_file_permissions(&faucet_key_path, "development key")?;
+    let (faucet_key_present, faucet_key_valid, faucet_key_permissions_valid, faucet_address) =
+        if std::fs::symlink_metadata(&faucet_key_path).is_ok() {
+            validate_private_file_permissions(&faucet_key_path, "development key")?;
+            let faucet_key = read_key_file(&faucet_key_path)?;
+            (true, true, true, faucet_key.address)
+        } else {
+            let faucet_account =
+                read_faucet_account_file(&options.data_dir.join(FAUCET_ACCOUNT_FILE))?;
+            (false, false, false, faucet_account.address)
+        };
     validate_private_file_permissions(&validator_key_path, "validator key file")?;
-    let faucet_key = read_key_file(&faucet_key_path)?;
     let validator_keys = read_validator_key_file(&validator_key_path)?;
     validate_validator_key_file(&validator_keys)?;
     let required_validator_ids = if options.local_only {
@@ -619,9 +862,10 @@ pub fn validate_local_keys(options: ValidatorKeysOptions) -> io::Result<LocalKey
     Ok(LocalKeyValidationReport {
         schema: "postfiat-local-key-validation-v1".to_string(),
         node_id: state.node_id,
-        faucet_key_valid: true,
-        faucet_key_permissions_valid: true,
-        faucet_address: faucet_key.address,
+        faucet_key_present,
+        faucet_key_valid,
+        faucet_key_permissions_valid,
+        faucet_address,
         validator_keys_valid: true,
         validator_key_permissions_valid: true,
         validator_key_count: validator_keys.validators.len() as u32,

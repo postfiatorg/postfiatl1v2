@@ -72,6 +72,7 @@ mkdir -p "$BASE_DIR" "$LOG_DIR" "$PRIVATE_DIR" "$(dirname "$REPORT")"
 
 cargo build -p postfiat-node >/dev/null
 
+faucet_key_file="$PRIVATE_DIR/faucet.key.json"
 wallet_key_file="$PRIVATE_DIR/wallet.key.json"
 wallet_backup_file="$PRIVATE_DIR/wallet.backup.json"
 restored_wallet_key_file="$PRIVATE_DIR/wallet.restored.key.json"
@@ -92,7 +93,8 @@ target/debug/postfiat-node init \
   --data-dir "$BASE_DIR" \
   --chain-id "$CHAIN_ID" \
   --node-id validator-0 \
-  --validators 1 >"$LOG_DIR/init.json"
+  --validators 1 \
+  --faucet-key-output "$faucet_key_file" >"$LOG_DIR/init.json"
 
 target/debug/postfiat-node wallet-keygen \
   --chain-id "$CHAIN_ID" \
@@ -137,6 +139,7 @@ assert_private_mode "$restored_wallet_key_file"
 
 target/debug/postfiat-node batch-transfer \
   --data-dir "$BASE_DIR" \
+  --key-file "$faucet_key_file" \
   --to "$wallet_address" \
   --amount "$FUND_AMOUNT" \
   --batch-file "$fund_batch_file" >"$LOG_DIR/fund-wallet.batch.out"

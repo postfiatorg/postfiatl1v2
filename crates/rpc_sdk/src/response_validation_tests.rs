@@ -3737,6 +3737,90 @@
     }
 
     #[test]
+    fn validate_local_keys_accepts_absent_faucet_key_and_enforces_consistency() {
+        let absent_ok = success_response(
+            "keys-absent-ok",
+            &json!({
+                "schema": LOCAL_KEY_VALIDATION_SCHEMA,
+                "node_id": "validator-0",
+                "faucet_key_present": false,
+                "faucet_key_valid": false,
+                "faucet_key_permissions_valid": false,
+                "faucet_address": "pffaucet",
+                "required_validator_count": 4,
+                "validator_key_count": 4,
+                "validator_keys_valid": true,
+                "validator_key_permissions_valid": true
+            }),
+            vec![],
+        )
+        .expect("absent faucet key response");
+        validate_health_response(
+            &absent_ok,
+            RpcResponseKind::ValidateLocalKeys {
+                validators: Some(4),
+            },
+        )
+        .expect("absent faucet key report should validate");
+
+        let inconsistent_absent = success_response(
+            "keys-absent-bad",
+            &json!({
+                "schema": LOCAL_KEY_VALIDATION_SCHEMA,
+                "node_id": "validator-0",
+                "faucet_key_present": false,
+                "faucet_key_valid": true,
+                "faucet_key_permissions_valid": false,
+                "faucet_address": "pffaucet",
+                "required_validator_count": 4,
+                "validator_key_count": 4,
+                "validator_keys_valid": true,
+                "validator_key_permissions_valid": true
+            }),
+            vec![],
+        )
+        .expect("inconsistent absent faucet key response");
+        assert!(matches!(
+            validate_health_response(
+                &inconsistent_absent,
+                RpcResponseKind::ValidateLocalKeys {
+                    validators: Some(4)
+                }
+            ),
+            Err(RpcResponseValidationError::InvalidResult { field, .. })
+                if field == "faucet_key_valid"
+        ));
+
+        let non_bool_present = success_response(
+            "keys-non-bool-present",
+            &json!({
+                "schema": LOCAL_KEY_VALIDATION_SCHEMA,
+                "node_id": "validator-0",
+                "faucet_key_present": "no",
+                "faucet_key_valid": false,
+                "faucet_key_permissions_valid": false,
+                "faucet_address": "pffaucet",
+                "required_validator_count": 4,
+                "validator_key_count": 4,
+                "validator_keys_valid": true,
+                "validator_key_permissions_valid": true
+            }),
+            vec![],
+        )
+        .expect("non-boolean faucet_key_present response");
+        assert!(matches!(
+            validate_health_response(
+                &non_bool_present,
+                RpcResponseKind::ValidateLocalKeys {
+                    validators: Some(4)
+                }
+            ),
+            Err(RpcResponseValidationError::InvalidResult { field, .. })
+                if field == "faucet_key_present"
+        ));
+    }
+
+    #[test]
     fn response_protocol_validation_rejects_bad_envelopes() {
         let mut bad_version =
             success_response("status-1", &json!({"ok": true}), vec![]).expect("response");
