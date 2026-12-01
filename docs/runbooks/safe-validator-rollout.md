@@ -24,8 +24,12 @@ remote destination, an rsync option, or a deletion operation.
 - `--delete`, every `--delete*` spelling, `/`, `host:/`, destination flags,
   target-root flags, and rsync passthrough flags fail before argument parsing.
 - Final destinations are derived from the signed release ID and validator ID.
-  The only destinations are the two release directories and that validator's
-  two named systemd units.
+  The only allowed destinations are the two release directories and that
+  validator's named systemd units (`postfiat-<validator>.service`,
+  `postfiat-<validator>-rpc.service`, and, when the stage report row includes
+  `signer_unit_file`, `postfiat-<validator>-signer.service` plus
+  `<validator>.signer.env` in the release config directory). Host-local
+  `/etc/postfiat/signer/<validator>.env` is never staged or overwritten.
 - Preflight verifies all six signed validator bindings locally, freezes hashes
   of the stage report and inventory, reconciles every instance ID/IP/region
   against the owning Vultr account, obtains six converged live RPC statuses,
@@ -47,6 +51,19 @@ remote destination, an rsync option, or a deletion operation.
 - Files are copied to deterministic `.incoming-safe-rollout` names inside
   their allowed filesystems. Every incoming SHA-256 is checked before atomic
   rename, signed-manifest verification, and a one-node service restart.
+- When a validator's stage report row includes `signer_unit_file`,
+  `apply-next` installs `postfiat-<validator>-signer.service` and
+  `<validator>.signer.env`, stops RPC and transport first, runs
+  `systemctl daemon-reload`, stops `postfiat-<validator>-signer.service`, runs
+  the offline storage migration and finalized-checkpoint check, enables all
+  three units, starts `postfiat-<validator>-signer.service`, and checks
+  `systemctl is-active` before starting transport and RPC. If the signer fails
+  to become active, transport and RPC do not start and rollout state does not
+  advance. Hosts whose row omits `signer_unit_file` keep the two-unit key-file
+  sequence unchanged, and one stage report may mix key-file and signer-unit
+  hosts (see [Run a validator with a separate signer](validator-signer-move.md)).
+  Note that the remote committee-roster check still inspects
+  `/var/lib/postfiat/<validator>/validator_keys.json` on each host.
 - A successful apply records local health and six-node RPC convergence. A
   failed copy, manifest check, restart, or convergence check does not advance
   rollout state.

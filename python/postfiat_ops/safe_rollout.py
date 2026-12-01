@@ -143,6 +143,35 @@ def _require_source(rootfs: Path, target: PurePosixPath) -> Path:
     return source
 
 
+def _has_signer_unit(
+    validator_row: dict[str, Any], rootfs: Path, validator_id: str
+) -> bool:
+    raw_signer_unit = validator_row.get("signer_unit_file")
+    if raw_signer_unit is None or raw_signer_unit == "":
+        return False
+    if not isinstance(raw_signer_unit, str):
+        raise SafetyError(
+            f"invalid signer_unit_file for {validator_id}: {raw_signer_unit!r}"
+        )
+    raw_posix = PurePosixPath(raw_signer_unit)
+    if not raw_posix.is_absolute() or ".." in raw_posix.parts:
+        raise SafetyError(
+            f"unsafe signer_unit_file for {validator_id}: {raw_signer_unit!r}"
+        )
+    expected_target = PurePosixPath(
+        f"/etc/systemd/system/postfiat-{validator_id}-signer.service"
+    )
+    expected_staged = rootfs.resolve().joinpath(*expected_target.parts[1:])
+    if (
+        raw_signer_unit != str(expected_target)
+        and Path(raw_signer_unit).resolve() != expected_staged
+    ):
+        raise SafetyError(
+            f"unexpected signer_unit_file for {validator_id}: {raw_signer_unit!r}"
+        )
+    return True
+
+
 def copy_entries(stage_report: Path, validator_id: str) -> tuple[str, list[CopyEntry]]:
     report = json.loads(stage_report.read_text(encoding="utf-8"))
     if report.get("schema") != STAGE_SCHEMA:
@@ -151,11 +180,20 @@ def copy_entries(stage_report: Path, validator_id: str) -> tuple[str, list[CopyE
     rootfs = Path(report.get("rootfs_dir", ""))
     if not rootfs.is_absolute() or not rootfs.is_dir():
         raise SafetyError("stage rootfs must be an existing absolute directory")
-    validators = [row.get("validator_id") for row in report.get("validators", [])]
+    validator_rows = report.get("validators", [])
+    if not isinstance(validator_rows, list) or not all(
+        isinstance(row, dict) for row in validator_rows
+    ):
+        raise SafetyError("stage report validators must be a list of objects")
+    validators = [row.get("validator_id") for row in validator_rows]
     if validators != [f"validator-{index}" for index in range(6)]:
         raise SafetyError("stage report must bind validators 0 through 5 in order")
     if validator_id not in validators:
         raise SafetyError(f"validator is not in signed stage: {validator_id}")
+    validator_row = next(
+        row for row in validator_rows if row.get("validator_id") == validator_id
+    )
+    has_signer = _has_signer_unit(validator_row, rootfs, validator_id)
 
     config_root = PurePosixPath("/etc/postfiat/releases") / release_id
     binary_root = PurePosixPath("/opt/postfiat/releases") / release_id
@@ -169,8 +207,14 @@ def copy_entries(stage_report: Path, validator_id: str) -> tuple[str, list[CopyE
         f"{validator_id}.rpc.env",
         f"{validator_id}.transport.env",
     ]
+    if has_signer:
+        names.append(f"{validator_id}.signer.env")
     targets = [binary_root / "postfiat-node"]
     targets.extend(config_root / name for name in names)
+    if has_signer:
+        targets.append(
+            PurePosixPath(f"/etc/systemd/system/postfiat-{validator_id}-signer.service")
+        )
     targets.extend(
         [
             PurePosixPath(f"/etc/systemd/system/postfiat-{validator_id}.service"),
@@ -178,26 +222,43 @@ def copy_entries(stage_report: Path, validator_id: str) -> tuple[str, list[CopyE
         ]
     )
     entries = [CopyEntry(_require_source(rootfs, target), target) for target in targets]
-    validate_copy_entries(entries, release_id, validator_id)
+    validate_copy_entries(
+        entries, release_id, validator_id, allow_signer_unit=has_signer
+    )
     return release_id, entries
 
 
 def validate_copy_entries(
-    entries: Iterable[CopyEntry], release_id: str, validator_id: str
+    entries: Iterable[CopyEntry],
+    release_id: str,
+    validator_id: str,
+    *,
+    allow_signer_unit: bool = True,
 ) -> None:
-    allowed_prefixes = (
-        PurePosixPath("/opt/postfiat/releases") / release_id,
-        PurePosixPath("/etc/postfiat/releases") / release_id,
-    )
-    allowed_units = {
+    config_root = PurePosixPath("/etc/postfiat/releases") / release_id
+    binary_root = PurePosixPath("/opt/postfiat/releases") / release_id
+    allowed_targets = {
+        binary_root / "postfiat-node",
+        config_root / "deployment-manifest.json",
+        config_root / "deployment.public.json",
+        config_root / "topology.json",
+        config_root / "swap.metadata.json",
+        config_root / "private-egress.metadata.json",
+        config_root / f"{validator_id}.bindings.json",
+        config_root / f"{validator_id}.rpc.env",
+        config_root / f"{validator_id}.transport.env",
         PurePosixPath(f"/etc/systemd/system/postfiat-{validator_id}.service"),
         PurePosixPath(f"/etc/systemd/system/postfiat-{validator_id}-rpc.service"),
     }
+    if allow_signer_unit:
+        allowed_targets.add(config_root / f"{validator_id}.signer.env")
+        allowed_targets.add(
+            PurePosixPath(f"/etc/systemd/system/postfiat-{validator_id}-signer.service")
+        )
     seen: set[PurePosixPath] = set()
     for entry in entries:
         target = entry.target
-        contained = any(prefix == target or prefix in target.parents for prefix in allowed_prefixes)
-        if not contained and target not in allowed_units:
+        if target not in allowed_targets:
             raise SafetyError(f"deployment target is not allowlisted: {target}")
         if target in seen:
             raise SafetyError(f"duplicate deployment target: {target}")
@@ -934,26 +995,57 @@ def apply_next(args: argparse.Namespace, runner: Runner) -> dict[str, Any]:
     checkpoint_report = (
         f"/var/lib/postfiat/pre-rollout-snapshots/{release_id}-{validator_id}-checkpoint.json"
     )
-    remote_script = (
-        "set -eu\n"
-        f"chmod 0755 {binary}\n"
-        f"chmod 0644 {config}/* /etc/systemd/system/postfiat-{validator_id}.service /etc/systemd/system/postfiat-{validator_id}-rpc.service\n"
-        f"{verify} >/dev/null\n"
-        f"systemctl stop postfiat-{validator_id}-rpc.service postfiat-{validator_id}.service\n"
-        f"! systemctl is-active --quiet postfiat-{validator_id}-rpc.service\n"
-        f"! systemctl is-active --quiet postfiat-{validator_id}.service\n"
-        "install -d -o root -g root -m 0700 /var/lib/postfiat/pre-rollout-snapshots\n"
-        f"runuser -u postfiat -- {binary} storage-integrity-migrate-legacy --data-dir /var/lib/postfiat/{validator_id} --offline-confirmed > {migration_report}\n"
-        f"test \"$(stat -c '%U:%G:%a' /var/lib/postfiat/{validator_id}/.integrity.key)\" = postfiat:postfiat:600\n"
-        f"runuser -u postfiat -- {binary} verify-finalized-checkpoint --data-dir /var/lib/postfiat/{validator_id} > {checkpoint_report}\n"
-        "systemctl daemon-reload\n"
-        f"systemctl enable postfiat-{validator_id}.service postfiat-{validator_id}-rpc.service >/dev/null\n"
-        f"systemctl start postfiat-{validator_id}.service\n"
-        f"systemctl start postfiat-{validator_id}-rpc.service\n"
-        f"test \"$(systemctl is-active postfiat-{validator_id}.service)\" = active\n"
-        f"test \"$(systemctl is-active postfiat-{validator_id}-rpc.service)\" = active\n"
-        f"{binary} status --data-dir /var/lib/postfiat/{validator_id}\n"
+    signer_unit = f"postfiat-{validator_id}-signer.service"
+    has_signer = any(
+        entry.target == PurePosixPath(f"/etc/systemd/system/{signer_unit}")
+        for entry in entries
     )
+    if has_signer:
+        remote_script = (
+            "set -eu\n"
+            f"chmod 0755 {binary}\n"
+            f"chmod 0644 {config}/* /etc/systemd/system/{signer_unit} /etc/systemd/system/postfiat-{validator_id}.service /etc/systemd/system/postfiat-{validator_id}-rpc.service\n"
+            f"{verify} >/dev/null\n"
+            f"systemctl stop postfiat-{validator_id}-rpc.service postfiat-{validator_id}.service\n"
+            f"! systemctl is-active --quiet postfiat-{validator_id}-rpc.service\n"
+            f"! systemctl is-active --quiet postfiat-{validator_id}.service\n"
+            "systemctl daemon-reload\n"
+            f"systemctl stop {signer_unit}\n"
+            f"! systemctl is-active --quiet {signer_unit}\n"
+            "install -d -o root -g root -m 0700 /var/lib/postfiat/pre-rollout-snapshots\n"
+            f"runuser -u postfiat -- {binary} storage-integrity-migrate-legacy --data-dir /var/lib/postfiat/{validator_id} --offline-confirmed > {migration_report}\n"
+            f"test \"$(stat -c '%U:%G:%a' /var/lib/postfiat/{validator_id}/.integrity.key)\" = postfiat:postfiat:600\n"
+            f"runuser -u postfiat -- {binary} verify-finalized-checkpoint --data-dir /var/lib/postfiat/{validator_id} > {checkpoint_report}\n"
+            f"systemctl enable {signer_unit} postfiat-{validator_id}.service postfiat-{validator_id}-rpc.service >/dev/null\n"
+            f"systemctl start {signer_unit}\n"
+            f"test \"$(systemctl is-active {signer_unit})\" = active\n"
+            f"systemctl start postfiat-{validator_id}.service\n"
+            f"systemctl start postfiat-{validator_id}-rpc.service\n"
+            f"test \"$(systemctl is-active postfiat-{validator_id}.service)\" = active\n"
+            f"test \"$(systemctl is-active postfiat-{validator_id}-rpc.service)\" = active\n"
+            f"{binary} status --data-dir /var/lib/postfiat/{validator_id}\n"
+        )
+    else:
+        remote_script = (
+            "set -eu\n"
+            f"chmod 0755 {binary}\n"
+            f"chmod 0644 {config}/* /etc/systemd/system/postfiat-{validator_id}.service /etc/systemd/system/postfiat-{validator_id}-rpc.service\n"
+            f"{verify} >/dev/null\n"
+            f"systemctl stop postfiat-{validator_id}-rpc.service postfiat-{validator_id}.service\n"
+            f"! systemctl is-active --quiet postfiat-{validator_id}-rpc.service\n"
+            f"! systemctl is-active --quiet postfiat-{validator_id}.service\n"
+            "install -d -o root -g root -m 0700 /var/lib/postfiat/pre-rollout-snapshots\n"
+            f"runuser -u postfiat -- {binary} storage-integrity-migrate-legacy --data-dir /var/lib/postfiat/{validator_id} --offline-confirmed > {migration_report}\n"
+            f"test \"$(stat -c '%U:%G:%a' /var/lib/postfiat/{validator_id}/.integrity.key)\" = postfiat:postfiat:600\n"
+            f"runuser -u postfiat -- {binary} verify-finalized-checkpoint --data-dir /var/lib/postfiat/{validator_id} > {checkpoint_report}\n"
+            "systemctl daemon-reload\n"
+            f"systemctl enable postfiat-{validator_id}.service postfiat-{validator_id}-rpc.service >/dev/null\n"
+            f"systemctl start postfiat-{validator_id}.service\n"
+            f"systemctl start postfiat-{validator_id}-rpc.service\n"
+            f"test \"$(systemctl is-active postfiat-{validator_id}.service)\" = active\n"
+            f"test \"$(systemctl is-active postfiat-{validator_id}-rpc.service)\" = active\n"
+            f"{binary} status --data-dir /var/lib/postfiat/{validator_id}\n"
+        )
     result = runner.run(
         ["ssh", "-o", "BatchMode=yes", target, "bash", "-s"], input_text=remote_script
     )
