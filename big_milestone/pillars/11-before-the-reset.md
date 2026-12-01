@@ -1,0 +1,216 @@
+# Before the chain reset: what is closed, what is open
+
+> **Status:** for the meeting of 1 December 2026. Built from Domagoj's [1 December handoff](https://github.com/postfiatorg/postfiatl1v2/blob/main/docs/handoffs/2026-12-01___dravlic__overnight_changes_reviewed_repairs_and_a_test_chain_on_three_continents.md), the pull requests on GitHub at 15:00 UTC, the code on `main` at `ba39bd9fa`, and Anthropic's four lattice papers. It lines up with milestone 11, [Network scaling and expanded testing](11-network-scaling-and-expanded-testing.md).
+
+## One screen
+
+| # | Problem | Where it stands |
+| --- | --- | --- |
+| 1 | NAVCoin issuer key kept on validators | **Closed on the live machines.** Code fix merged. One decision left. |
+| 2 | One validator down stops the chain | **Fixed in the validators. Still stops through the wallet proxy.** Not yet proven on real machines. |
+| 3 | Block time swings between 2 and 9 seconds | **Half explained.** 2 s is distance. 9 s is our live machines. The cause on the live machines is not found. |
+| 4 | Other serious faults, found with the Lean work and the reviews | **Eight fixed and merged. Five repairs still open.** |
+| 5 | Anthropic's lattice papers | **No break of our signatures.** One design gap to close before the reset. |
+| 6 | Chain name and supply fixed in the wrong place | **Supply fixed in code. Name was never hard-coded.** The first block still does not pin everything it should. |
+
+```mermaid
+flowchart LR
+    A[Proxy fix<br/>#415 or the simple fix] --> B[One validator off<br/>passes on six real machines]
+    C[Repairs #401 #403<br/>#406 #408 #409] --> B
+    B --> D[16 validators<br/>on real machines]
+    E[Find the live<br/>slowdown] --> D
+    F[First block pins<br/>keys, balances, switches] --> G[Rehearsal reset]
+    H[Second signature<br/>family chosen] --> G
+    D --> G
+    G --> R((Chain reset))
+```
+
+## 1. NAVCoin issuer key on validators
+
+**What was wrong.** The key that issues B24 and the NAVCoins sat in every validator's folder: 72 copies across six machines. A test command printed it.
+
+**Now.**
+
+- Removed from all six validators on 30 November. Two sealed copies remain on the operator machine.
+- New chains no longer write a spendable key into a validator's folder, and the `faucet` command is gone from release builds ([#390](https://github.com/postfiatorg/postfiatl1v2/pull/390), merged).
+
+**Still open.**
+
+- Release `transfer` still falls back to the key in the data folder, and plain `init` loses the supply setting. Domagoj's follow-up to #390.
+- `request_faucet_pft()` and `pftl-transfer.py faucet` still look for the old file and fail on a new chain.
+- [#379](https://github.com/postfiatorg/postfiatl1v2/pull/379), the B24 job's move to the sealed key, is unmerged and conflicts with `main`.
+
+**Decide.** The key sat on six internet-facing machines from July to November. On the new chain the issuer of B24 and the NAVCoins should be a fresh key that never touched a validator.
+
+## 2. One validator down stops the chain
+
+Three separate causes were found. Two are fixed.
+
+| Cause | Fix | State |
+| --- | --- | --- |
+| A proposer waited for every validator to have the last block | [#377](https://github.com/postfiatorg/postfiatl1v2/pull/377) | Merged. Repairs open: #406, #408, #409. |
+| A skip round re-checked every certificate since the chain began: 40 s at block 1,640 against a 20 s deadline | [#387](https://github.com/postfiatorg/postfiatl1v2/pull/387) | Merged. Read twice, nothing found. |
+| The wallet proxy gives up when the next proposer is missing | [#415](https://github.com/postfiatorg/postfiatl1v2/pull/415), or Domagoj's simple fix on [#357](https://github.com/postfiatorg/postfiatl1v2/issues/357) | **Open.** |
+
+**Domagoj's test on six rented machines in America, Europe and Asia, one validator switched off:**
+
+| Setup | Result |
+| --- | --- |
+| `main`, proxy route warm (last block under 10 s ago) | Kept going, 11 of 11 |
+| `main`, proxy route cold (last block over 10 s ago) | **Stalled, 12 of 12** |
+| #374, validators drive themselves | Blocks came in **1 of 4** runs |
+
+The validators themselves do skip the missing one, 15 to 17 blocks a minute, and a returning validator is back in step in about 5 seconds. The stop comes from the proxy. On the live chain, with little traffic, the route is always cold.
+
+**Before the reset.**
+
+1. Land the proxy fix. Rerun the six-machine test. Pass means 10 of 10 with the route cold.
+2. Fix #374's four points and rerun it on real machines.
+3. Merge the catch-up repairs #406, #408, #409 after their second read.
+
+## 3. Block time: 2 seconds or 9 seconds
+
+These are two different things.
+
+**2 seconds is the floor on a spread-out chain.** On the rented machines the proposer's round took 2.0 s, and going from 2 processors and 4 GB to 4 and 8 GB changed nothing. The time follows the distance to the proposer's fourth-closest peer: about 4.4 round trips for each vote phase. That count is high. The likely cause is a new connection for every request. Not proven.
+
+**9 seconds is our live machines.** Read from validator-1's own records, 20 to 28 November:
+
+| Step | Live validator | Test machine, same size |
+| --- | --- | --- |
+| Build the proposal | 1.0 to 3.6 s | about 0.03 s |
+| Apply the block | 0.5 to 3.8 s | about 0.03 s |
+| Local vote | 0.3 to 2.1 s | about 0.03 s |
+| Set-up and status read | 1.0 to 2.2 s | about 0.03 s |
+
+It is getting worse: rounds went from about 7.6 s on 20 November to 13 to 18 s on 28 November. The machine has swap in use and a 4.1 GB data folder. **Which part grows is not settled.**
+
+Disk grows by about 0.95 MB per block.
+
+**Before the reset.**
+
+1. Time proposal and apply on a copy of a live store on a test machine. This says whether the cause is the store's size, the machine, or leftover files.
+2. Prove or fix the 4.4 round trips. Reused connections should cut the 2 s floor.
+3. Then the 16-validator run. The rented account allows 10 machines today; 20 is requested.
+
+## 4. Other serious faults
+
+None is reachable by an outsider today: all six validators are ours. Every one was found by reading or by a review, not in production.
+
+| Fault | Found by | Fix | State |
+| --- | --- | --- | --- |
+| A certified fast payment could be cancelled by the payer | Lean work | [#366](https://github.com/postfiatorg/postfiatl1v2/pull/366) | Merged behind a switch. **Not safe to switch on.** Merged without Domagoj's read. |
+| A faulty proposer could leave a block height stuck | Lean work | [#367](https://github.com/postfiatorg/postfiatl1v2/pull/367) | Merged behind a switch. Three medium follow-ups. |
+| NAVCoin rounding took a millionth of a USDC too much per redemption | Lean work | [#368](https://github.com/postfiatorg/postfiatl1v2/pull/368) | Merged behind a switch. |
+| One validator alone could change any governance setting | Review | [#386](https://github.com/postfiatorg/postfiatl1v2/pull/386) | Merged. **Repair #403 open:** one key can still count as several signers. |
+| Removing or suspending a validator stopped the chain | Review | #386, [#405](https://github.com/postfiatorg/postfiatl1v2/pull/405) | Merged. **Repair #401 open:** two pending registry changes stop the chain. |
+| An honest validator could sign two conflicting fast payments across signing sets | Review | [#389](https://github.com/postfiatorg/postfiatl1v2/pull/389), [#402](https://github.com/postfiatorg/postfiatl1v2/pull/402) | Merged. #416 open. |
+| A healthy but slow validator scored as offline | Domagoj | [#363](https://github.com/postfiatorg/postfiatl1v2/pull/363), [#385](https://github.com/postfiatorg/postfiatl1v2/pull/385), [#371](https://github.com/postfiatorg/postfiatl1v2/pull/371) | First two merged. #371 open; two points before the clock is switched on. |
+| The code could only create a chain with 1,000 PFT | 30 November | [#391](https://github.com/postfiatorg/postfiatl1v2/pull/391) | Merged. Merged without Domagoj's read. |
+
+**On the Lean work.** Four proof packages went in. Three of them found real faults in the Rust: fast payments, the consensus timeout, and NAVCoin rounding. The fourth, on the bridge contracts, found no fault in code; it recorded two hardening notes ([#372](https://github.com/postfiatorg/postfiatl1v2/issues/372), [#373](https://github.com/postfiatorg/postfiatl1v2/issues/373)). All four are hand-written models. Nothing ties them to the Rust or Solidity, and the live B24 contracts are not covered.
+
+**Domagoj's verdict on the overnight merges:** every one had two independent reads. Nothing lets two honest validators finalise different blocks. Five serious problems in rare cases; repairs are #400 to #409, four merged.
+
+## 5. Anthropic's lattice papers
+
+I read the repository's description and the four abstracts. The repository holds four papers and their Lean proofs. It holds no timeline.
+
+**What they say.**
+
+| Paper | Result | Good or bad for us |
+| --- | --- | --- |
+| 1 | A quantum computer can solve the lattice problems behind ML-DSA and ML-KEM in quasi-polynomial time, for the structured ("module") lattices those schemes use. Before this, the known attacks on them were far slower. | **Bad in theory.** |
+| 2, 3, 4 | Proofs that breaking plain lattice schemes is as hard as hard lattice problems, with better bounds than before. | Good. They strengthen the foundations for unstructured lattices. |
+
+Paper 1's own words: the algorithms are "galactic". The running times are asymptotic "and the algorithms are not practical for the parameter sets of ML-KEM and ML-DSA".
+
+**What it means.** Nobody can forge our signatures with this, with any quantum computer that could be built. What changed is the long-run picture. The structure that makes ML-DSA small and fast is now shown to be weaker, in theory, than an unstructured lattice. Attacks tend to improve once the first one exists.
+
+**Where we stand.**
+
+| Where | What we use | Depends on lattices |
+| --- | --- | --- |
+| Account signatures | ML-DSA-65 only. Any other scheme is refused. | Yes |
+| Validator votes, governance, fast payments | ML-DSA-65 | Yes |
+| Validator link (parked, #370) | ML-KEM-768 with X25519 | Yes |
+| Private transfers (PFSH02 and PFSH03) | Hash-based proofs | No |
+| Addresses | 20 bytes of a SHA3-384 hash of the public key | No |
+
+**The gap.** We are not flexible today. Every transaction carries a field naming its signature scheme, but the code accepts exactly one value. If ML-DSA weakens, there is no second scheme to move to, and no tested way for an account or a validator to move.
+
+**Before the reset.** These cannot be added cleanly afterwards, because they touch the address and the transaction format.
+
+1. **A second signature family that does not rest on lattices.** The standard one is SLH-DSA (hash-based, FIPS 205). Its signatures are 8 to 50 KB against 3.3 KB, so it suits accounts that sign rarely, such as the treasury and issuers, not validator votes.
+2. **The scheme is part of the address.** Today the address is a hash of the key alone, with no scheme in it.
+3. **A tested way to change a key's scheme,** for an account and for a validator, without moving funds.
+4. **Decide the address length.** 20 bytes gives 80 bits against a quantum search. ML-DSA-65 is sold as 192-bit class. 32 bytes would match.
+
+None of this is a reason to delay the validator work. It is a reason not to cut the first block before the address format is settled.
+
+## 6. Chain name, supply and the first block
+
+**The name is not hard-coded.** It is a setting in the first block. What is true is that it can never change afterwards, because it is inside every signature. That is correct and should stay.
+
+**The supply was hard-coded** at 1,000 PFT. It is now a first-block setting up to 100 billion (#391).
+
+**What the first block fixes today:**
+
+| Setting | Where it lives | Problem |
+| --- | --- | --- |
+| Chain name | First block | None |
+| Supply | First block | Plain `init` drops it |
+| Number of validators | First block | A count only |
+| **Validator keys** | A separate registry file | **Not covered by the first block's hash** |
+| **Who holds the starting balance** | Written at creation | **Not covered by the first block's hash** |
+| Twelve feature switches, and more set by governance | First block, each optional | A new chain must remember to set every one |
+| Signature scheme | Code | One scheme, fixed |
+| Address length and prefix | Code | Fixed |
+| Heartbeat interval, late-vote window | Start-up flag; first block in #371 | Not in one place |
+
+Domagoj's finding is the sharp one: **two chains with the same name share the same first-block hash,** even with different validators and different balances. Every signature is tied to that hash.
+
+**A coherent structure.** One signed parameters file, hashed whole into the first block:
+
+- Name and supply.
+- The validator set with its keys.
+- The starting balances, as one root hash. This is where the 100 billion and everyone's balance from the old network go.
+- Every feature switch, stated, with "on from block 1" as the default for a new chain.
+- The allowed signature schemes and the address format version.
+- The timing settings: heartbeat, vote deadline, late-vote window.
+
+**Before the reset.** Build that file and its check. Then run a full rehearsal reset from it, more than once, before the real one.
+
+## What must be true before the reset
+
+| # | Item | Milestone 11 section |
+| --- | --- | --- |
+| 1 | One validator off: 10 of 10 on six real machines, proxy route cold | 1 |
+| 2 | Repairs merged with a second read: #401, #403, #406, #408, #409, #416 | 1, 7.13, 7.14 |
+| 3 | The live slowdown explained | 7.4 |
+| 4 | 16 validators on real machines | 3 |
+| 5 | The first block pins validator keys, balances and every switch | new |
+| 6 | A second signature family, the scheme in the address, the address length decided | new |
+| 7 | A fresh issuer key for B24 and the NAVCoins | 6 |
+| 8 | The copy of balances and NFTs into the first block, rehearsed | 7.12 |
+| 9 | Fast payment take-back fix made safe to switch on, or left off with that written down | 7.15 |
+| 10 | A signed release, and the outside follower test | 5 |
+| 11 | The ready-for-production gate agreed ([#398](https://github.com/postfiatorg/postfiatl1v2/pull/398)) | 6 |
+
+## Decisions for this meeting
+
+1. **Second signature family.** Add SLH-DSA for accounts before the reset, or accept ML-DSA only and reset again if it weakens?
+2. **Address length.** Keep 20 bytes or move to 32?
+3. **Who takes the proxy fix.** Domagoj's simple fix on #357, or #415?
+4. **Issuer key.** Fresh key on the new chain?
+5. **The fast payment switch.** Leave #366 off at the reset until its open hole is closed?
+6. **Domagoj's three:** a way to cancel a pending registry change (#401); a key shared by three or more validators (#403); whether a fast payment signing set that loses its spare can be replaced early (#365).
+7. **The gate in #398.** Its three questions.
+
+## Not known
+
+- Why the live validators are slow, and what is growing.
+- Whether the 4.4 round trips per vote phase are new connections.
+- Anything at 16 validators on real machines.
+- Whether #374 can carry the chain alone.
+- I did not read the lattice papers past their abstracts and the repository's own description. They run to 541 pages.
