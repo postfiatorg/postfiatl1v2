@@ -460,21 +460,24 @@ pub fn read_consensus_v2_qc_graph_for_refs<'a>(
 ) -> io::Result<ConsensusV2QcGraph> {
     let mut graph = ConsensusV2QcGraph::default();
     let mut seen = BTreeSet::new();
+    let mut unique_ids = Vec::new();
     // A single height's view-change artifacts can legitimately name at most
     // one high QC per validator plus `timeout_certificate.high_qc` and
-    // `proposal.valid_qc`. Bound distinct lookups before touching disk.
+    // `proposal.valid_qc`. Validate and bound distinct IDs before touching disk.
     let max_refs = validators.validators.len().saturating_add(2);
     for reference in references {
         validate_consensus_v2_qc_id(&reference.certificate_id)?;
-        if !seen.insert(reference.certificate_id.as_str()) {
-            continue;
+        if seen.insert(reference.certificate_id.as_str()) {
+            if unique_ids.len() >= max_refs {
+                return Err(invalid_data(format!(
+                    "consensus v2 QC reference count exceeds bound ({max_refs})"
+                )));
+            }
+            unique_ids.push(reference.certificate_id.as_str());
         }
-        if seen.len() > max_refs {
-            return Err(invalid_data(format!(
-                "consensus v2 QC reference count exceeds bound ({max_refs})"
-            )));
-        }
-        let expected_path = consensus_v2_qc_path(data_dir, domain, &reference.certificate_id);
+    }
+    for certificate_id in unique_ids {
+        let expected_path = consensus_v2_qc_path(data_dir, domain, certificate_id);
         match std::fs::read(&expected_path) {
             Ok(bytes) => {
                 let certificate: ConsensusV2QuorumCertificate = serde_json::from_slice(&bytes)
@@ -484,9 +487,13 @@ pub fn read_consensus_v2_qc_graph_for_refs<'a>(
                             expected_path.display()
                         ))
                     })?;
-                if certificate.domain != *domain
-                    || certificate.certificate_id != reference.certificate_id
-                {
+                if certificate.domain != *domain {
+                    return Err(invalid_data(format!(
+                        "consensus v2 QC path `{}` does not match live domain",
+                        expected_path.display()
+                    )));
+                }
+                if certificate.certificate_id != certificate_id {
                     return Err(invalid_data(format!(
                         "consensus v2 QC path `{}` does not match certificate ID",
                         expected_path.display()
@@ -500,7 +507,7 @@ pub fn read_consensus_v2_qc_graph_for_refs<'a>(
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
-        let legacy_path = legacy_consensus_v2_qc_path(data_dir, &reference.certificate_id);
+        let legacy_path = legacy_consensus_v2_qc_path(data_dir, certificate_id);
         match std::fs::read(&legacy_path) {
             Ok(bytes) => {
                 let certificate: ConsensusV2QuorumCertificate = serde_json::from_slice(&bytes)
@@ -510,7 +517,7 @@ pub fn read_consensus_v2_qc_graph_for_refs<'a>(
                             legacy_path.display()
                         ))
                     })?;
-                if certificate.certificate_id != reference.certificate_id {
+                if certificate.certificate_id != certificate_id {
                     return Err(invalid_data(format!(
                         "consensus v2 QC path `{}` does not match certificate ID",
                         legacy_path.display()
@@ -537,15 +544,12 @@ pub fn read_consensus_v2_qc_graph_for_timeout_certificate(
     validators: &ConsensusV2ValidatorSet,
     certificate: &ConsensusV2TimeoutCertificate,
 ) -> io::Result<ConsensusV2QcGraph> {
-    let references = certificate
-        .high_qc
-        .iter()
-        .chain(
-            certificate
-                .votes
-                .iter()
-                .filter_map(|vote| vote.high_qc.as_ref()),
-        );
+    let references = certificate.high_qc.iter().chain(
+        certificate
+            .votes
+            .iter()
+            .filter_map(|vote| vote.high_qc.as_ref()),
+    );
     read_consensus_v2_qc_graph_for_refs(data_dir, domain, validators, references)
 }
 
@@ -713,12 +717,8 @@ pub(crate) fn consensus_v2_timeout_vote_once(
         }
         let current = read_consensus_v2_safety_state(data_dir, &domain, round.height)?;
         let high_qc = current.high_qc.clone();
-        let graph = read_consensus_v2_qc_graph_for_refs(
-            data_dir,
-            &domain,
-            &validators,
-            high_qc.as_ref(),
-        )?;
+        let graph =
+            read_consensus_v2_qc_graph_for_refs(data_dir, &domain, &validators, high_qc.as_ref())?;
         let next = authorize_consensus_v2_timeout_vote(
             &current,
             &domain,
@@ -766,12 +766,8 @@ fn persist_consensus_v2_timeout_authorization_selected_with<T>(
     with_safety_guard(data_dir, round.height, || {
         let current = read_consensus_v2_safety_state(data_dir, &domain, round.height)?;
         let high_qc = select_high_qc(&current);
-        let graph = read_consensus_v2_qc_graph_for_refs(
-            data_dir,
-            &domain,
-            &validators,
-            high_qc.as_ref(),
-        )?;
+        let graph =
+            read_consensus_v2_qc_graph_for_refs(data_dir, &domain, &validators, high_qc.as_ref())?;
         let next = authorize_consensus_v2_timeout_vote(
             &current,
             &domain,
@@ -1415,8 +1411,7 @@ mod tests {
             },
             ConsensusV2Phase::Prepare,
         );
-        let target_ref =
-            persist_consensus_v2_qc(&data_dir, &target_qc).expect("persist target QC");
+        let target_ref = persist_consensus_v2_qc(&data_dir, &target_qc).expect("persist target QC");
 
         // Populate 3,000 unrelated historical QC files (including invalid JSON
         // so any full-directory scan would fail immediately).
@@ -1537,7 +1532,10 @@ mod tests {
             excess_refs.iter(),
         )
         .expect_err("excess distinct QC references must fail closed");
-        assert!(bound_err.to_string().contains("exceeds bound"), "{bound_err}");
+        assert!(
+            bound_err.to_string().contains("exceeds bound"),
+            "{bound_err}"
+        );
 
         // 3. 1-byte signature tamper fails closed even if an intact legacy copy exists.
         std::fs::write(&legacy_path, &original_bytes).expect("write intact legacy copy");
@@ -1564,7 +1562,10 @@ mod tests {
             std::iter::once(&ref_one),
         )
         .expect_err("tampered expected QC must fail closed without falling back to legacy");
-        assert!(sig_err.to_string().contains("consensus v2 persisted QC"), "{sig_err}");
+        assert!(
+            sig_err.to_string().contains("consensus v2 persisted QC"),
+            "{sig_err}"
+        );
         let timeout_err = persist_consensus_v2_timeout_authorization(
             &data_dir,
             ConsensusV2Round { height: 1, view: 0 },
@@ -1572,7 +1573,9 @@ mod tests {
         )
         .expect_err("timeout authorization must fail closed on tampered stored QC");
         assert!(
-            timeout_err.to_string().contains("consensus v2 persisted QC"),
+            timeout_err
+                .to_string()
+                .contains("consensus v2 persisted QC"),
             "{timeout_err}"
         );
 
@@ -1590,7 +1593,9 @@ mod tests {
         )
         .expect_err("swapped QC file must fail closed");
         assert!(
-            swap_err.to_string().contains("does not match certificate ID"),
+            swap_err
+                .to_string()
+                .contains("does not match certificate ID"),
             "{swap_err}"
         );
         let stored_swap_err = read_stored_consensus_v2_qc(&data_dir, &domain, &ref_one)
@@ -1606,7 +1611,10 @@ mod tests {
             std::iter::once(&ref_one),
         )
         .expect_err("corrupt referenced QC must fail closed");
-        assert!(parse_err.to_string().contains("parse failed"), "{parse_err}");
+        assert!(
+            parse_err.to_string().contains("parse failed"),
+            "{parse_err}"
+        );
 
         // 6. When expected_path is absent, intact legacy_path resolves and tampered legacy_path fails closed.
         std::fs::remove_file(&expected_path).expect("remove expected_path");
