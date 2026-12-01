@@ -113,8 +113,7 @@ Found on 30 November by review. Issue [#382](https://github.com/postfiatorg/post
 
 **B3. One record of signed funds across fast payment signing sets.** Merged: local node signer in [#386](https://github.com/postfiatorg/postfiatl1v2/pull/386), separate signer in [#389](https://github.com/postfiatorg/postfiatl1v2/pull/389) (with WAL v2 one-way upgrade note, 15/15 CI green).
 
-**B4. Fast payment signing set at any size.**
-Start: [#365](https://github.com/postfiatorg/postfiatl1v2/pull/365). Reviewed twice; text corrected to match the real chain. Needs its final re-check, then merge. The signing-set install rule in it relies on B1 to be safe.
+**B4. Fast payment signing set at any size.** Merged in [#365](https://github.com/postfiatorg/postfiatl1v2/pull/365) (rebased onto #386 with `fastpay_committee_rules_v1` wired into `governance_bft_quorum_v1`, 2,225-block `release-replay-check` pass, 15/15 CI green).
 
 **B5. A certified fast payment cannot be taken back.**
 Start: [#366](https://github.com/postfiatorg/postfiatl1v2/pull/366). The fix is built and reviewed twice. Safe to merge once its text stops overclaiming. Before it is ever switched on:
