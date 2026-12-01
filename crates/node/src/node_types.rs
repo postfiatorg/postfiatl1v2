@@ -3,8 +3,8 @@
 /// directory.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum GenesisFaucetKeyTarget {
-    /// Generate an ephemeral keypair, record only the public account in
-    /// `faucet_account.json`, zeroize the secret, and write no key file.
+    /// Refused by `init_chain*` so the genesis supply is never locked to an
+    /// unrecoverable key.
     #[default]
     None,
     /// Generate a new keypair and write the private key file (mode 0600) to

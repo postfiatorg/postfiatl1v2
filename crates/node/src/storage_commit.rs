@@ -1150,7 +1150,19 @@ pub(super) fn read_transfer_key_file(
     data_dir: &Path,
     key_file: Option<PathBuf>,
 ) -> io::Result<DevKeyFile> {
-    read_key_file(&key_file.unwrap_or_else(|| data_dir.join(FAUCET_KEY_FILE)))
+    #[cfg(all(not(debug_assertions), not(test)))]
+    let key_path = {
+        let _ = data_dir;
+        key_file.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "explicit key_file is required in release builds; falling back to <data-dir>/faucet_key.json is disabled",
+            )
+        })?
+    };
+    #[cfg(any(debug_assertions, test))]
+    let key_path = key_file.unwrap_or_else(|| data_dir.join(FAUCET_KEY_FILE));
+    read_key_file(&key_path)
 }
 
 pub(super) fn next_pending_sender_sequence(

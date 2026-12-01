@@ -145,14 +145,32 @@ class WalletHelperTests(unittest.TestCase):
             with self.assertRaisesRegex(WalletCommandError, "chain_id mismatch"):
                 load_wallet(wallet_dir=wallet_dir, chain_id="postfiat-local")
 
+    def test_request_faucet_pft_requires_faucet_key_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "node0"
+            data_dir.mkdir()
+            for missing in (None, "", "   ", Path(""), Path("   ")):
+                with self.subTest(faucet_key_file=missing):
+                    with mock.patch.object(wallet_module, "_run_json") as run_json:
+                        with self.assertRaisesRegex(ValueError, "faucet_key_file is required"):
+                            request_faucet_pft(
+                                data_dir=data_dir,
+                                faucet_key_file=missing,
+                                to_address="pfrecipient",
+                                amount=20_000_000,
+                            )
+                    run_json.assert_not_called()
+
     def test_request_faucet_pft_can_use_peer_certified_round(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             data_dir = root / "node0"
             data_dir.mkdir()
+            faucet_key_file = root / "faucet_key.json"
             topology = root / "topology.json"
             key_file = root / "validator_keys.json"
             proposal_key_file = root / "proposal_keys.json"
+            faucet_key_file.write_text("{}", encoding="utf-8")
             topology.write_text("{}", encoding="utf-8")
             key_file.write_text("{}", encoding="utf-8")
             proposal_key_file.write_text("{}", encoding="utf-8")
@@ -174,6 +192,7 @@ class WalletHelperTests(unittest.TestCase):
             ):
                 result = request_faucet_pft(
                     data_dir=data_dir,
+                    faucet_key_file=faucet_key_file,
                     to_address="pfrecipient",
                     amount=20_000_000,
                     work_dir=root / "work",
@@ -186,6 +205,10 @@ class WalletHelperTests(unittest.TestCase):
         self.assertIsNotNone(result.certified_round)
         self.assertIsNotNone(result.certified_artifact_dir)
         apply_batch.assert_not_called()
+        batch_args = run_json.call_args_list[0].args[0]
+        self.assertIn("batch-transfer", batch_args)
+        key_index = batch_args.index("--key-file")
+        self.assertEqual(batch_args[key_index + 1], str(faucet_key_file))
         certify_args = run_json.call_args_list[1].args[0]
         self.assertIn("transport-peer-certified-batch-round", certify_args)
         self.assertIn("--proposal-key-file", certify_args)

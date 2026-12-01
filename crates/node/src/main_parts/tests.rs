@@ -610,7 +610,7 @@ fn cli_init_and_faucet_release_gate_behave_as_specified() {
     assert!(conflict.contains("--faucet-key-output") && conflict.contains("--faucet-account-file"));
     assert!(!data_dir.exists());
 
-    run_cli(vec![
+    let plain_init = run_cli(vec![
         "init".to_string(),
         "--data-dir".to_string(),
         data_dir_str.to_string(),
@@ -621,8 +621,49 @@ fn cli_init_and_faucet_release_gate_behave_as_specified() {
         "--validators".to_string(),
         "1".to_string(),
     ])
-    .expect("cli init without faucet flags");
+    .expect_err("plain cli init without faucet flags must fail");
+    assert!(
+        plain_init.contains("--faucet-key-output") && plain_init.contains("--faucet-account-file")
+    );
+    assert!(!data_dir.exists());
+
+    let plain_cv2 = run_cli(vec![
+        "init-consensus-v2".to_string(),
+        "--data-dir".to_string(),
+        data_dir_str.to_string(),
+        "--chain-id".to_string(),
+        "postfiat-cli-e2".to_string(),
+        "--node-id".to_string(),
+        "validator-0".to_string(),
+        "--validators".to_string(),
+        "1".to_string(),
+        "--activation-height".to_string(),
+        "1".to_string(),
+    ])
+    .expect_err("plain cli init-consensus-v2 without faucet flags must fail");
+    assert!(
+        plain_cv2.contains("--faucet-key-output") && plain_cv2.contains("--faucet-account-file")
+    );
+    assert!(!data_dir.exists());
+
+    let outside_key = root.join("faucet_key.json");
+    let outside_key_str = outside_key.to_str().expect("utf-8 outside_key");
+    run_cli(vec![
+        "init".to_string(),
+        "--data-dir".to_string(),
+        data_dir_str.to_string(),
+        "--chain-id".to_string(),
+        "postfiat-cli-e2".to_string(),
+        "--node-id".to_string(),
+        "validator-0".to_string(),
+        "--validators".to_string(),
+        "1".to_string(),
+        "--faucet-key-output".to_string(),
+        outside_key_str.to_string(),
+    ])
+    .expect("cli init with --faucet-key-output outside data_dir");
     assert!(data_dir.join("faucet_account.json").is_file());
+    assert!(outside_key.is_file());
     assert!(std::fs::symlink_metadata(data_dir.join("faucet_key.json")).is_err());
 
     #[cfg(not(debug_assertions))]
@@ -645,11 +686,96 @@ fn cli_init_and_faucet_release_gate_behave_as_specified() {
         assert_eq!(rpc_err, "unknown rpc method `faucet`");
 
         assert!(FAUCET_USAGE_LINE.is_empty());
+        assert!(!TRANSFER_USAGE_LINES.contains("[--key-file PATH]"));
+
+        // Plant a stray key inside data_dir to verify release commands never
+        // fall back to it and reject --key-file paths inside data_dir.
+        let stray_key = data_dir.join("faucet_key.json");
+        std::fs::copy(&outside_key, &stray_key).expect("copy stray faucet key");
+        let recipient = "pf0000000000000000000000000000000000000001";
+        let batch_file = root.join("release-check.batch.json");
+        let batch_file_str = batch_file.to_str().expect("utf-8 batch_file");
+
+        for cmd in ["transfer", "batch-transfer", "mempool-submit-transfer"] {
+            let missing_err = parse_transfer_key_file(&[], cmd, &data_dir)
+                .expect_err("release transfer parser must require --key-file");
+            assert!(missing_err.contains("--key-file"));
+
+            let inside_err = parse_transfer_key_file(
+                &[
+                    "--key-file".to_string(),
+                    stray_key.to_str().expect("utf-8 stray_key").to_string(),
+                ],
+                cmd,
+                &data_dir,
+            )
+            .expect_err("release transfer parser must reject key inside data_dir");
+            assert!(inside_err.contains("outside validator data directory"));
+        }
+
+        let batch_err = run_cli(vec![
+            "batch-transfer".to_string(),
+            "--data-dir".to_string(),
+            data_dir_str.to_string(),
+            "--to".to_string(),
+            recipient.to_string(),
+            "--amount".to_string(),
+            "1000".to_string(),
+            "--batch-file".to_string(),
+            batch_file_str.to_string(),
+        ])
+        .expect_err("release batch-transfer without --key-file must fail");
+        assert!(batch_err.contains("--key-file"));
+
+        let mempool_err = run_cli(vec![
+            "mempool-submit-transfer".to_string(),
+            "--data-dir".to_string(),
+            data_dir_str.to_string(),
+            "--to".to_string(),
+            recipient.to_string(),
+            "--amount".to_string(),
+            "1000".to_string(),
+        ])
+        .expect_err("release mempool-submit-transfer without --key-file must fail");
+        assert!(mempool_err.contains("--key-file"));
+
+        let lib_transfer_err = transfer(TransferOptions {
+            data_dir: data_dir.clone(),
+            key_file: None,
+            to: recipient.to_string(),
+            amount: 1000,
+        })
+        .expect_err("release library transfer without key_file must fail");
+        assert_eq!(lib_transfer_err.kind(), std::io::ErrorKind::InvalidInput);
+
+        run_cli(vec![
+            "batch-transfer".to_string(),
+            "--data-dir".to_string(),
+            data_dir_str.to_string(),
+            "--key-file".to_string(),
+            outside_key_str.to_string(),
+            "--to".to_string(),
+            recipient.to_string(),
+            "--amount".to_string(),
+            "1000".to_string(),
+            "--batch-file".to_string(),
+            batch_file_str.to_string(),
+        ])
+        .expect("release batch-transfer with outside --key-file must succeed");
+        assert!(batch_file.is_file());
     }
 
     #[cfg(debug_assertions)]
     {
         assert!(FAUCET_USAGE_LINE.contains("postfiat-node faucet"));
+        assert!(TRANSFER_USAGE_LINES.contains("[--key-file PATH]"));
+        let missing_val = parse_transfer_key_file(
+            &["--key-file".to_string()],
+            "batch-transfer",
+            &data_dir,
+        )
+        .expect_err("--key-file without value must fail in debug builds");
+        assert!(missing_val.contains("missing value for --key-file"));
     }
 
     let _ = std::fs::remove_dir_all(root);
