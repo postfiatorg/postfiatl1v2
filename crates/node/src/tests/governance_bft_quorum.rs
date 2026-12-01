@@ -31,6 +31,10 @@ fn chain(label: &str, size: u32) -> C {
         validator_count: size,
     })
     .unwrap();
+    initialized_chain(root, dir, size)
+}
+
+fn initialized_chain(root: PathBuf, dir: PathBuf, size: u32) -> C {
     let store = NodeStore::new(&dir);
     let genesis = store.read_genesis().unwrap();
     let validators = local_validator_ids(size).unwrap();
@@ -797,21 +801,26 @@ fn governance_bft_drafting_preserves_stricter_kind_quorums_after_gate() {
     postfiat_types::solana_exit::use_second_release_table_for_tests();
 
     // 2. Emergency PQ exit freeze keeps its elevated supermajority.
+    let root = unique_test_dir("postfiat-gov-bft-pq-draft");
+    let dir = root.join("validator-0");
+    super::pq_payment_activation::rehearsal_genesis(&dir);
+    let pq = initialized_chain(root, dir, 6);
+    schedule_gate(&pq, tip(&pq) + 1);
     let freeze = ratify_governance(RatifyGovernanceOptions {
-        data_dir: c.dir.clone(),
-        validators: c.validators.clone(),
-        support: c.validators.clone(),
+        data_dir: pq.dir.clone(),
+        validators: pq.validators.clone(),
+        support: pq.validators.clone(),
         kind: postfiat_types::PQ_EXIT_FREEZE_UNTIL_V1.to_string(),
         value: 100,
         activation_height: 0,
         veto_until_height: 0,
         paused: false,
-        amendment_file: c.root.join("pq-freeze.amendment.json"),
+        amendment_file: pq.root.join("pq-freeze.amendment.json"),
     })
     .unwrap();
     assert_eq!(
         freeze.quorum,
-        postfiat_types::pq_exit_freeze_quorum(c.validators.len())
+        postfiat_types::pq_exit_freeze_quorum(pq.validators.len())
     );
     assert_eq!(freeze.quorum, 6);
 
