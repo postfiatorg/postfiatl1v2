@@ -2252,13 +2252,6 @@ pub(super) fn execute_governance_batch_with_replay(
     receipts
 }
 
-/// The recorded validator registry update not yet resolved at `block_height`.
-/// An update applies to the registry when the block at its activation height
-/// commits, so it is pending through that block. Each update binds the
-/// registry root current when it was signed; with governance BFT quorum v1 a
-/// second update is refused while one is pending, because applying both in
-/// sequence fails the second one's previous-root check and no node could
-/// commit the activation block.
 /// Governance BFT quorum v1: the furthest a validator registry update may
 /// be scheduled after the block that records it. A pending update blocks
 /// every other one until it activates, so this bounds how long a mistaken
@@ -2302,6 +2295,13 @@ pub(super) fn gated_registry_update_refusal(
     .map(|error| error.to_string())
 }
 
+/// The recorded validator registry update not yet resolved at `block_height`.
+/// An update applies to the registry when the block at its activation height
+/// commits, so it is pending through that block. Each update binds the
+/// registry root current when it was signed; with governance BFT quorum v1 a
+/// second update is refused while one is pending, because applying both in
+/// sequence fails the second one's previous-root check and no node could
+/// commit the activation block.
 pub(super) fn pending_validator_registry_update(
     governance: &GovernanceState,
     block_height: u64,
