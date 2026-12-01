@@ -23,7 +23,7 @@ use crate::{
     live_consensus_v2_context, live_consensus_v2_timeout_qc_merge_activation_height,
     persist_consensus_v2_precommit_authorization_with,
     persist_consensus_v2_prepare_authorization_with, persist_consensus_v2_qc,
-    read_consensus_v2_qc_graph_for_view, validator_signer_for, write_block_certificate_file,
+    read_consensus_v2_qc_graph_for_proposal, validator_signer_for, write_block_certificate_file,
     BlockCertificateFile, BlockProposalFile,
 };
 
@@ -48,9 +48,15 @@ pub fn create_consensus_v2_proposal_for_block(
         Some(&block_proposal.parent_hash),
     )?;
     let (domain, validators) = live_consensus_v2_context(data_dir)?;
-    let graph =
-        read_consensus_v2_qc_graph_for_view(data_dir, &domain, &validators, block_proposal.view)?;
     let valid_qc = timeout_certificate.and_then(|certificate| certificate.high_qc.clone());
+    let graph = read_consensus_v2_qc_graph_for_proposal(
+        data_dir,
+        &domain,
+        &validators,
+        block_proposal.view,
+        valid_qc.as_ref(),
+        timeout_certificate,
+    )?;
     let timeout_certificate_id =
         timeout_certificate.map(|certificate| certificate.certificate_id.clone());
     let block = consensus_v2_block_ref_for_proposal(&domain, block_proposal)?;
@@ -184,8 +190,14 @@ pub fn create_consensus_v2_prepare_vote(
         None,
     )?;
     let (domain, validators) = live_consensus_v2_context(data_dir)?;
-    let graph =
-        read_consensus_v2_qc_graph_for_view(data_dir, &domain, &validators, proposal.round.view)?;
+    let graph = read_consensus_v2_qc_graph_for_proposal(
+        data_dir,
+        &domain,
+        &validators,
+        proposal.round.view,
+        proposal.valid_qc.as_ref(),
+        timeout_certificate,
+    )?;
     persist_consensus_v2_prepare_authorization_with(
         data_dir,
         proposal,
@@ -301,8 +313,14 @@ pub fn assemble_consensus_v2_commit(
 ) -> io::Result<ConsensusV2Commit> {
     verify_consensus_v2_proposal_matches_block(block_proposal, &proposal)?;
     let (domain, validators) = live_consensus_v2_context(data_dir)?;
-    let graph =
-        read_consensus_v2_qc_graph_for_view(data_dir, &domain, &validators, proposal.round.view)?;
+    let graph = read_consensus_v2_qc_graph_for_proposal(
+        data_dir,
+        &domain,
+        &validators,
+        proposal.round.view,
+        proposal.valid_qc.as_ref(),
+        timeout_certificate.as_ref(),
+    )?;
     let mut prior_references = Vec::new();
     if let Some(reference) = proposal.valid_qc.as_ref() {
         prior_references.push(reference);
@@ -343,11 +361,13 @@ pub fn verify_consensus_v2_commit_for_block(
     commit: &ConsensusV2Commit,
 ) -> io::Result<()> {
     let (domain, validators) = live_consensus_v2_context(data_dir)?;
-    let graph = read_consensus_v2_qc_graph_for_view(
+    let graph = read_consensus_v2_qc_graph_for_proposal(
         data_dir,
         &domain,
         &validators,
         commit.proposal.round.view,
+        commit.proposal.valid_qc.as_ref(),
+        commit.timeout_certificate.as_ref(),
     )?;
     let committed = verify_consensus_v2_commit(
         &domain,
@@ -744,7 +764,7 @@ mod tests {
             recovery_precommit_qc,
         )
         .expect("recovery commit");
-        assert_eq!(recovery_commit.prior_qcs, vec![prepare_qc]);
+        assert_eq!(recovery_commit.prior_qcs, vec![prepare_qc.clone()]);
         verify_consensus_v2_commit(
             &domain,
             &validators,
@@ -753,6 +773,67 @@ mod tests {
             None,
         )
         .expect("self-contained recovery commit");
+
+        // Tampering the stored view-0 prepare QC on disk must fail closed even
+        // though `recovery_commit.prior_qcs` carries an intact copy.
+        let stored_qc_path = data_dirs[recovery_index]
+            .join(crate::CONSENSUS_V2_QC_DIR)
+            .join(format!(
+                "epoch-{}-{}-{}.json",
+                domain.committee_epoch, domain.committee_root, prepare_qc.certificate_id
+            ));
+        let original_stored_qc =
+            std::fs::read(&stored_qc_path).expect("read stored view-0 prepare QC");
+        let mut tampered_stored_qc = prepare_qc.clone();
+        tampered_stored_qc.votes[0]
+            .signature
+            .signature_hex
+            .replace_range(0..2, "00");
+        if tampered_stored_qc.votes[0].signature.signature_hex
+            == prepare_qc.votes[0].signature.signature_hex
+        {
+            tampered_stored_qc.votes[0]
+                .signature
+                .signature_hex
+                .replace_range(0..2, "ff");
+        }
+        std::fs::write(
+            &stored_qc_path,
+            serde_json::to_vec_pretty(&tampered_stored_qc).expect("serialize tampered QC"),
+        )
+        .expect("write tampered stored QC");
+        let tampered_commit_err = verify_consensus_v2_commit_for_block(
+            &data_dirs[recovery_index],
+            &recovery_block,
+            &recovery_commit,
+        )
+        .expect_err("tampered stored QC must fail closed even when commit carries prior_qcs");
+        assert!(
+            tampered_commit_err
+                .to_string()
+                .contains("consensus v2 persisted QC"),
+            "{tampered_commit_err}"
+        );
+        let tampered_proposal_err = create_consensus_v2_proposal_for_block(
+            &data_dirs[recovery_index],
+            &recovery_block,
+            recovery_commit.timeout_certificate.as_ref(),
+            &data_dirs[recovery_index].join(VALIDATOR_KEYS_FILE),
+        )
+        .expect_err("tampered stored QC must fail closed during view-1 proposal creation");
+        assert!(
+            tampered_proposal_err
+                .to_string()
+                .contains("consensus v2 persisted QC"),
+            "{tampered_proposal_err}"
+        );
+        std::fs::write(&stored_qc_path, &original_stored_qc).expect("restore stored QC");
+        verify_consensus_v2_commit_for_block(
+            &data_dirs[recovery_index],
+            &recovery_block,
+            &recovery_commit,
+        )
+        .expect("restored stored QC verifies cleanly");
 
         let snapshot_dir = root.join("snapshot");
         let restored_dir = root.join("restored");

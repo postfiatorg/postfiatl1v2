@@ -1969,11 +1969,13 @@ fn handle_transport_block_vote_line(
                     })?;
                     let (domain, validators) = live_consensus_v2_context(data_dir)
                         .map_err(|error| format!("transport consensus v2 context: {error}"))?;
-                    let graph = read_consensus_v2_qc_graph_for_view(
+                    let graph = read_consensus_v2_qc_graph_for_proposal(
                         data_dir,
                         &domain,
                         &validators,
                         request.proposal.round.view,
+                        request.proposal.valid_qc.as_ref(),
+                        request.timeout_certificate.as_ref(),
                     )
                     .map_err(|error| format!("transport consensus v2 QC graph: {error}"))?;
                     postfiat_ordering_fast::verify_consensus_v2_proposal(
@@ -2371,11 +2373,13 @@ pub(super) fn transport_block_proposal_request(
             };
             let (domain, validators) = live_consensus_v2_context(data_dir)
                 .map_err(|error| format!("transport proposal response v2 context: {error}"))?;
-            let graph = read_consensus_v2_qc_graph_for_view(
+            let graph = read_consensus_v2_qc_graph_for_proposal(
                 data_dir,
                 &domain,
                 &validators,
                 proposal.round.view,
+                proposal.valid_qc.as_ref(),
+                timeout_certificate.as_ref(),
             )
             .map_err(|error| format!("transport proposal response v2 QC graph: {error}"))?;
             postfiat_ordering_fast::verify_consensus_v2_proposal(
