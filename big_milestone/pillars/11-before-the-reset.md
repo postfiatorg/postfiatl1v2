@@ -2,6 +2,64 @@
 
 > **Status:** for the meeting of 1 December 2026. Built from Domagoj's [1 December handoff](https://github.com/postfiatorg/postfiatl1v2/blob/main/docs/handoffs/2026-12-01___dravlic__overnight_changes_reviewed_repairs_and_a_test_chain_on_three_continents.md), the pull requests on GitHub at 15:00 UTC, the code on `main` at `ba39bd9fa`, and Anthropic's four lattice papers. It lines up with milestone 11, [Network scaling and expanded testing](11-network-scaling-and-expanded-testing.md).
 
+## Discussion Points and Decisions
+
+Tick each one as it is settled. The first option is the recommendation.
+
+- [ ] **1. A second signature family before the reset.** Today the code accepts ML-DSA-65 and nothing else.
+  - **Recommended: add SLH-DSA (hash-based) as a choice for accounts.** Treasury and issuer accounts use it. Validators stay on ML-DSA, with a tested way to switch.
+  - Option: ML-DSA only. Simplest. If it weakens, the chain is reset again.
+  - Option: every validator vote signed with both. Safest. Blocks grow several times over.
+
+- [ ] **2. Address length.** Today 20 bytes, which gives 80 bits against a quantum search.
+  - **Recommended: 32 bytes, with the signature scheme folded into the address.** It can only be changed at a reset.
+  - Option: keep 20 bytes. Shorter to read and type. Below the strength the signatures claim.
+
+- [ ] **3. One place for the first block's settings.** Today two chains with the same name share a first-block hash, even with different validators and balances.
+  - **Recommended: one signed parameters file, hashed whole into the first block:** name, supply, validator keys, starting balances, every feature switch, signature schemes, timing.
+  - Option: only add the validator keys and the funded account to the hash. Smaller. Leaves the switches and timing scattered.
+
+- [ ] **4. Who takes the proxy fix.** This is what still stops the chain when one validator is down.
+  - **Recommended: Domagoj's simple fix on #357 first,** then rerun the six-machine test. Pass is 10 of 10 with the route cold.
+  - Option: merge [#415](https://github.com/postfiatorg/postfiatl1v2/pull/415), which removes the proxy's proposer logic. It depends on #374, which passed 1 of 4 on real machines.
+
+- [ ] **5. The issuer key on the new chain.** The current key sat on six internet-facing machines from July to November.
+  - **Recommended: a fresh key that has never been on a validator,** held with the separate signer or offline.
+  - Option: carry the current key over. No work. Treats an exposed key as clean.
+
+- [ ] **6. The fast payment take-back fix (#366).** It is merged behind a switch, and one hole is still open.
+  - **Recommended: leave it switched off at the reset** until the hole is closed and Domagoj has read it. Write that down.
+  - Option: switch it on at block 1. Closes the main attack. Leaves the known hole live.
+  - Option: start the new chain with fast payments off.
+
+- [ ] **7. What size the chain is proven at before the reset.**
+  - **Recommended: six on real machines for the reset; 16 before any outsider votes.** As already decided.
+  - Option: 16 before the reset as well. Stronger. Waits on a larger rented account.
+
+- [ ] **8. The live slowdown.** Rounds went from 7.6 s to 13 to 18 s in a week and the cause is not found.
+  - **Recommended: find it before the reset,** by timing a copy of a live store on a test machine. Whatever grows may grow on the new chain too.
+  - Option: reset first. The new chain starts small and fast, and the cause comes back later.
+
+- [ ] **9. A pending registry change (#401).** Two pending changes stop the chain.
+  - **Recommended: refuse a second change while one is pending, and add a way to cancel one.** Domagoj's proposal.
+  - Option: refuse only, with no cancel. A wrong pending change then has to run its course.
+
+- [ ] **10. One key shared by several validators (#403).**
+  - **Recommended: count each key once, and refuse any change that leaves two active validators on one key.**
+  - Option: allow it and count once. A key shared by three or more cannot then be cleared one step at a time.
+
+- [ ] **11. A fast payment signing set that loses its spare mid-window (#365).**
+  - **Recommended: let governance replace it early, with a quorum.** Otherwise one more failure stops fast payments until the window ends.
+  - Option: no early replacement. Simpler rule. Accepts the stall.
+
+- [ ] **12. The ready-for-production gate ([#398](https://github.com/postfiatorg/postfiatl1v2/pull/398)).**
+  - **Recommended: adopt it as the bar for the reset,** with its ten properties and its outside audit of the core.
+  - Option: adopt the ten properties and leave the outside audit for after the reset.
+
+- [ ] **13. Pull requests merged without a second read (#366, #391).**
+  - **Recommended: Domagoj reads both now; nothing is activated until he has.**
+  - Option: accept them as merged.
+
 ## One screen
 
 | # | Problem | Where it stands |
@@ -196,16 +254,6 @@ Domagoj's finding is the sharp one: **two chains with the same name share the sa
 | 9 | Fast payment take-back fix made safe to switch on, or left off with that written down | 7.15 |
 | 10 | A signed release, and the outside follower test | 5 |
 | 11 | The ready-for-production gate agreed ([#398](https://github.com/postfiatorg/postfiatl1v2/pull/398)) | 6 |
-
-## Decisions for this meeting
-
-1. **Second signature family.** Add SLH-DSA for accounts before the reset, or accept ML-DSA only and reset again if it weakens?
-2. **Address length.** Keep 20 bytes or move to 32?
-3. **Who takes the proxy fix.** Domagoj's simple fix on #357, or #415?
-4. **Issuer key.** Fresh key on the new chain?
-5. **The fast payment switch.** Leave #366 off at the reset until its open hole is closed?
-6. **Domagoj's three:** a way to cancel a pending registry change (#401); a key shared by three or more validators (#403); whether a fast payment signing set that loses its spare can be replaced early (#365).
-7. **The gate in #398.** Its three questions.
 
 ## Not known
 
