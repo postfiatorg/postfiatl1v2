@@ -602,9 +602,9 @@ const FAUCET_USAGE_LINE: &str = "  postfiat-node faucet [--data-dir PATH | --key
 #[cfg(not(debug_assertions))]
 const FAUCET_USAGE_LINE: &str = "";
 
-fn print_usage() {
+fn usage_text() -> String {
     let faucet_usage = FAUCET_USAGE_LINE;
-    eprintln!(
+    format!(
         r#"usage:
   postfiat-node init [--data-dir PATH] [--chain-id ID] [--node-id ID] [--validators N] [--faucet-key-output PATH | --faucet-account-file PATH]
   postfiat-node init --genesis-file PATH [--data-dir PATH] [--node-id ID] [--faucet-key-output PATH | --faucet-account-file PATH]
@@ -995,9 +995,27 @@ fn print_usage() {
   postfiat-node deployment-validator-units-stage --release-id ID --topology-file PATH --binary-file PATH --swap-circuit-metadata-file PATH --private-egress-circuit-metadata-file PATH --output-dir PATH [--signer-shape two-user|key-file] [--key-file-validators ID,...]
   postfiat-node deployment-manifest-create --deployment-id ID --valid-from-unix N --valid-until-unix N --chain-id ID --genesis-hash HASH --git-revision REV --binary-file PATH --build-profile PROFILE --build-features CSV --protocol-version N --rpc-schema SCHEMA --service-unit-file PATH --environment-file PATH --validator-bindings-file PATH --topology-file PATH --swap-circuit-metadata-file PATH --private-egress-circuit-metadata-file PATH --publisher-key-file PATH --manifest-file PATH
   postfiat-node deployment-manifest-verify --manifest-file PATH --trusted-publisher-key-file PATH [--now-unix N] [--validator-id ID --validator-bindings-file PATH] [--runtime-binary-file PATH --runtime-topology-file PATH --runtime-swap-circuit-metadata-file PATH --runtime-private-egress-circuit-metadata-file PATH]
+  postfiat-node release-key-create --signer-id ID --role ROLE --out-file PATH
+  postfiat-node release-build-info
+  postfiat-node release-manifest-create --keyset-file PATH --release-id ID --release-sequence N [--valid-days N] --chain-id ID --genesis-hash HASH --git-revision REV --build-features CSV --protocol-version N --min-compatible-protocol-version N --checkpoint-height N --checkpoint-block-hash HASH --checkpoint-state-root HASH --checkpoint-certificate-id ID --checkpoint-committee-epoch N [--activation-height N --advance-warning-blocks N] --url-base URL --binary-x86-64 PATH --binary-aarch64 PATH --systemd-bundle PATH --docker-profiles PATH --sbom PATH --checksums PATH --swap-circuit-metadata PATH --private-egress-circuit-metadata PATH --output PATH
+  postfiat-node release-manifest-sign --manifest-file PATH --key-file PATH
+  postfiat-node release-manifest-verify --manifest-file PATH [--keyset-file PATH] [--runtime-binary-file PATH] [--arch ARCH]
+  postfiat-node release-keyset-rotation-sign --rotation-file PATH --key-file PATH [--new-keyset-file PATH --prior-keyset-id ID]  # the last two are needed only when --rotation-file does not exist yet
+  postfiat-node upgrade [--check] [--manifest-file PATH] [--channel-url URL] [--binary-file PATH] [--keyset-file PATH] [--data-dir PATH] [--signer-guard-dir PATH] [--binary-path PATH] [--backup-dir PATH] [--service-units CSV|none] [--installed-manifest-file PATH|none] [--catch-up-source HOST:PORT] [--rpc-host HOST] [--rpc-port PORT] [--health-timeout-ms MS] [--arch ARCH] [--exclude-path PATH ...] [--yes] [--json]
+  postfiat-node upgrade --rotate-keyset PATH [--keyset-file PATH]
+  postfiat-node top [--rpc-host HOST] [--rpc-port PORT] [--allow-remote-rpc] [--data-dir PATH] [--uptime-feed-url URL] [--uptime-feed-file PATH] [--observer-keyset-file PATH] [--release-manifest-url URL] [--release-manifest-file PATH] [--release-keyset-file PATH] [--refresh-ms MS] [--timeout-ms MS] [--now-unix N] [--once] [--json] [--no-color]
+  postfiat-node observer-key-create --key-file PATH --observer-id ID --region REGION --operator-group GROUP
+  postfiat-node observer-uptime-sign --key-file PATH --input-file PATH [--output-file PATH]
+  postfiat-node observer-uptime-bundle --keyset-file PATH --output-file PATH [--attestation-file PATH ...] [--now-unix N]
+  postfiat-node observer-uptime-verify --feed-file PATH --keyset-file PATH [--now-unix N] [--last-accepted-file PATH]
+  postfiat-node rpc-http-edge [--listen-host HOST] [--listen-port PORT] [--upstream-host HOST] [--upstream-port PORT] [--allow-private-action-admission] [--max-connections N] [--timeout-ms MS] [--rate-per-second N] [--burst N]
   postfiat-node rpc --method METHOD [--id ID] [--data-dir PATH] [method flags]
   postfiat-node rpc --request-file PATH [--data-dir PATH]
 
 Direct state mutation commands require POSTFIAT_ALLOW_DIRECT_STATE=1 and are debug-only; ordered batch and mempool commands are the normal path."#
-    );
+    )
+}
+
+fn print_usage() {
+    eprintln!("{}", usage_text());
 }

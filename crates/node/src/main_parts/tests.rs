@@ -626,3 +626,30 @@ fn cli_init_and_faucet_release_gate_behave_as_specified() {
 
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn usage_lists_the_release_observer_upgrade_and_top_commands() {
+    // Each of these is dispatched but had no line in `--help` (#393).
+    for command in [
+        "upgrade",
+        "top",
+        "rpc-http-edge",
+        "release-manifest-verify",
+        "release-manifest-create",
+        "release-manifest-sign",
+        "release-key-create",
+        "release-build-info",
+        "release-keyset-rotation-sign",
+        "observer-key-create",
+        "observer-uptime-sign",
+        "observer-uptime-bundle",
+        "observer-uptime-verify",
+    ] {
+        let line = format!("postfiat-node {command}");
+        assert!(
+            usage_text().lines().map(str::trim).any(|usage| usage == line
+                || usage.starts_with(&format!("{line} "))),
+            "`postfiat-node --help` has no usage line for `{command}`"
+        );
+    }
+}
