@@ -271,6 +271,17 @@ pub fn verify_cobalt_authority_transition(
             "Cobalt authority transition approval",
         )?;
     }
+    if postfiat_types::governance_bft_quorum_v1_active(genesis, governance, proposal_slot) {
+        crate::consensus_artifacts::require_distinct_key_quorum(
+            "Cobalt authority transition",
+            registry,
+            transition
+                .approvals
+                .iter()
+                .map(|approval| approval.validator.as_str()),
+            expected_quorum,
+        )?;
+    }
     Ok(())
 }
 
@@ -568,6 +579,17 @@ pub fn verify_cobalt_validator_trust_update(
             &authorization.signature_hex,
             COBALT_VALIDATOR_UPDATE_SIGNATURE_CONTEXT_V1,
             "Cobalt validator update authorization",
+        )?;
+    }
+    if postfiat_types::governance_bft_quorum_v1_active(genesis, governance, proposal_slot) {
+        crate::consensus_artifacts::require_distinct_key_quorum(
+            "Cobalt validator update",
+            registry,
+            update
+                .cobalt_authorizations
+                .iter()
+                .map(|authorization| authorization.validator.as_str()),
+            quorum,
         )?;
     }
     Ok(())
@@ -2478,5 +2500,240 @@ mod tests {
             &governance,
         )
         .expect("verify amendment replay after Cobalt authority activation");
+    }
+    /// A rotation signed and ratified through Cobalt, to `key_seed`'s key.
+    fn cobalt_rotation_to_key(
+        fixture: &Fixture,
+        governance: &GovernanceState,
+        height: u64,
+        new_key_hex: String,
+    ) -> ValidatorRegistryUpdateRecord {
+        let progress = current_cobalt_authority_progress(governance).expect("progress");
+        let mut new_registry = fixture.registry.clone();
+        new_registry.validators[0].public_key_hex = new_key_hex.clone();
+        let new_root =
+            validator_registry_root(&new_registry, &fixture.validators).expect("new root");
+        let new_graph_root = "33".repeat(48);
+        let transition = TrustGraphTransition {
+            previous_registry_root: fixture.registry_root.clone(),
+            new_registry_root: new_root.clone(),
+            previous_trust_graph_root: progress.trust_graph_root.clone(),
+            new_trust_graph_root: new_graph_root.clone(),
+            activation_height: height,
+            transition_id: String::new(),
+        };
+        let transition_id =
+            trust_graph_transition_id(&cobalt_domain(&fixture.genesis), &transition)
+                .expect("trust transition id");
+        let request = ValidatorRegistryUpdateRequest {
+            activation_height: height,
+            previous_registry_root: fixture.registry_root.clone(),
+            new_registry_root: new_root,
+            previous_trust_graph_root: Some(progress.trust_graph_root.clone()),
+            new_trust_graph_root: Some(new_graph_root),
+            trust_graph_transition_id: Some(transition_id),
+            previous_validators: fixture.validators.clone(),
+            new_validators: fixture.validators.clone(),
+            operation: VALIDATOR_REGISTRY_OP_ROTATE_KEY.to_string(),
+            subject_node_id: fixture.validators[0].clone(),
+            previous_record: Some(ValidatorRegistryEntry {
+                node_id: fixture.validators[0].clone(),
+                algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+                public_key_hex: fixture.registry.validators[0].public_key_hex.clone(),
+                active: true,
+            }),
+            new_record: Some(ValidatorRegistryEntry {
+                node_id: fixture.validators[0].clone(),
+                algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+                public_key_hex: new_key_hex,
+                active: true,
+            }),
+        };
+        let quorum = bft_quorum_threshold(fixture.validators.len()).expect("quorum");
+        let mut update = certify_validator_registry_update(
+            &cobalt_domain(&fixture.genesis),
+            &EssentialSubsetConfig {
+                validators: fixture.validators.clone(),
+                quorum,
+            },
+            request,
+            fixture.validators[..quorum].to_vec(),
+        )
+        .expect("update");
+        let payload_hash =
+            crate::cobalt_authority_certificate::cobalt_validator_update_payload_hash(&update)
+                .expect("Cobalt update payload hash");
+        let mut services = fixture
+            .validators
+            .iter()
+            .map(|validator| {
+                CobaltShadowService::open(fixture.cobalt_root.join(validator))
+                    .expect("open Cobalt signer")
+            })
+            .collect::<Vec<_>>();
+        let round = crate::cobalt_authority_certificate::next_cobalt_decision_round(height, None)
+            .expect("Cobalt protocol round");
+        let proposal = services[0]
+            .create_protocol_proposal(&fixture.cobalt_binding, round, payload_hash)
+            .expect("create Cobalt proposal");
+        let contributions = services
+            .iter_mut()
+            .map(|service| {
+                service
+                    .create_protocol_contribution_at_activation_height(
+                        &fixture.cobalt_binding,
+                        &proposal,
+                        height,
+                    )
+                    .expect("create Cobalt contribution")
+            })
+            .collect::<Vec<_>>();
+        let transcript = assemble_protocol_transcript_at_activation_height_extending(
+            &fixture.cobalt_binding,
+            proposal,
+            contributions,
+            None,
+            height,
+        )
+        .expect("assemble Cobalt protocol transcript");
+        update.cobalt_decision_certificate = Some(
+            crate::cobalt_authority_certificate::compact_cobalt_validator_update_decision_certificate(
+                CobaltValidatorUpdateDecisionCertificateV1 {
+                    schema: COBALT_VALIDATOR_UPDATE_DECISION_CERTIFICATE_SCHEMA_V1.to_string(),
+                    registry_binding: serde_json::to_value(&fixture.cobalt_binding)
+                        .expect("serialize Cobalt registry binding"),
+                    protocol_transcript: serde_json::to_value(transcript)
+                        .expect("serialize Cobalt protocol transcript"),
+                },
+            )
+            .expect("compact Cobalt protocol transcript"),
+        );
+        let sequence = progress.amendment_sequence + 1;
+        update.cobalt_authorizations = fixture
+            .validators
+            .iter()
+            .zip(&fixture.keys)
+            .take(quorum)
+            .map(|(validator, key)| {
+                let mut authorization = SignedCobaltValidatorUpdateAuthorizationV1 {
+                    schema: postfiat_types::SIGNED_COBALT_VALIDATOR_UPDATE_AUTHORIZATION_SCHEMA_V1
+                        .to_string(),
+                    validator: validator.clone(),
+                    authority_transition_id: progress.transition_id.clone(),
+                    parent_cobalt_lock_hash: progress.parent_lock_hash.clone(),
+                    amendment_sequence: sequence,
+                    proposal_slot: height,
+                    expires_at_height: height + 10,
+                    algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+                    signature_hex: String::new(),
+                };
+                authorization.signature_hex = bytes_to_hex(
+                    &ml_dsa_65_sign_with_context(
+                        &key.private_key,
+                        &cobalt_validator_update_authorization_signing_bytes(
+                            &update,
+                            &authorization,
+                        )
+                        .expect("signing bytes"),
+                        COBALT_VALIDATOR_UPDATE_SIGNATURE_CONTEXT_V1,
+                    )
+                    .expect("signature"),
+                );
+                authorization
+            })
+            .collect();
+        update
+    }
+
+    /// Second read of #403: a Cobalt-ratified rotation of validator-0 to
+    /// validator-1's key passed admission, execution and activation with the
+    /// gate on (the Cobalt path returned before the key checks). It is now
+    /// refused; below the gate it still verifies.
+    #[test]
+    fn governance_bft_cobalt_rotation_to_a_shared_key_is_refused() {
+        for gate in [false, true] {
+            let mut genesis = Genesis::new_with_validator_count("cobalt-shared-key", 4);
+            genesis.governance_bft_quorum_v1_activation_height = gate.then_some(1);
+            let fixture = fixture_for_genesis(genesis);
+            let governance = activate(&fixture);
+            let taken = fixture.registry.validators[1].public_key_hex.clone();
+            let update = cobalt_rotation_to_key(&fixture, &governance, 11, taken);
+            let batch =
+                GovernanceActionBatch::with_registry_updates("shared", vec![], vec![update]);
+            let result = verify_live_signed_governance_batch(
+                &fixture.genesis,
+                &governance,
+                &fixture.registry,
+                &batch,
+                11,
+            );
+            if gate {
+                let error = result
+                    .expect_err("Cobalt installed a shared key")
+                    .to_string();
+                assert!(
+                    error.contains("`validator-0` and `validator-1` share one public key"),
+                    "{error}"
+                );
+            } else {
+                result.expect("below the gate the Cobalt rotation verifies as before");
+            }
+            // A fresh key passes with the gate on: the Cobalt checks are kept.
+            let fresh = bytes_to_hex(&ml_dsa_65_keygen_from_seed(&[98; 32]).public_key);
+            let update = cobalt_rotation_to_key(&fixture, &governance, 12, fresh);
+            let batch = GovernanceActionBatch::with_registry_updates("fresh", vec![], vec![update]);
+            verify_live_signed_governance_batch(
+                &fixture.genesis,
+                &governance,
+                &fixture.registry,
+                &batch,
+                12,
+            )
+            .expect("Cobalt rotation to a fresh key");
+        }
+    }
+
+    /// Cobalt approvals count distinct keys with the gate: two ids sharing
+    /// one key are one approval.
+    #[test]
+    fn governance_bft_cobalt_approvals_count_distinct_keys() {
+        for gate in [false, true] {
+            let mut genesis = Genesis::new_with_validator_count("cobalt-distinct-approvals", 4);
+            genesis.governance_bft_quorum_v1_activation_height = gate.then_some(1);
+            let mut fixture = fixture_for_genesis(genesis);
+            // validator-1 holds validator-0's key.
+            fixture.keys[1] = ml_dsa_65_keygen_from_seed(&[41; 32]);
+            fixture.registry.validators[1].public_key_hex =
+                fixture.registry.validators[0].public_key_hex.clone();
+            fixture.registry_root =
+                validator_registry_root(&fixture.registry, &fixture.validators).expect("root");
+            let transition = signed_transition(
+                &fixture,
+                &fixture.governance,
+                10,
+                1,
+                "11".repeat(48),
+                fixture.cobalt_binding.trust_graph.trust_graph_root.clone(),
+            );
+            assert_eq!(transition.approvals.len(), 3);
+            let result = verify_cobalt_authority_transition(
+                &fixture.genesis,
+                &fixture.governance,
+                &fixture.registry,
+                &transition,
+                10,
+            );
+            if gate {
+                let error = result.expect_err("one key counted twice").to_string();
+                assert!(
+                    error.contains(
+                        "signed by 2 distinct validator public keys, below its quorum of 3"
+                    ),
+                    "{error}"
+                );
+            } else {
+                result.expect("below the gate approvals count by id as before");
+            }
+        }
     }
 }

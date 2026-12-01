@@ -1476,7 +1476,18 @@ fn signed_key_rotation_batch(
     new_public_key_hex: &str,
     tag: &str,
 ) -> io::Result<PathBuf> {
-    let signers = [0usize, 1, 2, 3, 4];
+    signed_key_rotation_batch_by(c, validator_index, new_public_key_hex, tag, &[0, 1, 2, 3, 4])
+}
+
+/// As `signed_key_rotation_batch`, signed by `signers`.
+fn signed_key_rotation_batch_by(
+    c: &C,
+    validator_index: usize,
+    new_public_key_hex: &str,
+    tag: &str,
+    signers: &[usize],
+) -> io::Result<PathBuf> {
+    let signers = signers.to_vec();
     let registry = read_validator_registry_file(&c.dir.join(VALIDATOR_REGISTRY_FILE)).unwrap();
     let mut rotated = registry.clone();
     let record = &mut rotated.validators[validator_index];
@@ -1636,4 +1647,154 @@ fn governance_bft_refuses_a_rotation_to_another_validators_key() {
             assert!(receipts.iter().all(|r| r.accepted), "{receipts:?}");
         }
     }
+}
+
+fn apply_file(c: &C, batch_file: PathBuf) -> io::Result<Vec<Receipt>> {
+    apply_governance_batch(ApplyBatchOptions {
+        data_dir: c.dir.clone(),
+        batch_file,
+        certificate_file: None,
+    })
+}
+
+/// Second read of #403: a `validator_set` amendment activated registered ids
+/// sharing a key (only the old active set was checked). With the gate the
+/// projected active set must be unique; below it the amendment verifies as
+/// before.
+#[test]
+fn governance_bft_refuses_a_validator_set_that_activates_a_shared_key() {
+    let mut c = chain("validator-set-shared-key", 6);
+    let mut governance = c.store.read_governance().unwrap();
+    set_active_validator_ids(&mut governance, c.validators[..4].to_vec()).unwrap();
+    c.store.write_governance(&governance).unwrap();
+    let mut registry = read_validator_registry_file(&c.dir.join(VALIDATOR_REGISTRY_FILE)).unwrap();
+    registry.validators[5].public_key_hex = registry.validators[0].public_key_hex.clone();
+    write_validator_registry_file(&c.dir.join(VALIDATOR_REGISTRY_FILE), &registry).unwrap();
+    c.validators.truncate(4);
+    let (batch_file, slot) = signed_amendment_batch(
+        &c,
+        postfiat_types::GOVERNANCE_KIND_VALIDATOR_SET,
+        6,
+        3,
+        &[0, 1, 2],
+        "activate-shared-key",
+    )
+    .unwrap();
+    let batch = read_governance_action_batch_file(&batch_file).unwrap();
+    verify(&c, &batch, slot, false).unwrap();
+    let error = verify(&c, &batch, slot, true).unwrap_err().to_string();
+    assert!(
+        error.contains("validator_set amendment: validators `validator-0` and `validator-5` share one public key"),
+        "{error}"
+    );
+}
+
+/// Second read of #403: a shared key already in the active set when the gate
+/// activates. Only a rotation or removal of one of the sharing ids is
+/// admitted, its quorum counts distinct keys, and the result must be unique;
+/// then ordinary governance works again.
+#[test]
+fn governance_bft_repairs_a_shared_key_that_predates_the_gate() {
+    let mut c = chain("repair-shared-key", 6);
+    let mut registry = read_validator_registry_file(&c.dir.join(VALIDATOR_REGISTRY_FILE)).unwrap();
+    registry.validators[5].public_key_hex = registry.validators[0].public_key_hex.clone();
+    write_validator_registry_file(&c.dir.join(VALIDATOR_REGISTRY_FILE), &registry).unwrap();
+    c.keys.validators[5].public_key_hex = c.keys.validators[0].public_key_hex.clone();
+    c.keys.validators[5].private_key_hex = c.keys.validators[0].private_key_hex.clone();
+    write_validator_key_file(&c.dir.join(VALIDATOR_KEYS_FILE), &c.keys).unwrap();
+    // Drafted below the gate, applied above it.
+    let fee = |c: &C, tag: &str| {
+        signed_amendment_batch(
+            c,
+            postfiat_types::GOVERNANCE_KIND_FASTPAY_FEE_V1_ACTIVATION_HEIGHT,
+            500,
+            5,
+            &[0, 1, 2, 3, 4],
+            tag,
+        )
+        .map(|(file, _)| file)
+    };
+    let fresh = bytes_to_hex(&ml_dsa_65_keygen_from_seed(&[205; 32]).public_key);
+    let unrelated = fee(&c, "unrelated-while-shared").unwrap();
+    let to_shared_key = signed_key_rotation_batch(
+        &c,
+        1,
+        &fresh,
+        "rotate-unrelated-id",
+    )
+    .unwrap();
+    let one_key_twice =
+        signed_key_rotation_batch_by(&c, 5, &fresh, "repair-one-key-twice", &[0, 1, 2, 3, 5])
+            .unwrap();
+    schedule_gate(&c, 1);
+
+    for (label, batch_file) in [("unrelated", unrelated), ("other id", to_shared_key)] {
+        let error = apply_file(&c, batch_file).unwrap_err().to_string();
+        assert!(
+            error.contains("active validator set: validators `validator-0` and `validator-5` share one public key"),
+            "{label}: {error}"
+        );
+    }
+    // Five ids sign, but validator-0 and validator-5 are one key: four.
+    let error = apply_file(&c, one_key_twice).unwrap_err().to_string();
+    assert!(
+        error.contains("is signed by 4 distinct validator public keys, below its quorum of 5"),
+        "{error}"
+    );
+    assert_eq!(tip(&c), 0);
+
+    // Five distinct keys rotate validator-5 away from the shared key.
+    let repair = signed_key_rotation_batch(&c, 5, &fresh, "repair").unwrap();
+    let receipts = apply_file(&c, repair).unwrap();
+    assert!(receipts.iter().all(|r| r.accepted), "{receipts:?}");
+    assert_eq!(tip(&c), 1);
+    let registry = read_validator_registry_file(&c.dir.join(VALIDATOR_REGISTRY_FILE)).unwrap();
+    assert_eq!(registry.validators[5].public_key_hex, fresh);
+    let rotated = ml_dsa_65_keygen_from_seed(&[205; 32]);
+    c.keys.validators[5].public_key_hex = fresh.clone();
+    c.keys.validators[5].private_key_hex = bytes_to_hex(&rotated.private_key);
+    write_validator_key_file(&c.dir.join(VALIDATOR_KEYS_FILE), &c.keys).unwrap();
+    let receipts = apply_file(&c, fee(&c, "after-repair").unwrap()).unwrap();
+    assert!(receipts.iter().all(|r| r.accepted), "{receipts:?}");
+}
+
+/// The distinct-key count itself: keys compare as decoded bytes, so the
+/// same key in upper- and lower-case hex is one signer.
+#[test]
+fn governance_bft_distinct_key_count_compares_decoded_keys() {
+    let key = bytes_to_hex(&ml_dsa_65_keygen_from_seed(&[206; 32]).public_key);
+    let other = bytes_to_hex(&ml_dsa_65_keygen_from_seed(&[207; 32]).public_key);
+    assert_ne!(key, key.to_uppercase());
+    let record = |id: &str, hex: &str| ValidatorRegistryRecord {
+        node_id: id.to_string(),
+        algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        public_key_hex: hex.to_string(),
+    };
+    let registry = ValidatorRegistry {
+        validators: vec![
+            record("a", &key),
+            record("b", &key.to_uppercase()),
+            record("c", &other),
+        ],
+    };
+    let count = |ids: &[&str]| {
+        crate::consensus_artifacts::distinct_validator_key_count("test", &registry, ids.iter().copied())
+            .unwrap()
+    };
+    assert_eq!(count(&["a", "b"]), 1);
+    assert_eq!(count(&["a", "b", "c"]), 2);
+    assert_eq!(count(&["a", "c"]), 2);
+    let quorum = |ids: &[&str], quorum| {
+        crate::consensus_artifacts::require_distinct_key_quorum(
+            "test",
+            &registry,
+            ids.iter().copied(),
+            quorum,
+        )
+    };
+    let error = quorum(&["a", "b", "c"], 3).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert!(error.to_string().contains("signed by 2 distinct validator public keys, below its quorum of 3"));
+    quorum(&["a", "b", "c"], 2).unwrap();
+    assert!(crate::consensus_artifacts::distinct_validator_key_count("test", &registry, ["missing"]).is_err());
 }
