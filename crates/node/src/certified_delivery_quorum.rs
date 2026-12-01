@@ -261,7 +261,18 @@ fn read_certified_send_obligations(
             .map_err(|error| format!("certified send quarantine entry failed: {error}"))?;
         entries
             .into_iter()
-            .filter(|entry| entry.path().is_dir())
+            .filter(|entry| {
+                let Ok(file_type) = entry.file_type() else {
+                    return false;
+                };
+                if file_type.is_symlink() || !file_type.is_dir() {
+                    return false;
+                }
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(certified_send_job_id_is_canonical)
+            })
             .map(|entry| entry.path())
             .collect::<Vec<_>>()
     } else {

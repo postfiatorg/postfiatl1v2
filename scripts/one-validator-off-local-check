@@ -277,16 +277,28 @@ def main():
         for index in range(VALIDATORS):
             chain.start(index)
         for height in range(1, args.heights + 1):
-            if height == 2 and args.redb:
-                chain.activate_redb()
-                print("transactional (redb) store activated after height 1")
-            if height == 3:
-                chain.kill(args.off)
-                print(f"validator-{args.off} killed (SIGKILL) after height 2")
             if not chain.wait_for(chain.live(), height - 1, 120):
                 print(f"live validators did not reach height {height - 1}")
                 ok = False
                 break
+            if height == 2 and args.redb:
+                chain.activate_redb()
+                print("transactional (redb) store rebuilt at height 1; activates at height 2")
+            if height == 3:
+                if args.redb:
+                    for index in range(VALIDATORS):
+                        storage = json.loads(
+                            run(bin_path, "status", "--data-dir", chain.dirs[index]).stdout
+                        ).get("storage") or {}
+                        if not storage.get("transactional_active", False):
+                            print(f"ERROR: validator-{index} did not activate redb at height 2: {storage}")
+                            ok = False
+                            break
+                    if not ok:
+                        break
+                    print("verified transactional (redb) store active on all 6 validators after height 2")
+                chain.kill(args.off)
+                print(f"validator-{args.off} killed (SIGKILL) after height 2")
             next_view = 0
             for attempt in range(1, args.attempts + 1):
                 # A failed attempt spends its view: the next attempt times it
@@ -306,10 +318,10 @@ def main():
             last = args.heights
             print(f"validator-{args.off} started again at height {chain.height(args.off)}, "
                   f"chain tip {last}")
+            owed = chain.owed_to(f"validator-{args.off}")
+            print(f"jobs still owed to validator-{args.off} before restart: {owed} (most {max(owed.values())})")
             start = time.time()
             chain.start(args.off)
-            owed = chain.owed_to(f"validator-{args.off}")
-            print(f"jobs still owed to validator-{args.off}: {owed} (most {max(owed.values())})")
             if chain.wait_for([args.off], last, args.catch_up_wait):
                 print(f"validator-{args.off} reached height {last} on its own in "
                       f"{time.time() - start:.1f}s")

@@ -278,7 +278,7 @@ impl TransportCatchUpSession {
         })?;
         let peer_address = socket_address(&peer.host, peer.p2p_port);
         for attempt in 0..40u64 {
-            let request = self.signed_request(data_dir, method, &params)?;
+            let mut request = self.signed_request(data_dir, method, &params)?;
             let mut slot = self
                 .stream
                 .lock()
@@ -286,13 +286,22 @@ impl TransportCatchUpSession {
             let reusable = slot
                 .as_ref()
                 .is_some_and(|(_, used)| *used < CATCH_UP_REQUESTS_PER_CONNECTION);
+            if !reusable {
+                *slot = None;
+            }
             let mut line = None;
             if reusable {
                 let (stream, used) = slot.as_mut().expect("checked above");
                 *used += 1;
                 match Self::exchange_on(stream, &request) {
                     Ok(answer) => line = Some(answer),
-                    Err(_) => *slot = None,
+                    Err(_) => {
+                        *slot = None;
+                        // Fresh nonce before reconnecting so a request already
+                        // received by the server before disconnect is not
+                        // refused as replayed.
+                        request = self.signed_request(data_dir, method, &params)?;
+                    }
                 }
             }
             let line = match line {
@@ -331,6 +340,10 @@ impl TransportCatchUpSession {
                 || response.from != self.target
                 || response.request_message_id != request.frame.message_id
             {
+                *self
+                    .stream
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                 return Err(
                     "transport catch-up read response does not answer the request".to_string(),
                 );
@@ -342,10 +355,14 @@ impl TransportCatchUpSession {
                 }
                 (None, Some(error)) => return Err(error),
                 _ => {
+                    *self
+                        .stream
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                     return Err(
                         "transport catch-up read response must carry a result or an error"
                             .to_string(),
-                    )
+                    );
                 }
             }
         }
@@ -406,8 +423,8 @@ pub(super) fn transport_catch_up_call(
             .map_err(|error| format!("transport catch-up blocks parse failed: {error}"))?;
             if let Some(starts_at) = answer.history_starts_at {
                 return Err(format!(
-                    "{CATCH_UP_HISTORY_PRUNED}: `{}` holds blocks from {starts_at} only, not {from_height}",
-                    source.target
+                    "{CATCH_UP_HISTORY_PRUNED}: `{}` holds blocks from {starts_at} only, not {from_height} (tip_height={})",
+                    source.target, answer.tip_height
                 ));
             }
             let mut archives = source
@@ -470,8 +487,19 @@ struct CatchUpServerState {
     rest_until: Option<Instant>,
 }
 
+/// Releases the node's single catch-up serving slot on drop, including on unwind.
+struct CatchUpServingGuard {
+    data_dir: PathBuf,
+}
+
+impl Drop for CatchUpServingGuard {
+    fn drop(&mut self) {
+        end_catch_up_serving(&self.data_dir);
+    }
+}
+
 /// Takes the node's one catch-up serving slot, or says to come back later.
-fn begin_catch_up_serving(data_dir: &Path) -> Result<(), String> {
+fn begin_catch_up_serving(data_dir: &Path) -> Result<CatchUpServingGuard, String> {
     let state = catch_up_server_state(data_dir);
     let mut state = state
         .lock()
@@ -482,7 +510,9 @@ fn begin_catch_up_serving(data_dir: &Path) -> Result<(), String> {
         ));
     }
     state.serving = true;
-    Ok(())
+    Ok(CatchUpServingGuard {
+        data_dir: data_dir.to_path_buf(),
+    })
 }
 
 fn end_catch_up_serving(data_dir: &Path) {
@@ -504,7 +534,9 @@ fn catch_up_server_state(data_dir: &Path) -> Arc<Mutex<CatchUpServerState>> {
     Arc::clone(states.entry(data_dir.to_path_buf()).or_default())
 }
 
-/// Freshness, replay and the per-peer rate. Err is the refusal sent back.
+/// Freshness, replay, serving-slot availability and the per-peer rate. Err is
+/// the refusal sent back. Busy refusals during the store rest window do not
+/// consume the peer's rate-limit tokens.
 fn admit_catch_up_request(
     data_dir: &Path,
     request: &TransportCatchUpReadRequest,
@@ -541,6 +573,11 @@ fn admit_catch_up_request(
         .nonce_order
         .push_back((request.nonce.clone(), request.sent_unix_ms));
     let now = Instant::now();
+    if state.serving || state.rest_until.is_some_and(|until| now < until) {
+        return Err(format!(
+            "{CATCH_UP_RATE_LIMITED}: busy, retry after the store has rested"
+        ));
+    }
     let (tokens, last) = state
         .buckets
         .entry(request.frame.from.clone())
@@ -597,9 +634,9 @@ pub(super) fn transport_catch_up_read_answer(
 
     let outcome = admit_catch_up_request(data_dir, &request)
         .and_then(|()| begin_catch_up_serving(data_dir))
-        .and_then(|()| {
+        .and_then(|_serving_guard| {
             // The store is held only while the answer is built.
-            let answer = postfiat_node::hold_transactional_store(data_dir).and_then(|lease| {
+            postfiat_node::hold_transactional_store(data_dir).and_then(|lease| {
                 let answer = serve_transport_catch_up_read(
                     data_dir,
                     &local_status.node_id,
@@ -608,9 +645,7 @@ pub(super) fn transport_catch_up_read_answer(
                 );
                 drop(lease);
                 answer
-            });
-            end_catch_up_serving(data_dir);
-            answer
+            })
         });
     let mut response = TransportCatchUpReadResponse {
         schema: TRANSPORT_CATCH_UP_READ_RESPONSE_SCHEMA.to_string(),
@@ -698,6 +733,13 @@ fn serve_transport_catch_up_read(
                     .map(|block| block.header.height)
                     .unwrap_or(tip_height + 1)
             });
+            if history_starts_at.is_some() {
+                return to_value(serde_json::to_value(TransportCatchUpBlocks {
+                    blocks: Vec::new(),
+                    tip_height,
+                    history_starts_at,
+                }));
+            }
             let transactional = store
                 .transactional_storage_active()
                 .map_err(|error| format!("transport catch-up storage mode failed: {error}"))?;
@@ -868,12 +910,11 @@ pub(super) fn request_validator_catch_up(data_dir: &Path) {
 /// This node was asked about block `seen_height` (a vote, a proposal or a
 /// pushed block). If that is above its tip + 1 it lacks a parent, and it
 /// pulls after `VALIDATOR_CATCH_UP_GRACE_MS` unless the block arrives first.
+/// Does not latch `highest_seen_height` from an unverified single-peer claim:
+/// `highest_seen_height` is reconciled from peers during catch-up so one
+/// Byzantine validator cannot wedge `validator_catch_up_state().current`.
 /// Never fails the caller.
 pub(super) fn nudge_validator_catch_up(data_dir: &Path, seen_height: u64) {
-    let signal = validator_catch_up_signal(data_dir);
-    signal
-        .highest_seen_height
-        .fetch_max(seen_height, Ordering::AcqRel);
     let behind = postfiat_storage::NodeStore::new(data_dir)
         .read_chain_tip()
         .is_ok_and(|tip| seen_height > tip.height.saturating_add(1));
@@ -890,10 +931,10 @@ pub(super) struct ValidatorCatchUpState {
     /// A pull is running or waiting to run.
     pub(super) in_progress: bool,
     pub(super) local_height: u64,
-    /// The highest height this node has been asked about or seen a peer at.
+    /// The highest peer-supported height observed during catch-up (or the local tip).
     pub(super) highest_seen_height: u64,
-    /// No pull pending and the local tip is within one block of the highest
-    /// height seen.
+    /// No pull pending, history is available, and the local tip is within one
+    /// block of the highest peer-supported height.
     pub(super) current: bool,
     /// Set when no peer still holds the next block this node needs.
     pub(super) history_unavailable_from: Option<u64>,
@@ -921,7 +962,9 @@ pub(super) fn validator_catch_up_state(data_dir: &Path) -> ValidatorCatchUpState
         in_progress,
         local_height,
         highest_seen_height,
-        current: !in_progress && local_height.saturating_add(1) >= highest_seen_height,
+        current: !in_progress
+            && history_unavailable_from.is_none()
+            && local_height.saturating_add(1) >= highest_seen_height,
         history_unavailable_from,
     }
 }
@@ -933,7 +976,18 @@ pub(super) fn validator_catch_up_applied_blocks_for_test(data_dir: &Path) -> u64
         .load(Ordering::Acquire)
 }
 
-/// Runs catch-up passes for a validator service until dropped or superseded.
+/// Clears `in_progress` and increments `completed_passes` even if a catch-up
+/// pass unwinds.
+struct CatchUpInProgressGuard {
+    signal: Arc<ValidatorCatchUpSignal>,
+}
+
+impl Drop for CatchUpInProgressGuard {
+    fn drop(&mut self) {
+        self.signal.completed_passes.fetch_add(1, Ordering::AcqRel);
+        self.signal.in_progress.store(false, Ordering::Release);
+    }
+}
 pub(super) struct ValidatorCatchUpWorker {
     stop: Arc<std::sync::atomic::AtomicBool>,
     signal: Arc<ValidatorCatchUpSignal>,
@@ -998,12 +1052,18 @@ impl ValidatorCatchUpWorker {
                         }
                         pending.requested = false;
                         pending.not_before = None;
+                        // Set in_progress while still holding `pending` so
+                        // `validator_catch_up_state` never sees a gap between
+                        // `pending.requested == false` and `in_progress == true`.
+                        thread_signal.in_progress.store(true, Ordering::Release);
                     }
+                    let _in_progress_guard = CatchUpInProgressGuard {
+                        signal: Arc::clone(&thread_signal),
+                    };
                     let _pass = thread_signal
                         .pass_lock
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    thread_signal.in_progress.store(true, Ordering::Release);
                     for _ in 0..VALIDATOR_CATCH_UP_MAX_PASSES {
                         if stopped() {
                             break;
@@ -1033,10 +1093,7 @@ impl ValidatorCatchUpWorker {
                             }
                         }
                     }
-                    thread_signal
-                        .completed_passes
-                        .fetch_add(1, Ordering::AcqRel);
-                    thread_signal.in_progress.store(false, Ordering::Release);
+                    drop(_in_progress_guard);
                 }
             })
             .map_err(|error| format!("validator catch-up thread spawn failed: {error}"))?;
@@ -1108,6 +1165,7 @@ fn validator_pull_catch_up_pass(
     let mut done = BTreeSet::new();
     let mut pruned = Vec::new();
     let mut ahead_without_history = 0usize;
+    let mut peer_heights = BTreeMap::<String, u64>::new();
     let mut next = signal.rotation.fetch_add(1, Ordering::Relaxed) as usize;
     while done.len() < peers.len() {
         let candidates = peers
@@ -1147,9 +1205,7 @@ fn validator_pull_catch_up_pass(
                     .get("source_height")
                     .and_then(serde_json::Value::as_u64)
                 {
-                    signal
-                        .highest_seen_height
-                        .fetch_max(height, Ordering::AcqRel);
+                    peer_heights.insert(peer.clone(), height);
                 }
                 if report.get("more_available") != Some(&serde_json::Value::Bool(true)) {
                     done.insert(peer);
@@ -1159,6 +1215,12 @@ fn validator_pull_catch_up_pass(
                 if error.contains(CATCH_UP_HISTORY_PRUNED) {
                     ahead_without_history += 1;
                     pruned.push(peer.clone());
+                    if let Some(tip) = error
+                        .rsplit_once("tip_height=")
+                        .and_then(|(_, rest)| rest.trim_end_matches(')').parse::<u64>().ok())
+                    {
+                        peer_heights.insert(peer.clone(), tip);
+                    }
                 }
                 pass.errors.push(format!("from `{peer}`: {error}"));
                 done.insert(peer);
@@ -1173,8 +1235,23 @@ fn validator_pull_catch_up_pass(
         .read_chain_tip()
         .map(|tip| tip.height)
         .unwrap_or(0);
-    // Only a peer ahead of this node reports pruned history.
-    let stranded = pass.applied_blocks == 0 && ahead_without_history > 0;
+    // Reconcile `highest_seen_height` from peer responses using the (f + 1)-th
+    // highest reported height so up to f Byzantine peers cannot wedge
+    // `validator_catch_up_state().current = false` with a bogus height.
+    let mut reported_heights = peer_heights.values().copied().collect::<Vec<_>>();
+    reported_heights.sort_unstable_by(|a, b| b.cmp(a));
+    let byzantine_fault_tolerance = topology.peers.len().saturating_sub(1) / 3;
+    let supported_peer_height = reported_heights
+        .get(byzantine_fault_tolerance)
+        .copied()
+        .unwrap_or(local_height);
+    signal
+        .highest_seen_height
+        .store(supported_peer_height.max(local_height), Ordering::Release);
+    // Only declare stranded when at least one peer reported pruned history and
+    // no other peer failed with a transient/unreachable/mixed-version error.
+    let other_errors = pass.errors.len().saturating_sub(ahead_without_history);
+    let stranded = pass.applied_blocks == 0 && ahead_without_history > 0 && other_errors == 0;
     let mut unavailable = signal
         .history_unavailable_from
         .lock()
@@ -1276,5 +1353,35 @@ mod admission_tests {
         );
         admit_catch_up_request(&data_dir, &request("validator-2", &nonce(1_000), now))
             .expect("another peer has its own allowance");
+    }
+
+    /// An unverified single-peer nudge with u64::MAX must never poison
+    /// `highest_seen_height`, and `CatchUpServingGuard` must release `serving`
+    /// even if the serving closure unwinds.
+    #[test]
+    fn single_peer_nudge_never_poisons_height_and_serving_guard_unwinds() {
+        let data_dir = std::env::temp_dir().join(format!(
+            "postfiat-catch-up-hardening-{}-{}",
+            std::process::id(),
+            unix_ms_now()
+        ));
+        nudge_validator_catch_up(&data_dir, u64::MAX);
+        let state = validator_catch_up_state(&data_dir);
+        assert_eq!(state.highest_seen_height, 0);
+        assert!(state.current, "{state:?}");
+
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = begin_catch_up_serving(&data_dir).expect("acquire serving slot");
+            panic!("simulated serving panic");
+        }));
+        assert!(unwind.is_err());
+        let server_state = catch_up_server_state(&data_dir);
+        let locked = server_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            !locked.serving,
+            "serving slot must be released when guard drops on unwind"
+        );
     }
 }
