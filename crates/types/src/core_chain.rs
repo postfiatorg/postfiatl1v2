@@ -8,6 +8,8 @@ use sha3::{Digest, Keccak256, Sha3_256, Sha3_384};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const GENESIS_NATIVE_SUPPLY_ATOMS: u64 = 1_000_000_000;
+/// Target mainnet genesis native supply: 100 billion PFT at 10^6 atoms per PFT.
+pub const MAINNET_GENESIS_NATIVE_SUPPLY_ATOMS: u64 = 100_000_000_000_000_000;
 pub const ADDRESS_NAMESPACE: &str = "postfiat.address.v1";
 pub const ATOMIC_SWAP_TRANSACTION_SIGNING_DOMAIN: &str = "postfiat.atomic_swap_transaction.v1";
 pub const ATOMIC_SWAP_TRANSACTION_TX_ID_DOMAIN: &str = "postfiat.atomic_swap_transaction.tx_id.v1";
@@ -450,6 +452,11 @@ impl Genesis {
         Ok(genesis)
     }
 
+    pub fn with_native_supply_atoms(mut self, native_supply_atoms: u64) -> Self {
+        self.native_supply_atoms = Some(native_supply_atoms);
+        self
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         validate_chain_id(&self.chain_id)?;
         if self.protocol_version == 0 {
@@ -458,12 +465,8 @@ impl Genesis {
         if self.validator_count == 0 {
             return Err("genesis validator_count must be nonzero".to_string());
         }
-        if let Some(native_supply_atoms) = self.native_supply_atoms {
-            if native_supply_atoms != GENESIS_NATIVE_SUPPLY_ATOMS {
-                return Err(format!(
-                    "genesis native_supply_atoms must equal {GENESIS_NATIVE_SUPPLY_ATOMS}"
-                ));
-            }
+        if self.native_supply_atoms == Some(0) {
+            return Err("genesis native_supply_atoms must be nonzero".to_string());
         }
         if self.consensus_v2_activation_height == Some(0) {
             return Err("genesis consensus_v2_activation_height must be positive".to_string());

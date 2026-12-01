@@ -1,12 +1,18 @@
 // Transaction builder - orchestrates quote -> sign -> submit -> poll.
 
+import { normalizeQuoteForWasm, parseExactUint64, stringifyRpcJson } from './units.js';
+
 export function assertTransferQuoteMatchesIntent(quote, fromAddress, toAddress, amount) {
+  const quoteAmount = parseExactUint64(quote?.amount);
+  const intentAmount = parseExactUint64(amount);
   if (
     !quote
     || typeof quote !== 'object'
     || quote.from !== fromAddress
     || quote.to !== toAddress
-    || quote.amount !== amount
+    || quoteAmount === null
+    || intentAmount === null
+    || quoteAmount !== intentAmount
   ) {
     throw new Error('Transfer fee quote does not match the reviewed sender, recipient, and amount');
   }
@@ -30,15 +36,16 @@ export class TxBuilder {
       throw new Error('Insufficient balance after transfer. Balance after: ' + quote.sender_balance_after_amount_and_fee);
     }
 
+    const intentAmount = parseExactUint64(amount);
     // 3. Sign with WASM
     const signed = this.wasm.wallet_sign_transfer(
       backupJson,
-      JSON.stringify(quote),
-      JSON.stringify({ from: fromAddress, to: toAddress, amount }),
+      stringifyRpcJson(normalizeQuoteForWasm(quote)),
+      stringifyRpcJson({ from: fromAddress, to: toAddress, amount: intentAmount }),
     );
 
     // 4. Submit to mempool
-    const signedJson = JSON.stringify(signed);
+    const signedJson = stringifyRpcJson(signed);
     const submitResp = await this.rpc.submitSignedTransfer(signedJson);
     if (!submitResp.ok) throw new Error('Submit failed: ' + submitResp.error?.message);
     const txId = submitResp.result.tx_id;
