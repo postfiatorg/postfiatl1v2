@@ -618,12 +618,9 @@ mod fastpay_recovery_node;
 pub mod fastpay_rpc_v2;
 mod fastswap_control_signing;
 #[cfg(test)]
-use consensus_artifacts::write_signed_transfer_file;
+use consensus_artifacts::{load_validator_pubkeys, write_signed_transfer_file};
 pub use consensus_artifacts::*;
 #[allow(unused_imports)]
-#[cfg(test)]
-use consensus_artifacts::load_validator_pubkeys;
-
 use consensus_artifacts::{
     active_validator_ids, active_validator_pubkeys_in, block_certificate, block_certificate_id,
     block_certificate_quorum, block_certificate_signature_seed, block_certificate_vote_id,
