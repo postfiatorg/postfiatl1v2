@@ -3635,7 +3635,8 @@ pub fn verify_block_timeout_vote_file(
 ) -> io::Result<()> {
     let store = NodeStore::new(data_dir);
     let genesis = store.read_genesis()?;
-    let governance = store.read_governance()?;
+    let (governance, registry) =
+        validator_set_state_for_block(&store, &genesis, vote.block_height)?;
     let validators = active_validator_ids(&governance)?;
     validate_block_timeout_vote_file_for_target(
         vote,
@@ -3644,7 +3645,6 @@ pub fn verify_block_timeout_vote_file(
         vote.view,
         &validators,
     )?;
-    let registry = read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
     let registry_root = validator_registry_root(&registry, &validators)?;
     verify_block_timeout_vote_for_target(
         &genesis,
@@ -3680,7 +3680,12 @@ pub fn verify_block_timeout_vote_file(
         ));
     }
     let (domain, consensus_v2_validators) = live_consensus_v2_context(data_dir)?;
-    let mut graph = read_consensus_v2_qc_graph(data_dir, &domain, &consensus_v2_validators)?;
+    let mut graph = read_consensus_v2_qc_graph_for_refs(
+        data_dir,
+        &domain,
+        &consensus_v2_validators,
+        consensus_v2_vote.high_qc.iter(),
+    )?;
     add_carried_consensus_v2_qcs(
         &mut graph,
         &domain,
@@ -3699,6 +3704,111 @@ pub fn verify_block_timeout_vote_file(
     .map_err(invalid_data)
 }
 
+/// Checks one timeout certificate in memory without requiring it to be written
+/// to disk first.
+pub fn verify_block_timeout_certificate(
+    data_dir: &Path,
+    certificate: &BlockTimeoutCertificateFile,
+) -> io::Result<()> {
+    let store = NodeStore::new(data_dir);
+    let genesis = store.read_genesis()?;
+    let (governance, registry) =
+        validator_set_state_for_block(&store, &genesis, certificate.block_height)?;
+    let validators = active_validator_ids(&governance)?;
+    verify_block_timeout_certificate_material(&genesis, &registry, &validators, certificate)?;
+    verify_consensus_v2_timeout_extension(data_dir, &genesis, certificate)?;
+    Ok(())
+}
+
+/// Verifies an incoming consensus-v2 certificate for a block already committed
+/// at the same height, possibly in an earlier or later view by a different
+/// proposer. Rejects forged certificates before an already-applied ACK is sent.
+pub fn verify_consensus_v2_already_applied_certificate(
+    data_dir: &Path,
+    stored_block: &BlockRecord,
+    certificate: &BlockCertificateFile,
+) -> io::Result<()> {
+    let err = |message: &str| io::Error::new(io::ErrorKind::InvalidData, message);
+    let store = NodeStore::new(data_dir);
+    let genesis = store.read_genesis()?;
+    if !consensus_v2_active_at(&genesis, stored_block.header.height) {
+        return Err(err(
+            "consensus v2 alternate certificate verification called before activation",
+        ));
+    }
+    let stored_commit = stored_block
+        .header
+        .consensus_v2_commit
+        .as_ref()
+        .ok_or_else(|| err("stored consensus v2 block is missing its commit"))?;
+    let incoming_commit = certificate
+        .consensus_v2_commit
+        .as_ref()
+        .ok_or_else(|| err("incoming consensus v2 certificate is missing its commit"))?;
+    if incoming_commit.proposal.block != stored_commit.proposal.block {
+        return Err(err(
+            "incoming consensus v2 commit block identity differs from stored block",
+        ));
+    }
+    if incoming_commit.proposal.domain != stored_commit.proposal.domain {
+        return Err(err(
+            "incoming consensus v2 commit domain differs from stored block",
+        ));
+    }
+    if incoming_commit.proposal.round.height != certificate.block_height
+        || incoming_commit.proposal.round.view != certificate.view
+        || incoming_commit.proposal.proposer != certificate.proposer
+    {
+        return Err(err(
+            "incoming consensus v2 commit does not match legacy certificate envelope",
+        ));
+    }
+    let (governance, registry) =
+        validator_set_state_for_block(&store, &genesis, stored_block.header.height)?;
+    let validators = active_validator_ids(&governance)?;
+    let mut candidate_block = stored_block.clone();
+    candidate_block.header.view = certificate.view;
+    candidate_block.header.proposer = certificate.proposer.clone();
+    candidate_block.header.certificate_id = certificate.certificate_id.clone();
+    candidate_block.header.certificate = certificate.certificate.clone();
+    candidate_block.header.consensus_v2_commit = Some(incoming_commit.clone());
+    verify_block_certificate_evidence(&genesis, &candidate_block, &registry, &validators)?;
+    let (domain, consensus_v2_validators) = live_consensus_v2_context(data_dir)?;
+    if domain != incoming_commit.proposal.domain {
+        return Err(err(
+            "incoming consensus v2 commit domain does not match active committee",
+        ));
+    }
+    let graph = read_consensus_v2_qc_graph_for_proposal(
+        data_dir,
+        &domain,
+        &consensus_v2_validators,
+        incoming_commit.proposal.round.view,
+        incoming_commit.proposal.valid_qc.as_ref(),
+        incoming_commit.timeout_certificate.as_ref(),
+    )?;
+    let committed = postfiat_ordering_fast::verify_consensus_v2_commit(
+        &domain,
+        &consensus_v2_validators,
+        incoming_commit,
+        &graph,
+        live_consensus_v2_timeout_qc_merge_activation_height(data_dir)?,
+    )
+    .map_err(invalid_data)?;
+    if committed != incoming_commit.proposal.block {
+        return Err(err(
+            "incoming consensus v2 commit block does not match signed proposal",
+        ));
+    }
+    postfiat_ordering_fast::consensus_v2_commit_from_precommit_qc(
+        &domain,
+        &consensus_v2_validators,
+        &incoming_commit.precommit_qc,
+    )
+    .map_err(invalid_data)?;
+    Ok(())
+}
+
 pub fn verify_block_timeout_certificate_file(
     options: BlockTimeoutCertificateVerifyOptions,
 ) -> io::Result<BlockTimeoutCertificateFile> {
@@ -3707,14 +3817,8 @@ pub fn verify_block_timeout_certificate_file(
             data_dir: options.data_dir.clone(),
         })?;
     }
-    let store = NodeStore::new(&options.data_dir);
-    let genesis = store.read_genesis()?;
     let certificate = read_block_timeout_certificate_file(&options.certificate_file)?;
-    let (governance, registry) =
-        validator_set_state_for_block(&store, &genesis, certificate.block_height)?;
-    let validators = active_validator_ids(&governance)?;
-    verify_block_timeout_certificate_material(&genesis, &registry, &validators, &certificate)?;
-    verify_consensus_v2_timeout_extension(&options.data_dir, &genesis, &certificate)?;
+    verify_block_timeout_certificate(&options.data_dir, &certificate)?;
     Ok(certificate)
 }
 

@@ -1235,6 +1235,9 @@ fn validator_pull_catch_up_pass(
         .read_chain_tip()
         .map(|tip| tip.height)
         .unwrap_or(0);
+    if pass.applied_blocks > 0 {
+        crate::validator_loop::note_tip_height_observed(data_dir, local_height);
+    }
     // Reconcile `highest_seen_height` from peer responses using the (f + 1)-th
     // highest reported height so up to f Byzantine peers cannot wedge
     // `validator_catch_up_state().current = false` with a bogus height.

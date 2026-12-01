@@ -28,8 +28,10 @@
 //! certificates) are untouched: this module only decides when to call them.
 
 use super::*;
+use std::collections::VecDeque;
 use std::io;
-use std::sync::atomic::AtomicBool;
+use std::ops::Bound;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::OnceLock;
 
 /// Folder under the data directory that holds the loop's artifacts, its
@@ -70,13 +72,23 @@ fn validator_loop_rpc_finality_wait_ms() -> u64 {
 const VALIDATOR_LOOP_RPC_FINALITY_POLL_MS: u64 = 50;
 /// Upper bound on the views of one height whose timeout votes are held.
 const MAX_TIMEOUT_VIEWS_HELD: usize = 64;
-const MAX_HELD_CERTIFICATES: usize = 16;
+/// Reject timeout votes further ahead than this many views from the current view.
+const MAX_TIMEOUT_VIEW_LOOKAHEAD: u64 = 64;
+/// Per-peer inbox caps so one sender cannot starve other validators.
+const MAX_TIMEOUT_VOTES_PER_PEER: usize = 64;
+const MAX_CERTIFICATES_PER_PEER: usize = 4;
+const MAX_SHARED_ENTRIES_PER_PEER: usize = 16;
+/// Bound on tracked received tx ids so memory stays capped under churn.
+const MAX_RECEIVED_TX_IDS: usize = 16_384;
+/// Default serialized byte cap per proposed block batch (below the 4 MB transport frame limit).
+pub(crate) const DEFAULT_MAX_BLOCK_BYTES: usize = 2_000_000;
+/// Serialized byte cap per tx-share message (below the 4 MB transport frame limit).
+const MAX_SHARE_BODY_BYTES: usize = 2_000_000;
+/// How many past heights of timeout/round artifacts to keep on disk.
+const VALIDATOR_LOOP_ARTIFACT_RETENTION_HEIGHTS: u64 = 16;
 /// Mempool entries per share message (the mempool itself holds at most 1,024).
 const MAX_SHARE_ENTRIES_PER_MESSAGE: usize = 256;
 const SHARE_QUEUE_DEPTH: usize = 64;
-/// Share messages held for the admission thread (each at most
-/// `MAX_SHARE_ENTRIES_PER_MESSAGE` entries).
-const SHARED_ENTRY_QUEUE_DEPTH: usize = 256;
 const MAX_REPROPOSAL_REQUEST_FILES_SCANNED: usize = 512;
 
 const VALIDATOR_LOOP_TX_SHARE_SCHEMA: &str = "postfiat-validator-loop-tx-share-v1";
@@ -98,6 +110,7 @@ pub(crate) struct ValidatorLoopConfig {
     pub(crate) max_view_timeout_ms: u64,
     pub(crate) poll_ms: u64,
     pub(crate) max_block_transactions: usize,
+    pub(crate) max_block_bytes: usize,
     pub(crate) round_timeout_ms: u64,
     pub(crate) send_retries: usize,
     pub(crate) retry_backoff_ms: u64,
@@ -126,6 +139,14 @@ impl ValidatorLoopConfig {
                 postfiat_mempool_dag::MAX_BATCH_TRANSACTIONS
             ));
         }
+        if self.max_block_bytes == 0
+            || (self.max_block_bytes as u64) >= postfiat_node::MAX_NODE_TRANSPORT_FRAME_BYTES
+        {
+            return Err(format!(
+                "--max-block-bytes must be in 1..{}",
+                postfiat_node::MAX_NODE_TRANSPORT_FRAME_BYTES
+            ));
+        }
         if self.send_retries > MAX_TRANSPORT_SEND_RETRIES {
             return Err(format!(
                 "--send-retries must be <= {MAX_TRANSPORT_SEND_RETRIES}"
@@ -141,6 +162,50 @@ pub(crate) fn validator_loop_view_timeout_ms(base: u64, max: u64, view: u64) -> 
     base.saturating_mul(1u64 << shift).min(max.max(base))
 }
 
+/// Scales the per-round transport timeout and vote-phase deadline with view,
+/// doubling each view and capping at `max_view_timeout_ms` (at least the base).
+pub(crate) fn scaled_round_deadlines_ms(
+    round_timeout_ms: u64,
+    base_vote_phase_deadline_ms: u64,
+    max_view_timeout_ms: u64,
+    view: u64,
+) -> (u64, u64) {
+    let scaled_round_timeout = validator_loop_view_timeout_ms(
+        round_timeout_ms,
+        max_view_timeout_ms.max(round_timeout_ms),
+        view,
+    );
+    let scaled_vote_phase = validator_loop_view_timeout_ms(
+        base_vote_phase_deadline_ms,
+        max_view_timeout_ms.max(base_vote_phase_deadline_ms),
+        view,
+    );
+    (scaled_round_timeout, scaled_vote_phase)
+}
+
+/// Shrinks non-reproposal batch limits by `2^min(max(view, failures), 16)`
+/// with a floor of one transaction.
+pub(crate) fn effective_batch_limits(
+    max_transactions: usize,
+    max_bytes: usize,
+    view: u64,
+    consecutive_failures: u32,
+) -> (usize, usize) {
+    let shift = view.max(u64::from(consecutive_failures)).min(16) as u32;
+    let divisor = 1usize << shift;
+    (
+        (max_transactions / divisor).max(1),
+        (max_bytes / divisor).max(1),
+    )
+}
+
+/// Minimum wait a voter enforces locally before signing a prepare vote on a
+/// fresh empty heartbeat block. Allows a proportional clock/delivery margin.
+pub(crate) fn heartbeat_prepare_min_interval_ms(heartbeat_interval_ms: u64) -> u64 {
+    let tolerance = (heartbeat_interval_ms / 10).min(5_000);
+    heartbeat_interval_ms.saturating_sub(tolerance)
+}
+
 fn unix_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -153,18 +218,73 @@ fn unix_ms() -> u64 {
 // ---------------------------------------------------------------------------
 
 #[derive(Default)]
+struct BoundedTxIdSet {
+    order: VecDeque<String>,
+    set: BTreeSet<String>,
+}
+
+impl BoundedTxIdSet {
+    fn extend_bounded(&mut self, ids: impl IntoIterator<Item = String>, max_len: usize) {
+        for id in ids {
+            if self.set.insert(id.clone()) {
+                self.order.push_back(id);
+                while self.order.len() > max_len {
+                    if let Some(evicted) = self.order.pop_front() {
+                        self.set.remove(&evicted);
+                    }
+                }
+            }
+        }
+    }
+
+    fn take_all(&mut self) -> BTreeSet<String> {
+        self.order.clear();
+        std::mem::take(&mut self.set)
+    }
+}
+
+struct HeartbeatVotePolicy {
+    min_interval: Duration,
+    last_block_seen: Mutex<(u64, Instant)>,
+}
+
+impl HeartbeatVotePolicy {
+    fn new(heartbeat_interval_ms: u64, initial_tip_height: u64) -> Self {
+        Self {
+            min_interval: Duration::from_millis(heartbeat_prepare_min_interval_ms(
+                heartbeat_interval_ms,
+            )),
+            last_block_seen: Mutex::new((initial_tip_height, Instant::now())),
+        }
+    }
+}
+
 struct ValidatorLoopInbox {
-    /// Timeout votes received from peers, not yet verified.
-    timeout_votes: Mutex<Vec<BlockTimeoutVoteFile>>,
-    /// Timeout certificates received from peers, not yet verified.
-    certificates: Mutex<Vec<BlockTimeoutCertificateFile>>,
+    /// Timeout votes received from peers, keyed by authenticated sender.
+    timeout_votes: Mutex<BTreeMap<String, VecDeque<BlockTimeoutVoteFile>>>,
+    /// Timeout certificates received from peers, keyed by authenticated sender.
+    certificates: Mutex<BTreeMap<String, VecDeque<BlockTimeoutCertificateFile>>>,
     /// Transactions peers already pushed here; the loop does not push them on.
-    received_tx_ids: Mutex<BTreeSet<String>>,
-    /// Shared transactions waiting for the admission thread, in arrival
-    /// order. The transport service only queues them: admission can take
-    /// seconds and must not hold a connection slot block votes need.
-    shared_entries: Mutex<std::collections::VecDeque<postfiat_types::MempoolState>>,
+    received_tx_ids: Mutex<BoundedTxIdSet>,
+    /// Shared transactions waiting for the admission thread, keyed by
+    /// authenticated sender so one peer cannot starve others.
+    shared_entries: Mutex<BTreeMap<String, VecDeque<postfiat_types::MempoolState>>>,
     shared_entries_ready: Condvar,
+    /// Local prepare-vote heartbeat interval policy while the loop is running.
+    heartbeat_policy: HeartbeatVotePolicy,
+}
+
+impl ValidatorLoopInbox {
+    fn new(heartbeat_interval_ms: u64, initial_tip_height: u64) -> Self {
+        Self {
+            timeout_votes: Mutex::new(BTreeMap::new()),
+            certificates: Mutex::new(BTreeMap::new()),
+            received_tx_ids: Mutex::new(BoundedTxIdSet::default()),
+            shared_entries: Mutex::new(BTreeMap::new()),
+            shared_entries_ready: Condvar::new(),
+            heartbeat_policy: HeartbeatVotePolicy::new(heartbeat_interval_ms, initial_tip_height),
+        }
+    }
 }
 
 /// Keyed by data directory: test networks run several validators in one
@@ -178,8 +298,15 @@ fn inbox_key(data_dir: &Path) -> PathBuf {
     std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf())
 }
 
-fn register_inbox(data_dir: &Path) -> Result<Arc<ValidatorLoopInbox>, String> {
-    let inbox = Arc::new(ValidatorLoopInbox::default());
+fn register_inbox(
+    data_dir: &Path,
+    heartbeat_interval_ms: u64,
+    initial_tip_height: u64,
+) -> Result<Arc<ValidatorLoopInbox>, String> {
+    let inbox = Arc::new(ValidatorLoopInbox::new(
+        heartbeat_interval_ms,
+        initial_tip_height,
+    ));
     inbox_registry()
         .lock()
         .map_err(|_| "validator loop inbox registry poisoned".to_string())?
@@ -198,6 +325,46 @@ fn lookup_inbox(data_dir: &Path) -> Option<Arc<ValidatorLoopInbox>> {
         .lock()
         .ok()
         .and_then(|registry| registry.get(&inbox_key(data_dir)).cloned())
+}
+
+/// Records the first moment this validator observed chain tip `tip_height`,
+/// used solely for the local prepare-vote heartbeat interval policy.
+pub(crate) fn note_tip_height_observed(data_dir: &Path, tip_height: u64) {
+    if let Some(inbox) = lookup_inbox(data_dir) {
+        if let Ok(mut guard) = inbox.heartbeat_policy.last_block_seen.lock() {
+            if tip_height > guard.0 {
+                *guard = (tip_height, Instant::now());
+            }
+        }
+    }
+}
+
+/// Local prepare-vote policy: while the validator loop is running, refuse to
+/// sign a fresh prepare vote for an empty heartbeat block before the minimum
+/// heartbeat interval has elapsed since the previous block was observed.
+/// Never called for precommits, high_qc re-proposals, replay, or catch-up.
+pub(crate) fn check_heartbeat_prepare_vote_allowed(
+    data_dir: &Path,
+    block_height: u64,
+) -> Result<(), String> {
+    let Some(inbox) = lookup_inbox(data_dir) else {
+        return Ok(());
+    };
+    let (last_height, last_at) = inbox
+        .heartbeat_policy
+        .last_block_seen
+        .lock()
+        .map(|guard| *guard)
+        .map_err(|_| "validator loop heartbeat policy poisoned".to_string())?;
+    let elapsed = last_at.elapsed();
+    if elapsed < inbox.heartbeat_policy.min_interval {
+        return Err(format!(
+            "heartbeat block at height {block_height} (last block height {last_height}) arrived after {} ms, before minimum voter interval {} ms",
+            elapsed.as_millis(),
+            inbox.heartbeat_policy.min_interval.as_millis()
+        ));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -381,19 +548,20 @@ pub(crate) fn handle_validator_loop_line(
                 "validator loop is not running on this validator; transactions not held".to_string()
             })?;
             let entries = body.entries.len() as u64;
-            let mut queue = inbox
+            let mut queues = inbox
                 .shared_entries
                 .lock()
                 .map_err(|_| "validator loop inbox poisoned".to_string())?;
-            if queue.len() < SHARED_ENTRY_QUEUE_DEPTH {
-                queue.push_back(body.entries);
+            let peer_queue = queues.entry(envelope.frame.from.clone()).or_default();
+            if peer_queue.len() < MAX_SHARED_ENTRIES_PER_PEER {
+                peer_queue.push_back(body.entries);
                 ack.admitted = entries;
                 inbox.shared_entries_ready.notify_one();
             } else {
                 // The sender keeps its copy and pushes it again on a timeout.
                 ack.refused = entries;
                 ack.detail
-                    .push("shared transaction queue is full".to_string());
+                    .push("peer shared transaction queue is full".to_string());
             }
         }
         VALIDATOR_LOOP_TIMEOUT_SCHEMA => {
@@ -410,21 +578,21 @@ pub(crate) fn handle_validator_loop_line(
                     .timeout_votes
                     .lock()
                     .map_err(|_| "validator loop inbox poisoned".to_string())?;
-                // Bounded: the loop drains this every poll.
-                if votes.len() < MAX_TIMEOUT_VIEWS_HELD * topology.peers.len() {
-                    ack.admitted = body.votes.len() as u64;
-                    votes.extend(body.votes);
-                } else {
-                    ack.refused = body.votes.len() as u64;
-                }
+                let peer_votes = votes.entry(envelope.frame.from.clone()).or_default();
+                let room = MAX_TIMEOUT_VOTES_PER_PEER.saturating_sub(peer_votes.len());
+                let take = body.votes.len().min(room);
+                ack.admitted = take as u64;
+                ack.refused = body.votes.len().saturating_sub(take) as u64;
+                peer_votes.extend(body.votes.into_iter().take(take));
             }
             if let Some(certificate) = body.certificate {
                 let mut certificates = inbox
                     .certificates
                     .lock()
                     .map_err(|_| "validator loop inbox poisoned".to_string())?;
-                if certificates.len() < MAX_HELD_CERTIFICATES {
-                    certificates.push(certificate);
+                let peer_certs = certificates.entry(envelope.frame.from.clone()).or_default();
+                if peer_certs.len() < MAX_CERTIFICATES_PER_PEER {
+                    peer_certs.push_back(certificate);
                 }
             }
         }
@@ -548,61 +716,85 @@ fn filter_mempool(
     out
 }
 
+fn escaped_share_entry_bytes<T: serde::Serialize>(entry: &T) -> usize {
+    serde_json::to_string(entry)
+        .ok()
+        .and_then(|raw| serde_json::to_string(&raw).ok())
+        .map(|escaped| escaped.len().saturating_add(2))
+        .unwrap_or(0)
+}
+
 /// Splits `mempool` into messages of at most `MAX_SHARE_ENTRIES_PER_MESSAGE`
-/// entries, keeping mempool order (a sender's later sequence never goes
-/// before its earlier one).
-fn chunk_mempool(mempool: &postfiat_types::MempoolState) -> Vec<postfiat_types::MempoolState> {
-    let ids = mempool_tx_ids(mempool);
-    ids.chunks(MAX_SHARE_ENTRIES_PER_MESSAGE)
-        .map(|chunk| {
-            let chunk = chunk.iter().cloned().collect::<BTreeSet<_>>();
-            filter_mempool(mempool, |tx_id| chunk.contains(tx_id))
-        })
-        .collect()
-}
+/// entries and at most `max_body_bytes` escaped serialized bytes, keeping
+/// mempool order (a sender's later sequence never goes before its earlier one).
+fn chunk_mempool_bounded(
+    mempool: &postfiat_types::MempoolState,
+    max_entries: usize,
+    max_body_bytes: usize,
+) -> Vec<postfiat_types::MempoolState> {
+    let mut chunks = Vec::new();
+    let mut current = postfiat_types::MempoolState::empty();
+    let mut current_count = 0usize;
+    let mut current_bytes = 256usize;
 
-/// Removes mempool entries that already have a receipt on chain. Admission
-/// dry-runs every pending entry first, so one committed entry left behind
-/// would refuse every new transaction.
-fn prune_committed_mempool_entries(data_dir: &Path) -> io::Result<usize> {
-    let store = NodeStore::new(data_dir);
-    let mempool = store.read_mempool()?;
-    if mempool.is_empty() {
-        return Ok(0);
-    }
-    let mut committed = BTreeSet::new();
-    for tx_id in mempool_tx_ids(&mempool) {
-        match store.read_receipts_for_tx_id(&tx_id)? {
-            Some(receipts) => {
-                if !receipts.is_empty() {
-                    committed.insert(tx_id);
+    macro_rules! push_family {
+        ($src:expr, $field:ident) => {
+            for entry in &$src {
+                let entry_bytes = escaped_share_entry_bytes(entry);
+                if current_count > 0
+                    && (current_count >= max_entries
+                        || current_bytes.saturating_add(entry_bytes) > max_body_bytes)
+                {
+                    chunks.push(std::mem::replace(
+                        &mut current,
+                        postfiat_types::MempoolState::empty(),
+                    ));
+                    current_count = 0;
+                    current_bytes = 256;
                 }
+                current.$field.push(entry.clone());
+                current_count = current_count.saturating_add(1);
+                current_bytes = current_bytes.saturating_add(entry_bytes);
             }
-            // Legacy JSON storage has no receipt index: one full read.
-            None => {
-                committed = store
-                    .read_receipts()?
-                    .into_iter()
-                    .map(|receipt| receipt.tx_id)
-                    .filter(|tx_id| !tx_id.is_empty())
-                    .collect();
-                break;
-            }
-        }
+        };
     }
-    if committed.is_empty() {
-        return Ok(0);
+
+    push_family!(mempool.pending, pending);
+    push_family!(mempool.pending_payment_v2, pending_payment_v2);
+    push_family!(
+        mempool.pending_asset_transactions,
+        pending_asset_transactions
+    );
+    push_family!(mempool.pending_atomic_swaps, pending_atomic_swaps);
+    push_family!(mempool.pending_fastlane_primary, pending_fastlane_primary);
+    push_family!(
+        mempool.pending_escrow_transactions,
+        pending_escrow_transactions
+    );
+    push_family!(mempool.pending_nft_transactions, pending_nft_transactions);
+    push_family!(
+        mempool.pending_offer_transactions,
+        pending_offer_transactions
+    );
+
+    if current_count > 0 {
+        chunks.push(current);
     }
-    store.retain_mempool_tx_ids(|tx_id| !committed.contains(tx_id))
+    chunks
 }
 
-/// Attempts and the pause between them when admission meets a committed
-/// entry it cannot prune yet: a validator can see a block's ledger before its
-/// receipts, and for that moment the entry looks stale but is not known final.
+fn chunk_mempool(mempool: &postfiat_types::MempoolState) -> Vec<postfiat_types::MempoolState> {
+    chunk_mempool_bounded(mempool, MAX_SHARE_ENTRIES_PER_MESSAGE, MAX_SHARE_BODY_BYTES)
+}
+
+/// Attempts and the pause between them when admission meets a committed or
+/// conflicting entry it needs to prune first: a validator can see a block's
+/// ledger before its receipts, or hold a conflicting transaction from another
+/// peer at the same sender sequence.
 const STALE_ADMISSION_ATTEMPTS: usize = 20;
 const STALE_ADMISSION_PAUSE_MS: u64 = 100;
 
-/// Runs `admit`; on a "stale pending" refusal prunes committed entries and
+/// Runs `admit`; on a "stale pending" refusal prunes unexecutable entries and
 /// tries again, for at most `STALE_ADMISSION_ATTEMPTS` attempts.
 fn admit_with_stale_retry(data_dir: &Path, admit: impl Fn() -> io::Result<()>) -> io::Result<()> {
     let mut attempt = 1;
@@ -613,7 +805,7 @@ fn admit_with_stale_retry(data_dir: &Path, admit: impl Fn() -> io::Result<()>) -
                     && attempt < STALE_ADMISSION_ATTEMPTS =>
             {
                 attempt += 1;
-                prune_committed_mempool_entries(data_dir)?;
+                postfiat_node::prune_unexecutable_mempool_entries(data_dir)?;
                 thread::sleep(Duration::from_millis(STALE_ADMISSION_PAUSE_MS));
             }
             other => return other,
@@ -653,7 +845,7 @@ fn admit_shared_entries(
     // peer's transaction on to every peer again.
     if let Some(inbox) = inbox.as_ref() {
         if let Ok(mut received) = inbox.received_tx_ids.lock() {
-            received.extend(mempool_tx_ids(entries));
+            received.extend_bounded(mempool_tx_ids(entries), MAX_RECEIVED_TX_IDS);
         }
     }
     let data = data_dir.to_path_buf();
@@ -706,8 +898,10 @@ fn admit_shared_entries(
         record(&entry.tx_id, result, ack);
     }
     for entry in &entries.pending_fastlane_primary {
-        let result =
-            admit_fastlane_primary_to_mempool(data_dir, entry.transaction.clone()).map(|_| ());
+        let transaction = entry.transaction.clone();
+        let result = admit_with_stale_retry(data_dir, || {
+            admit_fastlane_primary_to_mempool(data_dir, transaction.clone()).map(|_| ())
+        });
         record(&entry.tx_id, result, ack);
     }
     for entry in &entries.pending_escrow_transactions {
@@ -748,25 +942,52 @@ fn admit_shared_entries(
     }
 }
 
-/// Admits transactions peers shared, in the order they arrived, until `stop`.
+/// Pops one queued batch round-robin across peers, advancing `last_peer`.
+fn pop_shared_entry_round_robin(
+    queues: &mut BTreeMap<String, VecDeque<postfiat_types::MempoolState>>,
+    last_peer: &mut Option<String>,
+) -> Option<postfiat_types::MempoolState> {
+    let next_peer = match last_peer.as_deref() {
+        Some(prev) => queues
+            .range((Bound::Excluded(prev.to_string()), Bound::Unbounded))
+            .find_map(|(peer, queue)| (!queue.is_empty()).then(|| peer.clone()))
+            .or_else(|| {
+                queues
+                    .iter()
+                    .find_map(|(peer, queue)| (!queue.is_empty()).then(|| peer.clone()))
+            }),
+        None => queues
+            .iter()
+            .find_map(|(peer, queue)| (!queue.is_empty()).then(|| peer.clone())),
+    }?;
+    let entry = queues.get_mut(&next_peer)?.pop_front()?;
+    if queues.get(&next_peer).is_some_and(VecDeque::is_empty) {
+        queues.remove(&next_peer);
+    }
+    *last_peer = Some(next_peer);
+    Some(entry)
+}
+
+/// Admits transactions peers shared, round-robin across peers, until `stop`.
 fn run_shared_entry_admission(data_dir: &Path, inbox: &ValidatorLoopInbox, stop: &AtomicBool) {
+    let mut last_peer: Option<String> = None;
     loop {
         let next = {
-            let Ok(mut queue) = inbox.shared_entries.lock() else {
+            let Ok(mut queues) = inbox.shared_entries.lock() else {
                 return;
             };
             loop {
                 if stop.load(Ordering::Acquire) {
                     return;
                 }
-                if let Some(entries) = queue.pop_front() {
+                if let Some(entries) = pop_shared_entry_round_robin(&mut queues, &mut last_peer) {
                     break entries;
                 }
-                queue = match inbox
+                queues = match inbox
                     .shared_entries_ready
-                    .wait_timeout(queue, Duration::from_millis(200))
+                    .wait_timeout(queues, Duration::from_millis(200))
                 {
-                    Ok((queue, _)) => queue,
+                    Ok((queues, _)) => queues,
                     Err(_) => return,
                 };
             }
@@ -813,6 +1034,27 @@ fn readmit_batch(data_dir: &Path, batch_file: &Path) {
                 postfiat_execution::asset_transaction_tx_id(&transaction),
                 transaction,
             )
+        })
+        .collect();
+    entries.pending_atomic_swaps = batch
+        .atomic_swap_transactions
+        .into_iter()
+        .map(|transaction| {
+            postfiat_types::MempoolAtomicSwapEntry::new(
+                postfiat_execution::atomic_swap_transaction_tx_id(&transaction),
+                transaction,
+            )
+        })
+        .collect();
+    entries.pending_fastlane_primary = batch
+        .fastlane_primary_transactions
+        .into_iter()
+        .filter_map(|transaction| {
+            let tx_id = postfiat_crypto_provider::bytes_to_hex(&transaction.tx_id().ok()?.0);
+            Some(postfiat_types::MempoolFastLanePrimaryEntry::new(
+                tx_id,
+                transaction,
+            ))
         })
         .collect();
     entries.pending_escrow_transactions = batch
@@ -1050,11 +1292,13 @@ struct HeightContext {
     validator_ids: Vec<String>,
     quorum: usize,
     consensus_v2_active: bool,
+    heartbeat_active: bool,
 }
 
 struct LoopState {
     height: u64,
     view: u64,
+    consecutive_failures: u32,
     timeout_certificate: Option<(BlockTimeoutCertificateFile, PathBuf)>,
     view_entered: Instant,
     expected_since: Option<Instant>,
@@ -1078,6 +1322,8 @@ struct LoopRuntime<'a> {
     events: Arc<Mutex<Option<std::fs::File>>>,
     workers: PeerWorkers,
     inbox: Arc<ValidatorLoopInbox>,
+    heartbeat_height: Arc<AtomicU64>,
+    heartbeat_view: Arc<AtomicU64>,
     report: ValidatorLoopReport,
 }
 
@@ -1092,6 +1338,11 @@ impl LoopRuntime<'_> {
             self.config.max_view_timeout_ms,
             view,
         )
+    }
+
+    fn sync_heartbeat_position(&self, height: u64, view: u64) {
+        self.heartbeat_height.store(height, Ordering::Release);
+        self.heartbeat_view.store(view, Ordering::Release);
     }
 }
 
@@ -1108,11 +1359,89 @@ fn height_context(data_dir: &Path, height: u64) -> Result<HeightContext, String>
     let genesis = NodeStore::new(data_dir)
         .read_genesis()
         .map_err(|error| format!("validator loop genesis read failed: {error}"))?;
+    let consensus_v2_active = consensus_v2_active_at(&genesis, height);
+    let heartbeat_active = genesis
+        .heartbeat_block_activation_height
+        .is_some_and(|activation| height >= activation)
+        && consensus_v2_active;
     Ok(HeightContext {
         validator_ids: validators.validator_ids(),
         quorum: validators.quorum,
-        consensus_v2_active: consensus_v2_active_at(&genesis, height),
+        consensus_v2_active,
+        heartbeat_active,
     })
+}
+
+/// Removes timeout and round artifact directories older than the retention
+/// window so disk usage stays bounded across long chains.
+fn prune_old_loop_artifacts(loop_dir: &Path, current_height: u64) {
+    let keep_from = current_height.saturating_sub(VALIDATOR_LOOP_ARTIFACT_RETENTION_HEIGHTS);
+    if keep_from == 0 {
+        return;
+    }
+    if let Ok(entries) = std::fs::read_dir(loop_dir.join("timeouts")) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(height) = name
+                .to_str()
+                .and_then(|s| s.strip_prefix('h'))
+                .and_then(|s| s.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            if height < keep_from {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(loop_dir.join("rounds")) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(height) = name
+                .to_str()
+                .and_then(|s| s.split('-').next())
+                .and_then(|s| s.strip_prefix('h'))
+                .and_then(|s| s.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            if height < keep_from {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+}
+
+fn run_heartbeat_refresher(
+    data_dir: PathBuf,
+    node_id: String,
+    height: Arc<AtomicU64>,
+    view: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+) {
+    let pid = std::process::id();
+    let refresh = Duration::from_millis(HEARTBEAT_FILE_REFRESH_MS);
+    let step = Duration::from_millis(50);
+    let mut last_write = Instant::now()
+        .checked_sub(refresh)
+        .unwrap_or_else(Instant::now);
+    while !stop.load(Ordering::Acquire) {
+        if last_write.elapsed() >= refresh {
+            last_write = Instant::now();
+            write_heartbeat(
+                &data_dir,
+                &ValidatorLoopHeartbeat {
+                    schema: "postfiat-validator-loop-heartbeat-v1".to_string(),
+                    node_id: node_id.clone(),
+                    pid,
+                    unix_ms: unix_ms(),
+                    height: height.load(Ordering::Acquire),
+                    view: view.load(Ordering::Acquire),
+                },
+            );
+        }
+        thread::sleep(step);
+    }
 }
 
 /// Runs until `shutdown` is set. Returns what it did.
@@ -1138,13 +1467,39 @@ pub(crate) fn run_validator_loop(
     let events = Arc::new(Mutex::new(events_file));
     let peers =
         active_transport_targets(&config.data_dir, &topology, &local_status, "validator loop")?;
-    let inbox = register_inbox(&config.data_dir)?;
+    let inbox = register_inbox(
+        &config.data_dir,
+        config.heartbeat_interval_ms,
+        local_status.block_height,
+    )?;
     let admission_stop = Arc::new(AtomicBool::new(false));
     let admission = {
         let inbox = Arc::clone(&inbox);
         let stop = Arc::clone(&admission_stop);
         let data_dir = config.data_dir.clone();
         thread::spawn(move || run_shared_entry_admission(&data_dir, &inbox, &stop))
+    };
+    let heartbeat_height = Arc::new(AtomicU64::new(local_status.block_height.saturating_add(1)));
+    let heartbeat_view = Arc::new(AtomicU64::new(0));
+    write_heartbeat(
+        &config.data_dir,
+        &ValidatorLoopHeartbeat {
+            schema: "postfiat-validator-loop-heartbeat-v1".to_string(),
+            node_id: local_status.node_id.clone(),
+            pid: std::process::id(),
+            unix_ms: unix_ms(),
+            height: heartbeat_height.load(Ordering::Acquire),
+            view: 0,
+        },
+    );
+    let heartbeat_stop = Arc::new(AtomicBool::new(false));
+    let heartbeat_refresher = {
+        let data_dir = config.data_dir.clone();
+        let node_id = local_status.node_id.clone();
+        let height = Arc::clone(&heartbeat_height);
+        let view = Arc::clone(&heartbeat_view);
+        let stop = Arc::clone(&heartbeat_stop);
+        thread::spawn(move || run_heartbeat_refresher(data_dir, node_id, height, view, stop))
     };
     let workers = PeerWorkers::start(
         &config.data_dir,
@@ -1161,6 +1516,8 @@ pub(crate) fn run_validator_loop(
         events,
         workers,
         inbox,
+        heartbeat_height,
+        heartbeat_view,
         report: ValidatorLoopReport {
             node_id: local_status.node_id.clone(),
             ..ValidatorLoopReport::default()
@@ -1174,12 +1531,14 @@ pub(crate) fn run_validator_loop(
             "view_timeout_ms": config.view_timeout_ms,
             "max_view_timeout_ms": config.max_view_timeout_ms,
             "max_block_transactions": config.max_block_transactions,
+            "max_block_bytes": config.max_block_bytes,
         }),
     );
     let now = Instant::now();
     let mut state = LoopState {
         height: 0,
         view: 0,
+        consecutive_failures: 0,
         timeout_certificate: None,
         view_entered: now,
         expected_since: None,
@@ -1193,31 +1552,17 @@ pub(crate) fn run_validator_loop(
         shared_tx_ids: BTreeSet::new(),
         context: None,
     };
-    let mut last_heartbeat_write = now
-        .checked_sub(Duration::from_millis(HEARTBEAT_FILE_REFRESH_MS))
-        .unwrap_or(now);
     let poll = Duration::from_millis(config.poll_ms);
     let mut result = Ok(());
     while !shutdown.load(Ordering::Acquire) {
         if let Err(error) = loop_tick(&mut runtime, &mut state) {
             runtime.event("tick_error", serde_json::json!({ "error": error }));
         }
-        if last_heartbeat_write.elapsed() >= Duration::from_millis(HEARTBEAT_FILE_REFRESH_MS) {
-            last_heartbeat_write = Instant::now();
-            write_heartbeat(
-                &config.data_dir,
-                &ValidatorLoopHeartbeat {
-                    schema: "postfiat-validator-loop-heartbeat-v1".to_string(),
-                    node_id: runtime.node_id.clone(),
-                    pid: std::process::id(),
-                    unix_ms: unix_ms(),
-                    height: state.height,
-                    view: state.view,
-                },
-            );
-        }
+        runtime.sync_heartbeat_position(state.height, state.view);
         thread::sleep(poll);
     }
+    heartbeat_stop.store(true, Ordering::Release);
+    let _ = heartbeat_refresher.join();
     clear_heartbeat(&config.data_dir);
     unregister_inbox(&config.data_dir);
     admission_stop.store(true, Ordering::Release);
@@ -1249,12 +1594,15 @@ fn enter_height(
     let previous = state.height;
     state.height = height;
     state.view = 0;
+    state.consecutive_failures = 0;
     state.timeout_certificate = None;
     state.view_entered = Instant::now();
     state.expected_since = None;
     if previous != 0 {
         state.last_block_at = Instant::now();
     }
+    runtime.sync_heartbeat_position(height, 0);
+    note_tip_height_observed(&runtime.config.data_dir, height.saturating_sub(1));
     state.proposed.retain(|(h, _)| *h >= height);
     state.timeout_sent_at.retain(|(h, _), _| *h >= height);
     state.leader_reshared.retain(|(h, _)| *h >= height);
@@ -1262,11 +1610,12 @@ fn enter_height(
     state.verified_votes.retain(|(h, _), _| *h >= height);
     state.failed_aggregations.retain(|(h, _, _)| *h >= height);
     state.context = Some(height_context(&runtime.config.data_dir, height)?);
-    let pruned = prune_committed_mempool_entries(&runtime.config.data_dir)
+    prune_old_loop_artifacts(&runtime.loop_dir, height);
+    let pruned = postfiat_node::prune_unexecutable_mempool_entries(&runtime.config.data_dir)
         .map_err(|error| format!("validator loop mempool prune failed: {error}"))?;
     runtime.event(
         "height",
-        serde_json::json!({ "height": height, "pruned_committed_entries": pruned }),
+        serde_json::json!({ "height": height, "pruned_unexecutable_entries": pruned }),
     );
     Ok(())
 }
@@ -1286,7 +1635,7 @@ fn loop_tick(runtime: &mut LoopRuntime<'_>, state: &mut LoopState) -> Result<(),
         .inbox
         .received_tx_ids
         .lock()
-        .map(|mut received| std::mem::take(&mut *received))
+        .map(|mut received| received.take_all())
         .unwrap_or_default();
     state.shared_tx_ids.extend(received);
     let fresh = filter_mempool(&mempool, |tx_id| !state.shared_tx_ids.contains(tx_id));
@@ -1310,9 +1659,15 @@ fn loop_tick(runtime: &mut LoopRuntime<'_>, state: &mut LoopState) -> Result<(),
         .as_ref()
         .ok_or_else(|| "validator loop height context missing".to_string())?;
     let pending = !mempool.is_empty();
-    let heartbeat_due = state.last_block_at.elapsed()
-        >= Duration::from_millis(runtime.config.heartbeat_interval_ms);
-    let block_expected = state.view > 0 || pending || heartbeat_due;
+    let heartbeat_due = context.heartbeat_active
+        && state.last_block_at.elapsed()
+            >= Duration::from_millis(runtime.config.heartbeat_interval_ms);
+    let has_required_reproposal = state
+        .timeout_certificate
+        .as_ref()
+        .and_then(|(certificate, _)| certificate.consensus_v2_certificate.as_ref())
+        .is_some_and(|tc| tc.high_qc.is_some());
+    let block_expected = has_required_reproposal || pending || heartbeat_due;
     if !block_expected {
         state.expected_since = None;
         return Ok(());
@@ -1390,35 +1745,79 @@ fn prepared_in_round(data_dir: &Path, (height, view): (u64, u64)) -> bool {
         .is_some_and(|prepared| prepared.height == height && prepared.view == view)
 }
 
+fn drain_peer_queues<T>(queues: &mut BTreeMap<String, VecDeque<T>>) -> Vec<T> {
+    let mut drained = Vec::new();
+    let mut had_any = true;
+    while had_any {
+        had_any = false;
+        for queue in queues.values_mut() {
+            if let Some(item) = queue.pop_front() {
+                drained.push(item);
+                had_any = true;
+            }
+        }
+    }
+    queues.clear();
+    drained
+}
+
+/// Inserts a verified timeout vote into `verified_votes`, respecting the view
+/// lookahead cap and evicting the farthest-future held view when a nearer view
+/// arrives at capacity.
+fn insert_verified_timeout_vote_bounded(
+    verified_votes: &mut BTreeMap<(u64, u64), BTreeMap<String, BlockTimeoutVoteFile>>,
+    vote: BlockTimeoutVoteFile,
+) -> bool {
+    let key = (vote.block_height, vote.view);
+    if !verified_votes.contains_key(&key) && verified_votes.len() >= MAX_TIMEOUT_VIEWS_HELD {
+        let Some(highest_key) = verified_votes.keys().next_back().copied() else {
+            return false;
+        };
+        if key >= highest_key {
+            return false;
+        }
+        verified_votes.remove(&highest_key);
+    }
+    verified_votes
+        .entry(key)
+        .or_default()
+        .insert(vote.vote.validator.clone(), vote);
+    true
+}
+
 fn absorb_inbox(runtime: &mut LoopRuntime<'_>, state: &mut LoopState) -> Result<(), String> {
     let certificates = runtime
         .inbox
         .certificates
         .lock()
-        .map(|mut held| std::mem::take(&mut *held))
+        .map(|mut held| drain_peer_queues(&mut held))
         .unwrap_or_default();
     for certificate in certificates {
         if certificate.block_height != state.height || certificate.view < state.view {
             continue;
         }
-        let dir = runtime
-            .loop_dir
-            .join("timeouts")
-            .join(format!("h{}", certificate.block_height))
-            .join(format!("v{}", certificate.view));
-        std::fs::create_dir_all(&dir)
-            .map_err(|error| format!("validator loop timeout directory failed: {error}"))?;
-        let path = dir.join("received-certificate.json");
-        let json = serde_json::to_vec_pretty(&certificate)
-            .map_err(|error| format!("validator loop certificate serialization failed: {error}"))?;
-        std::fs::write(&path, json)
-            .map_err(|error| format!("validator loop certificate write failed: {error}"))?;
-        match verify_block_timeout_certificate_file(BlockTimeoutCertificateVerifyOptions {
-            data_dir: runtime.config.data_dir.clone(),
-            verify_block_log: false,
-            certificate_file: path.clone(),
-        }) {
-            Ok(verified) => adopt_certificate(runtime, state, verified, path, "received"),
+        // Verify in memory before touching disk so an unverified certificate
+        // never creates directories or files.
+        match postfiat_node::verify_block_timeout_certificate(
+            &runtime.config.data_dir,
+            &certificate,
+        ) {
+            Ok(()) => {
+                let dir = runtime
+                    .loop_dir
+                    .join("timeouts")
+                    .join(format!("h{}", certificate.block_height))
+                    .join(format!("v{}", certificate.view));
+                std::fs::create_dir_all(&dir)
+                    .map_err(|error| format!("validator loop timeout directory failed: {error}"))?;
+                let path = dir.join("received-certificate.json");
+                let json = serde_json::to_vec_pretty(&certificate).map_err(|error| {
+                    format!("validator loop certificate serialization failed: {error}")
+                })?;
+                std::fs::write(&path, json)
+                    .map_err(|error| format!("validator loop certificate write failed: {error}"))?;
+                adopt_certificate(runtime, state, certificate, path, "received");
+            }
             Err(error) => runtime.event(
                 "certificate_refused",
                 serde_json::json!({
@@ -1433,10 +1832,13 @@ fn absorb_inbox(runtime: &mut LoopRuntime<'_>, state: &mut LoopState) -> Result<
         .inbox
         .timeout_votes
         .lock()
-        .map(|mut held| std::mem::take(&mut *held))
+        .map(|mut held| drain_peer_queues(&mut held))
         .unwrap_or_default();
     for vote in votes {
-        if vote.block_height != state.height || vote.view < state.view {
+        if vote.block_height != state.height
+            || vote.view < state.view
+            || vote.view > state.view.saturating_add(MAX_TIMEOUT_VIEW_LOOKAHEAD)
+        {
             continue;
         }
         let key = (vote.block_height, vote.view);
@@ -1449,16 +1851,18 @@ fn absorb_inbox(runtime: &mut LoopRuntime<'_>, state: &mut LoopState) -> Result<
         }
         if state.verified_votes.len() >= MAX_TIMEOUT_VIEWS_HELD
             && !state.verified_votes.contains_key(&key)
+            && state
+                .verified_votes
+                .keys()
+                .next_back()
+                .copied()
+                .is_none_or(|highest| key >= highest)
         {
             continue;
         }
         match postfiat_node::verify_block_timeout_vote_file(&runtime.config.data_dir, &vote) {
             Ok(()) => {
-                state
-                    .verified_votes
-                    .entry(key)
-                    .or_default()
-                    .insert(vote.vote.validator.clone(), vote);
+                insert_verified_timeout_vote_bounded(&mut state.verified_votes, vote);
             }
             Err(error) => runtime.event(
                 "timeout_vote_refused",
@@ -1599,6 +2003,7 @@ fn adopt_certificate(
             certificate: Some(certificate.clone()),
         });
     state.view = next_view;
+    runtime.sync_heartbeat_position(state.height, next_view);
     state.timeout_certificate = Some((certificate, path));
     state.view_entered = Instant::now();
     state.expected_since = Some(state.view_entered);
@@ -1806,11 +2211,20 @@ fn propose(
             }
         }
     } else {
-        match create_mempool_batch(MempoolBatchOptions {
-            data_dir: runtime.config.data_dir.clone(),
-            batch_file: batch_file.clone(),
-            max_transactions: runtime.config.max_block_transactions,
-        }) {
+        let (effective_max_transactions, effective_max_bytes) = effective_batch_limits(
+            runtime.config.max_block_transactions,
+            runtime.config.max_block_bytes,
+            view,
+            state.consecutive_failures,
+        );
+        match postfiat_node::create_mempool_batch_with_max_bytes(
+            MempoolBatchOptions {
+                data_dir: runtime.config.data_dir.clone(),
+                batch_file: batch_file.clone(),
+                max_transactions: effective_max_transactions,
+            },
+            Some(effective_max_bytes),
+        ) {
             Ok(batch) => (
                 "transparent".to_string(),
                 Some(batch.transaction_count()),
@@ -1818,7 +2232,7 @@ fn propose(
                 false,
             ),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                if !(heartbeat_due || view > 0) {
+                if !heartbeat_due {
                     // Everything pending was already final or invalid.
                     return Ok(false);
                 }
@@ -1840,6 +2254,12 @@ fn propose(
             }
         }
     };
+    let (scaled_round_timeout_ms, scaled_vote_phase_deadline_ms) = scaled_round_deadlines_ms(
+        runtime.config.round_timeout_ms,
+        PEER_VOTE_PHASE_DEADLINE_MS,
+        runtime.config.max_view_timeout_ms,
+        view,
+    );
     let started = Instant::now();
     let result = transport_peer_certified_batch_round(TransportPeerCertifiedBatchRoundOptions {
         data_dir: runtime.config.data_dir.clone(),
@@ -1859,17 +2279,21 @@ fn propose(
             .timeout_certificate
             .as_ref()
             .map(|(_, path)| path.clone()),
-        timeout_ms: runtime.config.round_timeout_ms,
+        timeout_ms: scaled_round_timeout_ms,
         send_retries: runtime.config.send_retries,
         retry_backoff_ms: runtime.config.retry_backoff_ms,
-        vote_phase_deadline_ms: PEER_VOTE_PHASE_DEADLINE_MS,
+        vote_phase_deadline_ms: scaled_vote_phase_deadline_ms,
         local_apply_before_certified_send: true,
         defer_certified_sends: true,
         commit_processed_dir: None,
         required_parent: None,
     });
     let round_ms = started.elapsed().as_millis() as u64;
-    let finalized = read_tip_height(&runtime.config.data_dir)? >= height;
+    let tip_after = read_tip_height(&runtime.config.data_dir)?;
+    let finalized = tip_after >= height;
+    if finalized {
+        note_tip_height_observed(&runtime.config.data_dir, tip_after);
+    }
     let timings = result.as_ref().ok().map(|report| {
         serde_json::json!({
             "outbox_resume_ms": report.timings.outbox_resume_ms,
@@ -1883,6 +2307,7 @@ fn propose(
     });
     match result {
         Ok(_) if finalized => {
+            state.consecutive_failures = 0;
             runtime.report.blocks_proposed += 1;
             if transaction_count == Some(0) {
                 runtime.report.heartbeat_blocks_proposed += 1;
@@ -1900,6 +2325,7 @@ fn propose(
             );
         }
         other => {
+            state.consecutive_failures = state.consecutive_failures.saturating_add(1);
             runtime.report.proposals_failed += 1;
             let error = match other {
                 Ok(_) => "round returned without finalising the block locally".to_string(),
@@ -2033,6 +2459,65 @@ fn parse_loop_submit(request: &RpcRequest) -> Option<Result<LoopSubmit, (String,
                     }),
                 })
             }
+            "mempool_submit_signed_atomic_swap_transaction_finality" => {
+                let json = param(request, "signed_atomic_swap_transaction_json")?.to_string();
+                let signed: postfiat_types::SignedAtomicSwapTransaction = parsed(&json)?;
+                Ok(LoopSubmit {
+                    tx_id: postfiat_execution::atomic_swap_transaction_tx_id(&signed),
+                    schema: "postfiat-rpc-mempool-submit-signed-atomic-swap-finality-v1",
+                    event: "mempool_submit_signed_atomic_swap_transaction_finality",
+                    admit: Box::new(move |data_dir| {
+                        postfiat_node::submit_signed_atomic_swap_transaction_json_to_mempool(
+                            postfiat_node::SignedAtomicSwapTransactionJsonSubmitOptions {
+                                data_dir: data_dir.to_path_buf(),
+                                signed_atomic_swap_transaction_json: json.clone(),
+                            },
+                        )
+                        .map(|_| ())
+                    }),
+                })
+            }
+            "mempool_submit_fastlane_primary_finality" => {
+                let json = param(request, "fastlane_primary_json")?.to_string();
+                let signed: postfiat_types::FastLanePrimaryTransactionV1 = parsed(&json)?;
+                let tx_id = postfiat_crypto_provider::bytes_to_hex(
+                    &signed
+                        .tx_id()
+                        .map_err(|error| {
+                            (
+                                "rpc_protocol_error".to_string(),
+                                format!("FastLane primary tx id failed: {error:?}"),
+                            )
+                        })?
+                        .0,
+                );
+                Ok(LoopSubmit {
+                    tx_id,
+                    schema: "postfiat-rpc-mempool-submit-fastlane-primary-finality-v1",
+                    event: "mempool_submit_fastlane_primary_finality",
+                    admit: Box::new(move |data_dir| {
+                        admit_fastlane_primary_to_mempool(data_dir, signed.clone()).map(|_| ())
+                    }),
+                })
+            }
+            "mempool_submit_signed_offer_transaction_finality" => {
+                let json = param(request, "signed_offer_transaction_json")?.to_string();
+                let signed: postfiat_types::SignedOfferTransaction = parsed(&json)?;
+                Ok(LoopSubmit {
+                    tx_id: postfiat_execution::offer_transaction_tx_id(&signed),
+                    schema: "postfiat-rpc-mempool-submit-signed-offer-transaction-finality-v1",
+                    event: "mempool_submit_signed_offer_transaction_finality",
+                    admit: Box::new(move |data_dir| {
+                        postfiat_node::submit_signed_offer_transaction_json_to_mempool(
+                            postfiat_node::SignedOfferTransactionJsonSubmitOptions {
+                                data_dir: data_dir.to_path_buf(),
+                                signed_offer_transaction_json: json.clone(),
+                            },
+                        )
+                        .map(|_| ())
+                    }),
+                })
+            }
             _ => Err((String::new(), String::new())),
         }
     };
@@ -2040,6 +2525,24 @@ fn parse_loop_submit(request: &RpcRequest) -> Option<Result<LoopSubmit, (String,
         Err((code, _)) if code.is_empty() => None,
         other => Some(other),
     }
+}
+
+fn request_carries_proxy_round_skip_params(request: &RpcRequest) -> bool {
+    let Some(params) = request.params.as_object() else {
+        return false;
+    };
+    if params
+        .keys()
+        .any(|key| key.starts_with("proxy_timeout_votes_"))
+    {
+        return true;
+    }
+    if let Some(view) = params.get("view") {
+        if view.as_u64() != Some(0) {
+            return true;
+        }
+    }
+    false
 }
 
 fn confirmed_finality(data_dir: &Path, tx_id: &str) -> Option<TxFinalityReport> {
@@ -2052,10 +2555,11 @@ fn confirmed_finality(data_dir: &Path, tx_id: &str) -> Option<TxFinalityReport> 
     .filter(|finality| finality.confirmed)
 }
 
-/// When a validator loop runs on this node, a finality submit admits the
-/// transaction (the loop shares it and a proposer includes it) and waits
-/// until it is final here. Returns `None` to keep the existing path: no loop
-/// is running, or the method is not one the loop answers.
+/// When a validator loop runs on this node, mempool-backed transparent
+/// finality submits admit the transaction and wait for the loop, while proxy
+/// round-skipping parameters and non-loop finality RPCs are refused with
+/// `rpc_validator_loop_active`. Returns `None` only when no loop is running,
+/// or when the method is a plain non-finality mempool admission.
 pub(crate) fn rpc_submit_via_validator_loop(
     request: &RpcRequest,
     context: &RpcServeConnectionContext,
@@ -2063,10 +2567,42 @@ pub(crate) fn rpc_submit_via_validator_loop(
     if !validator_loop_is_live(&context.data_dir) {
         return None;
     }
-    let submit = match parse_loop_submit(request)? {
-        Ok(submit) => submit,
-        Err((code, message)) => {
+    if !is_mempool_submit_signed_transfer_finality_method(&request.method) {
+        return None;
+    }
+    if request.method == RPC_FINALITY_TIMEOUT_VOTE_METHOD
+        || request.method == "shield_batch_finality"
+    {
+        return Some(rpc_serve_error_response(
+            &request.id,
+            "rpc_validator_loop_active",
+            &format!(
+                "method `{}` is disabled while the validator block loop is active",
+                request.method
+            ),
+        ));
+    }
+    if request_carries_proxy_round_skip_params(request) {
+        return Some(rpc_serve_error_response(
+            &request.id,
+            "rpc_validator_loop_active",
+            "proxy timeout votes and nonzero view parameters are disabled while the validator block loop is active",
+        ));
+    }
+    let submit = match parse_loop_submit(request) {
+        Some(Ok(submit)) => submit,
+        Some(Err((code, message))) => {
             return Some(rpc_serve_error_response(&request.id, &code, &message))
+        }
+        None => {
+            return Some(rpc_serve_error_response(
+                &request.id,
+                "rpc_validator_loop_active",
+                &format!(
+                    "finality method `{}` cannot bypass the active validator block loop",
+                    request.method
+                ),
+            ));
         }
     };
     let total_start = Instant::now();
@@ -2083,7 +2619,7 @@ pub(crate) fn rpc_submit_via_validator_loop(
                         "mempool mutation lock poisoned".to_string(),
                     )
                 })?;
-                let _ = prune_committed_mempool_entries(&context.data_dir);
+                let _ = postfiat_node::prune_unexecutable_mempool_entries(&context.data_dir);
                 admit_with_stale_retry(&context.data_dir, || (submit.admit)(&context.data_dir))
             };
             mempool_submit_ms = monotonic_elapsed_ms(admit_start);
@@ -2233,6 +2769,8 @@ pub(crate) fn run_transport_validator_node_cli(flags: &[String]) -> Result<(), S
             "--max-block-transactions",
             postfiat_mempool_dag::MAX_BATCH_TRANSACTIONS as u64,
         )? as usize,
+        max_block_bytes: parse_u64_flag(flags, "--max-block-bytes", DEFAULT_MAX_BLOCK_BYTES as u64)?
+            as usize,
         round_timeout_ms: parse_u64_flag(
             flags,
             "--round-timeout-ms",
@@ -2243,10 +2781,14 @@ pub(crate) fn run_transport_validator_node_cli(flags: &[String]) -> Result<(), S
         quorum_early_full_propagation: !flag_present(flags, "--no-quorum-early-full-propagation"),
     };
     config.validate()?;
+    let guards = transport_runtime::prepare_transport_validator_serve_process(
+        &data_dir,
+        signer_socket.as_deref(),
+    )?;
     let shutdown = transport_runtime::transport_validator_shutdown_flag();
     let loop_handle = thread::spawn(move || run_validator_loop(config, shutdown));
     let serve_result = loop {
-        let result = transport_validator_serve(
+        let result = transport_runtime::transport_validator_serve_inner(
             data_dir.clone(),
             topology_file.clone(),
             key_file.clone(),
@@ -2256,7 +2798,11 @@ pub(crate) fn run_transport_validator_node_cli(flags: &[String]) -> Result<(), S
             timeout_ms,
             event_log.clone(),
             require_signed_proposal,
-            signer_socket.clone(),
+            None,
+            true,
+            #[cfg(test)]
+            None,
+            shutdown,
         );
         if result.is_err() || shutdown.load(Ordering::Acquire) {
             break result.map(|_| ());
@@ -2266,6 +2812,7 @@ pub(crate) fn run_transport_validator_node_cli(flags: &[String]) -> Result<(), S
     let loop_report = loop_handle
         .join()
         .map_err(|_| "validator loop thread panicked".to_string())?;
+    drop(guards);
     serve_result?;
     let report = loop_report?;
     let json = serde_json::to_string_pretty(&report)

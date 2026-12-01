@@ -575,11 +575,11 @@ impl NodeStore {
         self.write_mempool_unlocked(mempool)
     }
 
-    fn write_mempool_unlocked(&self, mempool: &MempoolState) -> io::Result<()> {
+    pub fn write_mempool_unlocked(&self, mempool: &MempoolState) -> io::Result<()> {
         self.write_json(self.data_dir.join(MEMPOOL_FILE), mempool)
     }
 
-    fn lock_mempool_mutation(&self) -> io::Result<StorageMutationLock> {
+    pub fn lock_mempool_mutation(&self) -> io::Result<StorageMutationLock> {
         self.ensure_writable()?;
         acquire_mutation_lock(&self.data_dir, MEMPOOL_MUTATION_LOCK_FILE)
     }

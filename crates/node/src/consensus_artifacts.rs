@@ -220,11 +220,78 @@ pub(super) fn tx_finality_proof_id(
     receipt_index: u64,
     block: &BlockRecord,
 ) -> io::Result<String> {
+    let g_hash = genesis_hash(genesis);
+    tx_finality_proof_id_for_domain(
+        genesis.chain_id.as_str(),
+        g_hash.as_str(),
+        genesis.protocol_version,
+        receipt,
+        receipt_index,
+        block,
+    )
+}
+
+/// Computes the finality proof identifier for one receipt in `block`.
+/// For consensus-v2 blocks, hashes only round-invariant block fields so two
+/// nodes holding the same block committed in different views produce the same
+/// `proof_id`. Pre-v2 blocks keep their original encoding.
+pub fn tx_finality_proof_id_for_domain(
+    chain_id: &str,
+    genesis_hash_hex: &str,
+    protocol_version: u32,
+    receipt: &Receipt,
+    receipt_index: u64,
+    block: &BlockRecord,
+) -> io::Result<String> {
+    if block.header.consensus_v2_commit.is_some() {
+        #[derive(Serialize)]
+        struct ConsensusV2TxFinalityProofPayload<'a> {
+            chain_id: &'a str,
+            genesis_hash: &'a str,
+            protocol_version: u32,
+            receipt: &'a Receipt,
+            receipt_index: u64,
+            height: u64,
+            parent_hash: &'a str,
+            batch_kind: &'a str,
+            batch_id: &'a str,
+            state_root: &'a str,
+            bridge_exit_root: Option<&'a str>,
+            pftl_uniswap_receipt_root: Option<&'a str>,
+            external_lane_export_root: Option<&'a str>,
+            receipt_count: u64,
+            block_hash: &'a str,
+            receipt_ids: &'a [String],
+            fastpay_pre_state_effects: &'a [postfiat_types::FastPayVersionFenceV1],
+        }
+        let header = &block.header;
+        let payload = ConsensusV2TxFinalityProofPayload {
+            chain_id,
+            genesis_hash: genesis_hash_hex,
+            protocol_version,
+            receipt,
+            receipt_index,
+            height: header.height,
+            parent_hash: header.parent_hash.as_str(),
+            batch_kind: header.batch_kind.as_str(),
+            batch_id: header.batch_id.as_str(),
+            state_root: header.state_root.as_str(),
+            bridge_exit_root: header.bridge_exit_root.as_deref(),
+            pftl_uniswap_receipt_root: header.pftl_uniswap_receipt_root.as_deref(),
+            external_lane_export_root: header.external_lane_export_root.as_deref(),
+            receipt_count: header.receipt_count,
+            block_hash: header.block_hash.as_str(),
+            receipt_ids: &block.receipt_ids,
+            fastpay_pre_state_effects: &block.fastpay_pre_state_effects,
+        };
+        let encoded = serde_json::to_vec(&payload).map_err(invalid_data)?;
+        return Ok(hash_hex("postfiat.tx_finality.v3", &encoded));
+    }
     if block.fastpay_pre_state_effects.is_empty() {
         let encoded = serde_json::to_vec(&(
-            genesis.chain_id.as_str(),
-            genesis_hash(genesis),
-            genesis.protocol_version,
+            chain_id,
+            genesis_hash_hex,
+            protocol_version,
             receipt,
             receipt_index,
             &block.header,
@@ -234,9 +301,9 @@ pub(super) fn tx_finality_proof_id(
         return Ok(hash_hex("postfiat.tx_finality.v1", &encoded));
     }
     let encoded = serde_json::to_vec(&(
-        genesis.chain_id.as_str(),
-        genesis_hash(genesis),
-        genesis.protocol_version,
+        chain_id,
+        genesis_hash_hex,
+        protocol_version,
         receipt,
         receipt_index,
         &block.header,

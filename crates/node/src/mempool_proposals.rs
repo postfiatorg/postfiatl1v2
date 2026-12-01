@@ -2696,7 +2696,171 @@ fn offer_transaction_amount(transaction: &SignedOfferTransaction) -> u64 {
     }
 }
 
+/// Serialized size of `value` when embedded as an escaped JSON string inside a
+/// transport envelope.
+fn escaped_json_entry_bytes<T: serde::Serialize>(value: &T) -> io::Result<usize> {
+    let raw = serde_json::to_string(value).map_err(invalid_data)?;
+    serde_json::to_string(&raw)
+        .map(|escaped| escaped.len().saturating_add(2))
+        .map_err(invalid_data)
+}
+
+/// Drops pending mempool entries that cannot execute on top of the current
+/// ledger (committed, stale-sequence, or conflicting entries) while keeping
+/// subsequent valid entries in canonical order. Runs under the mempool
+/// mutation lock so concurrent admissions are never lost.
+pub fn prune_unexecutable_mempool_entries(data_dir: &Path) -> io::Result<usize> {
+    let store = NodeStore::new(data_dir);
+    let _lock = store.lock_mempool_mutation()?;
+    let mut mempool = store.read_mempool()?;
+    if mempool.is_empty() {
+        return Ok(0);
+    }
+    let genesis = store.read_genesis()?;
+    let mut dry_run_ledger = admission_base_ledger(&store)?;
+    let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
+    let asset_execution_compatibility = asset_execution_compatibility_from_store(&store)?;
+    let orchard_balances = pending_asset_orchard_balances(&store, &mempool)?;
+    let before = mempool.len();
+
+    let mut kept_pending = Vec::with_capacity(mempool.pending.len());
+    for entry in std::mem::take(&mut mempool.pending) {
+        let receipt = execute_transfer_with_compatibility(
+            &genesis,
+            &mut dry_run_ledger,
+            &entry.transfer,
+            block_height,
+            asset_execution_compatibility,
+        );
+        if receipt.accepted {
+            kept_pending.push(entry);
+        }
+    }
+    mempool.pending = kept_pending;
+
+    let mut kept_payment_v2 = Vec::with_capacity(mempool.pending_payment_v2.len());
+    for entry in std::mem::take(&mut mempool.pending_payment_v2) {
+        let receipt = execute_payment_v2_with_compatibility(
+            &genesis,
+            &mut dry_run_ledger,
+            &entry.payment,
+            block_height,
+            asset_execution_compatibility,
+        );
+        if receipt.accepted {
+            kept_payment_v2.push(entry);
+        }
+    }
+    mempool.pending_payment_v2 = kept_payment_v2;
+
+    let mut kept_asset = Vec::with_capacity(mempool.pending_asset_transactions.len());
+    for entry in std::mem::take(&mut mempool.pending_asset_transactions) {
+        let receipt = execute_asset_transaction_with_compatibility_and_orchard(
+            &genesis,
+            &mut dry_run_ledger,
+            &entry.transaction,
+            block_height,
+            asset_execution_compatibility,
+            &orchard_balances,
+        );
+        if receipt.accepted {
+            kept_asset.push(entry);
+        }
+    }
+    mempool.pending_asset_transactions = kept_asset;
+
+    if asset_execution_compatibility.atomic_swap_active(block_height) {
+        let mut kept_atomic = Vec::with_capacity(mempool.pending_atomic_swaps.len());
+        for entry in std::mem::take(&mut mempool.pending_atomic_swaps) {
+            let receipt = execute_atomic_swap_transaction_with_compatibility(
+                &genesis,
+                &mut dry_run_ledger,
+                &entry.transaction,
+                block_height,
+                asset_execution_compatibility,
+            );
+            if receipt.accepted {
+                kept_atomic.push(entry);
+            }
+        }
+        mempool.pending_atomic_swaps = kept_atomic;
+    }
+
+    let mut kept_fastlane = Vec::with_capacity(mempool.pending_fastlane_primary.len());
+    for entry in std::mem::take(&mut mempool.pending_fastlane_primary) {
+        let receipt = execute_fastlane_primary_for_chain_with_compatibility(
+            &genesis,
+            &mut dry_run_ledger,
+            &entry.transaction,
+            block_height,
+            asset_execution_compatibility,
+        );
+        if receipt.accepted {
+            kept_fastlane.push(entry);
+        }
+    }
+    mempool.pending_fastlane_primary = kept_fastlane;
+
+    let mut kept_escrow = Vec::with_capacity(mempool.pending_escrow_transactions.len());
+    for entry in std::mem::take(&mut mempool.pending_escrow_transactions) {
+        let receipt = execute_escrow_transaction_with_compatibility(
+            &genesis,
+            &mut dry_run_ledger,
+            &entry.transaction,
+            block_height,
+            asset_execution_compatibility,
+        );
+        if receipt.accepted {
+            kept_escrow.push(entry);
+        }
+    }
+    mempool.pending_escrow_transactions = kept_escrow;
+
+    let mut kept_nft = Vec::with_capacity(mempool.pending_nft_transactions.len());
+    for entry in std::mem::take(&mut mempool.pending_nft_transactions) {
+        let receipt = execute_nft_transaction_with_compatibility(
+            &genesis,
+            &mut dry_run_ledger,
+            &entry.transaction,
+            block_height,
+            asset_execution_compatibility,
+        );
+        if receipt.accepted {
+            kept_nft.push(entry);
+        }
+    }
+    mempool.pending_nft_transactions = kept_nft;
+
+    let mut kept_offer = Vec::with_capacity(mempool.pending_offer_transactions.len());
+    for entry in std::mem::take(&mut mempool.pending_offer_transactions) {
+        let receipt = execute_offer_transaction_with_compatibility(
+            &genesis,
+            &mut dry_run_ledger,
+            &entry.transaction,
+            block_height,
+            asset_execution_compatibility,
+        );
+        if receipt.accepted {
+            kept_offer.push(entry);
+        }
+    }
+    mempool.pending_offer_transactions = kept_offer;
+
+    let removed = before.saturating_sub(mempool.len());
+    if removed > 0 {
+        store.write_mempool_unlocked(&mempool)?;
+    }
+    Ok(removed)
+}
+
 pub fn create_mempool_batch(options: MempoolBatchOptions) -> io::Result<TransactionBatch> {
+    create_mempool_batch_with_max_bytes(options, None)
+}
+
+pub fn create_mempool_batch_with_max_bytes(
+    options: MempoolBatchOptions,
+    max_batch_bytes: Option<usize>,
+) -> io::Result<TransactionBatch> {
     if options.max_transactions == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -2710,6 +2874,12 @@ pub fn create_mempool_batch(options: MempoolBatchOptions) -> io::Result<Transact
                 "--max-transactions must not exceed {}",
                 MAX_BATCH_TRANSACTIONS
             ),
+        ));
+    }
+    if max_batch_bytes == Some(0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--max-block-bytes must be greater than zero",
         ));
     }
 
@@ -2744,9 +2914,26 @@ pub fn create_mempool_batch(options: MempoolBatchOptions) -> io::Result<Transact
     let mut remaining_escrow_transactions = Vec::new();
     let mut remaining_nft_transactions = Vec::new();
     let mut remaining_offer_transactions = Vec::new();
+    // Account for empty batch JSON envelope overhead when tracking escaped byte size.
+    let mut used_bytes: usize = 512;
+    let mut selected_count: usize = 0;
+    let mut byte_limit_reached = false;
+
     let pending = std::mem::take(&mut mempool.pending);
     for entry in pending {
-        if transactions.len() >= options.max_transactions {
+        if selected_count >= options.max_transactions || byte_limit_reached {
+            remaining.push(entry);
+            continue;
+        }
+        let tx_bytes = if max_batch_bytes.is_some() {
+            escaped_json_entry_bytes(&entry.transfer)?
+        } else {
+            0
+        };
+        if selected_count > 0
+            && max_batch_bytes.is_some_and(|limit| used_bytes.saturating_add(tx_bytes) > limit)
+        {
+            byte_limit_reached = true;
             remaining.push(entry);
             continue;
         }
@@ -2759,11 +2946,25 @@ pub fn create_mempool_batch(options: MempoolBatchOptions) -> io::Result<Transact
         );
         if receipt.accepted {
             transactions.push(entry.transfer);
+            selected_count = selected_count.saturating_add(1);
+            used_bytes = used_bytes.saturating_add(tx_bytes);
         }
     }
     let pending_payment_v2 = std::mem::take(&mut mempool.pending_payment_v2);
     for entry in pending_payment_v2 {
-        if transactions.len().saturating_add(payments_v2.len()) >= options.max_transactions {
+        if selected_count >= options.max_transactions || byte_limit_reached {
+            remaining_payments_v2.push(entry);
+            continue;
+        }
+        let tx_bytes = if max_batch_bytes.is_some() {
+            escaped_json_entry_bytes(&entry.payment)?
+        } else {
+            0
+        };
+        if selected_count > 0
+            && max_batch_bytes.is_some_and(|limit| used_bytes.saturating_add(tx_bytes) > limit)
+        {
+            byte_limit_reached = true;
             remaining_payments_v2.push(entry);
             continue;
         }
@@ -2776,6 +2977,8 @@ pub fn create_mempool_batch(options: MempoolBatchOptions) -> io::Result<Transact
         );
         if receipt.accepted {
             payments_v2.push(entry.payment);
+            selected_count = selected_count.saturating_add(1);
+            used_bytes = used_bytes.saturating_add(tx_bytes);
         }
     }
     let orchard_balances = pending_asset_orchard_balances(&store, &mempool)?;
@@ -2785,14 +2988,23 @@ pub fn create_mempool_batch(options: MempoolBatchOptions) -> io::Result<Transact
     for entry in pending_asset_transactions {
         let is_export = entry.transaction.unsigned.transaction_kind
             == postfiat_types::EXTERNAL_LANE_EXPORT_TRANSACTION_KIND_V1;
-        if transactions
-            .len()
-            .saturating_add(payments_v2.len())
-            .saturating_add(asset_transactions.len())
-            >= options.max_transactions
+        if selected_count >= options.max_transactions
+            || byte_limit_reached
             || (is_export && exports >= export_bound)
         {
             // An export past the block's bound waits for the next block.
+            remaining_asset_transactions.push(entry);
+            continue;
+        }
+        let tx_bytes = if max_batch_bytes.is_some() {
+            escaped_json_entry_bytes(&entry.transaction)?
+        } else {
+            0
+        };
+        if selected_count > 0
+            && max_batch_bytes.is_some_and(|limit| used_bytes.saturating_add(tx_bytes) > limit)
+        {
+            byte_limit_reached = true;
             remaining_asset_transactions.push(entry);
             continue;
         }
@@ -2807,6 +3019,8 @@ pub fn create_mempool_batch(options: MempoolBatchOptions) -> io::Result<Transact
         if receipt.accepted {
             exports += usize::from(is_export);
             asset_transactions.push(entry.transaction);
+            selected_count = selected_count.saturating_add(1);
+            used_bytes = used_bytes.saturating_add(tx_bytes);
         }
     }
     let pending_atomic_swaps = std::mem::take(&mut mempool.pending_atomic_swaps);
@@ -2814,13 +3028,19 @@ pub fn create_mempool_batch(options: MempoolBatchOptions) -> io::Result<Transact
         if !asset_execution_compatibility.atomic_swap_active(block_height) {
             continue;
         }
-        if transactions
-            .len()
-            .saturating_add(payments_v2.len())
-            .saturating_add(asset_transactions.len())
-            .saturating_add(atomic_swap_transactions.len())
-            >= options.max_transactions
+        if selected_count >= options.max_transactions || byte_limit_reached {
+            remaining_atomic_swaps.push(entry);
+            continue;
+        }
+        let tx_bytes = if max_batch_bytes.is_some() {
+            escaped_json_entry_bytes(&entry.transaction)?
+        } else {
+            0
+        };
+        if selected_count > 0
+            && max_batch_bytes.is_some_and(|limit| used_bytes.saturating_add(tx_bytes) > limit)
         {
+            byte_limit_reached = true;
             remaining_atomic_swaps.push(entry);
             continue;
         }
@@ -2833,18 +3053,25 @@ pub fn create_mempool_batch(options: MempoolBatchOptions) -> io::Result<Transact
         );
         if receipt.accepted {
             atomic_swap_transactions.push(entry.transaction);
+            selected_count = selected_count.saturating_add(1);
+            used_bytes = used_bytes.saturating_add(tx_bytes);
         }
     }
     let pending_fastlane_primary = std::mem::take(&mut mempool.pending_fastlane_primary);
     for entry in pending_fastlane_primary {
-        if transactions
-            .len()
-            .saturating_add(payments_v2.len())
-            .saturating_add(asset_transactions.len())
-            .saturating_add(atomic_swap_transactions.len())
-            .saturating_add(fastlane_primary_transactions.len())
-            >= options.max_transactions
+        if selected_count >= options.max_transactions || byte_limit_reached {
+            remaining_fastlane_primary.push(entry);
+            continue;
+        }
+        let tx_bytes = if max_batch_bytes.is_some() {
+            escaped_json_entry_bytes(&entry.transaction)?
+        } else {
+            0
+        };
+        if selected_count > 0
+            && max_batch_bytes.is_some_and(|limit| used_bytes.saturating_add(tx_bytes) > limit)
         {
+            byte_limit_reached = true;
             remaining_fastlane_primary.push(entry);
             continue;
         }
@@ -2857,19 +3084,25 @@ pub fn create_mempool_batch(options: MempoolBatchOptions) -> io::Result<Transact
         );
         if receipt.accepted {
             fastlane_primary_transactions.push(entry.transaction);
+            selected_count = selected_count.saturating_add(1);
+            used_bytes = used_bytes.saturating_add(tx_bytes);
         }
     }
     let pending_escrow_transactions = std::mem::take(&mut mempool.pending_escrow_transactions);
     for entry in pending_escrow_transactions {
-        if transactions
-            .len()
-            .saturating_add(payments_v2.len())
-            .saturating_add(asset_transactions.len())
-            .saturating_add(atomic_swap_transactions.len())
-            .saturating_add(fastlane_primary_transactions.len())
-            .saturating_add(escrow_transactions.len())
-            >= options.max_transactions
+        if selected_count >= options.max_transactions || byte_limit_reached {
+            remaining_escrow_transactions.push(entry);
+            continue;
+        }
+        let tx_bytes = if max_batch_bytes.is_some() {
+            escaped_json_entry_bytes(&entry.transaction)?
+        } else {
+            0
+        };
+        if selected_count > 0
+            && max_batch_bytes.is_some_and(|limit| used_bytes.saturating_add(tx_bytes) > limit)
         {
+            byte_limit_reached = true;
             remaining_escrow_transactions.push(entry);
             continue;
         }
@@ -2882,20 +3115,25 @@ pub fn create_mempool_batch(options: MempoolBatchOptions) -> io::Result<Transact
         );
         if receipt.accepted {
             escrow_transactions.push(entry.transaction);
+            selected_count = selected_count.saturating_add(1);
+            used_bytes = used_bytes.saturating_add(tx_bytes);
         }
     }
     let pending_nft_transactions = std::mem::take(&mut mempool.pending_nft_transactions);
     for entry in pending_nft_transactions {
-        if transactions
-            .len()
-            .saturating_add(payments_v2.len())
-            .saturating_add(asset_transactions.len())
-            .saturating_add(atomic_swap_transactions.len())
-            .saturating_add(fastlane_primary_transactions.len())
-            .saturating_add(escrow_transactions.len())
-            .saturating_add(nft_transactions.len())
-            >= options.max_transactions
+        if selected_count >= options.max_transactions || byte_limit_reached {
+            remaining_nft_transactions.push(entry);
+            continue;
+        }
+        let tx_bytes = if max_batch_bytes.is_some() {
+            escaped_json_entry_bytes(&entry.transaction)?
+        } else {
+            0
+        };
+        if selected_count > 0
+            && max_batch_bytes.is_some_and(|limit| used_bytes.saturating_add(tx_bytes) > limit)
         {
+            byte_limit_reached = true;
             remaining_nft_transactions.push(entry);
             continue;
         }
@@ -2908,21 +3146,25 @@ pub fn create_mempool_batch(options: MempoolBatchOptions) -> io::Result<Transact
         );
         if receipt.accepted {
             nft_transactions.push(entry.transaction);
+            selected_count = selected_count.saturating_add(1);
+            used_bytes = used_bytes.saturating_add(tx_bytes);
         }
     }
     let pending_offer_transactions = std::mem::take(&mut mempool.pending_offer_transactions);
     for entry in pending_offer_transactions {
-        if transactions
-            .len()
-            .saturating_add(payments_v2.len())
-            .saturating_add(asset_transactions.len())
-            .saturating_add(atomic_swap_transactions.len())
-            .saturating_add(fastlane_primary_transactions.len())
-            .saturating_add(escrow_transactions.len())
-            .saturating_add(nft_transactions.len())
-            .saturating_add(offer_transactions.len())
-            >= options.max_transactions
+        if selected_count >= options.max_transactions || byte_limit_reached {
+            remaining_offer_transactions.push(entry);
+            continue;
+        }
+        let tx_bytes = if max_batch_bytes.is_some() {
+            escaped_json_entry_bytes(&entry.transaction)?
+        } else {
+            0
+        };
+        if selected_count > 0
+            && max_batch_bytes.is_some_and(|limit| used_bytes.saturating_add(tx_bytes) > limit)
         {
+            byte_limit_reached = true;
             remaining_offer_transactions.push(entry);
             continue;
         }
@@ -2935,6 +3177,8 @@ pub fn create_mempool_batch(options: MempoolBatchOptions) -> io::Result<Transact
         );
         if receipt.accepted {
             offer_transactions.push(entry.transaction);
+            selected_count = selected_count.saturating_add(1);
+            used_bytes = used_bytes.saturating_add(tx_bytes);
         }
     }
 
