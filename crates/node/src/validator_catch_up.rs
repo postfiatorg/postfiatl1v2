@@ -254,15 +254,21 @@ impl TransportCatchUpSession {
     fn exchange_on(
         stream: &mut TcpStream,
         request: &TransportCatchUpReadRequest,
+        deadline: Instant,
     ) -> Result<String, String> {
+        stream
+            .set_write_timeout(Some(catch_up_time_left(deadline)?))
+            .map_err(|error| format!("transport catch-up set write timeout failed: {error}"))?;
         write_json_line(stream, request)?;
         stream
             .flush()
             .map_err(|error| format!("transport catch-up read flush failed: {error}"))?;
-        read_transport_line(stream, "transport catch-up read response")
+        read_transport_line_by(stream, deadline, "transport catch-up read response")
     }
 
-    /// One read, on the session's connection (opened once, reused).
+    /// One read, on the session's connection (opened once, reused). The
+    /// whole read, retries included, must finish within `timeout_ms`; a peer
+    /// that is too slow is dropped so the pass can ask the next one.
     fn read(
         &self,
         data_dir: &Path,
@@ -277,6 +283,7 @@ impl TransportCatchUpSession {
             )
         })?;
         let peer_address = socket_address(&peer.host, peer.p2p_port);
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         for attempt in 0..40u64 {
             let mut request = self.signed_request(data_dir, method, &params)?;
             let mut slot = self
@@ -293,7 +300,7 @@ impl TransportCatchUpSession {
             if reusable {
                 let (stream, used) = slot.as_mut().expect("checked above");
                 *used += 1;
-                match Self::exchange_on(stream, &request) {
+                match Self::exchange_on(stream, &request, deadline) {
                     Ok(answer) => line = Some(answer),
                     Err(_) => {
                         *slot = None;
@@ -307,14 +314,15 @@ impl TransportCatchUpSession {
             let line = match line {
                 Some(line) => line,
                 None => {
+                    let left_ms = catch_up_time_left(deadline)?.as_millis().max(1) as u64;
                     let mut stream = connect_transport_stream(
                         &peer_address,
-                        timeout_ms,
+                        left_ms,
                         "transport catch-up read dial",
                     )?;
-                    set_stream_timeout(&stream, timeout_ms)?;
+                    set_stream_timeout(&stream, left_ms)?;
                     self.connections_opened.fetch_add(1, Ordering::Relaxed);
-                    let answer = Self::exchange_on(&mut stream, &request)?;
+                    let answer = Self::exchange_on(&mut stream, &request, deadline)?;
                     *slot = Some((stream, 1));
                     answer
                 }
@@ -351,7 +359,8 @@ impl TransportCatchUpSession {
             match (response.result, response.error) {
                 (Some(result), None) => return Ok(result),
                 (None, Some(error)) if error.starts_with(CATCH_UP_RATE_LIMITED) => {
-                    std::thread::sleep(Duration::from_millis((150 * (attempt + 1)).min(1_000)));
+                    let pause = Duration::from_millis((150 * (attempt + 1)).min(1_000));
+                    std::thread::sleep(pause.min(catch_up_time_left(deadline)?));
                 }
                 (None, Some(error)) => return Err(error),
                 _ => {
@@ -371,6 +380,15 @@ impl TransportCatchUpSession {
             self.target
         ))
     }
+}
+
+/// The time left before `deadline`, or an error once it has passed.
+fn catch_up_time_left(deadline: Instant) -> Result<Duration, String> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err("transport catch-up read passed its deadline".to_string());
+    }
+    Ok(left)
 }
 
 /// The three reads `rpc_catch_up_with_audit` makes, answered from a peer
