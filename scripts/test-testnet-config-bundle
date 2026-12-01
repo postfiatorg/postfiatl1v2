@@ -128,7 +128,7 @@ def check_bundle(count: int, manifest_path: Path, private_dir: Path, hosts: list
     check((bundle_dir / "runbook.md").is_file(), f"{count}: no runbook")
 
 
-def check_init_and_faucet_surface(binary: Path) -> None:
+def check_init_and_faucet_surface(binary: Path) -> str:
     with tempfile.TemporaryDirectory(prefix="pf-init-faucet-surface-") as tmp:
         work = Path(tmp)
         default_dir = work / "node-default"
@@ -240,6 +240,7 @@ def check_init_and_faucet_surface(binary: Path) -> None:
                 "postfiat-node faucet" not in help_text,
                 "release `--help` must exclude `postfiat-node faucet`",
             )
+        return str(init_status.get("build_profile") or "")
 
 
 def main() -> int:
@@ -251,8 +252,13 @@ def main() -> int:
     sizes = [int(a) for a in sys.argv[1:]] or [12, 25]
     failed = 0
     try:
-        check_init_and_faucet_surface(binary)
-        print("ok: init no-faucet-key-in-data-dir and release faucet exclusion checks")
+        build_profile = check_init_and_faucet_surface(binary)
+        if build_profile == "release":
+            print("ok: init no-faucet-key-in-data-dir and release faucet exclusion checks")
+        else:
+            print(
+                f"ok: init no-faucet-key-in-data-dir checks (build_profile={build_profile!r}; release faucet exclusion skipped)"
+            )
     except AssertionError as error:
         failed += 1
         print(f"FAIL: {error}", file=sys.stderr)

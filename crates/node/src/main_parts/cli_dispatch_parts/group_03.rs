@@ -1028,8 +1028,10 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
         }
         #[cfg(debug_assertions)]
         "faucet" => {
-            let key_file = if let Some(key_file) = flag_value(flags, "--key-file") {
-                faucet_key_from_file(Path::new(key_file))
+            let key_file = if flag_present(flags, "--key-file") {
+                let path = flag_value(flags, "--key-file")
+                    .ok_or_else(|| "--key-file requires a path".to_string())?;
+                faucet_key_from_file(Path::new(path))
             } else {
                 let data_dir = flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR);
                 faucet_key(NodeOptions {

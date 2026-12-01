@@ -434,6 +434,18 @@ fn resolve_path_without_creating(path: &Path) -> io::Result<PathBuf> {
                 return Ok(resolved);
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if let Ok(metadata) = std::fs::symlink_metadata(ancestor)
+                    && metadata.file_type().is_symlink()
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "path `{}` traverses dangling symlink `{}`",
+                            path.display(),
+                            ancestor.display()
+                        ),
+                    ));
+                }
                 let name = ancestor.file_name().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "unresolvable output path")
                 })?;
@@ -447,16 +459,13 @@ fn resolve_path_without_creating(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
-fn preflight_faucet_key_output_path(data_dir: &Path, key_path: &Path) -> io::Result<()> {
-    if key_path.as_os_str().is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "faucet key output path must not be empty",
-        ));
-    }
+fn ensure_faucet_key_path_outside_data_dir(data_dir: &Path, key_path: &Path) -> io::Result<()> {
     let resolved_data_dir = resolve_path_without_creating(data_dir)?;
     let resolved_key = resolve_path_without_creating(key_path)?;
-    if resolved_key == resolved_data_dir || resolved_key.starts_with(&resolved_data_dir) {
+    if resolved_key == resolved_data_dir
+        || resolved_key.starts_with(&resolved_data_dir)
+        || resolved_data_dir.starts_with(&resolved_key)
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
@@ -466,6 +475,17 @@ fn preflight_faucet_key_output_path(data_dir: &Path, key_path: &Path) -> io::Res
             ),
         ));
     }
+    Ok(())
+}
+
+fn preflight_faucet_key_output_path(data_dir: &Path, key_path: &Path) -> io::Result<()> {
+    if key_path.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "faucet key output path must not be empty",
+        ));
+    }
+    ensure_faucet_key_path_outside_data_dir(data_dir, key_path)?;
     if std::fs::symlink_metadata(key_path).is_ok() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -550,7 +570,7 @@ fn read_public_faucet_account_file(path: &Path, faucet_balance: u64) -> io::Resu
     Ok(Account::new(
         derived_address,
         faucet_balance,
-        Some(public_key_hex),
+        Some(bytes_to_hex(&public_key)),
     ))
 }
 
@@ -572,6 +592,7 @@ fn finish_init_with_genesis(
     store.write_ledger(&genesis_ledger_state(&genesis, faucet_account.clone())?)?;
     write_faucet_account_file(&data_dir.join(FAUCET_ACCOUNT_FILE), &faucet_account)?;
     if let Some((key_path, faucet_key)) = faucet_key_write {
+        ensure_faucet_key_path_outside_data_dir(&data_dir, key_path)?;
         write_key_file(key_path, faucet_key)?;
     }
     ensure_validator_keys(&store, genesis.validator_count)?;
