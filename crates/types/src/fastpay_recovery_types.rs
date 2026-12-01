@@ -474,9 +474,13 @@ impl FastPayCommitteeComparisonV1 {
         let mut stale_key_members = Vec::new();
         let mut members_not_in_validator_set = Vec::new();
         for member in &committee.validators {
-            if registered_keys
-                .iter()
-                .any(|(id, key)| id == &member.validator_id && key == &member.public_key_hex)
+            // Who can sign: an active validator whose current key is the
+            // member key. A key kept in the registry for a validator outside
+            // the active set cannot sign.
+            if validator_set.contains(member.validator_id.as_str())
+                && registered_keys
+                    .iter()
+                    .any(|(id, key)| id == &member.validator_id && key == &member.public_key_hex)
             {
                 eligible_signers += 1;
             }
@@ -543,8 +547,8 @@ impl FastPayCommitteeComparisonV1 {
 /// with the validator set and the registered keys at `height`. `None` when
 /// FastPay was never bootstrapped. The active committee is chosen as every
 /// FastPay read chooses it: the highest epoch whose order range contains
-/// `height`. `registered_keys` must be the node's whole registry, the list its
-/// signing path checks, so `eligible_signers` counts exactly who can sign.
+/// `height`. `eligible_signers` counts members in `validator_set` whose key in
+/// `registered_keys` is their member key: the validators that can sign.
 pub fn fastpay_committee_health_v1(
     committees: &[FastPayRecoveryCommitteeV1],
     height: u64,
