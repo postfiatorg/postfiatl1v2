@@ -10,6 +10,7 @@ use postfiat_types::{
 
 pub const FASTLANE_DEPOSIT_APPLIED: &str = "fastlane_deposit_applied";
 pub const OWNED_DEPOSIT_APPLIED: &str = "owned_deposit_applied";
+pub const OWNED_DEPOSIT_NO_FASTPAY_COMMITTEE: &str = "owned_deposit_no_fastpay_committee";
 pub const FASTLANE_EXIT_REDEEMED: &str = "fastlane_exit_redeemed";
 pub const FASTLANE_CHECKPOINT_ANCHORED: &str = "fastlane_checkpoint_anchored";
 pub const FASTLANE_CONTROL_APPLIED: &str = "fastlane_control_applied";
@@ -160,6 +161,23 @@ pub fn execute_fastlane_primary_transaction_with_compatibility(
             }
         }
         FastLanePrimaryOperationV1::OwnedDeposit { signed } => {
+            // A deposit into the owned lane can leave it only through a
+            // certified unwrap, which needs a committee. With the committee
+            // rules active, refuse deposits while none admits orders now or
+            // later.
+            if compatibility.fastpay_committee_rules_v1_active(finalized_height)
+                && !ledger
+                    .fastpay_recovery_committees
+                    .iter()
+                    .any(|committee| committee.new_orders_through_height >= finalized_height)
+            {
+                return Receipt::rejected(
+                    tx_id,
+                    OWNED_DEPOSIT_NO_FASTPAY_COMMITTEE,
+                    "signed account-to-FastPay deposit refused: no FastPay committee admits \
+                     orders now or later, so the funds could not leave the owned lane",
+                );
+            }
             match apply_owned_deposit(ledger, signed, finalized_height) {
                 Ok(_) => Receipt::accepted(tx_id, "signed account-to-FastPay deposit applied")
                     .with_code(OWNED_DEPOSIT_APPLIED)

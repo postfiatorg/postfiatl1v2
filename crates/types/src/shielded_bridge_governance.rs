@@ -84,6 +84,16 @@ pub const GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT: &str =
 /// unchanged. A genesis may set the same height (`Genesis`).
 pub const GOVERNANCE_KIND_GOVERNANCE_BFT_QUORUM_V1_ACTIVATION_HEIGHT: &str =
     "governance_bft_quorum_v1_activation_height";
+/// FastPay committee rules v1 (earliest unpaused height wins; one-way). From
+/// this height a FastPay committee install needs signatures from at least the
+/// BFT quorum of the active validators, its members must be exactly the active
+/// validators with their registered keys, its quorum must be the BFT quorum for
+/// its size, and it must have at least four members. A lapsed order window can
+/// then be followed by a rotation that starts one block after the installing
+/// block, and owned deposits are refused when no committee admits orders now
+/// or later.
+pub const GOVERNANCE_KIND_FASTPAY_COMMITTEE_RULES_V1_ACTIVATION_HEIGHT: &str =
+    "fastpay_committee_rules_v1_activation_height";
 pub const GOVERNANCE_KIND_REPLICATED_STATE_V2_ACTIVATION_HEIGHT: &str =
     "replicated_state_v2_activation_height";
 pub const GOVERNANCE_KIND_BRIDGE_EXIT_ROOT_ACTIVATION_HEIGHT: &str =
@@ -1904,6 +1914,16 @@ impl GovernanceState {
     /// `governance_bft_quorum_v1_active`, which also reads the genesis option.
     pub fn governance_bft_quorum_v1_activation_height(&self) -> Option<u64> {
         self.earliest_amendment_value(GOVERNANCE_KIND_GOVERNANCE_BFT_QUORUM_V1_ACTIVATION_HEIGHT)
+    }
+
+    /// Gate for the FastPay committee rules v1; one-way.
+    pub fn fastpay_committee_rules_v1_activation_height(&self) -> Option<u64> {
+        self.earliest_amendment_value(GOVERNANCE_KIND_FASTPAY_COMMITTEE_RULES_V1_ACTIVATION_HEIGHT)
+    }
+
+    pub fn fastpay_committee_rules_v1_active(&self, height: u64) -> bool {
+        self.fastpay_committee_rules_v1_activation_height()
+            .is_some_and(|activation| height >= activation)
     }
 
     /// The earliest committed height, as `replicated_state_v2` does: a later

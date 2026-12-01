@@ -37,6 +37,33 @@ fn fastpay_recovery_governance_commands_reach_their_cli_handler() {
     .expect_err("a non-numeric height must fail");
     assert_eq!(prepare, "--valid-from must be a u64");
 
+    let slot = run_cli(vec![
+        "fastpay-committee-prepare".to_string(),
+        "--verify-batch".to_string(),
+        "batch.json".to_string(),
+        "--proposal-slot".to_string(),
+        "next".to_string(),
+    ])
+    .expect_err("a non-numeric proposal slot must fail");
+    assert_eq!(slot, "--proposal-slot must be a u64");
+
+    let empty = std::env::temp_dir().join(format!(
+        "postfiat-fastpay-committee-check-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&empty).unwrap();
+    let check = run_cli(vec![
+        "fastpay-committee-check".to_string(),
+        "--data-dir".to_string(),
+        empty.display().to_string(),
+    ])
+    .expect_err("a data directory without a chain must fail");
+    let _ = std::fs::remove_dir_all(&empty);
+    assert!(
+        check.starts_with("fastpay-committee-check failed:"),
+        "{check}"
+    );
+
     let control = run_cli(vec![
         "fastswap-control-prepare".to_string(),
         "--control-file".to_string(),

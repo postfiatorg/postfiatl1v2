@@ -3319,6 +3319,118 @@ pub(super) fn requires_pq_registry(
 
 pub(super) use verify_signed_governance_batch as verify_live_signed_governance_batch;
 
+/// With the FastPay committee rules v1 in force, a batch carrying a FastPay
+/// committee install must have its signatures checked on every path: live,
+/// follower, and archived replay.
+pub(super) fn fastpay_committee_rules_v1_require_signatures(
+    governance: &GovernanceState,
+    batch: &GovernanceActionBatch,
+    height: u64,
+) -> bool {
+    !batch.fastpay_recovery_bootstraps.is_empty()
+        && governance.fastpay_committee_rules_v1_active(height)
+}
+
+/// The FastPay committee rules v1, checked with the signatures:
+/// - the install amendment's quorum is at least the BFT quorum of the active
+///   validators, so at least that many distinct active validators sign it,
+///   whatever quorum the amendment declares;
+/// - the members are exactly the active validators, each with its currently
+///   registered key;
+/// - the committee has at least four members (one fault tolerated) and its
+///   quorum is the BFT quorum for its size;
+/// - its order window is 1,000 to 1,000,000 blocks long.
+pub(super) fn verify_fastpay_committee_rules_v1(
+    validators: &[String],
+    registry: &ValidatorRegistry,
+    bootstrap: &postfiat_types::FastPayRecoveryGovernanceBootstrapV1,
+) -> io::Result<()> {
+    verify_fastpay_committee_rules_v1_with_min_window(
+        validators,
+        registry,
+        bootstrap,
+        postfiat_execution::FASTPAY_COMMITTEE_MIN_WINDOW_BLOCKS_V1,
+    )
+}
+
+/// `verify_fastpay_committee_rules_v1` with another shortest window, for the
+/// prepare command's `--min-window-blocks` (test fixtures). The consensus
+/// path always uses `FASTPAY_COMMITTEE_MIN_WINDOW_BLOCKS_V1`.
+pub(super) fn verify_fastpay_committee_rules_v1_with_min_window(
+    validators: &[String],
+    registry: &ValidatorRegistry,
+    bootstrap: &postfiat_types::FastPayRecoveryGovernanceBootstrapV1,
+    min_window_blocks: u64,
+) -> io::Result<()> {
+    let refuse = |message: String| Err(io::Error::new(io::ErrorKind::PermissionDenied, message));
+    let required = bft_quorum_threshold(validators.len()).map_err(invalid_data)?;
+    if bootstrap.amendment.quorum < required
+        || bootstrap.amendment.signed_authorizations.len() < required
+    {
+        return refuse(format!(
+            "fastpay_committee_rules_v1: a FastPay committee install needs signatures from at \
+             least {required} of the {} active validators (amendment quorum {}, {} signed)",
+            validators.len(),
+            bootstrap.amendment.quorum,
+            bootstrap.amendment.signed_authorizations.len()
+        ));
+    }
+    let committee = &bootstrap.payload.committee;
+    let size = committee.validators.len();
+    if size < 4 {
+        return refuse(format!(
+            "fastpay_committee_rules_v1: a FastPay committee of {size} tolerates no fault; at \
+             least 4 members are required"
+        ));
+    }
+    let window = committee
+        .new_orders_through_height
+        .saturating_sub(committee.valid_from_height)
+        .saturating_add(1);
+    if window < min_window_blocks.min(postfiat_execution::FASTPAY_COMMITTEE_MIN_WINDOW_BLOCKS_V1)
+        || window > postfiat_execution::FASTPAY_COMMITTEE_MAX_WINDOW_BLOCKS_V1
+    {
+        return refuse(format!(
+            "fastpay_committee_rules_v1: an order window of {window} blocks is outside {}..={}",
+            min_window_blocks.min(postfiat_execution::FASTPAY_COMMITTEE_MIN_WINDOW_BLOCKS_V1),
+            postfiat_execution::FASTPAY_COMMITTEE_MAX_WINDOW_BLOCKS_V1
+        ));
+    }
+    let committee_quorum = bft_quorum_threshold(size).map_err(invalid_data)?;
+    if committee.quorum != committee_quorum {
+        return refuse(format!(
+            "fastpay_committee_rules_v1: committee quorum {} is not the BFT quorum {committee_quorum} \
+             for {size} members",
+            committee.quorum
+        ));
+    }
+    let mut active = validators.to_vec();
+    active.sort();
+    if committee
+        .validators
+        .iter()
+        .map(|member| &member.validator_id)
+        .ne(active.iter())
+    {
+        return refuse(
+            "fastpay_committee_rules_v1: committee members must be exactly the active validators"
+                .to_string(),
+        );
+    }
+    for member in &committee.validators {
+        let record = validator_registry_record(registry, &member.validator_id)?;
+        if record.public_key_hex != member.public_key_hex
+            || record.algorithm_id != ML_DSA_65_ALGORITHM
+        {
+            return refuse(format!(
+                "fastpay_committee_rules_v1: {} committee key is not its registered validator key",
+                member.validator_id
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn verify_signed_governance_batch(
     genesis: &Genesis,
     governance: &GovernanceState,
@@ -3544,6 +3656,9 @@ pub(super) fn verify_signed_governance_batch(
             amendment.quorum,
             amendment.signed_authorizations.len(),
         )?;
+        if governance.fastpay_committee_rules_v1_active(proposal_slot) {
+            verify_fastpay_committee_rules_v1(&validators, registry, bootstrap)?;
+        }
         verify_signed_governance_authorization_set(
             "FastPay recovery governance bootstrap",
             &amendment.validators,

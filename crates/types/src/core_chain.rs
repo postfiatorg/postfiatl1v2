@@ -687,6 +687,10 @@ pub struct StatusReport {
     pub mempool_pending: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage: Option<StorageStatusReportV1>,
+    /// FastPay committee against the validator set; absent before FastPay
+    /// is bootstrapped. A local read, not part of any signed or hashed bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fastpay_committee: Option<FastPayCommitteeHealthV1>,
 }
 
 impl StatusReport {

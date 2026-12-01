@@ -582,6 +582,9 @@ pub(super) fn asset_execution_compatibility_for_genesis_and_governance(
         .with_navcoin_vault_safety_v1_activation_height(
             governance.navcoin_vault_safety_v1_activation_height(),
         )
+        .with_fastpay_committee_rules_v1_activation_height(
+            governance.fastpay_committee_rules_v1_activation_height(),
+        )
 }
 
 pub(super) fn asset_execution_compatibility_with_chain_activation(
@@ -621,6 +624,9 @@ pub(super) fn asset_execution_compatibility_with_chain_activation(
         .with_asset_gate_v1_activation_height(governance.asset_gate_v1_activation_height())
         .with_navcoin_vault_safety_v1_activation_height(
             governance.navcoin_vault_safety_v1_activation_height(),
+        )
+        .with_fastpay_committee_rules_v1_activation_height(
+            governance.fastpay_committee_rules_v1_activation_height(),
         )
 }
 
@@ -1759,10 +1765,11 @@ pub(super) fn execute_governance_batch_with_replay(
                 "FastPay recovery governance bootstrap already applied",
             ));
         } else if let Some(ledger) = ledger.as_deref_mut() {
-            match postfiat_execution::execute_fastpay_recovery_governance_update_v1(
+            match postfiat_execution::execute_fastpay_recovery_governance_update_with_rules_v1(
                 ledger,
                 bootstrap,
                 block_height,
+                governance.fastpay_committee_rules_v1_active(block_height),
             ) {
                 Ok(outcome) => {
                     apply_governance_amendment_with_lifecycle_records(
@@ -2656,6 +2663,11 @@ pub(super) fn governance_amendment_lifecycle_rejection(
             "invalid_governance_bft_quorum_v1_activation_height",
             "governance-bft-quorum-v1",
         ),
+        (
+            postfiat_types::GOVERNANCE_KIND_FASTPAY_COMMITTEE_RULES_V1_ACTIVATION_HEIGHT,
+            "invalid_fastpay_committee_rules_v1_activation_height",
+            "fastpay-committee-rules-v1",
+        ),
     ] {
         if amendment.kind == kind && u64::from(amendment.value) <= block_height {
             return Some((
@@ -2876,6 +2888,10 @@ pub(super) fn governance_amendment_current_value(governance: &GovernanceState, k
             .governance_bft_quorum_v1_activation_height()
             .and_then(|height| u32::try_from(height).ok())
             .unwrap_or(0),
+        postfiat_types::GOVERNANCE_KIND_FASTPAY_COMMITTEE_RULES_V1_ACTIVATION_HEIGHT => governance
+            .fastpay_committee_rules_v1_activation_height()
+            .and_then(|height| u32::try_from(height).ok())
+            .unwrap_or(0),
         kind if postfiat_types::is_pq_rehearsal_kind(kind) => governance
             .amendments
             .iter()
@@ -2929,6 +2945,7 @@ fn governance_amendment_has_materialized_current_value(kind: &str) -> bool {
             | postfiat_types::GOVERNANCE_KIND_EXTERNAL_LANE_EXPORT_ROOT_ACTIVATION_HEIGHT
             | postfiat_types::GOVERNANCE_KIND_CONSENSUS_V2_TIMEOUT_QC_MERGE_ACTIVATION_HEIGHT
             | postfiat_types::GOVERNANCE_KIND_GOVERNANCE_BFT_QUORUM_V1_ACTIVATION_HEIGHT
+            | postfiat_types::GOVERNANCE_KIND_FASTPAY_COMMITTEE_RULES_V1_ACTIVATION_HEIGHT
             | GOVERNANCE_KIND_SHIELDED_ATOMIC_BATCH_ACTIVATION_HEIGHT
             | GOVERNANCE_KIND_RECIPIENT_FORMAT_ACTIVATION_HEIGHT
             | GOVERNANCE_KIND_ASSET_ORCHARD_PRICING_ENFORCEMENT_ACTIVATION_HEIGHT

@@ -3172,6 +3172,15 @@ pub fn owned_fence_status_v3(
 }
 
 #[cfg(test)]
+pub(crate) fn fastpay_local_signer_eligible_for_test(
+    data_dir: &std::path::Path,
+    committee: &postfiat_types::FastPayRecoveryCommitteeV1,
+    validator_id: &str,
+) -> io::Result<bool> {
+    fastpay_local_signer_eligible(data_dir, committee, validator_id)
+}
+
+#[cfg(test)]
 mod burn5_recovery_tests {
     use super::*;
 

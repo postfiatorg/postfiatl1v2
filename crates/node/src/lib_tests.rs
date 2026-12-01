@@ -30,6 +30,8 @@ mod tests {
     mod signer_committee_rotation_dry_run;
     mod governance_bft_quorum;
     mod live_committee_derivation;
+    mod fastpay_committee_any_size;
+    mod fastpay_committee_rules_v1;
     mod fastpay_commitment_versions;
     mod orchard_transfer_escrow;
     mod replicated_state_activation;

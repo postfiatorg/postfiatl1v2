@@ -38,18 +38,50 @@ loads the matching Python code.
 Epoch 1 still requires five signatures, and only validators 0–4 are eligible.
 Any additional signer outage stops new FastPay certificates. Validator-5 receives
 accepted FastPay effects through certified ordered blocks; it does not supply an
-epoch-1 acknowledgement. The replacement is a governed committee rotation,
-described below.
+epoch-1 acknowledgement.
+
+The replacement, epoch 2, is already installed on `postfiat-wan-devnet-2`:
+block 1123, signed by all six, admitting orders 10001 through 19990 with
+validator-5's current key. From height 10001 any five of the six can sign. The
+next deadline is epoch 3, which must be installed by block 19990. The
+step-by-step procedure is
+[FastPay committee: the next epoch](fastpay-committee-next-epoch.md).
+
+`status` reports `fastpay_committee`: the committee admitting orders and the last
+installed one, each compared with the validator set and the registry keys.
+`state` is `ok`, `drift` (stale key, missing or extra member), `stalled` (fewer
+members able to sign than the quorum) or `inactive` (no committee admits orders
+at this height). `spare_signers` is how many more signers can be offline before
+FastPay stops. `top` shows any state other than `ok` as a warning, critical when
+FastPay is stopped or has no spare signer. `postfiat-node fastpay-committee-check
+--data-dir PATH` prints the same report and exits non-zero unless it is `ok`.
 
 ## Preparing the next committee
 
 A committee record (`FastPayRecoveryCommitteeV1`) is installed by a governance
 batch that carries one `FastPayRecoveryGovernanceBootstrapV1`: the unchanged
 recovery policy, the new record, and a Cobalt amendment of kind
-`fastpay_recovery_bootstrap_v1:<payload hash>`. Every active validator signs the
-amendment (`governance-authorization-sign`); each signature is checked against
-the signer's current registry key. The batch is ordered in a block, and every
-node applies it and commits the committee list to the state root.
+`fastpay_recovery_bootstrap_v1:<payload hash>`. The supporting validators sign
+the amendment (`governance-authorization-sign`); each signature is checked
+against the signer's current registry key. The tools build the amendment with
+the BFT quorum of the validator set (5 of 6) and `--support` names who signs.
+Before the FastPay committee rules v1 the protocol accepts whatever quorum the
+amendment declares, even 1, and does not compare member keys with the
+registry. From the rules' activation height
+(`ratify-fastpay-committee-rules-v1-activation-height`), an install needs:
+
+- signatures from at least the BFT quorum of the active validators;
+- members exactly equal to the active validators, each with its registered key;
+- at least 4 members;
+- a committee quorum equal to the BFT quorum for its size.
+
+After a lapsed window, a new epoch may then start one block after its
+installing block, and the order window must be 1000 to 1,000,000 blocks long.
+The rules take member keys from the registry, and today a single validator can
+also change the registry (any governance action is accepted with the quorum it
+declares, issue #382), so on their own they do not stop one validator from
+installing a committee; the governance BFT-quorum change closes that. The batch is ordered in a block, and every node applies it
+and commits the committee list to the state root.
 
 A rotation is accepted only when the record is the next epoch, keeps the
 chain, genesis and protocol of the previous record, has a new `registry_root`,
@@ -58,24 +90,35 @@ below that height. A node signs FastPay only when its committee entry equals its
 current `validator_registry.json` key.
 
 The read-only command below reads a data directory, builds epoch N+1 from the
-active validators' current registry keys (quorum 5 of 6), dry-runs the rotation
-against the next block and prints the record, its payload and the unsigned batch.
-It never signs and reads no key file. It refuses a key that is not the
-validator's current registered key, any committee other than 5 of 6, and a
-`--valid-from` other than the required start height. `--registry-file` takes member
-keys from a registry snapshot, and `--new-orders-through` overrides the default
-end height, which keeps the previous epoch's length.
+governed validator set and each validator's current registry key, dry-runs the
+rotation against the next block and prints the record, its payload and the
+unsigned batch. Any number of validators works. The quorum is the validator
+set's consensus quorum, two thirds plus one (`bft_quorum_threshold`): 3 of 4,
+5 of 6, 5 of 7, 7 of 10, 11 of 16, 17 of 25. FastPay's own rule,
+`n - floor((n - 1) / 3)`, gives the same number at every size, and the command
+refuses if they ever differ. It never signs and reads no key file. It refuses a
+key that is not the validator's current registered key and a `--valid-from`
+other than the required start height. `--registry-file` takes member keys from a
+registry snapshot, and `--new-orders-through` overrides the default end height,
+which keeps the previous epoch's length. The output also gives
+`health_now` and `health_after_rotation`; the second must be `ok`.
+
+`--verify-batch PATH` checks an assembled batch against the record prepared from
+the same node: it must carry only that rotation, its payload must be identical,
+and it must apply at the next block. A signed batch also needs `--proposal-slot H`,
+and every signature is checked against the current registry at that slot.
 
 ```bash
-postfiat-node fastpay-committee-prepare --data-dir PATH [--registry-file PATH] [--valid-from H] [--new-orders-through H]
+postfiat-node fastpay-committee-prepare --data-dir PATH [--registry-file PATH] [--valid-from H] [--new-orders-through H] [--verify-batch PATH [--proposal-slot H]]
 ```
 
 Save `payload` as the payload file and the amendment from `unsigned_transaction`.
 Each validator signs the amendment with `governance-authorization-sign`.
 Combine the signatures with `governance-amendment-assemble`, then build the batch
 with `fastpay-recovery-governance-bootstrap-assemble`. On
-`postfiat-wan-devnet-2`, epoch 1 admits orders through height 10000, so epoch 2
-must start at height 10001 and be installed before then.
+`postfiat-wan-devnet-2`, epoch 2 (installed at block 1123) admits orders
+through height 19990, so epoch 3 must start at height 19991 and be installed
+before then.
 
 ## Submitting FastLane control transactions
 

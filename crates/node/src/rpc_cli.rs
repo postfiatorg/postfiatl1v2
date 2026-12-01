@@ -6325,6 +6325,7 @@ mod catch_up_source_not_ahead_tests {
             block_tip_hash: tip.to_string(),
             mempool_pending: 0,
             storage: None,
+            fastpay_committee: None,
         }
     }
 
@@ -6383,6 +6384,7 @@ mod oversized_reply_tests {
             block_tip_hash: "tip".to_string(),
             mempool_pending: 0,
             storage: None,
+            fastpay_committee: None,
         }
     }
 

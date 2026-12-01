@@ -1242,6 +1242,12 @@ pub fn status(options: NodeOptions) -> io::Result<StatusReport> {
         block_tip_hash,
         mempool_pending: mempool.len() as u64,
         storage: Some(storage),
+        fastpay_committee: fastpay_committee_health_for_status(
+            store.data_dir(),
+            &ledger,
+            &governance,
+            block_height,
+        ),
     })
 }
 
