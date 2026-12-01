@@ -74,7 +74,7 @@ This is the most important track. Founder decisions 1, 2 and 3.
 
 **Founder decision, 1 December: the proper fix.** The chain must run without the wallet proxy. The small fix inside the proxy is not enough. What "done" means is in [milestone 11, section 1a](11-network-scaling-and-expanded-testing.md). A2 and A3 are that work, and it comes before the reset.
 
-**A3. The wallet proxy only forwards transactions.** Remove its proposer choice and its round-skipping (`wallet-proxy/rpc-routing.js`). Waits on A2.
+**A3. The wallet proxy only forwards transactions.** Merged in [#415](https://github.com/postfiatorg/postfiatl1v2/pull/415) (removed proposer choice, route caching, parent-readiness injection, and proxy round-skipping; added `FINALITY_TCP_TIMEOUT_MS` and pre-write connect failover with strict single-shot post-write safety; 58/58 `wallet-proxy` tests and 16/16 CI green; do not deploy onto legacy `devnet-2` before validators switch to `transport-validator-node`).
 
 **A4. Stall alarm, part 2.** Merged in [#414](https://github.com/postfiatorg/postfiatl1v2/pull/414) (`ops/chain-watch` tracks `height_since`, alerts after two heartbeat intervals with `--heartbeat-seconds 0` opt-out for pre-heartbeat chains, 17 unit tests in CI, 16/16 CI green).
 
