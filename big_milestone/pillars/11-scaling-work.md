@@ -152,7 +152,7 @@ Start: [tasknode#487](https://github.com/postfiatorg/tasknode/pull/487). Reviewe
 - A monthly credit that cannot be paid on the day is lost, not delayed. Decide and fix.
 - A validator the feed has never named can still bind. Bind it suspended when there is no current row.
 
-**C4. Date agreement refinement.** Treat two first-active dates as equal when both fall on or before the start of the measuring window. Small change in both readers plus Task Node.
+**C4. Date agreement refinement.** Treat two first-active dates as equal when both fall on or before the start of the measuring window. Small change in both readers plus Task Node. L1 side merged in [#385](https://github.com/postfiatorg/postfiatl1v2/pull/385); Task Node side open in [tasknode#491](https://github.com/postfiatorg/tasknode/pull/491) (reviewed, CI green, awaiting production merge).
 
 ### Track D. A validator's key and machine
 
