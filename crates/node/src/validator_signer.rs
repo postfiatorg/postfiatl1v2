@@ -28,8 +28,9 @@ use std::time::{Duration, Instant};
 
 pub use crate::validator_signer_guard::{
     lower_validator_signer_marks, ConsensusSignerExportV1, ConsensusSignerMarkV1,
-    FastSwapSignerExportSwapV1, FastSwapSignerExportV1, FastSwapSigningPayloadV1, LoweredMarkV1,
-    CONSENSUS_SIGNER_EXPORT_SCHEMA_V1, FASTSWAP_SIGNER_EXPORT_SCHEMA_V1,
+    FastSwapSignerExportSwapV1, FastSwapSignerExportV1, FastSwapSigningPayloadV1,
+    LowerMarksConsensusExport, LoweredMarkV1, CONSENSUS_SIGNER_EXPORT_SCHEMA_V1,
+    FASTSWAP_SIGNER_EXPORT_SCHEMA_V1,
 };
 
 pub const VALIDATOR_SIGNER_REQUEST_SCHEMA: &str = "postfiat.validator_signer.request.v1";
@@ -657,6 +658,57 @@ fn bind_signer_socket(socket: &Path, group: Option<u32>) -> io::Result<UnixListe
     Ok(listener)
 }
 
+type LoadedSignerKeyFiles = (
+    KeyFileSigner,
+    KeyFileSigner,
+    Vec<String>,
+    Vec<ValidatorPublicKey>,
+    Vec<ValidatorPublicKey>,
+);
+
+fn load_signer_key_files(
+    key_file: &Path,
+    proposal_key_file: Option<&Path>,
+) -> io::Result<LoadedSignerKeyFiles> {
+    let vote = KeyFileSigner::open(key_file)?;
+    let proposal = KeyFileSigner::open(proposal_key_file.unwrap_or(key_file))?;
+    let fingerprints = vote
+        .keys
+        .validators
+        .iter()
+        .chain(&proposal.keys.validators)
+        .map(|key| {
+            hex_to_bytes(&key.public_key_hex)
+                .map(|bytes| hash_hex("postfiat.validator-signer.key.v1", &bytes))
+                .map_err(invalid_data)
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    let vote_keys = vote
+        .keys
+        .validators
+        .iter()
+        .map(ValidatorPublicKey::from)
+        .collect::<Vec<_>>();
+    let proposal_keys = proposal
+        .keys
+        .validators
+        .iter()
+        .map(ValidatorPublicKey::from)
+        .collect::<Vec<_>>();
+    Ok((vote, proposal, fingerprints, vote_keys, proposal_keys))
+}
+
+/// Loads the signer's key file (and optional split proposal key file) and
+/// returns `(key_fingerprints, vote_keys)` matching the guard's stored key set.
+pub fn load_validator_signer_key_binding(
+    key_file: &Path,
+    proposal_key_file: Option<&Path>,
+) -> io::Result<(Vec<String>, Vec<ValidatorPublicKey>)> {
+    let (_vote, _proposal, fingerprints, vote_keys, _proposal_keys) =
+        load_signer_key_files(key_file, proposal_key_file)?;
+    Ok((fingerprints, vote_keys))
+}
+
 /// Loads the keys, binds the socket and calls `on_ready` once it accepts.
 pub fn validator_signer_serve(
     options: ValidatorSignerServeOptions,
@@ -674,24 +726,8 @@ pub fn validator_signer_serve(
             "validator-signer-serve --deadline-ms must be positive",
         ));
     }
-    let vote = KeyFileSigner::open(&options.key_file)?;
-    let proposal = KeyFileSigner::open(
-        options
-            .proposal_key_file
-            .as_deref()
-            .unwrap_or(&options.key_file),
-    )?;
-    let fingerprints = vote
-        .keys
-        .validators
-        .iter()
-        .chain(&proposal.keys.validators)
-        .map(|key| {
-            hex_to_bytes(&key.public_key_hex)
-                .map(|bytes| hash_hex("postfiat.validator-signer.key.v1", &bytes))
-                .map_err(invalid_data)
-        })
-        .collect::<io::Result<Vec<_>>>()?;
+    let (vote, proposal, fingerprints, vote_keys, proposal_keys) =
+        load_signer_key_files(&options.key_file, options.proposal_key_file.as_deref())?;
     let domain = match (&options.chain_id, &options.genesis_hash) {
         (Some(chain_id), Some(genesis_hash)) => Some(crate::validator_signer_guard::GuardDomain {
             chain_id: chain_id.clone(),
@@ -708,18 +744,6 @@ pub fn validator_signer_serve(
     };
     // Every import file is read and checked before the guard directory is
     // created or opened: a wrong path or a damaged file creates nothing.
-    let vote_keys = vote
-        .keys
-        .validators
-        .iter()
-        .map(ValidatorPublicKey::from)
-        .collect::<Vec<_>>();
-    let proposal_keys = proposal
-        .keys
-        .validators
-        .iter()
-        .map(ValidatorPublicKey::from)
-        .collect::<Vec<_>>();
     let owned_locks = options
         .import_owned_locks
         .as_deref()

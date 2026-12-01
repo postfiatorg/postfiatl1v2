@@ -519,3 +519,312 @@ fn rpc_serve_under_another_user_signs_through_the_group_socket() {
         "{reasons}"
     );
 }
+
+#[test]
+fn lower_marks_cli_requires_committed_height_and_checks_consensus_export() {
+    if !temp_dir_custody_safe() {
+        return;
+    }
+    let root = std::env::temp_dir().join(format!(
+        "pf-vsig-lower-cli-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    let mut children = Children(Vec::new(), root.clone());
+    let data_dir = root.join("node");
+    init_consensus_v2(InitConsensusV2Options {
+        data_dir: data_dir.clone(),
+        chain_id: CHAIN_ID.to_string(),
+        node_id: "validator-0".to_string(),
+        validator_count: 4,
+        activation_height: 1,
+        storage_activation_height: None,
+    })
+    .expect("init chain");
+    let signer_dir = root.join("signer");
+    fs::create_dir_all(&signer_dir).expect("signer dir");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for directory in [&root, &signer_dir] {
+            fs::set_permissions(directory, fs::Permissions::from_mode(0o700))
+                .expect("custody mode");
+        }
+    }
+    let key_file = signer_dir.join(VALIDATOR_KEYS_FILE);
+    fs::rename(data_dir.join(VALIDATOR_KEYS_FILE), &key_file).expect("move key");
+    let local = status(NodeOptions {
+        data_dir: data_dir.clone(),
+    })
+    .expect("status");
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    let state_dir = signer_dir.join("guard");
+    let socket = signer_dir.join("validator-0.sock");
+    children.0.push(
+        Command::new(node_bin())
+            .args([
+                "validator-signer-serve",
+                "--state-dir",
+                &path(&state_dir),
+                "--initialize-state",
+                "--chain-id",
+                CHAIN_ID,
+                "--genesis-hash",
+                &local.genesis_hash,
+                "--key-file",
+                &path(&key_file),
+                "--socket",
+                &path(&socket),
+                "--allow-peer-uid",
+                &euid.to_string(),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn signer"),
+    );
+    wait_for("signer socket", || socket.exists());
+
+    // Push a consensus mark far ahead, then stop the signer.
+    use postfiat_node::{SocketSigner, ValidatorSigner};
+    let message = serde_json::json!([
+        CHAIN_ID,
+        local.genesis_hash,
+        1,
+        5_000,
+        0,
+        "b".repeat(96),
+        "validator-0",
+        "transparent",
+        "c".repeat(96),
+        "d".repeat(96),
+        [],
+        "validator-0",
+        true
+    ]);
+    let signer = SocketSigner::connect(&socket, Duration::from_secs(5)).expect("connect signer");
+    signer
+        .sign(
+            "validator-0",
+            b"postfiat-l1-v2/block-certificate/v1",
+            &serde_json::to_vec(&message).expect("tuple"),
+        )
+        .expect("push mark");
+    children.0[0].kill().expect("kill signer");
+    children.0[0].wait().expect("wait signer");
+
+    // Missing --committed-height fails.
+    let missing = Command::new(node_bin())
+        .args([
+            "validator-signer-lower-marks",
+            "--state-dir",
+            &path(&state_dir),
+            "--to-height",
+            "101",
+            "--reason",
+            "missing flag",
+        ])
+        .output()
+        .expect("run lower-marks");
+    assert!(!missing.status.success());
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(stderr.contains("missing --committed-height"), "{stderr}");
+
+    // Lowering to committed_height fails.
+    let at_committed = Command::new(node_bin())
+        .args([
+            "validator-signer-lower-marks",
+            "--state-dir",
+            &path(&state_dir),
+            "--committed-height",
+            "100",
+            "--to-height",
+            "100",
+            "--reason",
+            "too low",
+        ])
+        .output()
+        .expect("run lower-marks");
+    assert!(!at_committed.status.success());
+    let stderr = String::from_utf8_lossy(&at_committed.stderr);
+    assert!(
+        stderr.contains("validator_signer_state_invalid"),
+        "{stderr}"
+    );
+
+    // Export floor blocks lowering below max(committed + 1, max mark height).
+    let export_path = root.join("consensus-export.json");
+    let export = postfiat_node::ConsensusSignerExportV1 {
+        schema: postfiat_node::CONSENSUS_SIGNER_EXPORT_SCHEMA_V1.to_string(),
+        validator_id: "validator-0".to_string(),
+        chain_id: CHAIN_ID.to_string(),
+        genesis_hash: local.genesis_hash.clone(),
+        committed_height: 100,
+        marks: vec![postfiat_node::ConsensusSignerMarkV1 {
+            family: "v2_prepare".to_string(),
+            height: 105,
+            view: 1,
+        }],
+    };
+    fs::write(&export_path, serde_json::to_vec(&export).expect("export")).expect("write export");
+    let state_before = fs::read(state_dir.join("state.json")).expect("read state.json");
+
+    // --consensus-export without --key-file is refused.
+    let missing_key = Command::new(node_bin())
+        .args([
+            "validator-signer-lower-marks",
+            "--state-dir",
+            &path(&state_dir),
+            "--committed-height",
+            "100",
+            "--to-height",
+            "105",
+            "--reason",
+            "missing key file",
+            "--consensus-export",
+            &path(&export_path),
+        ])
+        .output()
+        .expect("run lower-marks");
+    assert!(!missing_key.status.success());
+    let stderr = String::from_utf8_lossy(&missing_key.stderr);
+    assert!(stderr.contains("--key-file"), "{stderr}");
+
+    // Export for another validator_id is refused without mutating state or journal.
+    let other_validator_export_path = root.join("other-validator-export.json");
+    let mut other_validator_export = export.clone();
+    other_validator_export.validator_id = "validator-9".to_string();
+    fs::write(
+        &other_validator_export_path,
+        serde_json::to_vec(&other_validator_export).expect("other export"),
+    )
+    .expect("write other export");
+    let wrong_validator = Command::new(node_bin())
+        .args([
+            "validator-signer-lower-marks",
+            "--state-dir",
+            &path(&state_dir),
+            "--committed-height",
+            "100",
+            "--to-height",
+            "105",
+            "--reason",
+            "other validator",
+            "--consensus-export",
+            &path(&other_validator_export_path),
+            "--key-file",
+            &path(&key_file),
+        ])
+        .output()
+        .expect("run lower-marks");
+    assert!(!wrong_validator.status.success());
+    let stderr = String::from_utf8_lossy(&wrong_validator.stderr);
+    assert!(stderr.contains("validator_signer_import_empty"), "{stderr}");
+
+    // A --key-file that does not match state.keys is refused.
+    let other_node_dir = root.join("other-node");
+    init_consensus_v2(InitConsensusV2Options {
+        data_dir: other_node_dir.clone(),
+        chain_id: CHAIN_ID.to_string(),
+        node_id: "validator-1".to_string(),
+        validator_count: 4,
+        activation_height: 1,
+        storage_activation_height: None,
+    })
+    .expect("init other chain");
+    let wrong_key_file = other_node_dir.join(VALIDATOR_KEYS_FILE);
+    let wrong_keys = Command::new(node_bin())
+        .args([
+            "validator-signer-lower-marks",
+            "--state-dir",
+            &path(&state_dir),
+            "--committed-height",
+            "100",
+            "--to-height",
+            "105",
+            "--reason",
+            "wrong key file",
+            "--consensus-export",
+            &path(&export_path),
+            "--key-file",
+            &path(&wrong_key_file),
+        ])
+        .output()
+        .expect("run lower-marks");
+    assert!(!wrong_keys.status.success());
+    let stderr = String::from_utf8_lossy(&wrong_keys.stderr);
+    assert!(
+        stderr.contains("validator_signer_state_invalid"),
+        "{stderr}"
+    );
+
+    let below_export = Command::new(node_bin())
+        .args([
+            "validator-signer-lower-marks",
+            "--state-dir",
+            &path(&state_dir),
+            "--committed-height",
+            "100",
+            "--to-height",
+            "104",
+            "--reason",
+            "below export",
+            "--consensus-export",
+            &path(&export_path),
+            "--key-file",
+            &path(&key_file),
+        ])
+        .output()
+        .expect("run lower-marks");
+    assert!(!below_export.status.success());
+
+    // None of the refused invocations wrote a journal or modified state.json.
+    assert!(!state_dir.join("lowered.journal").exists());
+    assert_eq!(
+        fs::read(state_dir.join("state.json")).expect("read state.json"),
+        state_before
+    );
+
+    // Lowering to 105 with --consensus-export and --key-file succeeds.
+    let ok = Command::new(node_bin())
+        .args([
+            "validator-signer-lower-marks",
+            "--state-dir",
+            &path(&state_dir),
+            "--committed-height",
+            "100",
+            "--to-height",
+            "105",
+            "--reason",
+            "repair pushed mark",
+            "--consensus-export",
+            &path(&export_path),
+            "--key-file",
+            &path(&key_file),
+        ])
+        .output()
+        .expect("run lower-marks");
+    assert!(
+        ok.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let stdout: serde_json::Value =
+        serde_json::from_slice(&ok.stdout).expect("lower-marks json output");
+    assert_eq!(stdout["committed_height"], 100);
+    assert_eq!(stdout["to_height"], 105);
+    assert_eq!(stdout["consensus_export_floor"], 105);
+    assert_eq!(stdout["consensus_export_validator_id"], "validator-0");
+    assert_eq!(stdout["lowered"].as_array().unwrap().len(), 1);
+    let journal = fs::read_to_string(state_dir.join("lowered.journal")).expect("read journal");
+    let journal_entry: serde_json::Value =
+        serde_json::from_str(journal.trim()).expect("journal json");
+    assert_eq!(journal_entry["consensus_export_floor"], 105);
+    assert_eq!(
+        journal_entry["consensus_export_validator_id"],
+        "validator-0"
+    );
+}
