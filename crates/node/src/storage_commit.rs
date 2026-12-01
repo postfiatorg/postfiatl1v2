@@ -520,6 +520,16 @@ pub(super) fn validate_validator_registry_for_validators(
     validators: &[String],
 ) -> io::Result<()> {
     validate_validator_registry(registry)?;
+    if registry.validators.len() < validators.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "validator registry has {} keys, expected at least {}",
+                registry.validators.len(),
+                validators.len()
+            ),
+        ));
+    }
     for node_id in validators {
         validator_registry_record(registry, node_id)?;
     }

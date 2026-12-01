@@ -41,7 +41,10 @@ chain:
   already checks each certificate against the governed set. On
   `postfiat-wan-devnet-2` the two derivations give the same ids and keys at
   every block, across the validator-5 key rotation (test
-  `live_committee_derivation_old_and_new_agree_on_every_block`).
+  `live_committee_derivation_old_and_new_agree_on_every_block`). They differ
+  only once a validator is removed, admitted, suspended or restored, where
+  the old derivation stalled the chain. Make no such change until every
+  validator runs this release.
 - **An owned input lock holds across committees.** See invariant 6 in
   [FastPay for agents](../integrate/fastpay-for-agents.md). It is each
   validator's local signing rule; it changes no block or state root.

@@ -5282,7 +5282,17 @@ pub(super) fn load_validator_pubkeys(
 pub(super) fn load_active_validator_pubkeys(
     data_dir: &std::path::Path,
 ) -> io::Result<Vec<(String, String)>> {
-    let governance = NodeStore::new(data_dir).read_governance()?;
+    let store = NodeStore::new(data_dir);
+    // A data folder with no governance state yet (a FastPay-only verifier
+    // folder holds genesis, ledger and registry) has the genesis set, as
+    // block replay starts from.
+    let governance = match store.read_governance() {
+        Ok(governance) => governance,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            GovernanceState::new(store.read_genesis()?.validator_count)
+        }
+        Err(error) => return Err(error),
+    };
     active_validator_pubkeys_for(data_dir, &governance)
 }
 
