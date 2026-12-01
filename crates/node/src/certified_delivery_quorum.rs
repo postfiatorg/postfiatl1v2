@@ -626,7 +626,7 @@ pub(super) fn certified_delivery_quorum_check(
         return Ok(Ok(report));
     }
 
-    let active_validators = active_validator_ids_for_node(NodeOptions {
+    let active_validators = postfiat_node::active_validator_ids_for_node(NodeOptions {
         data_dir: data_dir.to_path_buf(),
     })
     .map_err(|error| format!("certified delivery gate active validator read failed: {error}"))?;

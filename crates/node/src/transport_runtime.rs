@@ -2691,8 +2691,13 @@ pub(super) fn transport_authenticated_peer_health_quorum(
     local_status: &StatusReport,
     timeout_ms: u64,
 ) -> Result<(usize, usize), String> {
-    let targets =
-        active_transport_targets(data_dir, topology, local_status, "transport health")?;
+    let targets = active_transport_targets(
+        data_dir,
+        topology,
+        local_status,
+        local_status.block_height.saturating_add(1),
+        "transport health",
+    )?;
     let required = targets.len();
     let outcomes = std::thread::scope(|scope| {
         targets
