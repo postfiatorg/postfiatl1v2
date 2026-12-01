@@ -2243,7 +2243,34 @@ fn voter_rejects_too_early_heartbeat_prepare_vote_and_allows_after_interval() {
     let port = listener.local_addr().expect("addr").port();
     let topology_file = write_single_validator_topology(&root, &data_dir, port);
     let vote_dir = data_dir.join("votes");
-    let _inbox = register_inbox(&data_dir, 500, 0).expect("register inbox");
+
+    // Build an empty heartbeat proposal for height 1 view 0 before starting
+    // the heartbeat policy timer so slow debug-build signing cannot exhaust
+    // the minimum voter interval before the early vote request arrives.
+    let hb_batch = root.join("hb.json");
+    assert!(write_heartbeat_batch(&data_dir, 1, &hb_batch).expect("hb batch"));
+    let hb_proposal = root.join("hb-prop.json");
+    let proposal_file = propose_batch(BatchProposalOptions {
+        data_dir: data_dir.clone(),
+        verify_block_log: false,
+        batch_kind: Some("transparent".to_string()),
+        batch_file: hb_batch.clone(),
+        key_file: Some(data_dir.join(VALIDATOR_KEYS_FILE)),
+        validator_id: Some("validator-0".to_string()),
+        view: Some(0),
+        timeout_certificate_file: None,
+        proposal_file: hb_proposal.clone(),
+    })
+    .expect("propose hb");
+    let v2_prop = create_consensus_v2_proposal_for_block(
+        &data_dir,
+        &proposal_file,
+        None,
+        &data_dir.join(VALIDATOR_KEYS_FILE),
+    )
+    .expect("v2 prop");
+
+    let _inbox = register_inbox(&data_dir, 2_500, 0).expect("register inbox");
 
     // Start the real transport validator service so we exercise
     // handle_transport_block_vote_line end to end.
@@ -2279,30 +2306,6 @@ fn voter_rejects_too_early_heartbeat_prepare_vote_and_allows_after_interval() {
         )
     });
 
-    // Build an empty heartbeat proposal for height 1 view 0.
-    let hb_batch = root.join("hb.json");
-    assert!(write_heartbeat_batch(&data_dir, 1, &hb_batch).expect("hb batch"));
-    let hb_proposal = root.join("hb-prop.json");
-    let proposal_file = propose_batch(BatchProposalOptions {
-        data_dir: data_dir.clone(),
-        verify_block_log: false,
-        batch_kind: Some("transparent".to_string()),
-        batch_file: hb_batch.clone(),
-        key_file: Some(data_dir.join(VALIDATOR_KEYS_FILE)),
-        validator_id: Some("validator-0".to_string()),
-        view: Some(0),
-        timeout_certificate_file: None,
-        proposal_file: hb_proposal.clone(),
-    })
-    .expect("propose hb");
-    let v2_prop = create_consensus_v2_proposal_for_block(
-        &data_dir,
-        &proposal_file,
-        None,
-        &data_dir.join(VALIDATOR_KEYS_FILE),
-    )
-    .expect("v2 prop");
-
     // Immediately requesting a prepare vote must be refused before signing/locking.
     let early = transport_block_vote_request(TransportBlockVoteRequestOptions {
         data_dir: data_dir.clone(),
@@ -2335,8 +2338,8 @@ fn voter_rejects_too_early_heartbeat_prepare_vote_and_allows_after_interval() {
         "refused early heartbeat must not write a signed vote"
     );
 
-    // Wait past the minimum interval (450 ms for heartbeat_interval_ms=500) and retry.
-    thread::sleep(Duration::from_millis(520));
+    // Wait past the minimum interval (2,250 ms for heartbeat_interval_ms=2,500) and retry.
+    thread::sleep(Duration::from_millis(2_350));
     let allowed = transport_block_vote_request(TransportBlockVoteRequestOptions {
         data_dir: data_dir.clone(),
         topology_file,
@@ -2365,7 +2368,7 @@ fn voter_rejects_too_early_heartbeat_prepare_vote_and_allows_after_interval() {
     // Observing tip height 1 resets the timer; re-observing 1 does not.
     note_tip_height_observed(&data_dir, 1);
     assert!(check_heartbeat_prepare_vote_allowed(&data_dir, 2).is_err());
-    thread::sleep(Duration::from_millis(520));
+    thread::sleep(Duration::from_millis(2_350));
     note_tip_height_observed(&data_dir, 1);
     assert!(check_heartbeat_prepare_vote_allowed(&data_dir, 2).is_ok());
 
