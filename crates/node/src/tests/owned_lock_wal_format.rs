@@ -338,3 +338,80 @@ fn append_owned_lock_wal(data_dir: &std::path::Path, record: &[u8]) -> io::Resul
 
 
 }
+
+/// Second read of #402: a real snapshot export then import kept the lock but
+/// wrote it as the legacy `owned_locks.json` with an empty WAL, so a
+/// release from before cross-root locks read the restored directory and
+/// signed a conflicting order under another root. The exported WAL now
+/// carries the v2 marker (covered by the manifest like every file) and the
+/// restored directory refuses the old reader before any new reservation.
+#[test]
+fn snapshot_export_and_import_keep_the_lock_file_one_way() {
+    let source = lock_dir("snapshot-source");
+    std::fs::remove_dir_all(&source).unwrap();
+    init(InitOptions {
+        data_dir: source.clone(),
+        chain_id: "owned-lock-snapshot".into(),
+        node_id: "validator-0".into(),
+        validator_count: 1,
+    })
+    .unwrap();
+    // No locks: the exported WAL stays empty, as before.
+    let empty_snapshot = unique_test_dir("owned-lock-format-snapshot-empty");
+    export_snapshot(SnapshotExportOptions {
+        data_dir: source.clone(),
+        snapshot_dir: empty_snapshot.clone(),
+    })
+    .unwrap();
+    assert!(std::fs::read(empty_snapshot.join("owned_locks.wal"))
+        .unwrap()
+        .is_empty());
+
+    reserve(&source, ROOT_A, "order-a").unwrap();
+    let snapshot = unique_test_dir("owned-lock-format-snapshot-export");
+    let manifest = export_snapshot(SnapshotExportOptions {
+        data_dir: source.clone(),
+        snapshot_dir: snapshot.clone(),
+    })
+    .unwrap();
+    let wal = std::fs::read(snapshot.join("owned_locks.wal")).unwrap();
+    let entry = manifest
+        .files
+        .iter()
+        .find(|file| file.name == "owned_locks.wal")
+        .expect("manifest lists the lock WAL");
+    assert_eq!(entry.bytes, wal.len() as u64);
+    assert_eq!(entry.hash_hex, hash_hex("postfiat.snapshot.file.v1", &wal));
+    assert_eq!(wal_schemas(&snapshot), ["postfiat-owned-lock-wal-v2"]);
+
+    let restored = unique_test_dir("owned-lock-format-snapshot-restored");
+    import_snapshot(SnapshotImportOptions {
+        data_dir: restored.clone(),
+        snapshot_dir: snapshot.clone(),
+        node_id: None,
+    })
+    .unwrap();
+    // The old release refuses the restored directory as it is...
+    let old_load = pre_cross_root::load_owned_input_locks(&restored);
+    let old_reserve = pre_cross_root::reserve_owned_input_locks(
+        &restored,
+        std::slice::from_ref(&input()),
+        ROOT_B,
+        "order-b",
+        "old-release",
+    );
+    // ...and this release keeps the lock across roots.
+    let locks = crate::consensus_artifacts::load_owned_input_locks_for_test(&restored).unwrap();
+    let conflict = reserve(&restored, ROOT_B, "order-b");
+    for dir in [&source, &empty_snapshot, &snapshot, &restored] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    let error = old_reserve.expect_err("old release reserved a conflicting order after restore");
+    assert!(error.to_string().contains("unsupported schema"), "{error}");
+    assert!(old_load.is_err());
+    assert_eq!(locks.len(), 1);
+    assert_eq!(
+        conflict.unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+}

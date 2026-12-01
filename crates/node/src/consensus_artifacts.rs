@@ -5184,14 +5184,7 @@ pub(super) fn reserve_owned_input_locks(
     if !upgraded && !locks_map.is_empty() {
         // One-way upgrade of a v1 file on first open, before any signature:
         // from here on a release that reads only v1 refuses this file.
-        let record = serde_json::json!({
-            "schema": OWNED_LOCK_WAL_SCHEMA_V2,
-            "operation": "upgrade-from-v1",
-            "entries": {},
-        });
-        let mut encoded = serde_json::to_vec(&record).map_err(invalid_data)?;
-        encoded.push(b'\n');
-        append_owned_lock_wal(data_dir, &encoded)?;
+        append_owned_lock_wal(data_dir, &owned_lock_wal_v2_marker()?)?;
     }
 
     // A lock is on the object version, whatever committee or registry root it
@@ -5427,6 +5420,32 @@ pub(super) fn load_owned_input_locks_for_snapshot(
     data_dir: &std::path::Path,
 ) -> io::Result<serde_json::Map<String, serde_json::Value>> {
     load_owned_input_locks(data_dir)
+}
+
+/// The WAL a snapshot exports next to the merged `owned_locks.json`: empty
+/// when there are no locks and the file was never upgraded (as before),
+/// otherwise the single v2 marker record, so the restored directory keeps
+/// the one-way format and a release that reads only v1 refuses it.
+pub(super) fn owned_locks_wal_for_snapshot(data_dir: &std::path::Path) -> io::Result<Vec<u8>> {
+    let (locks, upgraded) = load_owned_input_locks_with_format(data_dir)?;
+    if upgraded || !locks.is_empty() {
+        owned_lock_wal_v2_marker()
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+/// A v2 WAL record without entries: written once when a v1 file is
+/// upgraded and as the WAL of an exported snapshot holding locks.
+fn owned_lock_wal_v2_marker() -> io::Result<Vec<u8>> {
+    let record = serde_json::json!({
+        "schema": OWNED_LOCK_WAL_SCHEMA_V2,
+        "operation": "upgrade-from-v1",
+        "entries": {},
+    });
+    let mut encoded = serde_json::to_vec(&record).map_err(invalid_data)?;
+    encoded.push(b'\n');
+    Ok(encoded)
 }
 
 #[cfg(test)]
