@@ -112,6 +112,7 @@ jobs:
         run: |
           python -m pytest python/tests
           python -m unittest discover -s ops/withdraw
+          python -m unittest discover -s ops/chain-watch
           python scripts/test-a666-remote-sync-round.py
           python scripts/test-a666-ce22-remote-finality-op.py
           python scripts/test-validator-uptime-schema.py
