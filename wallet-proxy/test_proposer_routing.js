@@ -1,28 +1,30 @@
-const assert = require('assert');
-const { spawnSync } = require('child_process');
+'use strict';
 
+const assert = require('assert');
+const net = require('net');
+const path = require('path');
+const { spawn, spawnSync } = require('child_process');
+
+delete process.env.RPC_FLEET;
+delete process.env.LISTEN_HOST;
+
+const serverExports = require('./server');
 const {
+  FINALITY_TCP_TIMEOUT_MS,
+  RPC_FLEET,
+  RPC_FLEET_CONFIGURED,
+  RPC_HOST,
+  TCP_TIMEOUT_MS,
   addProxyRouteEvent,
-  finalityFailureCanAdvanceView,
-  chooseProposerEndpointCached,
-  chooseProposerEndpointFromStatuses,
-  chooseProposerEndpointWithRetry,
-  chooseSequencedAccountReadEndpoint,
-  deterministicProposer,
-  endpointStatusMeetsRoute,
-  endpointStatusMeetsSequencedReadRoute,
   isFastpayBroadcastMethod,
   isFinalityMethod,
-  isSequencedAccountMethod,
   normalizeFastpayBroadcastRequest,
   parseRpcFleet,
-  primeNextProposerRouteCacheFromResponse,
-  proposerEndpointForHeight,
-  recoverFinalityAcrossViews,
-  requestWithProxyReadiness,
-  shouldUseFirstReadySequencedRead,
+  resolveRpcTarget,
   waitForFastpayConvergedGroup,
-} = require('./server');
+} = serverExports;
+
+const REPO_ROOT = path.join(__dirname, '..');
 
 function status(validatorId, height = 479, root = 'root-479') {
   const port = 27650 + Number(validatorId.split('-')[1]);
@@ -37,157 +39,43 @@ function status(validatorId, height = 479, root = 'root-479') {
   };
 }
 
-function testDeterministicProposer() {
-  const validators = ['validator-4', 'validator-0', 'validator-2', 'validator-1', 'validator-5', 'validator-3'];
-  assert.strictEqual(deterministicProposer(validators, 479, 0), 'validator-5');
-  assert.strictEqual(deterministicProposer(validators, 480, 0), 'validator-0');
-  assert.strictEqual(deterministicProposer(validators, 480, 1), 'validator-1');
-}
-
-function testProposerEndpointForHeightUsesDefaultFleet() {
-  const selected = proposerEndpointForHeight(480);
-  assert.strictEqual(selected.proposer, 'validator-0');
-  assert.strictEqual(selected.endpoint.validatorId, 'validator-0');
-}
-
-function testProposerEndpointForHeightRotatesAcrossRecoveryViews() {
-  const validators = [
-    'validator-0',
-    'validator-1',
-    'validator-2',
-    'validator-3',
-    'validator-4',
-    'validator-5',
-  ];
-  const viewZero = proposerEndpointForHeight(480, 0);
-  const viewOne = proposerEndpointForHeight(480, 1);
-
-  assert.strictEqual(viewZero.proposer, deterministicProposer(validators, 480, 0));
-  assert.strictEqual(viewOne.proposer, deterministicProposer(validators, 480, 1));
-  assert.notStrictEqual(
-    viewOne.proposer,
-    viewZero.proposer,
-    'a recovery view must route to the deterministic later-view proposer',
-  );
-}
-
-async function testFinalityRecoveryCollectsQuorumAndRoutesLaterView() {
-  const route = {
-    routed: true,
-    proposer: 'validator-0',
-    height: 480,
-    view: 0,
-    quorum: 5,
-    required_current_height: 479,
-    required_state_root: 'root-479',
-    required_parent_hash: 'tip-479',
-  };
-  const fleet = Array.from({ length: 6 }, (_, index) => ({
-    validatorId: `validator-${index}`,
-    host: '127.0.0.1',
-    port: 27650 + index,
-  }));
-  const timeoutCalls = [];
-  const recoveryCalls = [];
-  const recovered = await recoverFinalityAcrossViews({
-    version: 'postfiat-local-rpc-v1',
-    id: 'recover-me',
-    method: 'mempool_submit_signed_transfer_finality',
-    params: { signed_transfer_json: '{"signed":true}' },
-  }, route, {
-    fleet,
-    maxRecoveryViews: 1,
-    collectStatuses: async () => fleet.map((endpoint) => ({
-      ok: true,
-      endpoint,
-      status: {
-        block_height: 479,
-        block_tip_hash: 'tip-479',
-        state_root: 'root-479',
-      },
-    })),
-    requester: async (host, port, request) => {
-      timeoutCalls.push({ host, port, request });
-      const validator = fleet.find((endpoint) => endpoint.port === port).validatorId;
-      return {
-        ok: true,
-        result: {
-          schema: 'postfiat.block_timeout_vote.v1',
-          block_height: 480,
-          view: 0,
-          vote: { validator },
-          consensus_v2_vote: { validator },
-        },
-      };
-    },
-    requestLine: async (host, port, request) => {
-      recoveryCalls.push({ host, port, request });
-      return JSON.stringify({ id: request.id, ok: true, result: { recovered: true }, events: [] });
-    },
-  });
-
-  assert.strictEqual(timeoutCalls.length, 6);
-  assert.strictEqual(recoveryCalls.length, 1);
-  assert.strictEqual(recoveryCalls[0].port, 27651, 'height 480 view 1 proposer is validator-1');
-  assert.strictEqual(recoveryCalls[0].request.params.proxy_consensus_view, 1);
-  const recoveryParams = recoveryCalls[0].request.params;
-  assert.strictEqual(recoveryParams.proxy_timeout_votes_encoding, 'gzip-base64-chunks-v1');
-  const recoveryEncodedVotes = Array.from(
-    { length: recoveryParams.proxy_timeout_votes_chunk_count },
-    (_, index) => recoveryParams[`proxy_timeout_votes_chunk_${String(index).padStart(4, '0')}`],
-  ).join('');
-  const recoveryVotes = JSON.parse(
-    require('zlib').gunzipSync(Buffer.from(recoveryEncodedVotes, 'base64')).toString('utf8'),
-  );
-  assert.strictEqual(recoveryVotes.length, 5);
-  assert.strictEqual(recovered.route.view, 1);
-  assert.strictEqual(recovered.route.proposer, 'validator-1');
-  assert.strictEqual(JSON.parse(recovered.line).ok, true);
-}
-
-async function testFinalityRecoveryRefusesAParentWithoutQuorum() {
-  const fleet = Array.from({ length: 6 }, (_, index) => ({
-    validatorId: `validator-${index}`,
-    host: '127.0.0.1',
-    port: 27650 + index,
-  }));
-  await assert.rejects(
-    recoverFinalityAcrossViews({ id: 'stale', method: 'mempool_submit_signed_transfer_finality' }, {
-      height: 480,
-      required_current_height: 479,
-      required_state_root: 'root-479',
-      required_parent_hash: 'tip-479',
-    }, {
-      fleet,
-      maxRecoveryViews: 1,
-      collectStatuses: async () => fleet.map((endpoint, index) => ({
-        ok: true,
-        endpoint,
-        status: {
-          block_height: index < 4 ? 479 : 480,
-          block_tip_hash: index < 4 ? 'tip-479' : 'tip-480',
-          state_root: index < 4 ? 'root-479' : 'root-480',
-        },
-      })),
-    }),
-    /parent is not held by quorum/,
-  );
+function testProposerChoiceAndRoundSkippingAreRemoved() {
+  for (const removed of [
+    'chooseProposerEndpointCached',
+    'chooseProposerEndpointFromStatuses',
+    'chooseProposerEndpointWithRetry',
+    'chooseSequencedAccountReadEndpoint',
+    'collectFinalityTimeoutVotes',
+    'deterministicProposer',
+    'endpointStatusMeetsRoute',
+    'endpointStatusMeetsSequencedReadRoute',
+    'finalityFailureCanAdvanceView',
+    'isSequencedAccountMethod',
+    'primeNextProposerRouteCache',
+    'primeNextProposerRouteCacheFromResponse',
+    'proposerEndpointForHeight',
+    'recoverFinalityAcrossViews',
+    'rememberFinalizedReadEndpoint',
+    'requestWithProxyReadiness',
+    'shouldUseFirstReadySequencedRead',
+  ]) {
+    assert.strictEqual(
+      serverExports[removed],
+      undefined,
+      `${removed} must be removed from wallet-proxy/server`,
+    );
+  }
 }
 
 function testFinalityMethodFilter() {
   assert.strictEqual(isFinalityMethod('mempool_submit_signed_transfer_finality'), true);
   assert.strictEqual(isFinalityMethod('mempool_submit_signed_payment_v2_finality'), true);
+  assert.strictEqual(isFinalityMethod('mempool_submit_signed_asset_transaction_finality'), true);
+  assert.strictEqual(isFinalityMethod('mempool_submit_signed_offer_transaction_finality'), true);
+  assert.strictEqual(isFinalityMethod('mempool_submit_signed_escrow_transaction_finality'), true);
   assert.strictEqual(isFinalityMethod('mempool_submit_fastlane_primary_finality'), true);
   assert.strictEqual(isFinalityMethod('status'), false);
   assert.strictEqual(isFinalityMethod('mempool_submit_signed_transfer'), false);
-}
-
-function testSequencedAccountMethodFilter() {
-  assert.strictEqual(isSequencedAccountMethod('transfer_fee_quote'), true);
-  assert.strictEqual(isSequencedAccountMethod('asset_fee_quote'), true);
-  assert.strictEqual(isSequencedAccountMethod('offer_fee_quote'), true);
-  assert.strictEqual(isSequencedAccountMethod('status'), false);
-  assert.strictEqual(isSequencedAccountMethod('mempool_submit_signed_transfer_finality'), false);
 }
 
 function testFastpayBroadcastMethodFilter() {
@@ -229,38 +117,6 @@ function testRemovedWrapIsNotNormalizedIntoMutation() {
   assert.strictEqual(preselected.params.object_id, '11'.repeat(32));
 }
 
-function testChooseProposerEndpointRequiresMajorityConvergence() {
-  const fleet = [0, 1, 2, 3, 4, 5].map((idx) => status(`validator-${idx}`));
-  const selected = chooseProposerEndpointFromStatuses(fleet);
-  assert.strictEqual(selected.endpoint.validatorId, 'validator-0');
-  assert.strictEqual(selected.route.height, 480);
-  assert.strictEqual(selected.route.converged_count, 6);
-
-  const divergent = [0, 1, 2, 3, 4, 5].map((idx) => status(`validator-${idx}`, idx));
-  assert.throws(
-    () => chooseProposerEndpointFromStatuses(divergent),
-    /fleet is not converged enough/,
-  );
-}
-
-async function testChooseProposerEndpointRetriesTransientDivergence() {
-  const converged = [0, 1, 2, 3, 4, 5].map((idx) => status(`validator-${idx}`));
-  const divergent = [0, 1, 2, 3, 4, 5].map((idx) => status(`validator-${idx}`, idx));
-  let attempts = 0;
-
-  const selected = await chooseProposerEndpointWithRetry([], {
-    retryMs: 0,
-    timeoutMs: 1000,
-    collectStatuses: async () => {
-      attempts += 1;
-      return attempts < 3 ? divergent : converged;
-    },
-  });
-
-  assert.strictEqual(selected.endpoint.validatorId, 'validator-0');
-  assert.strictEqual(selected.route.route_attempts, 3);
-}
-
 async function testFastpayConvergenceWaitRefreshesUntilRequiredCount() {
   const fleet = [0, 1, 2, 3, 4, 5]
     .map((idx) => ({ validatorId: `validator-${idx}`, host: `host-${idx}`, port: 27650 + idx }));
@@ -300,16 +156,7 @@ function testParseFleet() {
 
 function testRouteEventInjection() {
   const line = JSON.stringify({ id: 'x', ok: true, result: {}, events: [] });
-  const routed = JSON.parse(addProxyRouteEvent(line, {
-    routed: true,
-    proposer: 'validator-0',
-    height: 480,
-    view: 0,
-    quorum: 5,
-    converged_count: 6,
-  }));
-  assert.strictEqual(routed.proxy_route.proposer, 'validator-0');
-  assert.strictEqual(routed.events[0].event_type, 'proxy_proposer_route');
+  assert.strictEqual(addProxyRouteEvent(line, null), line);
 
   const fastpay = JSON.parse(addProxyRouteEvent(line, {
     routed: true,
@@ -322,419 +169,478 @@ function testRouteEventInjection() {
   assert.strictEqual(fastpay.proxy_route.validator, 'validator-3');
   assert.strictEqual(fastpay.events[0].event_type, 'proxy_fastpay_vote_route');
 
-  const quote = JSON.parse(addProxyRouteEvent(line, {
+  const generic = JSON.parse(addProxyRouteEvent(line, {
     routed: true,
-    route_kind: 'sequenced_account_read',
-    proposer: 'validator-2',
-    height: 487,
-    quorum: 5,
-    converged_count: 6,
+    validator: 'validator-2',
   }));
-  assert.strictEqual(quote.proxy_route.proposer, 'validator-2');
-  assert.strictEqual(quote.events[0].event_type, 'proxy_sequence_read_route');
+  assert.strictEqual(generic.proxy_route.validator, 'validator-2');
+  assert.strictEqual(generic.events[0].event_type, 'proxy_rpc_route');
 }
 
-function testEndpointStatusReadiness() {
-  const route = {
-    required_current_height: 479,
-    required_state_root: 'root-479',
-  };
-  assert.strictEqual(endpointStatusMeetsRoute({ block_height: 478, state_root: 'root-478' }, route), false);
-  assert.strictEqual(endpointStatusMeetsRoute({ block_height: 479, state_root: 'wrong' }, route), false);
-  assert.strictEqual(endpointStatusMeetsRoute({ block_height: 479, state_root: 'root-479' }, route), true);
-  assert.strictEqual(endpointStatusMeetsRoute({ block_height: 480, state_root: 'root-480' }, route), false);
-  const pinnedRoute = { ...route, required_parent_hash: 'tip-479' };
-  assert.strictEqual(endpointStatusMeetsRoute({ block_height: 479, state_root: 'root-479', block_tip_hash: 'tip-479' }, pinnedRoute), true);
-  assert.strictEqual(endpointStatusMeetsRoute({ block_height: 479, state_root: 'root-479', block_tip_hash: 'tip-479-fork' }, pinnedRoute), false);
-  assert.strictEqual(endpointStatusMeetsRoute({ block_height: 479, state_root: 'root-479' }, pinnedRoute), false);
-  assert.strictEqual(endpointStatusMeetsRoute({ block_height: 479, state_root: 'root-479', block_tip_hash: 'tip-479-fork' }, route), true);
-  assert.strictEqual(endpointStatusMeetsSequencedReadRoute({ block_height: 478, state_root: 'root-478' }, route), false);
-  assert.strictEqual(endpointStatusMeetsSequencedReadRoute({ block_height: 479, state_root: 'wrong' }, route), false);
-  assert.strictEqual(endpointStatusMeetsSequencedReadRoute({ block_height: 479, state_root: 'root-479' }, route), true);
-  assert.strictEqual(endpointStatusMeetsSequencedReadRoute({ block_height: 480, state_root: 'root-480' }, route), true);
-}
+async function testSingleUpstreamModeWhenRpcFleetIsUnset() {
+  assert.strictEqual(RPC_FLEET_CONFIGURED, false);
+  assert.strictEqual(RPC_FLEET.length, 6);
+  assert.strictEqual(TCP_TIMEOUT_MS, 30_000);
+  assert.strictEqual(FINALITY_TCP_TIMEOUT_MS, 120_000);
 
-async function testDeferredFinalityPrimesNextProposerWithSingleEndpointReadiness() {
-  const line = JSON.stringify({
-    id: 'submit',
-    ok: true,
-    result: {
-      certified_sends_deferred: true,
-      finality: {
-        block: {
-          header: {
-            height: 479,
-            state_root: 'root-479',
-          },
-        },
-      },
-    },
-  });
-  primeNextProposerRouteCacheFromResponse(line, {
-    height: 479,
-    proposer: 'validator-5',
-    view: 0,
+  const statusTarget = await resolveRpcTarget('status');
+  assert.deepStrictEqual(statusTarget, {
+    endpoint: { validatorId: 'primary', host: RPC_HOST, port: 27650 },
+    route: null,
   });
 
-  let statusCalls = 0;
-  const selected = await chooseProposerEndpointCached([], {
-    routeKind: 'sequenced_account_read',
-    readyRetryMs: 0,
-    statusRequester: async () => {
-      statusCalls += 1;
-      return statusCalls === 1
-        ? { block_height: 478, state_root: 'root-478' }
-        : { block_height: 479, state_root: 'root-479' };
-    },
+  const finalityTarget = await resolveRpcTarget('mempool_submit_signed_transfer_finality');
+  assert.deepStrictEqual(finalityTarget, {
+    endpoint: { validatorId: 'primary', host: RPC_HOST, port: 27650 },
+    route: null,
   });
 
-  assert.strictEqual(selected.endpoint.validatorId, 'validator-0');
-  assert.strictEqual(selected.route.route_cache_hit, true);
-  assert.strictEqual(selected.route.route_kind, 'sequenced_account_read');
-  assert.strictEqual(selected.route.route_source, 'post_finality_deferred_cache');
-  assert.strictEqual(selected.route.required_current_height, 479);
-  assert.strictEqual(selected.route.ready_observed_height, 479);
-  assert.strictEqual(selected.route.route_attempts, 2);
-  assert.strictEqual(statusCalls, 2);
-
-  const submitRoute = await chooseProposerEndpointCached([], {
-    statusRequester: async () => {
-      statusCalls += 1;
-      return { block_height: 479, state_root: 'root-479' };
-    },
-  });
-  assert.strictEqual(submitRoute.endpoint.validatorId, 'validator-0');
-  assert.strictEqual(submitRoute.route.route_cache_hit, true);
-  assert.strictEqual(submitRoute.route.route_wait_ms, 0);
-  assert.strictEqual(submitRoute.route.route_attempts, 0);
-  assert.strictEqual(statusCalls, 2);
-}
-
-async function testPrimedRoutePinsTheFinalizedBlockHashAsParent() {
-  const line = JSON.stringify({
-    id: 'submit',
-    ok: true,
-    result: {
-      finality: {
-        block: {
-          header: {
-            height: 479,
-            state_root: 'root-479',
-            block_hash: 'tip-479',
-          },
-        },
-      },
-    },
-  });
-  const selection = primeNextProposerRouteCacheFromResponse(line, {
-    height: 479,
-    proposer: 'validator-5',
-    view: 0,
-  });
-  assert.strictEqual(selection.route.required_current_height, 479);
-  assert.strictEqual(selection.route.required_state_root, 'root-479');
-  assert.strictEqual(selection.route.required_parent_hash, 'tip-479');
-
-  let statusCalls = 0;
-  const selected = await chooseProposerEndpointCached([], {
-    routeKind: 'sequenced_account_read',
-    readyRetryMs: 0,
-    statusRequester: async () => {
-      statusCalls += 1;
-      return statusCalls === 1
-        ? { block_height: 479, state_root: 'root-479', block_tip_hash: 'tip-479-fork' }
-        : { block_height: 479, state_root: 'root-479', block_tip_hash: 'tip-479' };
-    },
-  });
-  assert.strictEqual(selected.endpoint.validatorId, 'validator-0');
-  assert.strictEqual(selected.route.route_cache_hit, true);
-  assert.strictEqual(selected.route.route_attempts, 2);
-  assert.strictEqual(statusCalls, 2);
-
-  const annotated = requestWithProxyReadiness({
-    id: 'submit',
-    method: 'mempool_submit_signed_transfer_finality',
-    params: { signed_transfer_json: '{"ok":true}' },
-  }, selected.route);
-  assert.strictEqual(annotated.params.proxy_required_current_height, 479);
-  assert.strictEqual(annotated.params.proxy_required_state_root, 'root-479');
-  assert.strictEqual(annotated.params.proxy_required_parent_hash, 'tip-479');
-
-  const reused = await chooseProposerEndpointCached([], {
-    routeKind: 'sequenced_account_read',
-    statusRequester: async () => {
-      throw new Error('a selection already ready for this parent must not probe again');
-    },
-  });
-  assert.strictEqual(reused.route.route_attempts, 0);
-  assert.strictEqual(statusCalls, 2);
-
-  selection.route.required_parent_hash = 'tip-479-b';
-  const reprobed = await chooseProposerEndpointCached([], {
-    routeKind: 'sequenced_account_read',
-    readyRetryMs: 0,
-    statusRequester: async () => {
-      statusCalls += 1;
-      return { block_height: 479, state_root: 'root-479', block_tip_hash: 'tip-479-b' };
-    },
-  });
-  assert.strictEqual(reprobed.route.route_attempts, 1);
-  assert.strictEqual(statusCalls, 3);
-}
-
-async function testDefaultFinalityRouteDoesNotTreatAForkTipAsTheFinalizedParent() {
-  // The finality submit path (no routeKind, ENABLE_RPC_PARENT_WAIT_FINALITY_ROUTE
-  // on by default) returns the primed route at once and checks readiness in the
-  // background. A proposer at the pinned height and state root whose tip is a
-  // different block must not be marked ready, and the submit must carry the
-  // finalized block hash so the node's own parent wait can refuse that tip.
-  const line = JSON.stringify({
-    id: 'submit',
-    ok: true,
-    result: {
-      finality: {
-        block: {
-          header: {
-            height: 479,
-            state_root: 'root-479',
-            block_hash: 'tip-479',
-          },
-        },
-      },
-    },
-  });
-  const selection = primeNextProposerRouteCacheFromResponse(line, {
-    height: 479,
-    proposer: 'validator-5',
-    view: 0,
-  });
-  let forkProbes = 0;
-  const selected = await chooseProposerEndpointCached([], {
-    readyRetryMs: 0,
-    timeoutMs: 20,
-    statusRequester: async () => {
-      forkProbes += 1;
-      return { block_height: 479, state_root: 'root-479', block_tip_hash: 'tip-479-fork' };
-    },
-  });
-  assert.strictEqual(selected.route.readiness_check, 'rpc_parent_wait_finality_route');
-  assert.strictEqual(selected.endpoint.validatorId, 'validator-0');
-  await selection.ready_in_flight;
-  assert.ok(forkProbes >= 1);
-  assert.strictEqual(selection.ready_observed_status, undefined);
-  assert.strictEqual(selection.ready_requirement_key, undefined);
-
-  const annotated = requestWithProxyReadiness({
-    id: 'submit',
-    method: 'mempool_submit_signed_transfer_finality',
-    params: { signed_transfer_json: '{"ok":true}' },
-  }, selected.route);
-  assert.strictEqual(annotated.params.proxy_required_current_height, 479);
-  assert.strictEqual(annotated.params.proxy_required_state_root, 'root-479');
-  assert.strictEqual(annotated.params.proxy_required_parent_hash, 'tip-479');
-}
-
-async function testSequencedReadUsesFirstReadyMinHeightEndpoint() {
-  const line = JSON.stringify({
-    id: 'submit',
-    ok: true,
-    result: {
-      certified_sends_deferred: true,
-      finality: {
-        block: {
-          header: {
-            height: 479,
-            state_root: 'root-479',
-          },
-        },
-      },
-    },
-  });
-  primeNextProposerRouteCacheFromResponse(line, {
-    height: 479,
-    proposer: 'validator-5',
-    view: 0,
-  });
-
-  const selected = await chooseSequencedAccountReadEndpoint([
-    { validatorId: 'validator-0', host: 'host-0', port: 27650 },
-    { validatorId: 'validator-2', host: 'host-2', port: 27652 },
-  ], {
-    skipBackgroundReadinessProbe: true,
-    statusRequester: async (endpoint) => {
-      if (endpoint.validatorId === 'validator-0') {
-        return { block_height: 480, state_root: 'root-480' };
-      }
-      return { block_height: 478, state_root: 'root-478' };
-    },
-  });
-
-  assert.strictEqual(selected.endpoint.validatorId, 'validator-0');
-  assert.strictEqual(selected.route.route_kind, 'sequenced_account_read');
-  assert.strictEqual(selected.route.read_validator, 'validator-0');
-  assert.strictEqual(selected.route.proposer, 'validator-0');
-  assert.strictEqual(selected.route.route_attempts, 1);
-  assert.strictEqual(selected.route.ready_observed_height, 480);
-  assert.strictEqual(selected.route.readiness_check, 'proxy_min_height_sequenced_read_route');
-  assert.strictEqual(selected.route.read_source, 'first_ready_min_height');
-}
-
-async function testFinalityResponseCanWarmNextProposerReadiness() {
-  const line = JSON.stringify({
-    id: 'submit',
-    ok: true,
-    result: {
-      finality: {
-        block: {
-          header: {
-            height: 479,
-            state_root: 'root-479',
-          },
-        },
-      },
-    },
-  });
-  let statusCalls = 0;
-  const selection = primeNextProposerRouteCacheFromResponse(line, {
-    height: 479,
-    proposer: 'validator-5',
-    view: 0,
-  }, {
-    warmReadiness: true,
-    readyRetryMs: 0,
-    statusRequester: async () => {
-      statusCalls += 1;
-      return { block_height: 479, state_root: 'root-479' };
-    },
-  });
-
-  while (selection.ready_in_flight) {
-    await new Promise((resolve) => setTimeout(resolve, 0));
+  for (const method of ['owned_sign', 'owned_unwrap_sign', 'owned_sign_v3', 'owned_unwrap_sign_v3']) {
+    await assert.rejects(resolveRpcTarget(method), /requires request-aware routing/);
   }
-  assert.strictEqual(selection.ready_observed_status.block_height, 479);
-
-  const selected = await chooseProposerEndpointCached([], {
-    routeKind: 'sequenced_account_read',
-    statusRequester: async () => {
-      throw new Error('cached warm readiness should avoid a foreground status request');
-    },
-  });
-
-  assert.strictEqual(selection.endpoint.validatorId, 'validator-0');
-  assert.strictEqual(statusCalls, 1);
-  assert.strictEqual(selected.endpoint.validatorId, 'validator-0');
-  assert.strictEqual(selected.route.route_cache_hit, true);
-  assert.strictEqual(selected.route.route_wait_ms, 0);
-  assert.strictEqual(selected.route.route_attempts, 0);
-  assert.strictEqual(selected.route.ready_observed_height, 479);
 }
 
-async function testCachedFinalityRouteUsesRpcParentWaitByDefault() {
-  const line = JSON.stringify({
-    id: 'submit',
-    ok: true,
-    result: {
-      finality: {
-        block: {
-          header: {
-            height: 479,
-            state_root: 'root-479',
-          },
-        },
-      },
-    },
-  });
-  primeNextProposerRouteCacheFromResponse(line, {
-    height: 479,
-    proposer: 'validator-5',
-    view: 0,
-  });
-
-  const selected = await chooseProposerEndpointCached([], {
-    statusRequester: async () => {
-      throw new Error('node-side parent wait should avoid foreground status probing');
-    },
-  });
-
-  assert.strictEqual(selected.endpoint.validatorId, 'validator-0');
-  assert.strictEqual(selected.route.route_cache_hit, true);
-  assert.strictEqual(selected.route.route_wait_ms, 0);
-  assert.strictEqual(selected.route.route_attempts, 0);
-  assert.strictEqual(selected.route.readiness_check, 'rpc_parent_wait_finality_route');
-}
-
-function testCachedFinalityRouteCanBeOptimisticWhenEnabled() {
-  const script = `
-    const {chooseProposerEndpointCached,primeNextProposerRouteCacheFromResponse}=require('./wallet-proxy/server');
-    const line = JSON.stringify({id:'submit',ok:true,result:{finality:{block:{header:{height:479,state_root:'root-479'}}}}});
-    primeNextProposerRouteCacheFromResponse(line,{height:479,proposer:'validator-5',view:0});
-    chooseProposerEndpointCached([], {
-      statusRequester: async () => { throw new Error('foreground status probe should be skipped'); }
-    }).then((selected) => {
-      process.exit(selected.route.readiness_check === 'optimistic_cached_finality_route' ? 0 : 1);
-    }).catch((error) => {
-      console.error(error);
-      process.exit(1);
+function startMockValidator(handler) {
+  return new Promise((resolve) => {
+    const requests = [];
+    const srv = net.createServer((socket) => {
+      socket.setEncoding('utf8');
+      let buffer = '';
+      socket.on('data', (chunk) => {
+        buffer += chunk;
+        let idx;
+        while ((idx = buffer.indexOf('\n')) >= 0) {
+          const line = buffer.slice(0, idx);
+          buffer = buffer.slice(idx + 1);
+          if (!line.trim()) continue;
+          const request = JSON.parse(line);
+          requests.push(request);
+          handler(request, socket);
+        }
+      });
     });
-  `;
-  const result = spawnSync(
-    process.execPath,
-    ['-e', script],
-    {
-      cwd: require('path').join(__dirname, '..'),
-      env: {
-        ...process.env,
-        ENABLE_RPC_PARENT_WAIT_FINALITY_ROUTE: 'false',
-        OPTIMISTIC_CACHED_FINALITY_ROUTE: 'true',
-      },
-      encoding: 'utf8',
-    },
-  );
-  assert.strictEqual(result.status, 0, result.stderr || result.stdout);
+    srv.listen(0, '127.0.0.1', () => {
+      resolve({
+        server: srv,
+        port: srv.address().port,
+        requests,
+        close: () => new Promise((done) => srv.close(done)),
+      });
+    });
+  });
 }
 
-function testRequestWithProxyReadinessAnnotatesFinalityOnly() {
-  const route = {
-    required_current_height: 479,
-    required_state_root: 'root-479',
-  };
-  const annotated = requestWithProxyReadiness({
-    id: 'submit',
-    method: 'mempool_submit_signed_transfer_finality',
-    params: {
-      signed_transfer_json: '{"ok":true}',
-    },
-  }, route);
+function reserveClosedPort() {
+  return new Promise((resolve) => {
+    const srv = net.createServer();
+    srv.listen(0, '127.0.0.1', () => {
+      const { port } = srv.address();
+      srv.close(() => resolve(port));
+    });
+  });
+}
 
-  assert.strictEqual(annotated.params.signed_transfer_json, '{"ok":true}');
-  assert.strictEqual(annotated.params.proxy_required_current_height, 479);
-  assert.strictEqual(annotated.params.proxy_required_state_root, 'root-479');
-  assert.strictEqual(Number.isFinite(annotated.params.proxy_readiness_timeout_ms), true);
+function runProxySubprocessScript(env, script) {
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.RPC_FLEET;
+  delete cleanEnv.LISTEN_HOST;
+  delete cleanEnv.WALLET_PROXY_API_TOKENS_JSON;
+  delete cleanEnv.WALLET_PROXY_API_TOKENS_FILE;
+  Object.assign(cleanEnv, {
+    WALLET_PROXY_API_TOKEN: 'proxy-forward-only-test-token-32-bytes-minimum',
+    ALLOWED_ORIGINS: 'http://localhost:5173',
+    NAVSWAP_IDEMPOTENCY_STORE_PATH: 'off',
+    NAVSWAP_RUN_STORE_PATH: 'off',
+    FASTPAY_ROUTE_WARMUP_ENABLED: 'false',
+    ...env,
+  });
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['-e', script], {
+      cwd: __dirname,
+      env: cleanEnv,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      reject(new Error(`proxy subprocess timed out\nstdout: ${stdout}\nstderr: ${stderr}`));
+    }, 15_000);
+    child.stdout.on('data', (chunk) => { stdout += chunk.toString('utf8'); });
+    child.stderr.on('data', (chunk) => { stderr += chunk.toString('utf8'); });
+    child.on('error', (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.on('close', (status) => {
+      clearTimeout(timer);
+      resolve({ status, stdout, stderr });
+    });
+  });
+}
 
-  const quoteRequest = {
-    id: 'quote',
-    method: 'transfer_fee_quote',
-    params: {
-      from: 'pf1',
-      to: 'pf2',
-      amount: 1,
-    },
-  };
-  assert.strictEqual(requestWithProxyReadiness(quoteRequest, route), quoteRequest);
+async function testFinalityForwardsDirectlyWithoutProxyReadinessOrTimeoutVotes() {
+  const upstream = await startMockValidator((request, socket) => {
+    if (request.id === 'fin-ok') {
+      socket.write(JSON.stringify({
+        version: 'postfiat-local-rpc-v1',
+        id: request.id,
+        ok: true,
+        result: { finality: { block: { header: { height: 10, state_root: 'r10' } } } },
+        error: null,
+        events: [],
+      }) + '\n');
+      return;
+    }
+    if (request.id === 'fin-spent') {
+      socket.write(JSON.stringify({
+        version: 'postfiat-local-rpc-v1',
+        id: request.id,
+        ok: false,
+        result: null,
+        error: { code: 'rpc_finality_view_spent', message: 'view 0 spent' },
+        events: [],
+      }) + '\n');
+      return;
+    }
+    socket.write(JSON.stringify({
+      version: 'postfiat-local-rpc-v1',
+      id: request.id,
+      ok: false,
+      result: null,
+      error: { code: 'rpc_finality_submit_failed', message: 'vote request timed out' },
+      events: [],
+    }) + '\n');
+  });
 
-  const readOnly = {
-    id: 'status',
-    method: 'status',
-    params: {},
-  };
-  assert.strictEqual(requestWithProxyReadiness(readOnly, route), readOnly);
+  try {
+    const script = `
+      const assert = require('assert');
+      const WebSocket = require('ws');
+      const { server, closeUpstreamRpcConnections } = require('./server');
+      const TOKEN = process.env.WALLET_PROXY_API_TOKEN;
+      function callWs(port, payload) {
+        return new Promise((resolve, reject) => {
+          const ws = new WebSocket('ws://127.0.0.1:' + port, { headers: { origin: 'http://localhost:5173' } });
+          ws.on('open', () => ws.send(JSON.stringify({ ...payload, proxy_auth_token: TOKEN })));
+          ws.on('message', (raw) => { ws.close(); resolve(JSON.parse(raw.toString('utf8'))); });
+          ws.on('error', reject);
+        });
+      }
+      server.listen(0, '127.0.0.1', async () => {
+        const port = server.address().port;
+        try {
+          const ok = await callWs(port, {
+            version: 'postfiat-local-rpc-v1',
+            id: 'fin-ok',
+            method: 'mempool_submit_signed_transfer_finality',
+            params: { signed_transfer_json: '{"signed":true}' },
+          });
+          assert.strictEqual(ok.ok, true);
+          assert.strictEqual(ok.proxy_route, undefined);
+
+          const spent = await callWs(port, {
+            version: 'postfiat-local-rpc-v1',
+            id: 'fin-spent',
+            method: 'mempool_submit_signed_transfer_finality',
+            params: { signed_transfer_json: '{"signed":true}' },
+          });
+          assert.strictEqual(spent.ok, false);
+          assert.strictEqual(spent.error.code, 'rpc_finality_view_spent');
+
+          const failed = await callWs(port, {
+            version: 'postfiat-local-rpc-v1',
+            id: 'fin-failed',
+            method: 'mempool_submit_signed_transfer_finality',
+            params: { signed_transfer_json: '{"signed":true}' },
+          });
+          assert.strictEqual(failed.ok, false);
+          assert.strictEqual(failed.error.code, 'rpc_finality_submit_failed');
+
+          const timeoutVote = await callWs(port, {
+            version: 'postfiat-local-rpc-v1',
+            id: 'client-timeout',
+            method: 'consensus_v2_timeout_vote',
+            params: { block_height: 11, view: 0 },
+          });
+          assert.strictEqual(timeoutVote.ok, false);
+          assert.strictEqual(timeoutVote.error.code, 'proxy_internal_method');
+          assert.strictEqual(timeoutVote.error.message, 'consensus timeout votes are internal to validators');
+
+          closeUpstreamRpcConnections();
+          server.close(() => process.exit(0));
+        } catch (error) {
+          console.error(error);
+          closeUpstreamRpcConnections();
+          server.close(() => process.exit(1));
+        }
+      });
+    `;
+    const result = await runProxySubprocessScript({
+      RPC_HOST: '127.0.0.1',
+      RPC_PORT: String(upstream.port),
+    }, script);
+    assert.strictEqual(result.status, 0, result.stderr || result.stdout);
+
+    assert.strictEqual(upstream.requests.length, 3, 'proxy must forward each finality submit once with no recovery calls');
+    assert.strictEqual(
+      upstream.requests.some((req) => req.method === 'consensus_v2_timeout_vote'),
+      false,
+      'proxy must never send consensus_v2_timeout_vote',
+    );
+    assert.strictEqual(
+      upstream.requests.some((req) => req.method === 'status'),
+      false,
+      'proxy must not probe validator status for finality forwarding',
+    );
+    for (const req of upstream.requests) {
+      assert.deepStrictEqual(Object.keys(req.params), ['signed_transfer_json']);
+      assert.strictEqual(req.params.proxy_required_current_height, undefined);
+      assert.strictEqual(req.params.proxy_required_state_root, undefined);
+      assert.strictEqual(req.params.proxy_required_parent_hash, undefined);
+      assert.strictEqual(req.params.proxy_readiness_timeout_ms, undefined);
+      assert.strictEqual(req.params.proxy_consensus_view, undefined);
+      assert.strictEqual(req.params.proxy_timeout_votes_encoding, undefined);
+    }
+  } finally {
+    await upstream.close();
+  }
+}
+
+async function testExplicitRpcFleetForwardsAcrossHealthyValidatorsAndSkipsUnreachable() {
+  const deadPort = await reserveClosedPort();
+  const v1 = await startMockValidator((request, socket) => {
+    socket.write(JSON.stringify({
+      version: 'postfiat-local-rpc-v1',
+      id: request.id,
+      ok: true,
+      result: { served_by: 'validator-1' },
+      error: null,
+      events: [],
+    }) + '\n');
+  });
+  const v2 = await startMockValidator((request, socket) => {
+    socket.write(JSON.stringify({
+      version: 'postfiat-local-rpc-v1',
+      id: request.id,
+      ok: true,
+      result: { served_by: 'validator-2' },
+      error: null,
+      events: [],
+    }) + '\n');
+  });
+
+  try {
+    const fleet = [
+      `validator-0=127.0.0.1:${deadPort}`,
+      `validator-1=127.0.0.1:${v1.port}`,
+      `validator-2=127.0.0.1:${v2.port}`,
+    ].join(',');
+    const script = `
+      const assert = require('assert');
+      const WebSocket = require('ws');
+      const { RPC_FLEET_CONFIGURED, server, closeUpstreamRpcConnections } = require('./server');
+      assert.strictEqual(RPC_FLEET_CONFIGURED, true);
+      const TOKEN = process.env.WALLET_PROXY_API_TOKEN;
+      function callWs(port, payload) {
+        return new Promise((resolve, reject) => {
+          const ws = new WebSocket('ws://127.0.0.1:' + port, { headers: { origin: 'http://localhost:5173' } });
+          ws.on('open', () => ws.send(JSON.stringify({ ...payload, proxy_auth_token: TOKEN })));
+          ws.on('message', (raw) => { ws.close(); resolve(JSON.parse(raw.toString('utf8'))); });
+          ws.on('error', reject);
+        });
+      }
+      server.listen(0, '127.0.0.1', async () => {
+        const port = server.address().port;
+        try {
+          const servedBy = [];
+          for (let i = 0; i < 4; i += 1) {
+            const resp = await callWs(port, {
+              version: 'postfiat-local-rpc-v1',
+              id: 'fleet-' + i,
+              method: 'mempool_submit_signed_transfer_finality',
+              params: { signed_transfer_json: '{"seq":' + i + '}' },
+            });
+            assert.strictEqual(resp.ok, true);
+            servedBy.push(resp.result.served_by);
+          }
+          assert.ok(servedBy.includes('validator-1'), 'must forward to healthy validator-1');
+          assert.ok(servedBy.includes('validator-2'), 'must forward to healthy validator-2');
+          closeUpstreamRpcConnections();
+          server.close(() => process.exit(0));
+        } catch (error) {
+          console.error(error);
+          closeUpstreamRpcConnections();
+          server.close(() => process.exit(1));
+        }
+      });
+    `;
+    const result = await runProxySubprocessScript({ RPC_FLEET: fleet }, script);
+    assert.strictEqual(result.status, 0, result.stderr || result.stdout);
+    assert.strictEqual(v1.requests.length + v2.requests.length, 4);
+    assert.ok(v1.requests.length >= 1 && v2.requests.length >= 1);
+    for (const req of [...v1.requests, ...v2.requests]) {
+      assert.deepStrictEqual(Object.keys(req.params), ['signed_transfer_json']);
+    }
+  } finally {
+    await v1.close();
+    await v2.close();
+  }
+}
+
+async function testFinalityNeverRetriesAfterBytesWrittenToConnectedSocket() {
+  const dropAfterRead = await startMockValidator((_request, socket) => {
+    socket.destroy();
+  });
+  const backup = await startMockValidator((request, socket) => {
+    socket.write(JSON.stringify({
+      version: 'postfiat-local-rpc-v1',
+      id: request.id,
+      ok: true,
+      result: { served_by: 'validator-1' },
+      error: null,
+      events: [],
+    }) + '\n');
+  });
+
+  try {
+    const fleet = [
+      `validator-0=127.0.0.1:${dropAfterRead.port}`,
+      `validator-1=127.0.0.1:${backup.port}`,
+    ].join(',');
+    const script = `
+      const assert = require('assert');
+      const WebSocket = require('ws');
+      const { server, closeUpstreamRpcConnections } = require('./server');
+      const TOKEN = process.env.WALLET_PROXY_API_TOKEN;
+      server.listen(0, '127.0.0.1', async () => {
+        const port = server.address().port;
+        try {
+          const resp = await new Promise((resolve, reject) => {
+            const ws = new WebSocket('ws://127.0.0.1:' + port, { headers: { origin: 'http://localhost:5173' } });
+            ws.on('open', () => ws.send(JSON.stringify({
+              version: 'postfiat-local-rpc-v1',
+              id: 'single-shot-fin',
+              method: 'mempool_submit_signed_transfer_finality',
+              params: { signed_transfer_json: '{"once":true}' },
+              proxy_auth_token: TOKEN,
+            })));
+            ws.on('message', (raw) => { ws.close(); resolve(JSON.parse(raw.toString('utf8'))); });
+            ws.on('error', reject);
+          });
+          assert.strictEqual(resp.ok, false);
+          assert.strictEqual(resp.error.code, 'proxy_connection_error');
+          closeUpstreamRpcConnections();
+          server.close(() => process.exit(0));
+        } catch (error) {
+          console.error(error);
+          closeUpstreamRpcConnections();
+          server.close(() => process.exit(1));
+        }
+      });
+    `;
+    const result = await runProxySubprocessScript({ RPC_FLEET: fleet }, script);
+    assert.strictEqual(result.status, 0, result.stderr || result.stdout);
+    assert.strictEqual(dropAfterRead.requests.length, 1, 'validator-0 received the single finality write');
+    assert.strictEqual(backup.requests.length, 0, 'proxy must never retry a finality submit after bytes are written');
+  } finally {
+    await dropAfterRead.close();
+    await backup.close();
+  }
+}
+
+async function testFinalityTcpTimeoutMsIsUsedForFinalityMethods() {
+  const slow = await startMockValidator((request, socket) => {
+    const delayMs = request.method === 'status' ? 120 : 250;
+    const timer = setTimeout(() => {
+      if (!socket.destroyed) {
+        socket.write(JSON.stringify({
+          version: 'postfiat-local-rpc-v1',
+          id: request.id,
+          ok: true,
+          result: { delayed: true },
+          error: null,
+          events: [],
+        }) + '\n');
+      }
+    }, delayMs);
+    timer.unref?.();
+  });
+
+  try {
+    const script = `
+      const assert = require('assert');
+      const WebSocket = require('ws');
+      const { FINALITY_TCP_TIMEOUT_MS, server, closeUpstreamRpcConnections } = require('./server');
+      const TOKEN = process.env.WALLET_PROXY_API_TOKEN;
+      function callWs(port, payload) {
+        return new Promise((resolve, reject) => {
+          const ws = new WebSocket('ws://127.0.0.1:' + port, { headers: { origin: 'http://localhost:5173' } });
+          ws.on('open', () => ws.send(JSON.stringify(payload)));
+          ws.on('message', (raw) => { ws.close(); resolve(JSON.parse(raw.toString('utf8'))); });
+          ws.on('error', reject);
+        });
+      }
+      server.listen(0, '127.0.0.1', async () => {
+        const port = server.address().port;
+        try {
+          const expectOk = process.env.EXPECT_FINALITY_OK === 'true';
+          assert.strictEqual(FINALITY_TCP_TIMEOUT_MS, expectOk ? 2000 : 80);
+
+          const statusResp = await callWs(port, {
+            version: 'postfiat-local-rpc-v1',
+            id: 'slow-status',
+            method: 'status',
+            params: {},
+          });
+          assert.strictEqual(statusResp.ok, true, 'non-finality reads use TCP_TIMEOUT_MS');
+
+          const finResp = await callWs(port, {
+            version: 'postfiat-local-rpc-v1',
+            id: 'slow-fin',
+            method: 'mempool_submit_signed_transfer_finality',
+            params: { signed_transfer_json: '{"slow":true}' },
+            proxy_auth_token: TOKEN,
+          });
+          if (expectOk) {
+            assert.strictEqual(finResp.ok, true);
+          } else {
+            assert.strictEqual(finResp.ok, false);
+            assert.strictEqual(finResp.error.code, 'proxy_connection_error');
+          }
+          closeUpstreamRpcConnections();
+          server.close(() => process.exit(0));
+        } catch (error) {
+          console.error(error);
+          closeUpstreamRpcConnections();
+          server.close(() => process.exit(1));
+        }
+      });
+    `;
+    const shortTimeout = await runProxySubprocessScript({
+      RPC_HOST: '127.0.0.1',
+      RPC_PORT: String(slow.port),
+      FINALITY_TCP_TIMEOUT_MS: '80',
+      EXPECT_FINALITY_OK: 'false',
+    }, script);
+    assert.strictEqual(shortTimeout.status, 0, shortTimeout.stderr || shortTimeout.stdout);
+
+    const longTimeout = await runProxySubprocessScript({
+      RPC_HOST: '127.0.0.1',
+      RPC_PORT: String(slow.port),
+      FINALITY_TCP_TIMEOUT_MS: '2000',
+      EXPECT_FINALITY_OK: 'true',
+    }, script);
+    assert.strictEqual(longTimeout.status, 0, longTimeout.stderr || longTimeout.stdout);
+  } finally {
+    await slow.close();
+  }
 }
 
 function testWalletFeedAndTcpCapEnvAreValidatedAtStartup() {
-  const cwd = require('path').join(__dirname, '..');
   const probe = "require('./wallet-proxy/server'); process.stdout.write('loaded');";
   const run = (env) => spawnSync(process.execPath, ['-e', probe], {
-    cwd,
+    cwd: REPO_ROOT,
     encoding: 'utf8',
     env: { ...process.env, ...env },
   });
@@ -755,8 +661,6 @@ function testWalletFeedAndTcpCapEnvAreValidatedAtStartup() {
   assert.notStrictEqual(tcpCap.status, 0, 'a malformed per-connection TCP cap must not start the proxy');
   assert.ok(tcpCap.stderr.includes('MAX_TCP_PER_WS must be an integer between 1 and 4096'), tcpCap.stderr);
 
-  // Number.parseInt reads only a numeric prefix: a numeric-prefix, fraction, exponent or unit
-  // suffix spelling must be refused, not truncated.
   for (const [name, value, bounds] of [
     ['WALLET_SUBSCRIPTION_INTERVAL_MS', '1500junk', '1 and 3600000'],
     ['WALLET_SUBSCRIPTION_MIN_INTERVAL_MS', '1.5', '1 and 3600000'],
@@ -844,7 +748,7 @@ function testRpcTcpRequestReusesKeepAliveConnectionWhenEnabled() {
     process.execPath,
     ['-e', script],
     {
-      cwd: require('path').join(__dirname, '..'),
+      cwd: REPO_ROOT,
       env: { ...process.env, ENABLE_UPSTREAM_KEEPALIVE: 'true' },
       encoding: 'utf8',
     },
@@ -853,24 +757,15 @@ function testRpcTcpRequestReusesKeepAliveConnectionWhenEnabled() {
 }
 
 function testBooleanEnvFlagsAreValidatedAtStartup() {
-  const cwd = require('path').join(__dirname, '..');
   const probe = "require('./wallet-proxy/server'); process.stdout.write('loaded');";
   const run = (env) => spawnSync(process.execPath, ['-e', probe], {
-    cwd,
+    cwd: REPO_ROOT,
     encoding: 'utf8',
     env: { ...process.env, ...env },
   });
 
-  // A spelling that is not true/false/1/0 used to be silently the default
-  // (default-on flags stayed on, default-off flags stayed off); it must refuse.
   for (const [name, value] of [
-    ['ENABLE_PROPOSER_ROUTING', 'off'],
     ['INJECT_RPC_CAPS', 'no'],
-    ['ENABLE_FIRST_READY_SEQUENCED_READ', 'disabled'],
-    ['ENABLE_RPC_PARENT_WAIT_FINALITY_ROUTE', 'f'],
-    ['OPTIMISTIC_CACHED_FINALITY_ROUTE', 'on'],
-    ['ENABLE_FINALITY_RESPONDER_READ_CACHE', 'yes'],
-    ['ENABLE_RPC_PARENT_WAIT_SEQUENCED_READ_ROUTE', 'nope'],
     ['FASTPAY_ROUTE_WARMUP_ENABLED', 'Off'],
     ['FASTPAY_REQUIRE_PRIMARY_SUCCESS', 'enabled'],
     ['ENABLE_UPSTREAM_KEEPALIVE', '2'],
@@ -881,15 +776,8 @@ function testBooleanEnvFlagsAreValidatedAtStartup() {
     assert.ok(refused.stderr.includes(`${name} must be true or false`), refused.stderr);
   }
 
-  // true/false in any case, 1/0 and padding are accepted for both flag kinds.
   const accepted = run({
-    ENABLE_PROPOSER_ROUTING: 'True',
     INJECT_RPC_CAPS: 'FALSE',
-    ENABLE_FIRST_READY_SEQUENCED_READ: '1',
-    ENABLE_RPC_PARENT_WAIT_FINALITY_ROUTE: '0',
-    OPTIMISTIC_CACHED_FINALITY_ROUTE: ' true ',
-    ENABLE_FINALITY_RESPONDER_READ_CACHE: '1',
-    ENABLE_RPC_PARENT_WAIT_SEQUENCED_READ_ROUTE: 'false',
     FASTPAY_ROUTE_WARMUP_ENABLED: '0',
     FASTPAY_REQUIRE_PRIMARY_SUCCESS: 'TRUE',
     ENABLE_UPSTREAM_KEEPALIVE: 'False',
@@ -898,13 +786,10 @@ function testBooleanEnvFlagsAreValidatedAtStartup() {
   assert.strictEqual(accepted.status, 0, accepted.stderr);
   assert.strictEqual(accepted.stdout, 'loaded');
 
-  const empty = run({ ENABLE_PROPOSER_ROUTING: '', FASTPAY_REQUIRE_PRIMARY_SUCCESS: '', ENABLE_UPSTREAM_KEEPALIVE: '' });
+  const empty = run({ FASTPAY_REQUIRE_PRIMARY_SUCCESS: '', ENABLE_UPSTREAM_KEEPALIVE: '' });
   assert.strictEqual(empty.status, 0, empty.stderr);
   assert.strictEqual(empty.stdout, 'loaded');
 
-  // The parsed value is what the proxy acts on: with ENABLE_UPSTREAM_KEEPALIVE=0 two
-  // requests to the same upstream must open two connections (one-shot), as with 'false';
-  // with 1 they share one pooled connection, as with 'true'.
   const script = `
     const net = require('net');
     const { closeUpstreamRpcConnections, rpcTcpRequest } = require('./wallet-proxy/server');
@@ -934,7 +819,7 @@ function testBooleanEnvFlagsAreValidatedAtStartup() {
   `;
   const connectionsWith = (value) => {
     const result = spawnSync(process.execPath, ['-e', script], {
-      cwd,
+      cwd: REPO_ROOT,
       encoding: 'utf8',
       env: { ...process.env, ENABLE_UPSTREAM_KEEPALIVE: value },
     });
@@ -947,91 +832,29 @@ function testBooleanEnvFlagsAreValidatedAtStartup() {
   assert.strictEqual(connectionsWith('1'), '1', 'ENABLE_UPSTREAM_KEEPALIVE=1 must enable the keep-alive pool');
 }
 
-function testSequencedReadCanUseFinalityResponderWhenEnabled() {
-  const script = `
-    const {
-      chooseSequencedAccountReadEndpoint,
-      primeNextProposerRouteCacheFromResponse,
-      rememberFinalizedReadEndpoint
-    } = require('./wallet-proxy/server');
-    const line = JSON.stringify({
-      id: 'submit',
-      ok: true,
-      result: { finality: { block: { header: { height: 479, state_root: 'root-479' } } } }
-    });
-    rememberFinalizedReadEndpoint(line, {
-      endpoint: { validatorId: 'validator-5', host: 'host-5', port: 27655 },
-    });
-    primeNextProposerRouteCacheFromResponse(line, {
-      height: 479,
-      proposer: 'validator-5',
-      view: 0,
-    });
-    chooseSequencedAccountReadEndpoint([], {
-      statusRequester: async () => { throw new Error('finality responder cache should avoid status probing'); },
-    }).then((selected) => {
-      const ok = selected.endpoint.validatorId === 'validator-5'
-        && selected.route.route_wait_ms === 0
-        && selected.route.route_attempts === 0
-        && selected.route.read_source === 'finality_response_endpoint'
-        && selected.route.ready_observed_height === 479
-        && selected.route.ready_observed_state_root === 'root-479';
-      process.exit(ok ? 0 : 1);
-    }).catch((error) => {
-      console.error(error);
-      process.exit(1);
-    });
-  `;
-  const result = spawnSync(
-    process.execPath,
-    ['-e', script],
-    {
-      cwd: require('path').join(__dirname, '..'),
-      env: {
-        ...process.env,
-        ENABLE_RPC_PARENT_WAIT_SEQUENCED_READ_ROUTE: 'false',
-        ENABLE_FINALITY_RESPONDER_READ_CACHE: 'true',
-      },
-      encoding: 'utf8',
-    },
-  );
-  assert.strictEqual(result.status, 0, result.stderr || result.stdout);
-}
-
 function testRouteTimingEnvIsValidatedAtStartup() {
-  const cwd = require('path').join(__dirname, '..');
-  const probe = "const {requestWithProxyReadiness}=require('./wallet-proxy/server');"
-    + "const r=requestWithProxyReadiness({id:'x',method:'mempool_submit_signed_transfer_finality',params:{}},{required_current_height:479});"
-    + "process.stdout.write(String(r.params.proxy_readiness_timeout_ms));";
+  const probe = "const { FINALITY_TCP_TIMEOUT_MS } = require('./wallet-proxy/server'); process.stdout.write(String(FINALITY_TCP_TIMEOUT_MS));";
   const run = (env) => spawnSync(process.execPath, ['-e', probe], {
-    cwd,
+    cwd: REPO_ROOT,
     encoding: 'utf8',
     env: { ...process.env, ...env },
   });
 
-  const malformed = run({ PROPOSER_ROUTE_TIMEOUT_MS: 'abc' });
-  assert.notStrictEqual(malformed.status, 0, 'a malformed route timeout must not start the proxy');
-  assert.ok(malformed.stderr.includes('PROPOSER_ROUTE_TIMEOUT_MS must be an integer between 1 and 600000'), malformed.stderr);
+  const malformed = run({ FINALITY_TCP_TIMEOUT_MS: 'abc' });
+  assert.notStrictEqual(malformed.status, 0, 'a malformed finality timeout must not start the proxy');
+  assert.ok(malformed.stderr.includes('FINALITY_TCP_TIMEOUT_MS must be an integer between 1 and 600000'), malformed.stderr);
 
-  const zero = run({ PROPOSER_ROUTE_TIMEOUT_MS: '0' });
-  assert.notStrictEqual(zero.status, 0, 'a zero route timeout must not start the proxy');
-  assert.ok(zero.stderr.includes('PROPOSER_ROUTE_TIMEOUT_MS must be an integer between 1 and 600000'), zero.stderr);
-
-  const retry = run({ PROPOSER_READY_RETRY_MS: 'abc' });
-  assert.notStrictEqual(retry.status, 0, 'a malformed ready retry must not start the proxy');
-  assert.ok(retry.stderr.includes('PROPOSER_READY_RETRY_MS must be an integer between 0 and 60000'), retry.stderr);
+  const zero = run({ FINALITY_TCP_TIMEOUT_MS: '0' });
+  assert.notStrictEqual(zero.status, 0, 'a zero finality timeout must not start the proxy');
+  assert.ok(zero.stderr.includes('FINALITY_TCP_TIMEOUT_MS must be an integer between 1 and 600000'), zero.stderr);
 
   const fastpay = run({ FASTPAY_ROUTE_TIMEOUT_MS: '-5' });
   assert.notStrictEqual(fastpay.status, 0, 'a negative fastpay route timeout must not start the proxy');
   assert.ok(fastpay.stderr.includes('FASTPAY_ROUTE_TIMEOUT_MS must be an integer between 1 and 600000'), fastpay.stderr);
 
-  // Number.parseInt reads only a numeric prefix: a numeric-prefix, fraction, exponent, unit suffix
-  // or hex spelling must be refused, not truncated, on both the positive-only and zero-permitted paths.
   for (const [name, value, bounds] of [
-    ['PROPOSER_ROUTE_TIMEOUT_MS', '10000junk', '1 and 600000'],
-    ['PROPOSER_ROUTE_RETRY_MS', '1.5', '0 and 60000'],
-    ['PROPOSER_ROUTE_CACHE_MS', '5e3', '0 and 600000'],
-    ['PROPOSER_READY_RETRY_MS', '0x10', '0 and 60000'],
+    ['FINALITY_TCP_TIMEOUT_MS', '120000ms', '1 and 600000'],
+    ['FINALITY_TCP_TIMEOUT_MS', '600001', '1 and 600000'],
     ['FASTPAY_ROUTE_TIMEOUT_MS', '600000ms', '1 and 600000'],
     ['FASTPAY_ROUTE_RETRY_MS', '50.0', '0 and 60000'],
   ]) {
@@ -1040,30 +863,27 @@ function testRouteTimingEnvIsValidatedAtStartup() {
     assert.ok(partial.stderr.includes(`${name} must be an integer between ${bounds}`), partial.stderr);
   }
 
-  const padded = run({ PROPOSER_ROUTE_TIMEOUT_MS: ' 2500 ' });
+  const padded = run({ FINALITY_TCP_TIMEOUT_MS: ' 45000 ' });
   assert.strictEqual(padded.status, 0, padded.stderr);
-  assert.strictEqual(padded.stdout, '2500');
+  assert.strictEqual(padded.stdout, '45000');
 
-  const valid = run({ PROPOSER_ROUTE_TIMEOUT_MS: '2500', PROPOSER_READY_RETRY_MS: '0', PROPOSER_ROUTE_CACHE_MS: '0' });
+  const valid = run({ FINALITY_TCP_TIMEOUT_MS: '600000', FASTPAY_ROUTE_TIMEOUT_MS: '10000', FASTPAY_ROUTE_RETRY_MS: '0' });
   assert.strictEqual(valid.status, 0, valid.stderr);
-  assert.strictEqual(valid.stdout, '2500');
+  assert.strictEqual(valid.stdout, '600000');
 
-  const unset = run({ PROPOSER_ROUTE_TIMEOUT_MS: '' });
+  const unset = run({ FINALITY_TCP_TIMEOUT_MS: '' });
   assert.strictEqual(unset.status, 0, unset.stderr);
-  assert.strictEqual(unset.stdout, '10000');
+  assert.strictEqual(unset.stdout, '120000');
 }
 
 function testRemainingIntegerEnvIsValidatedAtStartup() {
-  const cwd = require('path').join(__dirname, '..');
   const probe = "require('./wallet-proxy/server'); process.stdout.write('loaded');";
   const run = (env) => spawnSync(process.execPath, ['-e', probe], {
-    cwd,
+    cwd: REPO_ROOT,
     encoding: 'utf8',
     env: { ...process.env, FASTPAY_ROUTE_WARMUP_ENABLED: 'false', ...env },
   });
 
-  // Number.parseInt reads only a numeric prefix: a numeric-prefix, fraction, exponent or unit
-  // suffix spelling must be refused at startup, not truncated into a port, timer or TTL.
   for (const [name, value, bounds] of [
     ['RPC_PORT', '8080x', '1 and 65535'],
     ['LISTEN_PORT', '8080.5', '0 and 65535'],
@@ -1074,7 +894,6 @@ function testRemainingIntegerEnvIsValidatedAtStartup() {
     ['NAVSWAP_QUOTE_FRESHNESS_TTL_MS', '3e5', '1000 and 86400000'],
     ['NAVSWAP_SETTLEMENT_RECEIPT_MAX_SNAPSHOT_AGE_BLOCKS', '100.0', '1 and 100000'],
     ['NAVSWAP_SETTLEMENT_RECEIPT_SAFETY_BLOCKS', '5blocks', '0 and 100000'],
-    // Out of range, including values the runtime used to replace silently.
     ['RPC_PORT', '65536', '1 and 65535'],
     ['LISTEN_PORT', '-1', '0 and 65535'],
     ['FASTPAY_CERTIFICATE_RETRY_MS', '249', '250 and 600000'],
@@ -1086,7 +905,6 @@ function testRemainingIntegerEnvIsValidatedAtStartup() {
     assert.ok(refused.stderr.includes(`${name} must be an integer between ${bounds}`), refused.stderr);
   }
 
-  // Both ends of each range load, and a padded value is trimmed.
   const bounds = run({
     RPC_PORT: '65535',
     LISTEN_PORT: '0',
@@ -1101,231 +919,155 @@ function testRemainingIntegerEnvIsValidatedAtStartup() {
   assert.strictEqual(bounds.status, 0, bounds.stderr);
   assert.strictEqual(bounds.stdout, 'loaded');
 
-  // Unset and empty variables keep the defaults and load.
   const defaults = run({ RPC_PORT: '', LISTEN_PORT: '', FASTPAY_FLEET_STATUS_CACHE_MS: '', NAVSWAP_SETTLEMENT_RECEIPT_SAFETY_BLOCKS: '' });
   assert.strictEqual(defaults.status, 0, defaults.stderr);
   assert.strictEqual(defaults.stdout, 'loaded');
 }
 
-function testFirstReadySequencedReadsDefaultOn() {
-  primeNextProposerRouteCacheFromResponse(JSON.stringify({
-    id: 'submit',
-    ok: true,
-    result: {
-      finality: {
-        block: {
-          header: {
-            height: 479,
-            state_root: 'root-479',
-          },
-        },
+async function testCooldownSkipsUnhealthyEndpointAndSingleShotWorksInBothModes() {
+  const { EventEmitter } = require('events');
+  const { create: createRpcRouting } = require('./rpc-routing');
+
+  for (const keepAlive of [true, false]) {
+    let now = 10_000;
+    const connectAttempts = [];
+    const writesByPort = new Map();
+    const downPorts = new Set([27650]);
+    const dropAfterWritePorts = new Set();
+
+    const fakeNet = {
+      connect(port) {
+        connectAttempts.push(port);
+        const socket = new EventEmitter();
+        socket.destroyed = false;
+        socket.readyState = 'opening';
+        socket.setKeepAlive = () => {};
+        socket.destroy = () => { socket.destroyed = true; socket.readyState = 'closed'; };
+        socket.end = () => { socket.readyState = 'closed'; };
+        socket.write = (payload) => {
+          const list = writesByPort.get(port) || [];
+          const parsed = JSON.parse(payload);
+          list.push(parsed);
+          writesByPort.set(port, list);
+          if (dropAfterWritePorts.has(port)) {
+            setImmediate(() => {
+              const err = new Error('connection reset');
+              err.code = 'ECONNRESET';
+              socket.emit('error', err);
+            });
+            return;
+          }
+          setImmediate(() => {
+            socket.emit('data', Buffer.from(JSON.stringify({
+              version: 'postfiat-local-rpc-v1',
+              id: parsed.id,
+              ok: true,
+              result: { port },
+              error: null,
+              events: [],
+            }) + '\n'));
+          });
+        };
+        setImmediate(() => {
+          if (downPorts.has(port)) {
+            const err = new Error('connect ECONNREFUSED');
+            err.code = 'ECONNREFUSED';
+            socket.emit('error', err);
+            return;
+          }
+          socket.readyState = 'open';
+          socket.emit('connect');
+        });
+        return socket;
       },
-    },
-  }), {
-    height: 479,
-    proposer: 'validator-5',
-    view: 0,
-  });
-  assert.strictEqual(shouldUseFirstReadySequencedRead(), true);
+    };
 
-  primeNextProposerRouteCacheFromResponse(JSON.stringify({
-    id: 'submit',
-    ok: true,
-    result: {
-      finality: {
-        block: {
-          header: {
-            height: 480,
-            state_root: 'root-480',
-          },
-        },
-      },
-    },
-  }), {
-    height: 480,
-    proposer: 'validator-0',
-    view: 0,
-  });
-  assert.strictEqual(shouldUseFirstReadySequencedRead(), true);
+    const fleet = [
+      { validatorId: 'validator-0', host: '127.0.0.1', port: 27650 },
+      { validatorId: 'validator-1', host: '127.0.0.1', port: 27651 },
+      { validatorId: 'validator-2', host: '127.0.0.1', port: 27652 },
+    ];
+    const routing = createRpcRouting({
+      ENABLE_UPSTREAM_KEEPALIVE: keepAlive,
+      ENDPOINT_UNHEALTHY_COOLDOWN_MS: 5_000,
+      RPC_FLEET: fleet,
+      RPC_FLEET_CONFIGURED: true,
+      RPC_HOST: '127.0.0.1',
+      RPC_PORT: 27650,
+      TCP_TIMEOUT_MS: 1_000,
+      net: fakeNet,
+      upstreamClockMs: () => now,
+    });
+
+    // Request 1 tries validator-0, gets ECONNREFUSED before write, marks it unhealthy, and fails over to validator-1.
+    const t1 = await routing.resolveRpcTarget('mempool_submit_signed_transfer_finality');
+    assert.strictEqual(t1.endpoint.port, 27650);
+    const r1 = await routing.rpcForwardLine({ id: 'r1', method: 'mempool_submit_signed_transfer_finality', params: {} }, 1000, 'default', t1.endpoint);
+    assert.strictEqual(r1.endpoint.port, 27651);
+    assert.strictEqual((writesByPort.get(27650) || []).length, 0);
+    assert.strictEqual((writesByPort.get(27651) || []).length, 1);
+
+    // During cooldown, validator-0 is skipped completely.
+    const attemptsBefore = connectAttempts.filter((port) => port === 27650).length;
+    for (let i = 2; i <= 5; i += 1) {
+      const target = await routing.resolveRpcTarget('status');
+      assert.notStrictEqual(target.endpoint.port, 27650, 'unhealthy endpoint must be skipped during cooldown');
+      await routing.rpcForwardLine({ id: `r${i}`, method: 'status', params: {} }, 1000, 'default', target.endpoint);
+    }
+    assert.strictEqual(connectAttempts.filter((port) => port === 27650).length, attemptsBefore);
+
+    // After cooldown expires and validator-0 recovers, it rejoins forwarding.
+    downPorts.delete(27650);
+    now += 5_001;
+    let sawRecovered = false;
+    for (let i = 6; i <= 9; i += 1) {
+      const target = await routing.resolveRpcTarget('status');
+      const res = await routing.rpcForwardLine({ id: `r${i}`, method: 'status', params: {} }, 1000, 'default', target.endpoint);
+      if (res.endpoint.port === 27650) sawRecovered = true;
+    }
+    assert.strictEqual(sawRecovered, true, 'recovered validator must rejoin after cooldown');
+
+    // A reset after bytes are written must never fail over to another validator.
+    dropAfterWritePorts.add(27650);
+    const writesBefore = [...writesByPort.values()].reduce((sum, list) => sum + list.length, 0);
+    await assert.rejects(
+      routing.rpcForwardLine(
+        { id: 'single-shot', method: 'mempool_submit_signed_transfer_finality', params: {} },
+        1000,
+        'default',
+        fleet[0],
+      ),
+      /connection reset/,
+    );
+    const writesAfter = [...writesByPort.values()].reduce((sum, list) => sum + list.length, 0);
+    assert.strictEqual(writesAfter - writesBefore, 1, 'bytes must be written once with no failover after write');
+    routing.closeUpstreamRpcConnections();
+  }
 }
 
-function testFirstReadySequencedReadsCanBeDisabled() {
-  const result = spawnSync(
-    process.execPath,
-    ['-e', "const {shouldUseFirstReadySequencedRead}=require('./wallet-proxy/server'); if (shouldUseFirstReadySequencedRead()) process.exit(1);"],
-    {
-      cwd: require('path').join(__dirname, '..'),
-      env: { ...process.env, ENABLE_FIRST_READY_SEQUENCED_READ: 'false' },
-      encoding: 'utf8',
-    },
-  );
-  assert.strictEqual(result.status, 0, result.stderr || result.stdout);
+async function main() {
+  testProposerChoiceAndRoundSkippingAreRemoved();
+  testFinalityMethodFilter();
+  testFastpayBroadcastMethodFilter();
+  testRemovedWrapIsNotNormalizedIntoMutation();
+  await testFastpayConvergenceWaitRefreshesUntilRequiredCount();
+  testParseFleet();
+  testRouteEventInjection();
+  await testSingleUpstreamModeWhenRpcFleetIsUnset();
+  await testFinalityForwardsDirectlyWithoutProxyReadinessOrTimeoutVotes();
+  await testExplicitRpcFleetForwardsAcrossHealthyValidatorsAndSkipsUnreachable();
+  await testFinalityNeverRetriesAfterBytesWrittenToConnectedSocket();
+  await testFinalityTcpTimeoutMsIsUsedForFinalityMethods();
+  await testCooldownSkipsUnhealthyEndpointAndSingleShotWorksInBothModes();
+  testRpcTcpRequestReusesKeepAliveConnectionWhenEnabled();
+  testBooleanEnvFlagsAreValidatedAtStartup();
+  testWalletFeedAndTcpCapEnvAreValidatedAtStartup();
+  testRouteTimingEnvIsValidatedAtStartup();
+  testRemainingIntegerEnvIsValidatedAtStartup();
+  console.log('proxy forward-only routing tests passed');
 }
 
-function testSpentViewAdvancesFinalityToTheNextView() {
-  const failure = (message) => JSON.stringify({
-    ok: false,
-    error: { code: 'rpc_finality_submit_failed', message },
-  });
-  // Heights 1701 and 1707: the view-0 proposer had signed and failed.
-  assert.strictEqual(finalityFailureCanAdvanceView(failure(
-    'mempool_submit_signed_asset_transaction_finality failed: consensus v2 view spent: proposer `validator-3` already signed proposal fef8 at height 1701 view 0; the height needs a timeout certificate for view 0 and a proposal at view 1',
-  )), true);
-  assert.strictEqual(finalityFailureCanAdvanceView(failure(
-    'mempool_submit_signed_asset_transaction_finality failed: peer certified batch round proposal signing failed: conflicting block proposal vote already recorded for validator `validator-3` at height 1701 (recorded view 0, attempted view 0)',
-  )), true, 'release 6.4 nodes report the spent view as a vote-lock conflict');
-  assert.strictEqual(finalityFailureCanAdvanceView(failure(
-    'mempool_submit_signed_asset_transaction_finality failed: signed asset transaction sequence is stale',
-  )), false);
-}
-
-const MUST_REPROPOSE_MESSAGE = 'mempool_submit_signed_transfer_finality failed: consensus v2 view must re-propose: view 1 at height 480 must carry block a1 (payload p1, state root r1) from the timeout certificate\'s prepare QC at view 0, not block b2; propose the batch with that payload at view 1 with this timeout certificate';
-
-function testFinalityViewCodesDecideTheViewChange() {
-  const failure = (code, message) => JSON.stringify({ ok: false, error: { code, message } });
-  assert.strictEqual(finalityFailureCanAdvanceView(failure(
-    'rpc_finality_view_spent',
-    'mempool_submit_signed_transfer_finality failed: consensus v2 view spent: proposer `validator-1` already signed at height 480 view 0',
-  )), true);
-  assert.strictEqual(finalityFailureCanAdvanceView(failure(
-    'rpc_finality_view_spent',
-    'no known pattern',
-  )), true, 'the code decides, not the text');
-  assert.strictEqual(finalityFailureCanAdvanceView(failure(
-    'rpc_finality_view_must_repropose',
-    MUST_REPROPOSE_MESSAGE,
-  )), false, 'the view that must re-propose stays usable; another view would spend it');
-}
-
-async function testMustReproposeNeverChangesView() {
-  const route = {
-    routed: true,
-    proposer: 'validator-0',
-    height: 480,
-    view: 0,
-    quorum: 5,
-    required_current_height: 479,
-    required_state_root: 'root-479',
-    required_parent_hash: 'tip-479',
-  };
-  const fleet = Array.from({ length: 6 }, (_, index) => ({
-    validatorId: `validator-${index}`,
-    host: '127.0.0.1',
-    port: 27650 + index,
-  }));
-  const timeoutViews = [];
-  const recoveryViews = [];
-  const recovered = await recoverFinalityAcrossViews({
-    version: 'postfiat-local-rpc-v1',
-    id: 'must-repropose',
-    method: 'mempool_submit_signed_transfer_finality',
-    params: { signed_transfer_json: '{"signed":true}' },
-  }, route, {
-    fleet,
-    collectStatuses: async () => fleet.map((endpoint) => ({
-      ok: true,
-      endpoint,
-      status: { block_height: 479, block_tip_hash: 'tip-479', state_root: 'root-479' },
-    })),
-    requester: async (host, port, request) => {
-      timeoutViews.push(request.params.view);
-      const validator = fleet.find((endpoint) => endpoint.port === port).validatorId;
-      return {
-        ok: true,
-        result: {
-          schema: 'postfiat.block_timeout_vote.v1',
-          block_height: 480,
-          view: request.params.view,
-          vote: { validator },
-          consensus_v2_vote: { validator },
-        },
-      };
-    },
-    requestLine: async (host, port, request) => {
-      recoveryViews.push(request.params.proxy_consensus_view);
-      return JSON.stringify({
-        id: request.id,
-        ok: false,
-        error: { code: 'rpc_finality_view_must_repropose', message: MUST_REPROPOSE_MESSAGE },
-        events: [],
-      });
-    },
-  });
-  assert.deepStrictEqual(recoveryViews, [1], 'must re-propose stops the walk at view 1');
-  assert.deepStrictEqual([...new Set(timeoutViews)], [0], 'no timeout vote beyond view 0');
-  assert.strictEqual(JSON.parse(recovered.line).error.code, 'rpc_finality_view_must_repropose');
-}
-
-testDeterministicProposer();
-testProposerEndpointForHeightUsesDefaultFleet();
-testProposerEndpointForHeightRotatesAcrossRecoveryViews();
-testFinalityMethodFilter();
-testSpentViewAdvancesFinalityToTheNextView();
-testFinalityViewCodesDecideTheViewChange();
-testSequencedAccountMethodFilter();
-testFastpayBroadcastMethodFilter();
-testRemovedWrapIsNotNormalizedIntoMutation();
-testChooseProposerEndpointRequiresMajorityConvergence();
-testChooseProposerEndpointRetriesTransientDivergence()
-  .then(() => {
-    return testFastpayConvergenceWaitRefreshesUntilRequiredCount();
-  })
-  .then(() => testFinalityRecoveryCollectsQuorumAndRoutesLaterView())
-  .then(() => testFinalityRecoveryRefusesAParentWithoutQuorum())
-  .then(() => {
-    testParseFleet();
-    testRouteEventInjection();
-    testEndpointStatusReadiness();
-    return testDeferredFinalityPrimesNextProposerWithSingleEndpointReadiness();
-  })
-  .then(() => {
-    return testPrimedRoutePinsTheFinalizedBlockHashAsParent();
-  })
-  .then(() => {
-    return testDefaultFinalityRouteDoesNotTreatAForkTipAsTheFinalizedParent();
-  })
-  .then(() => {
-    return testSequencedReadUsesFirstReadyMinHeightEndpoint();
-  })
-  .then(() => {
-    return testFinalityResponseCanWarmNextProposerReadiness();
-  })
-  .then(() => {
-    return testCachedFinalityRouteUsesRpcParentWaitByDefault();
-  })
-  .then(() => {
-    testCachedFinalityRouteCanBeOptimisticWhenEnabled();
-    testRequestWithProxyReadinessAnnotatesFinalityOnly();
-  })
-  .then(() => {
-    testRpcTcpRequestReusesKeepAliveConnectionWhenEnabled();
-  })
-  .then(() => {
-    testBooleanEnvFlagsAreValidatedAtStartup();
-  })
-  .then(() => {
-    testSequencedReadCanUseFinalityResponderWhenEnabled();
-  })
-  .then(() => {
-    testWalletFeedAndTcpCapEnvAreValidatedAtStartup();
-  })
-  .then(() => {
-    testFirstReadySequencedReadsDefaultOn();
-    testFirstReadySequencedReadsCanBeDisabled();
-  })
-  .then(() => {
-    testRouteTimingEnvIsValidatedAtStartup();
-  })
-  .then(() => {
-    testRemainingIntegerEnvIsValidatedAtStartup();
-  })
-  .then(() => {
-    return testMustReproposeNeverChangesView();
-  })
-  .then(() => {
-    console.log('proposer routing tests passed');
-  })
-  .catch((error) => {
-    console.error(error);
-    process.exit(1);
-  });
+main().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});

@@ -59,7 +59,6 @@ async function main() {
 
   process.env.RPC_HOST = '127.0.0.1';
   process.env.RPC_PORT = String(upstream.address().port);
-  process.env.ENABLE_PROPOSER_ROUTING = 'false';
   process.env.ALLOWED_ORIGINS = ORIGIN;
   process.env.WALLET_PROXY_API_TOKEN = TOKEN;
   process.env.WALLET_PROXY_MUTATION_CONCURRENCY = '1';
