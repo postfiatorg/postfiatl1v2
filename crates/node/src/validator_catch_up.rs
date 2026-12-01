@@ -21,11 +21,6 @@
 //! and only then written. Each request is signed, fresh (a timestamp and a
 //! nonce, refused when old or seen before) and rate-limited per peer.
 //!
-//! # For the validator block loop (sibling pull request #374)
-//!
-//! - [`validator_catch_up_state`] tells whether this node is current: no pull
-//!   running or pending, and its tip + 1 at least the highest height it has
-//!   seen asked of it. Do not propose or sign timeout votes while it is not.
 //! - [`nudge_validator_catch_up`] takes a height the node has seen (a vote or
 //!   proposal it was asked about) and schedules a pull when that is above its
 //!   tip + 1.
@@ -1248,10 +1243,24 @@ fn validator_pull_catch_up_pass(
     signal
         .highest_seen_height
         .store(supported_peer_height.max(local_height), Ordering::Release);
-    // Only declare stranded when at least one peer reported pruned history and
-    // no other peer failed with a transient/unreachable/mixed-version error.
+    // Stranded by the same rule: f + 1 peers (so at least one honest one) say
+    // they are ahead of this node and no longer hold its next block, the
+    // supported height is above the local tip, nothing was applied, and no
+    // other peer failed with a transient/unreachable/mixed-version error. A
+    // peer at this node's tip says nothing about missing history.
+    let pruned_ahead = pruned
+        .iter()
+        .filter(|peer| {
+            peer_heights
+                .get(*peer)
+                .is_some_and(|height| *height > local_height)
+        })
+        .count();
     let other_errors = pass.errors.len().saturating_sub(ahead_without_history);
-    let stranded = pass.applied_blocks == 0 && ahead_without_history > 0 && other_errors == 0;
+    let stranded = pass.applied_blocks == 0
+        && pruned_ahead > byzantine_fault_tolerance
+        && supported_peer_height > local_height
+        && other_errors == 0;
     let mut unavailable = signal
         .history_unavailable_from
         .lock()
