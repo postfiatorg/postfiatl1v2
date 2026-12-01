@@ -131,7 +131,7 @@ mod validator_set_change_tests {
         let topology_file = root.join("topology.json");
         let (base_port, listeners) = reserve_ports(7);
         prewarm_shielded_verifier_cache("validator set change test").expect("prewarm verifier");
-        let mut topology = write_consensus_v2_topology(TopologyConsensusV2Options {
+        let topology = write_consensus_v2_topology(TopologyConsensusV2Options {
             chain_id: CHAIN_ID.to_string(),
             validators: 6,
             base_port,
@@ -142,14 +142,16 @@ mod validator_set_change_tests {
             storage_activation_height: None,
         })
         .expect("topology");
-        // The seventh peer's address, added to the topology when admitted.
-        let mut peer = topology.peers[5].clone();
-        peer.node_id = "validator-6".to_string();
-        peer.p2p_port = base_port + 12;
-        peer.rpc_port = base_port + 112;
-        peer.p2p_address = format!("127.0.0.1:{}", base_port + 12);
-        topology.peers.push(peer);
-        let full_topology = topology;
+        // Admission changes the peer list and its authenticated topology ID,
+        // while the genesis domain stays the same.
+        let full_topology = postfiat_network::remote_topology(
+            crate::transport_protocol::network_domain_from_topology(&topology),
+            &vec!["127.0.0.1".to_string(); 7],
+            base_port,
+            base_port + 100,
+        )
+        .expect("seven-peer topology");
+        assert_ne!(topology.topology_id, full_topology.topology_id);
         Net {
             root,
             dirs,

@@ -5258,6 +5258,7 @@ pub(super) fn load_owned_input_locks_for_snapshot(
     load_owned_input_locks(data_dir)
 }
 
+#[cfg(test)]
 pub(super) fn load_validator_pubkeys(
     data_dir: &std::path::Path,
 ) -> io::Result<Vec<(String, String)>> {
