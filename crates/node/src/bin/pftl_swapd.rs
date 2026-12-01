@@ -5,7 +5,7 @@ use postfiat_node::{
     create_asset_orchard_ingress_batch, create_asset_orchard_private_egress_batch,
     create_shielded_atomic_batch, find_pftl_swap_intent_replay, find_pftl_swap_quote,
     live_consensus_v2_context, live_consensus_v2_timeout_qc_merge_activation_height,
-    load_pftl_swap_journal, load_pftl_swap_quote_store, read_consensus_v2_qc_graph_for_view,
+    load_pftl_swap_journal, load_pftl_swap_quote_store, read_consensus_v2_qc_graph_for_proposal,
     record_pftl_swap_stage_timings, recover_pftl_swap_journal,
     revalidate_pftl_swap_quote_for_execution, simulate_shielded_batch, store_pftl_swap_quote,
     transition_pftl_swap_journal_entry, AssetOrchardIngressBatchOptions,
@@ -961,11 +961,13 @@ fn verify_processed_swap_finality(
             "processed swap certificate does not match the live consensus domain",
         ));
     }
-    let graph = read_consensus_v2_qc_graph_for_view(
+    let graph = read_consensus_v2_qc_graph_for_proposal(
         &config.data_dir,
         &domain,
         &validators,
         commit.proposal.round.view,
+        commit.proposal.valid_qc.as_ref(),
+        commit.timeout_certificate.as_ref(),
     )?;
     let committed_block = verify_consensus_v2_commit(
         &domain,
@@ -3040,7 +3042,7 @@ mod tests {
     }
 
     #[test]
-    fn processed_finality_view_zero_ignores_history_but_nonzero_reads_it() {
+    fn processed_finality_ignores_unrelated_history_and_verifies_referenced_qcs() {
         let fixture = processed_finality_fixture("view-aware-finality");
         let qc_dir = fixture.config.data_dir.join(CONSENSUS_V2_QC_DIR);
         fs::create_dir_all(&qc_dir).expect("create finality QC directory");
@@ -3054,7 +3056,7 @@ mod tests {
 
         let verified =
             verify_processed_swap_finality(&fixture.config, &fixture.batch_hash, &fixture.payload)
-                .expect("view-zero finality ignores historical QC files");
+                .expect("view-zero finality ignores unrelated historical QC files");
         let commit = fixture
             .certificate
             .consensus_v2_commit
@@ -3064,6 +3066,8 @@ mod tests {
         assert_eq!(verified.certificate_ref, commit.precommit_qc.certificate_id);
         assert!(verified.verification_ns > 0);
 
+        // Nonzero view also ignores unrelated historical QC files and instead
+        // verifies only the timeout certificate and its referenced QCs.
         let mut nonzero = fixture.certificate.clone();
         nonzero.view = 1;
         nonzero
@@ -3076,10 +3080,36 @@ mod tests {
         write_processed_finality_certificate(&fixture, &nonzero);
         let error =
             verify_processed_swap_finality(&fixture.config, &fixture.batch_hash, &fixture.payload)
-                .expect_err("nonzero finality must load historical QC files");
+                .expect_err("nonzero finality without timeout certificate must still fail closed");
         assert!(
-            error.to_string().contains("parse failed"),
-            "unexpected nonzero graph error: {error}"
+            !error.to_string().contains("parse failed"),
+            "nonzero finality should not scan unrelated historical files: {error}"
+        );
+
+        // When a nonzero-view proposal names a stored QC, a tampered file at
+        // that referenced QC path is still caught immediately.
+        let referenced_ref = postfiat_ordering_fast::consensus_v2_qc_ref(&commit.prepare_qc)
+            .expect("prepare QC reference");
+        let referenced_path = qc_dir.join(format!(
+            "epoch-{}-{}-{}.json",
+            commit.proposal.domain.committee_epoch,
+            commit.proposal.domain.committee_root,
+            referenced_ref.certificate_id
+        ));
+        fs::write(&referenced_path, b"{").expect("write corrupt referenced QC");
+        nonzero
+            .consensus_v2_commit
+            .as_mut()
+            .expect("fixture commit")
+            .proposal
+            .valid_qc = Some(referenced_ref);
+        write_processed_finality_certificate(&fixture, &nonzero);
+        let tampered_error =
+            verify_processed_swap_finality(&fixture.config, &fixture.batch_hash, &fixture.payload)
+                .expect_err("corrupt referenced stored QC must fail closed");
+        assert!(
+            tampered_error.to_string().contains("parse failed"),
+            "expected referenced QC parse error, got: {tampered_error}"
         );
         let _ = fs::remove_dir_all(fixture.root);
     }

@@ -128,7 +128,7 @@ use postfiat_node::{
     pfusdc_checkpoint_witness, pfusdc_egress_witness, propose_batch, external_lane_export_proof_input, write_external_lane_export_proof_input, ExternalLaneExportProofInputOptions,
     propose_batch_with_required_parent_with_timings, ratify_governance, ratify_solana_exit_decision,
     ratify_validator_set,
-    read_block_vote_for_verified_proposal, read_consensus_v2_qc_graph_for_view,
+    read_block_vote_for_verified_proposal, read_consensus_v2_qc_graph_for_proposal,
     configure_storage_backend, rebuild_account_tx_index, rebuild_transactional_storage, receipts,
     reconcile_terminal_mempool_entries, replay_market_ops_bundle,
     replay_vault_bridge_reserve_bundle, run_once, shield_disclose, shield_mint, shield_scan,

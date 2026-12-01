@@ -3544,10 +3544,13 @@ pub fn aggregate_block_timeout_certificate(
     let consensus_v2_certificate = if consensus_v2_active_at(&genesis, options.block_height) {
         let (domain, consensus_v2_validators) =
             live_consensus_v2_context(&options.data_dir)?;
-        let mut graph = read_consensus_v2_qc_graph(
+        let mut graph = read_consensus_v2_qc_graph_for_refs(
             &options.data_dir,
             &domain,
             &consensus_v2_validators,
+            consensus_v2_votes_by_validator
+                .values()
+                .filter_map(|vote| vote.high_qc.as_ref()),
         )?;
         // Each vote's carried QC is checked against that vote's signed
         // reference; it is stored only once the certificate verifies.
@@ -3656,7 +3659,12 @@ fn verify_consensus_v2_timeout_extension(
                     )
                 })?;
         let (domain, validators) = live_consensus_v2_context(data_dir)?;
-        let mut graph = read_consensus_v2_qc_graph(data_dir, &domain, &validators)?;
+        let mut graph = read_consensus_v2_qc_graph_for_timeout_certificate(
+            data_dir,
+            &domain,
+            &validators,
+            consensus_v2_certificate,
+        )?;
         // A validator that never stored a QC the votes name gets it from the
         // certificate (proposer, forwarded proposals and peers); it is stored
         // only once the certificate verifies.
