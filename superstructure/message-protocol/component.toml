@@ -1,0 +1,15 @@
+id = "message-protocol"
+title = "Message protocol"
+kind = "feature"
+core = true
+visibility = "community"
+owner = ""            # Task Node handle or pf address of the person responsible
+summary = "Post Fiat Message Protocol v1 Specification (Contract C1)"
+depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
+
+[spec]
+path = "docs/specs/message-protocol-v1.md"
+
+[code]
+paths = ["proto"]
+keywords = ["pf.msg", "pf.ptr", "message_protocol"]   # source files that name one of these belong to this component

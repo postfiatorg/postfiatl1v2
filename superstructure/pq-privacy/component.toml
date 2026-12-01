@@ -1,0 +1,19 @@
+id = "pq-privacy"
+title = "Quantum-safe private payments (PFSH02)"
+kind = "feature"
+core = true
+visibility = "community"
+owner = ""            # Task Node handle or pf address of the person responsible
+summary = "Integrating PFSH02 private payments into Post Fiat L1"
+depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
+
+[spec]
+path = "docs/specs/pq-private-payments-integration.md"
+
+[code]
+paths = ["crates/privacy_binius", "crates/privacy_binius_wallet"]
+keywords = ["binius", "pfsh02"]   # source files that name one of these belong to this component
+
+[[proofs]]
+package = "formal/lean/PFSH02"
+covers = ""        # which code paths the model is tied to; empty until stated

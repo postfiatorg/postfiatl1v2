@@ -1,0 +1,15 @@
+id = "mempool-and-ordering"
+title = "Mempool and ordering"
+kind = "module"
+core = true
+visibility = "community"
+owner = ""            # Task Node handle or pf address of the person responsible
+summary = ""
+depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
+
+[spec]
+path = ""     # no spec document exists for this component yet
+
+[code]
+paths = ["crates/mempool_dag", "crates/ordering_fast"]
+keywords = []   # source files that name one of these belong to this component

@@ -1,0 +1,18 @@
+id = "pft-token-bridge"
+title = "PFT ERC-20 bridge (Base)"
+kind = "feature"
+core = false
+visibility = "community"
+owner = ""            # Task Node handle or pf address of the person responsible
+summary = "Phase 2 design: ERC-20 PFT on Base into native PFT at genesis"
+depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
+
+[spec]
+path = "docs/specs/pft-erc20-base-bridge-phase2-design-20261026.md"
+
+[code]
+paths = ["crates/pft-token-contracts", "crates/pft_lane_proofs", "lane-mainnet"]
+keywords = ["pft_lane", "pft-lane"]   # source files that name one of these belong to this component
+
+[[docs]]
+path = "docs/specs/pft-erc20-base-bridge-phase3-export-design-20261105.md"

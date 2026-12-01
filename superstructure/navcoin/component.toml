@@ -1,0 +1,52 @@
+id = "navcoin"
+title = "NAVCoin reserve protocol and vault"
+kind = "feature"
+core = true
+visibility = "community"
+owner = ""            # Task Node handle or pf address of the person responsible
+summary = "Vault Bridge NAVCoin Profile Implementation Spec"
+depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
+
+[spec]
+path = "docs/specs/vault-bridge-navcoin-profile.md"
+
+[code]
+paths = ["crates/nav_reserve_protocol", "crates/pftl_uniswap_proofs"]
+keywords = ["navcoin", "nav_reserve"]   # source files that name one of these belong to this component
+
+[[docs]]
+path = "docs/navcoins"
+
+[[docs]]
+path = "docs/specs/nav-roundtrip-evm-withdrawal-consolidation.md"
+
+[[docs]]
+path = "docs/vault-bridge-deposit-evidence-spec.md"
+
+[[proofs]]
+package = "formal/lean/navcoin-vault"
+covers = ""        # which code paths the model is tied to; empty until stated
+
+[[posts]]
+url = "https://postfiat.org/blog/canonical-navcoin-transaction/"
+
+[[posts]]
+url = "https://postfiat.org/blog/navcoin-collateralization/"
+
+[[posts]]
+url = "https://postfiat.org/blog/navcoin-counterparty-risk/"
+
+[[posts]]
+url = "https://postfiat.org/blog/navcoin-ethereum/"
+
+[[posts]]
+url = "https://postfiat.org/blog/navcoin-otc-mvp-proven/"
+
+[[posts]]
+url = "https://postfiat.org/blog/navcoin-proposal/"
+
+[[posts]]
+url = "https://postfiat.org/research/canonical-navcoin-transaction/"
+
+[[posts]]
+url = "https://postfiat.org/research/glass-institutionalizing-navcoins/"

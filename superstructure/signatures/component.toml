@@ -1,0 +1,15 @@
+id = "signatures"
+title = "Signatures (ML-DSA)"
+kind = "library"
+core = true
+visibility = "community"
+owner = ""            # Task Node handle or pf address of the person responsible
+summary = "ML-DSA-65 verification acceleration for the SP1 egress guest"
+depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
+
+[spec]
+path = "docs/specs/mldsa-ntt-precompile-spec.md"
+
+[code]
+paths = ["crates/crypto_provider"]
+keywords = ["mldsa", "ml_dsa"]   # source files that name one of these belong to this component

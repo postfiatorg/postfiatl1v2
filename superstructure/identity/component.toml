@@ -1,0 +1,15 @@
+id = "identity"
+title = "On-chain identity"
+kind = "feature"
+core = false
+visibility = "community"
+owner = ""            # Task Node handle or pf address of the person responsible
+summary = "Identity flag pipeline: specification"
+depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
+
+[spec]
+path = "docs/specs/identity-flag-pipeline-spec-20261023.md"
+
+[code]
+paths = []
+keywords = ["identity_flag", "identity-flag"]   # source files that name one of these belong to this component

@@ -1,0 +1,14 @@
+id = "postfiatl1v2"
+title = "PostFiatL1v2"
+vertical = "The Layer 1"
+visibility = "community"
+repository = "postfiatorg/postfiatl1v2"
+summary = "The Post Fiat Layer 1: consensus, payments, privacy, bridges, NAVCoins and the wallet."
+
+# Folders whose children are source code. The checker reports any child that no component claims.
+source_roots = ["crates"]
+
+# Where public posts about this product live.
+[[publications]]
+repository = "postfiatorg/postfiatorg.github.io"
+site = "https://postfiat.org"

@@ -1,0 +1,48 @@
+id = "fastpay"
+title = "FastPay"
+kind = "feature"
+core = true
+visibility = "community"
+owner = ""            # Task Node handle or pf address of the person responsible
+summary = "FastPay Payment Recovery v1"
+depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
+
+[spec]
+path = "docs/specs/fastpay-payment-recovery-v1.md"
+
+[code]
+paths = ["crates/fastpay-prototype"]
+keywords = ["fastpay"]   # source files that name one of these belong to this component
+
+[[docs]]
+path = "docs/specs/fastpay-checkpoint-restore-prerequisite-20260925.md"
+
+[[docs]]
+path = "docs/specs/fastpay-committee-local-authority-repair-20260925.md"
+
+[[docs]]
+path = "docs/specs/fastpay-payment-safety-20260714.md"
+
+[[docs]]
+path = "docs/specs/fastpay-transactional-read-view-repair-20260925.md"
+
+[[docs]]
+path = "docs/specs/improving-fastpay-latency.md"
+
+[[proofs]]
+package = "formal/lean/fastpay-v3"
+covers = ""        # which code paths the model is tied to; empty until stated
+
+[[live]]
+kind = "deployment record"
+path = "deployments/combined-fastpay-20260925"
+
+[[live]]
+kind = "deployment record"
+path = "deployments/combined-fastpay-20260928"
+
+[[posts]]
+url = "https://postfiat.org/blog/postfiat-l1v2-fastpay-latency/"
+
+[[posts]]
+url = "https://postfiat.org/research/fastpay-fastdb-async-ipfs-architecture/"

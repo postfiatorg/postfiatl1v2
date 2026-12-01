@@ -1,0 +1,18 @@
+id = "dex"
+title = "DEX order book"
+kind = "feature"
+core = false
+visibility = "community"
+owner = ""            # Task Node handle or pf address of the person responsible
+summary = "XRPL DEX V1 Design"
+depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
+
+[spec]
+path = "docs/specs/xrpl-dex-v1-design.md"
+
+[code]
+paths = []
+keywords = ["order_book", "orderbook"]   # source files that name one of these belong to this component
+
+[[docs]]
+path = "docs/specs/xrpl-dex-order-fairness-policy.md"

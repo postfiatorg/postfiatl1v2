@@ -1,0 +1,27 @@
+id = "shielded-funding"
+title = "Shielded perp venue funding"
+kind = "feature"
+core = false
+visibility = "community"
+owner = ""            # Task Node handle or pf address of the person responsible
+summary = "Shielded Perp-Venue Funding MVP Spec (Hyperliquid + Lighter), ETH-first"
+depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
+
+[spec]
+path = "docs/specs/shielded-perp-venue-funding-mvp-spec.md"
+
+[code]
+paths = []
+keywords = ["shielded_funding", "shielded-funding"]   # source files that name one of these belong to this component
+
+[[docs]]
+path = "docs/specs/shielded-funding-configurable-denomination-20260905.md"
+
+[[docs]]
+path = "docs/specs/shielded-lighter-funding-hardening-20260905.md"
+
+[[docs]]
+path = "docs/specs/shielded-perp-venue-funding-implementation-20260904.md"
+
+[[docs]]
+path = "docs/specs/shielded-perp-venue-funding-privacy-hardening-20260905.md"

@@ -1,0 +1,21 @@
+id = "release-and-ops"
+title = "Release, replay and fleet operations"
+kind = "tooling"
+core = true
+visibility = "community"
+owner = ""            # Task Node handle or pf address of the person responsible
+summary = "Release Process"
+depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
+
+[spec]
+path = "docs/release-process.md"
+
+[code]
+paths = ["python", "scripts", "ops", "deployments"]
+keywords = []   # source files that name one of these belong to this component
+
+[[docs]]
+path = "docs/runbooks"
+
+[[docs]]
+path = "docs/specs/release-history-compatibility-20260916.md"

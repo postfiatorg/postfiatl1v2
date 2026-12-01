@@ -1,0 +1,22 @@
+id = "execution-and-state"
+title = "Execution and state"
+kind = "module"
+core = true
+visibility = "community"
+owner = ""            # Task Node handle or pf address of the person responsible
+summary = "Transparent Transaction Envelope v1"
+depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
+
+[spec]
+path = "docs/specs/transparent-transaction-envelope.md"
+
+[code]
+paths = ["crates/execution", "crates/storage", "crates/types"]
+keywords = []   # source files that name one of these belong to this component
+
+[[docs]]
+path = "docs/specs/account-key-rotation-boundary.md"
+
+[[verification]]
+path = "crates/fuzz_harness"
+kind = "fuzz harness"

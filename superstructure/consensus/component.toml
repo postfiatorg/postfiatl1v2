@@ -1,0 +1,65 @@
+id = "consensus"
+title = "Consensus (Cobalt)"
+kind = "module"
+core = true
+visibility = "community"
+owner = ""            # Task Node handle or pf address of the person responsible
+summary = "Cobalt Research Specification"
+depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
+
+[spec]
+path = "docs/governance/cobalt-research-spec.md"
+
+[code]
+paths = ["crates/consensus_cobalt", "crates/cobalt_decision_oracle"]
+keywords = ["cobalt"]   # source files that name one of these belong to this component
+
+[[docs]]
+path = "docs/governance/cobalt-activate-or-retire-research-spec.md"
+
+[[docs]]
+path = "docs/governance/cobalt-adversarial-verification-research-spec.md"
+
+[[docs]]
+path = "docs/governance/cobalt-adversarial-verification-results.md"
+
+[[docs]]
+path = "docs/governance/cobalt-implementation.md"
+
+[[docs]]
+path = "docs/governance/cobalt-independent-operator-proposal-path-research-spec.md"
+
+[[docs]]
+path = "docs/governance/cobalt-live-deployment-research-spec.md"
+
+[[docs]]
+path = "docs/governance/cobalt-transition-safety-proof.md"
+
+[[proofs]]
+package = "formal/lean/consensus-v2"
+covers = ""        # which code paths the model is tied to; empty until stated
+
+[[verification]]
+path = "crates/cobalt_adversarial_oracle"
+kind = "adversarial harness"
+
+[[verification]]
+path = "crates/cobalt_e1_harness"
+kind = "adversarial harness"
+
+[[verification]]
+path = "crates/cobalt_e2_harness"
+kind = "adversarial harness"
+
+[[verification]]
+path = "crates/cobalt_e3_harness"
+kind = "adversarial harness"
+
+[[posts]]
+url = "https://postfiat.org/blog/cobalt-further-evaluation/"
+
+[[posts]]
+url = "https://postfiat.org/blog/cobalt-implementation-evidence/"
+
+[[posts]]
+url = "https://postfiat.org/research/cobalt-consensus-governance-decision/"

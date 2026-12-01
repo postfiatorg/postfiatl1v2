@@ -1,0 +1,39 @@
+id = "fastswap"
+title = "FastSwap"
+kind = "feature"
+core = true
+visibility = "community"
+owner = ""            # Task Node handle or pf address of the person responsible
+summary = "FastSwapV1 Packet P0 \u2014 executable safety model"
+depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
+
+[spec]
+path = "docs/specs/fastswap-v1-p0-model.md"
+
+[code]
+paths = ["crates/fastswap_model"]
+keywords = ["fastswap"]   # source files that name one of these belong to this component
+
+[[docs]]
+path = "docs/specs/fastswap-v1-implementation-status-20260714.md"
+
+[[docs]]
+path = "docs/specs/otc-swaps-mvp-guide.md"
+
+[[posts]]
+url = "https://postfiat.org/research/private-nav-otc-swaps/"
+
+[[posts]]
+url = "https://postfiat.org/research/private-nav-swap-explainer/"
+
+[[posts]]
+url = "https://postfiat.org/research/private-otc-swaps-primer/"
+
+[[posts]]
+url = "https://postfiat.org/research/private-otc-swaps/"
+
+[[posts]]
+url = "https://postfiat.org/research/proven-private-swap/"
+
+[[posts]]
+url = "https://postfiat.org/research/trustless-pftl-uniswap-bridges/"

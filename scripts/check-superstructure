@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Checks the component manifests under superstructure/.
+
+Every component of this repository declares itself in superstructure/<id>/component.toml:
+its spec, its code, its proofs, its adversarial evidence, what runs it, and its posts.
+This script fails if a manifest is malformed or points at something that does not exist.
+It also reports source folders that no component claims.
+
+Usage: scripts/check-superstructure [--json] [--strict]
+
+A broken manifest is an error. A core component with no spec is a gap: it is reported, and it fails only with --strict.
+"""
+import json, os, sys, glob
+try:
+    import tomllib
+except ImportError:  # Python < 3.11
+    import tomli as tomllib
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SS = os.path.join(ROOT, "superstructure")
+KINDS = {"feature", "module", "service", "library", "tooling"}
+VIS = {"community", "team", "restricted"}
+
+def exists(p):
+    return bool(glob.glob(os.path.join(ROOT, p)))
+
+def main():
+    errors, warnings, gaps, comps = [], [], [], {}
+    prod_path = os.path.join(SS, "product.toml")
+    if not os.path.isfile(prod_path):
+        print("superstructure/product.toml is missing"); return 1
+    prod = tomllib.load(open(prod_path, "rb"))
+    for k in ("id", "title", "visibility", "vertical"):
+        if not prod.get(k): errors.append(f"product.toml: '{k}' is required")
+    for d in sorted(os.listdir(SS)):
+        mp = os.path.join(SS, d, "component.toml")
+        if not os.path.isdir(os.path.join(SS, d)): continue
+        if not os.path.isfile(mp):
+            errors.append(f"{d}/: no component.toml"); continue
+        try:
+            m = tomllib.load(open(mp, "rb"))
+        except Exception as e:
+            errors.append(f"{d}/component.toml: does not parse: {e}"); continue
+        where = f"{d}/component.toml"
+        if m.get("id") != d: errors.append(f"{where}: id must equal its folder name '{d}'")
+        if not m.get("title"): errors.append(f"{where}: 'title' is required")
+        if m.get("kind") not in KINDS: errors.append(f"{where}: 'kind' must be one of {sorted(KINDS)}")
+        if m.get("visibility", "community") not in VIS: errors.append(f"{where}: 'visibility' must be one of {sorted(VIS)}")
+        spec = (m.get("spec") or {}).get("path", "")
+        if spec and not exists(spec): errors.append(f"{where}: spec.path does not exist: {spec}")
+        if not spec:
+            (gaps if m.get("core") else warnings).append(f"{where}: no spec" + (" (a core component must have one)" if m.get("core") else ""))
+        for sect, key in (("docs", "path"), ("proofs", "package"), ("verification", "path"), ("live", "path")):
+            for item in m.get(sect, []):
+                p = item.get(key, "")
+                if p and not exists(p): errors.append(f"{where}: {sect}.{key} does not exist: {p}")
+                if sect == "live" and not (p or item.get("unit") or item.get("address")):
+                    errors.append(f"{where}: a live entry needs a path, a unit or an address")
+        code = m.get("code") or {}
+        for p in code.get("paths", []):
+            if not exists(p): errors.append(f"{where}: code.paths does not exist: {p}")
+        if not code.get("paths") and not code.get("keywords"):
+            warnings.append(f"{where}: declares no code")
+        for p in m.get("posts", []):
+            if not str(p.get("url", "")).startswith("http"): errors.append(f"{where}: posts.url must be a full address")
+        comps[d] = m
+    for cid, m in comps.items():
+        for dep in m.get("depends_on", []):
+            if ":" not in dep and dep not in comps:
+                errors.append(f"{cid}/component.toml: depends_on names an unknown component: {dep}")
+    claimed = {p.rstrip("/") for m in comps.values() for p in (m.get("code") or {}).get("paths", [])}
+    claimed |= {v.get("path", "").rstrip("/") for m in comps.values() for v in m.get("verification", [])}
+    unclaimed = []
+    for base in prod.get("source_roots", []):
+        for full in sorted(glob.glob(os.path.join(ROOT, base, "*"))):
+            rel = os.path.relpath(full, ROOT)
+            if os.path.isdir(full) and not any(rel == c or rel.startswith(c + "/") or c.startswith(rel + "/") for c in claimed):
+                unclaimed.append(rel)
+    report = {"components": len(comps), "with_spec": sum(1 for m in comps.values() if (m.get("spec") or {}).get("path")),
+              "with_proof": sum(1 for m in comps.values() if m.get("proofs")), "errors": errors, "gaps": gaps, "warnings": warnings, "unclaimed_source_folders": unclaimed}
+    if "--json" in sys.argv:
+        print(json.dumps(report, indent=1))
+    else:
+        print(f"{report['components']} components, {report['with_spec']} with a spec, {report['with_proof']} with a proof")
+        for e in errors: print("ERROR  ", e)
+        for g in gaps: print("GAP    ", g)
+        for w in warnings: print("warning", w)
+        if unclaimed: print("source folders no component claims:", ", ".join(unclaimed))
+    return 1 if errors or (gaps and "--strict" in sys.argv) else 0
+
+if __name__ == "__main__":
+    sys.exit(main())

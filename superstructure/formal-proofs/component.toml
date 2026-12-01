@@ -1,0 +1,15 @@
+id = "formal-proofs"
+title = "Formal proofs (Lean)"
+kind = "tooling"
+core = true
+visibility = "community"
+owner = ""            # Task Node handle or pf address of the person responsible
+summary = "PFSH02 Lean 4 Formal Proofs"
+depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
+
+[spec]
+path = "formal/lean/README.md"
+
+[code]
+paths = ["formal"]
+keywords = []   # source files that name one of these belong to this component

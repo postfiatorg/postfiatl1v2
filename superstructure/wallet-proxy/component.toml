@@ -1,0 +1,19 @@
+id = "wallet-proxy"
+title = "Wallet proxy"
+kind = "service"
+core = true
+visibility = "community"
+owner = ""            # Task Node handle or pf address of the person responsible
+summary = ""
+depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
+
+[spec]
+path = ""     # no spec document exists for this component yet
+
+[code]
+paths = ["wallet-proxy", "wallet-caddy"]
+keywords = []   # source files that name one of these belong to this component
+
+[[live]]
+kind = "deployment record"
+path = "deployments/wallet-bridge-mainnet-20260730"

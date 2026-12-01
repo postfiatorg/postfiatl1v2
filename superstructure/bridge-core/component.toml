@@ -1,0 +1,29 @@
+id = "bridge-core"
+title = "Bridge state transitions and proofs"
+kind = "module"
+core = true
+visibility = "community"
+owner = ""            # Task Node handle or pf address of the person responsible
+summary = ""
+depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
+
+[spec]
+path = ""     # no spec document exists for this component yet
+
+[code]
+paths = ["crates/bridge", "crates/proofs", "programs"]
+keywords = []   # source files that name one of these belong to this component
+
+[[proofs]]
+package = "formal/lean/bridge-finality"
+covers = ""        # which code paths the model is tied to; empty until stated
+
+[[live]]
+kind = "deployment record"
+path = "deployments/wallet-bridge-mainnet-20260730"
+
+[[posts]]
+url = "https://postfiat.org/blog/pfusdc-trustless-bridge/"
+
+[[posts]]
+url = "https://postfiat.org/research/trustless-pftl-uniswap-bridges/"

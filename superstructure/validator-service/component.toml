@@ -1,0 +1,31 @@
+id = "validator-service"
+title = "Validator service and signer"
+kind = "service"
+core = true
+visibility = "community"
+owner = ""            # Task Node handle or pf address of the person responsible
+summary = "Validator CLI (`upgrade`, `top`), 2-of-3 Release Manifest, and Read-Replica RPC Profiles Specification (`v1`)"
+depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
+
+[spec]
+path = "docs/specs/validator-rpc-profiles-v1.md"
+
+[code]
+paths = ["crates/node", "systemd"]
+keywords = ["validator"]   # source files that name one of these belong to this component
+
+[[docs]]
+path = "docs/specs/fast-validator-reads-20261124.md"
+
+[[docs]]
+path = "docs/specs/plaintext-key-file-boundary.md"
+
+[[docs]]
+path = "docs/specs/validator-two-key-receipt-v1.md"
+
+[[docs]]
+path = "docs/specs/validator-uptime-feed-v1.md"
+
+[[verification]]
+path = "crates/bench_harness"
+kind = "benchmark harness"

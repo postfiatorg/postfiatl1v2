@@ -1,0 +1,36 @@
+id = "orchard"
+title = "Orchard private payments"
+kind = "feature"
+core = true
+visibility = "community"
+owner = ""            # Task Node handle or pf address of the person responsible
+summary = "AssetOrchardSwapCircuit Design"
+depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
+
+[spec]
+path = "docs/specs/asset-orchard-swap-circuit-design-v2.md"
+
+[code]
+paths = ["crates/privacy_orchard", "crates/privacy"]
+keywords = ["orchard"]   # source files that name one of these belong to this component
+
+[[docs]]
+path = "docs/orchard-secret-zeroization-followups.md"
+
+[[docs]]
+path = "docs/specs/asset-orchard-private-egress-disclosure-schema-v1.md"
+
+[[docs]]
+path = "docs/specs/asset-orchard-swap-circuit-design.md"
+
+[[docs]]
+path = "docs/specs/private-otc-shielded-scope.md"
+
+[[docs]]
+path = "docs/specs/user-proven-shielded-actions-spec-20261029.md"
+
+[[posts]]
+url = "https://postfiat.org/blog/orchard-halo2-vulnerability-response/"
+
+[[posts]]
+url = "https://postfiat.org/blog/orchard-privacy-research/"

@@ -1,0 +1,37 @@
+id = "wallet"
+title = "Wallet (web, extension, WASM)"
+kind = "feature"
+core = true
+visibility = "community"
+owner = ""            # Task Node handle or pf address of the person responsible
+summary = "PostFiat Web Wallet \u2014 Spec"
+depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
+
+[spec]
+path = "docs/specs/web-wallet.md"
+
+[code]
+paths = ["wallet-web", "wallet-extension", "crates/wallet_wasm", "crates/rpc_sdk"]
+keywords = []   # source files that name one of these belong to this component
+
+[[docs]]
+path = "docs/specs/chrome-wallet-security-eval.md"
+
+[[docs]]
+path = "docs/specs/chrome-wallet.md"
+
+[[docs]]
+path = "docs/specs/phantom-wallet-ux-reference.md"
+
+[[docs]]
+path = "docs/specs/wallet-exchange-custody-model.md"
+
+[[docs]]
+path = "docs/specs/wallet-mnemonic-design.md"
+
+[[docs]]
+path = "docs/specs/wallet-wan-devnet-finality-fix.md"
+
+[[live]]
+kind = "deployment record"
+path = "deployments/wallet-bridge-mainnet-20260730"
