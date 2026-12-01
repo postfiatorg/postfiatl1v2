@@ -28,6 +28,20 @@ Two checks need a note:
 - **`build-lane-export-identity`** fails on `main`. [#380](https://github.com/postfiatorg/postfiatl1v2/pull/380) fixes it and changes the rule to "report on a pull request, enforce at release". Until it merges, that one red check is expected.
 - **`lean-models`** now checks every Lean package under `formal/lean/`. A package needs a `lean-check.toml` listing its theorems. Generate it with `scripts/check-lean-formal-proofs --print-theorems formal/lean/<package>`.
 
+## Handover state (1 December 2026, 00:40 UTC)
+
+The agents that started this work on 30 November are stopped. Each item below has one owner from here: whoever is working from this page. Everything they built is pushed to its branch.
+
+Facts newer than the item notes further down. Read these first.
+
+- **#364, the signer, was independently re-reviewed and found clean to merge at commit `3533acbea`.** The branch was later rebuilt on `main` and a new commit added on top (`41e65ec3a`, 588 lines in the signer's guard and FastSwap code). That commit has not been reviewed. Either get that delta read, or merge the reviewed commit and put the new change in its own pull request. The reviewer's open items, none blocking merge, are: a compromised node can bypass the FastSwap reservation rule with made-up effects or cancel votes (verify decision certificates); `validator-signer-lower-marks` can re-open a signed round (make it take the node's export and raise from it); a crafted import can raise the floor without limit; restoring the record from an old backup is not detected for the lane record; move a validator only "at rest"; re-check the poisoned flag after taking the lock; imported new-round targets carry no digest; pruning (issue #384); the certificate-based floor (issue #383).
+- **#377, the halt fix: all nine review findings are fixed in the code.** Left before merge: the two-process redb test `catch_up_reads_never_hold_the_store_from_a_second_process_making_blocks` passes even with the original bug put back, so it must be made to fail on the old behaviour (large answers that fill the socket buffers and a reader that stops reading); bring the branch up to date with `main`; rewrite the pull request description. The real-size run (one validator away for more than 2,000 blocks) was in progress and its result is not recorded.
+- **New fault, not in any pull request: skipping a dead proposer gets slower as the chain grows.** For any proposal above round 0, and when signing a timeout vote, each voter re-reads and re-checks every stored certificate since the chain began (`crates/node/src/consensus_v2_store.rs:392-433`, and `:498`, `:507`, `:555`). Measured: 0.45 s at block 3, 16 s at 453, 36 s at 1,503, about 40 s at 1,640. The live vote deadline is 20 s and the live chain is past block 2,200, so a skip round on the live chain would time out today. Fix: load only the certificates the current block needs, and never re-check one this node has already checked and stored. This is now item **A0** and comes first in Track A.
+- **Governance fixes (B1 to B3):** pushed as work in progress on `scale/governance-bft-quorum` (`3512a62d1`). B1 and B3 are tested. B2's network test does not pass.
+- **#371, block clock:** the quiet-chain rule (any of the next f+1 blocks) is pushed (`4330b75d7`). The remaining small items in C1 may be only partly done; check the branch.
+- **#380, the red check:** pushed and waiting on its checks. It makes the fingerprint check a warning on pull requests and a failure on `main` and at release.
+- **#367:** brought up to date with `main` and given its Lean theorem list; merge when its checks pass.
+
 ## What is already merged
 
 | What | Where |
@@ -45,6 +59,8 @@ Each item says where to start, what is left, and when it is done. Items inside a
 ### Track A. The chain survives one validator going down
 
 This is the most important track. Founder decisions 1, 2 and 3.
+
+**A0. Skipping a dead proposer must not slow down as the chain grows.** See the handover state above. Not started. Done when: a skip round at block 3 and at block 3,000 take about the same time, a tampered stored certificate is still caught, and the one-validator-off check passes at a height in the thousands.
 
 **A1. Proposer moves on at quorum; a returning validator pulls what it missed.**
 Start: [#377](https://github.com/postfiatorg/postfiatl1v2/pull/377), branch `scale/quorum-delivery`. Built and reviewed. The review found no safety hole. Check the branch head first: some of these may already be fixed.
@@ -199,4 +215,5 @@ These are live or physical steps. They belong to the operator.
 
 1. **B6** (#367): one step from merging.
 2. **E3** (#380): turns every other pull request's checks green.
-3. **A1** (#377): the first half of the chain surviving a validator going down, and the one everything in Track A waits on.
+3. **D1** (#364): reviewed clean at `3533acbea`; settle the unreviewed commit on top and merge.
+4. **A0**, then **A1** (#377): without A0 the live chain cannot skip a dead proposer at its current height.
