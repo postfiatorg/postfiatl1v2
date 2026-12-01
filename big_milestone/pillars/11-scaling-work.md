@@ -51,6 +51,7 @@ Facts newer than the item notes further down. Read these first.
 | NAVCoin rounding and pause, behind an activation point | [#368](https://github.com/postfiatorg/postfiatl1v2/pull/368) |
 | Lean proof checker with an independent re-check of compiled proofs | [#369](https://github.com/postfiatorg/postfiatl1v2/pull/369) |
 | Chain creation above ten validators | [#353](https://github.com/postfiatorg/postfiatl1v2/pull/353) |
+| Provisional minimum validator machine in the validator guide (`4 processors, 8 GB, 200 GB`) | [postfiatorg.github.io#94](https://github.com/postfiatorg/postfiatorg.github.io/pull/94) |
 
 ## The work, in order
 
