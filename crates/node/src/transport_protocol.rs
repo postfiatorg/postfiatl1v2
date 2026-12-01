@@ -1871,6 +1871,8 @@ pub(super) fn transport_already_applied_ack(
     let header = &block.header;
     if certificate.schema != BLOCK_CERTIFICATE_FILE_SCHEMA
         || certificate.fastpay_pre_state_effects != block.fastpay_pre_state_effects
+        || certificate.block_time_ms != header.block_time_ms
+        || certificate.late_votes != header.late_votes
         || header.batch_id != batch_id
         || header.batch_kind != envelope.batch_kind
         || certificate.chain_id != state_after.chain_id

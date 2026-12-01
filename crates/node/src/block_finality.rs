@@ -3785,6 +3785,13 @@ pub fn verify_consensus_v2_already_applied_certificate(
             "incoming consensus v2 commit does not match legacy certificate envelope",
         ));
     }
+    if certificate.block_time_ms != stored_block.header.block_time_ms
+        || certificate.late_votes != stored_block.header.late_votes
+    {
+        return Err(err(
+            "incoming consensus v2 certificate block clock fields differ from stored block",
+        ));
+    }
     let (governance, registry) =
         validator_set_state_for_block(&store, &genesis, stored_block.header.height)?;
     let validators = active_validator_ids(&governance)?;
