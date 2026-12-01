@@ -621,6 +621,9 @@ mod fastswap_control_signing;
 use consensus_artifacts::write_signed_transfer_file;
 pub use consensus_artifacts::*;
 #[allow(unused_imports)]
+#[cfg(test)]
+use consensus_artifacts::load_validator_pubkeys;
+
 use consensus_artifacts::{
     active_validator_ids, active_validator_pubkeys_in, block_certificate, block_certificate_id,
     block_certificate_quorum, block_certificate_signature_seed, block_certificate_vote_id,
@@ -639,7 +642,7 @@ use consensus_artifacts::{
     decode_ml_dsa_65_public_key_hex, decode_ml_dsa_65_signature_hex,
     display_relative_artifact_path, governance_action_batch_id_matches_genesis_hash,
     governance_genesis_bundle_hash, governance_replay_path_reference, invalid_data,
-    load_active_validator_pubkeys, load_validator_pubkeys, local_validator_ids,
+    load_active_validator_pubkeys, local_validator_ids,
     mempool_batch_domain, operator_cobalt_trust_binding_from_options, operator_manifest_hash,
     operator_manifest_signing_payload, operator_manifest_signing_payload_bytes,
     ordered_shielded_mint_creator, read_amendment_file, read_batch_file,
