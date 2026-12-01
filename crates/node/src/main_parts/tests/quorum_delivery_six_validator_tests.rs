@@ -1669,19 +1669,30 @@ mod quorum_delivery_six_validator_tests {
         };
         // Wait until the server has started writing a real certified_blocks
         // result (not a rate-limit error) and filled the locked socket buffers.
+        // The envelope header before "result"/"error" is ~311 bytes.
         let prefix_deadline = Instant::now() + Duration::from_secs(10);
-        let mut prefix = [0u8; 256];
+        let mut prefix = [0u8; 512];
         let prefix_len = loop {
             stalled_stream
                 .set_nonblocking(true)
                 .expect("nonblocking peek");
             match stalled_stream.peek(&mut prefix) {
-                Ok(n) if n >= 64 => break n,
-                Ok(_) | Err(_) if Instant::now() < prefix_deadline => {
+                Ok(n) if n >= 384 => break n,
+                Ok(n) => {
+                    let preview = String::from_utf8_lossy(&prefix[..n]);
+                    if preview.contains("\"result\"") || preview.contains("\"error\"") {
+                        break n;
+                    }
+                    if Instant::now() < prefix_deadline {
+                        std::thread::sleep(Duration::from_millis(50));
+                    } else {
+                        panic!("stalled reader only saw {n} bytes before deadline: {preview}");
+                    }
+                }
+                Err(_) if Instant::now() < prefix_deadline => {
                     std::thread::sleep(Duration::from_millis(50));
                 }
                 Err(error) => panic!("stalled reader never received response prefix: {error}"),
-                Ok(n) => panic!("stalled reader only saw {n} bytes before deadline"),
             }
         };
         let prefix_text = String::from_utf8_lossy(&prefix[..prefix_len]);
