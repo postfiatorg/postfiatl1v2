@@ -401,9 +401,41 @@ open Lean Elab Command
 
 namespace __LeanCheckAuditCanon__
 
+private def isLineOrControlChar (c : Char) : Bool :=
+  let cp := c.toNat
+  cp < 0x20 || (0x7f <= cp && cp <= 0x9f) || cp == 0x2028 || cp == 0x2029
+
+private def hexDigit (n : Nat) : Char :=
+  if n < 10 then Char.ofNat ('0'.toNat + n)
+  else Char.ofNat ('a'.toNat + (n - 10))
+
+private def hexPad (width : Nat) (n : Nat) : String := Id.run do
+  let mut out : List Char := []
+  let mut v := n
+  for _ in [0:width] do
+    out := hexDigit (v % 16) :: out
+    v := v / 16
+  return String.mk out
+
+private def encQuoted (s : String) : String := Id.run do
+  let mut out := "\""
+  for c in s.toList do
+    let cp := c.toNat
+    if c == '\\' then out := out ++ "\\\\"
+    else if c == '\"' then out := out ++ "\\\""
+    else if c == '\n' then out := out ++ "\\n"
+    else if c == '\t' then out := out ++ "\\t"
+    else if cp < 0x20 || (0x7f <= cp && cp <= 0x9f) then
+      out := out ++ "\\x" ++ hexPad 2 cp
+    else if cp == 0x2028 || cp == 0x2029 then
+      out := out ++ "\\u" ++ hexPad 4 cp
+    else
+      out := out.push c
+  return out ++ "\""
+
 private partial def encName : Name → String
   | .anonymous => "A"
-  | .str p s => s!"S({encName p},{reprStr s})"
+  | .str p s => s!"S({encName p},{encQuoted s})"
   | .num p n => s!"N({encName p},{n})"
 
 private partial def encLevel (lps : List Name) : Level → String
@@ -419,7 +451,7 @@ private partial def encLevel (lps : List Name) : Level → String
 
 private def encLit : Literal → String
   | .natVal n => s!"nat({n})"
-  | .strVal s => s!"str({reprStr s})"
+  | .strVal s => s!"str({encQuoted s})"
 
 private def encSafety : DefinitionSafety → String
   | .safe => "safe"
@@ -558,8 +590,9 @@ private def canonDecl (ci : ConstantInfo) : String :=
     s!"quot|lp={v.levelParams.length}|kind={encQuotKind v.kind}|type={encStr (canonExpr v.levelParams v.type)}"
 
 private def checkSafeName (s : String) : CommandElabM Unit := do
-  if s.contains '\t' || s.contains '\n' || s.contains '\r' then
-    throwError m!"audit error: declaration name contains control character: {reprStr s}"
+  for c in s.toList do
+    if isLineOrControlChar c then
+      throwError m!"audit error: declaration name contains control or line-separator character: {encQuoted s}"
 
 end __LeanCheckAuditCanon__
 
@@ -574,6 +607,8 @@ end __LeanCheckAuditCanon__
   for i in [0:env.header.moduleNames.size] do
     let mod := env.header.moduleNames[i]!
     if pkgMods.contains mod then
+      let modStr := toString mod
+      __LeanCheckAuditCanon__.checkSafeName modStr
       for ci in (env.header.moduleData[i]!).constants do
         let n := ci.name
         let kind := match ci with
@@ -596,7 +631,7 @@ end __LeanCheckAuditCanon__
         let shownStr := toString shown
         __LeanCheckAuditCanon__.checkSafeName nStr
         __LeanCheckAuditCanon__.checkSafeName shownStr
-        IO.println s!"@@DECL\t{mod}\t{kind}\t{nStr}\t{shownStr}\t{hasRange}\t{anc || internal}\t{isProj}\t{String.intercalate "," (axs.toList.map toString)}"
+        IO.println s!"@@DECL\t{modStr}\t{kind}\t{nStr}\t{shownStr}\t{hasRange}\t{anc || internal}\t{isProj}\t{String.intercalate "," (axs.toList.map toString)}"
         if kind == "theorem" && hasRange && !isProj then
           manifestThms := manifestThms.insert n
           let spec := __LeanCheckAuditCanon__.canonThmType ci.levelParams ci.type
@@ -673,7 +708,7 @@ def audit_axioms(pkg: Path, modules: list[str], *, check_axioms: bool = True, qu
     thm_kernel_by_shown: dict[str, str] = {}
     definitions: dict[str, str] = {}
     problems = []
-    for line in proc.stdout.splitlines():
+    for line in proc.stdout.split("\n"):
         if line.startswith("@@DECL\t"):
             parts = line.split("\t")
             if len(parts) != 9:
@@ -686,18 +721,22 @@ def audit_axioms(pkg: Path, modules: list[str], *, check_axioms: bool = True, qu
             if len(parts) != 4:
                 fail_with_output(f"malformed @@THM_TYPE line: {line!r}", proc)
             _, kname, shown, spec = parts
-            if shown in thm_kernel_by_shown and thm_kernel_by_shown[shown] != kname:
+            if shown in thm_kernel_by_shown:
                 problems.append(
-                    f"theorem name collision: {shown!r} maps to both {thm_kernel_by_shown[shown]!r} and {kname!r}"
+                    f"duplicate theorem emission: {shown!r} ({thm_kernel_by_shown[shown]!r} and {kname!r})"
                 )
-            thm_kernel_by_shown[shown] = kname
-            theorems[shown] = sha256_hex(spec)
+            else:
+                thm_kernel_by_shown[shown] = kname
+                theorems[shown] = sha256_hex(spec)
         elif line.startswith("@@DEF_SPEC\t"):
             parts = line.split("\t")
             if len(parts) != 3:
                 fail_with_output(f"malformed @@DEF_SPEC line: {line!r}", proc)
             _, kname, spec = parts
-            definitions[kname] = sha256_hex(spec)
+            if kname in definitions:
+                problems.append(f"duplicate definition emission: {kname!r}")
+            else:
+                definitions[kname] = sha256_hex(spec)
     if not decls:
         fail_with_output("axiom audit found no declarations", proc)
     if check_axioms:
@@ -929,6 +968,11 @@ def hop1 (s : ModelState) : Nat := hop2 s.limit
 theorem model_safe (s : ModelState) (h : s.limit = 0) : hop1 s = 1 := by
   simp [hop1, hop2, h]
 
+theorem line_sep_guard (s : ModelState) (h : s.limit = 0) :
+    let _ := "sep\\u2028tail"
+    hop1 s = 1 := by
+  simp [hop1, hop2, h]
+
 end SelfTestFP
 """
 
@@ -1146,6 +1190,17 @@ def self_test() -> int:
              "theorem model_safe (st : ModelState) (h0 : st.limit = 0) : hop1 st = 1 := by\n  unfold hop1 hop2\n  rw [h0]",
          ),
          GATES, None),
+        ("mutation after U+2028 line separator in theorem type -> fingerprint mismatch",
+         edit_fp(
+             'theorem line_sep_guard (s : ModelState) (h : s.limit = 0) :\n'
+             '    let _ := "sep\\u2028tail"\n'
+             '    hop1 s = 1 := by\n'
+             '  simp [hop1, hop2, h]',
+             'theorem line_sep_guard (_s : ModelState) (_h : _s.limit = 0) :\n'
+             '    let _ := "sep\\u2028tail"\n'
+             '    True := trivial',
+         ),
+         GATES, "theorem fingerprint mismatch"),
     ]
     results = []
 

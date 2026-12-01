@@ -189,7 +189,7 @@ root package. For each package it:
 
 To run it locally, set `LEAN4CHECKER` to a lean4checker binary built from that commit.
 
-`scripts/check-lean-formal-proofs --self-test` runs 45 cases on temporary copies.
+`scripts/check-lean-formal-proofs --self-test` runs 46 cases on temporary copies.
 The baseline copies, a copy with an allow-listed `macro`, and a proof-body
 refactor with alpha-renamed theorem binders must pass. Each of these must be
 rejected, by the gate named:
@@ -213,11 +213,12 @@ rejected, by the gate named:
 - a package nested one level deeper, a loose `.lean` file, and a nested lakefile
   inside a package (layout);
 - a false theorem (build); a weakened theorem conclusion (`: True := trivial`),
-  an added vacuous hypothesis (`(_h : False)`), a mutated directly-referenced
-  `def`, a mutated referenced `structure` field, and a mutated two-hop
-  transitive `def` (manifest fingerprints); an unlisted theorem, a duplicated
-  manifest key, a listed name missing from the package, a missing manifest
-  (manifest); a toolchain pin mismatch (toolchain); a failing listed executable
+  an added vacuous hypothesis (`(_h : False)`), a mutation after a `U+2028`
+  line separator inside a theorem type, a mutated directly-referenced `def`, a
+  mutated referenced `structure` field, and a mutated two-hop transitive `def`
+  (manifest fingerprints); an unlisted theorem, a duplicated manifest key, a
+  listed name missing from the package, a missing manifest (manifest); a
+  toolchain pin mismatch (toolchain); a failing listed executable
   (executables).
 
 The PFSH02 Mathlib package at `formal/lean` itself is excluded by name and printed as
