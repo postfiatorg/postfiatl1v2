@@ -163,7 +163,7 @@ pub(super) struct TransportCatchUpSession {
     /// `status` are filled in from its cheap tip record.
     local_template: StatusReport,
     stream: Mutex<Option<(TcpStream, u64)>>,
-    archives: Mutex<BTreeMap<(String, String), BatchArchiveEntry>>,
+    archives: Mutex<CatchUpArchiveCache>,
     pub(super) connections_opened: std::sync::atomic::AtomicU64,
     pub(super) requests_sent: std::sync::atomic::AtomicU64,
 }
@@ -178,7 +178,61 @@ impl std::fmt::Debug for TransportCatchUpSession {
     }
 }
 
+/// Archived batches that came with the blocks of the current window, kept
+/// for the `batch_archive` reads that follow. Only an archive of a requested
+/// block's own batch is kept, within `CATCH_UP_ARCHIVE_CACHE_MAX_BYTES` of
+/// payload, and only until the next window, the end of the window or an
+/// error. A block whose archive is not kept has it fetched on its own.
+#[derive(Debug, Default)]
+struct CatchUpArchiveCache {
+    entries: BTreeMap<(String, String), BatchArchiveEntry>,
+    payload_bytes: usize,
+}
+
+/// One window's answer fits one transport frame, so this holds every
+/// archive of an honest window.
+const CATCH_UP_ARCHIVE_CACHE_MAX_BYTES: usize = MAX_TRANSPORT_FRAME_BYTES as usize;
+
+impl CatchUpArchiveCache {
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.payload_bytes = 0;
+    }
+
+    /// Keeps `archive` when it is the batch a block names and fits the budget.
+    fn admit(&mut self, batch_kind: &str, batch_id: &str, archive: BatchArchiveEntry) -> bool {
+        if archive.batch_kind != batch_kind || archive.batch_id != batch_id {
+            return false;
+        }
+        let key = (archive.batch_kind.clone(), archive.batch_id.clone());
+        if let Some(previous) = self.entries.remove(&key) {
+            self.payload_bytes -= previous.payload_json.len();
+        }
+        let size = archive.payload_json.len();
+        if self.payload_bytes.saturating_add(size) > CATCH_UP_ARCHIVE_CACHE_MAX_BYTES {
+            return false;
+        }
+        self.payload_bytes += size;
+        self.entries.insert(key, archive);
+        true
+    }
+
+    fn take(&mut self, key: &(String, String)) -> Option<BatchArchiveEntry> {
+        let entry = self.entries.remove(key)?;
+        self.payload_bytes -= entry.payload_json.len();
+        Some(entry)
+    }
+}
+
 impl TransportCatchUpSession {
+    /// Drops the archives kept for the last window.
+    pub(super) fn clear_archives(&self) {
+        self.archives
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
     pub(super) fn new(
         topology: NetworkTopology,
         local_node_id: String,
@@ -191,7 +245,7 @@ impl TransportCatchUpSession {
             target,
             local_template,
             stream: Mutex::new(None),
-            archives: Mutex::new(BTreeMap::new()),
+            archives: Mutex::new(CatchUpArchiveCache::default()),
             connections_opened: std::sync::atomic::AtomicU64::new(0),
             requests_sent: std::sync::atomic::AtomicU64::new(0),
         })
@@ -427,17 +481,23 @@ pub(super) fn transport_catch_up_call(
                     source.target, answer.tip_height
                 ));
             }
+            // A new window: the last one's archives are no longer needed.
             let mut archives = source
                 .archives
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            archives.clear();
+            let requested = from_height..from_height.saturating_add(limit);
             let mut blocks = Vec::with_capacity(answer.blocks.len());
             for entry in answer.blocks {
                 if let Some(archive) = entry.archive {
-                    archives.insert(
-                        (archive.batch_kind.clone(), archive.batch_id.clone()),
-                        archive,
-                    );
+                    if requested.contains(&entry.block.header.height) {
+                        archives.admit(
+                            &entry.block.header.batch_kind,
+                            &entry.block.header.batch_id,
+                            archive,
+                        );
+                    }
                 }
                 blocks.push(entry.block);
             }
@@ -460,7 +520,7 @@ pub(super) fn transport_catch_up_call(
                 .archives
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&key);
+                .take(&key);
             match cached {
                 Some(entry) => to_value(serde_json::to_value(vec![entry])),
                 None => source.read(data_dir, "batch_archive", params, timeout_ms),
@@ -1192,6 +1252,8 @@ fn validator_pull_catch_up_pass(
             timeout_ms,
             transport_source: Some(Arc::clone(&sessions[&peer])),
         });
+        // The window is over, applied or not.
+        sessions[&peer].clear_archives();
         let _ = std::fs::remove_dir_all(&work_dir);
         match result {
             Ok(report) => {
@@ -1383,5 +1445,43 @@ mod admission_tests {
             !locked.serving,
             "serving slot must be released when guard drops on unwind"
         );
+    }
+}
+
+#[cfg(test)]
+mod archive_cache_tests {
+    use super::*;
+
+    fn archive(batch_id: &str, bytes: usize) -> BatchArchiveEntry {
+        BatchArchiveEntry {
+            batch_kind: "transparent".to_string(),
+            batch_id: batch_id.to_string(),
+            payload_hash: String::new(),
+            payload_json: "x".repeat(bytes),
+        }
+    }
+
+    #[test]
+    fn keeps_only_the_named_batch_within_the_byte_budget() {
+        let mut cache = CatchUpArchiveCache::default();
+        assert!(!cache.admit("transparent", "a", archive("b", 10)));
+        assert!(!cache.admit("governance", "a", archive("a", 10)));
+        assert!(cache.admit("transparent", "a", archive("a", 10)));
+        let half = CATCH_UP_ARCHIVE_CACHE_MAX_BYTES / 2;
+        assert!(cache.admit("transparent", "b", archive("b", half)));
+        assert!(!cache.admit("transparent", "c", archive("c", half)));
+        assert_eq!(cache.payload_bytes, 10 + half);
+        // The same batch again replaces its entry instead of counting twice.
+        assert!(cache.admit("transparent", "a", archive("a", 20)));
+        assert_eq!(cache.payload_bytes, 20 + half);
+        let key = ("transparent".to_string(), "b".to_string());
+        assert_eq!(
+            cache.take(&key).map(|entry| entry.payload_json.len()),
+            Some(half)
+        );
+        assert_eq!(cache.payload_bytes, 20);
+        cache.clear();
+        assert!(cache.entries.is_empty());
+        assert_eq!(cache.payload_bytes, 0);
     }
 }

@@ -1817,4 +1817,96 @@ mod quorum_delivery_six_validator_tests {
         );
         assert!(fleet.serving(runner), "validator-{runner}'s service exited");
     }
+
+    /// A peer that pairs each block with an archive of some other batch
+    /// cannot make the catch-up session keep those archives: over 80 windows
+    /// of 32 KiB unrelated archives, none is kept.
+    #[test]
+    fn a_peer_cannot_make_catch_up_keep_archives_nobody_asked_for() {
+        let _guard = QUORUM_DELIVERY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut fleet = Fleet::new("quorum-delivery-unrequested-archives");
+        let (proposer, view, round) = fleet.finalise(1);
+        assert_certified(1, proposer, view, &round);
+        fleet.wait_for_height(
+            &(0..VALIDATORS).collect::<Vec<_>>(),
+            1,
+            Duration::from_secs(30),
+        );
+        let honest = serve_transport_catch_up_read_for_review(
+            &fleet.data_dirs[1],
+            "certified_blocks",
+            r#"{"from_height":1,"limit":1}"#,
+        )
+        .expect("honest answer");
+        let kind = honest["blocks"][0]["archive"]["batch_kind"]
+            .as_str()
+            .expect("batch kind")
+            .to_string();
+        let template = fleet.status(0);
+        let topology = read_topology_file(&fleet.topology_file).expect("topology");
+        fleet.switch_off(1);
+        drop(fleet.held_off[1].take());
+        let listener = bind_validator_listener(fleet.ports[1], None);
+        const WINDOWS: usize = 80;
+        // validator-1 answers block 1 with an archive of another batch.
+        let peer = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            for index in 0..WINDOWS {
+                let line = read_transport_line(&stream, "catch-up request").expect("request");
+                let request: serde_json::Value = serde_json::from_str(&line).expect("JSON");
+                let mut answer = honest.clone();
+                answer["blocks"][0]["archive"]["batch_id"] =
+                    serde_json::json!(format!("unrequested-{index}"));
+                answer["blocks"][0]["archive"]["payload_json"] =
+                    serde_json::json!("X".repeat(32 * 1024));
+                let response = serde_json::json!({
+                    "schema": "postfiat-transport-catch-up-read-response-v1",
+                    "topology_id": request["topology_id"],
+                    "from": "validator-1",
+                    "request_message_id": request["frame"]["message_id"],
+                    "result": answer,
+                });
+                writeln!(stream, "{response}").expect("response");
+            }
+        });
+        let session = TransportCatchUpSession::new(
+            topology,
+            "validator-0".to_string(),
+            "validator-1".to_string(),
+            template,
+        );
+        for _ in 0..WINDOWS {
+            transport_catch_up_call(
+                &fleet.data_dirs[0],
+                &session,
+                "blocks",
+                serde_json::json!({"from_height": 1, "limit": 1}),
+                1_000,
+            )
+            .expect("blocks");
+        }
+        peer.join().expect("peer");
+        // validator-1 is gone: only a kept archive can answer now.
+        let kept = (0..WINDOWS)
+            .filter(|index| {
+                transport_catch_up_call(
+                    &fleet.data_dirs[0],
+                    &session,
+                    "batch_archive",
+                    serde_json::json!({
+                        "batch_kind": kind,
+                        "batch_id": format!("unrequested-{index}"),
+                    }),
+                    100,
+                )
+                .is_ok()
+            })
+            .count();
+        assert_eq!(
+            kept, 0,
+            "{kept} of {WINDOWS} unrequested archives were kept"
+        );
+    }
 }
