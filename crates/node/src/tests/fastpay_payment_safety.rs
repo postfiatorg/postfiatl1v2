@@ -1433,7 +1433,7 @@ fn ordered_fastpay_recovery_cancels_partial_and_withheld_certificates_and_replay
         .clone();
     for restart in [false, true] {
         if restart {
-            clear_fastpay_fence_status_cache();
+            clear_fastpay_fence_status_cache_for_data_dirs([&data_dir]);
         }
         let statuses = (0..4)
             .map(|index| {

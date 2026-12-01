@@ -3050,11 +3050,19 @@ fn fastpay_fence_status_cache() -> &'static std::sync::Mutex<FastPayFenceStatusC
 }
 
 #[cfg(test)]
-pub(super) fn clear_fastpay_fence_status_cache() {
+pub(super) fn clear_fastpay_fence_status_cache_for_data_dirs<I, P>(data_dirs: I)
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<std::path::Path>,
+{
+    let targets = data_dirs
+        .into_iter()
+        .map(|data_dir| canonical_fastpay_cache_dir(data_dir.as_ref()))
+        .collect::<std::collections::BTreeSet<_>>();
     fastpay_fence_status_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clear();
+        .retain(|(data_dir, _, _), _| !targets.contains(data_dir));
 }
 
 pub fn fastpay_fence_status_error_code(message: &str) -> Option<&'static str> {
@@ -3170,7 +3178,7 @@ pub fn owned_fence_status_v3(
     let genesis = store.read_genesis()?;
     let tip = read_chain_tip_or_reconstruct_for_genesis_read_only(&store, &genesis)?;
     let cache_key = (
-        std::fs::canonicalize(&options.data_dir).unwrap_or_else(|_| options.data_dir.clone()),
+        canonical_fastpay_cache_dir(&options.data_dir),
         validator_id.to_string(),
         lock_id.to_string(),
     );

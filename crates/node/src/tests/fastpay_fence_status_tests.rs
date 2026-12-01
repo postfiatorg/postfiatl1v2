@@ -166,7 +166,7 @@ fn owned_fence_status_anchors_an_unwrap_only_at_its_certified_block_and_after_re
     .expect("a quorum of distinct members proves the anchored unwrap");
     assert_eq!((proved.anchored_at_or_before_height, proved.signers.len()), (Some(2), 5));
     // A restart (no cached answer) gives the same answer at the same tip.
-    clear_fastpay_fence_status_cache();
+    clear_fastpay_fence_status_cache_for_data_dirs(&dirs);
     for (index, dir) in dirs.iter().take(5).enumerate() {
         assert_eq!(
             fence_status_at(dir, index, &lock_id).terminal_answer(),
@@ -232,7 +232,39 @@ fn owned_fence_status_never_reports_a_rolled_back_speculative_effect_anchored() 
             assert_not_terminal(dir, &fence_status_at(dir, index, &lock_id), 2);
         }
     }
-    clear_fastpay_fence_status_cache();
+    clear_fastpay_fence_status_cache_for_data_dirs(&dirs);
     assert_not_terminal(&dirs[0], &fence_status_at(&dirs[0], 0, &lock_id), 2);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn clearing_fastpay_fence_status_cache_for_one_data_dir_preserves_other_dirs() {
+    let (root, dirs, _owner) = active_fastpay_fixture();
+    let lock_id = "ab".repeat(48);
+
+    let dir_a_first = fence_status_at(&dirs[0], 0, &lock_id);
+    let dir_b_first = fence_status_at(&dirs[1], 1, &lock_id);
+    assert_not_terminal(&dirs[0], &dir_a_first, 1);
+    assert_not_terminal(&dirs[1], &dir_b_first, 1);
+    // Both entries are served from the process-global cache on repeat reads.
+    assert_eq!(fence_status_at(&dirs[0], 0, &lock_id), dir_a_first);
+    assert_eq!(fence_status_at(&dirs[1], 1, &lock_id), dir_b_first);
+
+    // Clearing only dir_a (even via a non-canonical path) evicts dir_a
+    // while leaving dir_b's cached signed status intact.
+    clear_fastpay_fence_status_cache_for_data_dirs([dirs[0].join(".")]);
+
+    let dir_b_after = fence_status_at(&dirs[1], 1, &lock_id);
+    assert_eq!(dir_b_after, dir_b_first);
+
+    let dir_a_after = fence_status_at(&dirs[0], 0, &lock_id);
+    assert_not_terminal(&dirs[0], &dir_a_after, 1);
+    assert_ne!(
+        dir_a_after.signature_hex, dir_a_first.signature_hex,
+        "evicted data_dir should produce a fresh signature instead of reusing the evicted cache entry"
+    );
+    assert_eq!(fence_status_at(&dirs[0], 0, &lock_id), dir_a_after);
+
+    clear_fastpay_fence_status_cache_for_data_dirs(&dirs);
     std::fs::remove_dir_all(root).unwrap();
 }
