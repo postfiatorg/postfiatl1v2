@@ -1,17 +1,25 @@
 # Two-Key Validator Receipt: Security Model and Proofs
 
-**Status:** First draft, 30 November 2026, corrected after one independent
-proof check. **Not yet checked as corrected.** The round-1 check re-derived
-L1 to L7 and T1 to T6 and found no forged receipt. It reported six points
-(P01 to P06): a game restriction stated as harmless, a wrong note about the
-deadline ledger, two overstated summaries, a missing cost in the reductions and
-two wrong rows in Section 8. This revision corrects them. No session has yet
-re-checked the corrections, no machine check has been run, and the Text
-Improvement Harness has not scored this text. Until those steps are recorded
-here, read every "proof" below as a proposed argument, not as an established
-result.
+**Status:** Written 30 November 2026; corrected 1 December 2026. The proofs
+have been checked by reading, three times, and not by a machine (Section 7):
 
-**Date:** 2026-11-30
+- **Proof check, round 1** (30 November): re-derived L1 to L7 and T1 to T6,
+  found no forged receipt, and reported six points (P01 to P06). All six were
+  corrected in commit `f2419e7fe`.
+- **Proof check, round 2** (1 December), by a different reader who wrote its
+  own proof sketches before reading the proofs: no findings. T1 to T6 hold as
+  proven within the stated game and assumptions; P01 to P06 are closed.
+- **Final read** (1 December), against the code on `main`: every proof step
+  follows; it asked for seven corrections of status, stale facts and wording.
+  This revision makes them and changes no claim or proof; it has not itself
+  been re-read.
+
+**Still open:** a machine check of the parts that fit one (L1 to L4 in a
+proof assistant, T1 to T5 in a symbolic tool; open question 2), and the Text
+Improvement Harness full gate, whose first run stopped after 14 of 15 judge
+answers and gave no gate score. The document is locked only after that gate.
+
+**Date:** 2026-11-30, corrected 2026-12-01
 
 **Decision owner:** Post Fiat
 
@@ -36,29 +44,45 @@ an optional Task Node account and a date. A consumer, such as the genesis
 registry builder or Task Node, uses accepted receipts to decide who is eligible
 for a seat and who is owed back pay.
 
-This paper states a model with twelve numbered assumptions, defines the signed
-bytes exactly, and gives six claims with proofs. In short: when both keys are
-honest, a receipt is accepted only if the holder of the old key and the holder
-of the new key each signed exactly its `M`, except with the probability of
-forging a signature (T1, T3); other-protocol signatures (old-key signatures
-over XRPL objects, domain attestations or Task Node challenges, and new-key
-signatures under other contexts) do not authorize a receipt message that the
-key's holder never signed (T2, T3b); a receipt is bound to its chain, round and
-expiry (T4); changing signed fields cannot produce an accepted receipt
-retaining an original honest key unless that retained key's holder also signed
-the changed message, except with the stated forgery or collision probability
-(T5); and the consumer rule gives at most one seat and one back-pay count per
-old key, independently of arrival order (T6). The proofs work in a
-chosen-message game in which every signing query that could be a receipt
-message comes with its body (D11); the collision steps of T4 and T6(d) need
-those bodies, and the paper proves nothing for opaque receipt-prefixed
-messages signed without one. It also states what is **not** claimed. The most
-important limit: a valid receipt shows that the holder *signed* `M`, not that
-the holder *understood* `M`. An operator who signs a message handed over by
-someone else can give away the seat. Another: the check never compares the
-deadline ledger hash and sequence a receipt names with the consumer's own, so
-an accepted receipt does not show that the ledger it names is the consumer's
-deadline ledger, or that it is finalized.
+This paper states twelve numbered assumptions, defines the signed bytes
+exactly, and proves six claims, T1 to T6. In plain words, under those
+assumptions and as long as no secret key has leaked:
+
+- A receipt is accepted for an old key or a new key only if that key's owner
+  signed exactly that receipt's `M` (T1, T3).
+- Nothing else a key has signed counts as a receipt on its own: not
+  old-network objects such as manifests and validations, domain attestations
+  or Task Node login challenges, and not new-key signatures made for other
+  purposes (T2, T3b).
+- If an operator signed receipts for one chain and genesis round only, no
+  receipt for its old key is accepted for another chain or round; and a
+  receipt is refused unless its expiry is later than the deadline time the
+  consumer gives (T4).
+- A receipt with any signed field changed is accepted with an original key
+  still in it only if that key's owner signed the changed `M` (T5).
+- The consumer rule gives each old key at most one seat and one back-pay
+  count, whatever the order in which receipts arrive, and holds every conflict
+  for a manual decision instead of picking a winner. If an honest operator
+  signed receipts for this scope naming only its own new key and account, and
+  the consumer holds one of them and checks both signatures, an attacker cannot
+  put that operator on hold or change its new key or account (T6).
+
+The counting rule is exact; every other result holds except with the small
+probability of forging a signature or finding a SHA-256 collision. The proofs
+let the attacker ask the honest key holders to sign anything, except that it
+must hand over the body behind any receipt message it asks to have signed
+(D11). The chain-and-round result, the statement that the owner signed the
+expiry, and the no-hold result use those bodies, so they are not proven for a
+receipt message signed without its body.
+
+Two limits matter most (the full list is under "What is not claimed"). First,
+a valid receipt shows that the owner *signed* `M`, not that the owner
+*understood* it: an operator who signs a message prepared by someone else can
+give away its seat, so an operator should sign only an `M` it printed itself
+from its own body file. Second, the check never compares the deadline ledger
+a receipt names with the consumer's own, so an accepted receipt does not show
+that the ledger it names is the consumer's deadline ledger, or that it is
+finalized.
 
 ## 1. The problem in plain words
 
@@ -138,24 +162,35 @@ breaks if each one is false.
 - **A6 (implementation conformance).** The Rust code computes exactly the bytes
   and decisions of Definitions D1 to D8: the body parse, `B`, `H`, `C`, `M`, the
   base58check decoding, and the order and content of the checks.
-- **A7 (library conformance).** `ed25519-dalek` 2.2.0, `k256` 0.13.4 (DER
-  parsing and prehash verification) and the repository's ML-DSA-65 provider
-  implement the algorithms named in A1 to A3, and `bs58` 0.5.1 implements
+- **A7 (library conformance).** `ed25519-dalek` 2.2.0; `k256` 0.13.4 with
+  `ecdsa` 0.16.9 and `der` 0.7.10 (strict DER parsing, the low-S check and
+  prehash verification); and the repository's ML-DSA-65 provider over the
+  vendored `third_party/fips204` (0.4.6) implement the algorithms named in A1
+  to A3. `sha2` implements SHA-256 and SHA-512, and `bs58` 0.5.1 implements
   standard base58 decoding with the XRPL alphabet.
 - **A8 (prefix discipline).** No holder of an old master key has signed, or
   will sign, a byte string that begins with ASCII `L1V2_IDENTITY_RECEIPT_V1:`
   for any purpose other than this receipt.
 - **A9 (old-key signing surface).** Every signature an old master key has made
-  is one of: (i) `validator-keys sign` over operator-supplied text (the oracle);
-  (ii) a signature by `rippled` or `validator-keys` over an object framed by an
-  XRPL hash prefix (manifests; validations and proposals when a validator runs
-  without a token); (iii) a domain attestation by `validator-keys`; (iv) a
-  signature over Task Node's `pf-tasknode:` challenge; (v) a signature over the
-  32-byte `fork_message` of the earlier genesis specification §3.2. When a
-  secp256k1 key signs a 32-byte digest directly (the `rippled` digest path),
-  that digest is `SHA512Half(X)` of a message `X` of form (ii), so the
-  signature is `Sign(sk, X)` in the sense of A2. No old key has signed an
-  attacker-chosen raw digest.
+  is one of: (i) `validator-keys sign` over operator-supplied text (the oracle),
+  including unattended use such as the Dynamic UNL scoring sidecar
+  (`validator-scoring-sidecar`, `commit.py` and `reveal.py`), which signs its
+  commit and reveal payloads, canonical JSON beginning with `{`, on validator
+  hosts; (ii) a signature by `postfiatd` (the old network's fork of `rippled`)
+  or `validator-keys` over an object framed by an XRPL hash prefix (manifests;
+  validations and proposals when a validator runs without a token); (iii) a
+  domain attestation by `validator-keys`; (iv) a signature over Task Node's
+  `pf-tasknode:` challenge; (v) a signature over the 32-byte `fork_message` of
+  the earlier genesis specification §3.2. When a secp256k1 key signs a 32-byte
+  digest directly (the `postfiatd` digest path), that digest is
+  `SHA512Half(X)` of a message `X` of form (ii), so the signature is
+  `Sign(sk, X)` in the sense of A2. No old key has signed an attacker-chosen
+  raw digest. Sources: in `postfiatd` at `0085a1ff8` (10 October 2026),
+  `src/libxrpl/protocol/SecretKey.cpp` `sign` signs Ed25519 over the raw bytes
+  and secp256k1 with ECDSA over their `SHA512Half`, and
+  `cmake/RippledValidatorKeys.cmake` builds `validator-keys-tool` at
+  `05742108` (5 September 2025), whose `sign` passes the operator's text to
+  that function and whose domain attestation is the text of form (iii).
 - **A10 (new-key context discipline).** The context string
   `ctx* = postfiat-l1-v2/validator-two-key-receipt/v1` (43 bytes) is used only
   by `validator-receipt-make`, which signs only `M(b)` for the body `b` it was
@@ -242,16 +277,18 @@ M(b) = "L1V2_IDENTITY_RECEIPT_V1:" || hex(C(b))
 The prefix is 25 bytes. By D4, `|C(b)| = 1 + 2 + 32 + |enc_text(a)| + 1 + 10
 = 46 + |enc_text(a)|`, and `|enc_text(a)| ≥ 1` (one head byte when `a` is
 empty), so `|C(b)| ≥ 47` and `|M(b)| = 25 + 2·|C(b)| ≥ 119`.
-The receipt identifier is `receipt_id = SHA-256(M(b))`.
+The receipt identifier is `receipt_id = SHA-256(M(b))`. A **receipt message**
+is any byte string that begins with the 25-byte prefix
+`L1V2_IDENTITY_RECEIPT_V1:`; every `M(b)` is one.
 
 **D6 (old-key verification).** `V_old(K, X, σ)` accepts if and only if
 `|hex σ| ≤ 144` and either
 
 - `K[0] = 0xED`, `σ` is 64 bytes, and Ed25519 `verify_strict` accepts `σ` on
   `X` under the public key `K[1..33]`; or
-- `K[0] ∈ {0x02, 0x03}`, `σ` parses as strict DER into `(ρ, s)`, `s ≤ n/2`
-  (low-S, `n` the group order), and ECDSA verification accepts `(ρ, s)` on the
-  digest `SHA512Half(X)` under `K`.
+- `K[0] ∈ {0x02, 0x03}`, `σ` parses as strict DER into the ECDSA pair
+  `(r_σ, s_σ)`, `s_σ ≤ n/2` (low-S, `n` the group order), and ECDSA
+  verification accepts `(r_σ, s_σ)` on the digest `SHA512Half(X)` under `K`.
 
 **D7 (new-key verification).** `V_new(P, X, σ)` accepts if and only if `σ` is
 3309 bytes (6618 hex characters) and FIPS 204 `ML-DSA.Verify(P, X, σ, ctx*)`
@@ -297,7 +334,7 @@ the finite set of receipts the consumer holds that are valid for
 Map(K) = { (b.P, b.a) : R ∈ V, R has body b, b.K = K }.
 ```
 
-The consumer rule `ρ` assigns each `K` exactly one state:
+The consumer rule assigns each `K` exactly one state:
 
 - `NONE(K)` if `Map(K)` is empty;
 - `HOLD(K)` if `|Map(K)| ≥ 2`, or if `Map(K) = {(P, a)}` and some other old key
@@ -333,7 +370,8 @@ that some receipt in the list has X. Everything a consumer receives is treated
 as attacker output: the attacker sees every honest receipt and decides what the
 consumer gets. Honest keys are
 assumed pairwise distinct (a repeat happens only with negligible probability
-under honest key generation).
+under honest key generation); that probability is left out of every bound
+below.
 
 ```mermaid
 sequenceDiagram
@@ -348,20 +386,21 @@ sequenceDiagram
     Op->>Old: validator-keys sign 'M'
     Old-->>Op: σ_old, signature on M by old master key K
     Op->>New: σ_old, public
-    Note over New: verify σ_old on M first,<br/>then sign M with new key P and ctx*
+    Note over New: verify σ_old on M first,<br/>then sign M with new key P<br/>under the receipt context ctx*
     New-->>Op: receipt.json = body, σ_old, σ_new
     Op->>Con: receipt.json
-    Note over Con: Check with its own pinned c*, K, r*, N,<br/>then the rule: once per old key, conflicts held
+    Note over Con: Check with its own chain c*, round r*,<br/>old key K and deadline time N, then the rule:<br/>once per old key, conflicts held
 ```
 
 *Figure 1. Who signs what, and when. The old key signs on the old machine
 with the standard tool; only the public signature travels. Both signatures
 cover the same `M`. The consumer never takes its expected values from the
-receipt.*
+receipt. `σ_old` is the old-key signature; `ctx*` is the receipt's fixed ML-DSA
+context string (A10).*
 
 ```mermaid
 flowchart LR
-    F["Signed fields b:<br/>version, old key K, new key P,<br/>chain c, round r, deadline hash h,<br/>deadline seq s, expiry e"] --> B["B: canonical CBOR map,<br/>keys 1 to 8"]
+    F["Signed fields b:<br/>version, old key K, new key P,<br/>chain c, round r, deadline hash h,<br/>deadline seq s, expiry e"] --> B["B: canonical CBOR map (D2),<br/>keys 1 to 8"]
     B --> H["H = SHA-256 of<br/>00 18, label, B"]
     H --> C["C: CBOR array<br/>H, account a, date t"]
     A["Account a, date t"] --> C
@@ -373,7 +412,9 @@ flowchart LR
 
 *Figure 2. How the signed message is built. Eight fields go through `B` and
 `H`; the account and date join in `C`. Everything either signature covers
-reaches it through `M`.*
+reaches it through `M`. CBOR is the binary encoding of D2 and D4;
+`SHA512Half` is the first 32 bytes of SHA-512; `ctx*` is the receipt's fixed
+ML-DSA context string.*
 
 ```mermaid
 flowchart TD
@@ -405,9 +446,9 @@ flowchart TD
     S13 -- no --> R13["old_master_key_mismatch"]
     S13 -- yes --> S14{"round equals r*?"}
     S14 -- no --> R14["genesis_round_id_mismatch"]
-    S14 -- yes --> S15{"N given and expiry at most N?"}
-    S15 -- yes --> R15["receipt_expired"]
-    S15 -- no --> S16{"old signature valid on M?"}
+    S14 -- yes --> S15{"no N given, or expiry above N?"}
+    S15 -- no --> R15["receipt_expired"]
+    S15 -- yes --> S16{"old signature valid on M?"}
     S16 -- no --> R16["invalid_old_signature"]
     S16 -- yes --> S17{"new signature 3309 bytes and<br/>valid on M with ctx*?"}
     S17 -- no --> R17["invalid_new_signature"]
@@ -431,7 +472,8 @@ and relevant query records. The reduction forwards at most `q` queries to its
 challenge oracle. All collision-finder bounds (`ε_CR`) likewise include their
 complete simulation and search time. Scanning the entire output list requires
 time but no additional output-index guessing factor in the success
-probability.
+probability. Bounds written without arguments, as in T4 to T6, mean
+`ε_Ed(τ', q)`, `ε_secp(τ', q)`, `ε_ML(τ', q)` and `ε_CR(τ')`.
 
 - **L1 (hex).** On strings of exactly `2k` characters from `0-9a-f`, lowercase
   hex decoding is a bijection onto `k`-byte strings.
@@ -452,7 +494,7 @@ probability.
   `|ctx| ≤ 255`.
 - **L7 (strict secp256k1 verification is stricter).** If the strict old-key
   check (D6, secp256k1 case) accepts `σ` on `X` under `K`, then standard ECDSA
-  verification accepts the parsed `(ρ, s)` on `SHA512Half(X)` under `K`.
+  verification accepts the parsed `(r_σ, s_σ)` on `SHA512Half(X)` under `K`.
 
 **T1 (old-key binding).** For every attacker,
 
@@ -486,18 +528,23 @@ Pr[ the attacker outputs R, E with Check(R, E) = accept, body b,
 
 Moreover (T3b), a signature that the holder of `P` made under any other context
 (consensus proposal or vote, transport authentication, transactions, the empty
-context) is not a valid new half for any `M`, unless the holder also signed
-`(ctx*, M)`, except with the probability bound above.
+context) is not a valid new half for any `M(b)`, unless the holder also signed
+`(ctx*, M(b))`, except with the probability bound above.
 
-**T4 (chain, round and expiry binding).** (a) Let `K` be honest and suppose that
-every message in `Q_old(K)` that begins with the receipt prefix equals `M(b_X)`
-for a body `b_X` with chain `c` and round `r`. Then for every `(c', r') ≠ (c, r)`
-and every `N`,
+**T4 (chain, round and expiry binding).** (a) Let `K` be honest and fix
+`(c, r)`. Let `G_a`, the hypothesis of (a), be the event that every message `X`
+in `Q_old(K)` that begins with the receipt prefix equals `M(b_X)` for its body
+`b_X` (recorded by D11) and that body has chain `c` and round `r`. Then for
+every `(c', r') ≠ (c, r)` and every `N`,
 
 ```text
-Pr[ the attacker outputs R with Check(R, (c', K, r', N)) = accept ]
+Pr[ G_a holds and the attacker outputs R with Check(R, (c', K, r', N)) = accept ]
   ≤ n_Ed · ε_Ed + n_secp · ε_secp + ε_CR.
 ```
+
+This bounds the joint event, not a probability conditioned on `G_a`. For an
+attacker that makes `G_a` hold in every run, it bounds the probability of
+acceptance. T6(d) is stated the same way.
 
 (b) If `Check(R, (c*, K*, r*, N))` accepts with `N` given, then the expiry `e`
 in the body satisfies `e > N`. If moreover `K` is honest, then, except with
@@ -533,18 +580,23 @@ under attacker-chosen replacement keys.
   not on arrival order, copies, dates, deadline or expiry fields, JSON
   formatting or signature encodings;
 - (c) no new key `P` is admitted for two different old keys;
-- (d) let an honest operator hold `K` and `P`. Suppose the only messages
-  beginning with the receipt prefix that `K` signed, and the only messages that
-  `P` signed under `ctx*`, are `M(b_1), ..., M(b_m)`, for bodies with old key
-  `K`, new key `P`, account `a` and scope `(c*, r*)`. If `V` contains at least
-  one of them, then `ADMIT(K, P, a)`, except with probability
-  `n_Ed · ε_Ed + n_secp · ε_secp + n_new · ε_ML + ε_CR`. So, except with that
-  probability, no attacker can put this operator on hold or change its mapping,
-  provided the consumer checks both halves.
+- (d) let an honest operator hold `K` and `P`, and fix an account `a`. Let
+  `G_d`, the hypothesis of (d), be the event that the only messages beginning
+  with the receipt prefix that `K` signed, and the only messages that `P`
+  signed under `ctx*`, are `M(b_1), ..., M(b_m)`, for bodies (recorded by D11)
+  with old key `K`, new key `P`, account `a` and scope `(c*, r*)`. Then
+  `Pr[ G_d holds, V contains a receipt with one of the bodies b_1, ..., b_m,
+  and the rule does not give ADMIT(K, P, a) ] ≤ n_Ed · ε_Ed +
+  n_secp · ε_secp + n_new · ε_ML + ε_CR`. So, while `G_d` holds and `V`
+  contains one of its receipts, no attacker can put this operator on hold or
+  change its mapping, except in an event of at most that probability, provided
+  the consumer checks both halves. As in T4(a), this bounds a joint event, not a conditional
+  probability.
 
 ### What is not claimed
 
-These are limits of the design, not gaps in the proofs.
+These are limits of the design, and one limit of the proofs: a receipt
+message signed without its body (end of the first bullet; Section 8).
 
 - **A message signed blindly.** T1 and T3 say the key holders *signed* `M`. If
   an operator signs an `M` that a helper supplied, and that `M` names the
@@ -665,12 +717,12 @@ property used here.
 `M[3] = '2' = 0x32`, and `|M| ≥ 119`.
 
 - (ii) An XRPL hash prefix is four bytes: three uppercase ASCII letters and a
-  zero byte. `rippled` builds each one as `(a << 24) + (b << 16) + (c << 8)`;
-  examples are `STX\0`, `SMT\0`, `VAL\0`, `PRP\0`, `MAN\0`, `CLM\0`, and the
-  ledger-header prefix `LWR\0`, which also begins with `L`. (This is stated from
-  the reviews and from knowledge of `rippled`'s `HashPrefix` definitions; this
-  draft did not re-open that source. The round-1 proof check read
-  `HashPrefix.h` at rippled 3.2.0 and found this four-byte form; Section 7.) Any framed message `X` has
+  zero byte. In `postfiatd` at `0085a1ff8`, `include/xrpl/protocol/HashPrefix.h`
+  defines all 13 prefixes as `make_hash_prefix(a, b, c) = (a << 24) +
+  (b << 16) + (c << 8)`, and `src/libxrpl/protocol/Sign.cpp` writes the prefix
+  first, most significant byte first (`add32`). Examples are `STX\0`, `SMT\0`,
+  `VAL\0`, `PRP\0`, `MAN\0`, `CLM\0`, and the ledger-header prefix `LWR\0`,
+  which also begins with `L`. Any framed message `X` has
   `X[3] = 0x00 ≠ 0x32 = M[3]`.
 - (iii) A domain attestation begins with `[domain-attestation-blob:`, so
   `X[0] = '[' = 0x5B ≠ 0x4C`.
@@ -685,11 +737,11 @@ In each case `X ≠ M`. ∎
 determines `(ctx, X)`, and different pairs give different `Y`. The one-byte
 length field requires `|ctx| ≤ 255`; `|ctx*| = 43`. ∎
 
-**Proof of L7.** The strict check parses `σ` with `from_der` into `(ρ, s)`,
-refuses if `normalize_s` would change `s` (that is, if `s > n/2`), and then
-calls ECDSA prehash verification of `(ρ, s)` on `SHA512Half(X)` under `K`
+**Proof of L7.** The strict check parses `σ` with `from_der` into `(r_σ, s_σ)`,
+refuses if `normalize_s` would change `s_σ` (that is, if `s_σ > n/2`), and then
+calls ECDSA prehash verification of `(r_σ, s_σ)` on `SHA512Half(X)` under `K`
 (`verify_old` in `validator_receipt.rs`, under A6 and A7). Acceptance therefore
-includes acceptance by standard verification of the same `(ρ, s)`; the extra
+includes acceptance by standard verification of the same `(r_σ, s_σ)`; the extra
 conditions only remove signatures. ∎
 
 ### 5.2 Proof of T1 (old-key binding)
@@ -698,12 +750,12 @@ Let `W` be the event in T1, and `W_i` the event that some output receipt is
 accepted with `b.K = K_i` for honest key `K_i` and `M(b) ∉ Q_old(K_i)`. Every
 outcome in `W` lies in some `W_i`, so `Pr[W] ≤ Σ_i Pr[W_i]` (union bound).
 
-Fix the scheme `Σ ∈ {Ed25519, secp256k1}` and let `I_Σ` be the `n_Σ` honest
-keys of that scheme. Build an adversary `B_Σ` against EUF-CMA of `Σ` (A1 if
-`Σ` is Ed25519, A2 if secp256k1):
+Fix the scheme `Π ∈ {Ed25519, secp256k1}` and let `I_Π` be the `n_Π` honest
+keys of that scheme. Build an adversary `B_Π` against EUF-CMA of `Π` (A1 if
+`Π` is Ed25519, A2 if secp256k1):
 
-1. `B_Σ` receives a challenge public key `pk*` and a signing oracle `Sign*`.
-2. It picks `j` uniformly from `I_Σ`, sets `K_j` to `pk*` (encoded as
+1. `B_Π` receives a challenge public key `pk*` and a signing oracle `Sign*`.
+2. It picks `j` uniformly from `I_Π`, sets `K_j` to `pk*` (encoded as
    `0xED || pk*`, or as the compressed point), and generates every other old and
    new key pair itself, honestly.
 3. It runs the attacker. It answers `O_old(K_j, X)` with `Sign*(X)`, and every
@@ -712,9 +764,9 @@ keys of that scheme. Build an adversary `B_Σ` against EUF-CMA of `Σ` (A1 if
    signatures from the same signing algorithm. For secp256k1 keys, A9 says that
    digest-path signatures are `Sign(sk, X)` for a message `X`, so every
    signature the real key could produce is an oracle answer.
-4. When the attacker outputs its list, `B_Σ` runs `Check(R, E)` on each pair
+4. When the attacker outputs its list, `B_Π` runs `Check(R, E)` on each pair
    itself (Check uses public data only). For the first one that is accepted
-   with `b.K = K_j` and `M(b) ∉ Q_old(K_j)`, `B_Σ` outputs the forgery
+   with `b.K = K_j` and `M(b) ∉ Q_old(K_j)`, `B_Π` outputs the forgery
    `(M(b), σ_old)`.
 
 *The output is a valid forgery.* Check accepted, so step 5 of D8 accepted:
@@ -722,17 +774,17 @@ keys of that scheme. Build an adversary `B_Σ` against EUF-CMA of `Σ` (A1 if
 For Ed25519 this is the verification of A1 (under A6, A7). For secp256k1, L7
 gives standard verification of the parsed signature on `SHA512Half(M(b))`,
 which is the verification of A2. The message `M(b)` is not in `Q_old(K_j)`,
-which is exactly the set of messages `B_Σ` sent to `Sign*`. So it is fresh.
+which is exactly the set of messages `B_Π` sent to `Sign*`. So it is fresh.
 
 *Probability.* The simulated game has the same distribution as the real one,
 and `j` is chosen independently of the attacker's view, so for each `i`,
-`Pr[W_i and j = i] = Pr[W_i] / n_Σ`. `B_Σ` wins at least when `W_j` happens, so
-`Pr[B_Σ wins] ≥ Σ_{i ∈ I_Σ} Pr[W_i and j = i] = (1/n_Σ) · Σ_{i ∈ I_Σ} Pr[W_i]`.
-Since `Pr[B_Σ wins] ≤ ε_Σ(τ', q)`, we get
-`Σ_{i ∈ I_Σ} Pr[W_i] ≤ n_Σ · ε_Σ(τ', q)`, where `τ'` is the full reduction time
+`Pr[W_i and j = i] = Pr[W_i] / n_Π`. `B_Π` wins at least when `W_j` happens, so
+`Pr[B_Π wins] ≥ Σ_{i ∈ I_Π} Pr[W_i and j = i] = (1/n_Π) · Σ_{i ∈ I_Π} Pr[W_i]`.
+Since `Pr[B_Π wins] ≤ ε_Π(τ', q)`, we get
+`Σ_{i ∈ I_Π} Pr[W_i] ≤ n_Π · ε_Π(τ', q)`, where `τ'` is the full reduction time
 of Section 4: it includes generating the other keys, answering every
 non-challenge query locally, keeping the query records, and running Check on
-all `ℓ` output pairs, not one. If `n_Σ = 0`, `I_Σ` is empty, no guessing
+all `ℓ` output pairs, not one. If `n_Π = 0`, `I_Π` is empty, no guessing
 reduction is run for that scheme, and its sum is zero. Summing
 over the two schemes and using the union bound above:
 `Pr[W] ≤ n_Ed · ε_Ed + n_secp · ε_secp`. ∎
@@ -807,7 +859,8 @@ queries. A10 adds only a gloss on provenance: if it holds, every `ctx*` pair in
 (a) Suppose `Check(R, (c', K, r', N))` accepts with body `b`.
 
 1. D8 step 4 compared strings exactly, so `b.c = c'` and `b.r = r'`. It also
-   compared the old-key string with `K`; by L2, `b.K = K` as bytes.
+   compared the old-key string with `K`; equal strings decode to the same
+   key, so `b.K = K` as bytes.
 2. By T1, except with probability `n_Ed · ε_Ed + n_secp · ε_secp`,
    `M(b) ∈ Q_old(K)`.
 3. `M(b)` begins with the receipt prefix (D5). By the hypothesis of T4(a),
@@ -870,6 +923,9 @@ What a change to each part of the receipt does:
 | JSON whitespace, key order, escapes | same body, same `M`, same `receipt_id` | D1 |
 | signature encoding (hex case) or a second valid signature on the same `M` | same statement | signatures are not signed fields and are outside `receipt_id` |
 
+The rows that cite T1, T3 or T5 hold except with the forgery or collision
+probability of T5; the other rows are exact.
+
 ### 5.7 Proof of T6 (the consumer rule)
 
 (a) The three conditions in D10 are mutually exclusive and exhaustive: `NONE`
@@ -881,7 +937,7 @@ keys `K` with nonempty `Map(K)`, which is the number of distinct old keys in `V`
 ∎
 
 (b) `Map(K)` is defined from the set of triples `(b.K, b.P, b.a)` over `R ∈ V`,
-and `ρ` is defined from the `Map` sets only. Adding a copy of a receipt, or a
+and the consumer rule is defined from the `Map` sets only. Adding a copy of a receipt, or a
 receipt that differs only in `issued_at`, the deadline or expiry fields, JSON
 formatting or signature bytes, adds a triple already present, so no `Map`
 changes. Nothing in D10 refers to
@@ -891,8 +947,8 @@ order. ∎
 Then `(P, a_2) ∈ Map(K_2)` with `K_2 ≠ K_1`, which is the second `HOLD`
 condition for `K_1`. That contradicts `ADMIT(K_1, ...)`. ∎
 
-(d) Call a byte string a *receipt message* if it begins with
-`L1V2_IDENTITY_RECEIPT_V1:`. Let the honest operator hold `K` and `P`, and
+(d) Receipt messages are as defined after D5. Let the honest operator hold
+`K` and `P`, and
 suppose the only receipt messages in `Q_old(K)`, and the only messages paired
 with `ctx*` in `Q_new(P)`, are `M(b_1), ..., M(b_m)`, each with `b_i.K = K`,
 `b_i.P = P`, `b_i.a = a` (the bodies are recorded, D11). Every receipt in `V`
@@ -913,8 +969,8 @@ stated bound. ∎
 *Why the consumer must check both halves.* Step 2 used T3. A consumer that
 verifies only the old half (as Task Node's `validator-identity.js` did when
 inspected on 30 November 2026) loses it, and (d) fails by construction: an
-attacker with its own old key `K_A` signs a body naming `K_A` and the victim's
-new key `P`, the old half verifies, and the consumer sees two old keys binding
+attacker with its own old key `K_A`, on the consumer's pinned list, signs a body
+naming `K_A` and the victim's new key `P`, the old half verifies, and the consumer sees two old keys binding
 `P` and holds the victim. The same consumer also cannot tell whether the named
 new key is held by anyone.
 
@@ -962,20 +1018,25 @@ Check never compares (Section 5.5).
 
 ## 7. Evidence
 
-Everything in this section was **tested** or **read**. None of it is a proof,
-and none of it checks the proofs above.
+Everything in this section was **tested** or **read**. None of it is a proof.
+The proof checks below are readings of the proofs by independent readers; none
+of them is a machine check.
 
 | Evidence | What it shows | What it does not show |
 | --- | --- | --- |
-| The 38 shared vectors on `main` (4 accepted, 34 refused: 14 `invalid_old_signature`, 4 `invalid_new_signature`, 3 `invalid_receipt_json`, 2 each `receipt_expired`, `invalid_old_master_key`, `invalid_tasknode_account`, and one each for 7 other reasons) | The implementation accepts four honest receipts (Ed25519, secp256k1, empty account, before deadline) and refuses each listed mutation, including high-S, trailing and non-minimal DER, duplicate JSON keys, an ML-DSA signature with the empty context, and an account change re-signed by the old key with a stale new signature. Run by `cargo test -p postfiat-node --lib validator_receipt --locked` and `scripts/test-validator-receipt-vectors.py`; the #352 author recorded 9 tests passed and 39 runner cases with no failure. Not rerun for this draft. | That no other input is accepted. Four `main` vectors fail for two reasons, not one (confirm read), so they do not prove a port enforces that rule. |
-| Pull request #359, open, not merged | Regenerates the vectors so each refusal fails for its named rule only. | Nothing until merged and run. |
+| The 38 shared vectors on `main`, as regenerated by #359 (4 accepted, 34 refused: 14 `invalid_old_signature`, 4 `invalid_new_signature`, 3 `invalid_receipt_json`, 2 each `receipt_expired`, `invalid_old_master_key`, `invalid_tasknode_account`, and one each for 7 other reasons) | The implementation accepts four honest receipts (Ed25519, secp256k1, empty account, before deadline) and refuses each listed mutation, including high-S, trailing and non-minimal DER, duplicate JSON keys, an ML-DSA signature with the empty context, and an account change re-signed by the old key with a stale new signature. Run by `cargo test -p postfiat-node --lib validator_receipt --locked` and `scripts/test-validator-receipt-vectors.py`; the #352 author recorded 9 tests passed and 39 runner cases with no failure, on the vectors before #359. Not rerun for this paper. | That no other input is accepted. |
+| Pull request #359, merged into `main` as `fce8e3f4` (30 November 2026) | Regenerated the vectors so that each refusal vector fails for its named rule only; before it, four vectors failed for two reasons (confirm read). The counts above are unchanged: the final read counted them on `main`, and so did this revision. | That a port enforces each rule: the regenerated vectors were not rerun for this paper. |
 | Second read of #352 (independent reviewer) | Found no way to get a forged receipt accepted; traced that maker and checker share `signing_message`, that both signatures cover the same `M`, and that every body field reaches `H` or `C`. Its eight findings were fixed before merge. | No Rust build was run; ML-DSA was not verified independently. |
 | Confirm read of the fix round | All eight findings closed; signed bytes unchanged. | Same limits. |
 | Stdlib re-implementation by the reviewer (base58check, CBOR, SHA-256, reference Ed25519, secp256k1 ECDSA over SHA512Half with strict DER and low-S), written from the specification | Rebuilt `M` and `H` byte for byte for the 3 valid vectors before the fix round and the 4 after it; verified the old signatures; old-key results as expected for all 38 vectors. | ML-DSA. |
-| A second stdlib rebuild made while drafting this paper | Rebuilt `M` and `H` for the 4 valid vectors on `main` and the 4 in #359, 8 of 8 equal; `M` is 119 bytes for the empty account, matching D5's lower bound. The script is kept outside the repository. | Signatures. |
+| A second stdlib rebuild made while drafting this paper | Rebuilt `M` and `H` for the 4 valid vectors before #359 and the 4 in #359 (now on `main`), 8 of 8 equal; `M` is 119 bytes for the empty account, matching D5's lower bound. The script is kept outside the repository. | Signatures. |
 | Task Node `validator-identity.js` at `0c15d27`, as reported by the #352 author | Accepted the old-key half of the three valid vectors of that time, with its own base58 and signature code. | The new half, `H`, or any refusal rule. Task Node cannot check a whole receipt yet. |
-| Independent proof check, round 1, of this paper at `f9676079e` (read, 30 November 2026) | Re-derived L1 to L7 and T1 to T6 from sketches written before the proof bodies (the lemma read saw the first sentences of the lemma proofs). Found no forged receipt; reported six points, P01 to P06, corrected in this revision. Read `validator_receipt.rs` and `genesis_registry.rs` at `844d3edd2`, the locked `ecdsa`/`k256`/`der` sources, `validator-keys-tool` at `4c0fb75`, rippled 3.2.0 `HashPrefix.h` and `SecretKey.cpp`, Task Node's `validator-identity.js` at `0c15d27` and FIPS 204 Algorithms 2 and 3. | That the corrections are right: no session has re-checked them. No Rust build, CLI run or `validator-keys` interoperability run. |
+| Independent proof check, round 1, of this paper at `f9676079e` (read, 30 November 2026) | Re-derived L1 to L7 and T1 to T6 from sketches written before the proof bodies (the lemma read saw the first sentences of the lemma proofs). Found no forged receipt; reported six points, P01 to P06, all corrected in `f2419e7fe`. Read `validator_receipt.rs` and `genesis_registry.rs` at `844d3edd2`, the locked `ecdsa`/`k256`/`der` sources, `validator-keys-tool` at `4c0fb75`, rippled 3.2.0 `HashPrefix.h` and `SecretKey.cpp`, Task Node's `validator-identity.js` at `0c15d27` and FIPS 204 Algorithms 2 and 3. | That its corrections are right (round 2 checked them). No Rust build, CLI run or `validator-keys` interoperability run. |
 | The same check's independent probes (tested) | 38 of 38 vectors gave their expected outcome in an independent reference checker; for the 4 accepted vectors, `H` and `M` were rebuilt byte for byte and **both** halves verified (ML-DSA-65 with `dilithium-py` and the FIPS context); changing each of the 9 variable body fields changed `M`; an accepted vector was still accepted against an independently pinned deadline ledger sequence different from the one it names (P02); all 4,096 sets of triples over 3 old keys, 2 new keys and 2 accounts gave D10's properties. | Finite cases only. None of it proves L4, T6 or A6 and A7, and the deadline-ledger run concerns the independent checker; Rust's missing comparison was established by reading. |
+| Independent proof check, round 2, of this paper at `f2419e7fe` (read, 1 December 2026), by a different reader who recorded its own proof sketches before reading the proofs | No findings: T1 to T6 hold as proven within the stated game and assumptions, and P01 to P06 are closed. Read `validator_receipt.rs`, `genesis_registry.rs`, the ML-DSA provider and `third_party/fips204`, the locked `ed25519-dalek`, `k256`, `ecdsa` and `der` sources, `validator-keys-tool` at `4c0fb75`, rippled 3.2.0 `HashPrefix.h`, `Sign.cpp` and `SecretKey.cpp`, and Task Node's challenge code at `0c15d27`. | No Rust build, CLI run, `validator-keys` binary run or machine check. It does not extend T4 or T6(d) to signing without a body. |
+| The same round's probes (tested) | Re-ran the round-1 reference checker: 38 of 38 vectors, both halves of the 4 accepted, the 9 field mutations, the deadline-ledger countermodel and the 4,096 D10 sets. 10 new cases passed: signature hex case, JSON key order, whitespace and escapes, expiry equal to and just above `N`, a wrong pinned chain or round, chain and round relabelled together with the expectation, and a leading-zero base58 alias. | Finite cases only. |
+| Final read of this paper at `f2419e7fe` against `main` at `6814cbc97` (read, 1 December 2026) | Re-derived L1 to L7 and T1 to T6(d); every step follows. Checked D1 to D8, every refusal name in Figure 3 and A10 against the code, and the vector counts and `M` lengths on `main`; read `postfiatd`'s `HashPrefix.h`, `SecretKey.cpp` and `RippledValidatorKeys.cmake`. Asked for seven corrections of status, stale facts and wording, made in this revision. | No Rust build or test run; the diagrams were not rendered. |
+| Source reads for this revision (1 December 2026) | `postfiatd` at `0085a1ff8`: the 13 prefixes in `HashPrefix.h`, prefix-first framing in `Sign.cpp`, and `sign` in `SecretKey.cpp` (L5, A9). `validator-keys-tool` at `05742108`, the commit `postfiatd` builds: its `sign` and domain attestation differ from `4c0fb75` only by namespace renames. The Dynamic UNL sidecar's `commit.py` and `reveal.py` sign canonical JSON through `validator-keys sign` (A9). | No build or run of `postfiatd`, `validator-keys` or the sidecar. |
 
 The vectors were generated with Python libraries (`cryptography`,
 `dilithium-py`, `cbor2`, `base58`) and the repository's pure-Python
@@ -986,8 +1047,8 @@ checked"), not on a run recorded here.
 ## 8. What is not proven
 
 Each item is labelled. "Assumption" means the proofs use it and nobody here
-can prove it. "Conjecture" means it is believed and tested, but neither proven
-nor used as a premise.
+can prove it. "Conjecture" means it is believed, but neither proven nor used
+as a premise; each row says how far it is tested.
 
 | Item | Label | What breaks if it is false |
 | --- | --- | --- |
@@ -998,14 +1059,14 @@ nor used as a premise.
 | A5 SHA-512Half collision resistance | Assumption, used by no proof | A2, and with it everything A2 supports for secp256k1 keys. |
 | A6 implementation matches D1 to D8 | Assumption, tested by the vectors and by three independent byte-for-byte rebuilds of `M` and `H` | Any claim, depending on the deviation. |
 | A7 libraries implement the named algorithms | Assumption, tested by the vectors and by an independent verification of both halves of the 4 accepted vectors | As A6. |
-| A8 nobody signs the receipt prefix for another purpose | Assumption about operator behaviour and other software | T2's conclusion "signed as a receipt"; the hypotheses of T4(a) and T6(d). |
-| A9 the list of old-key signing uses is complete | Assumption; built from the specification and two reviews, not from a full audit of `rippled` | T2 for any missing use that can emit the receipt prefix. |
+| A8 nobody signs the receipt prefix for another purpose | Assumption about operator behaviour and other software | T2's final step ("signed as a receipt"). The hypotheses of T4(a) and T6(d) may then fail; the claims, which assume them, still hold as stated. |
+| A9 the list of old-key signing uses is complete | Assumption; built from the specification, two reviews and the `postfiatd` sources cited in A9, not from a full audit of `postfiatd` | T2 for any missing use that can emit the receipt prefix. If a secp256k1 key ever signed an attacker-chosen raw digest, the T1 reduction for that key, and everything built on T1. |
 | A10 `ctx*` is used only by the maker | Assumption; checked by search on 30 November 2026 only | The assertion that every `ctx*` signing query came from the receipt maker can fail. T3 and T3b's fresh-pair guarantees still hold under A3; T6(d) still requires its explicit signing-history premise. |
-| A11 honest keys stay secret | Assumption | All claims for the leaked key (see "What is not claimed"). |
-| A12 consumer inputs are correct and pinned | Assumption | T4's meaning and T6: a consumer with the wrong round admits the wrong receipts. Even when it holds, it says nothing about the deadline ledger hash and sequence a receipt names: Check does not compare them (Section 5.5). |
+| A11 honest keys stay secret | Assumption | T1 to T5 and T6(d) for the leaked key (see "What is not claimed"). T6(a) to (c) still hold, since they use D10 only, but they then count a thief's receipt as the key's. |
+| A12 consumer inputs are correct and pinned | Assumption | The meaning of T4 and T6, not their truth: a consumer with the wrong round admits the wrong receipts, and T6(a) to (c) still hold for the set it holds. Even when it holds, it says nothing about the deadline ledger hash and sequence a receipt names: Check does not compare them (Section 5.5). |
 | The game of D11: receipt-prefixed and `ctx*` signing queries come with their bodies | Restriction of the model, not an assumption about real tools; `validator-keys sign` signs any text | T4(a), the attribution step of T4(b) and T6(d) have no proof for opaque receipt-prefixed messages signed without a body. T1, T3, T5 and the message-level part of T2 do not use it. |
 | Completeness: every honestly made receipt is accepted | Conjecture, tested by 4 accepted vectors and make/check round trips | Honest operators refused; no security loss. |
-| `validator-keys sign` output passes D6 | Conjecture, from reading source, not from a recorded run | Honest operators refused. |
+| `validator-keys sign` output passes D6 | Conjecture; read from source, not tested by a recorded run | Honest operators refused. |
 | The consumer rule D10 is implemented as written | Not built: no consumer implements it yet | T6 describes the rule, not any code. |
 | The multi-user bounds are tight | Not claimed | Only the constants `n_Ed`, `n_secp`, `n_new` in the bounds. |
 
@@ -1019,46 +1080,94 @@ hold. This paper does not say how long that is.
 
 - **XRPL validator manifests.** The old network already binds two keys: a
   manifest names a master key and an ephemeral signing key, carries a signature
-  by each, and is framed with the `MAN\0` hash prefix. Revocation is a manifest
+  by each, and is framed with the `MAN\0` hash prefix [1]. Revocation is a manifest
   with the maximum sequence. The receipt follows the same pattern across two
   chains, but has no sequence and no revocation.
-- **OpenPGP subkey binding.** RFC 4880 §5.2.1 (now RFC 9580) defines a subkey
+- **OpenPGP subkey binding.** RFC 4880 §5.2.1 [2] (now RFC 9580 [3]) defines a subkey
   binding signature (by the primary key) and, for signing subkeys, a primary key
   binding signature made by the subkey (the "back signature"). The back signature stops an
   attacker from attaching someone else's signing subkey to its own primary key.
   T3 and T6(d) are the same idea: the new key must sign, or anyone could claim
   it.
-- **X.509 root key update.** RFC 4210 §4.4 has a CA publish OldWithNew and
+- **X.509 root key update.** RFC 4210 §4.4 [4] has a CA publish OldWithNew and
   NewWithOld certificates when it changes its key, so each key vouches for the
   other.
-- **The Update Framework (TUF).** A new root metadata file must be signed by a
+- **The Update Framework (TUF)** [5, 6]. A new root metadata file must be signed by a
   threshold of the old root keys and a threshold of the new ones; the same
   "old approves, new accepts" pattern, with thresholds and versions.
-- **Ethereum's BLS-to-execution change (Capella).** A validator's BLS withdrawal
+- **Ethereum's BLS-to-execution change (Capella)** [7]. A validator's BLS withdrawal
   key signs a one-time change of withdrawal credentials. The signing domain
   mixes in the chain's `genesis_validators_root`, which binds the message to one
   chain, as T4 does here. Only the old key signs, because the new value is an
   address, not a key that must consent.
 - **Hybrid and composite signatures.** Bindel, Herath, McKague and Stebila
-  (PQCrypto 2017) define combiners for a classical and a post-quantum signature
+  (PQCrypto 2017) [8] define combiners for a classical and a post-quantum signature
   and the property that one cannot strip a component and present the rest as a
-  standalone signature. Bindel and Hale (2023) refine non-separability. The IETF
-  LAMPS working group's composite ML-DSA drafts pursue the same idea for
+  standalone signature. Bindel and Hale (2023) [9] refine non-separability. The IETF
+  LAMPS working group's composite ML-DSA drafts [10] pursue the same idea for
   certificates. The receipt is a
   parallel combiner (both keys sign the same `M`); its separability is limited
   by the receipt prefix and by `M` naming both keys (T2, T3b, T5), not by a
   combiner construction.
-- **Cross-protocol attacks.** Kelsey, Schneier and Wagner (1997) describe the
+- **Cross-protocol attacks.** Kelsey, Schneier and Wagner (1997) [11] describe the
   chosen-protocol attack: a key used in two protocols lets one protocol's
   signatures be used in the other. The prefix argument of L5 is the standard
-  defence. Degabriele and others (CT-RSA 2012) analyse joint security of
+  defence. Degabriele and others (CT-RSA 2012) [12] analyse joint security of
   encryption and signatures under one key in EMV.
 - **Provable security of the primitives.** Brendel, Cremers, Jackson and Zhao
-  (IEEE S&P 2021) analyse Ed25519 and its verification variants. Brown (2005)
-  and Fersch, Kiltz and Poettering (CCS 2016) analyse ECDSA. FIPS 204 (2024)
+  (IEEE S&P 2021) [13] analyse Ed25519 and its verification variants. Brown (2005) [14]
+  and Fersch, Kiltz and Poettering (CCS 2016) [15] analyse ECDSA. FIPS 204 (2024) [16]
   specifies ML-DSA and its context string. Galbraith, Malone-Lee and Smart
-  (2002) and Menezes and Smart (2004) treat signatures in the multi-user setting
+  (2002) [17] and Menezes and Smart (2004) [18] treat signatures in the multi-user setting
   and key substitution.
+
+### References
+
+1. Ripple, [validator-keys-tool](https://github.com/ripple/validator-keys-tool)
+   at `05742108`, the commit `postfiatd` builds: `src/ValidatorKeys.cpp`
+   (manifests signed under the `MAN\0` prefix, revocation with the maximum
+   sequence) and `doc/validator-keys-tool-guide.md`; and
+   [postfiatd](https://github.com/postfiatorg/postfiatd)
+   `include/xrpl/protocol/HashPrefix.h`.
+2. J. Callas, L. Donnerhacke, H. Finney, D. Shaw and R. Thayer, *OpenPGP
+   Message Format*, [RFC 4880](https://www.rfc-editor.org/rfc/rfc4880), IETF,
+   2007.
+3. P. Wouters, D. Huigens, J. Winter and Y. Niibe, *OpenPGP*,
+   [RFC 9580](https://www.rfc-editor.org/rfc/rfc9580), IETF, 2024.
+4. C. Adams, S. Farrell, T. Kause and T. Mononen, *Internet X.509 Public Key
+   Infrastructure Certificate Management Protocol (CMP)*,
+   [RFC 4210](https://www.rfc-editor.org/rfc/rfc4210), IETF, 2005.
+5. *The Update Framework Specification*,
+   [theupdateframework.github.io/specification](https://theupdateframework.github.io/specification/latest/).
+6. J. Samuel, N. Mathewson, J. Cappos and R. Dingledine, *Survivable Key
+   Compromise in Software Update Systems*, ACM CCS 2010.
+7. Ethereum consensus specifications, *Capella: The Beacon Chain*
+   (`process_bls_to_execution_change`),
+   [consensus-specs](https://github.com/ethereum/consensus-specs/blob/dev/specs/capella/beacon-chain.md).
+8. N. Bindel, U. Herath, M. McKague and D. Stebila, *Transitioning to a
+   Quantum-Resistant Public Key Infrastructure*, PQCrypto 2017, LNCS 10346.
+9. N. Bindel and B. Hale, *A Note on Hybrid Signature Schemes*, IACR
+   Cryptology ePrint Archive, 2023.
+10. IETF LAMPS working group, *Composite ML-DSA for use in X.509 Public Key
+    Infrastructure*, Internet-Draft
+    [draft-ietf-lamps-pq-composite-sigs](https://datatracker.ietf.org/doc/draft-ietf-lamps-pq-composite-sigs/).
+11. J. Kelsey, B. Schneier and D. Wagner, *Protocol Interactions and the
+    Chosen Protocol Attack*, Security Protocols Workshop 1997, LNCS 1361.
+12. J. P. Degabriele, A. Lehmann, K. G. Paterson, N. P. Smart and M. Strefler,
+    *On the Joint Security of Encryption and Signature in EMV*, CT-RSA 2012,
+    LNCS 7178.
+13. J. Brendel, C. Cremers, D. Jackson and M. Zhao, *The Provable Security of
+    Ed25519: Theory and Practice*, IEEE Symposium on Security and Privacy 2021.
+14. D. R. L. Brown, *Generic Groups, Collision Resistance, and ECDSA*, Designs,
+    Codes and Cryptography 35, 2005.
+15. M. Fersch, E. Kiltz and B. Poettering, *On the Provable Security of
+    (EC)DSA Signatures*, ACM CCS 2016.
+16. NIST, *Module-Lattice-Based Digital Signature Standard*, FIPS 204, 2024,
+    [doi:10.6028/NIST.FIPS.204](https://doi.org/10.6028/NIST.FIPS.204).
+17. S. D. Galbraith, J. Malone-Lee and N. P. Smart, *Public Key Signatures in
+    the Multi-User Setting*, Information Processing Letters 83, 2002.
+18. A. Menezes and N. P. Smart, *Security of Signature Schemes in a Multi-User
+    Setting*, Designs, Codes and Cryptography 33, 2004.
 
 ## 10. Open questions
 
@@ -1072,7 +1181,7 @@ hold. This paper does not say how long that is.
    parser.
 3. **Tight multi-user bounds.** Multi-user EUF-CMA results for Ed25519 and
    ML-DSA would remove the factors `n_Ed`, `n_secp` and `n_new`.
-4. **A9 completeness.** A full list of every way `rippled`, `validator-keys` and
+4. **A9 completeness.** A full list of every way `postfiatd`, `validator-keys` and
    operator tooling can make an old master key sign, with the first bytes of
    each format.
 5. **Revocation and leaked keys.** Should the consumer also require the old
@@ -1090,9 +1199,14 @@ hold. This paper does not say how long that is.
 
 ## 11. Next steps
 
-1. Round 1 of the independent proof check is done (P01 to P06, corrected in
-   this revision). A further round checks these corrections, again without
-   relying on this paper's proofs, and records any disagreement.
-2. A machine check where one applies (open question 2).
-3. The Text Improvement Harness full score, as required by the repository's
-   research-specification pipeline. Only then can this document be locked.
+Done: proof check round 1 (P01 to P06, corrected in `f2419e7fe`), round 2 by an
+independent reader (no findings), and a final read (its corrections are in this
+revision). Open:
+
+1. A machine check where one applies (open question 2): L1 to L4 in a proof
+   assistant, T1 to T5 in a symbolic tool. Until then, no claim here is checked
+   by a machine.
+2. The Text Improvement Harness full gate, as required by the repository's
+   research-specification pipeline. Its first run, on `f2419e7fe`, stopped
+   after 14 of 15 judge answers and gave no gate score. Only after a compliant
+   gate can this document be locked.
