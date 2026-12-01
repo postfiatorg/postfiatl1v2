@@ -1658,6 +1658,7 @@ pub(super) fn live_validator_registry_after_due_updates(
         &governance.validator_registry_updates,
     );
     let mut changed = false;
+    let before = registry.clone();
     for update in governance
         .validator_registry_updates
         .iter()
@@ -1677,6 +1678,17 @@ pub(super) fn live_validator_registry_after_due_updates(
             "live validator registry activation",
         )?;
         changed = true;
+    }
+    // Governance BFT quorum v1, defense in depth: admission already refuses
+    // an action leading here; an activation must not make active ids share a
+    // key either.
+    if changed && postfiat_types::governance_bft_quorum_v1_active(genesis, governance, block_height)
+    {
+        consensus_artifacts::verify_no_new_shared_active_key(
+            "live validator registry activation",
+            &consensus_artifacts::active_ids_sharing_a_key(governance, &before)?,
+            &consensus_artifacts::active_ids_sharing_a_key(governance, &registry)?,
+        )?;
     }
     Ok(changed.then_some(registry))
 }

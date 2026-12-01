@@ -3325,6 +3325,7 @@ fn verify_governance_bft_distinct_active_keys(
     governance: &GovernanceState,
     registry: &ValidatorRegistry,
     batch: &GovernanceActionBatch,
+    proposal_slot: u64,
 ) -> io::Result<()> {
     let validators = active_validator_ids(governance)?;
     if let Err(error) =
@@ -3370,7 +3371,129 @@ fn verify_governance_bft_distinct_active_keys(
             )?;
         }
     }
-    Ok(())
+    verify_projected_active_keys(governance, registry, batch, proposal_slot)
+}
+
+/// Governance BFT quorum v1: the checks above look at each action alone. The
+/// active set must also stay one key per id through the states the batch
+/// leads to together with the registry updates still pending: the batch's
+/// `validator_set` amendments execute first, then the pending updates and the
+/// batch's own activate in activation order (a rotation keeps the active ids,
+/// any other update sets them). The batch is refused when, at some step, active
+/// ids come to share a key they did not share before and would not come to
+/// share under the pending updates alone: whichever of two actions comes
+/// second is refused when admitted, and a pending update that predates the
+/// gate does not block an unrelated or repairing batch.
+fn verify_projected_active_keys(
+    governance: &GovernanceState,
+    registry: &ValidatorRegistry,
+    batch: &GovernanceActionBatch,
+    proposal_slot: u64,
+) -> io::Result<()> {
+    // Recorded updates not yet in `registry`; earlier ones that never
+    // applied live stay out, as at activation.
+    let applied = applied_validator_registry_update_prefix_len(
+        registry,
+        &governance.validator_registry_updates,
+    );
+    let pending: Vec<&ValidatorRegistryUpdateRecord> = governance.validator_registry_updates
+        [applied..]
+        .iter()
+        .filter(|update| update.activation_height >= proposal_slot)
+        .collect();
+    let mut projected = governance.clone();
+    for amendment in &batch.amendments {
+        if amendment.kind == GOVERNANCE_KIND_VALIDATOR_SET {
+            projected.apply(amendment.clone());
+        }
+    }
+    let with_batch = pending
+        .iter()
+        .copied()
+        .chain(&batch.validator_registry_updates)
+        .collect();
+    let mut introduced = keys_shared_by_activation(projected, registry, with_batch)?;
+    let baseline = keys_shared_by_activation(governance.clone(), registry, pending)?;
+    introduced.retain(|id| !baseline.contains(id));
+    if introduced.is_empty() {
+        return Ok(());
+    }
+    verify_no_new_shared_active_key(
+        "projected active validator set",
+        &HashSet::new(),
+        &introduced,
+    )
+}
+
+/// The active ids that come to share a key they did not share just before,
+/// at any step of activating `updates` in activation order from `governance`
+/// over `registry`. An update that would not live-apply, or cannot apply to
+/// the projected registry, installs nothing (its activation refuses it).
+fn keys_shared_by_activation(
+    mut governance: GovernanceState,
+    registry: &ValidatorRegistry,
+    mut updates: Vec<&ValidatorRegistryUpdateRecord>,
+) -> io::Result<HashSet<String>> {
+    updates.sort_by_key(|update| update.activation_height);
+    let mut registry = registry.clone();
+    let mut shared = active_ids_sharing_a_key(&governance, &registry)?;
+    let mut introduced = HashSet::new();
+    for update in updates {
+        if !validator_registry_update_can_live_apply(update, &governance)? {
+            continue;
+        }
+        let mut next = registry.clone();
+        if apply_validator_registry_update_to_registry(&mut next, update).is_err() {
+            continue;
+        }
+        registry = next;
+        if update.operation != VALIDATOR_REGISTRY_OP_ROTATE_KEY {
+            set_active_validator_ids(
+                &mut governance,
+                validator_registry_update_new_validators(update),
+            )?;
+        }
+        let after = active_ids_sharing_a_key(&governance, &registry)?;
+        introduced.extend(after.difference(&shared).cloned());
+        shared = after;
+    }
+    Ok(introduced)
+}
+
+/// The active ids of `governance` that share a decoded public key in
+/// `registry`; ids without a registry record have no key and are skipped.
+pub(super) fn active_ids_sharing_a_key(
+    governance: &GovernanceState,
+    registry: &ValidatorRegistry,
+) -> io::Result<HashSet<String>> {
+    let registered: Vec<String> = active_validator_ids(governance)?
+        .into_iter()
+        .filter(|id| validator_registry_record(registry, id).is_ok())
+        .collect();
+    validators_sharing_a_key(registry, &registered)
+}
+
+/// Refuses `after` when an id in it shares a key and did not in `before`: a
+/// shared key that predates the gate is left to the repair rule.
+pub(super) fn verify_no_new_shared_active_key(
+    label: &str,
+    before: &HashSet<String>,
+    after: &HashSet<String>,
+) -> io::Result<()> {
+    if after.is_subset(before) {
+        return Ok(());
+    }
+    let mut ids: Vec<&String> = after.iter().collect();
+    ids.sort();
+    let ids = ids
+        .iter()
+        .map(|id| format!("`{id}`"))
+        .collect::<Vec<_>>()
+        .join(" and ");
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("governance_bft_quorum_v1: {label}: validators {ids} share one public key"),
+    ))
 }
 
 /// The ids in `validators` whose public key another id in it also has.
@@ -3625,7 +3748,7 @@ pub(super) fn verify_signed_governance_batch(
         }
     }
     if postfiat_types::governance_bft_quorum_v1_active(genesis, governance, proposal_slot) {
-        verify_governance_bft_distinct_active_keys(governance, registry, batch)?;
+        verify_governance_bft_distinct_active_keys(governance, registry, batch, proposal_slot)?;
     }
     match crate::cobalt_handoff::verify_governance_authority_batch(
         genesis,
