@@ -54,6 +54,9 @@ Facts newer than the item notes further down. Read these first.
 | Provisional minimum validator machine in the validator guide (`4 processors, 8 GB, 200 GB`) | [postfiatorg.github.io#94](https://github.com/postfiatorg/postfiatorg.github.io/pull/94) |
 | Lane export fingerprint recorded for `main`; warning on pull requests, enforced on `main` and at release (E3) | [#380](https://github.com/postfiatorg/postfiatl1v2/pull/380) |
 | Consensus v2 timeout QC merge behind activation point, with general Lean proofs (B6) | [#367](https://github.com/postfiatorg/postfiatl1v2/pull/367) |
+| Uptime: pre-window `first_active_date` agreement (C4 L1) | [#385](https://github.com/postfiatorg/postfiatl1v2/pull/385) |
+| Targeted O(1) consensus-v2 QC graph lookup for skip rounds (A0) | [#387](https://github.com/postfiatorg/postfiatl1v2/pull/387) |
+| Separate validator signer as default and 11-to-25-validator release test (D1, D2) | [#364](https://github.com/postfiatorg/postfiatl1v2/pull/364) |
 
 ## The work, in order
 
@@ -63,7 +66,7 @@ Each item says where to start, what is left, and when it is done. Items inside a
 
 This is the most important track. Founder decisions 1, 2 and 3.
 
-**A0. Skipping a dead proposer must not slow down as the chain grows.** See the handover state above. Not started. Done when: a skip round at block 3 and at block 3,000 take about the same time, a tampered stored certificate is still caught, and the one-validator-off check passes at a height in the thousands.
+**A0. Skipping a dead proposer must not slow down as the chain grows.** Merged in [#387](https://github.com/postfiatorg/postfiatl1v2/pull/387) (targeted O(1) QC lookup, 1.14 s at block 3 vs 1.25 s at block 3,000 on redb, 2,225-block `release-replay-check` pass, tamper tests).
 
 **A1. Proposer moves on at quorum; a returning validator pulls what it missed.**
 Start: [#377](https://github.com/postfiatorg/postfiatl1v2/pull/377), branch `scale/quorum-delivery`. Built and reviewed. The review found no safety hole. Check the branch head first: some of these may already be fixed.
@@ -159,19 +162,9 @@ Start: [tasknode#487](https://github.com/postfiatorg/tasknode/pull/487). Reviewe
 Founder decisions 8 and 10.
 
 **D1. The separate signer.**
-Start: [#364](https://github.com/postfiatorg/postfiatl1v2/pull/364). Built and reviewed. The consensus parts held. Left:
+Merged in [#364](https://github.com/postfiatorg/postfiatl1v2/pull/364) (separate signer required by default; cross-committee FastPay reservation follow-up tracked separately).
 
-- A FastSwap re-send skips its checks.
-- A fast payment rule is stricter than the protocol and can leave a payment stuck on one validator.
-- FastSwap funds are released differently from the node and can get stuck.
-- The set-up import can import nothing without saying so, and cannot be run again.
-- A missing record file is silently recreated empty.
-- The runbook's roll-back-then-move-again path leaves a permanent gap.
-- The starting point can leave the moved validator unable to propose its next block.
-- One request can push the signer's height out of reach for good.
-- The record grows without limit, and every request waits on one lock.
-
-**D2. Release test above ten validators.** In #364. Trigger the release job once to prove it runs.
+**D2. Release test above ten validators.** Merged in [#364](https://github.com/postfiatorg/postfiatl1v2/pull/364). Trigger the release job once to prove it runs.
 
 **D3. The provisional minimum machine in the validator guide:** 4 processors, 8 GB, 200 GB.
 
