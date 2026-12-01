@@ -174,6 +174,10 @@ fn live_committee_derivation_old_and_new_agree_on_every_block() {
                 &set,
                 commit,
                 &postfiat_ordering_fast::ConsensusV2QcGraph::default(),
+                postfiat_types::consensus_v2_timeout_qc_merge_activation_height(
+                    &genesis,
+                    &governance,
+                ),
             )
             .unwrap_or_else(|error| panic!("block {height}: commit under new set: {error}"));
             v2_compared += 1;
