@@ -713,8 +713,8 @@ impl SignerGuard {
                 String,
             ) = serde_json::from_slice(message).map_err(malformed)?;
             if domain != postfiat_types::BLOCK_ATTENDANCE_MESSAGE_DOMAIN
-                || chain_id != self.state.domain.chain_id
-                || genesis != self.state.domain.genesis_hash
+                || chain_id != self.domain.chain_id
+                || genesis != self.domain.genesis_hash
                 || height == 0
                 || block_id.len() != 96
                 || validator != public.node_id

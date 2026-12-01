@@ -310,6 +310,7 @@ fn golden_digest() -> (String, Vec<String>) {
             postfiat_types::ConsensusV2Phase::Precommit,
             timeouts,
             &postfiat_ordering_fast::ConsensusV2QcGraph::default(),
+            None,
         )
         .expect("timeout certificate");
         parts.push(serde_json::to_string(&tc).expect("tc json"));
