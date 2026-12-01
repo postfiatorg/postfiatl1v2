@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the Post Fiat chain watch every two minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=2min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

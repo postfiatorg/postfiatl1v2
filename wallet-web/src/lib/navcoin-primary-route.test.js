@@ -8,6 +8,8 @@ import {
   deriveNavcoinIssueQuote,
   deriveNavcoinRedeemQuote,
   evaluateNavcoinResidentMarket,
+  navcoinRedeemBaseRounding,
+  navcoinRedeemMinimumRounding,
   finalizeNavcoinIssueExportOperations,
   formatNavcoinNav,
   formatNavcoinUnits,
@@ -122,7 +124,9 @@ test('parses, formats, and prices registered-precision NAVCoin amounts without f
   assert.deepEqual(deriveNavcoinRedeemQuote('100000000', '90115750', '9995', 6, 6), {
     amountAtoms: '100000000',
     baseReserveAtoms: '90115750',
+    baseRounding: 'ceil',
     settlementAtoms: '90070692',
+    minimumSettlementAtoms: '90070692',
     spreadAtoms: '45058',
   });
 });
@@ -250,4 +254,61 @@ test('builds the exact resident issue and redeem operation sequence', () => {
     reservationId: '12'.repeat(48),
     subscriptionNonce: '34'.repeat(32),
   }), /browser signing integer limit/);
+});
+
+test('redemption rounding follows the chain\'s vault safety activation height', () => {
+  // Devnet-2 height 430: 1,000,000 atoms at NAV 0.90103113 are worth
+  // 901,031.13 settlement atoms.
+  const ceil = deriveNavcoinRedeemQuote('1000000', '90103113', '9995', 6, 6, 'ceil');
+  const floor = deriveNavcoinRedeemQuote('1000000', '90103113', '9995', 6, 6, 'floor');
+  assert.equal(ceil.baseReserveAtoms, '901032');
+  assert.equal(ceil.settlementAtoms, '900581');
+  assert.equal(floor.baseReserveAtoms, '901031');
+  assert.equal(floor.settlementAtoms, '900580');
+  assert.equal(deriveNavcoinRedeemQuote('1000000', '90103113', '9995', 6, 6, 'nearest'), null);
+
+  assert.equal(navcoinRedeemBaseRounding(residentStatus(), 1000n), 'ceil');
+  const scheduled = residentStatus({ navcoin_vault_safety_v1_activation_height: 600 });
+  assert.equal(navcoinRedeemBaseRounding(scheduled, 599), 'ceil');
+  assert.equal(navcoinRedeemBaseRounding(scheduled, 600), 'floor');
+  assert.equal(navcoinRedeemBaseRounding(scheduled, null), 'ceil');
+  assert.equal(navcoinRedeemMinimumRounding(residentStatus()), 'ceil');
+  assert.equal(navcoinRedeemMinimumRounding(scheduled), 'floor');
+
+  const evaluate = (supplyStatus, height) => evaluateNavcoinResidentMarket({
+    market,
+    supplyStatus,
+    navStatus: navStatus({ nav_per_unit: '90103113' }),
+    chainStatus: { block_height: height },
+    direction: 'redeem',
+    amountAtoms: '1000000',
+    navcoinBalanceAtoms: '1000000',
+  });
+  // No activation: the historical ceil, for the quote and the minimum.
+  const before = evaluate(residentStatus(), 598);
+  assert.equal(before.ok, true, before.blockingReasons.join('\n'));
+  assert.equal(before.quote.baseRounding, 'ceil');
+  assert.equal(before.quote.settlementAtoms, '900581');
+  assert.equal(before.quote.minimumSettlementAtoms, '900581');
+  // Scheduled but not reached: the quote stays ceil, the signed minimum is
+  // floor, which the chain accepts on either side of the height.
+  const pending = evaluate(scheduled, 598);
+  assert.equal(pending.quote.baseRounding, 'ceil');
+  assert.equal(pending.quote.settlementAtoms, '900581');
+  assert.equal(pending.quote.minimumSettlementAtoms, '900580');
+  // The next block is the activation height: floor everywhere.
+  const active = evaluate(scheduled, 599);
+  assert.equal(active.quote.baseRounding, 'floor');
+  assert.equal(active.quote.settlementAtoms, '900580');
+  assert.equal(active.quote.minimumSettlementAtoms, '900580');
+
+  const operation = buildNavcoinRedeemOperation({
+    walletAddress: `pf${'ab'.repeat(20)}`,
+    supplyStatus: scheduled,
+    chainHeight: 599,
+    amountAtoms: '1000000',
+    minimumSettlementAtoms: active.quote.minimumSettlementAtoms,
+    redemptionNonce: '56'.repeat(32),
+  });
+  assert.equal(operation.min_settlement_value_atoms, 900580);
 });

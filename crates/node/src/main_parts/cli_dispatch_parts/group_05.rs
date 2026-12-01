@@ -3808,7 +3808,8 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
         "observer-uptime-bundle" => {
             // Bundles the observers' attestation files into one feed. Needs no key.
             use postfiat_node::validator_uptime::{
-                bundle_validator_uptime_feed, ObserverAttestationEnvelopeV1, ObserverKeysetV1,
+                bundle_validator_uptime_feed, parse_observer_keyset, ObserverAttestationEnvelopeV1,
+                ObserverKeysetV1,
             };
             let keyset_file = flag_value(flags, "--keyset-file").ok_or("missing --keyset-file")?;
             let output_file = flag_value(flags, "--output-file").ok_or("missing --output-file")?;
@@ -3820,7 +3821,7 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |elapsed| elapsed.as_secs() as i64),
             };
-            let keyset: ObserverKeysetV1 = serde_json::from_slice(
+            let keyset: ObserverKeysetV1 = parse_observer_keyset(
                 &fs::read(keyset_file).map_err(|error| format!("read --keyset-file failed: {error}"))?,
             )
             .map_err(|error| format!("parse --keyset-file failed: {error}"))?;
@@ -3863,7 +3864,8 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
             // Reads a feed the way a consumer must (spec section 4) and prints
             // the result. Exit 1 when the feed as a whole is refused.
             use postfiat_node::validator_uptime::{
-                verify_validator_uptime_feed, ObserverKeysetV1, ValidatorUptimeFeedV1,
+                parse_observer_keyset, verify_validator_uptime_feed, ObserverKeysetV1,
+                ValidatorUptimeFeedV1,
             };
             let feed_file = flag_value(flags, "--feed-file").ok_or("missing --feed-file")?;
             let keyset_file = flag_value(flags, "--keyset-file").ok_or("missing --keyset-file")?;
@@ -3889,7 +3891,7 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
                 &fs::read(feed_file).map_err(|error| format!("read --feed-file failed: {error}"))?,
             )
             .map_err(|error| format!("schema: {error}"))?;
-            let keyset: ObserverKeysetV1 = serde_json::from_slice(
+            let keyset: ObserverKeysetV1 = parse_observer_keyset(
                 &fs::read(keyset_file).map_err(|error| format!("read --keyset-file failed: {error}"))?,
             )
             .map_err(|error| format!("parse --keyset-file failed: {error}"))?;

@@ -513,13 +513,26 @@ pub fn build_pftl_swap_quote(options: PftlSwapQuoteOptions) -> io::Result<PftlSw
             "PFTL swap NAV mark is stale",
         ));
     }
-    let base_settlement_atoms = required_vault_bridge_settlement_atoms(
+    // Inflows round the base value up. A redemption pays out of the vault:
+    // from navcoin_vault_safety_v1 it rounds down, so the quote follows the
+    // governed rule at the height it executes.
+    let vault_safety_activation = governance.navcoin_vault_safety_v1_activation_height();
+    let base_rounding = match options.request.direction {
+        PftlSwapDirection::Issue => postfiat_execution::SettlementRounding::Ceil,
+        PftlSwapDirection::Redeem => postfiat_execution::SettlementRounding::vault_outflow(
+            AssetExecutionCompatibility::strict()
+                .with_navcoin_vault_safety_v1_activation_height(vault_safety_activation),
+            execution_height,
+        ),
+    };
+    let base_settlement_atoms = postfiat_execution::vault_bridge_settlement_atoms(
         nav_amount,
         native_definition.precision,
         nav_asset.nav_per_unit,
         &nav_asset.valuation_unit,
         &settlement_nav_asset.valuation_unit,
         settlement_definition.precision,
+        base_rounding,
     )
     .map_err(|(code, message)| {
         io::Error::new(io::ErrorKind::InvalidData, format!("{code}: {message}"))
@@ -576,9 +589,18 @@ pub fn build_pftl_swap_quote(options: PftlSwapQuoteOptions) -> io::Result<PftlSw
         .height
         .checked_add(options.quote_ttl_blocks)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "quote expiry overflow"))?;
-    let expiry_height = ttl_expiry
+    let mut expiry_height = ttl_expiry
         .min(policy.expires_at_height)
         .min(nav_fresh_until);
+    // A redemption quoted with ceil must not stay valid into the activation
+    // height, where the same order needs the floor output.
+    if options.request.direction == PftlSwapDirection::Redeem {
+        if let Some(activation) =
+            vault_safety_activation.filter(|height| *height > execution_height)
+        {
+            expiry_height = expiry_height.min(activation - 1);
+        }
+    }
     if expiry_height <= tip.height {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,

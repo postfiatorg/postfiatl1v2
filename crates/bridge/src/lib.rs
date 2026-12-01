@@ -557,6 +557,11 @@ pub struct PftlUniswapSupplyStatusReport {
     pub available_redeem_atoms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reserve_backed_redeem_atoms: Option<u64>,
+    /// Governance `navcoin_vault_safety_v1_activation_height`, absent while
+    /// unset. From this height a redemption's base value rounds down; before
+    /// it, up. Clients choose the rounding of a redemption quote from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub navcoin_vault_safety_v1_activation_height: Option<u64>,
     pub invariant_holds: bool,
     pub ledger_hash: String,
 }
@@ -1980,6 +1985,7 @@ pub fn pftl_uniswap_bridge_supply_status(
         available_issue_atoms: None,
         available_redeem_atoms: None,
         reserve_backed_redeem_atoms: None,
+        navcoin_vault_safety_v1_activation_height: None,
         invariant_holds: live_supply_sum_atoms == ledger.authorized_valid_supply_atoms,
         ledger_hash: pftl_uniswap_bridge_ledger_hash(ledger)?,
     })

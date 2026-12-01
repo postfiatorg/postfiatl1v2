@@ -1878,6 +1878,7 @@ fn apply_asset_orchard_private_primary_issue_action_to_state(
     payload: &AssetOrchardPrivatePrimaryIssueActionPayload,
     block_height: u64,
     allow_legacy_non_nav_spread_supply_omission: bool,
+    compatibility: AssetExecutionCompatibility,
 ) -> io::Result<Receipt> {
     apply_asset_orchard_private_primary_action_to_state(
         genesis,
@@ -1887,6 +1888,7 @@ fn apply_asset_orchard_private_primary_issue_action_to_state(
         block_height,
         false,
         allow_legacy_non_nav_spread_supply_omission,
+        compatibility,
     )
 }
 
@@ -1897,6 +1899,7 @@ fn apply_asset_orchard_private_primary_redeem_action_to_state(
     payload: &AssetOrchardPrivatePrimaryRedeemActionPayload,
     block_height: u64,
     allow_legacy_non_nav_spread_supply_omission: bool,
+    compatibility: AssetExecutionCompatibility,
 ) -> io::Result<Receipt> {
     apply_asset_orchard_private_primary_action_to_state(
         genesis,
@@ -1906,6 +1909,7 @@ fn apply_asset_orchard_private_primary_redeem_action_to_state(
         block_height,
         true,
         allow_legacy_non_nav_spread_supply_omission,
+        compatibility,
     )
 }
 
@@ -1939,6 +1943,7 @@ fn apply_asset_orchard_private_primary_action_to_state(
     block_height: u64,
     is_redeem: bool,
     allow_legacy_non_nav_spread_supply_omission: bool,
+    compatibility: AssetExecutionCompatibility,
 ) -> io::Result<Receipt> {
     let reject = |code: &'static str, message: String| -> io::Result<Receipt> {
         Ok(Receipt::rejected(
@@ -2047,6 +2052,7 @@ fn apply_asset_orchard_private_primary_action_to_state(
             &mut trial_ledger,
             payload,
             block_height,
+            compatibility,
         )
     } else {
         apply_asset_orchard_private_primary_issue_route_transition(

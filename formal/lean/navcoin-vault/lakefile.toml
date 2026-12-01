@@ -1,0 +1,10 @@
+name = "navcoin_vault"
+version = "0.1.0"
+defaultTargets = ["NavcoinVault", "navcoin_vault_check"]
+
+[[lean_lib]]
+name = "NavcoinVault"
+
+[[lean_exe]]
+name = "navcoin_vault_check"
+root = "Main"

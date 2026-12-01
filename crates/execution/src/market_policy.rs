@@ -458,17 +458,65 @@ pub fn compute_backing_capacity(
     )
 }
 
+/// Rounding of the backing and alignment-reserve requirements in a market-ops
+/// envelope. `Legacy` is the rounding of every envelope finalized before
+/// `navcoin_vault_safety_v1`: each requirement rounds down, so the advisory
+/// capacity can overstate the exact capacity by at most `unit_scale /
+/// nav_floor` atoms (not cumulative). `VaultSafeV1` rounds each requirement
+/// up, so the capacity never exceeds what `post_mint_backing_invariant_holds`
+/// accepts and the alignment reserve is never understated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequirementRounding {
+    Legacy,
+    VaultSafeV1,
+}
+
+impl RequirementRounding {
+    pub const fn for_vault_safety_v1(active: bool) -> Self {
+        if active {
+            Self::VaultSafeV1
+        } else {
+            Self::Legacy
+        }
+    }
+
+    fn requirement(self, x: u128, y: u128, z: u128) -> Result<u128, MarketPolicyError> {
+        match self {
+            Self::Legacy => mul_div_floor(x, y, z),
+            Self::VaultSafeV1 => mul_div_ceil(x, y, z),
+        }
+    }
+}
+
+/// Backing capacity with the vault-safe rounding. Consensus selects the
+/// rounding by height through [`compute_backing_capacity_with_rounding`].
 pub fn compute_backing_capacity_with_unit_scale(
     verified_net_assets_usd_e8: u128,
     valid_global_supply_atoms: u128,
     nav_floor_usd_e8: u128,
     unit_scale: u128,
 ) -> Result<BackingCapacity, MarketPolicyError> {
+    compute_backing_capacity_with_rounding(
+        verified_net_assets_usd_e8,
+        valid_global_supply_atoms,
+        nav_floor_usd_e8,
+        unit_scale,
+        RequirementRounding::VaultSafeV1,
+    )
+}
+
+pub fn compute_backing_capacity_with_rounding(
+    verified_net_assets_usd_e8: u128,
+    valid_global_supply_atoms: u128,
+    nav_floor_usd_e8: u128,
+    unit_scale: u128,
+    rounding: RequirementRounding,
+) -> Result<BackingCapacity, MarketPolicyError> {
     if nav_floor_usd_e8 == 0 || unit_scale == 0 {
         return Err(MarketPolicyError::DivisionByZero);
     }
     let backing_required_usd_e8 =
-        mul_div_floor(valid_global_supply_atoms, nav_floor_usd_e8, unit_scale)?;
+        rounding.requirement(valid_global_supply_atoms, nav_floor_usd_e8, unit_scale)?;
     let verified_capacity_remaining_usd_e8 =
         verified_net_assets_usd_e8.saturating_sub(backing_required_usd_e8);
     let verified_capacity_remaining_atoms = mul_div_floor(
@@ -481,6 +529,17 @@ pub fn compute_backing_capacity_with_unit_scale(
         verified_capacity_remaining_usd_e8,
         verified_capacity_remaining_atoms,
     })
+}
+
+/// Value of the valid supply at the NAV floor: the base of the alignment
+/// reserve minimum. Rounded down before `navcoin_vault_safety_v1`, up after.
+pub fn compute_portfolio_floor_value_usd_e8(
+    valid_global_supply_atoms: u128,
+    nav_floor_usd_e8: u128,
+    unit_scale: u128,
+    rounding: RequirementRounding,
+) -> Result<u128, MarketPolicyError> {
+    rounding.requirement(valid_global_supply_atoms, nav_floor_usd_e8, unit_scale)
 }
 
 pub fn post_mint_backing_invariant_holds(
@@ -667,6 +726,9 @@ pub fn pct_bps(values: &[u128], q_bps: u128) -> Result<u128, MarketPolicyError> 
     Ok(sorted_values[index.min(sorted_values.len() - 1)])
 }
 
+/// Alignment reserve requirement with the vault-safe rounding. Consensus
+/// selects the rounding by height through
+/// [`compute_alignment_reserve_requirement_with_rounding`].
 pub fn compute_alignment_reserve_requirement(
     portfolio_floor_value_usd_e8: u128,
     cost_to_restore_14d_usd_e8: &[u128],
@@ -674,11 +736,29 @@ pub fn compute_alignment_reserve_requirement(
     params: AlignmentReserveParams,
     previous_required_alignment_reserve_usd_e8: u128,
 ) -> Result<AlignmentReserveRequirement, MarketPolicyError> {
+    compute_alignment_reserve_requirement_with_rounding(
+        portfolio_floor_value_usd_e8,
+        cost_to_restore_14d_usd_e8,
+        cost_to_restore_90d_usd_e8,
+        params,
+        previous_required_alignment_reserve_usd_e8,
+        RequirementRounding::VaultSafeV1,
+    )
+}
+
+pub fn compute_alignment_reserve_requirement_with_rounding(
+    portfolio_floor_value_usd_e8: u128,
+    cost_to_restore_14d_usd_e8: &[u128],
+    cost_to_restore_90d_usd_e8: &[u128],
+    params: AlignmentReserveParams,
+    previous_required_alignment_reserve_usd_e8: u128,
+    rounding: RequirementRounding,
+) -> Result<AlignmentReserveRequirement, MarketPolicyError> {
     check_bps(params.min_alignment_bps)?;
     check_bps(params.max_decay_per_epoch_bps)?;
 
     let minimum_from_portfolio =
-        mul_div_floor(portfolio_floor_value_usd_e8, params.min_alignment_bps, BPS)?;
+        rounding.requirement(portfolio_floor_value_usd_e8, params.min_alignment_bps, BPS)?;
     let minimum_alignment_reserve_usd_e8 = params.policy_min_usd_e8.max(minimum_from_portfolio);
 
     let stress_support_need_14d_usd_e8 = params
@@ -703,7 +783,7 @@ pub fn compute_alignment_reserve_requirement(
         if raw_required_alignment_reserve_usd_e8 >= previous_required_alignment_reserve_usd_e8 {
             raw_required_alignment_reserve_usd_e8
         } else {
-            let decayed_previous = mul_div_floor(
+            let decayed_previous = rounding.requirement(
                 previous_required_alignment_reserve_usd_e8,
                 BPS - params.max_decay_per_epoch_bps,
                 BPS,
@@ -1498,5 +1578,113 @@ mod tests {
 
     fn fixed20(byte: u8) -> [u8; 20] {
         [byte; 20]
+    }
+
+    #[test]
+    fn compute_backing_capacity_never_violates_post_mint_invariant() {
+        // Reproduces Lean counterexample NavcoinVault.computeBackingCapacity_floor_violates_invariant_default_scale:
+        // at DEFAULT_UNIT_SCALE = 10^18 and $1.00 NAV floor (10^8), with A = 10^8 and S = 10^18 - 1,
+        // floor rounding of backing_required previously overstated remaining capacity as 10^10 atoms
+        // even though minting 2 atoms violates post_mint_backing_invariant_holds.
+        let net_assets_usd_e8 = 100_000_000_u128;
+        let supply_atoms = DEFAULT_UNIT_SCALE - 1;
+        let nav_floor_usd_e8 = 100_000_000_u128;
+        assert!(post_mint_backing_invariant_holds(
+            net_assets_usd_e8,
+            supply_atoms,
+            nav_floor_usd_e8,
+        )
+        .unwrap());
+        let capacity =
+            compute_backing_capacity(net_assets_usd_e8, supply_atoms, nav_floor_usd_e8).unwrap();
+        assert_eq!(capacity.backing_required_usd_e8, 100_000_000);
+        assert_eq!(capacity.verified_capacity_remaining_usd_e8, 0);
+        assert_eq!(capacity.verified_capacity_remaining_atoms, 0);
+        assert!(post_mint_backing_invariant_holds(
+            net_assets_usd_e8,
+            supply_atoms + capacity.verified_capacity_remaining_atoms,
+            nav_floor_usd_e8,
+        )
+        .unwrap());
+        // The legacy rounding, kept for envelopes finalized before
+        // navcoin_vault_safety_v1, reports 10^10 atoms here: an advisory
+        // overstatement bounded by unit_scale / nav_floor atoms.
+        let legacy = compute_backing_capacity_with_rounding(
+            net_assets_usd_e8,
+            supply_atoms,
+            nav_floor_usd_e8,
+            DEFAULT_UNIT_SCALE,
+            RequirementRounding::Legacy,
+        )
+        .unwrap();
+        assert_eq!(legacy.backing_required_usd_e8, 99_999_999);
+        assert_eq!(legacy.verified_capacity_remaining_atoms, 10_000_000_000);
+        assert!(!post_mint_backing_invariant_holds(
+            net_assets_usd_e8,
+            supply_atoms + 2,
+            nav_floor_usd_e8,
+        )
+        .unwrap());
+
+        // Sweep non-divisible edge cases across unit scales to verify soundness.
+        for (a, s, f, u) in [
+            (
+                100_000_001_u128,
+                DEFAULT_UNIT_SCALE - 1,
+                100_000_000_u128,
+                DEFAULT_UNIT_SCALE,
+            ),
+            (1_000_000, 999_999, 1_000_001, 1_000_000),
+            (500, 333, 3, 2),
+        ] {
+            if post_mint_backing_invariant_holds_with_unit_scale(a, s, f, u).unwrap() {
+                let cap = compute_backing_capacity_with_unit_scale(a, s, f, u).unwrap();
+                assert!(post_mint_backing_invariant_holds_with_unit_scale(
+                    a,
+                    s + cap.verified_capacity_remaining_atoms,
+                    f,
+                    u,
+                )
+                .unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn alignment_reserve_requirement_rounds_up_from_vault_safety_v1() {
+        // 333 atoms at a $0.01 floor with unit scale 1000: 0.333 USD-e8 of
+        // portfolio value; 1% of 1_000_001 USD-e8 is 10_000.01.
+        for (rounding, portfolio, minimum, decayed) in [
+            (RequirementRounding::Legacy, 3_330, 10_000, 899_999),
+            (RequirementRounding::VaultSafeV1, 3_330, 10_001, 900_000),
+        ] {
+            assert_eq!(
+                compute_portfolio_floor_value_usd_e8(333, 10_000, 1_000, rounding).unwrap(),
+                portfolio
+            );
+            assert_eq!(
+                compute_portfolio_floor_value_usd_e8(333, 1, 1_000, rounding).unwrap(),
+                if rounding == RequirementRounding::Legacy { 0 } else { 1 }
+            );
+            let params = AlignmentReserveParams {
+                policy_min_usd_e8: 0,
+                min_alignment_bps: 100,
+                stress_repeat_factor_14d: 0,
+                stress_repeat_factor_90d: 0,
+                stale_epochs_allowed: 0,
+                max_decay_per_epoch_bps: 1_000,
+            };
+            let requirement = compute_alignment_reserve_requirement_with_rounding(
+                1_000_001,
+                &[0],
+                &[0],
+                params,
+                999_999,
+                rounding,
+            )
+            .unwrap();
+            assert_eq!(requirement.minimum_alignment_reserve_usd_e8, minimum);
+            assert_eq!(requirement.required_alignment_reserve_next_usd_e8, decayed);
+        }
     }
 }

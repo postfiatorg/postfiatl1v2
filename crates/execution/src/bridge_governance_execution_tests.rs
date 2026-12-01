@@ -245,6 +245,75 @@
     }
 
     #[test]
+    fn market_ops_finalize_requirement_rounding_follows_activation() {
+        use crate::market_policy::RequirementRounding;
+        let (genesis, mut ledger, issuer_key, asset_id, operation) =
+            finalized_nav_market_ops_fixture();
+        // Supply and net assets whose floor-price backing does not divide
+        // evenly, so the legacy and v1 envelopes differ.
+        let packet = ledger
+            .nav_reserve_packets
+            .iter_mut()
+            .find(|packet| packet.asset_id == asset_id && packet.epoch == 1)
+            .expect("finalized packet");
+        packet.circulating_supply = 999_999;
+        packet.verified_net_assets = usd_e8(5_000_000) as u64 + 7;
+        let packet = packet.clone();
+        let envelope_for = |rounding| {
+            let mut operation = operation.clone();
+            operation.policy_inputs.unit_scale = 3;
+            // Let the floor-value minimum bind the alignment reserve.
+            let params = &mut operation.policy_inputs.alignment_params;
+            params.policy_min_usd_e8 = 0;
+            params.min_alignment_bps = 1;
+            params.stress_repeat_factor_14d = 0;
+            params.stress_repeat_factor_90d = 0;
+            params.stale_epochs_allowed = 0;
+            operation.envelope =
+                super::recompute_market_ops_envelope(&asset_id, &packet, &operation, rounding)
+                    .expect("recompute envelope");
+            operation.envelope_hash = bytes_to_hex(&operation.envelope.envelope_hash());
+            operation
+        };
+        let legacy = envelope_for(RequirementRounding::Legacy);
+        let fixed = envelope_for(RequirementRounding::VaultSafeV1);
+        assert_ne!(legacy.envelope, fixed.envelope);
+        assert_eq!(legacy.envelope.required_alignment_reserve_usd_e8, 49_999_999_999);
+        assert_eq!(fixed.envelope.required_alignment_reserve_usd_e8, 50_000_000_000);
+        assert!(fixed.envelope.max_mint_atoms <= legacy.envelope.max_mint_atoms);
+        let sign = |operation: &MarketOpsFinalizeOperation| {
+            signed_asset_transaction_with_minimum_fee(
+                &genesis,
+                &ledger,
+                &issuer_key,
+                MARKET_OPS_FINALIZE_TRANSACTION_KIND,
+                5,
+                AssetTransactionOperation::MarketOpsFinalize(operation.clone()),
+            )
+        };
+        let (legacy_tx, fixed_tx) = (sign(&legacy), sign(&fixed));
+        let run = |tx: &SignedAssetTransaction, activation: Option<u64>| {
+            let mut ledger = ledger.clone();
+            execute_asset_transaction_with_compatibility(
+                &genesis,
+                &mut ledger,
+                tx,
+                5,
+                AssetExecutionCompatibility::strict()
+                    .with_navcoin_vault_safety_v1_activation_height(activation),
+            )
+        };
+        for activation in [None, Some(6)] {
+            let receipt = run(&legacy_tx, activation);
+            assert!(receipt.accepted, "{receipt:?}");
+            assert_eq!(run(&fixed_tx, activation).code, "market_ops_envelope_mismatch");
+        }
+        assert_eq!(run(&legacy_tx, Some(5)).code, "market_ops_envelope_mismatch");
+        let receipt = run(&fixed_tx, Some(5));
+        assert!(receipt.accepted, "{receipt:?}");
+    }
+
+    #[test]
     fn market_ops_policy_register_allows_later_finalize() {
         let (genesis, mut ledger, issuer_key, asset_id, operation) =
             finalized_nav_market_ops_fixture();

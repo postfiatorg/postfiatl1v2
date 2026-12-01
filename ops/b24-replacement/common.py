@@ -25,6 +25,15 @@ KEY_DIR=Path('/home/postfiat/tmp/navswap-ce22-venue-rebuild-20260719/private')
 KEYS={ISSUER:KEY_DIR/'faucet-key.json',ALICE:KEY_DIR/'holder-key.json'}
 
 def load(path):return json.loads(Path(path).read_bytes())
+VAULT_SAFETY_KIND='navcoin_vault_safety_v1_activation_height'
+def vault_safety_activation(snapshot):
+    """Governed navcoin_vault_safety_v1 height of a node snapshot (earliest nonzero amendment), or None."""
+    values=[a['value'] for a in snapshot['governance'].get('amendments',[]) if a.get('kind')==VAULT_SAFETY_KIND and a.get('value',0)>0]
+    return min(values) if values else None
+def redeem_base(amount,nav_per_unit,snapshot,height,scale=1_000_000):
+    """Settlement atoms a primary redemption debits at `height`: ceil before the vault safety height, floor from it."""
+    activation=vault_safety_activation(snapshot);value=amount*nav_per_unit
+    return value//scale if activation is not None and height>=activation else (value+scale-1)//scale
 def save(path,value):Path(path).write_text(json.dumps(value,indent=2)+'\n')
 def canonical(value):return json.dumps(value,sort_keys=True,separators=(',',':')).encode()
 def sha48(label,value):return hashlib.sha3_384(label.encode()+b'\0'+canonical(value)).hexdigest()

@@ -200,6 +200,7 @@ impl LoopTestNet {
                     asset_orchard_private_egress_verifier_ms: Some(0.0),
                     asset_orchard_private_egress_verifier_breakdown: None,
                 }),
+                true, // Use the catch-up worker that the validator service starts in production.
                 Some(listener),
                 &serve_shutdown,
             )
@@ -924,21 +925,28 @@ fn validator_loop_skips_a_dead_proposer_on_its_own_timers() {
         }
     }
     println!("check (c): blocks finalised with {victim_id} switched off: {after:?}");
-    assert!(
-        !after.is_empty(),
-        "no block was finalised after the proposer was switched off"
+    assert_eq!(
+        after.len(),
+        transfers.len() - 1,
+        "the live quorum must finalize every submitted transfer"
     );
-    let (height, view, proposer) = after[0].clone();
-    assert_eq!(height, 2);
-    assert!(view >= 1, "height 2 needed a view change");
-    assert_eq!(view, 1, "one view change is enough with one validator down");
-    assert_eq!(proposer, view_one_proposer);
-    for (_, view, _) in &after {
-        assert!(
-            *view >= 1,
-            "every block after the switch-off needed a view change"
-        );
+    let (height, view, proposer) = &after[0];
+    assert_eq!(*height, 2);
+    assert_eq!(
+        *view, 1,
+        "one view change is enough with one validator down"
+    );
+    assert_eq!(proposer, &view_one_proposer);
+    for (height, view, proposer) in &after {
+        let scheduled = postfiat_ordering_fast::leader_for_view(&net.validator_ids, *height, *view)
+            .expect("scheduled proposer");
+        assert_eq!(proposer, &scheduled);
+        assert_ne!(proposer, &victim_id);
     }
+    assert!(
+        after.iter().any(|(_, view, _)| *view == 0),
+        "a live scheduled proposer must be able to finalize on a quorum in view zero"
+    );
     println!("timer events on the live validators:");
     for index in &live {
         net.print_events(

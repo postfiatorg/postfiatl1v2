@@ -1,0 +1,10 @@
+name = "bridge_finality"
+version = "0.1.0"
+defaultTargets = ["BridgeFinality", "bridge_finality_check"]
+
+[[lean_lib]]
+name = "BridgeFinality"
+
+[[lean_exe]]
+name = "bridge_finality_check"
+root = "Main"
