@@ -428,8 +428,23 @@ def check_attestation(
         raise TimingDrop("older than the last attestation accepted from this observer")
 
 
+def _same_first_active_date(left: str | None, right: str | None, window_start: dt.date | None) -> bool:
+    """Two first_active_date values count as equal when identical or both on or before window_start."""
+    if left == right:
+        return True
+    if left is None or right is None or window_start is None:
+        return False
+    try:
+        return parse_date(left) <= window_start and parse_date(right) <= window_start
+    except ValueError:
+        return False
+
+
 def reconcile(
-    attestations: list[dict[str, Any]], threshold: int = QUORUM_THRESHOLD
+    attestations: list[dict[str, Any]],
+    threshold: int = QUORUM_THRESHOLD,
+    *,
+    window_start: dt.date | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Rows from the verified attestations, and the validators that have no quorum.
 
@@ -437,7 +452,8 @@ def reconcile(
     observers it is the one with the middle score, with two the lower score;
     ties go to the lower observer_id. An unknown score counts as the lowest. A
     group smaller than `threshold` (the pinned keyset's threshold) is no agreement,
-    and a group of two is one only if both also share first_active_date and
+    and a group of two is one only if both also agree on first_active_date (any
+    two dates on or before `window_start` count as equal) and share
     recovery_floor_date.
     """
     by_validator: dict[str, list[tuple[str, dict[str, Any]]]] = {}
@@ -455,9 +471,11 @@ def reconcile(
             continue
         # With fewer than three, one claim is copied whole, so the dates it
         # carries must be agreed as well: otherwise one observer would set them.
+        # Two first_active_date values on or before window_start count as equal:
+        # both are past the ramp-in and cover the same window days.
         if len(group) < OBSERVER_COUNT and any(
-            (c["first_active_date"], c["recovery_floor_date"])
-            != (group[0][1]["first_active_date"], group[0][1]["recovery_floor_date"])
+            not _same_first_active_date(c["first_active_date"], group[0][1]["first_active_date"], window_start)
+            or c["recovery_floor_date"] != group[0][1]["recovery_floor_date"]
             for _, c in group
         ):
             no_quorum.append(vid)
@@ -541,7 +559,7 @@ def verify_feed(
         return result
     # The rows the consumer acts on come from the counted attestations only, so
     # an attestation dropped for its time never helps a quorum.
-    rows, no_quorum = reconcile(verified, threshold)
+    rows, no_quorum = reconcile(verified, threshold, window_start=window_start.date())
     # The served array is checked, never used. A bundle made while an observer
     # was still fresh names that observer in its rows; once it goes stale, the
     # served array is still accepted if it is what the counted attestations
@@ -551,7 +569,7 @@ def verify_feed(
     for subset in range(1 << len(timed_out)):
         chosen = [t for i, t in enumerate(timed_out) if subset & (1 << i)]
         with_ = [a for a in feed["observer_attestations"] if any(a is b for b in verified + chosen)]
-        candidate = rows if subset == 0 else reconcile(with_, threshold)[0]
+        candidate = rows if subset == 0 else reconcile(with_, threshold, window_start=window_start.date())[0]
         if canonical_json_bytes(candidate) == served:
             matches = True
             break

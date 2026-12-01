@@ -246,7 +246,7 @@ def build_fixture() -> tuple[dict[str, Any], dict[str, Any]]:
         }
         feed["observer_attestations"].append(att)
         sign_attestation(feed, att, oid)
-    feed["validators"], _ = reconcile(feed["observer_attestations"])
+    feed["validators"], _ = reconcile(feed["observer_attestations"], window_start=window_start)
     return feed, keyset
 
 
@@ -294,6 +294,7 @@ def resign_all(feed: dict[str, Any]) -> None:
 
 def run_feed_tests(schema: Draft202012Validator, feed: dict[str, Any], keyset: dict[str, Any]) -> int:
     now = parse_utc(feed["generated_at"]) + dt.timedelta(seconds=30)
+    window_start = parse_utc(feed["window_spec"]["window_start"]).date()
     check = lambda f, **kw: verify_feed(f, schema=schema, keyset=keyset, now_utc=kw.pop("now", now), **kw)  # noqa: E731
     cases = 0
 
@@ -325,7 +326,7 @@ def run_feed_tests(schema: Draft202012Validator, feed: dict[str, Any], keyset: d
         expect_rejected(reason, lambda: check(bad))
         rebuilt = copy.deepcopy(bad)
         good = [a for a in rebuilt["observer_attestations"] if a["observer_id"] != FIXTURE_OBSERVERS[0][0]]
-        rebuilt["validators"], _ = reconcile(good)
+        rebuilt["validators"], _ = reconcile(good, window_start=window_start)
         result = check(rebuilt)
         assert list(result["rejected_observers"]) == [FIXTURE_OBSERVERS[0][0]], result["rejected_observers"]
         assert reason in result["rejected_observers"][FIXTURE_OBSERVERS[0][0]], result["rejected_observers"]
@@ -443,7 +444,7 @@ def run_feed_tests(schema: Draft202012Validator, feed: dict[str, Any], keyset: d
     result_holder: dict[str, Any] = {}
 
     def served_mismatch(f: dict[str, Any], reason: str) -> None:
-        f["validators"], _ = reconcile(f["observer_attestations"][1:])
+        f["validators"], _ = reconcile(f["observer_attestations"][1:], window_start=window_start)
         result_holder["r"] = check(f)
         assert reason in result_holder["r"]["rejected_observers"][FIXTURE_OBSERVERS[0][0]], result_holder["r"]
 
@@ -481,7 +482,7 @@ def run_feed_tests(schema: Draft202012Validator, feed: dict[str, Any], keyset: d
         window_end=FIXTURE_WINDOW_END,
     )
     sign_attestation(split, first(split), first(split)["observer_id"])
-    split["validators"], no_quorum = reconcile(split["observer_attestations"])
+    split["validators"], no_quorum = reconcile(split["observer_attestations"], window_start=window_start)
     result = check(split)
     row = result["validators"][3]
     assert no_quorum == [] and row["access_state"] == "lapsed"
@@ -489,7 +490,7 @@ def run_feed_tests(schema: Draft202012Validator, feed: dict[str, Any], keyset: d
     cases += 1
     # With only two observers and a disagreement, that validator has no quorum; the rest are unaffected.
     split["observer_attestations"] = split["observer_attestations"][:2]
-    split["validators"], no_quorum = reconcile(split["observer_attestations"])
+    split["validators"], no_quorum = reconcile(split["observer_attestations"], window_start=window_start)
     result = check(split)
     assert no_quorum == ["validator-3"] == result["validators_without_quorum"] and len(result["validators"]) == 5
     cases += 1
@@ -508,11 +509,11 @@ def run_feed_tests(schema: Draft202012Validator, feed: dict[str, Any], keyset: d
     thin = first(credit)["validator_claims"][0]
     assert thin["access_state"] == "active" and thin["liveness_met"] and not thin["reward_eligible"], thin
     sign_attestation(credit, first(credit), first(credit)["observer_id"])
-    credit["validators"], no_quorum = reconcile(credit["observer_attestations"])
+    credit["validators"], no_quorum = reconcile(credit["observer_attestations"], window_start=window_start)
     row = check(credit)["validators"][0]
     assert no_quorum == [] and row["reward_eligible"] and first(credit)["observer_id"] not in row["agreeing_observer_ids"]
     credit["observer_attestations"] = credit["observer_attestations"][:2]
-    credit["validators"], no_quorum = reconcile(credit["observer_attestations"])
+    credit["validators"], no_quorum = reconcile(credit["observer_attestations"], window_start=window_start)
     result = check(credit)
     assert no_quorum == [claim["validator_id"]] == result["validators_without_quorum"]
     cases += 1
@@ -542,10 +543,10 @@ def run_feed_tests(schema: Draft202012Validator, feed: dict[str, Any], keyset: d
             window_end=FIXTURE_WINDOW_END,
         )
     resign_all(scores)
-    scores["validators"], _ = reconcile(scores["observer_attestations"])
+    scores["validators"], _ = reconcile(scores["observer_attestations"], window_start=window_start)
     assert check(scores)["validators"][0]["source_observer_id"] == "observer-ap-northeast-3"
     scores["observer_attestations"] = scores["observer_attestations"][:2]
-    scores["validators"], _ = reconcile(scores["observer_attestations"])
+    scores["validators"], _ = reconcile(scores["observer_attestations"], window_start=window_start)
     assert check(scores)["validators"][0]["source_observer_id"] == "observer-eu-central-2"
     cases += 1
     return cases
@@ -584,6 +585,8 @@ def redated_claim(feed: dict[str, Any], vid: str, **dates: Any) -> dict[str, Any
     facts = {k: claim[k] for k in ("validator_id", "ml_dsa_public_key", "registry_active", "access_state",
                                    "first_active_date", "grace_started_at", "recovery_floor_date", "days")}
     facts.update(dates)
+    if "first_active_date" in dates and dates["first_active_date"] is not None:
+        facts["days"] = [d for d in facts["days"] if d["date"] >= dates["first_active_date"]]
     out = derive_row(**facts, window_end=FIXTURE_WINDOW_END)
     check_row(out, FIXTURE_WINDOW_END - EVALUATION_HORIZON_DAYS * DAY, FIXTURE_WINDOW_END)
     assert all(out[k] == claim[k] for k in AGREEMENT_KEY), (vid, dates)
@@ -605,9 +608,13 @@ def overlay_attestation(feed: dict[str, Any], entry: dict[str, Any]) -> dict[str
 def build_vectors(feed: dict[str, Any]) -> dict[str, Any]:
     dissent = [dissent_claim(feed)]
     # A restarted observer without the activation file dates validator-0 from
-    # an older day (spec 5.2); another reads validator-2's recovery a day later.
+    # an older day (spec 5.2, both <= window_start); another reads validator-2's
+    # recovery a day later; validator-1 differs after window_start; validator-4
+    # crosses the window_start vs window_start + 1 boundary.
     firstdate = [redated_claim(feed, "validator-0", first_active_date="2026-09-01")]
     floor = [redated_claim(feed, "validator-2", recovery_floor_date="2026-11-25")]
+    later_firstdate = [redated_claim(feed, "validator-1", first_active_date="2026-11-24")]
+    boundary_firstdate = [redated_claim(feed, "validator-4", first_active_date="2026-10-29")]
 
     # A signed claim dated outside 1970 to 9999. No reader can derive one, so it
     # is built by hand: the fixture claim with only first_active_date changed.
@@ -627,6 +634,9 @@ def build_vectors(feed: dict[str, Any]) -> dict[str, Any]:
         "us-east@01:42": (OBS_US, "2026-11-27T01:42:00Z", []),
         "us-east-older-first-date@01:38": (OBS_US, "2026-11-27T01:38:00Z", firstdate),
         "us-east-older-first-date@02:20": (OBS_US, "2026-11-27T02:20:00Z", firstdate),
+        "us-east-later-first-date@01:38": (OBS_US, "2026-11-27T01:38:00Z", later_firstdate),
+        "us-east-later-first-date@02:20": (OBS_US, "2026-11-27T02:20:00Z", later_firstdate),
+        "us-east-boundary-first-date@01:38": (OBS_US, "2026-11-27T01:38:00Z", boundary_firstdate),
         "us-east-later-floor@01:38": (OBS_US, "2026-11-27T01:38:00Z", floor),
         "us-east-year-0000-first-date@01:38": (OBS_US, "2026-11-27T01:38:00Z", hand_dated("0000-01-01")),
         "us-east-1969-first-date@01:38": (OBS_US, "2026-11-27T01:38:00Z", hand_dated("1969-12-31")),
@@ -826,17 +836,17 @@ def build_vectors(feed: dict[str, Any]) -> dict[str, Any]:
         vector("a keyset with a pinned key in uppercase hex is refused", fixture_three, two_fresh,
                "2026-11-27T01:40:40Z", {"outcome": "refused", "reason": bad_key},
                keyset_changes=[{"path": ["observers", 2, "public_key_hex"], "uppercase": True}]),
-        # --- two counted observers must also agree on the dates (founder decision)
+        # --- two counted observers must also agree on the dates (founder decision;
+        #     first_active_date values on or before window_start count as equal)
         vector("two counted observers that agree on the dates form every row", two_fresh, two_fresh,
                "2026-11-27T01:40:40Z",
                {"outcome": "accepted", "verified_observers": [OBS_EU, OBS_US], "rejected_observers": {},
                 "validators_without_quorum": [], "agreement": agree([OBS_EU, OBS_US])}),
-        vector("two counted observers that differ on first_active_date form no row for that validator",
+        vector("two counted observers whose first_active_date both fall on or before window_start agree",
                ["us-east-older-first-date@01:38", "eu-central@01:39"],
                ["us-east-older-first-date@01:38", "eu-central@01:39"], "2026-11-27T01:40:40Z",
                {"outcome": "accepted", "verified_observers": [OBS_EU, OBS_US], "rejected_observers": {},
-                "validators_without_quorum": ["validator-0"],
-                "agreement": agree([OBS_EU, OBS_US], validator_0=[])}),
+                "validators_without_quorum": [], "agreement": agree([OBS_EU, OBS_US])}),
         vector("two counted observers that differ on recovery_floor_date form no row for that validator",
                ["us-east-later-floor@01:38", "eu-central@01:39"],
                ["us-east-later-floor@01:38", "eu-central@01:39"], "2026-11-27T01:40:40Z",
@@ -848,12 +858,30 @@ def build_vectors(feed: dict[str, Any]) -> dict[str, Any]:
                ["us-east-older-first-date@01:38", "eu-central@01:39", "ap-northeast@01:40"], "2026-11-27T01:40:40Z",
                {"outcome": "accepted", "verified_observers": all_three, "rejected_observers": {},
                 "validators_without_quorum": [], "agreement": agree(all_three)}),
-        vector("a stale third leaves two that differ on first_active_date: no row for that validator",
+        vector("a stale third leaves two whose first_active_date both fall on or before window_start: they agree",
                ["us-east-older-first-date@02:20", "eu-central@02:20", "ap-northeast@01:40"],
                ["us-east-older-first-date@02:20", "eu-central@02:20", "ap-northeast@01:40"], "2026-11-27T02:45:00Z",
                {"outcome": "accepted", "verified_observers": [OBS_EU, OBS_US],
-                "rejected_observers": {OBS_AP: "stale"}, "validators_without_quorum": ["validator-0"],
-                "agreement": agree([OBS_EU, OBS_US], validator_0=[])}),
+                "rejected_observers": {OBS_AP: "stale"}, "validators_without_quorum": [],
+                "agreement": agree([OBS_EU, OBS_US])}),
+        vector("two counted observers that differ on first_active_date after window_start form no row for that validator",
+               ["us-east-later-first-date@01:38", "eu-central@01:39"],
+               ["us-east-later-first-date@01:38", "eu-central@01:39"], "2026-11-27T01:40:40Z",
+               {"outcome": "accepted", "verified_observers": [OBS_EU, OBS_US], "rejected_observers": {},
+                "validators_without_quorum": ["validator-1"],
+                "agreement": agree([OBS_EU, OBS_US], validator_1=[])}),
+        vector("a stale third leaves two that differ on first_active_date after window_start: no row for that validator",
+               ["us-east-later-first-date@02:20", "eu-central@02:20", "ap-northeast@01:40"],
+               ["us-east-later-first-date@02:20", "eu-central@02:20", "ap-northeast@01:40"], "2026-11-27T02:45:00Z",
+               {"outcome": "accepted", "verified_observers": [OBS_EU, OBS_US],
+                "rejected_observers": {OBS_AP: "stale"}, "validators_without_quorum": ["validator-1"],
+                "agreement": agree([OBS_EU, OBS_US], validator_1=[])}),
+        vector("two counted observers with first_active_date on window_start vs one day after form no row for that validator",
+               ["us-east-boundary-first-date@01:38", "eu-central@01:39"],
+               ["us-east-boundary-first-date@01:38", "eu-central@01:39"], "2026-11-27T01:40:40Z",
+               {"outcome": "accepted", "verified_observers": [OBS_EU, OBS_US], "rejected_observers": {},
+                "validators_without_quorum": ["validator-4"],
+                "agreement": agree([OBS_EU, OBS_US], validator_4=[])}),
     ]
     # Pin the bytes as well as the outcome, so two readers cannot each pass
     # with different rows: the served array each test rebuilds, and for a read
@@ -862,8 +890,9 @@ def build_vectors(feed: dict[str, Any]) -> dict[str, Any]:
     pool_atts = {name: overlay_attestation(feed, entry) for name, entry in attestations.items()}
     keyset = build_fixture()[1]
     schema = Draft202012Validator(json.loads(SCHEMA_PATH.read_text(encoding="utf-8")))
+    window_start = parse_utc(feed["window_spec"]["window_start"]).date()
     for v in vectors:
-        served, _ = reconcile([pool_atts[n] for n in v["served_from"]])
+        served, _ = reconcile([pool_atts[n] for n in v["served_from"]], window_start=window_start)
         v["served_sha256"] = hashlib.sha256(canonical_json_bytes(served)).hexdigest()
         if v["expect"]["outcome"] == "refused":
             continue
@@ -906,10 +935,14 @@ def vector_keyset(keyset: dict[str, Any], vector: dict[str, Any]) -> dict[str, A
 
 def vector_feed(feed: dict[str, Any], vectors: dict[str, Any], vector: dict[str, Any]) -> dict[str, Any]:
     pool = vectors["attestations"]
+    window_start = parse_utc(feed["window_spec"]["window_start"]).date()
     out = copy.deepcopy(feed)
     out["generated_at"] = vector.get("generated_at", vector["now"])
     out["observer_attestations"] = [overlay_attestation(feed, pool[name]) for name in vector["attestations"]]
-    out["validators"], _ = reconcile([overlay_attestation(feed, pool[name]) for name in vector["served_from"]])
+    out["validators"], _ = reconcile(
+        [overlay_attestation(feed, pool[name]) for name in vector["served_from"]],
+        window_start=window_start,
+    )
     return out
 
 

@@ -990,16 +990,39 @@ fn check_attestation_itself(
     Ok(observed_at)
 }
 
+/// Two `first_active_date` values count as equal when they match exactly or
+/// when both parse to valid UTC dates on or before `window_start_day` (both
+/// are past the ramp-in and span the same window days).
+fn same_first_active_date(
+    left: Option<&String>,
+    right: Option<&String>,
+    window_start_day: i64,
+) -> bool {
+    if left == right {
+        return true;
+    }
+    let (Some(left), Some(right)) = (left, right) else {
+        return false;
+    };
+    matches!(
+        (parse_utc_date(left), parse_utc_date(right)),
+        (Ok(left_day), Ok(right_day))
+            if left_day <= window_start_day && right_day <= window_start_day
+    )
+}
+
 /// Rows from the verified attestations, and the validators without a quorum.
 /// Each row is one observer's signed claim, copied whole: with three agreeing
 /// observers the one with the middle score, with two the lower score; ties go
 /// to the lower observer id; an unknown score counts as the lowest. A group
 /// smaller than `threshold` (the pinned keyset's threshold) is no agreement,
-/// and a group of two is one only if both also share `first_active_date` and
+/// and a group of two is one only if both also agree on `first_active_date`
+/// (any two dates on or before `window_start_day` count as equal) and share
 /// `recovery_floor_date`.
 pub fn reconcile_validator_rows(
     attestations: &[&ObserverAttestationV1],
     threshold: usize,
+    window_start_day: i64,
 ) -> (Vec<ValidatorRowV1>, Vec<String>) {
     let mut by_validator: BTreeMap<&str, Vec<(&str, &ValidatorClaimV1)>> = BTreeMap::new();
     for attestation in attestations {
@@ -1038,10 +1061,15 @@ pub fn reconcile_validator_rows(
         };
         // With fewer than three, one claim is copied whole, so the dates it
         // carries must be agreed as well: otherwise one observer would set them.
+        // Two `first_active_date` values on or before `window_start_day` count
+        // as equal because both are past the ramp-in and cover the same window.
         if group.len() < UPTIME_OBSERVER_COUNT
             && group.iter().any(|(_, claim)| {
-                claim.first_active_date != group[0].1.first_active_date
-                    || claim.recovery_floor_date != group[0].1.recovery_floor_date
+                !same_first_active_date(
+                    claim.first_active_date.as_ref(),
+                    group[0].1.first_active_date.as_ref(),
+                    window_start_day,
+                ) || claim.recovery_floor_date != group[0].1.recovery_floor_date
             })
         {
             no_quorum.push(validator_id.to_string());
@@ -1162,7 +1190,7 @@ pub fn verify_validator_uptime_feed(
     }
     // The rows the consumer acts on come from the counted attestations only,
     // so an attestation dropped for its time never helps a quorum.
-    let (rows, no_quorum) = reconcile_validator_rows(&verified, threshold);
+    let (rows, no_quorum) = reconcile_validator_rows(&verified, threshold, window.0);
     // The served array is checked, never used. A bundle made while an observer
     // was still fresh names that observer in its rows; once it goes stale, the
     // served array is still accepted if it is what the counted attestations
@@ -1184,7 +1212,7 @@ pub fn verify_validator_uptime_feed(
         let candidate = if subset == 0 {
             rows.clone()
         } else {
-            reconcile_validator_rows(&with, threshold).0
+            reconcile_validator_rows(&with, threshold, window.0).0
         };
         if canonical_json_bytes(&to_value(&candidate)?)? == served {
             matches = true;
@@ -1264,9 +1292,10 @@ pub fn bundle_validator_uptime_feed(
             }
         }
     }
-    let Some((_, newest)) = by_window.into_iter().next_back() else {
+    let Some((window_end_day, newest)) = by_window.into_iter().next_back() else {
         return Err(format!("no attestation counts: {rejected:?}"));
     };
+    let window_start_day = window_end_day - i64::from(UPTIME_EVALUATION_HORIZON_DAYS);
     let first = newest.values().next().ok_or("no attestation counts")?;
     let kept: Vec<&ObserverAttestationEnvelopeV1> = newest
         .values()
@@ -1279,7 +1308,7 @@ pub fn bundle_validator_uptime_feed(
     let attestations: Vec<&ObserverAttestationV1> =
         kept.iter().map(|envelope| &envelope.attestation).collect();
     let rows = if attestations.len() >= keyset.threshold {
-        reconcile_validator_rows(&attestations, keyset.threshold).0
+        reconcile_validator_rows(&attestations, keyset.threshold, window_start_day).0
     } else {
         Vec::new()
     };
@@ -1392,7 +1421,9 @@ mod tests {
             .iter()
             .filter(|a| a.observer_id != skip)
             .collect();
-        let (rows, _) = reconcile_validator_rows(&kept, UPTIME_QUORUM_THRESHOLD);
+        let window_start_day =
+            parse_utc_midnight(&feed.window_spec.window_start).expect("window_start");
+        let (rows, _) = reconcile_validator_rows(&kept, UPTIME_QUORUM_THRESHOLD, window_start_day);
         rows.iter()
             .map(|row| serde_json::to_value(row).expect("row"))
             .collect()
@@ -1494,7 +1525,7 @@ mod tests {
                 .collect()
         };
         let list = vectors["vectors"].as_array().expect("vectors");
-        assert_eq!(list.len(), 39);
+        assert_eq!(list.len(), 42);
         for vector in list {
             let name = vector["name"].as_str().expect("name");
             let expect = &vector["expect"];
@@ -1555,11 +1586,14 @@ mod tests {
                 .map(&attestation)
                 .collect();
             let refs: Vec<&ObserverAttestationV1> = served_from.iter().collect();
-            bundle.validators = reconcile_validator_rows(&refs, UPTIME_QUORUM_THRESHOLD)
-                .0
-                .iter()
-                .map(|row| serde_json::to_value(row).expect("row"))
-                .collect();
+            let window_start_day =
+                parse_utc_midnight(&bundle.window_spec.window_start).expect("window_start");
+            bundle.validators =
+                reconcile_validator_rows(&refs, UPTIME_QUORUM_THRESHOLD, window_start_day)
+                    .0
+                    .iter()
+                    .map(|row| serde_json::to_value(row).expect("row"))
+                    .collect();
             // The served bytes are pinned: both readers rebuild the same array.
             let served = canonical_json_bytes(&serde_json::Value::Array(bundle.validators.clone()))
                 .expect("served");
@@ -1946,8 +1980,11 @@ mod tests {
             sign_observer_attestation(&keys[2], &unsigned(facts.clone())).expect("sign c"),
         ];
         let all = attestations.clone();
+        let window_start_day =
+            parse_utc_midnight(&template.window_spec.window_start).expect("window_start");
         let refs: Vec<&ObserverAttestationV1> = attestations.iter().collect();
-        let (rows, no_quorum) = reconcile_validator_rows(&refs, UPTIME_QUORUM_THRESHOLD);
+        let (rows, no_quorum) =
+            reconcile_validator_rows(&refs, UPTIME_QUORUM_THRESHOLD, window_start_day);
         assert!(no_quorum.is_empty());
         let mut feed = ValidatorUptimeFeedV1 {
             schema: VALIDATOR_UPTIME_FEED_SCHEMA.to_string(),
@@ -1973,7 +2010,8 @@ mod tests {
         // With only A and B, validator-3 has no quorum; the other five are unaffected.
         feed.observer_attestations.truncate(2);
         let refs: Vec<&ObserverAttestationV1> = feed.observer_attestations.iter().collect();
-        let (rows, no_quorum) = reconcile_validator_rows(&refs, UPTIME_QUORUM_THRESHOLD);
+        let (rows, no_quorum) =
+            reconcile_validator_rows(&refs, UPTIME_QUORUM_THRESHOLD, window_start_day);
         assert_eq!(no_quorum, ["validator-3"]);
         feed.validators = rows
             .iter()
@@ -2077,18 +2115,134 @@ mod tests {
         assert_eq!(thin.access_state_reason, "insufficient_observed_days");
 
         // Same state, another credit: that observer is not in the agreement.
+        let start = parse_utc_midnight(&feed.window_spec.window_start).expect("window_start");
         let mut attestations = feed.observer_attestations.clone();
         attestations[0].validator_claims[0] = thin;
         let refs: Vec<&ObserverAttestationV1> = attestations.iter().collect();
-        let (rows, no_quorum) = reconcile_validator_rows(&refs, UPTIME_QUORUM_THRESHOLD);
+        let (rows, no_quorum) = reconcile_validator_rows(&refs, UPTIME_QUORUM_THRESHOLD, start);
         assert!(no_quorum.is_empty());
         assert!(rows[0].claim.reward_eligible);
         assert!(!rows[0]
             .agreeing_observer_ids
             .contains(&attestations[0].observer_id));
         // With that observer and one other alone, nobody acts on either claim.
-        let (_, no_quorum) = reconcile_validator_rows(&refs[..2], UPTIME_QUORUM_THRESHOLD);
+        let (_, no_quorum) = reconcile_validator_rows(&refs[..2], UPTIME_QUORUM_THRESHOLD, start);
         assert_eq!(no_quorum, std::slice::from_ref(&healthy.validator_id));
+    }
+
+    #[test]
+    fn first_active_date_agreement_respects_window_start() {
+        let (feed, _, _) = fixture();
+        let window_start_day =
+            parse_utc_midnight(&feed.window_spec.window_start).expect("window_start");
+        let window_end_day = parse_utc_midnight(&feed.window_spec.window_end).expect("window_end");
+        let s = |raw: &str| raw.to_string();
+
+        // Direct checks on `same_first_active_date`.
+        assert!(same_first_active_date(None, None, window_start_day));
+        assert!(!same_first_active_date(
+            None,
+            Some(&s("2026-09-01")),
+            window_start_day
+        ));
+        assert!(!same_first_active_date(
+            Some(&s("2026-09-01")),
+            None,
+            window_start_day
+        ));
+        // Both <= window_start_day ("2026-10-28") count as equal.
+        assert!(same_first_active_date(
+            Some(&s("2026-09-01")),
+            Some(&s("2026-10-28")),
+            window_start_day
+        ));
+        assert!(same_first_active_date(
+            Some(&s("2026-08-15")),
+            Some(&s("2026-09-01")),
+            window_start_day
+        ));
+        assert!(same_first_active_date(
+            Some(&s("2026-10-28")),
+            Some(&s("2026-10-28")),
+            window_start_day
+        ));
+        // Boundary: window_start_day vs window_start_day + 1 do not agree.
+        assert!(!same_first_active_date(
+            Some(&s("2026-10-28")),
+            Some(&s("2026-10-29")),
+            window_start_day
+        ));
+        assert!(!same_first_active_date(
+            Some(&s("2026-10-29")),
+            Some(&s("2026-10-28")),
+            window_start_day
+        ));
+        // Both > window_start_day require exact equality.
+        assert!(!same_first_active_date(
+            Some(&s("2026-11-23")),
+            Some(&s("2026-11-24")),
+            window_start_day
+        ));
+        assert!(same_first_active_date(
+            Some(&s("2026-11-23")),
+            Some(&s("2026-11-23")),
+            window_start_day
+        ));
+        assert!(!same_first_active_date(
+            Some(&s("not-a-date")),
+            Some(&s("2026-10-28")),
+            window_start_day
+        ));
+
+        let redate = |claim: &ValidatorClaimV1, first_active: &str| -> ValidatorClaimV1 {
+            let mut facts = facts_of(claim);
+            facts.first_active_date = Some(first_active.to_string());
+            facts.days.retain(|day| day.date.as_str() >= first_active);
+            let derived = derive_claim(&facts, window_end_day).expect("derive");
+            check_claim(&derived, window_start_day, window_end_day).expect("valid redated claim");
+            derived
+        };
+
+        // 1. Both <= window_start_day: validator-0 ("2026-09-01" vs "2026-10-28") agrees.
+        let mut both_before = feed.observer_attestations[..2].to_vec();
+        both_before[0].validator_claims[0] =
+            redate(&both_before[0].validator_claims[0], "2026-09-01");
+        let refs: Vec<&ObserverAttestationV1> = both_before.iter().collect();
+        let (rows, no_quorum) =
+            reconcile_validator_rows(&refs, UPTIME_QUORUM_THRESHOLD, window_start_day);
+        assert!(no_quorum.is_empty());
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows[0].claim.validator_id, "validator-0");
+        assert_eq!(rows[0].agreeing_observer_ids.len(), 2);
+
+        // 2. Boundary (== window_start_day vs window_start_day + 1): validator-4 has no quorum.
+        let mut boundary = feed.observer_attestations[..2].to_vec();
+        boundary[0].validator_claims[4] = redate(&boundary[0].validator_claims[4], "2026-10-29");
+        let refs: Vec<&ObserverAttestationV1> = boundary.iter().collect();
+        let (_, no_quorum) =
+            reconcile_validator_rows(&refs, UPTIME_QUORUM_THRESHOLD, window_start_day);
+        assert_eq!(no_quorum, ["validator-4"]);
+
+        // 3. Both > window_start_day: validator-1 ("2026-11-24" vs "2026-11-23") has no quorum.
+        let mut both_after = feed.observer_attestations[..2].to_vec();
+        both_after[0].validator_claims[1] =
+            redate(&both_after[0].validator_claims[1], "2026-11-24");
+        let refs: Vec<&ObserverAttestationV1> = both_after.iter().collect();
+        let (_, no_quorum) =
+            reconcile_validator_rows(&refs, UPTIME_QUORUM_THRESHOLD, window_start_day);
+        assert_eq!(no_quorum, ["validator-1"]);
+
+        // 4. recovery_floor_date still requires exact equality in a group of two.
+        let mut floor_diff = feed.observer_attestations[..2].to_vec();
+        let mut floor_facts = facts_of(&floor_diff[0].validator_claims[2]);
+        floor_facts.recovery_floor_date = Some("2026-11-25".to_string());
+        let floor_claim = derive_claim(&floor_facts, window_end_day).expect("derive floor");
+        check_claim(&floor_claim, window_start_day, window_end_day).expect("valid floor claim");
+        floor_diff[0].validator_claims[2] = floor_claim;
+        let refs: Vec<&ObserverAttestationV1> = floor_diff.iter().collect();
+        let (_, no_quorum) =
+            reconcile_validator_rows(&refs, UPTIME_QUORUM_THRESHOLD, window_start_day);
+        assert_eq!(no_quorum, ["validator-2"]);
     }
 
     #[test]
