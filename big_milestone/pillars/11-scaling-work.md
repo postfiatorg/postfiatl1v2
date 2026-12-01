@@ -103,11 +103,10 @@ Found on 30 November by review. Issue [#382](https://github.com/postfiatorg/post
 **B4. Fast payment signing set at any size.** Merged in [#365](https://github.com/postfiatorg/postfiatl1v2/pull/365) (rebased onto #386 with `fastpay_committee_rules_v1` wired into `governance_bft_quorum_v1`, 2,225-block `release-replay-check` pass, 15/15 CI green).
 
 **B5. A certified fast payment cannot be taken back.**
-Start: [#366](https://github.com/postfiatorg/postfiatl1v2/pull/366). The fix is built and reviewed twice. Safe to merge once its text stops overclaiming. Before it is ever switched on:
+Merged behind its activation height in [#366](https://github.com/postfiatorg/postfiatl1v2/pull/366) (16/16 CI green including Lean, 2,225-block release replay check pass; nothing activated). Before it is ever switched on:
 
 - A full reveal table still lets the payer cancel a certified payment. Issue [#376](https://github.com/postfiatorg/postfiatl1v2/issues/376).
 - A validator rebuilt from the public snapshot gets the publisher's lock table, not its own.
-- The separate signer does not know the new cancel statement (see D1).
 - The web wallet's cancel sends no statements. Issue [#378](https://github.com/postfiatorg/postfiatl1v2/issues/378).
 - After a change of signing set, cancels can be blocked for a long window, or for good.
 - A cancel does not fit in one transaction above about 20 members.
