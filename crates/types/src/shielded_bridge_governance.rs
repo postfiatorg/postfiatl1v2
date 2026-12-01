@@ -94,6 +94,12 @@ pub const GOVERNANCE_KIND_GOVERNANCE_BFT_QUORUM_V1_ACTIVATION_HEIGHT: &str =
 /// or later.
 pub const GOVERNANCE_KIND_FASTPAY_COMMITTEE_RULES_V1_ACTIVATION_HEIGHT: &str =
     "fastpay_committee_rules_v1_activation_height";
+/// FastPay recovery v2 gate: the PR #366 reveal/decision rules (reveal
+/// deduplication by order, capacity after deduplication, owner-bound replay,
+/// and validator cancel attestations). Earliest committed amendment wins; a
+/// genesis value (`Genesis::fastpay_recovery_v2_activation_height`) wins over it.
+pub const GOVERNANCE_KIND_FASTPAY_RECOVERY_V2_ACTIVATION_HEIGHT: &str =
+    "fastpay_recovery_v2_activation_height";
 pub const GOVERNANCE_KIND_REPLICATED_STATE_V2_ACTIVATION_HEIGHT: &str =
     "replicated_state_v2_activation_height";
 pub const GOVERNANCE_KIND_BRIDGE_EXIT_ROOT_ACTIVATION_HEIGHT: &str =
@@ -1924,6 +1930,11 @@ impl GovernanceState {
     pub fn fastpay_committee_rules_v1_active(&self, height: u64) -> bool {
         self.fastpay_committee_rules_v1_activation_height()
             .is_some_and(|activation| height >= activation)
+    }
+
+    /// Execution gate for FastPay recovery v2; one-way.
+    pub fn fastpay_recovery_v2_activation_height(&self) -> Option<u64> {
+        self.earliest_amendment_value(GOVERNANCE_KIND_FASTPAY_RECOVERY_V2_ACTIVATION_HEIGHT)
     }
 
     /// The earliest committed height, as `replicated_state_v2` does: a later

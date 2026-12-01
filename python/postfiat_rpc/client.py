@@ -1452,6 +1452,22 @@ class PostFiatRpcClient:
             {"order_json": order_json, "validator_id": validator_id},
         )
 
+    def owned_cancel_attest_v3(
+        self,
+        signed_order_json: str,
+        validator_id: str,
+    ) -> dict[str, Any]:
+        """Request a validator's cancel attestation for an expired FastPay v3 order.
+
+        ``signed_order_json`` is a ``FastPaySignedOrderV1`` (``operation`` plus
+        ``signed_order``). The validator locks the order's inputs to its lock id
+        before answering. Required by recovery v2 to cancel a lock.
+        """
+        return self._call(
+            "owned_cancel_attest_v3",
+            {"order_json": signed_order_json, "validator_id": validator_id},
+        )
+
     def owned_apply_v3(self, cert_json: str) -> dict[str, Any]:
         """Broadcast a recovery-safe transfer certificate for durable apply."""
         return self._call("owned_apply_v3", {"cert_json": cert_json})

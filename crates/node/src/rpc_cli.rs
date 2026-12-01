@@ -1553,6 +1553,45 @@ fn handle_rpc_serve_connection(
                 ),
             }
         }
+    } else if method == "owned_cancel_attest_v3" {
+        let validator_id = request
+            .params
+            .get("validator_id")
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        if validator_id.is_empty() {
+            rpc_serve_error_response(
+                &id,
+                "rpc_protocol_error",
+                "owned_cancel_attest_v3 requires validator_id",
+            )
+        } else {
+            match rpc_owned_sign_order_json(&request) {
+                Ok(order_json) => match crate::owned_cancel_attest_v3(
+                    NodeOptions {
+                        data_dir: context.data_dir.clone(),
+                    },
+                    &order_json,
+                    validator_id,
+                ) {
+                    Ok(attestation_json) => rpc_owned_json_response(
+                        &id,
+                        attestation_json,
+                        "FastPay cancel attestation serialization failed",
+                    ),
+                    Err(error) => rpc_serve_error_response(
+                        &id,
+                        "owned_cancel_attest_v3_failed",
+                        &error.to_string(),
+                    ),
+                },
+                Err(error) => rpc_serve_error_response(
+                    &id,
+                    "rpc_protocol_error",
+                    &format!("owned_cancel_attest_v3 {error}"),
+                ),
+            }
+        }
     } else if method == "owned_apply_v3" {
         let validator_id = request
             .params
@@ -4663,6 +4702,7 @@ fn is_owned_lane_write_method(method: &str) -> bool {
             | "owned_apply_v3"
             | "owned_unwrap_sign_v3"
             | "owned_unwrap_apply_v3"
+            | "owned_cancel_attest_v3"
     )
 }
 
@@ -4944,6 +4984,7 @@ mod remote_method_policy_tests {
             "owned_apply_v3",
             "owned_unwrap_sign_v3",
             "owned_unwrap_apply_v3",
+            "owned_cancel_attest_v3",
         ] {
             assert!(rpc_serve_method_allowed(method, false, false, false));
             assert!(!rpc_serve_method_allowed_with_owned_lane(

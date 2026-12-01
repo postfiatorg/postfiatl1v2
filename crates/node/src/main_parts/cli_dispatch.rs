@@ -125,7 +125,8 @@ use postfiat_node::{
     orchard_wallet_scan, owned_apply, owned_apply_report, owned_apply_v3, owned_certificate_domain,
     owned_certificate_v3, owned_objects, owned_recovery_capabilities_v3, owned_recovery_status_v3,
     fastpay_wal_export_v1,
-    owned_safe_unlock, owned_sign, owned_sign_v3, owned_unwrap_apply, owned_unwrap_apply_report,
+    owned_cancel_attest_v3, owned_safe_unlock, owned_sign, owned_sign_v3, owned_unwrap_apply,
+    owned_unwrap_apply_report,
     owned_unwrap_apply_v3, owned_unwrap_sign, owned_unwrap_sign_v3, pftl_uniswap_receipt_witness,
     pfusdc_checkpoint_witness, pfusdc_egress_witness, propose_batch, external_lane_export_proof_input, write_external_lane_export_proof_input, ExternalLaneExportProofInputOptions,
     propose_batch_with_required_parent_with_timings, ratify_governance, ratify_solana_exit_decision,
@@ -530,6 +531,7 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
         | "ratify-navcoin-vault-safety-v1-activation-height"
         | "ratify-governance-bft-quorum-v1-activation-height"
         | "ratify-fastpay-committee-rules-v1-activation-height"
+        | "ratify-fastpay-recovery-v2-activation-height"
         | "ratify-orchard-aware-bridge-claim-activation-height"
         | "ratify-pfusdc-source-series-activation-height"
         | "ratify-solana-exit-open"

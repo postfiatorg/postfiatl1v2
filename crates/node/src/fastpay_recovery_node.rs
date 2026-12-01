@@ -2285,6 +2285,111 @@ pub fn owned_unwrap_sign_v3(
     .map_err(invalid_data)
 }
 
+/// Signs a FastPay cancel attestation for an expired owner-signed order
+/// (`FastPaySignedOrderV1` JSON). The attestation is itself a lock: before
+/// the signature leaves this node, the order's inputs are durably locked to
+/// its lock id under the attesting committee's registry, and the request is
+/// refused if any input is already locked to another order. So this
+/// validator never both votes for a conflicting order and attests this
+/// cancellation (see `postfiat_types::FastPayCancelAttestationV1`).
+pub fn owned_cancel_attest_v3(
+    options: NodeOptions,
+    signed_order_json: &str,
+    validator_id: &str,
+) -> io::Result<String> {
+    let signed: postfiat_types::FastPaySignedOrderV1 = serde_json::from_str(signed_order_json)
+        .map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("signed FastPay v3 order parse failed: {error}"),
+            )
+        })?;
+    let attestation = owned_cancel_attest_v3_typed(options, signed, validator_id)?;
+    serde_json::to_string(&attestation).map_err(invalid_data)
+}
+
+pub fn owned_cancel_attest_v3_typed(
+    options: NodeOptions,
+    signed: postfiat_types::FastPaySignedOrderV1,
+    validator_id: &str,
+) -> io::Result<postfiat_types::FastPayCancelAttestationV1> {
+    begin_fastpay_rpc_metrics();
+    let store = NodeStore::new(&options.data_dir);
+    let _mutation_lock = store.lock_ordered_commit()?;
+    let state = load_fastpay_state(&store, false)?;
+    let height = state.height;
+    let policy = fastpay_recovery_policy(&state.ledger)?;
+    let recovery = signed.recovery().clone();
+    let order_committee = fastpay_recovery_committee(
+        &state.ledger,
+        recovery.committee_epoch,
+        &signed.domain().registry_id,
+    )?;
+    let order_domain = fastpay_domain_for_committee_with_genesis(&state.genesis, &order_committee)?;
+    postfiat_execution::validate_fastpay_cancel_attestation_request_v1(
+        &state.ledger,
+        &signed,
+        &order_domain,
+        order_committee.committee_epoch,
+        &policy,
+        height,
+    )
+    .map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format_fastpay_owned_transfer_error("FastPay cancel attestation refused", error),
+        )
+    })?;
+    // The chain accepts attestations only from the one committee that can
+    // still certify or reveal an order on these inputs at the decision
+    // height, which is at least the recovery close height.
+    let decision_height = height.max(recovery.recovery_closes_at_height);
+    let relevant = postfiat_execution::fastpay_cancel_relevant_committees(
+        &state.ledger,
+        &policy,
+        decision_height,
+    );
+    let [committee] = relevant.as_slice() else {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "FastPay cancellation must wait until exactly one committee can certify these inputs",
+        ));
+    };
+    let committee = (*committee).clone();
+    committee.validate().map_err(fastpay_invalid_data)?;
+    let domain = fastpay_domain_for_committee_with_genesis(&state.genesis, &committee)?;
+    let mut attestation = postfiat_types::FastPayCancelAttestationV1 {
+        schema: postfiat_types::FASTPAY_CANCEL_ATTESTATION_SCHEMA_V1.to_string(),
+        domain,
+        committee_epoch: committee.committee_epoch,
+        lock_id: recovery.lock_id.clone(),
+        inputs: signed.inputs().to_vec(),
+        validator_id: validator_id.to_string(),
+        signature_hex: String::new(),
+    };
+    let signing_bytes = attestation.signing_bytes().map_err(fastpay_invalid_data)?;
+    let payload_json = serde_json::to_string(&attestation).map_err(fastpay_invalid_data)?;
+    let signature = sign_for_fastpay_committee(
+        &options.data_dir,
+        &committee,
+        validator_id,
+        &signing_bytes,
+        postfiat_types::FASTPAY_CANCEL_ATTESTATION_CONTEXT_V1,
+        &payload_json,
+    )?;
+    // Same lock table and key as a vote: refuses if any input is locked to a
+    // different order, and is durable before the signature is returned.
+    reserve_owned_input_locks(
+        &options.data_dir,
+        &attestation.inputs,
+        &attestation.domain.registry_id,
+        &attestation.lock_id,
+        "owned-cancel-attest-v3",
+    )?;
+    attestation.signature_hex = bytes_to_hex(&signature);
+    Ok(attestation)
+}
+
 fn fastpay_ack_for_fence(
     options: &NodeOptions,
     committee: &postfiat_types::FastPayRecoveryCommitteeV1,
