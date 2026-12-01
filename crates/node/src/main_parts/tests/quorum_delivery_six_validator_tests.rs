@@ -29,6 +29,9 @@ mod quorum_delivery_six_validator_tests {
         ports: Vec<u16>,
         /// A validator's reserved port while its service is not running.
         reserved: Vec<Option<TcpListener>>,
+        /// A bound non-listening socket held while a validator is switched off
+        /// so connections are refused while no parallel test can steal the port.
+        held_off: Vec<Option<socket2::Socket>>,
         services: Vec<Option<Service>>,
         /// Where a validator's service listens when a proxy holds its port.
         upstream: Vec<Option<TcpListener>>,
@@ -99,7 +102,9 @@ mod quorum_delivery_six_validator_tests {
             .expect("clock")
             .subsec_nanos() as u16;
         for offset in 0..512u16 {
-            let base = 30_000u16 + (seed.wrapping_add(offset.wrapping_mul(16)) % 20_000);
+            // Stay below Linux's default ephemeral range (32768..60999) so
+            // unrelated sockets do not claim a validator's port while it is off.
+            let base = 20_000u16 + (seed.wrapping_add(offset.wrapping_mul(16)) % 10_000);
             let listeners = (0..VALIDATORS)
                 .map(|index| TcpListener::bind(("127.0.0.1", base + index as u16 * 2)))
                 .collect::<io::Result<Vec<_>>>();
@@ -108,6 +113,56 @@ mod quorum_delivery_six_validator_tests {
             }
         }
         panic!("could not reserve local transport ports");
+    }
+
+    fn bind_validator_listener(port: u16, send_buffer_size: Option<usize>) -> TcpListener {
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let bind_result = (|| -> io::Result<TcpListener> {
+                let socket =
+                    socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)?;
+                socket.set_reuse_address(true)?;
+                if let Some(size) = send_buffer_size {
+                    socket.set_send_buffer_size(size)?;
+                }
+                socket.bind(&addr.into())?;
+                socket.listen(128)?;
+                Ok(socket.into())
+            })();
+            match bind_result {
+                Ok(listener) => return listener,
+                Err(error)
+                    if error.kind() == io::ErrorKind::AddrInUse && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(error) => panic!("bind the validator's port {port} again: {error}"),
+            }
+        }
+    }
+
+    fn reserve_refusing_port(port: u16) -> socket2::Socket {
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let bind_result = (|| -> io::Result<socket2::Socket> {
+                let socket =
+                    socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)?;
+                socket.set_reuse_address(true)?;
+                socket.bind(&addr.into())?;
+                Ok(socket)
+            })();
+            match bind_result {
+                Ok(socket) => return socket,
+                Err(error)
+                    if error.kind() == io::ErrorKind::AddrInUse && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(error) => panic!("hold switched-off port {port}: {error}"),
+            }
+        }
     }
 
     impl Fleet {
@@ -226,6 +281,7 @@ mod quorum_delivery_six_validator_tests {
                 validator_ids,
                 ports,
                 reserved: listeners.into_iter().map(Some).collect(),
+                held_off: (0..VALIDATORS).map(|_| None).collect(),
                 services: (0..VALIDATORS).map(|_| None).collect(),
                 upstream: (0..VALIDATORS).map(|_| None).collect(),
             };
@@ -244,16 +300,26 @@ mod quorum_delivery_six_validator_tests {
         /// `catch_up_on_start` as `transport-validator-serve` passes it;
         /// `max_connections` is the service's lifetime connection budget.
         fn start_with(&mut self, index: usize, catch_up_on_start: bool, max_connections: usize) {
+            self.start_with_send_buffer(index, catch_up_on_start, max_connections, None);
+        }
+
+        fn start_with_send_buffer(
+            &mut self,
+            index: usize,
+            catch_up_on_start: bool,
+            max_connections: usize,
+            send_buffer_size: Option<usize>,
+        ) {
             assert!(
                 self.services[index].is_none(),
                 "validator-{index} already runs"
             );
+            drop(self.held_off[index].take());
             let listener = match self.upstream[index].as_ref() {
                 Some(upstream) => upstream.try_clone().expect("clone upstream listener"),
                 None => match self.reserved[index].take() {
-                    Some(listener) => listener,
-                    None => TcpListener::bind(("127.0.0.1", self.ports[index]))
-                        .expect("bind the validator's port again"),
+                    Some(listener) if send_buffer_size.is_none() => listener,
+                    _ => bind_validator_listener(self.ports[index], send_buffer_size),
                 },
             };
             let shutdown = Arc::new(AtomicBool::new(false));
@@ -287,6 +353,7 @@ mod quorum_delivery_six_validator_tests {
             service.shutdown.store(true, Ordering::Release);
             let _ = service.handle.join().expect("validator service thread");
             drop(self.reserved[index].take());
+            self.held_off[index] = Some(reserve_refusing_port(self.ports[index]));
             crate::transport_runtime::clear_transport_vote_stream_pool_for_test(
                 &self.topology_file,
             )
@@ -310,8 +377,8 @@ mod quorum_delivery_six_validator_tests {
         /// deliveries and vote requests.
         fn put_behind_proxy(&mut self, index: usize) -> (Arc<AtomicBool>, Arc<AtomicBool>) {
             self.switch_off(index);
-            let proxy_listener =
-                TcpListener::bind(("127.0.0.1", self.ports[index])).expect("proxy port");
+            drop(self.held_off[index].take());
+            let proxy_listener = bind_validator_listener(self.ports[index], None);
             let upstream = TcpListener::bind(("127.0.0.1", 0)).expect("upstream port");
             let upstream_addr = upstream.local_addr().expect("upstream address");
             self.upstream[index] = Some(upstream);
@@ -1396,7 +1463,10 @@ mod quorum_delivery_six_validator_tests {
     }
 
     const TWO_PROCESS_CHILD_ENV: &str = "POSTFIAT_QUORUM_DELIVERY_TWO_PROCESS_CHILD";
-    const TWO_PROCESS_HEIGHTS: u64 = 8;
+    /// Blocks made before the stalled reader starts: its answers must be
+    /// far larger than the locked socket buffers.
+    const TWO_PROCESS_PREFIX_HEIGHTS: u64 = 4;
+    const TWO_PROCESS_CHILD_HEIGHTS: u64 = 6;
 
     #[derive(serde::Serialize, serde::Deserialize)]
     struct TwoProcessChild {
@@ -1404,12 +1474,13 @@ mod quorum_delivery_six_validator_tests {
         data_dirs: Vec<PathBuf>,
         topology_file: PathBuf,
         runner: usize,
+        first_height: u64,
         heights: u64,
     }
 
-    /// The second process of the test below: it makes blocks on the runner's
-    /// data directory, as `rpc-serve` does on a live validator, while the
-    /// first process serves catch-up reads from the same store. Runs only
+    /// The second process of the test below: it opens the runner's store and
+    /// then makes blocks on it, as `rpc-serve` does on a live validator, while
+    /// the first process serves catch-up reads from the same store. Runs only
     /// when started by that test.
     #[test]
     #[ignore = "started as a child process by the two-process redb test"]
@@ -1422,8 +1493,25 @@ mod quorum_delivery_six_validator_tests {
             .map(|index| format!("validator-{index}"))
             .collect::<Vec<_>>();
         let data_dir = spec.data_dirs[spec.runner].clone();
+        // The direct check: the store opens while the other process's write
+        // to the stalled reader is blocked.
+        let opening = Instant::now();
+        match postfiat_node::hold_transactional_store(&data_dir) {
+            Ok(Some(lease)) => {
+                drop(lease);
+                println!("CHILD store opened in {} ms", opening.elapsed().as_millis());
+            }
+            Ok(None) => panic!("CHILD the runner is not on the transactional store"),
+            Err(error) => {
+                println!(
+                    "CHILD store NOT opened after {} ms: {error}",
+                    opening.elapsed().as_millis()
+                );
+                panic!("the store is held by the other process");
+            }
+        }
         let mut failures = 0;
-        for height in 1..=spec.heights {
+        for height in spec.first_height..spec.first_height + spec.heights {
             let artifact_dir = spec.root.join(format!("child-h{height}"));
             let batch_file = artifact_dir.with_extension("batch.json");
             create_transfer_batch(BatchTransferOptions {
@@ -1474,9 +1562,6 @@ mod quorum_delivery_six_validator_tests {
                     println!("CHILD height {height} FAILED: {error}");
                 }
             }
-            // No wait here: reading another validator's store from this
-            // process would itself contend for redb. The next round's gate
-            // waits until a quorum holds this block.
         }
         assert_eq!(failures, 0, "{failures} round(s) failed");
     }
@@ -1484,82 +1569,69 @@ mod quorum_delivery_six_validator_tests {
     /// Finding 1 of the independent review: redb allows one process at a
     /// time, and on a live validator `rpc-serve` (where its blocks are made)
     /// and `transport-validator-serve` (where catch-up reads are served) are
-    /// separate processes. Here a child process makes blocks on validator-1's
-    /// store while this process serves catch-up reads from the same store to
-    /// a client that pulls as fast as allowed and to one that sends requests
-    /// and never reads an answer. Every block must still be made.
+    /// separate processes. A peer sends validator-1 catch-up requests with a
+    /// tiny receive buffer and never reads; the answers (about 1.8 MB each)
+    /// fill the socket buffers, so validator-1's service blocks writing. A
+    /// second process must then still open validator-1's store within 5 s and
+    /// make every block, while another peer keeps pulling. With the store kept
+    /// open while writing (the bug the review found) the store does not open.
     #[cfg(target_os = "linux")]
     #[test]
     fn catch_up_reads_never_hold_the_store_from_a_second_process_making_blocks() {
         let _guard = QUORUM_DELIVERY_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let fleet = Fleet::with_storage("quorum-delivery-two-process", Some(1));
+        let mut fleet = Fleet::with_storage("quorum-delivery-two-process", Some(1));
         let runner = 1;
+        for height in 1..=TWO_PROCESS_PREFIX_HEIGHTS {
+            let (proposer, view, round) = fleet.finalise(height);
+            assert_certified(height, proposer, view, &round);
+        }
+        fleet.wait_for_height(
+            &(0..VALIDATORS).collect::<Vec<_>>(),
+            TWO_PROCESS_PREFIX_HEIGHTS,
+            Duration::from_secs(60),
+        );
+        // Restart validator-1 with a small locked SO_SNDBUF so Linux loopback
+        // send-buffer autotuning (4 MB) cannot absorb the full catch-up answer.
+        fleet.switch_off(runner);
+        fleet.start_with_send_buffer(runner, false, 100_000, Some(4_096));
+        let answer_bytes = serde_json::to_vec(
+            &serve_transport_catch_up_read_for_review(
+                &fleet.data_dirs[runner],
+                "certified_blocks",
+                &serde_json::json!({ "from_height": 1, "limit": 64 }).to_string(),
+            )
+            .expect("an answer"),
+        )
+        .expect("answer bytes")
+        .len();
+        eprintln!("one catch-up answer from validator-{runner}: {answer_bytes} bytes");
+        assert!(
+            answer_bytes > 500_000,
+            "answers too small to fill the buffers"
+        );
         let topology = read_topology_file(&fleet.topology_file).expect("topology");
-        let puller = 5;
-        let puller_dir = fleet.data_dirs[puller].clone();
         let runner_id = format!("validator-{runner}");
-        let session = || {
+        let session_for = |peer: usize| {
             TransportCatchUpSession::new(
                 topology.clone(),
-                format!("validator-{puller}"),
+                format!("validator-{peer}"),
                 runner_id.clone(),
                 status(NodeOptions {
-                    data_dir: puller_dir.clone(),
+                    data_dir: fleet.data_dirs[peer].clone(),
                 })
-                .expect("puller status"),
+                .expect("peer status"),
             )
         };
         let stop = Arc::new(AtomicBool::new(false));
-        let answered = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let refused = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        // A client that pulls as fast as it is allowed.
-        let hammer = {
-            let stop = Arc::clone(&stop);
-            let answered = Arc::clone(&answered);
-            let refused = Arc::clone(&refused);
-            let session = session();
-            let dir = puller_dir.clone();
-            std::thread::spawn(move || {
-                while !stop.load(Ordering::Acquire) {
-                    for (method, params) in [
-                        ("status", serde_json::json!({})),
-                        (
-                            "blocks",
-                            serde_json::json!({ "from_height": 1, "limit": 64 }),
-                        ),
-                    ] {
-                        match transport_catch_up_call(&dir, &session, method, params, 30_000) {
-                            Ok(_) => answered.fetch_add(1, Ordering::Relaxed),
-                            Err(_) => refused.fetch_add(1, Ordering::Relaxed),
-                        };
-                    }
-                }
-                session.connections_opened.load(Ordering::Relaxed)
-            })
-        };
-        // A client that sends requests and never reads an answer, with a tiny
-        // receive buffer, once the answers are large: the service's write to
-        // it blocks. The store must not be held while it does.
-        let stalled = {
-            let stop = Arc::clone(&stop);
-            let session = session();
-            let dir = puller_dir.clone();
-            let runner_dir = fleet.data_dirs[runner].clone();
-            let port = fleet.ports[runner];
-            std::thread::spawn(move || {
-                while postfiat_storage::NodeStore::new(&runner_dir)
-                    .read_chain_tip()
-                    .map(|tip| tip.height)
-                    .unwrap_or(0)
-                    < 3
-                {
-                    if stop.load(Ordering::Acquire) {
-                        return 0;
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
-                }
+        // The stalled reader: validator-4's identity. The transport answers
+        // one request at a time, so it opens three connections, sends one
+        // request on each and never reads; each answer is far larger than a
+        // socket buffer, so validator-1's service blocks writing all three.
+        let stalled_session = session_for(4);
+        let stalled_connections = (0..3)
+            .map(|_| {
                 let socket =
                     socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
                         .expect("socket");
@@ -1567,28 +1639,48 @@ mod quorum_delivery_six_validator_tests {
                     .set_recv_buffer_size(2_048)
                     .expect("small receive buffer");
                 socket
-                    .connect(&std::net::SocketAddr::from(([127, 0, 0, 1], port)).into())
+                    .connect(
+                        &std::net::SocketAddr::from(([127, 0, 0, 1], fleet.ports[runner])).into(),
+                    )
                     .expect("stalled reader connect");
                 let mut stream: TcpStream = socket.into();
-                let mut sent = 0u64;
-                while !stop.load(Ordering::Acquire) && sent < 90 {
-                    let line = signed_catch_up_request_line_for_test(
-                        &session,
-                        &dir,
-                        "certified_blocks",
-                        serde_json::json!({ "from_height": 1, "limit": 64 }),
-                    )
-                    .expect("signed request");
-                    if stream.write_all(format!("{line}\n").as_bytes()).is_err() {
-                        break;
-                    }
-                    sent += 1;
-                }
+                let line = signed_catch_up_request_line_for_test(
+                    &stalled_session,
+                    &fleet.data_dirs[4],
+                    "certified_blocks",
+                    serde_json::json!({ "from_height": 1, "limit": 64 }),
+                )
+                .expect("signed request");
+                stream
+                    .write_all(format!("{line}\n").as_bytes())
+                    .expect("send the request");
+                stream
+            })
+            .collect::<Vec<_>>();
+        // The answers are built (each within the store rest) and are being written.
+        std::thread::sleep(Duration::from_secs(5));
+        // A peer that keeps pulling meanwhile (validator-5's identity).
+        let answered = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let refused = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let puller = {
+            let stop = Arc::clone(&stop);
+            let answered = Arc::clone(&answered);
+            let refused = Arc::clone(&refused);
+            let session = session_for(5);
+            let dir = fleet.data_dirs[5].clone();
+            std::thread::spawn(move || {
                 while !stop.load(Ordering::Acquire) {
-                    std::thread::sleep(Duration::from_millis(100));
+                    match transport_catch_up_call(
+                        &dir,
+                        &session,
+                        "status",
+                        serde_json::json!({}),
+                        30_000,
+                    ) {
+                        Ok(_) => answered.fetch_add(1, Ordering::Relaxed),
+                        Err(_) => refused.fetch_add(1, Ordering::Relaxed),
+                    };
                 }
-                drop(stream);
-                sent
             })
         };
         let spec = TwoProcessChild {
@@ -1596,9 +1688,10 @@ mod quorum_delivery_six_validator_tests {
             data_dirs: fleet.data_dirs.clone(),
             topology_file: fleet.topology_file.clone(),
             runner,
-            heights: TWO_PROCESS_HEIGHTS,
+            first_height: TWO_PROCESS_PREFIX_HEIGHTS + 1,
+            heights: TWO_PROCESS_CHILD_HEIGHTS,
         };
-        let started = Instant::now();
+        let child_started = Instant::now();
         let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
             .args([
                 "--exact",
@@ -1611,52 +1704,54 @@ mod quorum_delivery_six_validator_tests {
                 TWO_PROCESS_CHILD_ENV,
                 serde_json::to_string(&spec).expect("spec"),
             )
-            // A round fails if the other process holds the store over 5 s.
+            // The store must open within 5 s, not the 20 s default.
             .env("POSTFIAT_STORAGE_WRITER_LEASE_DEADLINE_MS", "5000")
             .output()
             .expect("run the block-making process");
-        let elapsed = started.elapsed();
+        let elapsed = child_started.elapsed();
         stop.store(true, Ordering::Release);
-        let hammer_connections = hammer.join().expect("hammer");
-        let stalled_sent = stalled.join().expect("stalled reader");
+        // Still open: the service is still blocked writing to them.
+        let still_blocked = stalled_connections.iter().all(|stream| {
+            stream
+                .set_nonblocking(true)
+                .and_then(|()| stream.peek(&mut [0u8; 1]))
+                .is_ok_and(|read| read > 0)
+        });
+        puller.join().expect("puller");
+        drop(stalled_connections);
         let child_stdout = String::from_utf8_lossy(&output.stdout);
-        let rounds = child_stdout
+        // libtest prints the test's name on the same line as the first.
+        let lines = child_stdout
             .lines()
-            // libtest prints the test's name on the same line as the first.
-            .filter_map(|line| line.find("CHILD height").map(|at| &line[at..]))
+            .filter_map(|line| line.find("CHILD ").map(|at| &line[at..]))
             .collect::<Vec<_>>();
-        for line in &rounds {
+        for line in &lines {
             eprintln!("{line}");
         }
         eprintln!(
-            "two processes on validator-{runner}'s redb store for {:.1}s: catch-up answers {}, refusals (rate limit) {}, puller connections {}, unread requests {}",
+            "second process ran {:.1}s; the stalled write was still blocked at its end: {still_blocked}; the other peer's reads: {} answered, {} refused",
             elapsed.as_secs_f64(),
             answered.load(Ordering::Relaxed),
             refused.load(Ordering::Relaxed),
-            hammer_connections,
-            stalled_sent,
         );
         assert!(
             output.status.success(),
-            "the block-making process failed:\n{child_stdout}\n{}",
-            String::from_utf8_lossy(&output.stderr)
-                .lines()
-                .filter(|line| !line.starts_with("warning") && !line.starts_with("INFO"))
-                .collect::<Vec<_>>()
-                .join("\n")
+            "the second process failed:\n{child_stdout}"
         );
+        assert!(lines
+            .iter()
+            .any(|line| line.starts_with("CHILD store opened")));
         assert_eq!(
-            rounds
+            lines
                 .iter()
                 .filter(|line| line.contains("certified"))
                 .count() as u64,
-            TWO_PROCESS_HEIGHTS
+            TWO_PROCESS_CHILD_HEIGHTS
         );
         assert!(
-            answered.load(Ordering::Relaxed) > 0,
-            "no catch-up read was served"
+            still_blocked,
+            "the stalled write unblocked: the check proved nothing"
         );
-        assert!(stalled_sent > 0);
         assert!(fleet.serving(runner), "validator-{runner}'s service exited");
     }
 }
