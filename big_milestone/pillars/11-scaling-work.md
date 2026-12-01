@@ -70,21 +70,7 @@ This is the most important track. Founder decisions 1, 2 and 3.
 
 **A1. Proposer moves on at quorum; a returning validator pulls what it missed.** Merged in [#377](https://github.com/postfiatorg/postfiatl1v2/pull/377) (all 9 review findings fixed, two-process `redb` test verified fail-before/pass-after, 10/10 `one-validator-off-local-check --redb` pass, >2,000-block `redb` absence caught up in 198.0 s, 2,225-block `release-replay-check` pass, 15/15 CI green).
 
-**A2. Validators make blocks and skip a dead proposer themselves.**
-Start: [#374](https://github.com/postfiatorg/postfiatl1v2/pull/374), branch `scale/validator-loop`. Built and reviewed. Safety held. Waits on A1.
-
-- A full block of 1,024 transfers is 11.5 MB and the frame limit is 4 MB. About 372 fit. Cap batches by bytes.
-- On a chain without the heartbeat switched on, an idle chain changes rounds forever. That is every existing chain.
-- Two transactions with the same sender and sequence, sent to different validators, block admission on some validators until they next propose.
-- A commit for the same block at a later round is refused as a conflict, and the delivery job never completes. Treat "same height, same block, same state" as already delivered, and keep the round and proposer out of proof ids.
-- Round deadlines do not grow with the round number, and the batch never shrinks after a failure. A slow validator stalls the chain.
-- The old one-transaction path and the wallet proxy's own round-skipping still run beside the loop. Refuse them while the loop runs.
-- One bad validator can fill disks and queues: certificates are written before they are checked; one shared admission queue; votes for far-future rounds crowd out honest ones.
-- Voters do not enforce the heartbeat interval.
-- The signer is registered inside each serve pass; the loop signs before and between passes. Register once.
-- Test (c) asserts today's stall. It must assert the opposite once A1 is in.
-
-Done when: six validators with no proxy finalise 50 transactions in a handful of blocks; an idle chain makes one heartbeat block per interval and no extra rounds; with one validator off the chain keeps going past five blocks; no two validators hold different blocks at any height.
+**A2. Validators make blocks and skip a dead proposer themselves.** Merged in [#374](https://github.com/postfiatorg/postfiatl1v2/pull/374) (all 10 review items fixed plus `review/validator-loop-integration-dec01` pieces, 2,225-block `release-replay-check` pass, 16/16 CI green).
 
 **A3. The wallet proxy only forwards transactions.** Remove its proposer choice and its round-skipping (`wallet-proxy/rpc-routing.js`). Waits on A2.
 
