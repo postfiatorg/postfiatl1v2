@@ -723,7 +723,29 @@ pub fn validator_signer_serve(
     let owned_locks = options
         .import_owned_locks
         .as_deref()
-        .map(crate::consensus_artifacts::load_owned_input_locks_for_snapshot)
+        .map(|path| {
+            let metadata = std::fs::metadata(path).map_err(|error| {
+                signer_error(
+                    error.kind(),
+                    "validator_signer_state_invalid",
+                    format!(
+                        "--import-owned-locks directory `{}` is unreadable: {error}",
+                        path.display()
+                    ),
+                )
+            })?;
+            if !metadata.is_dir() {
+                return Err(signer_error(
+                    io::ErrorKind::InvalidInput,
+                    "validator_signer_state_invalid",
+                    format!(
+                        "--import-owned-locks path `{}` is not a directory",
+                        path.display()
+                    ),
+                ));
+            }
+            crate::consensus_artifacts::load_owned_input_locks_for_snapshot(path)
+        })
         .transpose()?;
     let fastswap_export = options
         .import_fastswap_state
@@ -2384,6 +2406,57 @@ mod validator_signer_tests {
                 .to_string()
                 .starts_with("validator_signer_unreachable"),
             "{error}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn import_owned_locks_rejects_missing_or_non_directory_path() {
+        let root = temp_root("import-owned-locks-missing");
+        let (key, _) = key_file(&root, "vote.json", "validator-0");
+        let state_dir = root.join("guard");
+        let missing_dir = root.join("does-not-exist");
+        let make_options = |import_path: PathBuf| ValidatorSignerServeOptions {
+            state_dir: state_dir.clone(),
+            initialize_state: true,
+            chain_id: Some("signer-test".to_string()),
+            genesis_hash: Some("a".repeat(96)),
+            min_height: None,
+            import_owned_locks: Some(import_path),
+            import_fastswap_state: None,
+            import_consensus_marks: None,
+            key_file: key.clone(),
+            proposal_key_file: None,
+            socket: root.join("signer.sock"),
+            allowed_peer_uids: vec![current_euid()],
+            socket_group: None,
+            deadline_ms: 5_000,
+            max_connections: Some(1),
+        };
+        let error = validator_signer_serve(make_options(missing_dir), |_| {})
+            .expect_err("nonexistent --import-owned-locks directory must fail");
+        assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
+        assert!(
+            error.to_string().contains("validator_signer_state_invalid"),
+            "{error}"
+        );
+        assert!(
+            !state_dir.exists(),
+            "failed import must not create guard state"
+        );
+
+        let regular_file = root.join("owned_locks.json");
+        std::fs::write(&regular_file, b"{}").expect("write regular file");
+        let error = validator_signer_serve(make_options(regular_file), |_| {})
+            .expect_err("regular file --import-owned-locks path must fail");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+        assert!(
+            error.to_string().contains("validator_signer_state_invalid"),
+            "{error}"
+        );
+        assert!(
+            !state_dir.exists(),
+            "failed import must not create guard state"
         );
         let _ = std::fs::remove_dir_all(root);
     }

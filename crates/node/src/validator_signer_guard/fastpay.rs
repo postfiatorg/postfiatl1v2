@@ -45,9 +45,10 @@ pub(super) const FASTPAY_WAL: &str = "lanes.wal";
 /// per input (the protocol allows `MAX_OWNED_INPUTS_PER_TRANSFER`) and one
 /// for its lock.
 const MAX_FASTPAY_ENTRIES_PER_REQUEST: usize = postfiat_types::MAX_OWNED_INPUTS_PER_TRANSFER + 1;
-/// One FastSwap request adds at most this many entries (a swap consumes at
-/// most 40 objects).
-pub(super) const MAX_ENTRIES_PER_REQUEST: usize = 64;
+/// One FastSwap request adds at most this many entries: a catch-up effects
+/// vote consuming up to 40 objects can supersede up to 40 distinct swaps
+/// (40 `fsx` + 40 `fso` + 1 `fsw` + 1 `fst` = 82 entries).
+pub(super) const MAX_ENTRIES_PER_REQUEST: usize = 128;
 /// One record line holds at most this many entries.
 const MAX_ENTRIES_PER_RECORD: usize = 2_100;
 const MAX_RECORD_BYTES: usize = 1024 * 1024;

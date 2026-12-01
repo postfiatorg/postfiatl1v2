@@ -990,6 +990,16 @@ fn lowering_marks_is_journaled_and_needs_the_signer_stopped() {
     .unwrap();
 }
 
+#[test]
+fn lowering_marks_rejects_u64_max() {
+    let d = Directory::new();
+    drop(d.open(true));
+    let error = lower_validator_signer_marks(&d.state(), u64::MAX, "overflow check")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("validator_signer_state_invalid"), "{error}");
+}
+
 /// A guard an older version created has no lane record: the first open
 /// creates it once and records that; after that a missing record refuses.
 #[test]
@@ -1928,6 +1938,7 @@ mod fastswap_rule {
                 highest_new_round_vote: 0,
                 lock: None,
                 terminal: None,
+                superseded: false,
             }],
             reservations: vec![(
                 bytes_to_hex(&[7; 32]),
@@ -2062,6 +2073,7 @@ mod fastswap_rule {
                 highest_new_round_vote: 0,
                 lock: None,
                 terminal: None,
+                superseded: false,
             }],
             reservations: swap
                 .consumed
@@ -2158,5 +2170,323 @@ mod fastswap_rule {
             sign_vote(&guard, &v, Some(&other)),
             "validator_signer_double_sign",
         );
+    }
+
+    /// A confirmed swap's consumed objects can never be superseded by a
+    /// fabricated effects vote for another swap (no double-spend).
+    #[test]
+    fn a_confirmed_swap_cannot_be_superseded_by_another_effects_vote() {
+        let d = Directory::new();
+        let guard = d.open(true);
+        let confirmed = effects(40, &[object(40, 1)], "fastswap_applied");
+        prepare(&guard, &confirmed).unwrap();
+        effects_vote(&guard, &confirmed).unwrap();
+        drop(guard);
+        let guard = d.open(false);
+        let entries_before = guard.fastpay_entries();
+        let fabricated = effects(41, &[object(40, 1), object(41, 1)], "fastswap_applied");
+        refused(
+            effects_vote(&guard, &fabricated),
+            "validator_signer_double_sign",
+        );
+        assert_eq!(guard.fastpay_entries(), entries_before);
+        // The confirmed swap remains intact and still holds object(40, 1);
+        // object(41, 1) was not reserved by the refused fabricated vote.
+        effects_vote(&guard, &confirmed).unwrap();
+        refused(
+            prepare(&guard, &effects(42, &[object(40, 1)], "fastswap_applied")),
+            "validator_signer_double_sign",
+        );
+        prepare(&guard, &effects(43, &[object(41, 1)], "fastswap_applied")).unwrap();
+    }
+
+    /// Once superseded, a swap cannot later receive round-0 prepare,
+    /// recovery Precommit, Commit, Effects, or NewRound votes.
+    #[test]
+    fn a_superseded_swap_cannot_receive_precommit_commit_or_effects_votes() {
+        let d = Directory::new();
+        let guard = d.open(true);
+        let loser = effects(44, &[object(44, 1), object(45, 1)], "fastswap_applied");
+        prepare(&guard, &loser).unwrap();
+        let winner = effects(46, &[object(44, 1)], "fastswap_applied");
+        effects_vote(&guard, &winner).unwrap();
+        drop(guard);
+        let guard = d.open(false);
+        use FastSwapDecisionV1::{Cancel, Confirm};
+        use FastSwapPhaseV1::{Commit, Precommit};
+        refused(prepare(&guard, &loser), "validator_signer_double_sign");
+        refused(
+            sign_vote(&guard, &vote(&loser, Precommit, 1, Confirm), None),
+            "validator_signer_double_sign",
+        );
+        refused(
+            sign_vote(&guard, &vote(&loser, Precommit, 1, Cancel), None),
+            "validator_signer_double_sign",
+        );
+        refused(
+            sign_vote(&guard, &vote(&loser, Commit, 0, Confirm), None),
+            "validator_signer_double_sign",
+        );
+        refused(
+            sign_vote(&guard, &vote(&loser, Commit, 1, Cancel), None),
+            "validator_signer_double_sign",
+        );
+        refused(effects_vote(&guard, &loser), "validator_signer_double_sign");
+        refused(
+            new_round(&guard, &loser, 1, 0, None),
+            "validator_signer_double_sign",
+        );
+    }
+
+    /// Rollback-then-move-again: a second add-only import may mark a swap
+    /// superseded and move objects released by a cancelled or superseded swap
+    /// to their new holders, while refusing to move objects held by active or
+    /// confirmed swaps.
+    #[test]
+    fn rollback_and_reimport_preserves_superseded_and_allows_reused_released_objects() {
+        let d = Directory::new();
+        let guard = d.open(true);
+        let swap_entry = |swap: &FastSwapEffectsV1,
+                          round: u64,
+                          terminal: Option<String>,
+                          superseded: bool| FastSwapSignerExportSwapV1 {
+            swap_id: bytes_to_hex(&swap.swap_id.0),
+            effects_digest: bytes_to_hex(&swap.digest().unwrap().0),
+            highest_precommit_round: round,
+            highest_new_round_vote: 0,
+            lock: None,
+            terminal,
+            superseded,
+        };
+        let confirm_terminal = |swap: &FastSwapEffectsV1| {
+            format!(
+                "confirm|{}|{}",
+                bytes_to_hex(&swap.digest().unwrap().0),
+                bytes_to_hex(&swap.receipt.digest().unwrap().0),
+            )
+        };
+        let holder = |swap: &FastSwapEffectsV1| format!("swap:2:{}", bytes_to_hex(&swap.swap_id.0));
+
+        let s1 = effects(50, &[object(50, 1), object(51, 1)], "fastswap_applied");
+        let s_cancel = effects(52, &[object(52, 1)], "fastswap_applied");
+        let s_confirmed = effects(53, &[object(53, 1)], "fastswap_applied");
+        let first_export = FastSwapSignerExportV1 {
+            schema: FASTSWAP_SIGNER_EXPORT_SCHEMA_V1.to_string(),
+            validator_id: "validator-0".into(),
+            committee_epoch: 2,
+            swaps: vec![
+                swap_entry(&s1, 0, None, false),
+                swap_entry(&s_cancel, 0, None, false),
+                swap_entry(&s_confirmed, 0, Some(confirm_terminal(&s_confirmed)), false),
+            ],
+            reservations: vec![
+                (bytes_to_hex(&[50; 32]), 1, holder(&s1)),
+                (bytes_to_hex(&[51; 32]), 1, holder(&s1)),
+                (bytes_to_hex(&[52; 32]), 1, holder(&s_cancel)),
+                (bytes_to_hex(&[53; 32]), 1, holder(&s_confirmed)),
+            ],
+            controls: Vec::new(),
+            exits: Vec::new(),
+            checkpoint_floor: None,
+        };
+        guard
+            .import_fastswap_state(&[public()], &first_export)
+            .unwrap();
+
+        // Validator rolled back to local key: s2 confirmed on object(50, 1)
+        // superseding s1; s3 reused s1's released object(51, 1); s_cancel was
+        // cancelled and s4 reused object(52, 1).
+        let s2 = effects(54, &[object(50, 1)], "fastswap_applied");
+        let s3 = effects(55, &[object(51, 1)], "fastswap_applied");
+        let s4 = effects(56, &[object(52, 1)], "fastswap_applied");
+        let second_export = FastSwapSignerExportV1 {
+            schema: FASTSWAP_SIGNER_EXPORT_SCHEMA_V1.to_string(),
+            validator_id: "validator-0".into(),
+            committee_epoch: 2,
+            swaps: vec![
+                swap_entry(&s1, 0, None, true),
+                swap_entry(&s_cancel, 0, Some("cancel".to_string()), false),
+                swap_entry(&s_confirmed, 0, Some(confirm_terminal(&s_confirmed)), false),
+                swap_entry(&s2, 0, Some(confirm_terminal(&s2)), false),
+                swap_entry(&s3, 0, None, false),
+                swap_entry(&s4, 0, None, false),
+            ],
+            reservations: vec![
+                (bytes_to_hex(&[50; 32]), 1, holder(&s2)),
+                (bytes_to_hex(&[51; 32]), 1, holder(&s3)),
+                (bytes_to_hex(&[52; 32]), 1, holder(&s4)),
+                (bytes_to_hex(&[53; 32]), 1, holder(&s_confirmed)),
+            ],
+            controls: Vec::new(),
+            exits: Vec::new(),
+            checkpoint_floor: None,
+        };
+        guard
+            .import_fastswap_state(&[public()], &second_export)
+            .unwrap();
+        // Re-importing the same export is idempotent (including `fsx` marks).
+        assert_eq!(
+            guard
+                .import_fastswap_state(&[public()], &second_export)
+                .unwrap()
+                .added,
+            0
+        );
+        drop(guard);
+        let guard = d.open(false);
+
+        // Superseded s1 is blocked from further voting.
+        refused(prepare(&guard, &s1), "validator_signer_double_sign");
+        refused(
+            sign_vote(
+                &guard,
+                &vote(
+                    &s1,
+                    FastSwapPhaseV1::Precommit,
+                    1,
+                    FastSwapDecisionV1::Confirm,
+                ),
+                None,
+            ),
+            "validator_signer_double_sign",
+        );
+        refused(
+            sign_vote(
+                &guard,
+                &vote(&s1, FastSwapPhaseV1::Commit, 0, FastSwapDecisionV1::Confirm),
+                None,
+            ),
+            "validator_signer_double_sign",
+        );
+        refused(effects_vote(&guard, &s1), "validator_signer_double_sign");
+        refused(
+            new_round(&guard, &s1, 1, 0, None),
+            "validator_signer_double_sign",
+        );
+
+        // New holders own the reused objects.
+        refused(
+            prepare(&guard, &effects(57, &[object(51, 1)], "fastswap_applied")),
+            "validator_signer_double_sign",
+        );
+        refused(
+            prepare(&guard, &effects(58, &[object(52, 1)], "fastswap_applied")),
+            "validator_signer_double_sign",
+        );
+
+        // A confirmed swap's object can never be moved on re-import, even if
+        // the export claims the confirmed swap was superseded.
+        let entries_before = guard.fastpay_entries();
+        let rogue_confirmed = effects(59, &[object(53, 1)], "fastswap_applied");
+        let bad_confirmed_export = FastSwapSignerExportV1 {
+            schema: FASTSWAP_SIGNER_EXPORT_SCHEMA_V1.to_string(),
+            validator_id: "validator-0".into(),
+            committee_epoch: 2,
+            swaps: vec![
+                swap_entry(&s_confirmed, 0, None, true),
+                swap_entry(&rogue_confirmed, 0, None, false),
+            ],
+            reservations: vec![(bytes_to_hex(&[53; 32]), 1, holder(&rogue_confirmed))],
+            controls: Vec::new(),
+            exits: Vec::new(),
+            checkpoint_floor: None,
+        };
+        let error = guard
+            .import_fastswap_state(&[public()], &bad_confirmed_export)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("validator_signer_state_invalid"), "{error}");
+        assert_eq!(guard.fastpay_entries(), entries_before);
+
+        // An active (unreleased) swap's object cannot be moved on re-import.
+        let rogue_active = effects(60, &[object(51, 1)], "fastswap_applied");
+        let bad_active_export = FastSwapSignerExportV1 {
+            schema: FASTSWAP_SIGNER_EXPORT_SCHEMA_V1.to_string(),
+            validator_id: "validator-0".into(),
+            committee_epoch: 2,
+            swaps: vec![swap_entry(&rogue_active, 0, None, false)],
+            reservations: vec![(bytes_to_hex(&[51; 32]), 1, holder(&rogue_active))],
+            controls: Vec::new(),
+            exits: Vec::new(),
+            checkpoint_floor: None,
+        };
+        let error = guard
+            .import_fastswap_state(&[public()], &bad_active_export)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("validator_signer_state_invalid"), "{error}");
+        assert_eq!(guard.fastpay_entries(), entries_before);
+    }
+
+    /// A catch-up effects vote consuming the maximum 40 inputs and superseding
+    /// 40 distinct swaps adds 82 entries (40 fsx + 40 fso + fsw + fst), which
+    /// fits within `MAX_ENTRIES_PER_REQUEST`.
+    #[test]
+    fn a_forty_input_catch_up_effects_vote_superseding_forty_swaps_succeeds() {
+        let d = Directory::new();
+        let guard = d.open(true);
+        let objects: Vec<FastObjectKeyV1> = (0u8..40u8).map(|i| object(60 + i, 1)).collect();
+        let mut losers = Vec::with_capacity(40);
+        for (i, obj) in objects.iter().enumerate() {
+            let loser = effects(100 + i as u8, &[*obj], "fastswap_applied");
+            prepare(&guard, &loser).unwrap();
+            losers.push(loser);
+        }
+        let winner = effects(141, &objects, "fastswap_applied");
+        effects_vote(&guard, &winner).unwrap();
+        // Every superseded swap is now blocked; every consumed object is held by winner.
+        refused(prepare(&guard, &losers[0]), "validator_signer_double_sign");
+        refused(
+            effects_vote(&guard, &losers[39]),
+            "validator_signer_double_sign",
+        );
+        refused(
+            prepare(&guard, &effects(142, &[objects[0]], "fastswap_applied")),
+            "validator_signer_double_sign",
+        );
+    }
+
+    /// Recording a Commit vote at round r raises `fsp` (`highest_precommit_round`)
+    /// to at least r, preventing later stale Precommit or NewRound votes at <= r.
+    #[test]
+    fn commit_vote_raises_highest_precommit_round() {
+        let d = Directory::new();
+        let guard = d.open(true);
+        let swap = effects(150, &[object(150, 1)], "fastswap_applied");
+        use FastSwapDecisionV1::{Cancel, Confirm};
+        use FastSwapPhaseV1::{Commit, Precommit};
+        prepare(&guard, &swap).unwrap();
+        // Jump straight to Commit at round 2 (from a round-2 PrecommitQC).
+        sign_vote(&guard, &vote(&swap, Commit, 2, Confirm), None).unwrap();
+        drop(guard);
+        let guard = d.open(false);
+        // Re-signing the same round-2 commit is idempotent.
+        sign_vote(&guard, &vote(&swap, Commit, 2, Confirm), None).unwrap();
+        // Precommit at rounds <= 2 is now stale and refused.
+        refused(
+            sign_vote(&guard, &vote(&swap, Precommit, 1, Cancel), None),
+            "validator_signer_double_sign",
+        );
+        refused(
+            sign_vote(&guard, &vote(&swap, Precommit, 2, Cancel), None),
+            "validator_signer_double_sign",
+        );
+        // NewRound targeting rounds <= 2 is refused, and target 3 cannot
+        // understate highest_voted_round < 2.
+        refused(
+            new_round(&guard, &swap, 1, 0, Some((2, Confirm))),
+            "validator_signer_double_sign",
+        );
+        refused(
+            new_round(&guard, &swap, 2, 2, Some((2, Confirm))),
+            "validator_signer_double_sign",
+        );
+        refused(
+            new_round(&guard, &swap, 3, 1, Some((2, Confirm))),
+            "validator_signer_double_sign",
+        );
+        // Round 3 with accurate highest_voted_round and lock succeeds.
+        new_round(&guard, &swap, 3, 2, Some((2, Confirm))).unwrap();
+        sign_vote(&guard, &vote(&swap, Precommit, 3, Confirm), None).unwrap();
     }
 }

@@ -904,6 +904,12 @@ pub fn lower_validator_signer_marks(
             "--to-height must be nonzero and --reason given",
         ));
     }
+    let next_height = to_height.checked_add(1).ok_or_else(|| {
+        refusal(
+            "validator_signer_state_invalid",
+            "--to-height must be less than u64::MAX",
+        )
+    })?;
     let directory = checked_directory(directory)?;
     let _lock = take_lock(&directory, false)?;
     let mut state = read_state(&directory)?;
@@ -924,8 +930,8 @@ pub fn lower_validator_signer_marks(
         }
     }
     let old_floor = state.min_height;
-    if state.min_height.is_some_and(|floor| floor > to_height + 1) {
-        state.min_height = Some(to_height + 1);
+    if state.min_height.is_some_and(|floor| floor > next_height) {
+        state.min_height = Some(next_height);
     }
     state.allowance = Some(Allowance::full(now_ms()));
     let entry = serde_json::json!({

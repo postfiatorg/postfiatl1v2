@@ -1708,6 +1708,7 @@ pub(crate) fn fastswap_signer_export(
                 .zip(record.decision_lock_value)
                 .map(|(round, value)| (round, decision(value).to_string())),
             terminal,
+            superseded: record.status == FastSwapLocalStatusV1::Superseded,
         });
     }
     // Live reservations, and the objects applied swaps consumed: the store
