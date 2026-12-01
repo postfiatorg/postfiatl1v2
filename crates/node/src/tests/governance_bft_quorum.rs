@@ -1467,3 +1467,239 @@ fn validator_registry_for_committed_block_skips_unreflected_future_and_checkpoin
         validator_registry_for_committed_block(&removed_registry, &boundary_gov, 5).unwrap();
     assert_eq!(live_reconstructed, genesis_registry);
 }
+
+/// A batch with a quorum-signed key rotation of `validator_index`, binding
+/// the current registry root and activating at `activation_height`.
+fn signed_rotation_batch(
+    c: &C,
+    validator_index: usize,
+    activation_height: u64,
+    signers: &[usize],
+    tag: &str,
+) -> io::Result<PathBuf> {
+    let registry = read_validator_registry_file(&c.dir.join(VALIDATOR_REGISTRY_FILE)).unwrap();
+    let mut rotated = registry.clone();
+    let record = &mut rotated.validators[validator_index];
+    let previous = ValidatorRegistryEntry {
+        node_id: record.node_id.clone(),
+        algorithm_id: record.algorithm_id.clone(),
+        public_key_hex: record.public_key_hex.clone(),
+        active: true,
+    };
+    let key = ml_dsa_65_keygen_from_seed(&[180 + validator_index as u8; 32]);
+    record.public_key_hex = bytes_to_hex(&key.public_key);
+    let new = ValidatorRegistryEntry {
+        public_key_hex: record.public_key_hex.clone(),
+        ..previous.clone()
+    };
+    let update = certify_validator_registry_update(
+        &cobalt_domain(&c.genesis),
+        &EssentialSubsetConfig {
+            validators: c.validators.clone(),
+            quorum: signers.len(),
+        },
+        ValidatorRegistryUpdateRequest {
+            activation_height,
+            previous_registry_root: validator_registry_root(&registry, &c.validators).unwrap(),
+            new_registry_root: validator_registry_root(&rotated, &c.validators).unwrap(),
+            previous_trust_graph_root: None,
+            new_trust_graph_root: None,
+            trust_graph_transition_id: None,
+            previous_validators: c.validators.clone(),
+            new_validators: c.validators.clone(),
+            operation: VALIDATOR_REGISTRY_OP_ROTATE_KEY.to_string(),
+            subject_node_id: previous.node_id.clone(),
+            previous_record: Some(previous),
+            new_record: Some(new),
+        },
+        signers.iter().map(|&i| c.validators[i].clone()).collect(),
+    )
+    .unwrap();
+    let update_file = c.root.join(format!("{tag}.json"));
+    write_validator_registry_update_file(&update_file, &update).unwrap();
+    let key_files = write_split_validator_key_files(&c.root, &c.keys);
+    let slot = tip(c) + 1;
+    let mut auths = Vec::new();
+    for &i in signers {
+        let auth = c.root.join(format!("{tag}-{i}.auth.json"));
+        sign_validator_registry_update_authorization(ValidatorRegistryAuthorizationSignOptions {
+            data_dir: c.dir.clone(),
+            update_file: update_file.clone(),
+            validator: key_files[i].0.clone(),
+            validator_key_file: key_files[i].1.clone(),
+            proposal_slot: slot,
+            expires_at_height: slot + 5,
+            authorization_file: auth.clone(),
+        })
+        .unwrap();
+        auths.push(auth);
+    }
+    let signed = c.root.join(format!("{tag}.signed.json"));
+    assemble_signed_validator_registry_update(ValidatorRegistryUpdateAssembleOptions {
+        data_dir: c.dir.clone(),
+        update_file,
+        authorization_files: auths,
+        proposal_slot: slot,
+        output_file: signed.clone(),
+    })?;
+    let batch_file = c.root.join(format!("{tag}.batch.json"));
+    create_governance_batch(GovernanceBatchOptions {
+        data_dir: c.dir.clone(),
+        amendment_file: None,
+        registry_update_file: Some(signed),
+        batch_file: batch_file.clone(),
+    })?;
+    Ok(batch_file)
+}
+
+fn apply_batch_file(c: &C, batch_file: PathBuf) -> io::Result<Vec<Receipt>> {
+    apply_governance_batch(ApplyBatchOptions {
+        data_dir: c.dir.clone(),
+        batch_file,
+        certificate_file: None,
+    })
+}
+
+fn registry_key(c: &C, index: usize) -> String {
+    read_validator_registry_file(&c.dir.join(VALIDATOR_REGISTRY_FILE))
+        .unwrap()
+        .validators[index]
+        .public_key_hex
+        .clone()
+}
+
+/// Two quorum-signed updates binding the same registry root, both due at
+/// block 3: before this rule both were recorded and the second failed its
+/// previous-root check at activation, so no node could commit block 3. Now
+/// the second is refused while the first is pending, the activation block
+/// commits, and an update binding the new root is accepted afterwards.
+#[test]
+fn governance_bft_refuses_a_second_registry_update_while_one_is_pending() {
+    let mut c = chain("pending-registry", 6);
+    schedule_gate(&c, 1);
+    let first = signed_rotation_batch(&c, 4, 3, &[0, 1, 2, 3, 4], "rotate-4").unwrap();
+    let receipts = apply_batch_file(&c, first).unwrap();
+    assert!(receipts.iter().all(|r| r.accepted), "{receipts:?}");
+    assert_eq!(tip(&c), 1);
+
+    // The node refuses to assemble a second update while one is pending...
+    let error = signed_rotation_batch(&c, 5, 3, &[0, 1, 2, 3, 4], "rotate-5-draft")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("is pending until block 3"), "{error}");
+    // ...and refuses it at apply, as a dishonest proposer would bring it
+    // (assembled while the rule is hidden from the local state).
+    let gated = c.store.read_governance().unwrap();
+    let mut ungated = gated.clone();
+    ungated.amendments.clear();
+    c.store.write_governance(&ungated).unwrap();
+    let second = signed_rotation_batch(&c, 5, 3, &[0, 1, 2, 3, 4], "rotate-5").unwrap();
+    c.store.write_governance(&gated).unwrap();
+    let error = apply_batch_file(&c, second).unwrap_err().to_string();
+    assert!(
+        error.contains("is pending until block 3"),
+        "second registry update was not refused while the first is pending: {error}"
+    );
+    assert_eq!(tip(&c), 1);
+    assert_eq!(
+        c.store
+            .read_governance()
+            .unwrap()
+            .validator_registry_updates
+            .len(),
+        1
+    );
+
+    // Blocks 2 and 3 commit; block 3 activates the first rotation.
+    for tag in ["filler-2", "activation-3"] {
+        let (batch_file, _) = signed_amendment_batch(
+            &c,
+            postfiat_types::GOVERNANCE_KIND_FASTPAY_FEE_V1_ACTIVATION_HEIGHT,
+            500,
+            5,
+            &[0, 1, 2, 3, 5],
+            tag,
+        )
+        .unwrap();
+        apply_batch_file(&c, batch_file).unwrap_or_else(|e| panic!("{tag}: {e}"));
+    }
+    assert_eq!(tip(&c), 3);
+    let rotated_4 = ml_dsa_65_keygen_from_seed(&[184; 32]);
+    assert_eq!(registry_key(&c, 4), bytes_to_hex(&rotated_4.public_key));
+    c.keys.validators[4].public_key_hex = bytes_to_hex(&rotated_4.public_key);
+    c.keys.validators[4].private_key_hex = bytes_to_hex(&rotated_4.private_key);
+    write_validator_key_file(&c.dir.join(VALIDATOR_KEYS_FILE), &c.keys).unwrap();
+
+    // The first update is resolved: one binding the new root is accepted.
+    let next = signed_rotation_batch(&c, 5, 6, &[0, 1, 2, 3, 5], "rotate-5-after").unwrap();
+    let receipts = apply_batch_file(&c, next).unwrap();
+    assert!(receipts.iter().all(|r| r.accepted), "{receipts:?}");
+}
+
+/// Two registry updates in one batch: refused at admission and, should a
+/// batch reach execution unverified, the second is rejected there too. Below
+/// the gate the batch verifies and executes exactly as before.
+#[test]
+fn governance_bft_refuses_two_registry_updates_in_one_batch() {
+    let c = chain("pending-registry-batch", 6);
+    let first = signed_rotation_batch(&c, 4, 5, &[0, 1, 2, 3, 4], "batch-4").unwrap();
+    let second = signed_rotation_batch(&c, 5, 5, &[0, 1, 2, 3, 4], "batch-5").unwrap();
+    let mut batch = read_governance_action_batch_file(&first).unwrap();
+    batch
+        .validator_registry_updates
+        .extend(read_governance_action_batch_file(&second).unwrap().validator_registry_updates);
+    let slot = tip(&c) + 1;
+
+    let error = verify(&c, &batch, slot, true).unwrap_err().to_string();
+    assert!(
+        error.contains("one validator registry update per governance batch"),
+        "{error}"
+    );
+    verify(&c, &batch, slot, false).unwrap();
+
+    let mut gated = c.store.read_governance().unwrap();
+    gated.amendments.push(gate_amendment(&c, slot));
+    let receipts = crate::execution_actions::execute_governance_batch(
+        &mut gated,
+        None,
+        Some(&c.genesis),
+        &batch,
+        slot,
+    );
+    let codes: Vec<_> = receipts.iter().map(|r| r.code.as_str()).collect();
+    assert_eq!(
+        codes,
+        ["accepted", "validator_registry_update_pending"]
+    );
+    assert_eq!(gated.validator_registry_updates.len(), 1);
+
+    let mut legacy = c.store.read_governance().unwrap();
+    let receipts = crate::execution_actions::execute_governance_batch(
+        &mut legacy,
+        None,
+        Some(&c.genesis),
+        &batch,
+        slot,
+    );
+    assert!(receipts.iter().all(|r| r.accepted), "{receipts:?}");
+    assert_eq!(legacy.validator_registry_updates.len(), 2);
+}
+
+/// Below the gate a second pending update is still recorded, as before.
+#[test]
+fn registry_update_pending_rule_is_inactive_below_the_gate() {
+    let c = chain("pending-registry-legacy", 6);
+    for (index, tag) in [(4, "legacy-4"), (5, "legacy-5")] {
+        let batch_file = signed_rotation_batch(&c, index, 4, &[0, 1, 2, 3, 4], tag).unwrap();
+        let receipts = apply_batch_file(&c, batch_file).unwrap();
+        assert!(receipts.iter().all(|r| r.accepted), "{receipts:?}");
+    }
+    assert_eq!(
+        c.store
+            .read_governance()
+            .unwrap()
+            .validator_registry_updates
+            .len(),
+        2
+    );
+}

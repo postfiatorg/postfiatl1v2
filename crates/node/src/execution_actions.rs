@@ -1321,6 +1321,10 @@ pub(super) fn execute_governance_batch_with_replay(
     orchard_balances: &[postfiat_types::AssetOrchardAssetBalance],
 ) -> Vec<Receipt> {
     let genesis_lanes = genesis.map(Genesis::external_lanes);
+    // Fixed before any action executes, as the batch verification sees it.
+    let one_pending_registry_update = genesis.is_some_and(|genesis| {
+        postfiat_types::governance_bft_quorum_v1_active(genesis, governance, block_height)
+    });
     let mut receipts = Vec::with_capacity(
         batch.amendments.len()
             + batch.validator_registry_updates.len()
@@ -1652,6 +1656,7 @@ pub(super) fn execute_governance_batch_with_replay(
             )),
         }
     }
+    let mut registry_update_recorded = false;
     for update in &batch.validator_registry_updates {
         if governance
             .validator_registry_updates
@@ -1663,7 +1668,17 @@ pub(super) fn execute_governance_batch_with_replay(
                 "duplicate_validator_registry_update",
                 "validator registry update already applied",
             ));
+        } else if one_pending_registry_update
+            && (registry_update_recorded
+                || pending_validator_registry_update(governance, block_height).is_some())
+        {
+            receipts.push(Receipt::rejected(
+                update.update_id.clone(),
+                "validator_registry_update_pending",
+                "another validator registry update is pending",
+            ));
         } else {
+            registry_update_recorded = true;
             governance.validator_registry_updates.push(update.clone());
             receipts.push(Receipt::accepted(
                 update.update_id.clone(),
@@ -2222,6 +2237,23 @@ pub(super) fn execute_governance_batch_with_replay(
         }
     }
     receipts
+}
+
+/// The recorded validator registry update not yet resolved at `block_height`.
+/// An update applies to the registry when the block at its activation height
+/// commits, so it is pending through that block. Each update binds the
+/// registry root current when it was signed; with governance BFT quorum v1 a
+/// second update is refused while one is pending, because applying both in
+/// sequence fails the second one's previous-root check and no node could
+/// commit the activation block.
+pub(super) fn pending_validator_registry_update(
+    governance: &GovernanceState,
+    block_height: u64,
+) -> Option<&ValidatorRegistryUpdateRecord> {
+    governance
+        .validator_registry_updates
+        .iter()
+        .find(|update| update.activation_height >= block_height)
 }
 
 pub(super) fn validate_vault_bridge_route_profile_against_ledger(
