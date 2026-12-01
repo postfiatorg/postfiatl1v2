@@ -5247,8 +5247,15 @@ pub(super) fn reserve_owned_input_locks(
         .open(&guard_path)?;
     guard.lock()?;
 
-    let (locks_map, upgraded) = load_owned_input_locks_with_format(data_dir)?;
-    if !upgraded && !locks_map.is_empty() {
+    let loaded = load_owned_input_locks_with_format(data_dir)?;
+    if let Some(valid_len) = loaded.torn_tail_truncate_len {
+        // Truncate any torn uncommitted partial line before appending the v2
+        // upgrade marker or a new lock record so the next append does not fuse
+        // with the torn fragment into one corrupt newline-terminated line.
+        truncate_owned_lock_wal(data_dir, valid_len)?;
+    }
+    let locks_map = loaded.locks;
+    if !loaded.upgraded && !locks_map.is_empty() {
         // One-way upgrade of a v1 file on first open, before any signature:
         // from here on a release that reads only v1 refuses this file.
         append_owned_lock_wal(data_dir, &owned_lock_wal_v2_marker()?)?;
@@ -5330,13 +5337,24 @@ const OWNED_LOCK_WAL_SCHEMA_V2: &str = "postfiat-owned-lock-wal-v2";
 fn load_owned_input_locks(
     data_dir: &std::path::Path,
 ) -> io::Result<serde_json::Map<String, serde_json::Value>> {
-    load_owned_input_locks_with_format(data_dir).map(|(locks, _)| locks)
+    load_owned_input_locks_with_format(data_dir).map(|loaded| loaded.locks)
 }
 
-/// The locks and whether the WAL is already in the v2 format.
+struct LoadedOwnedInputLocks {
+    locks: serde_json::Map<String, serde_json::Value>,
+    upgraded: bool,
+    /// Byte length of the committed prefix when `owned_locks.wal` ends with an
+    /// uncommitted partial line (no trailing `\n`). `None` when the WAL is
+    /// absent, empty, or cleanly newline-terminated.
+    torn_tail_truncate_len: Option<u64>,
+}
+
+/// The locks, whether the WAL is already in the v2 format, and whether a torn
+/// uncommitted trailing line must be truncated by the lock-holding writer
+/// before appending.
 fn load_owned_input_locks_with_format(
     data_dir: &std::path::Path,
-) -> io::Result<(serde_json::Map<String, serde_json::Value>, bool)> {
+) -> io::Result<LoadedOwnedInputLocks> {
     let lock_path = data_dir.join("owned_locks.json");
     let mut locks = match std::fs::read_to_string(&lock_path) {
         Ok(text) => serde_json::from_str::<serde_json::Value>(&text)
@@ -5361,7 +5379,13 @@ fn load_owned_input_locks_with_format(
     let wal_path = data_dir.join("owned_locks.wal");
     let wal = match std::fs::read(&wal_path) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((locks, false)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(LoadedOwnedInputLocks {
+                locks,
+                upgraded: false,
+                torn_tail_truncate_len: None,
+            });
+        }
         Err(error) => return Err(error),
     };
     let mut upgraded = false;
@@ -5435,7 +5459,25 @@ fn load_owned_input_locks_with_format(
             }
         }
     }
-    Ok((locks, upgraded))
+    let torn_tail_truncate_len = (!wal.is_empty() && !ends_with_newline).then(|| {
+        wal.iter()
+            .rposition(|byte| *byte == b'\n')
+            .map_or(0, |pos| pos + 1) as u64
+    });
+    Ok(LoadedOwnedInputLocks {
+        locks,
+        upgraded,
+        torn_tail_truncate_len,
+    })
+}
+
+fn truncate_owned_lock_wal(data_dir: &std::path::Path, valid_len: u64) -> io::Result<()> {
+    let wal_path = data_dir.join("owned_locks.wal");
+    let wal = std::fs::OpenOptions::new().write(true).open(&wal_path)?;
+    wal.set_len(valid_len)?;
+    wal.sync_all()?;
+    std::fs::File::open(data_dir)?.sync_all()?;
+    Ok(())
 }
 
 fn append_owned_lock_wal(data_dir: &std::path::Path, record: &[u8]) -> io::Result<()> {
@@ -5494,8 +5536,8 @@ pub(super) fn load_owned_input_locks_for_snapshot(
 /// otherwise the single v2 marker record, so the restored directory keeps
 /// the one-way format and a release that reads only v1 refuses it.
 pub(super) fn owned_locks_wal_for_snapshot(data_dir: &std::path::Path) -> io::Result<Vec<u8>> {
-    let (locks, upgraded) = load_owned_input_locks_with_format(data_dir)?;
-    if upgraded || !locks.is_empty() {
+    let loaded = load_owned_input_locks_with_format(data_dir)?;
+    if loaded.upgraded || !loaded.locks.is_empty() {
         owned_lock_wal_v2_marker()
     } else {
         Ok(Vec::new())
