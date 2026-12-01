@@ -19,9 +19,9 @@ Tick each one as it is settled. The first option is the recommendation.
   - **Recommended: one signed parameters file, hashed whole into the first block:** name, supply, validator keys, starting balances, every feature switch, signature schemes, timing.
   - Option: only add the validator keys and the funded account to the hash. Smaller. Leaves the switches and timing scattered.
 
-- [ ] **4. Who takes the proxy fix.** This is what still stops the chain when one validator is down.
-  - **Recommended: Domagoj's simple fix on #357 first,** then rerun the six-machine test. Pass is 10 of 10 with the route cold.
-  - Option: merge [#415](https://github.com/postfiatorg/postfiatl1v2/pull/415), which removes the proxy's proposer logic. It depends on #374, which passed 1 of 4 on real machines.
+- [x] **4. The wallet proxy.** This is what still stops the chain when one validator is down.
+  - **Decided 1 December: the proper fix.** Validators make blocks and skip a dead proposer themselves; the proxy only forwards. It is a placeholder in milestone 11, [section 1a](11-network-scaling-and-expanded-testing.md), with what "done" means. It comes before the reset.
+  - Not chosen: the small fix inside the proxy. It would stop the stall and leave the chain depending on one web service.
 
 - [ ] **5. The issuer key on the new chain.** The current key sat on six internet-facing machines from July to November.
   - **Recommended: a fresh key that has never been on a validator,** held with the separate signer or offline.
@@ -65,7 +65,7 @@ Tick each one as it is settled. The first option is the recommendation.
 | # | Problem | Where it stands |
 | --- | --- | --- |
 | 1 | NAVCoin issuer key kept on validators | **Closed on the live machines.** Code fix merged. One decision left. |
-| 2 | One validator down stops the chain | **Fixed in the validators. Still stops through the wallet proxy.** Not yet proven on real machines. |
+| 2 | One validator down stops the chain | **Fixed in the validators. Still stops through the wallet proxy.** The proper fix is decided and not yet working on real machines. |
 | 3 | Block time swings between 2 and 9 seconds | **Half explained.** 2 s is distance. 9 s is our live machines. The cause on the live machines is not found. |
 | 4 | Other serious faults, found with the Lean work and the reviews | **Eight fixed and merged. Five repairs still open.** |
 | 5 | Anthropic's lattice papers | **No break of our signatures.** One design gap to close before the reset. |
@@ -73,7 +73,7 @@ Tick each one as it is settled. The first option is the recommendation.
 
 ```mermaid
 flowchart LR
-    A[Proxy fix<br/>#415 or the simple fix] --> B[One validator off<br/>passes on six real machines]
+    A[Validators drive the chain<br/>proxy only forwards] --> B[One validator off<br/>passes on six real machines]
     C[Repairs #401 #403<br/>#406 #408 #409] --> B
     B --> D[16 validators<br/>on real machines]
     E[Find the live<br/>slowdown] --> D
@@ -122,8 +122,8 @@ The validators themselves do skip the missing one, 15 to 17 blocks a minute, and
 
 **Before the reset.**
 
-1. Land the proxy fix. Rerun the six-machine test. Pass means 10 of 10 with the route cold.
-2. Fix #374's four points and rerun it on real machines.
+1. Make the validator loop carry the chain on real machines: fix what Domagoj found on #374 and rerun. Pass means 10 of 10 with one validator off and the chain idle beforehand.
+2. Reduce the proxy to forwarding (#415), and show the chain keeps going with the proxy switched off.
 3. Merge the catch-up repairs #406, #408, #409 after their second read.
 
 ## 3. Block time: 2 seconds or 9 seconds
@@ -243,7 +243,7 @@ Domagoj's finding is the sharp one: **two chains with the same name share the sa
 
 | # | Item | Milestone 11 section |
 | --- | --- | --- |
-| 1 | One validator off: 10 of 10 on six real machines, proxy route cold | 1 |
+| 1 | The chain runs without the proxy: one validator off, 10 of 10 on six real machines; proxy off, the chain keeps going | 1a |
 | 2 | Repairs merged with a second read: #401, #403, #406, #408, #409, #416 | 1, 7.13, 7.14 |
 | 3 | The live slowdown explained | 7.4 |
 | 4 | 16 validators on real machines | 3 |

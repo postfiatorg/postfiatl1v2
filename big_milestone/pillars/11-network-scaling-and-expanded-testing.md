@@ -32,6 +32,7 @@ The founder made these. They are settled; the to-do items below are the work to 
 | 11 | What happens to #323, #324 and tasknode #460? | Closed. Decision 4 replaces them. |
 | 12 | How long after a block may a late vote still count? | The block carrying it is stamped at most 30 seconds after the block it votes for, or it is the very next block. |
 | 13 | Does a validator that is always late count as present? | Yes. Its on-time share is published beside its present share. No second threshold for now. |
+| 16 | How is the wallet proxy problem fixed? | Properly: validators make blocks and skip a dead proposer themselves, and the proxy only forwards. The small fix inside the proxy is not enough. Decided 1 December. |
 | 14 | Two counted observers and the dates? | They must also agree on the first-active and recovery dates, or that validator gets no row. Built and merged in #363. |
 
 Items marked **(mine)** are my suggestions, not something the founder or Domagoj asked for.
@@ -77,6 +78,46 @@ Started 30 November 2026. Each piece is on its own branch and ends in a pull req
 - [ ] A stall alarm, in two parts (part 1 merged 30 November, [#362](https://github.com/postfiatorg/postfiatl1v2/pull/362), and running; part 2 waits on the heartbeat). Now, on the live chain: an alert when any validator is unreachable, or when a submitted transaction is not final within 60 seconds. After the heartbeat exists: an alert when no block has been made for 10 minutes (two missed heartbeats), shown by stopping the block loop on a test network. The 60 seconds and the 10 minutes are **(mine)**. Nothing reports a stall today.
 - [ ] Rerun Domagoj's test from #357. Pass means: one validator off, the chain keeps making blocks, in 10 of 10 runs.
 - [ ] Long-absence test. Pass means: one validator off for more than 2,000 blocks, the chain never stops, and the validator is back in step within one heartbeat of returning.
+
+## 1a. The chain runs without the wallet proxy — placeholder, must be done properly
+
+**Decided 1 December 2026: the proper fix, not the small one.**
+
+**The problem.** No validator makes a block by itself. The wallet proxy, a web service we run, picks whose turn it is and hands that validator the transaction. When that validator is off, the proxy is the one that must ask the others to skip it. In the common case it reports an error and stops. On six real machines the chain stalled 12 times out of 12 when the proxy had been idle for more than 10 seconds. On the quiet live chain that is always.
+
+**Why the small fix is not enough.** Teaching the proxy to ask for the skip would stop that stall. But the chain would still depend on one web service: if the proxy is down, no blocks are made, however healthy the validators are. And outside operators would have to give our proxy private access to their machines.
+
+**The proper fix.** Each validator makes blocks and skips a dead proposer by itself. The proxy only forwards transactions, and any validator can take one.
+
+**Where it stands.**
+
+- The validator block loop is merged ([#374](https://github.com/postfiatorg/postfiatl1v2/pull/374)). **On real machines it kept the chain going in only 1 run of 4 with one validator off.** It is not ready to rely on.
+- Removing the proxy's proposer logic is open ([#415](https://github.com/postfiatorg/postfiatl1v2/pull/415)).
+- Nothing on the live validators uses the loop yet. They still run the old two services.
+
+**What Domagoj found on real machines, to be fixed** (written on #374):
+
+- [ ] The loop can die while the process keeps serving. The validator then looks healthy and makes no blocks.
+- [ ] With one validator off, the first block came 49 to 283 seconds later, or not at all.
+- [ ] The validator the proxy talks to hit `storage_writer_busy` while its read service was holding submissions that were waiting to become final.
+- [ ] The proxy's 30-second timeout is the same as the first skip timeout, so a submission gives up at the moment the skip starts.
+- [ ] One sender's 16 transfers went into 16 blocks, not one.
+- [ ] A transfer takes 4.5 seconds through the proxy against 2.0 for the round itself.
+- [ ] Vote request files are never deleted.
+- [ ] Private actions never become final while the loop runs.
+- [ ] The size limit on a block is applied only by the proposer.
+
+**Done when,** on six machines in different places, with the loop running and the proxy only forwarding:
+
+- [ ] One validator switched off: the chain keeps making blocks, 10 runs of 10, with the chain idle beforehand.
+- [ ] The proxy switched off: the chain keeps its heartbeat, and a transaction sent straight to any validator becomes final.
+- [ ] The proxy holds no list of validators and has no access to any validator beyond a public submit address.
+- [ ] Many transactions from one sender land in one block.
+- [ ] A transfer through the proxy takes about as long as one round.
+- [ ] The same at 16 validators.
+- [ ] The live six are moved to the loop, with a written way back.
+
+**Order.** This comes before the reset. The new chain must not start life depending on the proxy.
 
 ## 2. Uptime must be measured fairly
 

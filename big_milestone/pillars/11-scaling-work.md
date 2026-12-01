@@ -72,6 +72,8 @@ This is the most important track. Founder decisions 1, 2 and 3.
 
 **A2. Validators make blocks and skip a dead proposer themselves.** Merged in [#374](https://github.com/postfiatorg/postfiatl1v2/pull/374) (all 10 review items fixed plus `review/validator-loop-integration-dec01` pieces, 2,225-block `release-replay-check` pass, 16/16 CI green).
 
+**Founder decision, 1 December: the proper fix.** The chain must run without the wallet proxy. The small fix inside the proxy is not enough. What "done" means is in [milestone 11, section 1a](11-network-scaling-and-expanded-testing.md). A2 and A3 are that work, and it comes before the reset.
+
 **A3. The wallet proxy only forwards transactions.** Remove its proposer choice and its round-skipping (`wallet-proxy/rpc-routing.js`). Waits on A2.
 
 **A4. Stall alarm, part 2.** Alert when no block has been made for two heartbeat intervals. Waits on A2.
