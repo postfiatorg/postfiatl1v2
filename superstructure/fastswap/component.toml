@@ -27,13 +27,10 @@ url = "https://postfiat.org/research/private-nav-otc-swaps/"
 url = "https://postfiat.org/research/private-nav-swap-explainer/"
 
 [[posts]]
-url = "https://postfiat.org/research/private-otc-swaps-primer/"
+url = "https://postfiat.org/research/private-otc-swaps/primer/"
 
 [[posts]]
 url = "https://postfiat.org/research/private-otc-swaps/"
-
-[[posts]]
-url = "https://postfiat.org/research/proven-private-swap/"
 
 [[posts]]
 url = "https://postfiat.org/research/trustless-pftl-uniswap-bridges/"

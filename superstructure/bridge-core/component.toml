@@ -23,7 +23,7 @@ kind = "deployment record"
 path = "deployments/wallet-bridge-mainnet-20260730"
 
 [[posts]]
-url = "https://postfiat.org/blog/pfusdc-trustless-bridge/"
+url = "https://postfiat.org/pfusdc-trustless-bridge/"
 
 [[posts]]
 url = "https://postfiat.org/research/trustless-pftl-uniswap-bridges/"

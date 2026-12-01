@@ -77,13 +77,4 @@ kind = "deployment record"
 path = "deployments/pfusdc-tier4-v3-accel-short-epoch6-20260719"
 
 [[posts]]
-url = "https://postfiat.org/blog/pfusdc-trustless-bridge/"
-
-[[posts]]
-url = "https://postfiat.org/blog/pfusdc/"
-
-[[posts]]
-url = "https://postfiat.org/research/pfusdc-arc-vault-domain/"
-
-[[posts]]
-url = "https://postfiat.org/research/shielded-hyperliquid-funding-pfusdc/"
+url = "https://postfiat.org/pfusdc-trustless-bridge/"

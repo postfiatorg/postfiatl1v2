@@ -28,19 +28,10 @@ package = "formal/lean/navcoin-vault"
 covers = ""        # which code paths the model is tied to; empty until stated
 
 [[posts]]
-url = "https://postfiat.org/blog/canonical-navcoin-transaction/"
-
-[[posts]]
-url = "https://postfiat.org/blog/navcoin-collateralization/"
+url = "https://postfiat.org/canonical-navcoin-transaction/"
 
 [[posts]]
 url = "https://postfiat.org/blog/navcoin-counterparty-risk/"
-
-[[posts]]
-url = "https://postfiat.org/blog/navcoin-ethereum/"
-
-[[posts]]
-url = "https://postfiat.org/blog/navcoin-otc-mvp-proven/"
 
 [[posts]]
 url = "https://postfiat.org/blog/navcoin-proposal/"

@@ -6,9 +6,10 @@ its spec, its code, its proofs, its adversarial evidence, what runs it, and its 
 This script fails if a manifest is malformed or points at something that does not exist.
 It also reports source folders that no component claims.
 
-Usage: scripts/check-superstructure [--json] [--strict]
+Usage: scripts/check-superstructure [--json] [--strict] [--check-urls]
 
 A broken manifest is an error. A core component with no spec is a gap: it is reported, and it fails only with --strict.
+--check-urls fetches every declared post address and reports any that does not answer 200 as an error.
 """
 import json, os, sys, glob
 try:
@@ -63,6 +64,12 @@ def main():
             warnings.append(f"{where}: declares no code")
         for p in m.get("posts", []):
             if not str(p.get("url", "")).startswith("http"): errors.append(f"{where}: posts.url must be a full address")
+            elif "--check-urls" in sys.argv:
+                import urllib.request, urllib.error
+                try: code = urllib.request.urlopen(urllib.request.Request(p["url"], headers={"User-Agent": "check-superstructure"}), timeout=20).status
+                except urllib.error.HTTPError as e: code = e.code
+                except Exception as e: code = type(e).__name__
+                if code != 200: errors.append(f"{where}: post {p['url']} answered {code}")
         comps[d] = m
     for cid, m in comps.items():
         for dep in m.get("depends_on", []):

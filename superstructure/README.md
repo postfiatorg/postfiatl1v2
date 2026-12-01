@@ -46,3 +46,7 @@ These are read from the tools and must never be typed in:
 2. A pull request that adds or replaces a spec updates `[spec] path`.
 3. Every folder under `crates/` is claimed by one component.
 4. Run `scripts/check-superstructure` before pushing. It fails on a manifest that is malformed or points at something that does not exist. It reports core components with no spec as gaps.
+
+## Posts
+
+A `[[posts]]` entry is the public address of a published post, exactly as the site serves it. Drafts and unpublished posts are not listed. `scripts/check-superstructure --check-urls` fetches each one and fails on any that does not answer.
