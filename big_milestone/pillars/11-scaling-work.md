@@ -105,10 +105,7 @@ Merged behind its activation height in [#366](https://github.com/postfiatorg/pos
 
 Founder decisions 4, 5, 12, 13, 14 and the quiet-chain rule.
 
-**C1. A time in every block; late votes recorded on chain.**
-Start: [#371](https://github.com/postfiatorg/postfiatl1v2/pull/371). Reviewed twice. Left: the quiet-chain rule (a late vote may be carried by any of the next f+1 blocks), ask peers in parallel when fetching a locked block's fields, read the window from the chain in the observer, and seven small items listed on the branch.
-
-Done when: on six validators with one slowed, the slow one scores 100% present with its on-time share shown, and a switched-off one shows absent; the live chain's measure is unchanged.
+**C1. A time in every block; late votes recorded on chain.** Merged in [#371](https://github.com/postfiatorg/postfiatl1v2/pull/371) (gated by `block_clock_activation_height`, composing with `native_supply_atoms` and `heartbeat_block_activation_height`, quiet-chain `f+1` late-vote window, already-applied certificate verification tightened, 2,225-block `release-replay-check` pass, 16/16 CI green).
 
 **C2. Task Node accepts the new measure.** Only needed for a chain with the block clock. The five changes to `server/l1-uptime-feed.js` are listed in #371. Waits on C1.
 
