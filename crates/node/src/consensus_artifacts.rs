@@ -5290,7 +5290,7 @@ pub(super) fn load_active_validator_pubkeys(
     let next_height = tip
         .height
         .checked_add(1)
-        .ok_or_else(|| invalid_data("block height overflow"))?;
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "block height overflow"))?;
     let (governance, registry) = validator_set_state_for_block(&store, &genesis, next_height)?;
     active_validator_pubkeys_in(&registry, &governance)
 }
