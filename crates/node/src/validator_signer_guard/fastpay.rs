@@ -3,13 +3,15 @@
 //! append-only file beside the consensus guard state and written before the
 //! signature is made.
 //!
-//! The rule mirrors the node's lock table (`reserve_owned_input_locks` in
-//! `consensus_artifacts.rs`): across committees, for one owned input
-//! `(object id, version)` the key signs at most one order. Owned-lane v2 transfers and
-//! unwraps and FastPay v3 transfers and unwraps share one table, so a transfer
-//! and an unwrap cannot both get a vote for the same input version. An order
-//! is identified as the node identifies it: a v2 order by its order hash, a v3
-//! order by its lock id, which the signer recomputes from the order.
+//! The signer enforces a stricter cross-committee rule than the node's own
+//! lock table (`reserve_owned_input_locks` in `consensus_artifacts.rs`, which
+//! scopes locks by `registry_id`): across committees, for one owned input
+//! `(object id, version)` the key signs at most one order. Owned-lane v2
+//! transfers and unwraps and FastPay v3 transfers and unwraps share one table,
+//! so a transfer and an unwrap cannot both get a vote for the same input
+//! version. An order is identified as the node identifies it: a v2 order by
+//! its order hash, a v3 order by its lock id, which the signer recomputes
+//! from the order.
 //!
 //! The node has no equivalent rule for apply acknowledgements and fence
 //! statuses: it derives them from its certified ledger. The signer keeps them
@@ -173,6 +175,18 @@ impl FastPayLedger {
             // A later record replaces an earlier value: FastSwap round and
             // lock marks advance. FastPay entries are written once.
             for (key, value) in record.entries {
+                if (record.schema == SCHEMA && key.starts_with("in|"))
+                    || (record.schema == LEGACY_SCHEMA && key.starts_with("input|"))
+                {
+                    return Err(refusal(
+                        "validator_signer_state_invalid",
+                        format!(
+                            "{FASTPAY_WAL} line {} has key prefix incompatible with schema {}",
+                            index + 1,
+                            record.schema
+                        ),
+                    ));
+                }
                 let key = if record.schema == LEGACY_SCHEMA && key.starts_with("in|") {
                     legacy_input_key(&key)?
                 } else {
@@ -308,6 +322,13 @@ fn legacy_input_key(encoded: &str) -> io::Result<String> {
     ) else {
         return Err(invalid());
     };
+    if key.is_empty()
+        || version.is_empty()
+        || !version.bytes().all(|byte| byte.is_ascii_digit())
+        || (version.len() > 1 && version.starts_with('0'))
+    {
+        return Err(invalid());
+    }
     Ok(input_key(key, id, version.parse().map_err(|_| invalid())?))
 }
 

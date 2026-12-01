@@ -74,14 +74,23 @@ Names used below: `<v>` is the validator id (for example `validator-5`),
     stop it at the ready line, and start the unit.
 - If `lanes.wal` is missing the signer does not start
   (`lanes.wal is missing`): it is created once, when the record is created.
-- The signer reads version 1 lane records and checks their input reservations across registry roots. Conflicting or ambiguous historical input records stop startup and require operator investigation. New owned-input reservations use version 2. Older signer binaries refuse to reopen a journal containing a version 2 record. Keep the complete journal when moving or restoring the signer.
+- The signer reads version 1 lane records and checks their input reservations
+  across registry roots. Conflicting or ambiguous historical input records
+  stop startup and require operator investigation. New owned-input
+  reservations use version 2 (`postfiat.validator-signer.fastpay.v2`).
+  Upgrading to version 2 is one-way: older signer binaries refuse to reopen
+  a journal containing a version 2 record. Never truncate, edit, or strip
+  lines from `lanes.wal` to force a downgrade, and never copy or restore the
+  guard directory from a backup (make a new key instead).
 - For FastPay and the owned lane, the signer gets the order, acknowledgement
   or status as JSON beside the bytes, encodes it again itself and refuses
   unless the bytes match. It then refuses (`validator_signer_double_sign`):
-  - a vote for an order on an owned input version (object id, version) it has already voted on for another order. This is the
-    node's own rule (`reserve_owned_input_locks`); owned-lane v2 and FastPay
-    v3 transfers and unwraps share it. A v3 order's lock id must be the
-    order's own;
+  - a vote for an order on an owned input version `(object id, version)` it
+    has already voted on for another order, across committees. This is
+    stricter than the key-file node's lock table (`reserve_owned_input_locks`,
+    which scopes locks by `registry_id`); owned-lane v2 and FastPay v3
+    transfers and unwraps share it. A v3 order's lock id must be the order's
+    own;
   - an apply acknowledgement or a confirmed fence status that names another
     order than the one it voted for under that lock. Certificates are not
     compared: any quorum of votes makes a different certificate digest, and a
@@ -163,8 +172,8 @@ What it does not protect against. An attacker who controls the node (the
 - **FastPay.** For every owned input version this key has not voted on, get
   a vote on any order spending it. The signer does not check the owner's
   signature, balances or the admission window; the certificate's owner
-  signature is checked when it is applied. The input reservation survives changes of committee and registry root.
-  It can also
+  signature is checked when it is applied. The input reservation survives
+  changes of committee and registry root. It can also
   get one false terminal answer for a lock this key has not answered yet,
   or a false "not terminal" for a lock it has not signed terminal.
 - **FastSwap.** For every swap round and object this key has not signed
@@ -670,11 +679,16 @@ systemctl start postfiat-<v>-rpc.service
 
 Then check all six agree (step 2).
 
-Rollback is safe for double signing: the node writes its own vote locks,
-consensus-v2 safety files, FastPay locks and FastSwap store before it asks
-the signer, in both setups, so the key-file node knows everything the
-signer signed. Keep `/var/lib/postfiat-signer/<v>/guard`. Never delete it
-while the key can sign.
+Rollback is safe for consensus double signing: the node writes its own vote
+locks, consensus-v2 safety files, FastPay locks and FastSwap store before it
+asks the signer, in both setups, so the key-file node knows everything the
+signer signed. Note that the signer's FastPay input rule is stricter than the
+key-file node's (`reserve_owned_input_locks` scopes locks by `registry_id`):
+if a committee or registry change happens while rolled back, the key-file
+node could sign a conflicting cross-committee vote on an already-voted input
+version, and re-importing into the signer on move-back will refuse with
+`validator_signer_state_invalid`. Keep `/var/lib/postfiat-signer/<v>/guard`.
+Never delete it while the key can sign.
 
 The other direction does not hold: everything the key-file node signs while
 rolled back never reaches the signer's record. So when you move again:

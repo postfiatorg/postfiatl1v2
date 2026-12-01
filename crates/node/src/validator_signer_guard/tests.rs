@@ -1415,10 +1415,113 @@ pub(super) mod fastpay_rule {
         std::fs::write(&wal, &prior).unwrap();
         let guard = d.open(false);
         vote(&guard, &first).unwrap();
-        assert!(vote(&guard, &order("coin", 2, "bob")).is_err());
+        let err = vote(&guard, &order("coin", 2, "bob")).unwrap_err();
+        assert!(err.contains("validator_signer_double_sign"), "{err}");
         drop(guard);
         std::fs::write(&wal, prior + &legacy("later", "different")).unwrap();
-        assert!(SignerGuard::open(&d.state(), false, vec!["test-key".into()], None, None).is_err());
+        let err = SignerGuard::open(&d.state(), false, vec!["test-key".into()], None, None)
+            .err()
+            .expect("conflicting v1 history must fail closed")
+            .to_string();
+        assert!(err.contains("validator_signer_state_invalid"), "{err}");
+    }
+
+    #[test]
+    fn v2_wal_schema_separation_prefix_validation_and_malformed_v1_keys_fail_closed() {
+        let d = Directory::new();
+        let guard = d.open(true);
+        let first = order("coin", 2, "alice");
+        vote(&guard, &first).unwrap();
+        // Non-input fence status retains v1 schema while owned-input votes emit v2.
+        sign_status(&guard, &status(&first.recovery.lock_id, None, 10)).unwrap();
+        drop(guard);
+
+        let wal_path = d.state().join("lanes.wal");
+        let wal_text = std::fs::read_to_string(&wal_path).unwrap();
+        let lines: Vec<&str> = wal_text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        let line0: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        let line1: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(line0["schema"], "postfiat.validator-signer.fastpay.v2");
+        assert_eq!(line1["schema"], "postfiat.validator-signer.fastpay.v1");
+
+        // Flipping schema without recomputing digest fails checksum.
+        let mut tampered = line0.clone();
+        tampered["schema"] = serde_json::json!("postfiat.validator-signer.fastpay.v1");
+        std::fs::write(&wal_path, format!("{tampered}\n")).unwrap();
+        let err = SignerGuard::open(&d.state(), false, vec!["test-key".into()], None, None)
+            .err()
+            .expect("schema tamper must fail checksum")
+            .to_string();
+        assert!(err.contains("validator_signer_state_invalid"), "{err}");
+
+        let signer = fastpay::key_tag(&public()).unwrap();
+        let write_record = |schema: &str, key: &str, value: &str| {
+            let entries = vec![(key.to_string(), value.to_string())];
+            let digest = hash_hex(schema, &serde_json::to_vec(&entries).unwrap());
+            format!(
+                "{}\n",
+                serde_json::json!({ "schema": schema, "entries": entries, "digest": digest })
+            )
+        };
+
+        // Mismatched schema/prefix combinations fail closed.
+        for (schema, key) in [
+            (
+                "postfiat.validator-signer.fastpay.v2",
+                format!("in|{signer}|reg|coin|2"),
+            ),
+            (
+                "postfiat.validator-signer.fastpay.v1",
+                format!("input|{signer}|coin|2"),
+            ),
+        ] {
+            std::fs::write(&wal_path, write_record(schema, &key, "lock")).unwrap();
+            let err = SignerGuard::open(&d.state(), false, vec!["test-key".into()], None, None)
+                .err()
+                .expect("mismatched schema/prefix must fail")
+                .to_string();
+            assert!(err.contains("validator_signer_state_invalid"), "{err}");
+        }
+
+        // Malformed or ambiguous legacy v1 input keys fail closed.
+        for bad_key in [
+            format!("in|{signer}|reg|extra|coin|2"),
+            format!("in|{signer}|coin|2"),
+            format!("in|{signer}|reg|coin|abc"),
+            format!("in|{signer}|reg|coin|+2"),
+            format!("in|{signer}|reg|coin|02"),
+            "in||reg|coin|2".to_string(),
+        ] {
+            std::fs::write(
+                &wal_path,
+                write_record("postfiat.validator-signer.fastpay.v1", &bad_key, "lock"),
+            )
+            .unwrap();
+            let err = SignerGuard::open(&d.state(), false, vec!["test-key".into()], None, None)
+                .err()
+                .expect("malformed v1 key must fail")
+                .to_string();
+            assert!(err.contains("validator_signer_state_invalid"), "{err}");
+        }
+
+        // A v1 record conflicting with a later v2 record fails closed on reopen.
+        let v1_line = write_record(
+            "postfiat.validator-signer.fastpay.v1",
+            &format!("in|{signer}|old-reg|coin|2"),
+            "lock-a",
+        );
+        let v2_line = write_record(
+            "postfiat.validator-signer.fastpay.v2",
+            &format!("input|{signer}|coin|2"),
+            "lock-b",
+        );
+        std::fs::write(&wal_path, format!("{v1_line}{v2_line}")).unwrap();
+        let err = SignerGuard::open(&d.state(), false, vec!["test-key".into()], None, None)
+            .err()
+            .expect("v1 vs v2 conflict must fail closed")
+            .to_string();
+        assert!(err.contains("validator_signer_state_invalid"), "{err}");
     }
 
     #[test]
@@ -1428,13 +1531,26 @@ pub(super) mod fastpay_rule {
         let mut locks = serde_json::Map::new();
         locks.insert("coin:2:first".into(), "one".into());
         locks.insert("coin:2:second".into(), "two".into());
-        assert!(guard.import_owned_locks(&[public()], &locks).is_err());
+        let err = guard
+            .import_owned_locks(&[public()], &locks)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("validator_signer_state_invalid"), "{err}");
         assert_eq!(guard.fastpay_entries(), 0);
         locks.insert("coin:2:second".into(), "one".into());
         assert_eq!(
             guard.import_owned_locks(&[public()], &locks).unwrap(),
             ImportCount { read: 2, added: 1 }
         );
+        // Importing a conflicting lock against an already-recorded v2 entry also fails closed.
+        let mut clash = serde_json::Map::new();
+        clash.insert("coin:2:third".into(), "different".into());
+        let err = guard
+            .import_owned_locks(&[public()], &clash)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("validator_signer_state_invalid"), "{err}");
+        assert_eq!(guard.fastpay_entries(), 1);
     }
 
     /// Review R-C: an acknowledgement is not a terminal answer, so a later
@@ -1528,6 +1644,23 @@ fn imported_owned_locks_refuse_a_conflicting_order_after_the_move() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("validator_signer_double_sign"), "{error}");
+    let mut cross_committee_conflict = fastpay_rule::order("obj-9", 2, "mallory");
+    cross_committee_conflict.domain.registry_id = "f".repeat(96);
+    cross_committee_conflict.recovery.lock_id =
+        postfiat_types::fastpay_transfer_lock_id_v1(&cross_committee_conflict);
+    let cross_err = guard
+        .reserve_fastpay(
+            &public(),
+            postfiat_execution::OWNED_TRANSFER_CONTEXT_V3,
+            &postfiat_execution::owned_transfer_v3_signing_bytes(&cross_committee_conflict),
+            Some(&serde_json::to_string(&cross_committee_conflict).unwrap()),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        cross_err.contains("validator_signer_double_sign"),
+        "{cross_err}"
+    );
     guard
         .reserve_fastpay(
             &public(),
