@@ -68,20 +68,7 @@ This is the most important track. Founder decisions 1, 2 and 3.
 
 **A0. Skipping a dead proposer must not slow down as the chain grows.** Merged in [#387](https://github.com/postfiatorg/postfiatl1v2/pull/387) (targeted O(1) QC lookup, 1.14 s at block 3 vs 1.25 s at block 3,000 on redb, 2,225-block `release-replay-check` pass, tamper tests).
 
-**A1. Proposer moves on at quorum; a returning validator pulls what it missed.**
-Start: [#377](https://github.com/postfiatorg/postfiatl1v2/pull/377), branch `scale/quorum-delivery`. Built and reviewed. The review found no safety hole. Check the branch head first: some of these may already be fixed.
-
-- The catch-up server holds the store open while it writes a reply. On the live layout the block-making program is a separate process and is locked out. Build the reply, close the store, then write. Add a two-process test on the redb store.
-- Catch-up opens a new connection per read, and the live services exit after a fixed number of connections. Reuse one connection.
-- The batch loop's crash recovery still waits for every delivery. Use the new quorum gate there.
-- A validator exactly one block behind never pulls. No test covers the triggers that start a pull.
-- An unreadable quarantine record stops the node proposing for good.
-- Retirement renames a job before checking it, and can leave a folder that fails every later round.
-- Hitting the outbox limit fails a round after its block is certified. A certified block must never be lost to bookkeeping.
-- Write the mixed-version and no-downgrade note.
-- Detect "the blocks I need were pruned everywhere" and say so clearly.
-
-Done when: with one of six off, the chain makes blocks in 10 of 10 runs of the [#357](https://github.com/postfiatorg/postfiatl1v2/issues/357) test; a validator away for more than 2,000 blocks, at the real limits and on the redb store, is back in step by itself; two of six off stops safely and resumes.
+**A1. Proposer moves on at quorum; a returning validator pulls what it missed.** Merged in [#377](https://github.com/postfiatorg/postfiatl1v2/pull/377) (all 9 review findings fixed, two-process `redb` test verified fail-before/pass-after, 10/10 `one-validator-off-local-check --redb` pass, >2,000-block `redb` absence caught up in 198.0 s, 2,225-block `release-replay-check` pass, 15/15 CI green).
 
 **A2. Validators make blocks and skip a dead proposer themselves.**
 Start: [#374](https://github.com/postfiatorg/postfiatl1v2/pull/374), branch `scale/validator-loop`. Built and reviewed. Safety held. Waits on A1.
