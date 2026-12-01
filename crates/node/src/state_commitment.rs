@@ -2040,6 +2040,9 @@ fn assert_genesis_commitment_inventory_complete(genesis: &Genesis) {
         external_lane_export_root_activation_height: _,
         // Committed through the genesis hash, and only when set.
         consensus_v2_timeout_qc_merge_activation_height: _,
+        // Committed through the genesis hash; it changes only which signed
+        // governance actions are accepted, not any state encoding.
+        governance_bft_quorum_v1_activation_height: _,
     } = genesis;
 }
 

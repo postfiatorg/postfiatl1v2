@@ -73,6 +73,17 @@ pub const GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT: &str =
 /// or one whose live value is disabled. Unset keeps the historical rules.
 pub const GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT: &str =
     "navcoin_vault_safety_v1_activation_height";
+/// Governance BFT quorum v1 (one-way, earliest committed height wins). From
+/// this height every signed governance action needs a declared quorum of at
+/// least the BFT quorum of the current active validators, and at least that
+/// many distinct valid signatures from them: every amendment kind, every
+/// validator registry update, FastSwap and FastPay installs and vault route
+/// activations. Unsigned governance-agent dry-run records are refused. Higher
+/// minimums that a kind already has are kept. Unset keeps the historical
+/// rule, a quorum each action declares for itself, so archived chains replay
+/// unchanged. A genesis may set the same height (`Genesis`).
+pub const GOVERNANCE_KIND_GOVERNANCE_BFT_QUORUM_V1_ACTIVATION_HEIGHT: &str =
+    "governance_bft_quorum_v1_activation_height";
 pub const GOVERNANCE_KIND_REPLICATED_STATE_V2_ACTIVATION_HEIGHT: &str =
     "replicated_state_v2_activation_height";
 pub const GOVERNANCE_KIND_BRIDGE_EXIT_ROOT_ACTIVATION_HEIGHT: &str =
@@ -1887,6 +1898,12 @@ impl GovernanceState {
     /// Execution gate for the NAVCoin vault safety rules; one-way.
     pub fn navcoin_vault_safety_v1_activation_height(&self) -> Option<u64> {
         self.earliest_amendment_value(GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT)
+    }
+
+    /// Governance BFT quorum v1 scheduled by governance; one-way. Use
+    /// `governance_bft_quorum_v1_active`, which also reads the genesis option.
+    pub fn governance_bft_quorum_v1_activation_height(&self) -> Option<u64> {
+        self.earliest_amendment_value(GOVERNANCE_KIND_GOVERNANCE_BFT_QUORUM_V1_ACTIVATION_HEIGHT)
     }
 
     /// The earliest committed height, as `replicated_state_v2` does: a later

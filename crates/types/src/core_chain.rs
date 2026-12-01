@@ -363,6 +363,35 @@ pub struct Genesis {
     /// sets it by governance amendment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consensus_v2_timeout_qc_merge_activation_height: Option<u64>,
+    /// Height from which governance actions need the BFT quorum of the
+    /// active validators (`GOVERNANCE_KIND_GOVERNANCE_BFT_QUORUM_V1_ACTIVATION_HEIGHT`).
+    /// `Some(1)` turns the rule on from the first block. Absent, so existing
+    /// genesis files and hashes are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub governance_bft_quorum_v1_activation_height: Option<u64>,
+}
+
+/// The earliest of the genesis option and the governed height; one-way.
+pub fn governance_bft_quorum_v1_activation_height(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+) -> Option<u64> {
+    match (
+        genesis.governance_bft_quorum_v1_activation_height,
+        governance.governance_bft_quorum_v1_activation_height(),
+    ) {
+        (Some(left), Some(right)) => Some(left.min(right)),
+        (left, right) => left.or(right),
+    }
+}
+
+pub fn governance_bft_quorum_v1_active(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+    height: u64,
+) -> bool {
+    governance_bft_quorum_v1_activation_height(genesis, governance)
+        .is_some_and(|activation| height >= activation)
 }
 
 impl Genesis {
@@ -382,6 +411,7 @@ impl Genesis {
             external_lanes: None,
             external_lane_export_root_activation_height: None,
             consensus_v2_timeout_qc_merge_activation_height: None,
+            governance_bft_quorum_v1_activation_height: None,
         }
     }
 
@@ -401,6 +431,7 @@ impl Genesis {
             external_lanes: None,
             external_lane_export_root_activation_height: None,
             consensus_v2_timeout_qc_merge_activation_height: None,
+            governance_bft_quorum_v1_activation_height: None,
         }
     }
 
@@ -445,6 +476,11 @@ impl Genesis {
         }
         if self.ordered_history_v2_activation_height == Some(0) {
             return Err("genesis ordered_history_v2_activation_height must be positive".to_string());
+        }
+        if self.governance_bft_quorum_v1_activation_height == Some(0) {
+            return Err(
+                "genesis governance_bft_quorum_v1_activation_height must be positive".to_string(),
+            );
         }
         if let Some(lanes) = &self.external_lanes {
             validate_genesis_external_lanes(lanes, self.expected_native_supply_atoms())?;
