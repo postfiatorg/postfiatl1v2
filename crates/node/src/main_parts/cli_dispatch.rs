@@ -835,7 +835,120 @@ include!("cli_dispatch_parts/group_03.rs");
 include!("cli_dispatch_parts/group_04.rs");
 include!("cli_dispatch_parts/group_05.rs");
 
+/// Flags of `upgrade` that take a value (see `docs/specs/validator-rpc-profiles-v1.md` 3.1).
+const UPGRADE_VALUE_FLAGS: &[&str] = &[
+    "--manifest-file",
+    "--channel-url",
+    "--binary-file",
+    "--keyset-file",
+    "--data-dir",
+    "--installed-manifest-file",
+    "--catch-up-source",
+    "--exclude-path",
+    "--rotate-keyset",
+    "--signer-guard-dir",
+    "--binary-path",
+    "--backup-dir",
+    "--service-units",
+    "--rpc-host",
+    "--rpc-port",
+    "--health-timeout-ms",
+    "--arch",
+];
+
+/// Flags of `upgrade` that take no value.
+const UPGRADE_SWITCH_FLAGS: &[&str] = &["--check", "--yes", "--json"];
+
+const UPGRADE_USAGE: &str = "usage:
+  postfiat-node upgrade [OPTIONS]
+
+Applies a 2-of-3 signed release, or with --check only reports on it.
+Without --check it stops the node's services, swaps the binary and restarts them.
+
+options:
+  --check                         read-only preflight; changes no files or services
+  --manifest-file PATH            local release manifest (instead of --channel-url)
+  --channel-url URL               release channel (default: the fixed release channel)
+  --binary-file PATH              local candidate binary instead of downloading it
+  --keyset-file PATH              pinned release keyset (default /etc/postfiat/release-keyset.json)
+  --data-dir PATH                 node data directory (default /var/lib/postfiat/validator-0)
+  --installed-manifest-file PATH  installed release manifest (default /etc/postfiat/release-manifest.json; `none` leaves it alone)
+  --catch-up-source HOST:PORT     RPC of another node to catch up from after a rollback
+  --exclude-path NAME             data-dir entry left out of backup and rollback (repeatable)
+  --rotate-keyset FILE            apply a release keyset rotation and exit
+  --signer-guard-dir PATH         double-sign guard directory, never copied (default /var/lib/postfiat/signer-guard)
+  --binary-path PATH              installed binary to swap (default /usr/local/bin/postfiat-node)
+  --backup-dir PATH               backups, journal and lock (default /var/lib/postfiat/backups)
+  --service-units UNITS           comma-separated systemd units to stop and start (`none` for no units)
+  --rpc-host HOST                 RPC host for the health probe (default 127.0.0.1)
+  --rpc-port PORT                 RPC port for the health probe (default 27650)
+  --health-timeout-ms MS          health wait before an automatic rollback (default 60000)
+  --arch ARCH                     linux-x86_64 or linux-aarch64 (default: this host's)
+  --yes                           confirm without a terminal (required when stdin is not a TTY, unless --check)
+  --json                          print the postfiat-node-upgrade-report-v1 JSON report
+  -h, --help                      print this help and exit
+
+spec: docs/specs/validator-rpc-profiles-v1.md section 3
+";
+
+const TOP_USAGE: &str = "usage:
+  postfiat-node top [OPTIONS]
+
+Read-only terminal dashboard of a node over its RPC.
+
+options:
+  --rpc-host HOST                 RPC host (default 127.0.0.1; loopback unless --allow-remote-rpc)
+  --rpc-port PORT                 RPC port (default 27650)
+  --allow-remote-rpc              allow a non-loopback --rpc-host
+  --data-dir PATH                 data directory for disk figures (never opened as a store)
+  --uptime-feed-url URL           signed postfiat-validator-uptime-v1 feed
+  --uptime-feed-file PATH         the same feed from a local file
+  --observer-keyset-file PATH     observer keyset for the feed (default /etc/postfiat/observer-keyset.json)
+  --release-manifest-url URL      signed release manifest for upgrade alerts
+  --release-manifest-file PATH    the same manifest from a local file
+  --release-keyset-file PATH      release keyset (default /etc/postfiat/release-keyset.json)
+  --refresh-ms MS                 poll interval, 500..=60000 (default 2000)
+  --timeout-ms MS                 RPC timeout (default 5000)
+  --now-unix SECONDS              fixed clock for the snapshot
+  --once                          render one snapshot and exit
+  --json                          print postfiat-node-top-snapshot-v1 JSON
+  --no-color                      no ANSI colors
+  -h, --help                      print this help and exit
+
+spec: docs/specs/validator-rpc-profiles-v1.md section 4
+";
+
+fn is_help_flag(arg: &str) -> bool {
+    matches!(arg, "--help" | "-h" | "help")
+}
+
+/// The first argument `upgrade` does not know, or a value flag with no value.
+fn upgrade_argument_error(flags: &[String]) -> Option<String> {
+    let mut index = 0;
+    while index < flags.len() {
+        let arg = flags[index].as_str();
+        if UPGRADE_VALUE_FLAGS.contains(&arg) {
+            if index + 1 >= flags.len() {
+                return Some(format!("{arg} needs a value"));
+            }
+            index += 2;
+        } else if UPGRADE_SWITCH_FLAGS.contains(&arg) {
+            index += 1;
+        } else {
+            return Some(format!(
+                "unknown argument `{arg}` for `upgrade`; run `postfiat-node upgrade --help`"
+            ));
+        }
+    }
+    None
+}
+
 fn run_upgrade_command(flags: &[String]) -> i32 {
+    // Help first: before any lock, keyset, network or file is touched.
+    if flags.iter().any(|arg| is_help_flag(arg)) {
+        print!("{UPGRADE_USAGE}");
+        return 0;
+    }
     use postfiat_node::release_upgrade::{
         execute_upgrade, format_upgrade_human_report, LiveUpgradeSystemHooks, UpgradeOptions,
         DEFAULT_INSTALLED_MANIFEST_FILE, DEFAULT_RELEASE_KEYSET_FILE, DEFAULT_SIGNER_GUARD_DIR, DEFAULT_UPGRADE_BACKUP_DIR,
@@ -879,6 +992,9 @@ fn run_upgrade_command(flags: &[String]) -> i32 {
         if flag_present(flags, removed) {
             return parse_err(format!("{removed} is not an option of `upgrade`"));
         }
+    }
+    if let Some(message) = upgrade_argument_error(flags) {
+        return parse_err(message);
     }
     let exclude_paths: Vec<String> = flags
         .windows(2)

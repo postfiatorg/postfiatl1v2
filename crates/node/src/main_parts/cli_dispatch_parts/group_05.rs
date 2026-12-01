@@ -3698,6 +3698,11 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
             run_rpc_http_edge(options)
         }
         "top" => {
+            // Help first: before any connection is made.
+            if flags.iter().any(|arg| is_help_flag(arg)) {
+                print!("{TOP_USAGE}");
+                return Ok(());
+            }
             use postfiat_node::validator_top::{
                 run_validator_top, ValidatorTopOptions, DEFAULT_OBSERVER_KEYSET_FILE,
                 DEFAULT_TOP_REFRESH_MS, DEFAULT_TOP_RELEASE_KEYSET_FILE, DEFAULT_TOP_RPC_HOST,
