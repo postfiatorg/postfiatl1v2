@@ -15,7 +15,7 @@ Rust `postfiat-node` and `postfiat-rpc-sdk` binaries used by the node.
 | Function | What it does |
 | --- | --- |
 | `create_wallet()` | Creates a transparent ML-DSA wallet key file and backup file. |
-| `request_faucet_pft()` | Creates and applies a local faucet funding batch. |
+| `request_faucet_pft()` | Creates and applies a local faucet funding batch, signed with `<data_dir>/faucet_key.json`. It takes no faucet key path, and chains created since #390 keep no key in a data directory; there, use the CLI flow of the [faucet runbook](../runbooks/faucet-testnet-transactions.md). |
 | `send_pft()` | Gets a fee quote, signs it, submits the signed transfer, and can finalize it locally. |
 | `send_payment()` | XRP-style alias for native PFT `Payment`, including bounded memo fields. |
 | `wrap_fastpay()` | Locally signs an account-to-FastPay PFT deposit, submits it through consensus, verifies the accepted receipt, and resolves the created owned object. |

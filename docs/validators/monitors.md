@@ -43,6 +43,17 @@ scripts/testnet-monitor-snapshot-smoke
 scripts/testnet-rpc-doctor
 ```
 
+## Chain Watch
+
+`ops/chain-watch/` (on `main` since #362) is a stall alarm for an operator's
+machine. A user systemd timer runs it every two minutes; it reads `status`
+from each validator's read service and fails its unit, which fires the unit's
+`OnFailure` handler, when a validator does not answer or validators report
+different blocks in two checks in a row. While the problem lasts it alerts
+again at most once an hour. It does not yet catch a chain that has stopped
+while every validator agrees. Install steps are in
+[`ops/chain-watch/README.md`](https://github.com/postfiatorg/postfiatl1v2/blob/main/ops/chain-watch/README.md).
+
 ## Evidence
 
 The commands write their reports under `reports/` (`testnet-validator-doctor`,
