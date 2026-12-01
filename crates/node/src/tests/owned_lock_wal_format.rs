@@ -15,6 +15,13 @@ fn input() -> postfiat_types::OwnedObjectRef {
     }
 }
 
+fn other_input() -> postfiat_types::OwnedObjectRef {
+    postfiat_types::OwnedObjectRef {
+        id: "cd".repeat(32),
+        version: 9,
+    }
+}
+
 fn lock_dir(label: &str) -> PathBuf {
     let dir = unique_test_dir(&format!("owned-lock-format-{label}"));
     std::fs::create_dir_all(&dir).unwrap();
@@ -414,4 +421,153 @@ fn snapshot_export_and_import_keep_the_lock_file_one_way() {
         conflict.unwrap_err().kind(),
         io::ErrorKind::AlreadyExists
     );
+}
+
+#[test]
+fn v1_wal_with_torn_tail_truncates_before_upgrade_and_append() {
+    let dir = lock_dir("v1-torn-tail");
+    pre_cross_root::reserve_owned_input_locks(
+        &dir,
+        std::slice::from_ref(&input()),
+        ROOT_A,
+        "order-a",
+        "old-release",
+    )
+    .unwrap();
+
+    // Simulate a crash mid-write leaving an uncommitted partial line (no `\n`).
+    let wal_path = dir.join("owned_locks.wal");
+    let mut raw = std::fs::read(&wal_path).unwrap();
+    raw.extend_from_slice(br#"{"schema":"postfiat-owned-lock-wal-v1","entries":{"partial""#);
+    std::fs::write(&wal_path, &raw).unwrap();
+
+    // Read-only loaders ignore the torn tail without mutating the file.
+    let read_only_locks = crate::consensus_artifacts::load_owned_input_locks_for_test(&dir).unwrap();
+    assert_eq!(read_only_locks.len(), 1);
+    let snapshot_wal = crate::consensus_artifacts::owned_locks_wal_for_snapshot(&dir).unwrap();
+    assert!(!snapshot_wal.is_empty());
+    assert_eq!(std::fs::read(&wal_path).unwrap(), raw);
+
+    // Reserving a new lock must truncate the torn tail before appending the
+    // v2 upgrade marker and the new v2 lock record.
+    crate::consensus_artifacts::reserve_owned_input_locks(
+        &dir,
+        std::slice::from_ref(&other_input()),
+        ROOT_A,
+        "order-b",
+        "owned-lock-format-test",
+    )
+    .unwrap();
+
+    let wal_bytes = std::fs::read(&wal_path).unwrap();
+    assert_eq!(wal_bytes.last().copied(), Some(b'\n'));
+    assert_eq!(
+        wal_schemas(&dir),
+        [
+            "postfiat-owned-lock-wal-v1",
+            "postfiat-owned-lock-wal-v2",
+            "postfiat-owned-lock-wal-v2",
+        ]
+    );
+    let lines: Vec<serde_json::Value> = std::fs::read_to_string(&wal_path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines[1]["operation"].as_str(), Some("upgrade-from-v1"));
+
+    // Reloading succeeds with both locks intact and cross-root conflict still refused.
+    let reloaded = crate::consensus_artifacts::load_owned_input_locks_for_test(&dir).unwrap();
+    let key_a = format!("{}:{}:{ROOT_A}", input().id, input().version);
+    let key_b = format!("{}:{}:{ROOT_A}", other_input().id, other_input().version);
+    assert_eq!(reloaded.len(), 2);
+    assert_eq!(reloaded.get(&key_a).and_then(|v| v.as_str()), Some("order-a"));
+    assert_eq!(reloaded.get(&key_b).and_then(|v| v.as_str()), Some("order-b"));
+    assert_eq!(
+        reserve(&dir, ROOT_B, "order-conflict").unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+
+    // Older release still refuses the upgraded WAL.
+    let old = pre_cross_root::load_owned_input_locks(&dir).unwrap_err();
+    assert_eq!(old.kind(), io::ErrorKind::InvalidData);
+    assert!(old.to_string().contains("unsupported schema"), "{old}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn v2_wal_with_torn_tail_truncates_before_append() {
+    let dir = lock_dir("v2-torn-tail");
+    reserve(&dir, ROOT_A, "order-a").unwrap();
+
+    // Simulate a crash mid-write leaving an uncommitted partial v2 line (no `\n`).
+    let wal_path = dir.join("owned_locks.wal");
+    let mut raw = std::fs::read(&wal_path).unwrap();
+    raw.extend_from_slice(br#"{"schema":"postfiat-owned-lock-wal-v2","operation":"torn""#);
+    std::fs::write(&wal_path, &raw).unwrap();
+
+    // Read-only loader ignores the torn tail without mutating the file.
+    assert_eq!(
+        crate::consensus_artifacts::load_owned_input_locks_for_test(&dir)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(std::fs::read(&wal_path).unwrap(), raw);
+
+    // Reserving a new lock must truncate the torn tail before appending.
+    crate::consensus_artifacts::reserve_owned_input_locks(
+        &dir,
+        std::slice::from_ref(&other_input()),
+        ROOT_A,
+        "order-b",
+        "owned-lock-format-test",
+    )
+    .unwrap();
+
+    let wal_bytes = std::fs::read(&wal_path).unwrap();
+    assert_eq!(wal_bytes.last().copied(), Some(b'\n'));
+    assert_eq!(
+        wal_schemas(&dir),
+        ["postfiat-owned-lock-wal-v2", "postfiat-owned-lock-wal-v2"]
+    );
+
+    let reloaded = crate::consensus_artifacts::load_owned_input_locks_for_test(&dir).unwrap();
+    let key_a = format!("{}:{}:{ROOT_A}", input().id, input().version);
+    let key_b = format!("{}:{}:{ROOT_A}", other_input().id, other_input().version);
+    assert_eq!(reloaded.len(), 2);
+    assert_eq!(reloaded.get(&key_a).and_then(|v| v.as_str()), Some("order-a"));
+    assert_eq!(reloaded.get(&key_b).and_then(|v| v.as_str()), Some("order-b"));
+    assert_eq!(
+        reserve(&dir, ROOT_B, "order-conflict").unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+
+    // Older release still refuses the v2 WAL.
+    let old = pre_cross_root::load_owned_input_locks(&dir).unwrap_err();
+    assert_eq!(old.kind(), io::ErrorKind::InvalidData);
+    assert!(old.to_string().contains("unsupported schema"), "{old}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn wal_with_only_torn_first_line_truncates_to_empty_before_append() {
+    let dir = lock_dir("only-torn-line");
+    let wal_path = dir.join("owned_locks.wal");
+    std::fs::write(&wal_path, br#"{"schema":"postfiat-owned-lock-wal-v2","partial""#).unwrap();
+
+    reserve(&dir, ROOT_A, "order-a").unwrap();
+
+    let wal_bytes = std::fs::read(&wal_path).unwrap();
+    assert_eq!(wal_bytes.last().copied(), Some(b'\n'));
+    assert_eq!(wal_schemas(&dir), ["postfiat-owned-lock-wal-v2"]);
+    let reloaded = crate::consensus_artifacts::load_owned_input_locks_for_test(&dir).unwrap();
+    let key_a = format!("{}:{}:{ROOT_A}", input().id, input().version);
+    assert_eq!(reloaded.len(), 1);
+    assert_eq!(reloaded.get(&key_a).and_then(|v| v.as_str()), Some("order-a"));
+
+    let old = pre_cross_root::load_owned_input_locks(&dir).unwrap_err();
+    assert_eq!(old.kind(), io::ErrorKind::InvalidData);
+    assert!(old.to_string().contains("unsupported schema"), "{old}");
+    std::fs::remove_dir_all(&dir).unwrap();
 }
