@@ -399,40 +399,77 @@ fn catch_up_time_left(deadline: Instant) -> Result<Duration, String> {
     Ok(left)
 }
 
+/// Most host-name lookups that may be running at once. A lookup that outlives
+/// its request deadline keeps its thread until the resolver returns, so at
+/// this many the next host-name dial fails at once instead of starting
+/// another thread.
+const CATCH_UP_RESOLVE_THREADS_MAX: usize = 4;
+
+/// Host-name lookup threads still running, including those whose caller has
+/// already given up on them.
+static CATCH_UP_RESOLVE_THREADS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// Dials `peer_address` before `deadline`. An address given as an IP is not
 /// resolved; a host name is resolved on a helper thread, so a stalled resolver
 /// costs the time left and no more.
 fn connect_catch_up_stream(peer_address: &str, deadline: Instant) -> Result<TcpStream, String> {
     let addresses = match peer_address.parse::<std::net::SocketAddr>() {
         Ok(address) => vec![address],
-        Err(_) => {
-            let (sender, receiver) = std::sync::mpsc::channel();
-            let host = peer_address.to_string();
-            std::thread::Builder::new()
-                .name("catch-up-resolve".to_string())
-                .spawn(move || {
-                    let _ = sender.send(
-                        host.to_socket_addrs()
-                            .map(|addresses| addresses.collect::<Vec<_>>()),
-                    );
-                })
-                .map_err(|error| format!("transport catch-up resolve thread failed: {error}"))?;
-            match receiver.recv_timeout(catch_up_time_left(deadline)?) {
-                Ok(Ok(addresses)) => addresses,
-                Ok(Err(error)) => {
-                    return Err(format!(
-                        "transport catch-up read dial `{peer_address}` resolve failed: {error}"
-                    ));
-                }
-                Err(_) => {
-                    return Err(format!(
-                        "{CATCH_UP_DEADLINE_PASSED}: resolving `{peer_address}` took the whole request deadline"
-                    ));
-                }
-            }
-        }
+        Err(_) => resolve_catch_up_host(
+            peer_address,
+            deadline,
+            &CATCH_UP_RESOLVE_THREADS,
+            |host| host.to_socket_addrs().map(|addresses| addresses.collect()),
+        )?,
     };
     connect_catch_up_addresses(peer_address, &addresses, deadline)
+}
+
+/// Resolves `peer_address` with `resolve` on a helper thread counted in
+/// `running`, waiting only until `deadline`.
+fn resolve_catch_up_host(
+    peer_address: &str,
+    deadline: Instant,
+    running: &'static std::sync::atomic::AtomicUsize,
+    resolve: fn(&str) -> std::io::Result<Vec<std::net::SocketAddr>>,
+) -> Result<Vec<std::net::SocketAddr>, String> {
+    let left = catch_up_time_left(deadline)?;
+    running
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
+            (count < CATCH_UP_RESOLVE_THREADS_MAX).then_some(count + 1)
+        })
+        .map_err(|_| {
+            format!(
+                "transport catch-up read dial `{peer_address}`: {CATCH_UP_RESOLVE_THREADS_MAX} host-name lookups are still running"
+            )
+        })?;
+    /// Releases the thread's place in `running` however the lookup ends.
+    struct Running(&'static std::sync::atomic::AtomicUsize);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    let place = Running(running);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let host = peer_address.to_string();
+    std::thread::Builder::new()
+        .name("catch-up-resolve".to_string())
+        .spawn(move || {
+            let _place = place;
+            let _ = sender.send(resolve(&host));
+        })
+        .map_err(|error| format!("transport catch-up resolve thread failed: {error}"))?;
+    match receiver.recv_timeout(left) {
+        Ok(Ok(addresses)) => Ok(addresses),
+        Ok(Err(error)) => Err(format!(
+            "transport catch-up read dial `{peer_address}` resolve failed: {error}"
+        )),
+        Err(_) => Err(format!(
+            "{CATCH_UP_DEADLINE_PASSED}: resolving `{peer_address}` took the whole request deadline"
+        )),
+    }
 }
 
 /// Tries `addresses` in turn, each with the time left before `deadline`
@@ -1593,5 +1630,58 @@ mod request_deadline_tests {
             elapsed < Duration::from_millis(700),
             "a 200 ms write deadline took {elapsed:?}: {write:?}"
         );
+    }
+
+    /// Holds every lookup until the test lets it go.
+    static RESOLVER_RELEASED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    fn stalled_resolver(_host: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
+        while !RESOLVER_RELEASED.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Err(std::io::Error::other("resolver released"))
+    }
+
+    #[test]
+    fn a_stalled_resolver_cannot_pile_up_lookup_threads() {
+        static RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        for attempt in 0..CATCH_UP_RESOLVE_THREADS_MAX * 3 {
+            let started = Instant::now();
+            let dial = resolve_catch_up_host(
+                "stalled.invalid:1",
+                started + Duration::from_millis(20),
+                &RUNNING,
+                stalled_resolver,
+            );
+            assert!(dial.is_err(), "a stalled lookup answered: {dial:?}");
+            assert!(started.elapsed() < Duration::from_millis(500), "attempt {attempt} waited");
+            let running = RUNNING.load(Ordering::SeqCst);
+            assert!(
+                running <= CATCH_UP_RESOLVE_THREADS_MAX,
+                "attempt {attempt} left {running} lookup threads running"
+            );
+        }
+        assert_eq!(RUNNING.load(Ordering::SeqCst), CATCH_UP_RESOLVE_THREADS_MAX);
+        // At the bound a dial fails at once, not at its deadline.
+        let started = Instant::now();
+        let refused = resolve_catch_up_host(
+            "stalled.invalid:1",
+            started + Duration::from_secs(5),
+            &RUNNING,
+            stalled_resolver,
+        );
+        assert!(started.elapsed() < Duration::from_millis(500), "{refused:?}");
+        assert!(
+            refused.as_ref().is_err_and(|error| error.contains("lookups are still running")),
+            "{refused:?}"
+        );
+        // Once the resolver returns, every place is given back.
+        RESOLVER_RELEASED.store(true, Ordering::SeqCst);
+        let released = Instant::now();
+        while RUNNING.load(Ordering::SeqCst) > 0 && released.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(RUNNING.load(Ordering::SeqCst), 0);
     }
 }
