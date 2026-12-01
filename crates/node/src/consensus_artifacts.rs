@@ -3181,11 +3181,13 @@ fn verify_signed_governance_authorization_set<F>(
     expected_registry_root: &str,
     expected_committee_epoch: u64,
     expected_proposal_slot: u64,
+    distinct_keys: bool,
     signing_bytes: F,
 ) -> io::Result<()>
 where
     F: Fn(&SignedGovernanceAuthorizationV2) -> io::Result<Vec<u8>>,
 {
+    let mut signer_keys = HashSet::new();
     if authorizations.len() != votes.len() || authorizations.len() != support.len() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -3250,6 +3252,60 @@ where
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!("{label} signed authorization signature verification failed"),
+            ));
+        }
+        if distinct_keys {
+            signer_keys.insert(validator_public_key_bytes(label, record)?);
+        }
+    }
+    // With governance BFT quorum v1 a quorum counts public keys, not ids: one
+    // key registered under several ids is one signer.
+    if distinct_keys && signer_keys.len() < quorum {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "governance_bft_quorum_v1: {label} is signed by {} distinct validator public \
+                 keys, below its quorum of {quorum}",
+                signer_keys.len()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn validator_public_key_bytes(
+    label: &str,
+    record: &ValidatorRegistryRecord,
+) -> io::Result<Vec<u8>> {
+    hex_to_bytes(&record.public_key_hex).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{label} validator `{}` public key hex: {error}",
+                record.node_id
+            ),
+        )
+    })
+}
+
+/// Governance BFT quorum v1 refuses a validator set in which two ids share
+/// one decoded public key: whoever holds that key would count as several
+/// validators.
+fn verify_distinct_validator_public_keys(
+    label: &str,
+    registry: &ValidatorRegistry,
+    validators: &[String],
+) -> io::Result<()> {
+    let mut seen = HashMap::new();
+    for validator in validators {
+        let record = validator_registry_record(registry, validator)?;
+        if let Some(other) = seen.insert(validator_public_key_bytes(label, record)?, validator) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "governance_bft_quorum_v1: {label}: validators `{other}` and `{validator}` \
+                     share one public key"
+                ),
             ));
         }
     }
@@ -3503,6 +3559,9 @@ pub(super) fn verify_signed_governance_batch(
         }
         Ok(())
     };
+    if bft_quorum_v1 {
+        verify_distinct_validator_public_keys("active validator set", registry, &validators)?;
+    }
     if bft_quorum_v1 && !batch.governance_agent_dry_runs.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -3578,6 +3637,7 @@ pub(super) fn verify_signed_governance_batch(
             &registry_root,
             committee_epoch,
             proposal_slot,
+            bft_quorum_v1,
             |authorization| {
                 governance_amendment_authorization_signing_bytes(amendment, authorization)
             },
@@ -3592,6 +3652,17 @@ pub(super) fn verify_signed_governance_batch(
                 io::ErrorKind::PermissionDenied,
                 "validator registry update does not bind the old active registry",
             ));
+        }
+        if bft_quorum_v1 {
+            // An admission, rotation or reactivation may not give an active id
+            // a key another active id already has.
+            let mut projected = registry.clone();
+            apply_validator_registry_update_to_registry(&mut projected, update)?;
+            verify_distinct_validator_public_keys(
+                "validator registry update",
+                &projected,
+                &validator_registry_update_new_validators(update),
+            )?;
         }
         require_bft(
             "validator registry update",
@@ -3609,6 +3680,7 @@ pub(super) fn verify_signed_governance_batch(
             &registry_root,
             committee_epoch,
             proposal_slot,
+            bft_quorum_v1,
             |authorization| {
                 validator_registry_update_authorization_signing_bytes(update, authorization)
             },
@@ -3638,6 +3710,7 @@ pub(super) fn verify_signed_governance_batch(
             &registry_root,
             committee_epoch,
             proposal_slot,
+            bft_quorum_v1,
             |authorization| {
                 governance_amendment_authorization_signing_bytes(amendment, authorization)
             },
@@ -3670,6 +3743,7 @@ pub(super) fn verify_signed_governance_batch(
             &registry_root,
             committee_epoch,
             proposal_slot,
+            bft_quorum_v1,
             |authorization| {
                 governance_amendment_authorization_signing_bytes(amendment, authorization)
             },
@@ -3718,6 +3792,7 @@ pub(super) fn verify_signed_governance_batch(
             &registry_root,
             committee_epoch,
             proposal_slot,
+            bft_quorum_v1,
             |authorization| {
                 governance_amendment_authorization_signing_bytes(amendment, authorization)
             },

@@ -1467,3 +1467,173 @@ fn validator_registry_for_committed_block_skips_unreflected_future_and_checkpoin
         validator_registry_for_committed_block(&removed_registry, &boundary_gov, 5).unwrap();
     assert_eq!(live_reconstructed, genesis_registry);
 }
+
+/// A batch with a quorum-signed key rotation of `validator_index` to
+/// `new_public_key_hex`, binding the current registry root.
+fn signed_key_rotation_batch(
+    c: &C,
+    validator_index: usize,
+    new_public_key_hex: &str,
+    tag: &str,
+) -> io::Result<PathBuf> {
+    let signers = [0usize, 1, 2, 3, 4];
+    let registry = read_validator_registry_file(&c.dir.join(VALIDATOR_REGISTRY_FILE)).unwrap();
+    let mut rotated = registry.clone();
+    let record = &mut rotated.validators[validator_index];
+    let previous = ValidatorRegistryEntry {
+        node_id: record.node_id.clone(),
+        algorithm_id: record.algorithm_id.clone(),
+        public_key_hex: record.public_key_hex.clone(),
+        active: true,
+    };
+    record.public_key_hex = new_public_key_hex.to_string();
+    let new = ValidatorRegistryEntry {
+        public_key_hex: new_public_key_hex.to_string(),
+        ..previous.clone()
+    };
+    let slot = tip(c) + 1;
+    let update = certify_validator_registry_update(
+        &cobalt_domain(&c.genesis),
+        &EssentialSubsetConfig {
+            validators: c.validators.clone(),
+            quorum: signers.len(),
+        },
+        ValidatorRegistryUpdateRequest {
+            activation_height: slot,
+            previous_registry_root: validator_registry_root(&registry, &c.validators).unwrap(),
+            new_registry_root: validator_registry_root(&rotated, &c.validators).unwrap(),
+            previous_trust_graph_root: None,
+            new_trust_graph_root: None,
+            trust_graph_transition_id: None,
+            previous_validators: c.validators.clone(),
+            new_validators: c.validators.clone(),
+            operation: VALIDATOR_REGISTRY_OP_ROTATE_KEY.to_string(),
+            subject_node_id: previous.node_id.clone(),
+            previous_record: Some(previous),
+            new_record: Some(new),
+        },
+        signers.iter().map(|&i| c.validators[i].clone()).collect(),
+    )
+    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let update_file = c.root.join(format!("{tag}.json"));
+    write_validator_registry_update_file(&update_file, &update).unwrap();
+    let key_files = write_split_validator_key_files(&c.root, &c.keys);
+    let mut auths = Vec::new();
+    for i in signers {
+        let auth = c.root.join(format!("{tag}-{i}.auth.json"));
+        sign_validator_registry_update_authorization(ValidatorRegistryAuthorizationSignOptions {
+            data_dir: c.dir.clone(),
+            update_file: update_file.clone(),
+            validator: key_files[i].0.clone(),
+            validator_key_file: key_files[i].1.clone(),
+            proposal_slot: slot,
+            expires_at_height: slot + 5,
+            authorization_file: auth.clone(),
+        })?;
+        auths.push(auth);
+    }
+    let signed = c.root.join(format!("{tag}.signed.json"));
+    assemble_signed_validator_registry_update(ValidatorRegistryUpdateAssembleOptions {
+        data_dir: c.dir.clone(),
+        update_file,
+        authorization_files: auths,
+        proposal_slot: slot,
+        output_file: signed.clone(),
+    })?;
+    let batch_file = c.root.join(format!("{tag}.batch.json"));
+    create_governance_batch(GovernanceBatchOptions {
+        data_dir: c.dir.clone(),
+        amendment_file: None,
+        registry_update_file: Some(signed),
+        batch_file: batch_file.clone(),
+    })?;
+    Ok(batch_file)
+}
+
+/// Five validator ids registered with one ML-DSA key are one signer: with
+/// the rule on, their five signatures do not make the quorum of five.
+#[test]
+fn governance_bft_counts_one_public_key_once() {
+    let mut c = chain("shared-key", 6);
+    let shared = c.keys.validators[0].clone();
+    let mut registry = read_validator_registry_file(&c.dir.join(VALIDATOR_REGISTRY_FILE)).unwrap();
+    for index in 1..5 {
+        c.keys.validators[index].public_key_hex = shared.public_key_hex.clone();
+        c.keys.validators[index].private_key_hex = shared.private_key_hex.clone();
+        registry.validators[index].public_key_hex = shared.public_key_hex.clone();
+    }
+    write_validator_registry_file(&c.dir.join(VALIDATOR_REGISTRY_FILE), &registry).unwrap();
+    write_validator_key_file(&c.dir.join(VALIDATOR_KEYS_FILE), &c.keys).unwrap();
+    schedule_gate(&c, 1);
+    let result = signed_amendment_batch(
+        &c,
+        postfiat_types::GOVERNANCE_KIND_FASTPAY_FEE_V1_ACTIVATION_HEIGHT,
+        500,
+        5,
+        &[0, 1, 2, 3, 4],
+        "one-key-five-ids",
+    )
+    .and_then(|(batch_file, _)| {
+        apply_governance_batch(ApplyBatchOptions {
+            data_dir: c.dir.clone(),
+            batch_file,
+            certificate_file: None,
+        })
+    });
+    assert!(
+        result
+            .as_ref()
+            .map_or(true, |receipts| !receipts.iter().any(|r| r.accepted)),
+        "one ML-DSA key was accepted as five distinct governance authorizations: {result:?}"
+    );
+    assert_eq!(tip(&c), 0);
+
+    // The same five signatures, counted by id and by key.
+    let mut governance = c.store.read_governance().unwrap();
+    governance.amendments.clear();
+    c.store.write_governance(&governance).unwrap();
+    let (batch_file, slot) = signed_amendment_batch(
+        &c,
+        postfiat_types::GOVERNANCE_KIND_FASTPAY_FEE_V1_ACTIVATION_HEIGHT,
+        500,
+        5,
+        &[0, 1, 2, 3, 4],
+        "one-key-five-ids-legacy",
+    )
+    .unwrap();
+    let batch = read_governance_action_batch_file(&batch_file).unwrap();
+    verify(&c, &batch, slot, false).unwrap();
+    let error = verify(&c, &batch, slot, true).unwrap_err().to_string();
+    assert!(error.contains("share one public key"), "{error}");
+}
+
+/// A rotation to a key another active validator already has is refused with
+/// the rule on, and recorded as before below it.
+#[test]
+fn governance_bft_refuses_a_rotation_to_another_validators_key() {
+    for gate in [false, true] {
+        let c = chain(if gate { "dup-rotation-new" } else { "dup-rotation-old" }, 6);
+        if gate {
+            schedule_gate(&c, 1);
+        }
+        let taken = c.keys.validators[0].public_key_hex.clone();
+        let result = signed_key_rotation_batch(&c, 5, &taken, "dup-rotation")
+            .and_then(|batch_file| {
+                apply_governance_batch(ApplyBatchOptions {
+                    data_dir: c.dir.clone(),
+                    batch_file,
+                    certificate_file: None,
+                })
+            });
+        if gate {
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.contains("`validator-0` and `validator-5` share one public key"),
+                "{error}"
+            );
+        } else {
+            let receipts = result.unwrap();
+            assert!(receipts.iter().all(|r| r.accepted), "{receipts:?}");
+        }
+    }
+}
