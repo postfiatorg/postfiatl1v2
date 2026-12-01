@@ -107,8 +107,7 @@ use postfiat_node::{
     history_prune, history_prune_plan, history_prune_recover, history_status,
     import_history_archive_window, import_signed_snapshot,
     import_signed_snapshot_from_finalized_checkpoint, import_snapshot,
-    import_snapshot_from_finalized_checkpoint, init_chain, init_chain_consensus_v2,
-    init_chain_consensus_v2_with_native_supply, init_chain_from_genesis_file,
+    import_snapshot_from_finalized_checkpoint, init_chain, init_chain_from_genesis_file,
     init_chain_with_native_supply,
     issuer_assets, issuer_nfts, live_consensus_v2_context, market_ops_operation_bundle,
     market_ops_status, mempool_state, metrics, navcoin_bridge_claims,
@@ -167,8 +166,7 @@ use postfiat_node::{
     verify_validator_registry_lifecycle_replay_bundle, verify_validator_registry_update_file,
     wallet_keygen, wallet_restore, wallet_sign_asset_transaction, wallet_sign_escrow_transaction,
     wallet_sign_offer_transaction, wallet_sign_transfer, wallet_test_vector,
-    write_consensus_v2_block_certificate_file, write_consensus_v2_topology,
-    write_consensus_v2_topology_with_native_supply, write_local_topology,
+    write_consensus_v2_block_certificate_file, write_local_topology,
     write_local_topology_with_native_supply, write_topology_from_genesis_file,
     AccountAssetsOptions, AccountBridgeHoldsOptions, AccountEscrowsOptions, AccountLinesOptions,
     AccountNftsOptions, AccountOffersOptions, AccountTxIndexOptions, AccountTxQueryOptions,
@@ -297,7 +295,7 @@ use postfiat_node::faucet_key;
 #[cfg(debug_assertions)]
 use postfiat_node::faucet_key_from_file;
 #[cfg(test)]
-use postfiat_node::{init, init_consensus_v2};
+use postfiat_node::{init, init_consensus_v2, write_consensus_v2_topology};
 use postfiat_ordering_fast::bft_quorum_threshold;
 use postfiat_privacy_orchard::{AssetOrchardSwapProvingKey, AssetOrchardSwapVerifyingKey};
 use postfiat_rpc_sdk::{
@@ -429,6 +427,7 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
     let flags = &args[1..];
 
     match command {
+        "transport-validator-node" => validator_loop::run_transport_validator_node_cli(flags),
         "init"
         | "init-consensus-v2"
         | "topology"

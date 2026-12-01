@@ -348,14 +348,47 @@ pub fn init_from_genesis_file(options: InitFromGenesisFileOptions) -> io::Result
 }
 
 pub fn init_consensus_v2(options: InitConsensusV2Options) -> io::Result<StatusReport> {
-    init_consensus_v2_with_native_supply(options, postfiat_types::GENESIS_NATIVE_SUPPLY_ATOMS)
+    init_consensus_v2_with_native_supply_and_heartbeat_activation(
+        options,
+        postfiat_types::GENESIS_NATIVE_SUPPLY_ATOMS,
+        None,
+    )
 }
 
 pub fn init_consensus_v2_with_native_supply(
     options: InitConsensusV2Options,
     native_supply_atoms: u64,
 ) -> io::Result<StatusReport> {
-    let genesis = build_consensus_v2_genesis_for_init(&options, native_supply_atoms)?;
+    init_consensus_v2_with_native_supply_and_heartbeat_activation(
+        options,
+        native_supply_atoms,
+        None,
+    )
+}
+
+/// `init_consensus_v2` with the genesis heartbeat block activation height
+/// set (`None` gives the same genesis as `init_consensus_v2`).
+pub fn init_consensus_v2_with_heartbeat_activation(
+    options: InitConsensusV2Options,
+    heartbeat_block_activation_height: Option<u64>,
+) -> io::Result<StatusReport> {
+    init_consensus_v2_with_native_supply_and_heartbeat_activation(
+        options,
+        postfiat_types::GENESIS_NATIVE_SUPPLY_ATOMS,
+        heartbeat_block_activation_height,
+    )
+}
+
+pub fn init_consensus_v2_with_native_supply_and_heartbeat_activation(
+    options: InitConsensusV2Options,
+    native_supply_atoms: u64,
+    heartbeat_block_activation_height: Option<u64>,
+) -> io::Result<StatusReport> {
+    let genesis = build_consensus_v2_genesis_for_init(
+        &options,
+        native_supply_atoms,
+        heartbeat_block_activation_height,
+    )?;
     init_with_genesis(options.data_dir, options.node_id, genesis)
 }
 
@@ -393,9 +426,10 @@ pub fn init_chain_consensus_v2(
     options: InitConsensusV2Options,
     faucet: GenesisFaucetKeyTarget,
 ) -> io::Result<StatusReport> {
-    init_chain_consensus_v2_with_native_supply(
+    init_chain_consensus_v2_with_native_supply_and_heartbeat_activation(
         options,
         postfiat_types::GENESIS_NATIVE_SUPPLY_ATOMS,
+        None,
         faucet,
     )
 }
@@ -405,7 +439,40 @@ pub fn init_chain_consensus_v2_with_native_supply(
     native_supply_atoms: u64,
     faucet: GenesisFaucetKeyTarget,
 ) -> io::Result<StatusReport> {
-    let genesis = build_consensus_v2_genesis_for_init(&options, native_supply_atoms)?;
+    init_chain_consensus_v2_with_native_supply_and_heartbeat_activation(
+        options,
+        native_supply_atoms,
+        None,
+        faucet,
+    )
+}
+
+/// `init_chain_consensus_v2` with the genesis heartbeat block activation height
+/// set (`None` gives the same genesis as `init_chain_consensus_v2`).
+pub fn init_chain_consensus_v2_with_heartbeat_activation(
+    options: InitConsensusV2Options,
+    heartbeat_block_activation_height: Option<u64>,
+    faucet: GenesisFaucetKeyTarget,
+) -> io::Result<StatusReport> {
+    init_chain_consensus_v2_with_native_supply_and_heartbeat_activation(
+        options,
+        postfiat_types::GENESIS_NATIVE_SUPPLY_ATOMS,
+        heartbeat_block_activation_height,
+        faucet,
+    )
+}
+
+pub fn init_chain_consensus_v2_with_native_supply_and_heartbeat_activation(
+    options: InitConsensusV2Options,
+    native_supply_atoms: u64,
+    heartbeat_block_activation_height: Option<u64>,
+    faucet: GenesisFaucetKeyTarget,
+) -> io::Result<StatusReport> {
+    let genesis = build_consensus_v2_genesis_for_init(
+        &options,
+        native_supply_atoms,
+        heartbeat_block_activation_height,
+    )?;
     init_with_genesis_and_faucet(options.data_dir, options.node_id, genesis, faucet)
 }
 
@@ -423,6 +490,7 @@ fn read_genesis_file_for_init(genesis_file: &Path) -> io::Result<Genesis> {
 fn build_consensus_v2_genesis_for_init(
     options: &InitConsensusV2Options,
     native_supply_atoms: u64,
+    heartbeat_block_activation_height: Option<u64>,
 ) -> io::Result<Genesis> {
     if options.activation_height == 0 {
         return Err(io::Error::new(
@@ -435,6 +503,7 @@ fn build_consensus_v2_genesis_for_init(
             .with_native_supply_atoms(native_supply_atoms);
     genesis.consensus_v2_activation_height = Some(options.activation_height);
     genesis.ordered_history_v2_activation_height = options.storage_activation_height;
+    genesis.heartbeat_block_activation_height = heartbeat_block_activation_height;
     genesis
         .validate()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
@@ -447,6 +516,17 @@ fn validate_genesis_for_init(genesis: &Genesis) -> io::Result<u64> {
     genesis
         .validate()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    // Heartbeat batches are accepted only where consensus v2 is active.
+    if let Some(height) = genesis.heartbeat_block_activation_height {
+        if !consensus_v2_active_at(&genesis, height) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "genesis activates heartbeat blocks at height {height}, where consensus v2 is not active"
+                ),
+            ));
+        }
+    }
     // The export root needs consensus v2 at its activation height; otherwise
     // no block from that height on could be built.
     if let Some(height) = genesis.external_lane_export_root_activation_height {
@@ -1017,15 +1097,41 @@ pub fn write_topology_from_genesis_file(
 pub fn write_consensus_v2_topology(
     options: TopologyConsensusV2Options,
 ) -> io::Result<NetworkTopology> {
-    write_consensus_v2_topology_with_native_supply(
+    write_consensus_v2_topology_with_native_supply_and_heartbeat_activation(
         options,
         postfiat_types::GENESIS_NATIVE_SUPPLY_ATOMS,
+        None,
     )
 }
 
 pub fn write_consensus_v2_topology_with_native_supply(
     options: TopologyConsensusV2Options,
     native_supply_atoms: u64,
+) -> io::Result<NetworkTopology> {
+    write_consensus_v2_topology_with_native_supply_and_heartbeat_activation(
+        options,
+        native_supply_atoms,
+        None,
+    )
+}
+
+/// `write_consensus_v2_topology` for a genesis made by
+/// `init_consensus_v2_with_heartbeat_activation` with the same height.
+pub fn write_consensus_v2_topology_with_heartbeat_activation(
+    options: TopologyConsensusV2Options,
+    heartbeat_block_activation_height: Option<u64>,
+) -> io::Result<NetworkTopology> {
+    write_consensus_v2_topology_with_native_supply_and_heartbeat_activation(
+        options,
+        postfiat_types::GENESIS_NATIVE_SUPPLY_ATOMS,
+        heartbeat_block_activation_height,
+    )
+}
+
+pub fn write_consensus_v2_topology_with_native_supply_and_heartbeat_activation(
+    options: TopologyConsensusV2Options,
+    native_supply_atoms: u64,
+    heartbeat_block_activation_height: Option<u64>,
 ) -> io::Result<NetworkTopology> {
     if options.activation_height == 0 {
         return Err(io::Error::new(
@@ -1037,6 +1143,7 @@ pub fn write_consensus_v2_topology_with_native_supply(
         .with_native_supply_atoms(native_supply_atoms);
     genesis.consensus_v2_activation_height = Some(options.activation_height);
     genesis.ordered_history_v2_activation_height = options.storage_activation_height;
+    genesis.heartbeat_block_activation_height = heartbeat_block_activation_height;
     genesis
         .validate()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;

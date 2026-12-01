@@ -369,6 +369,9 @@ fn run_rpc_private_action(id: &str, method: &str, flags: &[String], data_dir: &P
 fn private_action_round_service_pass(
     context: &RpcServeConnectionContext,
 ) -> std::io::Result<Vec<postfiat_node::PrivateActionServiceStep>> {
+    if validator_loop::validator_loop_is_live(&context.data_dir) {
+        return Ok(Vec::new());
+    }
     postfiat_node::private_action_service_step(
         &context.data_dir,
         // Pre-filter at view 0 so a non-proposer never writes `dispatched`;

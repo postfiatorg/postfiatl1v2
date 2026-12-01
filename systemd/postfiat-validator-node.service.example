@@ -1,0 +1,46 @@
+[Unit]
+Description=PostFiat validator: transport service plus block loop (makes blocks, skips a dead proposer)
+After=network-online.target postfiat-validator-0-signer.service
+Requires=postfiat-validator-0-signer.service
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+# Replaces postfiat-validator-transport.service on a validator that drives the
+# chain itself. Use the separate signer and transactional storage described
+# in docs/runbooks/public-rpc-operator-policy.md. Do not run both on one data directory. rpc-serve keeps running
+# beside it: while this loop's heartbeat file is fresh, its finality submits
+# admit the transaction and wait for the loop instead of running a round.
+
+[Service]
+Type=simple
+User=postfiat
+Group=postfiat
+SupplementaryGroups=postfiat-signer-clients
+ExecStart=/opt/postfiat/bin/postfiat-node transport-validator-node --data-dir /var/lib/postfiat/validator-0 --topology /etc/postfiat/private-overlay-topology.json --finality-signer-socket /run/postfiat-signer/validator-0/signer.sock --vote-dir /var/lib/postfiat/validator-0/votes --bind-host 10.0.0.10 --timeout-ms 30000 --event-log /var/log/postfiat/transport-events.jsonl --heartbeat-ms 300000 --view-timeout-ms 30000 --max-view-timeout-ms 300000
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+KillMode=control-group
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectControlGroups=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictRealtime=true
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadWritePaths=/var/lib/postfiat/validator-0 /var/log/postfiat
+UMask=0077
+LimitNOFILE=65536
+LimitCORE=0
+TasksMax=1024
+
+[Install]
+WantedBy=multi-user.target

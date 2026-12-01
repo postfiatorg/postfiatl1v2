@@ -376,6 +376,13 @@ pub struct Genesis {
     /// sets `Some(1)`. Absent, so existing genesis files and hashes are unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fastpay_recovery_v2_activation_height: Option<u64>,
+    /// Height from which a transparent batch may be an empty heartbeat batch
+    /// (`TransactionBatch::heartbeat_height`), so an idle chain still makes a
+    /// block. Needs consensus v2 at that height. Absent on every existing
+    /// chain, so their genesis bytes and hash are unchanged and they never
+    /// accept a heartbeat batch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heartbeat_block_activation_height: Option<u64>,
 }
 
 /// The earliest of the genesis option and the governed height; one-way.
@@ -430,6 +437,7 @@ impl Genesis {
             consensus_v2_timeout_qc_merge_activation_height: None,
             governance_bft_quorum_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
+            heartbeat_block_activation_height: None,
         }
     }
 
@@ -451,6 +459,7 @@ impl Genesis {
             consensus_v2_timeout_qc_merge_activation_height: None,
             governance_bft_quorum_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
+            heartbeat_block_activation_height: None,
         }
     }
 

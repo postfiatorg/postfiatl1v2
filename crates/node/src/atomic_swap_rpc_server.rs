@@ -67,6 +67,24 @@ fn run_serialized_rpc_mempool_submit(
             "submit PQ actions through private_action_submit",
         );
     }
+    // With a validator block loop running here, finality submits either go
+    // through the loop or are explicitly refused. Never fall through to the
+    // legacy one-transaction finality path or timeout vote RPC.
+    if let Some(response) = validator_loop::rpc_submit_via_validator_loop(request, context) {
+        return response;
+    }
+    if is_mempool_submit_signed_transfer_finality_method(&request.method)
+        && validator_loop::validator_loop_is_live(&context.data_dir)
+    {
+        return rpc_serve_error_response(
+            &request.id,
+            "rpc_validator_loop_active",
+            &format!(
+                "method `{}` is disabled while the validator block loop is active",
+                request.method
+            ),
+        );
+    }
     let _mutation_guard = match context.mempool_mutation_lock.try_lock() {
         Ok(guard) => guard,
         Err(std::sync::TryLockError::WouldBlock) => {
