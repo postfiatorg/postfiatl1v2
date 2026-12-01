@@ -1,8 +1,9 @@
 [Unit]
-Description=Post Fiat chain watch: every validator reachable and on the same block
+Description=Post Fiat chain watch: validators reachable, on the same block, and advancing
 OnFailure=pf-unit-failed@%n.service
 
 [Service]
 Type=oneshot
+# Set CHAIN_WATCH_HEARTBEAT_SECONDS=0 on chains without heartbeat blocks.
 ExecStart=%h/.pft/venv/bin/python3 %h/.local/share/postfiat-chain-watch/chain_watch.py
 TimeoutStartSec=90
