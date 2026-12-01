@@ -41,7 +41,7 @@ These hold for every input, with the hypotheses stated in each theorem:
 
 ## Counts
 
-`130` theorem declarations (`127` public, `3` private helpers). All `130` are listed in `lean-check.toml`, and the checker requires that list to match the package exactly.
+`130` theorem declarations (`127` public, `3` private helpers) and `221` transitively referenced package-local definitions. All `130` theorem statements and `221` definitions are pinned by SHA-256 fingerprint in `lean-check.toml`, and the checker requires an exact match.
 
 ## Check it
 
@@ -49,6 +49,6 @@ These hold for every input, with the hypotheses stated in each theorem:
 scripts/check-lean-formal-proofs   # from the repository root; CI job lean-models
 ```
 
-It reads `formal/lean/consensus-v2/lean-check.toml` and runs every gate: allowed `lakefile.toml` keys, the pinned toolchain, a source scan for forbidden tokens, `lake build --wfail`, an axiom audit of every declaration, a kernel replay with `lean4checker`, an exact theorem-list match, and the `consensus_v2_check` executable. Allowed axioms: `propext`, `Quot.sound`, `Classical.choice`.
+It reads `formal/lean/consensus-v2/lean-check.toml` and runs every gate: allowed `lakefile.toml` keys, the pinned toolchain, a source scan for forbidden tokens, `lake build --wfail`, an axiom audit of every declaration, a kernel replay with `lean4checker`, exact theorem-statement and definition fingerprint checks, and the `consensus_v2_check` executable. Allowed axioms: `propext`, `Quot.sound`, `Classical.choice`.
 
 By hand: `lake build`, `lake env lean ConsensusV2/Verify.lean` (one `#print axioms` result per public theorem), `lake exe consensus_v2_check`.

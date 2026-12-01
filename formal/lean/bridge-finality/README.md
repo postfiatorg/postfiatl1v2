@@ -11,10 +11,12 @@ code.
 - A green CI run means: the models build with no warnings; every declaration in
   every module was re-checked by the Lean 4.20.0 kernel through lean4checker
   `v4.20.0` (commit `aeaca0f1`), replaying the compiled `.olean` files; every
-  theorem depends only on Lean's three standard axioms (`propext`,
-  `Classical.choice`, `Quot.sound`); and the theorem list matches
-  `lean-check.toml`. The Lean toolchain's own library (`Init`) is trusted, not
-  replayed. It says nothing about whether the models match the code.
+  theorem and non-codegen declaration depends only on Lean's three standard
+  axioms (`propext`, `Classical.choice`, `Quot.sound`); and every theorem
+  statement and transitively referenced package-local definition matches its
+  SHA-256 fingerprint in `lean-check.toml`. The Lean toolchain's own library
+  (`Init`) is trusted, not replayed. It says nothing about whether the models
+  match the code.
 
 Run the checks with `scripts/check-lean-formal-proofs` from the repository root.
 
@@ -163,13 +165,15 @@ root package. For each package it:
    `warningAsError`;
 2. checks the installed Lean against the package's `lean-toolchain`;
 3. rejects, outside comments and strings: `sorry`, `admit`, `axiom`,
-   `native_decide`, `unsafe`, `implemented_by`, `skipKernelTC`, `debug.*` options,
-   `elab`, `macro`, `syntax`, `run_cmd`, `#eval`, `initialize`, `addDecl`, and any
-   import from outside the package except `Init` (so no `import Lean`). A reviewed
-   `[[allow]]` entry in `lean-check.toml` (file, token or `import:<Module>`, reason)
-   can permit one token in one file;
+   `native_decide`, `unsafe`, `implemented_by`, `extern`, `skipKernelTC`,
+   `debug.*` options, `elab`, `macro`, `syntax`, `run_cmd`, `#eval`,
+   `initialize`, `addDecl`, and any import from outside the package except
+   `Init` (so no `import Lean`). A reviewed `[[allow]]` entry in
+   `lean-check.toml` (file, token or `import:<Module>`, reason) can permit one
+   token in one file;
 4. runs `lake build --wfail`, including modules the root does not import;
-5. audits the axioms of every declaration in the package, and rejects any
+5. audits the axioms of every declaration in the package (refusing non-standard
+   axioms on theorems and non-codegen declarations alike), and rejects any
    declaration that has no source position unless it was generated from one that
    has;
 6. replays every module through the kernel with lean4checker `v4.20.0` (commit
@@ -177,21 +181,25 @@ root package. For each package it:
    `formal/lean/lean4checker.sha256`). This is the gate the guarantee rests on: step
    5 reads the environment, and metaprogramming can put a declaration in the
    environment that the kernel never checked;
-7. compares the package's theorem names with `lean-check.toml`, exactly;
+7. hashes every user-declared theorem's canonical kernel type (`[theorems]`) and
+   the full transitive closure of package-local definitions, structures,
+   inductives, constructors, recursors, and helpers those types reference
+   (`[definitions]`), requiring an exact match with `lean-check.toml`;
 8. runs each executable listed in `lean-check.toml`.
 
 To run it locally, set `LEAN4CHECKER` to a lean4checker binary built from that commit.
 
-`scripts/check-lean-formal-proofs --self-test` runs 36 cases on temporary copies.
-A baseline copy and a copy with an allow-listed `macro` must pass. Each of these
-must be rejected, by the gate named:
+`scripts/check-lean-formal-proofs --self-test` runs 45 cases on temporary copies.
+The baseline copies, a copy with an allow-listed `macro`, and a proof-body
+refactor with alpha-renamed theorem binders must pass. Each of these must be
+rejected, by the gate named:
 
 - zero packages;
 - `sorry` (source scan; with the scan off, `--wfail`; with both off, the axiom audit);
-- `admit`, `unsafe`, `implemented_by`, `set_option debug.skipKernelTC`, `macro`,
-  `#eval`, `import Lean` (source scan);
+- `admit`, `unsafe`, `implemented_by`, `@[extern]`, `set_option debug.skipKernelTC`,
+  `macro`, `#eval`, `import Lean` (source scan);
 - a custom `axiom` (source scan; with the scan off, the axiom audit);
-- `native_decide` with the scan off (axiom audit);
+- `native_decide` in a theorem or `def` with the scan off (axiom audit);
 - the reviewer's bypass: an `elab` command that calls `addDecl` for `bad : False`
   with proof `True.intro` under `debug.skipKernelTC`, with names built from split
   strings, then `theorem everything_false : False := bad` listed in the manifest
@@ -204,9 +212,13 @@ must be rejected, by the gate named:
 - a `sorry` in a module the root does not import, with the scan off (`--wfail`);
 - a package nested one level deeper, a loose `.lean` file, and a nested lakefile
   inside a package (layout);
-- a false theorem (build); an unlisted theorem, a duplicated manifest name, a listed
-  name missing from the package, a missing manifest (manifest); a toolchain pin
-  mismatch (toolchain); a failing listed executable (executables).
+- a false theorem (build); a weakened theorem conclusion (`: True := trivial`),
+  an added vacuous hypothesis (`(_h : False)`), a mutated directly-referenced
+  `def`, a mutated referenced `structure` field, and a mutated two-hop
+  transitive `def` (manifest fingerprints); an unlisted theorem, a duplicated
+  manifest key, a listed name missing from the package, a missing manifest
+  (manifest); a toolchain pin mismatch (toolchain); a failing listed executable
+  (executables).
 
 The PFSH02 Mathlib package at `formal/lean` itself is excluded by name and printed as
 `NOT CHECKED` on every run. It needs a Mathlib download and build. See
