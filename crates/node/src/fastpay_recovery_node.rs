@@ -123,6 +123,96 @@ fn read_chain_tip_generation_sidecar(
     Some(sidecar)
 }
 
+fn expected_transactional_db_path(store: &NodeStore) -> Option<PathBuf> {
+    if !store.storage_backend_mode().ok()?.is_transactional() {
+        return None;
+    }
+    let dir = store
+        .transactional_generation_pointer()
+        .ok()?
+        .map(|pointer| pointer.database_directory)
+        .unwrap_or_else(|| store.data_dir().to_path_buf());
+    Some(dir.join(postfiat_storage::transactional::TRANSACTIONAL_DATABASE_FILE))
+}
+
+/// Lock-free read of the atomic `chain_tip_generation.v1` sidecar written after
+/// every transactional block commit. Returns `Some((height, block_hash))` only
+/// when transactional storage is active and the on-disk database file path and
+/// inode still match the sidecar; fails open to `None` otherwise.
+pub fn read_transactional_tip_sidecar(data_dir: &std::path::Path) -> Option<(u64, String)> {
+    let store = NodeStore::new(data_dir);
+    let expected_db_path = expected_transactional_db_path(&store)?;
+    let expected_canonical = canonical_fastpay_cache_dir(&expected_db_path);
+    let sidecar = read_chain_tip_generation_sidecar(data_dir)?;
+    let active = sidecar
+        .scheduled_activation_height
+        .is_some_and(|activation| sidecar.finalized_height >= activation);
+    if !active {
+        return None;
+    }
+    let db_identity = fastpay_db_identity(&sidecar.db_path).ok()?;
+    let db_matches =
+        db_identity.path == sidecar.db_path && db_identity.path == expected_canonical && {
+            #[cfg(unix)]
+            {
+                db_identity.ino == sidecar.db_ino
+            }
+            #[cfg(not(unix))]
+            {
+                true
+            }
+        };
+    if !db_matches {
+        return None;
+    }
+    Some((sidecar.finalized_height, sidecar.finalized_block_hash))
+}
+
+/// Lock-free check for whether `data_dir` currently has an on-disk
+/// transactional `redb` database file (for example before block 1 has written
+/// the first `chain_tip_generation.v1` sidecar).
+pub fn transactional_database_present(data_dir: &std::path::Path) -> bool {
+    let store = NodeStore::new(data_dir);
+    expected_transactional_db_path(&store).is_some_and(|path| path.is_file())
+}
+
+/// Reconciles `chain_tip_generation.v1` from `redb` when transactional storage
+/// is active and the sidecar is missing or behind the database tip (for example
+/// after a crash between `commit_finalized_block` and the atomic sidecar write).
+/// Returns `Ok(Some(finalized_height))` when transactional storage is active,
+/// or `Ok(None)` in legacy JSON / pre-activation mode.
+pub fn reconcile_transactional_tip_sidecar(data_dir: &std::path::Path) -> io::Result<Option<u64>> {
+    let store = NodeStore::new(data_dir);
+    let (needs_refresh, height) = {
+        let _lease = store.transactional_store_lease()?;
+        if !store.transactional_storage_active()? {
+            return Ok(None);
+        }
+        let transactional = store.transactional_store()?;
+        let meta = transactional.meta()?;
+        let needs_refresh = match read_transactional_tip_sidecar(data_dir) {
+            Some((sidecar_height, sidecar_hash)) => {
+                sidecar_height != meta.finalized_height || sidecar_hash != meta.finalized_block_hash
+            }
+            None => true,
+        };
+        (needs_refresh, meta.finalized_height)
+    };
+    if !needs_refresh {
+        return Ok(Some(height));
+    }
+    let _commit_lock = store.lock_ordered_commit()?;
+    let _lease = store.transactional_store_lease()?;
+    if !store.transactional_storage_active()? {
+        return Ok(None);
+    }
+    let transactional = store.transactional_store()?;
+    let meta = transactional.meta()?;
+    let db_path = transactional.database_path().to_path_buf();
+    write_chain_tip_generation_sidecar(data_dir, &meta, &db_path)?;
+    Ok(Some(meta.finalized_height))
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct FastPayLedgerSnapshotSidecarV1 {
     schema: String,

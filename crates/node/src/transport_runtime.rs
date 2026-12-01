@@ -1236,12 +1236,17 @@ fn handle_transport_validator_connection(
         // A catch-up read takes the store only inside its own handler, after
         // it is admitted and for as long as it builds its answer: the node's
         // rpc-serve, a separate process, must get the store between reads.
-        let catch_up_request = line_result
+        // Validator-loop inbox messages (tx_share, timeout_vote) only enqueue
+        // into memory and never touch the transactional store either.
+        let skip_upfront_store_lease = line_result
             .as_ref()
             .ok()
             .and_then(|line| transport_envelope_schema(line).ok())
-            .is_some_and(|schema| schema == TRANSPORT_CATCH_UP_READ_REQUEST_SCHEMA);
-        if !catch_up_request {
+            .is_some_and(|schema| {
+                schema == TRANSPORT_CATCH_UP_READ_REQUEST_SCHEMA
+                    || crate::validator_loop::is_validator_loop_schema(&schema)
+            });
+        if !skip_upfront_store_lease {
             store_lease = postfiat_node::hold_transactional_store(&data_dir)?;
         }
         // A full status read decodes the whole ledger. Batch and block-vote validation only
@@ -1273,8 +1278,9 @@ fn handle_transport_validator_connection(
             None
         };
         let local_status = match cached_identity_status {
-            // Reads use the identity fields only, and never touch the store here.
-            Some(identity_status) if catch_up_request => identity_status,
+            // Reads and validator-loop inbox envelopes use the identity fields
+            // only, and never touch the store here.
+            Some(identity_status) if skip_upfront_store_lease => identity_status,
             Some(identity_status) => {
                 // status() recovers an interrupted ordered commit before reading;
                 // keep that guarantee ahead of vote creation.

@@ -2738,3 +2738,616 @@ fn heartbeat_blocks_compose_with_block_clock_pre_and_post_activation_and_reject_
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+fn init_single_validator_redb_chain(root: &Path) -> PathBuf {
+    let data_dir = root.join("validator-0");
+    postfiat_node::init_consensus_v2_with_heartbeat_activation(
+        InitConsensusV2Options {
+            data_dir: data_dir.clone(),
+            chain_id: "postfiat-vloop-redb".to_string(),
+            node_id: "validator-0".to_string(),
+            validator_count: 1,
+            activation_height: 1,
+            storage_activation_height: Some(1),
+        },
+        Some(1),
+    )
+    .expect("init single validator redb chain");
+    data_dir
+}
+
+fn commit_single_validator_mempool_block(
+    work_dir: &Path,
+    data_dir: &Path,
+    height: u64,
+    max_transactions: usize,
+) -> Result<(), String> {
+    std::fs::create_dir_all(work_dir)
+        .map_err(|error| format!("create block work dir failed: {error}"))?;
+    let batch_file = work_dir.join(format!("b{height}.json"));
+    create_mempool_batch(MempoolBatchOptions {
+        data_dir: data_dir.to_path_buf(),
+        batch_file: batch_file.clone(),
+        max_transactions,
+    })
+    .map_err(|error| format!("create mempool batch failed at height {height}: {error}"))?;
+    let proposal_file = work_dir.join(format!("p{height}.json"));
+    let proposal_val = propose_batch(BatchProposalOptions {
+        data_dir: data_dir.to_path_buf(),
+        verify_block_log: false,
+        batch_kind: Some("transparent".to_string()),
+        batch_file: batch_file.clone(),
+        key_file: Some(data_dir.join(VALIDATOR_KEYS_FILE)),
+        validator_id: Some("validator-0".to_string()),
+        view: Some(0),
+        timeout_certificate_file: None,
+        proposal_file: proposal_file.clone(),
+    })
+    .map_err(|error| format!("propose batch failed at height {height}: {error}"))?;
+    let vote_file = work_dir.join(format!("v{height}.json"));
+    create_block_vote(BlockVoteOptions {
+        data_dir: data_dir.to_path_buf(),
+        verify_block_log: false,
+        key_file: data_dir.join(VALIDATOR_KEYS_FILE),
+        validator_id: Some("validator-0".to_string()),
+        batch_file: Some(batch_file.clone()),
+        proposal_file: Some(proposal_file.clone()),
+        timeout_certificate_file: None,
+        block_height: Some(height),
+        vote_file: vote_file.clone(),
+    })
+    .map_err(|error| format!("create block vote failed at height {height}: {error}"))?;
+    let consensus_v2_proposal = create_consensus_v2_proposal_for_block(
+        data_dir,
+        &proposal_val,
+        None,
+        &data_dir.join(VALIDATOR_KEYS_FILE),
+    )
+    .map_err(|error| format!("create consensus v2 proposal failed at height {height}: {error}"))?;
+    let prepare_vote = create_consensus_v2_prepare_vote(
+        data_dir,
+        &consensus_v2_proposal,
+        None,
+        &data_dir.join(VALIDATOR_KEYS_FILE),
+        "validator-0",
+    )
+    .map_err(|error| format!("create prepare vote failed at height {height}: {error}"))?;
+    let prepare_qc = certify_and_persist_consensus_v2_votes(
+        data_dir,
+        consensus_v2_proposal.round,
+        postfiat_types::ConsensusV2Phase::Prepare,
+        Some(consensus_v2_proposal.block.clone()),
+        vec![prepare_vote],
+    )
+    .map_err(|error| format!("certify prepare qc failed at height {height}: {error}"))?;
+    let precommit_vote = create_consensus_v2_precommit_vote(
+        data_dir,
+        &prepare_qc,
+        &data_dir.join(VALIDATOR_KEYS_FILE),
+        "validator-0",
+    )
+    .map_err(|error| format!("create precommit vote failed at height {height}: {error}"))?;
+    let precommit_qc = certify_and_persist_consensus_v2_votes(
+        data_dir,
+        consensus_v2_proposal.round,
+        postfiat_types::ConsensusV2Phase::Precommit,
+        Some(consensus_v2_proposal.block.clone()),
+        vec![precommit_vote],
+    )
+    .map_err(|error| format!("certify precommit qc failed at height {height}: {error}"))?;
+    let v2_commit = assemble_consensus_v2_commit(
+        data_dir,
+        &proposal_val,
+        consensus_v2_proposal,
+        None,
+        prepare_qc,
+        precommit_qc,
+    )
+    .map_err(|error| format!("assemble consensus v2 commit failed at height {height}: {error}"))?;
+    let cert_file = work_dir.join(format!("c{height}.json"));
+    let mut cert = aggregate_block_certificate(BlockCertificateOptions {
+        data_dir: data_dir.to_path_buf(),
+        verify_block_log: false,
+        batch_file: Some(batch_file.clone()),
+        proposal_file: Some(proposal_file),
+        timeout_certificate_file: None,
+        block_height: Some(height),
+        vote_files: vec![vote_file],
+        certificate_file: cert_file.clone(),
+    })
+    .map_err(|error| format!("aggregate block cert failed at height {height}: {error}"))?;
+    cert.consensus_v2_commit = Some(v2_commit);
+    cert.block_hash = Some(
+        cert.consensus_v2_commit
+            .as_ref()
+            .expect("commit")
+            .proposal
+            .block
+            .block_id
+            .clone(),
+    );
+    write_consensus_v2_block_certificate_file(&cert_file, &cert)
+        .map_err(|error| format!("write block cert failed at height {height}: {error}"))?;
+    apply_batch(ApplyBatchOptions {
+        data_dir: data_dir.to_path_buf(),
+        batch_file,
+        certificate_file: Some(cert_file),
+    })
+    .map_err(|error| format!("apply batch failed at height {height}: {error}"))?;
+    Ok(())
+}
+
+fn sign_transfer_from_data_dir(
+    data_dir: &Path,
+    key: &DevKeyFile,
+    to: &str,
+    amount: u64,
+    sequence: u64,
+) -> SignedTransfer {
+    let genesis = NodeStore::new(data_dir).read_genesis().expect("genesis");
+    let unsigned = postfiat_types::UnsignedTransfer {
+        chain_id: genesis.chain_id.clone(),
+        genesis_hash: postfiat_execution::genesis_hash(&genesis),
+        protocol_version: genesis.protocol_version,
+        address_namespace: postfiat_types::ADDRESS_NAMESPACE.to_string(),
+        transaction_kind: postfiat_types::TRANSFER_TRANSACTION_KIND.to_string(),
+        signature_algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        from: key.address.clone(),
+        to: to.to_string(),
+        amount,
+        fee: 100,
+        sequence,
+    };
+    let private_key = hex_to_bytes(&key.private_key_hex).expect("private key hex");
+    let signature =
+        postfiat_crypto_provider::ml_dsa_65_sign(&private_key, &unsigned.signing_bytes())
+            .expect("sign transfer");
+    SignedTransfer {
+        unsigned,
+        algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        public_key_hex: key.public_key_hex.clone(),
+        signature_hex: bytes_to_hex(&signature),
+    }
+}
+
+#[test]
+fn tx_finality_miss_on_redb_does_not_scan_blocks() {
+    let root = fresh_temp_dir("tx-finality-miss-no-scan");
+    let data_dir = init_single_validator_redb_chain(&root);
+    let faucet = data_dir.join("faucet_key.json");
+    let work_dir = root.join("blocks");
+
+    for height in 1..=10u64 {
+        submit_transfer_to_mempool(TransferOptions {
+            data_dir: data_dir.clone(),
+            key_file: Some(faucet.clone()),
+            to: dummy_recipient(height as usize),
+            amount: 100,
+        })
+        .expect("admit transfer");
+        commit_single_validator_mempool_block(&work_dir, &data_dir, height, 1)
+            .expect("commit block");
+    }
+
+    let store = NodeStore::new(&data_dir);
+    assert!(
+        store.transactional_storage_active().expect("active"),
+        "transactional storage must be active"
+    );
+    let transactional = store.transactional_store().expect("transactional store");
+    transactional.reset_work_counters();
+
+    let missing_tx_id = "a".repeat(96);
+    let err = tx_finality(TxFinalityQueryOptions {
+        data_dir: data_dir.clone(),
+        tx_id: missing_tx_id,
+        audit_block_log: false,
+    })
+    .expect_err("missing tx_id must return not found");
+
+    assert!(
+        postfiat_node::tx_finality_error_is_transaction_not_found(&err),
+        "expected transaction not found error, got: {err}"
+    );
+    let work = transactional.work_counters();
+    assert!(
+        work.records_read < 10,
+        "tx_finality miss on redb must not scan block history (records_read={}, full_history_scans={})",
+        work.records_read,
+        work.full_history_scans
+    );
+
+    drop(transactional);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+const TWO_PROCESS_FINALITY_CHILD_ENV: &str = "POSTFIAT_TWO_PROCESS_FINALITY_CHILD";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct TwoProcessFinalityChildSpec {
+    work_dir: PathBuf,
+    data_dir: PathBuf,
+    height: u64,
+    max_transactions: usize,
+}
+
+#[test]
+#[ignore = "started as a child process by the two-process redb starvation test"]
+fn two_process_child_commits_mempool_block() {
+    let Ok(raw) = std::env::var(TWO_PROCESS_FINALITY_CHILD_ENV) else {
+        return;
+    };
+    let spec: TwoProcessFinalityChildSpec = serde_json::from_str(&raw).expect("child spec");
+    let started = Instant::now();
+    match postfiat_node::hold_transactional_store(&spec.data_dir) {
+        Ok(Some(lease)) => {
+            println!("CHILD store opened in {} ms", started.elapsed().as_millis());
+            drop(lease);
+        }
+        Ok(None) => panic!("CHILD transactional store is not active"),
+        Err(error) => panic!("CHILD failed to open transactional store: {error}"),
+    }
+    commit_single_validator_mempool_block(
+        &spec.work_dir,
+        &spec.data_dir,
+        spec.height,
+        spec.max_transactions,
+    )
+    .expect("CHILD commit mempool block");
+    println!(
+        "CHILD committed height {} in {} ms",
+        spec.height,
+        started.elapsed().as_millis()
+    );
+}
+
+#[test]
+fn sixteen_waiting_finality_submits_do_not_starve_sibling_redb_writer() {
+    const CLIENTS: usize = 16;
+    const PREFIX_BLOCKS: u64 = 12;
+
+    let root = fresh_temp_dir("sixteen-finality-no-starve");
+    let data_dir = init_single_validator_redb_chain(&root);
+    let faucet = data_dir.join("faucet_key.json");
+    let work_dir = root.join("blocks");
+
+    // Fund 16 distinct senders in block 1 so transactional redb + sidecar activate.
+    let senders = (0..CLIENTS).map(|_| new_account()).collect::<Vec<_>>();
+    for sender in &senders {
+        submit_transfer_to_mempool(TransferOptions {
+            data_dir: data_dir.clone(),
+            key_file: Some(faucet.clone()),
+            to: sender.address.clone(),
+            amount: 10_000,
+        })
+        .expect("admit funding transfer");
+    }
+    commit_single_validator_mempool_block(&work_dir, &data_dir, 1, CLIENTS)
+        .expect("commit funding block");
+
+    // Commit additional blocks so redb has a non-trivial block log.
+    for height in 2..=PREFIX_BLOCKS {
+        submit_transfer_to_mempool(TransferOptions {
+            data_dir: data_dir.clone(),
+            key_file: Some(faucet.clone()),
+            to: dummy_recipient(height as usize),
+            amount: 100,
+        })
+        .expect("admit prefix transfer");
+        commit_single_validator_mempool_block(&work_dir, &data_dir, height, 1)
+            .expect("commit prefix block");
+    }
+
+    let store = NodeStore::new(&data_dir);
+    assert!(
+        store.transactional_storage_active().expect("active"),
+        "transactional storage must be active"
+    );
+    assert!(
+        data_dir.join("chain_tip_generation.v1").is_file(),
+        "chain_tip_generation.v1 sidecar must be present after transactional commits"
+    );
+
+    // Pre-sign 16 independent sender transfers before starting rpc-serve.
+    let transfers = senders
+        .iter()
+        .enumerate()
+        .map(|(index, key)| {
+            sign_transfer_from_data_dir(&data_dir, key, &dummy_recipient(100 + index), 250, 1)
+        })
+        .collect::<Vec<_>>();
+
+    // Mark the validator loop live via a fresh heartbeat file.
+    let loop_dir = validator_loop_dir(&data_dir);
+    std::fs::create_dir_all(&loop_dir).expect("create validator-loop dir");
+    write_heartbeat(
+        &data_dir,
+        &ValidatorLoopHeartbeat {
+            schema: "postfiat-validator-loop-heartbeat-v1".to_string(),
+            node_id: "validator-0".to_string(),
+            pid: std::process::id(),
+            unix_ms: unix_ms(),
+            height: PREFIX_BLOCKS + 1,
+            view: 0,
+        },
+    );
+    assert!(validator_loop_is_live(&data_dir));
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind rpc");
+    let port = listener.local_addr().expect("addr").port();
+    let topology_file = write_single_validator_topology(&root, &data_dir, port);
+    let options = RpcServeOptions {
+        data_dir: data_dir.clone(),
+        spool_dir: data_dir.join("runtime/rpc-spool"),
+        ready_file: data_dir.join("runtime/rpc-ready.json"),
+        bind_host: "127.0.0.1".to_string(),
+        port,
+        max_requests: CLIENTS,
+        timeout_ms: 30_000,
+        child_timeout_ms: 30_000,
+        event_log: None,
+        allow_mempool_submit: true,
+        allow_mempool_submit_finality: true,
+        allow_orchard_batch_create: false,
+        allow_private_action_admission: false,
+        owned_lane_enabled: true,
+        finality_topology_file: topology_file,
+        finality_key_file: data_dir.join(VALIDATOR_KEYS_FILE),
+        finality_proposal_key_file: Some(data_dir.join(VALIDATOR_KEYS_FILE)),
+        finality_signer_socket: None,
+        finality_artifact_root: data_dir.join("finality-artifacts"),
+        finality_timeout_ms: 15_000,
+        finality_send_retries: 0,
+        finality_retry_backoff_ms: 10,
+        finality_vote_phase_deadline_ms: 15_000,
+        finality_quorum_early_full_propagation: true,
+        max_mempool_submit_per_peer: 100,
+        max_mempool_submit_total: 100,
+        max_orchard_batch_create_per_peer: 1,
+        max_orchard_batch_create_total: 1,
+        max_orchard_batch_create_concurrent: 1,
+        max_child_dispatch_concurrent: 32,
+        max_child_dispatch_per_peer: 32,
+        keep_alive: false,
+        rpc_profile: RpcServeProfile::Standard,
+        max_replica_lag_blocks: DEFAULT_MAX_REPLICA_LAG_BLOCKS,
+    };
+    let server = thread::spawn(move || rpc_serve_inner(options, Some(listener)));
+
+    // Spawn 16 concurrent RPC finality submit clients.
+    let client_handles = transfers
+        .into_iter()
+        .enumerate()
+        .map(|(index, signed)| {
+            let tx_json = serde_json::to_string(&signed).expect("transfer json");
+            thread::spawn(move || {
+                send_rpc(
+                    port,
+                    &RpcRequest::new(
+                        format!("submit-{index}"),
+                        "mempool_submit_signed_transfer_finality",
+                        serde_json::json!({ "signed_transfer_json": tx_json }),
+                    ),
+                )
+            })
+        })
+        .collect::<Vec<_>>();
+
+    // Wait until all 16 transfers are admitted to mempool.json (does not open redb).
+    let admit_deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let pending = store
+            .read_mempool()
+            .map(|mempool| mempool.pending.len())
+            .unwrap_or(0);
+        if pending >= CLIENTS {
+            break;
+        }
+        assert!(
+            Instant::now() < admit_deadline,
+            "timed out waiting for all {CLIENTS} transfers to be admitted (only {pending} pending)"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    // Give all 16 RPC threads a moment to settle into their finality wait loop.
+    thread::sleep(Duration::from_millis(250));
+
+    // Spawn a separate OS child process with a tight 2s redb writer-lease deadline
+    // that opens redb and commits the block containing all 16 pending transfers.
+    let spec = TwoProcessFinalityChildSpec {
+        work_dir: root.join("child-blocks"),
+        data_dir: data_dir.clone(),
+        height: PREFIX_BLOCKS + 1,
+        max_transactions: CLIENTS,
+    };
+    let child_output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "--exact",
+            "validator_loop::tests::two_process_child_commits_mempool_block",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(
+            TWO_PROCESS_FINALITY_CHILD_ENV,
+            serde_json::to_string(&spec).expect("child spec"),
+        )
+        .env("POSTFIAT_STORAGE_WRITER_LEASE_DEADLINE_MS", "2000")
+        .output()
+        .expect("spawn child redb writer");
+
+    let child_stdout = String::from_utf8_lossy(&child_output.stdout);
+    let child_stderr = String::from_utf8_lossy(&child_output.stderr);
+    assert!(
+        child_output.status.success(),
+        "sibling redb writer process was starved or failed:\nstdout:\n{child_stdout}\nstderr:\n{child_stderr}"
+    );
+    assert!(
+        !child_stdout.contains("storage_writer_busy")
+            && !child_stderr.contains("storage_writer_busy"),
+        "sibling redb writer hit storage_writer_busy:\nstdout:\n{child_stdout}\nstderr:\n{child_stderr}"
+    );
+
+    // All 16 waiting RPC clients must wake up and return confirmed finality.
+    for (index, handle) in client_handles.into_iter().enumerate() {
+        let response = handle.join().expect("client thread");
+        assert!(
+            response.ok,
+            "client {index} returned error: {:?}",
+            response.error
+        );
+        let result = response.result.expect("client result");
+        assert_eq!(
+            result["finality"]["confirmed"],
+            serde_json::json!(true),
+            "client {index} finality not confirmed: {result}"
+        );
+    }
+
+    server
+        .join()
+        .expect("rpc server thread")
+        .expect("rpc server");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn admit_with_stale_retry_drops_store_lease_before_sleeping() {
+    let root = fresh_temp_dir("stale-retry-drops-lease");
+    let data_dir = init_single_validator_redb_chain(&root);
+    let faucet = data_dir.join("faucet_key.json");
+    let work_dir = root.join("blocks");
+
+    submit_transfer_to_mempool(TransferOptions {
+        data_dir: data_dir.clone(),
+        key_file: Some(faucet),
+        to: dummy_recipient(1),
+        amount: 100,
+    })
+    .expect("admit transfer");
+    commit_single_validator_mempool_block(&work_dir, &data_dir, 1, 1).expect("commit block 1");
+
+    let store = NodeStore::new(&data_dir);
+    let mut lease = store
+        .transactional_store_lease()
+        .expect("acquire store lease");
+    assert!(lease.is_some(), "transactional store lease must be active");
+    let weak = Arc::downgrade(lease.as_ref().expect("lease"));
+
+    let mut attempts = 0usize;
+    let mut lease_alive_on_second_attempt = true;
+    admit_with_stale_retry_with_lease(&data_dir, &mut lease, || {
+        attempts += 1;
+        if attempts == 1 {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "stale pending entry blocks sequence",
+            ))
+        } else {
+            lease_alive_on_second_attempt = weak.upgrade().is_some();
+            Ok(())
+        }
+    })
+    .expect("retry succeeds on second attempt");
+
+    assert_eq!(attempts, 2);
+    assert!(
+        !lease_alive_on_second_attempt,
+        "redb store lease must be dropped before stale-retry sleep"
+    );
+    assert!(
+        lease.is_none(),
+        "store_lease slot must remain empty after release"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn stale_tip_sidecar_is_reconciled_on_startup_and_post_round_tip_read() {
+    let root = fresh_temp_dir("stale-sidecar-reconcile");
+    let data_dir = init_single_validator_redb_chain(&root);
+    let faucet = data_dir.join("faucet_key.json");
+    let work_dir = root.join("blocks");
+    let sidecar_path = data_dir.join("chain_tip_generation.v1");
+
+    // Commit block 1 and capture the valid height-1 sidecar (same db_path and db_ino).
+    submit_transfer_to_mempool(TransferOptions {
+        data_dir: data_dir.clone(),
+        key_file: Some(faucet.clone()),
+        to: dummy_recipient(1),
+        amount: 100,
+    })
+    .expect("admit block 1 transfer");
+    commit_single_validator_mempool_block(&work_dir, &data_dir, 1, 1).expect("commit block 1");
+    let stale_sidecar_bytes = std::fs::read(&sidecar_path).expect("read height-1 sidecar");
+
+    // Commit block 2 so redb advances to height 2.
+    submit_transfer_to_mempool(TransferOptions {
+        data_dir: data_dir.clone(),
+        key_file: Some(faucet),
+        to: dummy_recipient(2),
+        amount: 100,
+    })
+    .expect("admit block 2 transfer");
+    commit_single_validator_mempool_block(&work_dir, &data_dir, 2, 1).expect("commit block 2");
+    assert_eq!(
+        postfiat_node::read_transactional_tip_sidecar(&data_dir).map(|(h, _)| h),
+        Some(2)
+    );
+
+    // Simulate a crash between commit_finalized_block(2) and write_chain_tip_generation_sidecar:
+    // sidecar lags redb by 1 block while keeping the exact same db_path and db_ino.
+    std::fs::write(&sidecar_path, &stale_sidecar_bytes).expect("write stale height-1 sidecar");
+    assert_eq!(
+        postfiat_node::read_transactional_tip_sidecar(&data_dir).map(|(h, _)| h),
+        Some(1),
+        "stale sidecar must still pass path/inode validation so the test exercises reconciliation"
+    );
+
+    // Non-polling post-round / shutdown authoritative tip read must return 2 and refresh sidecar.
+    assert_eq!(
+        read_tip_height_authoritative(&data_dir).expect("authoritative tip"),
+        2
+    );
+    assert_eq!(
+        postfiat_node::read_transactional_tip_sidecar(&data_dir).map(|(h, _)| h),
+        Some(2),
+        "authoritative tip read must refresh stale sidecar to height 2"
+    );
+    assert_eq!(read_tip_height(&data_dir).expect("lock-free tip"), 2);
+
+    // Re-introduce the stale height-1 sidecar and verify run_validator_loop startup reconciles it
+    // before entering the loop (even on a 1-validator test topology that exits during peer check).
+    std::fs::write(&sidecar_path, &stale_sidecar_bytes).expect("rewrite stale height-1 sidecar");
+    assert_eq!(
+        postfiat_node::read_transactional_tip_sidecar(&data_dir).map(|(h, _)| h),
+        Some(1)
+    );
+    let topology_file = write_single_validator_topology(&root, &data_dir, 45_260);
+    let config = ValidatorLoopConfig {
+        data_dir: data_dir.clone(),
+        topology_file,
+        key_file: data_dir.join(VALIDATOR_KEYS_FILE),
+        vote_dir: data_dir.join("votes"),
+        heartbeat_interval_ms: 600_000,
+        view_timeout_ms: 60_000,
+        max_view_timeout_ms: 300_000,
+        poll_ms: 20,
+        max_block_transactions: 64,
+        max_block_bytes: DEFAULT_MAX_BLOCK_BYTES,
+        round_timeout_ms: 5_000,
+        send_retries: 0,
+        retry_backoff_ms: 10,
+        quorum_early_full_propagation: true,
+    };
+    let shutdown = AtomicBool::new(true);
+    let _ = run_validator_loop(config, &shutdown);
+    assert_eq!(
+        postfiat_node::read_transactional_tip_sidecar(&data_dir).map(|(h, _)| h),
+        Some(2),
+        "validator loop startup must reconcile stale sidecar to height 2"
+    );
+    assert_eq!(read_tip_height(&data_dir).expect("lock-free tip"), 2);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
