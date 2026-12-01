@@ -3663,7 +3663,7 @@ fn snapshot_file_bytes(
             }
         }
         OWNED_LOCKS_FILE => snapshot_json_bytes(&load_owned_input_locks_for_snapshot(data_dir)?),
-        OWNED_LOCKS_WAL_FILE => Ok(Vec::new()),
+        OWNED_LOCKS_WAL_FILE => owned_locks_wal_for_snapshot(data_dir),
         FASTPAY_SPECULATIVE_JOURNAL_FILE => fastpay_speculative_journal_snapshot_bytes(data_dir),
         _ => {
             let source = data_dir.join(file_name);
