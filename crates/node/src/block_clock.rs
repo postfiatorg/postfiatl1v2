@@ -417,6 +417,11 @@ pub(crate) fn validate_block_clock_rules(
                 "late vote from `{validator}` for block {voted_height} is outside the {LATE_VOTE_MAX_SPAN_BLOCKS}-block span of block {height}"
             )));
         }
+        if !block_clock_active_at(genesis, voted_height) {
+            return Err(invalid(format!(
+                "late vote from `{validator}` for pre-activation block {voted_height} is not allowed"
+            )));
+        }
         let voted_time =
             recent_block(recent, voted_height).and_then(|block| block.header.block_time_ms);
         let voted_members = committees.at(voted_height)?.validators.len();
@@ -509,7 +514,8 @@ pub(crate) fn validate_proposal_block_clock(
             )));
         }
     }
-    let governance = store.read_governance()?;
+    let governance =
+        governance_with_due_validator_registry_activations(store, genesis, proposal.block_height)?;
     let registry = current_registry(store)?;
     validate_block_clock_rules(
         genesis,
@@ -574,7 +580,7 @@ pub(crate) fn validate_certified_block_clock(
             .iter()
             .map(|late_vote| late_vote.block_height),
     )?;
-    let governance = store.read_governance()?;
+    let governance = governance_with_due_validator_registry_activations(&store, genesis, height)?;
     let registry = current_registry(&store)?;
     validate_block_clock_rules(
         genesis,
@@ -587,10 +593,10 @@ pub(crate) fn validate_certified_block_clock(
     )
 }
 
-/// The check `verify-blocks` runs on every stored block, with the final
-/// governance and registry (the committee at each voted block is derived from
-/// them). A late vote for a block below the history checkpoint cannot be
-/// checked again (that block is gone); it was checked when first applied.
+/// The check `verify-blocks` runs on every stored block, with the committees
+/// replayed at each height. A late vote for a block pruned at or below
+/// `history_base_height` (`1..=history_base_height`) cannot be checked again
+/// (that block is gone); it was checked when first applied.
 pub(crate) fn validate_replayed_block_clock(
     genesis: &Genesis,
     committees: &mut Committees<'_>,
@@ -598,21 +604,37 @@ pub(crate) fn validate_replayed_block_clock(
     recent: &[BlockRecord],
     history_base_height: u64,
 ) -> io::Result<()> {
+    // Check presence and full per-block cap before filtering pruned heights.
+    validate_block_clock_presence(
+        genesis,
+        block.header.height,
+        block.header.block_time_ms,
+        &block.header.late_votes,
+    )?;
+    if !block.header.late_votes.is_empty() {
+        let validator_count = committees.at(block.header.height)?.validators.len();
+        let cap = max_late_votes_per_block(
+            validator_count,
+            bft_quorum_threshold(validator_count).map_err(invalid_data)?,
+        );
+        if block.header.late_votes.len() > cap {
+            return Err(invalid(format!(
+                "block {} carries {} late votes, more than {cap}",
+                block.header.height,
+                block.header.late_votes.len()
+            )));
+        }
+    }
     let late_votes = block
         .header
         .late_votes
         .iter()
-        .filter(|late_vote| late_vote.block_height > history_base_height)
+        .filter(|late_vote| {
+            !(history_base_height > 0
+                && (1..=history_base_height).contains(&late_vote.block_height))
+        })
         .cloned()
         .collect::<Vec<_>>();
-    if late_votes.len() != block.header.late_votes.len() {
-        validate_block_clock_presence(
-            genesis,
-            block.header.height,
-            block.header.block_time_ms,
-            &block.header.late_votes,
-        )?;
-    }
     validate_block_clock_rules(
         genesis,
         committees,
@@ -794,7 +816,7 @@ pub(crate) fn stamp_block_proposal(
         Some(parent_time) if now <= parent_time => parent_time.saturating_add(1),
         _ => now,
     };
-    let governance = store.read_governance()?;
+    let governance = governance_with_due_validator_registry_activations(store, genesis, height)?;
     let registry = current_registry(store)?;
     let mut committees = Committees::new(&governance, &registry);
     let mut chosen = Vec::new();
@@ -988,7 +1010,7 @@ pub fn admit_late_votes_to_pool(
         .filter(|vote| {
             vote.block_height >= 1
                 && vote.block_height <= tip
-                && vote.block_height.saturating_add(LATE_VOTE_MAX_SPAN_BLOCKS) >= tip
+                && vote.block_height.saturating_add(LATE_VOTE_MAX_SPAN_BLOCKS) > tip
                 && block_clock_active_at(&genesis, vote.block_height)
                 && is_plain_validator_id(&vote.validator)
                 && !slot(vote).exists()

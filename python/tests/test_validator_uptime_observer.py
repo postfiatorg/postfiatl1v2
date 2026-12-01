@@ -705,3 +705,55 @@ class MetricV2Observer(unittest.TestCase):
         block = state["days"]["2026-11-03"]["blocks"][a]
         self.assertIn("validator-1", block["credited"])
         self.assertTrue(block["settled"], "two heartbeats later and past the window")
+
+    def test_observer_started_at_height_zero_transitions_cleanly_to_metric_v2(self) -> None:
+        # Finding 1 regression: an observer polling a brand-new chain at height 0
+        # must adopt METRIC_V2 when the first timed blocks arrive instead of
+        # crashing as if the chain changed mid-stream.
+        class EmptyStartClockChain(ClockChain):
+            def handle(self, method: str, params: dict, records: bool) -> object:
+                if method == "status" and not self.blocks:
+                    return {
+                        "chain_id": self.chain_id,
+                        "genesis_hash": self.genesis_hash,
+                        "block_height": 0,
+                        "block_tip_hash": "",
+                        "late_vote_window_ms": 30_000,
+                    }
+                return super().handle(method, params, records)
+
+            def add_block(self, in_certificate: set[str], late: set[str], at: dt.datetime | None = None) -> None:
+                first = not self.blocks
+                super().add_block(in_certificate, late, at=at)
+                if first:
+                    self.blocks[0]["parent_hash"] = ""
+
+        chain = EmptyStartClockChain()
+        chain.blocks.clear()
+        source = InProcessSource(chain, False)
+        t0 = dt.datetime(2026, 11, 3, 0, 5, tzinfo=UTC)
+        state = observer.poll(None, [source], "l1-testnet", t0)
+        self.assertEqual(state["last_height"], 0)
+        chain.add_block(set(VALIDATORS) - {"validator-1"}, {"validator-1"}, at=t0 + dt.timedelta(minutes=1))
+        chain.add_block(set(VALIDATORS), set(), at=t0 + dt.timedelta(minutes=2))
+        state = observer.poll(state, [source], "l1-testnet", t0 + dt.timedelta(minutes=3))
+        self.assertEqual(state["metric_version"], observer.METRIC_V2)
+        b1 = state["days"]["2026-11-03"]["blocks"]["1"]
+        self.assertIn("on_time", b1)
+        self.assertIn("validator-1", b1["credited"])
+
+    def test_bool_late_vote_window_ms_is_refused(self) -> None:
+        class BoolWindowChain(ClockChain):
+            def handle(self, method: str, params: dict, records: bool) -> object:
+                reply = super().handle(method, params, records)
+                if method == "status":
+                    reply = {**reply, "late_vote_window_ms": True}
+                return reply
+
+        chain = BoolWindowChain()
+        source = InProcessSource(chain, False)
+        t0 = dt.datetime(2026, 11, 3, 0, 5, tzinfo=UTC)
+        state = observer.poll(None, [source], "l1-testnet", t0)
+        chain.add_block(set(VALIDATORS), set(), at=t0 + dt.timedelta(minutes=1))
+        with self.assertRaisesRegex(observer.ObserverError, "late_vote_window_ms"):
+            observer.poll(state, [source], "l1-testnet", t0 + dt.timedelta(minutes=2))

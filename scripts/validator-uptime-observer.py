@@ -376,6 +376,16 @@ def poll(state: dict[str, Any] | None, sources: list[Source], network: str, now:
                 if header["parent_hash"] != parent:
                     raise ObserverError(f"block {header['height']} does not follow the block this observer saw last")
                 parent = header["block_hash"]
+            has_timed = any(h.get("block_time_ms") is not None for h in headers)
+            has_untimed = any(h.get("block_time_ms") is None for h in headers)
+            if has_timed and has_untimed:
+                raise ObserverError("a single poll mixed blocks with and without block_time_ms; start a new observer state")
+            if has_timed and state.get("metric_version") != METRIC_V2:
+                if any(day["blocks"] for day in state["days"].values()):
+                    raise ObserverError("the chain started carrying block times after this observer began; start a new observer state")
+                state["metric_version"] = METRIC_V2
+            if has_untimed and state.get("metric_version") == METRIC_V2:
+                raise ObserverError("a block clock chain served a block without a time")
             if last_poll.date() != today:
                 # The head moved across midnight: these blocks cannot be dated.
                 mark_incomplete(state, last_poll.date(), today)
@@ -407,7 +417,7 @@ def poll(state: dict[str, Any] | None, sources: list[Source], network: str, now:
                     }
             if state.get("metric_version") == METRIC_V2:
                 window_ms = status.get("late_vote_window_ms")
-                if not isinstance(window_ms, int) or window_ms <= 0:
+                if isinstance(window_ms, bool) or not isinstance(window_ms, int) or window_ms <= 0:
                     raise ObserverError("a block clock chain's status names no late_vote_window_ms")
                 apply_metric_v2(state, headers, window_ms)
         else:
