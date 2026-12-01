@@ -56,12 +56,16 @@ fn wait_for_file(path: &Path) {
 struct Replica {
     child: Child,
     port: u16,
+    stderr_reader: Option<thread::JoinHandle<String>>,
 }
 
 impl Drop for Replica {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some(reader) = self.stderr_reader.take() {
+            let _ = reader.join();
+        }
     }
 }
 
@@ -99,23 +103,40 @@ fn spawn_replica(data_dir: &Path, extra: &[&str]) -> Result<Replica, String> {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn replica");
+    // Drain stderr concurrently: `postfiat-node` prints CLI usage on startup
+    // errors, which exceeds Linux's 64 KiB pipe buffer and deadlocks
+    // `try_wait()` if stderr is left unread until the child exits.
+    let stderr_pipe = child.stderr.take();
+    let stderr_reader = thread::spawn(move || {
+        let mut stderr = String::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = std::io::Read::read_to_string(&mut pipe, &mut stderr);
+        }
+        stderr
+    });
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
         if ready.metadata().is_ok_and(|metadata| metadata.len() > 0) {
-            return Ok(Replica { child, port });
+            return Ok(Replica {
+                child,
+                port,
+                stderr_reader: Some(stderr_reader),
+            });
         }
         if let Some(status) = child.try_wait().expect("poll replica") {
-            let mut stderr = String::new();
-            if let Some(mut pipe) = child.stderr.take() {
-                let _ = std::io::Read::read_to_string(&mut pipe, &mut stderr);
-            }
+            let stderr = stderr_reader.join().unwrap_or_default();
             return Err(format!("replica exited with {status}: {stderr}"));
         }
         thread::sleep(Duration::from_millis(20));
     }
     let _ = child.kill();
     let _ = child.wait();
-    Err("replica did not become ready".to_string())
+    let stderr = stderr_reader.join().unwrap_or_default();
+    if stderr.is_empty() {
+        Err("replica did not become ready".to_string())
+    } else {
+        Err(format!("replica did not become ready: {stderr}"))
+    }
 }
 
 fn replica_call(port: u16, request: &RpcRequest) -> RpcResponse {
