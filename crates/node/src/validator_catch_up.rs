@@ -205,6 +205,71 @@ const CATCH_UP_ARCHIVE_CACHE_MAX_BYTES: usize = MAX_TRANSPORT_FRAME_BYTES as usi
 /// 64-block window of 1 MiB archives. Beyond it an archive is fetched again.
 const CATCH_UP_ARCHIVE_STAGE_MAX_BYTES: usize = 16 * MAX_TRANSPORT_FRAME_BYTES as usize;
 
+/// The folder under a worker's work root holding every window's staged
+/// archives, and the prefix of each window's folder in it. A starting worker
+/// deletes the folders with that prefix: they were left by an earlier worker
+/// that crashed or was killed before its window ended.
+const CATCH_UP_ARCHIVE_STAGE_PARENT: &str = "catch-up-archives";
+const CATCH_UP_ARCHIVE_STAGE_PREFIX: &str = "window-";
+
+/// Names tried for a window's folder before it stages nothing.
+const CATCH_UP_ARCHIVE_STAGE_NAME_ATTEMPTS: usize = 16;
+
+/// Creates a folder of the window's own at `wanted`, or at `wanted-1`,
+/// `wanted-2`, ... when that name is taken (by an earlier process with the
+/// same PID, say), so a window never stages into a folder it did not create.
+/// `None`, and nothing is staged, when no folder can be created.
+fn allocate_catch_up_stage_dir(wanted: &Path) -> Option<PathBuf> {
+    std::fs::create_dir_all(wanted.parent()?).ok()?;
+    let base = wanted.file_name()?;
+    for attempt in 0..CATCH_UP_ARCHIVE_STAGE_NAME_ATTEMPTS {
+        let mut name = base.to_os_string();
+        if attempt > 0 {
+            name.push(format!("-{attempt}"));
+        }
+        let dir = wanted.with_file_name(name);
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Some(dir),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// Deletes the window folders in `work_root`'s staging folder. At a worker's
+/// start none belongs to a window still being read: they were left by an
+/// earlier worker that crashed or was killed. Other entries are left alone.
+fn clear_stale_catch_up_stages(work_root: &Path) -> Result<(), String> {
+    let parent = work_root.join(CATCH_UP_ARCHIVE_STAGE_PARENT);
+    let entries = match std::fs::read_dir(&parent) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("reading `{}` failed: {error}", parent.display())),
+    };
+    let mut failures = Vec::new();
+    for entry in entries.flatten() {
+        let window = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(CATCH_UP_ARCHIVE_STAGE_PREFIX))
+            && entry.file_type().is_ok_and(|kind| kind.is_dir());
+        if window {
+            if let Err(error) = std::fs::remove_dir_all(entry.path()) {
+                failures.push(format!("`{}`: {error}", entry.path().display()));
+            }
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "clearing staged archives left by an earlier worker failed: {}",
+            failures.join("; ")
+        ))
+    }
+}
+
 impl CatchUpArchiveCache {
     /// Forgets every kept archive and deletes the window's folder.
     fn clear(&mut self) {
@@ -217,10 +282,11 @@ impl CatchUpArchiveCache {
         }
     }
 
-    /// A new window, staging into `stage_dir`.
+    /// A new window, staging into a folder of its own at `stage_dir` (see
+    /// `allocate_catch_up_stage_dir`).
     fn begin_window(&mut self, stage_dir: PathBuf) {
         self.clear();
-        self.stage_dir = Some(stage_dir);
+        self.stage_dir = allocate_catch_up_stage_dir(&stage_dir);
     }
 
     fn remove(&mut self, key: &(String, String)) {
@@ -260,10 +326,7 @@ impl CatchUpArchiveCache {
             return false;
         }
         let path = dir.join(format!("archive-{}.json", self.staged_files));
-        if std::fs::create_dir_all(dir)
-            .and_then(|()| std::fs::write(&path, &bytes))
-            .is_err()
-        {
+        if std::fs::write(&path, &bytes).is_err() {
             let _ = std::fs::remove_file(&path);
             return false;
         }
@@ -1140,6 +1203,9 @@ impl ValidatorCatchUpWorker {
         let signal = validator_catch_up_signal(&data_dir);
         let generation = signal.generation.fetch_add(1, Ordering::AcqRel) + 1;
         signal.wake.notify_all();
+        if let Err(error) = clear_stale_catch_up_stages(&work_root) {
+            eprintln!("validator catch-up `{local_node_id}`: {error}");
+        }
         if catch_up_on_start {
             request_validator_catch_up(&data_dir);
         }
@@ -1315,7 +1381,11 @@ fn validator_pull_catch_up_pass(
             WORK_COUNTER.fetch_add(1, Ordering::Relaxed)
         );
         let work_dir = work_root.join(&work_name);
-        sessions[&peer].begin_archive_window(work_root.join(format!("{work_name}-archives")));
+        sessions[&peer].begin_archive_window(
+            work_root
+                .join(CATCH_UP_ARCHIVE_STAGE_PARENT)
+                .join(format!("{CATCH_UP_ARCHIVE_STAGE_PREFIX}{work_name}")),
+        );
         let topology_peer = topology
             .peer(&peer)
             .ok_or_else(|| format!("peer `{peer}` left the topology"))?;
@@ -1771,5 +1841,88 @@ mod archive_window_tests {
             "reads of a 64-block, 8 MiB window: {reads:?}"
         );
         assert!(!stage_left, "the window's staged archives outlived it");
+    }
+}
+
+#[cfg(test)]
+mod archive_restart_tests {
+    use super::*;
+
+    const KILLED_ROOT: &str = "POSTFIAT_KILLED_STAGE_ROOT";
+
+    /// Run by the test below in a child process: stages an archive, then
+    /// exits abruptly, without unwinding or dropping anything.
+    #[test]
+    #[ignore = "child process of a_folder_left_by_a_killed_process_is_removed_at_the_next_start"]
+    fn killed_process_child() {
+        let Ok(root) = std::env::var(KILLED_ROOT) else {
+            return;
+        };
+        let mut cache = CatchUpArchiveCache::default();
+        cache.begin_window(
+            PathBuf::from(root)
+                .join(CATCH_UP_ARCHIVE_STAGE_PARENT)
+                .join(format!("{CATCH_UP_ARCHIVE_STAGE_PREFIX}killed")),
+        );
+        let archive = |id: &str, size: usize| BatchArchiveEntry {
+            batch_kind: "transparent".to_string(),
+            batch_id: id.to_string(),
+            payload_hash: "hash".to_string(),
+            payload_json: "x".repeat(size),
+        };
+        assert!(cache.admit("transparent", "a", archive("a", CATCH_UP_ARCHIVE_CACHE_MAX_BYTES)));
+        assert!(cache.admit("transparent", "b", archive("b", 1024)));
+        std::process::abort();
+    }
+
+    #[test]
+    fn a_folder_left_by_a_killed_process_is_removed_at_the_next_start() {
+        let root = std::env::temp_dir().join(format!(
+            "postfiat-killed-stage-{}-{}",
+            std::process::id(),
+            unix_ms_now()
+        ));
+        let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "validator_catch_up::archive_restart_tests::killed_process_child",
+                "--ignored",
+                "--test-threads=1",
+            ])
+            .env(KILLED_ROOT, &root)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("run the child");
+        assert!(!child.success(), "the child was not killed: {child:?}");
+        let stages = root.join(CATCH_UP_ARCHIVE_STAGE_PARENT);
+        let left = stages.join(format!("{CATCH_UP_ARCHIVE_STAGE_PREFIX}killed"));
+        assert!(left.join("archive-0.json").exists(), "the child staged nothing");
+        // Not a window's folder: a start leaves it alone.
+        let other = stages.join("operator-notes");
+        std::fs::create_dir_all(&other).expect("other folder");
+
+        let data_dir = root.join("data");
+        let worker = ValidatorCatchUpWorker::start(
+            data_dir.clone(),
+            NetworkTopology {
+                topology_id: "test".to_string(),
+                chain_id: "test".to_string(),
+                genesis_hash: "genesis".to_string(),
+                protocol_version: 1,
+                peers: Vec::new(),
+            },
+            "validator-0".to_string(),
+            root.clone(),
+            1_000,
+            false,
+        )
+        .expect("start");
+        drop(worker);
+        let removed = !left.exists();
+        let kept = other.exists();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(removed, "the killed process's staged archives survived a start");
+        assert!(kept, "a start removed a folder that is not a window's");
     }
 }
