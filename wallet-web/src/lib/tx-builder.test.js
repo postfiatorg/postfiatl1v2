@@ -2374,3 +2374,63 @@ test('100B PFT account and FastPay operations stay exact above Number.MAX_SAFE_I
   const parsedUnwrapOrder = parseRpcJson(signedV3UnwrapOrderJson);
   assert.equal(parsedUnwrapOrder.amount, '99999999999999999');
 });
+
+test('sendAssetTransfer handles BigInt amounts (small and 100B-scale) without JSON.stringify error', async () => {
+  const seen = {};
+  const operation = {
+    issued_payment: {
+      asset_id: 'pfUSD',
+      destination: 'pf-recipient',
+      amount: 99_999_999_999_999_999n,
+    },
+  };
+  const wasm = {
+    wallet_sign_asset_transaction_fields(_backupJson, fieldsJson) {
+      seen.signFieldsJson = fieldsJson;
+      return {
+        signed_asset: true,
+        operation: {
+          issued_payment: {
+            asset_id: 'pfUSD',
+            destination: 'pf-recipient',
+            amount: 99_999_999_999_999_999n,
+          },
+        },
+      };
+    },
+  };
+  const rpc = {
+    async assetFeeQuote(_source, operationJson) {
+      seen.quoteOperationJson = operationJson;
+      return {
+        ok: true,
+        result: {
+          chain_id: quote.chain_id,
+          genesis_hash: quote.genesis_hash,
+          protocol_version: quote.protocol_version,
+          source: 'pf-from',
+          minimum_fee: 3,
+          sequence: 9,
+          operation: parseRpcJson(operationJson),
+          sender_meets_reserve_after_fee: true,
+        },
+      };
+    },
+    async submitSignedAssetTransactionFinality(signedJson) {
+      seen.submitSignedJson = signedJson;
+      return {
+        ok: true,
+        result: {
+          tx_id: 'tx-asset-100b',
+          finality: { receipt: { accepted: true, confirmed: true, tx_id: 'tx-asset-100b' } },
+        },
+      };
+    },
+  };
+  const builder = new TxBuilder(rpc, () => wasm);
+  const result = await builder.sendAssetTransfer('backup-json', 'pf-from', { operation });
+  assert.equal(result.txId, 'tx-asset-100b');
+  assert.match(seen.quoteOperationJson, /"amount":99999999999999999/);
+  assert.match(seen.signFieldsJson, /"amount":99999999999999999/);
+  assert.match(seen.submitSignedJson, /"amount":99999999999999999/);
+});

@@ -465,10 +465,8 @@ impl Genesis {
         if self.validator_count == 0 {
             return Err("genesis validator_count must be nonzero".to_string());
         }
-        if let Some(native_supply_atoms) = self.native_supply_atoms {
-            if native_supply_atoms == 0 {
-                return Err("genesis native_supply_atoms must be nonzero".to_string());
-            }
+        if self.native_supply_atoms == Some(0) {
+            return Err("genesis native_supply_atoms must be nonzero".to_string());
         }
         if self.consensus_v2_activation_height == Some(0) {
             return Err("genesis consensus_v2_activation_height must be positive".to_string());

@@ -36,11 +36,12 @@ export class TxBuilder {
       throw new Error('Insufficient balance after transfer. Balance after: ' + quote.sender_balance_after_amount_and_fee);
     }
 
+    const intentAmount = parseExactUint64(amount);
     // 3. Sign with WASM
     const signed = this.wasm.wallet_sign_transfer(
       backupJson,
       stringifyRpcJson(normalizeQuoteForWasm(quote)),
-      stringifyRpcJson({ from: fromAddress, to: toAddress, amount }),
+      stringifyRpcJson({ from: fromAddress, to: toAddress, amount: intentAmount }),
     );
 
     // 4. Submit to mempool

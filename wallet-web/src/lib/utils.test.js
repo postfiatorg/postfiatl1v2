@@ -61,6 +61,9 @@ test('100B PFT supply formatting and conversions are exact above Number.MAX_SAFE
   assert.equal(pftToAtoms('100000000000'), fullSupply);
   assert.equal(pftToAtoms('99999999999.999999'), nearFullSupply);
   assert.equal(pftToAtoms('0.000001'), 1n);
+  assert.equal(pftToAtoms('0.0000005'), 1n);
+  assert.equal(pftToAtoms('5e-8'), 0n);
+  assert.equal(pftToAtoms('1e1000000000'), 0n);
   assert.equal(pftToAtoms('0'), 0n);
   assert.equal(pftToAtoms('-5'), 0n);
   assert.equal(pftToAtoms('not-a-number'), 0n);

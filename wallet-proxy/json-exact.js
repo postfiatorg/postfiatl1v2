@@ -13,7 +13,7 @@ const HAS_JSON_PARSE_SOURCE = (() => {
     return supported;
 })();
 
-function quoteUnsafeJsonIntegers(text) {
+function rewriteUnsafeJsonIntegers(text, prefix = '') {
     if (!/[0-9]{16}/.test(text)) return text;
     let out = '';
     let last = 0;
@@ -71,7 +71,7 @@ function quoteUnsafeJsonIntegers(text) {
             if (!isFloat && digitEnd - digitStart >= 16) {
                 const token = text.slice(i, j);
                 if (!Number.isSafeInteger(Number(token))) {
-                    out += `${text.slice(last, i)}"${token}"`;
+                    out += `${text.slice(last, i)}"${prefix}${token}"`;
                     last = j;
                 }
             }
@@ -79,6 +79,10 @@ function quoteUnsafeJsonIntegers(text) {
         }
     }
     return last === 0 ? text : out + text.slice(last);
+}
+
+function quoteUnsafeJsonIntegers(text) {
+    return rewriteUnsafeJsonIntegers(text, '');
 }
 
 // Parse JSON preserving integer literals outside JS safe integer range as
@@ -101,74 +105,14 @@ function parseJsonPreservingUnsafeIntegers(text) {
     return JSON.parse(quoteUnsafeJsonIntegers(text));
 }
 
-const BIGINT_TAG_PREFIX = '__pftl_bigint__:';
-
-function tagUnsafeJsonIntegers(text) {
-    if (!/[0-9]{16}/.test(text)) return text;
-    let out = '';
-    let last = 0;
-    let inString = false;
-    let escaped = false;
-    const len = text.length;
-    for (let i = 0; i < len; i += 1) {
-        const ch = text.charCodeAt(i);
-        if (inString) {
-            if (escaped) {
-                escaped = false;
-            } else if (ch === 92) {
-                escaped = true;
-            } else if (ch === 34) {
-                inString = false;
-            }
-            continue;
-        }
-        if (ch === 34) {
-            inString = true;
-            continue;
-        }
-        if (ch === 45 || (ch >= 48 && ch <= 57)) {
-            let j = i;
-            if (text.charCodeAt(j) === 45) j += 1;
-            const digitStart = j;
-            while (j < len) {
-                const c = text.charCodeAt(j);
-                if (c < 48 || c > 57) break;
-                j += 1;
-            }
-            const digitEnd = j;
-            let isFloat = false;
-            if (j < len && text.charCodeAt(j) === 46) {
-                isFloat = true;
-                j += 1;
-                while (j < len) {
-                    const c = text.charCodeAt(j);
-                    if (c < 48 || c > 57) break;
-                    j += 1;
-                }
-            }
-            if (j < len && (text.charCodeAt(j) === 101 || text.charCodeAt(j) === 69)) {
-                isFloat = true;
-                j += 1;
-                if (j < len && (text.charCodeAt(j) === 43 || text.charCodeAt(j) === 45)) {
-                    j += 1;
-                }
-                while (j < len) {
-                    const c = text.charCodeAt(j);
-                    if (c < 48 || c > 57) break;
-                    j += 1;
-                }
-            }
-            if (!isFloat && digitEnd - digitStart >= 16) {
-                const token = text.slice(i, j);
-                if (!Number.isSafeInteger(Number(token))) {
-                    out += `${text.slice(last, i)}"${BIGINT_TAG_PREFIX}${token}"`;
-                    last = j;
-                }
-            }
-            i = j - 1;
-        }
+function chooseCollisionFreeTagPrefix(text) {
+    let prefix = '__pftl_bigint__:';
+    let nonce = 0;
+    while (text.includes(prefix)) {
+        nonce += 1;
+        prefix = `__pftl_bigint_${nonce}__:`;
     }
-    return last === 0 ? text : out + text.slice(last);
+    return prefix;
 }
 
 // Parse JSON preserving unsafe integer literals as BigInt so they round-trip
@@ -188,11 +132,12 @@ function parseJsonWithBigInts(text) {
             return val;
         });
     }
-    const tagged = tagUnsafeJsonIntegers(text);
+    const prefix = chooseCollisionFreeTagPrefix(text);
+    const tagged = rewriteUnsafeJsonIntegers(text, prefix);
     if (tagged === text) return JSON.parse(text);
     return JSON.parse(tagged, (_key, val) => {
-        if (typeof val === 'string' && val.startsWith(BIGINT_TAG_PREFIX)) {
-            const digits = val.slice(BIGINT_TAG_PREFIX.length);
+        if (typeof val === 'string' && val.startsWith(prefix)) {
+            const digits = val.slice(prefix.length);
             if (/^-?[0-9]+$/.test(digits)) {
                 return BigInt(digits);
             }

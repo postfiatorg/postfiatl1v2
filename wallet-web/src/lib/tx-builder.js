@@ -130,6 +130,20 @@ const INTEGER_OPERATION_FIELDS = new Set([
   'settlement_amount_atoms',
 ]);
 
+function normalizeOperationForWasm(value, key = null) {
+  if (INTEGER_OPERATION_FIELDS.has(key) && typeof value === 'string') {
+    const parsed = parseExactUint64(value);
+    if (parsed !== null) return parsed;
+  }
+  if (value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map(item => normalizeOperationForWasm(item, null));
+  const out = {};
+  for (const [childKey, childVal] of Object.entries(value)) {
+    out[childKey] = normalizeOperationForWasm(childVal, childKey);
+  }
+  return out;
+}
+
 function stableOperationJson(value, key = null) {
   if (INTEGER_OPERATION_FIELDS.has(key)) {
     if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) {
@@ -375,7 +389,7 @@ export class TxBuilder {
         || (orderDigest !== null && ack.order_digest !== orderDigest)
       ) continue;
       try {
-        if (!wasm.wallet_verify_fastpay_apply_ack(JSON.stringify(ack), publicKeyHex)) continue;
+        if (!wasm.wallet_verify_fastpay_apply_ack(stringifyRpcJson(ack), publicKeyHex)) continue;
       } catch (_) {
         continue;
       }
@@ -442,7 +456,7 @@ export class TxBuilder {
           },
         },
       };
-      const submit = await this.rpc.submitFastlanePrimary(JSON.stringify(reveal));
+      const submit = await this.rpc.submitFastlanePrimary(stringifyRpcJson(reveal));
       if (!submit?.ok || !submit.result?.tx_id) {
         throw new FastPayRecoveryPendingError(
           `FastPay recovery reveal submit failed: ${rpcErrorMessage(submit)}`,
@@ -477,7 +491,7 @@ export class TxBuilder {
         },
       },
     };
-    const submit = await this.rpc.submitFastlanePrimary(JSON.stringify(decision));
+    const submit = await this.rpc.submitFastlanePrimary(stringifyRpcJson(decision));
     if (!submit?.ok || !submit.result?.tx_id) {
       throw new FastPayRecoveryPendingError(
         `FastPay recovery decision submit failed: ${rpcErrorMessage(submit)}`,
@@ -718,10 +732,9 @@ export class TxBuilder {
   }
 
   async sendAssetTransfer(backupJson, sourceAddress, fields) {
-    const { quote, signed } = await this.signAssetTransaction(backupJson, sourceAddress, fields);
+    const { quote, signed, signedJson } = await this.signAssetTransaction(backupJson, sourceAddress, fields);
 
     // Submit
-    const signedJson = JSON.stringify(signed);
     const submitAsset = typeof this.rpc.submitSignedAssetTransactionFinality === 'function'
       ? this.rpc.submitSignedAssetTransactionFinality.bind(this.rpc)
       : this.rpc.submitSignedAssetTransaction.bind(this.rpc);
@@ -744,7 +757,7 @@ export class TxBuilder {
     // fields: { chain_id, genesis_hash, protocol_version, source, fee, sequence, operation }
     const wasm = await this.getWasm();
 
-    const operationJson = JSON.stringify(fields.operation);
+    const operationJson = stringifyRpcJson(fields.operation);
     const quoteResp = await this.rpc.assetFeeQuote(sourceAddress, operationJson);
     if (!quoteResp.ok) throw new Error('Asset fee quote failed: ' + (quoteResp.error?.message || 'unknown'));
     const quote = quoteResp.result;
@@ -759,21 +772,22 @@ export class TxBuilder {
       throw new Error('Asset fee quote operation does not match the reviewed action.');
     }
 
+    const normalizedQuote = normalizeQuoteForWasm(quote);
     const signFields = {
-      chain_id: quote.chain_id,
-      genesis_hash: quote.genesis_hash,
-      protocol_version: quote.protocol_version,
-      source: quote.source,
-      fee: quote.minimum_fee,
-      sequence: quote.sequence,
-      operation: quote.operation || fields.operation,
+      chain_id: normalizedQuote.chain_id,
+      genesis_hash: normalizedQuote.genesis_hash,
+      protocol_version: normalizedQuote.protocol_version,
+      source: normalizedQuote.source,
+      fee: normalizedQuote.minimum_fee,
+      sequence: normalizedQuote.sequence,
+      operation: normalizeOperationForWasm(quote.operation || fields.operation),
     };
 
-    const signed = wasm.wallet_sign_asset_transaction_fields(backupJson, JSON.stringify(signFields));
+    const signed = wasm.wallet_sign_asset_transaction_fields(backupJson, stringifyRpcJson(signFields));
     return {
       quote,
       signed,
-      signedJson: JSON.stringify(signed),
+      signedJson: stringifyRpcJson(signed),
       signFields,
     };
   }
@@ -785,13 +799,13 @@ export class TxBuilder {
     }
     return wasm.wallet_prepare_pftl_uniswap_mint_packet(
       String(policyHash || ''),
-      JSON.stringify(mintPacket),
+      stringifyRpcJson(mintPacket),
     );
   }
 
   async sendEscrowTransaction(backupJson, sourceAddress, fields, options = {}) {
     const wasm = await this.getWasm();
-    const operationJson = JSON.stringify(fields.operation);
+    const operationJson = stringifyRpcJson(fields.operation);
     const quoteResp = await this.rpc.escrowFeeQuote(sourceAddress, operationJson, options.sequence);
     if (!quoteResp.ok) throw new Error('Escrow fee quote failed: ' + (quoteResp.error?.message || 'unknown'));
     const quote = quoteResp.result;
@@ -810,18 +824,19 @@ export class TxBuilder {
       throw new Error('Escrow fee quote operation does not match the reviewed template.');
     }
 
+    const normalizedQuote = normalizeQuoteForWasm(quote);
     const signFields = {
-      chain_id: quote.chain_id,
-      genesis_hash: quote.genesis_hash,
-      protocol_version: quote.protocol_version,
-      source: quote.source,
-      fee: quote.minimum_fee,
-      sequence: quote.sequence,
-      operation: quote.operation || fields.operation,
+      chain_id: normalizedQuote.chain_id,
+      genesis_hash: normalizedQuote.genesis_hash,
+      protocol_version: normalizedQuote.protocol_version,
+      source: normalizedQuote.source,
+      fee: normalizedQuote.minimum_fee,
+      sequence: normalizedQuote.sequence,
+      operation: normalizeOperationForWasm(quote.operation || fields.operation),
     };
 
-    const signed = wasm.wallet_sign_escrow_transaction_fields(backupJson, JSON.stringify(signFields));
-    const signedJson = JSON.stringify(signed);
+    const signed = wasm.wallet_sign_escrow_transaction_fields(backupJson, stringifyRpcJson(signFields));
+    const signedJson = stringifyRpcJson(signed);
     const submitEscrow = typeof this.rpc.submitSignedEscrowTransactionFinality === 'function'
       ? this.rpc.submitSignedEscrowTransactionFinality.bind(this.rpc)
       : this.rpc.submitSignedEscrowTransaction.bind(this.rpc);
@@ -842,7 +857,7 @@ export class TxBuilder {
     const wasm = await this.getWasm();
 
     // Get the offer fee quote
-    const operationJson = JSON.stringify(fields.operation);
+    const operationJson = stringifyRpcJson(fields.operation);
     const quoteResp = await this.rpc.offerFeeQuote(sourceAddress, operationJson);
     if (!quoteResp.ok) throw new Error('Offer fee quote failed: ' + (quoteResp.error?.message || 'unknown'));
     const quote = quoteResp.result;
@@ -854,21 +869,22 @@ export class TxBuilder {
       throw new Error('Insufficient balance for offer transaction amount and reserve.');
     }
 
+    const normalizedQuote = normalizeQuoteForWasm(quote);
     // Build fields for signing
     const signFields = {
-      chain_id: quote.chain_id,
-      genesis_hash: quote.genesis_hash,
-      protocol_version: quote.protocol_version,
-      source: quote.source,
-      fee: quote.minimum_fee,
-      sequence: quote.sequence,
-      operation: fields.operation,
+      chain_id: normalizedQuote.chain_id,
+      genesis_hash: normalizedQuote.genesis_hash,
+      protocol_version: normalizedQuote.protocol_version,
+      source: normalizedQuote.source,
+      fee: normalizedQuote.minimum_fee,
+      sequence: normalizedQuote.sequence,
+      operation: normalizeOperationForWasm(fields.operation),
     };
 
-    const signed = wasm.wallet_sign_offer_transaction_fields(backupJson, JSON.stringify(signFields));
+    const signed = wasm.wallet_sign_offer_transaction_fields(backupJson, stringifyRpcJson(signFields));
 
     // Submit
-    const signedJson = JSON.stringify(signed);
+    const signedJson = stringifyRpcJson(signed);
     const submitResp = await this.rpc.submitSignedOfferTransaction(signedJson);
     if (!submitResp.ok) throw new Error('Offer submit failed: ' + (submitResp.error?.message || 'unknown'));
     const txId = submitResp.result?.tx_id;
@@ -1143,7 +1159,7 @@ export class TxBuilder {
     const signedOrder = wasm.wallet_sign_owned_transfer_v3(
       backupJson,
       stringifyRpcJson(order),
-      JSON.stringify(capabilities),
+      stringifyRpcJson(capabilities),
     );
     if (
       signedOrder?.owner_pubkey_hex !== ownerPubkeyHex
@@ -1499,7 +1515,7 @@ export class TxBuilder {
     const signedOrder = wasm.wallet_sign_owned_unwrap_v3(
       backupJson,
       stringifyRpcJson(order),
-      JSON.stringify(capabilities),
+      stringifyRpcJson(capabilities),
     );
     if (
       signedOrder?.owner_pubkey_hex !== ownerPubkeyHex

@@ -170,12 +170,13 @@ export function parsePftToAtoms(input) {
   const atomPos = intPart.length + exp + PFTL_DECIMALS;
   let atoms;
   if (atomPos >= digits.length) {
+    if (atomPos - digits.length > 30) return 0n;
     atoms = BigInt(digits + '0'.repeat(atomPos - digits.length));
   } else if (atomPos >= 0) {
     const wholeAtoms = digits.slice(0, atomPos) || '0';
     atoms = BigInt(wholeAtoms) + (digits[atomPos] >= '5' ? 1n : 0n);
   } else {
-    atoms = atomPos === -1 && digits[0] >= '5' ? 1n : 0n;
+    atoms = 0n;
   }
   if (atoms <= 0n || atoms > MAX_UINT64) return 0n;
   return atoms;
