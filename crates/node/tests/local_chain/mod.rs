@@ -22,7 +22,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use postfiat_crypto_provider::{bytes_to_hex, hex_to_bytes, ml_dsa_65_sign, ML_DSA_65_ALGORITHM};
-use postfiat_node::{faucet_key, DevKeyFile, NodeOptions, VALIDATOR_KEYS_FILE};
+use postfiat_node::{faucet_key_from_file, DevKeyFile, VALIDATOR_KEYS_FILE};
 use postfiat_rpc_sdk::{
     decode_transfer_fee_quote_summary, status_request, transfer_fee_quote_request, RpcRequest,
     RpcResponse,
@@ -180,6 +180,7 @@ impl LocalChain {
             fs::set_permissions(root, fs::Permissions::from_mode(0o700)).expect("root mode");
         }
         let seed = root.join("seed");
+        let faucet_key_path = root.join("faucet_key.json");
         let local = command_json(&[
             "init-consensus-v2",
             "--data-dir",
@@ -194,15 +195,14 @@ impl LocalChain {
             &activation,
             "--storage-activation-height",
             "1",
+            "--faucet-key-output",
+            &path(&faucet_key_path),
         ]);
         let genesis_hash = local["genesis_hash"]
             .as_str()
             .expect("genesis hash")
             .to_string();
-        let faucet = faucet_key(NodeOptions {
-            data_dir: seed.clone(),
-        })
-        .expect("faucet key");
+        let faucet = faucet_key_from_file(&faucet_key_path).expect("faucet key");
         let keys: Value =
             serde_json::from_slice(&fs::read(seed.join(VALIDATOR_KEYS_FILE)).expect("keys"))
                 .expect("keys json");

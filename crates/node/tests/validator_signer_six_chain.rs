@@ -967,10 +967,9 @@ fn prepare_fastpay(seed: &Path, keys: &Path, objects: usize) -> FastPayFixture {
         "{receipts:?}"
     );
 
-    let faucet = faucet_key(NodeOptions {
-        data_dir: seed.to_path_buf(),
-    })
-    .expect("faucet");
+    let faucet =
+        postfiat_node::faucet_key_from_file(&seed.parent().expect("root").join("faucet_key.json"))
+            .expect("faucet");
     let owner = postfiat_crypto_provider::ml_dsa_65_keygen().expect("owner key");
     let owner_pubkey_hex = postfiat_crypto_provider::bytes_to_hex(&owner.public_key);
     for index in 0..objects {
