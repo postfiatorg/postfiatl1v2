@@ -1882,7 +1882,7 @@ fn active_fastpay_recovery_committee(
     Ok(committee)
 }
 
-fn local_fastpay_signer_public_key(
+pub(crate) fn local_fastpay_signer_public_key(
     data_dir: &std::path::Path,
     committee: &postfiat_types::FastPayRecoveryCommitteeV1,
     validator_id: &str,
@@ -1894,7 +1894,7 @@ fn local_fastpay_signer_public_key(
         .into_iter()
         .find(|(id, _)| id == validator_id)
         .ok_or_else(|| fastpay_invalid_data("local signer is not in the FastPay committee"))?;
-    if !load_validator_pubkeys(data_dir)?.contains(&expected) {
+    if !load_active_validator_pubkeys(data_dir)?.contains(&expected) {
         return Err(fastpay_invalid_data(
             "local signer key does not match the replicated FastPay committee",
         ));
@@ -1906,12 +1906,12 @@ fn local_fastpay_signer_public_key(
 /// A registered validator without that key (rotated or not a member) is a
 /// holder: it verifies and journals certified effects so its own proposal
 /// anchors them, but it never signs. Unknown validator IDs fail closed.
-fn fastpay_local_signer_eligible(
+pub(crate) fn fastpay_local_signer_eligible(
     data_dir: &std::path::Path,
     committee: &postfiat_types::FastPayRecoveryCommitteeV1,
     validator_id: &str,
 ) -> io::Result<bool> {
-    let registered = load_validator_pubkeys(data_dir)?;
+    let registered = load_active_validator_pubkeys(data_dir)?;
     if !registered.iter().any(|(id, _)| id == validator_id) {
         return Err(fastpay_invalid_data(
             "validator is not in the local validator registry",

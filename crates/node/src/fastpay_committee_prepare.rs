@@ -148,11 +148,15 @@ pub fn fastpay_committee_prepare(
 ) -> io::Result<serde_json::Value> {
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
-    let governance = store.read_governance()?;
     let ledger = store.read_ledger()?;
     let tip = read_chain_tip_or_reconstruct_for_genesis_read_only(&store, &genesis)?;
+    let next_height = tip
+        .height
+        .checked_add(1)
+        .ok_or_else(|| refused("block height overflow"))?;
+    let (governance, registry) = validator_set_state_for_block(&store, &genesis, next_height)?;
     let active = active_validator_ids(&governance)?;
-    let registered = load_validator_pubkeys(&options.data_dir)?;
+    let registered = active_validator_pubkeys_in(&registry, &governance)?;
     let members = match &options.registry_file {
         Some(path) => read_validator_registry_file(path)?
             .validators

@@ -312,12 +312,26 @@ fn certified_owned_unwrap_cannot_convert_issued_asset_to_native_balance() {
     )
     .expect("write validator key");
     let store = NodeStore::new(&data_dir);
+    let genesis =
+        postfiat_types::Genesis::new_with_validator_count("postfiat-owned-unwrap-asset-binding", 1);
+    store.write_genesis(&genesis).expect("write genesis");
     store
-        .write_genesis(&postfiat_types::Genesis::new_with_validator_count(
-            "postfiat-owned-unwrap-asset-binding",
-            1,
-        ))
-        .expect("write genesis");
+        .write_governance(&postfiat_types::GovernanceState::new(1))
+        .expect("write governance");
+    store
+        .write_chain_tip(&postfiat_types::ChainTipState {
+            schema: CHAIN_TIP_SCHEMA.to_string(),
+            chain_id: genesis.chain_id.clone(),
+            genesis_hash: genesis_hash(&genesis),
+            protocol_version: genesis.protocol_version,
+            height: 0,
+            block_hash: genesis_hash(&genesis),
+            state_root: genesis_hash(&genesis),
+            ordered_batch_count: 0,
+            receipt_count: 0,
+            history_base_height: 0,
+        })
+        .expect("write tip");
     let mut ledger = postfiat_types::LedgerState::empty();
     ledger.owned_objects.push(postfiat_types::OwnedObject {
         id: "issued-object".to_string(),
@@ -2615,6 +2629,23 @@ fn owned_apply_uses_public_registry_with_isolated_local_signer() {
     let genesis = postfiat_types::Genesis::new_with_validator_count("fastpay-registry-test", 6);
     let store = NodeStore::new(&data_dir);
     store.write_genesis(&genesis).expect("write genesis");
+    store
+        .write_governance(&postfiat_types::GovernanceState::new(6))
+        .expect("write governance");
+    store
+        .write_chain_tip(&postfiat_types::ChainTipState {
+            schema: CHAIN_TIP_SCHEMA.to_string(),
+            chain_id: genesis.chain_id.clone(),
+            genesis_hash: genesis_hash(&genesis),
+            protocol_version: genesis.protocol_version,
+            height: 0,
+            block_hash: genesis_hash(&genesis),
+            state_root: genesis_hash(&genesis),
+            ordered_batch_count: 0,
+            receipt_count: 0,
+            history_base_height: 0,
+        })
+        .expect("write tip");
     let mut ledger = postfiat_types::LedgerState::empty();
     ledger.owned_objects.push(postfiat_types::OwnedObject {
         id: "registry-object".to_string(),

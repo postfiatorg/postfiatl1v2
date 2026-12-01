@@ -895,16 +895,22 @@ pub(super) fn validate_status_matches_topology(
     Ok(())
 }
 
+/// Peers a round must reach for the block at `block_height`.
+///
+/// The set is the one that certifies that block: the committed active set
+/// with every validator registry update that is due at `block_height`
+/// applied. Voters use the same set (`block_vote_target`), so a proposer at
+/// a membership boundary no longer asks a removed validator to vote, and it
+/// does ask an admitted one.
 pub(super) fn active_transport_targets(
     data_dir: &Path,
     topology: &NetworkTopology,
     local_status: &StatusReport,
+    block_height: u64,
     context: &str,
 ) -> Result<Vec<String>, String> {
-    let active_validators = active_validator_ids_for_node(NodeOptions {
-        data_dir: data_dir.to_path_buf(),
-    })
-    .map_err(|error| format!("{context} active validator read failed: {error}"))?;
+    let active_validators = active_validator_ids_for_block(data_dir, block_height)
+        .map_err(|error| format!("{context} active validator read failed: {error}"))?;
     if !active_validators
         .iter()
         .any(|validator| validator == &local_status.node_id)
