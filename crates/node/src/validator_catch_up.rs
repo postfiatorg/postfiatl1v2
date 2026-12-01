@@ -827,7 +827,7 @@ fn serve_transport_catch_up_read(
 
 /// A signed request line, for a test client that sends requests and does
 /// not read the answers (a slow or stalled reader).
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(super) fn signed_catch_up_request_line_for_test(
     session: &TransportCatchUpSession,
     data_dir: &Path,

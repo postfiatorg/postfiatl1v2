@@ -151,6 +151,9 @@ mod quorum_delivery_six_validator_tests {
                     socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)?;
                 socket.set_reuse_address(true)?;
                 socket.bind(&addr.into())?;
+                // Clear SO_REUSEADDR after binding so another SO_REUSEADDR
+                // TcpListener::bind on Linux cannot steal this port while off.
+                socket.set_reuse_address(false)?;
                 Ok(socket)
             })();
             match bind_result {
@@ -317,10 +320,18 @@ mod quorum_delivery_six_validator_tests {
             drop(self.held_off[index].take());
             let listener = match self.upstream[index].as_ref() {
                 Some(upstream) => upstream.try_clone().expect("clone upstream listener"),
-                None => match self.reserved[index].take() {
-                    Some(listener) if send_buffer_size.is_none() => listener,
-                    _ => bind_validator_listener(self.ports[index], send_buffer_size),
-                },
+                None => {
+                    let reserved = self.reserved[index].take();
+                    if send_buffer_size.is_none() {
+                        match reserved {
+                            Some(listener) => listener,
+                            None => bind_validator_listener(self.ports[index], None),
+                        }
+                    } else {
+                        drop(reserved);
+                        bind_validator_listener(self.ports[index], send_buffer_size)
+                    }
+                }
             };
             let shutdown = Arc::new(AtomicBool::new(false));
             let thread_shutdown = Arc::clone(&shutdown);
@@ -1465,7 +1476,9 @@ mod quorum_delivery_six_validator_tests {
     const TWO_PROCESS_CHILD_ENV: &str = "POSTFIAT_QUORUM_DELIVERY_TWO_PROCESS_CHILD";
     /// Blocks made before the stalled reader starts: its answers must be
     /// far larger than the locked socket buffers.
+    #[cfg(target_os = "linux")]
     const TWO_PROCESS_PREFIX_HEIGHTS: u64 = 4;
+    #[cfg(target_os = "linux")]
     const TWO_PROCESS_CHILD_HEIGHTS: u64 = 6;
 
     #[derive(serde::Serialize, serde::Deserialize)]
@@ -1625,40 +1638,59 @@ mod quorum_delivery_six_validator_tests {
             )
         };
         let stop = Arc::new(AtomicBool::new(false));
-        // The stalled reader: validator-4's identity. The transport answers
-        // one request at a time, so it opens three connections, sends one
-        // request on each and never reads; each answer is far larger than a
-        // socket buffer, so validator-1's service blocks writing all three.
+        // The stalled reader: validator-4's identity opens one connection with
+        // a tiny receive buffer, requests certified_blocks and never reads
+        // until the child finishes. Because validator-1's SO_SNDBUF is locked
+        // to 4 KB (clamped to 8 KB) and the answer is >500 KB, validator-1's
+        // service blocks inside write_transport_frame for the whole child run.
         let stalled_session = session_for(4);
-        let stalled_connections = (0..3)
-            .map(|_| {
-                let socket =
-                    socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
-                        .expect("socket");
-                socket
-                    .set_recv_buffer_size(2_048)
-                    .expect("small receive buffer");
-                socket
-                    .connect(
-                        &std::net::SocketAddr::from(([127, 0, 0, 1], fleet.ports[runner])).into(),
-                    )
-                    .expect("stalled reader connect");
-                let mut stream: TcpStream = socket.into();
-                let line = signed_catch_up_request_line_for_test(
-                    &stalled_session,
-                    &fleet.data_dirs[4],
-                    "certified_blocks",
-                    serde_json::json!({ "from_height": 1, "limit": 64 }),
-                )
-                .expect("signed request");
-                stream
-                    .write_all(format!("{line}\n").as_bytes())
-                    .expect("send the request");
-                stream
-            })
-            .collect::<Vec<_>>();
-        // The answers are built (each within the store rest) and are being written.
-        std::thread::sleep(Duration::from_secs(5));
+        let mut stalled_stream: TcpStream = {
+            let socket =
+                socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
+                    .expect("socket");
+            socket
+                .set_recv_buffer_size(2_048)
+                .expect("small receive buffer");
+            socket
+                .connect(&std::net::SocketAddr::from(([127, 0, 0, 1], fleet.ports[runner])).into())
+                .expect("stalled reader connect");
+            let mut stream: TcpStream = socket.into();
+            let line = signed_catch_up_request_line_for_test(
+                &stalled_session,
+                &fleet.data_dirs[4],
+                "certified_blocks",
+                serde_json::json!({ "from_height": 1, "limit": 64 }),
+            )
+            .expect("signed request");
+            stream
+                .write_all(format!("{line}\n").as_bytes())
+                .expect("send the request");
+            stream
+        };
+        // Wait until the server has started writing a real certified_blocks
+        // result (not a rate-limit error) and filled the locked socket buffers.
+        let prefix_deadline = Instant::now() + Duration::from_secs(10);
+        let mut prefix = [0u8; 256];
+        let prefix_len = loop {
+            stalled_stream
+                .set_nonblocking(true)
+                .expect("nonblocking peek");
+            match stalled_stream.peek(&mut prefix) {
+                Ok(n) if n >= 64 => break n,
+                Ok(_) | Err(_) if Instant::now() < prefix_deadline => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(error) => panic!("stalled reader never received response prefix: {error}"),
+                Ok(n) => panic!("stalled reader only saw {n} bytes before deadline"),
+            }
+        };
+        let prefix_text = String::from_utf8_lossy(&prefix[..prefix_len]);
+        assert!(
+            prefix_text.contains("\"result\""),
+            "stalled reader got an error instead of certified_blocks: {prefix_text}"
+        );
+        // Give the server a moment to finish filling the locked send buffer.
+        std::thread::sleep(Duration::from_secs(2));
         // A peer that keeps pulling meanwhile (validator-5's identity).
         let answered = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let refused = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -1710,16 +1742,35 @@ mod quorum_delivery_six_validator_tests {
             .expect("run the block-making process");
         let elapsed = child_started.elapsed();
         stop.store(true, Ordering::Release);
-        // Still open: the service is still blocked writing to them.
-        let still_blocked = stalled_connections.iter().all(|stream| {
-            stream
-                .set_nonblocking(true)
-                .and_then(|()| stream.peek(&mut [0u8; 1]))
-                .is_ok_and(|read| read > 0)
-        });
         puller.join().expect("puller");
-        drop(stalled_connections);
+        // Now drain the stalled response to its newline terminator. Reading
+        // >= answer_bytes after the child ran proves validator-1 stayed open
+        // and blocked mid-write for the entire child run (neither completed
+        // early nor timed out and closed).
+        stalled_stream
+            .set_nonblocking(false)
+            .expect("blocking drain");
+        stalled_stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("drain timeout");
+        let mut drained = Vec::new();
+        let mut buf = [0u8; 16_384];
+        loop {
+            match std::io::Read::read(&mut stalled_stream, &mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    drained.extend_from_slice(&buf[..n]);
+                    if drained.ends_with(b"\n") {
+                        break;
+                    }
+                }
+                Err(error) => panic!("draining stalled response failed after {} bytes: {error}", drained.len()),
+            }
+        }
+        drop(stalled_stream);
+        let still_blocked = drained.len() >= answer_bytes && drained.ends_with(b"\n");
         let child_stdout = String::from_utf8_lossy(&output.stdout);
+        let child_stderr = String::from_utf8_lossy(&output.stderr);
         // libtest prints the test's name on the same line as the first.
         let lines = child_stdout
             .lines()
@@ -1729,14 +1780,15 @@ mod quorum_delivery_six_validator_tests {
             eprintln!("{line}");
         }
         eprintln!(
-            "second process ran {:.1}s; the stalled write was still blocked at its end: {still_blocked}; the other peer's reads: {} answered, {} refused",
+            "second process ran {:.1}s; stalled response drained {} bytes (expected >= {answer_bytes}): {still_blocked}; the other peer's reads: {} answered, {} refused",
             elapsed.as_secs_f64(),
+            drained.len(),
             answered.load(Ordering::Relaxed),
             refused.load(Ordering::Relaxed),
         );
         assert!(
             output.status.success(),
-            "the second process failed:\n{child_stdout}"
+            "the second process failed:\nstdout:\n{child_stdout}\nstderr:\n{child_stderr}"
         );
         assert!(lines
             .iter()
