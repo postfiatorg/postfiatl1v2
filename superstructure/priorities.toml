@@ -1,0 +1,83 @@
+# The ordered priority list for this repository. Rank is the order of the entries: the first entry is the top priority.
+# Each entry names the document that defines it, the components it changes, who owns it and the Task Node tasks that carry it.
+# SEEDED from big_milestone/pillars in pillar-number order. The order, owners and component links are the founder's to set.
+
+[[priority]]
+id = "hive-governance"
+title = "Hive Chat governance module"
+document = "big_milestone/pillars/01-hive-governance.md"
+owner = ""
+components = []
+tasks = []
+
+[[priority]]
+id = "message-protocol"
+title = "Message protocol"
+document = "big_milestone/pillars/02-message-protocol.md"
+owner = ""
+components = ["message-protocol"]
+tasks = []
+
+[[priority]]
+id = "validator-program"
+title = "Validator rewards program"
+document = "big_milestone/pillars/03-validator-program.md"
+owner = ""
+components = ["validator-service"]
+tasks = []
+
+[[priority]]
+id = "nft-system"
+title = "The NFT system"
+document = "big_milestone/pillars/04-nft-system.md"
+owner = ""
+components = []
+tasks = []
+
+[[priority]]
+id = "local-task-node"
+title = "The Task Node local experience"
+document = "big_milestone/pillars/05-local-task-node.md"
+owner = ""
+components = ["pq-privacy"]
+tasks = []
+
+[[priority]]
+id = "hive-identity"
+title = "Hive Chat identity on chain"
+document = "big_milestone/pillars/06-hive-identity.md"
+owner = ""
+components = ["identity"]
+tasks = []
+
+[[priority]]
+id = "navcoin-fees"
+title = "Optional deterministic fees for NAVCoins"
+document = "big_milestone/pillars/07-navcoin-fees.md"
+owner = ""
+components = ["navcoin"]
+tasks = []
+
+[[priority]]
+id = "onchain-identity"
+title = "On-chain identity (DID, KYC and optional trust lines)"
+document = "big_milestone/pillars/08-onchain-identity.md"
+owner = ""
+components = ["identity"]
+tasks = []
+
+[[priority]]
+id = "finance-hub"
+title = "Finance Hub"
+document = "big_milestone/pillars/09-finance-hub.md"
+owner = ""
+components = []
+tasks = []
+
+[[priority]]
+id = "information-hive-mind"
+title = "Information Hive Mind"
+document = "big_milestone/pillars/10-information-hive-mind.md"
+owner = ""
+components = []
+tasks = []

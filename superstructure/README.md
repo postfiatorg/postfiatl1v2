@@ -50,3 +50,11 @@ These are read from the tools and must never be typed in:
 ## Posts
 
 A `[[posts]]` entry is the public address of a published post, exactly as the site serves it. Drafts and unpublished posts are not listed. `scripts/check-superstructure --check-urls` fetches each one and fails on any that does not answer.
+
+## Priorities
+
+`superstructure/priorities.toml` is the ordered priority list for the repository. The first entry is the top priority. Each entry has an `id`, a `title`, the `document` that defines it, the `components` it changes, an `owner`, and the Task Node `tasks` that carry it. The checker fails on a missing document, an unknown component or a malformed task id.
+
+## Contributors, tasks and the feed
+
+Nothing about people is typed here. Contributors are read from git history and GitHub. A Task Node task is linked to a component in one of three ways: the task id (`task_` followed by 32 hex characters) appears in a commit message or a pull request, the task's own brief names a pull request or commit, or a component lists it under `tasks = [...]` in its `component.toml`. Put `Task: task_...` on its own line in a pull request description and the link is made for you.

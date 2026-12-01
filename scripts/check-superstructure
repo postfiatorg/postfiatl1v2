@@ -85,6 +85,25 @@ def main():
                 unclaimed.append(rel)
     report = {"components": len(comps), "with_spec": sum(1 for m in comps.values() if (m.get("spec") or {}).get("path")),
               "with_proof": sum(1 for m in comps.values() if m.get("proofs")), "errors": errors, "gaps": gaps, "warnings": warnings, "unclaimed_source_folders": unclaimed}
+    # the priority list: every entry points at a real document, real components and well-formed task ids
+    pr_path = os.path.join(SS, "priorities.toml"); n_pri = 0
+    if os.path.isfile(pr_path):
+        import re
+        seen = set()
+        for i, p in enumerate(tomllib.load(open(pr_path, "rb")).get("priority", []), 1):
+            where = f"priorities.toml #{i}"; n_pri += 1
+            for k in ("id", "title", "document"):
+                if not p.get(k): errors.append(f"{where}: '{k}' is required")
+            if p.get("id") in seen: errors.append(f"{where}: duplicate id {p.get('id')}")
+            seen.add(p.get("id"))
+            if p.get("document") and not exists(p["document"]): errors.append(f"{where}: document {p['document']} does not exist")
+            for cid in p.get("components", []):
+                if cid not in comps: errors.append(f"{where}: unknown component '{cid}'")
+            for t in p.get("tasks", []):
+                if not re.fullmatch(r"task_[0-9a-f]{32}", t): errors.append(f"{where}: '{t}' is not a Task Node task id")
+            if not p.get("owner"): warnings.append(f"{where}: no owner")
+    else:
+        warnings.append("no priorities.toml: this repository has no declared priority list")
     if "--json" in sys.argv:
         print(json.dumps(report, indent=1))
     else:
