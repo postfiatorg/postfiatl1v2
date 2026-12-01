@@ -3357,10 +3357,16 @@ fn verify_governance_bft_distinct_active_keys(
         if amendment.kind == GOVERNANCE_KIND_VALIDATOR_SET {
             let mut projected = governance.clone();
             projected.apply(amendment.clone());
+            // Ids without a registry record have no key to share; whether
+            // such a set may be scheduled is left to the existing checks.
+            let registered: Vec<String> = active_validator_ids(&projected)?
+                .into_iter()
+                .filter(|id| validator_registry_record(registry, id).is_ok())
+                .collect();
             verify_distinct_validator_public_keys(
                 "validator_set amendment",
                 registry,
-                &active_validator_ids(&projected)?,
+                &registered,
             )?;
         }
     }
