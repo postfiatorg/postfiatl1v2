@@ -167,7 +167,7 @@ Merged in [#364](https://github.com/postfiatorg/postfiatl1v2/pull/364) (separate
 
 Done when: a chain created with 100 billion PFT passes the full test suite, and every place that assumes the placeholder is found and fixed (faucet sizes, lane and bridge supply checks, wallet displays). Not started.
 
-**E2. Chain creation writes no spendable key into a validator's folder, and the `faucet` command is not in a release build.** Not started.
+**E2. Chain creation writes no spendable key into a validator's folder, and the `faucet` command is not in a release build.** Merged in [#390](https://github.com/postfiatorg/postfiatl1v2/pull/390) (15/15 CI green).
 
 **E3. The red check on `main`.** Merged in [#380](https://github.com/postfiatorg/postfiatl1v2/pull/380).
 
