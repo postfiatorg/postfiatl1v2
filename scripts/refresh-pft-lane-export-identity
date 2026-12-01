@@ -64,6 +64,19 @@ def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def parse_utc_timestamp(value: object, context: str) -> datetime.datetime:
+    require(isinstance(value, str) and value.strip() != "", f"{context}: missing timestamp")
+    raw = value.strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        parsed = datetime.datetime.fromisoformat(raw)
+    except ValueError:
+        raise RefreshError(f"refresh-pft-lane-export-identity: {context}: invalid timestamp '{value}'")
+    require(parsed.tzinfo is not None, f"{context}: timestamp must include UTC offset")
+    return parsed.astimezone(datetime.timezone.utc)
+
+
 def write_json(path: pathlib.Path, value: object) -> None:
     path.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
 
@@ -89,24 +102,32 @@ def fetch_run(repo: str, run_id: int, into: pathlib.Path) -> dict:
     steps = [step for job in jobs for step in job.get("steps", []) if step["name"] == BUILD_STEP]
     require(len(steps) == 1 and steps[0]["conclusion"] == "success",
             f"run {run_id}: the step '{BUILD_STEP}' did not succeed")
-    artifacts = [a for a in gh_json("api", f"repos/{repo}/actions/runs/{run_id}/artifacts")["artifacts"]
+    artifacts_resp = gh_json("api", f"repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100")
+    all_artifacts = artifacts_resp.get("artifacts", [])
+    require(artifacts_resp.get("total_count", len(all_artifacts)) == len(all_artifacts),
+            f"run {run_id}: artifact list was truncated; start a fresh workflow run")
+    artifacts = [a for a in all_artifacts
                  if a["name"] == ARTIFACT and not a.get("expired", False)]
     require(len(artifacts) >= 1, f"run {run_id} has no live {ARTIFACT} artifact")
     require(len(artifacts) == 1, f"run {run_id} has ambiguous artifacts; start a fresh workflow run")
     artifact = artifacts[0]
     build_job = next(job for job in jobs if any(step["name"] == BUILD_STEP for step in job.get("steps", [])))
-    require(build_job["started_at"] <= artifact["created_at"] <= build_job["completed_at"],
+    started_at = parse_utc_timestamp(build_job.get("started_at"), f"run {run_id} job started_at")
+    created_at = parse_utc_timestamp(artifact.get("created_at"), f"run {run_id} artifact created_at")
+    completed_at = parse_utc_timestamp(build_job.get("completed_at"), f"run {run_id} job completed_at")
+    require(started_at <= created_at <= completed_at,
             f"run {run_id}: artifact does not belong to build attempt {attempt}")
+    digest = artifact.get("digest")
     archive = subprocess.run(["gh", "api", f"repos/{repo}/actions/artifacts/{artifact['id']}/zip"],
                              check=True, stdout=subprocess.PIPE).stdout
     target = into / f"run-{run_id}"
-    unpack_report(archive, artifact["digest"], target)
+    unpack_report(archive, digest, target)
     return {
         "run_id": run_id,
         "head_sha": run["head_sha"],
         "attempt": run["run_attempt"],
         "artifact_id": artifact["id"],
-        "artifact_digest": artifact["digest"],
+        "artifact_digest": digest,
         "dir": target,
     }
 
@@ -166,6 +187,17 @@ def apply(root: pathlib.Path, builds: list[dict], reason: str, date: str) -> dic
     require(reason.strip() != "", "give a --reason")
     expected_lock = sha256((program / "Cargo.lock").read_bytes())
     expected_toml = sha256((program / "Cargo.toml").read_bytes())
+    toplevel = subprocess.check_output(
+        ["git", "-C", str(root), "rev-parse", "--show-toplevel"], text=True
+    ).strip()
+    require(pathlib.Path(toplevel).resolve() == root.resolve(),
+            "target root is not the top level of its git repository")
+    dirty_tracked = subprocess.run(
+        ["git", "-C", str(root), "diff", "--quiet", "HEAD"],
+        capture_output=True,
+    )
+    require(dirty_tracked.returncode == 0,
+            "this checkout has uncommitted tracked modifications; commit or revert them before refreshing")
     source = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
     first = builds[0]
     for build in builds:
@@ -259,6 +291,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--date", default=datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d"))
     args = parser.parse_args(argv)
     require(shutil.which("gh") is not None, "needs the GitHub CLI (gh)")
+    require(shutil.which("git") is not None, "needs git")
+    require(len(args.runs) >= 2 and len(set(args.runs)) == len(args.runs),
+            "give at least two distinct runs")
     with tempfile.TemporaryDirectory() as tmp:
         builds = [load_build(fetch_run(args.repo, run_id, pathlib.Path(tmp))) for run_id in args.runs]
         info = apply(ROOT, builds, args.reason, args.date)
