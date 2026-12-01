@@ -1306,6 +1306,18 @@
                 .map(|rejection| rejection.0),
             Some("invalid_shielded_atomic_batch_activation_height")
         );
+        let mut timeout_qc_merge_activation = amendment.clone();
+        timeout_qc_merge_activation.kind =
+            postfiat_types::GOVERNANCE_KIND_CONSENSUS_V2_TIMEOUT_QC_MERGE_ACTIVATION_HEIGHT
+                .to_owned();
+        assert!(
+            governance_amendment_lifecycle_rejection(&timeout_qc_merge_activation, 1).is_none()
+        );
+        assert_eq!(
+            governance_amendment_lifecycle_rejection(&timeout_qc_merge_activation, 2)
+                .map(|rejection| rejection.0),
+            Some("invalid_consensus_v2_timeout_qc_merge_activation_height")
+        );
         let mut migration_governance = GovernanceState::new(1);
         migration_governance.apply(amendment);
         assert_eq!(

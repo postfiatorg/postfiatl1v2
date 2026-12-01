@@ -5,6 +5,7 @@ use postfiat_crypto_provider::{
 use postfiat_types::ConsensusV2Signature;
 
 mod round_monotonicity;
+mod timeout_qc_merge;
 
 fn committee(count: usize) -> (ConsensusV2ValidatorSet, Vec<MlDsa65KeyPair>) {
     let keys = (0..count)
@@ -49,6 +50,7 @@ fn consensus_v2_proposal_rejects_exhausted_timeout_view_without_overflow() {
         ConsensusV2Phase::Precommit,
         signed_timeout_votes(&domain, &validators, &keys, timeout_round, &[]),
         &ConsensusV2QcGraph::default(),
+        None,
     )
     .expect("quorum-signed maximal-view timeout certificate");
     let block = consensus_v2_block_ref(
@@ -74,6 +76,7 @@ fn consensus_v2_proposal_rejects_exhausted_timeout_view_without_overflow() {
         &proposal,
         Some(&timeout),
         &ConsensusV2QcGraph::default(),
+        None,
     )
     .expect_err("an exhausted timeout view has no successor");
     assert!(error.to_string().contains("target mismatch"), "{error}");
@@ -94,6 +97,7 @@ fn consensus_v2_max_view_timeout_property_rejects_all_successor_proposals() {
         ConsensusV2Phase::Precommit,
         signed_timeout_votes(&domain, &validators, &keys, round, &[]),
         &ConsensusV2QcGraph::default(),
+        None,
     )
     .expect("maximum-view timeout");
     let block = consensus_v2_block_ref(
@@ -120,6 +124,7 @@ fn consensus_v2_max_view_timeout_property_rejects_all_successor_proposals() {
             &proposal,
             Some(&timeout),
             &ConsensusV2QcGraph::default(),
+            None,
         );
         assert!(result.is_err(), "view {view} cannot succeed exhausted view");
     }
@@ -191,6 +196,7 @@ fn consensus_v2_signatures_bind_the_exact_pftl_uniswap_receipt_root() {
         &proposal,
         None,
         &ConsensusV2QcGraph::default(),
+        None,
     )
     .expect("root-bound proposal");
 
@@ -203,6 +209,7 @@ fn consensus_v2_signatures_bind_the_exact_pftl_uniswap_receipt_root() {
             &tampered,
             None,
             &ConsensusV2QcGraph::default(),
+            None,
         )
         .is_err(),
         "mutating the finalized receipt root must invalidate the proposal signature"
@@ -355,6 +362,7 @@ fn canonical_v2_artifacts_bind_domain_committee_round_block_phase_and_signer() {
         &proposal,
         None,
         &ConsensusV2QcGraph::default(),
+        None,
     )
     .expect("proposal verify");
     let votes = signed_votes(
@@ -463,6 +471,7 @@ fn typed_timeout_qc_ranking_uses_numeric_round_and_resolves_every_reference() {
         ConsensusV2Phase::Precommit,
         votes,
         &graph,
+        None,
     )
     .expect("timeout certificate");
     assert_eq!(certificate.high_qc, Some(high_ref));
@@ -563,6 +572,7 @@ fn durable_lock_rejects_conflict_and_precommit_qc_is_the_only_commit_boundary() 
             &validators,
             &commit,
             &ConsensusV2QcGraph::default(),
+            None,
         )
         .expect("self-contained commit verifies"),
         block_a
@@ -574,6 +584,7 @@ fn durable_lock_rejects_conflict_and_precommit_qc_is_the_only_commit_boundary() 
         &validators,
         &prepare_only,
         &ConsensusV2QcGraph::default(),
+        None,
     )
     .is_err());
 }
@@ -614,6 +625,7 @@ fn failed_proposer_advances_and_commits_for_n4_and_n6_with_restart_safe_locks() 
             ConsensusV2Phase::Precommit,
             timeout_votes,
             &graph,
+            None,
         )
         .expect("failed-proposer timeout certificate");
 
@@ -643,6 +655,7 @@ fn failed_proposer_advances_and_commits_for_n4_and_n6_with_restart_safe_locks() 
             &proposal,
             Some(&timeout),
             &graph,
+            None,
         )
         .expect("authorize recovery prepare");
         let prepare_qc = certify_consensus_v2_votes(
@@ -803,6 +816,7 @@ fn adversarial_delay_loss_duplication_reorder_partition_byzantine_and_restart_ar
             &proposal_a,
             None,
             &graph,
+            None,
         )
         .expect("prepare safety");
         let locked =
@@ -827,6 +841,7 @@ fn adversarial_delay_loss_duplication_reorder_partition_byzantine_and_restart_ar
             ConsensusV2Phase::Precommit,
             delayed_reordered_timeouts,
             &graph,
+            None,
         )
         .expect("delayed/reordered timeout quorum");
         let conflicting = signed_proposal(
@@ -844,6 +859,7 @@ fn adversarial_delay_loss_duplication_reorder_partition_byzantine_and_restart_ar
             &conflicting,
             Some(&timeout),
             &graph,
+            None,
         )
         .is_err());
         assert!(authorize_consensus_v2_prepare_vote(
@@ -853,6 +869,7 @@ fn adversarial_delay_loss_duplication_reorder_partition_byzantine_and_restart_ar
             &conflicting,
             Some(&timeout),
             &graph,
+            None,
         )
         .is_err());
     }

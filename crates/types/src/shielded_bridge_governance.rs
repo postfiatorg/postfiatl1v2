@@ -81,6 +81,11 @@ pub const GOVERNANCE_KIND_BRIDGE_EXIT_ROOT_ACTIVATION_HEIGHT: &str =
 /// `external_lane_export_v1` is applied, on a chain whose genesis does not set it.
 pub const GOVERNANCE_KIND_EXTERNAL_LANE_EXPORT_ROOT_ACTIVATION_HEIGHT: &str =
     "external_lane_export_root_activation_height";
+/// Height from which consensus v2 timeout certificates use
+/// `ConsensusV2TimeoutQcRule::MergeSameBlock`, on a chain whose genesis does
+/// not set it. The lowest unpaused amendment wins.
+pub const GOVERNANCE_KIND_CONSENSUS_V2_TIMEOUT_QC_MERGE_ACTIVATION_HEIGHT: &str =
+    "consensus_v2_timeout_qc_merge_activation_height";
 /// Signed amendment value is the earliest candidate height. Zero pauses Shield/Internal
 /// while leaving `Mode::Exit` open (two-tier circuit breaker).
 pub const PQ_REHEARSAL_V1: &str = "pq_payment_rehearsal_v1";
@@ -1924,6 +1929,21 @@ impl GovernanceState {
             .min()
     }
 
+    /// The lowest unpaused amendment value. A later amendment can bring the
+    /// height forward (never below its own block) but not postpone it, so a
+    /// block accepted under the merge rule stays valid on replay.
+    pub fn consensus_v2_timeout_qc_merge_activation_height(&self) -> Option<u64> {
+        self.amendments
+            .iter()
+            .filter(|amendment| {
+                amendment.kind == GOVERNANCE_KIND_CONSENSUS_V2_TIMEOUT_QC_MERGE_ACTIVATION_HEIGHT
+                    && !amendment.paused
+                    && amendment.value > 0
+            })
+            .map(|amendment| u64::from(amendment.value))
+            .min()
+    }
+
     pub fn bridge_exit_root_activation_height(&self) -> Option<u64> {
         self.amendments
             .iter()
@@ -3359,4 +3379,16 @@ mod shielded_bridge_governance_tests {
             }]
         );
     }
+}
+
+/// The consensus v2 timeout-QC merge activation height of a chain: its
+/// genesis value, else the lowest unpaused governed one. Below it every node
+/// and replay applies the released timeout-certificate rule.
+pub fn consensus_v2_timeout_qc_merge_activation_height(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+) -> Option<u64> {
+    genesis
+        .consensus_v2_timeout_qc_merge_activation_height
+        .or_else(|| governance.consensus_v2_timeout_qc_merge_activation_height())
 }

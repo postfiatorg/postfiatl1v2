@@ -356,6 +356,13 @@ pub struct Genesis {
     /// running chain. Absent, so existing genesis files and hashes are unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_lane_export_root_activation_height: Option<u64>,
+    /// Height from which a consensus v2 timeout certificate may merge prepare
+    /// QCs for one block signed by different validator subsets
+    /// (`ConsensusV2TimeoutQcRule::MergeSameBlock`). Absent on every existing
+    /// chain, so their genesis bytes and hash are unchanged; a running chain
+    /// sets it by governance amendment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consensus_v2_timeout_qc_merge_activation_height: Option<u64>,
 }
 
 impl Genesis {
@@ -374,6 +381,7 @@ impl Genesis {
             consensus_v2_activation_height: None,
             external_lanes: None,
             external_lane_export_root_activation_height: None,
+            consensus_v2_timeout_qc_merge_activation_height: None,
         }
     }
 
@@ -392,6 +400,7 @@ impl Genesis {
             consensus_v2_activation_height: None,
             external_lanes: None,
             external_lane_export_root_activation_height: None,
+            consensus_v2_timeout_qc_merge_activation_height: None,
         }
     }
 
@@ -427,6 +436,12 @@ impl Genesis {
         }
         if self.consensus_v2_activation_height == Some(0) {
             return Err("genesis consensus_v2_activation_height must be positive".to_string());
+        }
+        if self.consensus_v2_timeout_qc_merge_activation_height == Some(0) {
+            return Err(
+                "genesis consensus_v2_timeout_qc_merge_activation_height must be positive"
+                    .to_string(),
+            );
         }
         if self.ordered_history_v2_activation_height == Some(0) {
             return Err("genesis ordered_history_v2_activation_height must be positive".to_string());

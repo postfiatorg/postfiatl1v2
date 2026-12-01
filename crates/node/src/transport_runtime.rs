@@ -1982,6 +1982,9 @@ fn handle_transport_block_vote_line(
                         &request.proposal,
                         request.timeout_certificate.as_ref(),
                         &graph,
+                        postfiat_node::live_consensus_v2_timeout_qc_merge_activation_height(data_dir).map_err(
+                            |error| format!("transport consensus v2 activation: {error}"),
+                        )?,
                     )
                     .map_err(|error| {
                         format!("transport consensus v2 precommit proposal failed: {error}")
@@ -2381,6 +2384,9 @@ pub(super) fn transport_block_proposal_request(
                 proposal,
                 timeout_certificate.as_ref(),
                 &graph,
+                postfiat_node::live_consensus_v2_timeout_qc_merge_activation_height(data_dir).map_err(
+                    |error| format!("transport proposal response v2 activation: {error}"),
+                )?,
             )
             .map_err(|error| format!("transport proposal response v2 invalid: {error}"))?;
         }

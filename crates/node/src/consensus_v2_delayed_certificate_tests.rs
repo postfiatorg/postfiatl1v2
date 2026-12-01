@@ -161,6 +161,7 @@ impl Fleet {
             ConsensusV2Phase::Precommit,
             votes,
             &ConsensusV2QcGraph::default(),
+            None,
         )
         .expect("verify timeout certificate")
     }

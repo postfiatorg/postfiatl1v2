@@ -4,8 +4,9 @@ use postfiat_node::{
     capture_pftl_swap_state_identity, create_asset_orchard_ingress,
     create_asset_orchard_ingress_batch, create_asset_orchard_private_egress_batch,
     create_shielded_atomic_batch, find_pftl_swap_intent_replay, find_pftl_swap_quote,
-    live_consensus_v2_context, load_pftl_swap_journal, load_pftl_swap_quote_store,
-    read_consensus_v2_qc_graph_for_view, record_pftl_swap_stage_timings, recover_pftl_swap_journal,
+    live_consensus_v2_context, live_consensus_v2_timeout_qc_merge_activation_height,
+    load_pftl_swap_journal, load_pftl_swap_quote_store, read_consensus_v2_qc_graph_for_view,
+    record_pftl_swap_stage_timings, recover_pftl_swap_journal,
     revalidate_pftl_swap_quote_for_execution, simulate_shielded_batch, store_pftl_swap_quote,
     transition_pftl_swap_journal_entry, AssetOrchardIngressBatchOptions,
     AssetOrchardIngressCreateOptions, AssetOrchardPrivateEgressBatchOptions, BlockCertificateFile,
@@ -966,8 +967,14 @@ fn verify_processed_swap_finality(
         &validators,
         commit.proposal.round.view,
     )?;
-    let committed_block =
-        verify_consensus_v2_commit(&domain, &validators, commit, &graph).map_err(invalid_data)?;
+    let committed_block = verify_consensus_v2_commit(
+        &domain,
+        &validators,
+        commit,
+        &graph,
+        live_consensus_v2_timeout_qc_merge_activation_height(&config.data_dir)?,
+    )
+    .map_err(invalid_data)?;
     if committed_block != commit.proposal.block {
         return Err(invalid_data(
             "processed swap finality does not commit its signed proposal",

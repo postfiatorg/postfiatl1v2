@@ -527,6 +527,7 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
         | "ratify-replicated-state-v2-activation-height"
         | "ratify-bridge-exit-root-activation-height"
         | "ratify-external-lane-export-root-activation-height"
+        | "ratify-consensus-v2-timeout-qc-merge-activation-height"
         | "ratify-shielded-atomic-batch-activation-height"
         | "ratify-recipient-format-activation-height"
         | "ratify-asset-orchard-pricing-enforcement-activation-height"

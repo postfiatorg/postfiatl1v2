@@ -20,7 +20,8 @@ use postfiat_types::{
 };
 
 use crate::{
-    live_consensus_v2_context, persist_consensus_v2_precommit_authorization_with,
+    live_consensus_v2_context, live_consensus_v2_timeout_qc_merge_activation_height,
+    persist_consensus_v2_precommit_authorization_with,
     persist_consensus_v2_prepare_authorization_with, persist_consensus_v2_qc,
     read_consensus_v2_qc_graph_for_view, validator_signer_for, write_block_certificate_file,
     BlockCertificateFile, BlockProposalFile,
@@ -74,8 +75,15 @@ pub fn create_consensus_v2_proposal_for_block(
     let message = consensus_v2_proposal_signing_bytes(&proposal).map_err(ordering_error)?;
     proposal.signature.signature_hex =
         bytes_to_hex(&signer.sign(&key.node_id, CONSENSUS_V2_PROPOSAL_CONTEXT, &message)?);
-    verify_consensus_v2_proposal(&domain, &validators, &proposal, timeout_certificate, &graph)
-        .map_err(ordering_error)?;
+    verify_consensus_v2_proposal(
+        &domain,
+        &validators,
+        &proposal,
+        timeout_certificate,
+        &graph,
+        live_consensus_v2_timeout_qc_merge_activation_height(data_dir)?,
+    )
+    .map_err(ordering_error)?;
     verify_consensus_v2_proposal_matches_block(block_proposal, &proposal)?;
     Ok(proposal)
 }
@@ -341,8 +349,14 @@ pub fn verify_consensus_v2_commit_for_block(
         &validators,
         commit.proposal.round.view,
     )?;
-    let committed =
-        verify_consensus_v2_commit(&domain, &validators, commit, &graph).map_err(ordering_error)?;
+    let committed = verify_consensus_v2_commit(
+        &domain,
+        &validators,
+        commit,
+        &graph,
+        live_consensus_v2_timeout_qc_merge_activation_height(data_dir)?,
+    )
+    .map_err(ordering_error)?;
     verify_consensus_v2_proposal_matches_block(block_proposal, &commit.proposal)?;
     if committed != commit.proposal.block {
         return Err(invalid_data(
@@ -656,6 +670,7 @@ mod tests {
             ConsensusV2Phase::Precommit,
             timeout_votes,
             &graph,
+            None,
         )
         .expect("timeout certificate");
         let recovery_view = 1;
@@ -735,6 +750,7 @@ mod tests {
             &validators,
             &recovery_commit,
             &postfiat_ordering_fast::ConsensusV2QcGraph::default(),
+            None,
         )
         .expect("self-contained recovery commit");
 

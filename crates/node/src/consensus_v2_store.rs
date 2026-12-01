@@ -75,6 +75,23 @@ pub fn live_consensus_v2_context(
     Ok((domain, validators))
 }
 
+/// The chain's timeout-QC merge activation height (genesis field, else the
+/// earliest governance amendment), read from `data_dir`. Every consensus v2
+/// timeout certificate, proposal and commit check on a live or replayed chain
+/// passes this to `postfiat_ordering_fast`, so a node applies the released
+/// rule below the height and the merge rule from it on.
+pub fn live_consensus_v2_timeout_qc_merge_activation_height(
+    data_dir: &Path,
+) -> io::Result<Option<u64>> {
+    let store = NodeStore::new(data_dir);
+    Ok(
+        postfiat_types::consensus_v2_timeout_qc_merge_activation_height(
+            &store.read_genesis()?,
+            &store.read_governance()?,
+        ),
+    )
+}
+
 pub fn read_consensus_v2_safety_state(
     data_dir: &Path,
     domain: &ConsensusV2Domain,
@@ -153,6 +170,7 @@ pub(crate) fn persist_consensus_v2_prepare_authorization_with<T>(
     ) -> io::Result<T>,
 ) -> io::Result<T> {
     let (domain, validators) = live_consensus_v2_context(data_dir)?;
+    let merge_activation = live_consensus_v2_timeout_qc_merge_activation_height(data_dir)?;
     if proposal.domain != domain {
         return Err(invalid_data(
             "consensus v2 proposal does not use live domain",
@@ -167,6 +185,7 @@ pub(crate) fn persist_consensus_v2_prepare_authorization_with<T>(
             proposal,
             timeout_certificate,
             qc_graph,
+            merge_activation,
         )
         .map_err(|error| invalid_data(format!("consensus v2 prepare authorization: {error}")))?;
         write_consensus_v2_safety_state(data_dir, &next)?;
@@ -1174,6 +1193,7 @@ mod tests {
             ConsensusV2Phase::Precommit,
             votes,
             &graph,
+            None,
         )
         .expect("timeout certificate");
         assert_eq!(

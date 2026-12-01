@@ -366,6 +366,10 @@ pub(super) fn verify_blocks_from_store(
                 &validators,
                 commit,
                 &postfiat_ordering_fast::ConsensusV2QcGraph::default(),
+                postfiat_types::consensus_v2_timeout_qc_merge_activation_height(
+                    &genesis,
+                    &certificate_governance,
+                ),
             )
             .map_err(invalid_data)?;
             let expected_parent =
