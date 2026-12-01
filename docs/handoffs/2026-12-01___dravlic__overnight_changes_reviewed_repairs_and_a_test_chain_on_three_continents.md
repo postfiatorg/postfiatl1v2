@@ -82,3 +82,10 @@ I worked from the [1 December brief](https://github.com/postfiatorg/postfiatl1v2
 - [1 December brief](https://github.com/postfiatorg/postfiatl1v2/blob/docs/big-milestone/big_milestone/HANDOFF-2026-12-01.md), [Network scaling and expanded testing](https://github.com/postfiatorg/postfiatl1v2/blob/docs/big-milestone/big_milestone/pillars/11-network-scaling-and-expanded-testing.md), [Scaling work](https://github.com/postfiatorg/postfiatl1v2/blob/docs/big-milestone/big_milestone/pillars/11-scaling-work.md).
 - Review comments: #377, #386, #364, #390, #367, #369, #374 (two), #371. Repairs: #400 to #409. Docs: #410. Gate: #398.
 - [30 November handoff](2026-11-30___dravlic__outside_follower_path_read_servers_and_import_fix.md).
+
+## End of session (13:25 UTC)
+
+- Merged after the handoff above: [#402](https://github.com/postfiatorg/postfiatl1v2/pull/402) (node FastPay locks in a format older releases refuse). Merged today in all: #400, #402, #404, #405, #407, #410 and this handoff.
+- [#408](https://github.com/postfiatorg/postfiatl1v2/pull/408) passed both reads and every hosted check, but now conflicts with `main` in `crates/node/src/validator_catch_up.rs`; `main` is being merged into it and it merges once its checks pass again. [#401](https://github.com/postfiatorg/postfiatl1v2/pull/401) merges once its last checks finish.
+- The last commits are pushed and not read by a second reader yet; please do not merge before that read, which is the first step tomorrow: [#403](https://github.com/postfiatorg/postfiatl1v2/pull/403) `c2631938e` (the combined active set of amendments and pending registry updates is checked at admission; the live replay passes all 2,252 blocks), [#406](https://github.com/postfiatorg/postfiatl1v2/pull/406) `7e4822290` (bounded resolver threads), [#409](https://github.com/postfiatorg/postfiatl1v2/pull/409) `fb4285ca4` (stage folders cleared at start).
+- `main`'s long test passed on `659d4328e` and `6814cbc97`.
