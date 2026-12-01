@@ -108,13 +108,20 @@ Names used below: `<v>` is the validator id (for example `validator-5`),
     reserves an object version another swap or exit holds, or that comes
     after a recovery round, a new-round vote, a cancel or a supersede;
   - a precommit vote at or below a round already precommitted for the swap,
-    or before its prepare;
-  - a commit vote below the highest precommit round, below its lock, or at
-    the lock's round with the other decision;
+    before its prepare, or for a superseded or terminal swap;
+  - a commit vote below the highest precommit round, below its lock, at
+    the lock's round with the other decision, or opposite to a terminal
+    answer already signed;
   - a new-round vote at or below the last target it signed (the same vote
     again is signed), at or below the highest precommit round, that
     understates this validator's highest round, lock or terminal answer, or
     for a superseded swap;
+  - a cancel-apply vote before prepare, for a superseded swap, with other
+    effects, or without a matching `cancel` decision lock at the vote's
+    round;
+  - an effects vote for a superseded swap, at or below a `cancel` decision
+    lock round, or over an object version another swap or exit already
+    holds;
   - a second terminal answer for a swap (effects confirm vs cancel-apply);
   - a second exit vote for an exit with other effects, or over an object a
     swap holds;
@@ -123,10 +130,10 @@ Names used below: `<v>` is the validator id (for example `validator-5`),
   - a control vote (`fastswap-control-vote-sign --signer-socket`) for a
     different action at the same (committee epoch, kind, target).
 
-  An object is released when its swap is signed cancelled, or superseded:
-  an effects vote (which carries its effects) for a swap that consumed one
-  of a prepared swap's objects releases all of that swap's objects, as the
-  node's `SupersedePartial` does in catch-up.
+  The signer does not verify committee certificates. Once a swap or exit
+  reserves an object version, cancel-apply and effects votes never release
+  it, an effects vote cannot supersede another swap's reservation, and an
+  import cannot move an existing object reservation to another holder.
 
 What it does not protect against. An attacker who controls the node (the
 `postfiat` user) but not the key can still:
@@ -160,15 +167,29 @@ What it does not protect against. An attacker who controls the node (the
   ```sh
   sudo -u postfiat-signer "$B" validator-signer-lower-marks \
     --state-dir /var/lib/postfiat-signer/<v>/guard \
-    --to-height <committed height> --reason "<why>"
+    --committed-height <committed height> \
+    --to-height <committed height + 1 or higher> \
+    --reason "<why>"
   ```
 
-  It lowers every mark above that height to that height (the height itself
-  stays refused), journals what it changed in `guard/lowered.journal`, and
-  refuses while the signer runs. Never lower below the chain's committed
-  height: the key may have signed there. The real fix is the signer
-  accepting a jump only with a certificate for the height below; it is not
-  built (issue #383).
+  Pass `--consensus-export <file>` (from `postfiat-node
+  consensus-signer-export`) together with `--key-file <path>` (and
+  `--proposal-key-file <path>` when split) to cross-check the node's own
+  committed height and recorded marks before lowering. The command checks
+  that the key file matches the guard's recorded keys and that the export
+  belongs to a vote key held by this signer.
+
+  The command lowers every mark above `--to-height` to `--to-height` (that
+  height itself stays refused), journals what it changed in
+  `guard/lowered.journal`, and refuses while the signer runs. It requires
+  `--to-height` to be at least `committed height + 1` because lowering to
+  `committed height` reopens `committed height + 1`, where the key may
+  already have signed. It never lowers a configured `min_height` floor
+  (refusing if `to-height + 1` falls below it), and with
+  `--consensus-export` refuses `--to-height` below
+  `max(export committed height + 1, highest exported mark)`. The real fix is
+  the signer accepting a jump only with a certificate for the height below;
+  it is not built (issue #383).
 - **FastPay.** For every owned input version this key has not voted on, get
   a vote on any order spending it. The signer does not check the owner's
   signature, balances or the admission window; the certificate's owner
@@ -179,10 +200,13 @@ What it does not protect against. An attacker who controls the node (the
 - **FastSwap.** For every swap round and object this key has not signed
   yet, get the vote the protocol allows next, for any intent: the signer
   checks rounds, locks and object reservations, not the intent's owners,
-  policy or balances (the node does; certificates need a quorum). It does
-  not check the decision certificate behind an effects vote, so a
-  compromised node can supersede a prepared swap with a signed effects vote
-  of its own; that vote is itself signed evidence.
+  policy or balances (the node does; certificates need a quorum). Because
+  the signer does not verify committee certificates, an unchecked
+  cancel-apply or effects vote cannot free or steal a reserved object
+  version: cancel-apply requires prepare and a matching `cancel` decision
+  lock, effects cannot supersede another swap's reservation, and reserved
+  objects stay bound to their first holder. An effects vote can still sign
+  catch-up confirmation on unreserved objects.
 - **Transport and Task Node.** Sign any transport envelope as this
   validator, and bind this validator to a Task Node account with a current
   challenge.
@@ -687,13 +711,17 @@ Then check all six agree (step 2).
 Rollback is safe for consensus double signing: the node writes its own vote
 locks, consensus-v2 safety files, FastPay locks and FastSwap store before it
 asks the signer, in both setups, so the key-file node knows everything the
-signer signed. Note that the signer's FastPay input rule is stricter than the
-key-file node's (`reserve_owned_input_locks` scopes locks by `registry_id`):
-if a committee or registry change happens while rolled back, the key-file
-node could sign a conflicting cross-committee vote on an already-voted input
-version, and re-importing into the signer on move-back will refuse with
-`validator_signer_state_invalid`. Keep `/var/lib/postfiat-signer/<v>/guard`.
-Never delete it while the key can sign.
+signer signed. Note that two signer rules are stricter than the key-file
+node's: FastPay input locks are scoped across all registries
+(`reserve_owned_input_locks` scopes by `registry_id`), and FastSwap object
+reservations are never released by cancel-apply or effects and cannot be
+moved to another holder by import. If a committee or registry change happens
+while rolled back and the key-file node signs a conflicting vote on an
+already-voted FastPay input version, or reuses a cancelled or superseded
+FastSwap object version for another swap, re-importing into the signer on
+move-back will refuse with `validator_signer_state_invalid`. Keep
+`/var/lib/postfiat-signer/<v>/guard`. Never delete it while the key can
+sign.
 
 The other direction does not hold: everything the key-file node signs while
 rolled back never reaches the signer's record. So when you move again:
