@@ -978,7 +978,10 @@ pub(super) fn transport_validator_serve_inner(
         timeout_ms,
         catch_up_on_start,
     )?;
-    let shared_state = Arc::new(Mutex::new(TransportValidatorServeSharedState::default()));
+    let shared_state = Arc::new(Mutex::new(TransportValidatorServeSharedState {
+        identity_status: Some(local_status.clone()),
+        ..Default::default()
+    }));
     let active_streams = Arc::new(Mutex::new(BTreeMap::<u64, TcpStream>::new()));
     let in_flight_slots = Arc::new((
         Mutex::new(TRANSPORT_VALIDATOR_MAX_IN_FLIGHT.min(max_connections)),
@@ -4618,6 +4621,54 @@ pub(super) fn transport_peer_certified_batch_round(
                     to: target.clone(),
                     error: format!("certified send not queued: {error}"),
                 });
+                // Even when the durable outbox is full, attempt a best-effort
+                // non-durable background send from a stable copy of the batch
+                // and certificate so peers still receive the certified block.
+                let fallback_dir = options
+                    .data_dir
+                    .join("certified-send-fallback")
+                    .join(format!(
+                        "h{}-{}-{}",
+                        certification.block_height,
+                        transport_artifact_component(target),
+                        std::process::id()
+                    ));
+                if std::fs::create_dir_all(&fallback_dir).is_ok() {
+                    let fallback_batch = fallback_dir.join("batch.json");
+                    let fallback_cert = fallback_dir.join("certificate.json");
+                    if std::fs::copy(&options.batch_file, &fallback_batch).is_ok()
+                        && std::fs::copy(&certificate_file, &fallback_cert).is_ok()
+                    {
+                        let data_dir = options.data_dir.clone();
+                        let topology_file = options.topology_file.clone();
+                        let target_id = target.clone();
+                        let batch_kind = Some(certification.batch_kind.clone());
+                        let timeout_ms = options.timeout_ms;
+                        let send_retries = options.send_retries;
+                        let retry_backoff_ms = options.retry_backoff_ms;
+                        let _ = std::thread::Builder::new()
+                            .name(format!(
+                                "certified-send-fallback-{}",
+                                transport_artifact_component(target)
+                            ))
+                            .spawn(move || {
+                                let _ = transport_batch_send_with_retries(
+                                    data_dir,
+                                    topology_file,
+                                    target_id,
+                                    batch_kind,
+                                    fallback_batch,
+                                    Some(fallback_cert),
+                                    timeout_ms,
+                                    send_retries,
+                                    retry_backoff_ms,
+                                );
+                                let _ = std::fs::remove_dir_all(&fallback_dir);
+                            });
+                    } else {
+                        let _ = std::fs::remove_dir_all(&fallback_dir);
+                    }
+                }
                 continue;
             }
             let job_file = durable_job_files.get(target).ok_or_else(|| {

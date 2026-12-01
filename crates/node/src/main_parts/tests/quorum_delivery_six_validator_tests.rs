@@ -1390,6 +1390,8 @@ mod quorum_delivery_six_validator_tests {
         };
         eprintln!("catch-up state with history pruned on every peer: {state:?}");
         assert_eq!(state.history_unavailable_from, Some(1));
+        assert!(!state.current, "stranded validator must not report current");
+        assert!(state.highest_seen_height >= 2, "{state:?}");
         assert_eq!(fleet.height(off), 0);
     }
 
