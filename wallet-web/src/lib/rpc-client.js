@@ -19,7 +19,17 @@ const HAS_JSON_PARSE_SOURCE = (() => {
   return supported;
 })();
 
-function quoteUnsafeJsonIntegers(text) {
+function chooseCollisionFreeTagPrefix(text) {
+  let prefix = '__POSTFIAT_BIGINT_';
+  let suffix = 0;
+  while (text.includes(prefix)) {
+    suffix += 1;
+    prefix = `__POSTFIAT_BIGINT_${suffix}_`;
+  }
+  return prefix;
+}
+
+function rewriteUnsafeJsonIntegers(text, tagPrefix = '') {
   if (!/[0-9]{16}/.test(text)) return text;
   let out = '';
   let last = 0;
@@ -77,7 +87,7 @@ function quoteUnsafeJsonIntegers(text) {
       if (!isFloat && digitEnd - digitStart >= 16) {
         const token = text.slice(i, j);
         if (!Number.isSafeInteger(Number(token))) {
-          out += `${text.slice(last, i)}"${token}"`;
+          out += `${text.slice(last, i)}"${tagPrefix}${token}"`;
           last = j;
         }
       }
@@ -105,7 +115,35 @@ export function parseRpcJson(text) {
       return val;
     });
   }
-  return JSON.parse(quoteUnsafeJsonIntegers(text));
+  return JSON.parse(rewriteUnsafeJsonIntegers(text));
+}
+
+// Parse JSON while preserving integer literals outside JS safe integer range as
+// exact JS BigInt values (so re-serialization via stringifyRpcJson emits exact
+// unquoted JSON integers, not quoted strings).
+export function parseRpcJsonWithBigInts(text) {
+  if (typeof text !== 'string') return text;
+  if (HAS_JSON_PARSE_SOURCE) {
+    return JSON.parse(text, (_key, val, ctx) => {
+      if (
+        typeof val === 'number'
+        && typeof ctx?.source === 'string'
+        && /^-?[0-9]+$/.test(ctx.source)
+        && !Number.isSafeInteger(val)
+      ) {
+        return BigInt(ctx.source);
+      }
+      return val;
+    });
+  }
+  const tagPrefix = chooseCollisionFreeTagPrefix(text);
+  const rewritten = rewriteUnsafeJsonIntegers(text, tagPrefix);
+  return JSON.parse(rewritten, (_key, val) => {
+    if (typeof val === 'string' && val.startsWith(tagPrefix)) {
+      return BigInt(val.slice(tagPrefix.length));
+    }
+    return val;
+  });
 }
 
 // Serialize JSON emitting BigInt values as exact unquoted JSON integers.
