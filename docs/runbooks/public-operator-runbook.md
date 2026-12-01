@@ -183,7 +183,8 @@ lists the read servers. This does not close the voting-admission gates below.
 ```bash
 # single node
 target/release/postfiat-node init --data-dir .postfiat/node0 \
-  --chain-id postfiat-local --node-id validator-0
+  --chain-id postfiat-local --node-id validator-0 \
+  --faucet-key-output .postfiat/node0.faucet_key.json
 target/release/postfiat-node run --unsafe-devnet-json-storage --data-dir .postfiat/node0
 target/release/postfiat-node status --data-dir .postfiat/node0
 

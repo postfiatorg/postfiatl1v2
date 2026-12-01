@@ -476,7 +476,7 @@ fn isolated_receipts_and_status_answer_during_a_validator_commit() {
         let batch_file = root.join("transfer.batch.json");
         create_transfer_batch(BatchTransferOptions {
             data_dir: data_dir.clone(),
-            key_file: None,
+            key_file: Some(data_dir.join(postfiat_node::FAUCET_KEY_FILE)),
             to: to.clone(),
             amount: 250_000,
             batch_file: batch_file.clone(),
@@ -560,7 +560,7 @@ fn committed_transactional_node(chain_id: &str) -> (PathBuf, PathBuf) {
     let batch_file = root.join("transfer.batch.json");
     create_transfer_batch(BatchTransferOptions {
         data_dir: data_dir.clone(),
-        key_file: None,
+        key_file: Some(data_dir.join(postfiat_node::FAUCET_KEY_FILE)),
         to: postfiat_crypto_provider::address_from_public_key(&key.public_key),
         amount: 250_000,
         batch_file: batch_file.clone(),

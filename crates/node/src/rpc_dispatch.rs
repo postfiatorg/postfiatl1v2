@@ -2114,7 +2114,7 @@ pub(super) fn run_rpc(flags: &[String]) -> Result<(), String> {
             require_direct_state_enabled("rpc transfer")?;
             let to = flag_value(flags, "--to").ok_or("missing --to")?;
             let amount = parse_u64_flag(flags, "--amount")?;
-            let key_file = flag_value(flags, "--key-file").map(PathBuf::from);
+            let key_file = parse_transfer_key_file(flags, "rpc transfer", &data_dir)?;
             let receipt = transfer(TransferOptions {
                 data_dir,
                 key_file,
@@ -2136,7 +2136,7 @@ pub(super) fn run_rpc(flags: &[String]) -> Result<(), String> {
             let to = flag_value(flags, "--to").ok_or("missing --to")?;
             let amount = parse_u64_flag(flags, "--amount")?;
             let batch_file = flag_value(flags, "--batch-file").ok_or("missing --batch-file")?;
-            let key_file = flag_value(flags, "--key-file").map(PathBuf::from);
+            let key_file = parse_transfer_key_file(flags, "rpc batch_transfer", &data_dir)?;
             let batch = create_transfer_batch(BatchTransferOptions {
                 data_dir,
                 key_file,
@@ -2158,7 +2158,8 @@ pub(super) fn run_rpc(flags: &[String]) -> Result<(), String> {
         "mempool_submit_transfer" => {
             let to = flag_value(flags, "--to").ok_or("missing --to")?;
             let amount = parse_u64_flag(flags, "--amount")?;
-            let key_file = flag_value(flags, "--key-file").map(PathBuf::from);
+            let key_file =
+                parse_transfer_key_file(flags, "rpc mempool_submit_transfer", &data_dir)?;
             let entry = submit_transfer_to_mempool(TransferOptions {
                 data_dir,
                 key_file,

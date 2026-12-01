@@ -15,7 +15,7 @@ Rust `postfiat-node` and `postfiat-rpc-sdk` binaries used by the node.
 | Function | What it does |
 | --- | --- |
 | `create_wallet()` | Creates a transparent ML-DSA wallet key file and backup file. |
-| `request_faucet_pft()` | Creates and applies a local faucet funding batch, signed with `<data_dir>/faucet_key.json`. It takes no faucet key path, and chains created since #390 keep no key in a data directory; there, use the CLI flow of the [faucet runbook](../runbooks/faucet-testnet-transactions.md). |
+| `request_faucet_pft()` | Creates and applies a local faucet funding batch using the required `faucet_key_file` stored outside every validator data directory. |
 | `send_pft()` | Gets a fee quote, signs it, submits the signed transfer, and can finalize it locally. |
 | `send_payment()` | XRP-style alias for native PFT `Payment`, including bounded memo fields. |
 | `wrap_fastpay()` | Locally signs an account-to-FastPay PFT deposit, submits it through consensus, verifies the accepted receipt, and resolves the created owned object. |
@@ -98,7 +98,8 @@ wallet = create_wallet(
 )
 
 request_faucet_pft(
-    data_dir="devnet/local/validator-0",
+    data_dir="devnet/local/node0",
+    faucet_key_file="devnet/local/faucet_key.json",
     to_address=wallet.address,
     amount=1_000,
 )
@@ -339,6 +340,7 @@ validators = [
 
 request_faucet_pft(
     data_dir=validators[0],
+    faucet_key_file="devnet/local/faucet_key.json",
     to_address=wallet.address,
     amount=1_000,
     validator_data_dirs=validators,

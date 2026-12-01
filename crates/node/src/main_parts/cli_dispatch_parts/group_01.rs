@@ -8,6 +8,7 @@ fn parse_genesis_faucet_key_target(flags: &[String]) -> Result<GenesisFaucetKeyT
     }
     if key_output_present {
         let path = flag_value(flags, "--faucet-key-output")
+            .filter(|value| !value.is_empty())
             .ok_or_else(|| "missing value for --faucet-key-output".to_string())?;
         return Ok(GenesisFaucetKeyTarget::WriteOutsideDataDir(PathBuf::from(
             path,
@@ -15,12 +16,16 @@ fn parse_genesis_faucet_key_target(flags: &[String]) -> Result<GenesisFaucetKeyT
     }
     if account_file_present {
         let path = flag_value(flags, "--faucet-account-file")
+            .filter(|value| !value.is_empty())
             .ok_or_else(|| "missing value for --faucet-account-file".to_string())?;
         return Ok(GenesisFaucetKeyTarget::PublicAccountFile(PathBuf::from(
             path,
         )));
     }
-    Ok(GenesisFaucetKeyTarget::None)
+    Err(
+        "missing faucet key target: pass --faucet-key-output PATH or --faucet-account-file PATH so the genesis supply is not locked to an unrecoverable key"
+            .to_string(),
+    )
 }
 
 fn run_cli_group_01(command: &str, flags: &[String]) -> Result<(), String> {

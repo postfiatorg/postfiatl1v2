@@ -148,7 +148,7 @@ fn fund(data_dir: &Path, address: &str, label: &str) {
     let batch = data_dir.join(format!("{label}.batch.json"));
     create_transfer_batch(BatchTransferOptions {
         data_dir: data_dir.to_path_buf(),
-        key_file: None,
+        key_file: Some(data_dir.join(postfiat_node::FAUCET_KEY_FILE)),
         to: address.to_string(),
         amount: 1_000_000,
         batch_file: batch.clone(),
