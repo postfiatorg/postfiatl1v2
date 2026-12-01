@@ -4,7 +4,8 @@ name: release-build
 # the unit bundle, the SBOM and the checksums. The release directory is
 # assembled only after the x86_64 node has replayed devnet-2 from its first
 # block and has run chains of 11 to 25 validators and six validators with
-# separate signers. It signs nothing and publishes nothing. The release lead builds the
+# separate signers, and the release commit has reproduced the lane export guest identity.
+# It signs nothing and publishes nothing. The release lead builds the
 # manifest from these artifacts and two of the three release signers sign it
 # offline (docs/release-process.md).
 
@@ -117,9 +118,16 @@ jobs:
             fastswap_local_six_through_signers_refuses_a_conflict_after_a_signer_restart \
             fastswap_local_six_moves_one_validator_with_its_fastswap_state
 
+  lane-export-identity:
+    # The release commit must build the committed lane export guest identity
+    # (programs/pft-lane-export/README.md, "Identity policy"). Record a moved
+    # identity on main with scripts/refresh-pft-lane-export-identity first.
+    name: lane export guest identity
+    uses: ./.github/workflows/pft-lane-export-identity.yml
+
   bundle:
     name: unit bundle, SBOM and checksums
-    needs: [node, replay, local-chains]
+    needs: [node, replay, local-chains, lane-export-identity]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:

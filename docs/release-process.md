@@ -74,7 +74,13 @@ key holder's machine and are never in this repository.
 
 **Every release:**
 
-1. Tag the commit on `main`. The `release-build` workflow builds
+1. Record the lane export guest identity first. If the
+   `pft-lane-export-identity` run on the commit to be tagged warns or fails
+   that the identity moved, run `scripts/refresh-pft-lane-export-identity`
+   on that commit, merge the result and tag the merge commit instead. The
+   `lane export guest identity` job of `release-build` rebuilds the guest at
+   the tag and the release directory is not assembled when it differs.
+   Tag the commit on `main`. The `release-build` workflow builds
    `postfiat-node` for `linux-x86_64` and `linux-aarch64` and assembles the
    release directory with `scripts/release-assemble`: the unit bundle, the
    SBOM and `SHA256SUMS`. Each binary is built on a runner of its own
@@ -219,12 +225,29 @@ This section describes what is enforced today, not a target.
   finding of such a review is fixed, or named as open in the pull request,
   before the merge.**
 - Pull-request jobs that must be green before a merge: `rust-ci / check`,
-  `rust-ci / test`, `docs-build / build`, and the `product-security-ci` jobs
+  `rust-ci / test`, `docs-build / build`, the `product-security-ci` jobs
   (`public-tree-hygiene`, `rust-supply-chain`, `python-sdk`,
-  `wallet-and-proxy`, `evm-contracts`). GitHub does not enforce this on `main`;
-  the person merging does.
-- `build-lane-export-identity` fails on `main`: the committed SP1 program and
-  verification key do not match a rebuild. It is a known open item.
+  `wallet-and-proxy`, `evm-contracts`) and
+  `pft-lane-export-identity / build-lane-export-identity`. GitHub does not
+  enforce this on `main`; the person merging does.
+- Lane export guest identity. The SP1 guest `programs/pft-lane-export` links
+  `crates/types`, `crates/consensus_cobalt` and other crates, so most changes
+  there move its ELF and key. While `verifier_pins` in
+  `programs/pft-lane-export/releases.json` is empty:
+    - on a pull request `build-lane-export-identity` fails only when its two
+      builds differ; a moved identity is a warning, and nothing is recorded in
+      the pull request;
+    - on `main` a moved identity fails the check. Record it in a pull request
+      of its own with `scripts/refresh-pft-lane-export-identity`;
+    - `release-build` fails when the tagged commit does not build the
+      committed identity (step 1 of every release).
+
+    Once `verifier_pins` lists any entry, that is once a verifier contract on
+    any network other than a local fork or a local Anvil chain has been
+    constructed with a lane export key this repository committed and not
+    retired on chain, a moved identity fails every pull request, the refresh
+    script refuses, and the move is a governed key rotation. The rules are in
+    `programs/pft-lane-export/README.md`, "Identity policy".
 
 The secret-backed `product-security-ci / official-mainnet-fork` job is required
 on the exact post-merge release revision before tagging; it is deliberately not
