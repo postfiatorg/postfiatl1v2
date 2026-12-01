@@ -162,9 +162,29 @@ fn genesis_validation_rejects_malformed_domain_fields() {
     zero_validators.validator_count = 0;
     assert!(zero_validators.validate().is_err());
 
-    let mut rewritten_native_supply = Genesis::new("postfiat-local");
-    rewritten_native_supply.native_supply_atoms = Some(GENESIS_NATIVE_SUPPLY_ATOMS - 1);
-    assert!(rewritten_native_supply.validate().is_err());
+    let mut zero_native_supply = Genesis::new("postfiat-local");
+    zero_native_supply.native_supply_atoms = Some(0);
+    assert!(zero_native_supply.validate().is_err());
+
+    let mainnet_supply =
+        Genesis::new("postfiat-mainnet").with_native_supply_atoms(MAINNET_GENESIS_NATIVE_SUPPLY_ATOMS);
+    mainnet_supply
+        .validate()
+        .expect("100B PFT genesis native supply validates");
+    assert_eq!(
+        mainnet_supply.expected_native_supply_atoms(),
+        MAINNET_GENESIS_NATIVE_SUPPLY_ATOMS
+    );
+    assert_eq!(
+        mainnet_supply.genesis_faucet_balance_atoms(),
+        Ok(MAINNET_GENESIS_NATIVE_SUPPLY_ATOMS)
+    );
+    let mainnet_json = mainnet_supply.to_json().expect("serialize 100B genesis");
+    assert!(mainnet_json.contains("\"native_supply_atoms\": 100000000000000000"));
+    assert_eq!(
+        Genesis::from_json(&mainnet_json).expect("parse 100B genesis"),
+        mainnet_supply
+    );
 
     let mut zero_consensus_v2_activation = Genesis::new("postfiat-local");
     zero_consensus_v2_activation.consensus_v2_activation_height = Some(0);

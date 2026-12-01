@@ -8,6 +8,8 @@ use sha3::{Digest, Keccak256, Sha3_256, Sha3_384};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const GENESIS_NATIVE_SUPPLY_ATOMS: u64 = 1_000_000_000;
+/// Target mainnet genesis native supply: 100 billion PFT at 10^6 atoms per PFT.
+pub const MAINNET_GENESIS_NATIVE_SUPPLY_ATOMS: u64 = 100_000_000_000_000_000;
 pub const ADDRESS_NAMESPACE: &str = "postfiat.address.v1";
 pub const ATOMIC_SWAP_TRANSACTION_SIGNING_DOMAIN: &str = "postfiat.atomic_swap_transaction.v1";
 pub const ATOMIC_SWAP_TRANSACTION_TX_ID_DOMAIN: &str = "postfiat.atomic_swap_transaction.tx_id.v1";
@@ -369,6 +371,11 @@ pub struct Genesis {
     /// genesis files and hashes are unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub governance_bft_quorum_v1_activation_height: Option<u64>,
+    /// Height from which FastPay recovery v2 rules apply (see
+    /// `GOVERNANCE_KIND_FASTPAY_RECOVERY_V2_ACTIVATION_HEIGHT`); a new chain
+    /// sets `Some(1)`. Absent, so existing genesis files and hashes are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fastpay_recovery_v2_activation_height: Option<u64>,
 }
 
 /// The earliest of the genesis option and the governed height; one-way.
@@ -394,6 +401,16 @@ pub fn governance_bft_quorum_v1_active(
         .is_some_and(|activation| height >= activation)
 }
 
+/// The FastPay recovery v2 activation height: genesis first, else governance.
+pub fn fastpay_recovery_v2_activation_height(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+) -> Option<u64> {
+    genesis
+        .fastpay_recovery_v2_activation_height
+        .or_else(|| governance.fastpay_recovery_v2_activation_height())
+}
+
 impl Genesis {
     pub fn new(chain_id: impl Into<String>) -> Self {
         Self {
@@ -412,6 +429,7 @@ impl Genesis {
             external_lane_export_root_activation_height: None,
             consensus_v2_timeout_qc_merge_activation_height: None,
             governance_bft_quorum_v1_activation_height: None,
+            fastpay_recovery_v2_activation_height: None,
         }
     }
 
@@ -432,6 +450,7 @@ impl Genesis {
             external_lane_export_root_activation_height: None,
             consensus_v2_timeout_qc_merge_activation_height: None,
             governance_bft_quorum_v1_activation_height: None,
+            fastpay_recovery_v2_activation_height: None,
         }
     }
 
@@ -450,6 +469,11 @@ impl Genesis {
         Ok(genesis)
     }
 
+    pub fn with_native_supply_atoms(mut self, native_supply_atoms: u64) -> Self {
+        self.native_supply_atoms = Some(native_supply_atoms);
+        self
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         validate_chain_id(&self.chain_id)?;
         if self.protocol_version == 0 {
@@ -458,12 +482,8 @@ impl Genesis {
         if self.validator_count == 0 {
             return Err("genesis validator_count must be nonzero".to_string());
         }
-        if let Some(native_supply_atoms) = self.native_supply_atoms {
-            if native_supply_atoms != GENESIS_NATIVE_SUPPLY_ATOMS {
-                return Err(format!(
-                    "genesis native_supply_atoms must equal {GENESIS_NATIVE_SUPPLY_ATOMS}"
-                ));
-            }
+        if self.native_supply_atoms == Some(0) {
+            return Err("genesis native_supply_atoms must be nonzero".to_string());
         }
         if self.consensus_v2_activation_height == Some(0) {
             return Err("genesis consensus_v2_activation_height must be positive".to_string());
@@ -481,6 +501,9 @@ impl Genesis {
             return Err(
                 "genesis governance_bft_quorum_v1_activation_height must be positive".to_string(),
             );
+        }
+        if self.fastpay_recovery_v2_activation_height == Some(0) {
+            return Err("genesis fastpay_recovery_v2_activation_height must be positive".to_string());
         }
         if let Some(lanes) = &self.external_lanes {
             validate_genesis_external_lanes(lanes, self.expected_native_supply_atoms())?;

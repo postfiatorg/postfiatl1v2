@@ -606,11 +606,12 @@ fn print_usage() {
     let faucet_usage = FAUCET_USAGE_LINE;
     eprintln!(
         r#"usage:
-  postfiat-node init [--data-dir PATH] [--chain-id ID] [--node-id ID] [--validators N] [--faucet-key-output PATH | --faucet-account-file PATH]
+  postfiat-node init [--data-dir PATH] [--chain-id ID] [--node-id ID] [--validators N] [--native-supply-atoms N] [--faucet-key-output PATH | --faucet-account-file PATH]
   postfiat-node init --genesis-file PATH [--data-dir PATH] [--node-id ID] [--faucet-key-output PATH | --faucet-account-file PATH]
-  postfiat-node init-consensus-v2 [--data-dir PATH] [--chain-id ID] [--node-id ID] [--validators N] --activation-height N [--faucet-key-output PATH | --faucet-account-file PATH]
-  postfiat-node topology [--validators N] [--base-port PORT] [--hosts CSV --rpc-base-port PORT] [--output PATH]
-  postfiat-node topology-consensus-v2 [--validators N] [--base-port PORT] [--hosts CSV --rpc-base-port PORT] --activation-height N [--storage-activation-height N] [--output PATH]
+  postfiat-node init-consensus-v2 [--data-dir PATH] [--chain-id ID] [--node-id ID] [--validators N] [--native-supply-atoms N] --activation-height N [--storage-activation-height N] [--faucet-key-output PATH | --faucet-account-file PATH]
+  postfiat-node topology [--chain-id ID] [--validators N] [--native-supply-atoms N] [--base-port PORT] [--hosts CSV --rpc-base-port PORT] [--output PATH]
+  postfiat-node topology --genesis-file PATH [--base-port PORT] [--hosts CSV --rpc-base-port PORT] [--output PATH]
+  postfiat-node topology-consensus-v2 [--chain-id ID] [--validators N] [--native-supply-atoms N] [--base-port PORT] [--hosts CSV --rpc-base-port PORT] --activation-height N [--storage-activation-height N] [--output PATH]
   postfiat-node validator-keys [--data-dir PATH] [--validators N]
   postfiat-node validator-key-stage [--data-dir PATH] --source-key-file PATH --validator-id NODE_ID [--source-validator-id NODE_ID] [--replace]
   postfiat-node validate-local-keys [--data-dir PATH] [--validators N] [--local-only]
@@ -773,6 +774,7 @@ fn print_usage() {
   postfiat-node ratify-navcoin-vault-safety-v1-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH
   postfiat-node ratify-governance-bft-quorum-v1-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH
   postfiat-node ratify-fastpay-committee-rules-v1-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH
+  postfiat-node ratify-fastpay-recovery-v2-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH
       (execution gates for the rejected-transaction fee, require-memo and recipient-format rules; the original kinds are stored but no longer gate execution)
   postfiat-node ratify-vault-bridge-route-authority-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH
   postfiat-node ratify-replicated-state-v2-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH

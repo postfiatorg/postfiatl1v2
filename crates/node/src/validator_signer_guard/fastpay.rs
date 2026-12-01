@@ -67,6 +67,7 @@ pub(crate) fn is_fastpay_context(context: &[u8]) -> bool {
         postfiat_execution::OWNED_UNWRAP_CONTEXT_V3,
         postfiat_execution::FASTPAY_APPLY_ACK_CONTEXT_V1,
         postfiat_types::FASTPAY_FENCE_STATUS_CONTEXT_V2,
+        postfiat_types::FASTPAY_CANCEL_ATTESTATION_CONTEXT_V1,
     ]
     .contains(&context)
 }
@@ -280,6 +281,16 @@ enum Claim {
         terminal: Option<Terminal>,
         observed_height: u64,
     },
+    /// A recovery-v2 cancel attestation: claims these inputs are locked to at
+    /// most `lock_id` across committees so the validator cannot also vote for a
+    /// conflicting order.
+    CancelAttestation {
+        chain_id: String,
+        genesis_hash: String,
+        validator_id: String,
+        lock_id: String,
+        inputs: Vec<(String, u64)>,
+    },
 }
 
 /// A terminal answer, keyed on the decision and order digest only.
@@ -447,6 +458,18 @@ fn decode(context: &[u8], message: &[u8], payload: &str) -> io::Result<Claim> {
             observed_height: status.observed_height,
         });
     }
+    if context == types::FASTPAY_CANCEL_ATTESTATION_CONTEXT_V1 {
+        let attestation: types::FastPayCancelAttestationV1 =
+            parse(payload, "FastPay cancel attestation")?;
+        same_bytes(attestation.signing_bytes().map_err(malformed)?, message)?;
+        return Ok(Claim::CancelAttestation {
+            chain_id: attestation.domain.chain_id.clone(),
+            genesis_hash: attestation.domain.genesis_hash.clone(),
+            validator_id: attestation.validator_id.clone(),
+            lock_id: attestation.lock_id.clone(),
+            inputs: inputs(&attestation.inputs),
+        });
+    }
     Err(malformed("not a FastPay signing context"))
 }
 
@@ -543,6 +566,11 @@ impl SignerGuard {
                 ..
             }
             | Claim::Fence {
+                chain_id,
+                genesis_hash,
+                ..
+            }
+            | Claim::CancelAttestation {
                 chain_id,
                 genesis_hash,
                 ..
@@ -683,6 +711,41 @@ impl SignerGuard {
                                     "lock {lock_id} was signed terminal at height {terminal_height}"
                                 )));
                             }
+                        }
+                    }
+                }
+            }
+            Claim::CancelAttestation {
+                validator_id,
+                lock_id,
+                inputs,
+                ..
+            } => {
+                if validator_id != public.node_id {
+                    return Err(malformed("the cancel attestation names another validator"));
+                }
+                if inputs.is_empty() || inputs.len() > postfiat_types::MAX_OWNED_INPUTS_PER_TRANSFER
+                {
+                    return Err(malformed(
+                        "a cancel attestation needs between one and the protocol's maximum inputs",
+                    ));
+                }
+                for (id, version) in inputs {
+                    let input_key = input_key(&key, &id, version);
+                    match ledger.get(&input_key) {
+                        Some(existing) if *existing != lock_id => {
+                            return Err(double_sign(format!(
+                                "input {id} v{version} already has a vote for another order"
+                            )))
+                        }
+                        Some(_) => {}
+                        None => {
+                            if new.iter().any(|(k, _)| *k == input_key) {
+                                return Err(malformed(
+                                    "a cancel attestation names one input twice",
+                                ));
+                            }
+                            new.push((input_key, lock_id.clone()));
                         }
                     }
                 }

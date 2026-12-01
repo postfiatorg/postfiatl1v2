@@ -1621,6 +1621,82 @@ pub(super) mod fastpay_rule {
         );
         assert_eq!(guard.fastpay_entries(), before);
     }
+
+    #[test]
+    fn cancel_attestation_shares_input_lock_table_in_both_directions_and_replays_idempotently() {
+        let d = Directory::new();
+        let guard = d.open(true);
+        let attest =
+            |guard: &SignerGuard, order: &types::OwnedTransferOrderV3| -> Result<(), String> {
+                let attestation = types::FastPayCancelAttestationV1 {
+                    schema: types::FASTPAY_CANCEL_ATTESTATION_SCHEMA_V1.to_string(),
+                    domain: order.domain.clone(),
+                    committee_epoch: 1,
+                    lock_id: order.recovery.lock_id.clone(),
+                    inputs: order.inputs.clone(),
+                    validator_id: public().node_id,
+                    signature_hex: String::new(),
+                };
+                let bytes = attestation.signing_bytes().unwrap();
+                let payload = serde_json::to_string(&attestation).unwrap();
+                guard
+                    .reserve_fastpay(
+                        &public(),
+                        types::FASTPAY_CANCEL_ATTESTATION_CONTEXT_V1,
+                        &bytes,
+                        Some(&payload),
+                    )
+                    .map_err(|error| error.to_string())
+            };
+
+        // Direction 1: vote for order A, then cancel attestation for conflicting order B refuses
+        // both within the same committee and across a committee change.
+        let order_a = order("obj-cancel-1", 1, "alice");
+        let order_b = order("obj-cancel-1", 1, "bob");
+        let mut order_b_other_committee = order("obj-cancel-1", 1, "bob");
+        order_b_other_committee.domain.registry_id = "f".repeat(96);
+        order_b_other_committee.recovery.lock_id =
+            types::fastpay_transfer_lock_id_v1(&order_b_other_committee);
+        vote(&guard, &order_a).unwrap();
+        let err = attest(&guard, &order_b).unwrap_err();
+        assert!(err.contains("validator_signer_double_sign"), "{err}");
+        let err = attest(&guard, &order_b_other_committee).unwrap_err();
+        assert!(err.contains("validator_signer_double_sign"), "{err}");
+        // Re-attesting for the same lock_id A is allowed (idempotent).
+        attest(&guard, &order_a).unwrap();
+
+        // Direction 2: cancel attestation for lock C, then vote for conflicting order D refuses
+        // both within the same committee and across a committee change.
+        let order_c = order("obj-cancel-2", 1, "carol");
+        let order_d = order("obj-cancel-2", 1, "dave");
+        let mut order_d_other_committee = order("obj-cancel-2", 1, "dave");
+        order_d_other_committee.domain.registry_id = "f".repeat(96);
+        order_d_other_committee.recovery.lock_id =
+            types::fastpay_transfer_lock_id_v1(&order_d_other_committee);
+        attest(&guard, &order_c).unwrap();
+        // Idempotent re-attestation for lock C succeeds without extra entries.
+        let before = guard.fastpay_entries();
+        attest(&guard, &order_c).unwrap();
+        assert_eq!(guard.fastpay_entries(), before);
+        let err = vote(&guard, &order_d).unwrap_err();
+        assert!(err.contains("validator_signer_double_sign"), "{err}");
+        let err = vote(&guard, &order_d_other_committee).unwrap_err();
+        assert!(err.contains("validator_signer_double_sign"), "{err}");
+
+        // Cancel attestation input reservations use WAL v2 and survive reopen.
+        drop(guard);
+        let wal_text = std::fs::read_to_string(d.state().join("lanes.wal")).unwrap();
+        let lines: Vec<&str> = wal_text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        let cancel_record: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(
+            cancel_record["schema"],
+            "postfiat.validator-signer.fastpay.v2"
+        );
+        let reopened = d.open(false);
+        let err = vote(&reopened, &order_d_other_committee).unwrap_err();
+        assert!(err.contains("validator_signer_double_sign"), "{err}");
+    }
 }
 
 /// A key that voted on FastPay before it moved: the node's lock table is

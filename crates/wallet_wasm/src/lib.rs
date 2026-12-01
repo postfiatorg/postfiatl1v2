@@ -149,15 +149,60 @@ impl BrowserPftlSwapIntentV1 {
     }
 }
 
+const MAX_SAFE_JS_INTEGER_U64: u64 = 9_007_199_254_740_991;
+const MAX_SAFE_JS_INTEGER_I64: i64 = 9_007_199_254_740_991;
+
+fn serde_value_to_js_lossless(value: &serde_json::Value) -> Result<JsValue, JsValue> {
+    match value {
+        serde_json::Value::Null => Ok(JsValue::NULL),
+        serde_json::Value::Bool(flag) => Ok(JsValue::from_bool(*flag)),
+        serde_json::Value::Number(number) => {
+            if let Some(unsigned) = number.as_u64() {
+                if unsigned <= MAX_SAFE_JS_INTEGER_U64 {
+                    Ok(JsValue::from_f64(unsigned as f64))
+                } else {
+                    Ok(JsValue::from(unsigned))
+                }
+            } else if let Some(signed) = number.as_i64() {
+                if (-MAX_SAFE_JS_INTEGER_I64..=MAX_SAFE_JS_INTEGER_I64).contains(&signed) {
+                    Ok(JsValue::from_f64(signed as f64))
+                } else {
+                    Ok(JsValue::from(signed))
+                }
+            } else if let Some(float) = number.as_f64() {
+                Ok(JsValue::from_f64(float))
+            } else {
+                Err(JsValue::from_str("js convert: unsupported JSON number"))
+            }
+        }
+        serde_json::Value::String(text) => Ok(JsValue::from_str(text)),
+        serde_json::Value::Array(items) => {
+            let array = js_sys::Array::new_with_length(items.len() as u32);
+            for (index, item) in items.iter().enumerate() {
+                array.set(index as u32, serde_value_to_js_lossless(item)?);
+            }
+            Ok(array.into())
+        }
+        serde_json::Value::Object(entries) => {
+            let object = js_sys::Object::new();
+            for (key, entry) in entries {
+                let js_val = serde_value_to_js_lossless(entry)?;
+                js_sys::Reflect::set(&object, &JsValue::from_str(key), &js_val).map_err(|e| {
+                    let detail = e
+                        .as_string()
+                        .unwrap_or_else(|| "property set failed".to_string());
+                    JsValue::from_str(&format!("js convert: {detail}"))
+                })?;
+            }
+            Ok(object.into())
+        }
+    }
+}
+
 fn to_json_js_value<T: Serialize>(value: &T) -> Result<JsValue, JsValue> {
-    let json =
-        serde_json::to_string(value).map_err(|e| JsValue::from_str(&format!("serialize: {e}")))?;
-    js_sys::JSON::parse(&json).map_err(|e| {
-        let detail = e
-            .as_string()
-            .unwrap_or_else(|| "unknown parse error".to_string());
-        JsValue::from_str(&format!("js parse: {detail}"))
-    })
+    let json_value =
+        serde_json::to_value(value).map_err(|e| JsValue::from_str(&format!("serialize: {e}")))?;
+    serde_value_to_js_lossless(&json_value)
 }
 
 /// Fill and validate a proof-bound PFTL -> Ethereum mint packet locally.

@@ -53,6 +53,17 @@ pub struct TopologyOptions {
     pub output_file: PathBuf,
 }
 
+/// `topology --genesis-file`: the chain id, validator count, native supply,
+/// activation heights and external lanes all come from the genesis file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopologyFromGenesisFileOptions {
+    pub genesis_file: PathBuf,
+    pub base_port: u16,
+    pub rpc_base_port: Option<u16>,
+    pub hosts: Option<Vec<String>>,
+    pub output_file: PathBuf,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TopologyConsensusV2Options {
     pub chain_id: String,

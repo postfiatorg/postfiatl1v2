@@ -1632,15 +1632,14 @@ pub(super) fn validate_faucet_account(account: &Account) -> io::Result<()> {
             "faucet account address is empty",
         ));
     }
-    // Without the genesis only the bound is known; callers that have it use
-    // `read_genesis_faucet_account_file` for the exact balance (native supply
-    // minus genesis external lanes), and height-zero replay checks it again.
-    if account.balance == 0 || account.balance > DEFAULT_FAUCET_BALANCE {
+    // Without the genesis only positivity is known here; callers that have
+    // the genesis use `read_genesis_faucet_account_file` for the exact
+    // balance (native supply minus genesis external lanes), and height-zero
+    // replay checks it again.
+    if account.balance == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!(
-                "genesis faucet balance must be positive and within the genesis native supply {DEFAULT_FAUCET_BALANCE} atoms"
-            ),
+            "genesis faucet balance must be positive",
         ));
     }
     if account.sequence != 0 {

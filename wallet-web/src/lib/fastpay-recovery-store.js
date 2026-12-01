@@ -1,3 +1,5 @@
+import { parseRpcJsonWithBigInts, stringifyRpcJson } from './rpc-client.js';
+
 export const FASTPAY_RECOVERY_STORE_SCHEMA = 'postfiat-wallet-fastpay-recovery-store-v1';
 export const FASTPAY_RECOVERY_STORE_KEY = 'postfiat.fastpay.recovery.v1';
 
@@ -34,7 +36,7 @@ export function loadFastPayRecoveries(storage, ownerPublicKeyHex) {
   const raw = storage.getItem(FASTPAY_RECOVERY_STORE_KEY);
   if (!raw) return [];
   if (raw.length > MAX_STORE_BYTES) throw new Error('FastPay recovery store exceeds its size limit');
-  const parsed = JSON.parse(raw);
+  const parsed = parseRpcJsonWithBigInts(raw);
   if (parsed?.schema !== FASTPAY_RECOVERY_STORE_SCHEMA || !Array.isArray(parsed.records)) {
     throw new Error('FastPay recovery store schema is invalid');
   }
@@ -50,7 +52,7 @@ export function saveFastPayRecovery(storage, ownerPublicKeyHex, pending) {
   const raw = storage.getItem(FASTPAY_RECOVERY_STORE_KEY);
   if (raw) {
     if (raw.length > MAX_STORE_BYTES) throw new Error('FastPay recovery store exceeds its size limit');
-    const parsed = JSON.parse(raw);
+    const parsed = parseRpcJsonWithBigInts(raw);
     if (parsed?.schema !== FASTPAY_RECOVERY_STORE_SCHEMA || !Array.isArray(parsed.records)) {
       throw new Error('FastPay recovery store schema is invalid');
     }
@@ -59,7 +61,7 @@ export function saveFastPayRecovery(storage, ownerPublicKeyHex, pending) {
   records = records.filter(record => record.lock_id !== lockId);
   records.push({ lock_id: lockId, pending });
   records = records.slice(-MAX_PENDING_RECOVERIES);
-  const encoded = JSON.stringify({ schema: FASTPAY_RECOVERY_STORE_SCHEMA, records });
+  const encoded = stringifyRpcJson({ schema: FASTPAY_RECOVERY_STORE_SCHEMA, records });
   if (encoded.length > MAX_STORE_BYTES) throw new Error('FastPay recovery record exceeds its size limit');
   storage.setItem(FASTPAY_RECOVERY_STORE_KEY, encoded);
   return lockId;
@@ -69,10 +71,10 @@ export function removeFastPayRecovery(storage, lockId) {
   if (!storage || !/^[0-9a-f]{96}$/.test(lockId || '')) return;
   const raw = storage.getItem(FASTPAY_RECOVERY_STORE_KEY);
   if (!raw || raw.length > MAX_STORE_BYTES) return;
-  const parsed = JSON.parse(raw);
+  const parsed = parseRpcJsonWithBigInts(raw);
   if (parsed?.schema !== FASTPAY_RECOVERY_STORE_SCHEMA || !Array.isArray(parsed.records)) return;
   const records = parsed.records.filter(record => record.lock_id !== lockId);
-  storage.setItem(FASTPAY_RECOVERY_STORE_KEY, JSON.stringify({
+  storage.setItem(FASTPAY_RECOVERY_STORE_KEY, stringifyRpcJson({
     schema: FASTPAY_RECOVERY_STORE_SCHEMA,
     records,
   }));
