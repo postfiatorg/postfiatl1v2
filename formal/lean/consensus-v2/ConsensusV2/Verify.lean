@@ -138,6 +138,10 @@ theorem list in `lean-check.toml`. Allowed axioms: `propext`, `Quot.sound`, `Cla
 #print axioms ConsensusV2.bft_precommit_qc_agreement
 #print axioms ConsensusV2.commitFromPrecommitQC_spec
 #print axioms ConsensusV2.bft_commit_agreement
+#print axioms ConsensusV2.verifyCommit_implies_commitFromPrecommitQC
+#print axioms ConsensusV2.bft_verifyCommit_agreement
+#print axioms ConsensusV2.systemExecution_nonvacuous_commit_f0
+#print axioms ConsensusV2.systemExecution_nonvacuous_commit_f1
 
 -- ViewChangeLiveness.lean: Proposer guards and single-validator view-change lemmas
 #print axioms ConsensusV2.pre_fix_reproposal_burns_vote_lock
@@ -148,6 +152,8 @@ theorem list in `lean-check.toml`. Allowed axioms: `propext`, `Quot.sound`, `Cla
 #print axioms ConsensusV2.precommit_vote_ok_after_prepare
 #print axioms ConsensusV2.tc_high_qc_agrees_with_same_round_lock
 #print axioms ConsensusV2.prepare_vote_ok_if_tc_reports_lock
+#print axioms ConsensusV2.highestTimeoutQcFixed_ok_of_authentic_prepare_qcs
+#print axioms ConsensusV2.verifyTimeoutCertificate_ok_of_authentic_votes
 
 -- BugHunt.lean: Findings 1 and 2 (examples on fixed inputs)
 #print axioms ConsensusV2.bug1_both_prepare_qcs_valid
