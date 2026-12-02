@@ -10,6 +10,10 @@ depends_on = []       # other component ids; code-level dependencies are derived
 [spec]
 path = "docs/specs/message-protocol-v1.md"
 
+[[proofs]]
+package = "formal/lean/message-protocol"
+covers = "docs/specs/message-protocol-v1.md, proto/postfiat/message/v1/message.proto, wallet-proxy/message-protocol.js, scripts/test-message-protocol-vectors.py"
+
 [code]
 paths = ["proto"]
 keywords = ["pf.msg", "pf.ptr", "message_protocol"]   # source files that name one of these belong to this component
