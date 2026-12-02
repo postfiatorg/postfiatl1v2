@@ -6,9 +6,14 @@ visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
 summary = "Identity flag pipeline: specification"
 depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
+tasks = ["task_acb2d2e7f9a61516fd48c50962b09fc5"]
 
 [spec]
 path = "docs/specs/identity-flag-pipeline-spec-20261023.md"
+
+[[proofs]]
+package = "formal/lean/identity-flags"
+covers = "hand-written spec-only model of docs/specs/identity-flag-pipeline-spec-20261023.md §3-§5 (isAdmissible, computeIdentityFlag, effectiveSeatHold; restates the §4 rule and is not tied to pipeline code); does not cover 4-run replay orchestration, per-slot admissibility classes (§7), stale-pin detection (§9), promotion gates (§8), model inference, JSON formatting, or subscorer_v3.py"
 
 [code]
 paths = []
