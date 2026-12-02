@@ -1,6 +1,6 @@
 # NAVCoin Vault Specification v1
 
-**Status:** Active in code. The four rules marked *gated* (R3, R5, R6, R12) take effect at the governed height `navcoin_vault_safety_v1_activation_height`; before that height, and while no height is set, the legacy rule applies.
+**Status:** Implemented in code; the gated rules are not yet live on any network (see Live status). The four rules marked *gated* (R3, R5, R6, R12) take effect at the governed height `navcoin_vault_safety_v1_activation_height`; before that height, and while no height is set, the legacy rule applies.
 **Live status, checked 2026-12-02:** not active on `postfiat-wan-devnet-2`. At height 2255 the running release (`v0.5.0-devnet2`, build `9f04bf2a`) predates PR #368, `navcoin_bridge_supply_status` returns no `navcoin_vault_safety_v1_activation_height` field, and no amendment sets a height. The chain applies the legacy rules today. The ungated rules are live.
 **Version scope:** Rust at `postfiatl1v2` commit `9119f856e` (PR #368), All five files below and every cited test are read at that commit. It is the last commit that changed `market_policy.rs`, `nav_vault_asset_execution.rs` and `b23_facility.rs`. Two files were last changed by ancestors: `pftl_source_settlement.rs` at `0b5a25ad1`, and the `crates/types` file, which holds the route state and its `validate()` check, at `fe4955093` (PR #295). The R13 test is added by the change that adds this spec.
 **Component:** `navcoin` (`superstructure/navcoin/component.toml`)
@@ -17,6 +17,11 @@ A NAVCoin is an issued asset whose price in the primary market is its net asset 
 3. **Primary market arithmetic.** What a subscriber pays in, what a redeemer is paid out, and which way each amount rounds.
 4. **Route accounting.** The state of one PFTL-Uniswap route: where every atom of supply sits, the exposure cap, reservations, export packets, pause.
 
+Two limits on what this spec guarantees, stated first:
+
+- **R1 to R3 are published figures, not mint checks.** Validators compute the NAV floor and the mint capacity and cross-check them in the `market_ops_finalize` envelope. No mint is refused because of them. Section 3.3 says what does limit a mint, and open item G6 tracks the decision.
+- **The gated rules R3, R5, R6 and R12 are not live.** The redemption rounding leak of Section 4.3 is open on `postfiat-wan-devnet-2` until activation (open item G7).
+
 One principle drives every rounding choice: **a remainder never leaves the vault.** An amount paid into the vault rounds up. An amount paid out of the vault rounds down.
 
 ### Out of scope
@@ -27,7 +32,7 @@ One principle drives every rounding choice: **a remainder never leaves the vault
 - The response curves that turn discount and premium metrics into basis points.
 - Fees charged by an issuer.
 
-## 2. Safety rules
+## 2. Rules
 
 Symbols: `A` = verified net assets in USD with 8 decimals (`usd_e8`). `S` = valid global supply in atoms. `U` = unit scale (atoms per whole unit, default `10^18`). `F` = NAV floor in `usd_e8` per whole unit. `A`, `S`, `U` and `F` describe the whole asset and are used in Section 3. The primary market in Section 4 uses a different figure, the `nav_per_unit` of the finalized reserve packet, in the asset's own valuation unit. All division is integer division. `floor(x·y/z)` is `mul_div_floor`; `ceil(x·y/z)` is `mul_div_ceil`.
 
@@ -35,7 +40,7 @@ Symbols: `A` = verified net assets in USD with 8 decimals (`usd_e8`). `S` = vali
 | --- | --- | --- |
 | R1 | **Backing invariant.** A state is backed when `A·U ≥ S·F`. | no |
 | R2 | **The NAV floor is backed by construction.** `nav_per_unit_usd_e8 = floor(A·U/S)` and `F = floor(nav_per_unit_usd_e8·f/10000)` with `f ≤ 10000`. Then `F ≤ nav_per_unit_usd_e8` and R1 holds. | no |
-| R3 | **Capacity is safe.** `required = ceil(S·F/U)`, `remaining_usd = A − required` (zero if negative), `remaining_atoms = floor(remaining_usd·U/F)`. Minting any amount up to `remaining_atoms` from a backed state leaves it backed. | yes |
+| R3 | **The published capacity is never too high.** `required = ceil(S·F/U)`, `remaining_usd = A − required` (zero if negative), `remaining_atoms = floor(remaining_usd·U/F)`. Minting any amount up to `remaining_atoms` from a backed state leaves it backed. | yes |
 | R4 | **Inflows round up.** The base value of an amount entering the vault is `ceil(amount·nav_per_unit/10^precision)`. The subscriber pays `ceil(base·issue_multiplier/10000)`. | no |
 | R5 | **Outflows round down.** The base value of a redeemed amount is `floor(amount·nav_per_unit/10^precision)`. The redeemer is paid `floor(base·redeem_multiplier/10000)`. | yes |
 | R6 | **Splitting gains nothing.** Redeeming an amount in any number of parts debits no more reserve, and pays out no more, than subscribing the whole amount paid in. | yes (follows from R4 and R5) |
