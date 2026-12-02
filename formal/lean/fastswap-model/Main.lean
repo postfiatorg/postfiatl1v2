@@ -31,6 +31,8 @@ def main : IO Unit := do
           (v3.terminal 0 == .confirm && v3.reservation == none)
         assertTrue "cancel after confirm rejected"
           ((honestApply v3 0 .cancel).isNone)
+        assertTrue "conflicting prepare after confirm rejected (#461 guard)"
+          ((honestPrepare v3 1).isNone)
       | none => throw (IO.userError "[FAIL] expected confirm apply to succeed")
     | none => throw (IO.userError "[FAIL] expected confirm commit to succeed")
   | none => throw (IO.userError "[FAIL] expected initial prepare to succeed")

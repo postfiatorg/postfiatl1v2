@@ -13,7 +13,7 @@ path = "docs/specs/fastswap-v1-p0-model.md"
 
 [[proofs]]
 package = "formal/lean/fastswap-model"
-covers = "crates/fastswap_model/src/lib.rs (ModelConfig::fault_tolerance, ModelConfig::quorum, honest validator prepare/commit/apply local safety invariants, and no conflicting confirm/cancel decision QCs for arbitrary n >= 4; does not cover ConflictingObjectConsumed, EffectsWithoutConfirm, effects/terminal QC layer, commit round/terminal/tombstone/QC guards, expiry/rotation BFS, or crates/execution/src/fastswap*.rs)"
+covers = "hand-written model of crates/fastswap_model/src/lib.rs including the honest_can_prepare consumed-input guard from #461 (ModelConfig::fault_tolerance, ModelConfig::quorum, honest prepare/commit/apply local safety, EffectsWithoutConfirm, ConflictingDecisionCertificates, and ConflictingObjectConsumed over arbitrary reachable executions for all n >= 4); does not cover RotatedWithUndrainedState, commit terminal/tombstone/round/cancel-precommit-QC guards, expiry/crash/rotation BFS, ML-DSA-65 signatures, or crates/execution/src/fastswap*.rs"
 
 [code]
 paths = ["crates/fastswap_model"]
