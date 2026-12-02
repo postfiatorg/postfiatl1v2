@@ -389,6 +389,7 @@ def create_orchard_wallet(
 def request_faucet_pft(
     *,
     data_dir: str | Path,
+    faucet_key_file: str | Path | None = None,
     to_address: str,
     amount: int,
     validator_data_dirs: Sequence[str | Path] | None = None,
@@ -403,17 +404,24 @@ def request_faucet_pft(
 ) -> FaucetPftResult:
     """Fund an address from the operator faucet.
 
-    By default this is the local devnet helper: it creates a transparent
-    transfer batch and applies it to ``validator_data_dirs``. When
-    ``certify_topology`` and ``certify_key_file`` are supplied, it instead
-    submits the same batch through the peer-certified finality path.
+    Requires ``faucet_key_file``, the faucet signing key stored outside every
+    validator data directory. By default this creates a transparent transfer
+    batch and applies it to ``validator_data_dirs``. When ``certify_topology``
+    and ``certify_key_file`` are supplied, it submits the same batch through
+    the peer-certified finality path.
     """
 
     if amount < 1:
         raise ValueError("amount must be positive")
     if not to_address:
         raise ValueError("to_address is required")
+    if faucet_key_file is None:
+        raise ValueError("faucet_key_file is required")
+    raw_faucet_key = str(faucet_key_file).strip()
+    if not raw_faucet_key or (isinstance(faucet_key_file, Path) and not faucet_key_file.parts):
+        raise ValueError("faucet_key_file is required")
     data_dir = Path(data_dir)
+    faucet_key_path = Path(raw_faucet_key).expanduser()
     work_dir = _work_dir(work_dir)
     batch_file = work_dir / f"faucet-{secrets.token_hex(8)}.batch.json"
     batch = _run_json(
@@ -422,6 +430,8 @@ def request_faucet_pft(
             "batch-transfer",
             "--data-dir",
             str(data_dir),
+            "--key-file",
+            str(faucet_key_path),
             "--to",
             to_address,
             "--amount",

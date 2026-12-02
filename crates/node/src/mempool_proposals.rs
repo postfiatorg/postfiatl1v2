@@ -2712,6 +2712,356 @@ fn escaped_json_entry_bytes<T: serde::Serialize>(value: &T) -> io::Result<usize>
         .saturating_add(3))
 }
 
+struct ByteCountWriter(usize);
+
+impl io::Write for ByteCountWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Exact compact JSON serialized byte size of `value` (matching
+/// `serde_json::to_vec(value)?.len()` without allocating a buffer).
+fn compact_json_bytes<T: serde::Serialize>(value: &T) -> io::Result<usize> {
+    let mut writer = ByteCountWriter(0);
+    serde_json::to_writer(&mut writer, value).map_err(invalid_data)?;
+    Ok(writer.0)
+}
+
+#[derive(Clone, Copy)]
+enum BatchPayloadFamily {
+    Transfer = 0,
+    PaymentV2 = 1,
+    Asset = 2,
+    AtomicSwap = 3,
+    FastLanePrimary = 4,
+    Escrow = 5,
+    Nft = 6,
+    Offer = 7,
+}
+
+/// Tracks the exact compact JSON payload byte length enforced by
+/// `postfiat_mempool_dag::MAX_BATCH_PAYLOAD_BYTES` across all 8 batch payload
+/// tuple variants.
+struct CompactBatchPayloadTracker {
+    domain_header_bytes: usize,
+    entries_bytes: usize,
+    family_counts: [usize; 8],
+}
+
+impl CompactBatchPayloadTracker {
+    fn new(domain: &MempoolBatchDomain) -> io::Result<Self> {
+        let domain_header_bytes = compact_json_bytes(&(
+            domain.chain_id.as_str(),
+            domain.genesis_hash.as_str(),
+            domain.protocol_version,
+        ))?;
+        Ok(Self {
+            domain_header_bytes,
+            entries_bytes: 0,
+            family_counts: [0; 8],
+        })
+    }
+
+    fn tuple_array_count(counts: &[usize; 8]) -> usize {
+        if counts[BatchPayloadFamily::FastLanePrimary as usize] > 0 {
+            8
+        } else if counts[BatchPayloadFamily::AtomicSwap as usize] > 0 {
+            7
+        } else if counts[BatchPayloadFamily::Offer as usize] > 0 {
+            6
+        } else if counts[BatchPayloadFamily::Nft as usize] > 0 {
+            5
+        } else if counts[BatchPayloadFamily::Escrow as usize] > 0 {
+            4
+        } else if counts[BatchPayloadFamily::Asset as usize] > 0 {
+            3
+        } else if counts[BatchPayloadFamily::PaymentV2 as usize] > 0 {
+            2
+        } else {
+            1
+        }
+    }
+
+    fn projected_bytes(&self, family: BatchPayloadFamily, entry_bytes: usize) -> usize {
+        let idx = family as usize;
+        let mut next_counts = self.family_counts;
+        next_counts[idx] = next_counts[idx].saturating_add(1);
+        let extra_entry_bytes = if self.family_counts[idx] == 0 {
+            entry_bytes
+        } else {
+            entry_bytes.saturating_add(1)
+        };
+        self.domain_header_bytes
+            .saturating_add(Self::tuple_array_count(&next_counts).saturating_mul(3))
+            .saturating_add(self.entries_bytes)
+            .saturating_add(extra_entry_bytes)
+    }
+
+    fn record(&mut self, family: BatchPayloadFamily, entry_bytes: usize) {
+        let idx = family as usize;
+        let extra_entry_bytes = if self.family_counts[idx] == 0 {
+            entry_bytes
+        } else {
+            entry_bytes.saturating_add(1)
+        };
+        self.family_counts[idx] = self.family_counts[idx].saturating_add(1);
+        self.entries_bytes = self.entries_bytes.saturating_add(extra_entry_bytes);
+    }
+}
+
+fn candidate_batch_entry_bytes<T: serde::Serialize>(
+    value: &T,
+    max_batch_bytes: Option<usize>,
+) -> io::Result<(usize, usize)> {
+    let escaped_bytes = if max_batch_bytes.is_some() {
+        escaped_json_entry_bytes(value)?
+    } else {
+        0
+    };
+    let compact_bytes = compact_json_bytes(value)?;
+    Ok((escaped_bytes, compact_bytes))
+}
+
+fn exceeds_batch_byte_caps(
+    selected_count: usize,
+    used_bytes: usize,
+    tx_escaped_bytes: usize,
+    max_batch_bytes: Option<usize>,
+    compact_payload: &CompactBatchPayloadTracker,
+    family: BatchPayloadFamily,
+    tx_compact_bytes: usize,
+) -> bool {
+    if selected_count == 0 {
+        return false;
+    }
+    let exceeds_escaped =
+        max_batch_bytes.is_some_and(|limit| used_bytes.saturating_add(tx_escaped_bytes) > limit);
+    let exceeds_compact = compact_payload.projected_bytes(family, tx_compact_bytes)
+        > postfiat_mempool_dag::MAX_BATCH_PAYLOAD_BYTES;
+    exceeds_escaped || exceeds_compact
+}
+
+/// Stable-sorts entries belonging to the same sender by ascending sequence
+/// within the indices already occupied by that sender, preserving cross-sender
+/// arrival positions and leaving unkeyed entries in place. Returns `true` if
+/// any entry moved.
+fn sort_same_sender_entries_by_sequence<T, F>(entries: &mut [T], sender_sequence: F) -> bool
+where
+    F: Fn(&T) -> Option<(&str, u64)>,
+{
+    if entries.len() < 2 {
+        return false;
+    }
+    let mut positions_by_sender: HashMap<String, Vec<usize>> = HashMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        if let Some((sender, _)) = sender_sequence(entry) {
+            positions_by_sender
+                .entry(sender.to_string())
+                .or_default()
+                .push(index);
+        }
+    }
+    let mut reordered = false;
+    for positions in positions_by_sender.into_values() {
+        if positions.len() < 2 {
+            continue;
+        }
+        let already_sorted = positions.windows(2).all(|pair| {
+            let left_seq = sender_sequence(&entries[pair[0]]).map(|(_, seq)| seq);
+            let right_seq = sender_sequence(&entries[pair[1]]).map(|(_, seq)| seq);
+            left_seq <= right_seq
+        });
+        if already_sorted {
+            continue;
+        }
+        reordered = true;
+        let mut order: Vec<usize> = (0..positions.len()).collect();
+        order.sort_by_key(|&slot| {
+            let seq = sender_sequence(&entries[positions[slot]]).map_or(0, |(_, seq)| seq);
+            (seq, slot)
+        });
+        let mut visited = vec![false; positions.len()];
+        for start in 0..positions.len() {
+            if visited[start] || order[start] == start {
+                visited[start] = true;
+                continue;
+            }
+            let mut current = start;
+            while !visited[current] {
+                visited[current] = true;
+                let next = order[current];
+                if !visited[next] {
+                    entries.swap(positions[current], positions[next]);
+                }
+                current = next;
+            }
+        }
+    }
+    reordered
+}
+
+fn fastlane_primary_sender_sequence(
+    entry: &postfiat_types::MempoolFastLanePrimaryEntry,
+) -> Option<(&str, u64)> {
+    match &entry.transaction.operation {
+        postfiat_types::FastLanePrimaryOperationV1::Deposit { signed } => Some((
+            signed.deposit.source_address.as_str(),
+            signed.deposit.sequence,
+        )),
+        postfiat_types::FastLanePrimaryOperationV1::OwnedDeposit { signed } => Some((
+            signed.deposit.source_address.as_str(),
+            signed.deposit.sequence,
+        )),
+        _ => None,
+    }
+}
+
+fn sort_atomic_swap_entries_by_owner_sequence(
+    entries: &mut Vec<postfiat_types::MempoolAtomicSwapEntry>,
+) -> bool {
+    let n = entries.len();
+    if n < 2 {
+        return false;
+    }
+    let mut by_owner: HashMap<&str, Vec<(usize, u64)>> = HashMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let leg_0 = &entry.transaction.unsigned.leg_0;
+        let leg_1 = &entry.transaction.unsigned.leg_1;
+        by_owner
+            .entry(leg_0.owner.as_str())
+            .or_default()
+            .push((index, leg_0.sequence));
+        if leg_1.owner != leg_0.owner {
+            by_owner
+                .entry(leg_1.owner.as_str())
+                .or_default()
+                .push((index, leg_1.sequence));
+        }
+    }
+    let mut has_out_of_order = false;
+    let mut outgoing: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut indegree: Vec<usize> = vec![0; n];
+    for items in by_owner.values() {
+        if items.len() < 2 {
+            continue;
+        }
+        for i in 0..items.len() {
+            for j in (i + 1)..items.len() {
+                let (idx_i, seq_i) = items[i];
+                let (idx_j, seq_j) = items[j];
+                if seq_i < seq_j {
+                    outgoing[idx_i].push(idx_j);
+                    indegree[idx_j] += 1;
+                } else if seq_j < seq_i {
+                    has_out_of_order = true;
+                    outgoing[idx_j].push(idx_i);
+                    indegree[idx_i] += 1;
+                }
+            }
+        }
+    }
+    if !has_out_of_order {
+        return false;
+    }
+    let mut ready = std::collections::BinaryHeap::new();
+    for (index, &deg) in indegree.iter().enumerate() {
+        if deg == 0 {
+            ready.push(std::cmp::Reverse(index));
+        }
+    }
+    let mut ordered_indices = Vec::with_capacity(n);
+    let mut placed = vec![false; n];
+    while let Some(std::cmp::Reverse(index)) = ready.pop() {
+        if placed[index] {
+            continue;
+        }
+        placed[index] = true;
+        ordered_indices.push(index);
+        for &next in &outgoing[index] {
+            indegree[next] = indegree[next].saturating_sub(1);
+            if indegree[next] == 0 {
+                ready.push(std::cmp::Reverse(next));
+            }
+        }
+    }
+    for (index, &was_placed) in placed.iter().enumerate() {
+        if !was_placed {
+            ordered_indices.push(index);
+        }
+    }
+    if ordered_indices
+        .iter()
+        .enumerate()
+        .all(|(pos, &idx)| pos == idx)
+    {
+        return false;
+    }
+    let mut slots: Vec<Option<postfiat_types::MempoolAtomicSwapEntry>> =
+        entries.drain(..).map(Some).collect();
+    for index in ordered_indices {
+        if let Some(entry) = slots[index].take() {
+            entries.push(entry);
+        }
+    }
+    true
+}
+
+fn sort_mempool_families_by_sender_sequence(mempool: &mut MempoolState) -> bool {
+    let mut reordered = false;
+    reordered |= sort_same_sender_entries_by_sequence(&mut mempool.pending, |entry| {
+        Some((
+            entry.transfer.unsigned.from.as_str(),
+            entry.transfer.unsigned.sequence,
+        ))
+    });
+    reordered |= sort_same_sender_entries_by_sequence(&mut mempool.pending_payment_v2, |entry| {
+        Some((
+            entry.payment.unsigned.from.as_str(),
+            entry.payment.unsigned.sequence,
+        ))
+    });
+    reordered |=
+        sort_same_sender_entries_by_sequence(&mut mempool.pending_asset_transactions, |entry| {
+            Some((
+                entry.transaction.unsigned.source.as_str(),
+                entry.transaction.unsigned.sequence,
+            ))
+        });
+    reordered |= sort_atomic_swap_entries_by_owner_sequence(&mut mempool.pending_atomic_swaps);
+    reordered |= sort_same_sender_entries_by_sequence(
+        &mut mempool.pending_fastlane_primary,
+        fastlane_primary_sender_sequence,
+    );
+    reordered |=
+        sort_same_sender_entries_by_sequence(&mut mempool.pending_escrow_transactions, |entry| {
+            Some((
+                entry.transaction.unsigned.source.as_str(),
+                entry.transaction.unsigned.sequence,
+            ))
+        });
+    reordered |=
+        sort_same_sender_entries_by_sequence(&mut mempool.pending_nft_transactions, |entry| {
+            Some((
+                entry.transaction.unsigned.source.as_str(),
+                entry.transaction.unsigned.sequence,
+            ))
+        });
+    reordered |=
+        sort_same_sender_entries_by_sequence(&mut mempool.pending_offer_transactions, |entry| {
+            Some((
+                entry.transaction.unsigned.source.as_str(),
+                entry.transaction.unsigned.sequence,
+            ))
+        });
+    reordered
+}
+
 /// Drops pending mempool entries that cannot execute on top of the current
 /// ledger (committed, stale-sequence, or conflicting entries) while keeping
 /// subsequent valid entries in canonical order. Runs under the mempool
@@ -2729,6 +3079,7 @@ pub fn prune_unexecutable_mempool_entries(data_dir: &Path) -> io::Result<usize> 
     let asset_execution_compatibility = asset_execution_compatibility_from_store(&store)?;
     let orchard_balances = pending_asset_orchard_balances(&store, &mempool)?;
     let before = mempool.len();
+    let reordered = sort_mempool_families_by_sender_sequence(&mut mempool);
 
     let mut kept_pending = Vec::with_capacity(mempool.pending.len());
     for entry in std::mem::take(&mut mempool.pending) {
@@ -2854,7 +3205,7 @@ pub fn prune_unexecutable_mempool_entries(data_dir: &Path) -> io::Result<usize> 
     mempool.pending_offer_transactions = kept_offer;
 
     let removed = before.saturating_sub(mempool.len());
-    if removed > 0 {
+    if removed > 0 || reordered {
         store.write_mempool_unlocked(&mempool)?;
     }
     Ok(removed)
@@ -2904,6 +3255,9 @@ pub fn create_mempool_batch_with_max_bytes(
         ));
     }
     let read_tx_ids = mempool_state_tx_ids(&mempool);
+    sort_mempool_families_by_sender_sequence(&mut mempool);
+    let batch_domain = mempool_batch_domain(&genesis);
+    let mut compact_payload = CompactBatchPayloadTracker::new(&batch_domain)?;
     let mut dry_run_ledger = ledger;
     let mut transactions = Vec::new();
     let mut payments_v2 = Vec::new();
@@ -2926,21 +3280,28 @@ pub fn create_mempool_batch_with_max_bytes(
     let mut used_bytes: usize = 1024;
     let mut selected_count: usize = 0;
     let mut byte_limit_reached = false;
+    let mut deferred_senders = HashSet::<String>::new();
 
     let pending = std::mem::take(&mut mempool.pending);
     for entry in pending {
-        if selected_count >= options.max_transactions || byte_limit_reached {
+        if selected_count >= options.max_transactions
+            || byte_limit_reached
+            || deferred_senders.contains(&entry.transfer.unsigned.from)
+        {
             remaining.push(entry);
             continue;
         }
-        let tx_bytes = if max_batch_bytes.is_some() {
-            escaped_json_entry_bytes(&entry.transfer)?
-        } else {
-            0
-        };
-        if selected_count > 0
-            && max_batch_bytes.is_some_and(|limit| used_bytes.saturating_add(tx_bytes) > limit)
-        {
+        let (tx_bytes, tx_compact_bytes) =
+            candidate_batch_entry_bytes(&entry.transfer, max_batch_bytes)?;
+        if exceeds_batch_byte_caps(
+            selected_count,
+            used_bytes,
+            tx_bytes,
+            max_batch_bytes,
+            &compact_payload,
+            BatchPayloadFamily::Transfer,
+            tx_compact_bytes,
+        ) {
             byte_limit_reached = true;
             remaining.push(entry);
             continue;
@@ -2956,22 +3317,29 @@ pub fn create_mempool_batch_with_max_bytes(
             transactions.push(entry.transfer);
             selected_count = selected_count.saturating_add(1);
             used_bytes = used_bytes.saturating_add(tx_bytes);
+            compact_payload.record(BatchPayloadFamily::Transfer, tx_compact_bytes);
         }
     }
     let pending_payment_v2 = std::mem::take(&mut mempool.pending_payment_v2);
     for entry in pending_payment_v2 {
-        if selected_count >= options.max_transactions || byte_limit_reached {
+        if selected_count >= options.max_transactions
+            || byte_limit_reached
+            || deferred_senders.contains(&entry.payment.unsigned.from)
+        {
             remaining_payments_v2.push(entry);
             continue;
         }
-        let tx_bytes = if max_batch_bytes.is_some() {
-            escaped_json_entry_bytes(&entry.payment)?
-        } else {
-            0
-        };
-        if selected_count > 0
-            && max_batch_bytes.is_some_and(|limit| used_bytes.saturating_add(tx_bytes) > limit)
-        {
+        let (tx_bytes, tx_compact_bytes) =
+            candidate_batch_entry_bytes(&entry.payment, max_batch_bytes)?;
+        if exceeds_batch_byte_caps(
+            selected_count,
+            used_bytes,
+            tx_bytes,
+            max_batch_bytes,
+            &compact_payload,
+            BatchPayloadFamily::PaymentV2,
+            tx_compact_bytes,
+        ) {
             byte_limit_reached = true;
             remaining_payments_v2.push(entry);
             continue;
@@ -2987,6 +3355,7 @@ pub fn create_mempool_batch_with_max_bytes(
             payments_v2.push(entry.payment);
             selected_count = selected_count.saturating_add(1);
             used_bytes = used_bytes.saturating_add(tx_bytes);
+            compact_payload.record(BatchPayloadFamily::PaymentV2, tx_compact_bytes);
         }
     }
     let orchard_balances = pending_asset_orchard_balances(&store, &mempool)?;
@@ -2999,19 +3368,27 @@ pub fn create_mempool_batch_with_max_bytes(
         if selected_count >= options.max_transactions
             || byte_limit_reached
             || (is_export && exports >= export_bound)
+            || deferred_senders.contains(&entry.transaction.unsigned.source)
         {
-            // An export past the block's bound waits for the next block.
+            // An export past the block's bound waits for the next block, along
+            // with any subsequent transaction from the same sender.
+            if is_export && exports >= export_bound {
+                deferred_senders.insert(entry.transaction.unsigned.source.clone());
+            }
             remaining_asset_transactions.push(entry);
             continue;
         }
-        let tx_bytes = if max_batch_bytes.is_some() {
-            escaped_json_entry_bytes(&entry.transaction)?
-        } else {
-            0
-        };
-        if selected_count > 0
-            && max_batch_bytes.is_some_and(|limit| used_bytes.saturating_add(tx_bytes) > limit)
-        {
+        let (tx_bytes, tx_compact_bytes) =
+            candidate_batch_entry_bytes(&entry.transaction, max_batch_bytes)?;
+        if exceeds_batch_byte_caps(
+            selected_count,
+            used_bytes,
+            tx_bytes,
+            max_batch_bytes,
+            &compact_payload,
+            BatchPayloadFamily::Asset,
+            tx_compact_bytes,
+        ) {
             byte_limit_reached = true;
             remaining_asset_transactions.push(entry);
             continue;
@@ -3029,6 +3406,7 @@ pub fn create_mempool_batch_with_max_bytes(
             asset_transactions.push(entry.transaction);
             selected_count = selected_count.saturating_add(1);
             used_bytes = used_bytes.saturating_add(tx_bytes);
+            compact_payload.record(BatchPayloadFamily::Asset, tx_compact_bytes);
         }
     }
     let pending_atomic_swaps = std::mem::take(&mut mempool.pending_atomic_swaps);
@@ -3036,18 +3414,27 @@ pub fn create_mempool_batch_with_max_bytes(
         if !asset_execution_compatibility.atomic_swap_active(block_height) {
             continue;
         }
-        if selected_count >= options.max_transactions || byte_limit_reached {
+        let leg_deferred = deferred_senders.contains(&entry.transaction.unsigned.leg_0.owner)
+            || deferred_senders.contains(&entry.transaction.unsigned.leg_1.owner);
+        if selected_count >= options.max_transactions || byte_limit_reached || leg_deferred {
+            if leg_deferred {
+                deferred_senders.insert(entry.transaction.unsigned.leg_0.owner.clone());
+                deferred_senders.insert(entry.transaction.unsigned.leg_1.owner.clone());
+            }
             remaining_atomic_swaps.push(entry);
             continue;
         }
-        let tx_bytes = if max_batch_bytes.is_some() {
-            escaped_json_entry_bytes(&entry.transaction)?
-        } else {
-            0
-        };
-        if selected_count > 0
-            && max_batch_bytes.is_some_and(|limit| used_bytes.saturating_add(tx_bytes) > limit)
-        {
+        let (tx_bytes, tx_compact_bytes) =
+            candidate_batch_entry_bytes(&entry.transaction, max_batch_bytes)?;
+        if exceeds_batch_byte_caps(
+            selected_count,
+            used_bytes,
+            tx_bytes,
+            max_batch_bytes,
+            &compact_payload,
+            BatchPayloadFamily::AtomicSwap,
+            tx_compact_bytes,
+        ) {
             byte_limit_reached = true;
             remaining_atomic_swaps.push(entry);
             continue;
@@ -3063,22 +3450,28 @@ pub fn create_mempool_batch_with_max_bytes(
             atomic_swap_transactions.push(entry.transaction);
             selected_count = selected_count.saturating_add(1);
             used_bytes = used_bytes.saturating_add(tx_bytes);
+            compact_payload.record(BatchPayloadFamily::AtomicSwap, tx_compact_bytes);
         }
     }
     let pending_fastlane_primary = std::mem::take(&mut mempool.pending_fastlane_primary);
     for entry in pending_fastlane_primary {
-        if selected_count >= options.max_transactions || byte_limit_reached {
+        let sender_deferred = fastlane_primary_sender_sequence(&entry)
+            .is_some_and(|(sender, _)| deferred_senders.contains(sender));
+        if selected_count >= options.max_transactions || byte_limit_reached || sender_deferred {
             remaining_fastlane_primary.push(entry);
             continue;
         }
-        let tx_bytes = if max_batch_bytes.is_some() {
-            escaped_json_entry_bytes(&entry.transaction)?
-        } else {
-            0
-        };
-        if selected_count > 0
-            && max_batch_bytes.is_some_and(|limit| used_bytes.saturating_add(tx_bytes) > limit)
-        {
+        let (tx_bytes, tx_compact_bytes) =
+            candidate_batch_entry_bytes(&entry.transaction, max_batch_bytes)?;
+        if exceeds_batch_byte_caps(
+            selected_count,
+            used_bytes,
+            tx_bytes,
+            max_batch_bytes,
+            &compact_payload,
+            BatchPayloadFamily::FastLanePrimary,
+            tx_compact_bytes,
+        ) {
             byte_limit_reached = true;
             remaining_fastlane_primary.push(entry);
             continue;
@@ -3094,22 +3487,29 @@ pub fn create_mempool_batch_with_max_bytes(
             fastlane_primary_transactions.push(entry.transaction);
             selected_count = selected_count.saturating_add(1);
             used_bytes = used_bytes.saturating_add(tx_bytes);
+            compact_payload.record(BatchPayloadFamily::FastLanePrimary, tx_compact_bytes);
         }
     }
     let pending_escrow_transactions = std::mem::take(&mut mempool.pending_escrow_transactions);
     for entry in pending_escrow_transactions {
-        if selected_count >= options.max_transactions || byte_limit_reached {
+        if selected_count >= options.max_transactions
+            || byte_limit_reached
+            || deferred_senders.contains(&entry.transaction.unsigned.source)
+        {
             remaining_escrow_transactions.push(entry);
             continue;
         }
-        let tx_bytes = if max_batch_bytes.is_some() {
-            escaped_json_entry_bytes(&entry.transaction)?
-        } else {
-            0
-        };
-        if selected_count > 0
-            && max_batch_bytes.is_some_and(|limit| used_bytes.saturating_add(tx_bytes) > limit)
-        {
+        let (tx_bytes, tx_compact_bytes) =
+            candidate_batch_entry_bytes(&entry.transaction, max_batch_bytes)?;
+        if exceeds_batch_byte_caps(
+            selected_count,
+            used_bytes,
+            tx_bytes,
+            max_batch_bytes,
+            &compact_payload,
+            BatchPayloadFamily::Escrow,
+            tx_compact_bytes,
+        ) {
             byte_limit_reached = true;
             remaining_escrow_transactions.push(entry);
             continue;
@@ -3125,22 +3525,29 @@ pub fn create_mempool_batch_with_max_bytes(
             escrow_transactions.push(entry.transaction);
             selected_count = selected_count.saturating_add(1);
             used_bytes = used_bytes.saturating_add(tx_bytes);
+            compact_payload.record(BatchPayloadFamily::Escrow, tx_compact_bytes);
         }
     }
     let pending_nft_transactions = std::mem::take(&mut mempool.pending_nft_transactions);
     for entry in pending_nft_transactions {
-        if selected_count >= options.max_transactions || byte_limit_reached {
+        if selected_count >= options.max_transactions
+            || byte_limit_reached
+            || deferred_senders.contains(&entry.transaction.unsigned.source)
+        {
             remaining_nft_transactions.push(entry);
             continue;
         }
-        let tx_bytes = if max_batch_bytes.is_some() {
-            escaped_json_entry_bytes(&entry.transaction)?
-        } else {
-            0
-        };
-        if selected_count > 0
-            && max_batch_bytes.is_some_and(|limit| used_bytes.saturating_add(tx_bytes) > limit)
-        {
+        let (tx_bytes, tx_compact_bytes) =
+            candidate_batch_entry_bytes(&entry.transaction, max_batch_bytes)?;
+        if exceeds_batch_byte_caps(
+            selected_count,
+            used_bytes,
+            tx_bytes,
+            max_batch_bytes,
+            &compact_payload,
+            BatchPayloadFamily::Nft,
+            tx_compact_bytes,
+        ) {
             byte_limit_reached = true;
             remaining_nft_transactions.push(entry);
             continue;
@@ -3156,22 +3563,29 @@ pub fn create_mempool_batch_with_max_bytes(
             nft_transactions.push(entry.transaction);
             selected_count = selected_count.saturating_add(1);
             used_bytes = used_bytes.saturating_add(tx_bytes);
+            compact_payload.record(BatchPayloadFamily::Nft, tx_compact_bytes);
         }
     }
     let pending_offer_transactions = std::mem::take(&mut mempool.pending_offer_transactions);
     for entry in pending_offer_transactions {
-        if selected_count >= options.max_transactions || byte_limit_reached {
+        if selected_count >= options.max_transactions
+            || byte_limit_reached
+            || deferred_senders.contains(&entry.transaction.unsigned.source)
+        {
             remaining_offer_transactions.push(entry);
             continue;
         }
-        let tx_bytes = if max_batch_bytes.is_some() {
-            escaped_json_entry_bytes(&entry.transaction)?
-        } else {
-            0
-        };
-        if selected_count > 0
-            && max_batch_bytes.is_some_and(|limit| used_bytes.saturating_add(tx_bytes) > limit)
-        {
+        let (tx_bytes, tx_compact_bytes) =
+            candidate_batch_entry_bytes(&entry.transaction, max_batch_bytes)?;
+        if exceeds_batch_byte_caps(
+            selected_count,
+            used_bytes,
+            tx_bytes,
+            max_batch_bytes,
+            &compact_payload,
+            BatchPayloadFamily::Offer,
+            tx_compact_bytes,
+        ) {
             byte_limit_reached = true;
             remaining_offer_transactions.push(entry);
             continue;
@@ -3187,6 +3601,7 @@ pub fn create_mempool_batch_with_max_bytes(
             offer_transactions.push(entry.transaction);
             selected_count = selected_count.saturating_add(1);
             used_bytes = used_bytes.saturating_add(tx_bytes);
+            compact_payload.record(BatchPayloadFamily::Offer, tx_compact_bytes);
         }
     }
 
@@ -3214,7 +3629,6 @@ pub fn create_mempool_batch_with_max_bytes(
         ));
     }
 
-    let batch_domain = mempool_batch_domain(&genesis);
     let base_batch = build_mixed_transaction_batch_with_atomic_swaps(
         &batch_domain,
         transactions,
@@ -4323,5 +4737,873 @@ mod burn5_tests {
         assert!(enforce_mempool_state_limits(&mempool).is_ok());
         assert!(enforce_mempool_admission_limits(&mempool, "sender").is_err());
         assert!(enforce_mempool_admission_limits(&mempool, "other").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod mempool_batch_tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const SINK_RECIPIENT: &str = "pf0000000000000000000000000000000000000099";
+
+    fn fresh_mempool_test_dir(label: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let suffix = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "postfiat-mempool-batch-{label}-{}-{suffix}",
+            std::process::id(),
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create test dir");
+        dir
+    }
+
+    fn init_single_node(label: &str) -> PathBuf {
+        let data_dir = fresh_mempool_test_dir(label);
+        init(InitOptions {
+            data_dir: data_dir.clone(),
+            chain_id: "postfiat-mempool-batch-test".to_string(),
+            node_id: "validator-0".to_string(),
+            validator_count: 1,
+        })
+        .expect("init node");
+        data_dir
+    }
+
+    fn create_funded_key(data_dir: &Path, name: &str, amount: u64) -> DevKeyFile {
+        let key = create_dev_key_file().expect("create key");
+        let key_path = data_dir.join(format!("{name}.key.json"));
+        fs::write(
+            &key_path,
+            serde_json::to_string_pretty(&key).expect("serialize key"),
+        )
+        .expect("write key");
+        set_private_file_permissions(&key_path).expect("key permissions");
+        submit_transfer_to_mempool(TransferOptions {
+            data_dir: data_dir.to_path_buf(),
+            key_file: None,
+            to: key.address.clone(),
+            amount,
+        })
+        .expect("submit funding transfer");
+        let batch_file = data_dir.join(format!("fund-{name}.batch.json"));
+        create_mempool_batch(MempoolBatchOptions {
+            data_dir: data_dir.to_path_buf(),
+            batch_file: batch_file.clone(),
+            max_transactions: 8,
+        })
+        .expect("batch funding transfer");
+        let receipts = apply_batch(ApplyBatchOptions {
+            data_dir: data_dir.to_path_buf(),
+            batch_file,
+            certificate_file: None,
+        })
+        .expect("apply funding batch");
+        assert!(
+            receipts.iter().all(|receipt| receipt.accepted),
+            "funding receipts must all succeed: {receipts:?}"
+        );
+        key
+    }
+
+    fn sign_payment_v2(
+        genesis: &Genesis,
+        ledger: &LedgerState,
+        key: &DevKeyFile,
+        to: &str,
+        amount: u64,
+        sequence: u64,
+        memo_data_hex: &str,
+    ) -> SignedPaymentV2 {
+        let private_key = hex_to_bytes(&key.private_key_hex).expect("private key bytes");
+        let memo = postfiat_types::PaymentMemo {
+            memo_type: "74657374".to_string(),
+            memo_format: String::new(),
+            memo_data: memo_data_hex.to_string(),
+        };
+        let mut fee = postfiat_execution::MIN_TRANSFER_FEE;
+        for _ in 0..8 {
+            let unsigned = UnsignedPaymentV2 {
+                chain_id: genesis.chain_id.clone(),
+                genesis_hash: genesis_hash(genesis),
+                protocol_version: genesis.protocol_version,
+                address_namespace: ADDRESS_NAMESPACE.to_string(),
+                transaction_kind: PAYMENT_V2_TRANSACTION_KIND.to_string(),
+                signature_algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+                from: key.address.clone(),
+                to: to.to_string(),
+                amount,
+                fee,
+                sequence,
+                memos: vec![memo.clone()],
+            };
+            let signature =
+                ml_dsa_65_sign(&private_key, &unsigned.signing_bytes()).expect("sign payment_v2");
+            let signed = SignedPaymentV2 {
+                unsigned,
+                algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+                public_key_hex: key.public_key_hex.clone(),
+                signature_hex: bytes_to_hex(&signature),
+            };
+            let minimum = postfiat_execution::minimum_payment_v2_fee_for_ledger(ledger, &signed);
+            if fee >= minimum {
+                return signed;
+            }
+            fee = minimum;
+        }
+        panic!("payment_v2 minimum fee did not converge");
+    }
+
+    #[test]
+    fn compact_payload_tracker_matches_mempool_dag_serialization_and_sender_sort_preserves_slots() {
+        let domain = MempoolBatchDomain {
+            chain_id: "postfiat-tracker-test".to_string(),
+            genesis_hash: "ab".repeat(48),
+            protocol_version: 1,
+        };
+        let mut tracker = CompactBatchPayloadTracker::new(&domain).expect("tracker");
+
+        let make_transfer = |from: &str, seq: u64| SignedTransfer {
+            unsigned: UnsignedTransfer {
+                chain_id: domain.chain_id.clone(),
+                genesis_hash: domain.genesis_hash.clone(),
+                protocol_version: domain.protocol_version,
+                address_namespace: ADDRESS_NAMESPACE.to_string(),
+                transaction_kind: TRANSFER_TRANSACTION_KIND.to_string(),
+                signature_algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+                from: from.to_string(),
+                to: SINK_RECIPIENT.to_string(),
+                amount: 10,
+                fee: 1,
+                sequence: seq,
+            },
+            algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+            public_key_hex: "11".repeat(32),
+            signature_hex: "22".repeat(64),
+        };
+
+        let t1 = make_transfer("alice", 1);
+        let t2 = make_transfer("bob", 1);
+        let t1_bytes = compact_json_bytes(&t1).expect("t1 bytes");
+        let projected_one = tracker.projected_bytes(BatchPayloadFamily::Transfer, t1_bytes);
+        let actual_one = serde_json::to_vec(&(
+            domain.chain_id.as_str(),
+            domain.genesis_hash.as_str(),
+            domain.protocol_version,
+            &[t1.clone()][..],
+        ))
+        .expect("payload 1")
+        .len();
+        assert_eq!(projected_one, actual_one);
+        tracker.record(BatchPayloadFamily::Transfer, t1_bytes);
+
+        let t2_bytes = compact_json_bytes(&t2).expect("t2 bytes");
+        let projected_two = tracker.projected_bytes(BatchPayloadFamily::Transfer, t2_bytes);
+        let actual_two = serde_json::to_vec(&(
+            domain.chain_id.as_str(),
+            domain.genesis_hash.as_str(),
+            domain.protocol_version,
+            &[t1.clone(), t2.clone()][..],
+        ))
+        .expect("payload 2")
+        .len();
+        assert_eq!(projected_two, actual_two);
+        tracker.record(BatchPayloadFamily::Transfer, t2_bytes);
+
+        let p1 = SignedPaymentV2 {
+            unsigned: UnsignedPaymentV2 {
+                chain_id: domain.chain_id.clone(),
+                genesis_hash: domain.genesis_hash.clone(),
+                protocol_version: domain.protocol_version,
+                address_namespace: ADDRESS_NAMESPACE.to_string(),
+                transaction_kind: PAYMENT_V2_TRANSACTION_KIND.to_string(),
+                signature_algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+                from: "carol".to_string(),
+                to: SINK_RECIPIENT.to_string(),
+                amount: 25,
+                fee: 2,
+                sequence: 1,
+                memos: Vec::new(),
+            },
+            algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+            public_key_hex: "33".repeat(32),
+            signature_hex: "44".repeat(64),
+        };
+        let p1_bytes = compact_json_bytes(&p1).expect("p1 bytes");
+        let projected_mixed = tracker.projected_bytes(BatchPayloadFamily::PaymentV2, p1_bytes);
+        let actual_mixed = serde_json::to_vec(&(
+            domain.chain_id.as_str(),
+            domain.genesis_hash.as_str(),
+            domain.protocol_version,
+            &[t1, t2][..],
+            &[p1][..],
+        ))
+        .expect("mixed payload")
+        .len();
+        assert_eq!(projected_mixed, actual_mixed);
+
+        // Verify in-place per-sender sorting preserves cross-sender slots and
+        // is stable for duplicate sequences.
+        let mut items = vec![
+            ("alice", 3u64, "a3"),
+            ("bob", 2, "b2"),
+            ("alice", 1, "a1-first"),
+            ("carol", 1, "c1"),
+            ("bob", 1, "b1"),
+            ("alice", 1, "a1-second"),
+            ("alice", 2, "a2"),
+        ];
+        assert!(sort_same_sender_entries_by_sequence(&mut items, |item| {
+            Some((item.0, item.1))
+        }));
+        let labels: Vec<&str> = items.iter().map(|item| item.2).collect();
+        assert_eq!(
+            labels,
+            vec!["a1-first", "b1", "a1-second", "c1", "b2", "a2", "a3",]
+        );
+        // Calling a second time reports no movement.
+        assert!(!sort_same_sender_entries_by_sequence(&mut items, |item| {
+            Some((item.0, item.1))
+        }));
+    }
+
+    #[test]
+    fn compact_payload_cap_chunks_mempool_transfers_under_one_mib() {
+        let data_dir = init_single_node("compact-1mib");
+        let store = NodeStore::new(&data_dir);
+        let faucet = read_transfer_key_file(&data_dir, None).expect("faucet key");
+        let second_sender = create_funded_key(&data_dir, "second-sender", 50_000_000);
+        // Pre-create SINK_RECIPIENT so all queued transfers pay standard fees.
+        submit_transfer_to_mempool(TransferOptions {
+            data_dir: data_dir.clone(),
+            key_file: None,
+            to: SINK_RECIPIENT.to_string(),
+            amount: 10_000,
+        })
+        .expect("fund sink");
+        let sink_batch = data_dir.join("fund-sink.batch.json");
+        create_mempool_batch(MempoolBatchOptions {
+            data_dir: data_dir.clone(),
+            batch_file: sink_batch.clone(),
+            max_transactions: 8,
+        })
+        .expect("batch sink");
+        apply_batch(ApplyBatchOptions {
+            data_dir: data_dir.clone(),
+            batch_file: sink_batch,
+            certificate_file: None,
+        })
+        .expect("apply sink");
+
+        let genesis = store.read_genesis().expect("genesis");
+        let block_height = next_block_height_from_chain_tip(&store, &genesis).expect("height");
+        let compatibility = asset_execution_compatibility_from_store(&store).expect("compat");
+        let mut dry_run_ledger = read_fastpay_ledger(&store).expect("ledger");
+        let mut faucet_seq = dry_run_ledger
+            .account(&faucet.address)
+            .expect("faucet account")
+            .sequence;
+        let mut second_seq = dry_run_ledger
+            .account(&second_sender.address)
+            .expect("second sender account")
+            .sequence;
+
+        // 55 transfers per sender = 110 real signed transfers (~1.21 MiB compact
+        // JSON, strictly above the 1 MiB MAX_BATCH_PAYLOAD_BYTES cap while well
+        // below the 2_000_000 escaped max_block_bytes cap).
+        let per_sender = 55usize;
+        let mut mempool = MempoolState::empty();
+        for _ in 0..per_sender {
+            faucet_seq += 1;
+            let tx_a = build_signed_transfer_for_key(
+                &genesis,
+                &dry_run_ledger,
+                &faucet,
+                SINK_RECIPIENT.to_string(),
+                10,
+                faucet_seq,
+            )
+            .expect("sign faucet transfer");
+            let receipt_a = execute_transfer_with_compatibility(
+                &genesis,
+                &mut dry_run_ledger,
+                &tx_a,
+                block_height,
+                compatibility,
+            );
+            assert!(receipt_a.accepted, "{receipt_a:?}");
+            mempool
+                .pending
+                .push(MempoolEntry::new(transfer_tx_id(&tx_a), tx_a));
+
+            second_seq += 1;
+            let tx_b = build_signed_transfer_for_key(
+                &genesis,
+                &dry_run_ledger,
+                &second_sender,
+                SINK_RECIPIENT.to_string(),
+                10,
+                second_seq,
+            )
+            .expect("sign second transfer");
+            let receipt_b = execute_transfer_with_compatibility(
+                &genesis,
+                &mut dry_run_ledger,
+                &tx_b,
+                block_height,
+                compatibility,
+            );
+            assert!(receipt_b.accepted, "{receipt_b:?}");
+            mempool
+                .pending
+                .push(MempoolEntry::new(transfer_tx_id(&tx_b), tx_b));
+        }
+
+        let total_transfers = per_sender * 2;
+        let domain = mempool_batch_domain(&genesis);
+        let all_transfers: Vec<SignedTransfer> = mempool
+            .pending
+            .iter()
+            .map(|entry| entry.transfer.clone())
+            .collect();
+        let full_compact_len = serde_json::to_vec(&(
+            domain.chain_id.as_str(),
+            domain.genesis_hash.as_str(),
+            domain.protocol_version,
+            &all_transfers,
+        ))
+        .expect("full compact payload")
+        .len();
+        assert!(
+            full_compact_len > postfiat_mempool_dag::MAX_BATCH_PAYLOAD_BYTES,
+            "test fixture must exceed 1 MiB compact payload limit (got {full_compact_len} bytes)"
+        );
+
+        let original_ids: Vec<String> = mempool
+            .pending
+            .iter()
+            .map(|entry| entry.tx_id.clone())
+            .collect();
+        store.write_mempool(&mempool).expect("write mempool");
+
+        // Call with DEFAULT_MAX_BLOCK_BYTES (2_000_000): before the fix, the
+        // escaped byte limit did not stop before 1 MiB compact JSON and
+        // `build_mixed_transaction_batch_with_atomic_swaps` crashed.
+        let batch_one_file = data_dir.join("compact-cap-1.batch.json");
+        let batch_one = create_mempool_batch_with_max_bytes(
+            MempoolBatchOptions {
+                data_dir: data_dir.clone(),
+                batch_file: batch_one_file.clone(),
+                max_transactions: MAX_BATCH_TRANSACTIONS,
+            },
+            Some(2_000_000),
+        )
+        .expect("first chunk must succeed under 1 MiB compact payload cap");
+        let batch_one_count = batch_one.transactions.len();
+        assert!(batch_one_count > 0 && batch_one_count < total_transfers);
+
+        let batch_one_compact_len = serde_json::to_vec(&(
+            domain.chain_id.as_str(),
+            domain.genesis_hash.as_str(),
+            domain.protocol_version,
+            &batch_one.transactions,
+        ))
+        .expect("batch one compact payload")
+        .len();
+        assert!(
+            batch_one_compact_len <= postfiat_mempool_dag::MAX_BATCH_PAYLOAD_BYTES,
+            "batch one compact payload {batch_one_compact_len} exceeded {}",
+            postfiat_mempool_dag::MAX_BATCH_PAYLOAD_BYTES
+        );
+        postfiat_mempool_dag::reference_for_batch(&domain, &batch_one)
+            .expect("batch one must pass mempool_dag reference check");
+
+        let remaining_after_one = store.read_mempool().expect("remaining mempool");
+        assert_eq!(
+            batch_one_count + remaining_after_one.pending.len(),
+            total_transfers
+        );
+        let remaining_ids: Vec<String> = remaining_after_one
+            .pending
+            .iter()
+            .map(|entry| entry.tx_id.clone())
+            .collect();
+        assert_eq!(
+            remaining_ids,
+            original_ids[batch_one_count..],
+            "deferred entries must stay in original consecutive order"
+        );
+
+        let receipts_one = apply_batch(ApplyBatchOptions {
+            data_dir: data_dir.clone(),
+            batch_file: batch_one_file,
+            certificate_file: None,
+        })
+        .expect("apply batch one");
+        assert_eq!(receipts_one.len(), batch_one_count);
+        assert!(receipts_one.iter().all(|receipt| receipt.accepted));
+
+        // Second call cleanly batches the remaining queued transfers.
+        let batch_two_file = data_dir.join("compact-cap-2.batch.json");
+        let batch_two = create_mempool_batch_with_max_bytes(
+            MempoolBatchOptions {
+                data_dir: data_dir.clone(),
+                batch_file: batch_two_file.clone(),
+                max_transactions: MAX_BATCH_TRANSACTIONS,
+            },
+            Some(2_000_000),
+        )
+        .expect("second chunk must batch the remainder");
+        assert_eq!(
+            batch_two.transactions.len(),
+            total_transfers - batch_one_count
+        );
+        assert!(store.read_mempool().expect("mempool after two").is_empty());
+
+        let receipts_two = apply_batch(ApplyBatchOptions {
+            data_dir: data_dir.clone(),
+            batch_file: batch_two_file,
+            certificate_file: None,
+        })
+        .expect("apply batch two");
+        assert_eq!(receipts_two.len(), batch_two.transactions.len());
+        assert!(receipts_two.iter().all(|receipt| receipt.accepted));
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn same_sender_out_of_order_sequences_batch_in_order_with_cumulative_balance_check() {
+        let data_dir = init_single_node("out-of-order-seq");
+        let store = NodeStore::new(&data_dir);
+        // Fund sink first so transfers do not pay account-creation fees.
+        submit_transfer_to_mempool(TransferOptions {
+            data_dir: data_dir.clone(),
+            key_file: None,
+            to: SINK_RECIPIENT.to_string(),
+            amount: 10_000,
+        })
+        .expect("fund sink");
+        let sink_batch = data_dir.join("fund-sink.batch.json");
+        create_mempool_batch(MempoolBatchOptions {
+            data_dir: data_dir.clone(),
+            batch_file: sink_batch.clone(),
+            max_transactions: 8,
+        })
+        .expect("batch sink");
+        apply_batch(ApplyBatchOptions {
+            data_dir: data_dir.clone(),
+            batch_file: sink_batch,
+            certificate_file: None,
+        })
+        .expect("apply sink");
+
+        let alice = create_funded_key(&data_dir, "alice", 200_000);
+        let bob = create_funded_key(&data_dir, "bob", 200_000);
+
+        let genesis = store.read_genesis().expect("genesis");
+        let block_height = next_block_height_from_chain_tip(&store, &genesis).expect("height");
+        let compatibility = asset_execution_compatibility_from_store(&store).expect("compat");
+        let mut dry_run_ledger = read_fastpay_ledger(&store).expect("ledger");
+
+        let mut alice_entries = Vec::new();
+        for seq in 1..=3u64 {
+            let tx = build_signed_transfer_for_key(
+                &genesis,
+                &dry_run_ledger,
+                &alice,
+                SINK_RECIPIENT.to_string(),
+                1_000,
+                seq,
+            )
+            .expect("sign alice transfer");
+            let receipt = execute_transfer_with_compatibility(
+                &genesis,
+                &mut dry_run_ledger,
+                &tx,
+                block_height,
+                compatibility,
+            );
+            assert!(receipt.accepted, "{receipt:?}");
+            alice_entries.push(MempoolEntry::new(transfer_tx_id(&tx), tx));
+        }
+        // Alice seq 4 asks for 198_000 (< initial 200_000 balance, but exceeding
+        // her remaining balance/reserve after seq 1..=3 execute cumulatively).
+        let alice_overdraft = build_signed_transfer_for_key(
+            &genesis,
+            &dry_run_ledger,
+            &alice,
+            SINK_RECIPIENT.to_string(),
+            198_000,
+            4,
+        )
+        .expect("sign alice overdraft");
+        let alice_overdraft_entry =
+            MempoolEntry::new(transfer_tx_id(&alice_overdraft), alice_overdraft);
+
+        let mut bob_entries = Vec::new();
+        for seq in 1..=2u64 {
+            let tx = build_signed_transfer_for_key(
+                &genesis,
+                &dry_run_ledger,
+                &bob,
+                SINK_RECIPIENT.to_string(),
+                500,
+                seq,
+            )
+            .expect("sign bob transfer");
+            let receipt = execute_transfer_with_compatibility(
+                &genesis,
+                &mut dry_run_ledger,
+                &tx,
+                block_height,
+                compatibility,
+            );
+            assert!(receipt.accepted, "{receipt:?}");
+            bob_entries.push(MempoolEntry::new(transfer_tx_id(&tx), tx));
+        }
+
+        // Deliberately scramble each sender's sequences while interleaving alice and bob:
+        // [alice:3, bob:2, alice:1, bob:1, alice:4(overdraft), alice:2]
+        let mut mempool = MempoolState::empty();
+        mempool.pending.push(alice_entries[2].clone());
+        mempool.pending.push(bob_entries[1].clone());
+        mempool.pending.push(alice_entries[0].clone());
+        mempool.pending.push(bob_entries[0].clone());
+        mempool.pending.push(alice_overdraft_entry);
+        mempool.pending.push(alice_entries[1].clone());
+        store
+            .write_mempool(&mempool)
+            .expect("write scrambled mempool");
+
+        let batch_file = data_dir.join("ordered.batch.json");
+        let batch = create_mempool_batch_with_max_bytes(
+            MempoolBatchOptions {
+                data_dir: data_dir.clone(),
+                batch_file: batch_file.clone(),
+                max_transactions: 16,
+            },
+            Some(2_000_000),
+        )
+        .expect("batch scrambled sequences");
+
+        // All 5 valid transfers execute in one block in slot-preserving ascending
+        // sequence order, and alice:4 is rejected by cumulative balance checks.
+        let ordered_pairs: Vec<(String, u64)> = batch
+            .transactions
+            .iter()
+            .map(|tx| (tx.unsigned.from.clone(), tx.unsigned.sequence))
+            .collect();
+        assert_eq!(
+            ordered_pairs,
+            vec![
+                (alice.address.clone(), 1),
+                (bob.address.clone(), 1),
+                (alice.address.clone(), 2),
+                (bob.address.clone(), 2),
+                (alice.address.clone(), 3),
+            ]
+        );
+        assert!(
+            store
+                .read_mempool()
+                .expect("mempool after batch")
+                .is_empty(),
+            "accepted and overdraft entries should both be removed from mempool"
+        );
+
+        let receipts = apply_batch(ApplyBatchOptions {
+            data_dir: data_dir.clone(),
+            batch_file,
+            certificate_file: None,
+        })
+        .expect("apply ordered batch");
+        assert_eq!(receipts.len(), 5);
+        assert!(receipts.iter().all(|receipt| receipt.accepted));
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn prune_unexecutable_sorts_same_sender_sequences_without_dropping_valid_entries() {
+        let data_dir = init_single_node("prune-sort");
+        let store = NodeStore::new(&data_dir);
+        let alice = create_funded_key(&data_dir, "alice", 500_000);
+        let bob = create_funded_key(&data_dir, "bob", 500_000);
+
+        let genesis = store.read_genesis().expect("genesis");
+        let block_height = next_block_height_from_chain_tip(&store, &genesis).expect("height");
+        let compatibility = asset_execution_compatibility_from_store(&store).expect("compat");
+        let mut dry_run_ledger = read_fastpay_ledger(&store).expect("ledger");
+
+        let a1 = build_signed_transfer_for_key(
+            &genesis,
+            &dry_run_ledger,
+            &alice,
+            SINK_RECIPIENT.to_string(),
+            1_000,
+            1,
+        )
+        .expect("a1");
+        assert!(
+            execute_transfer_with_compatibility(
+                &genesis,
+                &mut dry_run_ledger,
+                &a1,
+                block_height,
+                compatibility,
+            )
+            .accepted
+        );
+        let a2 = build_signed_transfer_for_key(
+            &genesis,
+            &dry_run_ledger,
+            &alice,
+            SINK_RECIPIENT.to_string(),
+            1_000,
+            2,
+        )
+        .expect("a2");
+        assert!(
+            execute_transfer_with_compatibility(
+                &genesis,
+                &mut dry_run_ledger,
+                &a2,
+                block_height,
+                compatibility,
+            )
+            .accepted
+        );
+        let b1 = build_signed_transfer_for_key(
+            &genesis,
+            &dry_run_ledger,
+            &bob,
+            SINK_RECIPIENT.to_string(),
+            1_000,
+            1,
+        )
+        .expect("b1");
+        assert!(
+            execute_transfer_with_compatibility(
+                &genesis,
+                &mut dry_run_ledger,
+                &b1,
+                block_height,
+                compatibility,
+            )
+            .accepted
+        );
+
+        let mut mempool = MempoolState::empty();
+        mempool
+            .pending
+            .push(MempoolEntry::new(transfer_tx_id(&a2), a2));
+        mempool
+            .pending
+            .push(MempoolEntry::new(transfer_tx_id(&b1), b1));
+        mempool
+            .pending
+            .push(MempoolEntry::new(transfer_tx_id(&a1), a1));
+        store
+            .write_mempool(&mempool)
+            .expect("write scrambled mempool");
+
+        let removed = prune_unexecutable_mempool_entries(&data_dir).expect("prune");
+        assert_eq!(removed, 0, "valid out-of-order entries must not be dropped");
+
+        let repaired = store.read_mempool().expect("repaired mempool");
+        let ordered_pairs: Vec<(String, u64)> = repaired
+            .pending
+            .iter()
+            .map(|entry| {
+                (
+                    entry.transfer.unsigned.from.clone(),
+                    entry.transfer.unsigned.sequence,
+                )
+            })
+            .collect();
+        assert_eq!(
+            ordered_pairs,
+            vec![
+                (alice.address.clone(), 1),
+                (bob.address.clone(), 1),
+                (alice.address.clone(), 2),
+            ]
+        );
+        verify_mempool(NodeOptions {
+            data_dir: data_dir.clone(),
+        })
+        .expect("repaired mempool must verify cleanly");
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn byte_cap_overflow_preserves_remaining_entries_across_families() {
+        let data_dir = init_single_node("cross-family-cap");
+        let store = NodeStore::new(&data_dir);
+        let alice = create_funded_key(&data_dir, "alice", 500_000);
+        let bob = create_funded_key(&data_dir, "bob", 500_000);
+
+        let genesis = store.read_genesis().expect("genesis");
+        let block_height = next_block_height_from_chain_tip(&store, &genesis).expect("height");
+        let compatibility = asset_execution_compatibility_from_store(&store).expect("compat");
+        let mut dry_run_ledger = read_fastpay_ledger(&store).expect("ledger");
+
+        // Queue 2 plain transfers for alice (seq 1, 2) and 2 payment_v2 entries for
+        // bob (seq 1, 2) in the same mempool.
+        let mut mempool = MempoolState::empty();
+        for seq in 1..=2u64 {
+            let tx = build_signed_transfer_for_key(
+                &genesis,
+                &dry_run_ledger,
+                &alice,
+                SINK_RECIPIENT.to_string(),
+                1_000,
+                seq,
+            )
+            .expect("alice transfer");
+            assert!(
+                execute_transfer_with_compatibility(
+                    &genesis,
+                    &mut dry_run_ledger,
+                    &tx,
+                    block_height,
+                    compatibility,
+                )
+                .accepted
+            );
+            mempool
+                .pending
+                .push(MempoolEntry::new(transfer_tx_id(&tx), tx));
+        }
+        for seq in 1..=2u64 {
+            let payment = sign_payment_v2(
+                &genesis,
+                &dry_run_ledger,
+                &bob,
+                SINK_RECIPIENT,
+                1_000,
+                seq,
+                "aabbccdd",
+            );
+            assert!(
+                execute_payment_v2_with_compatibility(
+                    &genesis,
+                    &mut dry_run_ledger,
+                    &payment,
+                    block_height,
+                    compatibility,
+                )
+                .accepted
+            );
+            mempool.pending_payment_v2.push(MempoolPaymentV2Entry::new(
+                payment_v2_tx_id(&payment),
+                payment,
+            ));
+        }
+        store.write_mempool(&mempool).expect("write mixed mempool");
+
+        // First, overflow inside the `pending` transfer family (cap fits only 1
+        // transfer): verify both the second transfer AND both payment_v2 entries
+        // remain intact in mempool, then restore the full mixed mempool.
+        let t1_bytes = escaped_json_entry_bytes(&mempool.pending[0].transfer).expect("t1 bytes");
+        let cap_for_one = 1024 + t1_bytes;
+        let single_family_overflow_file = data_dir.join("mixed-overflow-transfer.batch.json");
+        let batch_zero = create_mempool_batch_with_max_bytes(
+            MempoolBatchOptions {
+                data_dir: data_dir.clone(),
+                batch_file: single_family_overflow_file,
+                max_transactions: 16,
+            },
+            Some(cap_for_one),
+        )
+        .expect("single transfer cap batch");
+        assert_eq!(batch_zero.transactions.len(), 1);
+        assert!(batch_zero.payments_v2.is_empty());
+        let after_zero = store
+            .read_mempool()
+            .expect("mempool after transfer-family overflow");
+        assert_eq!(
+            after_zero.pending.len(),
+            1,
+            "second transfer must remain queued after byte-cap overflow"
+        );
+        assert_eq!(after_zero.pending[0].transfer.unsigned.sequence, 2);
+        assert_eq!(
+            after_zero.pending_payment_v2.len(),
+            2,
+            "all payment_v2 entries must remain queued when transfer family overflows byte cap"
+        );
+        store
+            .write_mempool(&mempool)
+            .expect("restore mixed mempool");
+
+        // Next, pick a byte cap that fits both transfers + 1 payment_v2,
+        // overflowing on the second payment_v2.
+        let t2_bytes = escaped_json_entry_bytes(&mempool.pending[1].transfer).expect("t2 bytes");
+        let p1_bytes =
+            escaped_json_entry_bytes(&mempool.pending_payment_v2[0].payment).expect("p1 bytes");
+        let cap_for_three = 1024 + t1_bytes + t2_bytes + p1_bytes;
+
+        let batch_one_file = data_dir.join("mixed-1.batch.json");
+        let batch_one = create_mempool_batch_with_max_bytes(
+            MempoolBatchOptions {
+                data_dir: data_dir.clone(),
+                batch_file: batch_one_file.clone(),
+                max_transactions: 16,
+            },
+            Some(cap_for_three),
+        )
+        .expect("mixed batch one");
+        assert_eq!(batch_one.transactions.len(), 2);
+        assert_eq!(batch_one.payments_v2.len(), 1);
+
+        let after_one = store.read_mempool().expect("mempool after batch one");
+        assert!(after_one.pending.is_empty());
+        assert_eq!(
+            after_one.pending_payment_v2.len(),
+            1,
+            "overflowing payment_v2 entry must remain queued"
+        );
+        assert_eq!(after_one.pending_payment_v2[0].payment.unsigned.sequence, 2);
+
+        let receipts_one = apply_batch(ApplyBatchOptions {
+            data_dir: data_dir.clone(),
+            batch_file: batch_one_file,
+            certificate_file: None,
+        })
+        .expect("apply mixed batch one");
+        assert_eq!(receipts_one.len(), 3);
+        assert!(receipts_one.iter().all(|receipt| receipt.accepted));
+
+        // Now verify the second payment_v2 batches and applies cleanly.
+        let batch_two_file = data_dir.join("mixed-2.batch.json");
+        let batch_two = create_mempool_batch_with_max_bytes(
+            MempoolBatchOptions {
+                data_dir: data_dir.clone(),
+                batch_file: batch_two_file.clone(),
+                max_transactions: 16,
+            },
+            Some(cap_for_three),
+        )
+        .expect("mixed batch two");
+        assert!(batch_two.transactions.is_empty());
+        assert_eq!(batch_two.payments_v2.len(), 1);
+        assert_eq!(batch_two.payments_v2[0].unsigned.sequence, 2);
+        assert!(store.read_mempool().expect("final mempool").is_empty());
+
+        let receipts_two = apply_batch(ApplyBatchOptions {
+            data_dir: data_dir.clone(),
+            batch_file: batch_two_file,
+            certificate_file: None,
+        })
+        .expect("apply mixed batch two");
+        assert_eq!(receipts_two.len(), 1);
+        assert!(receipts_two[0].accepted);
+
+        let _ = fs::remove_dir_all(&data_dir);
     }
 }

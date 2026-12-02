@@ -1624,7 +1624,7 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                 .ok_or("missing --amount")?
                 .parse::<u64>()
                 .map_err(|_| "--amount must be a u64".to_string())?;
-            let key_file = flag_value(flags, "--key-file").map(PathBuf::from);
+            let key_file = parse_transfer_key_file(flags, "transfer", Path::new(data_dir))?;
             let receipt = transfer(TransferOptions {
                 data_dir: PathBuf::from(data_dir),
                 key_file,
@@ -1645,7 +1645,7 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                 .parse::<u64>()
                 .map_err(|_| "--amount must be a u64".to_string())?;
             let batch_file = flag_value(flags, "--batch-file").ok_or("missing --batch-file")?;
-            let key_file = flag_value(flags, "--key-file").map(PathBuf::from);
+            let key_file = parse_transfer_key_file(flags, "batch-transfer", Path::new(data_dir))?;
             let batch = create_transfer_batch(BatchTransferOptions {
                 data_dir: PathBuf::from(data_dir),
                 key_file,
@@ -1666,7 +1666,8 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                 .ok_or("missing --amount")?
                 .parse::<u64>()
                 .map_err(|_| "--amount must be a u64".to_string())?;
-            let key_file = flag_value(flags, "--key-file").map(PathBuf::from);
+            let key_file =
+                parse_transfer_key_file(flags, "mempool-submit-transfer", Path::new(data_dir))?;
             let entry = submit_transfer_to_mempool(TransferOptions {
                 data_dir: PathBuf::from(data_dir),
                 key_file,

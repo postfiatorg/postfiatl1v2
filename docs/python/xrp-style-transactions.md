@@ -93,6 +93,7 @@ the write examples:
 for wallet in (issuer, alice, bob):
     request_faucet_pft(
         data_dir=VALIDATOR_DATA_DIRS[0],
+        faucet_key_file="devnet/local/faucet_key.json",
         validator_data_dirs=VALIDATOR_DATA_DIRS,
         to_address=wallet.address,
         amount=100_000,

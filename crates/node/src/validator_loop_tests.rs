@@ -2738,3 +2738,1525 @@ fn heartbeat_blocks_compose_with_block_clock_pre_and_post_activation_and_reject_
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+fn init_single_validator_redb_chain(root: &Path) -> PathBuf {
+    let data_dir = root.join("validator-0");
+    postfiat_node::init_consensus_v2_with_heartbeat_activation(
+        InitConsensusV2Options {
+            data_dir: data_dir.clone(),
+            chain_id: "postfiat-vloop-redb".to_string(),
+            node_id: "validator-0".to_string(),
+            validator_count: 1,
+            activation_height: 1,
+            storage_activation_height: Some(1),
+        },
+        Some(1),
+    )
+    .expect("init single validator redb chain");
+    data_dir
+}
+
+fn commit_single_validator_mempool_block(
+    work_dir: &Path,
+    data_dir: &Path,
+    height: u64,
+    max_transactions: usize,
+) -> Result<(), String> {
+    std::fs::create_dir_all(work_dir)
+        .map_err(|error| format!("create block work dir failed: {error}"))?;
+    let batch_file = work_dir.join(format!("b{height}.json"));
+    create_mempool_batch(MempoolBatchOptions {
+        data_dir: data_dir.to_path_buf(),
+        batch_file: batch_file.clone(),
+        max_transactions,
+    })
+    .map_err(|error| format!("create mempool batch failed at height {height}: {error}"))?;
+    let proposal_file = work_dir.join(format!("p{height}.json"));
+    let proposal_val = propose_batch(BatchProposalOptions {
+        data_dir: data_dir.to_path_buf(),
+        verify_block_log: false,
+        batch_kind: Some("transparent".to_string()),
+        batch_file: batch_file.clone(),
+        key_file: Some(data_dir.join(VALIDATOR_KEYS_FILE)),
+        validator_id: Some("validator-0".to_string()),
+        view: Some(0),
+        timeout_certificate_file: None,
+        proposal_file: proposal_file.clone(),
+    })
+    .map_err(|error| format!("propose batch failed at height {height}: {error}"))?;
+    let vote_file = work_dir.join(format!("v{height}.json"));
+    create_block_vote(BlockVoteOptions {
+        data_dir: data_dir.to_path_buf(),
+        verify_block_log: false,
+        key_file: data_dir.join(VALIDATOR_KEYS_FILE),
+        validator_id: Some("validator-0".to_string()),
+        batch_file: Some(batch_file.clone()),
+        proposal_file: Some(proposal_file.clone()),
+        timeout_certificate_file: None,
+        block_height: Some(height),
+        vote_file: vote_file.clone(),
+    })
+    .map_err(|error| format!("create block vote failed at height {height}: {error}"))?;
+    let consensus_v2_proposal = create_consensus_v2_proposal_for_block(
+        data_dir,
+        &proposal_val,
+        None,
+        &data_dir.join(VALIDATOR_KEYS_FILE),
+    )
+    .map_err(|error| format!("create consensus v2 proposal failed at height {height}: {error}"))?;
+    let prepare_vote = create_consensus_v2_prepare_vote(
+        data_dir,
+        &consensus_v2_proposal,
+        None,
+        &data_dir.join(VALIDATOR_KEYS_FILE),
+        "validator-0",
+    )
+    .map_err(|error| format!("create prepare vote failed at height {height}: {error}"))?;
+    let prepare_qc = certify_and_persist_consensus_v2_votes(
+        data_dir,
+        consensus_v2_proposal.round,
+        postfiat_types::ConsensusV2Phase::Prepare,
+        Some(consensus_v2_proposal.block.clone()),
+        vec![prepare_vote],
+    )
+    .map_err(|error| format!("certify prepare qc failed at height {height}: {error}"))?;
+    let precommit_vote = create_consensus_v2_precommit_vote(
+        data_dir,
+        &prepare_qc,
+        &data_dir.join(VALIDATOR_KEYS_FILE),
+        "validator-0",
+    )
+    .map_err(|error| format!("create precommit vote failed at height {height}: {error}"))?;
+    let precommit_qc = certify_and_persist_consensus_v2_votes(
+        data_dir,
+        consensus_v2_proposal.round,
+        postfiat_types::ConsensusV2Phase::Precommit,
+        Some(consensus_v2_proposal.block.clone()),
+        vec![precommit_vote],
+    )
+    .map_err(|error| format!("certify precommit qc failed at height {height}: {error}"))?;
+    let v2_commit = assemble_consensus_v2_commit(
+        data_dir,
+        &proposal_val,
+        consensus_v2_proposal,
+        None,
+        prepare_qc,
+        precommit_qc,
+    )
+    .map_err(|error| format!("assemble consensus v2 commit failed at height {height}: {error}"))?;
+    let cert_file = work_dir.join(format!("c{height}.json"));
+    let mut cert = aggregate_block_certificate(BlockCertificateOptions {
+        data_dir: data_dir.to_path_buf(),
+        verify_block_log: false,
+        batch_file: Some(batch_file.clone()),
+        proposal_file: Some(proposal_file),
+        timeout_certificate_file: None,
+        block_height: Some(height),
+        vote_files: vec![vote_file],
+        certificate_file: cert_file.clone(),
+    })
+    .map_err(|error| format!("aggregate block cert failed at height {height}: {error}"))?;
+    cert.consensus_v2_commit = Some(v2_commit);
+    cert.block_hash = Some(
+        cert.consensus_v2_commit
+            .as_ref()
+            .expect("commit")
+            .proposal
+            .block
+            .block_id
+            .clone(),
+    );
+    write_consensus_v2_block_certificate_file(&cert_file, &cert)
+        .map_err(|error| format!("write block cert failed at height {height}: {error}"))?;
+    apply_batch(ApplyBatchOptions {
+        data_dir: data_dir.to_path_buf(),
+        batch_file,
+        certificate_file: Some(cert_file),
+    })
+    .map_err(|error| format!("apply batch failed at height {height}: {error}"))?;
+    Ok(())
+}
+
+fn sign_transfer_from_data_dir(
+    data_dir: &Path,
+    key: &DevKeyFile,
+    to: &str,
+    amount: u64,
+    sequence: u64,
+) -> SignedTransfer {
+    let genesis = NodeStore::new(data_dir).read_genesis().expect("genesis");
+    let unsigned = postfiat_types::UnsignedTransfer {
+        chain_id: genesis.chain_id.clone(),
+        genesis_hash: postfiat_execution::genesis_hash(&genesis),
+        protocol_version: genesis.protocol_version,
+        address_namespace: postfiat_types::ADDRESS_NAMESPACE.to_string(),
+        transaction_kind: postfiat_types::TRANSFER_TRANSACTION_KIND.to_string(),
+        signature_algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        from: key.address.clone(),
+        to: to.to_string(),
+        amount,
+        fee: 100,
+        sequence,
+    };
+    let private_key = hex_to_bytes(&key.private_key_hex).expect("private key hex");
+    let signature =
+        postfiat_crypto_provider::ml_dsa_65_sign(&private_key, &unsigned.signing_bytes())
+            .expect("sign transfer");
+    SignedTransfer {
+        unsigned,
+        algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        public_key_hex: key.public_key_hex.clone(),
+        signature_hex: bytes_to_hex(&signature),
+    }
+}
+
+#[test]
+fn tx_finality_miss_on_redb_does_not_scan_blocks() {
+    let root = fresh_temp_dir("tx-finality-miss-no-scan");
+    let data_dir = init_single_validator_redb_chain(&root);
+    let faucet = data_dir.join("faucet_key.json");
+    let work_dir = root.join("blocks");
+
+    for height in 1..=10u64 {
+        submit_transfer_to_mempool(TransferOptions {
+            data_dir: data_dir.clone(),
+            key_file: Some(faucet.clone()),
+            to: dummy_recipient(height as usize),
+            amount: 100,
+        })
+        .expect("admit transfer");
+        commit_single_validator_mempool_block(&work_dir, &data_dir, height, 1)
+            .expect("commit block");
+    }
+
+    let store = NodeStore::new(&data_dir);
+    assert!(
+        store.transactional_storage_active().expect("active"),
+        "transactional storage must be active"
+    );
+    let transactional = store.transactional_store().expect("transactional store");
+    transactional.reset_work_counters();
+
+    let missing_tx_id = "a".repeat(96);
+    let err = tx_finality(TxFinalityQueryOptions {
+        data_dir: data_dir.clone(),
+        tx_id: missing_tx_id,
+        audit_block_log: false,
+    })
+    .expect_err("missing tx_id must return not found");
+
+    assert!(
+        postfiat_node::tx_finality_error_is_transaction_not_found(&err),
+        "expected transaction not found error, got: {err}"
+    );
+    let work = transactional.work_counters();
+    assert!(
+        work.records_read < 10,
+        "tx_finality miss on redb must not scan block history (records_read={}, full_history_scans={})",
+        work.records_read,
+        work.full_history_scans
+    );
+
+    drop(transactional);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+const TWO_PROCESS_FINALITY_CHILD_ENV: &str = "POSTFIAT_TWO_PROCESS_FINALITY_CHILD";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct TwoProcessFinalityChildSpec {
+    work_dir: PathBuf,
+    data_dir: PathBuf,
+    height: u64,
+    max_transactions: usize,
+}
+
+#[test]
+#[ignore = "started as a child process by the two-process redb starvation test"]
+fn two_process_child_commits_mempool_block() {
+    let Ok(raw) = std::env::var(TWO_PROCESS_FINALITY_CHILD_ENV) else {
+        return;
+    };
+    let spec: TwoProcessFinalityChildSpec = serde_json::from_str(&raw).expect("child spec");
+    let started = Instant::now();
+    match postfiat_node::hold_transactional_store(&spec.data_dir) {
+        Ok(Some(lease)) => {
+            println!("CHILD store opened in {} ms", started.elapsed().as_millis());
+            drop(lease);
+        }
+        Ok(None) => panic!("CHILD transactional store is not active"),
+        Err(error) => panic!("CHILD failed to open transactional store: {error}"),
+    }
+    commit_single_validator_mempool_block(
+        &spec.work_dir,
+        &spec.data_dir,
+        spec.height,
+        spec.max_transactions,
+    )
+    .expect("CHILD commit mempool block");
+    println!(
+        "CHILD committed height {} in {} ms",
+        spec.height,
+        started.elapsed().as_millis()
+    );
+}
+
+#[test]
+fn sixteen_waiting_finality_submits_do_not_starve_sibling_redb_writer() {
+    const CLIENTS: usize = 16;
+    const PREFIX_BLOCKS: u64 = 12;
+
+    let root = fresh_temp_dir("sixteen-finality-no-starve");
+    let data_dir = init_single_validator_redb_chain(&root);
+    let faucet = data_dir.join("faucet_key.json");
+    let work_dir = root.join("blocks");
+
+    // Fund 16 distinct senders in block 1 so transactional redb + sidecar activate.
+    let senders = (0..CLIENTS).map(|_| new_account()).collect::<Vec<_>>();
+    for sender in &senders {
+        submit_transfer_to_mempool(TransferOptions {
+            data_dir: data_dir.clone(),
+            key_file: Some(faucet.clone()),
+            to: sender.address.clone(),
+            amount: 10_000,
+        })
+        .expect("admit funding transfer");
+    }
+    commit_single_validator_mempool_block(&work_dir, &data_dir, 1, CLIENTS)
+        .expect("commit funding block");
+
+    // Commit additional blocks so redb has a non-trivial block log.
+    for height in 2..=PREFIX_BLOCKS {
+        submit_transfer_to_mempool(TransferOptions {
+            data_dir: data_dir.clone(),
+            key_file: Some(faucet.clone()),
+            to: dummy_recipient(height as usize),
+            amount: 100,
+        })
+        .expect("admit prefix transfer");
+        commit_single_validator_mempool_block(&work_dir, &data_dir, height, 1)
+            .expect("commit prefix block");
+    }
+
+    let store = NodeStore::new(&data_dir);
+    assert!(
+        store.transactional_storage_active().expect("active"),
+        "transactional storage must be active"
+    );
+    assert!(
+        data_dir.join("chain_tip_generation.v1").is_file(),
+        "chain_tip_generation.v1 sidecar must be present after transactional commits"
+    );
+
+    // Pre-sign 16 independent sender transfers before starting rpc-serve.
+    let transfers = senders
+        .iter()
+        .enumerate()
+        .map(|(index, key)| {
+            sign_transfer_from_data_dir(&data_dir, key, &dummy_recipient(100 + index), 250, 1)
+        })
+        .collect::<Vec<_>>();
+
+    // Mark the validator loop live via a fresh heartbeat file.
+    let loop_dir = validator_loop_dir(&data_dir);
+    std::fs::create_dir_all(&loop_dir).expect("create validator-loop dir");
+    write_heartbeat(
+        &data_dir,
+        &ValidatorLoopHeartbeat {
+            schema: "postfiat-validator-loop-heartbeat-v1".to_string(),
+            node_id: "validator-0".to_string(),
+            pid: std::process::id(),
+            unix_ms: unix_ms(),
+            height: PREFIX_BLOCKS + 1,
+            view: 0,
+        },
+    );
+    assert!(validator_loop_is_live(&data_dir));
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind rpc");
+    let port = listener.local_addr().expect("addr").port();
+    let topology_file = write_single_validator_topology(&root, &data_dir, port);
+    let options = RpcServeOptions {
+        data_dir: data_dir.clone(),
+        spool_dir: data_dir.join("runtime/rpc-spool"),
+        ready_file: data_dir.join("runtime/rpc-ready.json"),
+        bind_host: "127.0.0.1".to_string(),
+        port,
+        max_requests: CLIENTS,
+        timeout_ms: 30_000,
+        child_timeout_ms: 30_000,
+        event_log: None,
+        allow_mempool_submit: true,
+        allow_mempool_submit_finality: true,
+        allow_orchard_batch_create: false,
+        allow_private_action_admission: false,
+        owned_lane_enabled: true,
+        finality_topology_file: topology_file,
+        finality_key_file: data_dir.join(VALIDATOR_KEYS_FILE),
+        finality_proposal_key_file: Some(data_dir.join(VALIDATOR_KEYS_FILE)),
+        finality_signer_socket: None,
+        finality_artifact_root: data_dir.join("finality-artifacts"),
+        finality_timeout_ms: 15_000,
+        finality_send_retries: 0,
+        finality_retry_backoff_ms: 10,
+        finality_vote_phase_deadline_ms: 15_000,
+        finality_quorum_early_full_propagation: true,
+        max_mempool_submit_per_peer: 100,
+        max_mempool_submit_total: 100,
+        max_orchard_batch_create_per_peer: 1,
+        max_orchard_batch_create_total: 1,
+        max_orchard_batch_create_concurrent: 1,
+        max_child_dispatch_concurrent: 32,
+        max_child_dispatch_per_peer: 32,
+        keep_alive: false,
+        rpc_profile: RpcServeProfile::Standard,
+        max_replica_lag_blocks: DEFAULT_MAX_REPLICA_LAG_BLOCKS,
+    };
+    let server = thread::spawn(move || rpc_serve_inner(options, Some(listener)));
+
+    // Spawn 16 concurrent RPC finality submit clients.
+    let client_handles = transfers
+        .into_iter()
+        .enumerate()
+        .map(|(index, signed)| {
+            let tx_json = serde_json::to_string(&signed).expect("transfer json");
+            thread::spawn(move || {
+                send_rpc(
+                    port,
+                    &RpcRequest::new(
+                        format!("submit-{index}"),
+                        "mempool_submit_signed_transfer_finality",
+                        serde_json::json!({ "signed_transfer_json": tx_json }),
+                    ),
+                )
+            })
+        })
+        .collect::<Vec<_>>();
+
+    // Wait until all 16 transfers are admitted to mempool.json (does not open redb).
+    let admit_deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let pending = store
+            .read_mempool()
+            .map(|mempool| mempool.pending.len())
+            .unwrap_or(0);
+        if pending >= CLIENTS {
+            break;
+        }
+        assert!(
+            Instant::now() < admit_deadline,
+            "timed out waiting for all {CLIENTS} transfers to be admitted (only {pending} pending)"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    // Give all 16 RPC threads a moment to settle into their finality wait loop.
+    thread::sleep(Duration::from_millis(250));
+
+    // Spawn a separate OS child process with a tight 2s redb writer-lease deadline
+    // that opens redb and commits the block containing all 16 pending transfers.
+    let spec = TwoProcessFinalityChildSpec {
+        work_dir: root.join("child-blocks"),
+        data_dir: data_dir.clone(),
+        height: PREFIX_BLOCKS + 1,
+        max_transactions: CLIENTS,
+    };
+    let child_output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "--exact",
+            "validator_loop::tests::two_process_child_commits_mempool_block",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(
+            TWO_PROCESS_FINALITY_CHILD_ENV,
+            serde_json::to_string(&spec).expect("child spec"),
+        )
+        .env("POSTFIAT_STORAGE_WRITER_LEASE_DEADLINE_MS", "2000")
+        .output()
+        .expect("spawn child redb writer");
+
+    let child_stdout = String::from_utf8_lossy(&child_output.stdout);
+    let child_stderr = String::from_utf8_lossy(&child_output.stderr);
+    assert!(
+        child_output.status.success(),
+        "sibling redb writer process was starved or failed:\nstdout:\n{child_stdout}\nstderr:\n{child_stderr}"
+    );
+    assert!(
+        !child_stdout.contains("storage_writer_busy")
+            && !child_stderr.contains("storage_writer_busy"),
+        "sibling redb writer hit storage_writer_busy:\nstdout:\n{child_stdout}\nstderr:\n{child_stderr}"
+    );
+
+    // All 16 waiting RPC clients must wake up and return confirmed finality.
+    for (index, handle) in client_handles.into_iter().enumerate() {
+        let response = handle.join().expect("client thread");
+        assert!(
+            response.ok,
+            "client {index} returned error: {:?}",
+            response.error
+        );
+        let result = response.result.expect("client result");
+        assert_eq!(
+            result["finality"]["confirmed"],
+            serde_json::json!(true),
+            "client {index} finality not confirmed: {result}"
+        );
+    }
+
+    server
+        .join()
+        .expect("rpc server thread")
+        .expect("rpc server");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn admit_with_stale_retry_drops_store_lease_before_sleeping() {
+    let root = fresh_temp_dir("stale-retry-drops-lease");
+    let data_dir = init_single_validator_redb_chain(&root);
+    let faucet = data_dir.join("faucet_key.json");
+    let work_dir = root.join("blocks");
+
+    submit_transfer_to_mempool(TransferOptions {
+        data_dir: data_dir.clone(),
+        key_file: Some(faucet),
+        to: dummy_recipient(1),
+        amount: 100,
+    })
+    .expect("admit transfer");
+    commit_single_validator_mempool_block(&work_dir, &data_dir, 1, 1).expect("commit block 1");
+
+    let store = NodeStore::new(&data_dir);
+    let mut lease = store
+        .transactional_store_lease()
+        .expect("acquire store lease");
+    assert!(lease.is_some(), "transactional store lease must be active");
+    let weak = Arc::downgrade(lease.as_ref().expect("lease"));
+
+    let mut attempts = 0usize;
+    let mut lease_alive_on_second_attempt = true;
+    admit_with_stale_retry_with_lease(&data_dir, &mut lease, || {
+        attempts += 1;
+        if attempts == 1 {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "stale pending entry blocks sequence",
+            ))
+        } else {
+            lease_alive_on_second_attempt = weak.upgrade().is_some();
+            Ok(())
+        }
+    })
+    .expect("retry succeeds on second attempt");
+
+    assert_eq!(attempts, 2);
+    assert!(
+        !lease_alive_on_second_attempt,
+        "redb store lease must be dropped before stale-retry sleep"
+    );
+    assert!(
+        lease.is_none(),
+        "store_lease slot must remain empty after release"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn stale_tip_sidecar_is_reconciled_on_startup_and_post_round_tip_read() {
+    let root = fresh_temp_dir("stale-sidecar-reconcile");
+    let data_dir = init_single_validator_redb_chain(&root);
+    let faucet = data_dir.join("faucet_key.json");
+    let work_dir = root.join("blocks");
+    let sidecar_path = data_dir.join("chain_tip_generation.v1");
+
+    // Commit block 1 and capture the valid height-1 sidecar (same db_path and db_ino).
+    submit_transfer_to_mempool(TransferOptions {
+        data_dir: data_dir.clone(),
+        key_file: Some(faucet.clone()),
+        to: dummy_recipient(1),
+        amount: 100,
+    })
+    .expect("admit block 1 transfer");
+    commit_single_validator_mempool_block(&work_dir, &data_dir, 1, 1).expect("commit block 1");
+    let stale_sidecar_bytes = std::fs::read(&sidecar_path).expect("read height-1 sidecar");
+
+    // Commit block 2 so redb advances to height 2.
+    submit_transfer_to_mempool(TransferOptions {
+        data_dir: data_dir.clone(),
+        key_file: Some(faucet),
+        to: dummy_recipient(2),
+        amount: 100,
+    })
+    .expect("admit block 2 transfer");
+    commit_single_validator_mempool_block(&work_dir, &data_dir, 2, 1).expect("commit block 2");
+    assert_eq!(
+        postfiat_node::read_transactional_tip_sidecar(&data_dir).map(|(h, _)| h),
+        Some(2)
+    );
+
+    // Simulate a crash between commit_finalized_block(2) and write_chain_tip_generation_sidecar:
+    // sidecar lags redb by 1 block while keeping the exact same db_path and db_ino.
+    std::fs::write(&sidecar_path, &stale_sidecar_bytes).expect("write stale height-1 sidecar");
+    assert_eq!(
+        postfiat_node::read_transactional_tip_sidecar(&data_dir).map(|(h, _)| h),
+        Some(1),
+        "stale sidecar must still pass path/inode validation so the test exercises reconciliation"
+    );
+
+    // Non-polling post-round / shutdown authoritative tip read must return 2 and refresh sidecar.
+    assert_eq!(
+        read_tip_height_authoritative(&data_dir).expect("authoritative tip"),
+        2
+    );
+    assert_eq!(
+        postfiat_node::read_transactional_tip_sidecar(&data_dir).map(|(h, _)| h),
+        Some(2),
+        "authoritative tip read must refresh stale sidecar to height 2"
+    );
+    assert_eq!(read_tip_height(&data_dir).expect("lock-free tip"), 2);
+
+    // Re-introduce the stale height-1 sidecar and verify run_validator_loop startup reconciles it
+    // before entering the loop (even on a 1-validator test topology that exits during peer check).
+    std::fs::write(&sidecar_path, &stale_sidecar_bytes).expect("rewrite stale height-1 sidecar");
+    assert_eq!(
+        postfiat_node::read_transactional_tip_sidecar(&data_dir).map(|(h, _)| h),
+        Some(1)
+    );
+    let topology_file = write_single_validator_topology(&root, &data_dir, 45_260);
+    let config = ValidatorLoopConfig {
+        data_dir: data_dir.clone(),
+        topology_file,
+        key_file: data_dir.join(VALIDATOR_KEYS_FILE),
+        vote_dir: data_dir.join("votes"),
+        heartbeat_interval_ms: 600_000,
+        view_timeout_ms: 60_000,
+        max_view_timeout_ms: 300_000,
+        poll_ms: 20,
+        max_block_transactions: 64,
+        max_block_bytes: DEFAULT_MAX_BLOCK_BYTES,
+        round_timeout_ms: 5_000,
+        send_retries: 0,
+        retry_backoff_ms: 10,
+        quorum_early_full_propagation: true,
+    };
+    let shutdown = AtomicBool::new(true);
+    let _ = run_validator_loop(config, &shutdown);
+    assert_eq!(
+        postfiat_node::read_transactional_tip_sidecar(&data_dir).map(|(h, _)| h),
+        Some(2),
+        "validator loop startup must reconcile stale sidecar to height 2"
+    );
+    assert_eq!(read_tip_height(&data_dir).expect("lock-free tip"), 2);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn coordinated_loop_early_error_stops_serve_and_returns_loop_error() {
+    let root = fresh_temp_dir("coord-early-err");
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let (serve_started_tx, serve_started_rx) = mpsc::channel();
+    let invalid_config = ValidatorLoopConfig {
+        data_dir: root.join("data"),
+        topology_file: root.join("topology.json"),
+        key_file: root.join("keys.json"),
+        vote_dir: root.join("votes"),
+        heartbeat_interval_ms: 1_000,
+        view_timeout_ms: 1_000,
+        max_view_timeout_ms: 2_000,
+        poll_ms: 0,
+        max_block_transactions: 16,
+        max_block_bytes: DEFAULT_MAX_BLOCK_BYTES,
+        round_timeout_ms: 1_000,
+        send_retries: 0,
+        retry_backoff_ms: 10,
+        quorum_early_full_propagation: true,
+    };
+
+    let mut serve_passes = 0usize;
+    let outcome = run_coordinated_loop_and_serve(
+        shutdown.as_ref(),
+        move |stop| {
+            serve_started_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("serve pass started");
+            run_validator_loop(invalid_config, stop)
+        },
+        |_catch_up_on_start, stop| {
+            serve_passes += 1;
+            let _ = serve_started_tx.send(());
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !stop.load(Ordering::Acquire) {
+                if Instant::now() >= deadline {
+                    return Err("serve pass timed out waiting for shutdown".to_string());
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            Ok(())
+        },
+    );
+
+    assert!(
+        shutdown.load(Ordering::Acquire),
+        "early loop error must flip shutdown flag"
+    );
+    assert_eq!(
+        serve_passes, 1,
+        "serve must not start another pass after loop error"
+    );
+    assert!(
+        outcome
+            .as_ref()
+            .is_err_and(|error| error.contains("--poll-ms must be positive")),
+        "expected invalid config error from loop, got {outcome:?}"
+    );
+
+    // Top-of-pass check: if shutdown is already set before serve starts, zero passes run.
+    let pre_stopped = Arc::new(AtomicBool::new(true));
+    let mut extra_passes = 0usize;
+    let skipped = run_coordinated_loop_and_serve(
+        pre_stopped.as_ref(),
+        |_| Err::<(), String>("early stop".to_string()),
+        |_, _| {
+            extra_passes += 1;
+            Ok(())
+        },
+    );
+    assert_eq!(
+        extra_passes, 0,
+        "serve loop must check shutdown before first pass"
+    );
+    assert_eq!(skipped, Err("early stop".to_string()));
+
+    // Serve error first must flip shutdown and stop the loop cleanly without hanging.
+    let serve_err_shutdown = Arc::new(AtomicBool::new(false));
+    let (loop_started_tx, loop_started_rx) = mpsc::channel();
+    let serve_err_outcome = run_coordinated_loop_and_serve(
+        serve_err_shutdown.as_ref(),
+        move |stop| -> Result<(), String> {
+            let _ = loop_started_tx.send(());
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !stop.load(Ordering::Acquire) {
+                if Instant::now() >= deadline {
+                    return Err(
+                        "loop thread timed out waiting for serve-error shutdown".to_string()
+                    );
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            Ok(())
+        },
+        |_catch_up_on_start, _stop| {
+            loop_started_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("loop thread started");
+            Err("serve bind failed".to_string())
+        },
+    );
+    assert!(
+        serve_err_shutdown.load(Ordering::Acquire),
+        "serve error must flip shutdown flag"
+    );
+    assert_eq!(serve_err_outcome, Err("serve bind failed".to_string()));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn coordinated_loop_panic_stops_serve_and_returns_panic_error() {
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let (serve_started_tx, serve_started_rx) = mpsc::channel();
+    let mut serve_passes = 0usize;
+
+    let outcome = run_coordinated_loop_and_serve(
+        shutdown.as_ref(),
+        move |_stop| -> Result<(), String> {
+            serve_started_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("serve pass started");
+            panic!("simulated validator loop panic");
+        },
+        |_catch_up_on_start, stop| {
+            serve_passes += 1;
+            let _ = serve_started_tx.send(());
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !stop.load(Ordering::Acquire) {
+                if Instant::now() >= deadline {
+                    return Err("serve pass timed out waiting for panic shutdown".to_string());
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            Ok(())
+        },
+    );
+
+    assert!(
+        shutdown.load(Ordering::Acquire),
+        "loop panic unwind must flip shutdown flag"
+    );
+    assert_eq!(serve_passes, 1);
+    assert_eq!(
+        outcome,
+        Err("validator loop thread panicked".to_string()),
+        "expected panic error, got {outcome:?}"
+    );
+}
+
+#[test]
+fn prune_old_vote_request_artifacts_and_enter_height_keep_recent_and_inflight_files() {
+    let root = fresh_temp_dir("prune-vote-requests");
+    let data_dir = init_single_validator_chain(&root, 1, Some(1));
+    let topology_file = write_single_validator_topology(&root, &data_dir, 45_220);
+    let vote_dir = data_dir.join("votes");
+    let requests_dir = vote_dir.join("requests");
+    std::fs::create_dir_all(&requests_dir).expect("create requests dir");
+
+    let hb_batch = root.join("hb.json");
+    assert!(write_heartbeat_batch(&data_dir, 1, &hb_batch).expect("hb batch"));
+    let hb_proposal_path = root.join("hb-prop.json");
+    let mut h25_proposal = propose_batch(BatchProposalOptions {
+        data_dir: data_dir.clone(),
+        verify_block_log: false,
+        batch_kind: Some("transparent".to_string()),
+        batch_file: hb_batch.clone(),
+        key_file: Some(data_dir.join(VALIDATOR_KEYS_FILE)),
+        validator_id: Some("validator-0".to_string()),
+        view: Some(0),
+        timeout_certificate_file: None,
+        proposal_file: hb_proposal_path,
+    })
+    .expect("propose hb");
+    h25_proposal.block_height = 25;
+    let h25_payload_hash = h25_proposal.payload_hash.clone();
+    let h25_proposal_json = serde_json::to_string_pretty(&h25_proposal).expect("serialize h25");
+    let hb_batch_raw = std::fs::read_to_string(&hb_batch).expect("read hb batch");
+
+    let write_triplet = |stem: &str, height: u64| {
+        std::fs::write(
+            requests_dir.join(format!("{stem}.proposal.json")),
+            format!(r#"{{"block_height":{height}}}"#),
+        )
+        .expect("write proposal");
+        std::fs::write(requests_dir.join(format!("{stem}.batch.json")), "{}").expect("write batch");
+        std::fs::write(
+            requests_dir.join(format!("{stem}.timeout-certificate.json")),
+            "{}",
+        )
+        .expect("write tc");
+    };
+
+    write_triplet("h1", 1);
+    write_triplet("h8", 8);
+    write_triplet("h9", 9);
+    std::fs::write(requests_dir.join("h25.proposal.json"), &h25_proposal_json)
+        .expect("write h25 proposal");
+    std::fs::write(requests_dir.join("h25.batch.json"), &hb_batch_raw).expect("write h25 batch");
+    std::fs::write(requests_dir.join("inflight.batch.json"), "{}").expect("write inflight batch");
+    std::fs::write(requests_dir.join("inflight-partial.proposal.json"), "{")
+        .expect("write partial proposal");
+    std::fs::write(requests_dir.join("inflight-partial.batch.json"), "{}")
+        .expect("write partial batch");
+    std::fs::write(requests_dir.join(".proposal.json"), r#"{"block_height":1}"#)
+        .expect("write empty stem proposal");
+    std::fs::write(requests_dir.join("unrelated.txt"), "keep").expect("write unrelated");
+    #[cfg(unix)]
+    let symlink_target = {
+        let target = root.join("external-old-proposal.json");
+        std::fs::write(&target, r#"{"block_height":1}"#).expect("write symlink target");
+        std::os::unix::fs::symlink(&target, requests_dir.join("symlink.proposal.json"))
+            .expect("create proposal symlink");
+        target
+    };
+
+    // Below retention horizon (keep_from == 0): nothing pruned.
+    prune_old_vote_request_artifacts(&vote_dir, VALIDATOR_LOOP_ARTIFACT_RETENTION_HEIGHTS);
+    assert!(requests_dir.join("h1.proposal.json").exists());
+    assert!(requests_dir.join("h8.proposal.json").exists());
+
+    // At height 25 (keep_from = 9): heights 1 and 8 pruned; 9, 25, fresh orphans, symlink, empty stem, and unrelated kept.
+    prune_old_vote_request_artifacts(&vote_dir, 25);
+    for stem in ["h1", "h8"] {
+        assert!(!requests_dir.join(format!("{stem}.proposal.json")).exists());
+        assert!(!requests_dir.join(format!("{stem}.batch.json")).exists());
+        assert!(!requests_dir
+            .join(format!("{stem}.timeout-certificate.json"))
+            .exists());
+    }
+    assert!(requests_dir.join("h9.proposal.json").exists());
+    assert!(requests_dir.join("h9.batch.json").exists());
+    assert!(requests_dir.join("h9.timeout-certificate.json").exists());
+    assert!(requests_dir.join("h25.proposal.json").exists());
+    assert!(requests_dir.join("h25.batch.json").exists());
+    assert!(requests_dir.join("inflight.batch.json").exists());
+    assert!(requests_dir.join("inflight-partial.proposal.json").exists());
+    assert!(requests_dir.join("inflight-partial.batch.json").exists());
+    assert!(requests_dir.join(".proposal.json").exists());
+    assert!(requests_dir.join("unrelated.txt").exists());
+    #[cfg(unix)]
+    {
+        assert!(
+            std::fs::symlink_metadata(requests_dir.join("symlink.proposal.json")).is_ok(),
+            "symlink inside requests/ must be skipped without removing it"
+        );
+        assert!(
+            symlink_target.exists(),
+            "symlink target outside requests/ must not be deleted"
+        );
+    }
+
+    // Re-seed old heights and verify enter_height triggers pruning while preserving reproposal lookup.
+    write_triplet("h1", 1);
+    write_triplet("h8", 8);
+    let loop_dir = validator_loop_dir(&data_dir);
+    std::fs::create_dir_all(loop_dir.join("rounds")).expect("loop rounds");
+    let config = ValidatorLoopConfig {
+        data_dir: data_dir.clone(),
+        topology_file,
+        key_file: data_dir.join(VALIDATOR_KEYS_FILE),
+        vote_dir: vote_dir.clone(),
+        heartbeat_interval_ms: 300_000,
+        view_timeout_ms: 30_000,
+        max_view_timeout_ms: 300_000,
+        poll_ms: 100,
+        max_block_transactions: 16,
+        max_block_bytes: DEFAULT_MAX_BLOCK_BYTES,
+        round_timeout_ms: 15_000,
+        send_retries: 0,
+        retry_backoff_ms: 10,
+        quorum_early_full_propagation: true,
+    };
+    let inbox = register_inbox(&data_dir, 300_000, 0).expect("register inbox");
+    let mut runtime = LoopRuntime {
+        config: &config,
+        node_id: "validator-0".to_string(),
+        loop_dir,
+        events: Arc::new(Mutex::new(None)),
+        workers: PeerWorkers {
+            senders: BTreeMap::new(),
+            handles: Vec::new(),
+        },
+        inbox,
+        heartbeat_height: Arc::new(AtomicU64::new(1)),
+        heartbeat_view: Arc::new(AtomicU64::new(0)),
+        report: ValidatorLoopReport {
+            node_id: "validator-0".to_string(),
+            ..ValidatorLoopReport::default()
+        },
+    };
+    let now = Instant::now();
+    let mut state = LoopState {
+        height: 0,
+        view: 0,
+        consecutive_failures: 0,
+        timeout_certificate: None,
+        view_entered: now,
+        expected_since: None,
+        last_block_at: now,
+        proposed: BTreeSet::new(),
+        timeout_sent_at: BTreeMap::new(),
+        leader_reshared: BTreeSet::new(),
+        timer_extended: BTreeSet::new(),
+        verified_votes: BTreeMap::new(),
+        failed_aggregations: BTreeSet::new(),
+        shared_tx_ids: BTreeSet::new(),
+        context: None,
+    };
+
+    enter_height(&mut runtime, &mut state, 25).expect("enter height 25");
+    for stem in ["h1", "h8"] {
+        assert!(!requests_dir.join(format!("{stem}.proposal.json")).exists());
+        assert!(!requests_dir.join(format!("{stem}.batch.json")).exists());
+        assert!(!requests_dir
+            .join(format!("{stem}.timeout-certificate.json"))
+            .exists());
+    }
+    assert!(requests_dir.join("h9.proposal.json").exists());
+    assert!(requests_dir.join("h25.proposal.json").exists());
+    assert!(requests_dir.join("inflight.batch.json").exists());
+    assert!(requests_dir.join("unrelated.txt").exists());
+    assert_eq!(
+        find_reproposal_batch(&runtime, 25, &h25_payload_hash),
+        Some((
+            requests_dir.join("h25.batch.json"),
+            "transparent".to_string()
+        ))
+    );
+
+    unregister_inbox(&data_dir);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn json_escaped_string_len_matches_serde_json_across_ascii_and_utf8() {
+    for byte in 0x00u8..=0x7Fu8 {
+        let s = String::from(byte as char);
+        let expected = serde_json::to_string(&s).expect("serde_json").len();
+        assert_eq!(
+            crate::transport_runtime::json_escaped_string_len(&s),
+            expected,
+            "mismatch for ASCII byte 0x{byte:02x}"
+        );
+    }
+
+    let all_ascii: String = (0x00u8..=0x7Fu8).map(|b| b as char).collect();
+    let samples = [
+        "",
+        "plain ascii 123",
+        "\"quotes\" and \\backslashes\\",
+        "\x00\x01\x08\x09\x0a\x0b\x0c\x0d\x1f\x7f",
+        "multi-byte UTF-8: café 日本語 🦀 \u{2028}\u{2029}",
+        all_ascii.as_str(),
+    ];
+    for sample in samples {
+        let expected = serde_json::to_string(sample).expect("serde_json").len();
+        assert_eq!(
+            crate::transport_runtime::json_escaped_string_len(sample),
+            expected,
+            "mismatch for sample {sample:?}"
+        );
+    }
+}
+
+#[test]
+fn voter_refuses_oversized_fresh_batch_and_exempts_precommit_and_high_qc_reproposal() {
+    let root = fresh_temp_dir("voter-batch-cap");
+    let data_dir = init_single_validator_chain(&root, 1, Some(1));
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind transport");
+    let port = listener.local_addr().expect("addr").port();
+    let topology_file = write_single_validator_topology(&root, &data_dir, port);
+    let vote_dir = data_dir.join("votes");
+
+    // Build a valid heartbeat batch and signed proposal for height 1 view 0.
+    let normal_batch = root.join("normal-batch.json");
+    assert!(write_heartbeat_batch(&data_dir, 1, &normal_batch).expect("hb batch"));
+    let normal_batch_text = std::fs::read_to_string(&normal_batch).expect("read normal batch");
+    let normal_proposal = root.join("normal-prop.json");
+    let proposal_file = propose_batch(BatchProposalOptions {
+        data_dir: data_dir.clone(),
+        verify_block_log: false,
+        batch_kind: Some("transparent".to_string()),
+        batch_file: normal_batch.clone(),
+        key_file: Some(data_dir.join(VALIDATOR_KEYS_FILE)),
+        validator_id: Some("validator-0".to_string()),
+        view: Some(0),
+        timeout_certificate_file: None,
+        proposal_file: normal_proposal.clone(),
+    })
+    .expect("propose normal");
+    let v2_prop = create_consensus_v2_proposal_for_block(
+        &data_dir,
+        &proposal_file,
+        None,
+        &data_dir.join(VALIDATOR_KEYS_FILE),
+    )
+    .expect("v2 prop");
+
+    // 1) Raw-padded valid TransactionBatch JSON (~3,050,000 bytes: fits 4 MiB frame, exceeds 3,000,000).
+    let padded_text = format!("{normal_batch_text}{}", " ".repeat(3_050_000));
+    assert!(
+        crate::transport_runtime::json_escaped_string_len(&padded_text)
+            > MAX_VALIDATOR_LOOP_BLOCK_BYTES
+    );
+    let padded_batch = root.join("padded-batch.json");
+    std::fs::write(&padded_batch, &padded_text).expect("write padded batch");
+
+    // 2) Escaped-inflation valid TransactionBatch JSON (~1,550,000 raw '\n' -> ~3,100,000 escaped bytes).
+    let escaped_text = format!("{normal_batch_text}{}", "\n".repeat(1_550_000));
+    assert!(escaped_text.len() < MAX_VALIDATOR_LOOP_BLOCK_BYTES);
+    assert!(
+        crate::transport_runtime::json_escaped_string_len(&escaped_text)
+            > MAX_VALIDATOR_LOOP_BLOCK_BYTES
+    );
+    let escaped_batch = root.join("escaped-batch.json");
+    std::fs::write(&escaped_batch, &escaped_text).expect("write escaped batch");
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let serve_shutdown = Arc::clone(&shutdown);
+    let serve_data = data_dir.clone();
+    let serve_topo = topology_file.clone();
+    let serve_votes = vote_dir.clone();
+    let serve = thread::spawn(move || {
+        crate::transport_runtime::transport_validator_serve_inner(
+            serve_data.clone(),
+            serve_topo,
+            serve_data.join(VALIDATOR_KEYS_FILE),
+            serve_votes,
+            Some("127.0.0.1".to_string()),
+            32,
+            10_000,
+            None,
+            true,
+            Some(TransportShieldedVerifierPrewarmReport {
+                schema: "postfiat-transport-shielded-verifier-prewarm-v1".to_string(),
+                requested: true,
+                total_ms: 0.0,
+                asset_orchard_swap_verifier_warm: true,
+                asset_orchard_swap_verifier_ms: Some(0.0),
+                asset_orchard_private_egress_verifier_warm: true,
+                asset_orchard_private_egress_verifier_ms: Some(0.0),
+                asset_orchard_private_egress_verifier_breakdown: None,
+            }),
+            false,
+            Some(listener),
+            &serve_shutdown,
+        )
+    });
+
+    let assert_no_vote_artifacts = |label: &str| {
+        let requests_empty = match std::fs::read_dir(vote_dir.join("requests")) {
+            Ok(mut entries) => entries.next().is_none(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+            Err(error) => panic!("read requests dir failed: {error}"),
+        };
+        assert!(
+            requests_empty,
+            "{label}: refused request must write nothing under <vote-dir>/requests/"
+        );
+        assert!(
+            !vote_dir.join("1.0.validator-0.block_vote.json").exists(),
+            "{label}: refused request must not write a block vote"
+        );
+        assert!(
+            !prepared_in_round(&data_dir, (1, 0)),
+            "{label}: refused request must not write a consensus safety prepare mark"
+        );
+    };
+
+    // Case 1: Fresh Prepare vote with raw-padded oversized batch is refused before writing or locking.
+    let padded_prepare = transport_block_vote_request(TransportBlockVoteRequestOptions {
+        data_dir: data_dir.clone(),
+        topology_file: topology_file.clone(),
+        to: "validator-0".to_string(),
+        batch_kind: Some("transparent".to_string()),
+        batch_file: padded_batch.clone(),
+        proposal_file: normal_proposal.clone(),
+        timeout_certificate_file: None,
+        consensus_v2: Some(TransportConsensusV2VoteRequest {
+            phase: postfiat_types::ConsensusV2Phase::Prepare,
+            proposal: v2_prop.clone(),
+            timeout_certificate: None,
+            prepare_qc: None,
+        }),
+        block_height: Some(1),
+        vote_file: root.join("padded-vote.json"),
+        timeout_ms: 10_000,
+        deadline: None,
+        local_status: None,
+    });
+    assert!(
+        padded_prepare
+            .as_ref()
+            .is_err_and(|error| error.contains("exceeds maximum 3000000 bytes")),
+        "expected raw-padded oversized fresh batch to be refused, got {padded_prepare:?}"
+    );
+    assert_no_vote_artifacts("raw-padded prepare");
+
+    // Case 1b: Remote proposal request with fresh oversized batch is refused before creating proposal-requests/.
+    let topology = read_topology_file(&topology_file).expect("read topology");
+    let local_status = status(NodeOptions {
+        data_dir: data_dir.clone(),
+    })
+    .expect("status");
+    let mut unsigned_expected = proposal_file.clone();
+    unsigned_expected.signature = None;
+    let required_parent = RequiredBlockParent {
+        height: local_status.block_height,
+        block_hash: local_status.block_tip_hash.clone(),
+        state_root: local_status.state_root.clone(),
+    };
+    let oversized_proposal_req = crate::transport_runtime::transport_block_proposal_request(
+        &data_dir,
+        &topology,
+        &local_status,
+        "validator-0",
+        "transparent",
+        &padded_text,
+        &unsigned_expected,
+        &required_parent,
+        None,
+        10_000,
+    );
+    assert!(
+        oversized_proposal_req
+            .as_ref()
+            .is_err_and(|error| error.contains("exceeds maximum 3000000 bytes")),
+        "expected oversized fresh proposal request to be refused, got {oversized_proposal_req:?}"
+    );
+    assert!(
+        !vote_dir.join("proposal-requests").exists(),
+        "refused fresh proposal request must not create proposal-requests/"
+    );
+
+    // Case 2: Escaped-inflation oversized fresh batch is also refused before writing or locking.
+    let escaped_prepare = transport_block_vote_request(TransportBlockVoteRequestOptions {
+        data_dir: data_dir.clone(),
+        topology_file: topology_file.clone(),
+        to: "validator-0".to_string(),
+        batch_kind: Some("transparent".to_string()),
+        batch_file: escaped_batch,
+        proposal_file: normal_proposal.clone(),
+        timeout_certificate_file: None,
+        consensus_v2: Some(TransportConsensusV2VoteRequest {
+            phase: postfiat_types::ConsensusV2Phase::Prepare,
+            proposal: v2_prop.clone(),
+            timeout_certificate: None,
+            prepare_qc: None,
+        }),
+        block_height: Some(1),
+        vote_file: root.join("escaped-vote.json"),
+        timeout_ms: 10_000,
+        deadline: None,
+        local_status: None,
+    });
+    assert!(
+        escaped_prepare
+            .as_ref()
+            .is_err_and(|error| error.contains("exceeds maximum 3000000 bytes")),
+        "expected escaped-inflation oversized fresh batch to be refused, got {escaped_prepare:?}"
+    );
+    assert_no_vote_artifacts("escaped-inflation prepare");
+
+    // Case 2b: Forged exemption claims (forged valid_qc at view 0, forged timeout certificate on
+    // vote and proposal endpoints at view 1, forged Precommit prepare_qc) must all be refused
+    // before writing any files to disk.
+    let forged_qc_ref = postfiat_types::ConsensusV2QcRef {
+        certificate_id: "00".repeat(32),
+        round: v2_prop.round,
+        phase: postfiat_types::ConsensusV2Phase::Prepare,
+        block: v2_prop.block.clone(),
+    };
+    let mut forged_valid_qc_v2 = v2_prop.clone();
+    forged_valid_qc_v2.valid_qc = Some(forged_qc_ref.clone());
+    let forged_valid_qc_vote = transport_block_vote_request(TransportBlockVoteRequestOptions {
+        data_dir: data_dir.clone(),
+        topology_file: topology_file.clone(),
+        to: "validator-0".to_string(),
+        batch_kind: Some("transparent".to_string()),
+        batch_file: padded_batch.clone(),
+        proposal_file: normal_proposal.clone(),
+        timeout_certificate_file: None,
+        consensus_v2: Some(TransportConsensusV2VoteRequest {
+            phase: postfiat_types::ConsensusV2Phase::Prepare,
+            proposal: forged_valid_qc_v2,
+            timeout_certificate: None,
+            prepare_qc: None,
+        }),
+        block_height: Some(1),
+        vote_file: root.join("forged-valid-qc-vote.json"),
+        timeout_ms: 10_000,
+        deadline: None,
+        local_status: None,
+    });
+    assert!(
+        forged_valid_qc_vote
+            .as_ref()
+            .is_err_and(|error| error.contains("exceeds maximum 3000000 bytes")),
+        "forged valid_qc at view 0 must be refused, got {forged_valid_qc_vote:?}"
+    );
+    assert_no_vote_artifacts("forged valid_qc prepare");
+
+    let forged_v2_tc = postfiat_types::ConsensusV2TimeoutCertificate {
+        schema: "postfiat-consensus-v2-timeout-certificate-v1".to_string(),
+        domain: v2_prop.domain.clone(),
+        round: v2_prop.round,
+        phase: postfiat_types::ConsensusV2Phase::Prepare,
+        high_qc: Some(forged_qc_ref.clone()),
+        validators: vec!["validator-0".to_string()],
+        quorum: 1,
+        votes: Vec::new(),
+        certificate_id: "11".repeat(32),
+    };
+    let forged_tc_file_value = BlockTimeoutCertificateFile {
+        schema: "postfiat-block-timeout-certificate-v1".to_string(),
+        chain_id: local_status.chain_id.clone(),
+        genesis_hash: local_status.genesis_hash.clone(),
+        protocol_version: local_status.protocol_version,
+        block_height: 1,
+        view: 0,
+        hotstuff_certificate_id: "22".repeat(32),
+        certificate_id: "33".repeat(32),
+        certificate: postfiat_node::BlockTimeoutCertificate {
+            validators: vec!["validator-0".to_string()],
+            quorum: 1,
+            registry_root: String::new(),
+            high_qc_id: "00".repeat(32),
+            votes: Vec::new(),
+        },
+        consensus_v2_certificate: Some(forged_v2_tc.clone()),
+        consensus_v2_high_qcs: Vec::new(),
+    };
+    let forged_tc_json =
+        serde_json::to_string_pretty(&forged_tc_file_value).expect("serialize forged tc");
+    let forged_tc_path = root.join("forged-tc.json");
+    std::fs::write(&forged_tc_path, &forged_tc_json).expect("write forged tc");
+
+    let mut forged_v1_proposal = proposal_file.clone();
+    forged_v1_proposal.view = 1;
+    let forged_v1_proposal_path = root.join("forged-v1-prop.json");
+    std::fs::write(
+        &forged_v1_proposal_path,
+        serde_json::to_string_pretty(&forged_v1_proposal).expect("serialize forged v1 prop"),
+    )
+    .expect("write forged v1 prop");
+    let mut forged_v1_v2 = v2_prop.clone();
+    forged_v1_v2.round.view = 1;
+    forged_v1_v2.valid_qc = Some(forged_qc_ref);
+
+    let forged_tc_vote = transport_block_vote_request(TransportBlockVoteRequestOptions {
+        data_dir: data_dir.clone(),
+        topology_file: topology_file.clone(),
+        to: "validator-0".to_string(),
+        batch_kind: Some("transparent".to_string()),
+        batch_file: padded_batch.clone(),
+        proposal_file: forged_v1_proposal_path,
+        timeout_certificate_file: Some(forged_tc_path),
+        consensus_v2: Some(TransportConsensusV2VoteRequest {
+            phase: postfiat_types::ConsensusV2Phase::Prepare,
+            proposal: forged_v1_v2,
+            timeout_certificate: Some(forged_v2_tc),
+            prepare_qc: None,
+        }),
+        block_height: Some(1),
+        vote_file: root.join("forged-tc-vote.json"),
+        timeout_ms: 10_000,
+        deadline: None,
+        local_status: None,
+    });
+    assert!(
+        forged_tc_vote
+            .as_ref()
+            .is_err_and(|error| error.contains("exceeds maximum 3000000 bytes")),
+        "forged timeout certificate on vote endpoint must be refused, got {forged_tc_vote:?}"
+    );
+    assert_no_vote_artifacts("forged tc prepare");
+
+    let mut forged_v1_unsigned = unsigned_expected;
+    forged_v1_unsigned.view = 1;
+    let forged_tc_proposal = crate::transport_runtime::transport_block_proposal_request(
+        &data_dir,
+        &topology,
+        &local_status,
+        "validator-0",
+        "transparent",
+        &padded_text,
+        &forged_v1_unsigned,
+        &required_parent,
+        Some(&forged_tc_json),
+        10_000,
+    );
+    assert!(
+        forged_tc_proposal
+            .as_ref()
+            .is_err_and(|error| error.contains("exceeds maximum 3000000 bytes")),
+        "forged timeout certificate on proposal endpoint must be refused, got {forged_tc_proposal:?}"
+    );
+    assert!(
+        !vote_dir.join("proposal-requests").exists(),
+        "forged timeout certificate proposal request must not create proposal-requests/"
+    );
+
+    let forged_prepare_qc = postfiat_types::ConsensusV2QuorumCertificate {
+        schema: "postfiat-consensus-v2-qc-v1".to_string(),
+        domain: v2_prop.domain.clone(),
+        round: v2_prop.round,
+        phase: postfiat_types::ConsensusV2Phase::Prepare,
+        block: Some(v2_prop.block.clone()),
+        validators: vec!["validator-0".to_string()],
+        quorum: 1,
+        votes: Vec::new(),
+        certificate_id: "44".repeat(32),
+    };
+    let forged_precommit = transport_block_vote_request(TransportBlockVoteRequestOptions {
+        data_dir: data_dir.clone(),
+        topology_file: topology_file.clone(),
+        to: "validator-0".to_string(),
+        batch_kind: Some("transparent".to_string()),
+        batch_file: padded_batch.clone(),
+        proposal_file: normal_proposal.clone(),
+        timeout_certificate_file: None,
+        consensus_v2: Some(TransportConsensusV2VoteRequest {
+            phase: postfiat_types::ConsensusV2Phase::Precommit,
+            proposal: v2_prop.clone(),
+            timeout_certificate: None,
+            prepare_qc: Some(forged_prepare_qc),
+        }),
+        block_height: Some(1),
+        vote_file: root.join("forged-precommit-vote.json"),
+        timeout_ms: 10_000,
+        deadline: None,
+        local_status: None,
+    });
+    assert!(
+        forged_precommit
+            .as_ref()
+            .is_err_and(|error| error.contains("exceeds maximum 3000000 bytes")),
+        "forged Precommit prepare_qc must be refused, got {forged_precommit:?}"
+    );
+    assert_no_vote_artifacts("forged precommit");
+
+    // Case 3: Normal-size control receives a valid Prepare vote.
+    let normal_prepare = transport_block_vote_request(TransportBlockVoteRequestOptions {
+        data_dir: data_dir.clone(),
+        topology_file: topology_file.clone(),
+        to: "validator-0".to_string(),
+        batch_kind: Some("transparent".to_string()),
+        batch_file: normal_batch.clone(),
+        proposal_file: normal_proposal.clone(),
+        timeout_certificate_file: None,
+        consensus_v2: Some(TransportConsensusV2VoteRequest {
+            phase: postfiat_types::ConsensusV2Phase::Prepare,
+            proposal: v2_prop.clone(),
+            timeout_certificate: None,
+            prepare_qc: None,
+        }),
+        block_height: Some(1),
+        vote_file: root.join("normal-vote.json"),
+        timeout_ms: 10_000,
+        deadline: None,
+        local_status: None,
+    })
+    .expect("normal-size prepare vote must succeed");
+    let prepare_vote = normal_prepare
+        .response
+        .consensus_v2_vote
+        .expect("consensus v2 prepare vote");
+    let prepare_qc = certify_and_persist_consensus_v2_votes(
+        &data_dir,
+        v2_prop.round,
+        postfiat_types::ConsensusV2Phase::Prepare,
+        Some(v2_prop.block.clone()),
+        vec![prepare_vote],
+    )
+    .expect("certify prepare qc");
+
+    // Case 4a: Genuine verified Precommit carrying an oversized batch is exempt.
+    let precommit = transport_block_vote_request(TransportBlockVoteRequestOptions {
+        data_dir: data_dir.clone(),
+        topology_file: topology_file.clone(),
+        to: "validator-0".to_string(),
+        batch_kind: Some("transparent".to_string()),
+        batch_file: padded_batch.clone(),
+        proposal_file: normal_proposal,
+        timeout_certificate_file: None,
+        consensus_v2: Some(TransportConsensusV2VoteRequest {
+            phase: postfiat_types::ConsensusV2Phase::Precommit,
+            proposal: v2_prop,
+            timeout_certificate: None,
+            prepare_qc: Some(prepare_qc),
+        }),
+        block_height: Some(1),
+        vote_file: root.join("precommit-vote.json"),
+        timeout_ms: 10_000,
+        deadline: None,
+        local_status: None,
+    });
+    assert!(
+        precommit.is_ok(),
+        "verified precommit must remain exempt from fresh-batch size cap: {precommit:?}"
+    );
+
+    // Case 4b: Genuine verified view-1 high_qc re-proposal carrying an oversized batch is exempt
+    // on both the proposal endpoint and the vote endpoint.
+    let real_timeout_vote_file = root.join("real-v0-timeout-vote.json");
+    create_block_timeout_vote(BlockTimeoutVoteOptions {
+        data_dir: data_dir.clone(),
+        verify_block_log: false,
+        key_file: data_dir.join(VALIDATOR_KEYS_FILE),
+        validator_id: Some("validator-0".to_string()),
+        block_height: 1,
+        view: 0,
+        high_qc_id: RPC_FINALITY_TIMEOUT_HIGH_QC_COMPAT.to_string(),
+        vote_file: real_timeout_vote_file.clone(),
+    })
+    .expect("create real v0 timeout vote");
+    let real_tc_file = root.join("real-v0-tc.json");
+    let real_tc = aggregate_block_timeout_certificate(BlockTimeoutCertificateOptions {
+        data_dir: data_dir.clone(),
+        verify_block_log: false,
+        block_height: 1,
+        view: 0,
+        vote_files: vec![real_timeout_vote_file],
+        certificate_file: real_tc_file.clone(),
+    })
+    .expect("aggregate real v0 timeout cert");
+    let real_v2_tc = real_tc
+        .consensus_v2_certificate
+        .clone()
+        .expect("real consensus v2 timeout cert");
+    assert!(
+        real_v2_tc.high_qc.is_some(),
+        "real timeout cert must carry prepare_qc as high_qc"
+    );
+    let real_tc_json = std::fs::read_to_string(&real_tc_file).expect("read real tc json");
+
+    let real_v1_proposal_path = root.join("real-v1-prop.json");
+    let real_v1_proposal = propose_batch(BatchProposalOptions {
+        data_dir: data_dir.clone(),
+        verify_block_log: false,
+        batch_kind: Some("transparent".to_string()),
+        batch_file: normal_batch,
+        key_file: Some(data_dir.join(VALIDATOR_KEYS_FILE)),
+        validator_id: Some("validator-0".to_string()),
+        view: Some(1),
+        timeout_certificate_file: Some(real_tc_file.clone()),
+        proposal_file: real_v1_proposal_path.clone(),
+    })
+    .expect("propose real v1 reproposal");
+    let real_v1_v2_prop = create_consensus_v2_proposal_for_block(
+        &data_dir,
+        &real_v1_proposal,
+        Some(&real_v2_tc),
+        &data_dir.join(VALIDATOR_KEYS_FILE),
+    )
+    .expect("v2 real v1 reproposal");
+    assert_eq!(real_v1_v2_prop.valid_qc, real_v2_tc.high_qc);
+
+    let mut real_v1_unsigned = real_v1_proposal;
+    real_v1_unsigned.signature = None;
+    let verified_reproposal_req = crate::transport_runtime::transport_block_proposal_request(
+        &data_dir,
+        &topology,
+        &local_status,
+        "validator-0",
+        "transparent",
+        &padded_text,
+        &real_v1_unsigned,
+        &required_parent,
+        Some(&real_tc_json),
+        10_000,
+    );
+    assert!(
+        verified_reproposal_req.is_ok(),
+        "verified high_qc re-proposal on proposal endpoint must be exempt: {verified_reproposal_req:?}"
+    );
+
+    let verified_reproposal_vote = transport_block_vote_request(TransportBlockVoteRequestOptions {
+        data_dir: data_dir.clone(),
+        topology_file,
+        to: "validator-0".to_string(),
+        batch_kind: Some("transparent".to_string()),
+        batch_file: padded_batch,
+        proposal_file: real_v1_proposal_path,
+        timeout_certificate_file: Some(real_tc_file),
+        consensus_v2: Some(TransportConsensusV2VoteRequest {
+            phase: postfiat_types::ConsensusV2Phase::Prepare,
+            proposal: real_v1_v2_prop,
+            timeout_certificate: Some(real_v2_tc),
+            prepare_qc: None,
+        }),
+        block_height: Some(1),
+        vote_file: root.join("reproposal-vote.json"),
+        timeout_ms: 10_000,
+        deadline: None,
+        local_status: None,
+    });
+    assert!(
+        verified_reproposal_vote.is_ok(),
+        "verified high_qc re-proposal on vote endpoint must be exempt: {verified_reproposal_vote:?}"
+    );
+
+    shutdown.store(true, Ordering::Release);
+    let _ = serve.join();
+    let _ = std::fs::remove_dir_all(&root);
+}

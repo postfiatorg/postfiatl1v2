@@ -70,6 +70,18 @@ fn validator_loop_rpc_finality_wait_ms() -> u64 {
         .unwrap_or(VALIDATOR_LOOP_RPC_FINALITY_WAIT_MS)
 }
 const VALIDATOR_LOOP_RPC_FINALITY_POLL_MS: u64 = 50;
+/// Defensive fallback probe interval when the `chain_tip_generation.v1` sidecar
+/// is active and unchanged, in case a sidecar update ever lags.
+const VALIDATOR_LOOP_RPC_FINALITY_SIDECAR_FALLBACK_PROBE_MS: u64 = 5_000;
+/// Minimum interval between `redb` finality probes when a transactional
+/// database exists without a `chain_tip_generation.v1` sidecar yet (above
+/// `WRITER_LEASE_MAX_BACKOFF` so sibling commits are never starved pre-block-1).
+const VALIDATOR_LOOP_RPC_FINALITY_PRE_SIDECAR_REDB_POLL_MS: u64 = 1_000;
+/// Bounded writer-lease wait for a single RPC finality probe.
+const VALIDATOR_LOOP_RPC_FINALITY_LEASE_DEADLINE_MS: u64 = 500;
+/// Sleep after a transient/busy finality probe error so a sibling writer's
+/// backoff wins cleanly.
+const VALIDATOR_LOOP_RPC_FINALITY_BUSY_BACKOFF_MS: u64 = 750;
 /// Upper bound on the views of one height whose timeout votes are held.
 const MAX_TIMEOUT_VIEWS_HELD: usize = 64;
 /// Reject timeout votes further ahead than this many views from the current view.
@@ -89,6 +101,11 @@ pub(crate) const MAX_VALIDATOR_LOOP_BLOCK_BYTES: usize = 3_000_000;
 const MAX_SHARE_BODY_BYTES: usize = 2_000_000;
 /// How many past heights of timeout/round artifacts to keep on disk.
 const VALIDATOR_LOOP_ARTIFACT_RETENTION_HEIGHTS: u64 = 16;
+/// Maximum proposal file size read while pruning `<vote-dir>/requests/`.
+const MAX_VOTE_REQUEST_PROPOSAL_BYTES: u64 = 1024 * 1024;
+/// Grace window before an orphan `.batch.json` or `.timeout-certificate.json`
+/// without a sibling `.proposal.json` can be removed.
+const STALE_VOTE_REQUEST_ORPHAN_AGE: Duration = Duration::from_secs(3_600);
 /// Mempool entries per share message (the mempool itself holds at most 1,024).
 const MAX_SHARE_ENTRIES_PER_MESSAGE: usize = 256;
 const SHARE_QUEUE_DEPTH: usize = 64;
@@ -797,6 +814,15 @@ const STALE_ADMISSION_PAUSE_MS: u64 = 100;
 /// Runs `admit`; on a "stale pending" refusal prunes unexecutable entries and
 /// tries again, for at most `STALE_ADMISSION_ATTEMPTS` attempts.
 fn admit_with_stale_retry(data_dir: &Path, admit: impl Fn() -> io::Result<()>) -> io::Result<()> {
+    let mut lease = None;
+    admit_with_stale_retry_with_lease(data_dir, &mut lease, admit)
+}
+
+fn admit_with_stale_retry_with_lease(
+    data_dir: &Path,
+    store_lease: &mut Option<Arc<postfiat_storage::TransactionalStore>>,
+    mut admit: impl FnMut() -> io::Result<()>,
+) -> io::Result<()> {
     let mut attempt = 1;
     loop {
         match admit() {
@@ -807,6 +833,10 @@ fn admit_with_stale_retry(data_dir: &Path, admit: impl Fn() -> io::Result<()>) -
                 attempt += 1;
                 let removed = postfiat_node::prune_unexecutable_mempool_entries(data_dir)?;
                 if removed == 0 {
+                    // Never hold an exclusive redb writer lease across a sleep:
+                    // the sibling validator process may need redb to commit the
+                    // block that clears the stale entry.
+                    drop(store_lease.take());
                     thread::sleep(Duration::from_millis(STALE_ADMISSION_PAUSE_MS));
                 }
             }
@@ -1349,6 +1379,26 @@ impl LoopRuntime<'_> {
 }
 
 fn read_tip_height(data_dir: &Path) -> Result<u64, String> {
+    if let Some((height, _)) = postfiat_node::read_transactional_tip_sidecar(data_dir) {
+        return Ok(height);
+    }
+    NodeStore::new(data_dir)
+        .read_chain_tip()
+        .map(|tip| tip.height)
+        .map_err(|error| format!("validator loop chain tip read failed: {error}"))
+}
+
+/// Reads the authoritative chain tip directly from storage and reconciles a
+/// missing or stale `chain_tip_generation.v1` sidecar when transactional
+/// storage is active. Used at non-polling boundaries (startup, post-round
+/// proposal check, shutdown) so a crash between `commit_finalized_block` and
+/// the sidecar write can never wedge `read_tip_height`.
+fn read_tip_height_authoritative(data_dir: &Path) -> Result<u64, String> {
+    if let Some(height) = postfiat_node::reconcile_transactional_tip_sidecar(data_dir)
+        .map_err(|error| format!("validator loop sidecar reconcile failed: {error}"))?
+    {
+        return Ok(height);
+    }
     NodeStore::new(data_dir)
         .read_chain_tip()
         .map(|tip| tip.height)
@@ -1409,6 +1459,84 @@ fn prune_old_loop_artifacts(loop_dir: &Path, current_height: u64) {
             };
             if height < keep_from {
                 let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+}
+
+/// Removes old vote-request artifacts under `<vote-dir>/requests/` whose
+/// proposal height falls below the retention window.
+///
+/// Serve workers write `.batch.json` before `.proposal.json`, so fresh
+/// orphan files and unparseable `.proposal.json` files are left untouched.
+fn prune_old_vote_request_artifacts(vote_dir: &Path, current_height: u64) {
+    #[derive(serde::Deserialize)]
+    struct ProposalHeightOnly {
+        block_height: u64,
+    }
+
+    let keep_from = current_height.saturating_sub(VALIDATOR_LOOP_ARTIFACT_RETENTION_HEIGHTS);
+    if keep_from == 0 {
+        return;
+    }
+    let requests_dir = vote_dir.join("requests");
+    let Ok(entries) = std::fs::read_dir(&requests_dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    let remove_regular_file = |path: &Path| {
+        if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file()) {
+            let _ = std::fs::remove_file(path);
+        }
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if let Some(stem) = name.strip_suffix(".proposal.json") {
+            if stem.is_empty() {
+                continue;
+            }
+            let Ok(raw) = read_bounded_transport_text(
+                &entry.path(),
+                MAX_VOTE_REQUEST_PROPOSAL_BYTES,
+                "vote request proposal",
+            ) else {
+                continue;
+            };
+            let Ok(proposal) = serde_json::from_str::<ProposalHeightOnly>(&raw) else {
+                continue;
+            };
+            if proposal.block_height < keep_from {
+                let _ = std::fs::remove_file(entry.path());
+                remove_regular_file(&requests_dir.join(format!("{stem}.batch.json")));
+                remove_regular_file(&requests_dir.join(format!("{stem}.timeout-certificate.json")));
+            }
+        } else if let Some(stem) = name
+            .strip_suffix(".batch.json")
+            .or_else(|| name.strip_suffix(".timeout-certificate.json"))
+        {
+            if stem.is_empty() {
+                continue;
+            }
+            if requests_dir.join(format!("{stem}.proposal.json")).exists() {
+                continue;
+            }
+            let is_stale = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|modified| now.duration_since(modified).ok())
+                .is_some_and(|age| age >= STALE_VOTE_REQUEST_ORPHAN_AGE);
+            if is_stale {
+                let _ = std::fs::remove_file(entry.path());
             }
         }
     }
@@ -1475,11 +1603,21 @@ impl Drop for LoopLifecycleGuard<'_> {
     }
 }
 
+/// Signals shutdown whenever a scope exits normally, with an error, or on panic.
+struct ShutdownOnExit<'a>(&'a AtomicBool);
+
+impl Drop for ShutdownOnExit<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 /// Runs until `shutdown` is set. Returns what it did.
 pub(crate) fn run_validator_loop(
     config: ValidatorLoopConfig,
     shutdown: &AtomicBool,
 ) -> Result<ValidatorLoopReport, String> {
+    let _shutdown_on_exit = ShutdownOnExit(shutdown);
     config.validate()?;
     let topology = read_topology_file(&config.topology_file)?;
     let local_status = status(NodeOptions {
@@ -1487,6 +1625,8 @@ pub(crate) fn run_validator_loop(
     })
     .map_err(|error| format!("validator loop status failed: {error}"))?;
     validate_status_matches_topology(&local_status, &topology)?;
+    postfiat_node::reconcile_transactional_tip_sidecar(&config.data_dir)
+        .map_err(|error| format!("validator loop sidecar reconcile failed: {error}"))?;
     let loop_dir = validator_loop_dir(&config.data_dir);
     std::fs::create_dir_all(loop_dir.join("rounds"))
         .map_err(|error| format!("validator loop directory create failed: {error}"))?;
@@ -1609,7 +1749,7 @@ pub(crate) fn run_validator_loop(
             thread::sleep(poll);
         }
         drop(lifecycle);
-        runtime.report.final_height = match read_tip_height(&config.data_dir) {
+        runtime.report.final_height = match read_tip_height_authoritative(&config.data_dir) {
             Ok(height) => height,
             Err(error) => {
                 result = Err(error);
@@ -1653,6 +1793,7 @@ fn enter_height(
     state.failed_aggregations.retain(|(h, _, _)| *h >= height);
     state.context = Some(height_context(&runtime.config.data_dir, height)?);
     prune_old_loop_artifacts(&runtime.loop_dir, height);
+    prune_old_vote_request_artifacts(&runtime.config.vote_dir, height);
     let pruned = postfiat_node::prune_unexecutable_mempool_entries(&runtime.config.data_dir)
         .map_err(|error| format!("validator loop mempool prune failed: {error}"))?;
     runtime.event(
@@ -2337,7 +2478,7 @@ fn propose(
         required_parent: None,
     });
     let round_ms = started.elapsed().as_millis() as u64;
-    let tip_after = read_tip_height(&runtime.config.data_dir)?;
+    let tip_after = read_tip_height_authoritative(&runtime.config.data_dir)?;
     let finalized = tip_after >= height;
     if finalized {
         note_tip_height_observed(&runtime.config.data_dir, tip_after);
@@ -2595,14 +2736,35 @@ fn request_carries_proxy_round_skip_params(request: &RpcRequest) -> bool {
     false
 }
 
-fn confirmed_finality(data_dir: &Path, tx_id: &str) -> Option<TxFinalityReport> {
-    tx_finality(TxFinalityQueryOptions {
+enum FinalityProbe {
+    Confirmed(Box<TxFinalityReport>),
+    NotFound,
+    TransientError,
+}
+
+fn probe_confirmed_finality(data_dir: &Path, tx_id: &str) -> FinalityProbe {
+    match tx_finality(TxFinalityQueryOptions {
         data_dir: data_dir.to_path_buf(),
         tx_id: tx_id.to_string(),
         audit_block_log: false,
-    })
-    .ok()
-    .filter(|finality| finality.confirmed)
+    }) {
+        Ok(finality) if finality.confirmed => FinalityProbe::Confirmed(Box::new(finality)),
+        Ok(_) => FinalityProbe::NotFound,
+        Err(error) if postfiat_node::tx_finality_error_is_transaction_not_found(&error) => {
+            FinalityProbe::NotFound
+        }
+        Err(_) => FinalityProbe::TransientError,
+    }
+}
+
+fn sleep_until_deadline(wait_start: Instant, deadline: Duration, sleep_ms: u64) -> bool {
+    let elapsed = wait_start.elapsed();
+    if elapsed >= deadline {
+        return false;
+    }
+    let remaining = deadline.saturating_sub(elapsed);
+    thread::sleep(Duration::from_millis(sleep_ms).min(remaining));
+    true
 }
 
 /// When a validator loop runs on this node, mempool-backed transparent
@@ -2657,32 +2819,60 @@ pub(crate) fn rpc_submit_via_validator_loop(
     };
     let total_start = Instant::now();
     let result = (|| -> Result<RpcResponse, (String, String)> {
-        let mut replay = true;
+        let mut replay = false;
         let mut mempool_submit_ms = 0.0;
-        if confirmed_finality(&context.data_dir, &submit.tx_id).is_none() {
-            replay = false;
-            let admit_start = Instant::now();
-            let admitted = {
-                let _guard = context.mempool_mutation_lock.lock().map_err(|_| {
-                    (
-                        "rpc_mempool_mutation_lock_poisoned".to_string(),
-                        "mempool mutation lock poisoned".to_string(),
-                    )
-                })?;
+        let mut immediate_finality = None;
+        let mut last_checked_tip: Option<(u64, String)> = None;
+        let mut last_probe: Option<Instant> = None;
+        {
+            let _guard = context.mempool_mutation_lock.lock().map_err(|_| {
+                (
+                    "rpc_mempool_mutation_lock_poisoned".to_string(),
+                    "mempool mutation lock poisoned".to_string(),
+                )
+            })?;
+            let mut store_lease = NodeStore::new(&context.data_dir)
+                .transactional_store_lease()
+                .ok()
+                .flatten();
+            // Capture the sidecar before probing so a block commit racing with
+            // this probe advances the sidecar past `last_checked_tip`.
+            let sidecar_before = postfiat_node::read_transactional_tip_sidecar(&context.data_dir);
+            match probe_confirmed_finality(&context.data_dir, &submit.tx_id) {
+                FinalityProbe::Confirmed(finality) => {
+                    replay = true;
+                    immediate_finality = Some(*finality);
+                }
+                FinalityProbe::NotFound => {
+                    last_checked_tip = sidecar_before;
+                    last_probe = Some(Instant::now());
+                }
+                FinalityProbe::TransientError => {}
+            }
+            if immediate_finality.is_none() {
+                let admit_start = Instant::now();
                 let _ = postfiat_node::prune_unexecutable_mempool_entries(&context.data_dir);
-                admit_with_stale_retry(&context.data_dir, || (submit.admit)(&context.data_dir))
-            };
-            mempool_submit_ms = monotonic_elapsed_ms(admit_start);
-            match admitted {
-                Ok(()) => {}
-                // Already pending here (a retry, or a peer pushed it first).
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => {
-                    if confirmed_finality(&context.data_dir, &submit.tx_id).is_none() {
-                        return Err((
-                            "rpc_finality_submit_failed".to_string(),
-                            format!("{} admission failed: {error}", submit.event),
-                        ));
+                let admitted =
+                    admit_with_stale_retry_with_lease(&context.data_dir, &mut store_lease, || {
+                        (submit.admit)(&context.data_dir)
+                    });
+                mempool_submit_ms = monotonic_elapsed_ms(admit_start);
+                match admitted {
+                    Ok(()) => {}
+                    // Already pending here (a retry, or a peer pushed it first).
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(error) => {
+                        match probe_confirmed_finality(&context.data_dir, &submit.tx_id) {
+                            FinalityProbe::Confirmed(finality) => {
+                                immediate_finality = Some(*finality);
+                            }
+                            FinalityProbe::NotFound | FinalityProbe::TransientError => {
+                                return Err((
+                                    "rpc_finality_submit_failed".to_string(),
+                                    format!("{} admission failed: {error}", submit.event),
+                                ));
+                            }
+                        }
                     }
                 }
             }
@@ -2690,20 +2880,112 @@ pub(crate) fn rpc_submit_via_validator_loop(
         let wait_start = Instant::now();
         let wait_ms = validator_loop_rpc_finality_wait_ms();
         let deadline = Duration::from_millis(wait_ms);
-        let finality = loop {
-            if let Some(finality) = confirmed_finality(&context.data_dir, &submit.tx_id) {
-                break finality;
+        let fallback_probe_interval =
+            Duration::from_millis(VALIDATOR_LOOP_RPC_FINALITY_SIDECAR_FALLBACK_PROBE_MS);
+        let pre_sidecar_redb_interval =
+            Duration::from_millis(VALIDATOR_LOOP_RPC_FINALITY_PRE_SIDECAR_REDB_POLL_MS);
+        let probe_lease_deadline =
+            Duration::from_millis(VALIDATOR_LOOP_RPC_FINALITY_LEASE_DEADLINE_MS);
+        let finality = if let Some(finality) = immediate_finality {
+            finality
+        } else {
+            loop {
+                let timeout_err = || {
+                    (
+                        "rpc_finality_timeout".to_string(),
+                        format!(
+                            "transaction `{}` was admitted but is not final after {} ms; it stays pending",
+                            submit.tx_id, wait_ms
+                        ),
+                    )
+                };
+                if let Some(tip) = postfiat_node::read_transactional_tip_sidecar(&context.data_dir)
+                {
+                    let sidecar_unchanged = last_checked_tip.as_ref() == Some(&tip);
+                    let fallback_due =
+                        last_probe.is_none_or(|at| at.elapsed() >= fallback_probe_interval);
+                    if sidecar_unchanged && !fallback_due {
+                        if !sleep_until_deadline(
+                            wait_start,
+                            deadline,
+                            VALIDATOR_LOOP_RPC_FINALITY_POLL_MS,
+                        ) {
+                            return Err(timeout_err());
+                        }
+                        continue;
+                    }
+                    let probe = postfiat_storage::transactional::with_writer_lease_deadline(
+                        probe_lease_deadline,
+                        || probe_confirmed_finality(&context.data_dir, &submit.tx_id),
+                    );
+                    last_probe = Some(Instant::now());
+                    match probe {
+                        FinalityProbe::Confirmed(finality) => break *finality,
+                        FinalityProbe::NotFound => {
+                            last_checked_tip = Some(tip);
+                            if !sleep_until_deadline(
+                                wait_start,
+                                deadline,
+                                VALIDATOR_LOOP_RPC_FINALITY_POLL_MS,
+                            ) {
+                                return Err(timeout_err());
+                            }
+                        }
+                        FinalityProbe::TransientError => {
+                            if !sleep_until_deadline(
+                                wait_start,
+                                deadline,
+                                VALIDATOR_LOOP_RPC_FINALITY_BUSY_BACKOFF_MS,
+                            ) {
+                                return Err(timeout_err());
+                            }
+                        }
+                    }
+                } else {
+                    let redb_present =
+                        postfiat_node::transactional_database_present(&context.data_dir);
+                    if redb_present
+                        && last_probe.is_some_and(|at| at.elapsed() < pre_sidecar_redb_interval)
+                    {
+                        if !sleep_until_deadline(
+                            wait_start,
+                            deadline,
+                            VALIDATOR_LOOP_RPC_FINALITY_POLL_MS,
+                        ) {
+                            return Err(timeout_err());
+                        }
+                        continue;
+                    }
+                    let probe = postfiat_storage::transactional::with_writer_lease_deadline(
+                        probe_lease_deadline,
+                        || probe_confirmed_finality(&context.data_dir, &submit.tx_id),
+                    );
+                    last_probe = Some(Instant::now());
+                    match probe {
+                        FinalityProbe::Confirmed(finality) => break *finality,
+                        FinalityProbe::NotFound => {
+                            last_checked_tip = None;
+                            if !sleep_until_deadline(
+                                wait_start,
+                                deadline,
+                                VALIDATOR_LOOP_RPC_FINALITY_POLL_MS,
+                            ) {
+                                return Err(timeout_err());
+                            }
+                        }
+                        FinalityProbe::TransientError => {
+                            let backoff_ms = if redb_present {
+                                VALIDATOR_LOOP_RPC_FINALITY_BUSY_BACKOFF_MS
+                            } else {
+                                VALIDATOR_LOOP_RPC_FINALITY_POLL_MS
+                            };
+                            if !sleep_until_deadline(wait_start, deadline, backoff_ms) {
+                                return Err(timeout_err());
+                            }
+                        }
+                    }
+                }
             }
-            if wait_start.elapsed() >= deadline {
-                return Err((
-                    "rpc_finality_timeout".to_string(),
-                    format!(
-                        "transaction `{}` was admitted but is not final after {} ms; it stays pending",
-                        submit.tx_id, wait_ms
-                    ),
-                ));
-            }
-            thread::sleep(Duration::from_millis(VALIDATOR_LOOP_RPC_FINALITY_POLL_MS));
         };
         if !finality.receipt.accepted {
             return Err((
@@ -2836,42 +3118,74 @@ pub(crate) fn run_transport_validator_node_cli(flags: &[String]) -> Result<(), S
         signer_socket.as_deref(),
     )?;
     let shutdown = transport_runtime::transport_validator_shutdown_flag();
-    let loop_handle = thread::spawn(move || run_validator_loop(config, shutdown));
-    let mut first_pass = true;
-    let serve_result = loop {
-        let catch_up_on_start = first_pass;
-        first_pass = false;
-        let result = transport_runtime::transport_validator_serve_inner(
-            data_dir.clone(),
-            topology_file.clone(),
-            key_file.clone(),
-            vote_dir.clone(),
-            bind_host.clone(),
-            connections_per_pass,
-            timeout_ms,
-            event_log.clone(),
-            require_signed_proposal,
-            None,
-            catch_up_on_start,
-            #[cfg(test)]
-            None,
-            shutdown,
-        );
-        if result.is_err() || shutdown.load(Ordering::Acquire) {
-            break result.map(|_| ());
-        }
-    };
-    shutdown.store(true, Ordering::Release);
-    let loop_report = loop_handle
-        .join()
-        .map_err(|_| "validator loop thread panicked".to_string())?;
+    let coordinated = run_coordinated_loop_and_serve(
+        shutdown,
+        move |shutdown| run_validator_loop(config, shutdown),
+        |catch_up_on_start, shutdown| {
+            transport_runtime::transport_validator_serve_inner(
+                data_dir.clone(),
+                topology_file.clone(),
+                key_file.clone(),
+                vote_dir.clone(),
+                bind_host.clone(),
+                connections_per_pass,
+                timeout_ms,
+                event_log.clone(),
+                require_signed_proposal,
+                None,
+                catch_up_on_start,
+                #[cfg(test)]
+                None,
+                shutdown,
+            )
+            .map(|_| ())
+        },
+    );
     drop(guards);
-    serve_result?;
-    let report = loop_report?;
+    let report = coordinated?;
     let json = serde_json::to_string_pretty(&report)
         .map_err(|error| format!("validator loop report serialization failed: {error}"))?;
     println!("{json}");
     Ok(())
+}
+
+/// Runs the validator loop thread and serve passes together against one
+/// shutdown flag so any loop error or panic stops serving immediately.
+fn run_coordinated_loop_and_serve<R, L, S>(
+    shutdown: &AtomicBool,
+    run_loop: L,
+    mut run_serve_pass: S,
+) -> Result<R, String>
+where
+    R: Send,
+    L: FnOnce(&AtomicBool) -> Result<R, String> + Send,
+    S: FnMut(bool, &AtomicBool) -> Result<(), String>,
+{
+    thread::scope(|scope| {
+        let loop_handle = scope.spawn(|| {
+            let _shutdown_on_exit = ShutdownOnExit(shutdown);
+            run_loop(shutdown)
+        });
+        let _serve_shutdown_on_exit = ShutdownOnExit(shutdown);
+        let mut first_pass = true;
+        let serve_result = loop {
+            if shutdown.load(Ordering::Acquire) {
+                break Ok(());
+            }
+            let catch_up_on_start = first_pass;
+            first_pass = false;
+            let result = run_serve_pass(catch_up_on_start, shutdown);
+            if result.is_err() || shutdown.load(Ordering::Acquire) {
+                break result;
+            }
+        };
+        shutdown.store(true, Ordering::Release);
+        let loop_report = loop_handle
+            .join()
+            .map_err(|_| "validator loop thread panicked".to_string())?;
+        serve_result?;
+        loop_report
+    })
 }
 
 #[cfg(test)]

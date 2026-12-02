@@ -52,7 +52,8 @@ print(wallet.address)
 from postfiat_rpc import request_faucet_pft
 
 funding = request_faucet_pft(
-    data_dir="devnet/local/validator-0",
+    data_dir="devnet/local/node0",
+    faucet_key_file="devnet/local/faucet_key.json",
     to_address=wallet.address,
     amount=1_000,
 )
@@ -60,10 +61,9 @@ funding = request_faucet_pft(
 print(funding.tx_id)
 ```
 
-`request_faucet_pft()` signs with `<data_dir>/faucet_key.json` and takes no
-faucet key path. Chains created since #390, `scripts/devnet-up` included, keep
-the faucet key outside every data directory; there, fund the wallet with the
-CLI flow of the [faucet runbook](../runbooks/faucet-testnet-transactions.md).
+Pass `faucet_key_file` to the faucet key written outside the validator data
+directory (for `scripts/devnet-up`, `devnet/local/faucet_key.json`). See the
+[faucet runbook](../runbooks/faucet-testnet-transactions.md) for the CLI flow.
 
 ## Send Transparent PFT
 

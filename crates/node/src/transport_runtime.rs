@@ -1236,12 +1236,17 @@ fn handle_transport_validator_connection(
         // A catch-up read takes the store only inside its own handler, after
         // it is admitted and for as long as it builds its answer: the node's
         // rpc-serve, a separate process, must get the store between reads.
-        let catch_up_request = line_result
+        // Validator-loop inbox messages (tx_share, timeout_vote) only enqueue
+        // into memory and never touch the transactional store either.
+        let skip_upfront_store_lease = line_result
             .as_ref()
             .ok()
             .and_then(|line| transport_envelope_schema(line).ok())
-            .is_some_and(|schema| schema == TRANSPORT_CATCH_UP_READ_REQUEST_SCHEMA);
-        if !catch_up_request {
+            .is_some_and(|schema| {
+                schema == TRANSPORT_CATCH_UP_READ_REQUEST_SCHEMA
+                    || crate::validator_loop::is_validator_loop_schema(&schema)
+            });
+        if !skip_upfront_store_lease {
             store_lease = postfiat_node::hold_transactional_store(&data_dir)?;
         }
         // A full status read decodes the whole ledger. Batch and block-vote validation only
@@ -1273,8 +1278,9 @@ fn handle_transport_validator_connection(
             None
         };
         let local_status = match cached_identity_status {
-            // Reads use the identity fields only, and never touch the store here.
-            Some(identity_status) if catch_up_request => identity_status,
+            // Reads and validator-loop inbox envelopes use the identity fields
+            // only, and never touch the store here.
+            Some(identity_status) if skip_upfront_store_lease => identity_status,
             Some(identity_status) => {
                 // status() recovers an interrupted ordered commit before reading;
                 // keep that guarantee ahead of vote creation.
@@ -1793,7 +1799,8 @@ fn transport_one_shot_exchange(
     let peer_address = socket_address(&peer.host, peer.p2p_port);
     let mut stream = connect_transport_stream(&peer_address, timeout_ms, "one-shot dial")?;
     let (line, _, _) =
-        transport_vote_exchange_on_stream(&mut stream, envelope_json, timeout_ms, None)?;
+        transport_vote_exchange_on_stream(&mut stream, envelope_json, timeout_ms, None)
+            .map_err(TransportVoteExchangeError::into_message)?;
     Ok(line)
 }
 
@@ -2099,6 +2106,106 @@ fn handle_transport_block_vote_connection(
     )
 }
 
+/// Exact byte length of `s` when serialized as a JSON string by `serde_json`,
+/// including surrounding quotes and escape sequences, without allocating.
+pub(super) fn json_escaped_string_len(s: &str) -> usize {
+    let mut len = 2usize;
+    for byte in s.bytes() {
+        len = len.saturating_add(match byte {
+            b'"' | b'\\' | 0x08 | 0x0c | b'\n' | b'\r' | b'\t' => 2,
+            0x00..=0x1f => 6,
+            _ => 1,
+        });
+    }
+    len
+}
+
+/// Verifies in memory that a proposal or prepare-vote request is a genuine
+/// consensus-v2 `high_qc` re-proposal before allowing an oversized batch to be
+/// written to disk.
+fn is_verified_high_qc_reproposal(
+    data_dir: &Path,
+    block_height: u64,
+    view: u64,
+    block_proposal: &BlockProposalFile,
+    timeout_certificate_json: Option<&str>,
+    consensus_v2: Option<&TransportConsensusV2VoteRequest>,
+) -> bool {
+    if view == 0 || block_proposal.block_height != block_height || block_proposal.view != view {
+        return false;
+    }
+    let Some(tc_json) = timeout_certificate_json else {
+        return false;
+    };
+    let Ok(tc_file) = serde_json::from_str::<BlockTimeoutCertificateFile>(tc_json) else {
+        return false;
+    };
+    if tc_file.block_height != block_height || tc_file.view.checked_add(1) != Some(view) {
+        return false;
+    }
+    let Some(v2_tc) = tc_file.consensus_v2_certificate.as_ref() else {
+        return false;
+    };
+    if v2_tc.high_qc.is_none() {
+        return false;
+    }
+    if postfiat_node::verify_block_timeout_certificate(data_dir, &tc_file).is_err() {
+        return false;
+    }
+    if !matches!(
+        consensus_v2_required_reproposal(data_dir, block_proposal, Some(v2_tc)),
+        Ok(None)
+    ) {
+        return false;
+    }
+    if let Some(request) = consensus_v2 {
+        if verify_consensus_v2_proposal_matches_block(block_proposal, &request.proposal).is_err() {
+            return false;
+        }
+        if request.proposal.valid_qc != v2_tc.high_qc {
+            return false;
+        }
+        if request.timeout_certificate.as_ref() != Some(v2_tc) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Verifies in memory that a consensus-v2 precommit vote request carries a
+/// valid quorum-signed `prepare_qc` bound to this proposal and round before
+/// allowing an oversized batch to be written to disk.
+fn is_verified_precommit_request(
+    data_dir: &Path,
+    block_height: u64,
+    view: u64,
+    block_proposal: &BlockProposalFile,
+    request: &TransportConsensusV2VoteRequest,
+) -> bool {
+    if request.phase != postfiat_types::ConsensusV2Phase::Precommit {
+        return false;
+    }
+    let Some(prepare_qc) = request.prepare_qc.as_ref() else {
+        return false;
+    };
+    if prepare_qc.phase != postfiat_types::ConsensusV2Phase::Prepare
+        || prepare_qc.round.height != block_height
+        || prepare_qc.round.view != view
+    {
+        return false;
+    }
+    if verify_consensus_v2_proposal_matches_block(block_proposal, &request.proposal).is_err() {
+        return false;
+    }
+    if prepare_qc.block.as_ref() != Some(&request.proposal.block) {
+        return false;
+    }
+    let Ok((domain, validators)) = live_consensus_v2_context(data_dir) else {
+        return false;
+    };
+    postfiat_ordering_fast::verify_consensus_v2_qc(&domain, &validators, prepare_qc).is_ok()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_transport_block_proposal_line(
     stream: &mut TcpStream,
@@ -2111,6 +2218,23 @@ fn handle_transport_block_proposal_line(
 ) -> Result<TransportBlockProposalResponseEnvelope, String> {
     let envelope = parse_transport_block_proposal_request(line)?;
     validate_transport_block_proposal_request(&envelope, data_dir, topology, local_status)?;
+
+    let embedded_batch_bytes = json_escaped_string_len(&envelope.batch_json);
+    if embedded_batch_bytes > crate::validator_loop::MAX_VALIDATOR_LOOP_BLOCK_BYTES
+        && !is_verified_high_qc_reproposal(
+            data_dir,
+            envelope.block_height,
+            envelope.view,
+            &envelope.expected_proposal,
+            envelope.timeout_certificate_json.as_deref(),
+            None,
+        )
+    {
+        return Err(format!(
+            "transport block proposal refused: fresh batch embedded JSON size {embedded_batch_bytes} exceeds maximum {} bytes",
+            crate::validator_loop::MAX_VALIDATOR_LOOP_BLOCK_BYTES
+        ));
+    }
 
     static PROPOSAL_REQUEST_DIR_LOCK: std::sync::OnceLock<Mutex<()>> =
         std::sync::OnceLock::new();
@@ -2343,10 +2467,44 @@ fn handle_transport_block_vote_line(
     validate_signed_proposal_policy(&envelope.proposal_json, require_signed_proposal)?;
     timings.signed_proposal_policy_ms = monotonic_elapsed_ms(stage_start);
 
-    // Local prepare-vote policy: while the validator block loop is running,
+    // Local prepare-vote policy: refuse oversized fresh batches before parsing
+    // or writing request files, and while the validator block loop is running,
     // refuse to prepare-vote on a fresh empty heartbeat block before the
     // voter's minimum heartbeat interval has elapsed. Never applied to
-    // precommits, high_qc re-proposals, replay, or catch-up.
+    // verified precommits, verified high_qc re-proposals, replay, or catch-up.
+    let embedded_batch_bytes = json_escaped_string_len(&envelope.batch_json);
+    if embedded_batch_bytes > crate::validator_loop::MAX_VALIDATOR_LOOP_BLOCK_BYTES {
+        let exempt = serde_json::from_str::<BlockProposalFile>(&envelope.proposal_json)
+            .ok()
+            .is_some_and(|block_proposal| {
+                let verified_precommit =
+                    envelope.consensus_v2.as_ref().is_some_and(|request| {
+                        is_verified_precommit_request(
+                            data_dir,
+                            envelope.block_height,
+                            envelope.view,
+                            &block_proposal,
+                            request,
+                        )
+                    });
+                verified_precommit
+                    || is_verified_high_qc_reproposal(
+                        data_dir,
+                        envelope.block_height,
+                        envelope.view,
+                        &block_proposal,
+                        envelope.timeout_certificate_json.as_deref(),
+                        envelope.consensus_v2.as_ref(),
+                    )
+            });
+        if !exempt {
+            return Err(format!(
+                "transport block vote refused: fresh batch embedded JSON size {embedded_batch_bytes} exceeds maximum {} bytes",
+                crate::validator_loop::MAX_VALIDATOR_LOOP_BLOCK_BYTES
+            ));
+        }
+    }
+
     let is_precommit = envelope.consensus_v2.as_ref().is_some_and(|request| {
         request.phase == postfiat_types::ConsensusV2Phase::Precommit
     });

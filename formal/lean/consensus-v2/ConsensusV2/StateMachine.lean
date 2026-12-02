@@ -7,7 +7,7 @@ import ConsensusV2.Quorum
 Hand-written executable Lean 4 model of the functions named below. There is no mechanical
 link to the Rust code: each definition was written by reading the Rust function of the same
 name at commit `cade001b2` plus this change, and must be kept in step by hand.
-- `crates/ordering_fast/src/consensus_v2.rs` (lines 430-1447)
+- `crates/ordering_fast/src/consensus_v2.rs`
 - `crates/node/src/consensus_v2_finality.rs` (`consensus_v2_required_reproposal`)
 - `crates/node/src/block_finality.rs` (`consensus_v2_proposer_view_spent`, commit `eb0981e71`)
 - `crates/node/src/vote_locks.rs` (`reserve_block_proposal_vote_lock`, `validate_block_proposal_vote_lock`)

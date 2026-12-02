@@ -675,7 +675,17 @@ fn resolve_path_without_creating(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
-fn ensure_faucet_key_path_outside_data_dir(data_dir: &Path, key_path: &Path) -> io::Result<()> {
+fn ensure_key_path_outside_data_dir(
+    data_dir: &Path,
+    key_path: &Path,
+    label: &str,
+) -> io::Result<()> {
+    if key_path.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{label} path must not be empty"),
+        ));
+    }
     let resolved_data_dir = resolve_path_without_creating(data_dir)?;
     let resolved_key = resolve_path_without_creating(key_path)?;
     if resolved_key == resolved_data_dir
@@ -685,7 +695,7 @@ fn ensure_faucet_key_path_outside_data_dir(data_dir: &Path, key_path: &Path) -> 
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
-                "faucet key output `{}` must be outside validator data directory `{}`",
+                "{label} `{}` must be outside validator data directory `{}`",
                 key_path.display(),
                 data_dir.display()
             ),
@@ -694,13 +704,20 @@ fn ensure_faucet_key_path_outside_data_dir(data_dir: &Path, key_path: &Path) -> 
     Ok(())
 }
 
+fn ensure_faucet_key_path_outside_data_dir(data_dir: &Path, key_path: &Path) -> io::Result<()> {
+    ensure_key_path_outside_data_dir(data_dir, key_path, "faucet key output")
+}
+
+/// Refuses any signing key path that resolves inside, equal to, or as an
+/// ancestor of `data_dir`.
+pub fn validate_transfer_key_file_outside_data_dir(
+    data_dir: &Path,
+    key_path: &Path,
+) -> io::Result<()> {
+    ensure_key_path_outside_data_dir(data_dir, key_path, "transfer key file")
+}
+
 fn preflight_faucet_key_output_path(data_dir: &Path, key_path: &Path) -> io::Result<()> {
-    if key_path.as_os_str().is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "faucet key output path must not be empty",
-        ));
-    }
     ensure_faucet_key_path_outside_data_dir(data_dir, key_path)?;
     if std::fs::symlink_metadata(key_path).is_ok() {
         return Err(io::Error::new(
@@ -871,22 +888,10 @@ pub(super) fn init_with_genesis_and_faucet(
 ) -> io::Result<StatusReport> {
     let faucet_balance = validate_genesis_for_init(&genesis)?;
     match faucet {
-        GenesisFaucetKeyTarget::None => {
-            let mut faucet_key = create_dev_key_file()?;
-            let faucet_account = Account::new(
-                faucet_key.address.clone(),
-                faucet_balance,
-                Some(faucet_key.public_key_hex.clone()),
-            );
-            faucet_key.private_key_hex.zeroize();
-            finish_init_with_genesis(
-                data_dir,
-                node_id,
-                genesis,
-                faucet_account,
-                FaucetKeyWrite::None,
-            )
-        }
+        GenesisFaucetKeyTarget::None => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "genesis faucet key target is required: pass --faucet-key-output PATH or --faucet-account-file PATH so the genesis supply is not locked to an unrecoverable key",
+        )),
         GenesisFaucetKeyTarget::WriteOutsideDataDir(key_path) => {
             preflight_faucet_key_output_path(&data_dir, &key_path)?;
             let mut faucet_key = create_dev_key_file()?;

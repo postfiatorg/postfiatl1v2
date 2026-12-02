@@ -121,6 +121,39 @@ fn flag_present(args: &[String], flag: &str) -> bool {
     args.iter().any(|arg| arg == flag)
 }
 
+fn parse_transfer_key_file(
+    flags: &[String],
+    command: &str,
+    data_dir: &Path,
+) -> Result<Option<PathBuf>, String> {
+    #[cfg(not(debug_assertions))]
+    {
+        if !flag_present(flags, "--key-file") {
+            return Err(format!(
+                "missing --key-file: `{command}` requires an explicit --key-file outside --data-dir in release builds"
+            ));
+        }
+        let path = flag_value(flags, "--key-file")
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| "missing value for --key-file".to_string())?;
+        let key_path = PathBuf::from(path);
+        postfiat_node::validate_transfer_key_file_outside_data_dir(data_dir, &key_path)
+            .map_err(|error| format!("{command} failed: {error}"))?;
+        Ok(Some(key_path))
+    }
+    #[cfg(debug_assertions)]
+    {
+        let _ = (command, data_dir);
+        if !flag_present(flags, "--key-file") {
+            return Ok(None);
+        }
+        let path = flag_value(flags, "--key-file")
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| "missing value for --key-file".to_string())?;
+        Ok(Some(PathBuf::from(path)))
+    }
+}
+
 fn require_unsafe_devnet_file_signer(flags: &[String], service: &str) -> Result<(), String> {
     if flag_present(flags, "--unsafe-devnet-file-signer") {
         return Ok(());
@@ -602,13 +635,25 @@ const FAUCET_USAGE_LINE: &str = "  postfiat-node faucet [--data-dir PATH | --key
 #[cfg(not(debug_assertions))]
 const FAUCET_USAGE_LINE: &str = "";
 
+#[cfg(debug_assertions)]
+const TRANSFER_USAGE_LINES: &str = "\
+  postfiat-node transfer [--data-dir PATH] [--key-file PATH] --to ADDRESS --amount AMOUNT\n\
+  postfiat-node batch-transfer [--data-dir PATH] [--key-file PATH] --to ADDRESS --amount AMOUNT --batch-file PATH\n\
+  postfiat-node mempool-submit-transfer [--data-dir PATH] [--key-file PATH] --to ADDRESS --amount AMOUNT\n";
+#[cfg(not(debug_assertions))]
+const TRANSFER_USAGE_LINES: &str = "\
+  postfiat-node transfer [--data-dir PATH] --key-file PATH --to ADDRESS --amount AMOUNT\n\
+  postfiat-node batch-transfer [--data-dir PATH] --key-file PATH --to ADDRESS --amount AMOUNT --batch-file PATH\n\
+  postfiat-node mempool-submit-transfer [--data-dir PATH] --key-file PATH --to ADDRESS --amount AMOUNT\n";
+
 fn print_usage() {
     let faucet_usage = FAUCET_USAGE_LINE;
+    let transfer_usage = TRANSFER_USAGE_LINES;
     eprintln!(
         r#"usage:
-  postfiat-node init [--data-dir PATH] [--chain-id ID] [--node-id ID] [--validators N] [--native-supply-atoms N] [--faucet-key-output PATH | --faucet-account-file PATH]
-  postfiat-node init --genesis-file PATH [--data-dir PATH] [--node-id ID] [--faucet-key-output PATH | --faucet-account-file PATH]
-  postfiat-node init-consensus-v2 [--data-dir PATH] [--chain-id ID] [--node-id ID] [--validators N] [--native-supply-atoms N] --activation-height N [--storage-activation-height N] [--heartbeat-activation-height N] [--block-clock-activation-height N] [--faucet-key-output PATH | --faucet-account-file PATH]
+  postfiat-node init [--data-dir PATH] [--chain-id ID] [--node-id ID] [--validators N] [--native-supply-atoms N] (--faucet-key-output PATH | --faucet-account-file PATH)
+  postfiat-node init --genesis-file PATH [--data-dir PATH] [--node-id ID] (--faucet-key-output PATH | --faucet-account-file PATH)
+  postfiat-node init-consensus-v2 [--data-dir PATH] [--chain-id ID] [--node-id ID] [--validators N] [--native-supply-atoms N] --activation-height N [--storage-activation-height N] [--heartbeat-activation-height N] [--block-clock-activation-height N] (--faucet-key-output PATH | --faucet-account-file PATH)
   postfiat-node topology [--chain-id ID] [--validators N] [--native-supply-atoms N] [--base-port PORT] [--hosts CSV --rpc-base-port PORT] [--output PATH]
   postfiat-node topology --genesis-file PATH [--base-port PORT] [--hosts CSV --rpc-base-port PORT] [--output PATH]
   postfiat-node topology-consensus-v2 [--chain-id ID] [--validators N] [--native-supply-atoms N] [--base-port PORT] [--hosts CSV --rpc-base-port PORT] --activation-height N [--storage-activation-height N] [--heartbeat-activation-height N] [--block-clock-activation-height N] [--output PATH]
@@ -712,10 +757,7 @@ fn print_usage() {
   postfiat-node wallet-sign-offer-transaction --key-file PATH --chain-id ID --genesis-hash HASH --protocol-version N --fee FEE --sequence N --operation-json JSON
   postfiat-node wallet-test-vector [--chain-id ID] [--validators N] (--master-seed-hex HEX | --master-seed-hex-file PATH) [--account-index N] --to ADDRESS --amount AMOUNT [--sequence N] [--signature-seed-hex HEX | --signature-seed-hex-file PATH]
   postfiat-node orchard-test-vector [--chain-id ID] [--validators N] [--spending-key-seed-hex HEX] [--value N] [--fee N] [--build-seed-hex HEX] [--proof-seed-hex HEX] [--signature-seed-hex HEX] [--external-binding-hash HEX | --no-external-binding]
-  postfiat-node transfer [--data-dir PATH] [--key-file PATH] --to ADDRESS --amount AMOUNT
-  postfiat-node batch-transfer [--data-dir PATH] [--key-file PATH] --to ADDRESS --amount AMOUNT --batch-file PATH
-  postfiat-node mempool-submit-transfer [--data-dir PATH] [--key-file PATH] --to ADDRESS --amount AMOUNT
-  postfiat-node mempool-submit-signed-transfer [--data-dir PATH] --transfer-file PATH
+{transfer_usage}  postfiat-node mempool-submit-signed-transfer [--data-dir PATH] --transfer-file PATH
   postfiat-node mempool-submit-signed-payment-v2 [--data-dir PATH] --signed-payment-v2-json JSON
   postfiat-node mempool-submit-signed-asset-transaction [--data-dir PATH] --signed-asset-transaction-json JSON
   postfiat-node mempool-submit-signed-escrow-transaction [--data-dir PATH] --signed-escrow-transaction-json JSON
