@@ -19,23 +19,19 @@ path = "docs/specs/account-key-rotation-boundary.md"
 
 [[proofs]]
 package = "formal/lean/execution-ledger"
-kind = "lean4"
-covers = "crates/execution/src/entrypoints.rs (execute_transfer_checked), crates/execution/src/fees_offer_planning.rs (required_account_reserve), crates/execution/src/rejected_fee_claim.rs"
+covers = "crates/execution/src/entrypoints.rs (execute_transfer_checked), crates/execution/src/fees_offer_planning.rs (required_account_reserve), crates/execution/src/rejected_fee_claim.rs (single-signer path only: rejection_code_is_fee_claimable, single_signer_fee_claim_debit, apply_fee_claim_debit; Ledger.burnedFees is a model-only counter and supply sums account balances only; does not cover envelope parsing, ML-DSA-65 verification, two-signer atomic-swap fee claims, escrows, offers, shielded pools, or crates/storage)"
 
 [[proofs]]
 package = "formal/lean/fastpay-v3"
-kind = "lean4"
-covers = "crates/execution/src/owned_transfer_recovery.rs"
+covers = "crates/execution/src/owned_transfer_recovery.rs (hand-written model of record_fastpay_recovery_reveal_v1/v2 and execute_fastpay_recovery_decision_v1/v2; single committee, no validator lock table or activation height switch)"
 
 [[proofs]]
 package = "formal/lean/navcoin-vault"
-kind = "lean4"
-covers = "crates/execution/src/market_policy.rs, crates/execution/src/nav_vault_asset_execution.rs, crates/execution/src/b23_facility.rs"
+covers = "crates/execution/src/market_policy.rs, crates/execution/src/nav_vault_asset_execution.rs, crates/execution/src/b23_facility.rs (hand-written model of NAV primary-market arithmetic, rounding, backing-floor solvency, and multi-venue supply conservation; see package README for known deviations)"
 
 [[proofs]]
 package = "formal/lean/bridge-finality"
-kind = "lean4"
-covers = "crates/types/src/solana_bridge.rs, crates/execution/src/solana_bridge.rs, crates/execution/src/nav_vault_asset_execution.rs, crates/execution/src/pftl_uniswap_ethereum_verification.rs"
+covers = "crates/types/src/solana_bridge.rs (SolanaLightClient::validate, slot_epoch, client_at, apply_verified_handoff, successor_from), crates/execution/src/solana_bridge.rs (apply_proof, credit_verified), crates/execution/src/nav_vault_asset_execution.rs (apply_pftl_uniswap_export_debit, _destination_consume, _refund_source, _return_import), crates/execution/src/pftl_uniswap_ethereum_verification.rs (verify_destination_consume, verify_source_refund, verify_return_import); package also models Solidity contracts (PFTLReceiptFinalityVerifierV1/V2.sol, PFTLUniswapPrimaryMarketV2.sol) and crates/bridge/src/lib.rs (hand-written model; SP1/handoff soundness assumed)"
 
 [[verification]]
 path = "crates/fuzz_harness"
