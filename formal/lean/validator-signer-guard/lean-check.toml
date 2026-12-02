@@ -1,3 +1,5 @@
+executables = ["validator_signer_guard_check"]
+
 [theorems]
 "ValidatorSignerGuard.advanceCost_eq_zero_of_roundLe" = "ee09b37406f631a6c83db5354fc46d0d2b6d13b0b257d9a50618f05d12ec6499"
 "ValidatorSignerGuard.allowance_at_bounded" = "f6699c35ec9468b18de09084355dc70b4ea479d824931546b0dd4801bc50b4e6"
