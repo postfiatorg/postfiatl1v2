@@ -53,7 +53,7 @@ A `[[posts]]` entry is the public address of a published post, exactly as the si
 
 ## Priorities
 
-`superstructure/priorities.toml` is the ordered priority list for the repository. The first entry is the top priority. Each entry has an `id`, a `title`, the `document` that defines it, the `components` it changes, an `owner`, and the Task Node `tasks` that carry it. The checker fails on a missing document, an unknown component or a malformed task id.
+`superstructure/priorities.toml` is the ordered priority list for the repository. The first entry is the top priority. Each entry has an `id`, a `title`, the `document` that defines it, the `components` it changes, an `owner`, and the Task Node `tasks` that carry it. An entry may also list `terms`: phrases that mark a commit, pull request or task title as work on that priority, in any repository. Links made that way are labelled as matched by title. The checker fails on a missing document, an unknown component or a malformed task id.
 
 ## Contributors, tasks and the feed
 

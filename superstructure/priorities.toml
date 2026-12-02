@@ -1,5 +1,7 @@
 # The ordered priority list for this repository. Rank is the order of the entries: the first entry is the top priority.
 # Each entry names the document that defines it, the components it changes, who owns it and the Task Node tasks that carry it.
+# `terms` are phrases; a commit, pull request or Task Node task whose title contains one is counted as work on this priority,
+# in any repository. Such links are shown as matched by title, not as declared.
 # SEEDED from big_milestone/pillars in pillar-number order. The order, owners and component links are the founder's to set.
 
 [[priority]]
@@ -9,6 +11,7 @@ document = "big_milestone/pillars/01-hive-governance.md"
 owner = ""
 components = []
 tasks = []
+terms = ["hive-governance", "hive governance", "@governance", "governance gpu session", "governance metrics", "governance session", "pillar 1"]
 
 [[priority]]
 id = "message-protocol"
@@ -17,6 +20,7 @@ document = "big_milestone/pillars/02-message-protocol.md"
 owner = ""
 components = ["message-protocol"]
 tasks = []
+terms = ["message protocol", "message-protocol", "pf.msg", "pillar 2"]
 
 [[priority]]
 id = "validator-program"
@@ -25,6 +29,7 @@ document = "big_milestone/pillars/03-validator-program.md"
 owner = ""
 components = ["validator-service"]
 tasks = []
+terms = ["validator program", "validator rewards", "validator-program", "pillar 3"]
 
 [[priority]]
 id = "nft-system"
@@ -33,6 +38,7 @@ document = "big_milestone/pillars/04-nft-system.md"
 owner = ""
 components = []
 tasks = []
+terms = ["nft", "pillar 4"]
 
 [[priority]]
 id = "local-task-node"
@@ -41,6 +47,7 @@ document = "big_milestone/pillars/05-local-task-node.md"
 owner = ""
 components = ["pq-privacy"]
 tasks = []
+terms = ["local task node", "local experience", "pfsh03", "tasknode-apple", "pillar 5"]
 
 [[priority]]
 id = "hive-identity"
@@ -49,6 +56,7 @@ document = "big_milestone/pillars/06-hive-identity.md"
 owner = ""
 components = ["identity"]
 tasks = []
+terms = ["hive identity", "nostr", "nip-05", "pillar 6"]
 
 [[priority]]
 id = "navcoin-fees"
@@ -57,6 +65,7 @@ document = "big_milestone/pillars/07-navcoin-fees.md"
 owner = ""
 components = ["navcoin"]
 tasks = []
+terms = ["navcoin fee", "nav fee", "navfeeschedule", "deterministic fee", "pillar 7"]
 
 [[priority]]
 id = "onchain-identity"
@@ -65,6 +74,7 @@ document = "big_milestone/pillars/08-onchain-identity.md"
 owner = ""
 components = ["identity"]
 tasks = []
+terms = ["on-chain identity", "onchain identity", "did:pftl", "identity_set", "trust line", "pillar 8"]
 
 [[priority]]
 id = "finance-hub"
@@ -73,6 +83,7 @@ document = "big_milestone/pillars/09-finance-hub.md"
 owner = ""
 components = []
 tasks = []
+terms = ["finance hub", "finance-hub", "pillar 9"]
 
 [[priority]]
 id = "information-hive-mind"
@@ -81,3 +92,4 @@ document = "big_milestone/pillars/10-information-hive-mind.md"
 owner = ""
 components = []
 tasks = []
+terms = ["information hive mind", "hive mind", "hive-mind", "pillar 10"]
