@@ -1,3 +1,5 @@
+executables = ["identity_flags_check"]
+
 [theorems]
 "IdentityFlags.divergent_replay_never_flags" = "60c9dd92ffce8933943030e49e8429ffee2ca1bab55fcf5f66b11e820e9c2ea0"
 "IdentityFlags.empty_owner_bytes_never_flags" = "03efa5deda0ae6ec1a4b4d7bacd8afee90d86a80c7605ae7886f046f0d519aee"
