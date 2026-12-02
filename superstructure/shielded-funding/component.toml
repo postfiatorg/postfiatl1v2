@@ -6,9 +6,14 @@ visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
 summary = "Shielded Perp-Venue Funding MVP Spec (Hyperliquid + Lighter), ETH-first"
 depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
+tasks = ["task_7f7126b1ac1299b45a9d96ddfe874497"]
 
 [spec]
 path = "docs/specs/shielded-perp-venue-funding-mvp-spec.md"
+
+[[proofs]]
+package = "formal/lean/weth-vault"
+covers = "crates/ethereum-contracts/src/WETHBridgeVaultL1.sol (constructor, setPaused, depositV2, withdrawWithProof, plus unsolicited direct transfer plainTransferIn — 9-decimal 1e9 wei-per-atom solvency, u64 obligation bound, pause guard, and trace-level deposit/withdrawal/burn replay rejection; does not cover transferOwnership, constructor zero-address checks on token_/finalityVerifier_, ExitExecutorV1.sol, PFTLFinalityVerifierV1.sol, SP1 verifier, or Asset-Orchard circuits)"
 
 [code]
 paths = []
