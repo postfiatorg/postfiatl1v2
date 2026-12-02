@@ -70,6 +70,24 @@ def main():
                 if p and not exists(p): errors.append(f"{where}: {sect}.{key} does not exist: {p}")
                 if sect == "live" and not (p or item.get("unit") or item.get("address")):
                     errors.append(f"{where}: a live entry needs a path, a unit or an address")
+        # What the proofs mean in plain words. Every theorem named must be pinned in the package's lean-check.toml.
+        for item in m.get("proofs") or []:
+            pkg = item.get("package", "")
+            try: pinned = set((tomllib.load(open(os.path.join(ROOT, pkg, "lean-check.toml"), "rb")).get("theorems") or {}).keys())
+            except Exception: pinned = set()
+            for sect in ("rules_out", "found", "not_covered"):
+                for claim in item.get(sect) or []:
+                    if not isinstance(claim.get("says"), str) or not claim["says"].strip():
+                        errors.append(f"{where}: a proofs.{sect} entry needs a non-empty 'says'")
+                    if sect == "not_covered":
+                        if claim.get("checked_by") not in ("tests", "nobody"):
+                            errors.append(f"{where}: proofs.not_covered.checked_by must be 'tests' or 'nobody'")
+                        continue
+                    ths = claim.get("theorems") or []
+                    if not ths: errors.append(f"{where}: a proofs.{sect} entry must name at least one theorem")
+                    for th in ths:
+                        if th not in pinned:
+                            errors.append(f"{where}: proofs.{sect} names a theorem that {pkg}/lean-check.toml does not pin: {th}")
         code = m.get("code") or {}
         for p in code.get("paths", []):
             if not exists(p): errors.append(f"{where}: code.paths does not exist: {p}")
