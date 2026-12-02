@@ -31,7 +31,7 @@ path = "docs/review/finality-consensus-review-20260915.md"
 
 [[proofs]]
 package = "formal/lean/consensus-v2"
-covers = "crates/ordering_fast/src/consensus_v2.rs"
+covers = "hand-written model of crates/ordering_fast/src/consensus_v2.rs (prepare/precommit/timeout safety, round monotonicity, timeout-QC merge, view-change quorum); does not model crates/mempool_dag, ML-DSA-65 signatures, crates/node persistence/transport, or end-to-end network liveness"
 
 [[verification]]
 path = "crates/fuzz_harness"
