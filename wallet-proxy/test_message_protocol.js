@@ -548,6 +548,30 @@ async function testCekCommitmentBlindedSealedAndEpochRotation() {
     /cek_commitment mismatch/
   );
 
+  // 2b) Spec section 2.4: an unset (0) or unknown visibility is refused, even when the envelope
+  // is correctly signed and carries a well-formed encryption header.
+  for (const badVisibility of [mp.Visibility.UNSPECIFIED, 7]) {
+    const badHdrBytes = mp.encodeMessageHeader({ ...header, visibility: badVisibility });
+    const badPreimage = mp.envelopeSigningPreimage(1, badHdrBytes, forgedEncHdrBytes, bodyCt);
+    const badEnv = mp.encodeEnvelope({
+      version: 1,
+      header_bytes: badHdrBytes,
+      encryption_header_bytes: forgedEncHdrBytes,
+      body_bytes: bodyCt,
+      signature_algorithm: mp.SignatureAlgorithm.ML_DSA_65,
+      sender_pubkey: Buffer.from(sender.publicKey),
+      signature: Buffer.from(mlDsa65.sign(badPreimage, sender.secretKey)),
+    });
+    await assert.rejects(
+      () =>
+        mp.openEnvelope(badEnv, {
+          recipientKeyId: bob.keyId,
+          recipientXWingSecretKey: bob.secretKey,
+        }),
+      /unsupported MessageHeader\.visibility/
+    );
+  }
+
   // 3) Non-seed epoch rotation & monotonic anti-downgrade verification
   const bootstrap = await mp.signMessageKeyBinding({
     chain_id: 'postfiat-devnet-2',
