@@ -6,6 +6,7 @@ visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
 summary = "XRPL DEX V1 Design"
 depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
+tasks = ["task_2793a219e2bbcd21504200ea18df837a"]
 
 [spec]
 path = "docs/specs/xrpl-dex-v1-design.md"
