@@ -10,6 +10,10 @@ depends_on = []       # other component ids; code-level dependencies are derived
 [spec]
 path = "docs/specs/asset-orchard-swap-circuit-design-v2.md"
 
+[[proofs]]
+package = "formal/lean/orchard-pool"
+covers = "crates/privacy/src/lib.rs (note minting, nullifier double-spend prevention, value conservation, and turnstile migration uniqueness; does not cover Halo2/Orchard circuits in crates/privacy_orchard)"
+
 [code]
 paths = ["crates/privacy_orchard", "crates/privacy"]
 keywords = ["orchard"]   # source files that name one of these belong to this component
