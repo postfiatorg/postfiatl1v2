@@ -3077,8 +3077,18 @@ fn is_tx_committed(
     let committed_ids = match legacy_ids {
         Some(ids) => ids,
         None => {
-            let ids = store
-                .read_receipts()?
+            let receipts = match store.read_receipts() {
+                Ok(receipts) => receipts,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    match store.read_chain_tip() {
+                        Ok(tip) if tip.receipt_count == 0 => Vec::new(),
+                        Err(tip_err) if tip_err.kind() == io::ErrorKind::NotFound => Vec::new(),
+                        _ => return Err(error),
+                    }
+                }
+                Err(error) => return Err(error),
+            };
+            let ids = receipts
                 .into_iter()
                 .map(|receipt| receipt.tx_id)
                 .filter(|id| !id.is_empty())
@@ -6078,5 +6088,32 @@ mod mempool_batch_tests {
 
             let _ = fs::remove_dir_all(&data_dir);
         }
+    }
+
+    #[test]
+    fn is_tx_committed_handles_missing_legacy_receipts_only_when_receipt_count_is_zero() {
+        let data_dir = init_single_node("missing-legacy-receipts");
+        let store = NodeStore::new(&data_dir);
+        let receipts_path = data_dir.join(RECEIPTS_FILE);
+        let _ = fs::remove_file(&receipts_path);
+        assert!(!receipts_path.exists());
+
+        // With chain_tip.receipt_count == 0, missing receipts.json is treated as empty.
+        let mut legacy_ids = None;
+        assert!(
+            !is_tx_committed(&store, None, &mut legacy_ids, "tx-zero-receipts")
+                .expect("zero-receipt store without receipts.json must succeed")
+        );
+
+        // With chain_tip.receipt_count > 0, missing receipts.json must fail closed.
+        let mut tip = store.read_chain_tip().expect("read chain tip");
+        tip.receipt_count = 1;
+        store.write_chain_tip(&tip).expect("write nonzero tip");
+        let mut legacy_ids = None;
+        let error = is_tx_committed(&store, None, &mut legacy_ids, "tx-nonzero-receipts")
+            .expect_err("nonzero-receipt store without receipts.json must fail closed");
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+
+        let _ = fs::remove_dir_all(&data_dir);
     }
 }
