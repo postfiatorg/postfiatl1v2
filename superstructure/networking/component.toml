@@ -6,6 +6,7 @@ visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
 summary = "Pure validator topology builder, SHA3-384 domain-bound message framing, and deterministic fault-plan simulator (crates/network); TCP transport and ML-DSA-65 envelope auth live in crates/node."
 depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
+tasks = ["task_dea159052ff59adf351a0aed6ef0a310"]
 
 [spec]
 path = "docs/specs/networking-v1.md"
