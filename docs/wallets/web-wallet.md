@@ -83,6 +83,8 @@ The optional HTTPS dev cert paths are controlled by:
 | --- | --- | --- |
 | `RPC_HOST` | `127.0.0.1` | Validator TCP RPC host. Remote infrastructure must be selected explicitly. |
 | `RPC_PORT` | `27650` | Validator TCP RPC port. |
+| `RPC_FLEET` | unset; FastPay and fleet reads then use `validator-0=127.0.0.1:27650` to `validator-5=127.0.0.1:27655` | Comma-separated `validator-id=host:port` list. Unset, ordinary requests go to `RPC_HOST:RPC_PORT`. Set, they rotate across the listed validators, skipping for 5 s one whose connection just failed, and move to the next only when a connection fails before any request byte is written; once bytes are written a request is never resent. Since #415 the proxy only forwards: it does not choose a proposer, add parent-readiness parameters or send timeout votes. |
+| `FINALITY_TCP_TIMEOUT_MS` | `120000` | Wait for the finality submit methods, at most `600000`; other requests use 30 s. It matches the 120 s a validator's `rpc-serve` waits for its block loop, so a view-0 timeout followed by a commit at view 1 still answers. |
 | `LISTEN_PORT` | `8080` | Local WebSocket proxy listen port. |
 | `LISTEN_HOST` | `127.0.0.1` | Proxy listen address. Non-loopback requires both a token and an explicit origin allowlist. |
 | `ALLOWED_ORIGINS` | local wallet origins | Exact comma-separated browser origin allowlist. |
@@ -579,9 +581,16 @@ The current unwrap flow is:
    apply credits exactly the requested amount to the account lane and returns
    any remainder as one FastPay change object.
 
-On a six-validator committee, product finality requires the configured BFT
-quorum (`5/6`) of valid acknowledgements; exact-six replication is an audit and
-repair target, not a reason to weaken the quorum proof.
+Product finality requires the committee's BFT quorum of valid
+acknowledgements from committee members (5 of 6 on a six-member committee).
+Since #441 the proxy reads the members and the quorum from
+`fastpay_recovery_committee` (the active epoch, or the certificate's epoch),
+not from its `RPC_FLEET` list, so the list may hold more or fewer validators
+than the committee. It falls back to the list only when a strict majority of
+the listed validators report both `fastpay_recovery_committee` and
+`owned_recovery_capabilities` unsupported. A signed acknowledgement from a validator outside the committee is
+refused (`proxy_fastpay_non_committee_ack`). Replication to the whole fleet is
+an audit and repair target, not a reason to weaken the quorum proof.
 
 ## Memo Field Support
 

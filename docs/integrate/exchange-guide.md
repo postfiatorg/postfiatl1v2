@@ -322,6 +322,13 @@ Sequence and mempool rules (`crates/execution/src/entrypoints.rs`,
 - **No expiry.** A signed v1 transfer stays valid until its sequence is used.
   To cancel a signed but unexecuted withdrawal, use up that sequence with
   another transaction.
+- **Batch building (on `main` since #428).** A proposer orders each sender's
+  pending transactions by sequence before it builds a block, so a sender's
+  transactions that reached the mempool out of order still go into one block
+  instead of failing with `bad_sequence`; admission still accepts only a
+  sender's next sequence. A block's batch stays within 1 MiB
+  of compact JSON (`MAX_BATCH_PAYLOAD_BYTES`); what does not fit waits for the
+  next block. The devnet's `v0.5.0-devnet2` predates this.
 
 ## Fees
 

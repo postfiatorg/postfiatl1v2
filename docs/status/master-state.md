@@ -1,6 +1,6 @@
 # Master State
 
-Recorded: `2026-11-21`; updated `2026-12-01`. Status: **the one source of truth for what the
+Recorded: `2026-11-21`; updated `2026-12-02`. Status: **the one source of truth for what the
 code is and what the network runs.**
 
 ## The rule
@@ -65,6 +65,137 @@ PFSH03 from block 1910), followed by the Train A releases and the
 ([Current State](chain-state-current.md)). The roll of `sol-exit-r3` was interrupted after three
 validators; Solana withdrawals were closed from 21:03 to 21:32 UTC
 ([26 November handoff](handoff-2026-11-26.md)).
+
+### Source changes after the observed release (2026-12-02)
+
+Checked against `main` at `86ce9f3ed`. These merges are not a fleet rollout:
+at this review no release had been cut from them, so `v0.5.0-devnet2` and the
+30 November read above contain none of them. A rule behind a genesis field
+applies only to a chain whose genesis sets it; `postfiat-wan-devnet-2`'s
+genesis sets neither field below.
+
+Validators make blocks themselves:
+
+- #374 (`53a8e1ca6`): `postfiat-node transport-validator-node` runs the
+  transport service and a block loop in one process, with no proxy or outside
+  coordinator starting rounds. A transaction admitted on any validator is
+  shared with every peer; the proposer for a height and view builds one block
+  of up to 1,024 transactions (`--max-block-transactions`) and a byte cap
+  (`--max-block-bytes`, default 2,000,000, at most 3,000,000). A validator
+  that sees no block in time signs a timeout vote, and a timeout certificate
+  moves the height to the next view (`--view-timeout-ms`, default 30 s,
+  doubling up to `--max-view-timeout-ms`, default 300 s). While the loop runs
+  on a data directory, `rpc-serve` finality submits admit the transaction and
+  wait for the loop; `consensus_v2_timeout_vote`, `shield_batch_finality` and
+  the proxy's view parameters are refused with `rpc_validator_loop_active`.
+  The unit example is `systemd/postfiat-validator-node.service.example`.
+- Behind a genesis field: with `heartbeat_block_activation_height` set
+  (`init-consensus-v2 --heartbeat-activation-height N`), the proposer makes an
+  empty heartbeat block after `--heartbeat-ms` (default 300,000) without a
+  block. Without it, heartbeat batches are refused and genesis hashes, batch
+  ids and blocks are unchanged.
+- Follow-ups without a height: #419 (`1e13d6b32`) lets finality waits read a
+  tip file instead of opening the store, so waiting submits no longer starve
+  a second process's writer; #421 (`c3cf4670b`) makes voters refuse a fresh
+  batch above the 3,000,000-byte cap before writing it, stops the process on
+  a loop error or panic so systemd restarts it, and prunes old vote requests;
+  #434 (`8348b9a39`) keeps proposed transactions in the mempool until their
+  block commits, so a sender's next transaction is accepted meanwhile, and
+  passes pending transactions to the next height's proposer; #424
+  (`a3cf10fe9`) refuses `private_action_submit` while the loop runs and
+  reports `admission_switch` off.
+- #428 (`deb4a3222`), for every proposer: a block's batch stays within the
+  1 MiB compact payload cap (`MAX_BATCH_PAYLOAD_BYTES`), the rest waits for the
+  next block, and each sender's pending transactions are ordered by sequence
+  before the dry run, so entries of one sender that sit in the pool out of
+  order go into one block instead of failing with `bad_sequence`. Admission
+  still accepts only a sender's next sequence.
+- #425 (`fb9b57c00`) no longer resends a vote request on a fresh connection
+  after a read timeout, only after the peer closed the stream; #427
+  (`04b6acff8`) returns the refusal a signer sent before closing instead of
+  reporting the signer unreachable.
+
+Wallet proxy and clients:
+
+- #415 (`33528b47d`): the wallet proxy only forwards. Proposer choice,
+  parent-readiness parameters and proxy timeout votes are removed. Without
+  `RPC_FLEET` it forwards to `RPC_HOST:RPC_PORT`; with it, it rotates over the
+  listed validators and moves to the next only when a connection fails before
+  any request byte is written. Finality submits wait up to
+  `FINALITY_TCP_TIMEOUT_MS` (default 120,000 ms). The pull request says not to
+  deploy this proxy for validators that do not run the block loop, which
+  includes `postfiat-wan-devnet-2` today ([Web Wallet](../wallets/web-wallet.md#config)).
+- #441 (`371d45949`) and #459 (`3af04936b`): the proxy, `postfiat-rpc-sdk`
+  (`--committee-file`) and the Python wallet SDK take FastPay quorum and
+  members from the governed committee (`fastpay_recovery_committee`), not from
+  the list of validators they reach; only committee members' votes and
+  acknowledgements count.
+- #414 (`9d267a551`): `ops/chain-watch` also alerts when no new block arrives
+  for two heartbeat intervals; on a chain without heartbeat blocks it must run
+  with `--heartbeat-seconds 0` ([Monitors](../validators/monitors.md#chain-watch)).
+
+Keys, signer and rollout:
+
+- #418 (`6cb2e320f`): in release builds, `transfer`, `batch-transfer` and
+  `mempool-submit-transfer` (and their local `rpc` forms) need `--key-file`
+  outside the data directory and never read `<data-dir>/faucet_key.json`;
+  `init` and `init-consensus-v2` refuse to run without a faucet target; the
+  Python `request_faucet_pft` requires `faucet_key_file`
+  ([faucet runbook](../runbooks/faucet-testnet-transactions.md)).
+- #420 (`41afbb860`): the signer's FastSwap guard refuses a cancel-apply
+  without a matching cancel lock and an object version another swap holds;
+  `validator-signer-lower-marks` needs `--committed-height` and keeps the
+  signer's floor ([move guide](../runbooks/validator-signer-move.md)).
+- #423 (`60049c264`) and #432 (`3c2f07712`): `safe_rollout` installs a staged
+  two-user signer unit and starts it before transport and RPC, and its roster
+  check reads the key from the signer's directory on a two-user host
+  ([rollout](../runbooks/safe-validator-rollout.md)).
+- #402 (`042d575bf`) and #416 (`05ccbc30a`): new records in a node's
+  `owned_locks.wal` use a v2 format that releases before #386 refuse, and a
+  torn last line is cut off before the next record is appended.
+- #408 (`86ce9f3ed`): a validator marks itself stranded, and logs the
+  snapshot-restore instruction, only when f + 1 active validators report a tip
+  above its own and no longer hold its next block. #405 (`238e5b999`, merged
+  before the 1 December review and not listed there) checks each pulled
+  block's certificate against the registry the earlier pulled blocks produced,
+  so a pull crosses a key rotation or an admission
+  ([rollout](../runbooks/quorum-delivery-rollout.md)).
+
+Behind a governed height or a genesis field:
+
+- #401 (`c0460b3e6`): from `governance_bft_quorum_v1_activation_height`, a
+  validator registry update is refused while another one is pending, a
+  governance batch carries at most one, and an update must be able to activate
+  on the current registry within 100,000 blocks
+  (`validator_registry_update_pending`,
+  `validator_registry_update_cannot_activate`). A pending update cannot be
+  cancelled ([activation runbook](../runbooks/governance-bft-quorum-v1-activation.md)).
+- #371 (`d9027a8cf`): from `block_clock_activation_height`, set only in
+  genesis, each block carries the proposer's time (`block_time_ms`) and signed
+  late attendance votes; a voter refuses a block whose time is not after its
+  parent's or is more than 10 s ahead of its own clock. `block-attendance` and
+  the `block_attendance` RPC read attendance, and the uptime feed uses metric
+  v2 on such chains ([spec](../specs/validator-uptime-feed-v1.md)). A chain
+  without the field produces the same bytes as before.
+
+Checks and proofs:
+
+- #412 (`ba39bd9fa`): Rust CI runs the seeded `postfiat-fuzz` invariant suite
+  (every target, 256 iterations) on pull requests and pushes to `main`.
+- #426 (`b1f5eb74d`): the Lean check pins each listed theorem's statement and
+  the definitions it refers to by SHA-256 fingerprint, so a weakened statement
+  fails it. #430 (`52a15182a`) adds general proofs that the merged timeout
+  certificate rule never refuses an honest timeout quorum with at most `f`
+  faulty validators, a `verifyCommit` agreement theorem and non-vacuity
+  examples. They remain hand-written models with no mechanical link to the
+  Rust code.
+- #433 (`a97859759`) records the lane-export identity of `main` at
+  `c3cf4670b`; the hosted identity check passed on `main` at `a97859759`,
+  `371d45949` and `8348b9a39` (read 2 December). The identity row on
+  [Network Status](network-status.md) still shows the last run read.
+- #422 and #407 change a test and a local check script; #431 moves the wallet
+  proxy to `ws` 8.23.1 (advisory GHSA-37g9-w4hg-h9qr) and fixes a compile
+  error between #371 and #425; #411, #413 and #417 are handoff documents.
 
 ### Source changes after the observed release (2026-12-01)
 

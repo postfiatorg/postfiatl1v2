@@ -172,6 +172,17 @@ three fields.
 | `mempool_submit_signed_transfer_finality`, `mempool_submit_signed_payment_v2_finality`, `mempool_submit_signed_asset_transaction_finality`, `mempool_submit_signed_escrow_transaction_finality`, `mempool_submit_signed_offer_transaction_finality` | Finality-returning forms of the submit methods above; enabled by `--allow-mempool-submit-finality`. |
 | `consensus_v2_timeout_vote`, `shield_batch_finality` | Share the finality gate and its rate limit (`is_mempool_submit_signed_transfer_finality_method` in `crates/node/src/rpc_cli.rs`). |
 
+On a node whose data directory runs a validator block loop
+(`transport-validator-node`, on `main` since #374; its heartbeat file is
+younger than 60 s), the finality submits above admit the transaction and
+wait, by default up to 120 s
+(`POSTFIAT_VALIDATOR_LOOP_RPC_FINALITY_WAIT_MS`), until the loop finalizes it,
+then answer in the same shape. `consensus_v2_timeout_vote`,
+`shield_batch_finality` and requests carrying proxy timeout votes or a nonzero
+view are refused with `rpc_validator_loop_active`
+(`rpc_submit_via_validator_loop` in `crates/node/src/validator_loop.rs`).
+Without a loop the methods run their own round as before.
+
 Signed submit methods reject a destination address that is not a canonical
 `pf` + 40 lowercase hex address before admission. The error `code` is
 `invalid_recipient_address`, `invalid_recipient_checksum` or
