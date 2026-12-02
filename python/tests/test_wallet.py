@@ -10,7 +10,8 @@ from unittest import mock
 
 import postfiat_rpc.wallet as wallet_module
 from postfiat_rpc import PostFiatRpcClient, PostFiatWebSocketRpcClient
-from postfiat_rpc.client import RpcProtocolError
+from postfiat_rpc.client import RpcError, RpcProtocolError
+from postfiat_rpc.fastpay_fence_status import committee_root as _fastpay_committee_root
 from postfiat_rpc.wallet import (
     OrchardWallet,
     TransparentWallet,
@@ -3279,20 +3280,110 @@ class FastPayFlowTests(unittest.TestCase):
             "fastpay_owned_apply_broadcast_enabled": True,
         }
 
-    def _fastpay_recovery_caps(self) -> dict[str, object]:
+    def _fastpay_recovery_committee_report(
+        self,
+        *,
+        validator_count: int = 6,
+        quorum: int = 5,
+        committee_epoch: int = 7,
+        committee_schema: str = "postfiat-fastpay-recovery-committee-v2",
+        registry_root: str | None = None,
+        chain_id: str = "postfiat-local",
+        genesis_hash: str = "aa" * 48,
+        protocol_version: int = 3,
+        valid_from_height: int = 10,
+        new_orders_through_height: int = 100,
+        active: object = True,
+        validators: list[dict[str, object]] | None = None,
+    ) -> dict[str, object]:
+        committee_validators = (
+            validators
+            if validators is not None
+            else [
+                {
+                    "validator_id": f"validator-{index}",
+                    "algorithm_id": "ML-DSA-65",
+                    "public_key_hex": f"{index:02x}" * 32,
+                }
+                for index in range(validator_count)
+            ]
+        )
+        committee: dict[str, object] = {
+            "schema": committee_schema,
+            "chain_id": chain_id,
+            "genesis_hash": genesis_hash,
+            "protocol_version": protocol_version,
+            "committee_epoch": committee_epoch,
+            "valid_from_height": valid_from_height,
+            "new_orders_through_height": new_orders_through_height,
+            "registry_root": "",
+            "quorum": quorum,
+            "validators": committee_validators,
+        }
+        if registry_root is None:
+            try:
+                committee["registry_root"] = _fastpay_committee_root(committee)
+            except ValueError:
+                committee["registry_root"] = "bb" * 48
+        else:
+            committee["registry_root"] = registry_root
+        return {
+            "schema": "postfiat-fastpay-recovery-committee-v1",
+            "chain_id": chain_id,
+            "genesis_hash": genesis_hash,
+            "protocol_version": protocol_version,
+            "height": 20,
+            "active": active,
+            "committee": committee,
+            "policy": {
+                "schema": "postfiat-fastpay-recovery-policy-v1",
+                "activation_height": 10,
+                "max_validity_blocks": 8,
+                "max_recovery_blocks": 12,
+            },
+        }
+
+    def _fastpay_recovery_caps(
+        self,
+        *,
+        validator_count: int = 6,
+        quorum: int = 5,
+        committee_epoch: int = 7,
+        committee_schema: str = "postfiat-fastpay-recovery-committee-v2",
+        current_height: int = 20,
+        valid_from_height: int = 10,
+        new_orders_through_height: int = 100,
+        registry_id: str | None = None,
+        genesis_hash: str = "aa" * 48,
+        protocol_version: int = 3,
+    ) -> dict[str, object]:
+        resolved_registry_id = registry_id
+        if resolved_registry_id is None:
+            resolved_registry_id = str(
+                self._fastpay_recovery_committee_report(
+                    validator_count=validator_count,
+                    quorum=quorum,
+                    committee_epoch=committee_epoch,
+                    committee_schema=committee_schema,
+                    genesis_hash=genesis_hash,
+                    protocol_version=protocol_version,
+                    valid_from_height=valid_from_height,
+                    new_orders_through_height=new_orders_through_height,
+                )["committee"]["registry_root"]
+            )
         return {
             "schema": "postfiat-fastpay-recovery-capabilities-v1",
             "domain": {
                 "schema": "postfiat-owned-certificate-domain-v3",
                 "chain_id": "postfiat-local",
-                "genesis_hash": "aa" * 48,
-                "protocol_version": 3,
-                "registry_id": "bb" * 48,
+                "genesis_hash": genesis_hash,
+                "protocol_version": protocol_version,
+                "registry_id": resolved_registry_id,
             },
-            "committee_epoch": 7,
-            "current_height": 20,
-            "validator_count": 6,
-            "quorum": 5,
+            "committee_epoch": committee_epoch,
+            "current_height": current_height,
+            "validator_count": validator_count,
+            "quorum": quorum,
             "policy": {
                 "schema": "postfiat-fastpay-recovery-policy-v1",
                 "activation_height": 10,
@@ -3441,6 +3532,11 @@ class FastPayFlowTests(unittest.TestCase):
                     "_verify_fastpay_apply_v3",
                     return_value={"authenticated_acknowledgements": [{"validator_id": f"validator-{i}"} for i in range(5)], "verified_effects": {}},
                 ),
+                mock.patch.object(
+                    client,
+                    "fastpay_recovery_committee",
+                    return_value=self._fastpay_recovery_committee_report(),
+                ),
                 mock.patch.object(client, "validators", return_value={"validators": validators}),
                 mock.patch.object(
                     client,
@@ -3523,6 +3619,11 @@ class FastPayFlowTests(unittest.TestCase):
                     wallet_module,
                     "_verify_fastpay_apply_v3",
                     return_value={"authenticated_acknowledgements": [{"validator_id": f"validator-{i}"} for i in range(5)], "verified_effects": {}},
+                ),
+                mock.patch.object(
+                    client,
+                    "fastpay_recovery_committee",
+                    return_value=self._fastpay_recovery_committee_report(),
                 ),
                 mock.patch.object(client, "validators", return_value={"validators": validators}),
                 mock.patch.object(
@@ -3607,6 +3708,11 @@ class FastPayFlowTests(unittest.TestCase):
             with (
                 mock.patch.object(client, "server_capabilities", return_value=self._fastpay_caps()),
                 mock.patch.object(client, "owned_recovery_capabilities", return_value=recovery_caps),
+                mock.patch.object(
+                    client,
+                    "fastpay_recovery_committee",
+                    return_value=self._fastpay_recovery_committee_report(),
+                ),
                 mock.patch.object(client, "validators", return_value={"validators": validators}),
                 mock.patch.object(
                     client,
@@ -3702,6 +3808,11 @@ class FastPayFlowTests(unittest.TestCase):
                     "_verify_fastpay_apply_v3",
                     return_value={"authenticated_acknowledgements": [{"validator_id": f"validator-{i}"} for i in range(5)], "verified_effects": {}},
                 ),
+                mock.patch.object(
+                    client,
+                    "fastpay_recovery_committee",
+                    return_value=self._fastpay_recovery_committee_report(),
+                ),
                 mock.patch.object(client, "validators", return_value={"validators": validators}),
                 mock.patch.object(
                     client,
@@ -3786,6 +3897,11 @@ class FastPayFlowTests(unittest.TestCase):
             with (
                 mock.patch.object(client, "server_capabilities", return_value=self._fastpay_caps()),
                 mock.patch.object(client, "owned_recovery_capabilities", return_value=recovery_caps),
+                mock.patch.object(
+                    client,
+                    "fastpay_recovery_committee",
+                    return_value=self._fastpay_recovery_committee_report(),
+                ),
                 mock.patch.object(client, "validators", return_value={"validators": validators}),
                 mock.patch.object(
                     client,
@@ -3848,6 +3964,11 @@ class FastPayFlowTests(unittest.TestCase):
         )
         patch(client, "server_capabilities", return_value=self._fastpay_caps())
         patch(client, "owned_recovery_capabilities", return_value=self._fastpay_recovery_caps())
+        patch(
+            client,
+            "fastpay_recovery_committee",
+            return_value=self._fastpay_recovery_committee_report(),
+        )
         patch(client, "validators", return_value={"validators": validators})
         mocks = {
             "objects": patch(client, "owned_objects", side_effect=objects),
@@ -4012,6 +4133,952 @@ class FastPayFlowTests(unittest.TestCase):
         ):
             with self.assertRaisesRegex(WalletCommandError, "broadcast RPC endpoint"):
                 wrap_fastpay(client, wallet=wallet, amount=10)
+
+    def test_send_and_unwrap_fastpay_use_four_member_committee_when_fleet_has_six_validators(self) -> None:
+        wallet = self._wallet()
+        fleet_validators = [
+            {"node_id": f"validator-{index}", "public_key_hex": f"{index:02x}" * 32}
+            for index in range(6)
+        ]
+        committee_ids = {f"validator-{index}" for index in range(4)}
+
+        for operation in ("transfer", "unwrap"):
+            for committee_schema in (
+                "postfiat-fastpay-recovery-committee-v1",
+                "postfiat-fastpay-recovery-committee-v2",
+            ):
+                with self.subTest(operation=operation, committee_schema=committee_schema):
+                    client = PostFiatRpcClient("127.0.0.1:1234")
+                    recovery_caps = self._fastpay_recovery_caps(
+                        validator_count=4,
+                        quorum=3,
+                        committee_epoch=7,
+                        committee_schema=committee_schema,
+                    )
+                    committee_report = self._fastpay_recovery_committee_report(
+                        validator_count=4,
+                        quorum=3,
+                        committee_epoch=7,
+                        committee_schema=committee_schema,
+                    )
+                    queried_validators: list[str] = []
+                    verified_validator_ids: list[str] = []
+                    verified_committee_payloads: list[dict[str, object]] = []
+
+                    def fake_vote(_order_json: str, validator_id: str) -> dict[str, str]:
+                        queried_validators.append(validator_id)
+                        self.assertIn(validator_id, committee_ids)
+                        return {"validator_id": validator_id, "signature_hex": f"sig-{validator_id}"}
+
+                    expected_method = "owned_apply_v3" if operation == "transfer" else "owned_unwrap_apply_v3"
+                    compact_apply_response = {
+                        "schema": "postfiat-fastpay-certificate-finality-v1",
+                        "method": expected_method,
+                        "certificate_final": True,
+                        "certificate_quorum": 3,
+                        "certificate_vote_count": 3,
+                        "fleet_count": 6,
+                        "committee_validator_count": 4,
+                        "committee_epoch": 7,
+                        "apply_acknowledgements": [
+                            {"validator_id": f"validator-{index}", "committee_epoch": 7}
+                            for index in range(3)
+                        ]
+                        + [{"validator_id": "validator-4", "committee_epoch": 7}],
+                    }
+
+                    def fake_run(args, *, json_output, cwd=wallet_module.REPO_ROOT):
+                        del cwd, json_output
+                        command = list(args)
+                        self.assertIn("wallet-verify-fastpay-apply-v3", command)
+                        self.assertIn("--committee-file", command)
+                        committee_path = Path(command[command.index("--committee-file") + 1])
+                        verified_committee_payloads.append(
+                            json.loads(committee_path.read_text(encoding="utf-8"))
+                        )
+                        validators_path = Path(command[command.index("--validators-file") + 1])
+                        validators_payload = json.loads(validators_path.read_text(encoding="utf-8"))
+                        verified_validator_ids[:] = [
+                            row["validator_id"] for row in validators_payload["validators"]
+                        ]
+                        output_path = Path(command[command.index("--output") + 1])
+                        verified_effects = (
+                            {"created_objects": [{"id": "out-1", "value": 50}]}
+                            if operation == "transfer"
+                            else {"consumed_count": 1, "credited": 50, "credited_to": "pf-owner"}
+                        )
+                        output_path.write_text(
+                            json.dumps(
+                                {
+                                    "schema": "postfiat-fastpay-apply-verification-v1",
+                                    "operation": operation,
+                                    "authenticated_acknowledgements": [
+                                        {"validator_id": f"validator-{index}", "committee_epoch": 7}
+                                        for index in range(3)
+                                    ]
+                                    + [{"validator_id": "validator-4", "committee_epoch": 7}],
+                                    "verified_effects": verified_effects,
+                                }
+                            ),
+                            encoding="utf-8",
+                        )
+
+                    with tempfile.TemporaryDirectory() as tmp:
+                        with (
+                            mock.patch.object(client, "server_capabilities", return_value=self._fastpay_caps()),
+                            mock.patch.object(client, "owned_recovery_capabilities", return_value=recovery_caps),
+                            mock.patch.object(
+                                client,
+                                "fastpay_recovery_committee",
+                                return_value=committee_report,
+                            ) as committee_rpc,
+                            mock.patch.object(
+                                client,
+                                "validators",
+                                return_value={"validators": fleet_validators},
+                            ) as validators_rpc,
+                            mock.patch.object(
+                                wallet_module,
+                                "_sign_fastpay_order_v3" if operation == "transfer" else "_sign_fastpay_unwrap_order_v3",
+                                side_effect=self._fastpay_sign,
+                            ),
+                            mock.patch.object(
+                                client,
+                                "owned_sign_v3" if operation == "transfer" else "owned_unwrap_sign_v3",
+                                side_effect=fake_vote,
+                            ),
+                            mock.patch.object(
+                                client,
+                                expected_method,
+                                return_value=compact_apply_response,
+                            ),
+                            mock.patch.object(wallet_module, "_run", side_effect=fake_run),
+                        ):
+                            if operation == "transfer":
+                                result = send_fastpay(
+                                    client,
+                                    wallet=wallet,
+                                    recipient_public_key_hex="recipient_pk",
+                                    amount=50,
+                                    fee=1,
+                                    work_dir=tmp,
+                                    owned_objects=[self._fastpay_coin()],
+                                )
+                                journal = self._fastpay_send_journal(tmp)
+                                self.assertEqual(journal["committee"], committee_report["committee"])
+                            else:
+                                result = unwrap_fastpay(
+                                    client,
+                                    wallet=wallet,
+                                    amount=50,
+                                    fee=1,
+                                    work_dir=tmp,
+                                    owned_objects=[self._fastpay_coin()],
+                                )
+
+                    committee_rpc.assert_called_once_with(epoch=7)
+                    validators_rpc.assert_not_called()
+                    self.assertTrue(set(queried_validators).issubset(committee_ids))
+                    self.assertEqual(set(verified_validator_ids), committee_ids)
+                    self.assertEqual(len(verified_validator_ids), 4)
+                    self.assertEqual(verified_committee_payloads, [committee_report["committee"]])
+                    self.assertEqual(len(result.votes), 3)
+                    self.assertTrue({v["validator_id"] for v in result.votes}.issubset(committee_ids))
+                    ack_ids = [
+                        ack["validator_id"]
+                        for ack in result.result["authenticated_acknowledgements"]
+                    ]
+                    self.assertEqual(ack_ids, ["validator-0", "validator-1", "validator-2"])
+                    self.assertEqual(result.result["fleet_count"], 6)
+                    self.assertEqual(result.result["committee_validator_count"], 4)
+                    self.assertEqual(result.result["committee_epoch"], 7)
+
+    def test_fastpay_v3_committee_mismatch_and_errors_fail_closed_without_fallback(self) -> None:
+        wallet = self._wallet()
+        recovery_caps = self._fastpay_recovery_caps(validator_count=4, quorum=3, committee_epoch=7)
+        valid_report = self._fastpay_recovery_committee_report(
+            validator_count=4, quorum=3, committee_epoch=7
+        )
+        valid_root = str(valid_report["committee"]["registry_root"])
+        substituted_key_report = json.loads(json.dumps(valid_report))
+        substituted_key_report["committee"]["validators"][0]["public_key_hex"] = "ff" * 32
+        wrong_algorithm_report = json.loads(json.dumps(valid_report))
+        wrong_algorithm_report["committee"]["validators"][0]["algorithm_id"] = "Ed25519"
+        missing_active_report = json.loads(json.dumps(valid_report))
+        del missing_active_report["active"]
+        float_report_protocol = json.loads(json.dumps(valid_report))
+        float_report_protocol["protocol_version"] = 3.0
+        float_committee_epoch = json.loads(json.dumps(valid_report))
+        float_committee_epoch["committee"]["committee_epoch"] = 7.0
+        float_committee_protocol = json.loads(json.dumps(valid_report))
+        float_committee_protocol["committee"]["protocol_version"] = 3.0
+        float_committee_quorum = json.loads(json.dumps(valid_report))
+        float_committee_quorum["committee"]["quorum"] = 3.0
+
+        mismatch_reports: list[tuple[str, object, type[Exception]]] = [
+            (
+                "inactive_report",
+                self._fastpay_recovery_committee_report(
+                    validator_count=4, quorum=3, committee_epoch=7, active=False
+                ),
+                WalletCommandError,
+            ),
+            (
+                "missing_active_flag",
+                missing_active_report,
+                WalletCommandError,
+            ),
+            (
+                "height_before_valid_from",
+                self._fastpay_recovery_committee_report(
+                    validator_count=4,
+                    quorum=3,
+                    committee_epoch=7,
+                    valid_from_height=21,
+                    new_orders_through_height=100,
+                    registry_root=valid_root,
+                ),
+                WalletCommandError,
+            ),
+            (
+                "height_after_new_orders_through",
+                self._fastpay_recovery_committee_report(
+                    validator_count=4,
+                    quorum=3,
+                    committee_epoch=7,
+                    valid_from_height=10,
+                    new_orders_through_height=19,
+                    registry_root=valid_root,
+                ),
+                WalletCommandError,
+            ),
+            (
+                "substituted_validator_public_key_under_pinned_root",
+                substituted_key_report,
+                WalletCommandError,
+            ),
+            (
+                "wrong_algorithm_id",
+                wrong_algorithm_report,
+                WalletCommandError,
+            ),
+            (
+                "wrong_committee_epoch",
+                self._fastpay_recovery_committee_report(validator_count=4, quorum=3, committee_epoch=8),
+                WalletCommandError,
+            ),
+            (
+                "wrong_registry_root",
+                self._fastpay_recovery_committee_report(
+                    validator_count=4, quorum=3, committee_epoch=7, registry_root="cc" * 48
+                ),
+                WalletCommandError,
+            ),
+            (
+                "wrong_quorum",
+                self._fastpay_recovery_committee_report(validator_count=4, quorum=4, committee_epoch=7),
+                WalletCommandError,
+            ),
+            (
+                "wrong_validator_count",
+                self._fastpay_recovery_committee_report(validator_count=5, quorum=3, committee_epoch=7),
+                WalletCommandError,
+            ),
+            (
+                "wrong_chain_id",
+                self._fastpay_recovery_committee_report(
+                    validator_count=4, quorum=3, committee_epoch=7, chain_id="other-chain"
+                ),
+                WalletCommandError,
+            ),
+            (
+                "wrong_genesis_hash",
+                self._fastpay_recovery_committee_report(
+                    validator_count=4, quorum=3, committee_epoch=7, genesis_hash="dd" * 48
+                ),
+                WalletCommandError,
+            ),
+            (
+                "wrong_protocol_version",
+                self._fastpay_recovery_committee_report(
+                    validator_count=4, quorum=3, committee_epoch=7, protocol_version=4
+                ),
+                WalletCommandError,
+            ),
+            (
+                "float_report_protocol_version",
+                float_report_protocol,
+                WalletCommandError,
+            ),
+            (
+                "float_committee_epoch",
+                float_committee_epoch,
+                WalletCommandError,
+            ),
+            (
+                "float_committee_protocol_version",
+                float_committee_protocol,
+                WalletCommandError,
+            ),
+            (
+                "float_committee_quorum",
+                float_committee_quorum,
+                WalletCommandError,
+            ),
+            (
+                "duplicate_validator_id",
+                self._fastpay_recovery_committee_report(
+                    validator_count=4,
+                    quorum=3,
+                    committee_epoch=7,
+                    validators=[
+                        {"validator_id": "validator-0", "algorithm_id": "ML-DSA-65", "public_key_hex": "00" * 32},
+                        {"validator_id": "validator-0", "algorithm_id": "ML-DSA-65", "public_key_hex": "01" * 32},
+                        {"validator_id": "validator-2", "algorithm_id": "ML-DSA-65", "public_key_hex": "02" * 32},
+                        {"validator_id": "validator-3", "algorithm_id": "ML-DSA-65", "public_key_hex": "03" * 32},
+                    ],
+                ),
+                WalletCommandError,
+            ),
+            (
+                "unknown_epoch_rpc_error",
+                RpcError(
+                    "fastpay_recovery_committee",
+                    {"code": "fastpay_recovery_committee_unknown_epoch", "message": "epoch not found"},
+                ),
+                RpcError,
+            ),
+            (
+                "committee_failed_rpc_error",
+                RpcError(
+                    "fastpay_recovery_committee",
+                    {"code": "fastpay_recovery_committee_failed", "message": "storage error"},
+                ),
+                RpcError,
+            ),
+            (
+                "internal_attribute_error_inside_call",
+                AttributeError("internal client bug"),
+                AttributeError,
+            ),
+            (
+                "transport_timeout",
+                TimeoutError("timed out fetching committee"),
+                TimeoutError,
+            ),
+        ]
+
+        for operation in ("transfer", "unwrap"):
+            for case_name, outcome, expected_exc in mismatch_reports:
+                with self.subTest(operation=operation, case=case_name):
+                    client = PostFiatRpcClient("127.0.0.1:1234")
+                    committee_kwargs = (
+                        {"side_effect": outcome}
+                        if isinstance(outcome, Exception)
+                        else {"return_value": outcome}
+                    )
+                    with tempfile.TemporaryDirectory() as tmp:
+                        with (
+                            mock.patch.object(client, "server_capabilities", return_value=self._fastpay_caps()),
+                            mock.patch.object(client, "owned_recovery_capabilities", return_value=recovery_caps),
+                            mock.patch.object(client, "fastpay_recovery_committee", **committee_kwargs),
+                            mock.patch.object(
+                                client,
+                                "validators",
+                                side_effect=AssertionError("must not fall back to client.validators()"),
+                            ) as validators_rpc,
+                        ):
+                            with self.assertRaises(expected_exc):
+                                if operation == "transfer":
+                                    send_fastpay(
+                                        client,
+                                        wallet=wallet,
+                                        recipient_public_key_hex="recipient_pk",
+                                        amount=50,
+                                        fee=1,
+                                        work_dir=tmp,
+                                        owned_objects=[self._fastpay_coin()],
+                                    )
+                                else:
+                                    unwrap_fastpay(
+                                        client,
+                                        wallet=wallet,
+                                        amount=50,
+                                        fee=1,
+                                        work_dir=tmp,
+                                        owned_objects=[self._fastpay_coin()],
+                                    )
+                    validators_rpc.assert_not_called()
+
+        # Out-of-window committee matching its own root must also fail closed for both bounds.
+        for label, height, valid_from, through in (
+            ("before_valid_from_matching_root", 20, 21, 100),
+            ("after_new_orders_through_matching_root", 20, 10, 19),
+        ):
+            with self.subTest(case=label):
+                caps_for_window = self._fastpay_recovery_caps(
+                    validator_count=4,
+                    quorum=3,
+                    committee_epoch=7,
+                    current_height=height,
+                    valid_from_height=valid_from,
+                    new_orders_through_height=through,
+                )
+                report_for_window = self._fastpay_recovery_committee_report(
+                    validator_count=4,
+                    quorum=3,
+                    committee_epoch=7,
+                    valid_from_height=valid_from,
+                    new_orders_through_height=through,
+                )
+                client = PostFiatRpcClient("127.0.0.1:1234")
+                with (
+                    mock.patch.object(client, "fastpay_recovery_committee", return_value=report_for_window),
+                    mock.patch.object(
+                        client,
+                        "validators",
+                        side_effect=AssertionError("must not fall back to client.validators()"),
+                    ),
+                ):
+                    with self.assertRaisesRegex(WalletCommandError, "not active at the current height"):
+                        wallet_module._fastpay_v3_committee_records(
+                            client,
+                            caps_for_window,
+                            wallet=wallet,
+                        )
+
+        # Capabilities numeric bounds hardening: activation_height < 1 and protocol_version out of u32 range.
+        for field_label, mutate in (
+            ("activation_height_zero", lambda c: c["policy"].__setitem__("activation_height", 0)),
+            ("protocol_version_negative", lambda c: c["domain"].__setitem__("protocol_version", -1)),
+            ("protocol_version_overflow", lambda c: c["domain"].__setitem__("protocol_version", 1 << 32)),
+            ("protocol_version_float", lambda c: c["domain"].__setitem__("protocol_version", 3.0)),
+            ("protocol_version_bool", lambda c: c["domain"].__setitem__("protocol_version", True)),
+        ):
+            with self.subTest(capability_check=field_label):
+                bad_caps = json.loads(json.dumps(recovery_caps))
+                mutate(bad_caps)
+                with self.assertRaises(WalletCommandError):
+                    wallet_module._validate_fastpay_recovery_capabilities(bad_caps, wallet=wallet)
+
+    def test_fastpay_v3_committee_cache_revalidates_window_and_keys_domain(self) -> None:
+        wallet = self._wallet()
+        ws_client = PostFiatWebSocketRpcClient("ws://127.0.0.1:8080")
+        caps_h20 = self._fastpay_recovery_caps(
+            validator_count=4,
+            quorum=3,
+            committee_epoch=7,
+            current_height=20,
+            valid_from_height=10,
+            new_orders_through_height=100,
+        )
+        report_a = self._fastpay_recovery_committee_report(
+            validator_count=4,
+            quorum=3,
+            committee_epoch=7,
+            valid_from_height=10,
+            new_orders_through_height=100,
+        )
+        caps_h101 = {**caps_h20, "current_height": 101}
+        caps_other_genesis = self._fastpay_recovery_caps(
+            validator_count=4,
+            quorum=3,
+            committee_epoch=7,
+            genesis_hash="cc" * 48,
+        )
+        report_other_genesis = self._fastpay_recovery_committee_report(
+            validator_count=4,
+            quorum=3,
+            committee_epoch=7,
+            genesis_hash="cc" * 48,
+        )
+        caps_other_protocol = self._fastpay_recovery_caps(
+            validator_count=4,
+            quorum=3,
+            committee_epoch=7,
+            protocol_version=4,
+        )
+        report_other_protocol = self._fastpay_recovery_committee_report(
+            validator_count=4,
+            quorum=3,
+            committee_epoch=7,
+            protocol_version=4,
+        )
+
+        with mock.patch.object(
+            ws_client,
+            "fastpay_recovery_committee",
+            side_effect=[report_a, report_other_genesis, report_other_protocol],
+        ) as committee_rpc:
+            records_first, committee_first = wallet_module._fastpay_v3_committee_records(
+                ws_client, caps_h20, wallet=wallet
+            )
+            self.assertEqual(len(records_first), 4)
+            self.assertEqual(committee_first, report_a["committee"])
+            self.assertEqual(committee_rpc.call_count, 1)
+
+            # Same height/domain uses cached committee without another RPC call.
+            records_second, committee_second = wallet_module._fastpay_v3_committee_records(
+                ws_client, {**caps_h20, "current_height": 100}, wallet=wallet
+            )
+            self.assertEqual(len(records_second), 4)
+            self.assertEqual(committee_second, report_a["committee"])
+            self.assertEqual(committee_rpc.call_count, 1)
+
+            # Advancing past new_orders_through_height must fail closed even on a cache hit.
+            with self.assertRaisesRegex(WalletCommandError, "not active at the current height"):
+                wallet_module._fastpay_v3_committee_records(
+                    ws_client, caps_h101, wallet=wallet
+                )
+            self.assertEqual(committee_rpc.call_count, 1)
+
+            # Different genesis_hash and protocol_version must not collide in the session cache.
+            _, committee_genesis = wallet_module._fastpay_v3_committee_records(
+                ws_client, caps_other_genesis, wallet=wallet
+            )
+            self.assertEqual(committee_genesis["genesis_hash"], "cc" * 48)
+            self.assertEqual(committee_rpc.call_count, 2)
+
+            _, committee_protocol = wallet_module._fastpay_v3_committee_records(
+                ws_client, caps_other_protocol, wallet=wallet
+            )
+            self.assertEqual(committee_protocol["protocol_version"], 4)
+            self.assertEqual(committee_rpc.call_count, 3)
+
+    def test_fastpay_v3_legacy_fallback_when_committee_method_not_allowed(self) -> None:
+        wallet = self._wallet()
+        recovery_caps = self._fastpay_recovery_caps(validator_count=4, quorum=3, committee_epoch=7)
+        fleet_validators = [
+            {"node_id": f"validator-{index}", "public_key_hex": f"{index:02x}" * 32}
+            for index in range(6)
+        ]
+
+        for operation in ("transfer", "unwrap"):
+            with self.subTest(operation=operation, scenario="rpc_method_not_allowed_allows_larger_fleet"):
+                client = PostFiatRpcClient("127.0.0.1:1234")
+                with tempfile.TemporaryDirectory() as tmp:
+                    with (
+                        mock.patch.object(client, "server_capabilities", return_value=self._fastpay_caps()),
+                        mock.patch.object(client, "owned_recovery_capabilities", return_value=recovery_caps),
+                        mock.patch.object(
+                            client,
+                            "fastpay_recovery_committee",
+                            side_effect=RpcError(
+                                "fastpay_recovery_committee",
+                                {"code": "rpc_method_not_allowed", "message": "method not allowed"},
+                            ),
+                        ) as committee_rpc,
+                        mock.patch.object(
+                            client,
+                            "validators",
+                            return_value={"validators": fleet_validators},
+                        ) as validators_rpc,
+                        mock.patch.object(
+                            wallet_module,
+                            "_sign_fastpay_order_v3" if operation == "transfer" else "_sign_fastpay_unwrap_order_v3",
+                            side_effect=self._fastpay_sign,
+                        ),
+                        mock.patch.object(
+                            client,
+                            "owned_sign_v3" if operation == "transfer" else "owned_unwrap_sign_v3",
+                            side_effect=lambda _order_json, vid: {"validator_id": vid, "signature_hex": f"sig-{vid}"},
+                        ),
+                        mock.patch.object(
+                            client,
+                            "owned_apply_v3" if operation == "transfer" else "owned_unwrap_apply_v3",
+                            return_value={"validators": []},
+                        ),
+                        mock.patch.object(
+                            wallet_module,
+                            "_verify_fastpay_apply_v3",
+                            return_value={
+                                "authenticated_acknowledgements": [
+                                    {"validator_id": f"validator-{i}"} for i in range(3)
+                                ],
+                                "verified_effects": {},
+                            },
+                        ) as verify_apply,
+                    ):
+                        if operation == "transfer":
+                            result = send_fastpay(
+                                client,
+                                wallet=wallet,
+                                recipient_public_key_hex="recipient_pk",
+                                amount=50,
+                                fee=1,
+                                work_dir=tmp,
+                                owned_objects=[self._fastpay_coin()],
+                            )
+                        else:
+                            result = unwrap_fastpay(
+                                client,
+                                wallet=wallet,
+                                amount=50,
+                                fee=1,
+                                work_dir=tmp,
+                                owned_objects=[self._fastpay_coin()],
+                            )
+                committee_rpc.assert_called_once_with(epoch=7)
+                validators_rpc.assert_called_once()
+                self.assertIsNone(verify_apply.call_args.kwargs["committee"])
+                self.assertEqual(len(result.votes), 3)
+
+            with self.subTest(operation=operation, scenario="rpc_method_not_allowed_fails_below_quorum"):
+                client = PostFiatRpcClient("127.0.0.1:1234")
+                with tempfile.TemporaryDirectory() as tmp:
+                    with (
+                        mock.patch.object(client, "server_capabilities", return_value=self._fastpay_caps()),
+                        mock.patch.object(client, "owned_recovery_capabilities", return_value=recovery_caps),
+                        mock.patch.object(
+                            client,
+                            "fastpay_recovery_committee",
+                            side_effect=RpcError(
+                                "fastpay_recovery_committee",
+                                {"code": "rpc_method_not_allowed", "message": "method not allowed"},
+                            ),
+                        ),
+                        mock.patch.object(
+                            client,
+                            "validators",
+                            return_value={"validators": fleet_validators[:2]},
+                        ),
+                    ):
+                        with self.assertRaises(WalletCommandError):
+                            if operation == "transfer":
+                                send_fastpay(
+                                    client,
+                                    wallet=wallet,
+                                    recipient_public_key_hex="recipient_pk",
+                                    amount=50,
+                                    fee=1,
+                                    work_dir=tmp,
+                                    owned_objects=[self._fastpay_coin()],
+                                )
+                            else:
+                                unwrap_fastpay(
+                                    client,
+                                    wallet=wallet,
+                                    amount=50,
+                                    fee=1,
+                                    work_dir=tmp,
+                                    owned_objects=[self._fastpay_coin()],
+                                )
+
+        class LegacyMockClient:
+            def validators(self):
+                return {"validators": fleet_validators}
+
+        records, committee_obj = wallet_module._fastpay_v3_committee_records(
+            LegacyMockClient(),
+            recovery_caps,
+            wallet=wallet,
+        )
+        self.assertIsNone(committee_obj)
+        self.assertEqual(len(records), 6)
+        window = wallet_module._fastpay_recovery_window(
+            recovery_caps,
+            wallet=wallet,
+            validators=records,
+            committee_strict=committee_obj is not None,
+        )
+        self.assertEqual(window["committee_epoch"], 7)
+
+        explicit_records, explicit_committee = wallet_module._fastpay_v3_committee_records(
+            PostFiatRpcClient("127.0.0.1:1234"),
+            recovery_caps,
+            wallet=wallet,
+            validators=fleet_validators,
+        )
+        self.assertIsNone(explicit_committee)
+        self.assertEqual(len(explicit_records), 6)
+
+    def test_fastpay_v3_rejects_non_committee_votes_and_acks_and_mismatched_finality_metadata(self) -> None:
+        wallet = self._wallet()
+        recovery_caps = self._fastpay_recovery_caps(validator_count=4, quorum=3, committee_epoch=7)
+        committee_report = self._fastpay_recovery_committee_report(
+            validator_count=4, quorum=3, committee_epoch=7
+        )
+        committee_obj = committee_report["committee"]
+        committee_validators = [
+            {
+                "validator_id": f"validator-{index}",
+                "node_id": f"validator-{index}",
+                "algorithm_id": "ML-DSA-65",
+                "public_key_hex": f"{index:02x}" * 32,
+            }
+            for index in range(4)
+        ]
+
+        # Non-committee validator_id returned during vote collection must not count toward quorum.
+        client = PostFiatRpcClient("127.0.0.1:1234")
+
+        def spoofed_vote(_order_json: str, validator_id: str) -> dict[str, str]:
+            if validator_id in ("validator-2", "validator-3"):
+                return {"validator_id": "validator-4", "signature_hex": "non-committee-sig"}
+            return {"validator_id": validator_id, "signature_hex": f"sig-{validator_id}"}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                mock.patch.object(client, "server_capabilities", return_value=self._fastpay_caps()),
+                mock.patch.object(client, "owned_recovery_capabilities", return_value=recovery_caps),
+                mock.patch.object(client, "fastpay_recovery_committee", return_value=committee_report),
+                mock.patch.object(wallet_module, "_sign_fastpay_order_v3", side_effect=self._fastpay_sign),
+                mock.patch.object(client, "owned_sign_v3", side_effect=spoofed_vote),
+            ):
+                with self.assertRaisesRegex(WalletCommandError, "collected 2 validator votes, need 3"):
+                    send_fastpay(
+                        client,
+                        wallet=wallet,
+                        recipient_public_key_hex="recipient_pk",
+                        amount=50,
+                        fee=1,
+                        work_dir=tmp,
+                        owned_objects=[self._fastpay_coin()],
+                    )
+
+        valid_cert = {
+            "order": {"recovery": {"committee_epoch": 7, "lock_id": "ac" * 48}},
+            "owner_pubkey_hex": "owner_pk",
+            "owner_signature_hex": "owner_sig",
+            "votes": [
+                {"validator_id": f"validator-{index}", "signature_hex": f"sig-{index}"}
+                for index in range(3)
+            ],
+        }
+        non_committee_vote_cert = {
+            **valid_cert,
+            "votes": [
+                {"validator_id": "validator-0", "signature_hex": "sig-0"},
+                {"validator_id": "validator-1", "signature_hex": "sig-1"},
+                {"validator_id": "validator-4", "signature_hex": "sig-4"},
+            ],
+        }
+        base_compact_response = {
+            "schema": "postfiat-fastpay-certificate-finality-v1",
+            "method": "owned_apply_v3",
+            "certificate_final": True,
+            "certificate_quorum": 3,
+            "certificate_vote_count": 3,
+            "fleet_count": 6,
+            "committee_validator_count": 4,
+            "committee_epoch": 7,
+            "apply_acknowledgements": [
+                {"validator_id": f"validator-{index}", "committee_epoch": 7}
+                for index in range(3)
+            ],
+        }
+        tampered_committee_obj = json.loads(json.dumps(committee_obj))
+        tampered_committee_obj["validators"][0]["public_key_hex"] = "fe" * 32
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work_dir = Path(tmp)
+            # Pre-subprocess rejections.
+            with mock.patch.object(wallet_module, "_run", side_effect=AssertionError("must fail before _run")):
+                # Tampered committee passed to _verify_fastpay_apply_v3 fails cryptographic validation.
+                with self.assertRaisesRegex(WalletCommandError, "cryptographic validation"):
+                    wallet_module._verify_fastpay_apply_v3(
+                        operation="transfer",
+                        certificate=valid_cert,
+                        apply_response=base_compact_response,
+                        capabilities=recovery_caps,
+                        validators=committee_validators,
+                        committee=tampered_committee_obj,
+                        work_dir=work_dir,
+                    )
+
+                # Non-committee vote in certificate is rejected before invoking subprocess.
+                with self.assertRaisesRegex(WalletCommandError, "unknown, duplicate, or malformed validator vote"):
+                    wallet_module._verify_fastpay_apply_v3(
+                        operation="transfer",
+                        certificate=non_committee_vote_cert,
+                        apply_response=base_compact_response,
+                        capabilities=recovery_caps,
+                        validators=committee_validators,
+                        committee=committee_obj,
+                        work_dir=work_dir,
+                    )
+
+                # Non-committee acks cannot satisfy quorum in compact finality response.
+                with self.assertRaisesRegex(WalletCommandError, "2/3 committee acknowledgements"):
+                    wallet_module._verify_fastpay_apply_v3(
+                        operation="transfer",
+                        certificate=valid_cert,
+                        apply_response={
+                            **base_compact_response,
+                            "apply_acknowledgements": [
+                                {"validator_id": "validator-0", "committee_epoch": 7},
+                                {"validator_id": "validator-1", "committee_epoch": 7},
+                                {"validator_id": "validator-4", "committee_epoch": 7},
+                                {"validator_id": "validator-5", "committee_epoch": 7},
+                            ],
+                        },
+                        capabilities=recovery_caps,
+                        validators=committee_validators,
+                        committee=committee_obj,
+                        work_dir=work_dir,
+                    )
+
+                # Float committee_epoch in ack cannot count toward quorum.
+                with self.assertRaisesRegex(WalletCommandError, "2/3 committee acknowledgements"):
+                    wallet_module._verify_fastpay_apply_v3(
+                        operation="transfer",
+                        certificate=valid_cert,
+                        apply_response={
+                            **base_compact_response,
+                            "apply_acknowledgements": [
+                                {"validator_id": "validator-0", "committee_epoch": 7},
+                                {"validator_id": "validator-1", "committee_epoch": 7},
+                                {"validator_id": "validator-2", "committee_epoch": 7.0},
+                            ],
+                        },
+                        capabilities=recovery_caps,
+                        validators=committee_validators,
+                        committee=committee_obj,
+                        work_dir=work_dir,
+                    )
+
+                # Invalid fleet_count values (0 and bool True) fail closed.
+                for bad_fleet in (0, True):
+                    with self.assertRaisesRegex(WalletCommandError, "fleet_count"):
+                        wallet_module._verify_fastpay_apply_v3(
+                            operation="transfer",
+                            certificate=valid_cert,
+                            apply_response={**base_compact_response, "fleet_count": bad_fleet},
+                            capabilities=recovery_caps,
+                            validators=committee_validators,
+                            committee=committee_obj,
+                            work_dir=work_dir,
+                        )
+
+                # Wrong or float/bool committee_validator_count fails closed.
+                for bad_count in (6, 4.0, True):
+                    with self.assertRaisesRegex(WalletCommandError, "committee_validator_count"):
+                        wallet_module._verify_fastpay_apply_v3(
+                            operation="transfer",
+                            certificate=valid_cert,
+                            apply_response={**base_compact_response, "committee_validator_count": bad_count},
+                            capabilities=recovery_caps,
+                            validators=committee_validators,
+                            committee=committee_obj,
+                            work_dir=work_dir,
+                        )
+
+                # Wrong or float/bool committee_epoch fails closed.
+                for bad_epoch in (8, 7.0, True):
+                    with self.assertRaisesRegex(WalletCommandError, "committee_epoch"):
+                        wallet_module._verify_fastpay_apply_v3(
+                            operation="transfer",
+                            certificate=valid_cert,
+                            apply_response={**base_compact_response, "committee_epoch": bad_epoch},
+                            capabilities=recovery_caps,
+                            validators=committee_validators,
+                            committee=committee_obj,
+                            work_dir=work_dir,
+                        )
+
+                # Broadcast validator-rows response with non-committee acks cannot reach quorum.
+                with self.assertRaisesRegex(WalletCommandError, "2/3 committee acknowledgements"):
+                    wallet_module._verify_fastpay_apply_v3(
+                        operation="transfer",
+                        certificate=valid_cert,
+                        apply_response={
+                            "validators": [
+                                {"validator_id": "validator-0", "ok": True, "result": {"validator_id": "validator-0", "committee_epoch": 7}},
+                                {"validator_id": "validator-1", "ok": True, "result": {"validator_id": "validator-1", "committee_epoch": 7}},
+                                {"validator_id": "validator-4", "ok": True, "result": {"validator_id": "validator-4", "committee_epoch": 7}},
+                                {"validator_id": "validator-5", "ok": True, "result": {"validator_id": "validator-5", "committee_epoch": 7}},
+                            ]
+                        },
+                        capabilities=recovery_caps,
+                        validators=committee_validators,
+                        committee=committee_obj,
+                        work_dir=work_dir,
+                    )
+
+            # Subprocess output containing non-committee acks or float epoch that leave fewer than quorum fails closed.
+            def fake_run_bad_output(acks):
+                def _run_impl(args, *, json_output, cwd=wallet_module.REPO_ROOT):
+                    del cwd, json_output
+                    command = list(args)
+                    output_path = Path(command[command.index("--output") + 1])
+                    output_path.write_text(
+                        json.dumps(
+                            {
+                                "schema": "postfiat-fastpay-apply-verification-v1",
+                                "operation": "transfer",
+                                "authenticated_acknowledgements": acks,
+                                "verified_effects": {"created_objects": []},
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                return _run_impl
+
+            for bad_output_acks in (
+                [
+                    {"validator_id": "validator-0", "committee_epoch": 7},
+                    {"validator_id": "validator-1", "committee_epoch": 7},
+                    {"validator_id": "validator-4", "committee_epoch": 7},
+                ],
+                [
+                    {"validator_id": "validator-0", "committee_epoch": 7},
+                    {"validator_id": "validator-1", "committee_epoch": 7},
+                    {"validator_id": "validator-2", "committee_epoch": 7.0},
+                ],
+            ):
+                with mock.patch.object(wallet_module, "_run", side_effect=fake_run_bad_output(bad_output_acks)):
+                    with self.assertRaisesRegex(WalletCommandError, "authenticated quorum"):
+                        wallet_module._verify_fastpay_apply_v3(
+                            operation="transfer",
+                            certificate=valid_cert,
+                            apply_response=base_compact_response,
+                            capabilities=recovery_caps,
+                            validators=committee_validators,
+                            committee=committee_obj,
+                            work_dir=work_dir,
+                        )
+
+            # Compact finality with fleet_count=3 (== quorum) and omitted optional committee fields succeeds.
+            seen_commands: list[list[str]] = []
+
+            def fake_run_valid_output(args, *, json_output, cwd=wallet_module.REPO_ROOT):
+                del cwd, json_output
+                command = list(args)
+                seen_commands.append(command)
+                output_path = Path(command[command.index("--output") + 1])
+                output_path.write_text(
+                    json.dumps(
+                        {
+                            "schema": "postfiat-fastpay-apply-verification-v1",
+                            "operation": "transfer",
+                            "authenticated_acknowledgements": [
+                                {"validator_id": f"validator-{index}", "committee_epoch": 7}
+                                for index in range(3)
+                            ],
+                            "verified_effects": {"created_objects": [{"id": "out", "value": 50}]},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+            compact_without_optional = {
+                key: value
+                for key, value in base_compact_response.items()
+                if key not in ("committee_validator_count", "committee_epoch")
+            }
+            compact_without_optional["fleet_count"] = 3
+            with mock.patch.object(wallet_module, "_run", side_effect=fake_run_valid_output):
+                verified = wallet_module._verify_fastpay_apply_v3(
+                    operation="transfer",
+                    certificate=valid_cert,
+                    apply_response=compact_without_optional,
+                    capabilities=recovery_caps,
+                    validators=committee_validators,
+                    committee=committee_obj,
+                    work_dir=work_dir,
+                )
+            self.assertEqual(len(verified["authenticated_acknowledgements"]), 3)
+            self.assertIn("--committee-file", seen_commands[0])
 
     def test_full_fastpay_flow_signs_collects_votes_and_applies(self) -> None:
         """The full FastPay flow: sign order → get votes from validators → assemble cert → apply."""
@@ -4283,7 +5350,7 @@ class FastPayPagedInventoryTests(unittest.TestCase):
         with (
             tempfile.TemporaryDirectory() as tmp,
             mock.patch.object(client, "owned_objects", side_effect=pages) as owned,
-            mock.patch.object(client, "validators", side_effect=self.Selected),
+            mock.patch.object(client, "owned_recovery_capabilities", side_effect=self.Selected),
         ):
             with self.assertRaises(self.Selected):
                 run(client, tmp)
