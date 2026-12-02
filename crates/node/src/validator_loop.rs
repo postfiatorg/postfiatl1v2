@@ -101,6 +101,11 @@ pub(crate) const MAX_VALIDATOR_LOOP_BLOCK_BYTES: usize = 3_000_000;
 const MAX_SHARE_BODY_BYTES: usize = 2_000_000;
 /// How many past heights of timeout/round artifacts to keep on disk.
 const VALIDATOR_LOOP_ARTIFACT_RETENTION_HEIGHTS: u64 = 16;
+/// Maximum proposal file size read while pruning `<vote-dir>/requests/`.
+const MAX_VOTE_REQUEST_PROPOSAL_BYTES: u64 = 1024 * 1024;
+/// Grace window before an orphan `.batch.json` or `.timeout-certificate.json`
+/// without a sibling `.proposal.json` can be removed.
+const STALE_VOTE_REQUEST_ORPHAN_AGE: Duration = Duration::from_secs(3_600);
 /// Mempool entries per share message (the mempool itself holds at most 1,024).
 const MAX_SHARE_ENTRIES_PER_MESSAGE: usize = 256;
 const SHARE_QUEUE_DEPTH: usize = 64;
@@ -1459,6 +1464,84 @@ fn prune_old_loop_artifacts(loop_dir: &Path, current_height: u64) {
     }
 }
 
+/// Removes old vote-request artifacts under `<vote-dir>/requests/` whose
+/// proposal height falls below the retention window.
+///
+/// Serve workers write `.batch.json` before `.proposal.json`, so fresh
+/// orphan files and unparseable `.proposal.json` files are left untouched.
+fn prune_old_vote_request_artifacts(vote_dir: &Path, current_height: u64) {
+    #[derive(serde::Deserialize)]
+    struct ProposalHeightOnly {
+        block_height: u64,
+    }
+
+    let keep_from = current_height.saturating_sub(VALIDATOR_LOOP_ARTIFACT_RETENTION_HEIGHTS);
+    if keep_from == 0 {
+        return;
+    }
+    let requests_dir = vote_dir.join("requests");
+    let Ok(entries) = std::fs::read_dir(&requests_dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    let remove_regular_file = |path: &Path| {
+        if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file()) {
+            let _ = std::fs::remove_file(path);
+        }
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if let Some(stem) = name.strip_suffix(".proposal.json") {
+            if stem.is_empty() {
+                continue;
+            }
+            let Ok(raw) = read_bounded_transport_text(
+                &entry.path(),
+                MAX_VOTE_REQUEST_PROPOSAL_BYTES,
+                "vote request proposal",
+            ) else {
+                continue;
+            };
+            let Ok(proposal) = serde_json::from_str::<ProposalHeightOnly>(&raw) else {
+                continue;
+            };
+            if proposal.block_height < keep_from {
+                let _ = std::fs::remove_file(entry.path());
+                remove_regular_file(&requests_dir.join(format!("{stem}.batch.json")));
+                remove_regular_file(&requests_dir.join(format!("{stem}.timeout-certificate.json")));
+            }
+        } else if let Some(stem) = name
+            .strip_suffix(".batch.json")
+            .or_else(|| name.strip_suffix(".timeout-certificate.json"))
+        {
+            if stem.is_empty() {
+                continue;
+            }
+            if requests_dir.join(format!("{stem}.proposal.json")).exists() {
+                continue;
+            }
+            let is_stale = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|modified| now.duration_since(modified).ok())
+                .is_some_and(|age| age >= STALE_VOTE_REQUEST_ORPHAN_AGE);
+            if is_stale {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
 fn run_heartbeat_refresher(
     data_dir: &Path,
     node_id: &str,
@@ -1520,11 +1603,21 @@ impl Drop for LoopLifecycleGuard<'_> {
     }
 }
 
+/// Signals shutdown whenever a scope exits normally, with an error, or on panic.
+struct ShutdownOnExit<'a>(&'a AtomicBool);
+
+impl Drop for ShutdownOnExit<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 /// Runs until `shutdown` is set. Returns what it did.
 pub(crate) fn run_validator_loop(
     config: ValidatorLoopConfig,
     shutdown: &AtomicBool,
 ) -> Result<ValidatorLoopReport, String> {
+    let _shutdown_on_exit = ShutdownOnExit(shutdown);
     config.validate()?;
     let topology = read_topology_file(&config.topology_file)?;
     let local_status = status(NodeOptions {
@@ -1700,6 +1793,7 @@ fn enter_height(
     state.failed_aggregations.retain(|(h, _, _)| *h >= height);
     state.context = Some(height_context(&runtime.config.data_dir, height)?);
     prune_old_loop_artifacts(&runtime.loop_dir, height);
+    prune_old_vote_request_artifacts(&runtime.config.vote_dir, height);
     let pruned = postfiat_node::prune_unexecutable_mempool_entries(&runtime.config.data_dir)
         .map_err(|error| format!("validator loop mempool prune failed: {error}"))?;
     runtime.event(
@@ -3024,42 +3118,74 @@ pub(crate) fn run_transport_validator_node_cli(flags: &[String]) -> Result<(), S
         signer_socket.as_deref(),
     )?;
     let shutdown = transport_runtime::transport_validator_shutdown_flag();
-    let loop_handle = thread::spawn(move || run_validator_loop(config, shutdown));
-    let mut first_pass = true;
-    let serve_result = loop {
-        let catch_up_on_start = first_pass;
-        first_pass = false;
-        let result = transport_runtime::transport_validator_serve_inner(
-            data_dir.clone(),
-            topology_file.clone(),
-            key_file.clone(),
-            vote_dir.clone(),
-            bind_host.clone(),
-            connections_per_pass,
-            timeout_ms,
-            event_log.clone(),
-            require_signed_proposal,
-            None,
-            catch_up_on_start,
-            #[cfg(test)]
-            None,
-            shutdown,
-        );
-        if result.is_err() || shutdown.load(Ordering::Acquire) {
-            break result.map(|_| ());
-        }
-    };
-    shutdown.store(true, Ordering::Release);
-    let loop_report = loop_handle
-        .join()
-        .map_err(|_| "validator loop thread panicked".to_string())?;
+    let coordinated = run_coordinated_loop_and_serve(
+        shutdown,
+        move |shutdown| run_validator_loop(config, shutdown),
+        |catch_up_on_start, shutdown| {
+            transport_runtime::transport_validator_serve_inner(
+                data_dir.clone(),
+                topology_file.clone(),
+                key_file.clone(),
+                vote_dir.clone(),
+                bind_host.clone(),
+                connections_per_pass,
+                timeout_ms,
+                event_log.clone(),
+                require_signed_proposal,
+                None,
+                catch_up_on_start,
+                #[cfg(test)]
+                None,
+                shutdown,
+            )
+            .map(|_| ())
+        },
+    );
     drop(guards);
-    serve_result?;
-    let report = loop_report?;
+    let report = coordinated?;
     let json = serde_json::to_string_pretty(&report)
         .map_err(|error| format!("validator loop report serialization failed: {error}"))?;
     println!("{json}");
     Ok(())
+}
+
+/// Runs the validator loop thread and serve passes together against one
+/// shutdown flag so any loop error or panic stops serving immediately.
+fn run_coordinated_loop_and_serve<R, L, S>(
+    shutdown: &AtomicBool,
+    run_loop: L,
+    mut run_serve_pass: S,
+) -> Result<R, String>
+where
+    R: Send,
+    L: FnOnce(&AtomicBool) -> Result<R, String> + Send,
+    S: FnMut(bool, &AtomicBool) -> Result<(), String>,
+{
+    thread::scope(|scope| {
+        let loop_handle = scope.spawn(|| {
+            let _shutdown_on_exit = ShutdownOnExit(shutdown);
+            run_loop(shutdown)
+        });
+        let _serve_shutdown_on_exit = ShutdownOnExit(shutdown);
+        let mut first_pass = true;
+        let serve_result = loop {
+            if shutdown.load(Ordering::Acquire) {
+                break Ok(());
+            }
+            let catch_up_on_start = first_pass;
+            first_pass = false;
+            let result = run_serve_pass(catch_up_on_start, shutdown);
+            if result.is_err() || shutdown.load(Ordering::Acquire) {
+                break result;
+            }
+        };
+        shutdown.store(true, Ordering::Release);
+        let loop_report = loop_handle
+            .join()
+            .map_err(|_| "validator loop thread panicked".to_string())?;
+        serve_result?;
+        loop_report
+    })
 }
 
 #[cfg(test)]
