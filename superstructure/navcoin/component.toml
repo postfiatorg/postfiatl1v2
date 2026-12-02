@@ -26,7 +26,7 @@ path = "docs/vault-bridge-deposit-evidence-spec.md"
 
 [[proofs]]
 package = "formal/lean/navcoin-vault"
-covers = "crates/execution/src/market_policy.rs, crates/execution/src/nav_vault_asset_execution.rs, crates/execution/src/b23_facility.rs"
+covers = "hand-written model of NAV vault policy and accounting in crates/execution/src/{market_policy.rs,nav_vault_asset_execution.rs,b23_facility.rs}; see package README for known deviations (does not cover crates/nav_reserve_protocol or crates/pftl_uniswap_proofs)"
 
 [[posts]]
 url = "https://postfiat.org/canonical-navcoin-transaction/"
