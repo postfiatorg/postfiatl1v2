@@ -39,67 +39,83 @@ path = "docs/vault-bridge-deposit-evidence-spec.md"
 [[proofs]]
 package = "formal/lean/navcoin-vault"
 covers = "rules R1 to R13 of docs/specs/navcoin-vault-v1.md: hand-written model of crates/execution/src/market_policy.rs (NAV floor, backing invariant, capacity, caps), nav_vault_asset_execution.rs (subscribe and redeem rounding, PFTL-Uniswap route transitions) and b23_facility.rs (facility mint); limits L1 to L9 of the spec apply; does not cover crates/nav_reserve_protocol or crates/pftl_uniswap_proofs"
-does_not_prove = [
-  "That the Rust code matches the model. The model was written by hand from the Rust; nothing links the two mechanically.",
-  "Anything about number overflow. The model uses unlimited whole numbers; the Rust uses 64-bit and 128-bit numbers and refuses on overflow.",
-  "That the chain refuses a mint which would leave supply unbacked. No mint handler checks the backing rule.",
-  "That replay, expiry, stale-price and signature checks work. They are left out of the model.",
-  "Anything about the reserve proof itself or the Ethereum receipt proofs (crates/nav_reserve_protocol, crates/pftl_uniswap_proofs).",
-]
 
-[[proofs.proves]]
-says = "The NAV floor the chain computes is never above the NAV per unit, and supply is backed at that floor."
-theorem = "NavcoinVault.computeNavFloor_satisfies_backing_invariant"
+# What the proofs mean, in plain words. scripts/check-superstructure checks that every theorem
+# named here is pinned in the package's lean-check.toml.
 
-[[proofs.proves]]
-says = "With the new rounding, the published mint capacity is never too high: minting any amount up to it keeps supply backed."
-theorem = "NavcoinVault.computeBackingCapacityCeil_preserves_invariant"
+[[proofs.rules_out]]
+says = "You cannot take out more than you put in."
+detail = "Buy coins and redeem them at the same price, in one piece or split into any number of pieces. The total paid out is never more than what the purchase cost."
+needs = "The split-redemption half holds only under the new rounding rule (navcoin_vault_safety_v1), which is in the code but not switched on."
+theorems = ["NavcoinVault.primary_roundtrip_single_order_vault_favorable", "NavcoinVault.primary_split_redemption_fixed_with_floor_base_value"]
 
-[[proofs.proves]]
-says = "The old rounding could publish a capacity that breaks backing. This is the fault the proof work found."
-theorem = "NavcoinVault.computeBackingCapacity_floor_violates_invariant_general"
+[[proofs.rules_out]]
+says = "Coins cannot appear or vanish when they move to Ethereum and back."
+detail = "Export, refund, arrival on Ethereum and return all leave total supply unchanged, and every coin is always in exactly one place."
+theorems = ["NavcoinVault.bridge_transitions_conserve_authorized_supply", "NavcoinVault.steps_preserves_valid"]
 
-[[proofs.proves]]
-says = "Subscribing and then redeeming the same amount at the same NAV never pays out more than was paid in."
-theorem = "NavcoinVault.primary_roundtrip_single_order_vault_favorable"
+[[proofs.rules_out]]
+says = "A route can never have more coins out on Ethereum than its cap."
+detail = "After any sequence of route operations, coins on Ethereum plus coins promised for export stay at or under the route's supply cap."
+theorems = ["NavcoinVault.steps_preserves_valid"]
 
-[[proofs.proves]]
-says = "With the new rounding, splitting one redemption into many small ones gains nothing: total paid out is at most what one subscription of the whole amount cost."
-theorem = "NavcoinVault.primary_split_redemption_fixed_with_floor_base_value"
+[[proofs.rules_out]]
+says = "A paused route cannot issue coins or send more to Ethereum."
+detail = "While a route is paused, no operation raises the coins exposed on Ethereum, and no ordinary operation raises supply."
+needs = "For the issuer's own mint, this holds only under the new rule (navcoin_vault_safety_v1), which is in the code but not switched on."
+theorems = ["NavcoinVault.paused_blocks_exposure_increase", "NavcoinVault.paused_core_route_blocks_supply_mint", "NavcoinVault.b23_credit_v1_refuses_unless_live"]
 
-[[proofs.proves]]
-says = "With the old rounding, 100 one-atom redemptions paid out 200 atoms for 101 paid in. This is the second fault the proof work found."
-theorem = "NavcoinVault.primary_split_redemption_par_extracts_profit"
-example = true
+[[proofs.rules_out]]
+says = "The published price floor and mint room are never overstated."
+detail = "The NAV floor is never above the value per coin. The published room to mint is never more than what the reserve can back. The mint cap is never above any of its five limits."
+needs = "The mint-room half holds only under the new rounding rule (navcoin_vault_safety_v1), which is in the code but not switched on."
+theorems = ["NavcoinVault.computeNavFloor_satisfies_backing_invariant", "NavcoinVault.computeBackingCapacityCeil_preserves_invariant", "NavcoinVault.computeMintCap_bounded_by_all_limits"]
 
-[[proofs.proves]]
-says = "Every atom of supply on a route is always accounted for, and exposure stays under the route cap, after any sequence of the 16 modelled route operations."
-theorem = "NavcoinVault.steps_preserves_valid"
+[[proofs.found]]
+says = "Redeeming one coin at a time paid out almost double."
+numbers = "Buy 100 atoms for 101. Redeem them one at a time. The old rule rounded each payout up, so 100 redemptions paid 200."
+size = "On the live chain the leak is at most 0.000001 USDC per redemption, repeated for every redemption."
+status = "Fixed in the code (PR #368). Not switched on: devnet-2 still runs the old rule."
+theorems = ["NavcoinVault.primary_split_redemption_par_extracts_profit"]
 
-[[proofs.proves]]
-says = "Moving coins to Ethereum and back (export, refund, consume, return) never changes total supply."
-theorem = "NavcoinVault.bridge_transitions_conserve_authorized_supply"
+[[proofs.found]]
+says = "The published room to mint could be far too high."
+numbers = "With 1.00 dollar of assets and a hair under one coin of supply, the old rule published room for 10,000,000,000 more atoms. The true room was 1."
+size = "The figure is published for operators. No mint reads it, so no coins were minted because of it."
+status = "Fixed in the code (PR #368). Not switched on."
+theorems = ["NavcoinVault.computeBackingCapacity_floor_violates_invariant_default_scale", "NavcoinVault.computeBackingCapacity_floor_violates_invariant_general"]
 
-[[proofs.proves]]
-says = "While a route is paused, nothing can raise the amount of coins exposed on Ethereum."
-theorem = "NavcoinVault.paused_blocks_exposure_increase"
+[[proofs.found]]
+says = "The issuer could mint into a paused route."
+numbers = "On a paused route with live value switched off, the old issuer mint still raised supply by 1,000,000 atoms."
+size = "Only the asset's issuer can sign that mint, and the issuer can also unpause the route."
+status = "Fixed in the code (PR #368). Not switched on."
+theorems = ["NavcoinVault.paused_b23_credit_mints_supply_counterexample"]
 
-[[proofs.proves]]
-says = "While a route is paused, no ordinary route operation can raise supply."
-theorem = "NavcoinVault.paused_core_route_blocks_supply_mint"
+[[proofs.not_covered]]
+says = "That the running Rust code matches the rules the proofs are about."
+checked_by = "nobody"
+detail = "The rules were written down by hand from the Rust. If the Rust changes and the written rules do not, the proofs still pass."
 
-[[proofs.proves]]
-says = "The old issuer mint could raise supply on a paused route. This is the third fault the proof work found."
-theorem = "NavcoinVault.paused_b23_credit_mints_supply_counterexample"
-example = true
+[[proofs.not_covered]]
+says = "That the chain refuses a mint which would leave supply unbacked."
+checked_by = "nobody"
+detail = "The chain does not do this today. It computes and publishes the backing figures, and no mint checks them."
 
-[[proofs.proves]]
-says = "The new issuer mint is refused whenever the route is paused or its live value is switched off."
-theorem = "NavcoinVault.b23_credit_v1_refuses_unless_live"
+[[proofs.not_covered]]
+says = "Numbers too large to fit."
+checked_by = "tests"
+detail = "The proofs use unlimited whole numbers. The Rust uses 64-bit and 128-bit numbers and refuses the transaction on overflow."
 
-[[proofs.proves]]
-says = "The mint cap is never above any of its five limits."
-theorem = "NavcoinVault.computeMintCap_bounded_by_all_limits"
+[[proofs.not_covered]]
+says = "Replay, expiry, stale prices and signatures."
+checked_by = "tests"
+detail = "These checks are left out of the written rules."
+
+[[proofs.not_covered]]
+says = "The reserve proof and the Ethereum receipt proofs."
+checked_by = "tests"
+detail = "crates/nav_reserve_protocol and crates/pftl_uniswap_proofs have no Lean model."
 
 [[posts]]
 url = "https://postfiat.org/canonical-navcoin-transaction/"
