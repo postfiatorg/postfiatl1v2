@@ -208,9 +208,10 @@ theorem guard_rejects_regression (st : GuardState) (req : SignRequest) (old : Ma
     checkConsensus st req = .refused "validator_signer_stale_round" st := by
   simp [checkConsensus, hp, hd, hfl, hlook, hreg]
 
-/-- Core anti-equivocation theorem: once a family has marked `(height, view, oldDigest)`,
-    signing any different `messageDigest` at the same `(height, view)` is unconditionally
-    refused with `"validator_signer_double_sign"`. -/
+/-- Single-step anti-equivocation check: when a family currently holds a mark at
+    `(height, view, oldDigest)`, signing any different `messageDigest` at that same
+    `(height, view)` is refused with `"validator_signer_double_sign"` (see
+    `guard_no_double_sign_reachable` below for the trace-level theorem). -/
 theorem guard_no_double_sign (st : GuardState) (req : SignRequest) (old : Mark)
     (hp : st.poisoned = false) (hd : req.domain = st.domain)
     (hfl : belowMinHeight st.minHeight req.height = false)
