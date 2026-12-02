@@ -1002,6 +1002,7 @@ impl ValidatorCatchUpWorker {
         work_root: PathBuf,
         timeout_ms: u64,
         catch_up_on_start: bool,
+        after_pulled_apply: Box<dyn Fn() + Send>,
     ) -> Result<Self, String> {
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let signal = validator_catch_up_signal(&data_dir);
@@ -1087,6 +1088,9 @@ impl ValidatorCatchUpWorker {
                                 if pass.applied_blocks == 0 {
                                     break;
                                 }
+                                // Votes that wait for these blocks, and this
+                                // validator's own attendance votes for them.
+                                after_pulled_apply();
                             }
                             Err(error) => {
                                 eprintln!("validator catch-up `{local_node_id}` failed: {error}");

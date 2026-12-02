@@ -999,6 +999,17 @@ pub(super) fn transport_validator_serve_inner(
     }
     let event_writer = Arc::new(Mutex::new(event_writer));
     // Pull catch-up runs beside the service and stops with it.
+    let after_pulled_apply = {
+        let (data_dir, key_file, topology, local_status) = (
+            data_dir.clone(),
+            key_file.clone(),
+            topology.clone(),
+            local_status.clone(),
+        );
+        Box::new(move || {
+            broadcast_own_attendance_after_apply(&data_dir, &key_file, &topology, &local_status)
+        })
+    };
     let _catch_up_worker = ValidatorCatchUpWorker::start(
         data_dir.clone(),
         topology.clone(),
@@ -1006,6 +1017,7 @@ pub(super) fn transport_validator_serve_inner(
         vote_dir.join("catch-up"),
         timeout_ms,
         catch_up_on_start,
+        after_pulled_apply,
     )?;
     let shared_state = Arc::new(Mutex::new(TransportValidatorServeSharedState {
         identity_status: Some(local_status.clone()),
@@ -1359,7 +1371,6 @@ fn handle_transport_validator_connection(
                             &key_file,
                             &topology,
                             &local_status,
-                            ack.state.block_height,
                         );
                     }
                     {
@@ -1855,33 +1866,36 @@ pub(super) fn wait_for_pending_attendance_broadcasts() {
     }
 }
 
-/// After this validator applied a block: if it voted for the block and its
-/// vote is in none of the block's certificates, it signs an attendance vote
-/// and sends it to every other validator itself (finding 4: no leader can
-/// withhold it). Reading, signing and sending all run on their own thread;
-/// the delivery handler that calls this never waits for any of it.
+/// After this validator applied a block, pushed or pulled in catch-up: admits
+/// the buffered attendance votes of others whose blocks it now holds, then
+/// sends every attendance vote of its own still pending (it voted for the
+/// block, no certificate or later block holds its vote, the window is open)
+/// to every other validator itself (finding 4: no leader can withhold it).
+/// Reading, signing and sending all run on their own thread; the caller never
+/// waits for any of it.
 pub(super) fn broadcast_own_attendance_after_apply(
     data_dir: &Path,
     key_file: &Path,
     topology: &NetworkTopology,
     local_status: &StatusReport,
-    height: u64,
 ) {
     let data_dir = data_dir.to_path_buf();
     let key_file = key_file.to_path_buf();
     let topology = topology.clone();
     let local_status = local_status.clone();
     let handle = std::thread::spawn(move || {
-        let vote = match postfiat_node::block_clock::own_attendance_after_apply(
+        if let Err(error) = postfiat_node::block_clock::admit_buffered_late_votes(&data_dir) {
+            eprintln!("WARN buffered attendance votes not admitted: {error}");
+        }
+        let votes = match postfiat_node::block_clock::own_attendance_votes_to_send(
             &data_dir,
             &key_file,
             &local_status.node_id,
-            height,
         ) {
-            Ok(Some(vote)) => vote,
-            Ok(None) => return,
+            Ok(votes) if votes.is_empty() => return,
+            Ok(votes) => votes,
             Err(error) => {
-                eprintln!("WARN attendance vote for block {height} not made: {error}");
+                eprintln!("WARN attendance votes not made: {error}");
                 return;
             }
         };
@@ -1891,7 +1905,6 @@ pub(super) fn broadcast_own_attendance_after_apply(
             .map(|peer| peer.node_id.clone())
             .filter(|node_id| node_id != &local_status.node_id)
             .collect::<Vec<_>>();
-        let votes = [vote];
         std::thread::scope(|scope| {
             for target in &targets {
                 let (data_dir, topology, local_status, votes) =
@@ -1905,8 +1918,8 @@ pub(super) fn broadcast_own_attendance_after_apply(
                         votes,
                     ) {
                         eprintln!(
-                            "WARN attendance vote for block {} not sent to `{target}`: {error}",
-                            votes[0].block_height
+                            "WARN {} attendance votes not sent to `{target}`: {error}",
+                            votes.len()
                         );
                     }
                 });

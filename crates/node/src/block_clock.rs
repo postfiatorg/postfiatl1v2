@@ -18,11 +18,14 @@
 //! counts the validator once.
 //!
 //! How a late vote reaches a proposer: when a validator votes prepare for a
-//! block it notes the block id. When it applies that block and finds its vote
-//! in none of the block's certificates, it signs an attendance vote and sends
-//! it itself to every validator (`late_vote_relay`). Each receiver checks the
-//! signature before it keeps the vote. Any proposer whose block still falls in
-//! the window carries it. A leader that withholds it cannot stop the others.
+//! block it notes the block id. After every block it applies, pushed or
+//! pulled in catch-up, it signs an attendance vote for each noted block whose
+//! certificates lack its vote, not yet carried and still admissible, and sends
+//! it itself to every validator (`late_vote_relay`), again after later applies
+//! until a block carries it. Each receiver checks the signature before it
+//! keeps the vote; a vote for a block just above the receiver's tip waits in a
+//! small buffer until the block arrives. Any proposer whose block still falls
+//! in the window carries it. A leader that withholds it cannot stop the others.
 
 use super::*;
 use postfiat_types::{
@@ -32,6 +35,14 @@ use postfiat_types::{
 };
 
 pub const LATE_VOTE_POOL_DIR: &str = "late-vote-pool";
+/// Attendance votes for blocks this node does not hold yet.
+pub const LATE_VOTE_EARLY_DIR: &str = "late-vote-early";
+/// A vote for a block at most this far above the tip waits for the block.
+pub const EARLY_LATE_VOTE_AHEAD_BLOCKS: u64 = 2;
+/// Most votes kept for blocks this node does not hold yet.
+pub const MAX_EARLY_LATE_VOTES: usize = 64;
+/// A pending own attendance vote is sent again at most this often.
+const ATTENDANCE_RESEND_INTERVAL_MS: u64 = 2_000;
 pub const ATTENDANCE_VOTED_DIR: &str = "attendance-voted";
 pub const BLOCK_CLOCK_FIELDS_DIR: &str = "block-clock-fields";
 /// Pool and cache entries further below the tip than this are deleted.
@@ -795,6 +806,10 @@ pub(crate) fn stamp_block_proposal(
         return Ok(());
     }
     let height = proposal.block_height;
+    // Votes that waited for a block this node now holds.
+    if let Err(error) = admit_buffered_late_votes(store.data_dir()) {
+        eprintln!("WARN buffered attendance votes not admitted: {error}");
+    }
     let mut pool = read_late_vote_pool(store.data_dir())?;
     pool.retain(|vote| {
         vote.block_height < height && height - vote.block_height <= LATE_VOTE_MAX_SPAN_BLOCKS
@@ -886,53 +901,163 @@ pub fn note_prepare_vote(data_dir: &Path, genesis: &Genesis, height: u64, block_
     prune_height_files(&dir, height.saturating_sub(POOL_KEEP_BLOCKS));
 }
 
-/// After this validator applied the block at `height`: when it voted prepare
-/// for that very block and its vote is in none of the block's certificates,
-/// signs an attendance vote, keeps it in its own pool, and returns it for
-/// sending to every validator. `None` otherwise.
-pub fn own_attendance_after_apply(
-    data_dir: &Path,
-    key_file: &Path,
+fn sign_attendance_vote(
+    genesis: &Genesis,
+    signer: &dyn ValidatorSigner,
     validator_id: &str,
     height: u64,
-) -> io::Result<Option<LateBlockVote>> {
-    let store = NodeStore::new(data_dir);
-    let genesis = store.read_genesis()?;
-    if !block_clock_active_at(&genesis, height) {
-        return Ok(None);
-    }
-    let Some(block) = store
-        .read_blocks_window(Some(height), 1)?
-        .into_iter()
-        .next()
-    else {
-        return Ok(None);
-    };
-    if block.header.height != height
-        || counted_in_certificate(&block, validator_id)
-        || !attendance_voted_path(data_dir, height, &block.header.block_hash).exists()
-    {
-        return Ok(None);
-    }
-    let signer = validator_signer_for(key_file)?;
+    block_id: &str,
+) -> io::Result<LateBlockVote> {
     let key = signer.validator_key(BLOCK_ATTENDANCE_SIGNATURE_CONTEXT, Some(validator_id))?;
     let message = block_attendance_vote_message(
         &genesis.chain_id,
-        &genesis_hash(&genesis),
+        &genesis_hash(genesis),
         height,
-        &block.header.block_hash,
+        block_id,
         validator_id,
     );
     let signature = signer.sign(validator_id, BLOCK_ATTENDANCE_SIGNATURE_CONTEXT, &message)?;
-    let vote = LateBlockVote {
+    Ok(LateBlockVote {
         block_height: height,
-        block_id: block.header.block_hash.clone(),
+        block_id: block_id.to_string(),
         validator: validator_id.to_string(),
         algorithm_id: key.algorithm_id,
         signature_hex: bytes_to_hex(&signature),
+    })
+}
+
+/// After this validator applied a block, pushed or pulled: its attendance
+/// votes to send, one for each block up to the tip it voted prepare for whose
+/// certificates lack its vote, that no block carries yet and that the next
+/// block may still carry. A vote is signed once, kept in this validator's own
+/// pool and sent again after later applies (at most every
+/// `ATTENDANCE_RESEND_INTERVAL_MS`) until it is on chain or out of the
+/// window; then its note is deleted.
+pub fn own_attendance_votes_to_send(
+    data_dir: &Path,
+    key_file: &Path,
+    validator_id: &str,
+) -> io::Result<Vec<LateBlockVote>> {
+    let store = NodeStore::new(data_dir);
+    let genesis = store.read_genesis()?;
+    let tip = store.read_chain_tip()?.height;
+    let dir = data_dir.join(ATTENDANCE_VOTED_DIR);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
     };
-    admit_late_votes_to_pool(data_dir, Some(validator_id), std::slice::from_ref(&vote))?;
-    Ok(Some(vote))
+    let oldest = tip
+        .saturating_add(1)
+        .saturating_sub(LATE_VOTE_MAX_SPAN_BLOCKS)
+        .max(1);
+    let mut noted = BTreeMap::<u64, Vec<(String, PathBuf)>>::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some((height, block_id)) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix('h'))
+            .and_then(|rest| rest.split_once('-'))
+            .and_then(|(digits, id)| Some((digits.parse::<u64>().ok()?, id.to_string())))
+        else {
+            continue;
+        };
+        if height < oldest {
+            let _ = std::fs::remove_file(entry.path());
+        } else if height <= tip {
+            noted
+                .entry(height)
+                .or_default()
+                .push((block_id, entry.path()));
+        }
+    }
+    let Some(first) = noted.keys().next().copied() else {
+        return Ok(Vec::new());
+    };
+    let count = usize::try_from(tip - first + 1).map_err(invalid_data)?;
+    let blocks = store.read_blocks_window(Some(first), count)?;
+    let carried = blocks
+        .iter()
+        .flat_map(|block| block.header.late_votes.iter())
+        .filter(|vote| vote.validator == validator_id)
+        .map(|vote| vote.block_height)
+        .collect::<BTreeSet<_>>();
+    let now = unix_now_ms();
+    let next_time = blocks
+        .last()
+        .and_then(|tip| tip.header.block_time_ms)
+        .map_or(now, |tip_time| now.max(tip_time.saturating_add(1)));
+    let window_ms = late_vote_window_ms(&genesis);
+    let next_height = tip
+        .checked_add(1)
+        .ok_or_else(|| invalid("block height overflow"))?;
+    let (governance, registry) = validator_set_state_for_block(&store, &genesis, next_height)?;
+    let mut committees = Committees::new(&governance, &registry);
+    let mut signer = None;
+    let mut votes = Vec::new();
+    for (height, notes) in noted {
+        for (block_id, note) in notes {
+            let pending = match recent_block(&blocks, height) {
+                Some(block) => {
+                    block.header.block_hash == block_id
+                        && block_clock_active_at(&genesis, height)
+                        && !counted_in_certificate(block, validator_id)
+                        && !carried.contains(&height)
+                        && postfiat_types::late_vote_admissible(
+                            height,
+                            block.header.block_time_ms,
+                            committees.at(height)?.validators.len(),
+                            next_height,
+                            next_time,
+                            window_ms,
+                        )
+                }
+                None => false,
+            };
+            if !pending {
+                let _ = std::fs::remove_file(&note);
+                continue;
+            }
+            let last_sent = std::fs::read_to_string(&note)
+                .ok()
+                .and_then(|text| text.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            if votes.len() == MAX_LATE_VOTES_PER_RELAY
+                || now.saturating_sub(last_sent) < ATTENDANCE_RESEND_INTERVAL_MS
+            {
+                continue;
+            }
+            let pooled = std::fs::read(late_vote_pool_slot(data_dir, height, validator_id))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<LateBlockVote>(&bytes).ok())
+                .filter(|vote| vote.block_id == block_id && vote.validator == validator_id);
+            let vote = match pooled {
+                Some(vote) => vote,
+                None => {
+                    if signer.is_none() {
+                        signer = Some(validator_signer_for(key_file)?);
+                    }
+                    let active_signer = signer.as_deref().expect("signer set above");
+                    let vote = sign_attendance_vote(
+                        &genesis,
+                        active_signer,
+                        validator_id,
+                        height,
+                        &block_id,
+                    )?;
+                    admit_late_votes_to_pool(
+                        data_dir,
+                        Some(validator_id),
+                        std::slice::from_ref(&vote),
+                    )?;
+                    vote
+                }
+            };
+            atomic_write(&note, now.to_string().as_bytes())?;
+            votes.push(vote);
+        }
+    }
+    Ok(votes)
 }
 
 // --------------------------------------------------------------------------
@@ -980,35 +1105,58 @@ pub fn admit_late_votes_to_pool(
         if late_votes.iter().any(|vote| vote.validator != sender) {
             return Err(invalid("a validator relays only its own attendance votes"));
         }
-        if !take_relay_budget(sender, late_votes.len()) {
-            return Err(invalid(format!(
-                "`{sender}` relayed more than {MAX_RELAYED_VOTES_PER_SENDER_PER_MINUTE} votes this minute"
-            )));
-        }
     }
     let store = NodeStore::new(data_dir);
     let genesis = store.read_genesis()?;
     let tip = store.read_chain_tip()?.height;
     let dir = data_dir.join(LATE_VOTE_POOL_DIR);
-    let slot = |vote: &LateBlockVote| {
-        dir.join(format!(
-            "h{:020}-{}.json",
-            vote.block_height, vote.validator
-        ))
-    };
+    let slot =
+        |vote: &LateBlockVote| late_vote_pool_slot(data_dir, vote.block_height, &vote.validator);
+    let early_slot = |vote: &LateBlockVote| early_late_vote_slot(data_dir, vote);
     // Cheap checks first: height in range, a plain validator id, the slot
     // still free. Only then read the voted blocks and verify signatures.
+    let usable = |vote: &&LateBlockVote| {
+        vote.block_height >= 1
+            && vote.block_height.saturating_add(LATE_VOTE_MAX_SPAN_BLOCKS) > tip
+            && block_clock_active_at(&genesis, vote.block_height)
+            && is_plain_validator_id(&vote.validator)
+            && !slot(vote).exists()
+    };
     let wanted = late_votes
         .iter()
+        .filter(usable)
+        .filter(|vote| vote.block_height <= tip)
+        .collect::<Vec<_>>();
+    // A vote for a block just above the tip (sent by a validator that applied
+    // it first) waits for the block; it is checked in full when admitted.
+    let early = late_votes
+        .iter()
+        .filter(usable)
         .filter(|vote| {
-            vote.block_height >= 1
-                && vote.block_height <= tip
-                && vote.block_height.saturating_add(LATE_VOTE_MAX_SPAN_BLOCKS) > tip
-                && block_clock_active_at(&genesis, vote.block_height)
-                && is_plain_validator_id(&vote.validator)
-                && !slot(vote).exists()
+            vote.block_height > tip
+                && vote.block_height - tip <= EARLY_LATE_VOTE_AHEAD_BLOCKS
+                && !early_slot(vote).exists()
         })
         .collect::<Vec<_>>();
+    // Votes this node already holds cost the sender nothing.
+    if let Some(sender) = sender {
+        if !take_relay_budget(sender, wanted.len() + early.len()) {
+            return Err(invalid(format!(
+                "`{sender}` relayed more than {MAX_RELAYED_VOTES_PER_SENDER_PER_MINUTE} votes this minute"
+            )));
+        }
+    }
+    if !early.is_empty() {
+        let early_dir = data_dir.join(LATE_VOTE_EARLY_DIR);
+        std::fs::create_dir_all(&early_dir)?;
+        let room = MAX_EARLY_LATE_VOTES.saturating_sub(std::fs::read_dir(&early_dir)?.count());
+        for vote in early.into_iter().take(room) {
+            atomic_write(
+                early_slot(vote),
+                serde_json::to_vec(vote).map_err(invalid_data)?,
+            )?;
+        }
+    }
     if wanted.is_empty() {
         return Ok(0);
     }
@@ -1039,6 +1187,62 @@ pub fn admit_late_votes_to_pool(
         }
         atomic_write(&path, serde_json::to_vec(vote).map_err(invalid_data)?)?;
         admitted += 1;
+    }
+    Ok(admitted)
+}
+
+fn late_vote_pool_slot(data_dir: &Path, height: u64, validator: &str) -> PathBuf {
+    data_dir
+        .join(LATE_VOTE_POOL_DIR)
+        .join(format!("h{height:020}-{validator}.json"))
+}
+
+fn early_late_vote_slot(data_dir: &Path, vote: &LateBlockVote) -> PathBuf {
+    data_dir.join(LATE_VOTE_EARLY_DIR).join(format!(
+        "h{:020}-{}.json",
+        vote.block_height, vote.validator
+    ))
+}
+
+/// Admits the buffered votes whose blocks this node now holds (each checked
+/// in full, as on arrival) and drops those that can no longer count. Run
+/// after every apply. Returns how many reached the pool.
+pub fn admit_buffered_late_votes(data_dir: &Path) -> io::Result<usize> {
+    let early_dir = data_dir.join(LATE_VOTE_EARLY_DIR);
+    let entries = match std::fs::read_dir(&early_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    let tip = NodeStore::new(data_dir).read_chain_tip()?.height;
+    let mut ready = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let vote = entry
+            .metadata()
+            .ok()
+            .filter(|metadata| metadata.len() <= MAX_POOL_FILE_BYTES)
+            .and_then(|_| std::fs::read(&path).ok())
+            .and_then(|bytes| serde_json::from_slice::<LateBlockVote>(&bytes).ok());
+        match vote {
+            Some(vote) if vote.block_height > tip => {
+                if vote.block_height - tip <= EARLY_LATE_VOTE_AHEAD_BLOCKS {
+                    continue;
+                }
+                let _ = std::fs::remove_file(&path);
+            }
+            Some(vote) => {
+                let _ = std::fs::remove_file(&path);
+                ready.push(vote);
+            }
+            None => {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+    let mut admitted = 0;
+    for chunk in ready.chunks(MAX_LATE_VOTES_PER_RELAY) {
+        admitted += admit_late_votes_to_pool(data_dir, None, chunk)?;
     }
     Ok(admitted)
 }

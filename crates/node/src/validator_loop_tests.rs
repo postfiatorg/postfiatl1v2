@@ -13,7 +13,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use postfiat_node::DevKeyFile;
-use postfiat_types::SignedTransfer;
+use postfiat_types::{LateBlockVote, SignedTransfer};
 
 const VALIDATORS: usize = 6;
 const CHAIN_ID: &str = "postfiat-validator-loop-test";
@@ -2741,6 +2741,317 @@ fn heartbeat_blocks_compose_with_block_clock_pre_and_post_activation_and_reject_
         "transport_already_applied_ack must reject tampered block_time_ms"
     );
 
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn copy_data_dir(source: &Path, target: &Path) {
+    std::fs::create_dir_all(target).expect("create copy");
+    for entry in std::fs::read_dir(source).expect("read dir") {
+        let entry = entry.expect("entry");
+        let to = target.join(entry.file_name());
+        if entry.file_type().expect("file type").is_dir() {
+            copy_data_dir(&entry.path(), &to);
+        } else {
+            std::fs::copy(entry.path(), &to).expect("copy file");
+        }
+    }
+}
+
+/// Four validators, consensus v2, heartbeat blocks and the block clock from
+/// block 1. `v0` is validator-3's node under test and holds every key; `v1`
+/// to `v3` are copies that keep the consensus v2 safety state of validators
+/// 0-2. Every certificate holds validators 0-2, so validator-3's vote is never
+/// in one.
+fn four_validator_block_clock_chain(root: &Path) -> PathBuf {
+    let data_dir = root.join("v0");
+    postfiat_node::init_consensus_v2_with_native_supply_and_activations(
+        InitConsensusV2Options {
+            data_dir: data_dir.clone(),
+            chain_id: "postfiat-attendance-resend-test".to_string(),
+            node_id: "validator-0".to_string(),
+            validator_count: 4,
+            activation_height: 1,
+            storage_activation_height: None,
+        },
+        postfiat_types::GENESIS_NATIVE_SUPPLY_ATOMS,
+        Some(1),
+        Some(1),
+    )
+    .expect("init four validators with the block clock");
+    validator_keys(ValidatorKeysOptions {
+        data_dir: data_dir.clone(),
+        validators: 4,
+        local_only: false,
+    })
+    .expect("validator keys");
+    for voter in 1..=3 {
+        copy_data_dir(&data_dir, &root.join(format!("v{voter}")));
+    }
+    data_dir
+}
+
+/// Certifies the heartbeat block at `height` with validators 0-2 without
+/// applying it to `v0` (the voters' nodes apply it): its batch, certificate
+/// file and certificate.
+fn certify_heartbeat_without_validator_3(
+    root: &Path,
+    data_dir: &Path,
+    height: u64,
+) -> (PathBuf, PathBuf, BlockCertificateFile) {
+    let key_file = data_dir.join(VALIDATOR_KEYS_FILE);
+    let ids = (0..4)
+        .map(|index| format!("validator-{index}"))
+        .collect::<Vec<_>>();
+    let proposer = postfiat_ordering_fast::leader_for_view(&ids, height, 0).expect("leader");
+    let batch = root.join(format!("hb-{height}.json"));
+    assert!(write_heartbeat_batch(data_dir, height, &batch).expect("write heartbeat"));
+    let proposal_file = root.join(format!("p-{height}.json"));
+    let proposal = propose_batch(BatchProposalOptions {
+        data_dir: data_dir.to_path_buf(),
+        verify_block_log: false,
+        batch_kind: Some("transparent".to_string()),
+        batch_file: batch.clone(),
+        key_file: Some(key_file.clone()),
+        validator_id: Some(proposer.clone()),
+        view: Some(0),
+        timeout_certificate_file: None,
+        proposal_file: proposal_file.clone(),
+    })
+    .expect("propose heartbeat");
+    let voters = ["validator-0", "validator-1", "validator-2"];
+    let vote_files = voters
+        .iter()
+        .map(|voter| {
+            let vote_file = root.join(format!("v-{height}-{voter}.json"));
+            create_block_vote(BlockVoteOptions {
+                data_dir: data_dir.to_path_buf(),
+                verify_block_log: false,
+                key_file: key_file.clone(),
+                validator_id: Some(voter.to_string()),
+                batch_file: Some(batch.clone()),
+                proposal_file: Some(proposal_file.clone()),
+                timeout_certificate_file: None,
+                block_height: Some(height),
+                vote_file: vote_file.clone(),
+            })
+            .expect("vote heartbeat");
+            vote_file
+        })
+        .collect::<Vec<_>>();
+    let v2_proposal = create_consensus_v2_proposal_for_block(data_dir, &proposal, None, &key_file)
+        .expect("v2 proposal");
+    let voter_dir = |index: usize| root.join(format!("v{}", index + 1));
+    let prepare_votes = voters
+        .iter()
+        .enumerate()
+        .map(|(index, voter)| {
+            create_consensus_v2_prepare_vote(
+                &voter_dir(index),
+                &v2_proposal,
+                None,
+                &key_file,
+                voter,
+            )
+            .expect("prepare vote")
+        })
+        .collect();
+    let prepare_qc = certify_and_persist_consensus_v2_votes(
+        data_dir,
+        v2_proposal.round,
+        postfiat_types::ConsensusV2Phase::Prepare,
+        Some(v2_proposal.block.clone()),
+        prepare_votes,
+    )
+    .expect("prepare qc");
+    let precommit_votes = voters
+        .iter()
+        .enumerate()
+        .map(|(index, voter)| {
+            create_consensus_v2_precommit_vote(&voter_dir(index), &prepare_qc, &key_file, voter)
+                .expect("precommit vote")
+        })
+        .collect();
+    let precommit_qc = certify_and_persist_consensus_v2_votes(
+        data_dir,
+        v2_proposal.round,
+        postfiat_types::ConsensusV2Phase::Precommit,
+        Some(v2_proposal.block.clone()),
+        precommit_votes,
+    )
+    .expect("precommit qc");
+    let commit = assemble_consensus_v2_commit(
+        data_dir,
+        &proposal,
+        v2_proposal,
+        None,
+        prepare_qc,
+        precommit_qc,
+    )
+    .expect("v2 commit");
+    let certificate_file = root.join(format!("c-{height}.json"));
+    let mut certificate = aggregate_block_certificate(BlockCertificateOptions {
+        data_dir: data_dir.to_path_buf(),
+        verify_block_log: false,
+        batch_file: Some(batch.clone()),
+        proposal_file: Some(proposal_file),
+        timeout_certificate_file: None,
+        block_height: Some(height),
+        vote_files,
+        certificate_file: certificate_file.clone(),
+    })
+    .expect("certificate");
+    certificate.block_hash = Some(commit.proposal.block.block_id.clone());
+    certificate.consensus_v2_commit = Some(commit);
+    write_consensus_v2_block_certificate_file(&certificate_file, &certificate)
+        .expect("write certificate");
+    for index in 0..voters.len() {
+        apply_certified(&voter_dir(index), &batch, &certificate_file);
+    }
+    (batch, certificate_file, certificate)
+}
+
+fn apply_certified(data_dir: &Path, batch: &Path, certificate_file: &Path) {
+    apply_batch(ApplyBatchOptions {
+        data_dir: data_dir.to_path_buf(),
+        batch_file: batch.to_path_buf(),
+        certificate_file: Some(certificate_file.to_path_buf()),
+    })
+    .expect("apply certified block");
+}
+
+fn validator_3_attendance_vote(data_dir: &Path, height: u64, block_id: &str) -> LateBlockVote {
+    let genesis = NodeStore::new(data_dir).read_genesis().expect("genesis");
+    let signer =
+        postfiat_node::validator_signer_for(&data_dir.join(VALIDATOR_KEYS_FILE)).expect("signer");
+    let message = postfiat_types::block_attendance_vote_message(
+        &genesis.chain_id,
+        &postfiat_execution::genesis_hash(&genesis),
+        height,
+        block_id,
+        "validator-3",
+    );
+    let context = postfiat_types::BLOCK_ATTENDANCE_SIGNATURE_CONTEXT;
+    LateBlockVote {
+        block_height: height,
+        block_id: block_id.to_string(),
+        validator: "validator-3".to_string(),
+        algorithm_id: signer
+            .validator_key(context, Some("validator-3"))
+            .expect("key")
+            .algorithm_id,
+        signature_hex: bytes_to_hex(&signer.sign("validator-3", context, &message).expect("sign")),
+    }
+}
+
+#[test]
+fn an_attendance_vote_for_a_block_above_the_tip_waits_and_is_counted_once_the_block_arrives() {
+    let root = fresh_temp_dir("early-attendance-vote");
+    let data_dir = four_validator_block_clock_chain(&root);
+    for height in 1..=2 {
+        let (batch, certificate_file, _) =
+            certify_heartbeat_without_validator_3(&root, &data_dir, height);
+        apply_certified(&data_dir, &batch, &certificate_file);
+    }
+    // validator-3 applied block 3 first and sent its vote; this node is at 2.
+    let (batch, certificate_file, certificate) =
+        certify_heartbeat_without_validator_3(&root, &data_dir, 3);
+    let vote = validator_3_attendance_vote(
+        &data_dir,
+        3,
+        certificate.block_hash.as_deref().expect("block id"),
+    );
+    let admitted = postfiat_node::block_clock::admit_late_votes_to_pool(
+        &data_dir,
+        Some("validator-3"),
+        std::slice::from_ref(&vote),
+    )
+    .expect("relay accepted");
+    assert_eq!(admitted, 0, "block 3 is not here yet");
+    assert!(postfiat_node::block_clock::read_late_vote_pool(&data_dir)
+        .expect("pool")
+        .is_empty());
+    apply_certified(&data_dir, &batch, &certificate_file);
+    assert_eq!(
+        postfiat_node::block_clock::admit_buffered_late_votes(&data_dir).expect("drain"),
+        1,
+        "the kept vote is admitted once block 3 is here"
+    );
+    assert_eq!(
+        postfiat_node::block_clock::read_late_vote_pool(&data_dir).expect("pool"),
+        vec![vote.clone()]
+    );
+    // The next block carries it: validator-3 is late, not absent, at block 3.
+    let (batch, certificate_file, certificate) =
+        certify_heartbeat_without_validator_3(&root, &data_dir, 4);
+    assert_eq!(certificate.late_votes, vec![vote]);
+    apply_certified(&data_dir, &batch, &certificate_file);
+    let attendance =
+        postfiat_node::block_clock::block_attendance(&data_dir, 3, Some(3)).expect("attendance");
+    assert_eq!(
+        attendance.heights[0]
+            .late_on_chain
+            .iter()
+            .map(|late| (late.validator.as_str(), late.carried_in_height))
+            .collect::<Vec<_>>(),
+        vec![("validator-3", 4)]
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_validator_that_catches_up_sends_its_pending_attendance_votes() {
+    let root = fresh_temp_dir("catch-up-attendance-vote");
+    let data_dir = four_validator_block_clock_chain(&root);
+    let key_file = data_dir.join(VALIDATOR_KEYS_FILE);
+    let genesis = NodeStore::new(&data_dir).read_genesis().expect("genesis");
+    let own_votes = || {
+        postfiat_node::block_clock::own_attendance_votes_to_send(
+            &data_dir,
+            &key_file,
+            "validator-3",
+        )
+        .expect("own attendance votes")
+    };
+    // validator-3 votes prepare for blocks 1-3, misses every certificate and
+    // falls behind; it then pulls blocks 1-3 in catch-up, nothing pushed.
+    let mut block_ids = Vec::new();
+    for height in 1..=3 {
+        let (batch, certificate_file, certificate) =
+            certify_heartbeat_without_validator_3(&root, &data_dir, height);
+        let block_id = certificate.block_hash.clone().expect("block id");
+        postfiat_node::block_clock::note_prepare_vote(&data_dir, &genesis, height, &block_id);
+        apply_certified(&data_dir, &batch, &certificate_file);
+        block_ids.push(block_id);
+    }
+    let sent = own_votes();
+    assert_eq!(
+        sent.iter()
+            .map(|vote| vote.block_height)
+            .collect::<Vec<_>>(),
+        vec![1, 2, 3],
+        "every vote the next block may still carry is sent after catch-up"
+    );
+    for (vote, block_id) in sent.iter().zip(&block_ids) {
+        assert_eq!(
+            (vote.block_id.as_str(), vote.validator.as_str()),
+            (block_id.as_str(), "validator-3")
+        );
+    }
+    assert!(
+        own_votes().is_empty(),
+        "not sent again within the resend interval"
+    );
+    // Block 4 carries them (every signature checked); once on chain their
+    // notes are gone.
+    let (batch, certificate_file, certificate) =
+        certify_heartbeat_without_validator_3(&root, &data_dir, 4);
+    assert_eq!(certificate.late_votes, sent);
+    apply_certified(&data_dir, &batch, &certificate_file);
+    assert!(own_votes().is_empty());
+    let notes = std::fs::read_dir(data_dir.join(postfiat_node::block_clock::ATTENDANCE_VOTED_DIR))
+        .expect("notes")
+        .count();
+    assert_eq!(notes, 0, "carried votes are settled");
     let _ = std::fs::remove_dir_all(&root);
 }
 
