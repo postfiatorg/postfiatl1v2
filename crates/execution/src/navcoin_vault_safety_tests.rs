@@ -445,3 +445,40 @@ fn split_redemption_never_pays_out_more_than_paid_in_sweep() {
             .is_err()
     );
 }
+
+#[test]
+fn paused_or_value_disabled_route_still_redeems() {
+    // A pause stops issuance, not exits: a holder can still redeem on a
+    // paused route and on a route whose live value is disabled.
+    for (case, paused, live_value_enabled) in [
+        ("paused", true, true),
+        ("live value disabled", false, false),
+        ("paused and live value disabled", true, false),
+    ] {
+        let (genesis, mut ledger, key, redeem) = h430_route();
+        {
+            let route = &mut ledger.pftl_uniswap_routes[0];
+            route.paused = paused;
+            route.live_value_enabled = live_value_enabled;
+        }
+        let supply_before = ledger.pftl_uniswap_routes[0].authorized_valid_supply_atoms;
+        let reserve_before = route_reserve(&ledger);
+        let receipt = submit_with(
+            &genesis,
+            &mut ledger,
+            &key,
+            PFTL_UNISWAP_PRIMARY_REDEEM_TRANSACTION_KIND,
+            AssetTransactionOperation::PftlUniswapPrimaryRedeem(redeem),
+            active(),
+        );
+        assert!(receipt.accepted, "{case}: {receipt:?}");
+        let route = &ledger.pftl_uniswap_routes[0];
+        assert_eq!(route.paused, paused, "{case}");
+        assert_eq!(
+            supply_before - route.authorized_valid_supply_atoms,
+            H430_AMOUNT,
+            "{case}"
+        );
+        assert_eq!(reserve_before - route_reserve(&ledger), H430_FLOOR, "{case}");
+    }
+}
