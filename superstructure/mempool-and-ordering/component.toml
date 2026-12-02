@@ -4,12 +4,39 @@ kind = "module"
 core = true
 visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
-summary = ""
+summary = "Transaction batch commitment hashing and Consensus v2 prepare/precommit/timeout ordering and safety rules"
 depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
 
 [spec]
-path = ""     # no spec document exists for this component yet
+path = "docs/specs/mempool-and-ordering-v1.md"
 
 [code]
 paths = ["crates/mempool_dag", "crates/ordering_fast"]
 keywords = []   # source files that name one of these belong to this component
+
+[[docs]]
+path = "docs/architecture/finality.md"
+
+[[docs]]
+path = "docs/architecture/consensus-signing-rounds.md"
+
+[[docs]]
+path = "docs/runbooks/consensus-v2-timeout-qc-merge.md"
+
+[[docs]]
+path = "docs/review/network-mempool-review-20260911.md"
+
+[[docs]]
+path = "docs/review/finality-consensus-review-20260915.md"
+
+[[proofs]]
+package = "formal/lean/consensus-v2"
+covers = "crates/ordering_fast/src/consensus_v2.rs"
+
+[[verification]]
+path = "crates/fuzz_harness"
+kind = "fuzz harness"
+
+[[verification]]
+path = "crates/bench_harness"
+kind = "benchmark harness"
