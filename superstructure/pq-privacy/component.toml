@@ -16,4 +16,4 @@ keywords = ["binius", "pfsh02"]   # source files that name one of these belong t
 
 [[proofs]]
 package = "formal/lean/PFSH02"
-covers = ""        # which code paths the model is tied to; empty until stated
+covers = "docs/security/peel-binius-shielded-pq-payments.md, crates/execution/src/entrypoints.rs (prepare_pq_account_debit; Mathlib package excluded from scripts/check-lean-formal-proofs; not checked in CI)"
