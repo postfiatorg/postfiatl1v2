@@ -6,7 +6,7 @@ visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
 summary = "PostFiat Web Wallet \u2014 Spec"
 depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
-proof_not_applicable = "Web UI, Chrome extension, WASM signing wrapper, and RPC client library; protocol state safety is verified in validator execution, consensus, and wallet-proxy components."
+proof_not_applicable = "Web UI, Chrome extension, WASM signing wrapper (crates/wallet_wasm, covered by tests only), and RPC client library; protocol state safety is modelled in validator execution, consensus, and wallet-proxy components."
 
 [spec]
 path = "docs/specs/web-wallet.md"
