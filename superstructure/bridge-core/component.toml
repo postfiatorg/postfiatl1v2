@@ -25,7 +25,7 @@ path = "docs/status/OPEN-SOURCE-PROOF-PUBLIC-INPUT-INVENTORY-20260716.json"
 
 [[proofs]]
 package = "formal/lean/bridge-finality"
-covers = "crates/bridge/src/lib.rs, crates/execution/src/nav_vault_asset_execution.rs, crates/execution/src/pftl_uniswap_ethereum_verification.rs, crates/ethereum-contracts/src/PFTLReceiptFinalityVerifierV2.sol, crates/ethereum-contracts/src/PFTLReceiptFinalityVerifierV1.sol, crates/ethereum-contracts/src/PFTLUniswapPrimaryMarketV2.sol, crates/types/src/solana_bridge.rs, crates/execution/src/solana_bridge.rs"
+covers = "hand-written model (SP1 soundness assumed) of crates/bridge/src/lib.rs, crates/execution/src/{nav_vault_asset_execution,pftl_uniswap_ethereum_verification,solana_bridge}.rs, crates/types/src/solana_bridge.rs, and crates/ethereum-contracts/src/{PFTLReceiptFinalityVerifierV1,PFTLReceiptFinalityVerifierV2,PFTLUniswapPrimaryMarketV2}.sol (committee ancestry, receipt replay, BFT cross-chain supply bound, Solana deposit ingress); does not cover crates/proofs, ethereum_checkpoint.rs, ethereum_receipt.rs, SP1 guests, or ops/b24-replacement/contracts"
 
 [[verification]]
 path = "crates/fuzz_harness"
