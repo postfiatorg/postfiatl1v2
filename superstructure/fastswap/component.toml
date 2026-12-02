@@ -10,6 +10,10 @@ depends_on = []       # other component ids; code-level dependencies are derived
 [spec]
 path = "docs/specs/fastswap-v1-p0-model.md"
 
+[[proofs]]
+package = "formal/lean/fastswap-model"
+covers = "crates/fastswap_model/src/lib.rs (quorum arithmetic, BFT quorum intersection, honest validator reservation/lock/tombstone safety, and decision-QC exclusivity; does not model expiry/rotation BFS or crates/execution/src/fastswap*.rs)"
+
 [code]
 paths = ["crates/fastswap_model"]
 keywords = ["fastswap"]   # source files that name one of these belong to this component
