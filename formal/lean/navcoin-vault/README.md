@@ -39,7 +39,7 @@ modelled, so no theorem here says anything about it.
 
 - The primary-market transitions (`primarySubscribeV2`, `primaryRedeem`,
   `privatePrimaryIssue`, `privatePrimaryRedeem`) take the base value as a free
-  input. The 15-transition theorems therefore say nothing about rounding;
+  input. The transition theorems therefore say nothing about rounding;
   rounding is covered only by the `MarketPolicy.lean` theorems below.
 - The B23 credit errors when no facility route exists; the Rust does nothing.
 - Redemption checks the settlement reserve where the Rust private path checks

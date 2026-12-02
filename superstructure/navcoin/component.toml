@@ -32,7 +32,7 @@ path = "docs/vault-bridge-deposit-evidence-spec.md"
 
 [[proofs]]
 package = "formal/lean/navcoin-vault"
-covers = "rules R1 to R13 of docs/specs/navcoin-vault-v1.md: hand-written model of crates/execution/src/market_policy.rs (NAV floor, backing invariant, capacity, caps), nav_vault_asset_execution.rs (subscribe and redeem rounding, PFTL-Uniswap route transitions) and b23_facility.rs (facility mint); limits L1 to L7 of the spec apply; does not cover crates/nav_reserve_protocol or crates/pftl_uniswap_proofs"
+covers = "rules R1 to R13 of docs/specs/navcoin-vault-v1.md: hand-written model of crates/execution/src/market_policy.rs (NAV floor, backing invariant, capacity, caps), nav_vault_asset_execution.rs (subscribe and redeem rounding, PFTL-Uniswap route transitions) and b23_facility.rs (facility mint); limits L1 to L9 of the spec apply; does not cover crates/nav_reserve_protocol or crates/pftl_uniswap_proofs"
 
 [[posts]]
 url = "https://postfiat.org/canonical-navcoin-transaction/"
