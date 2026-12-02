@@ -119,7 +119,7 @@
     "crates/types/src/market_nav_asset_types.rs": "c7ad8d745bce6a2ed67a10162f4675cbaf0543304ddea5cb2602892a24cf59fc",
     "crates/ethereum-contracts/src/ERC20BridgeVaultL1.sol": "0ccced8deed6a10d1ec631c7b78cfa14dcf5b5490cf50a9ca4bfcd1cdc6aa08a",
     "crates/execution/src/vault_bridge_profile_resolution.rs": "8ffdb016183c6afce588c08625b00071bab0c231506d1065787a963c9962ae16",
-    "crates/node/src/execution_actions.rs": "2b7e40cb9b0e4ef845074c386d1a2ff605f232242ca426f513ea54da804fbf28"
+    "crates/node/src/execution_actions.rs": "e78da9280f9e8c38f7965b4d7a99cd08f525eac4124a213d422c11eefef829e9"
   },
   "systems": [
     {
@@ -1675,6 +1675,14 @@
     "scope": "Re-pin of execution_actions.rs for the governance BFT quorum v1 registry update rules (PR #401). No proof statement, public-value layout, route policy or ELF changed.",
     "sources": {
       "crates/node/src/execution_actions.rs": "Re-pinned. Under governance BFT quorum v1 a validator registry update is refused while another is pending, beyond a 100,000-block activation horizon, or when its projection onto the current registry fails the activation checks. The governance batch executor takes the current registry for that projection. The ingress route policy selection is unchanged."
+    }
+  },
+  "orchard_ingress_binding_v1_source_refresh": {
+    "date": "2026-12-02",
+    "branch": "private/orchard-ingress-binding",
+    "scope": "Re-pin of execution_actions.rs for the orchard_ingress_binding_v1 activation height. No SP1 proof statement, public-value layout, route policy or ELF changed.",
+    "sources": {
+      "crates/node/src/execution_actions.rs": "Re-pinned. Adds orchard_ingress_binding_v1_activation_height to governance scheduling, current-value read and execution compatibility, gates AssetOrchard ingress v2 commitment-opening binding and disclosed-egress governed policy enforcement behind that height. The Ethereum ingress route policy selection is unchanged."
     }
   }
 }

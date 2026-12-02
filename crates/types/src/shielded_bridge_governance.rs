@@ -73,6 +73,14 @@ pub const GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT: &str =
 /// or one whose live value is disabled. Unset keeps the historical rules.
 pub const GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT: &str =
     "navcoin_vault_safety_v1_activation_height";
+/// Asset-Orchard ingress commitment binding gate (one-way, earliest committed
+/// height wins): from this height `asset_orchard_ingress_v2` must carry a valid
+/// `commitment_opening` whose Sinsemilla commitment under the chain's pool
+/// domain opens to the burned asset's tag and exact burned amount, and
+/// disclosed egress (`asset_orchard_egress_v1`) runs the governed egress policy
+/// check. Unset keeps the historical rules for byte-identical archive replay.
+pub const GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT: &str =
+    "orchard_ingress_binding_v1_activation_height";
 /// Governance BFT quorum v1 (one-way, earliest committed height wins). From
 /// this height every signed governance action needs a declared quorum of at
 /// least the BFT quorum of the current active validators, and at least that
@@ -549,6 +557,23 @@ pub struct AssetOrchardIngressActionPayload {
     pub note: AssetOrchardIngressNote,
 }
 
+/// Minimal commitment opening for `AssetOrchardIngressV2ActionPayload`.
+///
+/// Carries only the five commitment inputs not already public on the ingress
+/// payload (`g_d`, `pk_d`, `rho`, `psi`, `rcm`) so consensus can recompute the
+/// Sinsemilla note commitment against the chain's `pool_domain`,
+/// `AssetTag(asset_id)` and burned `amount`. Omits `diversifier` (unused in
+/// `cmx`) and all spend/nullifier/viewing secrets (`nk`, `rivk`,
+/// `spend_auth_signing_key`, `rseed`), so the note's nullifier stays hidden.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetOrchardIngressCommitmentOpening {
+    pub g_d: String,
+    pub pk_d: String,
+    pub rho: String,
+    pub psi: String,
+    pub rcm: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AssetOrchardIngressV2ActionPayload {
     pub burn_transaction: SignedAssetTransaction,
@@ -557,6 +582,8 @@ pub struct AssetOrchardIngressV2ActionPayload {
     pub amount: u64,
     pub output_commitment: String,
     pub encrypted_output: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment_opening: Option<AssetOrchardIngressCommitmentOpening>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1914,6 +1941,12 @@ impl GovernanceState {
     /// Execution gate for the NAVCoin vault safety rules; one-way.
     pub fn navcoin_vault_safety_v1_activation_height(&self) -> Option<u64> {
         self.earliest_amendment_value(GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT)
+    }
+
+    /// Execution gate for Asset-Orchard ingress commitment binding and
+    /// disclosed-egress policy checks; one-way.
+    pub fn orchard_ingress_binding_v1_activation_height(&self) -> Option<u64> {
+        self.earliest_amendment_value(GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT)
     }
 
     /// Governance BFT quorum v1 scheduled by governance; one-way. Use

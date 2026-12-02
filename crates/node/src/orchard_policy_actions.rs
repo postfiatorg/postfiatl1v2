@@ -1005,8 +1005,14 @@ pub fn create_asset_orchard_ingress(
         amount: options.amount,
         output_commitment: wallet_note.output_commitment.as_hex().to_string(),
         encrypted_output,
+        commitment_opening: Some(asset_orchard_ingress_commitment_opening_from_public(
+            &wallet_note.note,
+        )),
     };
     validate_asset_orchard_ingress_v2_payload(&payload)?;
+    validate_asset_orchard_ingress_v2_commitment_binding(&genesis, &payload).map_err(
+        |(code, message)| io::Error::new(io::ErrorKind::InvalidInput, format!("{code}: {message}")),
+    )?;
     let ingress_file = AssetOrchardIngressFile {
         schema: ASSET_ORCHARD_INGRESS_FILE_SCHEMA.to_string(),
         payload,
@@ -1041,6 +1047,13 @@ pub fn create_asset_orchard_ingress_batch(
     let genesis = store.read_genesis()?;
     let file = read_asset_orchard_ingress_file(&options.ingress_file)?;
     validate_asset_orchard_ingress_v2_payload(&file.payload)?;
+    if file.payload.commitment_opening.is_some() {
+        validate_asset_orchard_ingress_v2_commitment_binding(&genesis, &file.payload).map_err(
+            |(code, message)| {
+                io::Error::new(io::ErrorKind::InvalidInput, format!("{code}: {message}"))
+            },
+        )?;
+    }
     let batch = build_shielded_action_batch(
         &genesis,
         vec![ShieldedAction::AssetOrchardIngressV2(file.payload)],
@@ -1967,6 +1980,18 @@ fn asset_orchard_ingress_note_from_public(
         asset_tag_lo: note.asset_tag_lo,
         asset_tag_hi: note.asset_tag_hi,
         value: note.value,
+        rho: note.rho.as_hex().to_string(),
+        psi: note.psi.as_hex().to_string(),
+        rcm: note.rcm.expose_secret().clone(),
+    }
+}
+
+fn asset_orchard_ingress_commitment_opening_from_public(
+    note: &AssetOrchardPublicNoteOpening,
+) -> AssetOrchardIngressCommitmentOpening {
+    AssetOrchardIngressCommitmentOpening {
+        g_d: note.g_d.as_hex().to_string(),
+        pk_d: note.pk_d.as_hex().to_string(),
         rho: note.rho.as_hex().to_string(),
         psi: note.psi.as_hex().to_string(),
         rcm: note.rcm.expose_secret().clone(),
@@ -3282,6 +3307,96 @@ fn validate_asset_orchard_ingress_v2_payload(
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "AssetOrchard ingress burn transaction does not bind source/asset/amount",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_asset_orchard_ingress_v2_commitment_binding(
+    genesis: &Genesis,
+    payload: &AssetOrchardIngressV2ActionPayload,
+) -> Result<(), (&'static str, String)> {
+    let Some(opening) = payload.commitment_opening.as_ref() else {
+        return Err((
+            "asset_orchard_ingress_v2_missing_commitment_opening",
+            "AssetOrchard ingress v2 requires commitment_opening once orchard_ingress_binding_v1 is active"
+                .to_string(),
+        ));
+    };
+    let expected_tag = AssetTag::derive(&payload.asset_id).map_err(|error| {
+        (
+            "asset_orchard_ingress_v2_invalid_commitment_opening",
+            format!("AssetOrchard ingress v2 asset tag derivation failed: {error}"),
+        )
+    })?;
+    let note = AssetOrchardPublicNoteOpening {
+        diversifier: "00".repeat(postfiat_privacy_orchard::ASSET_ORCHARD_DIVERSIFIER_BYTES),
+        g_d: AssetOrchardPoint::parse_hex(opening.g_d.clone()).map_err(|error| {
+            (
+                "asset_orchard_ingress_v2_invalid_commitment_opening",
+                format!("AssetOrchard ingress v2 commitment opening g_d is invalid: {error}"),
+            )
+        })?,
+        pk_d: AssetOrchardPoint::parse_hex(opening.pk_d.clone()).map_err(|error| {
+            (
+                "asset_orchard_ingress_v2_invalid_commitment_opening",
+                format!("AssetOrchard ingress v2 commitment opening pk_d is invalid: {error}"),
+            )
+        })?,
+        asset_tag_lo: expected_tag.lo,
+        asset_tag_hi: expected_tag.hi,
+        value: payload.amount,
+        rho: AssetOrchardFieldElement::parse_hex(opening.rho.clone()).map_err(|error| {
+            (
+                "asset_orchard_ingress_v2_invalid_commitment_opening",
+                format!("AssetOrchard ingress v2 commitment opening rho is invalid: {error}"),
+            )
+        })?,
+        psi: AssetOrchardFieldElement::parse_hex(opening.psi.clone()).map_err(|error| {
+            (
+                "asset_orchard_ingress_v2_invalid_commitment_opening",
+                format!("AssetOrchard ingress v2 commitment opening psi is invalid: {error}"),
+            )
+        })?,
+        rcm: postfiat_privacy_orchard::asset_orchard::AssetOrchardSecret::new(opening.rcm.clone()),
+    };
+    note.validate_for_asset(&payload.asset_id, payload.amount)
+        .map_err(|error| {
+            (
+                "asset_orchard_ingress_v2_invalid_commitment_opening",
+                format!("AssetOrchard ingress v2 commitment opening is invalid: {error}"),
+            )
+        })?;
+    let genesis_hash_32 = asset_orchard_domain_genesis_hash(&genesis_hash(genesis)).map_err(
+        |error| {
+            (
+                "asset_orchard_ingress_v2_invalid_commitment_opening",
+                format!("AssetOrchard ingress v2 domain genesis hash failed: {error}"),
+            )
+        },
+    )?;
+    let pool_domain = AssetOrchardSwapAction::expected_pool_domain(
+        &genesis.chain_id,
+        genesis_hash_32,
+        genesis.protocol_version,
+    )
+    .map_err(|error| {
+        (
+            "asset_orchard_ingress_v2_invalid_commitment_opening",
+            format!("AssetOrchard ingress v2 pool domain derivation failed: {error}"),
+        )
+    })?;
+    let expected_cmx = note.cmx(pool_domain).map_err(|error| {
+        (
+            "asset_orchard_ingress_v2_invalid_commitment_opening",
+            format!("AssetOrchard ingress v2 commitment computation failed: {error}"),
+        )
+    })?;
+    if expected_cmx.as_hex() != payload.output_commitment {
+        return Err((
+            "asset_orchard_ingress_v2_commitment_mismatch",
+            "AssetOrchard ingress v2 output commitment does not open to the burned asset and amount"
+                .to_string(),
         ));
     }
     Ok(())

@@ -582,6 +582,9 @@ pub(super) fn asset_execution_compatibility_for_genesis_and_governance(
         .with_navcoin_vault_safety_v1_activation_height(
             governance.navcoin_vault_safety_v1_activation_height(),
         )
+        .with_orchard_ingress_binding_v1_activation_height(
+            governance.orchard_ingress_binding_v1_activation_height(),
+        )
         .with_fastpay_committee_rules_v1_activation_height(
             governance.fastpay_committee_rules_v1_activation_height(),
         )
@@ -627,6 +630,9 @@ pub(super) fn asset_execution_compatibility_with_chain_activation(
         .with_asset_gate_v1_activation_height(governance.asset_gate_v1_activation_height())
         .with_navcoin_vault_safety_v1_activation_height(
             governance.navcoin_vault_safety_v1_activation_height(),
+        )
+        .with_orchard_ingress_binding_v1_activation_height(
+            governance.orchard_ingress_binding_v1_activation_height(),
         )
         .with_fastpay_committee_rules_v1_activation_height(
             governance.fastpay_committee_rules_v1_activation_height(),
@@ -2753,6 +2759,11 @@ pub(super) fn governance_amendment_lifecycle_rejection(
             "navcoin-vault-safety-v1",
         ),
         (
+            postfiat_types::GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT,
+            "invalid_orchard_ingress_binding_v1_activation_height",
+            "orchard-ingress-binding-v1",
+        ),
+        (
             postfiat_types::GOVERNANCE_KIND_GOVERNANCE_BFT_QUORUM_V1_ACTIVATION_HEIGHT,
             "invalid_governance_bft_quorum_v1_activation_height",
             "governance-bft-quorum-v1",
@@ -2981,6 +2992,10 @@ pub(super) fn governance_amendment_current_value(governance: &GovernanceState, k
             .unwrap_or(0),
         postfiat_types::GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT => governance
             .navcoin_vault_safety_v1_activation_height()
+            .and_then(|height| u32::try_from(height).ok())
+            .unwrap_or(0),
+        postfiat_types::GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT => governance
+            .orchard_ingress_binding_v1_activation_height()
             .and_then(|height| u32::try_from(height).ok())
             .unwrap_or(0),
         postfiat_types::GOVERNANCE_KIND_GOVERNANCE_BFT_QUORUM_V1_ACTIVATION_HEIGHT => governance
@@ -4381,6 +4396,7 @@ fn execute_shielded_batch_actions(
                 block_height,
                 index,
                 action,
+                &egress_policies,
                 asset_execution_compatibility,
             ),
             ShieldedAction::AssetOrchardPrivateEgressV1(action) => {
@@ -4713,6 +4729,17 @@ pub(super) fn execute_asset_orchard_ingress_v2_action(
             error.to_string(),
         );
     }
+    if asset_execution_compatibility.orchard_ingress_binding_v1_active(block_height) {
+        if let Err((code, message)) =
+            validate_asset_orchard_ingress_v2_commitment_binding(genesis, payload)
+        {
+            return Receipt::rejected(
+                shielded_action_rejection_id(batch_id, index, code),
+                code,
+                message,
+            );
+        }
+    }
     match apply_asset_orchard_ingress_action_to_state(
         genesis,
         ledger,
@@ -4738,8 +4765,23 @@ pub(super) fn execute_asset_orchard_egress_action(
     block_height: u64,
     index: usize,
     payload: &AssetOrchardEgressActionPayload,
+    egress_policies: &postfiat_types::AssetOrchardEgressPolicyRegistry,
     compatibility: AssetExecutionCompatibility,
 ) -> Receipt {
+    if compatibility.orchard_ingress_binding_v1_active(block_height) {
+        if let Some((code, message)) = asset_orchard_egress_policy_refusal_for_fields(
+            egress_policies,
+            &payload.asset_id,
+            None,
+            block_height,
+        ) {
+            return Receipt::rejected(
+                shielded_action_rejection_id(batch_id, index, code),
+                code,
+                message,
+            );
+        }
+    }
     if let Err(error) = validate_asset_orchard_egress_payload_for_genesis(genesis, payload) {
         return Receipt::rejected(
             shielded_action_rejection_id(batch_id, index, "asset_orchard_egress_bad_payload"),
@@ -4764,6 +4806,45 @@ pub(super) fn execute_asset_orchard_egress_action(
     }
 }
 
+fn asset_orchard_egress_policy_refusal_for_fields(
+    egress_policies: &postfiat_types::AssetOrchardEgressPolicyRegistry,
+    asset_id: &str,
+    policy_binding: Option<(&str, &str)>,
+    block_height: u64,
+) -> Option<(&'static str, String)> {
+    match egress_policies.record_at(asset_id, block_height) {
+        Some(record) => match policy_binding {
+            Some((policy_id, disclosure_hash))
+                if policy_id == record.policy_id
+                    && disclosure_hash == record.disclosure_schema_hash =>
+            {
+                None
+            }
+            Some(_) => Some((
+                "asset_orchard_egress_policy_mismatch",
+                format!(
+                    "private egress must bind governed policy `{}` and disclosure hash `{}` for asset {}",
+                    record.policy_id, record.disclosure_schema_hash, record.asset_id
+                ),
+            )),
+            None => Some((
+                "asset_orchard_egress_policy_mismatch",
+                format!(
+                    "disclosed egress cannot bind governed policy `{}` and disclosure hash `{}` for asset {}",
+                    record.policy_id, record.disclosure_schema_hash, record.asset_id
+                ),
+            )),
+        },
+        None if egress_policies.activated_at(block_height) => Some((
+            "asset_orchard_egress_policy_not_governed",
+            format!(
+                "asset {asset_id} has no governed egress policy in force at height {block_height}"
+            ),
+        )),
+        None => None,
+    }
+}
+
 /// The governed egress policy check: once a record for the egress's asset is
 /// effective, its `policy_id` must equal the record's and its
 /// `disclosure_hash` must equal the record's governed disclosure schema
@@ -4775,27 +4856,12 @@ pub(super) fn asset_orchard_egress_policy_refusal(
     payload: &AssetOrchardPrivateEgressActionPayload,
     block_height: u64,
 ) -> Option<(&'static str, String)> {
-    match egress_policies.record_at(&payload.asset_id, block_height) {
-        Some(record) => (payload.policy_id != record.policy_id
-            || payload.disclosure_hash != record.disclosure_schema_hash)
-            .then(|| {
-                (
-                    "asset_orchard_egress_policy_mismatch",
-                    format!(
-                        "private egress must bind governed policy `{}` and disclosure hash `{}` for asset {}",
-                        record.policy_id, record.disclosure_schema_hash, record.asset_id
-                    ),
-                )
-            }),
-        None if egress_policies.activated_at(block_height) => Some((
-            "asset_orchard_egress_policy_not_governed",
-            format!(
-                "asset {} has no governed egress policy in force at height {block_height}",
-                payload.asset_id
-            ),
-        )),
-        None => None,
-    }
+    asset_orchard_egress_policy_refusal_for_fields(
+        egress_policies,
+        &payload.asset_id,
+        Some((&payload.policy_id, &payload.disclosure_hash)),
+        block_height,
+    )
 }
 
 pub(super) fn execute_asset_orchard_private_egress_action(
