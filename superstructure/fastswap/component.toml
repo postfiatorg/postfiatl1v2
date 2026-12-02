@@ -6,6 +6,7 @@ visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
 summary = "FastSwapV1 Packet P0 \u2014 executable safety model"
 depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
+tasks = ["task_7eac304e42345d09ffe9a5d834cafe83"]
 
 [spec]
 path = "docs/specs/fastswap-v1-p0-model.md"
