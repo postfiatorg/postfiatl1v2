@@ -358,8 +358,9 @@ use mempool_proposals::{
 };
 pub use mempool_proposals::{
     admit_fastlane_primary_to_mempool, check_operator_batch_submission, create_mempool_batch,
-    create_mempool_batch_with_max_bytes, create_signed_asset_transaction_batch,
-    create_transfer_batch, fastlane_primary_receipt_is_success, mempool_state, propose_batch,
+    create_mempool_batch_with_max_bytes, create_mempool_batch_with_max_bytes_retaining_pending,
+    create_signed_asset_transaction_batch, create_transfer_batch,
+    fastlane_primary_receipt_is_success, mempool_state, propose_batch,
     propose_batch_with_required_parent_with_timings, propose_batch_with_timings,
     prune_unexecutable_mempool_entries, recipient_address_error_code,
     reconcile_terminal_mempool_entries, submit_signed_asset_transaction_json_to_mempool,
