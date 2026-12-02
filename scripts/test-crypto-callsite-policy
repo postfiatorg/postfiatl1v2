@@ -33,7 +33,8 @@ EXPECTED = {
         "crates/rpc_sdk/src/wallet_sdk.rs": 6,
     },
     "ml_dsa_65_verify": {
-        "crates/execution/src/entrypoints.rs": 7,
+        # execute_transfer_checked moved to signature::verify with explicit TX_SIGNATURE_CONTEXT.
+        "crates/execution/src/entrypoints.rs": 6,
         "crates/execution/src/nav_vault_asset_execution.rs": 1,
         # Re-verifies the same single-signer account-transaction signature over
         # the same signing bytes as the executor before a rejected-fee claim.

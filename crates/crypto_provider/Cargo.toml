@@ -25,7 +25,4 @@ zeroize = { workspace = true }
 
 [dev-dependencies]
 fips204-reference = { package = "fips204", version = "=0.4.6", default-features = false, features = ["ml-dsa-65", "ml-dsa-87"] }
-# Test-only: checks the SLH-DSA lengths in the scheme registry against a FIPS 205
-# implementation and times its verifier. Not linked into any build of the library.
-fips205 = { version = "=0.5.0", default-features = false, features = ["default-rng", "slh-dsa-sha2-256s", "slh-dsa-shake-256s"] }
 serde_json = { workspace = true }

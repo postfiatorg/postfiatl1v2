@@ -1492,18 +1492,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fips205"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4a5a5dcc490a93ad15deabf0534af8b2b6e9d20e01e8066f6fcba4da7e316100"
-dependencies = [
- "rand_core 0.6.4",
- "sha2 0.10.9",
- "sha3 0.10.9",
- "zeroize",
-]
-
-[[package]]
 name = "fixed-hash"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3181,7 +3169,6 @@ version = "0.1.0"
 dependencies = [
  "fips204 0.4.6",
  "fips204 0.4.6 (registry+https://github.com/rust-lang/crates.io-index)",
- "fips205",
  "serde_json",
  "sha3 0.11.0",
  "sp1-zkvm",
@@ -4324,7 +4311,6 @@ checksum = "77fd7028345d415a4034cf8777cd4f8ab1851274233b45f84e3d955502d93874"
 dependencies = [
  "digest 0.10.7",
  "keccak 0.1.6",
- "zeroize",
 ]
 
 [[package]]

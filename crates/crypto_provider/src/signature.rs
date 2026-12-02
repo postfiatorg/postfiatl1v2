@@ -271,12 +271,25 @@ impl std::fmt::Display for SignatureError {
 
 impl std::error::Error for SignatureError {}
 
-/// A key pair of one scheme. The private key is wiped when dropped.
-#[derive(Debug)]
+/// A key pair of one scheme. The private key is wiped when dropped and
+/// redacted from `Debug` output.
 pub struct SignatureKeyPair {
     pub scheme: SignatureScheme,
     pub public_key: Vec<u8>,
     pub private_key: Zeroizing<Vec<u8>>,
+}
+
+impl std::fmt::Debug for SignatureKeyPair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SignatureKeyPair")
+            .field("scheme", &self.scheme)
+            .field("public_key_len", &self.public_key.len())
+            .field(
+                "private_key",
+                &format_args!("<redacted ({} bytes)>", self.private_key.len()),
+            )
+            .finish()
+    }
 }
 
 /// The set of schemes a chain permits for one purpose, with one default.
@@ -334,12 +347,12 @@ impl AllowedSchemes {
             .filter(|scheme| self.contains(*scheme))
     }
 
-    pub fn len(&self) -> usize {
-        self.iter().count()
+    pub const fn len(&self) -> usize {
+        self.mask.count_ones() as usize
     }
 
     /// Always false: a set holds at least its default.
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.mask == 0
     }
 
@@ -462,6 +475,7 @@ pub fn verify(
     }
 }
 
+#[inline(never)]
 fn ml_dsa_87_verify(
     public_key: &[u8],
     message: &[u8],
@@ -490,6 +504,38 @@ fn ml_dsa_87_verify(
     Ok(public_key.verify(message, &signature_bytes, context))
 }
 
+#[inline(never)]
+fn ml_dsa_65_validate_public_key_inner(public_key: &[u8]) -> Result<(), SignatureError> {
+    let scheme = SignatureScheme::MlDsa65;
+    let bytes: [u8; ml_dsa_65::PK_LEN] =
+        public_key
+            .try_into()
+            .map_err(|_| SignatureError::InvalidPublicKeyLength {
+                scheme,
+                expected: ml_dsa_65::PK_LEN,
+                actual: public_key.len(),
+            })?;
+    ml_dsa_65::PublicKey::try_from_bytes(bytes)
+        .map(|_| ())
+        .map_err(|reason| SignatureError::MalformedKey { scheme, reason })
+}
+
+#[inline(never)]
+fn ml_dsa_87_validate_public_key_inner(public_key: &[u8]) -> Result<(), SignatureError> {
+    let scheme = SignatureScheme::MlDsa87;
+    let bytes: [u8; ml_dsa_87::PK_LEN] =
+        public_key
+            .try_into()
+            .map_err(|_| SignatureError::InvalidPublicKeyLength {
+                scheme,
+                expected: ml_dsa_87::PK_LEN,
+                actual: public_key.len(),
+            })?;
+    ml_dsa_87::PublicKey::try_from_bytes(bytes)
+        .map(|_| ())
+        .map_err(|reason| SignatureError::MalformedKey { scheme, reason })
+}
+
 /// Checks that `public_key` has the scheme's exact length and decodes.
 pub fn validate_public_key(
     scheme: SignatureScheme,
@@ -500,32 +546,8 @@ pub fn validate_public_key(
     }
     check_public_key_len(scheme, public_key)?;
     match scheme {
-        SignatureScheme::MlDsa65 => {
-            let bytes: [u8; ml_dsa_65::PK_LEN] =
-                public_key
-                    .try_into()
-                    .map_err(|_| SignatureError::InvalidPublicKeyLength {
-                        scheme,
-                        expected: ml_dsa_65::PK_LEN,
-                        actual: public_key.len(),
-                    })?;
-            ml_dsa_65::PublicKey::try_from_bytes(bytes)
-                .map(|_| ())
-                .map_err(|reason| SignatureError::MalformedKey { scheme, reason })
-        }
-        SignatureScheme::MlDsa87 => {
-            let bytes: [u8; ml_dsa_87::PK_LEN] =
-                public_key
-                    .try_into()
-                    .map_err(|_| SignatureError::InvalidPublicKeyLength {
-                        scheme,
-                        expected: ml_dsa_87::PK_LEN,
-                        actual: public_key.len(),
-                    })?;
-            ml_dsa_87::PublicKey::try_from_bytes(bytes)
-                .map(|_| ())
-                .map_err(|reason| SignatureError::MalformedKey { scheme, reason })
-        }
+        SignatureScheme::MlDsa65 => ml_dsa_65_validate_public_key_inner(public_key),
+        SignatureScheme::MlDsa87 => ml_dsa_87_validate_public_key_inner(public_key),
         SignatureScheme::SlhDsaSha2_256s | SignatureScheme::SlhDsaShake256s => {
             Err(SignatureError::SchemeNotBuilt { scheme })
         }
@@ -556,6 +578,56 @@ pub fn sign_with_seed(
     sign_inner(scheme, private_key, context, message, Some(seed))
 }
 
+#[inline(never)]
+fn ml_dsa_65_sign_inner(
+    private_key: &[u8],
+    context: &[u8],
+    message: &[u8],
+    seed: Option<&[u8; 32]>,
+) -> Result<Vec<u8>, SignatureError> {
+    let scheme = SignatureScheme::MlDsa65;
+    let bytes: Zeroizing<[u8; ml_dsa_65::SK_LEN]> = Zeroizing::new(private_key.try_into().map_err(
+        |_| SignatureError::InvalidPrivateKeyLength {
+            scheme,
+            expected: ml_dsa_65::SK_LEN,
+            actual: private_key.len(),
+        },
+    )?);
+    let key = ml_dsa_65::PrivateKey::try_from_bytes(*bytes)
+        .map_err(|reason| SignatureError::MalformedKey { scheme, reason })?;
+    let signature = match seed {
+        Some(seed) => key.try_sign_with_seed(seed, message, context),
+        None => key.try_sign(message, context),
+    }
+    .map_err(|reason| SignatureError::SigningFailed { scheme, reason })?;
+    Ok(signature.to_vec())
+}
+
+#[inline(never)]
+fn ml_dsa_87_sign_inner(
+    private_key: &[u8],
+    context: &[u8],
+    message: &[u8],
+    seed: Option<&[u8; 32]>,
+) -> Result<Vec<u8>, SignatureError> {
+    let scheme = SignatureScheme::MlDsa87;
+    let bytes: Zeroizing<[u8; ml_dsa_87::SK_LEN]> = Zeroizing::new(private_key.try_into().map_err(
+        |_| SignatureError::InvalidPrivateKeyLength {
+            scheme,
+            expected: ml_dsa_87::SK_LEN,
+            actual: private_key.len(),
+        },
+    )?);
+    let key = ml_dsa_87::PrivateKey::try_from_bytes(*bytes)
+        .map_err(|reason| SignatureError::MalformedKey { scheme, reason })?;
+    let signature = match seed {
+        Some(seed) => key.try_sign_with_seed(seed, message, context),
+        None => key.try_sign(message, context),
+    }
+    .map_err(|reason| SignatureError::SigningFailed { scheme, reason })?;
+    Ok(signature.to_vec())
+}
+
 fn sign_inner(
     scheme: SignatureScheme,
     private_key: &[u8],
@@ -568,66 +640,67 @@ fn sign_inner(
     }
     check_private_key_len(scheme, private_key)?;
     check_context(context)?;
-    let bad_length = || SignatureError::InvalidPrivateKeyLength {
-        scheme,
-        expected: scheme.private_key_len(),
-        actual: private_key.len(),
-    };
     match scheme {
-        SignatureScheme::MlDsa65 => {
-            let bytes: Zeroizing<[u8; ml_dsa_65::SK_LEN]> =
-                Zeroizing::new(private_key.try_into().map_err(|_| bad_length())?);
-            let key = ml_dsa_65::PrivateKey::try_from_bytes(*bytes)
-                .map_err(|reason| SignatureError::MalformedKey { scheme, reason })?;
-            let signature = match seed {
-                Some(seed) => key.try_sign_with_seed(seed, message, context),
-                None => key.try_sign(message, context),
-            }
-            .map_err(|reason| SignatureError::SigningFailed { scheme, reason })?;
-            Ok(signature.to_vec())
-        }
-        SignatureScheme::MlDsa87 => {
-            let bytes: Zeroizing<[u8; ml_dsa_87::SK_LEN]> =
-                Zeroizing::new(private_key.try_into().map_err(|_| bad_length())?);
-            let key = ml_dsa_87::PrivateKey::try_from_bytes(*bytes)
-                .map_err(|reason| SignatureError::MalformedKey { scheme, reason })?;
-            let signature = match seed {
-                Some(seed) => key.try_sign_with_seed(seed, message, context),
-                None => key.try_sign(message, context),
-            }
-            .map_err(|reason| SignatureError::SigningFailed { scheme, reason })?;
-            Ok(signature.to_vec())
-        }
+        SignatureScheme::MlDsa65 => ml_dsa_65_sign_inner(private_key, context, message, seed),
+        SignatureScheme::MlDsa87 => ml_dsa_87_sign_inner(private_key, context, message, seed),
         SignatureScheme::SlhDsaSha2_256s | SignatureScheme::SlhDsaShake256s => {
             Err(SignatureError::SchemeNotBuilt { scheme })
         }
     }
 }
 
+#[inline(never)]
+fn ml_dsa_65_keygen_inner() -> Result<SignatureKeyPair, SignatureError> {
+    let scheme = SignatureScheme::MlDsa65;
+    let (public_key, private_key) = ml_dsa_65::KG::try_keygen()
+        .map_err(|reason| SignatureError::KeyGenerationFailed { scheme, reason })?;
+    Ok(SignatureKeyPair {
+        scheme,
+        public_key: public_key.into_bytes().to_vec(),
+        private_key: Zeroizing::new(private_key.into_bytes().to_vec()),
+    })
+}
+
+#[inline(never)]
+fn ml_dsa_87_keygen_inner() -> Result<SignatureKeyPair, SignatureError> {
+    let scheme = SignatureScheme::MlDsa87;
+    let (public_key, private_key) = ml_dsa_87::KG::try_keygen()
+        .map_err(|reason| SignatureError::KeyGenerationFailed { scheme, reason })?;
+    Ok(SignatureKeyPair {
+        scheme,
+        public_key: public_key.into_bytes().to_vec(),
+        private_key: Zeroizing::new(private_key.into_bytes().to_vec()),
+    })
+}
+
 /// Generates a key pair with randomness from the operating system.
 pub fn keygen(scheme: SignatureScheme) -> Result<SignatureKeyPair, SignatureError> {
     match scheme {
-        SignatureScheme::MlDsa65 => {
-            let (public_key, private_key) = ml_dsa_65::KG::try_keygen()
-                .map_err(|reason| SignatureError::KeyGenerationFailed { scheme, reason })?;
-            Ok(SignatureKeyPair {
-                scheme,
-                public_key: public_key.into_bytes().to_vec(),
-                private_key: Zeroizing::new(private_key.into_bytes().to_vec()),
-            })
-        }
-        SignatureScheme::MlDsa87 => {
-            let (public_key, private_key) = ml_dsa_87::KG::try_keygen()
-                .map_err(|reason| SignatureError::KeyGenerationFailed { scheme, reason })?;
-            Ok(SignatureKeyPair {
-                scheme,
-                public_key: public_key.into_bytes().to_vec(),
-                private_key: Zeroizing::new(private_key.into_bytes().to_vec()),
-            })
-        }
+        SignatureScheme::MlDsa65 => ml_dsa_65_keygen_inner(),
+        SignatureScheme::MlDsa87 => ml_dsa_87_keygen_inner(),
         SignatureScheme::SlhDsaSha2_256s | SignatureScheme::SlhDsaShake256s => {
             Err(SignatureError::SchemeNotBuilt { scheme })
         }
+    }
+}
+
+#[inline(never)]
+fn ml_dsa_65_keygen_from_seed_inner(seed: &[u8; 32]) -> SignatureKeyPair {
+    let (public_key, private_key) = ml_dsa_65::KG::keygen_from_seed(seed);
+    SignatureKeyPair {
+        scheme: SignatureScheme::MlDsa65,
+        public_key: public_key.into_bytes().to_vec(),
+        private_key: Zeroizing::new(private_key.into_bytes().to_vec()),
+    }
+}
+
+#[inline(never)]
+fn ml_dsa_87_keygen_from_seed_inner(seed: &[u8; 32]) -> SignatureKeyPair {
+    let (public_key, private_key) = ml_dsa_87::KG::keygen_from_seed(seed);
+    SignatureKeyPair {
+        scheme: SignatureScheme::MlDsa87,
+        public_key: public_key.into_bytes().to_vec(),
+        private_key: Zeroizing::new(private_key.into_bytes().to_vec()),
     }
 }
 
@@ -638,22 +711,8 @@ pub fn keygen_from_seed(
     seed: &[u8; 32],
 ) -> Result<SignatureKeyPair, SignatureError> {
     match scheme {
-        SignatureScheme::MlDsa65 => {
-            let (public_key, private_key) = ml_dsa_65::KG::keygen_from_seed(seed);
-            Ok(SignatureKeyPair {
-                scheme,
-                public_key: public_key.into_bytes().to_vec(),
-                private_key: Zeroizing::new(private_key.into_bytes().to_vec()),
-            })
-        }
-        SignatureScheme::MlDsa87 => {
-            let (public_key, private_key) = ml_dsa_87::KG::keygen_from_seed(seed);
-            Ok(SignatureKeyPair {
-                scheme,
-                public_key: public_key.into_bytes().to_vec(),
-                private_key: Zeroizing::new(private_key.into_bytes().to_vec()),
-            })
-        }
+        SignatureScheme::MlDsa65 => Ok(ml_dsa_65_keygen_from_seed_inner(seed)),
+        SignatureScheme::MlDsa87 => Ok(ml_dsa_87_keygen_from_seed_inner(seed)),
         SignatureScheme::SlhDsaSha2_256s | SignatureScheme::SlhDsaShake256s => {
             Err(SignatureError::SchemeNotBuilt { scheme })
         }
