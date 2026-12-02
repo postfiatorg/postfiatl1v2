@@ -1108,7 +1108,9 @@ wss } = runtime;
             .toLowerCase();
     }
 
-    function findShieldedPrivateMaterialPaths(value, pathLabel = '$', seen = new WeakSet(), depth = 0) {
+    const INGRESS_COMMITMENT_OPENING_KEYS = new Set(['g_d', 'pk_d', 'rho', 'psi', 'rcm']);
+
+    function findShieldedPrivateMaterialPaths(value, pathLabel = '$', seen = new WeakSet(), depth = 0, parentKey = '') {
         if (depth > 32) return [`${pathLabel}.inspection_depth_exceeded`];
         if (typeof value === 'string') {
             const trimmed = value.trim();
@@ -1117,7 +1119,7 @@ wss } = runtime;
                     return [`${pathLabel}.serialized_json_inspection_limit_exceeded`];
                 }
                 try {
-                    return findShieldedPrivateMaterialPaths(JSON.parse(trimmed), `${pathLabel}<json>`, seen, depth + 1);
+                    return findShieldedPrivateMaterialPaths(JSON.parse(trimmed), `${pathLabel}<json>`, seen, depth + 1, '');
                 } catch (_) {
                     return [];
                 }
@@ -1128,7 +1130,7 @@ wss } = runtime;
         if (seen.has(value)) return [];
         seen.add(value);
         if (Array.isArray(value)) {
-            return value.flatMap((item, index) => findShieldedPrivateMaterialPaths(item, `${pathLabel}[${index}]`, seen, depth + 1));
+            return value.flatMap((item, index) => findShieldedPrivateMaterialPaths(item, `${pathLabel}[${index}]`, seen, depth + 1, ''));
         }
         const hits = [];
         for (const [key, child] of Object.entries(value)) {
@@ -1136,11 +1138,15 @@ wss } = runtime;
             const childPath = `${pathLabel}.${key}`;
             const publicSpendAuthorization = normalized === 'spend_authorization_signature'
                 || normalized === 'spend_authorization_signatures';
+            const publicIngressCommitmentBinding = parentKey === 'commitment_opening'
+                && INGRESS_COMMITMENT_OPENING_KEYS.has(normalized)
+                && typeof child === 'string';
             if (!publicSpendAuthorization
+                && !publicIngressCommitmentBinding
                 && SHIELDED_PRIVATE_KEY_PATTERNS.some((pattern) => pattern.test(normalized))) {
                 hits.push(childPath);
             }
-            hits.push(...findShieldedPrivateMaterialPaths(child, childPath, seen, depth + 1));
+            hits.push(...findShieldedPrivateMaterialPaths(child, childPath, seen, depth + 1, normalized));
         }
         return hits;
     }

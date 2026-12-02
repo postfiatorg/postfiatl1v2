@@ -717,6 +717,32 @@ async function main() {
             }
         }
         console.log('8 shared PQ payment vectors: WASM, gateway and Python agree');
+        // Bound ingress v2 with commitment_opening parses and rejects malformed/extra subfields.
+        const boundIngressObj = {
+            ...JSON.parse(ingress.action_json),
+            commitment_opening: {
+                g_d: '00000000ed302d991bf94c09fc98462200000000000000000000000000000040',
+                pk_d: '00000000ed302d991bf94c09fc98462200000000000000000000000000000040',
+                rho: '16' + '00'.repeat(31),
+                psi: '17' + '00'.repeat(31),
+                rcm: '18' + '00'.repeat(31),
+            },
+        };
+        const parsedBound = parsePublicAction(JSON.stringify(boundIngressObj));
+        assert.strictEqual(parsedBound.kind, 'asset_orchard_ingress_v2');
+        assert.strictEqual(parsedBound.canonical, JSON.stringify(boundIngressObj));
+        assert.throws(
+            () => parsePublicAction(JSON.stringify({ ...boundIngressObj, commitment_opening: null })),
+            (err) => err.code === 'private_action_malformed',
+        );
+        assert.throws(
+            () => parsePublicAction(JSON.stringify({
+                ...boundIngressObj,
+                commitment_opening: { ...boundIngressObj.commitment_opening, nk: '19' + '00'.repeat(31) },
+            })),
+            (err) => err.code === 'private_action_unknown_fields',
+        );
+
         // Disabled without a configured domain.
         const disabled = createPrivateActions({ env: {} });
         assert.strictEqual(disabled.enabled, false);

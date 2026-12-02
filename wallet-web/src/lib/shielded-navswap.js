@@ -157,7 +157,9 @@ function forbiddenPrivateKey(key) {
   return PRIVATE_KEY_PATTERNS.some(pattern => pattern.test(normalized));
 }
 
-export function findShieldedPrivateMaterial(value, path = '$', seen = new WeakSet(), depth = 0) {
+const INGRESS_COMMITMENT_OPENING_KEYS = new Set(['g_d', 'pk_d', 'rho', 'psi', 'rcm']);
+
+export function findShieldedPrivateMaterial(value, path = '$', seen = new WeakSet(), depth = 0, parentKey = '') {
   const hits = [];
   if (depth > 32) return [{ path, key: 'inspection_depth_exceeded' }];
   if (typeof value === 'string') {
@@ -167,7 +169,7 @@ export function findShieldedPrivateMaterial(value, path = '$', seen = new WeakSe
         return [{ path, key: 'serialized_json_inspection_limit_exceeded' }];
       }
       try {
-        return findShieldedPrivateMaterial(JSON.parse(trimmed), `${path}<json>`, seen, depth + 1);
+        return findShieldedPrivateMaterial(JSON.parse(trimmed), `${path}<json>`, seen, depth + 1, '');
       } catch (_) {
         return hits;
       }
@@ -180,7 +182,7 @@ export function findShieldedPrivateMaterial(value, path = '$', seen = new WeakSe
 
   if (Array.isArray(value)) {
     value.forEach((item, index) => {
-      hits.push(...findShieldedPrivateMaterial(item, `${path}[${index}]`, seen, depth + 1));
+      hits.push(...findShieldedPrivateMaterial(item, `${path}[${index}]`, seen, depth + 1, ''));
     });
     return hits;
   }
@@ -192,10 +194,13 @@ export function findShieldedPrivateMaterial(value, path = '$', seen = new WeakSe
       'spend_authorization_signature',
       'spend_authorization_signatures',
     ].includes(normalized);
-    if (!publicSpendAuthorization && forbiddenPrivateKey(key)) {
+    const publicIngressCommitmentBinding = parentKey === 'commitment_opening'
+      && INGRESS_COMMITMENT_OPENING_KEYS.has(normalized)
+      && typeof child === 'string';
+    if (!publicSpendAuthorization && !publicIngressCommitmentBinding && forbiddenPrivateKey(key)) {
       hits.push({ path: childPath, key });
     }
-    hits.push(...findShieldedPrivateMaterial(child, childPath, seen, depth + 1));
+    hits.push(...findShieldedPrivateMaterial(child, childPath, seen, depth + 1, normalized));
   }
   return hits;
 }
@@ -528,6 +533,7 @@ export function buildAssetOrchardIngressPayload({
   amountAtoms,
   walletNote,
   encryptedOutput,
+  commitmentOpening = null,
 }) {
   if (!signedBurnTransaction || typeof signedBurnTransaction !== 'object') {
     throw new Error('Signed burn transaction is required for Asset-Orchard ingress');
@@ -550,6 +556,18 @@ export function buildAssetOrchardIngressPayload({
   ) {
     throw new Error('Asset-Orchard ingress encrypted output must be lowercase PFAOENC1 ciphertext hex');
   }
+  const openingSource = commitmentOpening || walletNote?.commitment_opening || walletNote?.note;
+  if (!openingSource || typeof openingSource !== 'object') {
+    throw new Error('Asset-Orchard ingress commitment opening is required from the local prover note');
+  }
+  const parsedOpening = {};
+  for (const field of ['g_d', 'pk_d', 'rho', 'psi', 'rcm']) {
+    const fieldValue = String(openingSource[field] || '');
+    if (!/^[0-9a-f]{64}$/.test(fieldValue)) {
+      throw new Error(`Asset-Orchard ingress commitment opening ${field} is invalid`);
+    }
+    parsedOpening[field] = fieldValue;
+  }
   return {
     burn_transaction: signedBurnTransaction,
     pool_id: ASSET_ORCHARD_POOL_ID,
@@ -557,6 +575,7 @@ export function buildAssetOrchardIngressPayload({
     amount,
     output_commitment: outputCommitment,
     encrypted_output: encryptedOutput,
+    commitment_opening: parsedOpening,
   };
 }
 

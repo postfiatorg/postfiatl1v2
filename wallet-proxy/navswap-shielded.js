@@ -963,6 +963,24 @@ wss } = runtime;
             err.code = 'shielded_ingress_burn_payload_mismatch';
             throw err;
         }
+        if (payload.commitment_opening !== undefined) {
+            const opening = payload.commitment_opening;
+            const openingFields = ['g_d', 'pk_d', 'rho', 'psi', 'rcm'];
+            if (!opening || typeof opening !== 'object' || Array.isArray(opening)) {
+                const err = new Error('ingress_payload.commitment_opening must be an object');
+                err.code = 'shielded_ingress_commitment_opening_invalid';
+                throw err;
+            }
+            const openingKeys = Object.keys(opening);
+            if (
+                openingKeys.length !== openingFields.length
+                || openingFields.some((field) => !/^[0-9a-f]{64}$/.test(String(opening[field] || '')))
+            ) {
+                const err = new Error('ingress_payload.commitment_opening must provide 64-char lowercase hex g_d, pk_d, rho, psi, and rcm');
+                err.code = 'shielded_ingress_commitment_opening_invalid';
+                throw err;
+            }
+        }
         return { walletAddress, payload, asset: supported, amount };
     }
 

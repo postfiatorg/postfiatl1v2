@@ -580,11 +580,55 @@ test('Asset-Orchard ingress helpers build public payload without spend material'
   assert.equal(payload.pool_id, ASSET_ORCHARD_POOL_ID);
   assert.equal(payload.output_commitment, 'bb'.repeat(32));
   assert.equal(payload.encrypted_output, `5046414f454e4331${'00'.repeat(64)}`);
+  assert.deepEqual(payload.commitment_opening, {
+    g_d: '22'.repeat(32),
+    pk_d: '33'.repeat(32),
+    rho: '44'.repeat(32),
+    psi: '55'.repeat(32),
+    rcm: '66'.repeat(32),
+  });
   assert.equal(Object.hasOwn(payload, 'note'), false);
-  for (const privateField of ['value', 'rho', 'psi', 'rcm', 'diversifier', 'g_d', 'pk_d']) {
+  for (const privateField of ['value', 'rho', 'psi', 'rcm', 'diversifier', 'g_d', 'pk_d', 'nk', 'rivk', 'rseed', 'spend_auth_signing_key']) {
     assert.equal(Object.hasOwn(payload, privateField), false);
   }
+  for (const secretField of ['diversifier', 'nk', 'rivk', 'rseed', 'spend_auth_signing_key']) {
+    assert.equal(Object.hasOwn(payload.commitment_opening, secretField), false);
+  }
   assert.equal(JSON.stringify(payload).includes('local-only-secret'), false);
+  assert.doesNotThrow(() => assertNoShieldedPrivateMaterial({ ingress_payload: payload }));
+  assert.throws(
+    () => assertNoShieldedPrivateMaterial({
+      ingress_payload: {
+        ...payload,
+        commitment_opening: { ...payload.commitment_opening, nk: '07'.repeat(32) },
+      },
+    }),
+    /forbidden private wallet material/,
+  );
+
+  assert.throws(
+    () => buildAssetOrchardIngressPayload({
+      signedBurnTransaction: signedBurn,
+      assetId: 'aa'.repeat(48),
+      amountAtoms: '7',
+      walletNote: { output_commitment: 'bb'.repeat(32) },
+      encryptedOutput: `5046414f454e4331${'00'.repeat(64)}`,
+    }),
+    /commitment opening is required/i,
+  );
+  assert.throws(
+    () => buildAssetOrchardIngressPayload({
+      signedBurnTransaction: signedBurn,
+      assetId: 'aa'.repeat(48),
+      amountAtoms: '7',
+      walletNote: {
+        ...walletNote,
+        note: { ...walletNote.note, rcm: 'not-hex' },
+      },
+      encryptedOutput: `5046414f454e4331${'00'.repeat(64)}`,
+    }),
+    /commitment opening rcm is invalid/i,
+  );
 
   assert.throws(
     () => buildAssetOrchardIngressPayload({
