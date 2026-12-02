@@ -1,3 +1,5 @@
+executables = ["network_framing_check"]
+
 [theorems]
 "NetworkFraming.allIn_iff" = "ef193f7d65c348981b5ee72e960ec470c1be4daf958bbb0ad3f27e39da4abace"
 "NetworkFraming.allUnique_iff_nodup" = "fc7943e2d0dd2b5a32c8500462aa7d324f878c924d3ce4e244225ea6643a1bde"
