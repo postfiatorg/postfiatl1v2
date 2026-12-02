@@ -34,21 +34,29 @@ this model does not automatically update.
 
 **Known simplifications compared to Rust:**
 
-- **Structured hash model vs. text preimage:** `NetworkFraming/Framing.lean`
-  models SHA3-384 hashing as an abstract `HashModel` whose collision resistance
-  (`PayloadCollisionFree`) is an explicit theorem hypothesis, taking structured
-  arguments (`NetworkDomain`, `fromPeer`, `toPeer : Option String`, `topic`,
-  `payload`). By contrast, `crates/network/src/lib.rs::frame_message` formats a
-  newline-delimited `key=value` string where `to: None` and `to: Some("*")` both
-  format as `to=*`, and `chain_id`, `from`, and `topic` are not checked for
-  embedded newline characters (`\n`). Those encoding edge cases are **not** ruled
-  out by this model.
-- **Host string validation, domain check, and `topology_id` omitted in `Topology.lean`:**
-  `Topology.lean` models checked `u16` port arithmetic (`local_topology`, `remote_topology`)
-  and exact `(host, port)` collision checking (`used_host_ports`). It does not model
-  `validate_domain` (modeled separately in `Framing.lean`), `validate_host` syntax checks,
-  `multiaddr` formatting, IPv6/DNS canonicalization, `topology_id` hashing, or
-  lexicographic `PeerInfo` sorting by `node_id`.
+- **Equal-length hash+encoding injectivity hypothesis vs. Rust text preimage:**
+  `NetworkFraming/Framing.lean` models SHA3-384 hashing as an abstract
+  `HashModel` taking structured arguments (`NetworkDomain`, `fromPeer`,
+  `toPeer : Option String`, `topic`, `payload`). Its hypothesis
+  `HashModel.EqualLenPayloadHashInjective` assumes injectivity of **both the hash
+  function and the preimage encoding combined** on equal-length payloads—it is
+  stronger than cryptographic collision resistance alone. In Rust,
+  `validate_domain` (`crates/network/src/lib.rs:286-304`) allows embedded `\n`
+  in `chain_id`, and `frame_message` formats a newline-delimited `key=value`
+  string where `to: None` and `to: Some("*")` both format as `to=*` and
+  `from`/`topic` are not checked for `\n`. Because of those unescaped newline
+  and wildcard cases, `EqualLenPayloadHashInjective` does **not** hold for
+  Rust's current text preimage encoding without restricting inputs.
+- **Whitespace trimming difference:** Lean's `String.trim` strips fewer Unicode
+  whitespace characters than Rust's `str::trim()`, so `validDomain` and
+  `applyFaultPlan` non-empty checks can disagree on non-ASCII whitespace.
+- **`PeerPorts` subset and omitted topology logic:** `PeerPorts` is a port
+  subset of Rust's `PeerInfo` (omitting `node_id` string formatting and
+  `p2p_address` multiaddrs). `Topology.lean` models checked `u16` port arithmetic
+  and exact `(host, port)` collision checking (`used_host_ports`). It does not
+  model `validate_domain` (modelled separately in `Framing.lean`), `validate_host`
+  syntax checks, `multiaddr` formatting, IPv6/DNS canonicalization,
+  `topology_id` hashing, or lexicographic `PeerInfo` sorting by `node_id`.
 - **Transport layer omitted:** TCP sockets, ML-DSA-65 envelope authentication,
   wire frame size limits, timeouts, and worker concurrency bounds live in
   `crates/node/src/{transport_protocol.rs,transport_runtime.rs}` and are outside
@@ -57,35 +65,26 @@ this model does not automatically update.
 ## Main proved properties
 
 ### `NetworkFraming/Topology.lean`
-- `local_p2p_rpc_distinct`: a peer's local P2P port (`base + 2*i`) never equals
-  its local RPC port (`base + 2*i + 1`).
-- `local_ports_disjoint_across_peers`: distinct local validators (`i ≠ j`) never
-  share a P2P port, an RPC port, or a cross-role port.
-- `buildPeers_rejects_empty`: an empty host list is always rejected.
 - `buildPeers_nodup_host_ports`: whenever `buildPeers` succeeds, the list of all
   assigned `(host, port)` bindings across every peer's P2P and RPC ports has no
   duplicates (`List.Nodup`).
 - `buildPeers_ports_in_u16`: every accepted peer has `p2pPort ≤ 65535` and
   `rpcPort ≤ 65535`.
+- `buildPeers_local_ports`: connects `buildPeers` in local mode
+  (`rpcBasePort = none`) to `localP2pPort` and `localRpcPort` (`p.p2pPort =
+  localP2pPort basePort p.nodeIndex` and `p.rpcPort = localRpcPort basePort
+  p.nodeIndex`).
+- `local_p2p_rpc_distinct` and `local_ports_disjoint_across_peers`: in local
+  mode, a peer's P2P and RPC ports never collide and distinct peers (`i ≠ j`)
+  never share a P2P, RPC, or cross-role port.
 
 ### `NetworkFraming/Framing.lean`
 - `frame_verify_roundtrip`: any frame built by `frameMessage` verifies under the
   same domain and payload.
-- `invalid_domain_rejected_by_frame` / `invalid_domain_rejected_by_verify`: an
-  invalid `NetworkDomain` (empty trimmed `chain_id`, non-96 lowercase hex
-  `genesis_hash`, or `protocol_version == 0`) is rejected by both functions.
-- `verify_binds_domain_and_payload`: under `HashModel.PayloadCollisionFree`, a
-  verified frame uniquely determines both `NetworkDomain` and `payload`.
-- `verify_rejects_cross_domain_or_tampered_payload`: under
-  `HashModel.PayloadCollisionFree`, verification fails whenever the domain or
-  payload differs.
+- `verify_implies_valid_domain_and_hash`: a verified frame implies a valid
+  domain and exact matches on `payloadHash`, `payloadLen`, and `messageId`.
 
 ### `NetworkFraming/FaultPlan.lean`
-- `applyFaultPlan_rejects_drop_dup_conflict` and
-  `applyFaultPlan_rejects_drop_delay_conflict`: conflicting fault plans are
-  always rejected.
-- `applyFaultPlan_rejects_unknown_drop`: plans referencing an unknown dropped
-  message ID are always rejected.
 - `applyFaultPlan_no_fabrication`: every delivered message comes from the input
   list.
 - `applyFaultPlan_delayed_partition`: `delivery.delivered` splits into all
@@ -94,3 +93,20 @@ this model does not automatically update.
   dropped, `2` times if duplicated, and `1` time otherwise.
 - `applyFaultPlan_length_conservation`:
   `delivery.delivered.length + plan.dropIds.length = messages.length + plan.duplicateIds.length`.
+
+## Guard checks and hypothesis corollaries
+
+The following theorems are either one-step guard unfoldings or direct corollaries
+of the `HashModel.EqualLenPayloadHashInjective` hypothesis:
+
+- `buildPeers_rejects_empty`: empty host list returns `none` (guard unfolding).
+- `invalid_domain_rejected_by_frame` / `invalid_domain_rejected_by_verify`: an
+  invalid `NetworkDomain` is rejected by both functions (guard unfolding).
+- `verify_binds_domain_and_payload` / `verify_rejects_cross_domain_or_tampered_payload`:
+  direct corollaries of `HashModel.EqualLenPayloadHashInjective` plus
+  `verify_implies_valid_domain_and_hash` (not proofs of SHA3-384 or Rust text
+  preimage injectivity).
+- `applyFaultPlan_rejects_drop_dup_conflict`,
+  `applyFaultPlan_rejects_drop_delay_conflict`,
+  `applyFaultPlan_rejects_unknown_drop`: conflicting or unknown-ID fault plans
+  return `none` (guard unfoldings).

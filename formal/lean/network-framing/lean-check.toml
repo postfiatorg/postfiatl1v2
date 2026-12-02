@@ -1,7 +1,3 @@
-# Checked by scripts/check-lean-formal-proofs.
-# Refresh: scripts/check-lean-formal-proofs --print-theorems formal/lean/network-framing
-executables = ["network_framing_check"]
-
 [theorems]
 "NetworkFraming.allIn_iff" = "ef193f7d65c348981b5ee72e960ec470c1be4daf958bbb0ad3f27e39da4abace"
 "NetworkFraming.allUnique_iff_nodup" = "fc7943e2d0dd2b5a32c8500462aa7d324f878c924d3ce4e244225ea6643a1bde"
@@ -13,7 +9,9 @@ executables = ["network_framing_check"]
 "NetworkFraming.applyFaultPlan_rejects_drop_dup_conflict" = "18ff529eb5f7dd2c118dfdb922c32aa9487358cf5e291201f6f51eba445920f6"
 "NetworkFraming.applyFaultPlan_rejects_unknown_drop" = "3e9ff05d3dd51ae34cfbeb54c917e7886028f6d5e99446e9a6b78a3b8409adfe"
 "NetworkFraming.buildPeersAux_bindings_fresh" = "7badb19013e259a94ef9bb9241ce88ca3f3da9d08803672320c4ba62317a1bf3"
+"NetworkFraming.buildPeersAux_local_ports" = "24fc39a3e9e1f2c6014b4f1fbb97725d050085075dad0a6080e4ea2d9e9975a5"
 "NetworkFraming.buildPeersAux_ports_in_u16" = "4460d4c941228f14ace6a718ec4235f8b29ab7c673ddd57765c648d1112f9e43"
+"NetworkFraming.buildPeers_local_ports" = "1cfe50184915939cc7b72809cd82eaca63ea2cc98d34b0d231dd477fda2bce38"
 "NetworkFraming.buildPeers_nodup_host_ports" = "78d110cd091c66b690410af440846b6256f71ad8690ab40f8fdd4aa3c2b951a7"
 "NetworkFraming.buildPeers_ports_in_u16" = "b68dbf0cc1deb8bc29dc05d6b8567d0f5ed2aa6d58e8afc4d01ab57c0aec9b7d"
 "NetworkFraming.buildPeers_rejects_empty" = "0e4f656e505dee180080b285a12902af90718ad277e58494a2e5cb2e1533ea30"
@@ -32,9 +30,9 @@ executables = ["network_framing_check"]
 "NetworkFraming.listsDisjoint_iff" = "2cd8a2efbaf6a75527369bf6d981d2ba87593380180a4d78551fe47ccf5514dd"
 "NetworkFraming.local_p2p_rpc_distinct" = "fdef3d51bef51fba90bbc67fe40863b322062ca0bb49cb0aef8ad931826831c4"
 "NetworkFraming.local_ports_disjoint_across_peers" = "dcd820aaeec52639179da87b088507ae776dde8a848788b0c093eec7c2189dd4"
-"NetworkFraming.verify_binds_domain_and_payload" = "8d53b736ab73bf24f3f7de69da8a25f4b20a636fdbbcaf92177ec18c0d38f20c"
+"NetworkFraming.verify_binds_domain_and_payload" = "16a5c3d0d84b915eee355e083106962bb0336e78ab5de8911dfb6f8ede49784d"
 "NetworkFraming.verify_implies_valid_domain_and_hash" = "ca29182b015b9dc53ac795b37285003e790da8040c17f4b8f27c8f6da4fc77ea"
-"NetworkFraming.verify_rejects_cross_domain_or_tampered_payload" = "763ec4ff69a2874f9a1fe922273422ca4f24190197f9e9f21670d10a809b882e"
+"NetworkFraming.verify_rejects_cross_domain_or_tampered_payload" = "4be38caf1f3b8e6692318d7340b00d05d48027f280a300afdf146b47f18a74d9"
 
 [definitions]
 "NetworkFraming.FaultDelivery" = "5fcb5a42763fe0715fa58a729262e90d2c4903b9741c7b2845d5b7011f1855f0"
@@ -54,7 +52,7 @@ executables = ["network_framing_check"]
 "NetworkFraming.FramedMessage.toPeer" = "a02c223b1a0e768b4385e956785cab2e97b4e46e6fbe522a77338ea02faeeb5a"
 "NetworkFraming.FramedMessage.topic" = "410d88fa490fb40aa76a37ba54a30f90c5ad6b2dfe811dc1c8dc5a64bb9cda21"
 "NetworkFraming.HashModel" = "fcc051d7bd338f866b42d508b3fce455ad1aa3967d581788a4e4aa77dede860d"
-"NetworkFraming.HashModel.PayloadCollisionFree" = "e3344d532be91c8841928cc2d25bb94fbb339c0043db924c08223e73d76eb126"
+"NetworkFraming.HashModel.EqualLenPayloadHashInjective" = "fa623bfd639f3b2441146f30b80c72b607eff695e14f78aaaf84709f7517c1c6"
 "NetworkFraming.HashModel.messageId" = "847f564ba895633e034f4ddc146a50afe6544b288d4f26acef5ad0bccc78ce73"
 "NetworkFraming.HashModel.mk" = "9b27ad7bc2858cfba3ad2522f88bb310aabe8ba25f61fe7a0e4157f78d9dfd36"
 "NetworkFraming.HashModel.payloadHash" = "e4e0d3e2e2da9a095921b97638ace22bab939dcc4de88abd78681d7b693e8141"
@@ -66,6 +64,7 @@ executables = ["network_framing_check"]
 "NetworkFraming.PeerPorts" = "0a515d1b35c1160f8c20f712c336a52f894b606bfbca72609b919af3630cf66e"
 "NetworkFraming.PeerPorts.host" = "b9aee4f80d732d9deb60732506f604703ef3181c94e57b717b2918e494321330"
 "NetworkFraming.PeerPorts.mk" = "db6c5ee62bb28ecb0688b17032e43b84ef5cd472bb9a8218b2ce6bae17df797e"
+"NetworkFraming.PeerPorts.nodeIndex" = "749f866254a2e5833aae62ac1a06f248b8b1f86ff78df55d14a21681ad42cf62"
 "NetworkFraming.PeerPorts.p2pPort" = "267353d9ca5ca37b2719f7e7bbc0d1acf32ac0d4b5690995af0c82f418f8cb8d"
 "NetworkFraming.PeerPorts.rpcPort" = "11a44a1545fd4f88f2a45691cef604ebcdd7f16dfb35c525d183c4d6b8a48823"
 "NetworkFraming.allIn" = "78d858c7ec44644a2c93e73a17e303a1fa97bb5b59a647a9aefa59464b32557b"

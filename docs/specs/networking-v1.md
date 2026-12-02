@@ -4,7 +4,7 @@
 **Version scope:** Normative text describes baseline `bf29d01d7` (`superstructure/manifests`). The sole behavioral change in `crates/network/src/lib.rs` between deployed build `9f04bf2a` and `bf29d01d7` is lexicographic sorting of `peers` by `node_id` in `topology_from_hosts` (see Section 4.3 for `topology_id` compatibility).
 **Component:** `networking` (`superstructure/networking/component.toml`)
 **Code:** `crates/network`
-**Lean model:** `formal/lean/network-framing` (hand-written model of `crates/network/src/lib.rs`; 32 theorems, 65 definitions; not a verification of Rust code)
+**Lean model:** `formal/lean/network-framing` (hand-written model of `crates/network/src/lib.rs`; 34 pinned theorems — 19 public theorems and 15 helpers — and 66 definitions; not a verification of Rust code)
 
 ## 1. Problem, scope, and safety rules
 
@@ -31,7 +31,7 @@
 | --- | --- | --- | --- | --- |
 | Rule 1 (Cross-domain rejection) | `frame_message`, `network_payload_hash`, `verify_message_payload` | `frames_and_verifies_payloads`, `payload_hash_commits_to_chain_domain`, `fuzz_network_frame` | `frame_verify_roundtrip`, `verify_binds_domain_and_payload`, `verify_rejects_cross_domain_or_tampered_payload` | G-M1 (newline/`Some("*")` preimage ambiguity), G-M5 (Lean abstracts string formatting) |
 | Rule 2 (Domain validation) | `validate_domain` | `rejects_malformed_network_domain` | `invalid_domain_rejected_by_frame`, `invalid_domain_rejected_by_verify` | G-M2 (not re-checked on `NetworkTopology` load) |
-| Rule 3 (Port uniqueness & `u16` bounds) | `local_topology`, `remote_topology`, `topology_from_hosts` | `builds_local_topology`, `builds_remote_topology_from_hosts`, `remote_topology_rejects_bad_hosts_and_same_host_port_collisions`, `rejects_invalid_topology_size` (none for `u16` overflow) | `local_p2p_rpc_distinct`, `local_ports_disjoint_across_peers`, `buildPeers_rejects_empty`, `buildPeers_nodup_host_ports`, `buildPeers_ports_in_u16` | G-M2 (deserialized topology), G-M3 (`u16` overflow unit test), G-M4 (no topology fuzz target), G-L1 (host normalization) |
+| Rule 3 (Port uniqueness & `u16` bounds) | `local_topology`, `remote_topology`, `topology_from_hosts` | `builds_local_topology`, `builds_remote_topology_from_hosts`, `remote_topology_rejects_bad_hosts_and_same_host_port_collisions`, `rejects_invalid_topology_size` (none for `u16` overflow) | `buildPeers_local_ports`, `local_p2p_rpc_distinct`, `local_ports_disjoint_across_peers`, `buildPeers_rejects_empty`, `buildPeers_nodup_host_ports`, `buildPeers_ports_in_u16` | G-M2 (deserialized topology), G-M3 (`u16` overflow unit test), G-M4 (no topology fuzz target), G-L1 (host normalization) |
 | Rule 4 (Authenticated envelopes) | `crates/node/src/transport_protocol.rs` (`validate_transport_*`) | `crates/node` transport tests & `docs/review/network-mempool-review-20260911.md` | None (outside `crates/network`) | G-M2 (unvalidated loaded topology), G-M6 (no automated check that new handlers call all four checks) |
 
 ## 2. Threat model, replay boundary, and trust assumptions
@@ -137,7 +137,7 @@ Between `9f04bf2a` and `bf29d01d7`, `topology_from_hosts` added `peers.sort_by(|
    - Each non-dropped message is appended to `delayed_delivery` if in `delay_message_ids`, or to `delivered` otherwise; if it is also in `duplicate_message_ids`, a second copy is appended immediately to that same queue (`delivered` or `delayed_delivery`).
    - `delayed_delivery` is appended after `delivered`, so all immediate messages precede all delayed messages.
    - Output metadata lists (`dropped_message_ids`, `duplicated_message_ids`, `delayed_message_ids`) follow input `messages` order, not `FaultPlan` order.
-   - Conservation invariant (proved in `formal/lean/network-framing/NetworkFraming/FaultPlan.lean::applyFaultPlan_length_conservation`): `delivered.len() + plan.drop_message_ids.len() == messages.len() + plan.duplicate_message_ids.len()`.
+   - Conservation invariant (proved for the Lean model in `formal/lean/network-framing/NetworkFraming/FaultPlan.lean::applyFaultPlan_length_conservation`): `delivered.len() + plan.drop_message_ids.len() == messages.len() + plan.duplicate_message_ids.len()`.
 
 ## 7. Failure, recovery, and enforcement boundary
 
@@ -150,15 +150,15 @@ Between `9f04bf2a` and `bf29d01d7`, `topology_from_hosts` added `peers.sort_by(|
 | Peer identity & ports | Checked `u16` ports, same-host `(host, port)` collision check, `validate_host`, multiaddr (**construction only; not on load**) | ML-DSA-65 `TransportEnvelopeAuth` bound to `frame.from` via `validator_registry.json`, `topology.peer(&frame.from)` check |
 | Same-domain replay | None (stateless deterministic hashes) | Protocol-specific nonces, Consensus v2 round floors, duplicate-ID/already-applied checks, vote deduplication |
 | Confidentiality | None | None (plaintext TCP; accepted design boundary because validator envelopes carry public consensus/batch metadata and signed payloads) |
-| Wire & resource limits | None (in-memory slices only) | 4 MiB wire frame cap, 8 MiB local JSON cap, timeouts, bounded concurrent workers, request cap, eviction on rejection (`transport_runtime.rs`) |
+| Wire & resource limits | None (in-memory slices only) | 4 MiB wire frame cap (`MAX_NODE_TRANSPORT_FRAME_BYTES` at `crates/node/src/lib.rs:307`, enforced in `crates/node/src/transport_protocol.rs:539-689`), 8 MiB local JSON cap, timeouts, bounded concurrent workers, request cap, eviction on rejection (`crates/node/src/transport_runtime.rs`) |
 | Fault injection | Deterministic drop/duplicate/delay (`apply_fault_plan`) | Not called by live transport |
 
 ## 8. How it is tested today and deployment status
 
 - **Crate unit tests (CI `.github/workflows/rust-ci.yml`):** `.github/workflows/rust-ci.yml` runs `postfiat-network` as part of `cargo test --workspace --exclude postfiat-node --locked --no-fail-fast -- --skip pq_`, and `cargo test -p postfiat-network` runs 9 tests in `crates/network/src/lib.rs`: `builds_local_topology`, `builds_remote_topology_from_hosts`, `remote_topology_rejects_bad_hosts_and_same_host_port_collisions`, `frames_and_verifies_payloads`, `payload_hash_commits_to_chain_domain`, `fault_plan_drops_duplicates_and_delays_messages`, `fault_plan_rejects_unknown_conflicting_and_duplicate_ids`, `rejects_invalid_topology_size`, and `rejects_malformed_network_domain`.
 - **Seeded mutation regression (CI job `seeded-fuzz-harness` in `.github/workflows/rust-ci.yml`, 256 fixed-seed iterations):** `crates/fuzz_harness/src/main.rs` runs `network-frame` (`fuzz_network_frame`) and `network-faults` (`fuzz_network_faults`).
-- **Lean 4 formal model (CI `.github/workflows/lean-formal-verification.yml`):** `formal/lean/network-framing` proves 32 theorems across `Topology.lean`, `Framing.lean`, and `FaultPlan.lean` (see traceability matrix in Section 1), checked by `python3 scripts/check-lean-formal-proofs` (`lake build --wfail`, axiom audit, `lean4checker` kernel replay, SHA-256 manifest pins for 32 theorems and 65 definitions, and executable `network_framing_check`).
-- **Downstream node tests and security review:** `crates/node` tests exercise `local_topology`, `remote_topology`, `frame_message`, and `verify_message_payload` across `transport_protocol.rs`, `transport_batch_payload_tests.rs`, `validator_set_change_tests.rs`, `validator_signer_socket_tests.rs`, `validator_loop_tests.rs`, and `crates/node/tests/{atomic_swap_local_six,private_actions_gateway,b23_facility_offer_finality}.rs`. `docs/review/network-mempool-review-20260911.md` records the Burn 3 A4 review and repair `f2dea308`.
+- **Lean 4 formal model (CI `.github/workflows/lean-formal-verification.yml`):** `formal/lean/network-framing` proves 34 pinned theorems (19 public theorems and 15 helpers) across `Topology.lean`, `Framing.lean`, and `FaultPlan.lean` (see traceability matrix in Section 1), checked by `python3 scripts/check-lean-formal-proofs` (`lake build --wfail`, axiom audit, `lean4checker` kernel replay, SHA-256 manifest pins for 34 theorems and 66 definitions, and executable `network_framing_check`).
+- **Downstream node tests and security review:** `crates/node` tests exercise `local_topology`, `remote_topology`, `frame_message`, and `verify_message_payload` across `crates/node/src/transport_protocol.rs`, `crates/node/src/validator_loop_tests.rs`, `crates/node/src/main_parts/tests/{transport_batch_payload_tests,validator_set_change_tests,validator_signer_socket_tests}.rs`, and `crates/node/tests/{atomic_swap_local_six,private_actions_gateway,b23_facility_offer_finality}.rs`. `docs/review/network-mempool-review-20260911.md` records the Burn 3 A4 review and repair `f2dea308`.
 - **Deployment status (`docs/status/master-state.md`):** compiled into `postfiat-node` and active on all six `postfiat-wan-devnet-2` validators (`v0.5.0-devnet2`, `9f04bf2a`, including repair `f2dea308`).
 
 ## 9. Known gaps and risk triage

@@ -17,8 +17,7 @@ title = "Network and mempool admission review (Burn 3 A4)"
 
 [[proofs]]
 package = "formal/lean/network-framing"
-kind = "lean4"
-covers = "crates/network/src/lib.rs"
+covers = "hand-written model of crates/network/src/lib.rs (local_topology/remote_topology/topology_from_hosts port arithmetic & collision checks, validate_domain, frame_message, verify_message_payload, apply_fault_plan); EqualLenPayloadHashInjective is an assumed hypothesis; does not cover SHA3-384 or newline text preimage encoding, validate_host, multiaddr, topology_id, PeerInfo sorting, or crates/node TCP transport / ML-DSA-65 auth"
 
 [[verification]]
 path = "crates/fuzz_harness"

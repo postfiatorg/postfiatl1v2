@@ -3,10 +3,11 @@
   `crates/network/src/lib.rs` (`NetworkDomain`, `FramedMessage`, `validate_domain`,
   `frame_message`, `verify_message_payload`, `network_payload_hash`).
 
-  Hashes are modelled abstractly via a `HashModel` whose collision-resistance
-  property (`HashModel.PayloadCollisionFree`) is an explicit theorem hypothesis,
-  not an axiom. See `README.md` for differences from the newline-delimited Rust
-  preimage encoding.
+  Hashes are modelled abstractly via a `HashModel` whose equal-length
+  injectivity property (`HashModel.EqualLenPayloadHashInjective`, combining hash
+  collision resistance with preimage encoding injectivity) is an explicit
+  theorem hypothesis, not an axiom. See `README.md` for differences from the
+  newline-delimited Rust preimage encoding.
 -/
 
 namespace NetworkFraming
@@ -48,9 +49,16 @@ structure HashModel where
   payloadHash : NetworkDomain → List UInt8 → String
   messageId : NetworkDomain → String → Option String → String → String → Nat → String
 
-/-- Collision-resistance hypothesis for the payload hash function. -/
-def HashModel.PayloadCollisionFree (hm : HashModel) : Prop :=
-  ∀ d1 d2 p1 p2, hm.payloadHash d1 p1 = hm.payloadHash d2 p2 → d1 = d2 ∧ p1 = p2
+/-- Injectivity of `payloadHash` (hash + preimage encoding combined) on equal-length
+    payloads. This is stronger than hash collision resistance alone because it also
+    assumes injective domain+payload encoding; in Rust, `validate_domain`
+    (`crates/network/src/lib.rs:286-304`) allows embedded `\n` in `chain_id`, which
+    can cause preimage ambiguity. -/
+def HashModel.EqualLenPayloadHashInjective (hm : HashModel) : Prop :=
+  ∀ d1 d2 p1 p2,
+    p1.length = p2.length →
+    hm.payloadHash d1 p1 = hm.payloadHash d2 p2 →
+    d1 = d2 ∧ p1 = p2
 
 /-- Models `frame_message` in `crates/network/src/lib.rs`. -/
 def frameMessage (hm : HashModel) (d : NetworkDomain)
@@ -120,19 +128,22 @@ theorem verify_implies_valid_domain_and_hash (hm : HashModel) (d : NetworkDomain
     rcases hVer with ⟨⟨hHash, hLen⟩, hId⟩
     exact ⟨rfl, hHash, hLen, hId.symm⟩
 
-/-- Under collision-free payload hashing, a verified frame uniquely binds both the
-    network domain and the exact payload bytes. -/
-theorem verify_binds_domain_and_payload (hm : HashModel) (hCF : hm.PayloadCollisionFree)
+/-- Corollary of `HashModel.EqualLenPayloadHashInjective`: a verified frame uniquely
+    determines both the network domain and the exact payload bytes. -/
+theorem verify_binds_domain_and_payload (hm : HashModel) (hInj : hm.EqualLenPayloadHashInjective)
     (d1 d2 : NetworkDomain) (msg : FramedMessage) (p1 p2 : List UInt8)
     (h1 : verifyMessagePayload hm d1 msg p1 = true)
     (h2 : verifyMessagePayload hm d2 msg p2 = true) :
     d1 = d2 ∧ p1 = p2 := by
-  have ⟨_, hHash1, _, _⟩ := verify_implies_valid_domain_and_hash hm d1 msg p1 h1
-  have ⟨_, hHash2, _, _⟩ := verify_implies_valid_domain_and_hash hm d2 msg p2 h2
-  exact hCF d1 d2 p1 p2 (hHash1.symm.trans hHash2)
+  have ⟨_, hHash1, hLen1, _⟩ := verify_implies_valid_domain_and_hash hm d1 msg p1 h1
+  have ⟨_, hHash2, hLen2, _⟩ := verify_implies_valid_domain_and_hash hm d2 msg p2 h2
+  exact hInj d1 d2 p1 p2 (hLen1.symm.trans hLen2) (hHash1.symm.trans hHash2)
 
+/-- Corollary of `verify_binds_domain_and_payload`: under
+    `HashModel.EqualLenPayloadHashInjective`, verification fails whenever the domain
+    or payload differs. -/
 theorem verify_rejects_cross_domain_or_tampered_payload (hm : HashModel)
-    (hCF : hm.PayloadCollisionFree)
+    (hInj : hm.EqualLenPayloadHashInjective)
     (d1 d2 : NetworkDomain) (msg : FramedMessage) (p1 p2 : List UInt8)
     (h1 : verifyMessagePayload hm d1 msg p1 = true)
     (hDiff : d1 ≠ d2 ∨ p1 ≠ p2) :
@@ -140,7 +151,7 @@ theorem verify_rejects_cross_domain_or_tampered_payload (hm : HashModel)
   cases h2 : verifyMessagePayload hm d2 msg p2 with
   | false => rfl
   | true =>
-    have ⟨hd, hp⟩ := verify_binds_domain_and_payload hm hCF d1 d2 msg p1 p2 h1 h2
+    have ⟨hd, hp⟩ := verify_binds_domain_and_payload hm hInj d1 d2 msg p1 p2 h1 h2
     rcases hDiff with hdn | hpn
     · exact False.elim (hdn hd)
     · exact False.elim (hpn hp)

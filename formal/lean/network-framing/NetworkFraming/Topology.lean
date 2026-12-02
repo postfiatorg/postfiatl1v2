@@ -16,10 +16,8 @@ def localP2pPort (basePort index : Nat) : Nat := basePort + 2 * index
 /-- Local RPC port assigned to validator `index` (`base_port + 2 * index + 1`). -/
 def localRpcPort (basePort index : Nat) : Nat := localP2pPort basePort index + 1
 
-/-- Remote RPC port assigned to validator `index` (`rpc_base_port + index`). -/
-def remoteRpcPort (rpcBasePort index : Nat) : Nat := rpcBasePort + index
-
-/-- A peer's host and assigned port pair, matching `PeerInfo` in `crates/network/src/lib.rs`. -/
+/-- Port subset of `PeerInfo` in `crates/network/src/lib.rs` (omits formatted
+    `node_id` strings and `p2p_address` multiaddrs). -/
 structure PeerPorts where
   nodeIndex : Nat
   host : String
@@ -247,5 +245,81 @@ theorem buildPeers_ports_in_u16
   | cons hd tl =>
     simp only [buildPeers] at h
     exact buildPeersAux_ports_in_u16 basePort rpcBasePort 0 (hd :: tl) [] peers h
+
+private theorem buildPeersAux_local_ports (basePort : Nat) :
+    ∀ (idx : Nat) (hosts : List String) (used : List (String × Nat)) (peers : List PeerPorts),
+      buildPeersAux basePort none idx hosts used = some peers →
+      ∀ p ∈ peers,
+        p.p2pPort = localP2pPort basePort p.nodeIndex ∧
+        p.rpcPort = localRpcPort basePort p.nodeIndex := by
+  intro idx hosts
+  induction hosts generalizing idx with
+  | nil =>
+    intro used peers h
+    simp [buildPeersAux] at h
+    subst h
+    intro p hp
+    cases hp
+  | cons host rest ih =>
+    intro used peers h
+    unfold buildPeersAux at h
+    split at h
+    · contradiction
+    · split at h
+      · contradiction
+      · rename_i p2pOffset hMul
+        split at h
+        · contradiction
+        · rename_i p2pPort hP2p
+          split at h
+          · contradiction
+          · rename_i rpcPort hRpc
+            split at h
+            · contradiction
+            · dsimp only at h
+              split at h
+              · contradiction
+              · split at h
+                · contradiction
+                · rename_i tail hTail
+                  injection h with hPeers
+                  subst hPeers
+                  have hMulEq : p2pOffset = 2 * idx := by
+                    simp only [checkedMulTwoU16] at hMul
+                    split at hMul
+                    · injection hMul with heq; exact heq.symm
+                    · contradiction
+                  have hP2pEq : p2pPort = localP2pPort basePort idx := by
+                    simp only [checkedAddU16] at hP2p
+                    split at hP2p
+                    · injection hP2p with heq
+                      simp only [localP2pPort]
+                      omega
+                    · contradiction
+                  have hRpcEq : rpcPort = localRpcPort basePort idx := by
+                    simp only [rpcPortFor, checkedAddU16] at hRpc
+                    split at hRpc
+                    · injection hRpc with heq
+                      simp only [localRpcPort]
+                      omega
+                    · contradiction
+                  intro p hp
+                  simp only [List.mem_cons] at hp
+                  rcases hp with rfl | hmemTail
+                  · exact ⟨hP2pEq, hRpcEq⟩
+                  · exact ih (idx + 1) _ tail hTail p hmemTail
+
+/-- Connects `localP2pPort` and `localRpcPort` to `buildPeers` in local mode (`rpcBasePort = none`). -/
+theorem buildPeers_local_ports
+    (hosts : List String) (basePort : Nat) (peers : List PeerPorts)
+    (h : buildPeers hosts basePort none = some peers) :
+    ∀ p ∈ peers,
+      p.p2pPort = localP2pPort basePort p.nodeIndex ∧
+      p.rpcPort = localRpcPort basePort p.nodeIndex := by
+  cases hosts with
+  | nil => simp [buildPeers] at h
+  | cons hd tl =>
+    simp only [buildPeers] at h
+    exact buildPeersAux_local_ports basePort 0 (hd :: tl) [] peers h
 
 end NetworkFraming
