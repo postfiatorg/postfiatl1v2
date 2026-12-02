@@ -187,12 +187,36 @@ fn serde_value_to_js_lossless(value: &serde_json::Value) -> Result<JsValue, JsVa
             let object = js_sys::Object::new();
             for (key, entry) in entries {
                 let js_val = serde_value_to_js_lossless(entry)?;
-                js_sys::Reflect::set(&object, &JsValue::from_str(key), &js_val).map_err(|e| {
-                    let detail = e
-                        .as_string()
-                        .unwrap_or_else(|| "property set failed".to_string());
-                    JsValue::from_str(&format!("js convert: {detail}"))
-                })?;
+                let descriptor = js_sys::Object::new();
+                for (attr_key, attr_val) in [
+                    ("value", js_val),
+                    ("writable", JsValue::TRUE),
+                    ("enumerable", JsValue::TRUE),
+                    ("configurable", JsValue::TRUE),
+                ] {
+                    let set_ok =
+                        js_sys::Reflect::set(&descriptor, &JsValue::from_str(attr_key), &attr_val)
+                            .map_err(|e| {
+                                let detail = e
+                                    .as_string()
+                                    .unwrap_or_else(|| "descriptor set failed".to_string());
+                                JsValue::from_str(&format!("js convert: {detail}"))
+                            })?;
+                    if !set_ok {
+                        return Err(JsValue::from_str("js convert: descriptor set failed"));
+                    }
+                }
+                let defined =
+                    js_sys::Reflect::define_property(&object, &JsValue::from_str(key), &descriptor)
+                        .map_err(|e| {
+                            let detail = e
+                                .as_string()
+                                .unwrap_or_else(|| "property define failed".to_string());
+                            JsValue::from_str(&format!("js convert: {detail}"))
+                        })?;
+                if !defined {
+                    return Err(JsValue::from_str("js convert: property define failed"));
+                }
             }
             Ok(object.into())
         }
@@ -1008,10 +1032,7 @@ pub fn parse_rpc_response(response_json: &str) -> Result<JsValue, JsValue> {
             .map_err(|_| JsValue::from_str("reflect set failed"))?;
     }
     if let Some(res) = &response.result {
-        let res_str = serde_json::to_string(res)
-            .map_err(|e| JsValue::from_str(&format!("result serialize: {e}")))?;
-        let parsed = js_sys::JSON::parse(&res_str)
-            .map_err(|_| JsValue::from_str("result JSON.parse failed"))?;
+        let parsed = serde_value_to_js_lossless(res)?;
         js_sys::Reflect::set(&result, &"result".into(), &parsed)
             .map_err(|_| JsValue::from_str("reflect set failed"))?;
     } else {
