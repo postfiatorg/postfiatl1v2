@@ -1,3 +1,5 @@
+executables = ["fastswap_model_check"]
+
 [theorems]
 "FastSwapModel.fastswap_effects_requires_confirm" = "13a7a7266978f08219a93df6da388c2b086bd23b2e42e194b6973099882e1398"
 "FastSwapModel.fastswap_no_conflicting_decision_qcs" = "04dc39a22c3546f5d22b2e27f845e8ac7cc251d75f6f6c4a816ff2970b7d1a87"
