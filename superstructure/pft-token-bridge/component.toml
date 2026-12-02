@@ -10,6 +10,10 @@ depends_on = []       # other component ids; code-level dependencies are derived
 [spec]
 path = "docs/specs/pft-erc20-base-bridge-phase2-design-20261026.md"
 
+[[proofs]]
+package = "formal/lean/pft-lock"
+covers = "crates/pft-token-contracts/src/PFTLockV1.sol (lock/release solvency conservation, sequential nonces, reserve floor, and withdrawal/burn replay protection; does not cover crates/pft_lane_proofs or SP1 verifier)"
+
 [code]
 paths = ["crates/pft-token-contracts", "crates/pft_lane_proofs", "lane-mainnet"]
 keywords = ["pft_lane", "pft-lane"]   # source files that name one of these belong to this component
