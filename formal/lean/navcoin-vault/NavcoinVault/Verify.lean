@@ -2,6 +2,7 @@ import NavcoinVault.Arithmetic
 import NavcoinVault.MarketPolicy
 import NavcoinVault.RouteState
 import NavcoinVault.Transitions
+import NavcoinVault.SourceReserve
 
 /-!
 # Axiom Audit (`#print axioms`)
@@ -57,5 +58,23 @@ namespace NavcoinVault.Verify
 #print axioms NavcoinVault.b23_credit_v1_refuses_unless_live
 #print axioms NavcoinVault.not_live_b23_credit_v1_blocks_supply_mint
 #print axioms NavcoinVault.b23_credit_v1_eq_legacy_when_live
+
+-- Part C: Liveness (R11, R13), the legacy primary subscribe and the replay flag
+#print axioms NavcoinVault.legacyPrimarySubscribe_preserves_valid
+#print axioms NavcoinVault.paused_route_refuses_live_transitions
+#print axioms NavcoinVault.value_disabled_route_refuses_live_transitions
+#print axioms NavcoinVault.replay_flag_irrelevant_when_value_enabled
+#print axioms NavcoinVault.replay_legacy_subscribe_mints_on_value_disabled_route
+#print axioms NavcoinVault.exit_step_independent_of_liveness
+#print axioms NavcoinVault.exit_step_succeeds_on_paused_or_value_disabled_route
+#print axioms NavcoinVault.exit_step_keeps_liveness_flags
+
+-- Part D: Per-source reserve principal and the pooled remainder
+#print axioms NavcoinVault.reserveStep_preserves_valid
+#print axioms NavcoinVault.pooled_redeem_refused_beyond_pooled_remainder
+#print axioms NavcoinVault.pooled_redeem_draws_only_on_pooled_remainder
+#print axioms NavcoinVault.source_redeem_draws_only_on_named_source
+#print axioms NavcoinVault.source_redeem_refused_beyond_named_principal
+#print axioms NavcoinVault.credit_keeps_pooled_and_sources_apart
 
 end NavcoinVault.Verify

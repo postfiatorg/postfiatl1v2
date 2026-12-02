@@ -14,19 +14,31 @@ lake env lean NavcoinVault/Verify.lean # prints the axioms of every listed theor
 lake exe navcoin_vault_check           # executable checks on concrete values
 ```
 
-At the time of writing: 39 theorems listed in `NavcoinVault/Verify.lean`, all
-depending only on `propext`, `Classical.choice` and `Quot.sound`; 45 passing
+The same executable has a differential mode. It reads cases from stdin and
+prints what the model computes, and a Rust test compares that with the Rust
+functions on the same inputs (NAV floor, backing capacity under both
+roundings, settlement base value under both roundings, both multiplier steps):
+
+```bash
+# from the repository root; needs `lake` on PATH
+cargo test -p postfiat-execution --lib rust_and_lean_agree -- --ignored --nocapture
+```
+
+At the time of writing: 53 theorems listed in `NavcoinVault/Verify.lean`, all
+depending only on `propext`, `Classical.choice` and `Quot.sound`; 56 passing
 checks; no `sorry`, `admit`, `native_decide` or custom `axiom`.
-`lean-check.toml` pins the SHA-256 fingerprint of every theorem statement (87)
-and every transitively referenced package-local definition (149) for the
+`lean-check.toml` pins the SHA-256 fingerprint of every theorem statement (103)
+and every transitively referenced package-local definition (178) for the
 repository checker (`scripts/check-lean-formal-proofs` from PR #369). All gates
 pass.
 
 ## Scope: what this does and does not show
 
 **It is a model, not the code.** Every definition was written by hand from
-the Rust. Nothing ties it mechanically to the Rust source: no extraction, no
-generated code, no differential test. If the Rust changes, the model does not.
+the Rust. Nothing derives it from the Rust source: no extraction and no
+generated code. One differential test (above) runs the arithmetic functions of
+both on the same inputs; it does not cover the route state machine. If the
+Rust changes, the model does not.
 Rust references name functions in `crates/execution/src/market_policy.rs`,
 `nav_vault_asset_execution.rs` and `b23_facility.rs` as of main at
 `cade001b2`, plus the `navcoin_vault_safety_v1` gate added by PR #368.
@@ -42,8 +54,12 @@ modelled, so no theorem here says anything about it.
   input. The transition theorems therefore say nothing about rounding;
   rounding is covered only by the `MarketPolicy.lean` theorems below.
 - The B23 credit errors when no facility route exists; the Rust does nothing.
-- Redemption checks the settlement reserve where the Rust private path checks
-  legacy principal.
+- The route machine keeps one reserve figure. Per-source principal and the
+  pooled remainder are modelled separately in `SourceReserve.lean`; the two
+  models are not composed.
+- The legacy primary subscribe takes the ledger-derived price as a free input.
+- The replay flag is an argument of the three transitions that take it in the
+  Rust (legacy primary subscribe, export debit, destination consume).
 - Nonce, expiry, policy-binding, pricing and NAV-freshness checks are left out.
 
 **General theorems** (for all inputs that meet the stated hypotheses):
@@ -82,6 +98,25 @@ modelled, so no theorem here says anything about it.
   `steps_preserves_valid`, `bridge_transitions_conserve_authorized_supply`,
   the exposure lemmas, `paused_blocks_exposure_increase`,
   `paused_core_route_blocks_supply_mint`.
+- Liveness: `paused_route_refuses_live_transitions` (on a paused route every
+  transition that needs a live route is refused with
+  `pftl_uniswap_route_paused`, whatever its replay flag),
+  `value_disabled_route_refuses_live_transitions` (the same with live value
+  disabled, for a transition that does not carry the replay flag),
+  `replay_flag_irrelevant_when_value_enabled`.
+- Exits: `exit_step_independent_of_liveness` (public redemption, source refund
+  and return import give the same result whatever `paused` and
+  `liveValueEnabled` are), `exit_step_succeeds_on_paused_or_value_disabled_route`,
+  `exit_step_keeps_liveness_flags`.
+- Legacy primary subscribe: `legacyPrimarySubscribe_preserves_valid`, and it is
+  a case of `step_preserves_valid`.
+- Per-source reserve (`SourceReserve.lean`): `reserveStep_preserves_valid`
+  (source principal never exceeds the aggregate reserve),
+  `pooled_redeem_draws_only_on_pooled_remainder`,
+  `pooled_redeem_refused_beyond_pooled_remainder`,
+  `source_redeem_draws_only_on_named_source`,
+  `source_redeem_refused_beyond_named_principal`,
+  `credit_keeps_pooled_and_sources_apart`.
 - B23 credit from `navcoin_vault_safety_v1`:
   `b23FacilityCreditMintedInventoryV1_preserves_valid`,
   `b23_credit_v1_refuses_unless_live` (refused while paused or with live value
@@ -99,6 +134,9 @@ explicit witness; they show that a case exists, nothing more):
   1.000001, 100 one-atom redemptions under the legacy ceil base value.
 - `paused_b23_credit_mints_supply_counterexample`: the legacy B23 credit
   raises supply on a paused, value-disabled route.
+- `replay_legacy_subscribe_mints_on_value_disabled_route`: on an unpaused route
+  with live value disabled, the legacy primary subscribe is refused without
+  the replay flag and mints with it.
 
 ## How large the legacy effects are
 

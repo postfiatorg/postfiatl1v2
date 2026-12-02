@@ -12,6 +12,7 @@ Hand-written Lean 4 state machine for the major route transitions in
 `apply_pftl_uniswap_primary_redeem`, `apply_pftl_uniswap_route_pause`,
 `apply_pftl_uniswap_export_debit`, `apply_pftl_uniswap_refund_source`,
 `apply_pftl_uniswap_destination_consume`, `apply_pftl_uniswap_return_import`) and
+`apply_pftl_uniswap_primary_subscribe` (the legacy v1 subscribe) and
 `crates/execution/src/b23_facility.rs` (`b23_facility_transfer_offer_inventory`,
 `b23_facility_credit_minted_inventory`). Rust references are to `postfiatl1v2` main at
 `cade001b2` plus the `navcoin_vault_safety_v1` gate added by PR #368.
@@ -19,8 +20,9 @@ Hand-written Lean 4 state machine for the major route transitions in
 This is a model, not a translation. Counters are unbounded `Nat` (no `u64`
 overflow); the primary-market transitions take the base value as a free input,
 so they say nothing about rounding (see `MarketPolicy.lean`); the model errors
-where Rust has no facility route; it uses the settlement reserve where Rust
-checks legacy principal; and it omits nonce, expiry, policy and pricing checks.
+where Rust has no facility route; it keeps one reserve figure (per-source principal
+is modelled apart in `SourceReserve.lean`); and it omits nonce, expiry, policy and
+pricing checks.
 See `README.md`.
 
 Results:
@@ -43,6 +45,12 @@ Results:
    (general): from `navcoin_vault_safety_v1` the credit follows
    `ensure_pftl_uniswap_route_live`, like every other route issue path: it is refused
    while the route is paused or its live value is disabled.
+8. `paused_route_refuses_live_transitions` and
+   `value_disabled_route_refuses_live_transitions`: every transition that needs a live
+   route is refused on a route that is not live; the replay flag relaxes the live-value
+   half only, for the three transitions that carry it.
+9. `exit_step_independent_of_liveness`: public redemption, source refund and return
+   import do not read `paused` or `liveValueEnabled`.
 -/
 
 namespace NavcoinVault
@@ -225,9 +233,11 @@ inductive RouteAction where
   | primarySubscribeV2 (reservationId subscriber : String) (baseValue : Nat)
   | primaryRedeem (owner : String) (amount baseValue : Nat)
   | exportDebitEntitled (packetHash reservationId owner ethRecipient : String) (amount : Nat)
+      (allowDisabledLiveValueReplay : Bool)
   | exportDebitOpening (packetHash owner ethRecipient : String) (amount : Nat)
+      (allowDisabledLiveValueReplay : Bool)
   | refundSource (packetHash : String)
-  | destinationConsume (packetHash : String)
+  | destinationConsume (packetHash : String) (allowDisabledLiveValueReplay : Bool)
   | returnImport (recipient : String) (amount : Nat)
   | privatePrimaryIssue (reservationId subscriber : String) (mintAmount baseValue : Nat)
   | privatePrimaryRedeem (owner : String) (amount baseValue : Nat)
@@ -235,6 +245,8 @@ inductive RouteAction where
   | b23FacilityCreditMintedInventory (toWallet : String) (amount : Nat)
   | b23FacilityCreditMintedInventoryV1 (toWallet : String) (amount : Nat)
   | b23FacilityTransferOfferInventory (fromWallet toWallet : String) (amount : Nat)
+  | legacyPrimarySubscribe (subscriber : String) (settlementValue price : Nat)
+      (allowDisabledLiveValueReplay : Bool)
   deriving Repr, DecidableEq
 
 /-- Predicate distinguishing core `nav_vault_asset_execution.rs` route transitions
@@ -247,6 +259,14 @@ def RouteAction.isCoreRouteAction : RouteAction → Bool
 /-- Models `ensure_pftl_uniswap_route_live` (`nav_vault_asset_execution.rs`). -/
 def ensureRouteLive (s : RouteState) : Bool :=
   !s.paused && s.liveValueEnabled
+
+/-- Models `ensure_pftl_uniswap_route_live` called with the compatibility flag
+    `allow_legacy_pftl_uniswap_disabled_live_value_replay`. The flag is set only when a
+    node replays archived blocks. It lets a route whose live value is disabled pass; it
+    never lets a paused route pass. Three handlers take it: the legacy primary subscribe,
+    export debit and destination consume. -/
+def ensureRouteLiveReplay (s : RouteState) (allowDisabledLiveValueReplay : Bool) : Bool :=
+  !s.paused && (s.liveValueEnabled || allowDisabledLiveValueReplay)
 
 /-- Executable state transition function modelling `nav_vault_asset_execution.rs`
     and `b23_facility.rs`. -/
@@ -337,8 +357,8 @@ def step (s : RouteState) (act : RouteAction) : Except String RouteState :=
           redeemCapacityUsed := s.redeemCapacityUsed + amount
         }
 
-  | .exportDebitEntitled packetHash resId owner ethRecip amount =>
-    if !ensureRouteLive s then
+  | .exportDebitEntitled packetHash resId owner ethRecip amount allowReplay =>
+    if !ensureRouteLiveReplay s allowReplay then
       Except.error "pftl_uniswap_route_paused"
     else if !s.isV2 then
       Except.error "pftl_uniswap_v2_required"
@@ -375,8 +395,8 @@ def step (s : RouteState) (act : RouteAction) : Except String RouteState :=
               exportPackets := AssocMap.upsert s.exportPackets packetHash pkt
             }
 
-  | .exportDebitOpening packetHash owner ethRecip amount =>
-    if !ensureRouteLive s then
+  | .exportDebitOpening packetHash owner ethRecip amount allowReplay =>
+    if !ensureRouteLiveReplay s allowReplay then
       Except.error "pftl_uniswap_route_paused"
     else if !s.isV2 then
       Except.error "pftl_uniswap_v2_required"
@@ -425,8 +445,8 @@ def step (s : RouteState) (act : RouteAction) : Except String RouteState :=
           exportPackets := AssocMap.upsert s.exportPackets packetHash refunded
         }
 
-  | .destinationConsume packetHash =>
-    if !ensureRouteLive s then
+  | .destinationConsume packetHash allowReplay =>
+    if !ensureRouteLiveReplay s allowReplay then
       Except.error "pftl_uniswap_route_paused"
     else
       match AssocMap.lookup s.exportPackets packetHash with
@@ -557,6 +577,26 @@ def step (s : RouteState) (act : RouteAction) : Except String RouteState :=
           s with
           nativeSpendableBalances := AssocMap.credit nb1 toWallet amount
         }
+
+  | .legacyPrimarySubscribe subscriber settlementValue price allowReplay =>
+    -- `apply_pftl_uniswap_primary_subscribe` (the v1 operation): no reservation, no policy
+    -- multiplier, no issue capacity. `price` is the ledger-derived settlement atoms per
+    -- NAV atom and is a free input here.
+    if !ensureRouteLiveReplay s allowReplay then
+      Except.error "pftl_uniswap_route_paused"
+    else if settlementValue / price == 0 then
+      Except.error "subscription_mints_zero_nav"
+    else if s.authorizedValidSupply + settlementValue / price > s.routeSupplyCap then
+      Except.error "pftl_uniswap_route_supply_cap_exceeded"
+    else
+      Except.ok {
+        s with
+        authorizedValidSupply := s.authorizedValidSupply + settlementValue / price
+        pftlSpendableSupply := s.pftlSpendableSupply + settlementValue / price
+        nativeSpendableBalances :=
+          AssocMap.credit s.nativeSpendableBalances subscriber (settlementValue / price)
+        settlementReserve := s.settlementReserve + settlementValue / price * price
+      }
 
 /-- Execute a finite trace of route transitions. -/
 def steps (s : RouteState) (trace : List RouteAction) : Except String RouteState :=
@@ -795,9 +835,9 @@ theorem primaryRedeem_preserves_valid {s s' : RouteState}
     }
 
 theorem exportDebitEntitled_preserves_valid {s s' : RouteState}
-    {packetHash resId owner ethRecip : String} {amount : Nat}
+    {packetHash resId owner ethRecip : String} {amount : Nat} {allowReplay : Bool}
     (hv : s.Valid)
-    (hstep : step s (.exportDebitEntitled packetHash resId owner ethRecip amount) = Except.ok s') :
+    (hstep : step s (.exportDebitEntitled packetHash resId owner ethRecip amount allowReplay) = Except.ok s') :
     s'.Valid := by
   unfold step at hstep
   dsimp only at hstep
@@ -892,9 +932,9 @@ theorem exportDebitEntitled_preserves_valid {s s' : RouteState}
         }
 
 theorem exportDebitOpening_preserves_valid {s s' : RouteState}
-    {packetHash owner ethRecip : String} {amount : Nat}
+    {packetHash owner ethRecip : String} {amount : Nat} {allowReplay : Bool}
     (hv : s.Valid)
-    (hstep : step s (.exportDebitOpening packetHash owner ethRecip amount) = Except.ok s') :
+    (hstep : step s (.exportDebitOpening packetHash owner ethRecip amount allowReplay) = Except.ok s') :
     s'.Valid := by
   unfold step at hstep
   dsimp only at hstep
@@ -985,7 +1025,8 @@ theorem refundSource_preserves_valid {s s' : RouteState} {packetHash : String}
     }
 
 theorem destinationConsume_preserves_valid {s s' : RouteState} {packetHash : String}
-    (hv : s.Valid) (hstep : step s (.destinationConsume packetHash) = Except.ok s') :
+    {allowReplay : Bool}
+    (hv : s.Valid) (hstep : step s (.destinationConsume packetHash allowReplay) = Except.ok s') :
     s'.Valid := by
   unfold step at hstep
   dsimp only at hstep
@@ -1300,6 +1341,52 @@ theorem b23FacilityTransferOfferInventory_preserves_valid {s s' : RouteState}
       redeemCapBounded := hv.redeemCapBounded
     }
 
+theorem legacyPrimarySubscribe_preserves_valid {s s' : RouteState}
+    {subscriber : String} {settlementValue price : Nat} {allowReplay : Bool}
+    (hv : s.Valid)
+    (hstep : step s (.legacyPrimarySubscribe subscriber settlementValue price allowReplay) =
+      Except.ok s') :
+    s'.Valid := by
+  unfold step at hstep
+  dsimp only at hstep
+  split at hstep; · contradiction
+  split at hstep; · contradiction
+  split at hstep; · contradiction
+  rename_i _ hnz hcap
+  injection hstep with hs; subst hs
+  have hpos : settlementValue / price > 0 := by
+    cases h : settlementValue / price with
+    | zero => simp [h] at hnz
+    | succ _ => omega
+  have hsumCred :=
+    AssocMap.sumVals_credit s.nativeSpendableBalances subscriber (settlementValue / price)
+  have hc := hv.supplyConserved
+  have hn := hv.nativeSumMatches
+  have hb := hv.exposureBounded
+  simp only [RouteState.liveSupply] at hc
+  simp only [RouteState.nativeSum] at hn
+  refine {
+    capsPos := hv.capsPos
+    supplyConserved := by simp only [RouteState.liveSupply]; omega
+    nativeSumMatches := by simp only [RouteState.nativeSum]; rw [hsumCred]; omega
+    exposureBounded := by
+      simp only [RouteState.cappedExposure, RouteState.reservedExport] at hb ⊢
+      cases hv2 : s.isV2 with
+      | true => simp only [hv2, ↓reduceIte] at hb ⊢; exact hb
+      | false => simp only [hv2, Bool.false_eq_true, ↓reduceIte] at hb ⊢; omega
+    nativeNoDup := AssocMap.noDupKeys_credit hv.nativeNoDup subscriber _
+    nativeAllPos := AssocMap.allPosVals_credit hv.nativeAllPos subscriber hpos
+    resNoDup := hv.resNoDup
+    resAllPos := hv.resAllPos
+    entNoDup := hv.entNoDup
+    entAllPos := hv.entAllPos
+    pktNoDup := hv.pktNoDup
+    pktAllValid := hv.pktAllValid
+    resEntDisjoint := hv.resEntDisjoint
+    issueCapBounded := hv.issueCapBounded
+    redeemCapBounded := hv.redeemCapBounded
+  }
+
 /-- Master single-step inductive preservation theorem: EVERY transition preserves `RouteState.Valid`. -/
 theorem step_preserves_valid {s s' : RouteState} {act : RouteAction}
     (hv : s.Valid) (hstep : step s act = Except.ok s') :
@@ -1310,10 +1397,10 @@ theorem step_preserves_valid {s s' : RouteState} {act : RouteAction}
   | orderReleaseEntitlement _ => exact orderReleaseEntitlement_preserves_valid hv hstep
   | primarySubscribeV2 _ _ _ => exact primarySubscribeV2_preserves_valid hv hstep
   | primaryRedeem _ _ _ => exact primaryRedeem_preserves_valid hv hstep
-  | exportDebitEntitled _ _ _ _ _ => exact exportDebitEntitled_preserves_valid hv hstep
-  | exportDebitOpening _ _ _ _ => exact exportDebitOpening_preserves_valid hv hstep
+  | exportDebitEntitled _ _ _ _ _ _ => exact exportDebitEntitled_preserves_valid hv hstep
+  | exportDebitOpening _ _ _ _ _ => exact exportDebitOpening_preserves_valid hv hstep
   | refundSource _ => exact refundSource_preserves_valid hv hstep
-  | destinationConsume _ => exact destinationConsume_preserves_valid hv hstep
+  | destinationConsume _ _ => exact destinationConsume_preserves_valid hv hstep
   | returnImport _ _ => exact returnImport_preserves_valid hv hstep
   | privatePrimaryIssue _ _ _ _ => exact privatePrimaryIssue_preserves_valid hv hstep
   | privatePrimaryRedeem _ _ _ => exact privatePrimaryRedeem_preserves_valid hv hstep
@@ -1322,6 +1409,7 @@ theorem step_preserves_valid {s s' : RouteState} {act : RouteAction}
   | b23FacilityCreditMintedInventoryV1 _ _ =>
     exact b23FacilityCreditMintedInventoryV1_preserves_valid hv hstep
   | b23FacilityTransferOfferInventory _ _ _ => exact b23FacilityTransferOfferInventory_preserves_valid hv hstep
+  | legacyPrimarySubscribe _ _ _ _ => exact legacyPrimarySubscribe_preserves_valid hv hstep
 
 /-- Master trace induction theorem: ANY arbitrary finite sequence of transitions
     starting from a valid state yields a valid state. -/
@@ -1348,14 +1436,14 @@ theorem steps_preserves_valid {s s' : RouteState} {trace : List RouteAction}
     never mint or burn global `authorizedValidSupply`. -/
 theorem bridge_transitions_conserve_authorized_supply {s s' : RouteState} {act : RouteAction}
     (hbridge :
-      (∃ ph r o e a, act = .exportDebitEntitled ph r o e a) ∨
-      (∃ ph o e a, act = .exportDebitOpening ph o e a) ∨
+      (∃ ph r o e a f, act = .exportDebitEntitled ph r o e a f) ∨
+      (∃ ph o e a f, act = .exportDebitOpening ph o e a f) ∨
       (∃ ph, act = .refundSource ph) ∨
-      (∃ ph, act = .destinationConsume ph) ∨
+      (∃ ph f, act = .destinationConsume ph f) ∨
       (∃ r a, act = .returnImport r a))
     (hstep : step s act = Except.ok s') :
     s'.authorizedValidSupply = s.authorizedValidSupply := by
-  rcases hbridge with ⟨ph, r, o, e, a, rfl⟩ | ⟨ph, o, e, a, rfl⟩ | ⟨ph, rfl⟩ | ⟨ph, rfl⟩ | ⟨r, a, rfl⟩
+  rcases hbridge with ⟨ph, r, o, e, a, f, rfl⟩ | ⟨ph, o, e, a, f, rfl⟩ | ⟨ph, rfl⟩ | ⟨ph, f, rfl⟩ | ⟨r, a, rfl⟩
   · unfold step at hstep; dsimp only at hstep
     split at hstep; · contradiction
     split at hstep; · contradiction
@@ -1403,7 +1491,8 @@ theorem bridge_transitions_conserve_authorized_supply {s s' : RouteState} {act :
 
 /-- `destinationConsume` leaves net Ethereum exposure unchanged (`-amount + amount = 0`). -/
 theorem destinationConsume_preserves_ethExposure {s s' : RouteState} {packetHash : String}
-    (hstep : step s (.destinationConsume packetHash) = Except.ok s') :
+    {allowReplay : Bool}
+    (hstep : step s (.destinationConsume packetHash allowReplay) = Except.ok s') :
     s'.ethExposure = s.ethExposure := by
   unfold step at hstep; dsimp only at hstep
   split at hstep; · contradiction
@@ -1454,6 +1543,16 @@ private theorem ensureRouteLive_false_of_paused {s : RouteState} (hp : s.paused 
     ensureRouteLive s = false := by
   simp [ensureRouteLive, hp]
 
+/-- The replay flag never lets a paused route pass. -/
+theorem ensureRouteLiveReplay_false_of_paused {s : RouteState} (hp : s.paused = true)
+    (allowReplay : Bool) : ensureRouteLiveReplay s allowReplay = false := by
+  simp [ensureRouteLiveReplay, hp]
+
+/-- Without the replay flag the check is `ensureRouteLive`. -/
+theorem ensureRouteLiveReplay_false_flag (s : RouteState) :
+    ensureRouteLiveReplay s false = ensureRouteLive s := by
+  simp [ensureRouteLiveReplay, ensureRouteLive]
+
 /-- Theorem A (Pause Exposure Safety):
     While `s.paused = true`, NO transition (including B23 facility hooks) can increase
     Ethereum-side wrapped exposure (`ethereumSpendableSupply + outstandingBridgeClaims`). -/
@@ -1461,6 +1560,7 @@ theorem paused_blocks_exposure_increase {s s' : RouteState} {act : RouteAction}
     (hp : s.paused = true) (hstep : step s act = Except.ok s') :
     s'.ethExposure ≤ s.ethExposure := by
   have hnotlive := ensureRouteLive_false_of_paused hp
+  have hnotliveReplay := ensureRouteLiveReplay_false_of_paused hp
   cases act with
   | orderReserve _ _ =>
     simp [step, hnotlive] at hstep
@@ -1487,10 +1587,10 @@ theorem paused_blocks_exposure_increase {s s' : RouteState} {act : RouteAction}
     cases hdeb : AssocMap.debit s.nativeSpendableBalances owner amount with
     | none => rw [hdeb] at hstep; contradiction
     | some _ => rw [hdeb] at hstep; injection hstep with hs; subst hs; exact Nat.le_refl _
-  | exportDebitEntitled _ _ _ _ _ =>
-    simp [step, hnotlive] at hstep
-  | exportDebitOpening _ _ _ _ =>
-    simp [step, hnotlive] at hstep
+  | exportDebitEntitled _ _ _ _ _ _ =>
+    simp [step, hnotliveReplay] at hstep
+  | exportDebitOpening _ _ _ _ _ =>
+    simp [step, hnotliveReplay] at hstep
   | refundSource packetHash =>
     unfold step at hstep; dsimp only at hstep
     cases hlk : AssocMap.lookup s.exportPackets packetHash with
@@ -1501,8 +1601,8 @@ theorem paused_blocks_exposure_increase {s s' : RouteState} {act : RouteAction}
       split at hstep; · contradiction
       injection hstep with hs; subst hs
       simp only [RouteState.ethExposure]; omega
-  | destinationConsume _ =>
-    simp [step, hnotlive] at hstep
+  | destinationConsume _ _ =>
+    simp [step, hnotliveReplay] at hstep
   | returnImport recipient amount =>
     unfold step at hstep; dsimp only at hstep
     split at hstep; · contradiction
@@ -1540,6 +1640,8 @@ theorem paused_blocks_exposure_increase {s s' : RouteState} {act : RouteAction}
     cases hdeb : AssocMap.debit s.nativeSpendableBalances fromW amount with
     | none => rw [hdeb] at hstep; contradiction
     | some _ => rw [hdeb] at hstep; injection hstep with hs; subst hs; exact Nat.le_refl _
+  | legacyPrimarySubscribe _ _ _ _ =>
+    simp [step, hnotliveReplay] at hstep
 
 /-- Theorem B (Pause Core Route Supply Safety):
     While `s.paused = true`, NO core `nav_vault_asset_execution.rs` route transition
@@ -1549,6 +1651,7 @@ theorem paused_core_route_blocks_supply_mint {s s' : RouteState} {act : RouteAct
     (hstep : step s act = Except.ok s') :
     s'.authorizedValidSupply ≤ s.authorizedValidSupply := by
   have hnotlive := ensureRouteLive_false_of_paused hp
+  have hnotliveReplay := ensureRouteLiveReplay_false_of_paused hp
   cases act with
   | orderReserve _ _ => simp [step, hnotlive] at hstep
   | orderReleaseReservation resId =>
@@ -1573,8 +1676,8 @@ theorem paused_core_route_blocks_supply_mint {s s' : RouteState} {act : RouteAct
     cases hdeb : AssocMap.debit s.nativeSpendableBalances owner amount with
     | none => rw [hdeb] at hstep; contradiction
     | some _ => rw [hdeb] at hstep; dsimp only at hstep; injection hstep with hs; subst hs; dsimp only; omega
-  | exportDebitEntitled _ _ _ _ _ => simp [step, hnotlive] at hstep
-  | exportDebitOpening _ _ _ _ => simp [step, hnotlive] at hstep
+  | exportDebitEntitled _ _ _ _ _ _ => simp [step, hnotliveReplay] at hstep
+  | exportDebitOpening _ _ _ _ _ => simp [step, hnotliveReplay] at hstep
   | refundSource packetHash =>
     unfold step at hstep; dsimp only at hstep
     cases hlk : AssocMap.lookup s.exportPackets packetHash with
@@ -1584,7 +1687,7 @@ theorem paused_core_route_blocks_supply_mint {s s' : RouteState} {act : RouteAct
       split at hstep; · contradiction
       split at hstep; · contradiction
       injection hstep with hs; subst hs; exact Nat.le_refl _
-  | destinationConsume _ => simp [step, hnotlive] at hstep
+  | destinationConsume _ _ => simp [step, hnotliveReplay] at hstep
   | returnImport _ _ =>
     unfold step at hstep; dsimp only at hstep
     split at hstep; · contradiction
@@ -1617,6 +1720,8 @@ theorem paused_core_route_blocks_supply_mint {s s' : RouteState} {act : RouteAct
     cases hdeb : AssocMap.debit s.nativeSpendableBalances fromW amount with
     | none => rw [hdeb] at hstep; contradiction
     | some _ => rw [hdeb] at hstep; injection hstep with hs; subst hs; exact Nat.le_refl _
+  | legacyPrimarySubscribe _ _ _ _ =>
+    simp [step, hnotliveReplay] at hstep
 
 /-- Theorem C (a concrete example of the legacy rule): before
     `navcoin_vault_safety_v1`, `b23_facility_credit_minted_inventory` (`b23_facility.rs`,
@@ -1709,5 +1814,173 @@ theorem b23_credit_v1_eq_legacy_when_live {s : RouteState} (toWallet : String) (
       step s (.b23FacilityCreditMintedInventory toWallet amount) := by
   have h : ensureRouteLive s = true := by simp [ensureRouteLive, hp, hl]
   simp [step, h]
+
+/-! ## Liveness: which transitions need a live route, and which do not (R11, R13) -/
+
+/-- The transitions that Rust guards with `ensure_pftl_uniswap_route_live`. -/
+def RouteAction.requiresLiveRoute : RouteAction → Bool
+  | .orderReserve _ _ => true
+  | .primarySubscribeV2 _ _ _ => true
+  | .privatePrimaryIssue _ _ _ _ => true
+  | .exportDebitEntitled _ _ _ _ _ _ => true
+  | .exportDebitOpening _ _ _ _ _ => true
+  | .destinationConsume _ _ => true
+  | .b23FacilityCreditMintedInventoryV1 _ _ => true
+  | .legacyPrimarySubscribe _ _ _ _ => true
+  | _ => false
+
+/-- The replay flag an action carries, `false` for an action that has none. -/
+def RouteAction.replayFlag : RouteAction → Bool
+  | .exportDebitEntitled _ _ _ _ _ f => f
+  | .exportDebitOpening _ _ _ _ f => f
+  | .destinationConsume _ f => f
+  | .legacyPrimarySubscribe _ _ _ f => f
+  | _ => false
+
+/-- R11, the paused half: on a paused route every transition that needs a live route is
+    refused with `pftl_uniswap_route_paused`, whatever its replay flag. -/
+theorem paused_route_refuses_live_transitions {s : RouteState} {act : RouteAction}
+    (hp : s.paused = true) (hlive : act.requiresLiveRoute = true) :
+    step s act = Except.error "pftl_uniswap_route_paused" := by
+  have h1 := ensureRouteLive_false_of_paused hp
+  have h2 := ensureRouteLiveReplay_false_of_paused hp
+  cases act <;> first
+    | (simp [RouteAction.requiresLiveRoute] at hlive; done)
+    | simp [step, h1, h2]
+
+/-- R11, the live-value half: on a route whose live value is disabled every transition
+    that needs a live route is refused with `pftl_uniswap_route_paused`, unless it carries
+    the replay flag. -/
+theorem value_disabled_route_refuses_live_transitions {s : RouteState} {act : RouteAction}
+    (hl : s.liveValueEnabled = false) (hlive : act.requiresLiveRoute = true)
+    (hflag : act.replayFlag = false) :
+    step s act = Except.error "pftl_uniswap_route_paused" := by
+  have h1 : ensureRouteLive s = false := by simp [ensureRouteLive, hl]
+  have h2 : ensureRouteLiveReplay s false = false := by simp [ensureRouteLiveReplay, hl]
+  cases act <;> first
+    | (simp [RouteAction.requiresLiveRoute] at hlive; done)
+    | (simp only [RouteAction.replayFlag] at hflag; subst hflag; simp [step, h1, h2])
+    | simp [step, h1, h2]
+
+/-- On a route whose live value is enabled the replay flag changes nothing. -/
+theorem replay_flag_irrelevant_when_value_enabled {s : RouteState}
+    (hl : s.liveValueEnabled = true) (allowReplay : Bool) :
+    ensureRouteLiveReplay s allowReplay = ensureRouteLive s := by
+  simp [ensureRouteLiveReplay, ensureRouteLive, hl]
+
+/-- The replay exception of R11, as a concrete example: on an unpaused route whose live
+    value is disabled, the legacy primary subscribe is refused without the replay flag and
+    succeeds with it, preserves `RouteState.Valid`, and raises `authorizedValidSupply`. -/
+theorem replay_legacy_subscribe_mints_on_value_disabled_route :
+    ∃ (s s' : RouteState),
+      s.Valid ∧
+      s.paused = false ∧
+      s.liveValueEnabled = false ∧
+      step s (.legacyPrimarySubscribe "alice" 7_000_000 7 false) =
+        Except.error "pftl_uniswap_route_paused" ∧
+      step s (.legacyPrimarySubscribe "alice" 7_000_000 7 true) = Except.ok s' ∧
+      s'.Valid ∧
+      s'.authorizedValidSupply = s.authorizedValidSupply + 1_000_000 ∧
+      s'.settlementReserve = s.settlementReserve + 7_000_000 := by
+  let s : RouteState := {
+    isV2 := false
+    routeSupplyCap := 10_000_000
+    packetNotionalCap := 5_000_000
+    liveValueEnabled := false
+    paused := false
+    b23FacilityEnabled := false
+    authorizedValidSupply := 0
+    pftlSpendableSupply := 0
+    nativeSpendableBalances := []
+    ethereumSpendableSupply := 0
+    otherRegisteredVenueSupply := 0
+    outstandingBridgeClaims := 0
+    pendingReturnImportClaims := 0
+    settlementReserve := 0
+    activeReservations := []
+    exportEntitlements := []
+    exportPackets := []
+    issueCapacity := 10_000_000
+    issueCapacityUsed := 0
+    redeemCapacity := 10_000_000
+    redeemCapacityUsed := 0
+  }
+  have hsValid : s.Valid := {
+    capsPos := by dsimp only [s]; omega
+    supplyConserved := by simp [s, RouteState.liveSupply]
+    nativeSumMatches := by simp [s, RouteState.nativeSum, AssocMap.sumVals]
+    exposureBounded := by simp [s, RouteState.cappedExposure, RouteState.reservedExport]
+    nativeNoDup := by simp [s, AssocMap.NoDupKeys]
+    nativeAllPos := by simp [s, AssocMap.AllPosVals]
+    resNoDup := by simp [s, AssocMap.NoDupKeys]
+    resAllPos := by simp [s, AssocMap.AllPosVals]
+    entNoDup := by simp [s, AssocMap.NoDupKeys]
+    entAllPos := by simp [s, AssocMap.AllPosVals]
+    pktNoDup := by simp [s, AssocMap.NoDupKeys]
+    pktAllValid := by simp [s, AllValidPackets]
+    resEntDisjoint := by intro k hk; simp [s, AssocMap.lookup] at hk
+    issueCapBounded := by intro h; simp [s] at h
+    redeemCapBounded := by intro h; simp [s] at h
+  }
+  let s' : RouteState := {
+    s with
+    authorizedValidSupply := 1_000_000
+    pftlSpendableSupply := 1_000_000
+    nativeSpendableBalances := [("alice", 1_000_000)]
+    settlementReserve := 7_000_000
+  }
+  have hrefused : step s (.legacyPrimarySubscribe "alice" 7_000_000 7 false) =
+      Except.error "pftl_uniswap_route_paused" := by
+    simp [step, s, ensureRouteLiveReplay]
+  have hstep : step s (.legacyPrimarySubscribe "alice" 7_000_000 7 true) = Except.ok s' := by
+    simp [step, s, s', ensureRouteLiveReplay, AssocMap.credit, AssocMap.lookup, AssocMap.upsert]
+  exact ⟨s, s', hsValid, rfl, rfl, hrefused, hstep, step_preserves_valid hsValid hstep,
+    by simp [s, s'], by simp [s, s']⟩
+
+/-- The three exits of R13: public redemption, source refund and return import. -/
+def RouteAction.isPauseIndependentExit : RouteAction → Bool
+  | .primaryRedeem _ _ _ => true
+  | .refundSource _ => true
+  | .returnImport _ _ => true
+  | _ => false
+
+/-- The same route with its two liveness flags replaced. -/
+def RouteState.withLiveness (s : RouteState) (paused liveValueEnabled : Bool) : RouteState :=
+  { s with paused := paused, liveValueEnabled := liveValueEnabled }
+
+/-- R13: `step` on public redemption, source refund and return import does not read
+    `paused` or `liveValueEnabled`. Replacing the two flags by any values gives the same
+    outcome: the same error, or the same next state with the replaced flags. -/
+theorem exit_step_independent_of_liveness (s : RouteState) (act : RouteAction)
+    (hexit : act.isPauseIndependentExit = true) (paused liveValueEnabled : Bool) :
+    step (s.withLiveness paused liveValueEnabled) act =
+      (step s act).map (fun s' => s'.withLiveness paused liveValueEnabled) := by
+  cases act <;> first
+    | (simp [RouteAction.isPauseIndependentExit] at hexit; done)
+    | (simp only [step, RouteState.withLiveness]
+       repeat' split
+       all_goals first | rfl | simp_all [Except.map])
+
+/-- R13, as stated in the spec: an exit that succeeds on a live route also succeeds on the
+    same route paused, with live value disabled, or both, and moves the same balances. -/
+theorem exit_step_succeeds_on_paused_or_value_disabled_route {s s' : RouteState}
+    {act : RouteAction} (hexit : act.isPauseIndependentExit = true)
+    (hstep : step s act = Except.ok s') (paused liveValueEnabled : Bool) :
+    step (s.withLiveness paused liveValueEnabled) act =
+      Except.ok (s'.withLiveness paused liveValueEnabled) := by
+  rw [exit_step_independent_of_liveness s act hexit, hstep]
+  rfl
+
+/-- R13: an exit never changes the liveness flags. -/
+theorem exit_step_keeps_liveness_flags {s s' : RouteState} {act : RouteAction}
+    (hexit : act.isPauseIndependentExit = true) (hstep : step s act = Except.ok s') :
+    s'.paused = s.paused ∧ s'.liveValueEnabled = s.liveValueEnabled := by
+  cases act <;> first
+    | (simp [RouteAction.isPauseIndependentExit] at hexit; done)
+    | (simp only [step] at hstep
+       repeat' split at hstep
+       all_goals first
+         | contradiction
+         | (injection hstep with hs; subst hs; exact ⟨rfl, rfl⟩))
 
 end NavcoinVault
