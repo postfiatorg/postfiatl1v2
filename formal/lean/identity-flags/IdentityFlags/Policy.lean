@@ -111,6 +111,19 @@ theorem voided_round_never_flags (inp : OperatorEvalInput) (h : inp.roundVoided 
     computeIdentityFlag inp = .clear := by
   simp [computeIdentityFlag, isAdmissible, h]
 
+theorem missing_owner_bytes_never_flags (inp : OperatorEvalInput)
+    (h : inp.primaryBytes = none ∨ inp.secondaryBytes = none) :
+    computeIdentityFlag inp = .clear := by
+  rcases h with hp | hs
+  · simp [computeIdentityFlag, isAdmissible, hp]
+  · cases hpb : inp.primaryBytes <;> simp [computeIdentityFlag, isAdmissible, hpb, hs]
+
+theorem empty_owner_bytes_never_flags (inp : OperatorEvalInput) (p s : String)
+    (hp : inp.primaryBytes = some p) (hs : inp.secondaryBytes = some s)
+    (hemp : p.isEmpty = true) :
+    computeIdentityFlag inp = .clear := by
+  simp [computeIdentityFlag, isAdmissible, hp, hs, hemp]
+
 theorem divergent_replay_never_flags (inp : OperatorEvalInput) (p s : String)
     (hp : inp.primaryBytes = some p) (hs : inp.secondaryBytes = some s) (hne : p ≠ s) :
     computeIdentityFlag inp = .clear := by
@@ -123,6 +136,7 @@ theorem strict_profile_met_never_flags (inp : OperatorEvalInput) (hD : inp.stric
     computeIdentityFlag inp = .clear := by
   simp [computeIdentityFlag, hD]
 
+/-- Corollary of `strict_profile_met_never_flags` for interim v3 identity sub-score 80. -/
 theorem verified_domain_interim_never_flags (inp : OperatorEvalInput)
     (hD : inp.strictProfileNotMet = interimStrictProfileNotMet 80) :
     computeIdentityFlag inp = .clear := by

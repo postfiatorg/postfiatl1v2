@@ -30,9 +30,10 @@ every transitively referenced package-local definition for
 **It is a model of the specification, not verification of pipeline code.**
 Every definition was written by hand from
 `docs/specs/identity-flag-pipeline-spec-20261023.md` (at
-`superstructure/manifests` `bf29d01d7`). Nothing links the Lean model
-mechanically to Python/Rust code: no code extraction, no generated code, and no
-differential test.
+`superstructure/manifests` `bf29d01d7`). The theorems restate the section 4
+rule and would hold for any faithful transcription; they are not tied to the
+pipeline code (no code extraction, no generated code, and no differential
+test).
 
 **What this model omits / simplifies:**
 
@@ -58,12 +59,20 @@ differential test.
   `identity_flag = flag` requires a present packet, non-voided round/batch,
   non-empty byte-identical primary/secondary owner outputs, `M = flag`, and
   `D = true`.
+
+## Guard checks and corollaries
+
+The following theorems are one-step guard unfoldings or direct corollaries of
+the section 4 decision rule:
+
 - `missing_packet_never_flags`, `voided_round_never_flags`,
-  `divergent_replay_never_flags`: fail-closed guarantee that any missing,
-  voided, or divergent evidence yields `clear`.
-- `strict_profile_met_never_flags` and `verified_domain_interim_never_flags`:
-  any operator meeting the strict profile (including verified domain with
-  interim v3 identity sub-score 80) always receives `clear`.
-- `shadow_only_never_holds`: in `SHADOW_ONLY` mode, no candidate is ever held.
-- `incumbent_never_held`: incumbents are never held even if flagged in binding
-  mode.
+  `missing_owner_bytes_never_flags`, `empty_owner_bytes_never_flags`,
+  `divergent_replay_never_flags`: fail-closed guard checks that missing packet,
+  voided round/batch, missing or empty owner bytes, or divergent replay bytes
+  yield `clear`.
+- `strict_profile_met_never_flags`: guard check that `D = false` yields `clear`.
+- `verified_domain_interim_never_flags`: direct corollary of
+  `strict_profile_met_never_flags` for interim v3 identity sub-score 80.
+- `shadow_only_never_holds`: guard check that `SHADOW_ONLY` mode never holds.
+- `incumbent_never_held`: guard check that incumbents are never held even if
+  flagged in binding mode.
