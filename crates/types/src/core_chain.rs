@@ -280,6 +280,24 @@ pub const OFFER_TX_ROLE_CANCEL: &str = "offer_cancel";
 pub const MAX_TEXT_FIELD_BYTES: usize = 256;
 pub const MAX_TRANSFER_PUBLIC_KEY_HEX_LEN: usize = 4096;
 pub const MAX_TRANSFER_SIGNATURE_HEX_LEN: usize = 8192;
+
+/// Maximum lowercase-hex public key length accepted on a transfer envelope for
+/// `allowed`. For the default set `{ML-DSA-65}`, this returns
+/// `MAX_TRANSFER_PUBLIC_KEY_HEX_LEN` (4,096) unchanged; when a set allows a
+/// scheme with a longer key (such as ML-DSA-87 at 5,184 hex characters), it
+/// expands to `2 * allowed.max_public_key_len()`.
+pub fn transfer_public_key_hex_cap(allowed: &postfiat_crypto_provider::AllowedSchemes) -> usize {
+    MAX_TRANSFER_PUBLIC_KEY_HEX_LEN.max(allowed.max_public_key_len().saturating_mul(2))
+}
+
+/// Maximum lowercase-hex signature length accepted on a transfer envelope for
+/// `allowed`. For the default set `{ML-DSA-65}`, this returns
+/// `MAX_TRANSFER_SIGNATURE_HEX_LEN` (8,192) unchanged; when a set allows a
+/// scheme with a longer signature (such as ML-DSA-87 at 9,254 hex characters),
+/// it expands to `2 * allowed.max_signature_len()`.
+pub fn transfer_signature_hex_cap(allowed: &postfiat_crypto_provider::AllowedSchemes) -> usize {
+    MAX_TRANSFER_SIGNATURE_HEX_LEN.max(allowed.max_signature_len().saturating_mul(2))
+}
 pub const MAX_PAYMENT_MEMOS: usize = 4;
 pub const MAX_PAYMENT_MEMO_TYPE_BYTES: usize = 64;
 pub const MAX_PAYMENT_MEMO_FORMAT_BYTES: usize = 64;

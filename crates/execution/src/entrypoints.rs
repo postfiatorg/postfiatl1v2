@@ -1,6 +1,7 @@
 use postfiat_crypto_provider::{
     address_from_public_key, bytes_to_hex, hash_hex, hex_to_bytes, ml_dsa_65_verify,
-    ML_DSA_65_ALGORITHM,
+    signature::{verify as verify_signature, AllowedSchemes},
+    ML_DSA_65_ALGORITHM, TX_SIGNATURE_CONTEXT,
 };
 use postfiat_types::{
     escrow_id, market_ops_asset_id, market_ops_evidence_root, market_ops_reserve_packet_hash,
@@ -176,7 +177,20 @@ pub fn execute_transfer(
     ledger: &mut LedgerState,
     transfer: &SignedTransfer,
 ) -> Receipt {
-    execute_transfer_checked(genesis, ledger, transfer, None)
+    execute_transfer_checked(genesis, ledger, transfer, None, &AllowedSchemes::default())
+}
+
+/// Executes a `transparent_transfer` under an explicit [`AllowedSchemes`] set.
+///
+/// With [`AllowedSchemes::default()`] (`{ML-DSA-65}`), this is identical to
+/// [`execute_transfer`].
+pub fn execute_transfer_with_allowed_schemes(
+    genesis: &Genesis,
+    ledger: &mut LedgerState,
+    transfer: &SignedTransfer,
+    allowed_schemes: &AllowedSchemes,
+) -> Receipt {
+    execute_transfer_checked(genesis, ledger, transfer, None, allowed_schemes)
 }
 
 /// Executes a `transparent_transfer` with the governed destination-memo rule.
@@ -190,14 +204,23 @@ pub fn execute_transfer_with_compatibility(
     block_height: u64,
     compatibility: AssetExecutionCompatibility,
 ) -> Receipt {
-    if compatibility.recipient_format_active(block_height) && transfer.validate().is_ok() {
+    let allowed_schemes = AllowedSchemes::default();
+    if compatibility.recipient_format_active(block_height)
+        && transfer.validate_with_allowed_schemes(&allowed_schemes).is_ok()
+    {
         if let Some((code, message)) =
             destination_address_rejection(&transfer_destination_addresses(transfer))
         {
             return Receipt::rejected(transfer_tx_id(transfer), code, message);
         }
     }
-    execute_transfer_checked(genesis, ledger, transfer, Some((block_height, compatibility)))
+    execute_transfer_checked(
+        genesis,
+        ledger,
+        transfer,
+        Some((block_height, compatibility)),
+        &allowed_schemes,
+    )
 }
 
 fn execute_transfer_checked(
@@ -205,10 +228,11 @@ fn execute_transfer_checked(
     ledger: &mut LedgerState,
     transfer: &SignedTransfer,
     destination_memo_rule: Option<(u64, AssetExecutionCompatibility)>,
+    allowed_schemes: &AllowedSchemes,
 ) -> Receipt {
     let tx_id = transfer_tx_id(transfer);
 
-    if let Err(error) = transfer.validate() {
+    if let Err(error) = transfer.validate_with_allowed_schemes(allowed_schemes) {
         return Receipt::rejected(tx_id, "bad_transfer_envelope", error);
     }
 
@@ -268,16 +292,12 @@ fn execute_transfer_checked(
         );
     }
 
-    if transfer.unsigned.signature_algorithm_id != ML_DSA_65_ALGORITHM {
-        return Receipt::rejected(
-            tx_id,
-            "unsupported_signature_algorithm",
-            format!(
-                "unsupported algorithm `{}`",
-                transfer.unsigned.signature_algorithm_id
-            ),
-        );
-    }
+    let scheme = match allowed_schemes.parse(&transfer.unsigned.signature_algorithm_id) {
+        Ok(scheme) => scheme,
+        Err(error) => {
+            return Receipt::rejected(tx_id, error.code(), error.to_string());
+        }
+    };
 
     if transfer.algorithm_id != transfer.unsigned.signature_algorithm_id {
         return Receipt::rejected(
@@ -330,7 +350,15 @@ fn execute_transfer_checked(
         );
     }
 
-    if !ml_dsa_65_verify(&public_key, &transfer.unsigned.signing_bytes(), &signature) {
+    if verify_signature(
+        scheme,
+        &public_key,
+        TX_SIGNATURE_CONTEXT,
+        &transfer.unsigned.signing_bytes(),
+        &signature,
+    )
+    .is_err()
+    {
         return Receipt::rejected(tx_id, "bad_signature", "signature verification failed");
     }
 

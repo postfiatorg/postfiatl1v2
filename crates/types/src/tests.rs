@@ -1016,6 +1016,56 @@ fn signed_transfer_validation_rejects_malformed_or_oversized_hex() {
     assert!(transfer.validate().is_err());
 }
 
+#[test]
+fn transfer_hex_caps_track_allowed_schemes_and_preserve_default() {
+    let default_schemes = postfiat_crypto_provider::AllowedSchemes::default();
+    assert_eq!(transfer_public_key_hex_cap(&default_schemes), 4_096);
+    assert_eq!(transfer_signature_hex_cap(&default_schemes), 8_192);
+
+    let allow_87 = postfiat_crypto_provider::AllowedSchemes::new(
+        postfiat_crypto_provider::SignatureScheme::MlDsa87,
+        &[],
+    )
+    .expect("ml-dsa-87 allowed set");
+    assert_eq!(transfer_public_key_hex_cap(&allow_87), 5_184);
+    assert_eq!(transfer_signature_hex_cap(&allow_87), 9_254);
+
+    let allow_both = postfiat_crypto_provider::AllowedSchemes::new(
+        postfiat_crypto_provider::SignatureScheme::MlDsa87,
+        &[postfiat_crypto_provider::SignatureScheme::MlDsa65],
+    )
+    .expect("both allowed set");
+    assert_eq!(transfer_public_key_hex_cap(&allow_both), 5_184);
+    assert_eq!(transfer_signature_hex_cap(&allow_both), 9_254);
+
+    let mut transfer = SignedTransfer {
+        unsigned: UnsignedTransfer {
+            chain_id: "postfiat-local".to_string(),
+            genesis_hash: "a".repeat(96),
+            protocol_version: 1,
+            address_namespace: ADDRESS_NAMESPACE.to_string(),
+            transaction_kind: TRANSFER_TRANSACTION_KIND.to_string(),
+            signature_algorithm_id: "ML-DSA-87".to_string(),
+            from: "pfsender00000000000000000000000000000000".to_string(),
+            to: "bridge-recipient-000000000000000000000000".to_string(),
+            amount: 1,
+            fee: 30,
+            sequence: 1,
+        },
+        algorithm_id: "ML-DSA-87".to_string(),
+        public_key_hex: "a".repeat(5_184),
+        signature_hex: "b".repeat(9_254),
+    };
+    assert!(transfer.validate().is_err());
+    assert!(transfer.validate_with_allowed_schemes(&allow_87).is_ok());
+
+    transfer.public_key_hex = "a".repeat(5_186);
+    assert!(transfer.validate_with_allowed_schemes(&allow_87).is_err());
+    transfer.public_key_hex = "a".repeat(5_184);
+    transfer.signature_hex = "b".repeat(9_256);
+    assert!(transfer.validate_with_allowed_schemes(&allow_87).is_err());
+}
+
 fn payment_v2_with_memos(memos: Vec<PaymentMemo>) -> UnsignedPaymentV2 {
     UnsignedPaymentV2 {
         chain_id: "postfiat-local".to_string(),
