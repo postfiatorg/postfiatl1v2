@@ -1,0 +1,10 @@
+name = "pft_lock"
+version = "0.1.0"
+defaultTargets = ["PftLock", "pft_lock_check"]
+
+[[lean_lib]]
+name = "PftLock"
+
+[[lean_exe]]
+name = "pft_lock_check"
+root = "Main"
