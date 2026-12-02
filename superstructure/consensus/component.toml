@@ -37,7 +37,7 @@ path = "docs/governance/cobalt-transition-safety-proof.md"
 
 [[proofs]]
 package = "formal/lean/consensus-v2"
-covers = ""        # which code paths the model is tied to; empty until stated
+covers = "crates/ordering_fast/src/consensus_v2.rs (hand-written Consensus v2 model; does not model crates/consensus_cobalt)"
 
 [[verification]]
 path = "crates/cobalt_adversarial_oracle"
