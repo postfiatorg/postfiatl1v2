@@ -8,10 +8,12 @@ It has its own key. The pfUSDC egress program (`programs/pfusdc-egress`) binds a
 
 `elf/pft-lane-export-program` and `program-info.json` are the program's identity:
 
-- ELF sha256: `a24fe858b7cdaafa46f5640fb0df538af6716c6367bd0fa266d016813b3367f4`
-- Verifying key: `0x00c5d3bafd82eed27e53ddae348da09a0e3fa92de0be87c25688a1c2abda304d`
+- ELF sha256: `0274a6d36e2e44109779e3e1d288c095cc5f3d532027f910d4e4485beb3def5b`
+- Verifying key: `0x00088c2323b448508d57ea37435e4dd95f35f537ec78cdbd2be882fc28b1137f`
 
 `releases.json` records how they were produced, the latest release last:
+
+- **Main refresh (`5bcbf38ab`):** `pft-lane-export-identity` runs [46990551017](https://github.com/postfiatorg/postfiatl1v2/actions/runs/46990551017) (`push`) and [46993505353](https://github.com/postfiatorg/postfiatl1v2/actions/runs/46993505353) (`workflow_dispatch`) at `5bcbf38ab`. The guest source did not change; linked crate merge (#481) moved the ELF and key. All four clean-tree builds agreed byte-for-byte. No proof has been generated and no verifier pins any lane export key.
 
 - **Main refresh (`c3cf4670b`):** `pft-lane-export-identity` runs [46774983347](https://github.com/postfiatorg/postfiatl1v2/actions/runs/46774983347) (`push`) and [46775504232](https://github.com/postfiatorg/postfiatl1v2/actions/runs/46775504232) (`workflow_dispatch`) at `c3cf4670b`. The guest source did not change; linked crate merges (#367, #386, #365, #391, #366, #404, #374, #371) moved the ELF and key. All four clean-tree builds agreed byte-for-byte. No proof has been generated and no verifier pins any lane export key.
 
