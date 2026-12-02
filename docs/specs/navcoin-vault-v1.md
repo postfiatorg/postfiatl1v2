@@ -1,0 +1,294 @@
+# NAVCoin Vault Specification v1
+
+**Status:** Active in code. The four rules marked *gated* (R3, R5, R6, R12) take effect at the governed height `navcoin_vault_safety_v1_activation_height`; before that height, and while no height is set, the legacy rule applies.
+**Live status, checked 2026-12-02:** not active on `postfiat-wan-devnet-2`. At height 2255 the running release (`v0.5.0-devnet2`, build `9f04bf2a`) predates PR #368, `navcoin_bridge_supply_status` returns no `navcoin_vault_safety_v1_activation_height` field, and no amendment sets a height. The chain applies the legacy rules today. The ungated rules are live.
+**Version scope:** Rust at `postfiatl1v2` commit `9119f856e` (PR #368), All four files below and every cited test are read at that commit. It is the last commit that changed the three `crates/execution` files; the `crates/types` file, which holds the route state and its `validate()` check, was last changed at `fe4955093` (PR #295), an ancestor. The R13 test is added by the change that adds this spec.
+**Component:** `navcoin` (`superstructure/navcoin/component.toml`)
+**Code:** `crates/execution/src/market_policy.rs`, `crates/execution/src/nav_vault_asset_execution.rs`, `crates/execution/src/b23_facility.rs`, `crates/types/src/market_nav_asset_types.rs`
+**Lean model:** `formal/lean/navcoin-vault` (Lean 4.20.0; 39 headline theorems, 87 theorems counting helper lemmas; 45 executable checks). It is a hand-written model of the Rust. It is not a verification of the Rust.
+**Related:** the reserve bridge that brings a source ERC-20 into capacity is specified in `docs/specs/vault-bridge-navcoin-profile.md`. Activation steps are in `docs/runbooks/navcoin-vault-safety-v1-activation.md`.
+
+## 1. What this component does
+
+A NAVCoin is an issued asset whose price in the primary market is its net asset value (NAV) per unit. The vault holds the settlement asset that backs it. This spec fixes four things:
+
+1. **NAV floor and backing.** How the NAV floor is computed from verified net assets and supply, and the inequality that says the supply is backed.
+2. **Mint capacity.** How many more atoms can be minted without breaking that inequality.
+3. **Primary market arithmetic.** What a subscriber pays in, what a redeemer is paid out, and which way each amount rounds.
+4. **Route accounting.** The state of one PFTL-Uniswap route: where every atom of supply sits, the exposure cap, reservations, export packets, pause.
+
+One principle drives every rounding choice: **a remainder never leaves the vault.** An amount paid into the vault rounds up. An amount paid out of the vault rounds down.
+
+### Out of scope
+
+- Proving the reserve itself (the reserve packet, its SP1 proof, source roots). See `crates/nav_reserve_protocol` and the vault bridge profile spec.
+- Receipt and checkpoint proofs for the Ethereum side (`crates/pftl_uniswap_proofs`).
+- The Uniswap pool, its price, and venue evidence replay (`replay_evm_venue_evidence`).
+- The response curves that turn discount and premium metrics into basis points.
+- Fees charged by an issuer.
+
+## 2. Safety rules
+
+Symbols: `A` = verified net assets in USD with 8 decimals (`usd_e8`). `S` = valid global supply in atoms. `U` = unit scale (atoms per whole unit, default `10^18`). `F` = NAV floor in `usd_e8` per whole unit. `A`, `S`, `U` and `F` describe the whole asset and are used in Section 3. The primary market in Section 4 uses a different figure, the `nav_per_unit` of the finalized reserve packet, in the asset's own valuation unit. All division is integer division. `floor(x·y/z)` is `mul_div_floor`; `ceil(x·y/z)` is `mul_div_ceil`.
+
+| # | Rule | Gated |
+| --- | --- | --- |
+| R1 | **Backing invariant.** A state is backed when `A·U ≥ S·F`. | no |
+| R2 | **The NAV floor is backed by construction.** `nav_per_unit_usd_e8 = floor(A·U/S)` and `F = floor(nav_per_unit_usd_e8·f/10000)` with `f ≤ 10000`. Then `F ≤ nav_per_unit_usd_e8` and R1 holds. | no |
+| R3 | **Capacity is safe.** `required = ceil(S·F/U)`, `remaining_usd = A − required` (zero if negative), `remaining_atoms = floor(remaining_usd·U/F)`. Minting any amount up to `remaining_atoms` from a backed state leaves it backed. | yes |
+| R4 | **Inflows round up.** The base value of an amount entering the vault is `ceil(amount·nav_per_unit/10^precision)`. The subscriber pays `ceil(base·issue_multiplier/10000)`. | no |
+| R5 | **Outflows round down.** The base value of a redeemed amount is `floor(amount·nav_per_unit/10^precision)`. The redeemer is paid `floor(base·redeem_multiplier/10000)`. | yes |
+| R6 | **Splitting gains nothing.** Redeeming an amount in any number of parts debits no more reserve, and pays out no more, than subscribing the whole amount paid in. | yes (follows from R4 and R5) |
+| R7 | **The spread is one-sided.** `issue_multiplier ≥ 10000`, `0 < redeem_multiplier ≤ 10000`, and each is within 500 basis points of 10000. | no |
+| R8 | **Supply is conserved on a route.** `pftl_spendable + outstanding_bridge_claims + pending_return_import_claims + ethereum_spendable + other_registered_venue = authorized_valid_supply`, and the per-wallet native balances sum to `pftl_spendable`. | no |
+| R9 | **Exposure is capped.** On a v2 route, `ethereum_spendable + outstanding_bridge_claims + reservations + export entitlements ≤ route_supply_cap`. | no |
+| R10 | **Bridge moves never change supply.** Export debit, source refund, destination consume and return import leave `authorized_valid_supply` unchanged. | no |
+| R11 | **A paused route takes nothing in and sends nothing out to Ethereum.** While `paused` is true or `live_value_enabled` is false, order reserve, subscribe, private issue, reserve funding, both export debits and destination consume are refused with `pftl_uniswap_route_paused`. One exception exists for replay only: export debit and destination consume accept `live_value_enabled = false` when the node replays archived blocks with the compatibility flag set. They never accept `paused = true`. | no |
+| R12 | **A B23 facility mint follows R11.** An issuer `nav_mint_at_nav` into an opted-in facility route is refused while the route is not live. | yes |
+| R13 | **A pause is not a trap.** Public redemption, source refund and return import make no liveness check, so they execute on a paused route. | no |
+
+### Rule-to-evidence table
+
+| Rule | Rust function | Rust test | Lean theorem |
+| --- | --- | --- | --- |
+| R1 | `post_mint_backing_invariant_holds_with_unit_scale` | `compute_backing_capacity_never_violates_post_mint_invariant` | definition `postMintBackingInvariantHoldsWithUnitScale` |
+| R2 | `compute_nav_floor_with_unit_scale` | (unit tests in `market_policy.rs`) | `computeNavFloor_satisfies_backing_invariant` |
+| R3 | `compute_backing_capacity_with_rounding` (`RequirementRounding::VaultSafeV1`) | `capacity_never_breaks_the_backing_invariant_sweep`, `market_ops_finalize_requirement_rounding_follows_activation` | `computeBackingCapacityCeil_preserves_invariant`, `computeBackingCapacityExact_sound_and_maximal` |
+| R4 | `required_vault_bridge_settlement_atoms`, `apply_pftl_uniswap_primary_subscribe_v2` | `split_redemption_cannot_extract_rounding_atoms_after_activation` (asserts that 100 atoms at NAV 1.000001 cost 101) | `mulDivCeilNat_spec`, `primary_roundtrip_single_order_vault_favorable` |
+| R5 | `SettlementRounding::vault_outflow`, `apply_pftl_uniswap_primary_redeem` | `public_redeem_rounding_follows_activation_height` | `mulDivFloorNat_spec`, `mulDivFloor_le_mulDivCeil` |
+| R6 | same as R4 and R5 | `split_redemption_cannot_extract_rounding_atoms_after_activation`, `split_redemption_never_pays_out_more_than_paid_in_sweep` | `primary_split_redemption_fixed_with_floor_base_value` |
+| R7 | `PftlUniswapPrimaryMarketPolicyV2::validate` | (policy tests in `market_nav_execution_tests.rs`) | none. R7 is assumed by the R6 theorem (hypotheses `hredeem`, `hissue`), not proved |
+| R8, R9 | `PftlUniswapConsensusRouteState::validate` | `pftl_uniswap_v2_state_binds_directional_trust_capacity_and_non_nav_spread` | `initV2_valid`, `step_preserves_valid`, `steps_preserves_valid` |
+| R10 | export, refund, consume and return-import handlers | (route tests in `market_nav_execution_tests.rs`) | `bridge_transitions_conserve_authorized_supply` |
+| R11 | `ensure_pftl_uniswap_route_live` | five route tests in `market_nav_execution_tests.rs` assert the code `pftl_uniswap_route_paused` | `paused_blocks_exposure_increase`, `paused_core_route_blocks_supply_mint` |
+| R12 | `b23_facility_credit_minted_inventory` | `b23_mint_route_rule_follows_activation_height` | `b23_credit_v1_refuses_unless_live`, `not_live_b23_credit_v1_blocks_supply_mint`, `b23_credit_v1_eq_legacy_when_live` |
+| R13 | `apply_pftl_uniswap_primary_redeem`, `apply_pftl_uniswap_refund_source`, `apply_pftl_uniswap_return_import` (no live check, by design) | redemption: `paused_or_value_disabled_route_still_redeems`. Refund and return import: none (open item G3) | no theorem states it. The model's `step` has no live check on these three transitions, and `paused_blocks_exposure_increase` covers them: a successful step on a paused route never raises Ethereum exposure |
+
+Where the tests are: `market_ops_finalize_requirement_rounding_follows_activation` is in `crates/execution/src/bridge_governance_execution_tests.rs`. `compute_backing_capacity_never_violates_post_mint_invariant` is in `crates/execution/src/market_policy.rs`. `pftl_uniswap_v2_state_binds_directional_trust_capacity_and_non_nav_spread` is in `crates/execution/src/market_nav_execution_tests.rs`. Every other named test is in `crates/execution/src/navcoin_vault_safety_tests.rs`.
+
+## 3. NAV floor, backing and capacity
+
+### 3.1 NAV floor
+
+Inputs: `A`, `S`, a floor factor `f` in basis points, and `U`.
+
+- Refuse if `f > 10000` (`InvalidBps`), or if `S = 0` or `U = 0` (`DivisionByZero`).
+- `nav_per_unit_usd_e8 = floor(A·U/S)`.
+- `nav_floor_usd_e8 = floor(nav_per_unit_usd_e8·f/10000)`.
+
+Both steps round down, so the floor never overstates what one unit is worth. That is R2.
+
+### 3.2 Capacity
+
+Inputs: `A`, `S`, `F`, `U`. Refuse if `F = 0` or `U = 0`.
+
+- `backing_required_usd_e8 = ceil(S·F/U)` from the activation height; `floor(S·F/U)` before it.
+- `verified_capacity_remaining_usd_e8 = A − backing_required_usd_e8`, or zero if that is negative.
+- `verified_capacity_remaining_atoms = floor(remaining_usd·U/F)`.
+
+The exact largest safe mint is `(A·U − S·F)/F`. The gated rule never reports more than that.
+
+**Where the capacity is used.** It is one of the five limits on `mint_cap_atoms` (Section 3.4), which is written into the `market_ops_finalize` envelope as `max_mint_atoms`. Validators recompute the envelope and refuse one that differs, including one built with the wrong rounding for its height (`market_ops_envelope_mismatch`). The figure is published for operators and for consumers of the envelope outside PFTL execution. Section 3.3 says what it does not do.
+
+**Why the legacy rule was wrong.** Rounding the requirement down can leave a full `usd_e8` unit of apparent headroom that is not there. With `A = $1.00`, `S = 10^18 − 1` atoms and `F = $1.00`, the legacy rule reports `10^10` atoms of capacity; the exact capacity is 1 atom. The overstatement is at most about `U/F` atoms, does not accumulate, and stays under one `usd_e8` unit of value.
+
+### 3.3 What limits a mint
+
+R1 is a property of the reserve packet and the supply. **No mint handler in PFTL execution evaluates R1, and none reads the capacity or `max_mint_atoms`.** Those figures are computed, checked for consistency in the `market_ops_finalize` envelope, and published. What stops an unbacked mint is different for each path that raises supply:
+
+| Path that raises supply | What limits it |
+| --- | --- |
+| Primary subscribe v2, private primary issue | The subscriber pays `base_value`, rounded up, into the reserve (R4), at the NAV of the finalized packet the policy pins, and that packet must be fresh. The mint also consumes the policy's issue capacity and must fit the route supply cap (R9). |
+| B23 facility credit | It records an issuer-signed `nav_mint_at_nav` on a facility route and follows R12. The checks on the issuer mint itself are outside this spec. |
+
+A subscription adds at least the NAV value of the minted atoms to the reserve, so it does not lower net assets per unit, provided the reserve packet counts the route's reserve in verified net assets. That accounting is in `crates/nav_reserve_protocol` and is outside this spec. Open item G6 records that R1 is not checked on chain at mint time.
+
+### 3.4 Caps and boundaries
+
+- `discount_boundary = floor(F·(10000 − trigger)/10000)`. It is never above `F`.
+- `premium_boundary = floor(F·(10000 + trigger)/10000)`. It is never below `F`.
+- `mint_cap_atoms` is the minimum of five limits: policy maximum, remaining capacity, `floor(S·premium_response/10000)`, venue bid depth, cooldown.
+- `reserve_deploy_cap_usd_e8` is the minimum of five limits: available alignment reserve, venue policy cap, `floor(funded_reserve·discount_response/10000)`, depth limit, cooldown limit. The response cap is never above the funded reserve.
+
+## 4. Primary market arithmetic
+
+`precision` is the decimal precision of the NAVCoin. `nav_per_unit` is the NAV of the finalized reserve packet that the policy pins, expressed in the NAVCoin's valuation unit.
+
+Every conversion from a NAVCoin amount to settlement atoms is one division, `numerator / denominator`, rounded up or down:
+
+| Case | `numerator` | `denominator` |
+| --- | --- | --- |
+| Both assets use the same valuation scale | `amount · nav_per_unit` | `10^precision` |
+| The scales differ | `amount · nav_per_unit · settlement_scale` | `nav_scale · 10^precision` |
+
+A valuation unit `usd_1eN` has scale `10^N`. The units `usdc` and `micro_usd` have scale `10^(settlement precision)`. All products are computed in `u128` with checked multiplication; a result above `u64` is refused with `nav_settlement_overflow`. The formulas below write the first case; the second differs only in the two operands.
+
+### 4.1 Subscribe (inflow)
+
+```text
+base_value     = ceil(mint_amount · nav_per_unit / 10^precision)
+settlement_due = ceil(base_value · issue_multiplier_bps / 10000)
+spread         = settlement_due − base_value
+```
+
+The subscriber is debited `settlement_due`. The route's `settlement_reserve_atoms` rises by `base_value`. The spread is added to `non_nav_spread_atoms`, a counter of settlement atoms held by the route outside the reserve. The operation must name exactly `settlement_due` and it must not exceed the reservation's maximum, or it is refused with `pftl_uniswap_subscription_slippage`.
+
+### 4.2 Redeem (outflow)
+
+```text
+base_value        = floor(nav_amount · nav_per_unit / 10^precision)   # ceil before the activation height
+settlement_output = floor(base_value · redeem_multiplier_bps / 10000)
+spread            = base_value − settlement_output
+```
+
+The redeemer is paid `settlement_output`. The reserve falls by `base_value`. Where the spread goes depends on the route's policy:
+
+- No `spread_recipient` in the policy: the spread is added to `non_nav_spread_atoms`.
+- A `spread_recipient` is set (a facility route): the spread is credited to that account in the same transaction, and the receipt records both payments.
+
+The redemption is refused with `pftl_uniswap_redemption_unavailable` when `settlement_output` is below the signed minimum or the reserve is below `base_value`. A redemption that names no source asset can draw only on the pooled part of the reserve: the reserve minus the principal held for named source assets. If that part is below `base_value`, it is refused with `pftl_legacy_reserve_unavailable`.
+
+### 4.3 Worked example: why redemption must round down
+
+NAV `1.000001`, precision 6, both multipliers at 10000, minimum order 1 atom.
+
+| Step | Legacy (ceil on redeem) | Gated (floor on redeem) |
+| --- | --- | --- |
+| Subscribe 100 atoms | pays `ceil(100.0001) = 101` | pays 101 |
+| Redeem 1 atom, 100 times | each pays `ceil(1.000001) = 2`, total 200 | each pays `floor(1.000001) = 1`, total 100 |
+| Net to the redeemer | **+99 atoms taken from the reserve** | −1 atom |
+
+The legacy rule is the one in force on `postfiat-wan-devnet-2` today (see Live status). Under it each redemption can take at most one extra settlement atom (0.000001 USDC) from the reserve, and the total grows with the number of redemptions. The gated rule ends it. A second fixed point is checked in Rust: 1,000,000 atoms at NAV 0.90103113 give 901,032 with ceil and 901,031 with floor.
+
+### 4.4 What changes for a client at the activation height
+
+- A public redemption signed with a minimum computed by floor is accepted on both sides of the height. A minimum computed by ceil is refused after it.
+- A private redemption carries its exact output and must be built for the side of the height it executes on.
+- Clients read the height from `navcoin_bridge_supply_status`, field `navcoin_vault_safety_v1_activation_height`.
+
+## 5. Route state
+
+One route tracks where every atom of one NAVCoin sits.
+
+| Field | Meaning |
+| --- | --- |
+| `authorized_valid_supply_atoms` | total supply the route recognises |
+| `pftl_spendable_supply_atoms` | atoms held in PFTL wallets; equals the sum of `native_spendable_balances_atoms` |
+| `outstanding_bridge_claims_atoms` | debited on PFTL, not yet consumed on Ethereum |
+| `pending_return_import_claims_atoms` | reserved for a two-step return. Set to zero at route creation; no transition in this version changes it. A return import credits PFTL in one step |
+| `other_registered_venue_supply_atoms` | reserved for venues other than Ethereum. Set to zero at route creation; no transition in this version changes it |
+| `ethereum_spendable_supply_atoms` | atoms live on Ethereum |
+| `settlement_reserve_atoms` | settlement asset taken in at base value by subscriptions, plus reserve funding on a facility route |
+| v2: `non_nav_spread_atoms` | spread collected and held by the route; not part of the reserve |
+| `route_supply_cap_atoms`, `packet_notional_cap_atoms` | caps; both must be positive |
+| `paused`, `live_value_enabled` | the route is live only when `paused` is false and `live_value_enabled` is true |
+| v2: `active_reservations`, `export_entitlements` | pending subscriptions and the export rights they turn into |
+| v2: `issue_capacity_used_atoms`, `redeem_capacity_used_atoms` | consumption of the policy's capacity |
+
+### 5.1 Transitions
+
+The Lean model has 16 transitions. The table has 14 rows because three pairs share a row: the two releases, the two export debits, and the legacy and gated forms of the B23 facility credit. Reserve funding is in the Rust only.
+
+| Transition | Needs a live route | Effect on supply | Effect on reserve |
+| --- | --- | --- | --- |
+| Order reserve | yes | none; adds a reservation | none |
+| Release reservation / entitlement | no | none | none |
+| Primary subscribe v2 | yes | `authorized` and `pftl_spendable` rise by the mint amount | rises by `base_value` |
+| Primary redeem | **no** | `authorized` and `pftl_spendable` fall by the amount | falls by `base_value` |
+| Export debit (entitled or opening) | yes | `pftl_spendable` → `outstanding_bridge_claims` | none |
+| Source refund | no | `outstanding_bridge_claims` → `pftl_spendable` | none |
+| Destination consume | yes | `outstanding_bridge_claims` → `ethereum_spendable` | none |
+| Return import | no | `ethereum_spendable` → `pftl_spendable` | none |
+| Private primary issue | yes | as subscribe | rises by `base_value` |
+| Private primary redeem | no | as redeem. Refused on a facility route. Checks the pooled part of the reserve against `base_value` | falls by `base_value` |
+| Reserve funding (facility route) | yes | none | rises by the funded amount |
+| Pause toggle | n/a | none; resume refused while live value is disabled | none |
+| B23 facility credit | yes (gated) | `authorized` and `pftl_spendable` rise by the amount | none |
+| B23 facility transfer | no | none; moves a wallet balance | none |
+
+Every handler ends by calling `validate()` on the new route state. A transition that would break R8 or R9 is refused with `bad_pftl_uniswap_route` and nothing changes.
+
+### 5.2 An export packet is spent once
+
+A packet is created `source_debited`. It moves to `source_refunded` or to `destination_consumed`, never both and never twice: both handlers require `source_debited`. A second packet with the same hash is refused with `duplicate_pftl_uniswap_export_packet`.
+
+## 6. Activation
+
+`navcoin_vault_safety_v1` switches on R3, R5, R6 and R12 together at one height.
+
+- The height is set by a governance amendment. An amendment whose height is zero, or at or before the amendment's own block, is refused with `invalid_navcoin_vault_safety_v1_activation_height`. So the height is always in the future when it is set, and the gated rules never apply to a block that already exists.
+- It is one-way. The effective height is the lowest committed value. A later amendment can bring it forward, subject to the same bound, and can never move it later or cancel it.
+- The rule is active at block `h` when a height `a > 0` is set and `h ≥ a`.
+- Before the height every rule gives its legacy result, so archived blocks replay to the same state roots.
+- Every validator, wallet, quote service and operator script must run a release that knows the rule before the amendment is submitted. An old node forks at the first affected operation after the height: a redemption whose value is not a whole number of settlement atoms, a `market_ops_finalize` envelope whose requirement does not divide evenly, or a facility mint into a route that is not live.
+- If a second amendment brings the height forward, a private redemption already built for the legacy side of the old height is refused once the new height passes. Nothing moves; the client rebuilds it.
+
+## 7. What the Lean package establishes
+
+The package proves R2, R3, R6, R8, R9, R10, R11 and R12 about a model written by hand from the Rust, and the arithmetic facts behind R4 and R5. It does not prove R7, which is a policy bound it assumes, or R13, which it permits but does not state. R1 is a definition.
+
+The package has no `sorry`, no `admit`, no `native_decide` and no added axiom. `NavcoinVault/Verify.lean` lists 39 headline theorems and prints the axioms of each: none uses anything beyond `propext`, `Classical.choice` and `Quot.sound`. The other 48 theorems are helper lemmas about maps and sums. The repository checker pins a SHA-256 fingerprint of all 87 theorem statements and 149 definitions, so a statement cannot be weakened without the check failing.
+
+Three results are worth reading in full:
+
+- **`computeBackingCapacityCeil_preserves_invariant`** (R3). For all `A S F U`, if the capacity computation succeeds and the state is backed, every mint up to the reported capacity leaves it backed.
+- **`primary_split_redemption_fixed_with_floor_base_value`** (R6). For every list of parts, with a positive denominator and multipliers on the right sides of 10000, the total reserve debited is at most the reserve credited by one subscription of the sum, and the total paid out is at most the subscription cost.
+- **`steps_preserves_valid`** (R8, R9). From any valid route state, any finite sequence of the 16 modelled transitions that succeeds ends in a valid state.
+
+The package also keeps three counterexamples as theorems, so the reason for each gated rule stays machine-checked: `computeBackingCapacity_floor_violates_invariant_default_scale`, `primary_split_redemption_par_extracts_profit` and `paused_b23_credit_mints_supply_counterexample`.
+
+### 7.1 Limits of the model
+
+These are the known differences between the model and the Rust. The list is as complete as a manual read of both allows; L1 is the reason it cannot be guaranteed complete.
+
+| # | Difference | Consequence |
+| --- | --- | --- |
+| L1 | Nothing ties the model to the Rust mechanically: no extraction, no differential test. | A Rust change does not change the model. Re-read the model when the three source files change. |
+| L2 | The model uses unbounded naturals. Rust uses `u64` and `u128` with checked arithmetic. | No theorem covers overflow. In Rust an overflow is an error and nothing moves. |
+| L3 | In the route model the primary transitions take `base_value` as a free input. | The transition theorems say nothing about rounding. Rounding is covered by the arithmetic theorems only. |
+| L4 | The model has one reserve figure. The Rust also tracks principal per named source asset, and a redemption with no named source may draw only on the pooled remainder (Section 4.2). | R8 and R9 are unaffected. The per-source limit is not modelled. |
+| L5 | The model's B23 credit errors when no facility route exists; the Rust does nothing. | No effect on a route that exists. |
+| L6 | Nonce, expiry, policy-binding, pricing-epoch and NAV-freshness checks are left out. | Replay and staleness protection rest on the Rust tests alone. |
+| L7 | The second row of the conversion table in Section 4 (different valuation scales) is not modelled separately. | R4 to R6 are proved for any numerator factor and any positive denominator, which covers both rows, but the model does not derive the operands from asset definitions. |
+| L8 | Reserve funding and the per-route `non_nav_spread_atoms` counter are not modelled. | No theorem covers where the spread is held. |
+
+## 8. Open items
+
+| # | Item | Severity |
+| --- | --- | --- |
+| G1 | No differential test runs the Lean executable and the Rust on the same inputs (closes L1). | medium |
+| G2 | The rules for `crates/nav_reserve_protocol` and `crates/pftl_uniswap_proofs` have no Lean model. They are listed under this component and are outside this spec. | medium |
+| G3 | R7 and R10 have Rust coverage only inside larger route tests. For R13, redemption on a paused route is tested; source refund and return import on a paused route are not. | medium |
+| G5 | No Lean theorem states R13. | low |
+| G6 | R1 is not evaluated on any mint path in PFTL execution, and `max_mint_atoms` binds no mint there (Section 3.3). Whether a mint should be refused on chain when it would break R1 is a design decision that has not been made. | high |
+| G7 | The gated rules are not active on `postfiat-wan-devnet-2`. Activation needs a release that contains PR #368 on every validator and client, then the governance amendment. Until then the rounding leak of Section 4.3 is open there. | high |
+| G4 | L4: model per-source principal and the pooled remainder. | low |
+
+## 9. How to check this spec
+
+```bash
+# Lean: build, list axioms, run the executable checks
+cd formal/lean/navcoin-vault
+lake build --wfail
+lake env lean NavcoinVault/Verify.lean
+lake exe navcoin_vault_check
+
+# The repository gate (pinned statements, pinned kernel checker)
+scripts/check-lean-formal-proofs
+
+# Rust
+cargo test -p postfiat-execution --lib navcoin_vault_safety      # R3, R5, R6, R12, R13
+cargo test -p postfiat-execution --lib market_policy             # R1, R2, R3
+cargo test -p postfiat-execution --lib market_ops_finalize       # R3 in the envelope
+cargo test -p postfiat-execution --lib pftl_uniswap              # R8, R9: route state tests
+```
+
+## 10. History
+
+| Date | Change | Reference |
+| --- | --- | --- |
+| 2026-07-17 | The vault bridge profile spec is published. It covers the reserve bridge and does not state the vault arithmetic. | `docs/specs/vault-bridge-navcoin-profile.md` |
+| 2026-11-30 | The Lean model finds three faults: capacity rounding (R3), redemption rounding (R5, R6) and the B23 mint on a paused route (R12). Rust fixes are merged behind `navcoin_vault_safety_v1`. | PR #368, `9119f856e` |
+| 2026-12-01 | Theorem statements and definitions are pinned by fingerprint. | PR #426, `b1f5eb74d` |
+| 2026-12-02 | A Rust test is added for R13: a paused route still redeems. | `paused_or_value_disabled_route_still_redeems` |
+| 2026-12-02 | This spec is written. It replaces the vault bridge profile as the spec of the `navcoin` component. The bridge profile stays as a supporting document. | this document, v1 |

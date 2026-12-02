@@ -4,16 +4,22 @@ kind = "feature"
 core = true
 visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
-summary = "Vault Bridge NAVCoin Profile Implementation Spec"
+summary = "NAV floor, backing and mint capacity, primary market rounding, and PFTL-Uniswap route accounting"
 depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
 tasks = ["task_eea4a7f9463cee08f7d3b64bafab8ade"]
 
 [spec]
-path = "docs/specs/vault-bridge-navcoin-profile.md"
+path = "docs/specs/navcoin-vault-v1.md"
 
 [code]
 paths = ["crates/nav_reserve_protocol", "crates/pftl_uniswap_proofs"]
 keywords = ["navcoin", "nav_reserve"]   # source files that name one of these belong to this component
+
+[[docs]]
+path = "docs/specs/vault-bridge-navcoin-profile.md"
+
+[[docs]]
+path = "docs/runbooks/navcoin-vault-safety-v1-activation.md"
 
 [[docs]]
 path = "docs/navcoins"
@@ -26,7 +32,7 @@ path = "docs/vault-bridge-deposit-evidence-spec.md"
 
 [[proofs]]
 package = "formal/lean/navcoin-vault"
-covers = "hand-written model of NAV vault policy and accounting in crates/execution/src/{market_policy.rs,nav_vault_asset_execution.rs,b23_facility.rs}; see package README for known deviations (does not cover crates/nav_reserve_protocol or crates/pftl_uniswap_proofs)"
+covers = "rules R1 to R13 of docs/specs/navcoin-vault-v1.md: hand-written model of crates/execution/src/market_policy.rs (NAV floor, backing invariant, capacity, caps), nav_vault_asset_execution.rs (subscribe and redeem rounding, PFTL-Uniswap route transitions) and b23_facility.rs (facility mint); limits L1 to L7 of the spec apply; does not cover crates/nav_reserve_protocol or crates/pftl_uniswap_proofs"
 
 [[posts]]
 url = "https://postfiat.org/canonical-navcoin-transaction/"
