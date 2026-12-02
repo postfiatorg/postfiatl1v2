@@ -949,10 +949,16 @@ pub(super) fn validator_catch_up_state(data_dir: &Path) -> ValidatorCatchUpState
         .map(|tip| tip.height)
         .unwrap_or(0);
     let highest_seen_height = signal.highest_seen_height.load(Ordering::Acquire);
-    let history_unavailable_from = *signal
-        .history_unavailable_from
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let history_unavailable_from = {
+        let mut unavailable = signal
+            .history_unavailable_from
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if unavailable.is_some_and(|missing| local_height >= missing) {
+            *unavailable = None;
+        }
+        *unavailable
+    };
     ValidatorCatchUpState {
         in_progress,
         local_height,
@@ -1109,6 +1115,8 @@ pub(super) struct ValidatorCatchUpPass {
     pub(super) errors: Vec<String>,
     pub(super) connections_opened: u64,
     pub(super) requests_sent: u64,
+    #[cfg(test)]
+    pub(super) history_unavailable_log: Option<String>,
 }
 
 /// Pulls from the peers in turn, a window of at most
@@ -1127,10 +1135,12 @@ fn validator_pull_catch_up_pass(
         data_dir: data_dir.to_path_buf(),
     })
     .map_err(|error| format!("validator catch-up local status failed: {error}"))?;
+    let mut seen_peers = BTreeSet::new();
     let peers = topology
         .peers
         .iter()
         .filter(|peer| peer.node_id != local_node_id)
+        .filter(|peer| seen_peers.insert(peer.node_id.as_str()))
         .map(|peer| peer.node_id.clone())
         .collect::<Vec<_>>();
     if !topology
@@ -1159,7 +1169,7 @@ fn validator_pull_catch_up_pass(
     let mut pass = ValidatorCatchUpPass::default();
     let mut done = BTreeSet::new();
     let mut pruned = Vec::new();
-    let mut ahead_without_history = 0usize;
+    let mut non_pruned_error_peers = BTreeSet::new();
     let mut peer_heights = BTreeMap::<String, u64>::new();
     let mut next = signal.rotation.fetch_add(1, Ordering::Relaxed) as usize;
     while done.len() < peers.len() {
@@ -1208,7 +1218,6 @@ fn validator_pull_catch_up_pass(
             }
             Err(error) => {
                 if error.contains(CATCH_UP_HISTORY_PRUNED) {
-                    ahead_without_history += 1;
                     pruned.push(peer.clone());
                     if let Some(tip) = error
                         .rsplit_once("tip_height=")
@@ -1216,6 +1225,8 @@ fn validator_pull_catch_up_pass(
                     {
                         peer_heights.insert(peer.clone(), tip);
                     }
+                } else {
+                    non_pruned_error_peers.insert(peer.clone());
                 }
                 pass.errors.push(format!("from `{peer}`: {error}"));
                 done.insert(peer);
@@ -1266,10 +1277,13 @@ fn validator_pull_catch_up_pass(
     // Stranded by the same rule: f + 1 distinct active validators (so at
     // least one honest one) say they are ahead of this node and no longer
     // hold its next block, the supported height is above the local tip,
-    // nothing was applied, and no other peer failed with a
-    // transient/unreachable/mixed-version error. A peer at this node's tip
-    // says nothing about missing history.
-    let pruned_ahead = pruned
+    // nothing was applied, and at most f active validators failed with a
+    // transient/unreachable/mixed-version error (so non-active topology
+    // entries and up to f offline or Byzantine active validators cannot
+    // suppress genuine stranding, while a broad outage of > f active peers
+    // still suppresses it). A peer at this node's tip says nothing about
+    // missing history.
+    let pruned_ahead_peers = pruned
         .iter()
         .filter(|peer| eligible.contains(peer.as_str()))
         .filter(|peer| {
@@ -1277,13 +1291,18 @@ fn validator_pull_catch_up_pass(
                 .get(*peer)
                 .is_some_and(|height| *height > local_height)
         })
+        .cloned()
         .collect::<BTreeSet<_>>()
-        .len();
-    let other_errors = pass.errors.len().saturating_sub(ahead_without_history);
+        .into_iter()
+        .collect::<Vec<_>>();
+    let active_other_errors = non_pruned_error_peers
+        .iter()
+        .filter(|peer| eligible.contains(peer.as_str()))
+        .count();
     let stranded = pass.applied_blocks == 0
-        && pruned_ahead > byzantine_fault_tolerance
+        && pruned_ahead_peers.len() > byzantine_fault_tolerance
         && supported_peer_height > local_height
-        && other_errors == 0;
+        && active_other_errors <= byzantine_fault_tolerance;
     let mut unavailable = signal
         .history_unavailable_from
         .lock()
@@ -1297,15 +1316,32 @@ fn validator_pull_catch_up_pass(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if last_log.is_none_or(|at| at.elapsed() >= CATCH_UP_HISTORY_LOG_INTERVAL) {
             *last_log = Some(Instant::now());
-            eprintln!(
-                "ERROR validator catch-up `{local_node_id}`: no peer still holds block {missing} (history pruned on {}). This validator cannot catch up by pulling. Restore it from the signed snapshot: docs/runbooks/signed-validator-snapshot-recovery.md",
-                pruned.join(", ")
-            );
+            let message =
+                format_history_unavailable_log(local_node_id, missing, &pruned_ahead_peers);
+            eprintln!("{message}");
+            #[cfg(test)]
+            {
+                pass.history_unavailable_log = Some(message);
+            }
         }
-    } else if pass.applied_blocks > 0 || pass.errors.is_empty() {
+    } else if pass.applied_blocks > 0
+        || pass.errors.is_empty()
+        || unavailable.is_some_and(|missing| local_height >= missing)
+    {
         *unavailable = None;
     }
     Ok(pass)
+}
+
+fn format_history_unavailable_log(
+    local_node_id: &str,
+    missing: u64,
+    pruned_ahead_peers: &[String],
+) -> String {
+    format!(
+        "ERROR validator catch-up `{local_node_id}`: no peer still holds block {missing} (history pruned on {}). This validator cannot catch up by pulling. Restore it from the signed snapshot: docs/runbooks/signed-validator-snapshot-recovery.md",
+        pruned_ahead_peers.join(", ")
+    )
 }
 
 /// The fault bound f of the active validator set that certifies the block
@@ -1443,11 +1479,87 @@ mod admission_tests {
 mod stranded_population_tests {
     use super::*;
 
-    /// One catch-up pass of validator-0 on a chain of `chain_validators`
-    /// active validators, with a topology of validator-0 and `liars` taken
-    /// from a `topology_size` address book. Each liar claims tip 100 and
-    /// history from 101 only. Returns `history_unavailable_from`.
-    fn pass_against_liars(chain_validators: u32, topology_size: u32, liars: &[&str]) -> Option<u64> {
+    #[derive(Clone, Copy)]
+    enum MockPeerBehavior {
+        /// Claims `tip = 100` and pruned history (`tip_height = 100, history_starts_at = 101`).
+        PrunedAhead,
+        /// Claims `tip = 100` on status, then returns a pruned response whose `tip_height`
+        /// is not ahead of local height (`tip_height = 0, history_starts_at = 1`).
+        PrunedNotAhead,
+        /// Returns a non-pruned transient error.
+        TransientError,
+    }
+
+    fn spawn_mock_peer(
+        topology: &mut NetworkTopology,
+        local: &StatusReport,
+        peer_id: &str,
+        behavior: MockPeerBehavior,
+    ) -> std::thread::JoinHandle<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        let mut updated = false;
+        for entry in &mut topology.peers {
+            if entry.node_id == peer_id {
+                entry.p2p_port = port;
+                updated = true;
+            }
+        }
+        assert!(updated, "peer `{peer_id}` in topology");
+        let mut tip = serde_json::to_value(local).expect("tip");
+        tip["node_id"] = serde_json::json!(peer_id);
+        tip["block_height"] = serde_json::json!(100);
+        let node_id = peer_id.to_string();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let requests = match behavior {
+                MockPeerBehavior::TransientError => 1,
+                MockPeerBehavior::PrunedAhead | MockPeerBehavior::PrunedNotAhead => 2,
+            };
+            for _ in 0..requests {
+                let Ok(line) = read_transport_line(&stream, "catch-up request") else {
+                    return;
+                };
+                let request: serde_json::Value = serde_json::from_str(&line).expect("request");
+                let response = match behavior {
+                    MockPeerBehavior::TransientError => serde_json::json!({
+                        "schema": TRANSPORT_CATCH_UP_READ_RESPONSE_SCHEMA,
+                        "topology_id": request["topology_id"],
+                        "from": node_id,
+                        "request_message_id": request["frame"]["message_id"],
+                        "error": "peer_unavailable",
+                    }),
+                    MockPeerBehavior::PrunedAhead | MockPeerBehavior::PrunedNotAhead => {
+                        let result = if request["method"] == "tip" {
+                            tip.clone()
+                        } else if matches!(behavior, MockPeerBehavior::PrunedAhead) {
+                            serde_json::json!({
+                                "blocks": [],
+                                "tip_height": 100,
+                                "history_starts_at": 101,
+                            })
+                        } else {
+                            serde_json::json!({
+                                "blocks": [],
+                                "tip_height": 0,
+                                "history_starts_at": 1,
+                            })
+                        };
+                        serde_json::json!({
+                            "schema": TRANSPORT_CATCH_UP_READ_RESPONSE_SCHEMA,
+                            "topology_id": request["topology_id"],
+                            "from": node_id,
+                            "request_message_id": request["frame"]["message_id"],
+                            "result": result,
+                        })
+                    }
+                };
+                let _ = writeln!(stream, "{response}");
+            }
+        })
+    }
+
+    fn init_mock_node(chain_validators: u32) -> (PathBuf, PathBuf, StatusReport) {
         static RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let root = std::env::temp_dir().join(format!(
             "postfiat-stranded-population-{}-{}",
@@ -1468,6 +1580,16 @@ mod stranded_population_tests {
             data_dir: dir.clone(),
         })
         .expect("status");
+        (root, dir, local)
+    }
+
+    fn run_mock_pass(
+        chain_validators: u32,
+        topology_size: u32,
+        peer_specs: &[(&str, MockPeerBehavior)],
+        duplicate_peers: &[&str],
+    ) -> (ValidatorCatchUpPass, Option<u64>) {
+        let (root, dir, local) = init_mock_node(chain_validators);
         let mut topology = postfiat_network::local_topology(
             NetworkDomain {
                 chain_id: local.chain_id.clone(),
@@ -1478,47 +1600,25 @@ mod stranded_population_tests {
             20_000,
         )
         .expect("topology");
-        topology
-            .peers
-            .retain(|peer| peer.node_id == "validator-0" || liars.contains(&peer.node_id.as_str()));
-        let mut peers = Vec::new();
-        for liar in liars {
-            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let peer_ids = peer_specs
+            .iter()
+            .map(|(peer_id, _)| *peer_id)
+            .collect::<Vec<_>>();
+        topology.peers.retain(|peer| {
+            peer.node_id == "validator-0" || peer_ids.contains(&peer.node_id.as_str())
+        });
+        for dup in duplicate_peers {
             let entry = topology
                 .peers
-                .iter_mut()
-                .find(|peer| peer.node_id == *liar)
-                .expect("liar in topology");
-            entry.p2p_port = listener.local_addr().expect("address").port();
-            let mut tip = serde_json::to_value(&local).expect("tip");
-            tip["node_id"] = serde_json::json!(liar);
-            tip["block_height"] = serde_json::json!(100);
-            let node_id = liar.to_string();
-            peers.push(std::thread::spawn(move || {
-                let (mut stream, _) = listener.accept().expect("accept");
-                for _ in 0..2 {
-                    let Ok(line) = read_transport_line(&stream, "catch-up request") else {
-                        return;
-                    };
-                    let request: serde_json::Value = serde_json::from_str(&line).expect("request");
-                    let result = if request["method"] == "tip" {
-                        tip.clone()
-                    } else {
-                        serde_json::json!({ "blocks": [], "tip_height": 100, "history_starts_at": 101 })
-                    };
-                    let _ = writeln!(
-                        stream,
-                        "{}",
-                        serde_json::json!({
-                            "schema": TRANSPORT_CATCH_UP_READ_RESPONSE_SCHEMA,
-                            "topology_id": request["topology_id"],
-                            "from": node_id,
-                            "request_message_id": request["frame"]["message_id"],
-                            "result": result,
-                        })
-                    );
-                }
-            }));
+                .iter()
+                .find(|peer| peer.node_id == *dup)
+                .expect("duplicate peer in topology")
+                .clone();
+            topology.peers.push(entry);
+        }
+        let mut peers = Vec::new();
+        for (peer_id, behavior) in peer_specs {
+            peers.push(spawn_mock_peer(&mut topology, &local, peer_id, *behavior));
         }
         validate_status_matches_topology(&local, &topology).expect("topology accepted");
         let signal = ValidatorCatchUpSignal::default();
@@ -1534,12 +1634,28 @@ mod stranded_population_tests {
             peer.join().expect("peer");
         }
         std::fs::remove_dir_all(&root).expect("cleanup");
-        pass.expect("pass");
+        let pass = pass.expect("pass");
         let unavailable = *signal
             .history_unavailable_from
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        unavailable
+        (pass, unavailable)
+    }
+
+    /// One catch-up pass of validator-0 on a chain of `chain_validators`
+    /// active validators, with a topology of validator-0 and `liars` taken
+    /// from a `topology_size` address book. Each liar claims tip 100 and
+    /// history from 101 only. Returns `history_unavailable_from`.
+    fn pass_against_liars(
+        chain_validators: u32,
+        topology_size: u32,
+        liars: &[&str],
+    ) -> Option<u64> {
+        let specs = liars
+            .iter()
+            .map(|liar| (*liar, MockPeerBehavior::PrunedAhead))
+            .collect::<Vec<_>>();
+        run_mock_pass(chain_validators, topology_size, &specs, &[]).1
     }
 
     /// The second read's probe: six active validators, an address book with
@@ -1566,6 +1682,233 @@ mod stranded_population_tests {
         assert_eq!(
             pass_against_liars(6, 6, &["validator-4", "validator-5"]),
             Some(1)
+        );
+    }
+
+    /// A non-active topology peer erroring must not suppress stranding when
+    /// f + 1 active validators confirm pruned history ahead of local_height.
+    #[test]
+    fn non_active_peer_error_does_not_suppress_stranding() {
+        let (pass, unavailable) = run_mock_pass(
+            6,
+            7,
+            &[
+                ("validator-4", MockPeerBehavior::PrunedAhead),
+                ("validator-5", MockPeerBehavior::PrunedAhead),
+                ("validator-6", MockPeerBehavior::TransientError),
+            ],
+            &[],
+        );
+        assert!(
+            pass.errors
+                .iter()
+                .any(|error| error.contains("validator-6") && error.contains("peer_unavailable")),
+            "expected non-active peer error to be recorded: {:?}",
+            pass.errors
+        );
+        assert_eq!(unavailable, Some(1));
+    }
+
+    /// Up to f offline/erroring active validators do not suppress stranding
+    /// when f + 1 active validators are pruned ahead, while > f erroring
+    /// active validators still suppress stranding during a broad outage.
+    #[test]
+    fn active_peer_error_threshold_allows_f_and_suppresses_above_f() {
+        let (_, with_f_errors) = run_mock_pass(
+            6,
+            6,
+            &[
+                ("validator-3", MockPeerBehavior::TransientError),
+                ("validator-4", MockPeerBehavior::PrunedAhead),
+                ("validator-5", MockPeerBehavior::PrunedAhead),
+            ],
+            &[],
+        );
+        assert_eq!(with_f_errors, Some(1));
+
+        let (_, with_more_than_f_errors) = run_mock_pass(
+            6,
+            6,
+            &[
+                ("validator-2", MockPeerBehavior::TransientError),
+                ("validator-3", MockPeerBehavior::TransientError),
+                ("validator-4", MockPeerBehavior::PrunedAhead),
+                ("validator-5", MockPeerBehavior::PrunedAhead),
+            ],
+            &[],
+        );
+        assert_eq!(with_more_than_f_errors, None);
+    }
+
+    /// Duplicate `node_id` entries in `topology.peers` must not panic in the
+    /// rotation loop (`next % candidates.len()`) or double-count a peer.
+    #[test]
+    fn duplicate_topology_peers_do_not_panic_or_double_count() {
+        let (single_pass, single_unavailable) = run_mock_pass(
+            6,
+            6,
+            &[("validator-5", MockPeerBehavior::PrunedAhead)],
+            &["validator-5"],
+        );
+        assert_eq!(single_pass.connections_opened, 1);
+        assert_eq!(single_unavailable, None);
+
+        let (two_pass, two_unavailable) = run_mock_pass(
+            6,
+            6,
+            &[
+                ("validator-4", MockPeerBehavior::PrunedAhead),
+                ("validator-5", MockPeerBehavior::PrunedAhead),
+            ],
+            &["validator-4"],
+        );
+        assert_eq!(two_pass.connections_opened, 2);
+        assert_eq!(two_unavailable, Some(1));
+    }
+
+    /// Stale `history_unavailable_from = Some(missing)` clears once
+    /// `local_height >= missing` (e.g. via push delivery), even when a
+    /// subsequent catch-up pass sees a peer error and applies 0 blocks, and
+    /// directly when querying `validator_catch_up_state`.
+    #[test]
+    fn stale_history_unavailable_clears_when_local_height_reaches_missing() {
+        let (root, dir, local) = init_mock_node(6);
+        let mut topology_pass1 = postfiat_network::local_topology(
+            NetworkDomain {
+                chain_id: local.chain_id.clone(),
+                genesis_hash: local.genesis_hash.clone(),
+                protocol_version: local.protocol_version,
+            },
+            6,
+            20_000,
+        )
+        .expect("topology");
+        topology_pass1.peers.retain(|peer| {
+            matches!(
+                peer.node_id.as_str(),
+                "validator-0" | "validator-4" | "validator-5"
+            )
+        });
+        let peers_pass1 = vec![
+            spawn_mock_peer(
+                &mut topology_pass1,
+                &local,
+                "validator-4",
+                MockPeerBehavior::PrunedAhead,
+            ),
+            spawn_mock_peer(
+                &mut topology_pass1,
+                &local,
+                "validator-5",
+                MockPeerBehavior::PrunedAhead,
+            ),
+        ];
+        let signal = ValidatorCatchUpSignal::default();
+        validator_pull_catch_up_pass(
+            &dir,
+            &topology_pass1,
+            "validator-0",
+            &root.join("work-1"),
+            5_000,
+            &signal,
+        )
+        .expect("pass 1");
+        for peer in peers_pass1 {
+            peer.join().expect("peer");
+        }
+        assert_eq!(
+            *signal
+                .history_unavailable_from
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            Some(1)
+        );
+
+        // Simulate block 1 arriving via push delivery.
+        let store = postfiat_storage::NodeStore::new(&dir);
+        let mut tip = store.read_chain_tip().expect("read tip");
+        tip.height = 1;
+        store.write_chain_tip(&tip).expect("write tip");
+
+        let mut topology_pass2 = postfiat_network::local_topology(
+            NetworkDomain {
+                chain_id: local.chain_id.clone(),
+                genesis_hash: local.genesis_hash.clone(),
+                protocol_version: local.protocol_version,
+            },
+            6,
+            20_000,
+        )
+        .expect("topology");
+        topology_pass2
+            .peers
+            .retain(|peer| matches!(peer.node_id.as_str(), "validator-0" | "validator-3"));
+        let peer_pass2 = spawn_mock_peer(
+            &mut topology_pass2,
+            &local,
+            "validator-3",
+            MockPeerBehavior::TransientError,
+        );
+        let pass2 = validator_pull_catch_up_pass(
+            &dir,
+            &topology_pass2,
+            "validator-0",
+            &root.join("work-2"),
+            5_000,
+            &signal,
+        )
+        .expect("pass 2");
+        peer_pass2.join().expect("peer");
+        assert_eq!(pass2.applied_blocks, 0);
+        assert!(!pass2.errors.is_empty());
+        assert_eq!(
+            *signal
+                .history_unavailable_from
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            None
+        );
+
+        // Also verify validator_catch_up_state clears stale state directly.
+        *validator_catch_up_signal(&dir)
+            .history_unavailable_from
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(1);
+        let state = validator_catch_up_state(&dir);
+        assert_eq!(state.local_height, 1);
+        assert_eq!(state.history_unavailable_from, None);
+        assert!(state.current, "{state:?}");
+
+        std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    /// The stranded warning log must report only filtered active-and-ahead
+    /// pruned peer IDs, excluding non-active topology peers and active peers
+    /// whose reported tip is not ahead of `local_height`.
+    #[test]
+    fn stranded_log_reports_only_active_ahead_pruned_peers() {
+        let (pass, unavailable) = run_mock_pass(
+            6,
+            7,
+            &[
+                ("validator-2", MockPeerBehavior::PrunedNotAhead),
+                ("validator-4", MockPeerBehavior::PrunedAhead),
+                ("validator-5", MockPeerBehavior::PrunedAhead),
+                ("validator-6", MockPeerBehavior::PrunedAhead),
+            ],
+            &[],
+        );
+        assert_eq!(unavailable, Some(1));
+        let log = pass
+            .history_unavailable_log
+            .expect("stranded pass must emit log message");
+        assert!(
+            log.contains("history pruned on validator-4, validator-5)"),
+            "unexpected stranded log: {log}"
+        );
+        assert!(
+            !log.contains("validator-2") && !log.contains("validator-6"),
+            "stranded log leaked unfiltered peers: {log}"
         );
     }
 }
