@@ -12,8 +12,7 @@ path = "docs/specs/wallet-proxy-v1.md"
 
 [[proofs]]
 package = "formal/lean/wallet-proxy-safety"
-kind = "lean4"
-covers = "wallet-proxy/server.js, wallet-proxy/fastpay-certificate-outbox.js"
+covers = "hand-written model of wallet-proxy/server.js (httpRequestRequiresAuth, rpcRequestRequiresAuth, validateProxyExposureConfig, validateLocalSessionConfig, localSessionRequestAllowed, acquireMutationAdmission) and wallet-proxy/fastpay-certificate-outbox.js (enqueue, markTerminal, complete); does not cover disk fsync/TTL compaction (completed-id conflict rejection holds only within the JS retention window), v3 ack quorum verification, regex GET routes, authority host parsing, native-session.js, private-actions.js, static serving, or job stores"
 
 [code]
 paths = ["wallet-proxy", "wallet-caddy"]

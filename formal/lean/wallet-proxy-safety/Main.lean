@@ -29,17 +29,27 @@ def main : IO Unit := do
   assertTrue "local session allowed on loopback + same-origin"
     (localSessionRequestAllowed "127.0.0.1" "local" "127.0.0.1" true "same-origin")
 
-  -- 2. Mutation admission checks
-  let st0 : AdmissionState := { rateLimit := 2, concurrencyCap := 1, active := 0, principalCount := 0 }
-  assertTrue "empty principal rejected" (acquireAdmission st0 "" == none)
-  match acquireAdmission st0 "alice" with
+  -- 2. Per-principal mutation admission checks
+  let st0 : AdmissionState := {
+    rateLimit := 2, rateWindowMs := 60000, concurrencyCap := 1, active := 0, windows := []
+  }
+  assertTrue "empty principal rejected" (acquireAdmission st0 "" 1000 == none)
+  match acquireAdmission st0 "alice" 1000 with
   | some st1 =>
-    assertTrue "concurrency cap blocks second in-flight mutation" (acquireAdmission st1 "alice" == none)
+    assertTrue "concurrency cap blocks second in-flight mutation (same principal)"
+      (acquireAdmission st1 "alice" 1001 == none)
+    assertTrue "concurrency cap blocks second in-flight mutation (other principal)"
+      (acquireAdmission st1 "bob" 1001 == none)
     let st2 := releaseAdmission st1
-    match acquireAdmission st2 "alice" with
+    match acquireAdmission st2 "alice" 2000 with
     | some st3 =>
       let st4 := releaseAdmission st3
-      assertTrue "rate limit blocks third mutation in window" (acquireAdmission st4 "alice" == none)
+      assertTrue "rate limit blocks third mutation for alice inside window"
+        (acquireAdmission st4 "alice" 3000 == none)
+      assertTrue "bob still admitted in independent principal bucket"
+        ((acquireAdmission st4 "bob" 3000).isSome)
+      assertTrue "alice admitted again after window expires"
+        ((acquireAdmission st4 "alice" 61000).isSome)
     | none => throw (IO.userError "[FAIL] expected second acquire after release")
   | none => throw (IO.userError "[FAIL] expected first acquire")
 

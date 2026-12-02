@@ -2,8 +2,9 @@
 
 This package is a hand-written Lean 4 model of the fail-closed HTTP/RPC
 authorization boundary, non-loopback exposure guards, local-session checks,
-mutation admission bounds, and durable FastPay certificate outbox state machine
-from `wallet-proxy/server.js` and `wallet-proxy/fastpay-certificate-outbox.js`.
+per-principal mutation admission bounds, and durable FastPay certificate outbox
+state machine from `wallet-proxy/server.js` and
+`wallet-proxy/fastpay-certificate-outbox.js`.
 
 Run it with Lean 4.20.0:
 
@@ -46,60 +47,79 @@ automatically update.
   `rpcRequestRequiresAuth` returning `true` for removed methods, whereas
   `server.js` intercepts removed methods earlier and unconditionally rejects
   them with `proxy_method_removed` before authentication.
-- **Single-principal admission window:** `AuthPolicy.lean` models the rate and
-  concurrency checks for one active principal window (`acquireAdmission`,
-  `releaseAdmission`); multi-principal map eviction, wall-clock window reset,
-  and constant-time token comparison (`crypto.timingSafeEqual`) are omitted.
-- **Outbox persistence and v3 ack verification omitted:**
-  `CertificateOutbox.lean` models the pending/completed disjointness,
-  idempotent enqueue, conflict rejection, capacity bound, and terminal-before-complete
-  state machine of `FastpayCertificateOutbox`. Disk fsync/rename atomicity,
-  TTL compaction, 16 MiB file size caps, and v3 signed acknowledgement quorum
-  checks (`validateTerminalResult`) are outside the model.
+- **Case-sensitive comparisons vs. JS lowercasing:** `isLoopbackRemoteAddress`
+  and `localSessionRequestAllowed` compare `remoteAddr` and `secFetchSite`
+  case-sensitively in Lean, whereas `wallet-proxy/server.js:226,268` lowercases
+  both inputs before comparing.
+- **Admission release guard and map eviction:** `AuthPolicy.lean` models
+  per-principal fixed-window counters (`windows : List (String × PrincipalWindow)`)
+  and the global concurrency cap (`active ≤ concurrencyCap`). Unlike
+  `wallet-proxy/server.js:748-756`, where each returned `release()` closure is
+  guarded by a one-shot `released` boolean flag, `releaseAdmission` in Lean is
+  an unguarded saturating decrement. Constant-time token comparison
+  (`crypto.timingSafeEqual`) and memory eviction of expired principal entries
+  are also outside the model.
+- **Outbox retention window, compaction, persistence, and v3 acks omitted:**
+  `CertificateOutbox.lean` models pending/completed disjointness, idempotent
+  enqueue, conflict rejection, capacity bound, and terminal-before-complete in
+  memory without TTL/cap compaction. In JavaScript, `complete()` calls
+  `compact()` (`wallet-proxy/fastpay-certificate-outbox.js:342,353-374`), so
+  completed-ID conflict rejection holds **only while the completed record
+  remains inside the retention window** (7 days / 1024 entries); once compacted
+  out, the same `certificate_id` with a different operation is accepted by
+  `enqueue()` (`fastpay-certificate-outbox.js:243-262`). Disk fsync/rename
+  atomicity, 16 MiB file size caps, and v3 signed acknowledgement quorum checks
+  (`validateTerminalResult`) are also outside the model.
 - **Transport, TLS, Caddy, and job drivers omitted:** WebSocket framing,
   `ws` library behavior, Caddy reverse-proxy config (`wallet-caddy/`), static
-  file `realpath` checks, ML-DSA-65 native sessions (`native-session.js`), and
-  NAVSwap/bridge relay drivers are outside this package.
+  file `realpath` checks, ML-DSA-65 native sessions (`native-session.js`),
+  `private-actions.js`, and NAVSwap/bridge relay drivers are outside this
+  package.
 
 ## Main proved properties
 
 ### `WalletProxySafety/AuthPolicy.lean`
-- `post_unclassified_requires_auth`: any HTTP `POST` path outside
-  `publicReadOnlyPostPaths` requires authentication.
-- `rpc_nonpublic_requires_auth`: any JSON-RPC method outside
-  `publicReadRpcMethods` requires authentication.
-- `removed_rpc_methods_require_auth`: removed legacy wallet signing methods
-  (`wallet_sign_owned_transfer`, `wallet_sign_owned_unwrap`) always require
-  authentication under `rpcRequestRequiresAuth` (and are rejected pre-auth in
-  `server.js`).
-- `validLocalSessionConfig_requires_loopback_and_known`: configuring a non-empty
-  `WALLET_PROXY_LOCAL_SESSION_PRINCIPAL` requires a loopback `LISTEN_HOST` and
-  membership in `WALLET_PROXY_API_TOKENS`.
-- `nonloopback_requires_tokens_and_origins`: non-loopback `LISTEN_HOST` is
-  valid only with at least one API token and a non-empty `ALLOWED_ORIGINS` list.
-- `local_session_forbidden_nonloopback_host`,
-  `local_session_forbidden_nonloopback_remote`,
-  `local_session_requires_same_origin`: automatic local sessions fail closed
-  unless `LISTEN_HOST` and remote address are loopback and `Sec-Fetch-Site` is
-  `"same-origin"`.
-- `admission_rejects_empty_principal`, `admission_rejects_rate_exceeded`,
-  `admission_rejects_concurrency_exceeded`, `admission_preserves_bounds`,
-  `release_preserves_concurrency_bound`: mutation admission never exceeds the
-  per-principal rate limit or global concurrency cap.
+- `named_mutating_post_paths_require_auth`: `decide` verification that all 14
+  named mutating HTTP `POST` routes from `navswap-persistence-http.js` are
+  absent from `publicReadOnlyPostPaths` and require authentication.
+- `named_mutating_rpc_methods_require_auth`: `decide` verification that all 9
+  named mutating/sensitive JSON-RPC methods (`owned_sign_v3`, `owned_apply_v3`,
+  `owned_unwrap_sign_v3`, `owned_unwrap_apply_v3`, `private_action_submit`,
+  `private_action_receipt`, `private_account_lines`, `private_pool_receipts`,
+  `consensus_v2_timeout_vote`) are absent from `publicReadRpcMethods` and
+  require authentication.
+- `removed_rpc_methods_require_auth`: `decide` verification that removed legacy
+  wallet signing methods (`wallet_sign_owned_transfer`,
+  `wallet_sign_owned_unwrap`) require authentication under
+  `rpcRequestRequiresAuth` (and are rejected pre-auth in `server.js`).
+- `admission_preserves_valid`: acquiring an admission slot preserves
+  `AdmissionState.Valid` (`active ≤ concurrencyCap` and every principal's window
+  count `≤ rateLimit`) and leaves every other principal's window untouched.
+- `release_preserves_valid`: releasing an admission slot preserves
+  `AdmissionState.Valid`.
 
 ### `WalletProxySafety/CertificateOutbox.lean`
 - `initOutbox_valid`: an empty outbox satisfies `ValidOutbox`.
-- `enqueue_rejects_pending_conflict`: re-enqueueing an existing pending
-  `certificateId` with a different `method` or `operationDigest` is rejected.
-- `enqueue_idempotent_pending`: re-enqueueing with matching `(method, operationDigest)`
-  leaves state unchanged.
-- `enqueue_rejects_when_full`: enqueueing a new certificate at `maxPending` is
-  rejected.
+- `enqueue_idempotent_pending`: re-enqueueing an existing pending certificate
+  with matching `(method, operationDigest)` leaves state unchanged.
 - `enqueue_preserves_valid`, `markTerminal_preserves_valid`,
   `complete_preserves_valid`: every transition preserves `ValidOutbox` (unique
   and disjoint pending/completed IDs, every completed record has a terminal
   digest, and pending length `≤ maxPending`).
-- `markTerminal_rejects_digest_conflict`: overwriting an existing terminal
-  digest with a different value is rejected.
-- `complete_requires_terminal`: a pending certificate without a terminal result
-  cannot move to `completed`.
+
+## Guard checks
+
+The following theorems are definitional or one-step unfoldings of guards:
+
+- `post_unclassified_requires_auth`, `rpc_nonpublic_requires_auth`: definitional
+  fail-closed properties for any path/method absent from the allowlist.
+- `validLocalSessionConfig_requires_loopback_and_known`,
+  `nonloopback_requires_tokens_and_origins`: config-guard unfoldings.
+- `local_session_forbidden_nonloopback_host`,
+  `local_session_forbidden_nonloopback_remote`,
+  `local_session_requires_same_origin`: local-session guard unfoldings.
+- `admission_rejects_empty_principal`, `admission_rejects_rate_exceeded`,
+  `admission_rejects_concurrency_exceeded`: admission guard unfoldings.
+- `enqueue_rejects_pending_conflict`, `enqueue_rejects_when_full`,
+  `markTerminal_rejects_digest_conflict`, `complete_requires_terminal`:
+  single-step outbox guard unfoldings.
