@@ -6,6 +6,7 @@ visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
 summary = "Vault Bridge NAVCoin Profile Implementation Spec"
 depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
+tasks = ["task_eea4a7f9463cee08f7d3b64bafab8ade"]
 
 [spec]
 path = "docs/specs/vault-bridge-navcoin-profile.md"
@@ -25,7 +26,7 @@ path = "docs/vault-bridge-deposit-evidence-spec.md"
 
 [[proofs]]
 package = "formal/lean/navcoin-vault"
-covers = ""        # which code paths the model is tied to; empty until stated
+covers = "hand-written model of NAV vault policy and accounting in crates/execution/src/{market_policy.rs,nav_vault_asset_execution.rs,b23_facility.rs}; see package README for known deviations (does not cover crates/nav_reserve_protocol or crates/pftl_uniswap_proofs)"
 
 [[posts]]
 url = "https://postfiat.org/canonical-navcoin-transaction/"
