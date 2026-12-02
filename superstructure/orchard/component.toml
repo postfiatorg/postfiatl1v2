@@ -4,11 +4,11 @@ kind = "feature"
 core = true
 visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
-summary = "AssetOrchardSwapCircuit Design"
+summary = "Hidden notes of an asset and an amount: enter by a public burn, swap two notes at a public price, leave to a public account. No Lean proof covers the Orchard pool."
 depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
 
 [spec]
-path = "docs/specs/asset-orchard-swap-circuit-design-v2.md"
+path = "docs/specs/orchard-private-payments-v1.md"
 
 [[proofs]]
 package = "formal/lean/debug-shielded-pool"
@@ -26,6 +26,9 @@ path = "docs/specs/asset-orchard-private-egress-disclosure-schema-v1.md"
 
 [[docs]]
 path = "docs/specs/asset-orchard-swap-circuit-design.md"
+
+[[docs]]
+path = "docs/specs/asset-orchard-swap-circuit-design-v2.md"
 
 [[docs]]
 path = "docs/specs/private-otc-shielded-scope.md"
