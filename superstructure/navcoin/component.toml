@@ -4,7 +4,7 @@ kind = "feature"
 core = true
 visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
-summary = "NAV floor, backing and mint capacity, primary market rounding, and PFTL-Uniswap route accounting"
+summary = "NAV floor, backing and mint capacity, primary market rounding, PFTL-Uniswap route accounting, the reserve subscription overlay, and the PFTL-Uniswap receipt and checkpoint proof statements"
 depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
 tasks = [
   "task_eea4a7f9463cee08f7d3b64bafab8ade",
@@ -20,6 +20,9 @@ path = "docs/specs/navcoin-vault-v1.md"
 [code]
 paths = ["crates/nav_reserve_protocol", "crates/pftl_uniswap_proofs"]
 keywords = ["navcoin", "nav_reserve"]   # source files that name one of these belong to this component
+
+[[docs]]
+path = "docs/specs/navcoin-reserve-and-receipt-proofs-v1.md"
 
 [[docs]]
 path = "docs/specs/vault-bridge-navcoin-profile.md"
@@ -38,7 +41,7 @@ path = "docs/vault-bridge-deposit-evidence-spec.md"
 
 [[proofs]]
 package = "formal/lean/navcoin-vault"
-covers = "rules R1 to R13 of docs/specs/navcoin-vault-v1.md: hand-written model of crates/execution/src/market_policy.rs (NAV floor, backing invariant, capacity, caps), nav_vault_asset_execution.rs (subscribe and redeem rounding, PFTL-Uniswap route transitions) and b23_facility.rs (facility mint); limits L1 to L9 of the spec apply; does not cover crates/nav_reserve_protocol or crates/pftl_uniswap_proofs"
+covers = "rules R1 to R13 of docs/specs/navcoin-vault-v1.md: hand-written model of crates/execution/src/market_policy.rs (NAV floor, backing invariant, capacity, caps), nav_vault_asset_execution.rs (subscribe and redeem rounding, PFTL-Uniswap route transitions) and b23_facility.rs (facility mint); limits L1 to L9 of the spec apply; does not cover crates/nav_reserve_protocol or crates/pftl_uniswap_proofs, which formal/lean/navcoin-reserve-proofs models"
 
 # What the proofs mean, in plain words. scripts/check-superstructure checks that every theorem
 # named here is pinned in the package's lean-check.toml.
@@ -115,7 +118,73 @@ detail = "These checks are left out of the written rules."
 [[proofs.not_covered]]
 says = "The reserve proof and the Ethereum receipt proofs."
 checked_by = "tests"
-detail = "crates/nav_reserve_protocol and crates/pftl_uniswap_proofs have no Lean model."
+detail = "This package does not model crates/nav_reserve_protocol or crates/pftl_uniswap_proofs. The package formal/lean/navcoin-reserve-proofs, listed next, models their arithmetic only."
+
+[[proofs]]
+package = "formal/lean/navcoin-reserve-proofs"
+covers = "the arithmetic of rules R2, R3, R5, R6, R7, R8, R9 and R15 of docs/specs/navcoin-reserve-and-receipt-proofs-v1.md: hand-written model of the subscription overlay sum in crates/nav_reserve_protocol, of the witness size bounds and spread guardrail in crates/pftl_uniswap_proofs, and of the quorum threshold in crates/ordering_fast that both proof statements rely on; limits M1 to M9 of the spec apply; does not cover hashes, signatures, the SP1 program or which committee signed"
+
+[[proofs.rules_out]]
+says = "The reserve total cannot wrap around or be padded with a zero entry."
+detail = "The subscription overlay is added to the proved net assets only when it is above zero and the sum fits in 64 bits. Any other input is refused, and an accepted total is the exact sum."
+theorems = ["NavcoinReserveProofs.overlayTotal_eq_some_iff", "NavcoinReserveProofs.overlayTotal_zero_refused", "NavcoinReserveProofs.overlayTotal_overflow_refused"]
+
+[[proofs.rules_out]]
+says = "A reserve packet cannot claim more than its proof plus the overlay."
+detail = "A validator subtracts the overlay from the packet's figure and refuses if the overlay is larger. What is left must be what the proof shows, so the packet's figure is exactly proof plus overlay."
+theorems = ["NavcoinReserveProofs.packetProofNetAssets_refuses_excess", "NavcoinReserveProofs.overlay_roundtrip_from_packet", "NavcoinReserveProofs.packet_roundtrip_from_overlay"]
+
+[[proofs.rules_out]]
+says = "A block cannot count as final with too few signers."
+detail = "A committee of n needs more than two thirds of its members: 3 of 4, 5 of 6, 43 of 64. One vote fewer is refused for every committee size, and an empty committee is refused."
+needs = "Each counted vote must be a valid signature by a different committee member. The Rust checks that. The proofs assume it."
+theorems = ["NavcoinReserveProofs.qcVoteCountAccepted_iff", "NavcoinReserveProofs.qcVoteCountAccepted_below_quorum_refused", "NavcoinReserveProofs.quorumThresholdNat_gt_two_thirds", "NavcoinReserveProofs.quorumThresholdNat_minimal"]
+
+[[proofs.rules_out]]
+says = "Two conflicting blocks cannot both be signed off by one committee unless too many members sign both."
+detail = "Any two quorums of the same committee share more members than the committee is built to tolerate as faulty. So at least one member that is not faulty would have had to sign both."
+needs = "This is about one given committee. It says nothing about whether that committee is the real validator set."
+theorems = ["NavcoinReserveProofs.two_quorums_overlap_exceeds_faults", "NavcoinReserveProofs.two_quorums_share_a_non_faulty_member"]
+
+[[proofs.rules_out]]
+says = "A proof cannot be made arbitrarily large."
+detail = "A witness is refused with more than 64 committee members, no committee members, or more than 64 earlier blocks. One proof covers at most 65 blocks and carries at most 8256 committee entries."
+theorems = ["NavcoinReserveProofs.witnessBoundsOk_bounds", "NavcoinReserveProofs.witnessBoundsOk_refuses_long_ancestry", "NavcoinReserveProofs.witnessBoundsOk_refuses_large_committee", "NavcoinReserveProofs.witnessBoundsOk_refuses_empty_committee", "NavcoinReserveProofs.witnessBoundsOk_committee_entries_le"]
+
+[[proofs.rules_out]]
+says = "A receipt proof cannot be made for a route with an absurd fee."
+detail = "The issue price must be between NAV and 5 percent above it. The redemption price must be between 5 percent below NAV and NAV. So redemption never pays more than issue costs."
+theorems = ["NavcoinReserveProofs.spreadOk_iff", "NavcoinReserveProofs.spreadOk_redeem_le_issue"]
+
+[[proofs.not_covered]]
+says = "That the running Rust code matches the rules the proofs are about."
+checked_by = "nobody"
+detail = "The rules were written down by hand from the Rust. If the Rust changes and the written rules do not, the proofs still pass."
+
+[[proofs.not_covered]]
+says = "That the committee which signed is the real validator set."
+checked_by = "nobody"
+detail = "The proof statement takes its first committee from the prover. The checkpoint proof publishes no committee value, so a verifier cannot pin it. Open item H1 of the spec."
+
+[[proofs.not_covered]]
+says = "That hashes cannot collide."
+checked_by = "nobody"
+detail = "No hash is modelled. Every claim that a root or a digest ties fields together rests on SHA3-384 and Keccak-256."
+
+[[proofs.not_covered]]
+says = "That signatures are genuine."
+checked_by = "tests"
+detail = "The proofs count seats that signed. Checking each ML-DSA-65 signature is done by the Rust."
+
+[[proofs.not_covered]]
+says = "The SP1 proof program and the Ethereum verifier contracts."
+checked_by = "nobody"
+detail = "The proofs are about the Rust statement function. They do not show that a proof accepted on Ethereum came from it."
+
+[[proofs.not_covered]]
+says = "That the receipt, the route and the mint packet agree field by field."
+checked_by = "nobody"
+detail = "About 30 field comparisons in the receipt statement are not modelled, and no Rust test calls the receipt statement function. Open item H2 of the spec."
 
 [[posts]]
 url = "https://postfiat.org/canonical-navcoin-transaction/"

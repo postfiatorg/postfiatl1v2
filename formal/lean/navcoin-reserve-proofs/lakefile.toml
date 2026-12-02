@@ -1,0 +1,10 @@
+name = "navcoin_reserve_proofs"
+version = "0.1.0"
+defaultTargets = ["NavcoinReserveProofs", "navcoin_reserve_proofs_check"]
+
+[[lean_lib]]
+name = "NavcoinReserveProofs"
+
+[[lean_exe]]
+name = "navcoin_reserve_proofs_check"
+root = "Main"

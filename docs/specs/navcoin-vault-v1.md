@@ -269,7 +269,7 @@ These are the known differences between the model and the Rust. The list is as c
 | # | Item | Severity |
 | --- | --- | --- |
 | G1 | No differential test runs the Lean executable and the Rust on the same inputs (closes L1). | medium |
-| G2 | The rules for `crates/nav_reserve_protocol` and `crates/pftl_uniswap_proofs` have no Lean model. They are listed under this component and are outside this spec. | medium |
+| G2 | **Closed 2026-12-02.** The rules for `crates/nav_reserve_protocol` and `crates/pftl_uniswap_proofs` are specified in `docs/specs/navcoin-reserve-and-receipt-proofs-v1.md`. Their arithmetic (overlay sum, quorum count, witness bounds, spread guardrail) is modelled in `formal/lean/navcoin-reserve-proofs`. Hashes, signatures and the SP1 program are not modelled; that spec lists its own open items H1 to H6. | closed |
 | G3 | Missing single-purpose Rust tests: a state that breaks R8; `pftl_uniswap_route_paused` for private issue and reserve funding (R11); source refund and return import on a paused route (R13); the multiplier rounding of R4. R10 is covered only inside one large route test. | medium |
 | G5 | No Lean theorem states R13. | low |
 | G6 | R1 is not evaluated on any mint path in PFTL execution, and `max_mint_atoms` binds no mint there (Section 3.3). Whether a mint should be refused on chain when it would break R1 is a design decision that has not been made. | high |
@@ -306,3 +306,4 @@ cargo test -p postfiat-execution --lib pftl_uniswap              # R8, R9: route
 | 2026-12-01 | Theorem statements and definitions are pinned by fingerprint. | PR #426, `b1f5eb74d` |
 | 2026-12-02 | A Rust test is added for R13: a paused route still redeems. | `paused_or_value_disabled_route_still_redeems` |
 | 2026-12-02 | This spec is written. It replaces the vault bridge profile as the spec of the `navcoin` component. The bridge profile stays as a supporting document. | this document, v1 |
+| 2026-12-02 | Open item G2 is closed: a companion spec and a Lean package cover the reserve overlay and the receipt and checkpoint proof statements. | `docs/specs/navcoin-reserve-and-receipt-proofs-v1.md`, `formal/lean/navcoin-reserve-proofs` |
