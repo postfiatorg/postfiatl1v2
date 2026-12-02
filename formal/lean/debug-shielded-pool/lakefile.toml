@@ -1,0 +1,12 @@
+name = "debug_shielded_pool"
+defaultTargets = ["DebugShieldedPool", "debug_shielded_pool_check"]
+
+[leanOptions]
+warningAsError = true
+
+[[lean_lib]]
+name = "DebugShieldedPool"
+
+[[lean_exe]]
+name = "debug_shielded_pool_check"
+root = "Main"
