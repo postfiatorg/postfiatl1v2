@@ -25,7 +25,7 @@ path = "docs/vault-bridge-deposit-evidence-spec.md"
 
 [[proofs]]
 package = "formal/lean/navcoin-vault"
-covers = ""        # which code paths the model is tied to; empty until stated
+covers = "crates/execution/src/market_policy.rs, crates/execution/src/nav_vault_asset_execution.rs, crates/execution/src/b23_facility.rs"
 
 [[posts]]
 url = "https://postfiat.org/canonical-navcoin-transaction/"
