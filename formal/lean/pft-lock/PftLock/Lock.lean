@@ -10,11 +10,12 @@
      `minimumLockAmount ≥ PFTL_ACCOUNT_RESERVE (10)` and `minimumLockAmount ≤ maxLockAmount`.
   3. Sequential unique nonces (`0 .. nextNonce - 1`) with `records.length = nextNonce`
      and `Nodup` across recorded nonces.
-  4. Single-step dual withdrawal/burn commitment replay rejection and
-     `ReleaseAboveLocked` guard (`PFTLockV1.sol:90-92`).
+  4. Reachable-state dual withdrawal/burn commitment replay rejection
+     (`Step`/`Reachable` monotonicity via `releaseTokens_rejects_replay_reachable`)
+     and `ReleaseAboveLocked` guard (`PFTLockV1.sol:90-92`).
 
-  Does NOT model Invariant 4 of `PFTLockV1.sol:86-88` (fixed-supply bound),
-  constructor `ZeroAddress`/`NoCode` checks, or multi-step replay persistence.
+  Does NOT model Invariant 4 of `PFTLockV1.sol:86-88` (fixed-supply bound) or
+  constructor `ZeroAddress`/`NoCode` checks.
   This is a model, not verification of the Solidity code or SP1 verifier. See `README.md`.
 -/
 
