@@ -21,11 +21,6 @@
 //! and only then written. Each request is signed, fresh (a timestamp and a
 //! nonce, refused when old or seen before) and rate-limited per peer.
 //!
-//! # For the validator block loop (sibling pull request #374)
-//!
-//! - [`validator_catch_up_state`] tells whether this node is current: no pull
-//!   running or pending, and its tip + 1 at least the highest height it has
-//!   seen asked of it. Do not propose or sign timeout votes while it is not.
 //! - [`nudge_validator_catch_up`] takes a height the node has seen (a vote or
 //!   proposal it was asked about) and schedules a pull when that is above its
 //!   tip + 1.
@@ -1238,12 +1233,29 @@ fn validator_pull_catch_up_pass(
     if pass.applied_blocks > 0 {
         crate::validator_loop::note_tip_height_observed(data_dir, local_height);
     }
+    // f and the peers that count come from the trusted active validator set
+    // that certifies this node's next block, never from the address book: a
+    // partial topology must not lower f, and a peer that is not an active
+    // validator corroborates nothing. Missing peers leave too little evidence;
+    // they never lower f. Without the active set nothing counts.
+    let (byzantine_fault_tolerance, eligible) =
+        match catch_up_active_peers(data_dir, local_height, local_node_id) {
+            Ok(found) => found,
+            Err(error) => {
+                pass.errors.push(error);
+                (usize::MAX, BTreeSet::new())
+            }
+        };
     // Reconcile `highest_seen_height` from peer responses using the (f + 1)-th
-    // highest reported height so up to f Byzantine peers cannot wedge
-    // `validator_catch_up_state().current = false` with a bogus height.
-    let mut reported_heights = peer_heights.values().copied().collect::<Vec<_>>();
+    // highest height reported by distinct active validators, so up to f
+    // Byzantine validators cannot wedge `validator_catch_up_state().current =
+    // false` with a bogus height.
+    let mut reported_heights = peer_heights
+        .iter()
+        .filter(|(peer, _)| eligible.contains(peer.as_str()))
+        .map(|(_, height)| *height)
+        .collect::<Vec<_>>();
     reported_heights.sort_unstable_by(|a, b| b.cmp(a));
-    let byzantine_fault_tolerance = topology.peers.len().saturating_sub(1) / 3;
     let supported_peer_height = reported_heights
         .get(byzantine_fault_tolerance)
         .copied()
@@ -1251,10 +1263,27 @@ fn validator_pull_catch_up_pass(
     signal
         .highest_seen_height
         .store(supported_peer_height.max(local_height), Ordering::Release);
-    // Only declare stranded when at least one peer reported pruned history and
-    // no other peer failed with a transient/unreachable/mixed-version error.
+    // Stranded by the same rule: f + 1 distinct active validators (so at
+    // least one honest one) say they are ahead of this node and no longer
+    // hold its next block, the supported height is above the local tip,
+    // nothing was applied, and no other peer failed with a
+    // transient/unreachable/mixed-version error. A peer at this node's tip
+    // says nothing about missing history.
+    let pruned_ahead = pruned
+        .iter()
+        .filter(|peer| eligible.contains(peer.as_str()))
+        .filter(|peer| {
+            peer_heights
+                .get(*peer)
+                .is_some_and(|height| *height > local_height)
+        })
+        .collect::<BTreeSet<_>>()
+        .len();
     let other_errors = pass.errors.len().saturating_sub(ahead_without_history);
-    let stranded = pass.applied_blocks == 0 && ahead_without_history > 0 && other_errors == 0;
+    let stranded = pass.applied_blocks == 0
+        && pruned_ahead > byzantine_fault_tolerance
+        && supported_peer_height > local_height
+        && other_errors == 0;
     let mut unavailable = signal
         .history_unavailable_from
         .lock()
@@ -1277,6 +1306,27 @@ fn validator_pull_catch_up_pass(
         *unavailable = None;
     }
     Ok(pass)
+}
+
+/// The fault bound f of the active validator set that certifies the block
+/// after `local_height`, and that set's ids other than this node's.
+fn catch_up_active_peers(
+    data_dir: &Path,
+    local_height: u64,
+    local_node_id: &str,
+) -> Result<(usize, BTreeSet<String>), String> {
+    let next = local_height.saturating_add(1);
+    let active = postfiat_node::active_validator_ids_for_block(data_dir, next)
+        .map_err(|error| format!("validator catch-up: active validator set at {next}: {error}"))?;
+    let fault_tolerance = postfiat_ordering_fast::bft_fault_tolerance(active.len())
+        .map_err(|error| format!("validator catch-up: active validator set at {next}: {error}"))?;
+    Ok((
+        fault_tolerance,
+        active
+            .into_iter()
+            .filter(|id| id != local_node_id)
+            .collect(),
+    ))
 }
 
 #[cfg(test)]
@@ -1385,6 +1435,137 @@ mod admission_tests {
         assert!(
             !locked.serving,
             "serving slot must be released when guard drops on unwind"
+        );
+    }
+}
+
+#[cfg(test)]
+mod stranded_population_tests {
+    use super::*;
+
+    /// One catch-up pass of validator-0 on a chain of `chain_validators`
+    /// active validators, with a topology of validator-0 and `liars` taken
+    /// from a `topology_size` address book. Each liar claims tip 100 and
+    /// history from 101 only. Returns `history_unavailable_from`.
+    fn pass_against_liars(chain_validators: u32, topology_size: u32, liars: &[&str]) -> Option<u64> {
+        static RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "postfiat-stranded-population-{}-{}",
+            std::process::id(),
+            RUN.fetch_add(1, Ordering::Relaxed)
+        ));
+        let dir = root.join("validator-0");
+        init_consensus_v2(InitConsensusV2Options {
+            data_dir: dir.clone(),
+            chain_id: "postfiat-stranded-population-test".to_string(),
+            node_id: "validator-0".to_string(),
+            validator_count: chain_validators,
+            activation_height: 1,
+            storage_activation_height: None,
+        })
+        .expect("init");
+        let local = status(NodeOptions {
+            data_dir: dir.clone(),
+        })
+        .expect("status");
+        let mut topology = postfiat_network::local_topology(
+            NetworkDomain {
+                chain_id: local.chain_id.clone(),
+                genesis_hash: local.genesis_hash.clone(),
+                protocol_version: local.protocol_version,
+            },
+            topology_size,
+            20_000,
+        )
+        .expect("topology");
+        topology
+            .peers
+            .retain(|peer| peer.node_id == "validator-0" || liars.contains(&peer.node_id.as_str()));
+        let mut peers = Vec::new();
+        for liar in liars {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            let entry = topology
+                .peers
+                .iter_mut()
+                .find(|peer| peer.node_id == *liar)
+                .expect("liar in topology");
+            entry.p2p_port = listener.local_addr().expect("address").port();
+            let mut tip = serde_json::to_value(&local).expect("tip");
+            tip["node_id"] = serde_json::json!(liar);
+            tip["block_height"] = serde_json::json!(100);
+            let node_id = liar.to_string();
+            peers.push(std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("accept");
+                for _ in 0..2 {
+                    let Ok(line) = read_transport_line(&stream, "catch-up request") else {
+                        return;
+                    };
+                    let request: serde_json::Value = serde_json::from_str(&line).expect("request");
+                    let result = if request["method"] == "tip" {
+                        tip.clone()
+                    } else {
+                        serde_json::json!({ "blocks": [], "tip_height": 100, "history_starts_at": 101 })
+                    };
+                    let _ = writeln!(
+                        stream,
+                        "{}",
+                        serde_json::json!({
+                            "schema": TRANSPORT_CATCH_UP_READ_RESPONSE_SCHEMA,
+                            "topology_id": request["topology_id"],
+                            "from": node_id,
+                            "request_message_id": request["frame"]["message_id"],
+                            "result": result,
+                        })
+                    );
+                }
+            }));
+        }
+        validate_status_matches_topology(&local, &topology).expect("topology accepted");
+        let signal = ValidatorCatchUpSignal::default();
+        let pass = validator_pull_catch_up_pass(
+            &dir,
+            &topology,
+            "validator-0",
+            &root.join("work"),
+            5_000,
+            &signal,
+        );
+        for peer in peers {
+            peer.join().expect("peer");
+        }
+        std::fs::remove_dir_all(&root).expect("cleanup");
+        pass.expect("pass");
+        let unavailable = *signal
+            .history_unavailable_from
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        unavailable
+    }
+
+    /// The second read's probe: six active validators, an address book with
+    /// only validator-0 and validator-5. f is 1, not 0, so one liar is not
+    /// enough.
+    #[test]
+    fn a_partial_topology_does_not_lower_the_fault_bound() {
+        assert_eq!(pass_against_liars(6, 6, &["validator-5"]), None);
+    }
+
+    /// Four active validators (f = 1); three address-book entries that are
+    /// not active validators claim pruned history. They count for nothing.
+    #[test]
+    fn peers_outside_the_active_set_corroborate_nothing() {
+        assert_eq!(
+            pass_against_liars(4, 7, &["validator-4", "validator-5", "validator-6"]),
+            None
+        );
+    }
+
+    /// f + 1 = 2 active validators agreeing is enough.
+    #[test]
+    fn f_plus_one_active_validators_still_mark_a_node_stranded() {
+        assert_eq!(
+            pass_against_liars(6, 6, &["validator-4", "validator-5"]),
+            Some(1)
         );
     }
 }
