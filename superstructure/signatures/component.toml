@@ -10,6 +10,10 @@ depends_on = []       # other component ids; code-level dependencies are derived
 [spec]
 path = "docs/specs/mldsa-ntt-precompile-spec.md"
 
+[[proofs]]
+package = "formal/lean/crypto-provider"
+covers = "crates/crypto_provider/src/lib.rs (ML-DSA-65 signing contexts and MlDsa65PreparedCache), crates/crypto_provider/src/address.rs (does not model FIPS 204 lattice math or SP1 NTT precompiles)"
+
 [code]
 paths = ["crates/crypto_provider"]
 keywords = ["mldsa", "ml_dsa"]   # source files that name one of these belong to this component
