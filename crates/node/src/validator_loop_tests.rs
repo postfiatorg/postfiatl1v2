@@ -237,6 +237,9 @@ impl LoopTestNet {
     }
 
     fn stop_all(&mut self) -> Vec<ValidatorLoopReport> {
+        for running in self.running.iter().flatten() {
+            running.shutdown.store(true, Ordering::Release);
+        }
         let reports = (0..VALIDATORS)
             .filter_map(|index| self.stop(index))
             .collect();
@@ -369,9 +372,11 @@ impl LoopTestNet {
 
 impl Drop for LoopTestNet {
     fn drop(&mut self) {
+        for running in self.running.iter().flatten() {
+            running.shutdown.store(true, Ordering::Release);
+        }
         for index in 0..VALIDATORS {
             if let Some(running) = self.running[index].take() {
-                running.shutdown.store(true, Ordering::Release);
                 let _ = running.serve.join();
                 let _ = running.looper.join();
             }
@@ -741,9 +746,9 @@ fn validator_loop_six_validators_finalise_fifty_rpc_transactions_in_few_blocks()
     );
     let top = *heights.keys().max().expect("a block");
     assert!(net.wait_all_at_least(&all, top, Duration::from_secs(60)));
+    let reports = net.stop_all();
     let (_, compared) = net.assert_no_fork(&all);
     assert!(compared as u64 >= top);
-    let reports = net.stop_all();
     for report in &reports {
         println!(
             "  {}: proposed {} blocks ({} heartbeat), {} failed proposals, {} timeout votes, final height {}",
@@ -783,6 +788,7 @@ fn validator_loop_idle_network_makes_heartbeat_blocks() {
     }
     assert_eq!(seen.len(), 4, "heartbeat blocks seen: {seen:?}");
     assert!(net.wait_all_at_least(&all, last, Duration::from_secs(30)));
+    let reports = net.stop_all();
     let gaps = seen
         .windows(2)
         .map(|pair| pair[1].1 - pair[0].1)
@@ -841,7 +847,6 @@ fn validator_loop_idle_network_makes_heartbeat_blocks() {
         );
     }
     net.assert_no_fork(&all);
-    let reports = net.stop_all();
     for report in &reports {
         assert_eq!(
             report.timeout_votes_signed, 0,
@@ -961,6 +966,7 @@ fn validator_loop_skips_a_dead_proposer_on_its_own_timers() {
         after.iter().any(|(_, view, _)| *view == 0),
         "a live scheduled proposer must be able to finalize on a quorum in view zero"
     );
+    net.stop_all();
     println!("timer events on the live validators:");
     for index in &live {
         net.print_events(
@@ -973,7 +979,6 @@ fn validator_loop_skips_a_dead_proposer_on_its_own_timers() {
     let mut with_victim = live.clone();
     with_victim.push(victim);
     net.assert_no_fork(&with_victim);
-    net.stop_all();
 }
 
 // ---------------------------------------------------------------------------
@@ -4258,5 +4263,561 @@ fn voter_refuses_oversized_fresh_batch_and_exempts_precommit_and_high_qc_repropo
 
     shutdown.store(true, Ordering::Release);
     let _ = serve.join();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn propose_retains_inflight_entries_and_prunes_after_commit() {
+    const COUNT: usize = 4;
+    let validator_ids = (0..COUNT)
+        .map(|index| format!("validator-{index}"))
+        .collect::<Vec<_>>();
+    let leader_h1 =
+        postfiat_ordering_fast::leader_for_view(&validator_ids, 1, 0).expect("height 1 leader");
+    let leader_idx = validator_ids
+        .iter()
+        .position(|id| id == &leader_h1)
+        .expect("leader index");
+
+    let build_fixture = |label: &str| {
+        let root = fresh_temp_dir(label);
+        let data_dirs = (0..COUNT)
+            .map(|index| {
+                let data_dir = root.join(format!("validator-{index}"));
+                postfiat_node::init_consensus_v2_with_heartbeat_activation(
+                    InitConsensusV2Options {
+                        data_dir: data_dir.clone(),
+                        chain_id: "postfiat-vloop-propose-retain".to_string(),
+                        node_id: format!("validator-{index}"),
+                        validator_count: COUNT as u32,
+                        activation_height: 1,
+                        storage_activation_height: None,
+                    },
+                    Some(1),
+                )
+                .expect("init validator");
+                data_dir
+            })
+            .collect::<Vec<_>>();
+        let shared_keys =
+            std::fs::read(data_dirs[0].join(VALIDATOR_KEYS_FILE)).expect("shared validator keys");
+        let shared_registry = std::fs::read(data_dirs[0].join(VALIDATOR_REGISTRY_FILE))
+            .expect("shared validator registry");
+        for data_dir in data_dirs.iter().skip(1) {
+            std::fs::write(data_dir.join(VALIDATOR_KEYS_FILE), &shared_keys).expect("stage keys");
+            std::fs::write(data_dir.join(VALIDATOR_REGISTRY_FILE), &shared_registry)
+                .expect("stage registry");
+        }
+        let bootstrap_snapshot = root.join("bootstrap-snapshot");
+        export_snapshot(SnapshotExportOptions {
+            data_dir: data_dirs[0].clone(),
+            snapshot_dir: bootstrap_snapshot.clone(),
+        })
+        .expect("export bootstrap snapshot");
+        for (index, data_dir) in data_dirs.iter().enumerate().skip(1) {
+            std::fs::remove_dir_all(data_dir).expect("clear replica");
+            import_snapshot(SnapshotImportOptions {
+                data_dir: data_dir.clone(),
+                snapshot_dir: bootstrap_snapshot.clone(),
+                node_id: Some(format!("validator-{index}")),
+            })
+            .expect("import bootstrap snapshot");
+        }
+        let key_file: ValidatorKeyFile =
+            serde_json::from_slice(&shared_keys).expect("parse shared validator keys");
+        for (index, data_dir) in data_dirs.iter().enumerate() {
+            let node_id = format!("validator-{index}");
+            let record = key_file
+                .validators
+                .iter()
+                .find(|record| record.node_id == node_id)
+                .expect("local validator key")
+                .clone();
+            let isolated = serde_json::to_vec_pretty(&ValidatorKeyFile {
+                validators: vec![record],
+            })
+            .expect("serialize isolated key");
+            let key_path = data_dir.join(VALIDATOR_KEYS_FILE);
+            std::fs::write(&key_path, isolated).expect("write isolated key");
+            #[cfg(unix)]
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))
+                .expect("protect isolated key");
+        }
+        let (base_port, listeners, _rpc_listeners) = reserve_ports(COUNT);
+        let topology_file = root.join("topology.json");
+        postfiat_node::write_consensus_v2_topology_with_heartbeat_activation(
+            TopologyConsensusV2Options {
+                chain_id: "postfiat-vloop-propose-retain".to_string(),
+                validators: COUNT as u32,
+                base_port,
+                rpc_base_port: Some(base_port.saturating_add(100)),
+                hosts: Some(vec!["127.0.0.1".to_string(); COUNT]),
+                output_file: topology_file.clone(),
+                activation_height: 1,
+                storage_activation_height: None,
+            },
+            Some(1),
+        )
+        .expect("write topology");
+        (root, data_dirs, topology_file, listeners)
+    };
+
+    // Part A: Failed proposal (no peer servers running) retains in-flight tx1
+    // in mempool so seq 2 can be admitted immediately without readmit_batch.
+    {
+        let (root, data_dirs, topology_file, listeners) = build_fixture("propose-retain-fail");
+        drop(listeners);
+        let leader_dir = data_dirs[leader_idx].clone();
+        let faucet = data_dirs[0].join("faucet_key.json");
+        let tx1 = submit_transfer_to_mempool(TransferOptions {
+            data_dir: leader_dir.clone(),
+            key_file: Some(faucet.clone()),
+            to: dummy_recipient(1),
+            amount: 100,
+        })
+        .expect("admit tx1");
+        assert_eq!(tx1.transfer.unsigned.sequence, 1);
+
+        let loop_dir = validator_loop_dir(&leader_dir);
+        std::fs::create_dir_all(loop_dir.join("rounds")).expect("rounds dir");
+        let config = ValidatorLoopConfig {
+            data_dir: leader_dir.clone(),
+            topology_file: topology_file.clone(),
+            key_file: leader_dir.join(VALIDATOR_KEYS_FILE),
+            vote_dir: leader_dir.join("votes"),
+            heartbeat_interval_ms: 300_000,
+            view_timeout_ms: 30_000,
+            max_view_timeout_ms: 300_000,
+            poll_ms: 50,
+            max_block_transactions: 1,
+            max_block_bytes: DEFAULT_MAX_BLOCK_BYTES,
+            round_timeout_ms: 500,
+            send_retries: 0,
+            retry_backoff_ms: 10,
+            quorum_early_full_propagation: true,
+        };
+        let inbox = register_inbox(&leader_dir, 300_000, 0).expect("register inbox");
+        let mut runtime = LoopRuntime {
+            config: &config,
+            node_id: leader_h1.clone(),
+            loop_dir,
+            events: Arc::new(Mutex::new(None)),
+            workers: PeerWorkers {
+                senders: BTreeMap::new(),
+                handles: Vec::new(),
+            },
+            inbox,
+            heartbeat_height: Arc::new(AtomicU64::new(1)),
+            heartbeat_view: Arc::new(AtomicU64::new(0)),
+            report: ValidatorLoopReport::default(),
+        };
+        let now = Instant::now();
+        let mut state = LoopState {
+            height: 1,
+            view: 0,
+            consecutive_failures: 0,
+            timeout_certificate: None,
+            view_entered: now,
+            expected_since: Some(now),
+            last_block_at: now,
+            proposed: BTreeSet::new(),
+            timeout_sent_at: BTreeMap::new(),
+            leader_reshared: BTreeSet::new(),
+            timer_extended: BTreeSet::new(),
+            verified_votes: BTreeMap::new(),
+            failed_aggregations: BTreeSet::new(),
+            shared_tx_ids: BTreeSet::new(),
+            context: Some(height_context(&leader_dir, 1).expect("height 1 context")),
+        };
+
+        assert!(propose(&mut runtime, &mut state, false).expect("propose attempted"));
+        assert_eq!(runtime.report.proposals_failed, 1);
+        assert_eq!(runtime.report.blocks_proposed, 0);
+        let mempool_after_fail = NodeStore::new(&leader_dir)
+            .read_mempool()
+            .expect("mempool after failed propose");
+        assert_eq!(mempool_after_fail.pending.len(), 1);
+        assert_eq!(mempool_after_fail.pending[0].tx_id, tx1.tx_id);
+
+        let tx2 = submit_transfer_to_mempool(TransferOptions {
+            data_dir: leader_dir.clone(),
+            key_file: Some(faucet),
+            to: dummy_recipient(2),
+            amount: 100,
+        })
+        .expect("admit tx2 on top of retained tx1");
+        assert_eq!(tx2.transfer.unsigned.sequence, 2);
+
+        let _ = crate::transport_runtime::clear_transport_vote_stream_pool_for_test(&topology_file);
+        unregister_inbox(&leader_dir);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // Part B: Finalized proposal (with two live peers giving 3/4 quorum)
+    // immediately prunes committed tx1 while keeping deferred tx2 pending.
+    {
+        let (root, data_dirs, topology_file, mut listeners) = build_fixture("propose-retain-ok");
+        let peer_indices = (0..COUNT)
+            .filter(|index| *index != leader_idx)
+            .collect::<Vec<_>>();
+        let mut all_listeners: Vec<Option<TcpListener>> = listeners.drain(..).map(Some).collect();
+        let peer_shutdown = Arc::new(AtomicBool::new(false));
+        let mut peer_handles = Vec::new();
+        for &peer_idx in peer_indices.iter().take(2) {
+            let listener = all_listeners[peer_idx].take().expect("peer listener");
+            let serve_dir = data_dirs[peer_idx].clone();
+            let topo = topology_file.clone();
+            let stop = Arc::clone(&peer_shutdown);
+            peer_handles.push(thread::spawn(move || {
+                crate::transport_runtime::transport_validator_serve_inner(
+                    serve_dir.clone(),
+                    topo,
+                    serve_dir.join(VALIDATOR_KEYS_FILE),
+                    serve_dir.join("transport-votes"),
+                    Some("127.0.0.1".to_string()),
+                    100_000,
+                    10_000,
+                    None,
+                    true,
+                    Some(TransportShieldedVerifierPrewarmReport {
+                        schema: "postfiat-transport-shielded-verifier-prewarm-v1".to_string(),
+                        requested: true,
+                        total_ms: 0.0,
+                        asset_orchard_swap_verifier_warm: true,
+                        asset_orchard_swap_verifier_ms: Some(0.0),
+                        asset_orchard_private_egress_verifier_warm: true,
+                        asset_orchard_private_egress_verifier_ms: Some(0.0),
+                        asset_orchard_private_egress_verifier_breakdown: None,
+                    }),
+                    false,
+                    Some(listener),
+                    &stop,
+                )
+            }));
+        }
+        drop(all_listeners);
+
+        let leader_dir = data_dirs[leader_idx].clone();
+        let faucet = data_dirs[0].join("faucet_key.json");
+        let tx1 = submit_transfer_to_mempool(TransferOptions {
+            data_dir: leader_dir.clone(),
+            key_file: Some(faucet.clone()),
+            to: dummy_recipient(1),
+            amount: 100,
+        })
+        .expect("admit tx1");
+        let tx2 = submit_transfer_to_mempool(TransferOptions {
+            data_dir: leader_dir.clone(),
+            key_file: Some(faucet),
+            to: dummy_recipient(2),
+            amount: 100,
+        })
+        .expect("admit tx2");
+        assert_eq!(tx1.transfer.unsigned.sequence, 1);
+        assert_eq!(tx2.transfer.unsigned.sequence, 2);
+
+        let loop_dir = validator_loop_dir(&leader_dir);
+        std::fs::create_dir_all(loop_dir.join("rounds")).expect("rounds dir");
+        let config = ValidatorLoopConfig {
+            data_dir: leader_dir.clone(),
+            topology_file: topology_file.clone(),
+            key_file: leader_dir.join(VALIDATOR_KEYS_FILE),
+            vote_dir: leader_dir.join("votes"),
+            heartbeat_interval_ms: 300_000,
+            view_timeout_ms: 30_000,
+            max_view_timeout_ms: 300_000,
+            poll_ms: 50,
+            max_block_transactions: 1,
+            max_block_bytes: DEFAULT_MAX_BLOCK_BYTES,
+            round_timeout_ms: 10_000,
+            send_retries: 1,
+            retry_backoff_ms: 25,
+            quorum_early_full_propagation: true,
+        };
+        let inbox = register_inbox(&leader_dir, 300_000, 0).expect("register inbox");
+        let mut runtime = LoopRuntime {
+            config: &config,
+            node_id: leader_h1,
+            loop_dir,
+            events: Arc::new(Mutex::new(None)),
+            workers: PeerWorkers {
+                senders: BTreeMap::new(),
+                handles: Vec::new(),
+            },
+            inbox,
+            heartbeat_height: Arc::new(AtomicU64::new(1)),
+            heartbeat_view: Arc::new(AtomicU64::new(0)),
+            report: ValidatorLoopReport::default(),
+        };
+        let now = Instant::now();
+        let mut state = LoopState {
+            height: 1,
+            view: 0,
+            consecutive_failures: 0,
+            timeout_certificate: None,
+            view_entered: now,
+            expected_since: Some(now),
+            last_block_at: now,
+            proposed: BTreeSet::new(),
+            timeout_sent_at: BTreeMap::new(),
+            leader_reshared: BTreeSet::new(),
+            timer_extended: BTreeSet::new(),
+            verified_votes: BTreeMap::new(),
+            failed_aggregations: BTreeSet::new(),
+            shared_tx_ids: BTreeSet::new(),
+            context: Some(height_context(&leader_dir, 1).expect("height 1 context")),
+        };
+
+        assert!(propose(&mut runtime, &mut state, false).expect("propose succeeds"));
+        assert_eq!(runtime.report.blocks_proposed, 1);
+        assert_eq!(
+            read_tip_height_authoritative(&leader_dir).expect("tip after commit"),
+            1
+        );
+        let mempool_after_commit = NodeStore::new(&leader_dir)
+            .read_mempool()
+            .expect("mempool after commit");
+        assert_eq!(
+            mempool_after_commit.pending.len(),
+            1,
+            "committed tx1 must be pruned after commit while deferred tx2 remains"
+        );
+        assert_eq!(mempool_after_commit.pending[0].tx_id, tx2.tx_id);
+
+        peer_shutdown.store(true, Ordering::Release);
+        for handle in peer_handles {
+            let _ = handle.join();
+        }
+        let _ = crate::transport_runtime::clear_transport_vote_stream_pool_for_test(&topology_file);
+        unregister_inbox(&leader_dir);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[test]
+fn enter_height_refreshes_carryover_pending_entries_to_next_height_leader() {
+    let root = fresh_temp_dir("carryover-leader-refresh");
+    let validator_ids = (0..4)
+        .map(|index| format!("validator-{index}"))
+        .collect::<Vec<_>>();
+    let leader_h1 =
+        postfiat_ordering_fast::leader_for_view(&validator_ids, 1, 0).expect("height 1 leader");
+    let local_node_id = validator_ids
+        .iter()
+        .find(|id| **id != leader_h1)
+        .expect("non-leader validator")
+        .clone();
+    let data_dir = root.join(&local_node_id);
+    postfiat_node::init_consensus_v2_with_heartbeat_activation(
+        InitConsensusV2Options {
+            data_dir: data_dir.clone(),
+            chain_id: "postfiat-vloop-carryover".to_string(),
+            node_id: local_node_id.clone(),
+            validator_count: 4,
+            activation_height: 1,
+            storage_activation_height: None,
+        },
+        Some(1),
+    )
+    .expect("init 4-validator node");
+    let topology_file = root.join("topology.json");
+    let faucet = data_dir.join("faucet_key.json");
+    let carryover_tx = submit_transfer_to_mempool(TransferOptions {
+        data_dir: data_dir.clone(),
+        key_file: Some(faucet),
+        to: dummy_recipient(1),
+        amount: 100,
+    })
+    .expect("admit carryover transfer");
+
+    let loop_dir = validator_loop_dir(&data_dir);
+    std::fs::create_dir_all(loop_dir.join("rounds")).expect("rounds dir");
+    let events_path = loop_dir.join(VALIDATOR_LOOP_EVENTS_FILE);
+    let events_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&events_path)
+        .expect("open events file");
+
+    let mut senders = BTreeMap::new();
+    let mut receivers = BTreeMap::new();
+    for peer in &validator_ids {
+        if peer == &local_node_id {
+            continue;
+        }
+        let (tx, rx) = mpsc::sync_channel::<PeerJob>(16);
+        senders.insert(peer.clone(), tx);
+        receivers.insert(peer.clone(), rx);
+    }
+
+    let config = ValidatorLoopConfig {
+        data_dir: data_dir.clone(),
+        topology_file,
+        key_file: data_dir.join(VALIDATOR_KEYS_FILE),
+        vote_dir: data_dir.join("votes"),
+        heartbeat_interval_ms: 300_000,
+        view_timeout_ms: 30_000,
+        max_view_timeout_ms: 300_000,
+        poll_ms: 50,
+        max_block_transactions: 16,
+        max_block_bytes: DEFAULT_MAX_BLOCK_BYTES,
+        round_timeout_ms: 5_000,
+        send_retries: 0,
+        retry_backoff_ms: 10,
+        quorum_early_full_propagation: true,
+    };
+    let inbox = register_inbox(&data_dir, 300_000, 0).expect("register inbox");
+    let mut runtime = LoopRuntime {
+        config: &config,
+        node_id: local_node_id,
+        loop_dir,
+        events: Arc::new(Mutex::new(Some(events_file))),
+        workers: PeerWorkers {
+            senders,
+            handles: Vec::new(),
+        },
+        inbox,
+        heartbeat_height: Arc::new(AtomicU64::new(1)),
+        heartbeat_view: Arc::new(AtomicU64::new(0)),
+        report: ValidatorLoopReport::default(),
+    };
+    let now = Instant::now();
+    let mut shared_tx_ids = BTreeSet::new();
+    shared_tx_ids.insert(carryover_tx.tx_id.clone());
+    let mut state = LoopState {
+        height: 0,
+        view: 0,
+        consecutive_failures: 0,
+        timeout_certificate: None,
+        view_entered: now,
+        expected_since: None,
+        last_block_at: now,
+        proposed: BTreeSet::new(),
+        timeout_sent_at: BTreeMap::new(),
+        leader_reshared: BTreeSet::new(),
+        timer_extended: BTreeSet::new(),
+        verified_votes: BTreeMap::new(),
+        failed_aggregations: BTreeSet::new(),
+        shared_tx_ids,
+        context: None,
+    };
+
+    // First tick enters height 1 and must refresh carryover_tx ONLY to leader_h1.
+    loop_tick(&mut runtime, &mut state).expect("first loop tick");
+    assert_eq!(state.height, 1);
+    for (peer, rx) in &receivers {
+        if peer == &leader_h1 {
+            match rx.try_recv() {
+                Ok(PeerJob::Share(entries)) => {
+                    assert_eq!(mempool_tx_ids(&entries), vec![carryover_tx.tx_id.clone()]);
+                }
+                Ok(PeerJob::Timeout(_)) => {
+                    panic!("expected carryover share for leader {leader_h1}, got timeout job")
+                }
+                Err(error) => {
+                    panic!("expected carryover share for leader {leader_h1}, got recv err: {error}")
+                }
+            }
+            assert!(
+                rx.try_recv().is_err(),
+                "leader must receive exactly one carryover share"
+            );
+        } else {
+            assert!(
+                rx.try_recv().is_err(),
+                "non-leader peer {peer} must not receive carryover refresh"
+            );
+        }
+    }
+
+    let read_refresh_events = || -> Vec<serde_json::Value> {
+        std::fs::read_to_string(&events_path)
+            .expect("read events")
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|event| event["event"] == "leader_tx_refreshed")
+            .collect()
+    };
+    let events_after_first = read_refresh_events();
+    assert_eq!(events_after_first.len(), 1);
+    assert_eq!(events_after_first[0]["height"], serde_json::json!(1));
+    assert_eq!(
+        events_after_first[0]["leader"],
+        serde_json::json!(leader_h1)
+    );
+    assert_eq!(events_after_first[0]["entries"], serde_json::json!(1));
+
+    // Second tick at the same height must NOT re-send carryover_tx.
+    loop_tick(&mut runtime, &mut state).expect("second loop tick");
+    for (peer, rx) in &receivers {
+        assert!(
+            rx.try_recv().is_err(),
+            "same-height tick must not re-send carryover to {peer}"
+        );
+    }
+    assert_eq!(read_refresh_events().len(), 1);
+
+    unregister_inbox(&data_dir);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn admit_shared_entries_skips_already_pending_tx_ids_as_already_known() {
+    let root = fresh_temp_dir("admit-shared-fastpath");
+    let data_dir = init_single_validator_chain(&root, 1, Some(1));
+    let faucet = data_dir.join("faucet_key.json");
+
+    // Admit tx1 and tx2 to obtain valid signed transfers, then remove tx2 from
+    // local mempool so tx1 is already pending and tx2 is new.
+    let tx1 = submit_transfer_to_mempool(TransferOptions {
+        data_dir: data_dir.clone(),
+        key_file: Some(faucet.clone()),
+        to: dummy_recipient(1),
+        amount: 100,
+    })
+    .expect("admit tx1");
+    let tx2 = submit_transfer_to_mempool(TransferOptions {
+        data_dir: data_dir.clone(),
+        key_file: Some(faucet),
+        to: dummy_recipient(2),
+        amount: 100,
+    })
+    .expect("admit tx2");
+    let mut only_tx1 = postfiat_types::MempoolState::empty();
+    only_tx1.pending.push(tx1.clone());
+    NodeStore::new(&data_dir)
+        .write_mempool(&only_tx1)
+        .expect("reset mempool to tx1");
+
+    // Corrupt the signature on the already-pending tx1 copy and on the
+    // duplicate tx2 copy: both must hit the O(1) existing_ids fast path as
+    // already_known instead of running signature verification (which would
+    // refuse them).
+    let mut tx1_tampered = tx1.clone();
+    tx1_tampered.transfer.signature_hex = "00".repeat(16);
+    let mut tx2_duplicate_tampered = tx2.clone();
+    tx2_duplicate_tampered.transfer.signature_hex = "00".repeat(16);
+
+    let mut shared = postfiat_types::MempoolState::empty();
+    shared.pending.push(tx1_tampered);
+    shared.pending.push(tx2.clone());
+    shared.pending.push(tx2_duplicate_tampered);
+
+    let mut ack = ValidatorLoopAck::default();
+    admit_shared_entries(&data_dir, &shared, &mut ack);
+    assert_eq!(ack.admitted, 1, "new tx2 must be admitted");
+    assert_eq!(
+        ack.already_known, 2,
+        "already-pending tx1 and in-batch duplicate tx2 must both fast-path as already_known"
+    );
+    assert_eq!(ack.refused, 0, "unexpected refusals: {:?}", ack.detail);
+
+    let final_mempool = NodeStore::new(&data_dir).read_mempool().expect("mempool");
+    assert_eq!(mempool_tx_ids(&final_mempool), vec![tx1.tx_id, tx2.tx_id]);
+    assert_eq!(
+        final_mempool.pending[0].transfer.signature_hex,
+        tx1.transfer.signature_hex
+    );
+
     let _ = std::fs::remove_dir_all(&root);
 }

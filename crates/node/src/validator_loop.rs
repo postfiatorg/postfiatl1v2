@@ -880,8 +880,16 @@ fn admit_shared_entries(
             received.extend_bounded(mempool_tx_ids(entries), MAX_RECEIVED_TX_IDS);
         }
     }
+    let mut existing_ids: BTreeSet<String> = NodeStore::new(data_dir)
+        .read_mempool()
+        .map(|mempool| mempool_tx_ids(&mempool).into_iter().collect())
+        .unwrap_or_default();
     let data = data_dir.to_path_buf();
     for entry in &entries.pending {
+        if existing_ids.contains(&entry.tx_id) {
+            ack.already_known += 1;
+            continue;
+        }
         let result = admit_one(data_dir, &entry.transfer, |json| {
             postfiat_node::submit_signed_transfer_json_to_mempool(
                 postfiat_node::SignedTransferJsonSubmitOptions {
@@ -891,9 +899,16 @@ fn admit_shared_entries(
             )
             .map(|_| ())
         });
+        if result.is_ok() {
+            existing_ids.insert(entry.tx_id.clone());
+        }
         record(&entry.tx_id, result, ack);
     }
     for entry in &entries.pending_payment_v2 {
+        if existing_ids.contains(&entry.tx_id) {
+            ack.already_known += 1;
+            continue;
+        }
         let result = admit_one(data_dir, &entry.payment, |json| {
             postfiat_node::submit_signed_payment_v2_json_to_mempool(
                 postfiat_node::SignedPaymentV2JsonSubmitOptions {
@@ -903,9 +918,16 @@ fn admit_shared_entries(
             )
             .map(|_| ())
         });
+        if result.is_ok() {
+            existing_ids.insert(entry.tx_id.clone());
+        }
         record(&entry.tx_id, result, ack);
     }
     for entry in &entries.pending_asset_transactions {
+        if existing_ids.contains(&entry.tx_id) {
+            ack.already_known += 1;
+            continue;
+        }
         let result = admit_one(data_dir, &entry.transaction, |json| {
             postfiat_node::submit_signed_asset_transaction_json_to_mempool(
                 postfiat_node::SignedAssetTransactionJsonSubmitOptions {
@@ -915,9 +937,16 @@ fn admit_shared_entries(
             )
             .map(|_| ())
         });
+        if result.is_ok() {
+            existing_ids.insert(entry.tx_id.clone());
+        }
         record(&entry.tx_id, result, ack);
     }
     for entry in &entries.pending_atomic_swaps {
+        if existing_ids.contains(&entry.tx_id) {
+            ack.already_known += 1;
+            continue;
+        }
         let result = admit_one(data_dir, &entry.transaction, |json| {
             postfiat_node::submit_signed_atomic_swap_transaction_json_to_mempool(
                 postfiat_node::SignedAtomicSwapTransactionJsonSubmitOptions {
@@ -927,16 +956,30 @@ fn admit_shared_entries(
             )
             .map(|_| ())
         });
+        if result.is_ok() {
+            existing_ids.insert(entry.tx_id.clone());
+        }
         record(&entry.tx_id, result, ack);
     }
     for entry in &entries.pending_fastlane_primary {
+        if existing_ids.contains(&entry.tx_id) {
+            ack.already_known += 1;
+            continue;
+        }
         let transaction = entry.transaction.clone();
         let result = admit_with_stale_retry(data_dir, || {
             admit_fastlane_primary_to_mempool(data_dir, transaction.clone()).map(|_| ())
         });
+        if result.is_ok() {
+            existing_ids.insert(entry.tx_id.clone());
+        }
         record(&entry.tx_id, result, ack);
     }
     for entry in &entries.pending_escrow_transactions {
+        if existing_ids.contains(&entry.tx_id) {
+            ack.already_known += 1;
+            continue;
+        }
         let result = admit_one(data_dir, &entry.transaction, |json| {
             postfiat_node::submit_signed_escrow_transaction_json_to_mempool(
                 postfiat_node::SignedEscrowTransactionJsonSubmitOptions {
@@ -946,9 +989,16 @@ fn admit_shared_entries(
             )
             .map(|_| ())
         });
+        if result.is_ok() {
+            existing_ids.insert(entry.tx_id.clone());
+        }
         record(&entry.tx_id, result, ack);
     }
     for entry in &entries.pending_nft_transactions {
+        if existing_ids.contains(&entry.tx_id) {
+            ack.already_known += 1;
+            continue;
+        }
         let result = admit_one(data_dir, &entry.transaction, |json| {
             postfiat_node::submit_signed_nft_transaction_json_to_mempool(
                 postfiat_node::SignedNftTransactionJsonSubmitOptions {
@@ -958,9 +1008,16 @@ fn admit_shared_entries(
             )
             .map(|_| ())
         });
+        if result.is_ok() {
+            existing_ids.insert(entry.tx_id.clone());
+        }
         record(&entry.tx_id, result, ack);
     }
     for entry in &entries.pending_offer_transactions {
+        if existing_ids.contains(&entry.tx_id) {
+            ack.already_known += 1;
+            continue;
+        }
         let result = admit_one(data_dir, &entry.transaction, |json| {
             postfiat_node::submit_signed_offer_transaction_json_to_mempool(
                 postfiat_node::SignedOfferTransactionJsonSubmitOptions {
@@ -970,6 +1027,9 @@ fn admit_shared_entries(
             )
             .map(|_| ())
         });
+        if result.is_ok() {
+            existing_ids.insert(entry.tx_id.clone());
+        }
         record(&entry.tx_id, result, ack);
     }
 }
@@ -1027,100 +1087,6 @@ fn run_shared_entry_admission(data_dir: &Path, inbox: &ValidatorLoopInbox, stop:
         let mut ack = ValidatorLoopAck::default();
         admit_shared_entries(data_dir, &next, &mut ack);
     }
-}
-
-/// Puts a failed proposal's transactions back into the local mempool.
-fn readmit_batch(data_dir: &Path, batch_file: &Path) {
-    let Ok(raw) = std::fs::read(batch_file) else {
-        return;
-    };
-    let Ok(batch) = serde_json::from_slice::<postfiat_types::TransactionBatch>(&raw) else {
-        return;
-    };
-    let mut entries = postfiat_types::MempoolState::empty();
-    entries.pending = batch
-        .transactions
-        .into_iter()
-        .map(|transfer| {
-            postfiat_types::MempoolEntry::new(
-                postfiat_execution::transfer_tx_id(&transfer),
-                transfer,
-            )
-        })
-        .collect();
-    entries.pending_payment_v2 = batch
-        .payments_v2
-        .into_iter()
-        .map(|payment| {
-            postfiat_types::MempoolPaymentV2Entry::new(
-                postfiat_execution::payment_v2_tx_id(&payment),
-                payment,
-            )
-        })
-        .collect();
-    entries.pending_asset_transactions = batch
-        .asset_transactions
-        .into_iter()
-        .map(|transaction| {
-            postfiat_types::MempoolAssetTransactionEntry::new(
-                postfiat_execution::asset_transaction_tx_id(&transaction),
-                transaction,
-            )
-        })
-        .collect();
-    entries.pending_atomic_swaps = batch
-        .atomic_swap_transactions
-        .into_iter()
-        .map(|transaction| {
-            postfiat_types::MempoolAtomicSwapEntry::new(
-                postfiat_execution::atomic_swap_transaction_tx_id(&transaction),
-                transaction,
-            )
-        })
-        .collect();
-    entries.pending_fastlane_primary = batch
-        .fastlane_primary_transactions
-        .into_iter()
-        .filter_map(|transaction| {
-            let tx_id = postfiat_crypto_provider::bytes_to_hex(&transaction.tx_id().ok()?.0);
-            Some(postfiat_types::MempoolFastLanePrimaryEntry::new(
-                tx_id,
-                transaction,
-            ))
-        })
-        .collect();
-    entries.pending_escrow_transactions = batch
-        .escrow_transactions
-        .into_iter()
-        .map(|transaction| {
-            postfiat_types::MempoolEscrowTransactionEntry::new(
-                postfiat_execution::escrow_transaction_tx_id(&transaction),
-                transaction,
-            )
-        })
-        .collect();
-    entries.pending_nft_transactions = batch
-        .nft_transactions
-        .into_iter()
-        .map(|transaction| {
-            postfiat_types::MempoolNftTransactionEntry::new(
-                postfiat_execution::nft_transaction_tx_id(&transaction),
-                transaction,
-            )
-        })
-        .collect();
-    entries.pending_offer_transactions = batch
-        .offer_transactions
-        .into_iter()
-        .map(|transaction| {
-            postfiat_types::MempoolOfferTransactionEntry::new(
-                postfiat_execution::offer_transaction_tx_id(&transaction),
-                transaction,
-            )
-        })
-        .collect();
-    let mut ack = ValidatorLoopAck::default();
-    admit_shared_entries(data_dir, &entries, &mut ack);
 }
 
 // ---------------------------------------------------------------------------
@@ -1805,11 +1771,14 @@ fn enter_height(
 
 fn loop_tick(runtime: &mut LoopRuntime<'_>, state: &mut LoopState) -> Result<(), String> {
     let next_height = read_tip_height(&runtime.config.data_dir)?.saturating_add(1);
-    if next_height != state.height || state.context.is_none() {
+    let height_changed = next_height != state.height || state.context.is_none();
+    if height_changed {
         enter_height(runtime, state, next_height)?;
     }
 
-    // 1. Push transactions this validator admitted (RPC or local) to every peer.
+    // 1. Push transactions this validator admitted (RPC or local) to every peer,
+    // and on a height change refresh carryover pending entries to the new height's
+    // view-0 leader so entries missed at an earlier height still reach the next proposer.
     let mempool = NodeStore::new(&runtime.config.data_dir)
         .read_mempool()
         .map_err(|error| format!("validator loop mempool read failed: {error}"))?;
@@ -1822,6 +1791,28 @@ fn loop_tick(runtime: &mut LoopRuntime<'_>, state: &mut LoopState) -> Result<(),
         .unwrap_or_default();
     state.shared_tx_ids.extend(received);
     let fresh = filter_mempool(&mempool, |tx_id| !state.shared_tx_ids.contains(tx_id));
+    let fresh_ids = mempool_tx_ids(&fresh).into_iter().collect::<BTreeSet<_>>();
+    if height_changed && !mempool.is_empty() {
+        if let Some(context) = state.context.as_ref() {
+            let leader =
+                postfiat_ordering_fast::leader_for_view(&context.validator_ids, state.height, 0)
+                    .map_err(|error| format!("validator loop leader selection failed: {error}"))?;
+            if leader != runtime.node_id {
+                let carryover = filter_mempool(&mempool, |tx_id| !fresh_ids.contains(tx_id));
+                if !carryover.is_empty() {
+                    runtime.workers.share(&leader, &carryover);
+                    runtime.event(
+                        "leader_tx_refreshed",
+                        serde_json::json!({
+                            "height": state.height,
+                            "leader": leader,
+                            "entries": carryover.len(),
+                        }),
+                    );
+                }
+            }
+        }
+    }
     if !fresh.is_empty() {
         runtime.workers.share_all(&fresh);
         runtime.event(
@@ -2381,15 +2372,13 @@ fn propose(
         .and_then(|(certificate, _)| certificate.consensus_v2_certificate.as_ref())
         .and_then(|certificate| certificate.high_qc.as_ref())
         .map(|qc| qc.block.payload_hash.clone());
-    let (batch_kind, transaction_count, kind, reproposal) = if let Some(payload_hash) =
-        required_payload
-    {
+    let (batch_kind, transaction_count, kind) = if let Some(payload_hash) = required_payload {
         // The certificate's prepare QC fixes the block of this view.
         match find_reproposal_batch(runtime, height, &payload_hash) {
             Some((source, batch_kind)) => {
                 std::fs::copy(&source, &batch_file)
                     .map_err(|error| format!("validator loop re-proposal copy failed: {error}"))?;
-                (batch_kind, None, "reproposal", true)
+                (batch_kind, None, "reproposal")
             }
             None => {
                 runtime.event(
@@ -2406,7 +2395,7 @@ fn propose(
             view,
             state.consecutive_failures,
         );
-        match postfiat_node::create_mempool_batch_with_max_bytes(
+        match postfiat_node::create_mempool_batch_with_max_bytes_retaining_pending(
             MempoolBatchOptions {
                 data_dir: runtime.config.data_dir.clone(),
                 batch_file: batch_file.clone(),
@@ -2418,7 +2407,6 @@ fn propose(
                 "transparent".to_string(),
                 Some(batch.transaction_count()),
                 "transactions",
-                false,
             ),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 if !heartbeat_due {
@@ -2432,7 +2420,7 @@ fn propose(
                     );
                     return Ok(true);
                 }
-                ("transparent".to_string(), Some(0), "heartbeat", false)
+                ("transparent".to_string(), Some(0), "heartbeat")
             }
             Err(error) => {
                 runtime.event(
@@ -2482,6 +2470,18 @@ fn propose(
     let finalized = tip_after >= height;
     if finalized {
         note_tip_height_observed(&runtime.config.data_dir, tip_after);
+        if let Err(error) =
+            postfiat_node::prune_unexecutable_mempool_entries(&runtime.config.data_dir)
+        {
+            runtime.event(
+                "post_commit_mempool_prune_failed",
+                serde_json::json!({
+                    "height": height,
+                    "view": view,
+                    "error": error.to_string(),
+                }),
+            );
+        }
     }
     let timings = result.as_ref().ok().map(|report| {
         serde_json::json!({
@@ -2530,9 +2530,6 @@ fn propose(
                     "error": error,
                 }),
             );
-            if !finalized && !reproposal {
-                readmit_batch(&runtime.config.data_dir, &batch_file);
-            }
         }
     }
     Ok(true)

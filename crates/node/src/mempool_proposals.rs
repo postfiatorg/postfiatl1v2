@@ -3062,17 +3062,56 @@ fn sort_mempool_families_by_sender_sequence(mempool: &mut MempoolState) -> bool 
     reordered
 }
 
+fn is_tx_committed(
+    store: &NodeStore,
+    transactional: Option<&postfiat_storage::TransactionalStore>,
+    legacy_ids: &mut Option<HashSet<String>>,
+    tx_id: &str,
+) -> io::Result<bool> {
+    if tx_id.is_empty() {
+        return Ok(false);
+    }
+    if let Some(tx_store) = transactional {
+        return Ok(!tx_store.receipts_for_tx_id(tx_id)?.is_empty());
+    }
+    let committed_ids = match legacy_ids {
+        Some(ids) => ids,
+        None => {
+            let ids = store
+                .read_receipts()?
+                .into_iter()
+                .map(|receipt| receipt.tx_id)
+                .filter(|id| !id.is_empty())
+                .collect();
+            legacy_ids.insert(ids)
+        }
+    };
+    Ok(committed_ids.contains(tx_id))
+}
+
 /// Drops pending mempool entries that cannot execute on top of the current
 /// ledger (committed, stale-sequence, or conflicting entries) while keeping
 /// subsequent valid entries in canonical order. Runs under the mempool
 /// mutation lock so concurrent admissions are never lost.
 pub fn prune_unexecutable_mempool_entries(data_dir: &Path) -> io::Result<usize> {
     let store = NodeStore::new(data_dir);
+    if store.read_mempool()?.is_empty() {
+        return Ok(0);
+    }
+    // Always acquire the transactional redb lease before `.mempool.mutation.lock`
+    // to preserve one global lock order across validator-loop and rpc-serve.
+    let transactional_lease = store.transactional_store_lease()?;
     let _lock = store.lock_mempool_mutation()?;
     let mut mempool = store.read_mempool()?;
     if mempool.is_empty() {
         return Ok(0);
     }
+    let transactional = if store.transactional_storage_active()? {
+        transactional_lease.as_deref()
+    } else {
+        None
+    };
+    let mut legacy_committed = None;
     let genesis = store.read_genesis()?;
     let mut dry_run_ledger = admission_base_ledger(&store)?;
     let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
@@ -3083,6 +3122,9 @@ pub fn prune_unexecutable_mempool_entries(data_dir: &Path) -> io::Result<usize> 
 
     let mut kept_pending = Vec::with_capacity(mempool.pending.len());
     for entry in std::mem::take(&mut mempool.pending) {
+        if is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)? {
+            continue;
+        }
         let receipt = execute_transfer_with_compatibility(
             &genesis,
             &mut dry_run_ledger,
@@ -3098,6 +3140,9 @@ pub fn prune_unexecutable_mempool_entries(data_dir: &Path) -> io::Result<usize> 
 
     let mut kept_payment_v2 = Vec::with_capacity(mempool.pending_payment_v2.len());
     for entry in std::mem::take(&mut mempool.pending_payment_v2) {
+        if is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)? {
+            continue;
+        }
         let receipt = execute_payment_v2_with_compatibility(
             &genesis,
             &mut dry_run_ledger,
@@ -3113,6 +3158,9 @@ pub fn prune_unexecutable_mempool_entries(data_dir: &Path) -> io::Result<usize> 
 
     let mut kept_asset = Vec::with_capacity(mempool.pending_asset_transactions.len());
     for entry in std::mem::take(&mut mempool.pending_asset_transactions) {
+        if is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)? {
+            continue;
+        }
         let receipt = execute_asset_transaction_with_compatibility_and_orchard(
             &genesis,
             &mut dry_run_ledger,
@@ -3127,25 +3175,33 @@ pub fn prune_unexecutable_mempool_entries(data_dir: &Path) -> io::Result<usize> 
     }
     mempool.pending_asset_transactions = kept_asset;
 
-    if asset_execution_compatibility.atomic_swap_active(block_height) {
-        let mut kept_atomic = Vec::with_capacity(mempool.pending_atomic_swaps.len());
-        for entry in std::mem::take(&mut mempool.pending_atomic_swaps) {
-            let receipt = execute_atomic_swap_transaction_with_compatibility(
-                &genesis,
-                &mut dry_run_ledger,
-                &entry.transaction,
-                block_height,
-                asset_execution_compatibility,
-            );
-            if receipt.accepted {
-                kept_atomic.push(entry);
-            }
+    let mut kept_atomic = Vec::with_capacity(mempool.pending_atomic_swaps.len());
+    for entry in std::mem::take(&mut mempool.pending_atomic_swaps) {
+        if is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)? {
+            continue;
         }
-        mempool.pending_atomic_swaps = kept_atomic;
+        if !asset_execution_compatibility.atomic_swap_active(block_height) {
+            kept_atomic.push(entry);
+            continue;
+        }
+        let receipt = execute_atomic_swap_transaction_with_compatibility(
+            &genesis,
+            &mut dry_run_ledger,
+            &entry.transaction,
+            block_height,
+            asset_execution_compatibility,
+        );
+        if receipt.accepted {
+            kept_atomic.push(entry);
+        }
     }
+    mempool.pending_atomic_swaps = kept_atomic;
 
     let mut kept_fastlane = Vec::with_capacity(mempool.pending_fastlane_primary.len());
     for entry in std::mem::take(&mut mempool.pending_fastlane_primary) {
+        if is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)? {
+            continue;
+        }
         let receipt = execute_fastlane_primary_for_chain_with_compatibility(
             &genesis,
             &mut dry_run_ledger,
@@ -3161,6 +3217,9 @@ pub fn prune_unexecutable_mempool_entries(data_dir: &Path) -> io::Result<usize> 
 
     let mut kept_escrow = Vec::with_capacity(mempool.pending_escrow_transactions.len());
     for entry in std::mem::take(&mut mempool.pending_escrow_transactions) {
+        if is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)? {
+            continue;
+        }
         let receipt = execute_escrow_transaction_with_compatibility(
             &genesis,
             &mut dry_run_ledger,
@@ -3176,6 +3235,9 @@ pub fn prune_unexecutable_mempool_entries(data_dir: &Path) -> io::Result<usize> 
 
     let mut kept_nft = Vec::with_capacity(mempool.pending_nft_transactions.len());
     for entry in std::mem::take(&mut mempool.pending_nft_transactions) {
+        if is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)? {
+            continue;
+        }
         let receipt = execute_nft_transaction_with_compatibility(
             &genesis,
             &mut dry_run_ledger,
@@ -3191,6 +3253,9 @@ pub fn prune_unexecutable_mempool_entries(data_dir: &Path) -> io::Result<usize> 
 
     let mut kept_offer = Vec::with_capacity(mempool.pending_offer_transactions.len());
     for entry in std::mem::take(&mut mempool.pending_offer_transactions) {
+        if is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)? {
+            continue;
+        }
         let receipt = execute_offer_transaction_with_compatibility(
             &genesis,
             &mut dry_run_ledger,
@@ -3203,6 +3268,7 @@ pub fn prune_unexecutable_mempool_entries(data_dir: &Path) -> io::Result<usize> 
         }
     }
     mempool.pending_offer_transactions = kept_offer;
+    drop(transactional_lease);
 
     let removed = before.saturating_sub(mempool.len());
     if removed > 0 || reordered {
@@ -3218,6 +3284,21 @@ pub fn create_mempool_batch(options: MempoolBatchOptions) -> io::Result<Transact
 pub fn create_mempool_batch_with_max_bytes(
     options: MempoolBatchOptions,
     max_batch_bytes: Option<usize>,
+) -> io::Result<TransactionBatch> {
+    create_mempool_batch_with_max_bytes_inner(options, max_batch_bytes, true)
+}
+
+pub fn create_mempool_batch_with_max_bytes_retaining_pending(
+    options: MempoolBatchOptions,
+    max_batch_bytes: Option<usize>,
+) -> io::Result<TransactionBatch> {
+    create_mempool_batch_with_max_bytes_inner(options, max_batch_bytes, false)
+}
+
+fn create_mempool_batch_with_max_bytes_inner(
+    options: MempoolBatchOptions,
+    max_batch_bytes: Option<usize>,
+    remove_selected: bool,
 ) -> io::Result<TransactionBatch> {
     if options.max_transactions == 0 {
         return Err(io::Error::new(
@@ -3243,10 +3324,7 @@ pub fn create_mempool_batch_with_max_bytes(
 
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
-    let ledger = read_fastpay_ledger(&store)?;
     let mut mempool = store.read_mempool()?;
-    let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
-    let asset_execution_compatibility = asset_execution_compatibility_from_store(&store)?;
     enforce_mempool_state_limits(&mempool)?;
     if mempool.is_empty() {
         return Err(io::Error::new(
@@ -3254,6 +3332,16 @@ pub fn create_mempool_batch_with_max_bytes(
             "mempool has no pending transactions",
         ));
     }
+    let transactional_lease = store.transactional_store_lease()?;
+    let transactional = if store.transactional_storage_active()? {
+        transactional_lease.as_deref()
+    } else {
+        None
+    };
+    let mut legacy_committed = None;
+    let ledger = read_fastpay_ledger(&store)?;
+    let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
+    let asset_execution_compatibility = asset_execution_compatibility_from_store(&store)?;
     let read_tx_ids = mempool_state_tx_ids(&mempool);
     sort_mempool_families_by_sender_sequence(&mut mempool);
     let batch_domain = mempool_batch_domain(&genesis);
@@ -3267,6 +3355,7 @@ pub fn create_mempool_batch_with_max_bytes(
     let mut escrow_transactions = Vec::new();
     let mut nft_transactions = Vec::new();
     let mut offer_transactions = Vec::new();
+    let mut selected_tx_ids = BTreeSet::<String>::new();
     let mut remaining = Vec::new();
     let mut remaining_payments_v2 = Vec::new();
     let mut remaining_asset_transactions = Vec::new();
@@ -3289,6 +3378,9 @@ pub fn create_mempool_batch_with_max_bytes(
             || deferred_senders.contains(&entry.transfer.unsigned.from)
         {
             remaining.push(entry);
+            continue;
+        }
+        if is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)? {
             continue;
         }
         let (tx_bytes, tx_compact_bytes) =
@@ -3314,6 +3406,7 @@ pub fn create_mempool_batch_with_max_bytes(
             asset_execution_compatibility,
         );
         if receipt.accepted {
+            selected_tx_ids.insert(entry.tx_id);
             transactions.push(entry.transfer);
             selected_count = selected_count.saturating_add(1);
             used_bytes = used_bytes.saturating_add(tx_bytes);
@@ -3327,6 +3420,9 @@ pub fn create_mempool_batch_with_max_bytes(
             || deferred_senders.contains(&entry.payment.unsigned.from)
         {
             remaining_payments_v2.push(entry);
+            continue;
+        }
+        if is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)? {
             continue;
         }
         let (tx_bytes, tx_compact_bytes) =
@@ -3352,6 +3448,7 @@ pub fn create_mempool_batch_with_max_bytes(
             asset_execution_compatibility,
         );
         if receipt.accepted {
+            selected_tx_ids.insert(entry.tx_id);
             payments_v2.push(entry.payment);
             selected_count = selected_count.saturating_add(1);
             used_bytes = used_bytes.saturating_add(tx_bytes);
@@ -3378,6 +3475,9 @@ pub fn create_mempool_batch_with_max_bytes(
             remaining_asset_transactions.push(entry);
             continue;
         }
+        if is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)? {
+            continue;
+        }
         let (tx_bytes, tx_compact_bytes) =
             candidate_batch_entry_bytes(&entry.transaction, max_batch_bytes)?;
         if exceeds_batch_byte_caps(
@@ -3402,6 +3502,7 @@ pub fn create_mempool_batch_with_max_bytes(
             &orchard_balances,
         );
         if receipt.accepted {
+            selected_tx_ids.insert(entry.tx_id);
             exports += usize::from(is_export);
             asset_transactions.push(entry.transaction);
             selected_count = selected_count.saturating_add(1);
@@ -3422,6 +3523,9 @@ pub fn create_mempool_batch_with_max_bytes(
                 deferred_senders.insert(entry.transaction.unsigned.leg_1.owner.clone());
             }
             remaining_atomic_swaps.push(entry);
+            continue;
+        }
+        if is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)? {
             continue;
         }
         let (tx_bytes, tx_compact_bytes) =
@@ -3447,6 +3551,7 @@ pub fn create_mempool_batch_with_max_bytes(
             asset_execution_compatibility,
         );
         if receipt.accepted {
+            selected_tx_ids.insert(entry.tx_id);
             atomic_swap_transactions.push(entry.transaction);
             selected_count = selected_count.saturating_add(1);
             used_bytes = used_bytes.saturating_add(tx_bytes);
@@ -3459,6 +3564,9 @@ pub fn create_mempool_batch_with_max_bytes(
             .is_some_and(|(sender, _)| deferred_senders.contains(sender));
         if selected_count >= options.max_transactions || byte_limit_reached || sender_deferred {
             remaining_fastlane_primary.push(entry);
+            continue;
+        }
+        if is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)? {
             continue;
         }
         let (tx_bytes, tx_compact_bytes) =
@@ -3484,6 +3592,7 @@ pub fn create_mempool_batch_with_max_bytes(
             asset_execution_compatibility,
         );
         if receipt.accepted {
+            selected_tx_ids.insert(entry.tx_id);
             fastlane_primary_transactions.push(entry.transaction);
             selected_count = selected_count.saturating_add(1);
             used_bytes = used_bytes.saturating_add(tx_bytes);
@@ -3497,6 +3606,9 @@ pub fn create_mempool_batch_with_max_bytes(
             || deferred_senders.contains(&entry.transaction.unsigned.source)
         {
             remaining_escrow_transactions.push(entry);
+            continue;
+        }
+        if is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)? {
             continue;
         }
         let (tx_bytes, tx_compact_bytes) =
@@ -3522,6 +3634,7 @@ pub fn create_mempool_batch_with_max_bytes(
             asset_execution_compatibility,
         );
         if receipt.accepted {
+            selected_tx_ids.insert(entry.tx_id);
             escrow_transactions.push(entry.transaction);
             selected_count = selected_count.saturating_add(1);
             used_bytes = used_bytes.saturating_add(tx_bytes);
@@ -3535,6 +3648,9 @@ pub fn create_mempool_batch_with_max_bytes(
             || deferred_senders.contains(&entry.transaction.unsigned.source)
         {
             remaining_nft_transactions.push(entry);
+            continue;
+        }
+        if is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)? {
             continue;
         }
         let (tx_bytes, tx_compact_bytes) =
@@ -3560,6 +3676,7 @@ pub fn create_mempool_batch_with_max_bytes(
             asset_execution_compatibility,
         );
         if receipt.accepted {
+            selected_tx_ids.insert(entry.tx_id);
             nft_transactions.push(entry.transaction);
             selected_count = selected_count.saturating_add(1);
             used_bytes = used_bytes.saturating_add(tx_bytes);
@@ -3573,6 +3690,9 @@ pub fn create_mempool_batch_with_max_bytes(
             || deferred_senders.contains(&entry.transaction.unsigned.source)
         {
             remaining_offer_transactions.push(entry);
+            continue;
+        }
+        if is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)? {
             continue;
         }
         let (tx_bytes, tx_compact_bytes) =
@@ -3598,12 +3718,14 @@ pub fn create_mempool_batch_with_max_bytes(
             asset_execution_compatibility,
         );
         if receipt.accepted {
+            selected_tx_ids.insert(entry.tx_id);
             offer_transactions.push(entry.transaction);
             selected_count = selected_count.saturating_add(1);
             used_bytes = used_bytes.saturating_add(tx_bytes);
             compact_payload.record(BatchPayloadFamily::Offer, tx_compact_bytes);
         }
     }
+    drop(transactional_lease);
 
     if transactions.is_empty()
         && payments_v2.is_empty()
@@ -3622,7 +3744,7 @@ pub fn create_mempool_batch_with_max_bytes(
         mempool.pending_escrow_transactions = remaining_escrow_transactions;
         mempool.pending_nft_transactions = remaining_nft_transactions;
         mempool.pending_offer_transactions = remaining_offer_transactions;
-        remove_consumed_mempool_entries(&store, &read_tx_ids, &mempool)?;
+        remove_consumed_mempool_entries(&store, &read_tx_ids, &mempool, None)?;
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             "mempool has no valid pending transactions",
@@ -3657,7 +3779,12 @@ pub fn create_mempool_batch_with_max_bytes(
     mempool.pending_escrow_transactions = remaining_escrow_transactions;
     mempool.pending_nft_transactions = remaining_nft_transactions;
     mempool.pending_offer_transactions = remaining_offer_transactions;
-    remove_consumed_mempool_entries(&store, &read_tx_ids, &mempool)?;
+    remove_consumed_mempool_entries(
+        &store,
+        &read_tx_ids,
+        &mempool,
+        (!remove_selected).then_some(&selected_tx_ids),
+    )?;
     Ok(batch)
 }
 
@@ -3712,14 +3839,19 @@ fn mempool_state_tx_ids(mempool: &MempoolState) -> BTreeSet<String> {
 }
 
 /// Removes, under the mempool lock, the entries the batch took or found
-/// invalid (read but not left in `remaining`). Writing `remaining` back whole
-/// would also drop any entry admitted while the batch was being built.
+/// invalid (read but not left in `remaining` or `retain_extra`). Writing
+/// `remaining` back whole would also drop any entry admitted while the batch
+/// was being built.
 fn remove_consumed_mempool_entries(
     store: &NodeStore,
     read_tx_ids: &BTreeSet<String>,
     remaining: &MempoolState,
+    retain_extra: Option<&BTreeSet<String>>,
 ) -> io::Result<()> {
-    let kept = mempool_state_tx_ids(remaining);
+    let mut kept = mempool_state_tx_ids(remaining);
+    if let Some(extra) = retain_extra {
+        kept.extend(extra.iter().cloned());
+    }
     let consumed = read_tx_ids
         .difference(&kept)
         .cloned()
@@ -5605,5 +5737,346 @@ mod mempool_batch_tests {
         assert!(receipts_two[0].accepted);
 
         let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn retaining_mempool_batch_keeps_selected_entries_and_admits_next_sender_sequence() {
+        let data_dir = init_single_node("retain-pending");
+        let store = NodeStore::new(&data_dir);
+        let alice = create_funded_key(&data_dir, "alice", 500_000);
+        let alice_key_file = data_dir.join("alice.key.json");
+
+        let tx1 = submit_transfer_to_mempool(TransferOptions {
+            data_dir: data_dir.clone(),
+            key_file: Some(alice_key_file.clone()),
+            to: SINK_RECIPIENT.to_string(),
+            amount: 1_000,
+        })
+        .expect("admit tx1");
+        assert_eq!(tx1.transfer.unsigned.sequence, 1);
+
+        // Inject an unexecutable entry (sequence gap) alongside tx1 to verify
+        // retaining batch selection still prunes invalid entries while keeping
+        // selected in-flight entries.
+        let genesis = store.read_genesis().expect("genesis");
+        let ledger = read_fastpay_ledger(&store).expect("ledger");
+        let invalid_tx = build_signed_transfer_for_key(
+            &genesis,
+            &ledger,
+            &alice,
+            SINK_RECIPIENT.to_string(),
+            1_000,
+            99,
+        )
+        .expect("build invalid seq 99");
+        let invalid_tx_id = transfer_tx_id(&invalid_tx);
+        let mut seeded = store.read_mempool().expect("mempool");
+        seeded
+            .pending
+            .push(MempoolEntry::new(invalid_tx_id.clone(), invalid_tx));
+        store.write_mempool(&seeded).expect("write seeded mempool");
+
+        let batch_file = data_dir.join("retained.batch.json");
+        let batch = create_mempool_batch_with_max_bytes_retaining_pending(
+            MempoolBatchOptions {
+                data_dir: data_dir.clone(),
+                batch_file: batch_file.clone(),
+                max_transactions: 8,
+            },
+            Some(2_000_000),
+        )
+        .expect("create retaining batch");
+        assert_eq!(batch.transactions.len(), 1);
+        assert_eq!(transfer_tx_id(&batch.transactions[0]), tx1.tx_id);
+
+        let after_batch = store.read_mempool().expect("mempool after retaining batch");
+        assert_eq!(
+            after_batch.pending.len(),
+            1,
+            "selected tx1 must stay pending while invalid seq 99 is dropped"
+        );
+        assert_eq!(after_batch.pending[0].tx_id, tx1.tx_id);
+        let base_seq = ledger
+            .account(&alice.address)
+            .expect("alice account")
+            .sequence;
+        assert_eq!(
+            next_pending_sender_sequence(&after_batch, &alice.address, base_seq)
+                .expect("next pending sequence"),
+            2
+        );
+
+        // While tx1 is still in-flight, admitting tx2 uses sequence 2 cleanly.
+        let tx2 = submit_transfer_to_mempool(TransferOptions {
+            data_dir: data_dir.clone(),
+            key_file: Some(alice_key_file),
+            to: SINK_RECIPIENT.to_string(),
+            amount: 1_000,
+        })
+        .expect("admit tx2 while tx1 is in-flight");
+        assert_eq!(tx2.transfer.unsigned.sequence, 2);
+
+        let receipts = apply_batch(ApplyBatchOptions {
+            data_dir: data_dir.clone(),
+            batch_file,
+            certificate_file: None,
+        })
+        .expect("apply batch containing tx1");
+        assert_eq!(receipts.len(), 1);
+        assert!(receipts[0].accepted);
+
+        let pruned = prune_unexecutable_mempool_entries(&data_dir).expect("post-commit prune");
+        assert_eq!(pruned, 1, "post-commit prune must drop committed tx1");
+        let after_prune = store.read_mempool().expect("mempool after prune");
+        assert_eq!(after_prune.pending.len(), 1);
+        assert_eq!(after_prune.pending[0].tx_id, tx2.tx_id);
+        verify_mempool(NodeOptions {
+            data_dir: data_dir.clone(),
+        })
+        .expect("remaining mempool must verify cleanly");
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn prune_unexecutable_mempool_entries_purges_committed_idempotent_fastlane_primary() {
+        for (label, transactional) in [
+            ("fastlane-idempotent-legacy", false),
+            ("fastlane-idempotent-redb", true),
+        ] {
+            let data_dir = fresh_mempool_test_dir(label);
+            if transactional {
+                init_consensus_v2(InitConsensusV2Options {
+                    data_dir: data_dir.clone(),
+                    chain_id: "postfiat-mempool-fastlane-test".to_string(),
+                    node_id: "validator-0".to_string(),
+                    validator_count: 4,
+                    activation_height: 100,
+                    storage_activation_height: Some(1),
+                })
+                .expect("init transactional node");
+            } else {
+                init(InitOptions {
+                    data_dir: data_dir.clone(),
+                    chain_id: "postfiat-mempool-fastlane-test".to_string(),
+                    node_id: "validator-0".to_string(),
+                    validator_count: 4,
+                })
+                .expect("init legacy node");
+            }
+
+            let store = NodeStore::new(&data_dir);
+            let genesis = store.read_genesis().expect("genesis");
+            let genesis_digest: [u8; 48] = hex_to_bytes(&genesis_hash(&genesis))
+                .expect("genesis hash bytes")
+                .try_into()
+                .expect("48-byte genesis hash");
+            let keys = read_validator_key_file(&data_dir.join(VALIDATOR_KEYS_FILE))
+                .expect("validator keys");
+            let mut validators = keys
+                .validators
+                .iter()
+                .map(|record| postfiat_types::FastSwapValidatorV1 {
+                    validator_id: record.node_id.clone(),
+                    public_key: hex_to_bytes(&record.public_key_hex).expect("pubkey"),
+                })
+                .collect::<Vec<_>>();
+            validators.sort_by(|left, right| left.validator_id.cmp(&right.validator_id));
+            let mut committee = postfiat_types::FastSwapCommitteeV1 {
+                domain: postfiat_types::FastSwapCommitteeDomainV1 {
+                    chain: postfiat_types::FastSwapChainDomainV1 {
+                        chain_id: genesis.chain_id.clone(),
+                        genesis_hash: postfiat_types::FastSwapOpaqueHashV1(genesis_digest),
+                        protocol_version: genesis.protocol_version,
+                    },
+                    fastswap_schema_version: postfiat_types::FASTSWAP_SCHEMA_VERSION_V1,
+                    committee_epoch: 1,
+                    committee_root: postfiat_types::FastSwapCommitteeRootV1::ZERO,
+                    validator_count: 4,
+                    quorum: 3,
+                },
+                validators,
+            };
+            committee.domain.committee_root = committee.computed_root().expect("committee root");
+
+            if transactional {
+                let payload = postfiat_types::FastSwapGovernanceBootstrapPayloadV1 {
+                    committee: committee.clone(),
+                    asset_rules: Vec::new(),
+                    policies: Vec::new(),
+                    activation_height: 20,
+                };
+                let payload_file = data_dir.join("fastswap-bootstrap-payload.json");
+                fs::write(
+                    &payload_file,
+                    serde_json::to_vec_pretty(&payload).expect("serialize bootstrap payload"),
+                )
+                .expect("write bootstrap payload");
+                let amendment_file = data_dir.join("fastswap-bootstrap-amendment.json");
+                let gov_batch_file = data_dir.join("fastswap-bootstrap-batch.json");
+                let validator_ids = (0..4)
+                    .map(|index| format!("validator-{index}"))
+                    .collect::<Vec<_>>();
+                create_fastswap_governance_bootstrap(FastSwapGovernanceBootstrapOptions {
+                    data_dir: data_dir.clone(),
+                    validators: validator_ids.clone(),
+                    support: validator_ids,
+                    activation_height: 1,
+                    veto_until_height: 0,
+                    paused: false,
+                    payload_file,
+                    amendment_file,
+                    batch_file: gov_batch_file.clone(),
+                })
+                .expect("create fastswap bootstrap batch");
+                let gov_receipts = apply_unsigned_governance_fixture_for_test(ApplyBatchOptions {
+                    data_dir: data_dir.clone(),
+                    batch_file: gov_batch_file,
+                    certificate_file: None,
+                })
+                .expect("apply fastswap bootstrap");
+                assert!(
+                    gov_receipts.iter().all(|receipt| receipt.accepted),
+                    "{label}: bootstrap receipts must succeed: {gov_receipts:?}"
+                );
+                assert!(
+                    store
+                        .transactional_storage_active()
+                        .expect("transactional active check"),
+                    "{label}: redb transactional storage must be active after block 1"
+                );
+            } else {
+                let mut ledger = store.read_ledger().expect("ledger");
+                ledger.fastswap_committees.push(committee.clone());
+                store.write_ledger(&ledger).expect("write committee ledger");
+            }
+
+            let action = postfiat_types::FastLaneControlActionV1::ActivateProtocol {
+                activation_height: 20,
+            };
+            let action_digest = action.digest().expect("action digest");
+            let votes = keys
+                .validators
+                .iter()
+                .take(3)
+                .map(|record| {
+                    let mut vote = postfiat_types::FastLaneControlVoteV1 {
+                        committee: committee.domain.clone(),
+                        action_digest,
+                        validator_id: record.node_id.clone(),
+                        signature: Vec::new(),
+                    };
+                    let private_key = hex_to_bytes(&record.private_key_hex).expect("privkey");
+                    vote.signature = ml_dsa_65_sign_with_context(
+                        &private_key,
+                        &vote.signing_bytes().expect("vote bytes"),
+                        postfiat_types::FASTLANE_CONTROL_CONTEXT_V1,
+                    )
+                    .expect("sign control vote");
+                    vote
+                })
+                .collect();
+            let tx = postfiat_types::FastLanePrimaryTransactionV1 {
+                operation: postfiat_types::FastLanePrimaryOperationV1::Control {
+                    certificate: postfiat_types::FastLaneControlCertificateV1 { action, votes },
+                },
+            };
+
+            let entry =
+                admit_fastlane_primary_to_mempool(&data_dir, tx.clone()).expect("admit control tx");
+            let batch_file = data_dir.join("fastlane-control.batch.json");
+            let batch = create_mempool_batch_with_max_bytes_retaining_pending(
+                MempoolBatchOptions {
+                    data_dir: data_dir.clone(),
+                    batch_file: batch_file.clone(),
+                    max_transactions: 8,
+                },
+                Some(2_000_000),
+            )
+            .expect("create retaining batch for fastlane control");
+            assert_eq!(batch.fastlane_primary_transactions.len(), 1);
+            assert_eq!(
+                store
+                    .read_mempool()
+                    .expect("mempool after retaining batch")
+                    .pending_fastlane_primary
+                    .len(),
+                1,
+                "{label}: retaining batch must leave fastlane entry pending until commit"
+            );
+
+            let receipts = apply_batch(ApplyBatchOptions {
+                data_dir: data_dir.clone(),
+                batch_file,
+                certificate_file: None,
+            })
+            .expect("commit fastlane control batch");
+            assert_eq!(receipts.len(), 1);
+            assert!(receipts[0].accepted, "{label}: {receipts:?}");
+            assert_eq!(receipts[0].tx_id, entry.tx_id);
+
+            // Prove dry-run execution alone still accepts this idempotent op on
+            // the post-commit ledger, so committed-receipt pruning is required.
+            let mut post_commit_ledger = admission_base_ledger(&store).expect("post-commit ledger");
+            let next_height =
+                next_block_height_from_chain_tip(&store, &genesis).expect("next height");
+            let compat = asset_execution_compatibility_from_store(&store).expect("compat");
+            let dry_run = execute_fastlane_primary_for_chain_with_compatibility(
+                &genesis,
+                &mut post_commit_ledger,
+                &tx,
+                next_height,
+                compat,
+            );
+            assert!(
+                dry_run.accepted,
+                "{label}: ActivateProtocol must remain dry-run idempotent after commit"
+            );
+
+            // 1. prune_unexecutable_mempool_entries must purge the committed entry.
+            let removed = prune_unexecutable_mempool_entries(&data_dir).expect("prune committed");
+            assert_eq!(
+                removed, 1,
+                "{label}: committed idempotent FastLane entry must be pruned"
+            );
+            assert!(
+                store
+                    .read_mempool()
+                    .expect("mempool after prune")
+                    .is_empty(),
+                "{label}: mempool must be empty after pruning committed FastLane entry"
+            );
+
+            // 2. If re-inserted into mempool.json, retaining batch selection must
+            // refuse to re-select it and drop it as consumed.
+            let mut stale_mempool = MempoolState::empty();
+            stale_mempool.pending_fastlane_primary.push(entry);
+            store
+                .write_mempool(&stale_mempool)
+                .expect("re-insert committed entry");
+            let retry = create_mempool_batch_with_max_bytes_retaining_pending(
+                MempoolBatchOptions {
+                    data_dir: data_dir.clone(),
+                    batch_file: data_dir.join("fastlane-retry.batch.json"),
+                    max_transactions: 8,
+                },
+                Some(2_000_000),
+            );
+            assert!(
+                retry
+                    .as_ref()
+                    .is_err_and(|error| error.kind() == io::ErrorKind::NotFound),
+                "{label}: already-committed FastLane entry must not be re-selected: {retry:?}"
+            );
+            assert!(
+                store
+                    .read_mempool()
+                    .expect("mempool after skipped re-selection")
+                    .is_empty(),
+                "{label}: skipped committed entry must be purged from mempool"
+            );
+
+            let _ = fs::remove_dir_all(&data_dir);
+        }
     }
 }
