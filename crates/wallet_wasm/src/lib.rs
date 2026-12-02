@@ -1008,11 +1008,10 @@ pub fn parse_rpc_response(response_json: &str) -> Result<JsValue, JsValue> {
             .map_err(|_| JsValue::from_str("reflect set failed"))?;
     }
     if let Some(res) = &response.result {
-        let res_str = serde_json::to_string(res)
-            .map_err(|e| JsValue::from_str(&format!("result serialize: {e}")))?;
-        let parsed = js_sys::JSON::parse(&res_str)
-            .map_err(|_| JsValue::from_str("result JSON.parse failed"))?;
-        js_sys::Reflect::set(&result, &"result".into(), &parsed)
+        // JSON.parse would round integers above 2^53; they come back as
+        // BigInt, as from the signing exports.
+        let converted = serde_value_to_js_lossless(res)?;
+        js_sys::Reflect::set(&result, &"result".into(), &converted)
             .map_err(|_| JsValue::from_str("reflect set failed"))?;
     } else {
         js_sys::Reflect::set(&result, &"result".into(), &JsValue::NULL)
