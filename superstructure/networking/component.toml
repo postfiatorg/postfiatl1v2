@@ -4,11 +4,24 @@ kind = "module"
 core = true
 visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
-summary = ""
+summary = "Pure validator topology builder, SHA3-384 domain-bound message framing, and deterministic fault-plan simulator (crates/network); TCP transport and ML-DSA-65 envelope auth live in crates/node."
 depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
 
 [spec]
-path = ""     # no spec document exists for this component yet
+path = "docs/specs/networking-v1.md"
+
+[[docs]]
+path = "docs/review/network-mempool-review-20260911.md"
+title = "Network and mempool admission review (Burn 3 A4)"
+
+[[proofs]]
+package = "formal/lean/network-framing"
+kind = "lean4"
+covers = "crates/network/src/lib.rs"
+
+[[verification]]
+path = "crates/fuzz_harness"
+kind = "fuzz"
 
 [code]
 paths = ["crates/network"]
