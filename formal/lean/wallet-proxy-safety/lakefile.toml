@@ -1,0 +1,10 @@
+name = "wallet_proxy_safety"
+version = "0.1.0"
+defaultTargets = ["WalletProxySafety", "wallet_proxy_safety_check"]
+
+[[lean_lib]]
+name = "WalletProxySafety"
+
+[[lean_exe]]
+name = "wallet_proxy_safety_check"
+root = "Main"
