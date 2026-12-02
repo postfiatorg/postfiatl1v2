@@ -1,0 +1,10 @@
+name = "pfusdc_vault"
+version = "0.1.0"
+defaultTargets = ["PfUsdcVault", "pfusdc_vault_check"]
+
+[[lean_lib]]
+name = "PfUsdcVault"
+
+[[lean_exe]]
+name = "pfusdc_vault_check"
+root = "Main"
