@@ -11,8 +11,8 @@ depends_on = []       # other component ids; code-level dependencies are derived
 path = "docs/specs/asset-orchard-swap-circuit-design-v2.md"
 
 [[proofs]]
-package = "formal/lean/orchard-pool"
-covers = "crates/privacy/src/lib.rs (note minting, nullifier double-spend prevention, value conservation, and turnstile migration uniqueness; does not cover Halo2/Orchard circuits in crates/privacy_orchard)"
+package = "formal/lean/debug-shielded-pool"
+covers = "crates/privacy/src/lib.rs (debug shielded pool only: mint_debug_note_with_creator_for_chain, spend_debug_note_for_chain, migrate_debug_note — gated to local/test/devnet chain ids at crates/proofs/src/lib.rs:186-199; no Orchard pool accounting OrchardPoolState, Orchard nullifier set, Orchard value balance, or Halo2/Orchard zk-SNARK circuits in crates/privacy_orchard are modelled)"
 
 [code]
 paths = ["crates/privacy_orchard", "crates/privacy"]
