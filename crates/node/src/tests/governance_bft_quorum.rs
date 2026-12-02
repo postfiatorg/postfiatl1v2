@@ -2337,6 +2337,79 @@ fn governance_bft_activation_refuses_a_rotation_sharing_an_active_key() {
     );
 }
 
+/// Second read of #403: a rotation admitted before the gate that activates
+/// after it onto another active validator's key must not stall commits at
+/// its activation height. It is refused there instead, the same way on
+/// every node, and a corrective rotation is admitted after it.
+#[test]
+fn governance_bft_refuses_a_pre_gate_rotation_sharing_a_key_at_activation() {
+    let c = chain("pre-gate-share-at-activation", 6);
+    let (gate, _) = signed_amendment_batch(
+        &c,
+        postfiat_types::GOVERNANCE_KIND_GOVERNANCE_BFT_QUORUM_V1_ACTIVATION_HEIGHT,
+        3,
+        5,
+        &[0, 1, 2, 3, 4],
+        "schedule-gate",
+    )
+    .unwrap();
+    assert!(apply_file(&c, gate).unwrap().iter().all(|r| r.accepted));
+    let taken = c.keys.validators[5].public_key_hex.clone();
+    let rotation =
+        signed_key_rotation_batch_activating(&c, 0, &taken, "pre-gate-share", &[0, 1, 2, 3, 4], 2)
+            .unwrap();
+    assert!(apply_file(&c, rotation).unwrap().iter().all(|r| r.accepted));
+    let filler = |tag: &str, height: u32| {
+        signed_amendment_batch(
+            &c,
+            postfiat_types::GOVERNANCE_KIND_FASTPAY_FEE_V1_ACTIVATION_HEIGHT,
+            height,
+            5,
+            &[0, 1, 2, 3, 4],
+            tag,
+        )
+        .unwrap()
+        .0
+    };
+    assert!(apply_file(&c, filler("at-gate", 500)).unwrap().iter().all(|r| r.accepted));
+    assert_eq!(tip(&c), 3);
+    let receipts = apply_file(&c, filler("at-activation", 501)).unwrap();
+    assert!(receipts.iter().all(|r| r.accepted), "{receipts:?}");
+    assert_eq!(tip(&c), 4, "the activation block commits");
+    let distinct_keys = |c: &C| {
+        let registry = read_validator_registry_file(&c.dir.join(VALIDATOR_REGISTRY_FILE)).unwrap();
+        let governance = c.store.read_governance().unwrap();
+        let active = active_validator_ids(&governance).unwrap();
+        crate::consensus_artifacts::distinct_validator_key_count(
+            "pre-gate-share",
+            &registry,
+            active.iter().map(String::as_str),
+        )
+        .unwrap()
+    };
+    assert_eq!(distinct_keys(&c), 6, "the rotation does not apply");
+    let governance = c.store.read_governance().unwrap();
+    assert_eq!(
+        governance.refused_validator_registry_update_ids,
+        [governance.validator_registry_updates[0].update_id.clone()],
+        "the refusal is recorded"
+    );
+    let fresh = bytes_to_hex(&ml_dsa_65_keygen_from_seed(&[231; 32]).public_key);
+    let correction = signed_key_rotation_batch(&c, 0, &fresh, "corrective").unwrap();
+    assert!(apply_file(&c, correction).unwrap().iter().all(|r| r.accepted));
+    assert_eq!(tip(&c), 5);
+    let registry = read_validator_registry_file(&c.dir.join(VALIDATOR_REGISTRY_FILE)).unwrap();
+    assert_eq!(registry.validators[0].public_key_hex, fresh);
+    assert_eq!(distinct_keys(&c), 6);
+    // Block replay records the same refusal before the activation block's
+    // state root and skips the refused rotation afterwards.
+    let report = verify_blocks(NodeOptions {
+        data_dir: c.dir.clone(),
+    })
+    .unwrap();
+    assert!(report.verified, "{report:?}");
+}
+
 /// A pending rotation recorded before the gate that alone will give two
 /// active ids one key does not make every later batch refused: an unrelated
 /// batch introduces no shared key of its own and is admitted.

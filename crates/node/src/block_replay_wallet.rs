@@ -1472,7 +1472,40 @@ fn validator_registry_update_effect_already_reflected(
 ///   is rewound while they stay marked as applied (the never-applied
 ///   drill-rotation case). Certificate vote verification then still
 ///   fail-closes on the reconstructed registry.
+///
+/// Updates refused at activation (governance BFT quorum v1) never apply:
+/// replay records each refusal at the height whose commit recorded it,
+/// before that block's state root, as the commit's due activation does.
 pub(super) fn activate_validator_registry_updates_for_height(
+    genesis: &Genesis,
+    registry: &mut ValidatorRegistry,
+    governance: &mut GovernanceState,
+    applied_update_ids: &mut HashSet<String>,
+    block: &BlockRecord,
+    policy: RegistryReplayPolicy<'_>,
+) -> io::Result<()> {
+    apply_due_validator_registry_updates_for_height(
+        genesis,
+        registry,
+        governance,
+        applied_update_ids,
+        block,
+        policy,
+    )?;
+    for refusal in validator_registry_updates_refused_at_activation(
+        genesis,
+        governance,
+        registry,
+        block.header.height,
+    )? {
+        governance
+            .refused_validator_registry_update_ids
+            .push(refusal.update_id);
+    }
+    Ok(())
+}
+
+fn apply_due_validator_registry_updates_for_height(
     genesis: &Genesis,
     registry: &mut ValidatorRegistry,
     governance: &mut GovernanceState,
@@ -1501,6 +1534,9 @@ pub(super) fn activate_validator_registry_updates_for_height(
         .filter(|update| {
             update.activation_height < block_height
                 && !applied_update_ids.contains(&update.update_id)
+                && !governance
+                    .refused_validator_registry_update_ids
+                    .contains(&update.update_id)
         })
         .cloned()
         .collect::<Vec<_>>();
@@ -1675,14 +1711,31 @@ pub(super) fn live_validator_registry_after_due_updates(
         &registry,
         &governance.validator_registry_updates,
     );
+    // Governance BFT quorum v1, defense in depth: the commit's due
+    // activation records every update refused at activation, and admission
+    // refuses a batch leading to another one.
+    if let Some(refusal) = validator_registry_updates_refused_at_activation(
+        genesis,
+        governance,
+        &registry,
+        block_height,
+    )?
+    .into_iter()
+    .next()
+    {
+        return Err(refusal.error("live validator registry activation"));
+    }
     let mut changed = false;
-    let before = registry.clone();
     for update in governance
         .validator_registry_updates
         .iter()
         .skip(applied_prefix_len)
     {
-        if update.activation_height > block_height {
+        if update.activation_height > block_height
+            || governance
+                .refused_validator_registry_update_ids
+                .contains(&update.update_id)
+        {
             continue;
         }
         if !validator_registry_update_can_live_apply(update, governance)? {
@@ -1697,18 +1750,83 @@ pub(super) fn live_validator_registry_after_due_updates(
         )?;
         changed = true;
     }
-    // Governance BFT quorum v1, defense in depth: admission already refuses
-    // an action leading here; an activation must not make active ids share a
-    // key either.
-    if changed && postfiat_types::governance_bft_quorum_v1_active(genesis, governance, block_height)
-    {
-        consensus_artifacts::verify_no_new_shared_active_key(
-            "live validator registry activation",
-            &consensus_artifacts::active_ids_sharing_a_key(governance, &before)?,
-            &consensus_artifacts::active_ids_sharing_a_key(governance, &registry)?,
-        )?;
-    }
     Ok(changed.then_some(registry))
+}
+
+/// A recorded validator registry update refused at activation, with the
+/// active ids sharing a key before it and after it would apply.
+pub(super) struct RefusedRegistryActivation {
+    pub(super) update_id: String,
+    before: HashSet<String>,
+    after: HashSet<String>,
+}
+
+impl RefusedRegistryActivation {
+    fn error(&self, label: &str) -> io::Error {
+        consensus_artifacts::verify_no_new_shared_active_key(label, &self.before, &self.after)
+            .err()
+            .unwrap_or_else(|| io::Error::other(format!("{label}: refused registry update")))
+    }
+}
+
+/// Governance BFT quorum v1: the recorded registry updates that reach
+/// activation at `block_height` (as the live activation walks them) and
+/// would leave active ids sharing a public key they did not share before.
+/// Admission refuses such an update once the gate is active, but one
+/// admitted before the gate can activate after it. Refusing it at
+/// activation, instead of failing the commit, keeps the block committable;
+/// the commit records the refusal before its state root, so every node and
+/// block replay skip the update from then on. Below the gate nothing is
+/// refused. An update that cannot apply for another reason is left to
+/// activation, which fails closed on it as before.
+pub(super) fn validator_registry_updates_refused_at_activation(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+    registry: &ValidatorRegistry,
+    block_height: u64,
+) -> io::Result<Vec<RefusedRegistryActivation>> {
+    let mut refused = Vec::new();
+    if !postfiat_types::governance_bft_quorum_v1_active(genesis, governance, block_height) {
+        return Ok(refused);
+    }
+    let applied_prefix_len = applied_validator_registry_update_prefix_len(
+        registry,
+        &governance.validator_registry_updates,
+    );
+    let mut projected_registry = registry.clone();
+    let mut projected = governance.clone();
+    for update in &governance.validator_registry_updates[applied_prefix_len..] {
+        if update.activation_height > block_height
+            || governance
+                .refused_validator_registry_update_ids
+                .contains(&update.update_id)
+            || !validator_registry_update_can_live_apply(update, governance)?
+        {
+            continue;
+        }
+        let mut next_registry = projected_registry.clone();
+        if apply_validator_registry_update_to_registry(&mut next_registry, update).is_err() {
+            continue;
+        }
+        let mut next = projected.clone();
+        if update.operation != VALIDATOR_REGISTRY_OP_ROTATE_KEY {
+            set_active_validator_ids(&mut next, validator_registry_update_new_validators(update))?;
+        }
+        let before =
+            consensus_artifacts::active_ids_sharing_a_key(&projected, &projected_registry)?;
+        let after = consensus_artifacts::active_ids_sharing_a_key(&next, &next_registry)?;
+        if after.is_subset(&before) {
+            projected_registry = next_registry;
+            projected = next;
+        } else {
+            refused.push(RefusedRegistryActivation {
+                update_id: update.update_id.clone(),
+                before,
+                after,
+            });
+        }
+    }
+    Ok(refused)
 }
 
 pub(super) struct DueValidatorRegistryActivations {
@@ -1873,6 +1991,9 @@ pub(super) fn activate_due_validator_registry_updates_for_commit(
     {
         if update.activation_height >= block_height
             || update.operation == VALIDATOR_REGISTRY_OP_ROTATE_KEY
+            || governance
+                .refused_validator_registry_update_ids
+                .contains(&update.update_id)
         {
             continue;
         }
@@ -1892,6 +2013,17 @@ pub(super) fn activate_due_validator_registry_updates_for_commit(
         if active_validator_ids(governance)? != previous {
             governance_changed = true;
         }
+    }
+    for refusal in validator_registry_updates_refused_at_activation(
+        genesis,
+        governance,
+        &registry,
+        block_height,
+    )? {
+        governance
+            .refused_validator_registry_update_ids
+            .push(refusal.update_id);
+        governance_changed = true;
     }
     Ok(DueValidatorRegistryActivations {
         registry: registry_changed.then_some(registry),

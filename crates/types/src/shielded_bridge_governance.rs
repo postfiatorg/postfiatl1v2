@@ -1521,6 +1521,11 @@ pub struct GovernanceState {
     pub atomic_swap_paused: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub validator_registry_updates: Vec<ValidatorRegistryUpdateRecord>,
+    /// Ids of recorded validator registry updates refused at activation
+    /// (governance BFT quorum v1: they would leave two active validators on
+    /// one public key). They never apply.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused_validator_registry_update_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cobalt_authority_transitions: Vec<CobaltGovernanceAuthorityTransitionV1>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1551,6 +1556,7 @@ impl GovernanceState {
             orchard_pool_paused: false,
             atomic_swap_paused: false,
             validator_registry_updates: Vec::new(),
+            refused_validator_registry_update_ids: Vec::new(),
             cobalt_authority_transitions: Vec::new(),
             amendment_activation_records: Vec::new(),
             amendment_supersession_records: Vec::new(),

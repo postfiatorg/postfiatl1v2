@@ -1166,6 +1166,13 @@ pub(super) fn append_governance_state(bytes: &mut Vec<u8>, governance: &Governan
             record,
         );
     }
+    if !governance.refused_validator_registry_update_ids.is_empty() {
+        append_string_list(
+            bytes,
+            "governance.refused_validator_registry_update",
+            &governance.refused_validator_registry_update_ids,
+        );
+    }
     if !governance.cobalt_authority_transitions.is_empty() {
         append_canonical_usize(
             bytes,
@@ -2063,6 +2070,7 @@ fn assert_governance_state_commitment_inventory_complete(governance: &Governance
         orchard_pool_paused: _,
         atomic_swap_paused: _,
         validator_registry_updates: _,
+        refused_validator_registry_update_ids: _,
         cobalt_authority_transitions: _,
         amendment_activation_records: _,
         amendment_supersession_records: _,
