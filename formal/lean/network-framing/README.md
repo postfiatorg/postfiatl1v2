@@ -41,12 +41,15 @@ this model does not automatically update.
   `HashModel.EqualLenPayloadHashInjective` assumes injectivity of **both the hash
   function and the preimage encoding combined** on equal-length payloads—it is
   stronger than cryptographic collision resistance alone. In Rust,
-  `validate_domain` (`crates/network/src/lib.rs:286-304`) allows embedded `\n`
-  in `chain_id`, and `frame_message` formats a newline-delimited `key=value`
-  string where `to: None` and `to: Some("*")` both format as `to=*` and
-  `from`/`topic` are not checked for `\n`. Because of those unescaped newline
-  and wildcard cases, `EqualLenPayloadHashInjective` does **not** hold for
-  Rust's current text preimage encoding without restricting inputs.
+  `network_payload_hash` (`crates/network/src/lib.rs:271-284`) formats the
+  newline-delimited prefix `chain_id`, `genesis_hash` (96 lowercase hex chars),
+  `protocol_version`, and `payload_len` followed by raw `payload` bytes, while
+  `validate_domain` (`crates/network/src/lib.rs:286-304`) does not reject
+  embedded `\n` in `chain_id`; because of unescaped `\n` in `chain_id`,
+  `EqualLenPayloadHashInjective` does **not** hold for Rust's current
+  `network_payload_hash` preimage without restricting `chain_id`. Separately,
+  `frame_message`'s `message_id` preimage formats `to: None` and `to: Some("*")`
+  identically as `to=*` and does not reject `\n` in `from` or `topic`.
 - **Whitespace trimming difference:** Lean's `String.trim` strips fewer Unicode
   whitespace characters than Rust's `str::trim()`, so `validDomain` and
   `applyFaultPlan` non-empty checks can disagree on non-ASCII whitespace.
