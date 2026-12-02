@@ -24,13 +24,13 @@
 
 ## Decisions made (2 December 2026)
 
-- [x] **The default signature scheme on the new chain is ML-DSA-87.** It replaces ML-DSA-65 at the reset, for accounts, validator votes, governance and fast payments. ML-DSA-87 is the signature scheme CNSA 2.0 names for general use.
+- [x] **The default signature scheme on the new chain is ML-DSA-87.** It is the signature scheme CNSA 2.0 names for general use. The spec proposes it for every role that signs with ML-DSA-65 today: accounts, validator votes, governance, fast payments, release signing and uptime observers.
 - [x] **The default path meets CNSA 2.0 for signatures.** A chain where every account and validator uses the default is at that level.
 - [x] **The second scheme is SLH-DSA, for accounts.** It is hash-based and does not rest on lattices. It is for accounts that sign rarely, such as the treasury and issuers. It is a NIST standard (FIPS 205) and is **not** on the CNSA 2.0 list (the NSA's answers say it is "not part of CNSA"), so an account that picks it is outside CNSA 2.0 by choice. It is there so that funds held by such accounts do not rest on one family of mathematics.
 - [x] **Signatures come first, then performance.** The new signatures are larger, so every number is measured again after they land.
 - [x] **The proper fix, not the quick one,** when both exist.
 
-**What this does not settle: validators.** Consensus still rests on lattices alone. If lattices weaken, validator votes weaken whatever accounts use. One SLH-DSA signature at the 256-bit level is 29,792 bytes. With every validator's vote in two certificates, as today, 25 validators would carry about 1.5 MB of such signatures written in binary, in a block limited to 2 MB; in today's hexadecimal text it would be double and would not fit. With only the quorum's 17 votes and one certificate it would be about 0.5 MB. So a hash-based fallback for validators is possible only after the block changes of section 3. CNSA 2.0's own hash-based schemes, LMS and XMSS, are no help here: they must never sign twice with the same state, which suits signing a firmware image and not a validator that votes every few seconds.
+**What this does not settle: validators.** Consensus still rests on lattices alone. If lattices weaken, validator votes weaken whatever accounts use. One SLH-DSA signature at the 256-bit level is 29,792 bytes. With every validator's vote in two certificates, as today, 25 validators would carry about 1.5 MB of such signatures written in binary, and double that in today's hexadecimal text, against a 4 MB cap on one message between validators. With only the quorum's 17 votes and one certificate it would be about 0.5 MB. So a hash-based fallback for validators is possible only after the block changes of section 3. CNSA 2.0's own hash-based schemes, LMS and XMSS, are no help here: they must never sign twice with the same state, which suits signing a firmware image and not a validator that votes every few seconds.
 
 ## Decisions waiting on Alex
 
@@ -40,6 +40,7 @@
 | Quorum-only votes in a certificate, and one certificate per block in place of two | Both, if the consensus proofs still hold without the extra votes | STEP 4 starts |
 | Address length | 32 bytes, as milestone 11 recommends | STEP 4 starts |
 | The hash used for addresses and block roots: SHA3-384 today, which CNSA 2.0 does not list; it lists SHA-384 and SHA-512 | Move to SHA-384 at the reset, the only point where it can change | STEP 4 starts |
+| The SLH-DSA parameter set, and whether accounts can use it from the first block | SLH-DSA-256s, from the first block, as the spec proposes | STEP 1 ends |
 | Private payments: rebuild their proofs for ML-DSA-87, or keep ML-DSA-65 there as a stated exception | Decide from the cost in the spec | STEP 4 starts |
 | One parameters file for the first block | Yes, as milestone 11 recommends | STEP 4 starts |
 | Who signs off the cryptography in the signatures spec | A named person outside the authoring session. The harness score checks the writing, not the cryptography | STEP 1 ends |
@@ -61,7 +62,7 @@ Each checklist item below carries a tag. **[live]** is a fault on today's chain.
 
 ## 1. Signature types
 
-Task: `task_1e81b3a8a37006b487ffe4d668fa8ee1`. The [signatures spec](https://github.com/postfiatorg/postfiatl1v2/pull/480) is written, scored 87.7 and not yet fact-checked or merged. Owner: Alex.
+Task: `task_1e81b3a8a37006b487ffe4d668fa8ee1`. The [signatures spec](https://github.com/postfiatorg/postfiatl1v2/pull/480) is written, scored 88.4 and fact-checked by a second reader, with all 22 findings corrected. Owner: Alex.
 
 **Today.** The code accepts ML-DSA-65 and nothing else. The sizes are fixed in `crates/crypto_provider/src/lib.rs:17-18` and the first-block key length in `crates/types/src/genesis_registry.rs:61`. About 200 source files name ML-DSA-65. A transfer naming any other scheme is refused in `execute_transfer_checked` (`crates/execution/src/entrypoints.rs:271`).
 
@@ -75,8 +76,8 @@ Task: `task_1e81b3a8a37006b487ffe4d668fa8ee1`. The [signatures spec](https://git
 
 Each signature grows by 1,318 bytes, which is 40%. Each key grows by 640 bytes, which is 33%. The parameter set for SLH-DSA is fixed in the spec; the row shows the smallest-signature set at the highest level.
 
-- [x] **[first block]** Spec written and scored at 86 or above (87.7).
-- [ ] **[first block]** Spec fact-checked by a second reader.
+- [x] **[first block]** Spec written and scored at 86 or above (88.4).
+- [x] **[first block]** Spec fact-checked by a second reader; 4 blockers, 10 smaller faults and 8 nits corrected.
 - [ ] **[first block]** A named person signs off the cryptography in the spec.
 - [ ] **[first block]** Measured signing and checking times for each scheme, in the node, in the browser wallet and in the proof programs, beside the byte sizes.
 - [ ] **[first block]** A person confirms the NSA release and the CNSA 2.0 answers at the source.
@@ -147,7 +148,9 @@ So about 7,200 of each vote's 11,600 bytes are avoidable: 3,904 because the key 
 | Today's text format | ML-DSA-87 | 15,500 |
 | Signature in binary, key not repeated, other fields unchanged | ML-DSA-87 | 5,700 |
 
-In today's format the move to ML-DSA-87 makes each vote about a third larger. The default block limit is 2,000,000 bytes (`crates/node/src/validator_loop.rs:96`). A block grows by about 30 KB for each validator added, so a block with one transfer reaches the limit near 65 validators on ML-DSA-65 and near 49 on ML-DSA-87. With a compact vote format, a vote on ML-DSA-87 is about half the size of a vote today, and smaller again if the other fields are also written in binary. The compact format pays for the signature change and more. It changes what validators sign and store, so it belongs in STEP 4 with the other first-block formats. The 49 figure assumes the unexplained bytes grow in step with the votes.
+In today's format the move to ML-DSA-87 makes each vote about a third larger. A block grows by about 30 KB for each validator added, so a block with one transfer at 25 validators goes from the 768 KB measured to about 1.0 MB. With a compact vote format, a vote on ML-DSA-87 is about half the size of a vote today, and smaller again if the other fields are also written in binary. The compact format pays for the signature change and more. It changes what validators sign and store, so it belongs in STEP 4 with the other first-block formats.
+
+Two limits bound this. The transactions in a block are capped at 2,000,000 bytes (`DEFAULT_MAX_BLOCK_BYTES`, `crates/node/src/validator_loop.rs:96`); the votes are not inside that cap. One message between validators is capped at 4,194,304 bytes (`MAX_NODE_TRANSPORT_FRAME_BYTES`, `crates/node/src/lib.rs:307`). Whether a full block with its votes must fit in one message was not checked.
 
 **What is not known.** Where the remaining bytes go: two certificates explain about 23 of the 30 KB a block gains for each validator. How fast a validator's disk really fills: arithmetic gives 5.6 GB a day at six validators and 22 GB a day at 25, if a block is stored at its measured size every 3 s, and far less when the chain is idle and makes a block every five minutes. Whether an old block's certificates can ever be dropped.
 

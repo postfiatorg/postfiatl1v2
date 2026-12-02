@@ -7,8 +7,8 @@
 Tick each one as it is settled. The first option is the recommendation.
 
 - [x] **1. Signature schemes on the new chain.** Today the code accepts ML-DSA-65 and nothing else.
-  - **Decided 2 December: ML-DSA-87 by default, SLH-DSA for accounts.** ML-DSA-87 is the level CNSA 2.0 names. It is used for accounts, validators, governance, fast payments, release signing and observers. SLH-DSA-256s is hash-based and outside CNSA 2.0. Accounts can choose it from the first block; it is for accounts that sign rarely, such as the treasury and issuers, and it is the fallback. The rules are in the [signatures spec](https://github.com/postfiatorg/postfiatl1v2/pull/480); the work is on [Network P0s](12-network-p0s.md).
-  - Not chosen: ML-DSA only. Not chosen: every validator vote signed with both, which is 37 KB a vote against 7 KB.
+  - **Decided 2 December: ML-DSA-87 by default, SLH-DSA as the second scheme, for accounts.** ML-DSA-87 is the level CNSA 2.0 names. SLH-DSA is hash-based and outside CNSA 2.0; it is for accounts that sign rarely, such as the treasury and issuers, and it is the fallback. The rules are in the [signatures spec](https://github.com/postfiatorg/postfiatl1v2/pull/480); the work is on [Network P0s](12-network-p0s.md).
+  - Proposed in the spec, not yet decided: ML-DSA-87 for every role that signs today (validators, governance, fast payments, release signing, observers); the SLH-DSA-256s parameter set; SLH-DSA open to accounts from the first block; no validator vote signed with both, which would be 37 KB a vote against 7 KB.
   - Still open: whether validators get a path that does not rest on lattices.
 
 - [ ] **2. Address length.** Today 20 bytes, which gives 80 bits against a quantum search.
@@ -189,8 +189,8 @@ Paper 1's own words: the algorithms are "galactic". The running times are asympt
 
 | Where | What we use | Depends on lattices |
 | --- | --- | --- |
-| Account signatures | ML-DSA-65 only today. New chain: ML-DSA-87 by default, SLH-DSA-256s by choice. | Default yes; SLH-DSA no |
-| Validator votes, governance, fast payments | ML-DSA-65 today. New chain: ML-DSA-87. | Yes |
+| Account signatures | ML-DSA-65 only today. New chain: ML-DSA-87 by default, SLH-DSA by choice. | Default yes; SLH-DSA no |
+| Validator votes, governance, fast payments | ML-DSA-65 today. Proposed for the new chain: ML-DSA-87. | Yes |
 | Validator link (parked, #370) | ML-KEM-768 with X25519. Below CNSA 2.0, which names ML-KEM-1024. | Yes |
 | Private transfers (PFSH02 and PFSH03) | Hash-based proofs | No |
 | Addresses | 20 bytes of a SHA3-384 hash of the public key. CNSA 2.0 lists SHA-384 and SHA-512, not SHA3-384. | No |
