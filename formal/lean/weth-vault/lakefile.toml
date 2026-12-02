@@ -1,0 +1,10 @@
+name = "weth_vault"
+version = "0.1.0"
+defaultTargets = ["WethVault", "weth_vault_check"]
+
+[[lean_lib]]
+name = "WethVault"
+
+[[lean_exe]]
+name = "weth_vault_check"
+root = "Main"

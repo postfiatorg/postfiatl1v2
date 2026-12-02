@@ -10,6 +10,10 @@ depends_on = []       # other component ids; code-level dependencies are derived
 [spec]
 path = "docs/specs/shielded-perp-venue-funding-mvp-spec.md"
 
+[[proofs]]
+package = "formal/lean/weth-vault"
+covers = "crates/ethereum-contracts/src/WETHBridgeVaultL1.sol (9-decimal pfETH atom-to-WETH-wei scaling solvency, u64 obligation bound, pause guard, and deposit/withdrawal/burn replay prevention; does not cover ExitExecutorV1.sol or SP1 verifier)"
+
 [code]
 paths = []
 keywords = ["shielded_funding", "shielded-funding"]   # source files that name one of these belong to this component
