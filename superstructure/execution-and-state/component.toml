@@ -27,7 +27,7 @@ covers = "crates/execution/src/owned_transfer_recovery.rs (hand-written model of
 
 [[proofs]]
 package = "formal/lean/navcoin-vault"
-covers = "crates/execution/src/market_policy.rs, crates/execution/src/nav_vault_asset_execution.rs, crates/execution/src/b23_facility.rs (hand-written model of NAV primary-market arithmetic, rounding, backing-floor solvency, and multi-venue supply conservation; see package README for known deviations)"
+covers = "crates/execution/src/market_policy.rs (mul_div_floor, mul_div_ceil, integer_sqrt_floor, integer_sqrt_ceil, compute_nav_floor*, compute_backing_capacity*, post_mint_backing_invariant_holds*, compute_discount_boundary, compute_premium_boundary, compute_reserve_deploy_cap, compute_mint_cap), crates/execution/src/nav_vault_asset_execution.rs (pftl_uniswap_v2_base_value, apply_pftl_uniswap_primary_subscribe_v2, apply_pftl_uniswap_primary_redeem, and PFTL-Uniswap route transitions), crates/execution/src/b23_facility.rs (b23_facility_credit_minted_inventory, b23_facility_transfer_offer_inventory); hand-written model, see package README for known deviations"
 
 [[proofs]]
 package = "formal/lean/bridge-finality"
