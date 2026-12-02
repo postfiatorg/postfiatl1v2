@@ -1,3 +1,5 @@
+executables = ["wallet_proxy_safety_check"]
+
 [theorems]
 "WalletProxySafety.admission_preserves_valid" = "d9fb99ec2d2d35925e4a812cb376e64017a67e9b922dea0c0a396650f14872fe"
 "WalletProxySafety.admission_rejects_concurrency_exceeded" = "a73e34c29915eef0bd992844ce257bc2dafec4e8491b5344c7990f8342bdba5a"
