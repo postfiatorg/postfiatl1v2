@@ -11,6 +11,15 @@ use std::{
 
 mod address;
 pub use address::*;
+pub mod signature;
+pub use signature::{
+    AllowedSchemes, SignatureError, SignatureFamily, SignatureKeyPair, SignatureScheme,
+    MAX_SIGNATURE_CONTEXT_BYTES, ML_DSA_65_PRIVATE_KEY_BYTES, ML_DSA_87_ALGORITHM,
+    ML_DSA_87_PRIVATE_KEY_BYTES, ML_DSA_87_PUBLIC_KEY_BYTES, ML_DSA_87_SIGNATURE_BYTES,
+    SLH_DSA_256S_PRIVATE_KEY_BYTES, SLH_DSA_256S_PUBLIC_KEY_BYTES, SLH_DSA_256S_SIGNATURE_BYTES,
+    SLH_DSA_SHA2_256S_ALGORITHM, SLH_DSA_SHAKE_256S_ALGORITHM,
+    UNSUPPORTED_SIGNATURE_ALGORITHM_CODE,
+};
 
 pub const CRATE_PURPOSE: &str = "versioned post-quantum crypto provider interfaces";
 pub const ML_DSA_65_ALGORITHM: &str = "ML-DSA-65";
