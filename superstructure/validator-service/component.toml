@@ -26,6 +26,10 @@ path = "docs/specs/validator-two-key-receipt-v1.md"
 [[docs]]
 path = "docs/specs/validator-uptime-feed-v1.md"
 
+[[proofs]]
+package = "formal/lean/validator-signer-guard"
+covers = "crates/node/src/validator_signer_guard.rs (consensus round floor, anti-equivocation mark guard, bounded family table, and advance allowance; does not cover lanes.wal, systemd units, or release-manifest signing)"
+
 [[verification]]
 path = "crates/bench_harness"
 kind = "benchmark harness"

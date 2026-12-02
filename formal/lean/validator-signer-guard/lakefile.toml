@@ -1,0 +1,10 @@
+name = "validator_signer_guard"
+version = "0.1.0"
+defaultTargets = ["ValidatorSignerGuard", "validator_signer_guard_check"]
+
+[[lean_lib]]
+name = "ValidatorSignerGuard"
+
+[[lean_exe]]
+name = "validator_signer_guard_check"
+root = "Main"
