@@ -45,9 +45,15 @@ this model does not automatically update.
   newline-delimited prefix `chain_id`, `genesis_hash` (96 lowercase hex chars),
   `protocol_version`, and `payload_len` followed by raw `payload` bytes, while
   `validate_domain` (`crates/network/src/lib.rs:286-304`) does not reject
-  embedded `\n` in `chain_id`; because of unescaped `\n` in `chain_id`,
-  `EqualLenPayloadHashInjective` does **not** hold for Rust's current
-  `network_payload_hash` preimage without restricting `chain_id`. Separately,
+  embedded `\n` in `chain_id`. Without the equal-length restriction that makes
+  the encoding ambiguous: a short payload under a newline-bearing `chain_id`
+  can share a preimage with a longer payload under a plain one. With equal
+  payload lengths the preimage parses uniquely from the end (payload bytes,
+  then the fixed `payload_len` line, the digits-only `protocol_version` line,
+  and the 96-character `genesis_hash` line; the rest is `chain_id`), so the
+  restricted hypothesis is consistent with Rust's `network_payload_hash`
+  given a collision-resistant hash. That parsing argument is by hand; it is
+  not machine-checked here. Separately,
   `frame_message`'s `message_id` preimage formats `to: None` and `to: Some("*")`
   identically as `to=*` and does not reject `\n` in `from` or `topic`.
 - **Whitespace trimming difference:** Lean's `String.trim` strips fewer Unicode
