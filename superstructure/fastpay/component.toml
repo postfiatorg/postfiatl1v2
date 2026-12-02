@@ -31,7 +31,7 @@ path = "docs/specs/improving-fastpay-latency.md"
 
 [[proofs]]
 package = "formal/lean/fastpay-v3"
-covers = ""        # which code paths the model is tied to; empty until stated
+covers = "crates/execution/src/owned_transfer_recovery.rs"
 
 [[live]]
 kind = "deployment record"
