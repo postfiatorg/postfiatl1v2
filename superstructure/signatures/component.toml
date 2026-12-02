@@ -6,6 +6,7 @@ visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
 summary = "ML-DSA-65 verification acceleration for the SP1 egress guest"
 depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
+tasks = ["task_2b74dfa5e9c432c652a39a170bd752c3"]
 
 [spec]
 path = "docs/specs/mldsa-ntt-precompile-spec.md"
