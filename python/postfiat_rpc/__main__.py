@@ -516,10 +516,32 @@ def call_method(client: PostFiatRpcClient, args: argparse.Namespace) -> Any:
     raise SystemExit(f"unsupported method: {method}")
 
 
+def list_read_only() -> None:
+    inventory = Path(__file__).resolve().parents[2] / "docs/runbooks/rpc-method-inventory.json"
+    try:
+        rows = json.loads(inventory.read_text(encoding="utf-8"))["methods"]
+    except OSError as error:
+        raise SystemExit(f"Cannot read the canonical RPC inventory: {error}") from error
+
+    print("method\tstatus\treason")
+    for row in sorted(rows, key=lambda row: row["method"]):
+        if row["posture"] != "read_only_public":
+            continue
+        name = row["method"]
+        if name in CLI_METHODS:
+            print(f"{name}\tcallable\t--method {name}")
+        elif callable(getattr(PostFiatRpcClient, name, None)):
+            print(f"{name}\tgap\tSDK wrapper exists but has no --method dispatch")
+        else:
+            print(f"{name}\tgap\tNo --method dispatch or same-name SDK wrapper")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--endpoint", required=True, help="Endpoint as label=host:port")
-    parser.add_argument("--method", required=True, choices=list(CLI_METHODS))
+    parser.add_argument("--endpoint", help="Endpoint as label=host:port")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--method", choices=list(CLI_METHODS))
+    mode.add_argument("--list-read-only", action="store_true", help="List public read methods and CLI coverage offline")
     parser.add_argument("--address")
     parser.add_argument("--route-id")
     parser.add_argument("--packet-hash")
@@ -633,7 +655,13 @@ def main(argv: list[str] | None = None) -> int:
     if argv[:1] == ["pq-wallet"]:
         from .pq_wallet import main as wallet_main
         return wallet_main(argv[1:])
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.list_read_only:
+        list_read_only()
+        return 0
+    if args.endpoint is None:
+        parser.error("--endpoint is required with --method")
     validate_args(args)
     label, endpoint = parse_endpoint_ref(args.endpoint)
     client = PostFiatRpcClient(
