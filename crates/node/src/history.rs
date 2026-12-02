@@ -699,9 +699,20 @@ pub fn history_prune_plan(options: HistoryOptions) -> io::Result<HistoryPrunePla
     })
     .map(|report| report.verified)
     .unwrap_or(false);
+    // A block may carry late votes for up to LATE_VOTE_MAX_SPAN_BLOCKS blocks
+    // before it, and every node checks them against those blocks: keep them.
+    let late_vote_floor = if postfiat_types::block_clock_active_at(
+        &store.read_genesis()?,
+        status_report.block_height,
+    ) {
+        postfiat_types::LATE_VOTE_MAX_SPAN_BLOCKS
+    } else {
+        0
+    };
     let effective_retain_blocks = options
         .retain_recent_blocks
-        .max(options.minimum_replay_window_blocks);
+        .max(options.minimum_replay_window_blocks)
+        .max(late_vote_floor);
     let computed_prune_up_to_height = status_report
         .block_height
         .checked_sub(effective_retain_blocks)
@@ -2480,6 +2491,8 @@ mod history_tests {
                 bridge_exit_root: None,
                 pftl_uniswap_receipt_root: None,
                 external_lane_export_root: None,
+                block_time_ms: None,
+                late_votes: Vec::new(),
                 receipt_count: 0,
                 certificate_id: "certificate-1".to_string(),
                 certificate: BlockCertificate {
@@ -2555,6 +2568,8 @@ mod history_tests {
                 bridge_exit_root: None,
                 pftl_uniswap_receipt_root: None,
                 external_lane_export_root: None,
+                block_time_ms: None,
+                late_votes: Vec::new(),
                 receipt_count: receipt_ids.len() as u64,
                 certificate_id: format!("certificate-{height}"),
                 certificate: BlockCertificate {

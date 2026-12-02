@@ -24,6 +24,18 @@ async function main() {
         while ((newline = buffer.indexOf('\n')) >= 0) {
           const request = JSON.parse(buffer.slice(0, newline));
           buffer = buffer.slice(newline + 1);
+          if (request.method === 'fastpay_recovery_committee'
+              || request.method === 'owned_recovery_capabilities') {
+            socket.write(`${JSON.stringify({
+              version: 'postfiat-local-rpc-v1',
+              id: request.id,
+              ok: false,
+              result: null,
+              error: { code: 'unknown_method', message: `unknown rpc method \`${request.method}\`` },
+              events: [],
+            })}\n`);
+            continue;
+          }
           if (request.method === 'owned_apply') {
             try {
               const persisted = JSON.parse(fs.readFileSync(outboxPath, 'utf8'));

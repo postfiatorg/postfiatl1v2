@@ -267,6 +267,17 @@ pub struct ConsensusSignerExportV1 {
     pub marks: Vec<ConsensusSignerMarkV1>,
 }
 
+impl ConsensusSignerExportV1 {
+    /// Minimum `--to-height` allowed when lowering marks against this export:
+    /// `max(committed_height + 1, max mark height)`. Returns `None` if
+    /// `committed_height == u64::MAX`.
+    pub fn lower_marks_floor(&self) -> Option<u64> {
+        let committed_floor = self.committed_height.checked_add(1)?;
+        let max_mark_height = self.marks.iter().map(|mark| mark.height).max().unwrap_or(0);
+        Some(committed_floor.max(max_mark_height))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConsensusSignerMarkV1 {
@@ -699,6 +710,36 @@ impl SignerGuard {
         if context == TRANSPORT_AUTH_CONTEXT || context == TASKNODE_VALIDATOR_BINDING_CONTEXT {
             return Ok(());
         }
+        // An attendance vote says "I verified this block" and nothing else:
+        // two of them for one height cannot finalize anything, so there is no
+        // slot. It must still be an attendance message for this guard's chain,
+        // signed as the key's own validator.
+        if context == postfiat_types::BLOCK_ATTENDANCE_SIGNATURE_CONTEXT {
+            let (domain, chain_id, genesis, height, block_id, validator): (
+                String,
+                String,
+                String,
+                u64,
+                String,
+                String,
+            ) = serde_json::from_slice(message).map_err(malformed)?;
+            if domain != postfiat_types::BLOCK_ATTENDANCE_MESSAGE_DOMAIN
+                || chain_id != self.domain.chain_id
+                || genesis != self.domain.genesis_hash
+                || height == 0
+                || block_id.len() != 96
+                || validator != public.node_id
+                || postfiat_types::block_attendance_vote_message(
+                    &chain_id, &genesis, height, &block_id, &validator,
+                ) != message
+            {
+                return Err(refusal(
+                    "validator_signer_domain_refused",
+                    "not an attendance vote of this validator on this chain",
+                ));
+            }
+            return Ok(());
+        }
         let slot = decode_slot(public, context, message)?;
         if slot.chain_id != self.domain.chain_id || slot.genesis != self.domain.genesis_hash {
             return Err(refusal(
@@ -886,22 +927,53 @@ pub struct LoweredMarkV1 {
     pub view: u64,
 }
 
+/// Key-bound consensus export check for `lower_validator_signer_marks`.
+/// Ties `export.validator_id` to the guard's own key set (`state.keys`).
+pub struct LowerMarksConsensusExport<'a> {
+    pub export: &'a ConsensusSignerExportV1,
+    pub key_fingerprints: &'a [String],
+    pub vote_keys: &'a [ValidatorPublicKey],
+}
+
 /// `validator-signer-lower-marks`: with the signer stopped, lowers every
 /// consensus mark above `to_height` to `to_height` (the whole height stays
-/// refused), lowers a floor above `to_height + 1`, refills the allowance,
-/// and appends what it changed to `lowered.journal` before it writes the
-/// state. For a floor a caller pushed out of reach. Lowering below a height
-/// the key really signed at lets it sign there twice: `to_height` must be at
-/// or above the chain's committed height.
+/// refused), preserves any configured `min_height` floor, refills the
+/// allowance, and appends what it changed to `lowered.journal` before writing
+/// the state. For a floor a caller pushed out of reach.
+///
+/// `to_height` must be at least `committed_height + 1`: lowering to
+/// `committed_height` would reopen `committed_height + 1`, where this key may
+/// already have signed. When `consensus_export` is provided, its key
+/// fingerprints must match `state.keys`, `export.validator_id` must match a
+/// held vote key of this guard, and `to_height` must be at least
+/// `max(export.committed_height + 1, max mark height)`.
 pub fn lower_validator_signer_marks(
     directory: &Path,
+    committed_height: u64,
     to_height: u64,
     reason: &str,
+    consensus_export: Option<LowerMarksConsensusExport<'_>>,
 ) -> io::Result<Vec<LoweredMarkV1>> {
     if to_height == 0 || reason.trim().is_empty() {
         return Err(refusal(
             "validator_signer_state_invalid",
             "--to-height must be nonzero and --reason given",
+        ));
+    }
+    let min_to_height = committed_height.checked_add(1).ok_or_else(|| {
+        refusal(
+            "validator_signer_state_invalid",
+            "--committed-height must be less than u64::MAX",
+        )
+    })?;
+    if to_height < min_to_height {
+        return Err(refusal(
+            "validator_signer_state_invalid",
+            format!(
+                "--to-height ({to_height}) must be at least committed_height + 1 ({min_to_height}); \
+                 lowering to committed_height ({committed_height}) reopens height {min_to_height}, \
+                 where this key may already have signed"
+            ),
         ));
     }
     let next_height = to_height.checked_add(1).ok_or_else(|| {
@@ -913,6 +985,47 @@ pub fn lower_validator_signer_marks(
     let directory = checked_directory(directory)?;
     let _lock = take_lock(&directory, false)?;
     let mut state = read_state(&directory)?;
+    let old_floor = state.min_height;
+    if let Some(floor) = old_floor {
+        if next_height < floor {
+            return Err(refusal(
+                "validator_signer_state_invalid",
+                format!(
+                    "--to-height ({to_height}) would reopen height {next_height}, \
+                     below the configured min_height ({floor})"
+                ),
+            ));
+        }
+    }
+    let consensus_export_info = if let Some(bound) = consensus_export {
+        let mut keys = bound.key_fingerprints.to_vec();
+        keys.sort();
+        keys.dedup();
+        if keys.is_empty() || state.keys != keys {
+            return Err(refusal(
+                "validator_signer_state_invalid",
+                "checksum, key set or state shape differs",
+            ));
+        }
+        validate_consensus_export(bound.export, &state.domain, bound.vote_keys)?;
+        let export_floor = bound.export.lower_marks_floor().ok_or_else(|| {
+            refusal(
+                "validator_signer_state_invalid",
+                "consensus export committed_height must be less than u64::MAX",
+            )
+        })?;
+        if to_height < export_floor {
+            return Err(refusal(
+                "validator_signer_state_invalid",
+                format!(
+                    "--to-height ({to_height}) is below the consensus export floor ({export_floor})"
+                ),
+            ));
+        }
+        Some((export_floor, bound.export.validator_id.as_str()))
+    } else {
+        None
+    };
     let imported = imported_mark();
     let mut lowered = Vec::new();
     for (family, mark) in &mut state.families {
@@ -929,20 +1042,21 @@ pub fn lower_validator_signer_marks(
             };
         }
     }
-    let old_floor = state.min_height;
-    if state.min_height.is_some_and(|floor| floor > next_height) {
-        state.min_height = Some(next_height);
-    }
     state.allowance = Some(Allowance::full(now_ms()));
-    let entry = serde_json::json!({
+    let mut entry = serde_json::json!({
         "schema": "postfiat-validator-signer-lowered-v1",
         "at_unix_ms": now_ms(),
         "uid": unsafe { libc::getuid() }, // SAFETY: getuid has no preconditions.
+        "committed_height": committed_height,
         "to_height": to_height,
         "reason": reason,
         "old_min_height": old_floor,
         "lowered": lowered,
     });
+    if let Some((floor, validator_id)) = consensus_export_info {
+        entry["consensus_export_floor"] = serde_json::json!(floor);
+        entry["consensus_export_validator_id"] = serde_json::json!(validator_id);
+    }
     let mut line = serde_json::to_vec(&entry).map_err(malformed)?;
     line.push(b'\n');
     let mut journal = OpenOptions::new()
@@ -1063,6 +1177,7 @@ impl Fields<'_> {
             bridge_exit_root: self.optional_root("block.bridge_exit_root")?,
             pftl_uniswap_receipt_root: self.optional_root("block.pftl_uniswap_receipt_root")?,
             external_lane_export_root: self.optional_root("block.external_lane_export_root")?,
+            time_and_late_votes_root: self.optional_root("block.time_and_late_votes_root")?,
         })
     }
     fn qc(&mut self) -> io::Result<Option<ConsensusV2QcRef>> {
@@ -1214,7 +1329,8 @@ fn legacy_slot(public: &ValidatorPublicKey, context: &[u8], message: &[u8]) -> i
                 Some(
                     "postfiat.block_certificate_vote.message.v3"
                     | "postfiat.block_certificate_vote.message.v4"
-                    | "postfiat.block_certificate_vote.message.v5",
+                    | "postfiat.block_certificate_vote.message.v5"
+                    | "postfiat.block_certificate_vote.message.v6",
                 ),
             ) => {
                 let d = a[1]
@@ -1224,8 +1340,11 @@ fn legacy_slot(public: &ValidatorPublicKey, context: &[u8], message: &[u8]) -> i
                     .as_array()
                     .ok_or_else(|| malformed("invalid vote tail"))?;
                 // v3: 12 domain fields; v4 adds the PFTL-Uniswap receipt root;
-                // v5 adds the external-lane export root after both optional roots.
-                let expected = if a[0] == "postfiat.block_certificate_vote.message.v5" {
+                // v5 adds the external-lane export root after both optional roots;
+                // v6 adds the block time and late votes root after it.
+                let expected = if a[0] == "postfiat.block_certificate_vote.message.v6" {
+                    15
+                } else if a[0] == "postfiat.block_certificate_vote.message.v5" {
                     14
                 } else if a[0] == "postfiat.block_certificate_vote.message.v4" {
                     13
@@ -1256,7 +1375,9 @@ fn legacy_slot(public: &ValidatorPublicKey, context: &[u8], message: &[u8]) -> i
             | (15, Some("postfiat.block_proposal.signature-message.v3"))
             | (16, Some("postfiat.block_proposal.signature-message.v4"))
             // v5 nests (bridge-exit, PFTL-Uniswap, export) roots in one element.
-            | (15, Some("postfiat.block_proposal.signature-message.v5")) => {
+            | (15, Some("postfiat.block_proposal.signature-message.v5"))
+            // v6 nests four roots: the three of v5 and the time and late votes root.
+            | (15, Some("postfiat.block_proposal.signature-message.v6")) => {
                 (a.as_slice(), 1, 4, string(a, 7)?)
             }
             (12, _) => (a.as_slice(), 0, 3, string(a, 6)?),

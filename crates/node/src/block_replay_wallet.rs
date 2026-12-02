@@ -197,6 +197,9 @@ pub(super) fn verify_blocks_from_store(
         }
     }
 
+    // Late votes are checked against the committee each voted block was
+    // replayed with (decision D5): recorded below, block by block.
+    let mut attendance_committees = crate::block_clock::Committees::replayed();
     let mut block_archive_keys = HashSet::new();
     for (index, block) in blocks.blocks.iter().enumerate() {
         block_archive_keys.insert((
@@ -290,6 +293,19 @@ pub(super) fn verify_blocks_from_store(
             block,
             &certificate_validator_registry,
             &certificate_validators,
+        )?;
+        attendance_committees.record(
+            block.header.height,
+            &certificate_validators,
+            &certificate_validator_registry,
+        );
+        crate::block_clock::validate_replayed_block_clock(
+            &genesis,
+            &mut attendance_committees,
+            block,
+            &blocks.blocks
+                [index.saturating_sub(postfiat_types::LATE_VOTE_MAX_SPAN_BLOCKS as usize)..index],
+            history_base_height,
         )?;
         let Some(archive_entry) = archive.find(&block.header.batch_kind, &block.header.batch_id)
         else {
@@ -388,6 +404,7 @@ pub(super) fn verify_blocks_from_store(
                 || committed.parent_block_id != expected_parent
                 || committed.payload_hash != payload_hash
                 || committed.state_root != block.header.state_root
+                || committed.time_and_late_votes_root != block_evidence.time_and_late_votes_root
                 || commit.proposal.proposer != block.header.proposer
                 || commit.proposal.round.view != block.header.view
             {
@@ -568,6 +585,7 @@ pub(super) fn verify_archived_transparent_batch_id(
     batch: &TransactionBatch,
 ) -> io::Result<()> {
     verify_archived_payload_id(block, &batch.batch_id)?;
+    crate::mempool_proposals::require_heartbeat_batch_allowed(genesis, batch, block.header.height)?;
     let batch_domain = mempool_batch_domain(genesis);
     let reference = match reference_for_batch(&batch_domain, batch) {
         Ok(reference) => reference,
@@ -3538,6 +3556,7 @@ pub(super) fn replay_archived_payload(
                     block.header.height,
                     true,
                     state.shielded.asset_orchard_balances(),
+                    Some(state.validator_registry),
                 ),
             )
         }

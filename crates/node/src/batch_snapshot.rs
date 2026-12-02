@@ -117,6 +117,10 @@ pub(super) fn build_block_proposal_from_state<T: Serialize>(
         bridge_exit_root,
         pftl_uniswap_receipt_root,
         external_lane_export_root,
+        // Chosen by the proposer (`block_clock::stamp_block_proposal`), not
+        // derived from the batch; voters take them from the proposal they check.
+        block_time_ms: None,
+        late_votes: Vec::new(),
         receipt_count: receipt_ids.len() as u64,
         receipt_ids,
         fastpay_pre_state_effects: plan.fastpay_pre_state_effects,
@@ -674,6 +678,7 @@ fn apply_batch_with_timings_inner(
         .checked_add(1)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "block height overflow"))?;
     let parent_hash = chain_tip.block_hash.clone();
+    crate::mempool_proposals::require_heartbeat_batch_allowed(&genesis, &batch, block_height)?;
     let read_blocks_ms = apply_batch_elapsed_ms(stage_start);
 
     let stage_start = std::time::Instant::now();
@@ -3663,7 +3668,7 @@ fn snapshot_file_bytes(
             }
         }
         OWNED_LOCKS_FILE => snapshot_json_bytes(&load_owned_input_locks_for_snapshot(data_dir)?),
-        OWNED_LOCKS_WAL_FILE => Ok(Vec::new()),
+        OWNED_LOCKS_WAL_FILE => owned_locks_wal_for_snapshot(data_dir),
         FASTPAY_SPECULATIVE_JOURNAL_FILE => fastpay_speculative_journal_snapshot_bytes(data_dir),
         _ => {
             let source = data_dir.join(file_name);

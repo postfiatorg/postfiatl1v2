@@ -3,6 +3,7 @@
 pub mod pq_address;
 pub mod pq_payment;
 include!("core_chain.rs");
+include!("block_clock_types.rs");
 include!("external_lane_types.rs");
 include!("ledger_assets.rs");
 include!("fastswap_types.rs");

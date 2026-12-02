@@ -1757,7 +1757,7 @@ mod rpc_serve_request_tests {
             let batch_file = root.join("transfer.batch.json");
             create_transfer_batch(BatchTransferOptions {
                 data_dir: root.clone(),
-                key_file: None,
+                key_file: Some(root.join(postfiat_node::FAUCET_KEY_FILE)),
                 to: recipient.clone(),
                 amount: 250_000,
                 batch_file: batch_file.clone(),
@@ -2389,7 +2389,7 @@ mod rpc_serve_request_tests {
         let committed_batch_file = root.join("committed.batch.json");
         let committed_batch = create_transfer_batch(BatchTransferOptions {
             data_dir: root.clone(),
-            key_file: None,
+            key_file: Some(root.join(postfiat_node::FAUCET_KEY_FILE)),
             to: recipient.clone(),
             amount: 250_000,
             batch_file: committed_batch_file.clone(),
@@ -2399,7 +2399,7 @@ mod rpc_serve_request_tests {
         // transfer's sender sequence with different bytes: a genuine conflict.
         let conflicting_batch = create_transfer_batch(BatchTransferOptions {
             data_dir: root.clone(),
-            key_file: None,
+            key_file: Some(root.join(postfiat_node::FAUCET_KEY_FILE)),
             to: recipient,
             amount: 125_000,
             batch_file: root.join("conflicting.batch.json"),
@@ -2704,7 +2704,7 @@ mod rpc_serve_request_tests {
         for block in 0..3 {
             postfiat_node::submit_transfer_to_mempool(postfiat_node::TransferOptions {
                 data_dir: root.clone(),
-                key_file: None,
+                key_file: Some(root.join(postfiat_node::FAUCET_KEY_FILE)),
                 to: format!("pf{:040x}", block + 7),
                 amount: 1_000,
             })

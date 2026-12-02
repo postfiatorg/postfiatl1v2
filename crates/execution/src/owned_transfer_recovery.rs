@@ -1023,6 +1023,576 @@ pub fn execute_fastpay_recovery_decision_v1(
     Ok(fence)
 }
 
+// ---------------------------------------------------------------------------
+// FastPay recovery v2 (gated by `fastpay_recovery_v2_activation_height`).
+//
+// `record_fastpay_recovery_reveal_v1` and `execute_fastpay_recovery_decision_v1`
+// above are the historical rules, unchanged, and run before activation. The
+// v2 functions below run from the activation height on. Differences:
+//
+// 1. Reveals deduplicate on (lock_id, order_digest), so two quorum subsets of
+//    one order are one reveal, and the capacity check runs after that lookup,
+//    so re-revealing an existing order succeeds at a full table.
+// 2. A decision request is owner-authenticated before an idempotent replay
+//    returns an existing fence. The signing key must be the owner: the
+//    fence's owner for a replay, the certificate's owner for a confirmation,
+//    the inputs' owner for a cancellation.
+// 3. A cancellation needs a quorum of validator cancel attestations from the
+//    one committee that can still certify or reveal an order on the inputs,
+//    and no revealed certificate may spend any of the inputs.
+//
+// Safety property (3): a payment with a valid certificate can be revealed
+// and applied within its window, or its inputs are untouched; no decision
+// fences its inputs out from under it. Argument: an honest validator signs a
+// vote for order A only if it can lock A's inputs to A's lock id in its
+// durable lock table, and signs a cancel attestation for lock L only if it
+// can lock the same inputs to L. Two quorums of one committee share an honest
+// validator, so a certificate for A and a cancel quorum for any L != A on an
+// overlapping input cannot both exist in one committee. The attesting
+// committee is the only one whose orders on the inputs can still be revealed
+// or certified at the decision height (see `fastpay_cancel_relevant_committees`);
+// an order of any other committee either has a closed reveal window or cannot
+// yet be signed by an honest validator, which by then sees the cancellation.
+// A certificate already revealed blocks the cancellation outright.
+// ---------------------------------------------------------------------------
+
+fn validate_signed_order_v3_owner_and_recovery(
+    signed_order: &postfiat_types::FastPaySignedOrderV1,
+    expected_domain: &postfiat_types::OwnedCertificateDomain,
+    expected_committee_epoch: u64,
+    policy: &postfiat_types::FastPayRecoveryPolicyV1,
+    current_height: u64,
+) -> Result<(), OwnedTransferError> {
+    match signed_order {
+        postfiat_types::FastPaySignedOrderV1::Transfer(signed) => {
+            let expected_lock_id = postfiat_types::fastpay_transfer_lock_id_v1(&signed.order);
+            validate_fastpay_v3_recovery(
+                &signed.order.domain,
+                &signed.order.recovery,
+                expected_domain,
+                expected_committee_epoch,
+                policy,
+                current_height,
+                &expected_lock_id,
+            )?;
+            let signing_bytes = owned_transfer_v3_signing_bytes(&signed.order);
+            if !verify_fastpay_owner_v3(
+                &signed.owner_pubkey_hex,
+                &signed.owner_signature_hex,
+                &signing_bytes,
+                OWNED_TRANSFER_CONTEXT_V3,
+            ) {
+                return Err(OwnedTransferError::OwnerAuthFailed);
+            }
+            Ok(())
+        }
+        postfiat_types::FastPaySignedOrderV1::Unwrap(signed) => {
+            let expected_lock_id = postfiat_types::fastpay_unwrap_lock_id_v1(&signed.order);
+            validate_fastpay_v3_recovery(
+                &signed.order.domain,
+                &signed.order.recovery,
+                expected_domain,
+                expected_committee_epoch,
+                policy,
+                current_height,
+                &expected_lock_id,
+            )?;
+            let signing_bytes = owned_unwrap_v3_signing_bytes(&signed.order);
+            if !verify_fastpay_owner_v3(
+                &signed.owner_pubkey_hex,
+                &signed.owner_signature_hex,
+                &signing_bytes,
+                OWNED_UNWRAP_CONTEXT_V3,
+            ) {
+                return Err(OwnedTransferError::OwnerAuthFailed);
+            }
+            Ok(())
+        }
+    }
+}
+
+fn fastpay_signed_order_owner(signed_order: &postfiat_types::FastPaySignedOrderV1) -> &str {
+    match signed_order {
+        postfiat_types::FastPaySignedOrderV1::Transfer(signed) => &signed.owner_pubkey_hex,
+        postfiat_types::FastPaySignedOrderV1::Unwrap(signed) => &signed.owner_pubkey_hex,
+    }
+}
+
+fn fastpay_signed_order_digest(signed_order: &postfiat_types::FastPaySignedOrderV1) -> String {
+    match signed_order {
+        postfiat_types::FastPaySignedOrderV1::Transfer(value) => {
+            fastpay_transfer_order_digest_v3(&value.order)
+        }
+        postfiat_types::FastPaySignedOrderV1::Unwrap(value) => {
+            fastpay_unwrap_order_digest_v3(&value.order)
+        }
+    }
+}
+
+fn fastpay_certificate_owner(certificate: &postfiat_types::FastPayCertificateV1) -> &str {
+    match certificate {
+        postfiat_types::FastPayCertificateV1::Transfer(value) => &value.owner_pubkey_hex,
+        postfiat_types::FastPayCertificateV1::Unwrap(value) => &value.owner_pubkey_hex,
+    }
+}
+
+/// An idempotent replay returns an existing fence only to its owner: the key
+/// that signed the certified order (confirmed), or the key that still owns
+/// every advanced object (cancelled). A replay changes no state either way.
+fn fastpay_replay_owner_matches(
+    ledger: &LedgerState,
+    fence: &postfiat_types::FastPayVersionFenceV1,
+    owner_pubkey_hex: &str,
+) -> bool {
+    match &fence.decision {
+        postfiat_types::FastPayRecoveryDecisionV1::Confirmed { .. } => fence
+            .certificate
+            .as_ref()
+            .is_some_and(|certificate| fastpay_certificate_owner(certificate) == owner_pubkey_hex),
+        postfiat_types::FastPayRecoveryDecisionV1::Cancelled => {
+            !fence.next_versions.is_empty()
+                && fence.next_versions.iter().all(|next| {
+                    ledger.owned_objects.iter().any(|object| {
+                        object.id == next.id
+                            && object.version == next.version
+                            && object.owner_pubkey_hex == owner_pubkey_hex
+                    })
+                })
+        }
+    }
+}
+
+/// Whether any revealed certificate spends one of `inputs` at the same
+/// version. Work: one set of at most `MAX_OWNED_INPUTS_PER_TRANSFER` request
+/// inputs, then one lookup per revealed input.
+fn reveals_overlap_inputs(ledger: &LedgerState, inputs: &[postfiat_types::OwnedObjectRef]) -> bool {
+    let requested = inputs
+        .iter()
+        .map(|input| (input.id.as_str(), input.version))
+        .collect::<std::collections::BTreeSet<_>>();
+    ledger.fastpay_recovery_reveals.iter().any(|reveal| {
+        reveal
+            .certificate
+            .inputs()
+            .iter()
+            .any(|revealed| requested.contains(&(revealed.id.as_str(), revealed.version)))
+    })
+}
+
+/// The committees whose orders on some input could still be certified or
+/// revealed at `current_height`: an order's `valid_from_height` lies inside
+/// its committee's admission window, and its reveal window closes at most
+/// `max_validity_blocks + max_recovery_blocks` later. A committee whose
+/// admission window starts after `current_height` cannot have signed an
+/// order yet: an honest validator signs only at a local height at or past
+/// the order's `valid_from_height`, where it already sees this decision.
+pub fn fastpay_cancel_relevant_committees<'a>(
+    ledger: &'a LedgerState,
+    policy: &postfiat_types::FastPayRecoveryPolicyV1,
+    current_height: u64,
+) -> Vec<&'a postfiat_types::FastPayRecoveryCommitteeV1> {
+    let horizon = policy
+        .max_validity_blocks
+        .saturating_add(policy.max_recovery_blocks);
+    ledger
+        .fastpay_recovery_committees
+        .iter()
+        .filter(|committee| {
+            committee.valid_from_height <= current_height
+                && committee
+                    .new_orders_through_height
+                    .saturating_add(horizon)
+                    >= current_height
+        })
+        .collect()
+}
+
+/// One cancel attestation against one validator public key.
+pub fn verify_fastpay_cancel_attestation_v1(
+    attestation: &postfiat_types::FastPayCancelAttestationV1,
+    validator_public_key_hex: &str,
+) -> bool {
+    let Ok(bytes) = attestation.signing_bytes() else {
+        return false;
+    };
+    let (Ok(public_key), Ok(signature)) = (
+        postfiat_crypto_provider::hex_to_bytes(validator_public_key_hex),
+        postfiat_crypto_provider::hex_to_bytes(&attestation.signature_hex),
+    ) else {
+        return false;
+    };
+    postfiat_crypto_provider::ml_dsa_65_verify_with_context(
+        &public_key,
+        &bytes,
+        &signature,
+        postfiat_types::FASTPAY_CANCEL_ATTESTATION_CONTEXT_V1,
+    )
+}
+
+/// Checks the cancel attestations of a request. Exactly one committee may be
+/// relevant (`fastpay_cancel_relevant_committees`); while two are (just after
+/// a rotation), cancellation waits (`NotYetValid`). With none, no order on
+/// the inputs can still be certified or revealed, and none are required.
+/// Every attestation must name that committee, the request's lock id and
+/// exactly its inputs, come from a distinct member, and verify; any other
+/// attestation fails the request. Signatures are checked last.
+fn verify_fastpay_cancel_attestations_v1(
+    ledger: &LedgerState,
+    request: &postfiat_types::FastPayRecoveryDecisionRequestV1,
+    policy: &postfiat_types::FastPayRecoveryPolicyV1,
+    current_height: u64,
+) -> Result<(), OwnedTransferError> {
+    let relevant = fastpay_cancel_relevant_committees(ledger, policy, current_height);
+    let committee = match relevant.as_slice() {
+        [] if request.cancel_attestations.is_empty() => return Ok(()),
+        [] => return Err(OwnedTransferError::InvalidRecovery),
+        [committee] => *committee,
+        _ => return Err(OwnedTransferError::NotYetValid),
+    };
+    if request.cancel_attestations.len() < committee.quorum {
+        return Err(OwnedTransferError::InsufficientQuorum {
+            have: request.cancel_attestations.len(),
+            need: committee.quorum,
+        });
+    }
+    let domain = committee.certificate_domain();
+    let lock_id = request.signed_order.recovery().lock_id.as_str();
+    let inputs = request.signed_order.inputs();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut keyed = Vec::with_capacity(request.cancel_attestations.len());
+    for attestation in &request.cancel_attestations {
+        if attestation.domain != domain
+            || attestation.committee_epoch != committee.committee_epoch
+            || attestation.lock_id != lock_id
+            || attestation.inputs != inputs
+            || !seen.insert(attestation.validator_id.as_str())
+        {
+            return Err(OwnedTransferError::InvalidRecovery);
+        }
+        let Some(member) = committee
+            .validators
+            .iter()
+            .find(|member| member.validator_id == attestation.validator_id)
+        else {
+            return Err(OwnedTransferError::InvalidRecovery);
+        };
+        keyed.push((attestation, member.public_key_hex.as_str()));
+    }
+    for (attestation, public_key_hex) in keyed {
+        if !verify_fastpay_cancel_attestation_v1(attestation, public_key_hex) {
+            return Err(OwnedTransferError::InvalidRecovery);
+        }
+    }
+    Ok(())
+}
+
+/// Recovery v2 reveal. Cheap checks run first: input count, window, fences,
+/// one order-digest hash and one scan of the reveal table. A reveal that is
+/// neither a duplicate nor fits the table is refused before any signature
+/// check. Worst case per transaction: the fence scan (inputs x fences x fence
+/// inputs, unchanged from v1), one scan of at most
+/// `MAX_FASTPAY_RECOVERY_REVEALS` reveals, then one owner and at most
+/// `MAX_FASTPAY_RECOVERY_VALIDATORS` vote signature checks.
+pub fn record_fastpay_recovery_reveal_v2(
+    ledger: &mut LedgerState,
+    certificate: postfiat_types::FastPayCertificateV1,
+    context: FastPayRecoveryVerificationContext<'_>,
+    current_height: u64,
+) -> Result<postfiat_types::FastPayRecoveryRevealV1, OwnedTransferError> {
+    if certificate.inputs().len() > postfiat_types::MAX_OWNED_INPUTS_PER_TRANSFER {
+        return Err(OwnedTransferError::ResourceLimitExceeded);
+    }
+    let recovery = certificate.recovery();
+    if current_height <= recovery.expires_at_height {
+        return Err(OwnedTransferError::NotYetValid);
+    }
+    if current_height >= recovery.recovery_closes_at_height {
+        return Err(OwnedTransferError::Expired);
+    }
+    ensure_fastpay_inputs_unfenced(ledger, certificate.inputs())?;
+    let order_digest = match &certificate {
+        postfiat_types::FastPayCertificateV1::Transfer(value) => {
+            fastpay_transfer_order_digest_v3(&value.order)
+        }
+        postfiat_types::FastPayCertificateV1::Unwrap(value) => {
+            fastpay_unwrap_order_digest_v3(&value.order)
+        }
+    };
+    // A certificate digest covers the order's signing bytes, so an equal
+    // certificate digest implies an equal (lock_id, order_digest): one key.
+    let existing = ledger
+        .fastpay_recovery_reveals
+        .iter()
+        .position(|existing| {
+            existing.lock_id == recovery.lock_id && existing.order_digest == order_digest
+        });
+    if existing.is_none()
+        && ledger.fastpay_recovery_reveals.len() >= postfiat_types::MAX_FASTPAY_RECOVERY_REVEALS
+    {
+        return Err(OwnedTransferError::ResourceLimitExceeded);
+    }
+    // A duplicate is still verified: an invalid certificate is never accepted,
+    // even when it changes nothing.
+    let certificate_digest = match &certificate {
+        postfiat_types::FastPayCertificateV1::Transfer(value) => {
+            verify_owned_transfer_certificate_v3(
+                value,
+                context.validator_public_keys,
+                context.expected_domain,
+                context.committee_epoch,
+                context.policy,
+                value.order.recovery.expires_at_height,
+                context.quorum,
+            )?;
+            fastpay_transfer_certificate_digest_v3(value)?
+        }
+        postfiat_types::FastPayCertificateV1::Unwrap(value) => {
+            verify_owned_unwrap_certificate_v3(
+                value,
+                context.validator_public_keys,
+                context.expected_domain,
+                context.committee_epoch,
+                context.policy,
+                value.order.recovery.expires_at_height,
+                context.quorum,
+            )?;
+            fastpay_unwrap_certificate_digest_v3(value)?
+        }
+    };
+    if let Some(index) = existing {
+        return Ok(ledger.fastpay_recovery_reveals[index].clone());
+    }
+    let reveal = postfiat_types::FastPayRecoveryRevealV1 {
+        schema: postfiat_types::FASTPAY_RECOVERY_REVEAL_SCHEMA_V1.to_string(),
+        lock_id: recovery.lock_id.clone(),
+        order_digest,
+        certificate_digest,
+        revealed_at_height: current_height,
+        certificate,
+    };
+    reveal
+        .validate_shape()
+        .map_err(|_| OwnedTransferError::InvalidRecovery)?;
+    ledger.fastpay_recovery_reveals.push(reveal.clone());
+    Ok(reveal)
+}
+
+/// Recovery v2 decision. Order of checks: shape and input count; heights;
+/// owner signature (one check) and recovery fields; owner-bound idempotent
+/// replay; fences; the revealed certificate for this lock, if any, is
+/// confirmed. Otherwise the cancellation path: no revealed certificate may
+/// spend an input; the order is re-admitted at its last valid height (owner
+/// signature and current ownership); then the cancel attestations (at most
+/// `MAX_FASTPAY_RECOVERY_VALIDATORS` signature checks). Worst case per
+/// transaction: the fence scan (as in v1), one reveal scan with at most
+/// `MAX_OWNED_INPUTS_PER_TRANSFER` set lookups per revealed input, two owner
+/// signature checks and at most `MAX_FASTPAY_RECOVERY_VALIDATORS` attestation
+/// signature checks (or, on the confirm path, the certificate's checks).
+pub fn execute_fastpay_recovery_decision_v2(
+    ledger: &mut LedgerState,
+    request: &postfiat_types::FastPayRecoveryDecisionRequestV1,
+    context: FastPayRecoveryVerificationContext<'_>,
+    current_height: u64,
+) -> Result<postfiat_types::FastPayVersionFenceV1, OwnedTransferError> {
+    request
+        .validate_shape()
+        .map_err(|_| OwnedTransferError::InvalidRecovery)?;
+    let inputs = request.signed_order.inputs();
+    if inputs.len() > postfiat_types::MAX_OWNED_INPUTS_PER_TRANSFER {
+        return Err(OwnedTransferError::ResourceLimitExceeded);
+    }
+    if request.submitted_at_height != current_height
+        || current_height < request.signed_order.recovery().recovery_closes_at_height
+    {
+        return Err(OwnedTransferError::NotYetValid);
+    }
+    validate_signed_order_v3_owner_and_recovery(
+        &request.signed_order,
+        context.expected_domain,
+        context.committee_epoch,
+        context.policy,
+        request.signed_order.recovery().expires_at_height,
+    )?;
+    let lock_id = request.signed_order.recovery().lock_id.as_str();
+    if let Some(existing) = ledger
+        .fastpay_version_fences
+        .iter()
+        .find(|fence| fence.lock_id == lock_id && fence.inputs == inputs)
+    {
+        if !fastpay_replay_owner_matches(
+            ledger,
+            existing,
+            fastpay_signed_order_owner(&request.signed_order),
+        ) {
+            return Err(OwnedTransferError::OwnerAuthFailed);
+        }
+        return Ok(existing.clone());
+    }
+    ensure_fastpay_inputs_unfenced(ledger, inputs)?;
+    ensure_fastpay_fence_capacity(ledger)?;
+
+    let mut revealed = ledger
+        .fastpay_recovery_reveals
+        .iter()
+        .filter(|reveal| reveal.lock_id == lock_id)
+        .collect::<Vec<_>>();
+    revealed.sort_by(|left, right| {
+        left.order_digest
+            .cmp(&right.order_digest)
+            .then_with(|| left.certificate_digest.cmp(&right.certificate_digest))
+    });
+    revealed.dedup_by(|left, right| left.order_digest == right.order_digest);
+    if revealed.len() > 1 {
+        return Err(OwnedTransferError::InvalidRecovery);
+    }
+
+    if let Some(reveal) = revealed.first() {
+        if reveal.order_digest != fastpay_signed_order_digest(&request.signed_order)
+            || reveal.certificate.operation() != request.signed_order.operation()
+            || reveal.certificate.inputs() != inputs
+        {
+            return Err(OwnedTransferError::InvalidRecovery);
+        }
+        // The request is signed by the key that signed the certified order.
+        if fastpay_certificate_owner(&reveal.certificate)
+            != fastpay_signed_order_owner(&request.signed_order)
+        {
+            return Err(OwnedTransferError::OwnerAuthFailed);
+        }
+        let certificate = reveal.certificate.clone();
+        let verification_height = certificate.recovery().expires_at_height;
+        match certificate {
+            postfiat_types::FastPayCertificateV1::Transfer(value) => {
+                apply_owned_transfer_certificate_v3_at_decision(
+                    ledger,
+                    &value,
+                    context,
+                    verification_height,
+                    current_height,
+                    postfiat_types::FastPayFenceOriginV1::OrderedRecovery,
+                    false,
+                )?;
+            }
+            postfiat_types::FastPayCertificateV1::Unwrap(value) => {
+                apply_owned_unwrap_certificate_v3_at_decision(
+                    ledger,
+                    &value,
+                    context,
+                    verification_height,
+                    current_height,
+                    postfiat_types::FastPayFenceOriginV1::OrderedRecovery,
+                    false,
+                )?;
+            }
+        }
+        return ledger
+            .fastpay_version_fences
+            .last()
+            .cloned()
+            .ok_or(OwnedTransferError::InvalidRecovery);
+    }
+
+    // A revealed certificate of another lock spending one of these inputs
+    // must be confirmed by its own decision; this lock cannot cancel it.
+    if reveals_overlap_inputs(ledger, inputs) {
+        return Err(OwnedTransferError::InvalidRecovery);
+    }
+    match &request.signed_order {
+        postfiat_types::FastPaySignedOrderV1::Transfer(value) => {
+            validate_owned_transfer_v3_admission(
+                ledger,
+                value,
+                context.expected_domain,
+                context.committee_epoch,
+                context.policy,
+                value.order.recovery.expires_at_height,
+            )?;
+        }
+        postfiat_types::FastPaySignedOrderV1::Unwrap(value) => {
+            validate_owned_unwrap_v3_admission(
+                ledger,
+                value,
+                context.expected_domain,
+                context.committee_epoch,
+                context.policy,
+                value.order.recovery.expires_at_height,
+            )?;
+        }
+    }
+    verify_fastpay_cancel_attestations_v1(ledger, request, context.policy, current_height)?;
+    let next_versions = next_fastpay_versions(inputs)?;
+    let fence = postfiat_types::FastPayVersionFenceV1 {
+        schema: postfiat_types::FASTPAY_VERSION_FENCE_SCHEMA_V1.to_string(),
+        operation: request.signed_order.operation(),
+        origin: postfiat_types::FastPayFenceOriginV1::OrderedRecovery,
+        committee_epoch: request.signed_order.recovery().committee_epoch,
+        registry_root: context.expected_domain.registry_id.clone(),
+        lock_id: lock_id.to_string(),
+        inputs: inputs.to_vec(),
+        decision: postfiat_types::FastPayRecoveryDecisionV1::Cancelled,
+        certificate: None,
+        decided_at_height: current_height,
+        next_versions,
+    };
+    fence
+        .validate_shape()
+        .map_err(|_| OwnedTransferError::InvalidRecovery)?;
+    for (input, next) in inputs.iter().zip(&fence.next_versions) {
+        let object = ledger
+            .owned_objects
+            .iter_mut()
+            .find(|object| object.id == input.id && object.version == input.version)
+            .ok_or(OwnedTransferError::UnknownInput)?;
+        object.version = next.version;
+    }
+    ledger.fastpay_version_fences.push(fence.clone());
+    Ok(fence)
+}
+
+/// What a validator checks before it signs a cancel attestation for
+/// `signed_order` (the node adds the durable lock and the signature): the
+/// order is well formed for its own committee, owner-signed, past its
+/// validity window, and its inputs are still owned by the signer at those
+/// versions. Only the owner can therefore lock their objects this way.
+pub fn validate_fastpay_cancel_attestation_request_v1(
+    ledger: &LedgerState,
+    signed_order: &postfiat_types::FastPaySignedOrderV1,
+    order_domain: &postfiat_types::OwnedCertificateDomain,
+    order_committee_epoch: u64,
+    policy: &postfiat_types::FastPayRecoveryPolicyV1,
+    current_height: u64,
+) -> Result<(), OwnedTransferError> {
+    if signed_order.inputs().is_empty()
+        || signed_order.inputs().len() > postfiat_types::MAX_OWNED_INPUTS_PER_TRANSFER
+    {
+        return Err(OwnedTransferError::ResourceLimitExceeded);
+    }
+    if current_height <= signed_order.recovery().expires_at_height {
+        return Err(OwnedTransferError::NotYetValid);
+    }
+    ensure_fastpay_inputs_unfenced(ledger, signed_order.inputs())?;
+    match signed_order {
+        postfiat_types::FastPaySignedOrderV1::Transfer(value) => {
+            validate_owned_transfer_v3_admission(
+                ledger,
+                value,
+                order_domain,
+                order_committee_epoch,
+                policy,
+                value.order.recovery.expires_at_height,
+            )
+        }
+        postfiat_types::FastPaySignedOrderV1::Unwrap(value) => validate_owned_unwrap_v3_admission(
+            ledger,
+            value,
+            order_domain,
+            order_committee_epoch,
+            policy,
+            value.order.recovery.expires_at_height,
+        ),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FastPayRecoveryGovernanceOutcomeV1 {
     Bootstrapped,
@@ -1517,6 +2087,7 @@ mod owned_transfer_recovery_tests {
                     owner_signature_hex: certificate.owner_signature_hex.clone(),
                 },
             ),
+            cancel_attestations: Vec::new(),
         }
     }
 
@@ -2200,4 +2771,6 @@ mod owned_transfer_recovery_tests {
         let accepted = verify(&[historical, vec![early.clone()], current[..3].to_vec()].concat()).unwrap();
         assert_eq!(accepted.contradicting, vec![early]);
     }
+
+    include!("fastpay_recovery_v2_tests.rs");
 }

@@ -142,6 +142,70 @@ fn genesis_rejects_lanes_at_or_above_native_supply() {
 }
 
 #[test]
+fn genesis_external_lanes_validate_against_100b_native_supply() {
+    let twenty_billion_pft_atoms: u64 = 20_000_000_000_000_000;
+    let lane = sample_external_lane("base-erc20", twenty_billion_pft_atoms);
+    // 200 bps (2%) of 20B PFT = 400M PFT = 400_000_000_000_000 atoms; computed in u128 without overflow.
+    assert_eq!(lane.window_cap_atoms(), 400_000_000_000_000);
+
+    let mut genesis = Genesis::new("postfiat-mainnet")
+        .with_native_supply_atoms(MAINNET_GENESIS_NATIVE_SUPPLY_ATOMS);
+    genesis.external_lanes = Some(vec![lane]);
+    genesis
+        .validate()
+        .expect("20B PFT lane validates under 100B PFT native supply");
+    assert_eq!(
+        genesis.external_lane_reserved_atoms(),
+        Ok(twenty_billion_pft_atoms)
+    );
+    assert_eq!(
+        genesis.genesis_faucet_balance_atoms(),
+        Ok(MAINNET_GENESIS_NATIVE_SUPPLY_ATOMS - twenty_billion_pft_atoms)
+    );
+    let parsed = Genesis::from_json(&genesis.to_json().expect("serialize 100B lane genesis"))
+        .expect("parse 100B lane genesis");
+    assert_eq!(parsed, genesis);
+
+    let half = MAINNET_GENESIS_NATIVE_SUPPLY_ATOMS / 2;
+    let at_or_above = [
+        vec![sample_external_lane(
+            "base-erc20",
+            MAINNET_GENESIS_NATIVE_SUPPLY_ATOMS,
+        )],
+        vec![
+            sample_external_lane("a", half),
+            sample_external_lane_on("b", MAINNET_GENESIS_NATIVE_SUPPLY_ATOMS - half, "7b"),
+        ],
+        vec![
+            sample_external_lane("a", half),
+            sample_external_lane_on("b", MAINNET_GENESIS_NATIVE_SUPPLY_ATOMS - half + 1, "7b"),
+        ],
+    ];
+    for lanes in at_or_above {
+        let total: u64 = lanes.iter().map(|lane| lane.reserved_atoms).sum();
+        assert!(total >= MAINNET_GENESIS_NATIVE_SUPPLY_ATOMS);
+        let mut rejected = Genesis::new("postfiat-mainnet")
+            .with_native_supply_atoms(MAINNET_GENESIS_NATIVE_SUPPLY_ATOMS);
+        rejected.external_lanes = Some(lanes);
+        let error = rejected.validate().unwrap_err();
+        assert_eq!(
+            error,
+            format!(
+                "genesis external lanes reserve {total} atoms, which must be below the native supply {MAINNET_GENESIS_NATIVE_SUPPLY_ATOMS}"
+            )
+        );
+    }
+
+    let mut overflow = Genesis::new("postfiat-mainnet")
+        .with_native_supply_atoms(MAINNET_GENESIS_NATIVE_SUPPLY_ATOMS);
+    overflow.external_lanes = Some(vec![
+        sample_external_lane("a", u64::MAX),
+        sample_external_lane_on("b", 10_000, "7b"),
+    ]);
+    assert!(overflow.validate().unwrap_err().contains("overflows"));
+}
+
+#[test]
 fn genesis_faucet_holds_supply_minus_lanes() {
     assert_eq!(
         Genesis::new("postfiat-local").genesis_faucet_balance_atoms(),

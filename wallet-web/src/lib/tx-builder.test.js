@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { TxBuilder, buildTrustSetOperation } from './tx-builder.js';
-import { OWNED_OBJECTS_MAX_RESTARTS, fetchOwnedObjectsSnapshot } from './rpc-client.js';
+import { OWNED_OBJECTS_MAX_RESTARTS, fetchOwnedObjectsSnapshot, parseRpcJson } from './rpc-client.js';
 
 const quote = {
   chain_id: 'postfiat-wan-devnet',
@@ -2196,4 +2196,241 @@ test('a truncated answer from a node without paging is an error, not a partial l
   const complete = { ok: true, result: { objects: [{ id: 'one', version: 1, value: 10 }], truncated: false, total_value: 10 } };
   const snapshot = await fetchOwnedObjectsSnapshot(scriptedOwnedObjects([complete]), 'owner-pk');
   assert.equal(snapshot.objects.length, 1);
+});
+
+test('100B PFT account and FastPay operations stay exact above Number.MAX_SAFE_INTEGER', async () => {
+  const sourcePubkeyHex = 'ab'.repeat(1952);
+  const recipientPubkeyHex = 'cd'.repeat(1952);
+  const fullSupplyStr = '100000000000000000';
+  const nearFullStr = '99999999999999999';
+  let signedDepositJson = null;
+
+  // 1. depositToFastPay on a 100B PFT account depositing 99,999,999,999.999998 PFT.
+  const depositWasm = {
+    wallet_sign_owned_deposit(_backupJson, depositJson) {
+      signedDepositJson = depositJson;
+      return { signed: true };
+    },
+  };
+  const depositRpc = {
+    async serverCapabilities() {
+      return {
+        owned_lane_enabled: true,
+        mempool_submit_enabled: true,
+        chain_id: quote.chain_id,
+        genesis_hash: quote.genesis_hash,
+        protocol_version: quote.protocol_version,
+        block_height: 10,
+      };
+    },
+    async account() {
+      return { ok: true, result: { address: 'pf-whale', balance: fullSupplyStr, sequence: 0 } };
+    },
+    async submitFastlanePrimary() {
+      return { ok: true, result: { tx_id: 'tx-100b-deposit' } };
+    },
+  };
+  const depositBuilder = new TxBuilder(depositRpc, () => depositWasm);
+  depositBuilder.pollReceipt = async (txId) => ({ accepted: true, code: 'owned_deposit_applied', tx_id: txId });
+  const depositRes = await depositBuilder.depositToFastPay(
+    'backup-json',
+    'pf-whale',
+    sourcePubkeyHex,
+    '99999999999.999998',
+  );
+  assert.equal(depositRes.deposit.amount_atoms, 99_999_999_999_999_998n);
+  assert.equal(parseRpcJson(signedDepositJson).amount_atoms, '99999999999999998');
+
+  // 2. sendTransfer with a 99,999,999,999.999999 PFT quote parsed as exact decimal strings.
+  let signedTransferQuoteJson = null;
+  let signedTransferIntentJson = null;
+  const transferWasm = {
+    wallet_sign_transfer(_backupJson, quoteJson, intentJson) {
+      signedTransferQuoteJson = quoteJson;
+      signedTransferIntentJson = intentJson;
+      return { signed: 'v1-100b' };
+    },
+  };
+  const transferRpc = {
+    async transferFeeQuote() {
+      return {
+        ok: true,
+        result: {
+          ...quote,
+          amount: nearFullStr,
+          sender_balance: fullSupplyStr,
+          sender_balance_after_amount_and_fee: 0,
+        },
+      };
+    },
+    async submitSignedTransferFinality() {
+      return {
+        ok: true,
+        result: { tx_id: 'tx-100b-transfer', finality: { receipt: { accepted: true, tx_id: 'tx-100b-transfer' } } },
+      };
+    },
+  };
+  const transferBuilder = new TxBuilder(transferRpc, () => transferWasm);
+  await transferBuilder.sendTransfer('backup-json', 'pf-from', 'pf-to', 99_999_999_999_999_999n);
+  assert.match(signedTransferQuoteJson, /"amount":99999999999999999/);
+  assert.match(signedTransferQuoteJson, /"sender_balance":100000000000000000/);
+  assert.match(signedTransferIntentJson, /"amount":99999999999999999/);
+
+  // 3. sendOwnedTransferV3 and unwrapOwnedTransferV3 with a 100B PFT owned object.
+  let signedV3TransferOrderJson = null;
+  let signedV3UnwrapOrderJson = null;
+  const v3Wasm = {
+    wallet_fastpay_transfer_lock_id(orderJson) {
+      signedV3TransferOrderJson = orderJson;
+      return '1'.repeat(96);
+    },
+    wallet_sign_owned_transfer_v3(_backup, orderJson) {
+      return {
+        order: parseRpcJson(orderJson),
+        owner_pubkey_hex: sourcePubkeyHex,
+        owner_signature_hex: 'sig-owner',
+      };
+    },
+    wallet_fastpay_transfer_certificate_digest() { return '2'.repeat(96); },
+    wallet_fastpay_unwrap_lock_id(orderJson) {
+      signedV3UnwrapOrderJson = orderJson;
+      return '3'.repeat(96);
+    },
+    wallet_sign_owned_unwrap_v3(_backup, orderJson) {
+      return {
+        order: parseRpcJson(orderJson),
+        owner_pubkey_hex: sourcePubkeyHex,
+        owner_signature_hex: 'sig-owner',
+      };
+    },
+    wallet_fastpay_unwrap_certificate_digest() { return '4'.repeat(96); },
+    wallet_verify_fastpay_apply_ack() { return true; },
+  };
+  const v3Ack = (validatorId, lockId, certDigest) => ({
+    validator_id: validatorId,
+    ok: true,
+    result: {
+      validator_id: validatorId,
+      schema: 'postfiat-fastpay-apply-ack-v1',
+      domain: FASTPAY_V3_CAPABILITIES.domain,
+      committee_epoch: FASTPAY_V3_CAPABILITIES.committee_epoch,
+      lock_id: lockId,
+      certificate_digest: certDigest,
+      terminal_state_digest: 'a'.repeat(96),
+      order_digest: 'b'.repeat(96),
+    },
+  });
+  const v3Rpc = {
+    async ownedRecoveryCapabilities() { return { ok: true, result: FASTPAY_V3_CAPABILITIES }; },
+    async ownedSignV3(_orderJson, validatorId) {
+      return { ok: true, result: { validator_id: validatorId, signature_hex: `v-${validatorId}` } };
+    },
+    async ownedApplyV3() {
+      return {
+        ok: true,
+        result: {
+          validators: FASTPAY_V3_VALIDATORS.map(v => v3Ack(v.node_id, '1'.repeat(96), '2'.repeat(96))),
+        },
+      };
+    },
+    async ownedUnwrapSignV3(_orderJson, validatorId) {
+      return { ok: true, result: { validator_id: validatorId, signature_hex: `u-${validatorId}` } };
+    },
+    async ownedUnwrapApplyV3() {
+      return {
+        ok: true,
+        result: {
+          validators: FASTPAY_V3_VALIDATORS.map(v => v3Ack(v.node_id, '3'.repeat(96), '4'.repeat(96))),
+        },
+      };
+    },
+  };
+  const v3Builder = new TxBuilder(v3Rpc, () => v3Wasm);
+  const ownedObjects100b = [{ id: 'obj-100b', version: 1, value: fullSupplyStr, asset: 'PFT' }];
+
+  await v3Builder.sendOwnedTransfer(
+    'backup-json',
+    sourcePubkeyHex,
+    ownedObjects100b,
+    recipientPubkeyHex,
+    '50000000000',
+    '0.000001',
+    FASTPAY_V3_VALIDATORS,
+  );
+  const parsedTransferOrder = parseRpcJson(signedV3TransferOrderJson);
+  assert.equal(parsedTransferOrder.outputs[0].value, '50000000000000000');
+  assert.equal(parsedTransferOrder.outputs[1].value, '49999999999999999');
+  assert.equal(parsedTransferOrder.fee, 1);
+
+  await v3Builder.unwrapOwnedTransfer(
+    'backup-json',
+    sourcePubkeyHex,
+    ownedObjects100b,
+    'pf-whale',
+    '99999999999.999999',
+    0,
+    FASTPAY_V3_VALIDATORS,
+  );
+  const parsedUnwrapOrder = parseRpcJson(signedV3UnwrapOrderJson);
+  assert.equal(parsedUnwrapOrder.amount, '99999999999999999');
+});
+
+test('sendAssetTransfer handles BigInt amounts (small and 100B-scale) without JSON.stringify error', async () => {
+  const seen = {};
+  const operation = {
+    issued_payment: {
+      asset_id: 'pfUSD',
+      destination: 'pf-recipient',
+      amount: 99_999_999_999_999_999n,
+    },
+  };
+  const wasm = {
+    wallet_sign_asset_transaction_fields(_backupJson, fieldsJson) {
+      seen.signFieldsJson = fieldsJson;
+      return {
+        signed_asset: true,
+        operation: {
+          issued_payment: {
+            asset_id: 'pfUSD',
+            destination: 'pf-recipient',
+            amount: 99_999_999_999_999_999n,
+          },
+        },
+      };
+    },
+  };
+  const rpc = {
+    async assetFeeQuote(_source, operationJson) {
+      seen.quoteOperationJson = operationJson;
+      return {
+        ok: true,
+        result: {
+          chain_id: quote.chain_id,
+          genesis_hash: quote.genesis_hash,
+          protocol_version: quote.protocol_version,
+          source: 'pf-from',
+          minimum_fee: 3,
+          sequence: 9,
+          operation: parseRpcJson(operationJson),
+          sender_meets_reserve_after_fee: true,
+        },
+      };
+    },
+    async submitSignedAssetTransactionFinality(signedJson) {
+      seen.submitSignedJson = signedJson;
+      return {
+        ok: true,
+        result: {
+          tx_id: 'tx-asset-100b',
+          finality: { receipt: { accepted: true, confirmed: true, tx_id: 'tx-asset-100b' } },
+        },
+      };
+    },
+  };
+  const builder = new TxBuilder(rpc, () => wasm);
+  const result = await builder.sendAssetTransfer('backup-json', 'pf-from', { operation });
+  assert.equal(result.txId, 'tx-asset-100b');
+  assert.match(seen.quoteOperationJson, /"amount":99999999999999999/);
+  assert.match(seen.signFieldsJson, /"amount":99999999999999999/);
+  assert.match(seen.submitSignedJson, /"amount":99999999999999999/);
 });

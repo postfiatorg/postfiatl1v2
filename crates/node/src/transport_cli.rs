@@ -18,6 +18,22 @@ const TRANSPORT_HEALTH_RESPONSE_SCHEMA: &str = "postfiat-transport-health-respon
 const TRANSPORT_HEALTH_REQUEST_TOPIC: &str = "validator_health_request";
 const TRANSPORT_HEALTH_RESPONSE_TOPIC: &str = "validator_health_response";
 const TRANSPORT_REMOTE_PROPOSAL_CAPABILITY: &str = "block_proposal_request_v1";
+/// Signed late votes, relayed from the validator that ran a block round to
+/// every other validator so that whoever proposes next can carry them.
+const TRANSPORT_LATE_VOTE_RELAY_SCHEMA: &str = "postfiat-transport-late-vote-relay-v1";
+const TRANSPORT_LATE_VOTE_RELAY_ACK_SCHEMA: &str = "postfiat-transport-late-vote-relay-ack-v1";
+const TRANSPORT_LATE_VOTE_RELAY_TOPIC: &str = "late_vote_relay";
+/// A relay is best effort and off the block path; it never waits long.
+const LATE_VOTE_RELAY_TIMEOUT_MS: u64 = 2_000;
+/// A later view's proposer asks peers for the block clock fields of the block
+/// its timeout certificate fixes.
+const TRANSPORT_BLOCK_CLOCK_FIELDS_REQUEST_SCHEMA: &str =
+    "postfiat-transport-block-clock-fields-request-v1";
+const TRANSPORT_BLOCK_CLOCK_FIELDS_RESPONSE_SCHEMA: &str =
+    "postfiat-transport-block-clock-fields-response-v1";
+const TRANSPORT_BLOCK_CLOCK_FIELDS_REQUEST_TOPIC: &str = "block_clock_fields_request";
+/// One deadline for asking all peers at once, well inside a view timeout.
+const BLOCK_CLOCK_FIELDS_FETCH_DEADLINE_MS: u64 = 3_000;
 const MAX_TRANSPORT_FRAME_BYTES: u64 = postfiat_node::MAX_NODE_TRANSPORT_FRAME_BYTES;
 const MAX_TRANSPORT_PROPOSAL_REQUEST_DIRS: usize = 1_024;
 const PREWARM_SHIELDED_VERIFIER_ENV: &str = "POSTFIAT_PREWARM_SHIELDED_VERIFIER";
@@ -304,6 +320,41 @@ struct TransportHealthResponseEnvelope {
     nonce: String,
     capabilities: Vec<String>,
     state: TransportHello,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct TransportLateVoteRelayEnvelope {
+    schema: String,
+    topology_id: String,
+    frame: FramedMessage,
+    auth: TransportEnvelopeAuth,
+    late_votes: Vec<postfiat_types::LateBlockVote>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct TransportBlockClockFieldsRequestEnvelope {
+    schema: String,
+    topology_id: String,
+    frame: FramedMessage,
+    auth: TransportEnvelopeAuth,
+    block_height: u64,
+    root: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct TransportBlockClockFieldsResponse {
+    schema: String,
+    node_id: String,
+    fields: Option<postfiat_node::block_clock::BlockClockFields>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct TransportLateVoteRelayAck {
+    schema: String,
+    node_id: String,
+    request_message_id: String,
+    received: usize,
+    admitted: usize,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

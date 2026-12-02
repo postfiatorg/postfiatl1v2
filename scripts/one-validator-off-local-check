@@ -82,11 +82,12 @@ class Chain:
         chain_id = "postfiat-one-validator-off-check"
         self.redb = redb
         storage = ["--storage-activation-height", "2"] if redb else []
+        # The faucet's spendable key goes outside every validator data
+        # directory: chain creation no longer writes it into one (#390).
         run(self.bin, "init-consensus-v2", "--data-dir", self.dirs[0], "--chain-id",
             chain_id, "--node-id", "validator-0", "--validators", str(VALIDATORS),
-            "--activation-height", "1", *storage)
-        shutil.copy2(os.path.join(self.dirs[0], "faucet_key.json"),
-                     os.path.join(self.work, "faucet_key.json"))
+            "--activation-height", "1", *storage,
+            "--faucet-key-output", os.path.join(self.work, "faucet_key.json"))
         snapshot = os.path.join(self.work, "bootstrap-snapshot")
         run(self.bin, "snapshot-export", "--data-dir", self.dirs[0], "--snapshot-dir", snapshot)
         for index in range(1, VALIDATORS):

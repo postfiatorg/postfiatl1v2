@@ -2,6 +2,12 @@ import { RpcClient } from '../lib/rpc-client.js';
 import { MIN_PASSPHRASE_LENGTH, keystore } from '../lib/keystore.js';
 import { assertTransferQuoteMatchesIntent } from '../lib/tx-builder.js';
 import { displayAddress, parseAddress } from '../lib/address.js';
+import {
+  formatPftAtoms,
+  normalizeQuoteForWasm,
+  parsePftToAtoms,
+  stringifyRpcJson,
+} from '../lib/units.js';
 import * as wasmMod from '../wasm/postfiat_wallet_wasm.js';
 
 let rpc = null;
@@ -108,13 +114,13 @@ async function loadBalance() {
   try {
     const resp = await rpc.account(walletAddress);
     if (resp.ok && resp.result) {
-      const bal = resp.result.balance || 0;
-      document.getElementById('walletBalance').textContent = bal.toLocaleString() + ' PFT';
+      const bal = resp.result.balance ?? 0;
+      document.getElementById('walletBalance').textContent = formatPftAtoms(bal);
     } else {
-      document.getElementById('walletBalance').textContent = '0 PFT';
+      document.getElementById('walletBalance').textContent = '0';
     }
   } catch (e) {
-    document.getElementById('walletBalance').textContent = '? PFT';
+    document.getElementById('walletBalance').textContent = '?';
   }
 }
 
@@ -289,14 +295,14 @@ function readRecipient(err) {
 }
 
 document.getElementById('quoteBtn').addEventListener('click', async () => {
-  const amount = parseInt(document.getElementById('sendAmount').value);
+  const amount = parsePftToAtoms(document.getElementById('sendAmount').value);
   const err = document.getElementById('sendError');
   err.textContent = '';
 
   const to = readRecipient(err);
   if (!to) return;
-  if (!amount || amount <= 0) {
-    err.textContent = 'Amount must be a positive integer';
+  if (amount <= 0n) {
+    err.textContent = 'Amount must be a positive PFT amount';
     return;
   }
 
@@ -307,10 +313,11 @@ document.getElementById('quoteBtn').addEventListener('click', async () => {
       return;
     }
     const q = quote.result;
-    document.getElementById('quoteFee').textContent = q.minimum_fee + ' PFT';
-    document.getElementById('quoteTotal').textContent = (amount + q.minimum_fee) + ' PFT';
+    const feeAtoms = BigInt(q.minimum_fee ?? 0);
+    document.getElementById('quoteFee').textContent = formatPftAtoms(feeAtoms) + ' PFT';
+    document.getElementById('quoteTotal').textContent = formatPftAtoms(amount + feeAtoms) + ' PFT';
     document.getElementById('quoteSeq').textContent = q.sequence;
-    document.getElementById('quoteAfter').textContent = (q.sender_balance_after_amount_and_fee !== null && q.sender_balance_after_amount_and_fee !== undefined) ? q.sender_balance_after_amount_and_fee + ' PFT' : '-';
+    document.getElementById('quoteAfter').textContent = (q.sender_balance_after_amount_and_fee !== null && q.sender_balance_after_amount_and_fee !== undefined) ? formatPftAtoms(q.sender_balance_after_amount_and_fee) + ' PFT' : '-';
     document.getElementById('quoteView').classList.remove('hidden');
   } catch (e) {
     err.textContent = e.message || String(e);
@@ -318,7 +325,7 @@ document.getElementById('quoteBtn').addEventListener('click', async () => {
 });
 
 document.getElementById('confirmSendBtn').addEventListener('click', async () => {
-  const amount = parseInt(document.getElementById('sendAmount').value);
+  const amount = parsePftToAtoms(document.getElementById('sendAmount').value);
   const err = document.getElementById('sendError');
   const success = document.getElementById('sendSuccess');
   err.textContent = '';
@@ -327,8 +334,8 @@ document.getElementById('confirmSendBtn').addEventListener('click', async () => 
 
   // Validate inputs before attempting send
   if (!to) return;
-  if (!amount || amount <= 0) {
-    err.textContent = 'Amount must be a positive integer';
+  if (amount <= 0n) {
+    err.textContent = 'Amount must be a positive PFT amount';
     return;
   }
   if (!currentBackup) {
@@ -351,10 +358,10 @@ document.getElementById('confirmSendBtn').addEventListener('click', async () => 
     assertTransferQuoteMatchesIntent(quote.result, walletAddress, to, amount);
     const signed = wasmMod.wallet_sign_transfer(
       currentBackup,
-      JSON.stringify(quote.result),
-      JSON.stringify({ from: walletAddress, to, amount }),
+      stringifyRpcJson(normalizeQuoteForWasm(quote.result)),
+      stringifyRpcJson({ from: walletAddress, to, amount }),
     );
-    const signedJson = JSON.stringify(signed);
+    const signedJson = stringifyRpcJson(signed);
 
     // Submit
     success.textContent = 'Submitting...';
@@ -429,8 +436,8 @@ document.getElementById('historyBtn').addEventListener('click', async () => {
     document.getElementById('txList').innerHTML = rows.map(function(r) {
       var isIn = r.recipient === walletAddress;
       var counterparty = displayAddress(isIn ? (r.sender || '?') : (r.recipient || '?'));
-      var amt = r.amount || 0;
-      return '<div class="tx-item"><span class="from">H:' + escapeHtml(r.block_height || '?') + ' ' + escapeHtml(counterparty.slice(0, 12)) + '...</span><span class="amt ' + (isIn ? 'in' : 'out') + '">' + (isIn ? '+' : '-') + escapeHtml(amt) + '</span></div>';
+      var amt = formatPftAtoms(r.amount ?? 0);
+      return '<div class="tx-item"><span class="from">H:' + escapeHtml(r.block_height || '?') + ' ' + escapeHtml(counterparty.slice(0, 12)) + '...</span><span class="amt ' + (isIn ? 'in' : 'out') + '">' + (isIn ? '+' : '-') + escapeHtml(amt) + ' PFT</span></div>';
     }).join('');
   } catch (e) {
     document.getElementById('txList').textContent = 'Error: ' + (e.message || String(e));

@@ -47,7 +47,11 @@ chain:
   validator runs this release.
 - **An owned input lock holds across committees.** See invariant 6 in
   [FastPay for agents](../integrate/fastpay-for-agents.md). It is each
-  validator's local signing rule; it changes no block or state root.
+  validator's local signing rule; it changes no block or state root. On first
+  open, a node upgrades its local `owned_locks.wal` one-way to the v2 format
+  (and exported snapshots carry that marker), so an older release refuses the
+  lock file rather than signing the same input version under another committee
+  root.
 
 ## Before the amendment
 

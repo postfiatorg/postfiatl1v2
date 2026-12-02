@@ -2,13 +2,21 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import pwd
+import socket
+import struct
 import subprocess
+import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path, PurePosixPath
 from unittest.mock import patch
 
 from postfiat_ops.safe_rollout import (
+    _COMMITTEE_ROSTER_PROBE_PY,
+    _committee_roster_remote_script,
     CopyEntry,
     InventoryEntry,
     SafetyError,
@@ -619,6 +627,869 @@ class SafeRolloutTests(unittest.TestCase):
         self.assertIn("postfiat:postfiat:600", lifecycle)
         self.assertLess(lifecycle.index("storage-integrity-migrate-legacy"), lifecycle.index("verify-finalized-checkpoint"))
         self.assertLess(lifecycle.index("verify-finalized-checkpoint"), lifecycle.index("systemctl start"))
+        self.assertNotIn("signer.service", lifecycle)
+
+    def _enable_signer_for_validators(
+        self,
+        signer_validators: set[str],
+        *,
+        use_target_path: bool = False,
+        stage_files: bool = True,
+    ) -> None:
+        report = json.loads(self.stage_report.read_text(encoding="utf-8"))
+        for row in report["validators"]:
+            validator = row["validator_id"]
+            if validator not in signer_validators:
+                row.pop("signer_unit_file", None)
+                continue
+            unit_target = f"/etc/systemd/system/postfiat-{validator}-signer.service"
+            env_target = f"/etc/postfiat/releases/{self.release_id}/{validator}.signer.env"
+            staged_unit = self.rootfs.joinpath(*PurePosixPath(unit_target).parts[1:])
+            row["signer_unit_file"] = unit_target if use_target_path else str(staged_unit)
+            if stage_files:
+                self._write_target(unit_target, f"{validator}:signer-unit\n")
+                self._write_target(env_target, f"{validator}:signer-env\n")
+            binding_target = (
+                f"/etc/postfiat/releases/{self.release_id}/{validator}.bindings.json"
+            )
+            binding = {
+                "schema": "postfiat.deployment_validator_bindings.v1",
+                "validators": [
+                    {
+                        "validator_id": validator,
+                        "services": [
+                            {
+                                "service_id": "rpc",
+                                "service_unit_file": f"/etc/systemd/system/postfiat-{validator}-rpc.service",
+                                "environment_file": f"/etc/postfiat/releases/{self.release_id}/{validator}.rpc.env",
+                            },
+                            {
+                                "service_id": "signer",
+                                "service_unit_file": unit_target,
+                                "environment_file": env_target,
+                            },
+                            {
+                                "service_id": "transport",
+                                "service_unit_file": f"/etc/systemd/system/postfiat-{validator}.service",
+                                "environment_file": f"/etc/postfiat/releases/{self.release_id}/{validator}.transport.env",
+                            },
+                        ],
+                    }
+                ],
+            }
+            self._write_target(binding_target, json.dumps(binding))
+        self.stage_report.write_text(json.dumps(report), encoding="utf-8")
+
+    def _write_ready_state(
+        self, state_file: Path, *, canary: str = "validator-1"
+    ) -> None:
+        state_file.write_text(
+            json.dumps(
+                {
+                    "schema": STATE_SCHEMA,
+                    "release_id": self.release_id,
+                    "stage_report": str(self.stage_report),
+                    "stage_report_sha256": __import__("hashlib").sha256(
+                        self.stage_report.read_bytes()
+                    ).hexdigest(),
+                    "inventory_file": str(self.inventory),
+                    "inventory_file_sha256": __import__("hashlib").sha256(
+                        self.inventory.read_bytes()
+                    ).hexdigest(),
+                    "ssh_user": "root",
+                    "canary_validator_id": canary,
+                    "order": rollout_order(canary),
+                    "applied": [],
+                    "preflight": {"verified": True},
+                    "backup": {"verified": True},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    def test_copy_entries_stages_signer_unit_and_env_when_present(self) -> None:
+        self._enable_signer_for_validators({"validator-1"})
+        release, entries = copy_entries(self.stage_report, "validator-1")
+        self.assertEqual(self.release_id, release)
+        self.assertEqual(13, len(entries))
+        targets = {entry.target for entry in entries}
+        self.assertIn(
+            PurePosixPath("/etc/systemd/system/postfiat-validator-1-signer.service"),
+            targets,
+        )
+        self.assertIn(
+            PurePosixPath(
+                f"/etc/postfiat/releases/{self.release_id}/validator-1.signer.env"
+            ),
+            targets,
+        )
+        # Other validators without signer_unit_file keep the 11-entry key-file shape.
+        _, key_file_entries = copy_entries(self.stage_report, "validator-0")
+        self.assertEqual(11, len(key_file_entries))
+        self.assertNotIn(
+            PurePosixPath("/etc/systemd/system/postfiat-validator-0-signer.service"),
+            {entry.target for entry in key_file_entries},
+        )
+
+    def test_copy_entries_accepts_target_path_and_empty_or_none_signer_unit_file(
+        self,
+    ) -> None:
+        self._enable_signer_for_validators({"validator-1"}, use_target_path=True)
+        _, entries = copy_entries(self.stage_report, "validator-1")
+        self.assertEqual(13, len(entries))
+
+        report = json.loads(self.stage_report.read_text(encoding="utf-8"))
+        report["validators"][0]["signer_unit_file"] = None
+        report["validators"][2]["signer_unit_file"] = ""
+        self.stage_report.write_text(json.dumps(report), encoding="utf-8")
+        self.assertEqual(11, len(copy_entries(self.stage_report, "validator-0")[1]))
+        self.assertEqual(11, len(copy_entries(self.stage_report, "validator-2")[1]))
+
+    def test_copy_entries_rejects_bad_signer_unit_file_and_missing_staged_files(
+        self,
+    ) -> None:
+        bad_values = [
+            f"{self.rootfs}/etc/systemd/system/postfiat-validator-2-signer.service",
+            "/etc/systemd/system/postfiat-validator-2-signer.service",
+            "/etc/systemd/system/postfiat-validator-1-extra.service",
+            "etc/systemd/system/postfiat-validator-1-signer.service",
+            f"{self.rootfs}/etc/systemd/system/../systemd/system/postfiat-validator-1-signer.service",
+            123,
+        ]
+        for bad in bad_values:
+            with self.subTest(bad=bad):
+                report = json.loads(self.stage_report.read_text(encoding="utf-8"))
+                report["validators"][1]["signer_unit_file"] = bad
+                self.stage_report.write_text(json.dumps(report), encoding="utf-8")
+                with self.assertRaises(SafetyError):
+                    copy_entries(self.stage_report, "validator-1")
+
+        # Missing signer unit or signer env file in rootfs fails closed.
+        self._enable_signer_for_validators({"validator-1"}, stage_files=False)
+        with self.assertRaisesRegex(SafetyError, "required staged file is missing"):
+            copy_entries(self.stage_report, "validator-1")
+
+        self._write_target(
+            "/etc/systemd/system/postfiat-validator-1-signer.service", "unit\n"
+        )
+        with self.assertRaisesRegex(SafetyError, "required staged file is missing"):
+            copy_entries(self.stage_report, "validator-1")
+
+    def test_validate_copy_entries_allows_matching_signer_and_rejects_mismatches(
+        self,
+    ) -> None:
+        source = self.root / "payload"
+        source.write_text("payload", encoding="utf-8")
+        signer_unit = PurePosixPath(
+            "/etc/systemd/system/postfiat-validator-1-signer.service"
+        )
+        signer_env = PurePosixPath(
+            f"/etc/postfiat/releases/{self.release_id}/validator-1.signer.env"
+        )
+        validate_copy_entries(
+            [CopyEntry(source, signer_unit), CopyEntry(source, signer_env)],
+            self.release_id,
+            "validator-1",
+        )
+        with self.assertRaises(SafetyError):
+            validate_copy_entries(
+                [CopyEntry(source, signer_unit)],
+                self.release_id,
+                "validator-1",
+                allow_signer_unit=False,
+            )
+        rejected_targets = [
+            PurePosixPath("/etc/systemd/system/postfiat-validator-2-signer.service"),
+            PurePosixPath("/etc/systemd/system/postfiat-validator-1-extra.service"),
+            PurePosixPath(
+                f"/etc/postfiat/releases/{self.release_id}/validator-2.signer.env"
+            ),
+            PurePosixPath(
+                f"/etc/postfiat/releases/{self.release_id}/unexpected.env"
+            ),
+            PurePosixPath("/etc/postfiat/signer/validator-1.env"),
+        ]
+        for target in rejected_targets:
+            with self.subTest(target=str(target)), self.assertRaises(SafetyError):
+                validate_copy_entries(
+                    [CopyEntry(source, target)],
+                    self.release_id,
+                    "validator-1",
+                )
+
+    @patch("postfiat_ops.safe_rollout.fleet_convergence")
+    @patch("postfiat_ops.safe_rollout.remote_hashes")
+    def test_apply_next_restarts_signer_before_transport_and_rpc(
+        self, mock_hashes, mock_convergence
+    ) -> None:
+        mock_hashes.return_value = {}
+        mock_convergence.return_value = {"verified": True, "validator_count": 6}
+        self._enable_signer_for_validators({"validator-1"})
+        state_file = self.root / "rollout-state.json"
+        self._write_ready_state(state_file, canary="validator-1")
+        runner = FakeRunner()
+        state = apply_next(argparse.Namespace(state_file=state_file), runner)
+        self.assertEqual(["validator-1"], state["applied"])
+        scp_destinations = [
+            call[-1]
+            for call, _ in runner.calls
+            if call and call[0] == "scp" and "-r" not in call
+        ]
+        self.assertEqual(13, len(scp_destinations))
+        self.assertIn(
+            "root@192.0.2.2:/etc/systemd/system/postfiat-validator-1-signer.service.incoming-safe-rollout",
+            scp_destinations,
+        )
+        self.assertIn(
+            f"root@192.0.2.2:/etc/postfiat/releases/{self.release_id}/validator-1.signer.env.incoming-safe-rollout",
+            scp_destinations,
+        )
+        lifecycle_scripts = [
+            script
+            for call, script in runner.calls
+            if call
+            and call[0] == "ssh"
+            and script
+            and "storage-integrity-migrate-legacy" in script
+        ]
+        self.assertEqual(1, len(lifecycle_scripts))
+        lifecycle = lifecycle_scripts[0]
+        self.assertIn(
+            f"chmod 0644 /etc/postfiat/releases/{self.release_id}/* "
+            "/etc/systemd/system/postfiat-validator-1-signer.service "
+            "/etc/systemd/system/postfiat-validator-1.service "
+            "/etc/systemd/system/postfiat-validator-1-rpc.service",
+            lifecycle,
+        )
+        stop_nodes = lifecycle.index(
+            "systemctl stop postfiat-validator-1-rpc.service postfiat-validator-1.service"
+        )
+        reload_idx = lifecycle.index("systemctl daemon-reload")
+        stop_signer = lifecycle.index(
+            "systemctl stop postfiat-validator-1-signer.service"
+        )
+        stop_signer_check = lifecycle.index(
+            "! systemctl is-active --quiet postfiat-validator-1-signer.service"
+        )
+        migrate_idx = lifecycle.index("storage-integrity-migrate-legacy")
+        checkpoint_idx = lifecycle.index("verify-finalized-checkpoint")
+        enable_idx = lifecycle.index(
+            "systemctl enable postfiat-validator-1-signer.service "
+            "postfiat-validator-1.service postfiat-validator-1-rpc.service >/dev/null"
+        )
+        start_signer = lifecycle.index(
+            "systemctl start postfiat-validator-1-signer.service"
+        )
+        signer_active = lifecycle.index(
+            'test "$(systemctl is-active postfiat-validator-1-signer.service)" = active'
+        )
+        start_transport = lifecycle.index(
+            "systemctl start postfiat-validator-1.service"
+        )
+        start_rpc = lifecycle.index(
+            "systemctl start postfiat-validator-1-rpc.service"
+        )
+        transport_active = lifecycle.index(
+            'test "$(systemctl is-active postfiat-validator-1.service)" = active'
+        )
+        rpc_active = lifecycle.index(
+            'test "$(systemctl is-active postfiat-validator-1-rpc.service)" = active'
+        )
+        self.assertLess(stop_nodes, reload_idx)
+        self.assertLess(reload_idx, stop_signer)
+        self.assertLess(stop_signer, stop_signer_check)
+        self.assertLess(stop_signer_check, migrate_idx)
+        self.assertLess(migrate_idx, checkpoint_idx)
+        self.assertLess(checkpoint_idx, enable_idx)
+        self.assertLess(enable_idx, start_signer)
+        self.assertLess(start_signer, signer_active)
+        self.assertLess(signer_active, start_transport)
+        self.assertLess(start_transport, start_rpc)
+        self.assertLess(start_rpc, transport_active)
+        self.assertLess(transport_active, rpc_active)
+
+    @patch("postfiat_ops.safe_rollout.fleet_convergence")
+    @patch("postfiat_ops.safe_rollout.remote_hashes")
+    def test_apply_next_signer_start_failure_does_not_advance_state(
+        self, mock_hashes, mock_convergence
+    ) -> None:
+        mock_hashes.return_value = {}
+        mock_convergence.return_value = {"verified": True, "validator_count": 6}
+        self._enable_signer_for_validators({"validator-1"})
+        state_file = self.root / "rollout-state.json"
+        self._write_ready_state(state_file, canary="validator-1")
+
+        class FailingLifecycleRunner(FakeRunner):
+            def run(self, argv, *, input_text=None, capture=True):
+                if (
+                    argv[0] == "ssh"
+                    and input_text
+                    and "systemctl start postfiat-validator-1-signer.service" in input_text
+                ):
+                    raise subprocess.CalledProcessError(1, list(argv))
+                return super().run(argv, input_text=input_text, capture=capture)
+
+        with self.assertRaises(subprocess.CalledProcessError):
+            apply_next(argparse.Namespace(state_file=state_file), FailingLifecycleRunner())
+        persisted = json.loads(state_file.read_text(encoding="utf-8"))
+        self.assertEqual([], persisted["applied"])
+
+    @patch("postfiat_ops.safe_rollout.query_vultr_inventory")
+    @patch("postfiat_ops.safe_rollout.fleet_convergence")
+    @patch("postfiat_ops.safe_rollout.remote_hashes")
+    def test_mixed_stage_preflight_and_apply_next_handles_signer_and_key_file_hosts(
+        self, mock_hashes, mock_convergence, mock_cloud
+    ) -> None:
+        mock_hashes.return_value = {}
+        mock_convergence.return_value = {"verified": True, "validator_count": 6}
+        mock_cloud.return_value = [
+            {"validator_id": f"validator-{index}"} for index in range(6)
+        ]
+        # Mixed stage: validator-1 uses a separate signer; validator-0 stays key-file.
+        self._enable_signer_for_validators({"validator-1"})
+        state_file = self.root / "rollout-state.json"
+        preflight_args = argparse.Namespace(
+            state_file=state_file,
+            inventory_file=self.inventory,
+            vultr_api_key_file=self.root / "api-key",
+            stage_report=self.stage_report,
+            canary_validator_id="validator-1",
+            ssh_user="root",
+        )
+        state = preflight(preflight_args, FakeRunner())
+        self.assertEqual(13, len(state["preflight"]["diff"]["validator-1"]))
+        self.assertEqual(11, len(state["preflight"]["diff"]["validator-0"]))
+
+        state["backup"] = {"verified": True}
+        state_file.write_text(json.dumps(state), encoding="utf-8")
+
+        signer_runner = FakeRunner()
+        state = apply_next(argparse.Namespace(state_file=state_file), signer_runner)
+        self.assertEqual(["validator-1"], state["applied"])
+        signer_lifecycle = next(
+            script
+            for call, script in signer_runner.calls
+            if call[0] == "ssh"
+            and script
+            and "storage-integrity-migrate-legacy" in script
+        )
+        self.assertIn("systemctl start postfiat-validator-1-signer.service", signer_lifecycle)
+
+        key_file_runner = FakeRunner()
+        state = apply_next(argparse.Namespace(state_file=state_file), key_file_runner)
+        self.assertEqual(["validator-1", "validator-0"], state["applied"])
+        key_file_scp = [
+            call[-1]
+            for call, _ in key_file_runner.calls
+            if call and call[0] == "scp" and "-r" not in call
+        ]
+        self.assertEqual(11, len(key_file_scp))
+        key_file_lifecycle = next(
+            script
+            for call, script in key_file_runner.calls
+            if call[0] == "ssh"
+            and script
+            and "storage-integrity-migrate-legacy" in script
+        )
+        self.assertNotIn("signer.service", key_file_lifecycle)
+        self.assertIn("systemctl start postfiat-validator-0.service", key_file_lifecycle)
+
+
+class _FakeSignerServer:
+    """Minimal AF_UNIX server speaking the validator_signer describe wire frame."""
+
+    def __init__(self, socket_path: Path, response: dict) -> None:
+        self.socket_path = socket_path
+        self.response = response
+        self.requests: list[dict] = []
+        self._stop = threading.Event()
+        self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._sock.bind(str(socket_path))
+        os.chmod(socket_path, 0o660)
+        self._sock.listen(5)
+        self._sock.settimeout(0.05)
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            with conn:
+                conn.settimeout(2.0)
+                hdr = b""
+                while len(hdr) < 4:
+                    chunk = conn.recv(4 - len(hdr))
+                    if not chunk:
+                        break
+                    hdr += chunk
+                if len(hdr) != 4:
+                    continue
+                length = struct.unpack(">I", hdr)[0]
+                body = b""
+                while len(body) < length:
+                    chunk = conn.recv(length - len(body))
+                    if not chunk:
+                        break
+                    body += chunk
+                self.requests.append(json.loads(body.decode("utf-8")))
+                payload = json.dumps(self.response).encode("utf-8")
+                conn.sendall(struct.pack(">I", len(payload)) + payload)
+
+    def close(self) -> None:
+        self._stop.set()
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+        self._thread.join(timeout=2.0)
+
+
+class CommitteeRosterProbeTests(unittest.TestCase):
+    PRIVATE_KEY_SENTINEL = "deadbeef-secret-private-key-never-emit"
+
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory(prefix="pf-roster-")
+        self.root = Path(self.temporary.name)
+        self.servers: list[_FakeSignerServer] = []
+        self.current_user = pwd.getpwuid(os.getuid()).pw_name
+        self.current_uid = os.getuid()
+        self.bin_dir = self.root / "bin"
+        self.bin_dir.mkdir()
+        self.fake_node = self.bin_dir / "postfiat-node"
+        self._write_fake_node()
+        self.fake_runuser = self.bin_dir / "runuser"
+        self._write_fake_runuser()
+        self.inventory_file = self.root / "fleet.txt"
+        self.inventory_file.write_text(
+            "\n".join(
+                f"validator-{index} 192.0.2.{index + 1} p2p={26650 + index * 2} "
+                f"rpc={27650 + index} region=ewr "
+                f"vultr_instance=00000000-0000-0000-0000-00000000000{index}"
+                for index in range(6)
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        self.inventory = parse_inventory(self.inventory_file)
+
+    def tearDown(self) -> None:
+        for server in self.servers:
+            server.close()
+        self.temporary.cleanup()
+
+    def _write_fake_node(self) -> None:
+        script = f"""#!{sys.executable}
+import json
+import pathlib
+import sys
+
+args = sys.argv[1:]
+cmd = args[0]
+data_dir = pathlib.Path(args[args.index('--data-dir') + 1])
+
+if cmd == 'rpc':
+    method = args[args.index('--method') + 1]
+    if method != 'validators':
+        raise SystemExit(f'unexpected rpc method: {{method}}')
+    registry = json.loads((data_dir / 'validator_registry.json').read_text(encoding='utf-8'))
+    print(json.dumps({{'ok': True, 'result': registry}}))
+elif cmd == 'status':
+    node_state = json.loads((data_dir / 'node_state.json').read_text(encoding='utf-8'))
+    print(json.dumps({{'node_id': node_state['node_id'], 'block_height': 600}}))
+elif cmd == 'validate-local-keys':
+    key_path = data_dir / 'validator_keys.json'
+    if not key_path.is_file():
+        raise SystemExit('validator_keys.json missing in data_dir')
+    node_state = json.loads((data_dir / 'node_state.json').read_text(encoding='utf-8'))
+    keys = json.loads(key_path.read_text(encoding='utf-8')).get('validators', [])
+    mode_ok = (key_path.stat().st_mode & 0o777) == 0o600
+    print(json.dumps({{
+        'schema': 'postfiat-local-key-validation-v1',
+        'node_id': node_state['node_id'],
+        'validator_keys_valid': True,
+        'validator_key_permissions_valid': mode_ok,
+        'validator_key_count': len(keys),
+        'required_validator_count': 1,
+    }}))
+else:
+    raise SystemExit(f'unexpected subcommand: {{cmd}}')
+"""
+        self.fake_node.write_text(script, encoding="utf-8")
+        os.chmod(self.fake_node, 0o755)
+
+    def _write_fake_runuser(self) -> None:
+        # Validates the exact `runuser -u postfiat -- <python> -c <code> <socket>` shape
+        # and executes the Python snippet as the test user against the local AF_UNIX socket.
+        script = f"""#!{sys.executable}
+import os
+import sys
+
+args = sys.argv[1:]
+if len(args) < 4 or args[0] != '-u' or args[2] != '--':
+    raise SystemExit(f'unexpected runuser args: {{args!r}}')
+os.execv(args[3], args[3:])
+"""
+        self.fake_runuser.write_text(script, encoding="utf-8")
+        os.chmod(self.fake_runuser, 0o755)
+
+    def _registry_payload(self, registry_root: str = "registry-root-1") -> dict:
+        return {
+            "schema": "postfiat-validators-v1",
+            "registry_root": registry_root,
+            "validator_count": 6,
+            "validators": [
+                {
+                    "node_id": f"validator-{index}",
+                    "algorithm_id": "ml-dsa-65",
+                    "public_key_hex": f"pub-validator-{index}",
+                }
+                for index in range(6)
+            ],
+        }
+
+    def _setup_host(
+        self,
+        validator_id: str,
+        *,
+        mode: str,
+        key_public_hex: str | None = None,
+        describe_public_hex: str | None = None,
+        describe_override: dict | None = None,
+        signer_active: int | None = None,
+        signer_pid: int = 4242,
+        signer_binary_ok: int = 1,
+        registry_root: str = "registry-root-1",
+        status_node_id: str | None = None,
+    ) -> dict[str, object]:
+        host_root = self.root / validator_id
+        data_dir = host_root / "data"
+        signer_dir = host_root / "signer"
+        run_dir = host_root / "run"
+        data_dir.mkdir(parents=True)
+        run_dir.mkdir(parents=True)
+        (data_dir / "node_state.json").write_text(
+            json.dumps({"node_id": status_node_id or validator_id}),
+            encoding="utf-8",
+        )
+        (data_dir / "validator_registry.json").write_text(
+            json.dumps(self._registry_payload(registry_root)),
+            encoding="utf-8",
+        )
+        pub_hex = key_public_hex or f"pub-{validator_id}"
+        key_payload = {
+            "validators": [
+                {
+                    "node_id": validator_id,
+                    "algorithm_id": "ml-dsa-65",
+                    "public_key_hex": pub_hex,
+                    "private_key_hex": f"{self.PRIVATE_KEY_SENTINEL}-{validator_id}",
+                }
+            ]
+        }
+        signer_socket = run_dir / "signer.sock"
+        server = None
+
+        if mode in {"key-file", "both"}:
+            data_key = data_dir / "validator_keys.json"
+            data_key.write_text(json.dumps(key_payload), encoding="utf-8")
+            os.chmod(data_key, 0o600)
+
+        if mode in {"two-user", "both"}:
+            signer_dir.mkdir(parents=True)
+            os.chmod(signer_dir, 0o700)
+            signer_key = signer_dir / "validator_keys.json"
+            signer_key.write_text(json.dumps(key_payload), encoding="utf-8")
+            os.chmod(signer_key, 0o600)
+            desc_pub = describe_public_hex or pub_hex
+            response = describe_override if describe_override is not None else {
+                "schema": "postfiat.validator_signer.response.v1",
+                "ok": True,
+                "describe": {
+                    "uid": self.current_uid,
+                    "pid": signer_pid,
+                    "vote_keys": [
+                        {
+                            "node_id": validator_id,
+                            "algorithm_id": "ml-dsa-65",
+                            "public_key_hex": desc_pub,
+                        }
+                    ],
+                    "proposal_keys": [
+                        {
+                            "node_id": validator_id,
+                            "algorithm_id": "ml-dsa-65",
+                            "public_key_hex": desc_pub,
+                        }
+                    ],
+                    "durable_double_sign_protection": True,
+                    "fastpay_entries": 3,
+                    "highest_signed_height": 600,
+                },
+            }
+            server = _FakeSignerServer(signer_socket, response)
+            self.servers.append(server)
+
+        active_flag = (
+            signer_active
+            if signer_active is not None
+            else (1 if mode in {"two-user", "both"} else 0)
+        )
+        return {
+            "validator_id": validator_id,
+            "data_dir": data_dir,
+            "signer_dir": signer_dir,
+            "signer_socket": signer_socket,
+            "signer_active": active_flag,
+            "signer_pid": signer_pid if active_flag else 0,
+            "signer_binary_ok": signer_binary_ok if active_flag else 0,
+            "server": server,
+        }
+
+    def _run_probe(self, host: dict[str, object]) -> subprocess.CompletedProcess[str]:
+        env = dict(os.environ)
+        env["PATH"] = f"{self.bin_dir}{os.pathsep}{env.get('PATH', '')}"
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                _COMMITTEE_ROSTER_PROBE_PY,
+                str(self.fake_node),
+                str(host["data_dir"]),
+                str(host["signer_dir"]),
+                str(host["signer_socket"]),
+                str(host["validator_id"]),
+                "6",
+                str(host["signer_active"]),
+                str(host["signer_pid"]),
+                str(host["signer_binary_ok"]),
+                self.current_user,
+                "postfiat",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        self.assertNotIn(self.PRIVATE_KEY_SENTINEL, result.stdout)
+        self.assertNotIn(self.PRIVATE_KEY_SENTINEL, result.stderr)
+        return result
+
+    def _make_fleet_runner(self, hosts: dict[str, dict[str, object]]):
+        test_case = self
+
+        class ProbeFleetRunner:
+            def run(self, argv, *, input_text=None, capture=True):
+                args = list(argv)
+                test_case.assertEqual("ssh", args[0])
+                test_case.assertIsNotNone(input_text)
+                test_case.assertIn("validate-local-keys", input_text)
+                validator_id = f"validator-{int(args[3].rsplit('.', 1)[-1]) - 1}"
+                proc = test_case._run_probe(hosts[validator_id])
+                return completed(args, proc.stdout)
+
+        return ProbeFleetRunner()
+
+    def test_remote_script_checks_signer_service_paths_and_users(self) -> None:
+        script = _committee_roster_remote_script("validator-3", 6)
+        self.assertIn("postfiat-validator-3.service", script)
+        self.assertIn("postfiat-validator-3-signer.service", script)
+        self.assertIn("/var/lib/postfiat/validator-3", script)
+        self.assertIn("/var/lib/postfiat-signer/validator-3", script)
+        self.assertIn("/run/postfiat-signer/validator-3/signer.sock", script)
+        self.assertIn("postfiat-signer postfiat", script)
+        self.assertIn("validate-local-keys", script)
+        self.assertIn("runuser", script)
+
+    def test_probe_accepts_key_file_host(self) -> None:
+        host = self._setup_host("validator-0", mode="key-file")
+        report = json.loads(self._run_probe(host).stdout)
+        self.assertEqual("key-file", report["signer_mode"])
+        self.assertTrue(report["local_signer_valid"])
+        self.assertTrue(report["local_signer_matches_registry"])
+        self.assertEqual("registry-root-1", report["registry_root"])
+
+    def test_probe_accepts_already_migrated_two_user_host(self) -> None:
+        host = self._setup_host("validator-1", mode="two-user")
+        report = json.loads(self._run_probe(host).stdout)
+        self.assertEqual("two-user", report["signer_mode"])
+        self.assertTrue(report["local_signer_valid"])
+        self.assertTrue(report["local_signer_matches_registry"])
+        self.assertEqual("registry-root-1", report["registry_root"])
+        server = host["server"]
+        self.assertIsNotNone(server)
+        self.assertEqual(
+            [{"schema": "postfiat.validator_signer.request.v1", "method": "describe"}],
+            server.requests,
+        )
+
+    def test_verify_remote_committee_rosters_supports_mixed_fleet(self) -> None:
+        hosts = {
+            f"validator-{index}": self._setup_host(
+                f"validator-{index}",
+                mode="two-user" if index % 2 == 1 else "key-file",
+            )
+            for index in range(6)
+        }
+        reports = verify_remote_committee_rosters(
+            self._make_fleet_runner(hosts), self.inventory, "root"
+        )
+        self.assertEqual(6, len(reports))
+        self.assertEqual(
+            ["key-file", "two-user", "key-file", "two-user", "key-file", "two-user"],
+            [report["signer_mode"] for report in reports],
+        )
+        self.assertEqual(
+            {"registry-root-1"}, {report["registry_root"] for report in reports}
+        )
+
+    def test_verify_remote_committee_rosters_fails_closed_when_neither_key_exists(
+        self,
+    ) -> None:
+        hosts = {
+            f"validator-{index}": self._setup_host(
+                f"validator-{index}",
+                mode="missing" if index == 2 else "two-user",
+            )
+            for index in range(6)
+        }
+        with self.assertRaisesRegex(
+            SafetyError,
+            "incomplete or invalid committee roster on validator-2.*neither data-dir nor signer-dir",
+        ):
+            verify_remote_committee_rosters(
+                self._make_fleet_runner(hosts), self.inventory, "root"
+            )
+
+    def test_verify_remote_committee_rosters_fails_closed_when_both_key_files_exist(
+        self,
+    ) -> None:
+        hosts = {
+            f"validator-{index}": self._setup_host(
+                f"validator-{index}",
+                mode="both" if index == 1 else "two-user",
+            )
+            for index in range(6)
+        }
+        with self.assertRaisesRegex(
+            SafetyError,
+            "incomplete or invalid committee roster on validator-1.*both data-dir and signer-dir",
+        ) as ctx:
+            verify_remote_committee_rosters(
+                self._make_fleet_runner(hosts), self.inventory, "root"
+            )
+        self.assertNotIn(self.PRIVATE_KEY_SENTINEL, str(ctx.exception))
+
+    def test_two_user_host_fails_closed_on_nested_stray_data_dir_key(self) -> None:
+        host = self._setup_host("validator-1", mode="two-user")
+        nested = Path(host["data_dir"]) / "node"
+        nested.mkdir()
+        (nested / "validator_keys.json").write_text("{}", encoding="utf-8")
+        report = json.loads(self._run_probe(host).stdout)
+        self.assertEqual("ambiguous", report["signer_mode"])
+        self.assertFalse(report["local_signer_valid"])
+        self.assertFalse(report["local_signer_matches_registry"])
+
+    def test_key_file_host_fails_closed_when_signer_service_is_active(self) -> None:
+        host = self._setup_host("validator-0", mode="key-file", signer_active=1)
+        report = json.loads(self._run_probe(host).stdout)
+        self.assertEqual("ambiguous", report["signer_mode"])
+        self.assertFalse(report["local_signer_valid"])
+        self.assertIn("signer service is active", report["signer_check_error"])
+
+    def test_two_user_host_fails_closed_on_registry_mismatch(self) -> None:
+        hosts = {
+            f"validator-{index}": self._setup_host(
+                f"validator-{index}",
+                mode="two-user",
+                key_public_hex="pub-wrong-key" if index == 4 else None,
+            )
+            for index in range(6)
+        }
+        with self.assertRaisesRegex(
+            SafetyError,
+            "incomplete or invalid committee roster on validator-4.*does not match active validator registry",
+        ):
+            verify_remote_committee_rosters(
+                self._make_fleet_runner(hosts), self.inventory, "root"
+            )
+
+    def test_two_user_host_fails_closed_on_live_signer_describe_mismatch_and_bad_permissions(
+        self,
+    ) -> None:
+        # Live signer holds a different key than the on-disk signer key file.
+        stale = self._setup_host(
+            "validator-1", mode="two-user", describe_public_hex="pub-stale-in-memory"
+        )
+        stale_report = json.loads(self._run_probe(stale).stdout)
+        self.assertFalse(stale_report["local_signer_valid"])
+        self.assertFalse(stale_report["local_signer_matches_registry"])
+
+        # Signer service inactive.
+        inactive = self._setup_host("validator-2", mode="two-user", signer_active=0)
+        inactive_report = json.loads(self._run_probe(inactive).stdout)
+        self.assertFalse(inactive_report["local_signer_valid"])
+        self.assertIn("not active", inactive_report["signer_check_error"])
+
+        # Bad key file permissions (0644 instead of 0600).
+        bad_mode = self._setup_host("validator-3", mode="two-user")
+        os.chmod(Path(bad_mode["signer_dir"]) / "validator_keys.json", 0o644)
+        bad_mode_report = json.loads(self._run_probe(bad_mode).stdout)
+        self.assertFalse(bad_mode_report["local_signer_valid"])
+        self.assertIn("permissions/ownership invalid", bad_mode_report["signer_check_error"])
+
+        # Signer refuses peer or lacks durable double-sign protection.
+        no_guard = self._setup_host(
+            "validator-4",
+            mode="two-user",
+            describe_override={
+                "schema": "postfiat.validator_signer.response.v1",
+                "ok": True,
+                "describe": {
+                    "uid": self.current_uid,
+                    "pid": 4242,
+                    "vote_keys": [
+                        {
+                            "node_id": "validator-4",
+                            "algorithm_id": "ml-dsa-65",
+                            "public_key_hex": "pub-validator-4",
+                        }
+                    ],
+                    "proposal_keys": [
+                        {
+                            "node_id": "validator-4",
+                            "algorithm_id": "ml-dsa-65",
+                            "public_key_hex": "pub-validator-4",
+                        }
+                    ],
+                    "durable_double_sign_protection": False,
+                },
+            },
+        )
+        no_guard_report = json.loads(self._run_probe(no_guard).stdout)
+        self.assertFalse(no_guard_report["local_signer_valid"])
+        self.assertFalse(no_guard_report["local_signer_matches_registry"])
+
+        # Data-dir node_id mismatch.
+        wrong_node = self._setup_host(
+            "validator-5", mode="two-user", status_node_id="validator-0"
+        )
+        wrong_node_report = json.loads(self._run_probe(wrong_node).stdout)
+        self.assertFalse(wrong_node_report["local_signer_valid"])
+        self.assertIn("node_id", wrong_node_report["signer_check_error"])
+
+    def test_key_file_host_fails_closed_on_registry_mismatch(self) -> None:
+        host = self._setup_host(
+            "validator-0", mode="key-file", key_public_hex="pub-wrong-key"
+        )
+        report = json.loads(self._run_probe(host).stdout)
+        self.assertEqual("key-file", report["signer_mode"])
+        self.assertTrue(report["local_signer_valid"])
+        self.assertFalse(report["local_signer_matches_registry"])
 
 
 if __name__ == "__main__":

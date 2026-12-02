@@ -250,6 +250,8 @@ impl Fixture {
                     )
                 },
                 external_lane_export_root: None,
+                block_time_ms: None,
+                late_votes: Vec::new(),
                 receipt_count: tx_ids.len() as u64,
                 certificate_id: "11".repeat(48),
                 certificate: BlockCertificate {

@@ -35,6 +35,16 @@ pub const UPTIME_CREDIT_SOURCES: [&str; 3] = [
     "prepare_certificate",
     "proposer_vote_record",
 ];
+/// Chains with the block clock only (decision D3): votes counted from the
+/// chain alone, the block's certificates and the late votes later blocks
+/// carry. Each day also states how many votes were on time.
+pub const UPTIME_METRIC_VERSION_V2: &str = "accepted-votes-observer-brackets-v2";
+pub const UPTIME_CREDIT_SOURCES_V2: [&str; 4] = [
+    "precommit_certificate",
+    "prepare_certificate",
+    "block_certificate",
+    "late_vote_on_chain",
+];
 pub const UPTIME_TIME_BASIS: &str = "observer_brackets";
 pub const UPTIME_MAX_OBSERVATION_GAP_SECONDS: u64 = 900;
 pub const UPTIME_EVALUATION_HORIZON_DAYS: u32 = 30;
@@ -176,6 +186,11 @@ pub struct DayObservationV1 {
     pub committed_blocks: u64,
     pub signed_blocks: u64,
     pub participation_bps: Option<u32>,
+    /// Metric v2 only: blocks whose own certificate holds the validator's
+    /// vote. At most `signed_blocks`; published beside it (decision D2) with
+    /// no threshold of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_time_blocks: Option<u64>,
 }
 
 /// One observer's signed statement about one validator. Every field is inside
@@ -661,6 +676,12 @@ pub fn check_claim(
         if day.signed_blocks > day.committed_blocks {
             return Err(format!("{label}: signed_blocks exceeds committed_blocks"));
         }
+        if day
+            .on_time_blocks
+            .is_some_and(|on_time| on_time > day.signed_blocks)
+        {
+            return Err(format!("{label}: on_time_blocks exceeds signed_blocks"));
+        }
         match (day.from_height, day.to_height) {
             (None, None) => {
                 if day.committed_blocks != 0 {
@@ -765,13 +786,12 @@ fn check_policy_and_window(
     {
         return Err("schema: quorum_policy differs from the fixed policy".to_string());
     }
-    if window_spec.metric_version != UPTIME_METRIC_VERSION {
-        return Err(format!(
-            "schema: unknown metric_version `{}`",
-            window_spec.metric_version
-        ));
-    }
-    if window_spec.credit_sources != UPTIME_CREDIT_SOURCES
+    let credit_sources: &[&str] = match window_spec.metric_version.as_str() {
+        UPTIME_METRIC_VERSION => &UPTIME_CREDIT_SOURCES,
+        UPTIME_METRIC_VERSION_V2 => &UPTIME_CREDIT_SOURCES_V2,
+        other => return Err(format!("schema: unknown metric_version `{other}`")),
+    };
+    if window_spec.credit_sources != credit_sources
         || window_spec.time_basis != UPTIME_TIME_BASIS
         || window_spec.max_observation_gap_seconds != UPTIME_MAX_OBSERVATION_GAP_SECONDS
         || window_spec.evaluation_horizon_days != UPTIME_EVALUATION_HORIZON_DAYS
@@ -986,6 +1006,7 @@ fn check_attestation_itself(
             return Err("two validators share one key".to_string());
         }
         check_claim(claim, window_start_day, window_end_day)?;
+        check_on_time_days(context.2, claim)?;
     }
     Ok(observed_at)
 }
@@ -1009,6 +1030,25 @@ fn same_first_active_date(
         (Ok(left_day), Ok(right_day))
             if left_day <= window_start_day && right_day <= window_start_day
     )
+}
+
+/// `on_time_blocks` is on every day under metric v2 and on none under v1.
+fn check_on_time_days(
+    window_spec: &UptimeWindowSpecV1,
+    claim: &ValidatorClaimV1,
+) -> Result<(), String> {
+    let v2 = window_spec.metric_version == UPTIME_METRIC_VERSION_V2;
+    if claim
+        .days
+        .iter()
+        .any(|day| day.on_time_blocks.is_some() != v2)
+    {
+        return Err(format!(
+            "{}: on_time_blocks is on every day under metric v2 and on none under v1",
+            claim.validator_id
+        ));
+    }
+    Ok(())
 }
 
 /// Rows from the verified attestations, and the validators without a quorum.
@@ -1346,6 +1386,7 @@ pub fn sign_observer_attestation(
     for facts in &unsigned.validator_facts {
         let claim = derive_claim(facts, window_end_day)?;
         check_claim(&claim, window_start_day, window_end_day)?;
+        check_on_time_days(&unsigned.window_spec, &claim)?;
         validator_claims.push(claim);
     }
     validator_claims.sort_by(|a, b| a.validator_id.cmp(&b.validator_id));
@@ -1432,6 +1473,37 @@ mod tests {
     /// The fixture is signed by the Python reference with another ML-DSA-65
     /// implementation. Verifying it here is the cross-language check: same
     /// canonical bytes, same context string, same accept.
+    /// Metric v2 (chains with the block clock): the Python-signed v2 fixture
+    /// verifies here too, every day states its on-time votes, and a v1 credit
+    /// list under the v2 name is refused.
+    #[test]
+    fn the_python_signed_metric_v2_fixture_verifies() {
+        let (_, keyset, now) = fixture();
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/specs/schemas");
+        let feed: ValidatorUptimeFeedV1 = serde_json::from_slice(
+            &fs::read(dir.join("postfiat-validator-uptime-v1.metric-v2.fixture.json"))
+                .expect("v2 fixture"),
+        )
+        .expect("the v2 fixture is a feed");
+        assert_eq!(feed.window_spec.metric_version, UPTIME_METRIC_VERSION_V2);
+        let report = verify(&feed, &keyset, now).expect("the v2 fixture verifies");
+        assert_eq!(report.verified_observers.len(), 3);
+        assert!(report.rejected_observers.is_empty());
+        assert!(report
+            .validators
+            .iter()
+            .flat_map(|row| row.claim.days.iter())
+            .all(|day| day
+                .on_time_blocks
+                .is_some_and(|on_time| on_time <= day.signed_blocks)));
+        let mut mixed = feed.clone();
+        mixed.window_spec.credit_sources = UPTIME_CREDIT_SOURCES
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(verify(&mixed, &keyset, now).is_err());
+    }
+
     #[test]
     fn the_python_signed_fixture_verifies_and_reads_the_same() {
         let (feed, keyset, now) = fixture();

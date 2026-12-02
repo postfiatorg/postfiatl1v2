@@ -20,7 +20,11 @@ Validator changes must be:
 1. proposed as governance state;
 2. bound to the chain, current registry/epoch, operation, proposal slot,
    activation height, expiry, and complete payload;
-3. authorized by the required distinct keys from the old registry;
+3. authorized by the required distinct keys from the old registry (on chains
+   past `governance_bft_quorum_v1_activation_height`, on `main` since #386,
+   at least ⌊2n/3⌋ + 1 of the `n` active validators; before that height a
+   node accepts the quorum the update declares, see the
+   [activation runbook](../runbooks/governance-bft-quorum-v1-activation.md));
 4. ordered by consensus and activated at a valid height;
 5. replayable from ordered lifecycle records.
 

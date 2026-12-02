@@ -86,6 +86,12 @@ Status: **canonical operational-state reference**
     and [snapshot recovery](../runbooks/signed-validator-snapshot-recovery.md).
     This validator read did not audit those deployments or repeat an import.
 
+    **Source update 1 December, not a fleet read:** the merges of 30 November
+    to 1 December (#362 to #404, `main` at `6814cbc97`) came after this read
+    and after the release source `9f04bf2a`, so `v0.5.0-devnet2` contains none
+    of them. At that review no release had been cut from them. They are listed in
+    [Master State](master-state.md#source-changes-after-the-observed-release-2026-12-01).
+
     Reported in the owner's handoff of 30 November, not independently
     exercised here: Task Node's NFT migration screen moved old-chain NFTs to
     this chain, and a Hive governance session ran on 29 November. Neither

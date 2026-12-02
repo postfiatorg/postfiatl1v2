@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import * as evm from '../lib/evm.js';
-import { formatBalance, formatAssetBalance, shortenAssetId, truncateMiddle, pftToAtoms } from '../lib/utils.js';
+import { formatAmountInput, formatBalance, formatAssetBalance, shortenAssetId, truncateMiddle, pftToAtoms } from '../lib/utils.js';
 import { displayAssetSymbol, navcoinMarketForAsset } from '../lib/navcoin-markets.js';
 import {
   FASTPAY_OWNED_OBJECT_LOOKUP_LIMIT,
@@ -277,8 +277,8 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
     setWrapSuccess('');
     if (!rpc || !txBuilder || !backupJson || !address || !publicKeyHex) { setWrapError('Wallet not connected'); return; }
     const atoms = pftToAtoms(wrapAmt);
-    if (!atoms || atoms <= 0) { setWrapError('Enter a valid amount'); return; }
-    if (balance === null || BigInt(atoms + 1) > BigInt(balance)) {
+    if (!atoms || atoms <= 0n) { setWrapError('Enter a valid amount'); return; }
+    if (balance === null || atoms + 1n > BigInt(balance)) {
       setWrapError(`Insufficient Account balance. Available: ${formatBalance(balance ?? 0)} PFT`);
       return;
     }
@@ -289,7 +289,7 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
         backupJson,
         address,
         publicKeyHex,
-        Number(wrapAmt),
+        wrapAmt,
       );
       setWrapSuccess(`Deposited ${formatBalance(atoms)} PFT to FastPay through consensus. Receipt: ${result.receipt.code}.`);
       setPublishedPublicKey(publicKeyHex);
@@ -312,9 +312,9 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
     setWrapSuccess('');
     if (!rpc || !txBuilder || !backupJson || !address || !publicKeyHex) { setWrapError('Wallet not connected'); return; }
     const atoms = pftToAtoms(wrapAmt);
-    if (!atoms || atoms <= 0) { setWrapError('Enter a valid amount'); return; }
+    if (!atoms || atoms <= 0n) { setWrapError('Enter a valid amount'); return; }
     if (fastpayStatus !== 'ok') { setWrapError('FastPay balance is unavailable. Refresh before unwrapping.'); return; }
-    if (BigInt(atoms) > BigInt(fastpayBalance ?? 0)) {
+    if (atoms > BigInt(fastpayBalance ?? 0)) {
       setWrapError(`Insufficient FastPay balance. Available: ${formatBalance(fastpayBalance ?? 0)} PFT`);
       return;
     }
@@ -334,7 +334,7 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
         publicKeyHex,
         fastpayObjects,
         address,
-        Number(wrapAmt),
+        wrapAmt,
         0,
         validators,
       );
@@ -776,8 +776,8 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
                   <span style={{ fontFamily: 'var(--mono)', fontSize: 14, color: 'var(--muted)' }}>PFT</span>
                 </div>
                 <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
-                  <button className="pf-ghost" style={{ fontSize: 11, padding: '6px 10px' }} onClick={() => setWrapAmt(formatBalance(accountBalance).replace(/,/g, ''))}>Max</button>
-                  <button className="pf-ghost" style={{ fontSize: 11, padding: '6px 10px' }} onClick={() => setWrapAmt(String(Math.floor(Number(formatBalance(accountBalance).replace(/,/g, '')) / 2)))}>Half</button>
+                  <button className="pf-ghost" style={{ fontSize: 11, padding: '6px 10px' }} onClick={() => setWrapAmt(formatAmountInput(accountBalance, 6))}>Max</button>
+                  <button className="pf-ghost" style={{ fontSize: 11, padding: '6px 10px' }} onClick={() => setWrapAmt(formatAmountInput(BigInt(accountBalance) / 2n, 6))}>Half</button>
                 </div>
               </div>
             ) : (
@@ -789,8 +789,8 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
                   <span style={{ fontFamily: 'var(--mono)', fontSize: 14, color: 'var(--muted)' }}>PFT</span>
                 </div>
                 <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
-                  <button className="pf-ghost" style={{ fontSize: 11, padding: '6px 10px' }} onClick={() => setWrapAmt(formatBalance(fastpayBalance ?? 0).replace(/,/g, ''))}>Max</button>
-                  <button className="pf-ghost" style={{ fontSize: 11, padding: '6px 10px' }} onClick={() => setWrapAmt(String(Math.floor(Number(formatBalance(fastpayBalance ?? 0).replace(/,/g, '')) / 2)))}>Half</button>
+                  <button className="pf-ghost" style={{ fontSize: 11, padding: '6px 10px' }} onClick={() => setWrapAmt(formatAmountInput(fastpayBalance ?? 0, 6))}>Max</button>
+                  <button className="pf-ghost" style={{ fontSize: 11, padding: '6px 10px' }} onClick={() => setWrapAmt(formatAmountInput(BigInt(fastpayBalance ?? 0) / 2n, 6))}>Half</button>
                 </div>
                 {fastpayObjects.length === 0 && (
                   <div className="pf-notice" style={{ marginTop: 10 }}>No FastPay owned objects are available to unwrap.</div>

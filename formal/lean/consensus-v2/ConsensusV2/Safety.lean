@@ -549,4 +549,354 @@ theorem bft_commit_agreement (exec : SystemExecution)
   have hs2 := commitFromPrecommitQC_spec hcom2
   exact bft_precommit_qc_agreement exec hauth1 hauth2 hr1 hr2 hs1.2.1 hs2.2.1 hs1.2.2 hs2.2.2
 
+/-- Extracting `commitFromPrecommitQC` from a passing `verifyCommit` call. -/
+theorem verifyCommit_implies_commitFromPrecommitQC
+    {c : Committee} {priorGraph : QcGraph} {commit : Commit} {B : BlockId}
+    (hok : verifyCommit c priorGraph commit = .ok B) :
+    commitFromPrecommitQC c commit.precommitQc = .ok B := by
+  unfold verifyCommit at hok
+  simp only [bind, Except.bind, pure, Except.pure] at hok
+  split at hok
+  · cases hok
+  · split at hok
+    · cases hok
+    · split at hok
+      · cases hok
+      · split at hok
+        · cases hok
+        · split at hok
+          · cases hok
+          · split at hok
+            · cases hok
+            · exact hok
+
+/-- **BFT Commit Agreement via `verifyCommit` (`bft_verifyCommit_agreement`):**
+    Applies `bft_commit_agreement` directly to two `verifyCommit` results at height `H`.
+    Safety holds independent of the timeout-certificate rule because `verifyCommit` checks
+    `commitFromPrecommitQC` on each authentic precommit QC
+    (`verifyCommit_implies_commitFromPrecommitQC`), and precommit-QC agreement depends only on
+    per-validator locking and quorum intersection. -/
+theorem bft_verifyCommit_agreement (exec : SystemExecution)
+    {g1 g2 : QcGraph} {c1 c2 : Commit} {v1 v2 : View} {B1 B2 : BlockId}
+    (hauth1 : exec.AuthenticQC c1.precommitQc)
+    (hauth2 : exec.AuthenticQC c2.precommitQc)
+    (hr1 : c1.precommitQc.round = ⟨exec.H, v1⟩)
+    (hr2 : c2.precommitQc.round = ⟨exec.H, v2⟩)
+    (hcom1 : verifyCommit exec.c g1 c1 = .ok B1)
+    (hcom2 : verifyCommit exec.c g2 c2 = .ok B2) :
+    B1 = B2 :=
+  bft_commit_agreement exec hauth1 hauth2 hr1 hr2
+    (verifyCommit_implies_commitFromPrecommitQC hcom1)
+    (verifyCommit_implies_commitFromPrecommitQC hcom2)
+
+/-! ## Non-Vacuity Witnesses for `SystemExecution` -/
+
+/-- **Non-vacuity (`f = 0`):** constructs a concrete `SystemExecution` with `f = 0` and
+    `Byz = []` that reaches an authentic commit passing both `verifyCommit` and
+    `commitFromPrecommitQC`. -/
+theorem systemExecution_nonvacuous_commit_f0 :
+    ∃ exec : SystemExecution,
+      exec.f = 0 ∧
+      exec.Byz = [] ∧
+      ∃ commit B,
+        exec.AuthenticQC commit.precommitQc ∧
+        verifyCommit exec.c [] commit = .ok B ∧
+        commitFromPrecommitQC exec.c commit.precommitQc = .ok B := by
+  let c : Committee := Committee.mkBft [0]
+  let r0 : Round := ⟨1, 0⟩
+  let blockB : BlockId := 42
+  let prop : Proposal := {
+    round := r0, block := blockB, validQc := none, tcId := none, proposer := 0
+  }
+  let prepQc : QC := {
+    round := r0, phase := .prepare, block := some blockB
+    votes := [{ round := r0, phase := .prepare, block := some blockB, validator := 0 }]
+    certId := 1
+  }
+  let pcQc : QC := {
+    round := r0, phase := .precommit, block := some blockB
+    votes := [{ round := r0, phase := .precommit, block := some blockB, validator := 0 }]
+    certId := 2
+  }
+  let commit : Commit := {
+    proposal := prop, priorQcs := [], tc := none, prepareQc := prepQc, precommitQc := pcQc
+  }
+  let s0 : SafetyState := {
+    currentHeight := 1
+    highestPrepareRound := none
+    highestPrecommitRound := none
+    highestTimeoutRound := none
+    lockedQc := none
+    highQc := none
+  }
+  let s1 : SafetyState := { s0 with highestPrepareRound := some r0 }
+  let refPrep : QcRef := { certId := 1, round := r0, phase := .prepare, block := blockB }
+  let s2 : SafetyState := {
+    s1 with
+    highestPrecommitRound := some r0
+    lockedQc := some refPrep
+    highQc := some refPrep
+  }
+  let tr : List TraceEntry := [
+    { pre := s0, act := .prepare prop none [], post := s1 },
+    { pre := s1, act := .precommit prepQc, post := s2 }
+  ]
+  have hstep0 : HonestStep c s0 (.prepare prop none []) s1 := by unfold HonestStep; decide
+  have hstep1 : HonestStep c s1 (.precommit prepQc) s2 := by unfold HonestStep; decide
+  have hinv0 : SafetyInvariant s0 := initialSafetyState_invariant (h := 1) rfl
+  have hinv1 : SafetyInvariant s1 := (HonestStep.preserves hinv0 hstep0).1
+  have htr : ValidValidatorTrace c 1 tr := by
+    refine ⟨Nat.zero_lt_one, ?_, ?_, ?_⟩
+    · intro e he
+      simp only [tr, List.mem_cons, List.not_mem_nil, or_false] at he
+      rcases he with rfl | rfl
+      · exact hstep0
+      · exact hstep1
+    · intro i hi
+      cases i with
+      | zero => exact ⟨hinv0, fun _ => rfl⟩
+      | succ i =>
+        cases i with
+        | zero => exact ⟨hinv1, fun h => by cases h⟩
+        | succ i => simp [tr] at hi; omega
+    · intro i hi
+      cases i with
+      | zero => rfl
+      | succ i => simp [tr] at hi; omega
+  let exec : SystemExecution := {
+    c := c
+    H := 1
+    f := 0
+    Byz := []
+    hH := Nat.zero_lt_one
+    hByz_len := by decide
+    hBft := by decide
+    traces := fun _ => tr
+    stepTime := fun _ i => 2 * i
+    qcTime := fun qc => if qc == prepQc then 1 else 3
+    honest_traces := fun _ _ _ => htr
+    stepTime_mono := fun _ i j hij => by omega
+    AuthenticQC := fun qc => qc = prepQc ∨ qc = pcQc
+    authentic_verified := by
+      intro qc hqc
+      rcases hqc with rfl | rfl <;> decide
+    authentic_prepare_votes := by
+      intro qc hqc hp vt hvt _ b hb
+      rcases hqc with rfl | rfl
+      · simp only [prepQc, List.mem_singleton] at hvt
+        subst hvt
+        simp only [Option.some.injEq] at hb
+        subst hb
+        refine ⟨0, by decide, prop, none, [], rfl, rfl, rfl, ?_⟩
+        decide
+      · cases hp
+    authentic_precommit_votes := by
+      intro qc hqc hp vt hvt _ b hb
+      rcases hqc with rfl | rfl
+      · cases hp
+      · simp only [pcQc, List.mem_singleton] at hvt
+        subst hvt
+        simp only [Option.some.injEq] at hb
+        subst hb
+        refine ⟨1, by decide, prepQc, rfl, rfl, rfl, ?_⟩
+        decide
+    honest_precommit_consumes_authentic := by
+      intro v _ _ idx hidx pqc hact
+      cases idx with
+      | zero => cases hact
+      | succ idx =>
+        cases idx with
+        | zero =>
+          simp only [tr, List.getElem_cons_succ, List.getElem_cons_zero] at hact
+          injection hact with hpqc
+          subst hpqc
+          exact ⟨Or.inl rfl, by decide⟩
+        | succ idx => simp [tr] at hidx; omega
+    honest_prepare_validQc_authentic := by
+      intro v _ _ idx hidx p tc? graph hact vqc cert hvqc _
+      cases idx with
+      | zero =>
+        simp only [tr, List.getElem_cons_zero] at hact
+        injection hact with hp _ _
+        subst hp
+        cases hvqc
+      | succ idx =>
+        cases idx with
+        | zero => cases hact
+        | succ idx => simp [tr] at hidx; omega
+  }
+  refine ⟨exec, rfl, rfl, commit, blockB, Or.inr rfl, ?_, ?_⟩
+  · change verifyCommit c [] commit = .ok blockB
+    decide
+  · change commitFromPrecommitQC c pcQc = .ok blockB
+    decide
+
+/-- **Non-vacuity (`f = 1` with Byzantine quorum participation):** constructs a concrete
+    `SystemExecution` for 4 validators with `f = 1` and `Byz = [3]` where validator `3` has an
+    empty trace yet signs both the prepare QC and the precommit QC (`{0, 1, 3}`), reaching an
+    authentic commit that passes both `verifyCommit` and `commitFromPrecommitQC`. -/
+theorem systemExecution_nonvacuous_commit_f1 :
+    ∃ exec : SystemExecution,
+      exec.f = 1 ∧
+      exec.Byz.length = 1 ∧
+      ∃ commit B,
+        exec.AuthenticQC commit.precommitQc ∧
+        verifyCommit exec.c [] commit = .ok B ∧
+        commitFromPrecommitQC exec.c commit.precommitQc = .ok B := by
+  let c : Committee := Committee.mkBft [0, 1, 2, 3]
+  let r0 : Round := ⟨1, 0⟩
+  let blockB : BlockId := 42
+  -- leaderForView? [0, 1, 2, 3] 1 0 = 1
+  let prop : Proposal := {
+    round := r0, block := blockB, validQc := none, tcId := none, proposer := 1
+  }
+  let prepQc : QC := {
+    round := r0, phase := .prepare, block := some blockB
+    votes := [
+      { round := r0, phase := .prepare, block := some blockB, validator := 0 },
+      { round := r0, phase := .prepare, block := some blockB, validator := 1 },
+      { round := r0, phase := .prepare, block := some blockB, validator := 3 }
+    ]
+    certId := 11
+  }
+  let pcQc : QC := {
+    round := r0, phase := .precommit, block := some blockB
+    votes := [
+      { round := r0, phase := .precommit, block := some blockB, validator := 0 },
+      { round := r0, phase := .precommit, block := some blockB, validator := 1 },
+      { round := r0, phase := .precommit, block := some blockB, validator := 3 }
+    ]
+    certId := 12
+  }
+  let commit : Commit := {
+    proposal := prop, priorQcs := [], tc := none, prepareQc := prepQc, precommitQc := pcQc
+  }
+  let s0 : SafetyState := {
+    currentHeight := 1
+    highestPrepareRound := none
+    highestPrecommitRound := none
+    highestTimeoutRound := none
+    lockedQc := none
+    highQc := none
+  }
+  let s1 : SafetyState := { s0 with highestPrepareRound := some r0 }
+  let refPrep : QcRef := { certId := 11, round := r0, phase := .prepare, block := blockB }
+  let s2 : SafetyState := {
+    s1 with
+    highestPrecommitRound := some r0
+    lockedQc := some refPrep
+    highQc := some refPrep
+  }
+  let tr : List TraceEntry := [
+    { pre := s0, act := .prepare prop none [], post := s1 },
+    { pre := s1, act := .precommit prepQc, post := s2 }
+  ]
+  have hstep0 : HonestStep c s0 (.prepare prop none []) s1 := by unfold HonestStep; decide
+  have hstep1 : HonestStep c s1 (.precommit prepQc) s2 := by unfold HonestStep; decide
+  have hinv0 : SafetyInvariant s0 := initialSafetyState_invariant (h := 1) rfl
+  have hinv1 : SafetyInvariant s1 := (HonestStep.preserves hinv0 hstep0).1
+  have htr : ValidValidatorTrace c 1 tr := by
+    refine ⟨Nat.zero_lt_one, ?_, ?_, ?_⟩
+    · intro e he
+      simp only [tr, List.mem_cons, List.not_mem_nil, or_false] at he
+      rcases he with rfl | rfl
+      · exact hstep0
+      · exact hstep1
+    · intro i hi
+      cases i with
+      | zero => exact ⟨hinv0, fun _ => rfl⟩
+      | succ i =>
+        cases i with
+        | zero => exact ⟨hinv1, fun h => by cases h⟩
+        | succ i => simp [tr] at hi; omega
+    · intro i hi
+      cases i with
+      | zero => rfl
+      | succ i => simp [tr] at hi; omega
+  let exec : SystemExecution := {
+    c := c
+    H := 1
+    f := 1
+    Byz := [3]
+    hH := Nat.zero_lt_one
+    hByz_len := by decide
+    hBft := by decide
+    traces := fun v => if v == 3 then [] else tr
+    stepTime := fun _ i => 2 * i
+    qcTime := fun qc => if qc == prepQc then 1 else 3
+    honest_traces := by
+      intro v _ hnot
+      have hne : (v == 3) = false := beq_false_of_ne (fun h => hnot (by simp [h]))
+      simp only [hne, Bool.false_eq_true, ↓reduceIte]
+      exact htr
+    stepTime_mono := fun _ i j hij => by omega
+    AuthenticQC := fun qc => qc = prepQc ∨ qc = pcQc
+    authentic_verified := by
+      intro qc hqc
+      rcases hqc with rfl | rfl <;> decide
+    authentic_prepare_votes := by
+      intro qc hqc hp vt hvt hnot b hb
+      rcases hqc with rfl | rfl
+      · simp only [prepQc, List.mem_cons, List.not_mem_nil, or_false] at hvt
+        rcases hvt with rfl | rfl | rfl
+        · simp only [Option.some.injEq] at hb
+          subst hb
+          refine ⟨0, by decide, prop, none, [], rfl, rfl, rfl, ?_⟩
+          decide
+        · simp only [Option.some.injEq] at hb
+          subst hb
+          refine ⟨0, by decide, prop, none, [], rfl, rfl, rfl, ?_⟩
+          decide
+        · exact absurd (List.mem_singleton_self 3) hnot
+      · cases hp
+    authentic_precommit_votes := by
+      intro qc hqc hp vt hvt hnot b hb
+      rcases hqc with rfl | rfl
+      · cases hp
+      · simp only [pcQc, List.mem_cons, List.not_mem_nil, or_false] at hvt
+        rcases hvt with rfl | rfl | rfl
+        · simp only [Option.some.injEq] at hb
+          subst hb
+          refine ⟨1, by decide, prepQc, rfl, rfl, rfl, ?_⟩
+          decide
+        · simp only [Option.some.injEq] at hb
+          subst hb
+          refine ⟨1, by decide, prepQc, rfl, rfl, rfl, ?_⟩
+          decide
+        · exact absurd (List.mem_singleton_self 3) hnot
+    honest_precommit_consumes_authentic := by
+      intro v _ hnot idx hidx pqc hact
+      have hne : (v == 3) = false := beq_false_of_ne (fun h => hnot (by simp [h]))
+      simp only [hne, Bool.false_eq_true, ↓reduceIte] at hidx hact
+      cases idx with
+      | zero => cases hact
+      | succ idx =>
+        cases idx with
+        | zero =>
+          simp only [tr, List.getElem_cons_succ, List.getElem_cons_zero] at hact
+          injection hact with hpqc
+          subst hpqc
+          exact ⟨Or.inl rfl, by decide⟩
+        | succ idx => simp [tr] at hidx; omega
+    honest_prepare_validQc_authentic := by
+      intro v _ hnot idx hidx p tc? graph hact vqc cert hvqc _
+      have hne : (v == 3) = false := beq_false_of_ne (fun h => hnot (by simp [h]))
+      simp only [hne, Bool.false_eq_true, ↓reduceIte] at hidx hact
+      cases idx with
+      | zero =>
+        simp only [tr, List.getElem_cons_zero] at hact
+        injection hact with hp _ _
+        subst hp
+        cases hvqc
+      | succ idx =>
+        cases idx with
+        | zero => cases hact
+        | succ idx => simp [tr] at hidx; omega
+  }
+  refine ⟨exec, rfl, rfl, commit, blockB, Or.inr rfl, ?_, ?_⟩
+  · change verifyCommit c [] commit = .ok blockB
+    decide
+  · change commitFromPrecommitQC c pcQc = .ok blockB
+    decide
+
 end ConsensusV2

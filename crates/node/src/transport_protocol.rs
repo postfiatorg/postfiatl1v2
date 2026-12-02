@@ -195,6 +195,90 @@ pub(super) fn validate_transport_envelope_auth(
     Ok(())
 }
 
+pub(super) fn transport_late_vote_relay_payload(
+    topology_id: &str,
+    late_votes: &[postfiat_types::LateBlockVote],
+) -> Result<Vec<u8>, String> {
+    serde_json::to_vec(&(TRANSPORT_LATE_VOTE_RELAY_SCHEMA, topology_id, late_votes))
+        .map_err(|error| format!("transport late vote relay payload serialization failed: {error}"))
+}
+
+/// A relay must come from a validator in the topology, signed by its
+/// transport key, and name this validator. The votes inside are each signed
+/// by their own validator and are checked in full before any block carries
+/// them (`block_clock.rs`).
+pub(super) fn validate_transport_late_vote_relay(
+    envelope: &TransportLateVoteRelayEnvelope,
+    data_dir: &Path,
+    topology: &NetworkTopology,
+    local_status: &StatusReport,
+) -> Result<(), String> {
+    if envelope.schema != TRANSPORT_LATE_VOTE_RELAY_SCHEMA
+        || envelope.topology_id != topology.topology_id
+        || envelope.frame.topic != TRANSPORT_LATE_VOTE_RELAY_TOPIC
+        || envelope.frame.to.as_deref() != Some(local_status.node_id.as_str())
+        || topology.peer(&envelope.frame.from).is_none()
+        || envelope.late_votes.is_empty()
+        || envelope.late_votes.len() > postfiat_node::block_clock::MAX_LATE_VOTES_PER_RELAY
+    {
+        return Err("transport late vote relay has invalid canonical fields".to_string());
+    }
+    let payload = transport_late_vote_relay_payload(&envelope.topology_id, &envelope.late_votes)?;
+    if !verify_message_payload(
+        &network_domain_from_topology(topology),
+        &envelope.frame,
+        &payload,
+    ) {
+        return Err("transport late vote relay payload binding mismatch".to_string());
+    }
+    validate_transport_envelope_auth(Some(&envelope.auth), data_dir, topology, &envelope.frame)
+}
+
+pub(super) fn transport_block_clock_fields_payload(
+    topology_id: &str,
+    block_height: u64,
+    root: &str,
+) -> Result<Vec<u8>, String> {
+    serde_json::to_vec(&(
+        TRANSPORT_BLOCK_CLOCK_FIELDS_REQUEST_SCHEMA,
+        topology_id,
+        block_height,
+        root,
+    ))
+    .map_err(|error| format!("block clock fields request payload serialization failed: {error}"))
+}
+
+pub(super) fn validate_transport_block_clock_fields_request(
+    envelope: &TransportBlockClockFieldsRequestEnvelope,
+    data_dir: &Path,
+    topology: &NetworkTopology,
+    local_status: &StatusReport,
+) -> Result<(), String> {
+    if envelope.schema != TRANSPORT_BLOCK_CLOCK_FIELDS_REQUEST_SCHEMA
+        || envelope.topology_id != topology.topology_id
+        || envelope.frame.topic != TRANSPORT_BLOCK_CLOCK_FIELDS_REQUEST_TOPIC
+        || envelope.frame.to.as_deref() != Some(local_status.node_id.as_str())
+        || topology.peer(&envelope.frame.from).is_none()
+        || envelope.block_height == 0
+        || envelope.root.len() != 96
+    {
+        return Err("block clock fields request has invalid canonical fields".to_string());
+    }
+    let payload = transport_block_clock_fields_payload(
+        &envelope.topology_id,
+        envelope.block_height,
+        &envelope.root,
+    )?;
+    if !verify_message_payload(
+        &network_domain_from_topology(topology),
+        &envelope.frame,
+        &payload,
+    ) {
+        return Err("block clock fields request payload binding mismatch".to_string());
+    }
+    validate_transport_envelope_auth(Some(&envelope.auth), data_dir, topology, &envelope.frame)
+}
+
 pub(super) fn transport_health_request_payload(
     topology_id: &str,
     nonce: &str,
@@ -552,7 +636,25 @@ pub(super) fn transport_block_proposal_response_payload(
     })
 }
 
-pub(super) fn read_transport_line(stream: &TcpStream, context: &str) -> Result<String, String> {
+pub(super) enum TransportLineReadError {
+    /// The peer closed or reset the connection before sending any response bytes.
+    PeerClosed(String),
+    /// A read timeout, framing violation, or other non-stale read failure occurred.
+    Other(String),
+}
+
+impl TransportLineReadError {
+    pub(super) fn into_message(self) -> String {
+        match self {
+            Self::PeerClosed(message) | Self::Other(message) => message,
+        }
+    }
+}
+
+pub(super) fn read_transport_line_detailed(
+    stream: &TcpStream,
+    context: &str,
+) -> Result<String, TransportLineReadError> {
     let mut reader = BufReader::new(stream);
     let mut bytes = Vec::new();
     let limit = MAX_TRANSPORT_FRAME_BYTES + 1;
@@ -560,19 +662,45 @@ pub(super) fn read_transport_line(stream: &TcpStream, context: &str) -> Result<S
         .by_ref()
         .take(limit)
         .read_until(b'\n', &mut bytes)
-        .map_err(|error| format!("{context} failed: {error}"))?;
+        .map_err(|error| {
+            let message = format!("{context} failed: {error}");
+            if bytes.is_empty()
+                && matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::NotConnected
+                        | std::io::ErrorKind::UnexpectedEof
+                )
+            {
+                TransportLineReadError::PeerClosed(message)
+            } else {
+                TransportLineReadError::Other(message)
+            }
+        })?;
     if read == 0 {
-        return Err(format!("{context} returned empty frame"));
+        return Err(TransportLineReadError::PeerClosed(format!(
+            "{context} returned empty frame"
+        )));
     }
     if bytes.len() as u64 > MAX_TRANSPORT_FRAME_BYTES {
-        return Err(format!(
+        return Err(TransportLineReadError::Other(format!(
             "{context} exceeded {MAX_TRANSPORT_FRAME_BYTES} bytes"
-        ));
+        )));
     }
     if !bytes.ends_with(b"\n") {
-        return Err(format!("{context} missing newline terminator"));
+        return Err(TransportLineReadError::Other(format!(
+            "{context} missing newline terminator"
+        )));
     }
-    String::from_utf8(bytes).map_err(|error| format!("{context} was not UTF-8: {error}"))
+    String::from_utf8(bytes).map_err(|error| {
+        TransportLineReadError::Other(format!("{context} was not UTF-8: {error}"))
+    })
+}
+
+pub(super) fn read_transport_line(stream: &TcpStream, context: &str) -> Result<String, String> {
+    read_transport_line_detailed(stream, context).map_err(TransportLineReadError::into_message)
 }
 
 pub(super) fn read_rpc_line<R: BufRead>(reader: &mut R, context: &str) -> Result<String, String> {
@@ -1067,6 +1195,14 @@ pub(super) fn validate_transport_batch_envelope(
     Ok(())
 }
 
+fn is_valid_empty_heartbeat_batch(batch_kind: &str, payload_json: &str) -> bool {
+    if batch_kind != "transparent" {
+        return false;
+    }
+    serde_json::from_str::<postfiat_types::TransactionBatch>(payload_json)
+        .is_ok_and(|batch| batch.heartbeat_height.is_some() && batch.is_empty())
+}
+
 pub(super) fn validate_transport_batch_ack(
     ack: &TransportBatchAck,
     topology: &NetworkTopology,
@@ -1094,7 +1230,9 @@ pub(super) fn validate_transport_batch_ack(
     if ack.certificate_attached != envelope.certificate_json.is_some() {
         return Err("transport batch ack certificate attachment mismatch".to_string());
     }
-    if !ack.applied || ack.receipt_count == 0 {
+    let empty_heartbeat =
+        is_valid_empty_heartbeat_batch(&envelope.batch_kind, &envelope.payload_json);
+    if !ack.applied || (ack.receipt_count == 0 && !empty_heartbeat) {
         return Err("transport batch ack did not apply payload".to_string());
     }
     if ack.accepted_count.checked_add(ack.rejected_count) != Some(ack.receipt_count) {
@@ -1777,29 +1915,57 @@ pub(super) fn transport_already_applied_ack(
     let header = &block.header;
     if certificate.schema != BLOCK_CERTIFICATE_FILE_SCHEMA
         || certificate.fastpay_pre_state_effects != block.fastpay_pre_state_effects
+        || certificate.block_time_ms != header.block_time_ms
+        || certificate.late_votes != header.late_votes
         || header.batch_id != batch_id
         || header.batch_kind != envelope.batch_kind
         || certificate.chain_id != state_after.chain_id
         || certificate.genesis_hash != state_after.genesis_hash
         || certificate.protocol_version != state_after.protocol_version
-        || header.certificate_id != certificate.certificate_id
-        || header.certificate != certificate.certificate
-        || header.view != certificate.view
-        || header.proposer != certificate.proposer
-        || header.consensus_v2_commit != certificate.consensus_v2_commit
+        || certificate.block_height != header.height
         || certificate
             .block_hash
             .as_ref()
             .is_some_and(|hash| hash != &header.block_hash)
-        || certificate
-            .consensus_v2_commit
-            .as_ref()
-            .is_some_and(|commit| {
-                let reference = &commit.proposal.block;
-                reference.height != header.height
-                    || reference.block_id != header.block_hash
-                    || reference.state_root != header.state_root
-            })
+    {
+        return Err(format!(
+            "already-applied batch `{batch_id}` conflicts with certified height/hash"
+        ));
+    }
+    if let Some(stored_commit) = header.consensus_v2_commit.as_ref() {
+        let incoming_commit = certificate.consensus_v2_commit.as_ref().ok_or_else(|| {
+            format!("already-applied batch `{batch_id}` conflicts with certified height/hash")
+        })?;
+        let reference = &incoming_commit.proposal.block;
+        if reference != &stored_commit.proposal.block
+            || reference.height != header.height
+            || reference.block_id != header.block_hash
+            || reference.state_root != header.state_root
+        {
+            return Err(format!(
+                "already-applied batch `{batch_id}` conflicts with certified height/hash"
+            ));
+        }
+        let cert_differs = header.certificate_id != certificate.certificate_id
+            || header.certificate != certificate.certificate
+            || header.view != certificate.view
+            || header.proposer != certificate.proposer
+            || header.consensus_v2_commit != certificate.consensus_v2_commit;
+        if cert_differs {
+            postfiat_node::verify_consensus_v2_already_applied_certificate(
+                data_dir,
+                &block,
+                &certificate,
+            )
+            .map_err(|_| {
+                format!("already-applied batch `{batch_id}` conflicts with certified height/hash")
+            })?;
+        }
+    } else if header.certificate_id != certificate.certificate_id
+        || header.certificate != certificate.certificate
+        || header.view != certificate.view
+        || header.proposer != certificate.proposer
+        || certificate.consensus_v2_commit.is_some()
     {
         return Err(format!(
             "already-applied batch `{batch_id}` conflicts with certified height/hash"
@@ -1814,8 +1980,10 @@ pub(super) fn transport_already_applied_ack(
             "already-applied batch `{batch_id}` conflicts with current height/root"
         ));
     }
+    let empty_heartbeat =
+        is_valid_empty_heartbeat_batch(&envelope.batch_kind, &envelope.payload_json);
     let receipt_count = block.receipt_ids.len() as u64;
-    if receipt_count == 0 {
+    if receipt_count == 0 && !empty_heartbeat {
         return Err(format!(
             "already-applied batch `{batch_id}` has no recorded receipts"
         ));
@@ -1845,7 +2013,9 @@ pub(super) fn transport_already_applied_ack(
     {
         return Err("certified delivery payload conflicts with stored batch".into());
     }
-    let receipts = if let Some(db) = transactional {
+    let receipts = if block.receipt_ids.is_empty() {
+        Vec::new()
+    } else if let Some(db) = transactional {
         block
             .receipt_ids
             .iter()
@@ -1946,6 +2116,8 @@ pub(super) fn transport_hot_finality_reports(
             bridge_exit_root: proposal.bridge_exit_root.clone(),
             pftl_uniswap_receipt_root: proposal.pftl_uniswap_receipt_root.clone(),
             external_lane_export_root: proposal.external_lane_export_root.clone(),
+            block_time_ms: proposal.block_time_ms,
+            late_votes: proposal.late_votes.clone(),
             receipt_count: proposal.receipt_count,
             certificate_id: certificate.certificate_id.clone(),
             certificate: certificate.certificate.clone(),
@@ -1992,31 +2164,15 @@ pub(super) fn transport_hot_tx_finality_proof_id(
     receipt_index: u64,
     block: &BlockRecord,
 ) -> Result<String, String> {
-    if block.fastpay_pre_state_effects.is_empty() {
-        let encoded = serde_json::to_vec(&(
-            topology.chain_id.as_str(),
-            topology.genesis_hash.as_str(),
-            topology.protocol_version,
-            receipt,
-            receipt_index,
-            &block.header,
-            &block.receipt_ids,
-        ))
-        .map_err(|error| format!("transport hot finality proof encode failed: {error}"))?;
-        return Ok(hash_hex("postfiat.tx_finality.v1", &encoded));
-    }
-    let encoded = serde_json::to_vec(&(
+    postfiat_node::tx_finality_proof_id_for_domain(
         topology.chain_id.as_str(),
         topology.genesis_hash.as_str(),
         topology.protocol_version,
         receipt,
         receipt_index,
-        &block.header,
-        &block.receipt_ids,
-        &block.fastpay_pre_state_effects,
-    ))
-    .map_err(|error| format!("transport hot finality proof encode failed: {error}"))?;
-    Ok(hash_hex("postfiat.tx_finality.v2", &encoded))
+        block,
+    )
+    .map_err(|error| format!("transport hot finality proof encode failed: {error}"))
 }
 
 pub(super) fn write_transport_batch_payload(
@@ -2196,6 +2352,9 @@ mod transport_cli_tests {
             state_root: "22".repeat(48),
             block_height: 10,
             block_tip_hash: "33".repeat(48),
+            block_tip_time_ms: None,
+            clock_warning: None,
+            late_vote_window_ms: None,
             mempool_pending: 0,
             storage: None,
             fastpay_committee: None,

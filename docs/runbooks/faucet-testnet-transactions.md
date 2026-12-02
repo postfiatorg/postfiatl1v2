@@ -5,8 +5,24 @@ Date: 2026-06-27
 
 This runbook explains how to send PFT from the local operator faucet to a
 target address on the controlled testnet or local devnet. The faucet is the
-operator-funded account created during `postfiat-node init`. Its key material
-lives in `faucet_key.json` inside each validator data directory.
+operator-funded account created during `postfiat-node init`.
+
+Since #390, chain creation (`init`, `init --genesis-file` and
+`init-consensus-v2`) never writes the faucet's private key into a validator
+data directory. Every `init` command requires one of two explicit targets so
+the genesis supply is never locked to an unrecoverable key:
+
+- `--faucet-key-output PATH` writes the key file, mode `0600`, to `PATH`,
+  which must be outside the data directory and must not exist yet;
+- `--faucet-account-file PATH` gives the genesis balance to an existing
+  public-only account file and writes no key.
+
+`scripts/devnet-up` writes the key to `devnet/local/faucet_key.json`
+(override with `FAUCET_KEY_FILE`); `scripts/node-init` writes it to
+`<data-dir>.faucet_key.json`, for example `.postfiat/node0.faucet_key.json`.
+A data directory created before #390 can still hold a `faucet_key.json`;
+`scripts/testnet-validator-doctor` reports it as the critical
+`spendable_faucet_key_present_in_validator_dir`.
 
 ## Do Not Publish
 
@@ -20,9 +36,10 @@ Never paste or upload:
 
 - A built `postfiat-node` binary (`target/debug/postfiat-node` or
   `target/release/postfiat-node`).
-- An initialized data directory containing `faucet_key.json` and
-  `faucet_account.json` (created by `postfiat-node init` or
-  `scripts/devnet-up`).
+- An initialized data directory containing `faucet_account.json` (created by
+  `postfiat-node init` or `scripts/devnet-up`).
+- The faucet key file written by `init --faucet-key-output`, outside the
+  data directory (`devnet/local/faucet_key.json` for `scripts/devnet-up`).
 - The recipient's PostFiat address (a `pf`-prefixed hex string).
 
 ## Scope Warning: Local Harness Only
@@ -54,6 +71,7 @@ access to all validator data dirs.
 ```bash
 postfiat-node batch-transfer \
   --data-dir devnet/local/node0 \
+  --key-file devnet/local/faucet_key.json \
   --to pfde0ba09f38b1748f8d77709715e1095a0ff74d0f \
   --amount 20000000 \
   --batch-file /tmp/faucet-send/faucet-20pft.batch.json
@@ -65,7 +83,8 @@ current faucet sequence number.
 
 | Flag | Description |
 | --- | --- |
-| `--data-dir` | Validator data directory containing `faucet_key.json`. |
+| `--data-dir` | Validator data directory; its genesis and ledger give the chain and the faucet's current sequence. |
+| `--key-file` | Faucet key file that signs the transfer. Release builds require `--key-file` outside `--data-dir` and never fall back to `<data-dir>/faucet_key.json`. |
 | `--to` | Recipient PostFiat address (`pf`-prefixed hex). |
 | `--amount` | Raw PFT atoms as an integer. `1 PFT = 1,000,000` atoms. |
 | `--batch-file` | Output path for the signed batch JSON. |
@@ -117,25 +136,33 @@ Example output:
 
 ## Wrapper Script
 
-The repo includes `scripts/node-faucet` which runs the `faucet` subcommand
-to print the faucet key report:
+The repo includes `scripts/node-faucet`, which runs
+`postfiat-node faucet --key-file <data-dir>.faucet_key.json` through
+`cargo run` (a debug build):
 
 ```bash
 scripts/node-faucet
 ```
 
-This prints the faucet account address and public key for inspection. It
-does not send a transaction.
+It prints the whole faucet key record, private key included, so run it only
+in a private shell. It does not send a transaction.
+
+Since #390 the `faucet` command and the `faucet` RPC method exist only in
+debug builds; a release build has neither. In a debug build the command reads
+`--key-file PATH`, or `<data-dir>/faucet_key.json` with `--data-dir`.
 
 ## Python Helper
 
-For integration code, use the Python helper `request_faucet_pft()`:
+The Python helper for integration code is `request_faucet_pft()`.
+It requires `faucet_key_file`, which points to the faucet key stored outside
+every validator data directory, and passes `--key-file` to `batch-transfer`.
 
 ```python
 from postfiat_rpc import request_faucet_pft
 
 funding = request_faucet_pft(
     data_dir="devnet/local/node0",
+    faucet_key_file="devnet/local/faucet_key.json",
     to_address="pfde0ba09f38b1748f8d77709715e1095a0ff74d0f",
     amount=20_000_000,
 )
@@ -157,6 +184,7 @@ validators = [
 
 funding = request_faucet_pft(
     data_dir=validators[0],
+    faucet_key_file="devnet/local/faucet_key.json",
     to_address="pfde0ba09f38b1748f8d77709715e1095a0ff74d0f",
     amount=20_000_000,
     validator_data_dirs=validators,
@@ -169,13 +197,17 @@ For a one-line human amount wrapper, use:
 
 ```bash
 scripts/pftl-transfer.py faucet \
+  --faucet-key-file devnet/local/faucet_key.json \
   --to pfde0ba09f38b1748f8d77709715e1095a0ff74d0f \
   --amount 20 \
   --allow-faucet-apply
 ```
 
 `--allow-faucet-apply` is required: the faucet changes validator state, and the
-wrapper refuses to run without it.
+wrapper refuses to run without it. `--faucet-key-file` (or
+`PFTL_FAUCET_KEY_FILE`) selects the faucet key; when `--data-dir` is
+`devnet/local/node0`, it defaults to `devnet/local/faucet_key.json` if present
+and never reads `<data-dir>/faucet_key.json`.
 
 ### WAN/Testnet Wallet Send (No apply-batch)
 

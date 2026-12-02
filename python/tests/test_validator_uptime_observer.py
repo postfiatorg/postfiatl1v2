@@ -561,3 +561,199 @@ class ObserverRefusals(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ClockChain(Chain):
+    """A chain with the block clock: every block carries its time, and the next
+    block carries the late votes for the one before (metric v2, decision D3)."""
+
+    def __init__(self) -> None:
+        self.clock_ms = int(START.timestamp() * 1000) - 60_000
+        self.pending_late: list[dict] = []
+        super().__init__()
+
+    def handle(self, method: str, params: dict, records: bool) -> object:
+        reply = super().handle(method, params, records)
+        if method == "status":
+            reply = {**reply, "late_vote_window_ms": 30_000}
+        return reply
+
+    def add_block(self, in_certificate: set[str], late: set[str], at: dt.datetime | None = None) -> None:
+        super().add_block(in_certificate, set())
+        block = self.blocks[-1]
+        self.clock_ms = max(self.clock_ms + 1, int(at.timestamp() * 1000) if at else self.clock_ms + 1)
+        block["block_time_ms"] = self.clock_ms
+        block["certificate"] = {"votes": [{"validator": v} for v in sorted(in_certificate)]}
+        block["late_votes"] = self.pending_late
+        self.pending_late = [
+            {"block_height": block["height"], "block_id": block["block_hash"], "validator": v,
+             "algorithm_id": "ML-DSA-65", "signature_hex": "ab"}
+            for v in sorted(late)
+        ]
+
+
+class MetricV2Observer(unittest.TestCase):
+    """Decision D3: on a block clock chain the observer counts certificates and
+    late votes on chain, reads no vote record, and states on-time votes (D2)."""
+
+    def test_late_votes_on_chain_keep_a_slow_validator_whole_and_on_time_is_published(self) -> None:
+        chain = ClockChain()
+        source = InProcessSource(chain, False)
+        now = dt.datetime(2026, 11, 2, 23, 50, tzinfo=UTC)
+        state = observer.poll(None, [source], "l1-testnet", now)
+        self.assertEqual(state["metric_version"], observer.METRIC_V2)
+        # A whole day, a block every 10 minutes (none in the minutes around
+        # midnight); validator-1 misses one certificate in five.
+        now = dt.datetime(2026, 11, 3, 0, 5, tzinfo=UTC)
+        state = observer.poll(state, [source], "l1-testnet", now - dt.timedelta(minutes=4))
+        while now <= dt.datetime(2026, 11, 4, 0, 15, tzinfo=UTC):
+            height = len(chain.blocks) + 1
+            in_certificate, late = set(VALIDATORS), set()
+            if height % 5 == 0:
+                in_certificate.discard("validator-1")
+                late.add("validator-1")
+            chain.add_block(in_certificate, late, at=now)
+            state = observer.poll(json.loads(json.dumps(state)), [source], "l1-testnet", now + dt.timedelta(minutes=1))
+            if now.hour == 23 and now.minute == 55:
+                state = observer.poll(state, [source], "l1-testnet", now + dt.timedelta(minutes=6))
+            now += dt.timedelta(minutes=10)
+        day = state["days"]["2026-11-03"]
+        counts = observer.day_counts(day)
+        slow = counts["validators"]["validator-1"]
+        self.assertEqual(slow["signed"], slow["committed"], "every late vote was carried and counted")
+        self.assertLess(slow["on_time"], slow["signed"])
+        self.assertTrue(counts["settled"])
+        rows = {row["validator_id"]: row for row in observer.build_rows(state, now)}
+        third = next(d for d in rows["validator-1"]["days"] if d["date"] == "2026-11-03")
+        self.assertEqual(third["participation_bps"], 10000)
+        self.assertEqual(third["on_time_blocks"], slow["on_time"])
+        self.assertEqual(third["committed_blocks"], slow["committed"])
+        self.assertLess(third["on_time_blocks"] * 10000 // third["committed_blocks"], 9500)
+
+    def test_a_day_whose_last_block_can_still_gain_a_late_vote_is_incomplete(self) -> None:
+        chain = ClockChain()
+        source = InProcessSource(chain, False)
+        state = observer.poll(None, [source], "l1-testnet", dt.datetime(2026, 11, 2, 23, 50, tzinfo=UTC))
+        now = dt.datetime(2026, 11, 3, 0, 5, tzinfo=UTC)
+        state = observer.poll(state, [source], "l1-testnet", now)
+        chain.add_block(set(VALIDATORS) - {"validator-1"}, {"validator-1"}, at=now)
+        state = observer.poll(state, [source], "l1-testnet", now + dt.timedelta(minutes=1))
+        block = state["days"]["2026-11-03"]["blocks"][str(len(chain.blocks))]
+        self.assertFalse(block["settled"])
+        self.assertNotIn("validator-1", block["credited"])
+        # The next block, 10 s later, carries the late vote but does not yet close the window.
+        chain.add_block(set(VALIDATORS), set(), at=now + dt.timedelta(seconds=10))
+        state = observer.poll(state, [source], "l1-testnet", now + dt.timedelta(minutes=2))
+        block = state["days"]["2026-11-03"]["blocks"][str(len(chain.blocks) - 1)]
+        self.assertIn("validator-1", block["credited"])
+        self.assertFalse(block["settled"])
+        self.assertFalse(observer.day_counts(state["days"]["2026-11-03"])["settled"])
+        # A block 31 s after it closes the window.
+        chain.add_block(set(VALIDATORS), set(), at=now + dt.timedelta(seconds=41))
+        state = observer.poll(state, [source], "l1-testnet", now + dt.timedelta(minutes=3))
+        self.assertTrue(state["days"]["2026-11-03"]["blocks"][str(len(chain.blocks) - 2)]["settled"])
+
+    def test_a_v2_statement_is_signed_by_the_node(self) -> None:
+        import tempfile
+
+        node = node_binary()
+        chain = ClockChain()
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tmp = Path(tmp_name)
+            key_file = tmp / "observer.key.json"
+            subprocess.run([node, "observer-key-create", "--key-file", str(key_file), "--observer-id", "observer-us-east-1",
+                            "--region", "us-east", "--operator-group", "group-a"], capture_output=True, text=True, check=True)
+            server, spec = serve(chain, False)
+            try:
+                state_file, output = tmp / "state.json", tmp / "attestation.json"
+                start = dt.datetime(2026, 11, 2, 9, 0, tzinfo=UTC)
+                for step in range(3):
+                    chain.add_block(set(VALIDATORS) - {"validator-1"}, {"validator-1"}, at=start + step * STEP)
+                    result = subprocess.run(
+                        [sys.executable, str(SCRIPTS / "validator-uptime-observer.py"), "run", "--source", spec,
+                         "--network", "l1-testnet", "--keyset-id", "postfiat-observer-keyset-test-v1", "--key-file", str(key_file),
+                         "--state-file", str(state_file), "--output", str(output), "--node-bin", node,
+                         "--now", contract.format_utc(start + step * STEP + dt.timedelta(minutes=1))],
+                        capture_output=True, text=True, check=False)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+            finally:
+                server.shutdown()
+            envelope = json.loads(output.read_text())
+            self.assertEqual(envelope["window_spec"]["metric_version"], "accepted-votes-observer-brackets-v2")
+            days = envelope["attestation"]["validator_claims"][0]["days"]
+            self.assertTrue(all("on_time_blocks" in day for day in days), days)
+
+    def test_on_a_heartbeat_chain_a_late_vote_may_come_f_plus_one_blocks_later(self) -> None:
+        # Four validators, f + 1 = 2: on a chain with a block every 5 minutes
+        # the vote for block A may come in either of the next two blocks, so A
+        # stays unsettled until the second one exists.
+        chain = ClockChain()
+        source = InProcessSource(chain, False)
+        state = observer.poll(None, [source], "l1-testnet", dt.datetime(2026, 11, 2, 23, 50, tzinfo=UTC))
+        now = dt.datetime(2026, 11, 3, 0, 5, tzinfo=UTC)
+        state = observer.poll(state, [source], "l1-testnet", now)
+        chain.add_block(set(VALIDATORS) - {"validator-1"}, set(), at=now)
+        a = str(len(chain.blocks))
+        chain.add_block(set(VALIDATORS), set(), at=now + dt.timedelta(minutes=5))
+        state = observer.poll(state, [source], "l1-testnet", now + dt.timedelta(minutes=6))
+        self.assertFalse(state["days"]["2026-11-03"]["blocks"][a]["settled"], "one heartbeat later")
+        # The second block after A carries validator-1's late vote for A.
+        chain.add_block(set(VALIDATORS), set(), at=now + dt.timedelta(minutes=10))
+        chain.blocks[-1]["late_votes"] = [{"block_height": int(a), "block_id": chain.blocks[int(a) - 1]["block_hash"],
+                                           "validator": "validator-1", "algorithm_id": "ML-DSA-65", "signature_hex": "ab"}]
+        state = observer.poll(state, [source], "l1-testnet", now + dt.timedelta(minutes=11))
+        block = state["days"]["2026-11-03"]["blocks"][a]
+        self.assertIn("validator-1", block["credited"])
+        self.assertTrue(block["settled"], "two heartbeats later and past the window")
+
+    def test_observer_started_at_height_zero_transitions_cleanly_to_metric_v2(self) -> None:
+        # Finding 1 regression: an observer polling a brand-new chain at height 0
+        # must adopt METRIC_V2 when the first timed blocks arrive instead of
+        # crashing as if the chain changed mid-stream.
+        class EmptyStartClockChain(ClockChain):
+            def handle(self, method: str, params: dict, records: bool) -> object:
+                if method == "status" and not self.blocks:
+                    return {
+                        "chain_id": self.chain_id,
+                        "genesis_hash": self.genesis_hash,
+                        "block_height": 0,
+                        "block_tip_hash": "",
+                        "late_vote_window_ms": 30_000,
+                    }
+                return super().handle(method, params, records)
+
+            def add_block(self, in_certificate: set[str], late: set[str], at: dt.datetime | None = None) -> None:
+                first = not self.blocks
+                super().add_block(in_certificate, late, at=at)
+                if first:
+                    self.blocks[0]["parent_hash"] = ""
+
+        chain = EmptyStartClockChain()
+        chain.blocks.clear()
+        source = InProcessSource(chain, False)
+        t0 = dt.datetime(2026, 11, 3, 0, 5, tzinfo=UTC)
+        state = observer.poll(None, [source], "l1-testnet", t0)
+        self.assertEqual(state["last_height"], 0)
+        chain.add_block(set(VALIDATORS) - {"validator-1"}, {"validator-1"}, at=t0 + dt.timedelta(minutes=1))
+        chain.add_block(set(VALIDATORS), set(), at=t0 + dt.timedelta(minutes=2))
+        state = observer.poll(state, [source], "l1-testnet", t0 + dt.timedelta(minutes=3))
+        self.assertEqual(state["metric_version"], observer.METRIC_V2)
+        b1 = state["days"]["2026-11-03"]["blocks"]["1"]
+        self.assertIn("on_time", b1)
+        self.assertIn("validator-1", b1["credited"])
+
+    def test_bool_late_vote_window_ms_is_refused(self) -> None:
+        class BoolWindowChain(ClockChain):
+            def handle(self, method: str, params: dict, records: bool) -> object:
+                reply = super().handle(method, params, records)
+                if method == "status":
+                    reply = {**reply, "late_vote_window_ms": True}
+                return reply
+
+        chain = BoolWindowChain()
+        source = InProcessSource(chain, False)
+        t0 = dt.datetime(2026, 11, 3, 0, 5, tzinfo=UTC)
+        state = observer.poll(None, [source], "l1-testnet", t0)
+        chain.add_block(set(VALIDATORS), set(), at=t0 + dt.timedelta(minutes=1))
+        with self.assertRaisesRegex(observer.ObserverError, "late_vote_window_ms"):
+            observer.poll(state, [source], "l1-testnet", t0 + dt.timedelta(minutes=2))

@@ -123,6 +123,96 @@ fn read_chain_tip_generation_sidecar(
     Some(sidecar)
 }
 
+fn expected_transactional_db_path(store: &NodeStore) -> Option<PathBuf> {
+    if !store.storage_backend_mode().ok()?.is_transactional() {
+        return None;
+    }
+    let dir = store
+        .transactional_generation_pointer()
+        .ok()?
+        .map(|pointer| pointer.database_directory)
+        .unwrap_or_else(|| store.data_dir().to_path_buf());
+    Some(dir.join(postfiat_storage::transactional::TRANSACTIONAL_DATABASE_FILE))
+}
+
+/// Lock-free read of the atomic `chain_tip_generation.v1` sidecar written after
+/// every transactional block commit. Returns `Some((height, block_hash))` only
+/// when transactional storage is active and the on-disk database file path and
+/// inode still match the sidecar; fails open to `None` otherwise.
+pub fn read_transactional_tip_sidecar(data_dir: &std::path::Path) -> Option<(u64, String)> {
+    let store = NodeStore::new(data_dir);
+    let expected_db_path = expected_transactional_db_path(&store)?;
+    let expected_canonical = canonical_fastpay_cache_dir(&expected_db_path);
+    let sidecar = read_chain_tip_generation_sidecar(data_dir)?;
+    let active = sidecar
+        .scheduled_activation_height
+        .is_some_and(|activation| sidecar.finalized_height >= activation);
+    if !active {
+        return None;
+    }
+    let db_identity = fastpay_db_identity(&sidecar.db_path).ok()?;
+    let db_matches =
+        db_identity.path == sidecar.db_path && db_identity.path == expected_canonical && {
+            #[cfg(unix)]
+            {
+                db_identity.ino == sidecar.db_ino
+            }
+            #[cfg(not(unix))]
+            {
+                true
+            }
+        };
+    if !db_matches {
+        return None;
+    }
+    Some((sidecar.finalized_height, sidecar.finalized_block_hash))
+}
+
+/// Lock-free check for whether `data_dir` currently has an on-disk
+/// transactional `redb` database file (for example before block 1 has written
+/// the first `chain_tip_generation.v1` sidecar).
+pub fn transactional_database_present(data_dir: &std::path::Path) -> bool {
+    let store = NodeStore::new(data_dir);
+    expected_transactional_db_path(&store).is_some_and(|path| path.is_file())
+}
+
+/// Reconciles `chain_tip_generation.v1` from `redb` when transactional storage
+/// is active and the sidecar is missing or behind the database tip (for example
+/// after a crash between `commit_finalized_block` and the atomic sidecar write).
+/// Returns `Ok(Some(finalized_height))` when transactional storage is active,
+/// or `Ok(None)` in legacy JSON / pre-activation mode.
+pub fn reconcile_transactional_tip_sidecar(data_dir: &std::path::Path) -> io::Result<Option<u64>> {
+    let store = NodeStore::new(data_dir);
+    let (needs_refresh, height) = {
+        let _lease = store.transactional_store_lease()?;
+        if !store.transactional_storage_active()? {
+            return Ok(None);
+        }
+        let transactional = store.transactional_store()?;
+        let meta = transactional.meta()?;
+        let needs_refresh = match read_transactional_tip_sidecar(data_dir) {
+            Some((sidecar_height, sidecar_hash)) => {
+                sidecar_height != meta.finalized_height || sidecar_hash != meta.finalized_block_hash
+            }
+            None => true,
+        };
+        (needs_refresh, meta.finalized_height)
+    };
+    if !needs_refresh {
+        return Ok(Some(height));
+    }
+    let _commit_lock = store.lock_ordered_commit()?;
+    let _lease = store.transactional_store_lease()?;
+    if !store.transactional_storage_active()? {
+        return Ok(None);
+    }
+    let transactional = store.transactional_store()?;
+    let meta = transactional.meta()?;
+    let db_path = transactional.database_path().to_path_buf();
+    write_chain_tip_generation_sidecar(data_dir, &meta, &db_path)?;
+    Ok(Some(meta.finalized_height))
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct FastPayLedgerSnapshotSidecarV1 {
     schema: String,
@@ -2285,6 +2375,111 @@ pub fn owned_unwrap_sign_v3(
     .map_err(invalid_data)
 }
 
+/// Signs a FastPay cancel attestation for an expired owner-signed order
+/// (`FastPaySignedOrderV1` JSON). The attestation is itself a lock: before
+/// the signature leaves this node, the order's inputs are durably locked to
+/// its lock id under the attesting committee's registry, and the request is
+/// refused if any input is already locked to another order. So this
+/// validator never both votes for a conflicting order and attests this
+/// cancellation (see `postfiat_types::FastPayCancelAttestationV1`).
+pub fn owned_cancel_attest_v3(
+    options: NodeOptions,
+    signed_order_json: &str,
+    validator_id: &str,
+) -> io::Result<String> {
+    let signed: postfiat_types::FastPaySignedOrderV1 = serde_json::from_str(signed_order_json)
+        .map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("signed FastPay v3 order parse failed: {error}"),
+            )
+        })?;
+    let attestation = owned_cancel_attest_v3_typed(options, signed, validator_id)?;
+    serde_json::to_string(&attestation).map_err(invalid_data)
+}
+
+pub fn owned_cancel_attest_v3_typed(
+    options: NodeOptions,
+    signed: postfiat_types::FastPaySignedOrderV1,
+    validator_id: &str,
+) -> io::Result<postfiat_types::FastPayCancelAttestationV1> {
+    begin_fastpay_rpc_metrics();
+    let store = NodeStore::new(&options.data_dir);
+    let _mutation_lock = store.lock_ordered_commit()?;
+    let state = load_fastpay_state(&store, false)?;
+    let height = state.height;
+    let policy = fastpay_recovery_policy(&state.ledger)?;
+    let recovery = signed.recovery().clone();
+    let order_committee = fastpay_recovery_committee(
+        &state.ledger,
+        recovery.committee_epoch,
+        &signed.domain().registry_id,
+    )?;
+    let order_domain = fastpay_domain_for_committee_with_genesis(&state.genesis, &order_committee)?;
+    postfiat_execution::validate_fastpay_cancel_attestation_request_v1(
+        &state.ledger,
+        &signed,
+        &order_domain,
+        order_committee.committee_epoch,
+        &policy,
+        height,
+    )
+    .map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format_fastpay_owned_transfer_error("FastPay cancel attestation refused", error),
+        )
+    })?;
+    // The chain accepts attestations only from the one committee that can
+    // still certify or reveal an order on these inputs at the decision
+    // height, which is at least the recovery close height.
+    let decision_height = height.max(recovery.recovery_closes_at_height);
+    let relevant = postfiat_execution::fastpay_cancel_relevant_committees(
+        &state.ledger,
+        &policy,
+        decision_height,
+    );
+    let [committee] = relevant.as_slice() else {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "FastPay cancellation must wait until exactly one committee can certify these inputs",
+        ));
+    };
+    let committee = (*committee).clone();
+    committee.validate().map_err(fastpay_invalid_data)?;
+    let domain = fastpay_domain_for_committee_with_genesis(&state.genesis, &committee)?;
+    let mut attestation = postfiat_types::FastPayCancelAttestationV1 {
+        schema: postfiat_types::FASTPAY_CANCEL_ATTESTATION_SCHEMA_V1.to_string(),
+        domain,
+        committee_epoch: committee.committee_epoch,
+        lock_id: recovery.lock_id.clone(),
+        inputs: signed.inputs().to_vec(),
+        validator_id: validator_id.to_string(),
+        signature_hex: String::new(),
+    };
+    let signing_bytes = attestation.signing_bytes().map_err(fastpay_invalid_data)?;
+    let payload_json = serde_json::to_string(&attestation).map_err(fastpay_invalid_data)?;
+    let signature = sign_for_fastpay_committee(
+        &options.data_dir,
+        &committee,
+        validator_id,
+        &signing_bytes,
+        postfiat_types::FASTPAY_CANCEL_ATTESTATION_CONTEXT_V1,
+        &payload_json,
+    )?;
+    // Same lock table and key as a vote: refuses if any input is locked to a
+    // different order, and is durable before the signature is returned.
+    reserve_owned_input_locks(
+        &options.data_dir,
+        &attestation.inputs,
+        &attestation.domain.registry_id,
+        &attestation.lock_id,
+        "owned-cancel-attest-v3",
+    )?;
+    attestation.signature_hex = bytes_to_hex(&signature);
+    Ok(attestation)
+}
+
 fn fastpay_ack_for_fence(
     options: &NodeOptions,
     committee: &postfiat_types::FastPayRecoveryCommitteeV1,
@@ -2945,11 +3140,19 @@ fn fastpay_fence_status_cache() -> &'static std::sync::Mutex<FastPayFenceStatusC
 }
 
 #[cfg(test)]
-pub(super) fn clear_fastpay_fence_status_cache() {
+pub(super) fn clear_fastpay_fence_status_cache_for_data_dirs<I, P>(data_dirs: I)
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<std::path::Path>,
+{
+    let targets = data_dirs
+        .into_iter()
+        .map(|data_dir| canonical_fastpay_cache_dir(data_dir.as_ref()))
+        .collect::<std::collections::BTreeSet<_>>();
     fastpay_fence_status_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clear();
+        .retain(|(data_dir, _, _), _| !targets.contains(data_dir));
 }
 
 pub fn fastpay_fence_status_error_code(message: &str) -> Option<&'static str> {
@@ -3065,7 +3268,7 @@ pub fn owned_fence_status_v3(
     let genesis = store.read_genesis()?;
     let tip = read_chain_tip_or_reconstruct_for_genesis_read_only(&store, &genesis)?;
     let cache_key = (
-        std::fs::canonicalize(&options.data_dir).unwrap_or_else(|_| options.data_dir.clone()),
+        canonical_fastpay_cache_dir(&options.data_dir),
         validator_id.to_string(),
         lock_id.to_string(),
     );

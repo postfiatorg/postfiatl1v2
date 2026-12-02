@@ -83,7 +83,8 @@ Tests pin this: the deployed `postfiat-wan-devnet-2` genesis re-serialises byte 
 
 ```sh
 postfiat-node init --genesis-file crates/node/testdata/external-lane-genesis/genesis.json \
-  --data-dir ./data/validator-0 --node-id validator-0
+  --data-dir ./data/validator-0 --node-id validator-0 \
+  --faucet-key-output ./data/faucet_key.json
 ```
 
 The file sets the chain id, validator count, activation heights and lanes, so `--chain-id` and `--validators` are refused beside it. Unknown fields are refused, and the genesis is validated, lane rules included (one id and one Base source per lane), before anything is written; a refusal exits with `init failed: <rule>` and leaves no data directory. The data directory gets the lane records in the height-zero ledger and the faucet at the native supply minus the reserves; the report's `genesis_hash` and `state_root` are those of the file's genesis.
