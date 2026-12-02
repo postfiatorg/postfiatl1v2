@@ -44,6 +44,134 @@ export function random_master_seed(): string;
  */
 export function wallet_address_from_seed(chain_id: string, master_seed_hex: string, account_index: number): string;
 
+/**
+ * Derive a public-only unified KDF preview from NFKD-normalized BIP-39 inputs.
+ * Zero secret material crosses the WASM boundary.
+ */
+export function wallet_bip39_derive_public_preview(mnemonic_nfkd: string, passphrase_nfkd: string, chain_id: string, genesis_hash_hex: string, account_index: number, address_index: number): any;
+
+/**
+ * Derive a local browser wallet initialization payload (ML-DSA backup + v2 Nostr identity)
+ * from NFKD-normalized BIP-39 inputs.
+ */
+export function wallet_bip39_derive_wallet_init(mnemonic_nfkd: string, passphrase_nfkd: string, chain_id: string, genesis_hash_hex: string, account_index: number, address_index: number): any;
+
+/**
+ * Build and validate a Pillar 8 `asset_access_set` operation payload.
+ */
+export function wallet_build_asset_access_set(payload_json: string): any;
+
+/**
+ * Build and validate a Pillar 8 `bridge_hold_claim` operation payload.
+ */
+export function wallet_build_bridge_hold_claim(recipient: string, asset_id: string, amount: bigint): any;
+
+/**
+ * Build and validate a Pillar 8 `bridge_hold_return` operation payload.
+ */
+export function wallet_build_bridge_hold_return(recipient: string, asset_id: string, amount: bigint, burn: boolean): any;
+
+/**
+ * Build and validate a Pillar 8 `credential_accept` operation payload.
+ */
+export function wallet_build_credential_accept(subject: string, credential_id: string): any;
+
+/**
+ * Assemble and verify a Pillar 8 `credential_create_and_accept` payload.
+ */
+export function wallet_build_credential_create_and_accept(signing_account: string, input_json: string, signed_json: string): any;
+
+/**
+ * Build and validate a Pillar 8 `credential_delete` operation payload.
+ */
+export function wallet_build_credential_delete(caller: string, credential_id: string): any;
+
+/**
+ * Build and validate a Pillar 8 `issuer_register` operation payload.
+ */
+export function wallet_build_issuer_register(params_json: string): any;
+
+/**
+ * Build and validate a Pillar 7 `nav_fee_claim` operation payload.
+ */
+export function wallet_build_nav_fee_claim(recipient: string, asset_id: string, amount: bigint): any;
+
+/**
+ * Build and validate a Pillar 7 `nav_fee_schedule_attach` operation payload.
+ */
+export function wallet_build_nav_fee_schedule_attach(issuer: string, asset_id: string, schedule_json: string): any;
+
+/**
+ * Build and validate a Pillar 7 `nav_fee_schedule_cancel` operation payload.
+ */
+export function wallet_build_nav_fee_schedule_cancel(issuer: string, asset_id: string): any;
+
+/**
+ * Build and validate a Pillar 7 `nav_fee_schedule_set` operation payload.
+ */
+export function wallet_build_nav_fee_schedule_set(issuer: string, asset_id: string, schedule_json: string): any;
+
+/**
+ * Build and validate a Pillar 8 `offer_prune_ineligible` operation payload.
+ */
+export function wallet_build_offer_prune_ineligible(pruner: string, offer_ids_json: string): any;
+
+/**
+ * Build a Train A `nft_burn` payload (supporting optional `issuer` for `ISSUER_BURNABLE`).
+ */
+export function wallet_build_train_a_nft_burn_payload(nft_id_hex: string, owner: string, issuer?: string | null): any;
+
+/**
+ * Compute the deterministic Pillar 8 aggregated bridge hold key for `(asset_id, recipient)`.
+ */
+export function wallet_compute_asset_bridge_hold_key(asset_id: string, recipient: string): string;
+
+/**
+ * Compute the deterministic Pillar 8 `credential_id` for `(subject, issuer_id, credential_type)`.
+ */
+export function wallet_compute_credential_id(subject: string, issuer_id: string, credential_type: string): string;
+
+/**
+ * Compute the deterministic Pillar 8 `issuer_id` for `(chain_id, admin_account, registration_nonce)`.
+ */
+export function wallet_compute_credential_issuer_id(chain_id: string, admin_account: string, registration_nonce: bigint): string;
+
+/**
+ * Compute the salted SHA3-384 handle reservation commitment.
+ */
+export function wallet_compute_handle_reservation_commitment(handle: string, nostr_pubkey_hex: string, salt_hex: string): string;
+
+/**
+ * Compute the deterministic `link_id` for an identity link.
+ */
+export function wallet_compute_identity_link_id(account: string, kind: string, target: string, identity_sequence: bigint): string;
+
+/**
+ * Compute the deterministic on-chain SHA3-384 `nft_id` for `(chain_id, issuer, collection_id, serial)`.
+ */
+export function wallet_compute_nft_id(chain_id: string, issuer: string, collection_id: string, serial: bigint): string;
+
+/**
+ * Compute the deterministic bit-63-partitioned migrated NFT serial (returned as a decimal string
+ * so JS callers never lose precision beyond `Number.MAX_SAFE_INTEGER`).
+ */
+export function wallet_compute_nft_migrated_serial(source_chain: string, nftoken_id: string): string;
+
+/**
+ * Decode a NIP-19 bech32 `npub1...` into a 64-char lowercase hex x-only public key.
+ */
+export function wallet_decode_npub(npub: string): string;
+
+/**
+ * Derive the public Pillar 6 v2 Nostr identity (`nostr_pubkey_hex` + `npub`) from a 64-byte BIP-39 seed.
+ */
+export function wallet_derive_nostr_v2_public_identity(bip39_seed64_hex: string, account_index: number, key_index: number): any;
+
+/**
+ * Encode a 32-byte lowercase hex x-only Nostr public key as NIP-19 bech32 `npub1...`.
+ */
+export function wallet_encode_npub(xonly_pubkey_hex: string): string;
+
 export function wallet_fastpay_transfer_certificate_digest(certificate_json: string): string;
 
 export function wallet_fastpay_transfer_lock_id(order_json: string): string;
@@ -88,6 +216,11 @@ export function wallet_sign_asset_transaction(backup_json: string, quote_json: s
 export function wallet_sign_asset_transaction_fields(backup_json: string, fields_json: string): any;
 
 /**
+ * Sign a Pillar 8 delegated 0-PFT credential acceptance locally with the subject's ML-DSA-65 key.
+ */
+export function wallet_sign_delegated_credential_accept(subject_backup_json: string, input_json: string): any;
+
+/**
  * Sign an escrow transaction using a fee quote from the RPC server.
  *
  * backup_json: WalletBackupFile as JSON string
@@ -104,6 +237,57 @@ export function wallet_sign_escrow_transaction(backup_json: string, quote_json: 
  * Returns: SignedEscrowTransaction as JS object
  */
 export function wallet_sign_escrow_transaction_fields(backup_json: string, fields_json: string): any;
+
+/**
+ * Sign human-controller ML-DSA-65 co-signature for an `agent_controller` identity link.
+ */
+export function wallet_sign_identity_controller_link_proof(controller_backup_json: string, agent_account: string, tx_sequence: bigint): any;
+
+/**
+ * Sign destination-account ML-DSA-65 co-signature for `identity_set` `rotate_account`.
+ */
+export function wallet_sign_identity_rotate_account_cosig(new_account_backup_json: string, old_account: string, identity_sequence: bigint): any;
+
+/**
+ * Sign linked-key ML-DSA-65 self-unlink proof committing strictly to `link_id`.
+ */
+export function wallet_sign_identity_self_unlink_proof(linked_backup_json: string, link_id: string): any;
+
+/**
+ * Sign a Pillar 6 `identity_set` `mint` dual-key bundle preserving a legacy v1 Nostr key.
+ */
+export function wallet_sign_identity_set_mint_v1(backup_json: string, nostr_v1_secret_hex: string, params_json: string): any;
+
+/**
+ * Sign a Pillar 6 `identity_set` `mint` dual-key bundle (ML-DSA-65 + BIP-340 Schnorr)
+ * using unified v2 BIP-39 Nostr derivation.
+ */
+export function wallet_sign_identity_set_mint_v2(backup_json: string, bip39_seed64_hex: string, params_json: string): any;
+
+/**
+ * Sign a Pillar 6 `identity_set` `rotate` dual-key bundle to a new unified v2 Nostr key.
+ */
+export function wallet_sign_identity_set_rotate_v2(backup_json: string, bip39_seed64_hex: string, params_json: string): any;
+
+/**
+ * Sign a Pillar 4 `pf.nft.claim.v1` migration claim envelope locally with ML-DSA-65.
+ */
+export function wallet_sign_nft_claim_envelope(backup_json: string, claim_json: string, created_at_unix_ms: bigint): any;
+
+/**
+ * Sign a Pillar 4 `pf.nft.metadata.v1` envelope locally with ML-DSA-65.
+ */
+export function wallet_sign_nft_metadata_envelope(backup_json: string, metadata_json: string, created_at_unix_ms: bigint): any;
+
+/**
+ * Sign an on-chain NFT transaction (`nft_mint`, `nft_transfer`, `nft_burn`) from an RPC fee quote.
+ */
+export function wallet_sign_nft_transaction(backup_json: string, quote_json: string): any;
+
+/**
+ * Sign an on-chain NFT transaction (`nft_mint`, `nft_transfer`, `nft_burn`) from explicit fields.
+ */
+export function wallet_sign_nft_transaction_fields(backup_json: string, fields_json: string): any;
 
 /**
  * Sign an offer transaction using a fee quote from the RPC server.
@@ -196,7 +380,37 @@ export function wallet_sign_transfer(backup_json: string, quote_json?: string | 
  */
 export function wallet_sign_transfer_fields(backup_json: string, fields_json: string): any;
 
+/**
+ * Validate a serialized `IdentitySetOperationPayload` locally before submission.
+ */
+export function wallet_validate_identity_set_operation(operation_json: string): boolean;
+
+/**
+ * Enforce the Pillar 6 §1 client-side v1 signing guard (`"collaboration"` or `"nostr_v1_derivation"`).
+ */
+export function wallet_validate_v1_signing_guard(purpose: string, message: string): boolean;
+
+/**
+ * Verify a Pillar 8 delegated 0-PFT credential acceptance signature.
+ */
+export function wallet_verify_delegated_credential_accept(input_json: string, signed_json: string): boolean;
+
 export function wallet_verify_fastpay_apply_ack(acknowledgement_json: string, validator_public_key_hex: string): boolean;
+
+/**
+ * Verify both the ML-DSA-65 binding signature and BIP-340 Nostr Schnorr proof on a bundle.
+ */
+export function wallet_verify_identity_set_bundle(bundle_json: string): boolean;
+
+/**
+ * Verify a raw signed PUBLIC Pillar 2/4 NFT envelope without re-serializing protobuf bytes.
+ */
+export function wallet_verify_nft_envelope(envelope_hex: string, expected_schema_name: string, expected_sender_account: string, expected_metadata_hash_sha3_384?: string | null): any;
+
+/**
+ * Verify a standalone BIP-340 Nostr binding proof for an `identity_set` `mint` or `rotate`.
+ */
+export function wallet_verify_nostr_binding_proof(nostr_pubkey_hex: string, nostr_proof_sig_hex: string, op: string, chain_id: string, account: string, tx_sequence: bigint): boolean;
 
 export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
 
@@ -209,6 +423,31 @@ export interface InitOutput {
     readonly pq_review_payment: (a: number, b: number) => [number, number, number, number];
     readonly random_master_seed: () => [number, number, number, number];
     readonly wallet_address_from_seed: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
+    readonly wallet_bip39_derive_public_preview: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number];
+    readonly wallet_bip39_derive_wallet_init: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number];
+    readonly wallet_build_asset_access_set: (a: number, b: number) => [number, number, number];
+    readonly wallet_build_bridge_hold_claim: (a: number, b: number, c: number, d: number, e: bigint) => [number, number, number];
+    readonly wallet_build_bridge_hold_return: (a: number, b: number, c: number, d: number, e: bigint, f: number) => [number, number, number];
+    readonly wallet_build_credential_accept: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly wallet_build_credential_create_and_accept: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
+    readonly wallet_build_credential_delete: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly wallet_build_issuer_register: (a: number, b: number) => [number, number, number];
+    readonly wallet_build_nav_fee_claim: (a: number, b: number, c: number, d: number, e: bigint) => [number, number, number];
+    readonly wallet_build_nav_fee_schedule_attach: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
+    readonly wallet_build_nav_fee_schedule_cancel: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly wallet_build_nav_fee_schedule_set: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
+    readonly wallet_build_offer_prune_ineligible: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly wallet_build_train_a_nft_burn_payload: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
+    readonly wallet_compute_asset_bridge_hold_key: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+    readonly wallet_compute_credential_id: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
+    readonly wallet_compute_credential_issuer_id: (a: number, b: number, c: number, d: number, e: bigint) => [number, number, number, number];
+    readonly wallet_compute_handle_reservation_commitment: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
+    readonly wallet_compute_identity_link_id: (a: number, b: number, c: number, d: number, e: number, f: number, g: bigint) => [number, number, number, number];
+    readonly wallet_compute_nft_id: (a: number, b: number, c: number, d: number, e: number, f: number, g: bigint) => [number, number, number, number];
+    readonly wallet_compute_nft_migrated_serial: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+    readonly wallet_decode_npub: (a: number, b: number) => [number, number, number, number];
+    readonly wallet_derive_nostr_v2_public_identity: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly wallet_encode_npub: (a: number, b: number) => [number, number, number, number];
     readonly wallet_fastpay_transfer_certificate_digest: (a: number, b: number) => [number, number, number, number];
     readonly wallet_fastpay_transfer_lock_id: (a: number, b: number) => [number, number, number, number];
     readonly wallet_fastpay_unwrap_certificate_digest: (a: number, b: number) => [number, number, number, number];
@@ -217,8 +456,19 @@ export interface InitOutput {
     readonly wallet_prepare_pftl_uniswap_mint_packet: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly wallet_sign_asset_transaction: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly wallet_sign_asset_transaction_fields: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly wallet_sign_delegated_credential_accept: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly wallet_sign_escrow_transaction: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly wallet_sign_escrow_transaction_fields: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly wallet_sign_identity_controller_link_proof: (a: number, b: number, c: number, d: number, e: bigint) => [number, number, number];
+    readonly wallet_sign_identity_rotate_account_cosig: (a: number, b: number, c: number, d: number, e: bigint) => [number, number, number];
+    readonly wallet_sign_identity_self_unlink_proof: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly wallet_sign_identity_set_mint_v1: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
+    readonly wallet_sign_identity_set_mint_v2: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
+    readonly wallet_sign_identity_set_rotate_v2: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
+    readonly wallet_sign_nft_claim_envelope: (a: number, b: number, c: number, d: number, e: bigint) => [number, number, number];
+    readonly wallet_sign_nft_metadata_envelope: (a: number, b: number, c: number, d: number, e: bigint) => [number, number, number];
+    readonly wallet_sign_nft_transaction: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly wallet_sign_nft_transaction_fields: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly wallet_sign_offer_transaction: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly wallet_sign_offer_transaction_fields: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly wallet_sign_owned_deposit: (a: number, b: number, c: number, d: number) => [number, number, number];
@@ -230,7 +480,13 @@ export interface InitOutput {
     readonly wallet_sign_pftl_swap_intent: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly wallet_sign_transfer: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
     readonly wallet_sign_transfer_fields: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly wallet_validate_identity_set_operation: (a: number, b: number) => [number, number, number];
+    readonly wallet_validate_v1_signing_guard: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly wallet_verify_delegated_credential_accept: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly wallet_verify_fastpay_apply_ack: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly wallet_verify_identity_set_bundle: (a: number, b: number) => [number, number, number];
+    readonly wallet_verify_nft_envelope: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number];
+    readonly wallet_verify_nostr_binding_proof: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: bigint) => [number, number, number];
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_exn_store: (a: number) => void;

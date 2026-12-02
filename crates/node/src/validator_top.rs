@@ -523,6 +523,19 @@ pub fn collect_top_snapshot(
         });
     }
 
+    // The node's clock against the chain's (decision D4): a validator whose
+    // clock is 10 s behind refuses every block and is scored absent.
+    if let Some(message) = status_val
+        .get("clock_warning")
+        .and_then(serde_json::Value::as_str)
+    {
+        warnings.push(TopWarning {
+            code: "CLOCK_BEHIND_CHAIN".to_string(),
+            severity: "warn".to_string(),
+            message: message.to_string(),
+        });
+    }
+
     // Panel 5: Read-only disk & memory inspection (never opens redb).
     let (data_dir_bytes, fs_free_bytes, upgrade_headroom_ok) = if let Some(dir) = &options.data_dir
     {

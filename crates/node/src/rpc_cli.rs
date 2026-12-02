@@ -1553,6 +1553,45 @@ fn handle_rpc_serve_connection(
                 ),
             }
         }
+    } else if method == "owned_cancel_attest_v3" {
+        let validator_id = request
+            .params
+            .get("validator_id")
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        if validator_id.is_empty() {
+            rpc_serve_error_response(
+                &id,
+                "rpc_protocol_error",
+                "owned_cancel_attest_v3 requires validator_id",
+            )
+        } else {
+            match rpc_owned_sign_order_json(&request) {
+                Ok(order_json) => match crate::owned_cancel_attest_v3(
+                    NodeOptions {
+                        data_dir: context.data_dir.clone(),
+                    },
+                    &order_json,
+                    validator_id,
+                ) {
+                    Ok(attestation_json) => rpc_owned_json_response(
+                        &id,
+                        attestation_json,
+                        "FastPay cancel attestation serialization failed",
+                    ),
+                    Err(error) => rpc_serve_error_response(
+                        &id,
+                        "owned_cancel_attest_v3_failed",
+                        &error.to_string(),
+                    ),
+                },
+                Err(error) => rpc_serve_error_response(
+                    &id,
+                    "rpc_protocol_error",
+                    &format!("owned_cancel_attest_v3 {error}"),
+                ),
+            }
+        }
     } else if method == "owned_apply_v3" {
         let validator_id = request
             .params
@@ -4547,6 +4586,7 @@ fn rpc_serve_method_allowed_with_owned_lane(
             | "account_tx"
             | "account_tx_index_status"
             | "block_vote_records"
+            | "block_attendance"
             | "fee"
             | "transfer_fee_quote"
             | "atomic_swap_fee_quote"
@@ -4663,6 +4703,7 @@ fn is_owned_lane_write_method(method: &str) -> bool {
             | "owned_apply_v3"
             | "owned_unwrap_sign_v3"
             | "owned_unwrap_apply_v3"
+            | "owned_cancel_attest_v3"
     )
 }
 
@@ -4944,6 +4985,7 @@ mod remote_method_policy_tests {
             "owned_apply_v3",
             "owned_unwrap_sign_v3",
             "owned_unwrap_apply_v3",
+            "owned_cancel_attest_v3",
         ] {
             assert!(rpc_serve_method_allowed(method, false, false, false));
             assert!(!rpc_serve_method_allowed_with_owned_lane(
@@ -5038,12 +5080,14 @@ struct ArchiveWindowBackfillOptions {
     overwrite: bool,
 }
 
+/// A fetched block whose parent link, archive coordinates and payload hash
+/// are checked. Its certificate is checked just before it is applied, against
+/// the registry in force at its height.
 struct RpcCatchUpPreparedBlock {
     block: BlockRecord,
     block_file: PathBuf,
     batch_file: PathBuf,
     certificate_file: PathBuf,
-    certificate: BlockCertificateFile,
 }
 
 fn archive_window_backfill(
@@ -5315,9 +5359,9 @@ fn rpc_catch_up_with_audit(
                 "batch_id": prepared.block.header.batch_id,
                 "block_hash": prepared.block.header.block_hash,
                 "state_root": prepared.block.header.state_root,
-                "certificate_id": prepared.certificate.certificate_id,
-                "certificate_vote_count": prepared.certificate.certificate.votes.len(),
-                "certificate_quorum": prepared.certificate.certificate.quorum,
+                "certificate_id": prepared.block.header.certificate_id,
+                "certificate_vote_count": prepared.block.header.certificate.votes.len(),
+                "certificate_quorum": prepared.block.header.certificate.quorum,
                 "block_file": prepared.block_file.display().to_string(),
                 "batch_file": prepared.batch_file.display().to_string(),
                 "certificate_file": prepared.certificate_file.display().to_string(),
@@ -5337,6 +5381,24 @@ fn rpc_catch_up_with_audit(
                 block.header.height
             ));
         }
+        // Checked now, not in the preflight: the blocks applied so far may
+        // have changed the validator registry (a key rotation, a removal, an
+        // admission), and this block's certificate must match the registry
+        // in force at its height.
+        let certificate = postfiat_node::reconstruct_block_certificate_from_archive(
+            BlockCertificateFromArchiveOptions {
+                data_dir: options.data_dir.clone(),
+                block_file: prepared_block.block_file.clone(),
+                batch_file: prepared_block.batch_file.clone(),
+                certificate_file: prepared_block.certificate_file.clone(),
+            },
+        )
+        .map_err(|error| {
+            format!(
+                "rpc catch-up certificate reconstruction failed for block {}: {error}",
+                block.header.height
+            )
+        })?;
         let receipts = apply_transport_batch(
             &options.data_dir,
             &block.header.batch_kind,
@@ -5374,9 +5436,9 @@ fn rpc_catch_up_with_audit(
             "batch_id": block.header.batch_id,
             "block_hash": block.header.block_hash,
             "state_root": block.header.state_root,
-            "certificate_id": prepared_block.certificate.certificate_id,
-            "certificate_vote_count": prepared_block.certificate.certificate.votes.len(),
-            "certificate_quorum": prepared_block.certificate.certificate.quorum,
+            "certificate_id": certificate.certificate_id,
+            "certificate_vote_count": certificate.certificate.votes.len(),
+            "certificate_quorum": certificate.certificate.quorum,
             "receipt_count": receipts.len(),
             "accepted_receipts": accepted_receipts,
             "rejected_receipts": rejected_receipts,
@@ -5675,28 +5737,12 @@ fn rpc_catch_up_preflight_blocks(
             .map_err(|error| format!("rpc catch-up block write failed: {error}"))?;
         std::fs::write(&batch_file, archive.payload_json.as_bytes())
             .map_err(|error| format!("rpc catch-up batch write failed: {error}"))?;
-
-        let certificate = postfiat_node::reconstruct_block_certificate_from_archive(
-            BlockCertificateFromArchiveOptions {
-                data_dir: options.data_dir.clone(),
-                block_file: block_file.clone(),
-                batch_file: batch_file.clone(),
-                certificate_file: certificate_file.clone(),
-            },
-        )
-        .map_err(|error| {
-            format!(
-                "rpc catch-up preflight certificate reconstruction failed for block {}: {error}",
-                block.header.height
-            )
-        })?;
         expected_parent = block.header.block_hash.clone();
         prepared.push(RpcCatchUpPreparedBlock {
             block,
             block_file,
             batch_file,
             certificate_file,
-            certificate,
         });
     }
     Ok(prepared)
@@ -6354,6 +6400,9 @@ mod catch_up_source_not_ahead_tests {
             state_root: state_root.to_string(),
             block_height: height,
             block_tip_hash: tip.to_string(),
+            block_tip_time_ms: None,
+            clock_warning: None,
+            late_vote_window_ms: None,
             mempool_pending: 0,
             storage: None,
             fastpay_committee: None,
@@ -6413,6 +6462,9 @@ mod oversized_reply_tests {
             state_root: "state-root".to_string(),
             block_height: 1,
             block_tip_hash: "tip".to_string(),
+            block_tip_time_ms: None,
+            clock_warning: None,
+            late_vote_window_ms: None,
             mempool_pending: 0,
             storage: None,
             fastpay_committee: None,

@@ -1,92 +1,244 @@
-# Manifest read by scripts/check-lean-formal-proofs. Lists every theorem in this package.
+# Manifest read by scripts/check-lean-formal-proofs. Pins every theorem type
+# and every transitively referenced package-local definition in this package.
+# Refresh: scripts/check-lean-formal-proofs --print-theorems formal/lean/navcoin-vault
 executables = ["navcoin_vault_check"]
 
-theorems = [
-  "NavcoinVault.AssocMap.allPosVals_credit",
-  "NavcoinVault.AssocMap.allPosVals_remove",
-  "NavcoinVault.AssocMap.allPosVals_upsert",
-  "NavcoinVault.AssocMap.debit_spec",
-  "NavcoinVault.AssocMap.lookup_le_sumVals",
-  "NavcoinVault.AssocMap.lookup_pos_of_allPosVals",
-  "NavcoinVault.AssocMap.lookup_remove_ne",
-  "NavcoinVault.AssocMap.lookup_remove_self",
-  "NavcoinVault.AssocMap.lookup_upsert_ne",
-  "NavcoinVault.AssocMap.lookup_upsert_self",
-  "NavcoinVault.AssocMap.noDupKeys_credit",
-  "NavcoinVault.AssocMap.noDupKeys_remove",
-  "NavcoinVault.AssocMap.noDupKeys_upsert",
-  "NavcoinVault.AssocMap.sumVals_credit",
-  "NavcoinVault.AssocMap.sumVals_remove_some",
-  "NavcoinVault.AssocMap.sumVals_upsert_none",
-  "NavcoinVault.AssocMap.sumVals_upsert_some",
-  "NavcoinVault.allValidPackets_upsert",
-  "NavcoinVault.b23FacilityCreditMintedInventoryV1_preserves_valid",
-  "NavcoinVault.b23FacilityCreditMintedInventory_preserves_valid",
-  "NavcoinVault.b23FacilityTransferOfferInventory_preserves_valid",
-  "NavcoinVault.b23_credit_v1_eq_legacy_when_live",
-  "NavcoinVault.b23_credit_v1_refuses_unless_live",
-  "NavcoinVault.bridge_transitions_conserve_authorized_supply",
-  "NavcoinVault.computeBackingCapacityCeil_preserves_invariant",
-  "NavcoinVault.computeBackingCapacityExact_sound_and_maximal",
-  "NavcoinVault.computeBackingCapacity_floor_bounded_overshoot",
-  "NavcoinVault.computeBackingCapacity_floor_exact_when_divisible",
-  "NavcoinVault.computeBackingCapacity_floor_violates_invariant_default_scale",
-  "NavcoinVault.computeBackingCapacity_floor_violates_invariant_general",
-  "NavcoinVault.computeDiscountBoundary_le_navFloor",
-  "NavcoinVault.computeMintCap_bounded_by_all_limits",
-  "NavcoinVault.computeNavFloor_satisfies_backing_invariant",
-  "NavcoinVault.computePremiumBoundary_ge_navFloor",
-  "NavcoinVault.computeReserveDeployCap_bounded_by_all_limits",
-  "NavcoinVault.destinationConsume_preserves_ethExposure",
-  "NavcoinVault.destinationConsume_preserves_valid",
-  "NavcoinVault.disjointKeys_remove_left",
-  "NavcoinVault.disjointKeys_remove_right",
-  "NavcoinVault.disjointKeys_upsert_left",
-  "NavcoinVault.disjointKeys_upsert_right",
-  "NavcoinVault.ensureRouteLive_false_of_paused",
-  "NavcoinVault.exportDebitEntitled_preserves_valid",
-  "NavcoinVault.exportDebitOpening_preserves_valid",
-  "NavcoinVault.initV2_valid",
-  "NavcoinVault.integerSqrtCeil_spec",
-  "NavcoinVault.integerSqrtFloorLoop_spec",
-  "NavcoinVault.integerSqrtFloor_le_ceil",
-  "NavcoinVault.integerSqrtFloor_spec",
-  "NavcoinVault.lookup_eq_none_of_contains_false",
-  "NavcoinVault.lookup_validPacket",
-  "NavcoinVault.mid_le_div_iff",
-  "NavcoinVault.mulDivCeilNat_eq_div_add",
-  "NavcoinVault.mulDivCeilNat_mono_left",
-  "NavcoinVault.mulDivCeilNat_mono_right",
-  "NavcoinVault.mulDivCeilNat_spec",
-  "NavcoinVault.mulDivCeilNat_subadditive",
-  "NavcoinVault.mulDivCeil_some_spec",
-  "NavcoinVault.mulDivFloorNat_list_sum_le",
-  "NavcoinVault.mulDivFloorNat_mono_left",
-  "NavcoinVault.mulDivFloorNat_mono_right",
-  "NavcoinVault.mulDivFloorNat_spec",
-  "NavcoinVault.mulDivFloorNat_superadditive",
-  "NavcoinVault.mulDivFloor_le_mulDivCeil",
-  "NavcoinVault.mulDivFloor_some_spec",
-  "NavcoinVault.not_live_b23_credit_v1_blocks_supply_mint",
-  "NavcoinVault.orderReleaseEntitlement_preserves_valid",
-  "NavcoinVault.orderReleaseReservation_preserves_valid",
-  "NavcoinVault.orderReserve_preserves_valid",
-  "NavcoinVault.pauseToggle_preserves_valid",
-  "NavcoinVault.paused_b23_credit_mints_supply_counterexample",
-  "NavcoinVault.paused_blocks_exposure_increase",
-  "NavcoinVault.paused_core_route_blocks_supply_mint",
-  "NavcoinVault.primaryRedeem_preserves_valid",
-  "NavcoinVault.primarySubscribeV2_preserves_valid",
-  "NavcoinVault.primary_roundtrip_single_order_vault_favorable",
-  "NavcoinVault.primary_split_redemption_drains_principal_reserve_even_with_spread",
-  "NavcoinVault.primary_split_redemption_fixed_with_floor_base_value",
-  "NavcoinVault.primary_split_redemption_par_extracts_profit",
-  "NavcoinVault.privatePrimaryIssue_preserves_valid",
-  "NavcoinVault.privatePrimaryRedeem_preserves_valid",
-  "NavcoinVault.refundSource_preserves_valid",
-  "NavcoinVault.refundSource_shrinks_ethExposure",
-  "NavcoinVault.returnImport_preserves_valid",
-  "NavcoinVault.returnImport_shrinks_ethExposure",
-  "NavcoinVault.step_preserves_valid",
-  "NavcoinVault.steps_preserves_valid",
-]
+[theorems]
+"NavcoinVault.AssocMap.allPosVals_credit" = "9da1b41ffc074d4bd365788a8f696b0295bb5e3f76ea8fb77ab3734ab31a86cd"
+"NavcoinVault.AssocMap.allPosVals_remove" = "7a7289039a80927184fb14e22ac744a8b6dfd67cb88517fe95e321792e08a8d7"
+"NavcoinVault.AssocMap.allPosVals_upsert" = "b4b703f4d59f05742819aaa40e575b7ca7df55c21ff11fda6ca70d81f6ee3ea4"
+"NavcoinVault.AssocMap.debit_spec" = "15946febc307ecfd04b7ee8844fc882a79bd8fe7ba03675368d48e5aaf3d4749"
+"NavcoinVault.AssocMap.lookup_le_sumVals" = "8d1ed215f1545929e584c89ea100bd589333dfdc232a1e8f5098dcc74a331351"
+"NavcoinVault.AssocMap.lookup_pos_of_allPosVals" = "e052ff8fbb6746969fde98ca5d3929ed367da0ef01c07275c6ddeac78ef9850c"
+"NavcoinVault.AssocMap.lookup_remove_ne" = "1e335d9068896cdae5ed0973f9e039bb10b25905837381d330fb1435506918e9"
+"NavcoinVault.AssocMap.lookup_remove_self" = "85df5ad7cfc8adfb044e266f818e38bd52ac46fcaea92bab18e0060f4ca78d10"
+"NavcoinVault.AssocMap.lookup_upsert_ne" = "6b402e4d7d5f79e58c6bd94ed81aff32a7bc04d864f1c19bfc618743f9f058d4"
+"NavcoinVault.AssocMap.lookup_upsert_self" = "6827cb17cf9d43d7e4e776cecb6d4f5ad3119f9bb196510d98569d75680ad480"
+"NavcoinVault.AssocMap.noDupKeys_credit" = "3826a7db9b79799af9d0cae4d4a738102d6f08bf8a158b11b21a249aef1f73c3"
+"NavcoinVault.AssocMap.noDupKeys_remove" = "e00bfffc5393448802f3146dca99b0eb01f4eb2b5bd51cc1a26554d41d33f5c3"
+"NavcoinVault.AssocMap.noDupKeys_upsert" = "034d367f5cbc8077cd1d9f923b0ba24f6b0cb32f33975d241e8e6442b72cd7db"
+"NavcoinVault.AssocMap.sumVals_credit" = "6a0ec88063a90f0753c28d1ba1def8c71cdf77bd074e8c0a9dcd4fb1cd46fe75"
+"NavcoinVault.AssocMap.sumVals_remove_some" = "e8187d41181d507cc877afef5fc3b03842370698ace8cd031c3aa927e218ab6c"
+"NavcoinVault.AssocMap.sumVals_upsert_none" = "6d2f6c3102886e521c2251f1c69bacbeed83ea38644d7342b922ee40841ce299"
+"NavcoinVault.AssocMap.sumVals_upsert_some" = "aa278eecbd546039d8758aac16713620311bfa09742e976aeb845194c23d8825"
+"NavcoinVault.allValidPackets_upsert" = "7c03c1a66bc749168234e5740998da0b49d5c4d61b657f68ec90fc9a97a9e057"
+"NavcoinVault.b23FacilityCreditMintedInventoryV1_preserves_valid" = "1e9bae575e31b0912a4998eb0de606e0a669aa9cfc9410a09a3bda3260d15fbc"
+"NavcoinVault.b23FacilityCreditMintedInventory_preserves_valid" = "c16e01862498d82d9f1c95c574c431ea31d4d8614870e4528374f962098204fc"
+"NavcoinVault.b23FacilityTransferOfferInventory_preserves_valid" = "0036fb59d47879812743a17d22abd1959decf3c1506b221f312f5a67d2e44def"
+"NavcoinVault.b23_credit_v1_eq_legacy_when_live" = "786deb969fec2e5b249eb33153e0e7cf3c7a7531ad462a0419638545070fa924"
+"NavcoinVault.b23_credit_v1_refuses_unless_live" = "77d7fc04dc3076bb6842349d3c39e20d320b7ad7f6cd5368cdf799d5f80d23f0"
+"NavcoinVault.bridge_transitions_conserve_authorized_supply" = "63b3c88578f39acabb96580d65fdc605cbe0dfbd67458f0c876cce4e6c1f2faf"
+"NavcoinVault.computeBackingCapacityCeil_preserves_invariant" = "3642ff506b6793c56f016ac21e72aa520bbdf23589f82492a128f18279fc2dea"
+"NavcoinVault.computeBackingCapacityExact_sound_and_maximal" = "d20a41fc34036c3d8632677008bace2a1de7331cef2cb02e4605f522aa565fa9"
+"NavcoinVault.computeBackingCapacity_floor_bounded_overshoot" = "d86496d4d43e8c88d8a758e8b460086fe67d29d1831956eceed2d245a566875f"
+"NavcoinVault.computeBackingCapacity_floor_exact_when_divisible" = "3c753d7d0951f5340a82890daa409182d122e9d0449d6444aa5bb9e2c1273e62"
+"NavcoinVault.computeBackingCapacity_floor_violates_invariant_default_scale" = "01598f0e6903977b336e505fc9e512fab63a98f77760c7a40254a206b41c9b48"
+"NavcoinVault.computeBackingCapacity_floor_violates_invariant_general" = "d3b17e0f73b65ed943c853d257ef44ec32241e0dc9fa365da1e7faa4cc3c5de0"
+"NavcoinVault.computeDiscountBoundary_le_navFloor" = "dcbe634edeed5a71c208b45f7b34f126751498ef301f4b31db41f40603268827"
+"NavcoinVault.computeMintCap_bounded_by_all_limits" = "48af867ce222fe848df14e0732e14bafcf0ae9cd04a558ca7e1a693c207f18e3"
+"NavcoinVault.computeNavFloor_satisfies_backing_invariant" = "8c991c1065c95b533bf7f7b4943d3ae5ee65cb5c8dc5efae5d4a4e39ac74d4d0"
+"NavcoinVault.computePremiumBoundary_ge_navFloor" = "c51f8db165385102f16e696fa1f7bf72f47c1f6b1aa4e62c01eb0fca30d98827"
+"NavcoinVault.computeReserveDeployCap_bounded_by_all_limits" = "90f05b98bf800f1e833d1de023b56230197161c0c02dabebfbed48494b3400b3"
+"NavcoinVault.destinationConsume_preserves_ethExposure" = "39a41b61ade63b2a405daa6f618a74e62640013b602db4c32b5f66fb2bdb8d07"
+"NavcoinVault.destinationConsume_preserves_valid" = "539b01dfe1519f9cf0879f23894e6e6908e6de3352762d3c86f2ea545686c00a"
+"NavcoinVault.disjointKeys_remove_left" = "a9d09e245dcc5acb7c1b11b91ca2a5b9d4b92c1d026e16eae29dc175961e31a2"
+"NavcoinVault.disjointKeys_remove_right" = "708942e88356c39c05405514008b3978d7733e999a6d5277f1c2838acaff88f6"
+"NavcoinVault.disjointKeys_upsert_left" = "36500e52b9d9faaa503d8c984ddd56e8830134c1182aaffff7664304b6829da5"
+"NavcoinVault.disjointKeys_upsert_right" = "e1a96b699728fd720163545920d971e05e56ad8943e25c54c5ae41aab5765539"
+"NavcoinVault.ensureRouteLive_false_of_paused" = "4bd7666180d1c249c96709d3e9071566a1ece6c984df23c0a2abfe305d9fb87d"
+"NavcoinVault.exportDebitEntitled_preserves_valid" = "36b34fddb61657dbfbcc4d3fceb15e3bc6cbda1bbdf6194beea78b9fb844bfa3"
+"NavcoinVault.exportDebitOpening_preserves_valid" = "5a23748a1afa1ba5711b0a47a4e7fe51ebdee56d90dc27e7f28b7cda59dd10e6"
+"NavcoinVault.initV2_valid" = "db7762f00403e7c1a2ebd28e4d3370586b05d2fdf99668dedef0ae1f3b0f8142"
+"NavcoinVault.integerSqrtCeil_spec" = "80c1ce0acd22ae17b595d9faadfd378e251c11909c2d01b2a72d491e60c180b4"
+"NavcoinVault.integerSqrtFloorLoop_spec" = "b74304c7236d34ad8b5dd9607d20d09825195a3ceadc15ad6935f5a0e053fad3"
+"NavcoinVault.integerSqrtFloor_le_ceil" = "3e7398776de35e589c4492f7b619497b87be146ef1eb092f7e5c23039d01f772"
+"NavcoinVault.integerSqrtFloor_spec" = "76afa49b859a67b7228284f0a8800c8440b20378c339a51f0bb4cf449b94bbd7"
+"NavcoinVault.lookup_eq_none_of_contains_false" = "c4c22495f9453b2f8309101ec90e9e333d7ce05a314e4f45810bfa11130b523d"
+"NavcoinVault.lookup_validPacket" = "3912a9de0673209acd533f91b2ee03ed2c209098fd91653db8c6d51a04806c6e"
+"NavcoinVault.mid_le_div_iff" = "6bf8b03dc80a27fdec1a3c2756a0435b273b83af52339f1815d638997262d21d"
+"NavcoinVault.mulDivCeilNat_eq_div_add" = "862822c24aae67ad34d0452619f7bbdf0b3a04fe0ca550678e19f0735456ad49"
+"NavcoinVault.mulDivCeilNat_mono_left" = "0bddb7410f41328f39767e7cc04e08c7fbc5c8682e1d06b982ef2ae506d22755"
+"NavcoinVault.mulDivCeilNat_mono_right" = "30225cbb4f6f320a53825f45d6ca52e36a2104b97d0a53afd35e9629d8239aee"
+"NavcoinVault.mulDivCeilNat_spec" = "82b850a8729944a2745dfb8e2b6a267b148d46035dbd1580af1c7455ec174e73"
+"NavcoinVault.mulDivCeilNat_subadditive" = "7993f4072d563acecf7d990ad1ace963f3fd0c25873dced39f41c3369625c75e"
+"NavcoinVault.mulDivCeil_some_spec" = "a30c856478200b0cac010819cc1cd543c7104efa1596eef899d2b39047e9d677"
+"NavcoinVault.mulDivFloorNat_list_sum_le" = "349ad0248424a6ebd9c4956edffcf89eccfcacf435955561b3e65be07cae611f"
+"NavcoinVault.mulDivFloorNat_mono_left" = "3d99bba3c46622a3312fc401fac30a9ad20a84760e15d7c541946c7b45a608cb"
+"NavcoinVault.mulDivFloorNat_mono_right" = "fcedb3e7889e01e3f8ffa44d02942b42e8ac558cea0d8b71b57aa8e8dc58ed5e"
+"NavcoinVault.mulDivFloorNat_spec" = "b1896af30ab1505d4887811cfab6902496d6b5ac7ff2affa8be95a3d9441614c"
+"NavcoinVault.mulDivFloorNat_superadditive" = "23de19ca7952a4dd347878224e07d3aa5075141e6f6a7d4a51ae2722a7608500"
+"NavcoinVault.mulDivFloor_le_mulDivCeil" = "d74afdff28836901550553b5955b880b25426f101f4b0032b9ea49aa46d71271"
+"NavcoinVault.mulDivFloor_some_spec" = "e7f1adb40f390d5e9d0953dbe7ed2f9cdd12ce9136a6bdfa68c134bb6669da1e"
+"NavcoinVault.not_live_b23_credit_v1_blocks_supply_mint" = "037be65bdaf02eeeb4fa69601c0adffa2979787e3ec3809066899adfc4602b1a"
+"NavcoinVault.orderReleaseEntitlement_preserves_valid" = "c7416345508f628114aebdc509df25e33cc3fab0ce252597515e25c7630cf279"
+"NavcoinVault.orderReleaseReservation_preserves_valid" = "29b1e7b13647825d0034513882f64d6f976c328693dfe318e30454b289b2202d"
+"NavcoinVault.orderReserve_preserves_valid" = "8ada4f843b2c649780e6839a0b43bca965677fe3266b83c608a8415cbfbd509f"
+"NavcoinVault.pauseToggle_preserves_valid" = "4a7b4ad18ed28137ab34327c41bcc0e1e46cd60838c4ddaef77b1212ce82e5b2"
+"NavcoinVault.paused_b23_credit_mints_supply_counterexample" = "54d17a318b3a4172dfe5553f4d6d931a9aee4b947a6b0c69f2af0be337ddb196"
+"NavcoinVault.paused_blocks_exposure_increase" = "d6d66de655b540a5821eb139b9d029efa72d1b2e2808ba7f27f935bdc0c24a78"
+"NavcoinVault.paused_core_route_blocks_supply_mint" = "441ec18c5aa98f7b76e1b30a3a4b6cdb01c3c6c3cf68a10f3529f1d5133dcd96"
+"NavcoinVault.primaryRedeem_preserves_valid" = "27faeafbb008f1022284f515ff62e4b8deb564dd7ae241ba35edee1f680a0465"
+"NavcoinVault.primarySubscribeV2_preserves_valid" = "65c2b23a72559cd01de378404f3330f950e252830b1105302ff316b93112b43e"
+"NavcoinVault.primary_roundtrip_single_order_vault_favorable" = "1fd8a553580507cb06466535e5815a2bdc48ab05520d003f229ca631922c80b5"
+"NavcoinVault.primary_split_redemption_drains_principal_reserve_even_with_spread" = "0678144b34dcd9e0c189cf32e792b9449b059675abb1c43c652f8fb0c2aa15f4"
+"NavcoinVault.primary_split_redemption_fixed_with_floor_base_value" = "cce98d712a0c43b568240eafc4f7943ac1261aacc3bffbc1c5b0bd15354b5766"
+"NavcoinVault.primary_split_redemption_par_extracts_profit" = "8b98636df85f1b815b2a49c056300d8a0532ccac1b1fa0579220cb70e077e68e"
+"NavcoinVault.privatePrimaryIssue_preserves_valid" = "f0b46ca0277ada4dde144b8e0e1bfe0bb991a1929df5aeb94685b98b190769d6"
+"NavcoinVault.privatePrimaryRedeem_preserves_valid" = "8e2e9dcadb927b92aca054e0419d8de04479379e8cfb2e2851977fa04d8a6de5"
+"NavcoinVault.refundSource_preserves_valid" = "a3e66c36adfa171a6693a489a1ea34e99c1e2e8de855f94dd7ddfa76c5b4addb"
+"NavcoinVault.refundSource_shrinks_ethExposure" = "d6cd30af87a05678dfd7439b4f8c2a3a43ca8881eacb190c808b7d27caec09cb"
+"NavcoinVault.returnImport_preserves_valid" = "5b4ed6a0c859e98b4e49e71f79e202db2ff365fb6d85745e4481d3aaea425d82"
+"NavcoinVault.returnImport_shrinks_ethExposure" = "389cf932046c943bcc00d91e03685a7140e2be47e5c99ca490a6eb5d6fe5f40a"
+"NavcoinVault.step_preserves_valid" = "8af3589ffa6dcd53c94fa282d4dc45a0b2dec7969af23c35d2da1fa05773d7ff"
+"NavcoinVault.steps_preserves_valid" = "ea4868a4b6d7e41b1daf86200049a18060b573e12fc745efbee39c4d899a467b"
+
+[definitions]
+"NavcoinVault.AllValidPackets" = "421f7d37f5668a032bdb360dbabd16d4641b467dc2e17394fd9cd96e3c016294"
+"NavcoinVault.AllValidPackets.match_1" = "2879f55917981927bcc5643474fb40622b7b90b1c3f5050efd0df1d651f5cc83"
+"NavcoinVault.AssocMap.AllPosVals" = "b43c6cbbed295b4fa978dc84b54b112275bd694d7131e5bbd02e4b961aeac0ba"
+"NavcoinVault.AssocMap.AllPosVals.match_1" = "22ee9e76457f7e19fbc11ea594107c02db73486d3625b4521c5981a5fb7adc4a"
+"NavcoinVault.AssocMap.DisjointKeys" = "2539433bcff471c47eea09a99109dc7d7f265584c09275339e76d4a58806fd06"
+"NavcoinVault.AssocMap.NoDupKeys" = "57dde39d24e7b246e37fa4f51d1ca39654cdf02b6951170dbebbe9355f783d0e"
+"NavcoinVault.AssocMap.contains" = "ac0535a62a416ce31c26a66bd9f3284937fe1400fb703717bd56646ea2d38ee9"
+"NavcoinVault.AssocMap.credit" = "6a3638d1c5069836fba98e9c23ed2379515c78ec339560c1cac60767bcf5368f"
+"NavcoinVault.AssocMap.debit" = "7f67ec0175975223de4697cd658b4a7efb8630d9c1e06c7995c9df95c7f4183b"
+"NavcoinVault.AssocMap.lookup" = "e5f11e3ba10d0f4dd95d4d19ef72815bd40112be40413eae849377cfd2d9df62"
+"NavcoinVault.AssocMap.lookup.match_1" = "16d2fe1a4b0e11fde8f85c073fb6ecfcd7b3dd33104b9afacc370ba7823647c1"
+"NavcoinVault.AssocMap.remove" = "cf7e8428b6d343fb35e9ff8bf93049fc9ddf0cb864732b9e5ad37b18d8b79368"
+"NavcoinVault.AssocMap.sumVals" = "7aab3917280f2f9aea6d6c5dde42a7861159fb3b83aea4999ebf0a44202f34e6"
+"NavcoinVault.AssocMap.upsert" = "5f72fbc5b47edd6c4a87814958cd39e646bd6aaa03937cddb2b930c7fd614e66"
+"NavcoinVault.BPS" = "c4c34c208ca8bd89457eba766606f2244c242619f79d485a23597b24c38c6514"
+"NavcoinVault.BackingCapacity" = "5266f770c32bd75c7dc24862799b38eeef9844e13d3a2aea22d474fab17bdd73"
+"NavcoinVault.BackingCapacity.backingRequiredUsdE8" = "d0ac886bc18cf2d54fd579730ddb58d3cb123eb40512f5ccf015dea348b25cbf"
+"NavcoinVault.BackingCapacity.mk" = "d700d2f4aa26899905b42e3972bb3395c982bfb2f2c37c749558bb1274fc5d7c"
+"NavcoinVault.BackingCapacity.verifiedCapacityRemainingAtoms" = "877d859dddff38e7108f375075daf9261cfcec10836d7b720b65caac31eeb62c"
+"NavcoinVault.BackingCapacity.verifiedCapacityRemainingUsdE8" = "2fe32e95a4ecdad852c98c09c6114ae93e682da1abffc0b61389ae83b931a5bc"
+"NavcoinVault.DEFAULT_UNIT_SCALE" = "209e0edde774b1c43331898aed1cc416344dd492a9f0f42c685aa2ea045e5da3"
+"NavcoinVault.ExportPacket" = "a723acd889af52110ee8887f63dd371b94f9b48caef8a7c63ef7ab323de4c27d"
+"NavcoinVault.ExportPacket.amountAtoms" = "eadd7c99a44df375c0308f581fe12b106f8bba709f7de773cbce2c465508f7ca"
+"NavcoinVault.ExportPacket.ethRecipient" = "188eef208e774167a5ce75434471eb6c741e24249472ff9b451fadaca600f4be"
+"NavcoinVault.ExportPacket.mk" = "340583c92bc5c6ca2a963321a9da0eaf34a06a5b18f95575bffc98ea0de038d8"
+"NavcoinVault.ExportPacket.packetHash" = "0fc10d0e3c2c5e0a82c2cc1e9953d460bbb7326c3fd79c921f9d0841c09ec5dd"
+"NavcoinVault.ExportPacket.sourceWallet" = "06111fc7e30851e461f05992b30d96dfe9006888cc0214344e3d73d1d4f92cf9"
+"NavcoinVault.ExportPacket.status" = "b2f49c345b854d79b1857be04157a15c65518011e9787c736a2e9120dececf1e"
+"NavcoinVault.ExportPacketStatus" = "6dba75f6dc0c4a9672943b1b921faef36eed0cd80e629b4930ef77399c4dc37c"
+"NavcoinVault.ExportPacketStatus.casesOn" = "3e94630fd842aa59d839124e0e5b730800411ab58fc3b7206effacf731836154"
+"NavcoinVault.ExportPacketStatus.destinationConsumed" = "2820cbd9155163460a4611689dc9f357d9543a55b0759710366b1769588b0958"
+"NavcoinVault.ExportPacketStatus.rec" = "538f249a4552e4dc85e667111b9cbaacc0186b504fc20db57d8f669aa9eb9c83"
+"NavcoinVault.ExportPacketStatus.sourceDebited" = "b9e0456d26549b8fee0a398ea2a5eaaea2c6976aebf6a2646bbfb4c00d871949"
+"NavcoinVault.ExportPacketStatus.sourceRefunded" = "90badd6df53b9b441573d709642865cf8108145e18a580f8f22d910065f35e14"
+"NavcoinVault.ExportPacketStatus.toCtorIdx" = "9f2435b3b4dad098dd9094bfe7d77a252c288898b0e577b8804d8c0a099004bd"
+"NavcoinVault.MintCap" = "854cbb8a519805d0699ceb2e6e90dced1ffdb0cac3040fe566432704bbc37a3b"
+"NavcoinVault.MintCap.marketResponseMintAtoms" = "15e1f4da9c7d42a422f81146e2cb15688f8fa40b165f81eeecba110c529204cc"
+"NavcoinVault.MintCap.mintCapAtoms" = "ec4fb3de9c8d0309b61f5baeee4b989cb7121c0b287fd59040bb631b8bdf59a5"
+"NavcoinVault.MintCap.mk" = "f60973cc7ed9642fedddcf3f1fd11257aab0b471caa3a1556ba4fa50ffd2d64f"
+"NavcoinVault.MintCapLimits" = "891b6f428d7eec5e74002740e83b81694e6aeeafcb2df99f22793d07f9617211"
+"NavcoinVault.MintCapLimits.cooldownMintAtoms" = "0c211fe1bb50868e60f0afae5f68625b90901fe18fe6cf9a155bded1b7c3b196"
+"NavcoinVault.MintCapLimits.mk" = "30b24f4959e05d8593f3b9617815428114c650b19d23ff6015a4f96700919521"
+"NavcoinVault.MintCapLimits.policyMaxMintAtoms" = "5dede0c747cfe7bd63a88134c0640d9fd2924c0ece10cccf6fdc8f0d66953eb0"
+"NavcoinVault.MintCapLimits.venueBidDepthAtoms" = "3590526c501d30a22a773fcb68a94cd23457ea28c88f5bac420067dc89924670"
+"NavcoinVault.NavFloor" = "ab9b0d5c587a3ebc1484026d2d908a673de43acd158afbc02ad62acced2f2c4d"
+"NavcoinVault.NavFloor.mk" = "b4834bb99ae860bc08d609c653a64e1880569cc343121ffdc4fdaca11cebd08e"
+"NavcoinVault.NavFloor.navFloorUsdE8" = "0751d9c7f0865779472edd6790addc61ce9c15042b5ea06821ec9af3ceb1e042"
+"NavcoinVault.NavFloor.navPerUnitUsdE8" = "853cd9e8f40d30eaff19c742370bccdeb38a69a8b03bd6ca524eab7c3c94b972"
+"NavcoinVault.ReserveDeployCap" = "74fbe54739320b103303fa15a7cb4ab5ca75a68d60c377d2f7d76c5b4612db90"
+"NavcoinVault.ReserveDeployCap.mk" = "349c9bed627240d0207d2c3ec2039dda1f04fc4698dd575bfa2e31bd39905089"
+"NavcoinVault.ReserveDeployCap.reserveDeployCapUsdE8" = "4d10b4f797f53538c6c5e05a3cda0c7266f6c7f602c7eaa606f3322a6ffa64f7"
+"NavcoinVault.ReserveDeployCap.responseCapUsdE8" = "28c24676023e7227cc70912842c338f6d9d448b25da4db5adb57de7f11c49192"
+"NavcoinVault.ReserveDeployLimits" = "3ebef8399f3aa412f3609614660653e4de51d5421ae0f22a229de685c20ac6e4"
+"NavcoinVault.ReserveDeployLimits.availableAlignmentReserveUsdE8" = "a0f4d8ed92a7fd8238e5320c3e963be8889883a39bc734dd64a0c207bf2d58a1"
+"NavcoinVault.ReserveDeployLimits.cooldownLimitedCapUsdE8" = "1dea2ec486bfd436bb37045c67dfbd564463afe3a69c35094b4bf3de450d3984"
+"NavcoinVault.ReserveDeployLimits.depthLimitedCapUsdE8" = "be641f57de095fc3728bfe0a5bc5d8baa91a0b7d45d37a09f095bfaf47e734e3"
+"NavcoinVault.ReserveDeployLimits.mk" = "6cea600dde39598f05c45c1b6726045a86bc7a347a304e30f195f6e826b35c83"
+"NavcoinVault.ReserveDeployLimits.venuePolicyCapUsdE8" = "2425a42f0313ba19d0ee12057ff983bcfdbde7c24c5708c39dac03c03ebde559"
+"NavcoinVault.RouteAction" = "f3de5ed23d403b9b227b81d9649f58a5c3df4fc5847e01c3bfb4e9c5737be69e"
+"NavcoinVault.RouteAction.b23FacilityCreditMintedInventory" = "bb327cd787a66df4a6c0987802e0d14a0e6823b4e57bd634233a948fc2227ac1"
+"NavcoinVault.RouteAction.b23FacilityCreditMintedInventoryV1" = "9915ad9b6ecd086d0693276af37541b4db07f7f8d497c4789540d379bbe75416"
+"NavcoinVault.RouteAction.b23FacilityTransferOfferInventory" = "39e5bd4210e57a40951a787264ac2b2083959eb7c9b2f336b74057bdb64830a0"
+"NavcoinVault.RouteAction.casesOn" = "d6b5123860f3d37ae881f2b7ad93d8f9383791415aaa0cb2ed35f0e4785f2fcf"
+"NavcoinVault.RouteAction.destinationConsume" = "74e439c46405e1bb72b96250f0a1a61b2abb738fd60e97bc61bc8626a719cc3b"
+"NavcoinVault.RouteAction.exportDebitEntitled" = "734bf969d6c7c6bb68305d9402ed7bcf83882e971b4734358e226d38b329ff39"
+"NavcoinVault.RouteAction.exportDebitOpening" = "c615606f0787fe2585fd144cc2df09f6cfddb6fdff22b159671281462f03359d"
+"NavcoinVault.RouteAction.isCoreRouteAction" = "f6102a4f0a9364a3412cbbbd5cf5b7ab4e54ee092cdc107c1bb8d6444ef713bc"
+"NavcoinVault.RouteAction.isCoreRouteAction.match_1" = "488abdd8c99d4a4c4230cd7a2c8cf7ead1f557b4fc9f8daa75a3b638fa5207e7"
+"NavcoinVault.RouteAction.orderReleaseEntitlement" = "ac5b62357b88fe54aac4c8e47a007c2991c69ad7fb57a20f80c64fd9e6f19dd9"
+"NavcoinVault.RouteAction.orderReleaseReservation" = "f8c089510129d93020dd5fb29a405c647f429b0eb8c842ccfafd5846f009f15c"
+"NavcoinVault.RouteAction.orderReserve" = "8346bad1e6b5c7314a5e3ea540624460c4f73e5bdd32fbf51d9d2d63a285d108"
+"NavcoinVault.RouteAction.pauseToggle" = "99c5286565a97ae8438879494c59b89d4947189e5da8e930451084d7442931c9"
+"NavcoinVault.RouteAction.primaryRedeem" = "d2047083ba374a03f4b38c1617c716ceb9fd014b0ab3cf90b8228b67f538daa4"
+"NavcoinVault.RouteAction.primarySubscribeV2" = "b98a1ff211259d6f059380bb5579d24d67e76a114e82c253f04097f99d464a29"
+"NavcoinVault.RouteAction.privatePrimaryIssue" = "bfa85059891361d12cff23e9101738431a4c779aa6ccc1f6de8b941384fd2687"
+"NavcoinVault.RouteAction.privatePrimaryRedeem" = "a6cea908bc58a04c384591136e96d7afb098f8feacc6e96d86b21046f0e6941a"
+"NavcoinVault.RouteAction.rec" = "03e6ba1889ed0eb45523e508dbf51c5405ccc90af2735252460da2d710e995f8"
+"NavcoinVault.RouteAction.refundSource" = "423b1eb81ac7deb5d967e8bfdea23fb669a8da73aa805acbb08387299ee1dbc4"
+"NavcoinVault.RouteAction.returnImport" = "9662c3dd91435a2c855af5bd52dcd28c6d9cfa1a9a5b07fcf723012f7a132fdc"
+"NavcoinVault.RouteState" = "c1889b3ba362d323c1b390c13ba29452ea44f0499a77abd946fae13fcd084ca1"
+"NavcoinVault.RouteState.Valid" = "c67d12c9428ddecbb338cd8391c6c2c8379d683fb52b2c3cd32e3b2f90cd4679"
+"NavcoinVault.RouteState.Valid.mk" = "423137b1cbc128115c5f2c2334ca642f4de85a8357af172f77c2767ab4b7f0ed"
+"NavcoinVault.RouteState.activeReservations" = "6ebeda7cf094da511a0a46c3466d263a2a2002a93cc8878093ef7f3110c00399"
+"NavcoinVault.RouteState.authorizedValidSupply" = "d0a79e6940e315f44e4f5c9467dae6a0a60b604e1ca1cfaf31f1543099b6cb75"
+"NavcoinVault.RouteState.b23FacilityEnabled" = "d495efe3d4f208d483f469992611c4b32100c270b6e059eaaf3250af86b79e2c"
+"NavcoinVault.RouteState.cappedExposure" = "d543722b81356ea1db45a135b4f3569fe124f70e87fb8eb2afb4c1db1fc00149"
+"NavcoinVault.RouteState.ethExposure" = "02f3f4f16c77438f1760b3f01dc6d0f5ba748d89a6f84668082ec8b2da2e3e2d"
+"NavcoinVault.RouteState.ethereumSpendableSupply" = "0f8b59a3cc8892210a89878721f2236300b75eb4758a9f0267b055cd0f8855e2"
+"NavcoinVault.RouteState.exportEntitlements" = "f1aafda800a75ecf76807f2b81a81cdeaca98820afbfa4b5b0df9e9324afd9bb"
+"NavcoinVault.RouteState.exportPackets" = "56254811f2b3e5e54dd8aeeff9dd6934a9422e585a0f99e7e223b998a732922a"
+"NavcoinVault.RouteState.isV2" = "5dd2c1b2ca72916191fd78f60b4bdd4923d0c635917fc40d8090ea578b4d737e"
+"NavcoinVault.RouteState.issueCapacity" = "3333da9b06bd2fe69058f13adf620d639811e397fb18361b5cef130a74f69b02"
+"NavcoinVault.RouteState.issueCapacityUsed" = "56939bf53d6d44df672416677c91bfe1fa54d548408a48b936d15d60c6edf581"
+"NavcoinVault.RouteState.liveSupply" = "318396521d37f56ac25048e699f2c33e06dfb71a93f3317535186f100486f74f"
+"NavcoinVault.RouteState.liveValueEnabled" = "ee3efd2828b1a1919cc08ce7dfdbefd9bc7bfb1e2f950f2250365579880fd9c2"
+"NavcoinVault.RouteState.mk" = "e5e87f5bcb9a942b4e311db59caf5006e049502daa0636c7449733037289dddb"
+"NavcoinVault.RouteState.nativeSpendableBalances" = "bfb34b0dcb6937c422f75ca251741e38b9b923ad055a45a4e026f8315aeb5f18"
+"NavcoinVault.RouteState.nativeSum" = "9db6c85a7beb2d5ddb3439671f005c82a395d3f9aa67cb95e2b32d593f985898"
+"NavcoinVault.RouteState.otherRegisteredVenueSupply" = "2c9cdab868a525f7b2708e48728983f244aaa050fd08f45530a251068c925ff0"
+"NavcoinVault.RouteState.outstandingBridgeClaims" = "971d56908395e82a6d49dc3362c78aad9abb9909a1f465c30625bfccf2ba981d"
+"NavcoinVault.RouteState.packetNotionalCap" = "200647b243add9c4e8059eb97a393accd221103a8aec4e9866c996301c33a4fe"
+"NavcoinVault.RouteState.paused" = "5a7a86b69e70c7f2250dd277fd8f5a4c6d1ac4bff8202b0d4e6859fe3355c1e3"
+"NavcoinVault.RouteState.pendingReturnImportClaims" = "c5e3fcc37951c1a3354fb5aae52b1ef293217e4c61fa725a29b127cb1fd4c7fa"
+"NavcoinVault.RouteState.pftlSpendableSupply" = "601137daf24d22d5f07e69d75afbb6479fd6ded509ad3237985a7c3bc1a4bb31"
+"NavcoinVault.RouteState.redeemCapacity" = "11f33284a5c666e2e5209fac8bb345a8fb8dfc983bc62656028f6c6f5f4e5c67"
+"NavcoinVault.RouteState.redeemCapacityUsed" = "221d266511abb6d47a6291a1c2b8545cca8616aec020b0236b20b5a10e956355"
+"NavcoinVault.RouteState.reservedExport" = "cf1e355512332152010ecc4977215815ca7e6f9e9c626ec86b2bcede50630b55"
+"NavcoinVault.RouteState.routeSupplyCap" = "5ec06f0dda264f99bc593014eff0f476b5c00914353f29e1b6fb47f271015c0b"
+"NavcoinVault.RouteState.settlementReserve" = "8e8387a5aee5b40b72d3e23c50bbbf9bcf686d605626128b18ea39cf97ef7118"
+"NavcoinVault.U128_BOUND" = "82f7c91921be6b9718968903e38ad38213bb4e1c2985dee7bd427b074780d425"
+"NavcoinVault.baseValueCeil" = "f4e07ad1e3fb9d19648373af6d15446dc181127a8030ee2f3124a31b53e4a7cc"
+"NavcoinVault.baseValueFloor" = "7c75476425b0aaa87c513068004b309e0fa2602ce8b1ead25f70bbe7dd687cc6"
+"NavcoinVault.checkBps" = "5b1bcfdf9c2081a7865916c7b65ca838f754b027ec802ed8c734d9855d7d87a2"
+"NavcoinVault.computeBackingCapacity" = "c815ff76467b0bd4ae325c9d59841b0c1567eb5283a6a5503fb57c5aeca2e933"
+"NavcoinVault.computeBackingCapacityCeilWithUnitScale" = "682de7f5f8a588a1eabbdaaecc84eb992ea32e0d145197f187743d32758c6911"
+"NavcoinVault.computeBackingCapacityExactAtoms" = "8e96262474999d71719d85f675c382695546152fe435d7816444baf4a9742d54"
+"NavcoinVault.computeBackingCapacityWithUnitScale" = "9e1c4cbe83839e771ef1427c35bb77be0cae0a9f3819774ba347cf70f6821d91"
+"NavcoinVault.computeDiscountBoundary" = "6d3837a10bf420ed64af096dbb0517c332e981f96bc56f52e217dfaa74eaf749"
+"NavcoinVault.computeMintCap" = "ab9bca6335691a55e4f88ad4df8f861e0030e5e3d60c7310cb2de79917f18af8"
+"NavcoinVault.computeNavFloorWithUnitScale" = "c1bd6fc69957219107f356731f7d6a6b240f89f40738211eaba22b17b75aa867"
+"NavcoinVault.computePremiumBoundary" = "e0f6bc77b21994180dd15bc893cb205174c892be2592c36ed7a7c1306f9b3828"
+"NavcoinVault.computeReserveDeployCap" = "16837f159ba9075ec1da3fed81adf7ba51874ea63ba23eed842b44ce0edbf4ff"
+"NavcoinVault.ensureRouteLive" = "0e42a9f5921b071a42da501e8852f601cce439f9daed66f7e41ad84e05b37979"
+"NavcoinVault.initV2" = "f52d6318551cbf2aac83c760fbe0c138b527307d99fb98d78cd6619f251fb31d"
+"NavcoinVault.instDecidableEqExportPacketStatus" = "2be3ec40a6b776c23e730170a12c699eb2ac420401c24c4e135cdb6cd66a528b"
+"NavcoinVault.instDecidableEqExportPacketStatus._proof_1" = "677b85696a18739e2c92aa9db62bf926bdc33054f50439c46969fc32bc3d24f8"
+"NavcoinVault.instDecidableEqExportPacketStatus._proof_2" = "b87cd8c54a791f493f51cbb2f481ef53998af6578bc479f8bd47f0508b874a1f"
+"NavcoinVault.integerSqrtCeil" = "f942e31c8c4cf35fb257bbc1dd7cc8053a4d7384c7b4d92d5927d190aeb23e20"
+"NavcoinVault.integerSqrtFloor" = "033032fa4880a80cba42bea0823ebb879c2e46f0813d953f0fb50f60c02129d2"
+"NavcoinVault.integerSqrtFloorLoop" = "5ac82f1f6070b9814cc1127446682aacc8bf3c4b792c5fa22798277483412ccc"
+"NavcoinVault.integerSqrtFloorLoop._unary" = "b97532fa42114c03b7680196dd8df76a767732fed8b39889ce5cc966869044eb"
+"NavcoinVault.integerSqrtFloorLoop._unary._proof_1" = "f2518df003906697b8c257617ca67f9b9d39009f924fe99d2e4679b63dd8a0c4"
+"NavcoinVault.integerSqrtFloorLoop._unary._proof_2" = "487266b1000dfa12c0604307836fcdeac8993f6e987e78358bfb231c0a0c1e45"
+"NavcoinVault.integerSqrtFloorLoop._unary._proof_3" = "f7ed9777fa036ae8d5cb458ee35e43174b57e797314b2a950dd5b27b51e0701c"
+"NavcoinVault.mulDivCeil" = "77139d5281b2d7ee55af97c4d98635b1555bf198eed4dd11f81c70ac2077091a"
+"NavcoinVault.mulDivCeilNat" = "eb8ae173ded3ff80f1aca4bc98dc7161d509ad9492f204f129369cd6f478986f"
+"NavcoinVault.mulDivFloor" = "3cc49d2168165555a9c78301674e3ea9267d421df694791b6af43a64d0fc9147"
+"NavcoinVault.mulDivFloorNat" = "3cfe2aabadae5ff85c3b404a7f288f93727008d32bad3f7e66082aeb95a34b7a"
+"NavcoinVault.postMintBackingInvariantHolds" = "6db45ce24aa5ed056d6e28fd9ebc0350476abad5acc79b4de8a3980efeee3914"
+"NavcoinVault.postMintBackingInvariantHoldsWithUnitScale" = "8018237fda7b283e162a10e3b0fa91aae8651016dccac1aa099dbe1d490be605"
+"NavcoinVault.redeemSettlementOutput" = "752b3322ff5304bc0b3db85c487d493ef458d2a66005e2f57ea9a564c43b162c"
+"NavcoinVault.step" = "22a2a78db1f48767a8cff62672f7bd6b83c29306fcd48e3e2beb071fd2b2e64f"
+"NavcoinVault.step.match_1" = "e122fd731761f5fcfb6bc14bfa0dbade1cf7da0380b3d8f86165350601219ea7"
+"NavcoinVault.step.match_2" = "7c49cc06da63e040dea9532f6491920d4152b36794d9362dcc5a4c0147707ccd"
+"NavcoinVault.step.match_3" = "561a6d155c36e8159cae4295bced94ce3d16a477f213f9f3e43944a455a3afcc"
+"NavcoinVault.steps" = "53cad6f64437e3d7fb2d26b6177f5e9a038e593ab488a0b9146b5805e865d450"
+"NavcoinVault.steps.match_1" = "229bd14c152e4187e26641ee6f01bec292f112bb564e492301709f3a218a1110"
+"NavcoinVault.subscribeSettlementDue" = "822edac22b0fd4a96a6bc1aad5ee9629bd63c5671f86118805c18f4ed431b0af"
+"_private.NavcoinVault.Transitions.0.NavcoinVault.reprRouteAction.match_1._@.NavcoinVault.Transitions._hyg.677" = "d45ab79254030b638e53a784943f7e9a6eb393d0d06944f71f1ea72ad6f26734"

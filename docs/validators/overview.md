@@ -79,8 +79,15 @@ and [RPC Overview](../rpc/overview.md).
 Main includes `postfiat-node validator-signer-serve` and
 `rpc-serve --finality-signer-socket`: the software key stays in a separate
 process, with Unix-socket peer-UID checks and no key-file fallback in socket
-mode, and a durable double-sign guard. Its deployment under two users remains
-open. This does not establish deployment on the recorded fleet. Use the
+mode, and a durable double-sign guard. Since #364,
+`deployment-validator-units-stage` writes the separate-signer units by
+default, with the key outside the node's data directory; `--signer-shape
+key-file` keeps key-file units for local test networks
+([move guide](../runbooks/validator-signer-move.md)). Its deployment under two
+users remains open. This does not establish deployment on the recorded fleet.
+Since #390, chain creation writes no spendable faucet key into a validator
+data directory, and release builds have no `faucet` command or RPC method
+([faucet runbook](../runbooks/faucet-testnet-transactions.md)). Use the
 [signer policy](../runbooks/public-rpc-operator-policy.md#validator-signer-process)
 and [readiness milestone](../plans/active/user-proven-shielded-actions-milestone.md)
 for the remaining checks.

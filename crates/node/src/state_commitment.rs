@@ -2043,6 +2043,13 @@ fn assert_genesis_commitment_inventory_complete(genesis: &Genesis) {
         // Committed through the genesis hash; it changes only which signed
         // governance actions are accepted, not any state encoding.
         governance_bft_quorum_v1_activation_height: _,
+        // Committed through the genesis hash; an execution gate only.
+        fastpay_recovery_v2_activation_height: _,
+        // Committed through the genesis hash.
+        heartbeat_block_activation_height: _,
+        // Committed through the genesis hash; it changes block headers only.
+        block_clock_activation_height: _,
+        late_vote_window_ms: _,
     } = genesis;
 }
 

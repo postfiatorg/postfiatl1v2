@@ -10,21 +10,25 @@ Per package:
      [[require]] dependencies, no leanOptions/moreLeanArgs/srcDir or other keys.
   2. The installed Lean matches the package's `lean-toolchain`.
   3. Source scan, outside comments and strings: no sorry, admit, axiom,
-     native_decide, unsafe, implemented_by, skipKernelTC, debug.* options, elab,
-     macro, syntax, run_cmd, #eval, initialize, addDecl; and no import from
-     outside the package except Init. A reviewed [[allow]] entry in the
-     manifest can permit one token (or `import:<Module>`) in one file.
+     native_decide, unsafe, implemented_by, extern, skipKernelTC, debug.*
+     options, elab, macro, syntax, run_cmd, #eval, initialize, addDecl; and no
+     import from outside the package except Init. A reviewed [[allow]] entry in
+     the manifest can permit one token (or `import:<Module>`) in one file.
   4. `lake build --wfail`, including modules the root does not import.
-  5. Axiom audit of EVERY declaration in the package's modules: theorems may use
-     only propext, Classical.choice and Quot.sound; nothing may use sorryAx; the
-     package declares no axiom; and every declaration without a source position
-     must be generated from one that has one.
+  5. Axiom audit of EVERY declaration in the package's modules: every theorem
+     and every non-codegen declaration may use only propext, Classical.choice
+     and Quot.sound; nothing may use sorryAx; the package declares no user
+     axiom; and every declaration without a source position must be generated
+     from one that has one.
   6. Kernel replay: lean4checker (pinned, see LEAN4CHECKER_*) re-checks every
      declaration of every module with the Lean kernel. This is the gate that
      makes 5 trustworthy: the audit reads the environment, and the environment
      can contain declarations the kernel never checked.
-  7. The user-declared theorems (structure projections excluded) equal the
-     `theorems` list in `lean-check.toml`, exactly. Duplicates are an error.
+  7. Statement and definition fingerprints: `[theorems]` in `lean-check.toml`
+     pins the SHA-256 of every user-declared theorem's canonical kernel type
+     (structure projections excluded), and `[definitions]` pins the SHA-256 of
+     every package-local definition, structure, inductive, constructor,
+     recursor, or helper transitively referenced by those theorem types.
   8. Every executable listed in the manifest runs and exits 0.
 
 What this does NOT check: that a model matches the Rust or Solidity code.
@@ -34,13 +38,16 @@ Usage:
   scripts/check-lean-formal-proofs --self-test  inject violations into temp copies
                                                 and assert that each one fails
   scripts/check-lean-formal-proofs --print-theorems DIR
-                                                print the theorem list a manifest needs
+                                                print the [theorems] and [definitions]
+                                                manifest tables for a package
 Needs lean and lake on PATH and LEAN4CHECKER (or lean4checker on PATH).
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import os
 import re
 import shutil
@@ -55,9 +62,14 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 LEAN_ROOT = REPO_ROOT / "formal" / "lean"
 MANIFEST_NAME = "lean-check.toml"
 STANDARD_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
-# The old code generator stores auxiliary closures as kernel axioms with these
-# name parts. They are allowed only because no theorem may depend on them.
-COMPILER_AUX = re.compile(r"\._(elambda|lambda|spec|closed|cstage|boxed|rarg|redArg|unsafe_rec)(_\d+)?(\.|$)")
+# Internal LCNF compiler IR axioms used only by compiler-generated codegen
+# artifacts (`_cstage1`/`_cstage2`, etc.), never by theorems or user defs.
+COMPILER_IR_AXIOMS = {"lcProof", "lcUnreachable", "lcErased"}
+# The old code generator stores auxiliary closures and compiler stages under
+# these name parts. They are allowed only when generated (no source position)
+# and no theorem or user definition may depend on them.
+COMPILER_AUX = re.compile(r"\._(elambda|lambda|spec|closed|cstage\d*|boxed|rarg|redArg|unsafe_rec)(_\d+)?(\.|$)")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 # Packages that are deliberately not checked. Keyed by path relative to the
 # formal/lean root ("." is the root itself). Printed on every run.
@@ -76,6 +88,7 @@ FORBIDDEN = {
     "native_decide": re.compile(r"\bnative_decide\b"),
     "unsafe": re.compile(r"\bunsafe\b"),
     "implemented_by": re.compile(r"\bimplemented_by\b"),
+    "extern": re.compile(r"\bextern\b"),
     "skipKernelTC": re.compile(r"skipKernelTC"),
     "debug option": re.compile(r"\bdebug\.[A-Za-z]"),
     # Metaprogramming: a model package has no reason to extend Lean itself.
@@ -199,29 +212,55 @@ def strip_comments_and_strings(text: str) -> str:
 
 @dataclass
 class Manifest:
-    theorems: list[str]
+    theorems: dict[str, str]
+    definitions: dict[str, str]
     executables: list[str]
     allow: list[dict] = field(default_factory=list)
+
+
+@dataclass
+class AuditResult:
+    theorems: dict[str, str]
+    definitions: dict[str, str]
+
+
+def _validate_fingerprint_table(path: Path, section: str, table: object, allow_empty: bool) -> dict[str, str]:
+    if not isinstance(table, dict):
+        raise CheckFailure(
+            f"{path}: `[{section}]` must be a TOML table mapping names to 64-char lowercase hex SHA-256 digests"
+        )
+    if not allow_empty and not table:
+        raise CheckFailure(f"{path}: `[{section}]` is empty")
+    out: dict[str, str] = {}
+    for k, v in table.items():
+        if not isinstance(k, str) or not k.strip():
+            raise CheckFailure(f"{path}: `[{section}]` contains an empty key")
+        if not isinstance(v, str) or not SHA256_RE.fullmatch(v):
+            raise CheckFailure(
+                f"{path}: `[{section}]` entry {k!r} must be a 64-char lowercase hex SHA-256 digest"
+            )
+        out[k] = v
+    return out
 
 
 def load_manifest(pkg: Path) -> Manifest:
     path = pkg / MANIFEST_NAME
     if not path.exists():
         raise CheckFailure(
-            f"missing manifest {pkg.name}/{MANIFEST_NAME}: every package must list its theorems there "
-            f"(scripts/check-lean-formal-proofs --print-theorems formal/lean/{pkg.name} prints the list)"
+            f"missing manifest {pkg.name}/{MANIFEST_NAME}: every package must pin its theorem and definition "
+            f"fingerprints there (scripts/check-lean-formal-proofs --print-theorems formal/lean/{pkg.name} prints them)"
         )
     try:
         data = tomllib.loads(path.read_text())
     except tomllib.TOMLDecodeError as e:
         raise CheckFailure(f"{path}: invalid TOML: {e}")
-    theorems = data.get("theorems")
+    unknown = sorted(set(data) - {"theorems", "definitions", "executables", "allow"})
+    if unknown:
+        raise CheckFailure(f"{path}: unknown manifest keys: {unknown}")
+    theorems = _validate_fingerprint_table(path, "theorems", data.get("theorems"), allow_empty=False)
+    definitions = _validate_fingerprint_table(path, "definitions", data.get("definitions"), allow_empty=True)
     executables = data.get("executables", [])
     allow = data.get("allow", [])
-    if not isinstance(theorems, list) or not all(isinstance(t, str) for t in theorems):
-        raise CheckFailure(f"{path}: `theorems` must be a list of strings")
-    if not theorems:
-        raise CheckFailure(f"{path}: `theorems` is empty")
     if not isinstance(executables, list) or not all(isinstance(t, str) for t in executables):
         raise CheckFailure(f"{path}: `executables` must be a list of strings")
     for entry in allow:
@@ -235,10 +274,7 @@ def load_manifest(pkg: Path) -> Manifest:
             raise CheckFailure(
                 f"{path}: each [[allow]] needs file, token (a scan token or import:<Module>) and a non-empty reason"
             )
-    dups = sorted({t for t in theorems if theorems.count(t) > 1})
-    if dups:
-        raise CheckFailure(f"{path}: duplicated theorem names in manifest: {dups}")
-    return Manifest(theorems, executables, allow)
+    return Manifest(theorems, definitions, executables, allow)
 
 
 def lean_sources(pkg: Path) -> list[Path]:
@@ -359,19 +395,220 @@ def check_build(pkg: Path, use_wfail: bool = True) -> list[str]:
     return modules
 
 
-AUDIT_TEMPLATE = """import Lean
-{imports}
+AUDIT_TEMPLATE = r"""import Lean
+__IMPORTS__
 open Lean Elab Command
+
+namespace __LeanCheckAuditCanon__
+
+private def isLineOrControlChar (c : Char) : Bool :=
+  let cp := c.toNat
+  cp < 0x20 || (0x7f <= cp && cp <= 0x9f) || cp == 0x2028 || cp == 0x2029
+
+private def hexDigit (n : Nat) : Char :=
+  if n < 10 then Char.ofNat ('0'.toNat + n)
+  else Char.ofNat ('a'.toNat + (n - 10))
+
+private def hexPad (width : Nat) (n : Nat) : String := Id.run do
+  let mut out : List Char := []
+  let mut v := n
+  for _ in [0:width] do
+    out := hexDigit (v % 16) :: out
+    v := v / 16
+  return String.mk out
+
+private def encQuoted (s : String) : String := Id.run do
+  let mut out := "\""
+  for c in s.toList do
+    let cp := c.toNat
+    if c == '\\' then out := out ++ "\\\\"
+    else if c == '\"' then out := out ++ "\\\""
+    else if c == '\n' then out := out ++ "\\n"
+    else if c == '\t' then out := out ++ "\\t"
+    else if cp < 0x20 || (0x7f <= cp && cp <= 0x9f) then
+      out := out ++ "\\x" ++ hexPad 2 cp
+    else if cp == 0x2028 || cp == 0x2029 then
+      out := out ++ "\\u" ++ hexPad 4 cp
+    else
+      out := out.push c
+  return out ++ "\""
+
+private partial def encName : Name → String
+  | .anonymous => "A"
+  | .str p s => s!"S({encName p},{encQuoted s})"
+  | .num p n => s!"N({encName p},{n})"
+
+private partial def encLevel (lps : List Name) : Level → String
+  | .zero => "0"
+  | .succ l => s!"S({encLevel lps l})"
+  | .max l1 l2 => s!"M({encLevel lps l1},{encLevel lps l2})"
+  | .imax l1 l2 => s!"I({encLevel lps l1},{encLevel lps l2})"
+  | .param n =>
+    match lps.idxOf? n with
+    | some idx => s!"u#{idx}"
+    | none => s!"P({encName n})"
+  | .mvar id => s!"V({encName id.name})"
+
+private def encLit : Literal → String
+  | .natVal n => s!"nat({n})"
+  | .strVal s => s!"str({encQuoted s})"
+
+private def encSafety : DefinitionSafety → String
+  | .safe => "safe"
+  | .unsafe => "unsafe"
+  | .partial => "partial"
+
+private def encQuotKind : QuotKind → String
+  | .type => "type"
+  | .ctor => "ctor"
+  | .lift => "lift"
+  | .ind => "ind"
+
+private def encStr (s : String) : String :=
+  s!"{s.length}:{s}"
+
+private def encNameList (ns : List Name) : String :=
+  "[" ++ String.intercalate "," (ns.map encName) ++ "]"
+
+private structure CanonState where
+  exprCache : Std.HashMap Expr Nat := {}
+  nodeTable : Std.HashMap String Nat := {}
+  nodes : Array String := #[]
+
+private partial def visitExpr (lps : List Name) (e0 : Expr) : StateM CanonState Nat := do
+  let e := e0.consumeMData
+  if let some id := (← get).exprCache[e]? then
+    return id
+  let desc ← match e with
+    | .bvar idx => pure s!"b({idx})"
+    | .fvar id => pure s!"f({encName id.name})"
+    | .mvar id => pure s!"m({encName id.name})"
+    | .sort l => pure s!"s({encLevel lps l.normalize})"
+    | .const n ls =>
+      let lsStr := String.intercalate "," (ls.map fun l => encLevel lps l.normalize)
+      pure s!"c({encName n},[{lsStr}])"
+    | .app fn arg =>
+      let fId ← visitExpr lps fn
+      let aId ← visitExpr lps arg
+      pure s!"a({fId},{aId})"
+    | .lam _ ty body _ =>
+      let tId ← visitExpr lps ty
+      let bId ← visitExpr lps body
+      pure s!"l({tId},{bId})"
+    | .forallE _ ty body _ =>
+      let tId ← visitExpr lps ty
+      let bId ← visitExpr lps body
+      pure s!"p({tId},{bId})"
+    | .letE _ ty val body _ =>
+      let tId ← visitExpr lps ty
+      let vId ← visitExpr lps val
+      let bId ← visitExpr lps body
+      pure s!"e({tId},{vId},{bId})"
+    | .lit lit => pure s!"k({encLit lit})"
+    | .proj tn idx s =>
+      let sId ← visitExpr lps s
+      pure s!"j({encName tn},{idx},{sId})"
+    | .mdata _ inner =>
+      return ← visitExpr lps inner
+  let st ← get
+  let id ← match st.nodeTable[desc]? with
+    | some existing => pure existing
+    | none =>
+      let nextId := st.nodes.size
+      set { st with nodeTable := st.nodeTable.insert desc nextId, nodes := st.nodes.push desc }
+      pure nextId
+  modify fun st => { st with exprCache := st.exprCache.insert e id }
+  return id
+
+private def canonExpr (lps : List Name) (e : Expr) : String :=
+  let (rootId, st) := (visitExpr lps e).run {}
+  let parts : Array String := Id.run do
+    let mut acc := Array.mkEmpty st.nodes.size
+    for i in [0:st.nodes.size] do
+      let d := st.nodes[i]!
+      acc := acc.push s!"{i}:{d.length}:{d}"
+    return acc
+  s!"@{rootId}|" ++ String.intercalate ";" parts.toList
+
+private structure RefState where
+  seenExpr : Std.HashSet Expr := {}
+  seenName : Std.HashSet Name := {}
+  refs : Array Name := #[]
+
+private partial def collectRefsAux (e0 : Expr) : StateM RefState Unit := do
+  let e := e0.consumeMData
+  if (← get).seenExpr.contains e then
+    return
+  modify fun st => { st with seenExpr := st.seenExpr.insert e }
+  match e with
+  | .const n _ =>
+    if !(← get).seenName.contains n then
+      modify fun st => { st with seenName := st.seenName.insert n, refs := st.refs.push n }
+  | .proj tn _ s =>
+    if !(← get).seenName.contains tn then
+      modify fun st => { st with seenName := st.seenName.insert tn, refs := st.refs.push tn }
+    collectRefsAux s
+  | .app fn arg =>
+    collectRefsAux fn
+    collectRefsAux arg
+  | .lam _ ty body _ | .forallE _ ty body _ =>
+    collectRefsAux ty
+    collectRefsAux body
+  | .letE _ ty val body _ =>
+    collectRefsAux ty
+    collectRefsAux val
+    collectRefsAux body
+  | .mdata _ inner =>
+    collectRefsAux inner
+  | _ => pure ()
+
+private def collectExprRefs (e : Expr) : Array Name :=
+  ((collectRefsAux e).run {}).2.refs
+
+private def canonThmType (lps : List Name) (ty : Expr) : String :=
+  s!"thm_type|lp={lps.length}|type={encStr (canonExpr lps ty)}"
+
+private def canonDecl (ci : ConstantInfo) : String :=
+  match ci with
+  | .inductInfo v =>
+    s!"induct|lp={v.levelParams.length}|np={v.numParams}|ni={v.numIndices}|nn={v.numNested}|rec={v.isRec}|unsafe={v.isUnsafe}|refl={v.isReflexive}|all={encNameList v.all}|ctors={encNameList v.ctors}|type={encStr (canonExpr v.levelParams v.type)}"
+  | .ctorInfo v =>
+    s!"ctor|lp={v.levelParams.length}|induct={encName v.induct}|cidx={v.cidx}|np={v.numParams}|nf={v.numFields}|unsafe={v.isUnsafe}|type={encStr (canonExpr v.levelParams v.type)}"
+  | .recInfo v =>
+    let rulesStr := "[" ++ String.intercalate "," (v.rules.map fun r =>
+      s!"rule({encName r.ctor},{r.nfields},{encStr (canonExpr v.levelParams r.rhs)})") ++ "]"
+    s!"rec|lp={v.levelParams.length}|np={v.numParams}|ni={v.numIndices}|nm={v.numMotives}|nmin={v.numMinors}|k={v.k}|unsafe={v.isUnsafe}|all={encNameList v.all}|type={encStr (canonExpr v.levelParams v.type)}|rules={rulesStr}"
+  | .defnInfo v =>
+    s!"defn|lp={v.levelParams.length}|safety={encSafety v.safety}|all={encNameList v.all}|type={encStr (canonExpr v.levelParams v.type)}|val={encStr (canonExpr v.levelParams v.value)}"
+  | .opaqueInfo v =>
+    s!"opaque|lp={v.levelParams.length}|unsafe={v.isUnsafe}|all={encNameList v.all}|type={encStr (canonExpr v.levelParams v.type)}|val={encStr (canonExpr v.levelParams v.value)}"
+  | .thmInfo v =>
+    s!"thm|lp={v.levelParams.length}|type={encStr (canonExpr v.levelParams v.type)}"
+  | .axiomInfo v =>
+    s!"axiom|lp={v.levelParams.length}|unsafe={v.isUnsafe}|type={encStr (canonExpr v.levelParams v.type)}"
+  | .quotInfo v =>
+    s!"quot|lp={v.levelParams.length}|kind={encQuotKind v.kind}|type={encStr (canonExpr v.levelParams v.type)}"
+
+private def checkSafeName (s : String) : CommandElabM Unit := do
+  for c in s.toList do
+    if isLineOrControlChar c then
+      throwError m!"audit error: declaration name contains control or line-separator character: {encQuoted s}"
+
+end __LeanCheckAuditCanon__
 
 #eval show CommandElabM Unit from do
   let env ← getEnv
-  let pkgMods : Array Name := #[{mods}]
+  let pkgMods : Array Name := #[__MODS__]
   let inPkg := fun (c : Name) => match env.getModuleIdxFor? c with
     | some j => pkgMods.contains env.header.moduleNames[j.toNat]!
     | none => false
+  let mut manifestThms : Std.HashSet Name := {}
+  let mut queue : Array Name := #[]
   for i in [0:env.header.moduleNames.size] do
     let mod := env.header.moduleNames[i]!
     if pkgMods.contains mod then
+      let modStr := toString mod
+      __LeanCheckAuditCanon__.checkSafeName modStr
       for ci in (env.header.moduleData[i]!).constants do
         let n := ci.name
         let kind := match ci with
@@ -390,7 +627,59 @@ open Lean Elab Command
         let internal := n.isInternalDetail || n.hasMacroScopes
         let isProj := (env.getProjectionFnInfo? n).isSome
         let shown := (Lean.privateToUserName? n).getD n
-        IO.println s!"@@DECL\\t{{mod}}\\t{{kind}}\\t{{shown}}\\t{{hasRange}}\\t{{anc || internal}}\\t{{isProj}}\\t{{String.intercalate "," (axs.toList.map toString)}}"
+        let nStr := toString n
+        let shownStr := toString shown
+        __LeanCheckAuditCanon__.checkSafeName nStr
+        __LeanCheckAuditCanon__.checkSafeName shownStr
+        IO.println s!"@@DECL\t{modStr}\t{kind}\t{nStr}\t{shownStr}\t{hasRange}\t{anc || internal}\t{isProj}\t{String.intercalate "," (axs.toList.map toString)}"
+        if kind == "theorem" && hasRange && !isProj then
+          manifestThms := manifestThms.insert n
+          let spec := __LeanCheckAuditCanon__.canonThmType ci.levelParams ci.type
+          IO.println s!"@@THM_TYPE\t{nStr}\t{shownStr}\t{spec}"
+          for r in __LeanCheckAuditCanon__.collectExprRefs ci.type do
+            if inPkg r then
+              queue := queue.push r
+  let mut visited : Std.HashSet Name := {}
+  let mut qHead : Nat := 0
+  while qHead < queue.size do
+    let c := queue[qHead]!
+    qHead := qHead + 1
+    if visited.contains c || !inPkg c || manifestThms.contains c then
+      continue
+    visited := visited.insert c
+    let some ci := env.find? c
+      | throwError m!"audit internal error: missing constant {c}"
+    let cStr := toString c
+    __LeanCheckAuditCanon__.checkSafeName cStr
+    let spec := __LeanCheckAuditCanon__.canonDecl ci
+    IO.println s!"@@DEF_SPEC\t{cStr}\t{spec}"
+    let mut nextRefs : Array Name := #[]
+    match ci with
+    | .inductInfo v =>
+      nextRefs := v.all.toArray ++ v.ctors.toArray ++ __LeanCheckAuditCanon__.collectExprRefs v.type
+    | .ctorInfo v =>
+      nextRefs := #[v.induct] ++ __LeanCheckAuditCanon__.collectExprRefs v.type
+    | .recInfo v =>
+      nextRefs := v.all.toArray ++ __LeanCheckAuditCanon__.collectExprRefs v.type
+      for r in v.rules do
+        nextRefs := nextRefs.push r.ctor
+        nextRefs := nextRefs ++ __LeanCheckAuditCanon__.collectExprRefs r.rhs
+    | .defnInfo v =>
+      nextRefs := v.all.toArray ++ __LeanCheckAuditCanon__.collectExprRefs v.type ++ __LeanCheckAuditCanon__.collectExprRefs v.value
+    | .opaqueInfo v =>
+      nextRefs := v.all.toArray ++ __LeanCheckAuditCanon__.collectExprRefs v.type ++ __LeanCheckAuditCanon__.collectExprRefs v.value
+    | .thmInfo v =>
+      nextRefs := __LeanCheckAuditCanon__.collectExprRefs v.type
+      if let some projInfo := env.getProjectionFnInfo? c then
+        nextRefs := nextRefs.push projInfo.ctorName
+        nextRefs := nextRefs ++ __LeanCheckAuditCanon__.collectExprRefs v.value
+    | .axiomInfo v =>
+      nextRefs := __LeanCheckAuditCanon__.collectExprRefs v.type
+    | .quotInfo v =>
+      nextRefs := __LeanCheckAuditCanon__.collectExprRefs v.type
+    for r in nextRefs do
+      if inPkg r && !visited.contains r && !manifestThms.contains r then
+        queue := queue.push r
 """
 
 
@@ -398,47 +687,88 @@ def name_literal(mod: str) -> str:
     return "`" + ".".join(f"«{p}»" if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_']*", p) else p for p in mod.split("."))
 
 
-def audit_axioms(pkg: Path, modules: list[str]) -> list[str]:
-    """Return the sorted user-declared theorem names; raise on any axiom problem."""
+def sha256_hex(payload: str) -> str:
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def audit_axioms(pkg: Path, modules: list[str], *, check_axioms: bool = True, quiet: bool = False) -> AuditResult:
+    """Audit axioms and compute canonical SHA-256 fingerprints for theorems and their definitions."""
     with tempfile.TemporaryDirectory(prefix="lean-audit-") as tmp:
         audit = Path(tmp) / "Audit.lean"
         audit.write_text(
-            AUDIT_TEMPLATE.format(
-                imports="\n".join(f"import {m}" for m in modules),
-                mods=", ".join(name_literal(m) for m in modules),
-            )
+            AUDIT_TEMPLATE
+            .replace("__IMPORTS__", "\n".join(f"import {m}" for m in modules))
+            .replace("__MODS__", ", ".join(name_literal(m) for m in modules))
         )
         proc = run(["lake", "env", "lean", str(audit)], pkg)
     if proc.returncode != 0:
         fail_with_output("axiom audit could not run", proc)
     decls = []
-    for line in proc.stdout.splitlines():
-        if not line.startswith("@@DECL\t"):
-            continue
-        _, mod, kind, name, has_range, anc, is_proj, axs = line.split("\t")
-        decls.append((mod, kind, name, has_range == "true", anc == "true", is_proj == "true",
-                      set(filter(None, axs.split(",")))))
+    theorems: dict[str, str] = {}
+    thm_kernel_by_shown: dict[str, str] = {}
+    definitions: dict[str, str] = {}
+    problems = []
+    for line in proc.stdout.split("\n"):
+        if line.startswith("@@DECL\t"):
+            parts = line.split("\t")
+            if len(parts) != 9:
+                fail_with_output(f"malformed @@DECL line: {line!r}", proc)
+            _, mod, kind, kname, shown, has_range, anc, is_proj, axs = parts
+            decls.append((mod, kind, kname, shown, has_range == "true", anc == "true", is_proj == "true",
+                          set(filter(None, axs.split(",")))))
+        elif line.startswith("@@THM_TYPE\t"):
+            parts = line.split("\t")
+            if len(parts) != 4:
+                fail_with_output(f"malformed @@THM_TYPE line: {line!r}", proc)
+            _, kname, shown, spec = parts
+            if shown in thm_kernel_by_shown:
+                problems.append(
+                    f"duplicate theorem emission: {shown!r} ({thm_kernel_by_shown[shown]!r} and {kname!r})"
+                )
+            else:
+                thm_kernel_by_shown[shown] = kname
+                theorems[shown] = sha256_hex(spec)
+        elif line.startswith("@@DEF_SPEC\t"):
+            parts = line.split("\t")
+            if len(parts) != 3:
+                fail_with_output(f"malformed @@DEF_SPEC line: {line!r}", proc)
+            _, kname, spec = parts
+            if kname in definitions:
+                problems.append(f"duplicate definition emission: {kname!r}")
+            else:
+                definitions[kname] = sha256_hex(spec)
     if not decls:
         fail_with_output("axiom audit found no declarations", proc)
-    problems = []
-    for mod, kind, name, has_range, anc, is_proj, axs in decls:
-        if kind == "theorem" and not axs <= STANDARD_AXIOMS:
-            problems.append(f"theorem {name} depends on {sorted(axs - STANDARD_AXIOMS)}")
-        elif kind != "theorem" and "sorryAx" in axs:
-            problems.append(f"{kind} {name} depends on sorryAx")
-        if kind == "axiom" and (has_range or not COMPILER_AUX.search(name)):
-            problems.append(f"package declares axiom {name}")
-        elif not has_range and not anc and kind != "axiom":
-            # Generated declarations (injEq, eq_def, _proof_N, match_N, ...) always sit
-            # under a user declaration. Anything else was added by metaprogramming.
-            problems.append(f"{kind} {name} has no source position and no declared parent")
-    theorems = sorted({d[2] for d in decls if d[1] == "theorem" and d[3] and not d[5]})
+    if check_axioms:
+        for mod, kind, kname, shown, has_range, anc, is_proj, axs in decls:
+            if kind == "theorem":
+                if not axs <= STANDARD_AXIOMS:
+                    problems.append(f"theorem {shown} depends on {sorted(axs - STANDARD_AXIOMS)}")
+            elif not has_range and COMPILER_AUX.search(kname):
+                # Compiler-generated IR/closure artifacts (`_cstage1`, `_cstage2`, `_elambda_N`, ...)
+                # may reference internal LCNF IR axioms or compiler aux closures, never sorryAx or user axioms.
+                bad_axs = sorted(
+                    a for a in axs
+                    if a not in STANDARD_AXIOMS and a not in COMPILER_IR_AXIOMS and not COMPILER_AUX.search(a)
+                )
+                if bad_axs:
+                    problems.append(f"{kind} {shown} depends on {bad_axs}")
+            else:
+                if not axs <= STANDARD_AXIOMS:
+                    problems.append(f"{kind} {shown} depends on {sorted(axs - STANDARD_AXIOMS)}")
+            if kind == "axiom" and (has_range or not COMPILER_AUX.search(kname)):
+                problems.append(f"package declares axiom {shown}")
+            elif not has_range and not anc and kind != "axiom":
+                # Generated declarations (injEq, eq_def, _proof_N, match_N, ...) always sit
+                # under a user declaration. Anything else was added by metaprogramming.
+                problems.append(f"{kind} {shown} has no source position and no declared parent")
     n_thm = sum(1 for d in decls if d[1] == "theorem")
     if problems:
         raise CheckFailure("kernel axiom audit failed:\n  " + "\n  ".join(problems))
-    print(f"  axiom audit: {len(decls)} declarations, {n_thm} theorems (all, incl. generated), "
-          f"only {sorted(STANDARD_AXIOMS)}; no sorryAx; no package axioms")
-    return theorems
+    if check_axioms and not quiet:
+        print(f"  axiom audit: {len(decls)} declarations, {n_thm} theorems (all, incl. generated), "
+              f"only {sorted(STANDARD_AXIOMS)}; no sorryAx; no package axioms")
+    return AuditResult(dict(sorted(theorems.items())), dict(sorted(definitions.items())))
 
 
 def find_lean4checker() -> str:
@@ -473,17 +803,27 @@ def kernel_replay(pkg: Path, modules: list[str]) -> None:
     print(f"  kernel replay: lean4checker {LEAN4CHECKER_TAG} re-checked all {len(modules)} modules")
 
 
-def check_manifest_set(manifest: Manifest, found: list[str]) -> None:
-    listed, actual = set(manifest.theorems), set(found)
-    missing = sorted(listed - actual)
-    extra = sorted(actual - listed)
-    if missing or extra:
-        msg = "theorem set differs from manifest:"
+def check_manifest(manifest: Manifest, found: AuditResult) -> None:
+    sections = []
+    for label, expected, actual in (
+        ("theorem", manifest.theorems, found.theorems),
+        ("definition", manifest.definitions, found.definitions),
+    ):
+        listed, present = set(expected), set(actual)
+        missing = sorted(listed - present)
+        extra = sorted(present - listed)
+        changed = sorted(k for k in (listed & present) if expected[k] != actual[k])
         if missing:
-            msg += "\n  listed in manifest but not found:\n    " + "\n    ".join(missing)
+            sections.append(f"  {label}s listed in manifest but not found:\n    " + "\n    ".join(missing))
         if extra:
-            msg += "\n  found in package but not in manifest:\n    " + "\n    ".join(extra)
-        raise CheckFailure(msg)
+            sections.append(f"  {label}s found in package but not in manifest:\n    " + "\n    ".join(extra))
+        if changed:
+            sections.append(
+                f"  {label} fingerprint mismatch:\n    "
+                + "\n    ".join(f"{k}: manifest={expected[k]} actual={actual[k]}" for k in changed)
+            )
+    if sections:
+        raise CheckFailure("manifest differs from compiled package:\n" + "\n".join(sections))
 
 
 def run_executables(pkg: Path, manifest: Manifest) -> None:
@@ -495,8 +835,8 @@ def run_executables(pkg: Path, manifest: Manifest) -> None:
         print(f"  lake exe {exe}: exit 0 ({tail[0].strip()})")
 
 
-def check_package(pkg: Path, gates: tuple[str, ...] = GATES) -> int:
-    """Run the gates on one package. Returns the theorem count."""
+def check_package(pkg: Path, gates: tuple[str, ...] = GATES) -> tuple[int, int]:
+    """Run the gates on one package. Returns (theorem_count, definition_count)."""
     manifest = load_manifest(pkg)
     if "lakefile" in gates:
         check_lakefile(pkg)
@@ -509,15 +849,19 @@ def check_package(pkg: Path, gates: tuple[str, ...] = GATES) -> int:
               + (f" ({len(manifest.allow)} allowlisted)" if manifest.allow else ""))
     modules = check_build(pkg, use_wfail="build" in gates)
     print(f"  lake build {'--wfail ' if 'build' in gates else ''}ok: {len(modules)} modules")
-    found = audit_axioms(pkg, modules) if "axioms" in gates else []
+    found = (
+        audit_axioms(pkg, modules, check_axioms="axioms" in gates)
+        if ("axioms" in gates or "manifest" in gates)
+        else AuditResult({}, {})
+    )
     if "kernel_replay" in gates:
         kernel_replay(pkg, modules)
     if "manifest" in gates:
-        check_manifest_set(manifest, found)
-        print(f"  manifest: exact match, {len(found)} theorems")
+        check_manifest(manifest, found)
+        print(f"  manifest: exact match, {len(found.theorems)} theorems, {len(found.definitions)} definitions")
     if "executables" in gates:
         run_executables(pkg, manifest)
-    return len(found)
+    return len(found.theorems), len(found.definitions)
 
 
 def owned_by_excluded_root(rel: Path) -> bool:
@@ -573,19 +917,21 @@ def check_all(root: Path) -> int:
         raise CheckFailure(f"no Lean packages found under {root} (expected */lakefile.toml or */lakefile.lean)")
     check_layout(root, pkgs)
     print(f"layout: every .lean file and lakefile belongs to one of {len(pkgs)} package(s) or the excluded root")
-    total, failed = 0, []
+    total_thm, total_def, failed = 0, 0, []
     for pkg in pkgs:
         print(f"=== formal/lean/{pkg.name} ===")
         try:
-            total += check_package(pkg)
+            n_thm, n_def = check_package(pkg)
+            total_thm += n_thm
+            total_def += n_def
         except CheckFailure as e:
             print(f"  FAILED: {e}")
             failed.append(f"[{pkg.name}] {e}")
     if failed:
         raise CheckFailure(f"{len(failed)} of {len(pkgs)} package(s) failed:\n" + "\n".join(failed))
     print(f"PASS: {len(pkgs)} Lean model package(s) build with --wfail, are axiom-clean, and were "
-          f"kernel-replayed by lean4checker {LEAN4CHECKER_TAG}; {total} theorems match their manifests. "
-          "This does not verify the Rust or Solidity code.")
+          f"kernel-replayed by lean4checker {LEAN4CHECKER_TAG}; {total_thm} theorems and {total_def} "
+          f"definitions match their manifest fingerprints. This does not verify the Rust or Solidity code.")
     return 0
 
 
@@ -609,6 +955,39 @@ theorem everything_false : False := bad
 """
 
 
+FP_FIXTURE_MODULE = """namespace SelfTestFP
+
+structure ModelState where
+  limit : Nat
+  tag : Nat
+
+def hop2 (x : Nat) : Nat := x + 1
+
+def hop1 (s : ModelState) : Nat := hop2 s.limit
+
+theorem model_safe (s : ModelState) (h : s.limit = 0) : hop1 s = 1 := by
+  simp [hop1, hop2, h]
+
+theorem line_sep_guard (s : ModelState) (h : s.limit = 0) :
+    let _ := "sep\\u2028tail"
+    hop1 s = 1 := by
+  simp [hop1, hop2, h]
+
+end SelfTestFP
+"""
+
+
+def format_manifest_tables(found: AuditResult) -> str:
+    lines = ["[theorems]"]
+    for name, digest in sorted(found.theorems.items()):
+        lines.append(f'{json.dumps(name)} = "{digest}"')
+    lines.append("")
+    lines.append("[definitions]")
+    for name, digest in sorted(found.definitions.items()):
+        lines.append(f'{json.dumps(name)} = "{digest}"')
+    return "\n".join(lines) + "\n"
+
+
 def self_test() -> int:
     ensure_lean_on_path()
     find_lean4checker()
@@ -620,7 +999,9 @@ def self_test() -> int:
     lib = tomllib.loads((src_pkg / "lakefile.toml").read_text())["lean_lib"][0]["name"]
     some_mod = next(s for s in lean_sources(src_pkg) if s.name != "Main.lean" and s.parent != src_pkg)
     rel_mod = some_mod.relative_to(src_pkg)
-    ns = manifest.theorems[0].rsplit(".", 1)[0]
+    first = next(iter(manifest.theorems))
+    ns = first.rsplit(".", 1)[0]
+    dummy_hash = "0" * 64
 
     def append(text: str):
         def f(p: Path):
@@ -645,8 +1026,10 @@ def self_test() -> int:
             path.write_text(fn(path.read_text()))
         return f
 
-    def add_theorem_to_manifest(name: str):
-        return edit_manifest(lambda t: t.replace("theorems = [", f'theorems = [\n  "{name}",', 1))
+    def add_theorem_to_manifest(name: str, digest: str = dummy_hash):
+        return edit_manifest(
+            lambda t: t.replace("[theorems]\n", f'[theorems]\n{json.dumps(name)} = "{digest}"\n', 1)
+        )
 
     def allow(file: str, token: str):
         return edit_manifest(lambda t: t + f'\n[[allow]]\nfile = "{file}"\ntoken = "{token}"\nreason = "self-test"\n')
@@ -684,7 +1067,6 @@ def self_test() -> int:
     axiom_thm = append("axiom selftest_ax : 1 = 2\ntheorem selftest_uses_ax : 1 = 2 := selftest_ax")
     bypass = both(add_module("Sneaky", SNEAKY_MODULE), add_theorem_to_manifest("everything_false"))
     all_but = lambda *skip: tuple(g for g in GATES if g not in skip)
-    first = manifest.theorems[0]
     rel_mod_s = rel_mod.as_posix()
     cases = [
         # (label, mutation, gates, expected substring); GATES means a full run of check_all
@@ -697,6 +1079,9 @@ def self_test() -> int:
         ("implemented_by -> source scan",
          append("def selftest_impl : Nat := 1\n@[implemented_by selftest_impl] def selftest_spec : Nat := 2"),
          GATES, "`implemented_by`"),
+        ("@[extern] -> source scan",
+         append('@[extern "selftest_c"] opaque selftest_ext : Nat'),
+         GATES, "`extern`"),
         ("set_option debug.skipKernelTC -> source scan",
          append("set_option debug.skipKernelTC true in\ntheorem selftest_skip : True := trivial"),
          GATES, "`skipKernelTC`"),
@@ -704,6 +1089,9 @@ def self_test() -> int:
         ("custom axiom, scan off -> axiom audit", axiom_thm, all_but("source_scan"), "selftest_ax"),
         ("native_decide, scan off -> axiom audit", append("theorem selftest_nd : 2 + 2 = 4 := by native_decide"),
          all_but("source_scan"), "ofReduceBool"),
+        ("non-standard axiom in a def, scan off -> axiom audit",
+         append("def selftest_def_nd : Nat :=\n  let _h : 2 + 2 = 4 := by native_decide\n  1"),
+         all_but("source_scan"), "def selftest_def_nd depends on ['Lean.ofReduceBool']"),
         ("macro -> source scan", append('macro "selftest_rfl" : tactic => `(tactic| rfl)'), GATES, "`macro`"),
         ("#eval -> source scan", append("#eval (1 : Nat)"), GATES, "`#eval`"),
         ("import Lean in a model module -> source scan", add_module("Meta", "import Lean\n"), GATES, "import Lean"),
@@ -744,7 +1132,7 @@ def self_test() -> int:
         ("false theorem -> build", append("theorem selftest_false : 1 = 2 := by decide"), GATES, "is false"),
         ("valid but unlisted theorem -> manifest set", append("theorem selftest_extra : 1 = 1 := rfl"),
          GATES, "found in package but not in manifest"),
-        ("duplicated name in manifest -> manifest", add_theorem_to_manifest(first), GATES, "duplicated theorem names"),
+        ("duplicated name in manifest -> manifest", add_theorem_to_manifest(first), GATES, "invalid TOML"),
         ("listed name missing from package -> manifest set", add_theorem_to_manifest(f"{ns}.selftest_missing"),
          GATES, "listed in manifest but not found"),
         ("missing manifest file -> manifest", lambda p: (p / MANIFEST_NAME).unlink(), GATES, "missing manifest"),
@@ -754,46 +1142,132 @@ def self_test() -> int:
          edit_manifest(lambda t: re.sub(r"executables = \[[^\]]*\]", 'executables = ["selftest_no_such_exe"]', t)),
          GATES, "lake exe selftest_no_such_exe"),
     ]
+
+    def edit_fp(old: str, new: str):
+        def f(p: Path):
+            target = p / "SelfTestFP.lean"
+            text = target.read_text()
+            if old not in text:
+                raise CheckFailure(f"self-test setup: snippet not found in SelfTestFP.lean: {old!r}")
+            target.write_text(text.replace(old, new, 1))
+        return f
+
+    fp_cases = [
+        ("fingerprint baseline (fixture) passes", None, GATES, None),
+        ("weakened theorem conclusion (: True := trivial) -> fingerprint mismatch",
+         edit_fp(
+             "theorem model_safe (s : ModelState) (h : s.limit = 0) : hop1 s = 1 := by\n  simp [hop1, hop2, h]",
+             "theorem model_safe : True := trivial",
+         ),
+         GATES, "theorem fingerprint mismatch"),
+        ("added vacuous hypothesis (_h : False) -> fingerprint mismatch",
+         edit_fp(
+             "theorem model_safe (s : ModelState) (h : s.limit = 0) : hop1 s = 1 := by\n  simp [hop1, hop2, h]",
+             "theorem model_safe (_h : False) (s : ModelState) (_h0 : s.limit = 0) : hop1 s = 1 := by\n  exact False.elim _h",
+         ),
+         GATES, "theorem fingerprint mismatch"),
+        ("mutated directly-referenced model def -> definition fingerprint mismatch",
+         edit_fp(
+             "def hop1 (s : ModelState) : Nat := hop2 s.limit",
+             "def hop1 (s : ModelState) : Nat := hop2 s.limit + 0",
+         ),
+         GATES, "definition fingerprint mismatch"),
+        ("mutated referenced structure field -> definition fingerprint mismatch",
+         edit_fp(
+             "  tag : Nat",
+             "  tag : Bool",
+         ),
+         GATES, "definition fingerprint mismatch"),
+        ("mutated 2-hop transitive model def -> definition fingerprint mismatch",
+         edit_fp(
+             "def hop2 (x : Nat) : Nat := x + 1",
+             "def hop2 (x : Nat) : Nat := 1 + x",
+         ),
+         GATES, "definition fingerprint mismatch"),
+        ("proof-body refactor + alpha-renaming theorem binders passes",
+         edit_fp(
+             "theorem model_safe (s : ModelState) (h : s.limit = 0) : hop1 s = 1 := by\n  simp [hop1, hop2, h]",
+             "theorem model_safe (st : ModelState) (h0 : st.limit = 0) : hop1 st = 1 := by\n  unfold hop1 hop2\n  rw [h0]",
+         ),
+         GATES, None),
+        ("mutation after U+2028 line separator in theorem type -> fingerprint mismatch",
+         edit_fp(
+             'theorem line_sep_guard (s : ModelState) (h : s.limit = 0) :\n'
+             '    let _ := "sep\\u2028tail"\n'
+             '    hop1 s = 1 := by\n'
+             '  simp [hop1, hop2, h]',
+             'theorem line_sep_guard (_s : ModelState) (_h : _s.limit = 0) :\n'
+             '    let _ := "sep\\u2028tail"\n'
+             '    True := trivial',
+         ),
+         GATES, "theorem fingerprint mismatch"),
+    ]
     results = []
 
     def report(label, ok, detail):
         results.append((label, ok, detail))
         print(f"[{'OK ' if ok else 'BAD'}] {label}\n       {detail[:240]}")
 
-    with tempfile.TemporaryDirectory(prefix="lean-selftest-") as tmp:
-        empty = Path(tmp) / "empty-root"
-        empty.mkdir()
+    def run_case(base_pkg: Path, root: Path, label: str, mutate, gates, expect):
+        root.mkdir(parents=True)
+        pkg = root / base_pkg.name
+        shutil.copytree(base_pkg, pkg, symlinks=True)
+        if mutate:
+            mutate(pkg)
         try:
-            check_all(empty)
-            report("zero packages -> fail", False, "checker passed")
+            with open(os.devnull, "w") as devnull:
+                old = sys.stdout
+                sys.stdout = devnull
+                try:
+                    if gates == GATES:
+                        check_all(root)
+                    else:
+                        check_package(pkg, gates)
+                finally:
+                    sys.stdout = old
+            ok, detail = expect is None, "checker passed"
         except CheckFailure as e:
-            report("zero packages -> fail", "no Lean packages found" in str(e), str(e).splitlines()[0])
-        for i, (label, mutate, gates, expect) in enumerate(cases):
-            root = Path(tmp) / f"case{i}" / "lean"
-            root.mkdir(parents=True)
-            pkg = root / src_pkg.name
-            shutil.copytree(src_pkg, pkg, symlinks=True)
-            if mutate:
-                mutate(pkg)
+            ok = expect is not None and expect in str(e)
+            lines = str(e).splitlines()
+            idx = next((k for k, ln in enumerate(lines) if expect and expect in ln), 0)
+            detail = " | ".join(ln.strip() for ln in lines[idx : idx + 2])
+        report(label, ok, detail)
+        shutil.rmtree(root.parent, ignore_errors=True)
+
+    prev_elan_tc = os.environ.get("ELAN_TOOLCHAIN")
+    if prev_elan_tc is None and (src_pkg / "lean-toolchain").exists():
+        os.environ["ELAN_TOOLCHAIN"] = (src_pkg / "lean-toolchain").read_text().strip()
+    try:
+        with tempfile.TemporaryDirectory(prefix="lean-selftest-") as tmp:
+            empty = Path(tmp) / "empty-root"
+            empty.mkdir()
             try:
-                with open(os.devnull, "w") as devnull:
-                    old = sys.stdout
-                    sys.stdout = devnull
-                    try:
-                        if gates == GATES:
-                            check_all(root)
-                        else:
-                            check_package(pkg, gates)
-                    finally:
-                        sys.stdout = old
-                ok, detail = expect is None, "checker passed"
+                check_all(empty)
+                report("zero packages -> fail", False, "checker passed")
             except CheckFailure as e:
-                ok = expect is not None and expect in str(e)
-                lines = str(e).splitlines()
-                idx = next((k for k, ln in enumerate(lines) if expect and expect in ln), 0)
-                detail = " | ".join(ln.strip() for ln in lines[idx : idx + 2])
-            report(label, ok, detail)
-            shutil.rmtree(root.parent, ignore_errors=True)
+                report("zero packages -> fail", "no Lean packages found" in str(e), str(e).splitlines()[0])
+
+            fp_base = Path(tmp) / "fp-base" / "selftest-fp"
+            fp_base.mkdir(parents=True)
+            shutil.copy(src_pkg / "lean-toolchain", fp_base / "lean-toolchain")
+            (fp_base / "lakefile.toml").write_text(
+                'name = "selftest_fp"\ndefaultTargets = ["SelfTestFP"]\n\n[[lean_lib]]\nname = "SelfTestFP"\n'
+            )
+            (fp_base / "SelfTestFP.lean").write_text(FP_FIXTURE_MODULE)
+            fp_mods = check_build(fp_base)
+            fp_found = audit_axioms(fp_base, fp_mods, quiet=True)
+            (fp_base / MANIFEST_NAME).write_text("executables = []\n\n" + format_manifest_tables(fp_found))
+            for i, (label, mutate, gates, expect) in enumerate(fp_cases):
+                run_case(fp_base, Path(tmp) / f"fp{i}" / "lean", label, mutate, gates, expect)
+            shutil.rmtree(fp_base.parent, ignore_errors=True)
+
+            for i, (label, mutate, gates, expect) in enumerate(cases):
+                run_case(src_pkg, Path(tmp) / f"case{i}" / "lean", label, mutate, gates, expect)
+    finally:
+        if prev_elan_tc is None:
+            os.environ.pop("ELAN_TOOLCHAIN", None)
+        else:
+            os.environ["ELAN_TOOLCHAIN"] = prev_elan_tc
     bad = [r for r in results if not r[1]]
     if bad:
         print(f"SELF-TEST FAILED: {len(bad)} of {len(results)} case(s) did not behave as expected")
@@ -805,8 +1279,8 @@ def self_test() -> int:
 def print_theorems(pkg: Path) -> int:
     ensure_lean_on_path()
     modules = check_build(pkg)
-    for name in audit_axioms(pkg, modules):
-        print(f'  "{name}",')
+    found = audit_axioms(pkg, modules, quiet=True)
+    print(format_manifest_tables(found), end="")
     return 0
 
 

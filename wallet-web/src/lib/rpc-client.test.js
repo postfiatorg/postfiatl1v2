@@ -6,7 +6,9 @@ import {
   humanRpcErrorMessage,
   parseAccountResult,
   parseOwnedObjectsResult,
+  parseRpcJson,
   pollOwnedObjectsTotal,
+  stringifyRpcJson,
 } from './rpc-client.js';
 import {
   clearCustodyMaterialRegistry,
@@ -435,4 +437,39 @@ test('pollOwnedObjectsTotal returns a timeout result when the total never catche
 
   assert.equal(result.ok, false);
   assert.equal(result.snapshot.totalValue, 100);
+});
+
+test('parseRpcJson preserves > MAX_SAFE_INTEGER 100B PFT integers without rounding', () => {
+  const raw = JSON.stringify({
+    version: 'postfiat-local-rpc-v1',
+    id: 'web-1',
+    ok: true,
+    result: {
+      address: 'pf100b',
+      safe: 9007199254740991,
+      ratio: 1.5,
+      note: 'quoted 99999999999999999 stays string',
+    },
+  }).replace('"safe":9007199254740991', '"safe":9007199254740991,"balance":99999999999999999,"supply":100000000000000000');
+
+  const parsed = parseRpcJson(raw);
+  assert.equal(parsed.result.safe, 9007199254740991);
+  assert.equal(parsed.result.ratio, 1.5);
+  assert.equal(parsed.result.balance, '99999999999999999');
+  assert.equal(parsed.result.supply, '100000000000000000');
+  assert.equal(parsed.result.note, 'quoted 99999999999999999 stays string');
+
+  const account = parseAccountResult(parsed);
+  assert.equal(account.balance, '99999999999999999');
+  assert.equal(BigInt(account.balance), 99_999_999_999_999_999n);
+
+  const encoded = stringifyRpcJson({
+    method: 'transfer_fee_quote',
+    params: { amount: 99_999_999_999_999_999n, sequence: 1 },
+  });
+  assert.equal(
+    encoded,
+    '{"method":"transfer_fee_quote","params":{"amount":99999999999999999,"sequence":1}}',
+  );
+  assert.equal(parseRpcJson(encoded).params.amount, '99999999999999999');
 });

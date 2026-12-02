@@ -1190,3 +1190,34 @@ fn fastpay_top_warns_when_a_release_reports_no_committee_health() {
     )
     .is_none());
 }
+
+/// A validator_set amendment can shrink the active set to four of six while
+/// the registry keeps all six keys. Only the four active keys can sign (the
+/// signing path refuses validator-4), so health counts four eligible signers,
+/// below the committee quorum of five: stalled, no spare.
+#[test]
+fn fastpay_health_counts_only_active_validators_as_eligible_signers() {
+    let c = Chain::new("health-active-keys", 6, 100_000);
+    let mut governance = c.store.read_governance().unwrap();
+    set_active_validator_ids(&mut governance, c.validators[..4].to_vec()).unwrap();
+    c.store.write_governance(&governance).unwrap();
+    tip_at(&c.store, &c.genesis, 50);
+    let committee = c.store.read_ledger().unwrap().fastpay_recovery_committees[0].clone();
+    for (index, validator) in c.validators.iter().enumerate() {
+        let signer = crate::fastpay_recovery_node::fastpay_local_signer_eligible_for_test(
+            &c.dir, &committee, validator,
+        );
+        assert_eq!(signer.is_ok_and(|eligible| eligible), index < 4, "{validator}");
+    }
+    let health = fastpay_committee_check(&c.dir).unwrap();
+    let active = health.active.unwrap();
+    assert_eq!(
+        (active.eligible_signers, active.stalled, health.spare_signers),
+        (4, true, 0),
+        "only four active keys can sign, below the five-vote quorum"
+    );
+    assert_eq!(
+        active.members_not_in_validator_set,
+        ["validator-4", "validator-5"]
+    );
+}

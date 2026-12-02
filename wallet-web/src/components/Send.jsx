@@ -1,5 +1,5 @@
 import React, { useState, useCallback, useEffect, useMemo, useRef } from 'react';
-import { isValidAddress, formatBalance, formatAssetBalance, pftToAtoms, shortenAssetId } from '../lib/utils.js';
+import { atomsToPft, isValidAddress, formatBalance, formatAssetBalance, pftToAtoms, shortenAssetId } from '../lib/utils.js';
 import { displayAssetSymbol } from '../lib/navcoin-markets.js';
 import { buildTrustSetOperation, encodePaymentMemoFields, hasMemoFields, PAYMENT_MEMO_LIMITS } from '../lib/tx-builder.js';
 import {
@@ -9,6 +9,7 @@ import {
   parseAccountResult,
   pollOwnedObjectsTotal,
   rpcErrorMessage,
+  stringifyRpcJson,
 } from '../lib/rpc-client.js';
 import { resolveFastpayRecipientPublicKey } from '../lib/fastpay.js';
 import { saveFastPayRecovery } from '../lib/fastpay-recovery-store.js';
@@ -189,9 +190,9 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
     setSuccess('');
     if (!rpc || !txBuilder || !backupJson || !address || !publicKeyHex) { setError('Wallet not connected'); return; }
     const depositAtoms = pftToAtoms(amt);
-    if (!depositAtoms || depositAtoms <= 0) { setError('Enter an amount to deposit'); return; }
+    if (!depositAtoms || depositAtoms <= 0n) { setError('Enter an amount to deposit'); return; }
     if (accountStatus !== 'ok' || accountBalance === null) { setError('Account balance is unavailable. Refresh before depositing.'); return; }
-    if (BigInt(depositAtoms + 1) > BigInt(accountBalance)) {
+    if (depositAtoms + 1n > BigInt(accountBalance)) {
       setError(`Insufficient Account balance. Available: ${formatBalance(accountBalance)} PFT`);
       return;
     }
@@ -202,7 +203,7 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
         backupJson,
         address,
         publicKeyHex,
-        Number(amt),
+        amt,
       );
       setSuccess(`Deposited ${formatBalance(depositAtoms)} PFT to FastPay through consensus. Receipt: ${result.receipt.code}.`);
       setOwnKeyPublished(true);
@@ -225,10 +226,10 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
     setSuccess('');
     if (!rpc || !txBuilder || !backupJson || !address || !publicKeyHex) { setError('Wallet not connected'); return; }
     const unwrapAmt = pftToAtoms(amt);
-    if (!unwrapAmt || unwrapAmt <= 0) { setError('Enter an amount to unwrap'); return; }
+    if (!unwrapAmt || unwrapAmt <= 0n) { setError('Enter an amount to unwrap'); return; }
     if (fastpayStatus !== 'ok') { setError('FastPay balance is unavailable. Refresh before unwrapping.'); return; }
     if (!fastpayObjects || fastpayObjects.length === 0) { setError('No owned objects to unwrap'); return; }
-    if (BigInt(unwrapAmt) > BigInt(fastpayBalance ?? 0)) {
+    if (unwrapAmt > BigInt(fastpayBalance ?? 0)) {
       setError(`Insufficient FastPay balance. Available: ${formatBalance(fastpayBalance ?? 0)} PFT`);
       return;
     }
@@ -248,7 +249,7 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
         publicKeyHex,
         fastpayObjects,
         address,
-        Number(amt),
+        amt,
         0,
         validators,
       );
@@ -280,9 +281,9 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
       // FastPay uses owned objects directly — no fee quote needed
       // Show a review card with the owned object to be consumed
       const parsed = pftToAtoms(amt);
-      if (!parsed || parsed <= 0) { setError('Amount must be a positive number'); return; }
-      const fee = 1; // 1 atom fee for FastPay
-      const input = fastpayObjects.find(o => o.value >= parsed + fee);
+      if (!parsed || parsed <= 0n) { setError('Amount must be a positive number'); return; }
+      const fee = 1n; // 1 atom fee for FastPay
+      const input = fastpayObjects.find(o => BigInt(o?.value ?? 0) >= parsed + fee);
       if (!input) {
         setError(`Insufficient owned object balance. Largest object: ${formatBalance(fastpayObjects[0]?.value || 0)} PFT`);
         return;
@@ -313,7 +314,7 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
 
     if (!isValidAddress(to)) { setError('Invalid recipient address'); return; }
     const parsed = pftToAtoms(amt);
-    if (!parsed || parsed <= 0) { setError('Amount must be a positive number'); return; }
+    if (!parsed || parsed <= 0n) { setError('Amount must be a positive number'); return; }
 
     let memoFields;
     let memoInput;
@@ -336,7 +337,7 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
         const operation = {
           issued_payment: { asset_id: selectedAsset, destination: to, amount: parsed },
         };
-        const operationJson = JSON.stringify(operation);
+        const operationJson = stringifyRpcJson(operation);
         const quoteResp = await rpc.assetFeeQuote(address, operationJson);
         if (!quoteResp.ok) { setError('Quote failed: ' + (quoteResp.error?.message || 'unknown')); return; }
         setQuote({ ...quoteResp.result, _isAsset: true, _operation: operation });
@@ -383,8 +384,8 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
           publicKeyHex,
           fastpayObjects,
           quote._recipientPubkeyHex,
-          parseFloat(amt),
-          quote._fee / 1_000_000, // fee in PFT
+          amt,
+          atomsToPft(quote._fee),
           validators,
         );
 

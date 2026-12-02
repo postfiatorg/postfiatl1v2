@@ -131,13 +131,13 @@ def check_bundle(count: int, manifest_path: Path, private_dir: Path, hosts: list
 def check_init_and_faucet_surface(binary: Path) -> str:
     with tempfile.TemporaryDirectory(prefix="pf-init-faucet-surface-") as tmp:
         work = Path(tmp)
-        default_dir = work / "node-default"
-        init_proc = subprocess.run(
+        plain_dir = work / "node-plain"
+        plain_init = subprocess.run(
             [
                 str(binary),
                 "init",
                 "--data-dir",
-                str(default_dir),
+                str(plain_dir),
                 "--chain-id",
                 "postfiat-e2-check",
                 "--node-id",
@@ -150,16 +150,83 @@ def check_init_and_faucet_surface(binary: Path) -> str:
             check=False,
         )
         check(
+            plain_init.returncode != 0,
+            "plain `init` without --faucet-key-output or --faucet-account-file must fail",
+        )
+        check(
+            not os.path.lexists(plain_dir),
+            "refused plain `init` must not create data_dir",
+        )
+
+        plain_cv2_dir = work / "node-plain-cv2"
+        plain_cv2 = subprocess.run(
+            [
+                str(binary),
+                "init-consensus-v2",
+                "--data-dir",
+                str(plain_cv2_dir),
+                "--chain-id",
+                "postfiat-e2-check",
+                "--node-id",
+                "validator-0",
+                "--validators",
+                "1",
+                "--activation-height",
+                "1",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        check(
+            plain_cv2.returncode != 0,
+            "plain `init-consensus-v2` without --faucet-key-output or --faucet-account-file must fail",
+        )
+        check(
+            not os.path.lexists(plain_cv2_dir),
+            "refused plain `init-consensus-v2` must not create data_dir",
+        )
+
+        default_dir = work / "node-default"
+        outside_key = work / "faucet_key.json"
+        init_proc = subprocess.run(
+            [
+                str(binary),
+                "init",
+                "--data-dir",
+                str(default_dir),
+                "--chain-id",
+                "postfiat-e2-check",
+                "--node-id",
+                "validator-0",
+                "--validators",
+                "1",
+                "--faucet-key-output",
+                str(outside_key),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        check(
             init_proc.returncode == 0,
-            f"default init exited {init_proc.returncode}: {init_proc.stderr.strip()}",
+            f"init --faucet-key-output exited {init_proc.returncode}: {init_proc.stderr.strip()}",
         )
         check(
             (default_dir / "faucet_account.json").is_file(),
-            "default init must write faucet_account.json",
+            "init must write faucet_account.json",
+        )
+        check(
+            outside_key.is_file(),
+            "init --faucet-key-output must write the key outside data_dir",
+        )
+        check(
+            stat.S_IMODE(outside_key.stat().st_mode) == 0o600,
+            "outside faucet_key.json must have mode 0600",
         )
         check(
             not os.path.lexists(default_dir / "faucet_key.json"),
-            "default init must not write faucet_key.json into data_dir",
+            "init must not write faucet_key.json into data_dir",
         )
         init_status = json.loads(init_proc.stdout)
 
@@ -240,6 +307,177 @@ def check_init_and_faucet_surface(binary: Path) -> str:
                 "postfiat-node faucet" not in help_text,
                 "release `--help` must exclude `postfiat-node faucet`",
             )
+            check(
+                "postfiat-node batch-transfer [--data-dir PATH] --key-file PATH" in help_text,
+                "release `--help` must mark `--key-file PATH` as required on batch-transfer",
+            )
+
+            # Plant a stray key inside data_dir and verify release transfer
+            # commands refuse omitted --key-file and inside-data-dir --key-file,
+            # while succeeding with an explicit key outside data_dir.
+            stray_key = default_dir / "faucet_key.json"
+            stray_key.write_bytes(outside_key.read_bytes())
+            os.chmod(stray_key, 0o600)
+            recipient = "pf0000000000000000000000000000000000000001"
+            batch_file = work / "release-check.batch.json"
+
+            batch_omitted = subprocess.run(
+                [
+                    str(binary),
+                    "batch-transfer",
+                    "--data-dir",
+                    str(default_dir),
+                    "--to",
+                    recipient,
+                    "--amount",
+                    "1000",
+                    "--batch-file",
+                    str(batch_file),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            check(
+                batch_omitted.returncode != 0,
+                "release `batch-transfer` without --key-file must fail even with stray data_dir/faucet_key.json",
+            )
+
+            batch_inside = subprocess.run(
+                [
+                    str(binary),
+                    "batch-transfer",
+                    "--data-dir",
+                    str(default_dir),
+                    "--key-file",
+                    str(stray_key),
+                    "--to",
+                    recipient,
+                    "--amount",
+                    "1000",
+                    "--batch-file",
+                    str(batch_file),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            check(
+                batch_inside.returncode != 0,
+                "release `batch-transfer` with --key-file inside data_dir must fail",
+            )
+
+            mempool_omitted = subprocess.run(
+                [
+                    str(binary),
+                    "mempool-submit-transfer",
+                    "--data-dir",
+                    str(default_dir),
+                    "--to",
+                    recipient,
+                    "--amount",
+                    "1000",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            check(
+                mempool_omitted.returncode != 0,
+                "release `mempool-submit-transfer` without --key-file must fail even with stray data_dir/faucet_key.json",
+            )
+
+            direct_env = dict(os.environ, POSTFIAT_ALLOW_DIRECT_STATE="1")
+            transfer_omitted = subprocess.run(
+                [
+                    str(binary),
+                    "transfer",
+                    "--data-dir",
+                    str(default_dir),
+                    "--to",
+                    recipient,
+                    "--amount",
+                    "1000",
+                ],
+                env=direct_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            check(
+                transfer_omitted.returncode != 0,
+                "release `POSTFIAT_ALLOW_DIRECT_STATE=1 transfer` without --key-file must fail even with stray data_dir/faucet_key.json",
+            )
+
+            batch_outside = subprocess.run(
+                [
+                    str(binary),
+                    "batch-transfer",
+                    "--data-dir",
+                    str(default_dir),
+                    "--key-file",
+                    str(outside_key),
+                    "--to",
+                    recipient,
+                    "--amount",
+                    "1000",
+                    "--batch-file",
+                    str(batch_file),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            check(
+                batch_outside.returncode == 0 and batch_file.is_file(),
+                f"release `batch-transfer` with outside --key-file failed: {batch_outside.stderr.strip()}",
+            )
+
+            mempool_outside = subprocess.run(
+                [
+                    str(binary),
+                    "mempool-submit-transfer",
+                    "--data-dir",
+                    str(default_dir),
+                    "--key-file",
+                    str(outside_key),
+                    "--to",
+                    recipient,
+                    "--amount",
+                    "1000",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            check(
+                mempool_outside.returncode == 0,
+                f"release `mempool-submit-transfer` with outside --key-file failed: {mempool_outside.stderr.strip()}",
+            )
+
+            transfer_outside = subprocess.run(
+                [
+                    str(binary),
+                    "transfer",
+                    "--data-dir",
+                    str(default_dir),
+                    "--key-file",
+                    str(outside_key),
+                    "--to",
+                    recipient,
+                    "--amount",
+                    "1000",
+                ],
+                env=direct_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            check(
+                transfer_outside.returncode == 0,
+                f"release `POSTFIAT_ALLOW_DIRECT_STATE=1 transfer` with outside --key-file failed: {transfer_outside.stderr.strip()}",
+            )
+            stray_key.unlink()
         return str(init_status.get("build_profile") or "")
 
 

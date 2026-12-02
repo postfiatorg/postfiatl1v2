@@ -238,4 +238,260 @@ mod bounded_accept_tests {
             TRANSPORT_BATCH_SERVE_MAX_REJECTIONS
         );
     }
+
+    #[test]
+    fn pooled_vote_stream_read_timeout_does_not_silently_resend() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
+        let address = listener.local_addr().expect("test listener address");
+        let peer_address = address.to_string();
+
+        let pooled = TcpStream::connect(address).expect("connect pooled stream");
+        transport_vote_stream_pool()
+            .lock()
+            .expect("pool lock")
+            .insert(peer_address.clone(), pooled);
+
+        let accepted_connections = Arc::new(AtomicUsize::new(0));
+        let received_requests = Arc::new(AtomicUsize::new(0));
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let (accepted_tx, accepted_rx) = mpsc::channel();
+        let (received_tx, received_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let accepted_for_server = Arc::clone(&accepted_connections);
+        let received_for_server = Arc::clone(&received_requests);
+        let stop_for_server = Arc::clone(&stop_server);
+        let server = thread::spawn(move || {
+            let (first_stream, _) = listener.accept().expect("accept pooled stream");
+            accepted_for_server.fetch_add(1, Ordering::AcqRel);
+            accepted_tx.send(()).expect("signal first accept");
+            listener
+                .set_nonblocking(true)
+                .expect("make listener nonblocking");
+
+            let received_for_first = Arc::clone(&received_for_server);
+            let first_worker = thread::spawn(move || {
+                let mut line = String::new();
+                if BufReader::new(&first_stream)
+                    .read_line(&mut line)
+                    .is_ok_and(|n| n > 0)
+                {
+                    received_for_first.fetch_add(1, Ordering::AcqRel);
+                    let _ = received_tx.send(());
+                }
+                // Hold the connection open past the client's read timeout without replying.
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            });
+
+            while !stop_for_server.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((extra_stream, _)) => {
+                        accepted_for_server.fetch_add(1, Ordering::AcqRel);
+                        let _ = extra_stream.set_read_timeout(Some(Duration::from_millis(200)));
+                        let mut line = String::new();
+                        if BufReader::new(&extra_stream)
+                            .read_line(&mut line)
+                            .is_ok_and(|n| n > 0)
+                        {
+                            received_for_server.fetch_add(1, Ordering::AcqRel);
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("unexpected accept error: {error}"),
+                }
+            }
+            first_worker.join().expect("first worker panicked");
+        });
+
+        accepted_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("server accepted pooled stream");
+
+        let result = transport_block_vote_request_exchange(
+            &peer_address,
+            r#"{"kind":"prepare"}"#,
+            150,
+            None,
+        );
+        let still_pooled = transport_vote_stream_pool()
+            .lock()
+            .expect("pool lock")
+            .remove(&peer_address)
+            .is_some();
+
+        received_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("server must have received the first request");
+        stop_server.store(true, Ordering::Release);
+        let _ = release_tx.send(());
+        server.join().expect("server thread panicked");
+
+        assert!(
+            result.is_err(),
+            "post-write read timeout on pooled stream must return an error"
+        );
+        assert!(
+            !still_pooled,
+            "timed-out pooled stream must be evicted from the pool"
+        );
+        assert_eq!(
+            accepted_connections.load(Ordering::Acquire),
+            1,
+            "post-write read timeout must not dial a second connection"
+        );
+        assert_eq!(
+            received_requests.load(Ordering::Acquire),
+            1,
+            "post-write read timeout must not resend the request"
+        );
+    }
+
+    #[test]
+    fn pooled_vote_stream_eof_falls_back_to_fresh_connection() {
+        use std::io::Write;
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
+        let address = listener.local_addr().expect("test listener address");
+        let peer_address = address.to_string();
+
+        let stale = TcpStream::connect(address).expect("connect stale stream");
+        transport_vote_stream_pool()
+            .lock()
+            .expect("pool lock")
+            .insert(peer_address.clone(), stale);
+
+        let accepted_connections = Arc::new(AtomicUsize::new(0));
+        let (closed_tx, closed_rx) = mpsc::channel();
+        let accepted_for_server = Arc::clone(&accepted_connections);
+        let server = thread::spawn(move || {
+            let (first_stream, _) = listener.accept().expect("accept stale stream");
+            accepted_for_server.fetch_add(1, Ordering::AcqRel);
+            // Close the idle pooled stream before the client writes.
+            drop(first_stream);
+            closed_tx.send(()).expect("signal stale stream closed");
+
+            let (mut second_stream, _) = listener.accept().expect("accept fallback stream");
+            accepted_for_server.fetch_add(1, Ordering::AcqRel);
+            let mut request = String::new();
+            BufReader::new(&second_stream)
+                .read_line(&mut request)
+                .expect("read fallback request");
+            assert_eq!(request, "{\"kind\":\"prepare\"}\n");
+            second_stream
+                .write_all(b"{\"status\":\"ok\"}\n")
+                .expect("write fallback response");
+            second_stream.flush().expect("flush fallback response");
+        });
+
+        closed_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("server closed stale stream");
+
+        let result = transport_block_vote_request_exchange(
+            &peer_address,
+            r#"{"kind":"prepare"}"#,
+            2_000,
+            None,
+        );
+        let pooled_fresh = transport_vote_stream_pool()
+            .lock()
+            .expect("pool lock")
+            .remove(&peer_address)
+            .is_some();
+        server.join().expect("server thread panicked");
+
+        let (line, _, _, _) =
+            result.expect("stale peer-closed pooled stream must fall back to a fresh connection");
+        assert_eq!(line, "{\"status\":\"ok\"}\n");
+        assert!(
+            pooled_fresh,
+            "fresh fallback connection should be cached in the pool"
+        );
+        assert_eq!(
+            accepted_connections.load(Ordering::Acquire),
+            2,
+            "stale pooled stream must fall back to a second connection"
+        );
+    }
+
+    #[test]
+    fn pooled_vote_stream_expired_deadline_does_not_dial_second_connection() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
+        let address = listener.local_addr().expect("test listener address");
+        let peer_address = address.to_string();
+
+        let pooled = TcpStream::connect(address).expect("connect pooled stream");
+        transport_vote_stream_pool()
+            .lock()
+            .expect("pool lock")
+            .insert(peer_address.clone(), pooled);
+
+        let accepted_connections = Arc::new(AtomicUsize::new(0));
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let (accepted_tx, accepted_rx) = mpsc::channel();
+        let accepted_for_server = Arc::clone(&accepted_connections);
+        let stop_for_server = Arc::clone(&stop_server);
+        let server = thread::spawn(move || {
+            let (_first_stream, _) = listener.accept().expect("accept pooled stream");
+            accepted_for_server.fetch_add(1, Ordering::AcqRel);
+            accepted_tx.send(()).expect("signal first accept");
+            listener
+                .set_nonblocking(true)
+                .expect("make listener nonblocking");
+            while !stop_for_server.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok(_) => {
+                        accepted_for_server.fetch_add(1, Ordering::AcqRel);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("unexpected accept error: {error}"),
+                }
+            }
+        });
+
+        accepted_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("server accepted pooled stream");
+
+        let expired_deadline = Instant::now();
+        thread::sleep(Duration::from_millis(2));
+        let result = transport_block_vote_request_exchange(
+            &peer_address,
+            r#"{"kind":"prepare"}"#,
+            2_000,
+            Some(expired_deadline),
+        );
+        let still_pooled = transport_vote_stream_pool()
+            .lock()
+            .expect("pool lock")
+            .remove(&peer_address)
+            .is_some();
+
+        stop_server.store(true, Ordering::Release);
+        server.join().expect("server thread panicked");
+
+        let error = result.expect_err("expired deadline must fail");
+        assert!(
+            error.contains("deadline elapsed"),
+            "unexpected error for expired deadline: {error}"
+        );
+        assert!(
+            !still_pooled,
+            "pooled stream with expired deadline must not remain in the pool"
+        );
+        assert_eq!(
+            accepted_connections.load(Ordering::Acquire),
+            1,
+            "expired deadline must not dial a second connection"
+        );
+    }
 }

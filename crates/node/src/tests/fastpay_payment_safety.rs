@@ -1370,6 +1370,7 @@ fn ordered_fastpay_recovery_cancels_partial_and_withheld_certificates_and_replay
                     schema: postfiat_types::FASTPAY_RECOVERY_DECISION_REQUEST_SCHEMA_V1.to_string(),
                     submitted_at_height: 4,
                     signed_order: postfiat_types::FastPaySignedOrderV1::Transfer(signed),
+                    cancel_attestations: Vec::new(),
                 },
             },
         }
@@ -1432,7 +1433,7 @@ fn ordered_fastpay_recovery_cancels_partial_and_withheld_certificates_and_replay
         .clone();
     for restart in [false, true] {
         if restart {
-            clear_fastpay_fence_status_cache();
+            clear_fastpay_fence_status_cache_for_data_dirs([&data_dir]);
         }
         let statuses = (0..4)
             .map(|index| {
@@ -4218,3 +4219,136 @@ fn fastpay_v3_snapshot_sidecar_and_prewarmer_avoid_redb_on_cold_cache() {
 }
 
 include!("fastpay_fence_status_tests.rs");
+
+/// A cancel attestation is a lock in the same durable table as a vote: a
+/// validator that voted for a conflicting order refuses to attest, and after
+/// attesting it refuses to vote for a conflicting order. (This fixture keeps
+/// every validator in one data directory, so they share one lock table.)
+/// The attestations it returns are the ones the chain accepts.
+#[test]
+fn cancel_attestation_and_vote_lock_each_other_out() {
+    let (data_dir, owner, validators) = fastpay_committee_fixture(4);
+    let owner_pubkey_hex = postfiat_crypto_provider::bytes_to_hex(&owner.public_key);
+    let store = NodeStore::new(&data_dir);
+    let mut ledger = store.read_ledger().expect("fixture ledger");
+    ledger.owned_objects.push(postfiat_types::OwnedObject {
+        id: "v3-node-input-2".to_string(),
+        version: 7,
+        owner_pubkey_hex: owner_pubkey_hex.clone(),
+        value: 100,
+        asset: "PFT".to_string(),
+    });
+    store.write_ledger(&ledger).expect("write ledger");
+    let options = || NodeOptions {
+        data_dir: data_dir.clone(),
+    };
+    let domain = owned_certificate_domain_v3(&data_dir).expect("v3 domain");
+    // Local height is 105.
+    let order = |input: &str, nonce: u64, expires: u64, signer: &postfiat_crypto_provider::MlDsa65KeyPair| {
+        let mut order = postfiat_types::OwnedTransferOrderV3 {
+            domain: domain.clone(),
+            recovery: postfiat_types::FastPayOrderRecoveryV1 {
+                schema: postfiat_types::FASTPAY_ORDER_RECOVERY_SCHEMA_V1.to_string(),
+                committee_epoch: 1,
+                lock_id: "00".repeat(48),
+                valid_from_height: 100,
+                expires_at_height: expires,
+                recovery_closes_at_height: 120,
+            },
+            inputs: vec![postfiat_types::OwnedObjectRef {
+                id: input.to_string(),
+                version: 7,
+            }],
+            outputs: vec![postfiat_types::OwnedOutputSpec {
+                owner_pubkey_hex: format!("recipient-{nonce}"),
+                value: 99,
+                asset: "PFT".to_string(),
+            }],
+            fee: 1,
+            nonce,
+            memos: Vec::new(),
+        };
+        order.recovery.lock_id = postfiat_types::fastpay_transfer_lock_id_v1(&order);
+        let signature = postfiat_crypto_provider::ml_dsa_65_sign_with_context(
+            &signer.private_key,
+            &postfiat_execution::owned_transfer_v3_signing_bytes(&order),
+            postfiat_execution::OWNED_TRANSFER_CONTEXT_V3,
+        )
+        .expect("owner sign");
+        postfiat_types::SignedOwnedTransferOrderV3 {
+            order,
+            owner_pubkey_hex: postfiat_crypto_provider::bytes_to_hex(&signer.public_key),
+            owner_signature_hex: postfiat_crypto_provider::bytes_to_hex(&signature),
+        }
+    };
+    let as_json = |signed: &postfiat_types::SignedOwnedTransferOrderV3| {
+        serde_json::to_string(&postfiat_types::FastPaySignedOrderV1::Transfer(signed.clone()))
+            .expect("order json")
+    };
+
+    // Vote first: A (valid through 110) is voted; shadow B (expired at 104)
+    // on the same object cannot then be attested.
+    let a = order("v3-node-input", 1, 110, &owner);
+    owned_sign_v3(options(), &serde_json::to_string(&a).unwrap(), &validators[0].0)
+        .expect("vote for A");
+    let b = order("v3-node-input", 2, 104, &owner);
+    let refused = owned_cancel_attest_v3(options(), &as_json(&b), &validators[1].0)
+        .expect_err("attestation over a voted order");
+    assert!(refused.to_string().contains("locked by a different order"), "{refused}");
+
+    // Attest first: C (expired) on the second object is attested by a
+    // quorum; a conflicting order D is then refused a vote.
+    let c = order("v3-node-input-2", 3, 104, &owner);
+    let attestations = validators
+        .iter()
+        .take(3)
+        .map(|(validator_id, _)| {
+            serde_json::from_str::<postfiat_types::FastPayCancelAttestationV1>(
+                &owned_cancel_attest_v3(options(), &as_json(&c), validator_id)
+                    .expect("attest C"),
+            )
+            .expect("attestation json")
+        })
+        .collect::<Vec<_>>();
+    let d = order("v3-node-input-2", 4, 110, &owner);
+    let refused = owned_sign_v3(options(), &serde_json::to_string(&d).unwrap(), &validators[3].0)
+        .expect_err("vote over an attested cancellation");
+    assert!(refused.to_string().contains("locked by a different order"), "{refused}");
+    // Attesting the same lock again is allowed (same lock id).
+    owned_cancel_attest_v3(options(), &as_json(&c), &validators[3].0).expect("re-attest C");
+
+    // Not the owner, or not yet expired: refused.
+    let mallory = postfiat_crypto_provider::ml_dsa_65_keygen_from_seed(&[99; 32]);
+    let stolen = order("v3-node-input-2", 3, 104, &mallory);
+    assert!(owned_cancel_attest_v3(options(), &as_json(&stolen), &validators[0].0).is_err());
+    let live = order("v3-node-input-2", 5, 110, &owner);
+    let refused = owned_cancel_attest_v3(options(), &as_json(&live), &validators[0].0)
+        .expect_err("attestation before expiry");
+    assert!(refused.to_string().contains("NotYetValid"), "{refused}");
+
+    // The chain accepts these attestations and cancels C at its close.
+    let mut ledger = store.read_ledger().expect("ledger");
+    let committee = ledger.fastpay_recovery_committees[0].clone();
+    let policy = ledger.fastpay_recovery_policy.clone().unwrap();
+    let keys = committee.validator_public_keys();
+    let request = postfiat_types::FastPayRecoveryDecisionRequestV1 {
+        schema: postfiat_types::FASTPAY_RECOVERY_DECISION_REQUEST_SCHEMA_V1.to_string(),
+        submitted_at_height: 120,
+        signed_order: postfiat_types::FastPaySignedOrderV1::Transfer(c),
+        cancel_attestations: attestations,
+    };
+    let fence = postfiat_execution::execute_fastpay_recovery_decision_v2(
+        &mut ledger,
+        &request,
+        postfiat_execution::FastPayRecoveryVerificationContext {
+            validator_public_keys: &keys,
+            expected_domain: &committee.certificate_domain(),
+            committee_epoch: 1,
+            policy: &policy,
+            quorum: committee.quorum,
+        },
+        120,
+    )
+    .expect("attested cancellation");
+    assert_eq!(fence.decision, postfiat_types::FastPayRecoveryDecisionV1::Cancelled);
+}

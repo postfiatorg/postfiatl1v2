@@ -8,6 +8,8 @@ use sha3::{Digest, Keccak256, Sha3_256, Sha3_384};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const GENESIS_NATIVE_SUPPLY_ATOMS: u64 = 1_000_000_000;
+/// Target mainnet genesis native supply: 100 billion PFT at 10^6 atoms per PFT.
+pub const MAINNET_GENESIS_NATIVE_SUPPLY_ATOMS: u64 = 100_000_000_000_000_000;
 pub const ADDRESS_NAMESPACE: &str = "postfiat.address.v1";
 pub const ATOMIC_SWAP_TRANSACTION_SIGNING_DOMAIN: &str = "postfiat.atomic_swap_transaction.v1";
 pub const ATOMIC_SWAP_TRANSACTION_TX_ID_DOMAIN: &str = "postfiat.atomic_swap_transaction.tx_id.v1";
@@ -369,6 +371,28 @@ pub struct Genesis {
     /// genesis files and hashes are unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub governance_bft_quorum_v1_activation_height: Option<u64>,
+    /// Height from which FastPay recovery v2 rules apply (see
+    /// `GOVERNANCE_KIND_FASTPAY_RECOVERY_V2_ACTIVATION_HEIGHT`); a new chain
+    /// sets `Some(1)`. Absent, so existing genesis files and hashes are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fastpay_recovery_v2_activation_height: Option<u64>,
+    /// Height from which a transparent batch may be an empty heartbeat batch
+    /// (`TransactionBatch::heartbeat_height`), so an idle chain still makes a
+    /// block. Needs consensus v2 at that height. Absent on every existing
+    /// chain, so their genesis bytes and hash are unchanged and they never
+    /// accept a heartbeat batch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heartbeat_block_activation_height: Option<u64>,
+    /// Height from which every block header carries a block time and the late
+    /// votes for recent blocks (`block_clock_types.rs`). Set in genesis only, so
+    /// a new chain turns it on from block 1. Absent on every existing chain, so
+    /// their genesis bytes, hashes and blocks are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_clock_activation_height: Option<u64>,
+    /// How long after a block its late votes still count (founder decision
+    /// D1). Only with the block clock; absent means 30 000 ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub late_vote_window_ms: Option<u64>,
 }
 
 /// The earliest of the genesis option and the governed height; one-way.
@@ -394,6 +418,16 @@ pub fn governance_bft_quorum_v1_active(
         .is_some_and(|activation| height >= activation)
 }
 
+/// The FastPay recovery v2 activation height: genesis first, else governance.
+pub fn fastpay_recovery_v2_activation_height(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+) -> Option<u64> {
+    genesis
+        .fastpay_recovery_v2_activation_height
+        .or_else(|| governance.fastpay_recovery_v2_activation_height())
+}
+
 impl Genesis {
     pub fn new(chain_id: impl Into<String>) -> Self {
         Self {
@@ -412,6 +446,10 @@ impl Genesis {
             external_lane_export_root_activation_height: None,
             consensus_v2_timeout_qc_merge_activation_height: None,
             governance_bft_quorum_v1_activation_height: None,
+            fastpay_recovery_v2_activation_height: None,
+            heartbeat_block_activation_height: None,
+            block_clock_activation_height: None,
+            late_vote_window_ms: None,
         }
     }
 
@@ -432,6 +470,10 @@ impl Genesis {
             external_lane_export_root_activation_height: None,
             consensus_v2_timeout_qc_merge_activation_height: None,
             governance_bft_quorum_v1_activation_height: None,
+            fastpay_recovery_v2_activation_height: None,
+            heartbeat_block_activation_height: None,
+            block_clock_activation_height: None,
+            late_vote_window_ms: None,
         }
     }
 
@@ -450,6 +492,11 @@ impl Genesis {
         Ok(genesis)
     }
 
+    pub fn with_native_supply_atoms(mut self, native_supply_atoms: u64) -> Self {
+        self.native_supply_atoms = Some(native_supply_atoms);
+        self
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         validate_chain_id(&self.chain_id)?;
         if self.protocol_version == 0 {
@@ -458,12 +505,8 @@ impl Genesis {
         if self.validator_count == 0 {
             return Err("genesis validator_count must be nonzero".to_string());
         }
-        if let Some(native_supply_atoms) = self.native_supply_atoms {
-            if native_supply_atoms != GENESIS_NATIVE_SUPPLY_ATOMS {
-                return Err(format!(
-                    "genesis native_supply_atoms must equal {GENESIS_NATIVE_SUPPLY_ATOMS}"
-                ));
-            }
+        if self.native_supply_atoms == Some(0) {
+            return Err("genesis native_supply_atoms must be nonzero".to_string());
         }
         if self.consensus_v2_activation_height == Some(0) {
             return Err("genesis consensus_v2_activation_height must be positive".to_string());
@@ -481,6 +524,34 @@ impl Genesis {
             return Err(
                 "genesis governance_bft_quorum_v1_activation_height must be positive".to_string(),
             );
+        }
+        if self.fastpay_recovery_v2_activation_height == Some(0) {
+            return Err("genesis fastpay_recovery_v2_activation_height must be positive".to_string());
+        }
+        if let Some(activation) = self.block_clock_activation_height {
+            if activation == 0 {
+                return Err("genesis block_clock_activation_height must be positive".to_string());
+            }
+            // Late votes name the consensus v2 block id, the same at every view.
+            if self
+                .consensus_v2_activation_height
+                .is_none_or(|consensus| consensus > activation)
+            {
+                return Err(
+                    "genesis block_clock_activation_height needs consensus v2 active at or before it"
+                        .to_string(),
+                );
+            }
+        }
+        if let Some(window) = self.late_vote_window_ms {
+            if self.block_clock_activation_height.is_none()
+                || window == 0
+                || window > MAX_LATE_VOTE_WINDOW_MS
+            {
+                return Err(format!(
+                    "genesis late_vote_window_ms needs the block clock and must be 1..={MAX_LATE_VOTE_WINDOW_MS}"
+                ));
+            }
         }
         if let Some(lanes) = &self.external_lanes {
             validate_genesis_external_lanes(lanes, self.expected_native_supply_atoms())?;
@@ -684,6 +755,17 @@ pub struct StatusReport {
     pub state_root: String,
     pub block_height: u64,
     pub block_tip_hash: String,
+    /// The tip block's time, from the block clock activation height on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_tip_time_ms: Option<u64>,
+    /// Set when this machine's clock is behind the tip's time by 5 s or more
+    /// (decision D4): at 10 s it refuses every block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_warning: Option<String>,
+    /// The chain's late-vote window, from the block clock activation height
+    /// on; observers read it here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub late_vote_window_ms: Option<u64>,
     pub mempool_pending: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage: Option<StorageStatusReportV1>,
@@ -765,6 +847,14 @@ pub struct BlockHeader {
     pub pftl_uniswap_receipt_root: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_lane_export_root: Option<String>,
+    /// Milliseconds since the Unix epoch, set by the proposer. Present from
+    /// `Genesis::block_clock_activation_height` on, absent before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_time_ms: Option<u64>,
+    /// Signed votes for recent blocks that arrived after those blocks'
+    /// certificates closed. Attendance evidence only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub late_votes: Vec<LateBlockVote>,
     pub receipt_count: u64,
     pub certificate_id: String,
     pub certificate: BlockCertificate,

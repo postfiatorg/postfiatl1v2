@@ -43,6 +43,25 @@ scripts/testnet-monitor-snapshot-smoke
 scripts/testnet-rpc-doctor
 ```
 
+## Chain Watch
+
+`ops/chain-watch/` is a stall alarm for an operator's machine. A user systemd
+timer runs it every two minutes. It reads `status` from each validator's read
+service and fails its unit, firing the unit's `OnFailure` handler, in three
+cases:
+
+- a validator does not answer in two checks in a row;
+- validators report different blocks in two checks in a row;
+- no new block arrives for two heartbeat intervals (default 600 seconds for a
+  300-second heartbeat), which alerts right away.
+
+While a problem lasts it alerts again at most once an hour. On chains without
+heartbeat blocks, pass `--heartbeat-seconds 0` (or set
+`CHAIN_WATCH_HEARTBEAT_SECONDS=0`) to disable the stall-age check. You can also
+pass `--rpc-endpoints` to probe TCP JSON-RPC directly and `--json` for
+structured output. Install steps are in
+[`ops/chain-watch/README.md`](https://github.com/postfiatorg/postfiatl1v2/blob/main/ops/chain-watch/README.md).
+
 ## Evidence
 
 The commands write their reports under `reports/` (`testnet-validator-doctor`,

@@ -28,8 +28,9 @@ use std::time::{Duration, Instant};
 
 pub use crate::validator_signer_guard::{
     lower_validator_signer_marks, ConsensusSignerExportV1, ConsensusSignerMarkV1,
-    FastSwapSignerExportSwapV1, FastSwapSignerExportV1, FastSwapSigningPayloadV1, LoweredMarkV1,
-    CONSENSUS_SIGNER_EXPORT_SCHEMA_V1, FASTSWAP_SIGNER_EXPORT_SCHEMA_V1,
+    FastSwapSignerExportSwapV1, FastSwapSignerExportV1, FastSwapSigningPayloadV1,
+    LowerMarksConsensusExport, LoweredMarkV1, CONSENSUS_SIGNER_EXPORT_SCHEMA_V1,
+    FASTSWAP_SIGNER_EXPORT_SCHEMA_V1,
 };
 
 pub const VALIDATOR_SIGNER_REQUEST_SCHEMA: &str = "postfiat.validator_signer.request.v1";
@@ -130,6 +131,7 @@ pub fn validator_signer_key_for_context(context: &[u8]) -> Option<ValidatorSigne
         CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT,
         TRANSPORT_AUTH_CONTEXT,
         TASKNODE_VALIDATOR_BINDING_CONTEXT,
+        postfiat_types::BLOCK_ATTENDANCE_SIGNATURE_CONTEXT,
     ]
     .contains(&context)
     {
@@ -657,6 +659,57 @@ fn bind_signer_socket(socket: &Path, group: Option<u32>) -> io::Result<UnixListe
     Ok(listener)
 }
 
+type LoadedSignerKeyFiles = (
+    KeyFileSigner,
+    KeyFileSigner,
+    Vec<String>,
+    Vec<ValidatorPublicKey>,
+    Vec<ValidatorPublicKey>,
+);
+
+fn load_signer_key_files(
+    key_file: &Path,
+    proposal_key_file: Option<&Path>,
+) -> io::Result<LoadedSignerKeyFiles> {
+    let vote = KeyFileSigner::open(key_file)?;
+    let proposal = KeyFileSigner::open(proposal_key_file.unwrap_or(key_file))?;
+    let fingerprints = vote
+        .keys
+        .validators
+        .iter()
+        .chain(&proposal.keys.validators)
+        .map(|key| {
+            hex_to_bytes(&key.public_key_hex)
+                .map(|bytes| hash_hex("postfiat.validator-signer.key.v1", &bytes))
+                .map_err(invalid_data)
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    let vote_keys = vote
+        .keys
+        .validators
+        .iter()
+        .map(ValidatorPublicKey::from)
+        .collect::<Vec<_>>();
+    let proposal_keys = proposal
+        .keys
+        .validators
+        .iter()
+        .map(ValidatorPublicKey::from)
+        .collect::<Vec<_>>();
+    Ok((vote, proposal, fingerprints, vote_keys, proposal_keys))
+}
+
+/// Loads the signer's key file (and optional split proposal key file) and
+/// returns `(key_fingerprints, vote_keys)` matching the guard's stored key set.
+pub fn load_validator_signer_key_binding(
+    key_file: &Path,
+    proposal_key_file: Option<&Path>,
+) -> io::Result<(Vec<String>, Vec<ValidatorPublicKey>)> {
+    let (_vote, _proposal, fingerprints, vote_keys, _proposal_keys) =
+        load_signer_key_files(key_file, proposal_key_file)?;
+    Ok((fingerprints, vote_keys))
+}
+
 /// Loads the keys, binds the socket and calls `on_ready` once it accepts.
 pub fn validator_signer_serve(
     options: ValidatorSignerServeOptions,
@@ -674,24 +727,8 @@ pub fn validator_signer_serve(
             "validator-signer-serve --deadline-ms must be positive",
         ));
     }
-    let vote = KeyFileSigner::open(&options.key_file)?;
-    let proposal = KeyFileSigner::open(
-        options
-            .proposal_key_file
-            .as_deref()
-            .unwrap_or(&options.key_file),
-    )?;
-    let fingerprints = vote
-        .keys
-        .validators
-        .iter()
-        .chain(&proposal.keys.validators)
-        .map(|key| {
-            hex_to_bytes(&key.public_key_hex)
-                .map(|bytes| hash_hex("postfiat.validator-signer.key.v1", &bytes))
-                .map_err(invalid_data)
-        })
-        .collect::<io::Result<Vec<_>>>()?;
+    let (vote, proposal, fingerprints, vote_keys, proposal_keys) =
+        load_signer_key_files(&options.key_file, options.proposal_key_file.as_deref())?;
     let domain = match (&options.chain_id, &options.genesis_hash) {
         (Some(chain_id), Some(genesis_hash)) => Some(crate::validator_signer_guard::GuardDomain {
             chain_id: chain_id.clone(),
@@ -708,18 +745,6 @@ pub fn validator_signer_serve(
     };
     // Every import file is read and checked before the guard directory is
     // created or opened: a wrong path or a damaged file creates nothing.
-    let vote_keys = vote
-        .keys
-        .validators
-        .iter()
-        .map(ValidatorPublicKey::from)
-        .collect::<Vec<_>>();
-    let proposal_keys = proposal
-        .keys
-        .validators
-        .iter()
-        .map(ValidatorPublicKey::from)
-        .collect::<Vec<_>>();
     let owned_locks = options
         .import_owned_locks
         .as_deref()
@@ -1018,33 +1043,71 @@ impl SocketSigner {
     }
 }
 
-fn exchange(
-    socket: &Path,
-    deadline: Duration,
-    request: &ValidatorSignerRequest,
-) -> io::Result<(ValidatorSignerResponse, u32)> {
-    let deadline = Instant::now() + deadline;
-    let mut stream = UnixStream::connect(socket).map_err(|error| {
-        signer_error(
-            io::ErrorKind::NotConnected,
-            "validator_signer_unreachable",
-            format!("connect failed: {error}"),
-        )
-    })?;
-    let peer_uid = unix_peer_uid(&stream)?;
-    let body = serde_json::to_vec(request).map_err(invalid_data)?;
-    stream.set_write_timeout(Some(deadline.saturating_duration_since(Instant::now())))?;
-    write_frame(&mut stream, &body).map_err(|error| match error.kind() {
-        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
-            signer_error(io::ErrorKind::TimedOut, "validator_signer_timeout", error)
+/// Writes one request frame and reads the response frame before `deadline`.
+/// When the server refuses a connection before reading the request (for
+/// example, a disallowed peer uid or the connection limit), it writes its
+/// refusal frame and closes the socket immediately; `write_frame` can then
+/// observe `BrokenPipe` or `ConnectionReset` while the refusal frame is
+/// already queued to be read. In that case try `read_frame`, falling back to
+/// the original write error if no response frame was sent.
+fn exchange_frame(
+    stream: &mut UnixStream,
+    request_body: &[u8],
+    max_response_bytes: usize,
+    deadline: Instant,
+) -> io::Result<Vec<u8>> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(signer_error(
+            io::ErrorKind::TimedOut,
+            "validator_signer_timeout",
+            "request deadline passed",
+        ));
+    }
+    stream.set_write_timeout(Some(remaining))?;
+    match write_frame(stream, request_body) {
+        Ok(()) => read_frame(stream, max_response_bytes, deadline),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+            ) =>
+        {
+            read_frame(stream, max_response_bytes, deadline).map_err(|_| {
+                signer_error(
+                    io::ErrorKind::BrokenPipe,
+                    "validator_signer_unreachable",
+                    error,
+                )
+            })
         }
-        _ => signer_error(
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) =>
+        {
+            Err(signer_error(
+                io::ErrorKind::TimedOut,
+                "validator_signer_timeout",
+                error,
+            ))
+        }
+        Err(error) => Err(signer_error(
             io::ErrorKind::BrokenPipe,
             "validator_signer_unreachable",
             error,
-        ),
-    })?;
-    let body = read_frame(&mut stream, VALIDATOR_SIGNER_MAX_RESPONSE_BYTES, deadline)?;
+        )),
+    }
+}
+
+fn exchange_on_stream(
+    stream: &mut UnixStream,
+    deadline: Instant,
+    request: &ValidatorSignerRequest,
+) -> io::Result<ValidatorSignerResponse> {
+    let body = serde_json::to_vec(request).map_err(invalid_data)?;
+    let body = exchange_frame(stream, &body, VALIDATOR_SIGNER_MAX_RESPONSE_BYTES, deadline)?;
     let response: ValidatorSignerResponse = serde_json::from_slice(&body).map_err(|error| {
         signer_error(
             io::ErrorKind::InvalidData,
@@ -1070,6 +1133,24 @@ fn exchange(
             failure.message,
         ));
     }
+    Ok(response)
+}
+
+fn exchange(
+    socket: &Path,
+    deadline: Duration,
+    request: &ValidatorSignerRequest,
+) -> io::Result<(ValidatorSignerResponse, u32)> {
+    let deadline = Instant::now() + deadline;
+    let mut stream = UnixStream::connect(socket).map_err(|error| {
+        signer_error(
+            io::ErrorKind::NotConnected,
+            "validator_signer_unreachable",
+            format!("connect failed: {error}"),
+        )
+    })?;
+    let peer_uid = unix_peer_uid(&stream)?;
+    let response = exchange_on_stream(&mut stream, deadline, request)?;
     Ok((response, peer_uid))
 }
 
@@ -1669,9 +1750,9 @@ mod validator_signer_tests {
 
     fn raw_request(socket: &Path, body: &[u8]) -> ValidatorSignerResponse {
         let mut stream = UnixStream::connect(socket).expect("connect");
-        write_frame(&mut stream, body).expect("write");
-        let body = read_frame(
+        let body = exchange_frame(
             &mut stream,
+            body,
             VALIDATOR_SIGNER_MAX_RESPONSE_BYTES,
             Instant::now() + Duration::from_secs(10),
         )
@@ -2050,6 +2131,7 @@ mod validator_signer_tests {
             postfiat_execution::OWNED_UNWRAP_CONTEXT_V3,
             postfiat_execution::FASTPAY_APPLY_ACK_CONTEXT_V1,
             postfiat_types::FASTPAY_FENCE_STATUS_CONTEXT_V2,
+            postfiat_types::FASTPAY_CANCEL_ATTESTATION_CONTEXT_V1,
             postfiat_execution::OWNED_TRANSFER_CONTEXT,
             postfiat_execution::OWNED_UNWRAP_CONTEXT,
         ] {
@@ -2096,6 +2178,57 @@ mod validator_signer_tests {
         let (description, _) =
             describe_validator_signer(&socket, Duration::from_secs(5)).expect("describe");
         assert_eq!(description.fastpay_entries, 2);
+        // Cancel attestation over the socket: allowed on a fresh input, refused
+        // when another lock already holds that input.
+        let cancel_ctx = postfiat_types::FASTPAY_CANCEL_ATTESTATION_CONTEXT_V1;
+        let fresh_order = fastpay_order("obj-2", "alice");
+        let cancel_fresh = postfiat_types::FastPayCancelAttestationV1 {
+            schema: postfiat_types::FASTPAY_CANCEL_ATTESTATION_SCHEMA_V1.to_string(),
+            domain: fresh_order.domain.clone(),
+            committee_epoch: 1,
+            lock_id: fresh_order.recovery.lock_id.clone(),
+            inputs: fresh_order.inputs.clone(),
+            validator_id: "validator-0".to_string(),
+            signature_hex: String::new(),
+        };
+        let cancel_bytes = cancel_fresh.signing_bytes().expect("cancel bytes");
+        let cancel_sig = signer
+            .sign_with_payload(
+                "validator-0",
+                cancel_ctx,
+                &cancel_bytes,
+                Some(&serde_json::to_string(&cancel_fresh).expect("cancel json")),
+            )
+            .expect("cancel attestation");
+        assert!(ml_dsa_65_verify_with_context(
+            &public,
+            &cancel_bytes,
+            &cancel_sig,
+            cancel_ctx
+        ));
+        let cancel_conflict = postfiat_types::FastPayCancelAttestationV1 {
+            schema: postfiat_types::FASTPAY_CANCEL_ATTESTATION_SCHEMA_V1.to_string(),
+            domain: conflict.domain.clone(),
+            committee_epoch: 1,
+            lock_id: conflict.recovery.lock_id.clone(),
+            inputs: conflict.inputs.clone(),
+            validator_id: "validator-0".to_string(),
+            signature_hex: String::new(),
+        };
+        let cancel_err = signer
+            .sign_with_payload(
+                "validator-0",
+                cancel_ctx,
+                &cancel_conflict.signing_bytes().expect("conflict bytes"),
+                Some(&serde_json::to_string(&cancel_conflict).expect("conflict json")),
+            )
+            .unwrap_err();
+        assert!(
+            cancel_err
+                .to_string()
+                .contains("validator_signer_double_sign"),
+            "{cancel_err}"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -2350,6 +2483,85 @@ mod validator_signer_tests {
             "{error}"
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn early_server_refusal_before_client_write_returns_refusal_instead_of_broken_pipe() {
+        let refusal = ValidatorSignerResponse::refusal(
+            "validator_signer_peer_refused",
+            "peer uid 42 is not allowed",
+        );
+        let refusal_body = serde_json::to_vec(&refusal).expect("refusal json");
+        let request = ValidatorSignerRequest {
+            schema: VALIDATOR_SIGNER_REQUEST_SCHEMA.to_string(),
+            method: "describe".to_string(),
+            validator_id: None,
+            context: None,
+            message_hex: None,
+            payload_json: None,
+        };
+        let request_body = serde_json::to_vec(&request).expect("request json");
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        // 1. Server writes the refusal frame and closes the stream before the
+        // client starts writing (simulating the SO_PEERCRED fast-reject race).
+        let (mut client, mut server) = UnixStream::pair().expect("pair");
+        write_frame(&mut server, &refusal_body).expect("server refusal write");
+        drop(server);
+        let raw = exchange_frame(
+            &mut client,
+            &request_body,
+            VALIDATOR_SIGNER_MAX_RESPONSE_BYTES,
+            deadline,
+        )
+        .expect("exchange_frame should read the queued refusal after BrokenPipe");
+        let decoded: ValidatorSignerResponse = serde_json::from_slice(&raw).expect("response json");
+        assert_eq!(decoded, refusal);
+
+        // 2. Production client path (`exchange_on_stream`) also returns the
+        // structured refusal instead of `validator_signer_unreachable`.
+        let (mut client, mut server) = UnixStream::pair().expect("pair");
+        write_frame(&mut server, &refusal_body).expect("server refusal write");
+        drop(server);
+        let error = exchange_on_stream(&mut client, deadline, &request)
+            .expect_err("refused peer should return structured refusal");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+        assert!(
+            error
+                .to_string()
+                .starts_with("validator_signer_peer_refused: peer uid 42 is not allowed"),
+            "{error}"
+        );
+
+        // 3. Mid-write race: client already queued unread bytes before the
+        // server writes its refusal and closes without reading them.
+        let (mut client, mut server) = UnixStream::pair().expect("pair");
+        client.write_all(&[0u8; 4]).expect("partial client write");
+        write_frame(&mut server, &refusal_body).expect("server refusal write");
+        drop(server);
+        let raw = exchange_frame(
+            &mut client,
+            &request_body,
+            VALIDATOR_SIGNER_MAX_RESPONSE_BYTES,
+            deadline,
+        )
+        .expect("exchange_frame should still read the queued refusal");
+        let decoded: ValidatorSignerResponse = serde_json::from_slice(&raw).expect("response json");
+        assert_eq!(decoded, refusal);
+
+        // 4. If the server closes without writing a response frame, the
+        // original write failure is preserved as `validator_signer_unreachable`.
+        let (mut client, server) = UnixStream::pair().expect("pair");
+        drop(server);
+        let error = exchange_on_stream(&mut client, deadline, &request)
+            .expect_err("closed socket without refusal must fail");
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe, "{error}");
+        assert!(
+            error
+                .to_string()
+                .starts_with("validator_signer_unreachable"),
+            "{error}"
+        );
     }
 
     #[test]

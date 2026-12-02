@@ -155,6 +155,38 @@
       "program_vkey": "0x00c35a84d5c14ed39d0b7e6ecd540d0a685b129e5665e429615105e85cea83a4",
       "cargo_lock_sha256": "09f4fcd95bf6183b89af51a3b1613d38e318562678538848e6cf4c9135a33a54",
       "expected": "programs/pft-lane-export/program-info.json"
+    },
+    {
+      "id": "pft-lane-export-v1-20261202",
+      "build_mode": "docker",
+      "build_command": "cargo prove build --docker --tag v6.3.1 --locked --workspace-directory <checkout> --output-directory elf",
+      "source_commit": "c3cf4670bc52f0b91e24374796b04ed57eead8f4",
+      "workflow": ".github/workflows/pft-lane-export-identity.yml",
+      "reason": "Record current main lane export identity after linked crate merges (#367, #386, #365, #391, #366, #404, #374, #371); guest source unchanged and verifier_pins empty",
+      "runs": [
+        {
+          "run_id": 46774983347,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "c3cf4670bc52f0b91e24374796b04ed57eead8f4",
+          "artifact_id": 15554999653,
+          "artifact_digest": "sha256:624cdca2250950562d2e30d7006ff986cecf59a929c71e98de22faab476d5fb0"
+        },
+        {
+          "run_id": 46775504232,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "c3cf4670bc52f0b91e24374796b04ed57eead8f4",
+          "artifact_id": 15555805487,
+          "artifact_digest": "sha256:2bd73c323da783e24b41cfd6407461c7bbdbd96257fb35b08b408f1c5b52b257"
+        }
+      ],
+      "elf_sha256": "a24fe858b7cdaafa46f5640fb0df538af6716c6367bd0fa266d016813b3367f4",
+      "program_vkey": "0x00c5d3bafd82eed27e53ddae348da09a0e3fa92de0be87c25688a1c2abda304d",
+      "cargo_lock_sha256": "09f4fcd95bf6183b89af51a3b1613d38e318562678538848e6cf4c9135a33a54",
+      "expected": "programs/pft-lane-export/program-info.json"
     }
   ]
 }

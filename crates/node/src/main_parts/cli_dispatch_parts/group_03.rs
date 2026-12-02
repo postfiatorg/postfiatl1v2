@@ -668,23 +668,79 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
             // Offline, with the signer stopped (it holds the guard lock), as
             // the signer user: the node user cannot open the guard directory.
             let state_dir = flag_value(flags, "--state-dir").ok_or("missing --state-dir")?;
+            let committed_height = flag_value(flags, "--committed-height")
+                .ok_or("missing --committed-height")?
+                .parse::<u64>()
+                .map_err(|_| "--committed-height must be a u64".to_string())?;
             let to_height = flag_value(flags, "--to-height")
                 .ok_or("missing --to-height")?
                 .parse::<u64>()
                 .map_err(|_| "--to-height must be a u64".to_string())?;
             let reason = flag_value(flags, "--reason").ok_or("missing --reason")?;
-            let lowered =
-                postfiat_node::lower_validator_signer_marks(Path::new(state_dir), to_height, reason)
-                    .map_err(|error| format!("validator-signer-lower-marks failed: {error}"))?;
-            println!(
-                "{}",
-                serde_json::json!({
-                    "schema": "postfiat-validator-signer-lowered-v1",
-                    "to_height": to_height,
-                    "lowered": lowered,
-                    "journal": Path::new(state_dir).join("lowered.journal").display().to_string(),
+            let key_file = flag_value(flags, "--key-file");
+            let proposal_key_file = flag_value(flags, "--proposal-key-file");
+            if proposal_key_file.is_some() && key_file.is_none() {
+                return Err(
+                    "validator-signer-lower-marks requires --key-file with --proposal-key-file"
+                        .to_string(),
+                );
+            }
+            let consensus_export = flag_value(flags, "--consensus-export")
+                .map(|path| -> Result<postfiat_node::ConsensusSignerExportV1, String> {
+                    if key_file.is_none() {
+                        return Err(
+                            "validator-signer-lower-marks requires --key-file with --consensus-export"
+                                .to_string(),
+                        );
+                    }
+                    let raw = std::fs::read(path)
+                        .map_err(|error| format!("read --consensus-export {path}: {error}"))?;
+                    serde_json::from_slice(&raw)
+                        .map_err(|error| format!("parse --consensus-export {path}: {error}"))
                 })
-            );
+                .transpose()?;
+            let key_binding = match (&consensus_export, key_file) {
+                (Some(_), Some(key_file)) => Some(
+                    postfiat_node::load_validator_signer_key_binding(
+                        Path::new(key_file),
+                        proposal_key_file.map(Path::new),
+                    )
+                    .map_err(|error| format!("validator-signer-lower-marks failed: {error}"))?,
+                ),
+                _ => None,
+            };
+            let bound_export = match (&consensus_export, &key_binding) {
+                (Some(export), Some((key_fingerprints, vote_keys))) => {
+                    Some(postfiat_node::LowerMarksConsensusExport {
+                        export,
+                        key_fingerprints,
+                        vote_keys,
+                    })
+                }
+                _ => None,
+            };
+            let lowered = postfiat_node::lower_validator_signer_marks(
+                Path::new(state_dir),
+                committed_height,
+                to_height,
+                reason,
+                bound_export,
+            )
+            .map_err(|error| format!("validator-signer-lower-marks failed: {error}"))?;
+            let mut output = serde_json::json!({
+                "schema": "postfiat-validator-signer-lowered-v1",
+                "committed_height": committed_height,
+                "to_height": to_height,
+                "lowered": lowered,
+                "journal": Path::new(state_dir).join("lowered.journal").display().to_string(),
+            });
+            if let Some(export) = consensus_export.as_ref() {
+                if let Some(floor) = export.lower_marks_floor() {
+                    output["consensus_export_floor"] = serde_json::json!(floor);
+                }
+                output["consensus_export_validator_id"] = serde_json::json!(export.validator_id);
+            }
+            println!("{output}");
             Ok(())
         }
         "validator-keys" => {
@@ -1568,7 +1624,7 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                 .ok_or("missing --amount")?
                 .parse::<u64>()
                 .map_err(|_| "--amount must be a u64".to_string())?;
-            let key_file = flag_value(flags, "--key-file").map(PathBuf::from);
+            let key_file = parse_transfer_key_file(flags, "transfer", Path::new(data_dir))?;
             let receipt = transfer(TransferOptions {
                 data_dir: PathBuf::from(data_dir),
                 key_file,
@@ -1589,7 +1645,7 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                 .parse::<u64>()
                 .map_err(|_| "--amount must be a u64".to_string())?;
             let batch_file = flag_value(flags, "--batch-file").ok_or("missing --batch-file")?;
-            let key_file = flag_value(flags, "--key-file").map(PathBuf::from);
+            let key_file = parse_transfer_key_file(flags, "batch-transfer", Path::new(data_dir))?;
             let batch = create_transfer_batch(BatchTransferOptions {
                 data_dir: PathBuf::from(data_dir),
                 key_file,
@@ -1610,7 +1666,8 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                 .ok_or("missing --amount")?
                 .parse::<u64>()
                 .map_err(|_| "--amount must be a u64".to_string())?;
-            let key_file = flag_value(flags, "--key-file").map(PathBuf::from);
+            let key_file =
+                parse_transfer_key_file(flags, "mempool-submit-transfer", Path::new(data_dir))?;
             let entry = submit_transfer_to_mempool(TransferOptions {
                 data_dir: PathBuf::from(data_dir),
                 key_file,
@@ -2200,6 +2257,7 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
         | "ratify-navcoin-vault-safety-v1-activation-height"
         | "ratify-governance-bft-quorum-v1-activation-height"
         | "ratify-fastpay-committee-rules-v1-activation-height"
+        | "ratify-fastpay-recovery-v2-activation-height"
         | "ratify-orchard-aware-bridge-claim-activation-height"
         | "ratify-pfusdc-source-series-activation-height"
         | "ratify-solana-bridge-activation-height"
@@ -2270,6 +2328,10 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                 "ratify-fastpay-committee-rules-v1-activation-height" => (
                     postfiat_types::GOVERNANCE_KIND_FASTPAY_COMMITTEE_RULES_V1_ACTIVATION_HEIGHT,
                     "--fastpay-committee-rules-v1-activation-height",
+                ),
+                "ratify-fastpay-recovery-v2-activation-height" => (
+                    postfiat_types::GOVERNANCE_KIND_FASTPAY_RECOVERY_V2_ACTIVATION_HEIGHT,
+                    "--fastpay-recovery-v2-activation-height",
                 ),
                 "ratify-orchard-aware-bridge-claim-activation-height" => (
                     GOVERNANCE_KIND_ORCHARD_AWARE_BRIDGE_CLAIM_ACTIVATION_HEIGHT,

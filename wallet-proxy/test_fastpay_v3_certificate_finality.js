@@ -31,6 +31,28 @@ async function main() {
         while ((newline = buffer.indexOf('\n')) >= 0) {
           const request = JSON.parse(buffer.slice(0, newline));
           buffer = buffer.slice(newline + 1);
+          if (request.method === 'fastpay_recovery_committee') {
+            socket.write(`${JSON.stringify({
+              version: 'postfiat-local-rpc-v1',
+              id: request.id,
+              ok: true,
+              result: {
+                schema: 'postfiat-fastpay-recovery-committee-v1',
+                active: true,
+                committee: {
+                  committee_epoch: 1,
+                  registry_root: 'root-epoch-1',
+                  quorum: 5,
+                  validators: Array.from({ length: VALIDATOR_COUNT }, (_, idx) => ({
+                    validator_id: `validator-${idx}`,
+                  })),
+                },
+              },
+              error: null,
+              events: [],
+            })}\n`);
+            continue;
+          }
           if (request.method === 'owned_apply_v3') {
             seenValidatorIds.add(request.params.validator_id);
             applyAttempts.set(validatorId, (applyAttempts.get(validatorId) || 0) + 1);
@@ -135,8 +157,8 @@ async function main() {
     'each v3 apply must carry the target validator identity',
   );
   const terminal = JSON.parse(fs.readFileSync(outboxPath, 'utf8'));
-  assert.deepStrictEqual(terminal.records, [], 'exact-six v3 replication must drain the outbox');
-  assert.strictEqual(terminal.completed.length, 1, 'exact-six must retain a bounded replay tombstone');
+  assert.deepStrictEqual(terminal.records, [], 'fleet v3 replication must drain the outbox');
+  assert.strictEqual(terminal.completed.length, 1, 'fleet replication must retain a bounded replay tombstone');
   assert.strictEqual(applyAttempts.get('validator-5'), 2, 'failed v3 replication must retry from the durable outbox');
 
   const attemptsBeforeReplay = new Map(applyAttempts);
@@ -161,7 +183,7 @@ async function main() {
   closeUpstreamRpcConnections();
   for (const server of servers) server.close();
   fs.rmSync(tempDir, { recursive: true, force: true });
-  console.log('PASS FastPay v3 returns at signed apply-ack quorum and durably replicates exact-six');
+  console.log('PASS FastPay v3 returns at signed apply-ack quorum and durably replicates across the fleet');
 }
 
 main().catch(error => {

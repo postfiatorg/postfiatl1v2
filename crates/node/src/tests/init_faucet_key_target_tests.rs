@@ -3,11 +3,12 @@ use super::*;
 use std::os::unix::fs::{symlink, PermissionsExt};
 
 #[test]
-fn init_chain_none_writes_no_spendable_faucet_key_and_validates_local_keys() {
+fn init_chain_none_refuses_before_creating_data_dir() {
     let work_dir = unique_test_dir("postfiat-init-faucet-none");
+    std::fs::create_dir_all(&work_dir).expect("create work_dir");
     let data_dir = work_dir.join("validator-0");
 
-    let status_report = init_chain(
+    let err = init_chain(
         InitOptions {
             data_dir: data_dir.clone(),
             chain_id: "postfiat-e2-none".to_string(),
@@ -16,29 +17,15 @@ fn init_chain_none_writes_no_spendable_faucet_key_and_validates_local_keys() {
         },
         GenesisFaucetKeyTarget::None,
     )
-    .expect("init_chain with GenesisFaucetKeyTarget::None");
-    assert_eq!(status_report.node_id, "validator-0");
+    .expect_err("init_chain with GenesisFaucetKeyTarget::None must fail");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     assert!(
-        std::fs::symlink_metadata(data_dir.join(FAUCET_KEY_FILE)).is_err(),
-        "init_chain must never write faucet_key.json into data_dir"
+        !data_dir.exists(),
+        "init_chain must not create data_dir when GenesisFaucetKeyTarget::None is refused"
     );
-    let faucet_account =
-        read_faucet_account_file(&data_dir.join(FAUCET_ACCOUNT_FILE)).expect("faucet_account.json");
-    let key_report = validate_local_keys(ValidatorKeysOptions {
-        data_dir,
-        validators: 2,
-        local_only: false,
-    })
-    .expect("validate_local_keys without faucet_key.json");
-    assert!(!key_report.faucet_key_present);
-    assert!(!key_report.faucet_key_valid);
-    assert!(!key_report.faucet_key_permissions_valid);
-    assert_eq!(key_report.faucet_address, faucet_account.address);
-    assert!(key_report.validator_keys_valid);
-    assert!(key_report.validator_key_permissions_valid);
 
     let cv2_dir = work_dir.join("validator-cv2");
-    init_chain_consensus_v2(
+    let cv2_err = init_chain_consensus_v2(
         InitConsensusV2Options {
             data_dir: cv2_dir.clone(),
             chain_id: "postfiat-e2-cv2".to_string(),
@@ -49,10 +36,11 @@ fn init_chain_none_writes_no_spendable_faucet_key_and_validates_local_keys() {
         },
         GenesisFaucetKeyTarget::None,
     )
-    .expect("init_chain_consensus_v2 with GenesisFaucetKeyTarget::None");
+    .expect_err("init_chain_consensus_v2 with GenesisFaucetKeyTarget::None must fail");
+    assert_eq!(cv2_err.kind(), io::ErrorKind::InvalidInput);
     assert!(
-        std::fs::symlink_metadata(cv2_dir.join(FAUCET_KEY_FILE)).is_err(),
-        "init_chain_consensus_v2 must never write faucet_key.json into data_dir"
+        !cv2_dir.exists(),
+        "init_chain_consensus_v2 must not create data_dir on refusal"
     );
 
     let genesis_path = work_dir.join("genesis-input.json");
@@ -64,7 +52,7 @@ fn init_chain_none_writes_no_spendable_faucet_key_and_validates_local_keys() {
     )
     .expect("write genesis file");
     let from_file_dir = work_dir.join("validator-from-file");
-    init_chain_from_genesis_file(
+    let from_file_err = init_chain_from_genesis_file(
         InitFromGenesisFileOptions {
             data_dir: from_file_dir.clone(),
             node_id: "validator-0".to_string(),
@@ -72,10 +60,11 @@ fn init_chain_none_writes_no_spendable_faucet_key_and_validates_local_keys() {
         },
         GenesisFaucetKeyTarget::None,
     )
-    .expect("init_chain_from_genesis_file with GenesisFaucetKeyTarget::None");
+    .expect_err("init_chain_from_genesis_file with GenesisFaucetKeyTarget::None must fail");
+    assert_eq!(from_file_err.kind(), io::ErrorKind::InvalidInput);
     assert!(
-        std::fs::symlink_metadata(from_file_dir.join(FAUCET_KEY_FILE)).is_err(),
-        "init_chain_from_genesis_file must never write faucet_key.json into data_dir"
+        !from_file_dir.exists(),
+        "init_chain_from_genesis_file must not create data_dir on refusal"
     );
 
     let _ = std::fs::remove_dir_all(&work_dir);
@@ -92,7 +81,7 @@ fn init_chain_write_outside_data_dir_writes_0600_key_outside_and_not_inside() {
             data_dir: data_dir.clone(),
             chain_id: "postfiat-e2-outside".to_string(),
             node_id: "validator-0".to_string(),
-            validator_count: 1,
+            validator_count: 2,
         },
         GenesisFaucetKeyTarget::WriteOutsideDataDir(faucet_key_path.clone()),
     )
@@ -110,6 +99,18 @@ fn init_chain_write_outside_data_dir_writes_0600_key_outside_and_not_inside() {
         Some(faucet_key.public_key_hex),
         faucet_account.public_key_hex
     );
+    let key_report = validate_local_keys(ValidatorKeysOptions {
+        data_dir,
+        validators: 2,
+        local_only: false,
+    })
+    .expect("validate_local_keys without faucet_key.json");
+    assert!(!key_report.faucet_key_present);
+    assert!(!key_report.faucet_key_valid);
+    assert!(!key_report.faucet_key_permissions_valid);
+    assert_eq!(key_report.faucet_address, faucet_account.address);
+    assert!(key_report.validator_keys_valid);
+    assert!(key_report.validator_key_permissions_valid);
     #[cfg(unix)]
     {
         let mode = std::fs::metadata(&faucet_key_path)
@@ -403,6 +404,41 @@ fn validate_local_keys_reports_faucet_key_present_when_fixture_key_exists() {
     assert_eq!(report.faucet_address, faucet_key.address);
     assert!(report.validator_keys_valid);
     assert!(report.validator_key_permissions_valid);
+
+    let _ = std::fs::remove_dir_all(&work_dir);
+}
+
+#[test]
+fn validate_transfer_key_file_outside_data_dir_refuses_inside_and_accepts_outside() {
+    let work_dir = unique_test_dir("postfiat-transfer-key-outside");
+    let data_dir = work_dir.join("validator-0");
+    std::fs::create_dir_all(&data_dir).expect("create data_dir");
+
+    let outside_key = work_dir.join("faucet_key.json");
+    validate_transfer_key_file_outside_data_dir(&data_dir, &outside_key)
+        .expect("outside key path must be accepted");
+
+    let inside_err =
+        validate_transfer_key_file_outside_data_dir(&data_dir, &data_dir.join(FAUCET_KEY_FILE))
+            .expect_err("inside key path must be refused");
+    assert_eq!(inside_err.kind(), io::ErrorKind::InvalidInput);
+
+    let traversal_err = validate_transfer_key_file_outside_data_dir(
+        &data_dir,
+        &data_dir.join("sub").join("..").join(FAUCET_KEY_FILE),
+    )
+    .expect_err("traversal into data_dir must be refused");
+    assert_eq!(traversal_err.kind(), io::ErrorKind::InvalidInput);
+
+    #[cfg(unix)]
+    {
+        let alias = work_dir.join("data-link");
+        symlink(&data_dir, &alias).expect("symlink to data_dir");
+        let symlink_err =
+            validate_transfer_key_file_outside_data_dir(&data_dir, &alias.join(FAUCET_KEY_FILE))
+                .expect_err("symlink resolving inside data_dir must be refused");
+        assert_eq!(symlink_err.kind(), io::ErrorKind::InvalidInput);
+    }
 
     let _ = std::fs::remove_dir_all(&work_dir);
 }

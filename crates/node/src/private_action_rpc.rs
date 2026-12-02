@@ -8,6 +8,9 @@
 // before certified send), and never builds or re-signs a batch.
 
 const PRIVATE_ACTION_SERVICE_INTERVAL_MS: u64 = 500;
+const PRIVATE_ACTION_VALIDATOR_LOOP_ACTIVE_CODE: &str = "rpc_validator_loop_active";
+const PRIVATE_ACTION_VALIDATOR_LOOP_ACTIVE_MESSAGE: &str =
+    "method `private_action_submit` is disabled while the validator block loop is active";
 
 fn is_private_action_method(method: &str) -> bool {
     matches!(method, "private_action_submit" | "private_action_receipt")
@@ -154,6 +157,13 @@ fn run_rpc_serve_private_action(
     context: &RpcServeConnectionContext,
 ) -> RpcResponse {
     let _worker = if request.method == "private_action_submit" {
+        if validator_loop::validator_loop_is_live(&context.data_dir) {
+            return rpc_serve_error_response(
+                &request.id,
+                PRIVATE_ACTION_VALIDATOR_LOOP_ACTIVE_CODE,
+                PRIVATE_ACTION_VALIDATOR_LOOP_ACTIVE_MESSAGE,
+            );
+        }
         if !reserve_private_attempt(context) {
             return rpc_serve_error_response(
                 &request.id,
@@ -259,9 +269,10 @@ fn rpc_serve_readiness_service(
 }
 
 /// `private_readiness` served by rpc-serve: the admission switch is this
-/// server's own `--allow-private-action-admission` setting and the custody is
-/// its own store and signer, never request parameters (the only parameter is
-/// the optional `pool_id`).
+/// server's own `--allow-private-action-admission` setting (reported `off`
+/// while the validator block loop is active, since `private_action_submit` is
+/// disabled) and the custody is its own store and signer, never request
+/// parameters (the only parameter is the optional `pool_id`).
 fn run_rpc_serve_private_readiness(
     request: &RpcRequest,
     context: &RpcServeConnectionContext,
@@ -285,10 +296,12 @@ fn run_rpc_serve_private_readiness(
             )
         }
     };
+    let admission_active = context.allow_private_action_admission
+        && !validator_loop::validator_loop_is_live(&context.data_dir);
     match postfiat_node::private_readiness(postfiat_node::PrivateReadinessOptions {
         data_dir: context.data_dir.clone(),
         pool_id,
-        admission_switch: Some(context.allow_private_action_admission),
+        admission_switch: Some(admission_active),
         service: Some(rpc_serve_readiness_service(context)),
     }) {
         Ok(report) => {
@@ -313,6 +326,11 @@ fn run_rpc_serve_private_readiness(
 /// Local `postfiat-node rpc --method private_action_*`: flat flags, or
 /// `--action-file` for the action text.
 fn run_rpc_private_action(id: &str, method: &str, flags: &[String], data_dir: &Path) -> Result<(), String> {
+    if method == "private_action_submit" && validator_loop::validator_loop_is_live(data_dir) {
+        return Err(format!(
+            "rpc {method} failed: {PRIVATE_ACTION_VALIDATOR_LOOP_ACTIVE_CODE}: {PRIVATE_ACTION_VALIDATOR_LOOP_ACTIVE_MESSAGE}"
+        ));
+    }
     let mut params = serde_json::Map::new();
     let names: &[&str] = if method == "private_action_submit" {
         &[
@@ -369,6 +387,9 @@ fn run_rpc_private_action(id: &str, method: &str, flags: &[String], data_dir: &P
 fn private_action_round_service_pass(
     context: &RpcServeConnectionContext,
 ) -> std::io::Result<Vec<postfiat_node::PrivateActionServiceStep>> {
+    if validator_loop::validator_loop_is_live(&context.data_dir) {
+        return Ok(Vec::new());
+    }
     postfiat_node::private_action_service_step(
         &context.data_dir,
         // Pre-filter at view 0 so a non-proposer never writes `dispatched`;
@@ -681,5 +702,213 @@ mod private_action_rpc_tests {
             "private_action_duplicate: already reserved",
         ));
         assert_eq!(parts, ("private_action_duplicate".to_string(), "already reserved".to_string()));
+    }
+
+    fn current_unix_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_millis() as u64
+    }
+
+    fn write_validator_loop_heartbeat(root: &Path, unix_ms: u64) {
+        let dir = root.join(validator_loop::VALIDATOR_LOOP_DIR);
+        std::fs::create_dir_all(&dir).expect("create validator-loop dir");
+        let payload = serde_json::json!({
+            "schema": "postfiat-validator-loop-heartbeat-v1",
+            "node_id": "validator-0",
+            "pid": std::process::id(),
+            "unix_ms": unix_ms,
+            "height": 1,
+            "view": 0,
+        });
+        std::fs::write(
+            dir.join("heartbeat.json"),
+            serde_json::to_vec(&payload).expect("heartbeat json"),
+        )
+        .expect("write heartbeat");
+    }
+
+    #[test]
+    fn private_action_submit_refused_while_validator_loop_is_live_but_receipt_allowed() {
+        let root = std::env::temp_dir().join(format!(
+            "postfiat-private-action-loop-guard-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        init(InitOptions {
+            data_dir: root.clone(),
+            chain_id: "private-action-loop-guard-test".to_string(),
+            node_id: "validator-0".to_string(),
+            validator_count: 1,
+        })
+        .expect("init node");
+        std::fs::write(root.join("topology.json"), "{}").expect("topology placeholder");
+        write_validator_loop_heartbeat(&root, current_unix_ms());
+
+        let intent_id = "ab".repeat(48);
+        let submit = RpcRequest::new(
+            "submit-live",
+            "private_action_submit",
+            serde_json::json!({
+                "chain_id": "private-action-loop-guard-test",
+                "genesis_hash": "00".repeat(32),
+                "protocol_version": 1,
+                "pool_id": "asset-orchard-v1",
+                "session_scope": "native:test",
+                "intent_id": intent_id,
+                "action_json": "{}",
+                "action_hash": "cd".repeat(32),
+            }),
+        );
+        let receipt = RpcRequest::new(
+            "receipt-live",
+            "private_action_receipt",
+            serde_json::json!({ "intent_id": "ab".repeat(48) }),
+        );
+
+        let submit_responses = private_action_serve(&root, true, &[submit]);
+        assert!(!submit_responses[0].ok);
+        let err = submit_responses[0].error.as_ref().expect("submit error");
+        assert_eq!(err.code, "rpc_validator_loop_active");
+        assert!(
+            err.message.contains("validator block loop is active"),
+            "{}",
+            err.message
+        );
+        assert!(
+            !root.join("private_action_admission/records.jsonl").exists(),
+            "refused submit must not create admission records"
+        );
+        assert!(
+            !root.join("private_action_admission").exists(),
+            "refused submit must not create admission directory"
+        );
+
+        let receipt_responses = private_action_serve(&root, true, &[receipt]);
+        assert!(receipt_responses[0].ok, "{:?}", receipt_responses[0].error);
+        assert_eq!(
+            receipt_responses[0].result.as_ref().unwrap()["state"],
+            "pending_unknown"
+        );
+        assert!(!root.join("private_action_admission/records.jsonl").exists());
+
+        // Local CLI `postfiat-node rpc --method private_action_submit` also refuses
+        // while the validator loop is live, while `private_action_receipt` stays allowed.
+        let cli_submit_err = run_rpc_private_action(
+            "cli-submit-live",
+            "private_action_submit",
+            &[
+                "--chain-id".to_string(),
+                "private-action-loop-guard-test".to_string(),
+                "--genesis-hash".to_string(),
+                "00".repeat(32),
+                "--protocol-version".to_string(),
+                "1".to_string(),
+                "--pool-id".to_string(),
+                "asset-orchard-v1".to_string(),
+                "--session-scope".to_string(),
+                "native:test".to_string(),
+                "--intent-id".to_string(),
+                "ab".repeat(48),
+                "--action-json".to_string(),
+                "{}".to_string(),
+                "--action-hash".to_string(),
+                "cd".repeat(32),
+            ],
+            &root,
+        )
+        .expect_err("local CLI submit must refuse while validator loop is live");
+        assert!(
+            cli_submit_err.contains("rpc_validator_loop_active"),
+            "{cli_submit_err}"
+        );
+        assert!(
+            cli_submit_err.contains("validator block loop is active"),
+            "{cli_submit_err}"
+        );
+        assert!(!root.join("private_action_admission/records.jsonl").exists());
+
+        run_rpc_private_action(
+            "cli-receipt-live",
+            "private_action_receipt",
+            &["--intent-id".to_string(), "ab".repeat(48)],
+            &root,
+        )
+        .expect("local CLI receipt must remain allowed while validator loop is live");
+
+        // Once the heartbeat is stale, local CLI submit is no longer blocked by the loop guard.
+        write_validator_loop_heartbeat(&root, current_unix_ms().saturating_sub(120_000));
+        let stale_err =
+            run_rpc_private_action("cli-submit-stale", "private_action_submit", &[], &root)
+                .expect_err("missing flags error expected after heartbeat goes stale");
+        assert!(
+            !stale_err.contains("rpc_validator_loop_active"),
+            "stale heartbeat must not trigger loop guard: {stale_err}"
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn rpc_serve_readiness_reports_admission_switch_off_while_validator_loop_is_live() {
+        let root = std::env::temp_dir().join(format!(
+            "postfiat-private-readiness-loop-guard-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        init(InitOptions {
+            data_dir: root.clone(),
+            chain_id: "private-readiness-loop-guard-test".to_string(),
+            node_id: "validator-0".to_string(),
+            validator_count: 1,
+        })
+        .expect("init node");
+        std::fs::write(root.join("topology.json"), "{}").expect("topology placeholder");
+        postfiat_node::private_readiness(postfiat_node::PrivateReadinessOptions {
+            data_dir: root.clone(),
+            pool_id: None,
+            admission_switch: None,
+            service: None,
+        })
+        .expect("build the readiness verifying keys");
+
+        let readiness = RpcRequest::new("readiness", "private_readiness", serde_json::json!({}));
+
+        write_validator_loop_heartbeat(&root, current_unix_ms());
+        let live = private_action_serve(&root, true, std::slice::from_ref(&readiness));
+        assert!(live[0].ok, "{:?}", live[0].error);
+        assert_eq!(
+            live[0].result.as_ref().unwrap()["admission_switch"]["state"],
+            "off"
+        );
+
+        write_validator_loop_heartbeat(&root, current_unix_ms().saturating_sub(120_000));
+        let stale = private_action_serve(&root, true, std::slice::from_ref(&readiness));
+        assert!(stale[0].ok, "{:?}", stale[0].error);
+        assert_eq!(
+            stale[0].result.as_ref().unwrap()["admission_switch"]["state"],
+            "on"
+        );
+
+        std::fs::remove_file(
+            root.join(validator_loop::VALIDATOR_LOOP_DIR)
+                .join("heartbeat.json"),
+        )
+        .expect("remove heartbeat");
+        let absent = private_action_serve(&root, true, &[readiness]);
+        assert!(absent[0].ok, "{:?}", absent[0].error);
+        assert_eq!(
+            absent[0].result.as_ref().unwrap()["admission_switch"]["state"],
+            "on"
+        );
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }

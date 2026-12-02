@@ -1818,6 +1818,62 @@ mod quorum_delivery_six_validator_tests {
         assert!(fleet.serving(runner), "validator-{runner}'s service exited");
     }
 
+    /// One peer that claims to be far ahead with its history pruned does not
+    /// make an up-to-date validator stranded: four peers at the same tip
+    /// outweigh it, as in the height reconciliation (f + 1 must agree).
+    #[test]
+    fn one_peer_claiming_pruned_history_does_not_strand_a_current_validator() {
+        let _guard = QUORUM_DELIVERY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut fleet = Fleet::new("quorum-delivery-false-pruning");
+        let mut tip = serde_json::to_value(fleet.status(5)).expect("status JSON");
+        tip["block_height"] = serde_json::json!(100);
+        fleet.switch_off(5);
+        drop(fleet.held_off[5].take());
+        let listener = bind_validator_listener(fleet.ports[5], None);
+        // validator-5 now answers: tip 100, history from 101 only.
+        let liar = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept catch-up");
+            for _ in 0..2 {
+                let line = read_transport_line(&stream, "catch-up request").expect("request");
+                let request: serde_json::Value = serde_json::from_str(&line).expect("JSON");
+                let result = match request["method"].as_str().expect("method") {
+                    "tip" => tip.clone(),
+                    "certified_blocks" => serde_json::json!({
+                        "blocks": [],
+                        "tip_height": 100,
+                        "history_starts_at": 101,
+                    }),
+                    method => panic!("unexpected method {method}"),
+                };
+                let response = serde_json::json!({
+                    "schema": "postfiat-transport-catch-up-read-response-v1",
+                    "topology_id": request["topology_id"],
+                    "from": "validator-5",
+                    "request_message_id": request["frame"]["message_id"],
+                    "result": result,
+                });
+                writeln!(stream, "{response}").expect("response");
+            }
+        });
+        request_validator_catch_up(&fleet.data_dirs[0]);
+        let started = Instant::now();
+        let state = loop {
+            let state = validator_catch_up_state(&fleet.data_dirs[0]);
+            if !state.in_progress || started.elapsed() > Duration::from_secs(30) {
+                break state;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        liar.join().expect("liar");
+        assert!(!state.in_progress, "the pull did not finish: {state:?}");
+        assert_eq!(state.local_height, 0);
+        assert_eq!(state.highest_seen_height, 0, "{state:?}");
+        assert_eq!(state.history_unavailable_from, None, "{state:?}");
+        assert!(state.current, "{state:?}");
+    }
+
     /// A peer that answers one byte at a time cannot hold a catch-up read past
     /// its timeout: the timeout is a deadline for the whole request, not a
     /// limit on the gap between two bytes.

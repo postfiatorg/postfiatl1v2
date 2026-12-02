@@ -1,7 +1,7 @@
 # RPC Method Inventory
 
 Status: code-derived inventory
-Date: 2026-11-27
+Date: 2026-12-01
 Report: `docs/runbooks/rpc-method-inventory.json`
 
 This inventory is generated from Rust SDK method constants, node RPC dispatch,
@@ -14,13 +14,13 @@ method lacks an explicit posture.
 
 ## Summary
 
-- Total methods observed: 175
-- Read-only public methods: 92
+- Total methods observed: 177
+- Read-only public methods: 93
 - Public cryptographically authorized protocol mutations: 12
 - Controlled write gated methods: 17
 - Privacy-alpha gated methods: 4
 - Private action admission methods: 2
-- Owned-lane methods (switchable): 8
+- Owned-lane methods (switchable): 9
 - Operator/local-only methods: 40
 - Unclassified methods: 0
 - Classification checks: PASS
@@ -74,6 +74,7 @@ method lacks an explicit posture.
 | atomic_swap_fee_quote | read_only_public | yes | no | yes | yes | no |  |
 | batch_archive | read_only_public | yes | no | yes | yes | yes | bounded batch payload archive read |
 | batch_transfer | operator_or_local_only | no | no | yes | no | no |  |
+| block_attendance | read_only_public | yes | no | yes | yes | yes | read-only per-height attendance from blocks alone: in certificate, late vote carried on chain, or absent |
 | block_vote_records | read_only_public | yes | no | yes | yes | yes | read-only proposer vote records (who answered each vote request, late votes included) for the validator uptime feed |
 | blocks | read_only_public | yes | no | yes | yes | yes | bounded block query; node/Rust SDK/Python support from_height |
 | book_offers | read_only_public | yes | no | yes | yes | yes |  |
@@ -171,6 +172,7 @@ method lacks an explicit posture.
 | owned-unwrap-sign | operator_or_local_only | no | no | yes | no | no |  |
 | owned_apply | owned_lane_gated | yes | no | no | no | yes |  |
 | owned_apply_v3 | owned_lane_gated | yes | no | no | no | yes |  |
+| owned_cancel_attest_v3 | owned_lane_gated | yes | no | no | no | yes |  |
 | owned_certificate | read_only_public | yes | no | no | yes | yes |  |
 | owned_fence_status | read_only_public | yes | no | yes | no | yes | this validator's ML-DSA-signed FastPay fence status for a lock, from certified blocks only; typed refusal in signer-socket mode |
 | owned_objects | read_only_public | yes | no | yes | yes | yes |  |

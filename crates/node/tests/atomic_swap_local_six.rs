@@ -359,7 +359,7 @@ fn advance_certified_chain_to_height(data_dirs: &[PathBuf], target_height: u64) 
         let batch_file = data_dir.join(format!("{stem}.batch.json"));
         create_transfer_batch(BatchTransferOptions {
             data_dir: data_dir.to_path_buf(),
-            key_file: None,
+            key_file: Some(data_dir.join(postfiat_node::FAUCET_KEY_FILE)),
             to: "pfproofheightpadding000000000000000000".to_string(),
             amount: 10,
             batch_file: batch_file.clone(),
@@ -1142,7 +1142,7 @@ fn fund_wallet(data_dir: &Path, address: &str, name: &str) {
     let batch = data_dir.join(format!("{name}.batch.json"));
     create_transfer_batch(BatchTransferOptions {
         data_dir: data_dir.to_path_buf(),
-        key_file: None,
+        key_file: Some(data_dir.join(postfiat_node::FAUCET_KEY_FILE)),
         to: address.to_string(),
         amount: 1_000_000,
         batch_file: batch,
