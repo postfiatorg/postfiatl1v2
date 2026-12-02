@@ -13,7 +13,7 @@ path = "docs/specs/pfusdc-solana-alpenglow-ingress-spec.md"
 
 [[proofs]]
 package = "formal/lean/bridge-finality"
-covers = "crates/types/src/solana_bridge.rs, crates/execution/src/solana_bridge.rs (BridgeFinality/SolanaBridge.lean deposit ingress model; does not cover exit/refund or solana/ on-chain programs)"
+covers = "hand-written model of crates/types/src/solana_bridge.rs and crates/execution/src/solana_bridge.rs (BridgeFinality/SolanaBridge.lean deposit ingress model; HandoffProofSound is assumed; does not cover exit/refund or solana/ on-chain programs)"
 
 [code]
 paths = ["solana"]
