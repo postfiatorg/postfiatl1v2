@@ -313,6 +313,7 @@ fn dry_run_fastpay_committee_batch(
         height,
         false,
         shielded.asset_orchard_balances(),
+        None,
     );
     match receipts.as_slice() {
         [receipt] if receipt.accepted && receipt.code == "fastpay_recovery_committee_rotated" => {

@@ -3594,6 +3594,48 @@ pub(super) fn verify_fastpay_committee_rules_v1_with_min_window(
     Ok(())
 }
 
+/// Governance BFT quorum v1 admits a validator registry update only when no
+/// other one is pending, and at most one per batch. Each update binds the
+/// registry root of its signing time, so a second one recorded before the
+/// first activates fails its previous-root check at activation and no node
+/// could commit that block.
+fn verify_one_pending_validator_registry_update(
+    governance: &GovernanceState,
+    registry: &ValidatorRegistry,
+    batch: &GovernanceActionBatch,
+    proposal_slot: u64,
+) -> io::Result<()> {
+    if batch.validator_registry_updates.len() > 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "governance_bft_quorum_v1: one validator registry update per governance batch",
+        ));
+    }
+    if let Some(pending) =
+        crate::execution_actions::pending_validator_registry_update(governance, proposal_slot)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "governance_bft_quorum_v1: validator registry update `{}` is pending until \
+                 block {}; another one is refused until it activates",
+                pending.update_id, pending.activation_height
+            ),
+        ));
+    }
+    // The update takes the only pending slot: it must be able to activate.
+    for update in &batch.validator_registry_updates {
+        if let Some(reason) = crate::execution_actions::gated_registry_update_refusal(
+            Some(registry),
+            update,
+            proposal_slot,
+        ) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, reason));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn verify_signed_governance_batch(
     genesis: &Genesis,
     governance: &GovernanceState,
@@ -3624,6 +3666,11 @@ pub(super) fn verify_signed_governance_batch(
                 "storage commitment cancellation height does not match proposal slot",
             ));
         }
+    }
+    if !batch.validator_registry_updates.is_empty()
+        && postfiat_types::governance_bft_quorum_v1_active(genesis, governance, proposal_slot)
+    {
+        verify_one_pending_validator_registry_update(governance, registry, batch, proposal_slot)?;
     }
     match crate::cobalt_handoff::verify_governance_authority_batch(
         genesis,

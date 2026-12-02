@@ -3544,6 +3544,7 @@ pub(super) fn replay_archived_payload(
                     block.header.height,
                     true,
                     state.shielded.asset_orchard_balances(),
+                    Some(state.validator_registry),
                 ),
             )
         }

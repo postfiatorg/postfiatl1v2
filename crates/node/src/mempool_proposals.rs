@@ -4434,6 +4434,7 @@ fn build_governance_batch_proposal(
         block_height,
         false,
         shielded.asset_orchard_balances(),
+        Some(&registry),
     );
     let (proposed_ordered_batches, ordered_history) =
         proposed_ordered_state(store, &genesis, &batch.batch_id, block_height)?;
