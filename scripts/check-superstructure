@@ -8,7 +8,7 @@ It also reports source folders that no component claims.
 
 Usage: scripts/check-superstructure [--json] [--strict] [--check-urls]
 
-A broken manifest is an error. A core component with no spec is a gap: it is reported, and it fails only with --strict.
+A broken manifest is an error. A core component with no spec, or with neither [[proofs]] nor proof_not_applicable, is a gap: it is reported, and it fails only with --strict.
 --check-urls fetches every declared post address and reports any that does not answer 200 as an error.
 """
 import json, os, sys, glob
@@ -51,6 +51,19 @@ def main():
         if spec and not exists(spec): errors.append(f"{where}: spec.path does not exist: {spec}")
         if not spec:
             (gaps if m.get("core") else warnings).append(f"{where}: no spec" + (" (a core component must have one)" if m.get("core") else ""))
+        pna = m.get("proof_not_applicable")
+        if pna is not None:
+            if not isinstance(pna, str) or not pna.strip():
+                errors.append(f"{where}: proof_not_applicable must be a non-empty string")
+            elif m.get("proofs"):
+                errors.append(f"{where}: cannot declare both [[proofs]] and proof_not_applicable")
+        has_valid_proof = any(
+            isinstance(item.get("package"), str) and item["package"].strip()
+            and isinstance(item.get("covers"), str) and item["covers"].strip()
+            for item in (m.get("proofs") or [])
+        )
+        if m.get("core") and not has_valid_proof and not (isinstance(pna, str) and pna.strip()):
+            gaps.append(f"{where}: no proofs (with non-empty package and covers) or proof_not_applicable (a core component must declare one)")
         for sect, key in (("docs", "path"), ("proofs", "package"), ("verification", "path"), ("live", "path")):
             for item in m.get(sect, []):
                 p = item.get(key, "")
@@ -83,8 +96,22 @@ def main():
             rel = os.path.relpath(full, ROOT)
             if os.path.isdir(full) and not any(rel == c or rel.startswith(c + "/") or c.startswith(rel + "/") for c in claimed):
                 unclaimed.append(rel)
-    report = {"components": len(comps), "with_spec": sum(1 for m in comps.values() if (m.get("spec") or {}).get("path")),
-              "with_proof": sum(1 for m in comps.values() if m.get("proofs")), "errors": errors, "gaps": gaps, "warnings": warnings, "unclaimed_source_folders": unclaimed}
+    pna_map = {
+        cid: m["proof_not_applicable"]
+        for cid, m in comps.items()
+        if isinstance(m.get("proof_not_applicable"), str) and m["proof_not_applicable"].strip()
+    }
+    report = {
+        "components": len(comps),
+        "with_spec": sum(1 for m in comps.values() if (m.get("spec") or {}).get("path")),
+        "with_proof": sum(1 for m in comps.values() if any(
+            isinstance(item.get("package"), str) and item["package"].strip()
+            and isinstance(item.get("covers"), str) and item["covers"].strip()
+            for item in (m.get("proofs") or [])
+        )),
+        "proof_not_applicable": pna_map,
+        "errors": errors, "gaps": gaps, "warnings": warnings, "unclaimed_source_folders": unclaimed,
+    }
     # the priority list: every entry points at a real document, real components and well-formed task ids
     pr_path = os.path.join(SS, "priorities.toml"); n_pri = 0
     if os.path.isfile(pr_path):
