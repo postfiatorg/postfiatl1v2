@@ -6,6 +6,7 @@ visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
 summary = "FastPay Payment Recovery v1"
 depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
+tasks = ["task_0430af999343e31b93002872c2e78f21"]
 
 [spec]
 path = "docs/specs/fastpay-payment-recovery-v1.md"
