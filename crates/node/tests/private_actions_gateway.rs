@@ -1026,13 +1026,18 @@ fn gateway_admits_a_user_proven_ingress_through_the_real_node() {
         let opening: Value =
             serde_json::from_slice(&fs::read(harness.root.join(note)).expect("note"))
                 .expect("note json");
-        for field in ["rho", "psi", "rcm"] {
-            let value = opening["note"][field]
+        for field in ["nk", "rivk", "spend_auth_signing_key", "rseed"] {
+            let value = opening[field]
                 .as_str()
-                .expect("opening field")
+                .expect("wallet note secret field")
                 .to_string();
-            secrets.push(("note opening field", hex_forms(&value)));
+            secrets.push(("wallet note secret field", hex_forms(&value)));
         }
+        let diversifier = opening["note"]["diversifier"]
+            .as_str()
+            .expect("diversifier")
+            .to_string();
+        secrets.push(("note diversifier", hex_forms(&diversifier)));
     }
     for dir in &validator_dirs {
         for key in validator_private_keys(dir) {

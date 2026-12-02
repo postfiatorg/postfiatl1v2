@@ -2,20 +2,20 @@
         label: &str,
         artifact: &str,
         private_notes: &[&AssetOrchardWalletNote],
+        allow_ingress_commitment_opening: bool,
     ) {
-        for forbidden_field in [
+        let mut forbidden_fields = vec![
             "note",
             "diversifier",
-            "g_d",
-            "pk_d",
-            "rho",
-            "psi",
-            "rcm",
             "nk",
             "rivk",
             "spend_auth_signing_key",
             "rseed",
-        ] {
+        ];
+        if !allow_ingress_commitment_opening {
+            forbidden_fields.extend(["g_d", "pk_d", "rho", "psi", "rcm"]);
+        }
+        for forbidden_field in forbidden_fields {
             let encoded_field = format!("\"{forbidden_field}\"");
             assert!(
                 !artifact.contains(&encoded_field),
@@ -24,18 +24,22 @@
         }
 
         for note in private_notes {
-            let private_values = [
+            let mut private_values = vec![
                 note.note.diversifier.as_str(),
-                note.note.g_d.as_hex(),
-                note.note.pk_d.as_hex(),
-                note.note.rho.as_hex(),
-                note.note.psi.as_hex(),
-                note.note.rcm.as_str(),
                 note.nk.expose_secret().as_hex(),
                 note.rivk.expose_secret().as_str(),
                 note.spend_auth_signing_key.expose_secret().as_str(),
                 note.rseed.expose_secret().as_str(),
             ];
+            if !allow_ingress_commitment_opening {
+                private_values.extend([
+                    note.note.g_d.as_hex(),
+                    note.note.pk_d.as_hex(),
+                    note.note.rho.as_hex(),
+                    note.note.psi.as_hex(),
+                    note.note.rcm.as_str(),
+                ]);
+            }
             for private_value in private_values {
                 assert!(
                     !private_value.is_empty(),
@@ -462,16 +466,33 @@
         })
         .expect("create AssetOrchard ingress batch");
         let serialized_batch = serde_json::to_string(&batch).expect("serialize ingress batch");
-        for forbidden in ["\"note\"", "\"rho\"", "\"psi\"", "\"rcm\"", "\"value\""] {
+        for forbidden in [
+            "\"note\"",
+            "\"diversifier\"",
+            "\"nk\"",
+            "\"rivk\"",
+            "\"spend_auth_signing_key\"",
+            "\"rseed\"",
+            "\"value\"",
+        ] {
             assert!(
                 !serialized_batch.contains(forbidden),
-                "live AssetOrchard ingress leaked private note field {forbidden}: {serialized_batch}"
+                "live AssetOrchard ingress leaked private secret field {forbidden}: {serialized_batch}"
             );
         }
-        assert!(matches!(
-            batch.actions.first(),
-            Some(ShieldedAction::AssetOrchardIngressV2(_))
-        ));
+        let Some(ShieldedAction::AssetOrchardIngressV2(ingress_payload)) = batch.actions.first()
+        else {
+            panic!("expected AssetOrchardIngressV2 batch action");
+        };
+        let opening = ingress_payload
+            .commitment_opening
+            .as_ref()
+            .expect("honest ingress v2 builder attaches commitment_opening");
+        assert_eq!(opening.g_d, reloaded_note.note.g_d.as_hex());
+        assert_eq!(opening.pk_d, reloaded_note.note.pk_d.as_hex());
+        assert_eq!(opening.rho, reloaded_note.note.rho.as_hex());
+        assert_eq!(opening.psi, reloaded_note.note.psi.as_hex());
+        assert_eq!(opening.rcm, reloaded_note.note.rcm.expose_secret().as_str());
 
         let receipts = apply_shielded_batch(ApplyBatchOptions {
             data_dir: data_dir.clone(),
@@ -1570,7 +1591,37 @@
             ),
         ];
         for (label, artifact) in &public_artifacts {
-            assert_asset_orchard_public_artifact_redacted(label, artifact, &private_notes);
+            let is_ingress_carrier = matches!(
+                *label,
+                "ingress-a-envelope"
+                    | "ingress-b-envelope"
+                    | "ingress-a-batch"
+                    | "ingress-b-batch"
+                    | "batch-archive"
+            );
+            assert_asset_orchard_public_artifact_redacted(
+                label,
+                artifact,
+                &private_notes,
+                is_ingress_carrier,
+            );
+            if is_ingress_carrier {
+                // Swap output note openings must still never appear even in ingress/archive artifacts.
+                for swap_output in [&original_output_a, &original_output_b] {
+                    for value in [
+                        swap_output.note.g_d.as_hex(),
+                        swap_output.note.pk_d.as_hex(),
+                        swap_output.note.rho.as_hex(),
+                        swap_output.note.psi.as_hex(),
+                        swap_output.note.rcm.as_str(),
+                    ] {
+                        assert!(
+                            !artifact.contains(value),
+                            "public AssetOrchard artifact {label} leaked a swap output opening value"
+                        );
+                    }
+                }
+            }
         }
 
         fs::remove_dir_all(data_dir).expect("cleanup asset orchard swap from ingress test");

@@ -10,7 +10,8 @@ use postfiat_node::build_atomic_shielded_action_batch;
 use postfiat_privacy_orchard::{asset_orchard as ao, asset_orchard_circuit as aoc};
 use postfiat_types::{
     parse_private_public_action, private_action_hash, private_intent_id, AssetBurnOperation,
-    AssetOrchardEgressActionPayload, AssetOrchardIngressActionPayload, AssetOrchardIngressNote,
+    AssetOrchardEgressActionPayload, AssetOrchardIngressActionPayload,
+    AssetOrchardIngressCommitmentOpening, AssetOrchardIngressNote,
     AssetOrchardIngressV2ActionPayload, AssetOrchardPrivateEgressActionPayload,
     AssetTransactionOperation, Genesis, PrivateActionDomain, PrivateActionRequest,
     PrivateReceiptResponse, PrivateSnapshotRequest, PrivateSnapshotResponse, PrivateSubmitResponse,
@@ -98,6 +99,7 @@ fn ingress_v2(genesis: &Genesis) -> AssetOrchardIngressV2ActionPayload {
         amount: 1_000_000,
         output_commitment: field(3),
         encrypted_output: hex(0x44, 580),
+        commitment_opening: None,
     }
 }
 
@@ -484,4 +486,40 @@ fn manifest_matches_the_pinned_code_constants() {
         PFUSDC_ASSET_ID
     );
     assert_eq!(assets["assets"]["pfUSDC"]["issuer"]["value"], PFUSDC_ISSUER);
+}
+
+#[test]
+fn ingress_v2_commitment_opening_parses_strictly() {
+    let genesis = devnet_genesis();
+    let mut bound = ingress_v2(&genesis);
+    bound.commitment_opening = Some(AssetOrchardIngressCommitmentOpening {
+        g_d: PALLAS_GENERATOR.to_string(),
+        pk_d: PALLAS_GENERATOR.to_string(),
+        rho: field(22),
+        psi: field(23),
+        rcm: field(24),
+    });
+    let action = ShieldedAction::AssetOrchardIngressV2(bound);
+    let action_json = serde_json::to_string(&action).expect("bound ingress json");
+    let parsed = parse_private_public_action(&action_json).expect("strict parse bound ingress");
+    assert_eq!(parsed, action);
+
+    let mut extra_subfield = serde_json::to_value(&action).expect("bound value");
+    extra_subfield["commitment_opening"]
+        .as_object_mut()
+        .expect("opening object")
+        .insert("nk".to_string(), json!(field(25)));
+    assert_eq!(
+        parse_private_public_action(&serde_json::to_string(&extra_subfield).expect("json"))
+            .expect_err("extra subfield must be refused"),
+        "private_action_unknown_fields"
+    );
+
+    let mut null_opening = serde_json::to_value(&action).expect("bound value");
+    null_opening["commitment_opening"] = Value::Null;
+    assert_eq!(
+        parse_private_public_action(&serde_json::to_string(&null_opening).expect("json"))
+            .expect_err("null commitment_opening must be refused"),
+        "private_action_unknown_fields"
+    );
 }
