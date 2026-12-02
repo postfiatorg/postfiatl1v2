@@ -16,7 +16,7 @@ path = "docs/specs/mldsa-ntt-precompile-spec.md"
 
 [[proofs]]
 package = "formal/lean/crypto-provider"
-covers = "crates/crypto_provider/src/lib.rs (the 4 signing contexts in lib.rs:19-22, MlDsa65PreparedCache, prepared_ml_dsa_65_verify, ml_dsa_65_verify_arrays_reference — cached path exists only under feature mldsa-guest-acceleration), crates/crypto_provider/src/address.rs (parse_address, format_checksummed, validate_canonical_address, recipient_error_code; does not cover ~25 signing contexts in crates/node, crates/ordering_fast, and crates/types, lib.rs:114-119 length checks, FIPS 204 lattice math, or SP1 NTT precompiles)"
+covers = "crates/crypto_provider/src/lib.rs (the 4 signing contexts in lib.rs:19-22, MlDsa65PreparedCache, prepared_ml_dsa_65_verify, ml_dsa_65_verify_arrays_reference — cached path exists only under feature mldsa-guest-acceleration), crates/crypto_provider/src/address.rs (parse_address, format_checksummed, validate_canonical_address, recipient_error_code; does not cover the other 55 of the 59 signing contexts, declared beside their callers in crates/node, crates/ordering_fast, crates/types and elsewhere, lib.rs:114-119 length checks, FIPS 204 lattice math, or SP1 NTT precompiles)"
 
 [code]
 paths = ["crates/crypto_provider"]
