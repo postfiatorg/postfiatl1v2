@@ -32,7 +32,7 @@ path = "docs/specs/improving-fastpay-latency.md"
 
 [[proofs]]
 package = "formal/lean/fastpay-v3"
-covers = "crates/execution/src/owned_transfer_recovery.rs"
+covers = "hand-written model of recovery decision rules in crates/execution/src/owned_transfer_recovery.rs; single committee (does not cover committee rotation, cryptography, or crates/fastpay-prototype)"
 
 [[live]]
 kind = "deployment record"
