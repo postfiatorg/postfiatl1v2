@@ -75,11 +75,13 @@ private theorem nodup_append_disjoint {α : Type} (xs ys : List α)
     intro x hx
     exact hdisj x (List.mem_cons_of_mem _ hx)
 
-/-- General BFT quorum intersection: given any two duplicate-free quorums `q1, q2 ⊆ univ`
-    of size `≥ quorum univ.length`, and any Byzantine set `byz` of size `≤ faultTolerance univ.length`,
+/-- General BFT quorum intersection: given any duplicate-free committee `univ` of
+    size `n ≥ 4`, any two duplicate-free quorums `q1, q2 ⊆ univ` of size `≥ quorum univ.length`,
+    and any Byzantine set `byz` of size `≤ faultTolerance univ.length`,
     there exists an honest validator `v ∈ q1 ∩ q2` with `v ∉ byz`. -/
 theorem fastswap_quorum_intersection_honest
     (univ q1 q2 byz : List Nat)
+    (_huniv_nd : univ.Nodup)
     (hn : univ.length ≥ 4)
     (hq1_nd : q1.Nodup) (hq2_nd : q2.Nodup)
     (hq1_sub : ∀ v ∈ q1, v ∈ univ) (hq2_sub : ∀ v ∈ q2, v ∈ univ)
@@ -501,53 +503,83 @@ theorem honestApply_preserves_safe (v v' : HonestValidator) (s : Nat) (d : Decis
               exact absurd hxeq.symm hx
         · contradiction
 
-/-- System-level decision-QC exclusivity: with `n ≥ 4` validators and `≤ f`
-    Byzantine validators, if every honest validator maintains `HonestValidator.Safe`
-    and every honest vote in a QC was cast by that validator, then a swap CANNOT
-    obtain both a `confirm` decision QC and a `cancel` decision QC. -/
+/-- One honest validator step (`honestPrepare`, `honestCommit`, or `honestApply`). -/
+inductive HonestStep : HonestValidator → HonestValidator → Prop where
+  | prepare {v v' : HonestValidator} {s : Nat}
+      (h : honestPrepare v s = some v') : HonestStep v v'
+  | commit {v v' : HonestValidator} {s : Nat} {d : Decision}
+      (h : honestCommit v s d = some v') : HonestStep v v'
+  | apply {v v' : HonestValidator} {s : Nat} {d : Decision}
+      (h : honestApply v s d = some v') : HonestStep v v'
+
+/-- Reachable honest validator states starting from `HonestValidator.empty`. -/
+inductive HonestReachable : HonestValidator → Prop where
+  | init : HonestReachable HonestValidator.empty
+  | step {v v' : HonestValidator}
+      (hr : HonestReachable v) (hs : HonestStep v v') : HonestReachable v'
+
+/-- Every reachable honest validator state satisfies `HonestValidator.Safe`. -/
+theorem honestReachable_safe (v : HonestValidator) (hr : HonestReachable v) :
+    v.Safe := by
+  induction hr with
+  | init => exact honestEmpty_safe
+  | step _ hs ih =>
+    cases hs with
+    | prepare h => exact honestPrepare_preserves_safe _ _ _ ih h
+    | commit h => exact honestCommit_preserves_safe _ _ _ _ ih h
+    | apply h => exact honestApply_preserves_safe _ _ _ _ ih h
+
+/-- System-level decision-QC exclusivity: with a duplicate-free committee `univ`
+    of size `n ≥ 4` and `≤ f` Byzantine validators, if every honest validator
+    state is `HonestReachable` and every honest vote in a QC was cast by that
+    validator, then a swap CANNOT obtain both a `confirm` decision QC and a
+    `cancel` decision QC. -/
 theorem fastswap_no_conflicting_decision_qcs
     (univ qConfirm qCancel byz : List Nat)
     (stateOf : Nat → HonestValidator)
     (s : Nat)
+    (huniv_nd : univ.Nodup)
     (hn : univ.length ≥ 4)
     (hq1_nd : qConfirm.Nodup) (hq2_nd : qCancel.Nodup)
     (hq1_sub : ∀ v ∈ qConfirm, v ∈ univ) (hq2_sub : ∀ v ∈ qCancel, v ∈ univ)
     (hq1_len : qConfirm.length ≥ quorum univ.length)
     (hq2_len : qCancel.length ≥ quorum univ.length)
     (hbyz_len : byz.length ≤ faultTolerance univ.length)
-    (hSafe : ∀ v, v ∉ byz → (stateOf v).Safe)
+    (hReach : ∀ v, v ∉ byz → HonestReachable (stateOf v))
     (hAuthConfirm : ∀ v ∈ qConfirm, v ∉ byz → (s, .confirm) ∈ (stateOf v).commitVotes)
     (hAuthCancel : ∀ v ∈ qCancel, v ∉ byz → (s, .cancel) ∈ (stateOf v).commitVotes) :
     False := by
   rcases fastswap_quorum_intersection_honest univ qConfirm qCancel byz
-    hn hq1_nd hq2_nd hq1_sub hq2_sub hq1_len hq2_len hbyz_len with
+    huniv_nd hn hq1_nd hq2_nd hq1_sub hq2_sub hq1_len hq2_len hbyz_len with
     ⟨v, hv1, hv2, hhonest⟩
-  have hvSafe := hSafe v hhonest
+  have hvSafe := honestReachable_safe (stateOf v) (hReach v hhonest)
   exact hvSafe.2.2.2.1 s (hAuthConfirm v hv1 hhonest) (hAuthCancel v hv2 hhonest)
 
-/-- System-level conflicting-swap prepare exclusivity: two distinct swaps `s1 ≠ s2`
-    cannot both gather a quorum of honest prepare votes that remain active
-    (non-terminal and non-tombstoned). -/
+/-- System-level conflicting-swap prepare exclusivity: with a duplicate-free
+    committee `univ` of size `n ≥ 4` and `≤ f` Byzantine validators, under
+    `HonestReachable`, two distinct swaps `s1 ≠ s2` cannot both gather a quorum
+    of honest prepare votes that remain active (non-terminal and non-tombstoned). -/
 theorem fastswap_no_simultaneous_active_prepare_qcs
     (univ q1 q2 byz : List Nat)
     (stateOf : Nat → HonestValidator)
     (s1 s2 : Nat) (hne : s1 ≠ s2)
+    (huniv_nd : univ.Nodup)
     (hn : univ.length ≥ 4)
     (hq1_nd : q1.Nodup) (hq2_nd : q2.Nodup)
     (hq1_sub : ∀ v ∈ q1, v ∈ univ) (hq2_sub : ∀ v ∈ q2, v ∈ univ)
     (hq1_len : q1.length ≥ quorum univ.length)
     (hq2_len : q2.length ≥ quorum univ.length)
     (hbyz_len : byz.length ≤ faultTolerance univ.length)
-    (hSafe : ∀ v, v ∉ byz → (stateOf v).Safe)
+    (hReach : ∀ v, v ∉ byz → HonestReachable (stateOf v))
     (hActive1 : ∀ v ∈ q1, v ∉ byz →
       s1 ∈ (stateOf v).preparedSwaps ∧ (stateOf v).terminal s1 = .none ∧ (stateOf v).tombstone s1 = false)
     (hActive2 : ∀ v ∈ q2, v ∉ byz →
       s2 ∈ (stateOf v).preparedSwaps ∧ (stateOf v).terminal s2 = .none ∧ (stateOf v).tombstone s2 = false) :
     False := by
   rcases fastswap_quorum_intersection_honest univ q1 q2 byz
-    hn hq1_nd hq2_nd hq1_sub hq2_sub hq1_len hq2_len hbyz_len with
+    huniv_nd hn hq1_nd hq2_nd hq1_sub hq2_sub hq1_len hq2_len hbyz_len with
     ⟨v, hv1, hv2, hhonest⟩
-  have hvSafe := hSafe v hhonest
+  have hvSafe := honestReachable_safe (stateOf v) (hReach v hhonest)
   rcases hActive1 v hv1 hhonest with ⟨hp1, ht1, htb1⟩
   rcases hActive2 v hv2 hhonest with ⟨hp2, ht2, htb2⟩
   have hr1 := hvSafe.2.2.1 s1 hp1 ht1 htb1
