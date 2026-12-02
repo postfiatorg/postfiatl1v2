@@ -159,11 +159,13 @@ def AdmissionState.Valid (st : AdmissionState) : Prop :=
   st.active ≤ st.concurrencyCap ∧
   ∀ p w, lookupWindow st.windows p = some w → w.count ≤ st.rateLimit
 
-/-- Computes the active fixed window for `key` at `nowMs`, resetting when absent or expired. -/
+/-- Computes the active fixed window for `key` at `nowMs`, matching `wallet-proxy/server.js:728`:
+    keeps the existing window if `nowMs < w.startedAtMs` or `nowMs - w.startedAtMs < st.rateWindowMs`,
+    and resets only when absent or `nowMs ≥ w.startedAtMs ∧ nowMs - w.startedAtMs ≥ st.rateWindowMs`. -/
 def activeWindow (st : AdmissionState) (key : String) (nowMs : Nat) : PrincipalWindow :=
   match lookupWindow st.windows key with
   | some w =>
-    if nowMs ≥ w.startedAtMs && nowMs - w.startedAtMs < st.rateWindowMs then w
+    if nowMs < w.startedAtMs || nowMs - w.startedAtMs < st.rateWindowMs then w
     else { startedAtMs := nowMs, count := 0 }
   | none => { startedAtMs := nowMs, count := 0 }
 
@@ -288,15 +290,16 @@ theorem admission_rejects_empty_principal (st : AdmissionState) (principal : Str
 theorem admission_rejects_rate_exceeded (st : AdmissionState) (principal : String) (nowMs : Nat)
     (w : PrincipalWindow)
     (hLook : lookupWindow st.windows principal.trim = some w)
-    (hGe : nowMs ≥ w.startedAtMs)
-    (hInWin : nowMs - w.startedAtMs < st.rateWindowMs)
+    (hInWin : nowMs < w.startedAtMs ∨ nowMs - w.startedAtMs < st.rateWindowMs)
     (hRate : w.count ≥ st.rateLimit) :
     acquireAdmission st principal nowMs = none := by
   have hWin : activeWindow st principal.trim nowMs = w := by
     unfold activeWindow
     rw [hLook]
-    have hCond : (decide (nowMs ≥ w.startedAtMs) && decide (nowMs - w.startedAtMs < st.rateWindowMs)) = true := by
-      simp [hGe, hInWin]
+    have hCond : (decide (nowMs < w.startedAtMs) || decide (nowMs - w.startedAtMs < st.rateWindowMs)) = true := by
+      rcases hInWin with hlt | hwin
+      · simp [hlt]
+      · simp [hwin]
     simp [hCond]
   unfold acquireAdmission
   dsimp only
