@@ -18,7 +18,7 @@ The folder name is the component's id.
 | Key | Meaning |
 | --- | --- |
 | `id`, `title`, `kind` | Its name. `kind` is `feature`, `module`, `service`, `library` or `tooling`. |
-| `core` | `true` if safety or money rests on it. A core component must have a spec. |
+| `core` | `true` if safety or money rests on it. A core component must have a spec and either `[[proofs]]` or `proof_not_applicable`. |
 | `owner` | The Task Node handle or `pf` address of the person responsible. |
 | `visibility` | `community`, `team` or `restricted`. |
 | `depends_on` | Other components it cannot work without, where the code does not already show it. |
@@ -27,6 +27,7 @@ The folder name is the component's id.
 | `[code] paths` | Folders that are this component's code. |
 | `[code] keywords` | For a feature spread across folders: source files that name a keyword belong to it. |
 | `[[proofs]] package`, `covers` | A Lean package, and which code paths its model is tied to. |
+| `proof_not_applicable` | One plain sentence explaining why no formal model applies (for UI, runbooks, or tooling). A core component must declare either `[[proofs]]` or `proof_not_applicable`. |
 | `[[verification]] path`, `kind` | An adversarial harness, a fuzz harness, or an evidence packet. |
 | `[[live]]` | What runs it: a deployment record (`path`), a service (`unit`), or a contract (`address`, `chain`). |
 | `[[posts]] url` | Published blog or research posts about it. |
@@ -45,7 +46,7 @@ These are read from the tools and must never be typed in:
 1. A pull request that adds a component adds its folder here.
 2. A pull request that adds or replaces a spec updates `[spec] path`.
 3. Every folder under `crates/` is claimed by one component.
-4. Run `scripts/check-superstructure` before pushing. It fails on a manifest that is malformed or points at something that does not exist. It reports core components with no spec as gaps.
+4. Run `scripts/check-superstructure` before pushing. It fails on a manifest that is malformed or points at something that does not exist. It reports core components with no spec, or with neither `[[proofs]]` nor `proof_not_applicable`, as gaps.
 
 ## Posts
 

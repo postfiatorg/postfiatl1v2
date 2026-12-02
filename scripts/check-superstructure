@@ -8,7 +8,7 @@ It also reports source folders that no component claims.
 
 Usage: scripts/check-superstructure [--json] [--strict] [--check-urls]
 
-A broken manifest is an error. A core component with no spec is a gap: it is reported, and it fails only with --strict.
+A broken manifest is an error. A core component with no spec, or with neither [[proofs]] nor proof_not_applicable, is a gap: it is reported, and it fails only with --strict.
 --check-urls fetches every declared post address and reports any that does not answer 200 as an error.
 """
 import json, os, sys, glob
@@ -51,6 +51,14 @@ def main():
         if spec and not exists(spec): errors.append(f"{where}: spec.path does not exist: {spec}")
         if not spec:
             (gaps if m.get("core") else warnings).append(f"{where}: no spec" + (" (a core component must have one)" if m.get("core") else ""))
+        pna = m.get("proof_not_applicable")
+        if pna is not None:
+            if not isinstance(pna, str) or not pna.strip():
+                errors.append(f"{where}: proof_not_applicable must be a non-empty string")
+            elif m.get("proofs"):
+                errors.append(f"{where}: cannot declare both [[proofs]] and proof_not_applicable")
+        if m.get("core") and not m.get("proofs") and not (isinstance(pna, str) and pna.strip()):
+            gaps.append(f"{where}: no proofs or proof_not_applicable (a core component must declare one)")
         for sect, key in (("docs", "path"), ("proofs", "package"), ("verification", "path"), ("live", "path")):
             for item in m.get(sect, []):
                 p = item.get(key, "")
