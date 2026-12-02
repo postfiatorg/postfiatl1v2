@@ -57,7 +57,7 @@ def WethVaultState.Valid (st : WethVaultState) : Prop :=
   st.totalObligations ≤ maxU64 ∧
   st.wethBalance ≥ st.totalObligations * wethWeiPerPfethAtom
 
-/-- Models `setPaused(paused_)` (`onlyOwner` in `WETHBridgeVaultL1.sol:115-124`). -/
+/-- Models `setPaused(paused_)` (`onlyOwner` in `WETHBridgeVaultL1.sol:121-124`). -/
 def setPaused (st : WethVaultState) (caller : Nat) (p : Bool) : Option WethVaultState :=
   if caller != st.owner then
     none
