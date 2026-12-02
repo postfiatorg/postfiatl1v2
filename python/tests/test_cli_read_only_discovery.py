@@ -46,6 +46,16 @@ class DiscoveryTests(unittest.TestCase):
                 cli.call_method(client, args)
                 self.assertEqual([call[0] for call in client.method_calls], [name])
 
+    def test_new_inventory_read_without_cli_dispatch_appears_as_gap(self):
+        new_read = {"method": "future_example_read", "posture": "read_only_public"}
+        inventory = json.dumps({"methods": [new_read]})
+        output = io.StringIO()
+        with mock.patch.object(Path, "read_text", return_value=inventory), contextlib.redirect_stdout(output):
+            self.assertEqual(cli.main(["--list-read-only"]), 0)
+        self.assertEqual(output.getvalue().splitlines()[1:], [
+            "future_example_read\tgap\tNo --method dispatch or same-name SDK wrapper"
+        ])
+
     def test_query_mode_still_requires_an_endpoint(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
             cli.main(["--method", "fee"])
