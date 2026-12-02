@@ -11,7 +11,7 @@ depends_on = []       # other component ids; code-level dependencies are derived
 path = "docs/specs/pfusdc-arc-tier4-spec-20260828.md"
 
 [code]
-paths = ["crates/pfusdc_proofs", "crates/arc-conformance", "crates/arc-sp1-contracts", "crates/ethereum-contracts"]
+paths = ["crates/pfusdc_proofs", "crates/arc-conformance", "crates/arc-sp1-contracts", "crates/ethereum-contracts", "tools/pftl-ingress-groth16-verify"]
 keywords = ["pfusdc"]   # source files that name one of these belong to this component
 
 [[docs]]

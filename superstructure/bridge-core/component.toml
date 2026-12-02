@@ -4,19 +4,36 @@ kind = "module"
 core = true
 visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
-summary = ""
+summary = "Shared bridge verification primitives, accounting state machines, proof adapter interface, and SP1 zkVM guest programs"
 depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
 
 [spec]
-path = ""     # no spec document exists for this component yet
+path = "docs/specs/bridge-core-v1.md"
 
 [code]
 paths = ["crates/bridge", "crates/proofs", "programs"]
 keywords = []   # source files that name one of these belong to this component
 
+[[docs]]
+path = "docs/status/bridge-audit-map.md"
+
+[[docs]]
+path = "docs/review/bridge-workflows-review-20260921.md"
+
+[[docs]]
+path = "docs/status/OPEN-SOURCE-PROOF-PUBLIC-INPUT-INVENTORY-20260716.json"
+
 [[proofs]]
 package = "formal/lean/bridge-finality"
-covers = ""        # which code paths the model is tied to; empty until stated
+covers = "crates/bridge/src/lib.rs, crates/execution/src/nav_vault_asset_execution.rs, crates/execution/src/pftl_uniswap_ethereum_verification.rs, crates/ethereum-contracts/src/PFTLReceiptFinalityVerifierV2.sol, crates/ethereum-contracts/src/PFTLReceiptFinalityVerifierV1.sol, crates/ethereum-contracts/src/PFTLUniswapPrimaryMarketV2.sol, crates/types/src/solana_bridge.rs, crates/execution/src/solana_bridge.rs"
+
+[[verification]]
+path = "crates/fuzz_harness"
+kind = "fuzz harness"
+
+[[verification]]
+path = "crates/bench_harness"
+kind = "benchmark harness"
 
 [[live]]
 kind = "deployment record"
