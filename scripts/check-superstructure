@@ -70,6 +70,22 @@ def main():
                 if p and not exists(p): errors.append(f"{where}: {sect}.{key} does not exist: {p}")
                 if sect == "live" and not (p or item.get("unit") or item.get("address")):
                     errors.append(f"{where}: a live entry needs a path, a unit or an address")
+        # Plain-language claims: each names a theorem that the package pins in lean-check.toml.
+        for item in m.get("proofs") or []:
+            pkg = item.get("package", "")
+            pinned = None
+            for claim in item.get("proves") or []:
+                if not isinstance(claim.get("says"), str) or not claim["says"].strip():
+                    errors.append(f"{where}: a proofs.proves entry needs a non-empty 'says'")
+                th = claim.get("theorem", "")
+                if pinned is None:
+                    try: pinned = set((tomllib.load(open(os.path.join(ROOT, pkg, "lean-check.toml"), "rb")).get("theorems") or {}).keys())
+                    except Exception: pinned = set()
+                if th not in pinned:
+                    errors.append(f"{where}: proofs.proves names a theorem that {pkg}/lean-check.toml does not pin: {th or '(none)'}")
+            dnp = item.get("does_not_prove")
+            if dnp is not None and not (isinstance(dnp, list) and all(isinstance(x, str) and x.strip() for x in dnp)):
+                errors.append(f"{where}: proofs.does_not_prove must be a list of non-empty strings")
         code = m.get("code") or {}
         for p in code.get("paths", []):
             if not exists(p): errors.append(f"{where}: code.paths does not exist: {p}")
