@@ -3320,6 +3320,7 @@
             postfiat_types::GOVERNANCE_KIND_NFT_SCALING_V1_ACTIVATION_HEIGHT,
             postfiat_types::GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT,
             postfiat_types::GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT,
+            postfiat_types::GOVERNANCE_KIND_NAVCOIN_MINT_BACKING_V1_ACTIVATION_HEIGHT,
         ] {
             let activation =
                 ratify_governance_amendment(&domain, &config, kind, 4096, support.clone())

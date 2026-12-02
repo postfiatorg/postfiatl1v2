@@ -28,6 +28,9 @@ path = "docs/specs/vault-bridge-navcoin-profile.md"
 path = "docs/runbooks/navcoin-vault-safety-v1-activation.md"
 
 [[docs]]
+path = "docs/specs/navcoin-mint-backing-check-design.md"
+
+[[docs]]
 path = "docs/navcoins"
 
 [[docs]]

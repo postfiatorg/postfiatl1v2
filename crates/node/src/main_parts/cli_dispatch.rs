@@ -534,6 +534,7 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
         | "ratify-nft-scaling-v1-activation-height"
         | "ratify-asset-gate-v1-activation-height"
         | "ratify-navcoin-vault-safety-v1-activation-height"
+        | "ratify-navcoin-mint-backing-v1-activation-height"
         | "ratify-governance-bft-quorum-v1-activation-height"
         | "ratify-fastpay-committee-rules-v1-activation-height"
         | "ratify-fastpay-recovery-v2-activation-height"

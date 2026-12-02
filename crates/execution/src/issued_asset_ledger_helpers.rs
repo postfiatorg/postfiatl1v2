@@ -749,6 +749,24 @@ fn apply_issued_payment_for_op(
                 "issued_payment",
             )?;
         }
+        // From `navcoin_mint_backing_v1` an issuer payment cannot raise the
+        // supply of a NAV-tracked asset, or of a source series of one. It
+        // made no NAV check at all: no supply cap, no epoch, no halt. The
+        // issuer mints through `nav_mint_at_nav`, which makes those checks.
+        if compatibility.navcoin_mint_backing_v1_active(block_height) {
+            let nav_asset_id = if asset.asset_family_id.is_empty() {
+                asset.asset_id.as_str()
+            } else {
+                asset.asset_family_id.as_str()
+            };
+            if ledger.nav_asset(nav_asset_id).is_some() {
+                return Err((
+                    "nav_issuer_payment_disabled",
+                    "an issuer payment cannot raise the supply of a NAV-tracked asset; use nav_mint_at_nav"
+                        .to_string(),
+                ));
+            }
+        }
         let current_supply = issued_asset_supply(ledger, &operation.asset_id)?;
         let new_supply = current_supply
             .checked_add(operation.amount)

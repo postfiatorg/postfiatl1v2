@@ -272,7 +272,7 @@ These are the known differences between the model and the Rust. The list is as c
 | G2 | The rules for `crates/nav_reserve_protocol` and `crates/pftl_uniswap_proofs` have no Lean model. They are listed under this component and are outside this spec. | medium |
 | G3 | Missing single-purpose Rust tests: a state that breaks R8; `pftl_uniswap_route_paused` for private issue and reserve funding (R11); source refund and return import on a paused route (R13); the multiplier rounding of R4. R10 is covered only inside one large route test. | medium |
 | G5 | No Lean theorem states R13. | low |
-| G6 | R1 is not evaluated on any mint path in PFTL execution, and `max_mint_atoms` binds no mint there (Section 3.3). Whether a mint should be refused on chain when it would break R1 is a design decision that has not been made. | high |
+| G6 | R1 is not evaluated on any mint path in PFTL execution, and `max_mint_atoms` binds no mint there (Section 3.3). Whether a mint should be refused on chain when it would break R1 is a design decision that has not been made. The paths, three gaps in the issuer supply cap, the options and a gated change (`navcoin_mint_backing_v1_activation_height`, unset) are in `docs/specs/navcoin-mint-backing-check-design.md`. | high |
 | G7 | The gated rules are not active on `postfiat-wan-devnet-2`. Activation needs a release that contains PR #368 on every validator and client, then the governance amendment. Until then the rounding leak of Section 4.3 is open there. | high |
 | G4 | L4: model per-source principal and the pooled remainder. | low |
 

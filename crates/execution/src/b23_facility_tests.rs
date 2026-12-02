@@ -1166,3 +1166,6 @@ mod atomic;
 
 #[path = "navcoin_vault_safety_tests.rs"]
 mod navcoin_vault_safety;
+
+#[path = "navcoin_mint_backing_tests.rs"]
+mod navcoin_mint_backing;

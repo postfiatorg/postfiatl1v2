@@ -582,6 +582,9 @@ pub(super) fn asset_execution_compatibility_for_genesis_and_governance(
         .with_navcoin_vault_safety_v1_activation_height(
             governance.navcoin_vault_safety_v1_activation_height(),
         )
+        .with_navcoin_mint_backing_v1_activation_height(
+            governance.navcoin_mint_backing_v1_activation_height(),
+        )
         .with_fastpay_committee_rules_v1_activation_height(
             governance.fastpay_committee_rules_v1_activation_height(),
         )
@@ -627,6 +630,9 @@ pub(super) fn asset_execution_compatibility_with_chain_activation(
         .with_asset_gate_v1_activation_height(governance.asset_gate_v1_activation_height())
         .with_navcoin_vault_safety_v1_activation_height(
             governance.navcoin_vault_safety_v1_activation_height(),
+        )
+        .with_navcoin_mint_backing_v1_activation_height(
+            governance.navcoin_mint_backing_v1_activation_height(),
         )
         .with_fastpay_committee_rules_v1_activation_height(
             governance.fastpay_committee_rules_v1_activation_height(),
@@ -2665,6 +2671,11 @@ pub(super) fn governance_amendment_lifecycle_rejection(
             "navcoin-vault-safety-v1",
         ),
         (
+            postfiat_types::GOVERNANCE_KIND_NAVCOIN_MINT_BACKING_V1_ACTIVATION_HEIGHT,
+            "invalid_navcoin_mint_backing_v1_activation_height",
+            "navcoin-mint-backing-v1",
+        ),
+        (
             postfiat_types::GOVERNANCE_KIND_GOVERNANCE_BFT_QUORUM_V1_ACTIVATION_HEIGHT,
             "invalid_governance_bft_quorum_v1_activation_height",
             "governance-bft-quorum-v1",
@@ -2893,6 +2904,10 @@ pub(super) fn governance_amendment_current_value(governance: &GovernanceState, k
             .unwrap_or(0),
         postfiat_types::GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT => governance
             .navcoin_vault_safety_v1_activation_height()
+            .and_then(|height| u32::try_from(height).ok())
+            .unwrap_or(0),
+        postfiat_types::GOVERNANCE_KIND_NAVCOIN_MINT_BACKING_V1_ACTIVATION_HEIGHT => governance
+            .navcoin_mint_backing_v1_activation_height()
             .and_then(|height| u32::try_from(height).ok())
             .unwrap_or(0),
         postfiat_types::GOVERNANCE_KIND_GOVERNANCE_BFT_QUORUM_V1_ACTIVATION_HEIGHT => governance
