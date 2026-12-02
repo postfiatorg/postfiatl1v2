@@ -76,6 +76,16 @@ fail-closed confirm-or-cancel decisions without giving the proxy custody.
   `OwnedUnwrapOrderV3` flow through `owned_unwrap_sign_v3` and
   `owned_unwrap_apply_v3`. An absent or inactive recovery capability fails
   closed before signing.
+- Both take the signing roster from `fastpay_recovery_committee` for the
+  capability's committee epoch (#459), not from `validators()`, so the
+  validators the client reaches may be more or fewer than the committee. The
+  committee must be active at the current height and match the capability's
+  quorum, size and registry root; only distinct committee members' votes and
+  acknowledgements count. Both pass the committee to `postfiat-rpc-sdk` as
+  `--committee-file` when they verify the acknowledgements, and `send_fastpay`
+  also keeps it in its journal for a retry. They fall back to `validators()`
+  only when the node answers `fastpay_recovery_committee` with an
+  unsupported-method error.
 
 The default owned-object lookup limit is 2048 for `wrap_fastpay`,
 `send_fastpay`, `unwrap_fastpay`, and the `pftl_transfer.py unwrap-fastpay`

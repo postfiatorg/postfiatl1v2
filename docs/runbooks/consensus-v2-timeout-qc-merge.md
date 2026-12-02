@@ -53,10 +53,11 @@ A merged certificate can only appear at or after `H`; below `H` the new build re
 
 ## Known cost not changed here
 
-A validator may sign a timeout with no QC and then precommit at the same view. If `f + 1` validators do so, the next view fails and the view after it re-proposes the locked block. That costs one extra view, not a deadlock (test `timeout_then_same_view_precommit_costs_one_view_then_commits_n4`). Timer-driven view changes will make it more frequent. It is tracked in issue #375.
+A validator may sign a timeout with no QC and then precommit at the same view. If `f + 1` validators do so, the next view fails and the view after it re-proposes the locked block. That costs one extra view, not a deadlock (test `timeout_then_same_view_precommit_costs_one_view_then_commits_n4`). Timer-driven view changes make it more frequent; on `main` since #374 the validator block loop changes view on its own timer. It is tracked in issue #375.
 
 ## Evidence
 
 - `crates/ordering_fast/src/consensus_v2/tests/timeout_qc_merge.rs`: the released rule is kept verbatim and compared with a copy of the `cade001b2` function on 200,000 random vote sets, accepted and refused, error text included. The merged rule returns the same QC wherever the released rule accepts. The two faulty-leader cases (`n = 4`, `n = 6`) are refused before activation and certified from it.
 - `formal/lean/consensus-v2/ConsensusV2/TimeoutQc.lean`: general Lean proofs of the merged rule's properties and that it extends the released rule (hand-written model, see its `README.md`).
+- `formal/lean/consensus-v2/ConsensusV2/ViewChangeLiveness.lean` (#430): for any committee size `n` and quorum `q` with `2q > n + f` and at most `f` faulty validators, the merged rule never refuses a timeout quorum whose prepare QCs are authentic (`highestTimeoutQcFixed_ok_of_authentic_prepare_qcs`, `verifyTimeoutCertificate_ok_of_authentic_votes`). Since #426 the Lean check pins these statements by SHA-256 fingerprint in `lean-check.toml`.
 - Archived-chain replay: `scripts/release-replay-check` replays devnet-2 from its first block with every release candidate.
