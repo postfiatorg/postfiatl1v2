@@ -6,9 +6,14 @@ visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
 summary = "PFUSDC from Solana: an Alpenglow-finality deposit route"
 depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
+tasks = ["task_47f69bbee399b60b889912464db65fe0"]
 
 [spec]
 path = "docs/specs/pfusdc-solana-alpenglow-ingress-spec.md"
+
+[[proofs]]
+package = "formal/lean/bridge-finality"
+covers = "hand-written model of crates/types/src/solana_bridge.rs and crates/execution/src/solana_bridge.rs (BridgeFinality/SolanaBridge.lean deposit ingress model; HandoffProofSound is assumed; does not cover exit/refund or solana/ on-chain programs)"
 
 [code]
 paths = ["solana"]
