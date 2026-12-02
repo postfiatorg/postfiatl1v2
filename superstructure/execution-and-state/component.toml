@@ -17,6 +17,26 @@ keywords = []   # source files that name one of these belong to this component
 [[docs]]
 path = "docs/specs/account-key-rotation-boundary.md"
 
+[[proofs]]
+package = "formal/lean/execution-ledger"
+kind = "lean4"
+covers = "crates/execution/src/entrypoints.rs (execute_transfer_checked), crates/execution/src/fees_offer_planning.rs (required_account_reserve), crates/execution/src/rejected_fee_claim.rs"
+
+[[proofs]]
+package = "formal/lean/fastpay-v3"
+kind = "lean4"
+covers = "crates/execution/src/owned_transfer_recovery.rs"
+
+[[proofs]]
+package = "formal/lean/navcoin-vault"
+kind = "lean4"
+covers = "crates/execution/src/market_policy.rs, crates/execution/src/nav_vault_asset_execution.rs, crates/execution/src/b23_facility.rs"
+
+[[proofs]]
+package = "formal/lean/bridge-finality"
+kind = "lean4"
+covers = "crates/types/src/solana_bridge.rs, crates/execution/src/solana_bridge.rs, crates/execution/src/nav_vault_asset_execution.rs, crates/execution/src/pftl_uniswap_ethereum_verification.rs"
+
 [[verification]]
 path = "crates/fuzz_harness"
 kind = "fuzz harness"

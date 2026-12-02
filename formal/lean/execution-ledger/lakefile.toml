@@ -1,0 +1,10 @@
+name = "execution_ledger"
+version = "0.1.0"
+defaultTargets = ["ExecutionLedger", "execution_ledger_check"]
+
+[[lean_lib]]
+name = "ExecutionLedger"
+
+[[lean_exe]]
+name = "execution_ledger_check"
+root = "Main"
