@@ -276,6 +276,8 @@ These are the known differences between the model and the Rust. The list is as c
 | G7 | The gated rules are not active on `postfiat-wan-devnet-2`. Activation needs a release that contains PR #368 on every validator and client, then the governance amendment. Until then the rounding leak of Section 4.3 is open there. | high |
 | G4 | L4: model per-source principal and the pooled remainder. | low |
 
+Task Node tasks that track these items: G7 `task_1011df094498ff19f2657b1e7ae61982`; G1, G3, G4, G5 `task_97070a795ee3c709da6aabce6dac32a2`; G6 `task_0d5e7c86521e6cf5e8e0ce1263339bb6`; G2 `task_c33bf0252dc86b57b24223a6475773c9`.
+
 ## 9. How to check this spec
 
 ```bash
