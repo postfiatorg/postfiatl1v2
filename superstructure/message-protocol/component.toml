@@ -13,7 +13,7 @@ path = "docs/specs/message-protocol-v1.md"
 
 [[proofs]]
 package = "formal/lean/message-protocol"
-covers = "docs/specs/message-protocol-v1.md, proto/postfiat/message/v1/message.proto, wallet-proxy/message-protocol.js, scripts/test-message-protocol-vectors.py"
+covers = "docs/specs/message-protocol-v1.md, proto/postfiat/message/v1/message.proto, wallet-proxy/message-protocol.js, scripts/test-message-protocol-vectors.py (pf.ptr v5 pointer flag/target validation rules, raw-byte signing preimage framing injectivity, sealed-mode empty recipientAccount rule, and spec-only badge rules; does not cover protobuf wire encoding, ML-DSA-65/X-Wing/XChaCha20 cryptography, wrap byte-length checks absent in decodeRecipientWrap, JS unspecified-visibility handling, or any badge implementation)"
 
 [code]
 paths = ["proto"]

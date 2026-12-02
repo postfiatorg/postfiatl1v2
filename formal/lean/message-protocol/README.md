@@ -2,8 +2,8 @@
 
 This package is a hand-written Lean 4 (`v4.20.0`, no Mathlib) model of the
 `pf.ptr` v5 pointer validation rules, raw-byte ML-DSA-65 envelope signing
-preimage framing, sealed-mode recipient anonymity, and explorer sender/reward
-badge rules specified in `docs/specs/message-protocol-v1.md` and
+preimage framing, sealed-mode recipient anonymity, and spec-level explorer
+sender/reward badge rules from `docs/specs/message-protocol-v1.md` and
 `proto/postfiat/message/v1/message.proto` (with wire rules implemented in
 `wallet-proxy/message-protocol.js` and `scripts/test-message-protocol-vectors.py`).
 
@@ -36,6 +36,21 @@ every transitively referenced package-local definition for
 mechanically to the protobuf schemas, JavaScript SDK, or Python test vectors:
 no code extraction, no generated code, and no differential test.
 
+**Spec-only rules and known JS divergences:**
+
+- **Badge rules are spec-only:** The explorer sender/reward badge definitions
+  and theorems in `Envelope.lean` (`167-206`) model specification prose
+  (`docs/specs/message-protocol-v1.md:217-224`); no code in the repository
+  implements them.
+- **Recipient-wrap byte lengths are spec-only:** `validRecipientWrap` enforces
+  the spec byte lengths (`32`, `1120`, `24`, `48`), whereas
+  `decodeRecipientWrap` in `wallet-proxy/message-protocol.js:796-812` does not
+  check field byte lengths.
+- **`VISIBILITY_UNSPECIFIED` (0) divergence:** The Lean model rejects
+  `unspecified` visibility (per spec §2.4, readers MUST refuse `0`), whereas the
+  JS open path (`wallet-proxy/message-protocol.js:1706-1722`) routes any
+  non-PUBLIC value down the encrypted path instead of explicitly refusing `0`.
+
 **What this model omits:**
 
 - Protobuf3 wire decoding/encoding, canonical map sorting, RFC 8785 JCS JSON,
@@ -50,23 +65,9 @@ no code extraction, no generated code, and no differential test.
 
 ## Main proved theorems
 
-Substantive proof weight lives in `u32Be_injective`,
-`lengthPrefixed_append_injective`, `signingPreimage_injective`, and
-`validPointerFlags_mutually_exclusive_visibility`; the remaining guard theorems
-are direct one-step unfoldings of the corresponding validation predicates.
-
 ### `MessageProtocol/Pointer.lean`
-- `validPointerFlags_rejects_unsupported_bits`: any flag mask above `0x3f` is
-  rejected.
 - `validPointerFlags_mutually_exclusive_visibility`: every valid `Pointer.flags`
   sets exactly one visibility bit from `{PRIVATE (0x01), PUBLIC (0x02), SEALED (0x20)}`.
-- `validPointer_rejects_unspecified_target`: `POINTER_TARGET_UNSPECIFIED` is
-  always rejected.
-- `validPointer_inline_xor_cid`: valid inline pointers carry a non-empty payload
-  within `256` bytes and an empty `cidBin`.
-- `validPointer_cid_targets_require_cidv1_raw`: valid `CONTENT_BLOB` and
-  `MANIFEST` pointers carry a 36-byte CIDv1 `raw` header (`0x01 0x55 0x12 0x20`)
-  and an empty `inlinePayload`.
 
 ### `MessageProtocol/Envelope.lean`
 - `u32Be_injective`: 4-byte big-endian encoding is injective on `[0, 2^32)`.
@@ -75,9 +76,13 @@ are direct one-step unfoldings of the corresponding validation predicates.
 - `signingPreimage_injective`: `envelopeSigningPreimage` is injective over
   `(version, headerBytes, encHeaderBytes, bodyBytes)` within `u32` bounds,
   proving zero cross-field boundary ambiguity.
-- `sealed_wrap_hides_recipient_account`: valid `VISIBILITY_SEALED` recipient
-  wraps always carry an empty `recipientAccount`.
-- `reward_badge_implies_verified_official_sender` and
-  `unrecognized_sender_never_gets_reward_badge`: the `"Task reward"` badge
-  requires a valid signature, derived-account match, pinned official Task Node
-  key, `"pf.reward.v1"` schema, and `VISIBILITY_PRIVATE`.
+
+## Guard checks
+
+One-step unfoldings of validation predicates (spec-only for badge/wrap rules):
+- `MessageProtocol/Pointer.lean`: `validPointerFlags_rejects_unsupported_bits`,
+  `validPointer_rejects_unspecified_target`, `validPointer_inline_xor_cid`,
+  `validPointer_cid_targets_require_cidv1_raw`.
+- `MessageProtocol/Envelope.lean`: `sealed_wrap_hides_recipient_account`,
+  `reward_badge_implies_verified_official_sender`,
+  `unrecognized_sender_never_gets_reward_badge`.

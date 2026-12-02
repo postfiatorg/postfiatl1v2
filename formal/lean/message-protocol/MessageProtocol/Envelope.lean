@@ -99,7 +99,7 @@ theorem lengthPrefixed_append_injective (x y r1 r2 : List UInt8)
   have hlen : x.length = y.length := u32Be_injective x.length y.length hx hy hu32
   exact append_cancel_left_fixed x y r1 r2 hlen hrest
 
-/-- Main cryptographic framing theorem: `envelopeSigningPreimage` is injective
+/-- Main framing theorem: `envelopeSigningPreimage` is injective
     over `(version, headerBytes, encHeaderBytes, bodyBytes)` within `u32` bounds,
     eliminating any cross-field boundary ambiguity. -/
 theorem signingPreimage_injective
