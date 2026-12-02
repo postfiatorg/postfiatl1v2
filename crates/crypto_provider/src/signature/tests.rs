@@ -118,8 +118,8 @@ fn slh_dsa_variants_return_scheme_not_built_without_panicking() {
             .expect_err("sign_with_seed not built");
         assert_eq!(err, SignatureError::SchemeNotBuilt { scheme });
 
-        let err = verify(scheme, &[], TX_SIGNATURE_CONTEXT, b"msg", &[])
-            .expect_err("verify not built");
+        let err =
+            verify(scheme, &[], TX_SIGNATURE_CONTEXT, b"msg", &[]).expect_err("verify not built");
         assert_eq!(err, SignatureError::SchemeNotBuilt { scheme });
     }
 }
@@ -142,10 +142,7 @@ fn allowed_schemes_default_is_ml_dsa_65_only_and_refuses_others() {
     assert_eq!(default_set.max_public_key_len(), 1_952);
     assert_eq!(default_set.max_signature_len(), 3_309);
 
-    assert_eq!(
-        default_set.parse("ML-DSA-65"),
-        Ok(SignatureScheme::MlDsa65)
-    );
+    assert_eq!(default_set.parse("ML-DSA-65"), Ok(SignatureScheme::MlDsa65));
 
     for rejected in [
         "ML-DSA-87",
@@ -166,7 +163,10 @@ fn allowed_schemes_default_is_ml_dsa_65_only_and_refuses_others() {
                 algorithm_id: rejected.to_string(),
             }
         );
-        assert_eq!(err.to_string(), format!("unsupported algorithm `{rejected}`"));
+        assert_eq!(
+            err.to_string(),
+            format!("unsupported algorithm `{rejected}`")
+        );
     }
 }
 
@@ -390,16 +390,14 @@ fn wrong_length_keys_and_signatures_refused_without_panicking() {
         for fill in [0x00u8, 0xffu8] {
             let garbage_pk = vec![fill; pk_len];
             let garbage_sig = vec![fill; sig_len];
-            assert!(
-                verify(
-                    scheme,
-                    &garbage_pk,
-                    TX_SIGNATURE_CONTEXT,
-                    message,
-                    &garbage_sig
-                )
-                .is_err()
-            );
+            assert!(verify(
+                scheme,
+                &garbage_pk,
+                TX_SIGNATURE_CONTEXT,
+                message,
+                &garbage_sig
+            )
+            .is_err());
             assert!(verify(
                 scheme,
                 &kp.public_key,
@@ -553,7 +551,11 @@ fn acvp_keygen_known_answer_vectors_from_vendored_fips204() {
             let sk_expected = hex_to_bytes(tc["sk"].as_str().expect("sk")).expect("sk hex");
 
             let kp = keygen_from_seed(scheme, &seed).expect("ACVP keygen_from_seed");
-            assert_eq!(kp.public_key, pk_expected, "{param} tcId={} pk mismatch", tc["tcId"]);
+            assert_eq!(
+                kp.public_key, pk_expected,
+                "{param} tcId={} pk mismatch",
+                tc["tcId"]
+            );
             assert_eq!(
                 kp.private_key.as_slice(),
                 sk_expected.as_slice(),
@@ -611,8 +613,14 @@ fn acvp_external_pure_sigver_and_siggen_known_answer_vectors() {
             }
         }
     }
-    assert_eq!(ver_65, 15, "expected 15 ML-DSA-65 external pure sigVer vectors");
-    assert_eq!(ver_87, 15, "expected 15 ML-DSA-87 external pure sigVer vectors");
+    assert_eq!(
+        ver_65, 15,
+        "expected 15 ML-DSA-65 external pure sigVer vectors"
+    );
+    assert_eq!(
+        ver_87, 15,
+        "expected 15 ML-DSA-87 external pure sigVer vectors"
+    );
 
     let mut gen_87 = 0usize;
     for group in json["sigGen"].as_array().expect("sigGen array") {
@@ -641,7 +649,10 @@ fn acvp_external_pure_sigver_and_siggen_known_answer_vectors() {
             }
         }
     }
-    assert_eq!(gen_87, 5, "expected 5 ML-DSA-87 external pure sigGen vectors");
+    assert_eq!(
+        gen_87, 5,
+        "expected 5 ML-DSA-87 external pure sigGen vectors"
+    );
 }
 
 #[test]

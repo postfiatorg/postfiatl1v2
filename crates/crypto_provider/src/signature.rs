@@ -161,9 +161,13 @@ impl std::fmt::Display for SignatureScheme {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SignatureError {
     /// The identifier is unknown, or names a scheme the set does not allow.
-    UnsupportedAlgorithm { algorithm_id: String },
+    UnsupportedAlgorithm {
+        algorithm_id: String,
+    },
     /// The scheme is named by this build and its code is not compiled in.
-    SchemeNotBuilt { scheme: SignatureScheme },
+    SchemeNotBuilt {
+        scheme: SignatureScheme,
+    },
     InvalidPublicKeyLength {
         scheme: SignatureScheme,
         expected: usize,
@@ -184,9 +188,13 @@ pub enum SignatureError {
         scheme: SignatureScheme,
         reason: &'static str,
     },
-    ContextTooLong { actual: usize },
+    ContextTooLong {
+        actual: usize,
+    },
     /// Lengths and encoding were right; the signature does not verify.
-    VerificationFailed { scheme: SignatureScheme },
+    VerificationFailed {
+        scheme: SignatureScheme,
+    },
     SigningFailed {
         scheme: SignatureScheme,
         reason: &'static str,
@@ -586,13 +594,14 @@ fn ml_dsa_65_sign_inner(
     seed: Option<&[u8; 32]>,
 ) -> Result<Vec<u8>, SignatureError> {
     let scheme = SignatureScheme::MlDsa65;
-    let bytes: Zeroizing<[u8; ml_dsa_65::SK_LEN]> = Zeroizing::new(private_key.try_into().map_err(
-        |_| SignatureError::InvalidPrivateKeyLength {
-            scheme,
-            expected: ml_dsa_65::SK_LEN,
-            actual: private_key.len(),
-        },
-    )?);
+    let bytes: Zeroizing<[u8; ml_dsa_65::SK_LEN]> =
+        Zeroizing::new(private_key.try_into().map_err(|_| {
+            SignatureError::InvalidPrivateKeyLength {
+                scheme,
+                expected: ml_dsa_65::SK_LEN,
+                actual: private_key.len(),
+            }
+        })?);
     let key = ml_dsa_65::PrivateKey::try_from_bytes(*bytes)
         .map_err(|reason| SignatureError::MalformedKey { scheme, reason })?;
     let signature = match seed {
@@ -611,13 +620,14 @@ fn ml_dsa_87_sign_inner(
     seed: Option<&[u8; 32]>,
 ) -> Result<Vec<u8>, SignatureError> {
     let scheme = SignatureScheme::MlDsa87;
-    let bytes: Zeroizing<[u8; ml_dsa_87::SK_LEN]> = Zeroizing::new(private_key.try_into().map_err(
-        |_| SignatureError::InvalidPrivateKeyLength {
-            scheme,
-            expected: ml_dsa_87::SK_LEN,
-            actual: private_key.len(),
-        },
-    )?);
+    let bytes: Zeroizing<[u8; ml_dsa_87::SK_LEN]> =
+        Zeroizing::new(private_key.try_into().map_err(|_| {
+            SignatureError::InvalidPrivateKeyLength {
+                scheme,
+                expected: ml_dsa_87::SK_LEN,
+                actual: private_key.len(),
+            }
+        })?);
     let key = ml_dsa_87::PrivateKey::try_from_bytes(*bytes)
         .map_err(|reason| SignatureError::MalformedKey { scheme, reason })?;
     let signature = match seed {
