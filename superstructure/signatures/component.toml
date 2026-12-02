@@ -1,14 +1,17 @@
 id = "signatures"
-title = "Signatures (ML-DSA)"
+title = "Signatures (ML-DSA, multi-scheme)"
 kind = "library"
 core = true
 visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
-summary = "ML-DSA-65 verification acceleration for the SP1 egress guest"
+summary = "Where the code assumes ML-DSA-65 today, and the rules for a chain that accepts ML-DSA-87 by default and SLH-DSA for accounts"
 depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
-tasks = ["task_2b74dfa5e9c432c652a39a170bd752c3"]
+tasks = ["task_2b74dfa5e9c432c652a39a170bd752c3", "task_1e81b3a8a37006b487ffe4d668fa8ee1"]
 
 [spec]
+path = "docs/specs/signatures-multischeme-v1.md"
+
+[[docs]]
 path = "docs/specs/mldsa-ntt-precompile-spec.md"
 
 [[proofs]]
