@@ -106,7 +106,7 @@
     "tools/eth-l1-mainnet-fast-lane-p0/src/main.rs": "68996601ff8caf96364400c077af4be9a1b8f74dadb5f7fe88624efdf5a68229",
     "crates/ethereum-contracts/src/WETHBridgeVaultL1.sol": "7d6a25df0f73e832ea15d2743f110974648323fc574ff78e74f548a7d25eeb12",
     "crates/ethereum-contracts/src/PFTLFinalityVerifierV1.sol": "8e0139eeb4cb41030234c34293099bd8722d2ca53998b5be3b42906dafe60da7",
-    "crates/pft_lane_proofs/src/lib.rs": "27976ace6354d94176807bb2b85578b515f2838ea4fe262170f39b412ba8841e",
+    "crates/pft_lane_proofs/src/lib.rs": "61676a88311c0699e0ec35318e84ad5c7c9d073cc43ce0aa977d9d3f2beaaf1c",
     "crates/types/src/external_lane_export_proof_types.rs": "8cadf889856f3224317837a90ed481574e9a499ee8365d34bfa8cc6d8b32407a",
     "crates/types/src/external_lane_egress_types.rs": "fcfe3758c93f8c62bc673249bb2246df9d147d367ab34bd1daa6656221912274",
     "programs/pft-lane-export/src/main.rs": "40f142081eab3add4bc0aa3f015d27f1e1af41494c543689d3d8fa06b71a8214",
@@ -119,7 +119,7 @@
     "crates/types/src/market_nav_asset_types.rs": "c7ad8d745bce6a2ed67a10162f4675cbaf0543304ddea5cb2602892a24cf59fc",
     "crates/ethereum-contracts/src/ERC20BridgeVaultL1.sol": "0ccced8deed6a10d1ec631c7b78cfa14dcf5b5490cf50a9ca4bfcd1cdc6aa08a",
     "crates/execution/src/vault_bridge_profile_resolution.rs": "8ffdb016183c6afce588c08625b00071bab0c231506d1065787a963c9962ae16",
-    "crates/node/src/execution_actions.rs": "fc2ceb2e5368a3a7d627695f79b17b778b99710347034719ca38d7fbed8a7570"
+    "crates/node/src/execution_actions.rs": "2b7e40cb9b0e4ef845074c386d1a2ff605f232242ca426f513ea54da804fbf28"
   },
   "systems": [
     {
@@ -1305,8 +1305,8 @@
       "name": "PFT lane export egress",
       "status": "guest identity committed from two matching reproducible builds; no proof generated and no verifier constructed with this key yet",
       "proof_system_id": "sp1-pft-lane-export-v1",
-      "program_vkey": "0x00c35a84d5c14ed39d0b7e6ecd540d0a685b129e5665e429615105e85cea83a4",
-      "elf_sha256": "455ab8772d27405c4aa64a2dd121d4a50a0354ec0f084a74d86fc0b25e54b22b",
+      "program_vkey": "0x00c5d3bafd82eed27e53ddae348da09a0e3fa92de0be87c25688a1c2abda304d",
+      "elf_sha256": "a24fe858b7cdaafa46f5640fb0df538af6716c6367bd0fa266d016813b3367f4",
       "program": "programs/pft-lane-export",
       "withdrawal_public_values_schema": "postfiat.pfusdc.egress_public_values.v1",
       "checkpoint_public_values_schema": "postfiat.pfusdc.checkpoint_public_values.v1",
@@ -1667,6 +1667,14 @@
     "scope": "Re-pin of execution_actions.rs for the FastPay committee rules v1 gate (PR #365). No proof statement, route policy or ELF changed.",
     "sources": {
       "crates/node/src/execution_actions.rs": "Re-pinned. Adds the fastpay_committee_rules_v1_activation_height kind to the scheduled-after-amendment check and the current-value read, passes the gate into the execution compatibility builders and into the FastPay committee rotation. The ingress route policy selection is unchanged."
+    }
+  },
+  "registry_update_projection_source_refresh": {
+    "date": "2026-12-01",
+    "branch": "fix/one-pending-registry-update-20261201",
+    "scope": "Re-pin of execution_actions.rs for the governance BFT quorum v1 registry update rules (PR #401). No proof statement, public-value layout, route policy or ELF changed.",
+    "sources": {
+      "crates/node/src/execution_actions.rs": "Re-pinned. Under governance BFT quorum v1 a validator registry update is refused while another is pending, beyond a 100,000-block activation horizon, or when its projection onto the current registry fails the activation checks. The governance batch executor takes the current registry for that projection. The ingress route policy selection is unchanged."
     }
   }
 }

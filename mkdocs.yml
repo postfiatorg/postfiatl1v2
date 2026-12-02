@@ -219,6 +219,9 @@ nav:
           - Ingress Permit Activation: runbooks/ingress-permit-activation.md
           - External Lane Export Root Activation: runbooks/external-lane-export-root-activation.md
           - NAVCoin Vault Safety v1 Activation: runbooks/navcoin-vault-safety-v1-activation.md
+          - Governance BFT Quorum v1 Activation: runbooks/governance-bft-quorum-v1-activation.md
+          - Consensus v2 Timeout-QC Merge Activation: runbooks/consensus-v2-timeout-qc-merge.md
+          - FastPay Committee Next Epoch: runbooks/fastpay-committee-next-epoch.md
           - Lane Base Sepolia Dry Run: runbooks/lane-base-sepolia-dry-run.md
           - Prover Credit Alert: runbooks/prover-credit-alert.md
   - Security:

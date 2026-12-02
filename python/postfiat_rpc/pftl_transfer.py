@@ -84,12 +84,26 @@ def default_validator_data_dirs(data_dir: Path) -> list[Path]:
     return [data_dir]
 
 
+def default_faucet_key_file(data_dir: Path) -> Path | None:
+    env_value = path_arg(os.environ.get("PFTL_FAUCET_KEY_FILE"))
+    if env_value is not None:
+        return env_value
+    local_node0 = REPO_ROOT / "devnet" / "local" / "node0"
+    local_faucet_key = REPO_ROOT / "devnet" / "local" / "faucet_key.json"
+    if data_dir.resolve() == local_node0.resolve() and local_faucet_key.is_file():
+        return local_faucet_key
+    return None
+
+
 def path_arg(value: str | None) -> Path | None:
-    return Path(value).expanduser() if value else None
+    if value is None:
+        return None
+    cleaned = value.strip()
+    return Path(cleaned).expanduser() if cleaned else None
 
 
 def optional_path_arg(value: str | None, env_name: str) -> Path | None:
-    return path_arg(value or os.environ.get(env_name))
+    return path_arg(value) or path_arg(os.environ.get(env_name))
 
 
 def result_to_jsonable(value: Any) -> Any:
@@ -191,6 +205,9 @@ def run_faucet(args: argparse.Namespace) -> dict[str, Any]:
     if not args.allow_faucet_apply:
         raise ValueError("faucet requires --allow-faucet-apply before changing validator state")
     data_dir = path_arg(args.data_dir) or default_data_dir()
+    faucet_key_file = path_arg(args.faucet_key_file) or default_faucet_key_file(data_dir)
+    if faucet_key_file is None:
+        raise ValueError("--faucet-key-file or PFTL_FAUCET_KEY_FILE is required for faucet")
     amount_atoms = args.amount_atoms if args.amount_atoms is not None else pft_to_atoms(args.amount)
     if amount_atoms < 1:
         raise ValueError("amount-atoms must be positive")
@@ -202,6 +219,7 @@ def run_faucet(args: argparse.Namespace) -> dict[str, Any]:
     validator_dirs = split_paths(args.validator_data_dirs) or default_validator_data_dirs(data_dir)
     result = request_faucet_pft(
         data_dir=data_dir,
+        faucet_key_file=faucet_key_file,
         to_address=to_address,
         amount=amount_atoms,
         validator_data_dirs=validator_dirs,
@@ -352,6 +370,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Acknowledge that the faucet changes validator state",
     )
     faucet.add_argument("--data-dir", help="Validator data dir; default PFTL_DATA_DIR or devnet/local/node0")
+    faucet.add_argument(
+        "--faucet-key-file",
+        help="Faucet signing key file outside the validator data dir; default PFTL_FAUCET_KEY_FILE or devnet/local/faucet_key.json for local devnet",
+    )
     faucet.add_argument("--validator-data-dirs", help="Comma-separated local validator dirs for apply mode")
     faucet.add_argument("--topology", help="Certified WAN topology; default PFTL_TOPOLOGY")
     faucet.add_argument("--key-file", help="Validator key file for certified mode; default PFTL_KEY_FILE")

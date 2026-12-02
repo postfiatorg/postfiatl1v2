@@ -57,7 +57,9 @@ What this means:
   whatever quorum it declares (issue #382). A single validator can rotate
   other validators' registry keys to keys it holds, one block at a time, and
   then install a committee of those keys. The governance BFT-quorum change
-  (follow-up pull request, branch `scale/governance-bft-quorum`) closes that.
+  closes that: it is on `main` since #386, behind its own height
+  `governance_bft_quorum_v1_activation_height`
+  ([activation runbook](governance-bft-quorum-v1-activation.md)).
   Until both are active, the protection is the six operators, not the
   protocol.
 

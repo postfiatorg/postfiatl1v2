@@ -50,6 +50,7 @@ fn tx_finality_from_store(
     tx_id: String,
     audit: Option<impl FnOnce() -> io::Result<BlockVerificationReport>>,
 ) -> io::Result<TxFinalityReport> {
+    let _store_lease = store.transactional_store_lease()?;
     let genesis = store.read_genesis()?;
     let history = match audit.is_some() {
         false => keyed_finality_history(&store, &tx_id)?,
@@ -424,6 +425,15 @@ fn keyed_finality_history(store: &NodeStore, tx_id: &str) -> io::Result<Option<F
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid history range"))?;
     let (tip_hash, tip_state_root) = match block_count {
         0 => ("genesis".to_string(), String::new()),
+        _ if occurrences.is_empty()
+            && !meta.finalized_block_hash.is_empty()
+            && !meta.finalized_state_root.is_empty() =>
+        {
+            (
+                meta.finalized_block_hash.clone(),
+                meta.finalized_state_root.clone(),
+            )
+        }
         _ => {
             let tip = transactional.block(meta.finalized_height)?.ok_or_else(|| {
                 io::Error::new(
@@ -941,6 +951,8 @@ fn fastpay_order_tx_finality_from_store(
                 .cloned()?;
             Some((b, effect, entry.effect_index as u64))
         })
+    } else if store.transactional_storage_active()? {
+        None
     } else {
         let blocks = store.read_blocks()?;
         blocks.blocks.into_iter().find_map(|b| {
@@ -2768,6 +2780,12 @@ pub fn create_block_vote_for_verified_proposal(
         governance_with_due_validator_registry_activations(&store, &genesis, proposal.block_height)?;
     validate_bridge_exit_root_activation(&proposal, &genesis, &governance)?;
     validate_external_lane_export_root_activation(&proposal, &genesis, &governance)?;
+    crate::block_clock::validate_proposal_block_clock(
+        &store,
+        &genesis,
+        &proposal,
+        Some(crate::block_clock::unix_now_ms()),
+    )?;
     let validators = active_validator_ids(&governance)?;
     let proposal_hash = block_proposal_hash(&proposal)?;
     let target = BlockVoteTarget {
@@ -2799,6 +2817,12 @@ pub fn read_block_vote_for_verified_proposal(
         governance_with_due_validator_registry_activations(&store, &genesis, proposal.block_height)?;
     validate_bridge_exit_root_activation(proposal, &genesis, &governance)?;
     validate_external_lane_export_root_activation(proposal, &genesis, &governance)?;
+    crate::block_clock::validate_block_clock_presence(
+        &genesis,
+        proposal.block_height,
+        proposal.block_time_ms,
+        &proposal.late_votes,
+    )?;
     let validators = active_validator_ids(&governance)?;
     let proposal_hash = block_proposal_hash(proposal)?;
     let target = BlockVoteTarget {
@@ -3081,6 +3105,12 @@ pub(crate) fn aggregate_prevalidated_proposal_block_certificate(
         governance_with_due_validator_registry_activations(&store, &genesis, proposal.block_height)?;
     validate_bridge_exit_root_activation(proposal, &genesis, &governance)?;
     validate_external_lane_export_root_activation(proposal, &genesis, &governance)?;
+    crate::block_clock::validate_block_clock_presence(
+        &genesis,
+        proposal.block_height,
+        proposal.block_time_ms,
+        &proposal.late_votes,
+    )?;
     let validators = active_validator_ids(&governance)?;
     let expected_proposer =
         leader_for_view(&validators, proposal.block_height, proposal.view).map_err(invalid_data)?;
@@ -3202,6 +3232,8 @@ fn aggregate_block_certificate_for_target(
         certificate,
         fastpay_pre_state_effects: target.evidence.fastpay_pre_state_effects,
         consensus_v2_commit: None,
+        block_time_ms: target.evidence.block_time_ms,
+        late_votes: target.evidence.late_votes,
     };
     write_block_certificate_file(&options.certificate_file, &certificate_file)?;
     Ok(certificate_file)
@@ -3246,6 +3278,8 @@ pub fn reconstruct_block_certificate_from_archive(
         certificate: block.header.certificate.clone(),
         fastpay_pre_state_effects: block.fastpay_pre_state_effects.clone(),
         consensus_v2_commit: block.header.consensus_v2_commit.clone(),
+        block_time_ms: block.header.block_time_ms,
+        late_votes: block.header.late_votes.clone(),
     };
     verify_external_block_certificate(
         &genesis,
@@ -3623,6 +3657,199 @@ pub fn aggregate_block_timeout_certificate(
     Ok(certificate_file)
 }
 
+/// Checks one timeout vote received from a peer the way
+/// `aggregate_block_timeout_certificate` checks each of its votes: chain
+/// domain, active validator, legacy signature and, once consensus v2 is
+/// active, the v2 timeout vote (with the prepare QC it may carry). Read only:
+/// nothing is stored, so a vote that verifies here still has to pass the
+/// certificate aggregation that uses it.
+pub fn verify_block_timeout_vote_file(
+    data_dir: &Path,
+    vote: &BlockTimeoutVoteFile,
+) -> io::Result<()> {
+    let store = NodeStore::new(data_dir);
+    let genesis = store.read_genesis()?;
+    let (governance, registry) =
+        validator_set_state_for_block(&store, &genesis, vote.block_height)?;
+    let validators = active_validator_ids(&governance)?;
+    validate_block_timeout_vote_file_for_target(
+        vote,
+        &genesis,
+        vote.block_height,
+        vote.view,
+        &validators,
+    )?;
+    let registry_root = validator_registry_root(&registry, &validators)?;
+    verify_block_timeout_vote_for_target(
+        &genesis,
+        vote.block_height,
+        vote.view,
+        &registry,
+        &vote.vote,
+        &vote.vote.validator,
+        &registry_root,
+    )?;
+    if !consensus_v2_active_at(&genesis, vote.block_height) {
+        if vote.consensus_v2_vote.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "consensus v2 timeout vote appears before activation",
+            ));
+        }
+        return Ok(());
+    }
+    let consensus_v2_vote = vote.consensus_v2_vote.as_ref().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "activated consensus v2 timeout vote omitted v2 evidence",
+        )
+    })?;
+    if consensus_v2_vote.validator != vote.vote.validator
+        || consensus_v2_vote.round.height != vote.block_height
+        || consensus_v2_vote.round.view != vote.view
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "consensus v2 timeout vote does not match its legacy envelope",
+        ));
+    }
+    let (domain, consensus_v2_validators) = live_consensus_v2_context(data_dir)?;
+    let mut graph = read_consensus_v2_qc_graph_for_refs(
+        data_dir,
+        &domain,
+        &consensus_v2_validators,
+        consensus_v2_vote.high_qc.iter(),
+    )?;
+    add_carried_consensus_v2_qcs(
+        &mut graph,
+        &domain,
+        &consensus_v2_validators,
+        consensus_v2_vote.round,
+        &consensus_v2_vote.high_qc.iter().collect::<Vec<_>>(),
+        vote.consensus_v2_high_qc.as_slice(),
+        "received timeout vote",
+    );
+    postfiat_ordering_fast::verify_consensus_v2_timeout_vote(
+        &domain,
+        &consensus_v2_validators,
+        consensus_v2_vote,
+        &graph,
+    )
+    .map_err(invalid_data)
+}
+
+/// Checks one timeout certificate in memory without requiring it to be written
+/// to disk first.
+pub fn verify_block_timeout_certificate(
+    data_dir: &Path,
+    certificate: &BlockTimeoutCertificateFile,
+) -> io::Result<()> {
+    let store = NodeStore::new(data_dir);
+    let genesis = store.read_genesis()?;
+    let (governance, registry) =
+        validator_set_state_for_block(&store, &genesis, certificate.block_height)?;
+    let validators = active_validator_ids(&governance)?;
+    verify_block_timeout_certificate_material(&genesis, &registry, &validators, certificate)?;
+    verify_consensus_v2_timeout_extension(data_dir, &genesis, certificate)?;
+    Ok(())
+}
+
+/// Verifies an incoming consensus-v2 certificate for a block already committed
+/// at the same height, possibly in an earlier or later view by a different
+/// proposer. Rejects forged certificates before an already-applied ACK is sent.
+pub fn verify_consensus_v2_already_applied_certificate(
+    data_dir: &Path,
+    stored_block: &BlockRecord,
+    certificate: &BlockCertificateFile,
+) -> io::Result<()> {
+    let err = |message: &str| io::Error::new(io::ErrorKind::InvalidData, message);
+    let store = NodeStore::new(data_dir);
+    let genesis = store.read_genesis()?;
+    if !consensus_v2_active_at(&genesis, stored_block.header.height) {
+        return Err(err(
+            "consensus v2 alternate certificate verification called before activation",
+        ));
+    }
+    let stored_commit = stored_block
+        .header
+        .consensus_v2_commit
+        .as_ref()
+        .ok_or_else(|| err("stored consensus v2 block is missing its commit"))?;
+    let incoming_commit = certificate
+        .consensus_v2_commit
+        .as_ref()
+        .ok_or_else(|| err("incoming consensus v2 certificate is missing its commit"))?;
+    if incoming_commit.proposal.block != stored_commit.proposal.block {
+        return Err(err(
+            "incoming consensus v2 commit block identity differs from stored block",
+        ));
+    }
+    if incoming_commit.proposal.domain != stored_commit.proposal.domain {
+        return Err(err(
+            "incoming consensus v2 commit domain differs from stored block",
+        ));
+    }
+    if incoming_commit.proposal.round.height != certificate.block_height
+        || incoming_commit.proposal.round.view != certificate.view
+        || incoming_commit.proposal.proposer != certificate.proposer
+    {
+        return Err(err(
+            "incoming consensus v2 commit does not match legacy certificate envelope",
+        ));
+    }
+    if certificate.block_time_ms != stored_block.header.block_time_ms
+        || certificate.late_votes != stored_block.header.late_votes
+    {
+        return Err(err(
+            "incoming consensus v2 certificate block clock fields differ from stored block",
+        ));
+    }
+    let (governance, registry) =
+        validator_set_state_for_block(&store, &genesis, stored_block.header.height)?;
+    let validators = active_validator_ids(&governance)?;
+    let mut candidate_block = stored_block.clone();
+    candidate_block.header.view = certificate.view;
+    candidate_block.header.proposer = certificate.proposer.clone();
+    candidate_block.header.certificate_id = certificate.certificate_id.clone();
+    candidate_block.header.certificate = certificate.certificate.clone();
+    candidate_block.header.consensus_v2_commit = Some(incoming_commit.clone());
+    verify_block_certificate_evidence(&genesis, &candidate_block, &registry, &validators)?;
+    let (domain, consensus_v2_validators) = live_consensus_v2_context(data_dir)?;
+    if domain != incoming_commit.proposal.domain {
+        return Err(err(
+            "incoming consensus v2 commit domain does not match active committee",
+        ));
+    }
+    let graph = read_consensus_v2_qc_graph_for_proposal(
+        data_dir,
+        &domain,
+        &consensus_v2_validators,
+        incoming_commit.proposal.round.view,
+        incoming_commit.proposal.valid_qc.as_ref(),
+        incoming_commit.timeout_certificate.as_ref(),
+    )?;
+    let committed = postfiat_ordering_fast::verify_consensus_v2_commit(
+        &domain,
+        &consensus_v2_validators,
+        incoming_commit,
+        &graph,
+        live_consensus_v2_timeout_qc_merge_activation_height(data_dir)?,
+    )
+    .map_err(invalid_data)?;
+    if committed != incoming_commit.proposal.block {
+        return Err(err(
+            "incoming consensus v2 commit block does not match signed proposal",
+        ));
+    }
+    postfiat_ordering_fast::consensus_v2_commit_from_precommit_qc(
+        &domain,
+        &consensus_v2_validators,
+        &incoming_commit.precommit_qc,
+    )
+    .map_err(invalid_data)?;
+    Ok(())
+}
+
 pub fn verify_block_timeout_certificate_file(
     options: BlockTimeoutCertificateVerifyOptions,
 ) -> io::Result<BlockTimeoutCertificateFile> {
@@ -3631,14 +3858,8 @@ pub fn verify_block_timeout_certificate_file(
             data_dir: options.data_dir.clone(),
         })?;
     }
-    let store = NodeStore::new(&options.data_dir);
-    let genesis = store.read_genesis()?;
     let certificate = read_block_timeout_certificate_file(&options.certificate_file)?;
-    let (governance, registry) =
-        validator_set_state_for_block(&store, &genesis, certificate.block_height)?;
-    let validators = active_validator_ids(&governance)?;
-    verify_block_timeout_certificate_material(&genesis, &registry, &validators, &certificate)?;
-    verify_consensus_v2_timeout_extension(&options.data_dir, &genesis, &certificate)?;
+    verify_block_timeout_certificate(&options.data_dir, &certificate)?;
     Ok(certificate)
 }
 
@@ -4289,6 +4510,11 @@ fn block_vote_target_with_timings(
         )?;
         let mut comparable_proposal = proposal.clone();
         comparable_proposal.signature = None;
+        // The time and late votes are the proposer's choice, not derived from
+        // the batch: they are checked on their own below, before the vote.
+        let mut expected = expected;
+        expected.block_time_ms = proposal.block_time_ms;
+        expected.late_votes = proposal.late_votes.clone();
         if expected != comparable_proposal {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -4335,6 +4561,12 @@ fn block_vote_target_with_timings(
         )?;
         validate_bridge_exit_root_activation(&proposal, genesis, &governance)?;
         validate_external_lane_export_root_activation(&proposal, genesis, &governance)?;
+        crate::block_clock::validate_proposal_block_clock(
+            store,
+            genesis,
+            &proposal,
+            Some(crate::block_clock::unix_now_ms()),
+        )?;
         timings.governance_ms = node_timing_elapsed_ms(stage_start);
 
         let stage_start = std::time::Instant::now();
@@ -4542,6 +4774,8 @@ mod bridge_exit_root_activation_tests {
             bridge_exit_root: root,
             pftl_uniswap_receipt_root: None,
             external_lane_export_root: None,
+            block_time_ms: None,
+            late_votes: Vec::new(),
             receipt_count: 0,
             receipt_ids: Vec::new(),
             fastpay_pre_state_effects: Vec::new(),
@@ -4799,6 +5033,8 @@ mod external_lane_export_root_entry_point_tests {
             bridge_exit_root: None,
             pftl_uniswap_receipt_root: None,
             external_lane_export_root: root.then(postfiat_types::bridge_exit_empty_root_v1),
+            block_time_ms: None,
+            late_votes: Vec::new(),
             receipt_count: 0,
             receipt_ids: Vec::new(),
             fastpay_pre_state_effects: Vec::new(),
@@ -5263,6 +5499,11 @@ fn block_proposal_hash(proposal: &BlockProposalFile) -> io::Result<String> {
         bridge_exit_root: proposal.bridge_exit_root.as_deref(),
         pftl_uniswap_receipt_root: proposal.pftl_uniswap_receipt_root.as_deref(),
         external_lane_export_root: proposal.external_lane_export_root.as_deref(),
+        time_and_late_votes_root: postfiat_types::block_time_and_late_votes_root_for(
+            proposal.block_time_ms,
+            &proposal.late_votes,
+        )
+        .as_deref(),
         receipt_ids: &proposal.receipt_ids,
         fastpay_pre_state_effects: &proposal.fastpay_pre_state_effects,
     })
@@ -5391,6 +5632,7 @@ fn block_proposal_hash_from_evidence(
         bridge_exit_root: evidence.bridge_exit_root,
         pftl_uniswap_receipt_root: evidence.pftl_uniswap_receipt_root,
         external_lane_export_root: evidence.external_lane_export_root,
+        time_and_late_votes_root: evidence.time_and_late_votes_root.as_deref(),
         receipt_ids: evidence.receipt_ids,
         fastpay_pre_state_effects: evidence.fastpay_pre_state_effects,
     })
@@ -5411,11 +5653,38 @@ struct BlockProposalHashInput<'a> {
     bridge_exit_root: Option<&'a str>,
     pftl_uniswap_receipt_root: Option<&'a str>,
     external_lane_export_root: Option<&'a str>,
+    time_and_late_votes_root: Option<&'a str>,
     receipt_ids: &'a [String],
     fastpay_pre_state_effects: &'a [postfiat_types::FastPayVersionFenceV1],
 }
 
 fn block_proposal_hash_fields(fields: BlockProposalHashInput<'_>) -> io::Result<String> {
+    if let Some(time_and_late_votes_root) = fields.time_and_late_votes_root {
+        let encoded = serde_json::to_vec(&(
+            "postfiat.block_proposal.v6",
+            fields.chain_id,
+            fields.genesis_hash,
+            fields.protocol_version,
+            fields.block_height,
+            fields.view,
+            fields.parent_hash,
+            fields.proposer,
+            fields.batch_kind,
+            fields.batch_id,
+            fields.payload_hash,
+            fields.state_root,
+            (
+                fields.bridge_exit_root,
+                fields.pftl_uniswap_receipt_root,
+                fields.external_lane_export_root,
+                time_and_late_votes_root,
+            ),
+            fields.receipt_ids,
+            fields.fastpay_pre_state_effects,
+        ))
+        .map_err(invalid_data)?;
+        return Ok(hash_hex("postfiat.block_proposal.v6", &encoded));
+    }
     if let Some(external_lane_export_root) = fields.external_lane_export_root {
         let encoded = serde_json::to_vec(&(
             "postfiat.block_proposal.v5",

@@ -2,9 +2,10 @@
 
 The deployment manifest prevents a scored private-swap run from combining a
 wallet binary, validator fleet, topology, service unit, environment, RPC
-schema, or circuit release that were not reviewed together.  Version 2 keeps
-one fleet-wide signed manifest hash while binding the different RPC and
-transport unit/environment pair used by every validator.
+schema, or circuit release that were not reviewed together. Version 2 keeps
+one fleet-wide signed manifest hash while binding the RPC and transport
+unit/environment pair used by every validator, plus the signer unit and staged
+signer environment file for any validator staged with a separate signer.
 
 ## Threat model
 
@@ -61,11 +62,20 @@ postfiat-node deployment-validator-units-stage \
 
 The staged tree contains one consolidated RPC unit and one consolidated
 transport unit per validator, typed environment files, per-validator runtime
-bindings, and the complete signing binding file. It deliberately emits no
-systemd drop-ins. The RPC unit always carries the durable spool and readiness
-arguments; the transport unit always prewarms both shielded verifiers before
-publishing readiness. Both units verify the signed manifest and the actual
-runtime binary, topology, and circuit metadata in `ExecStartPre`.
+bindings, and the complete signing binding file. By default (`--signer-shape
+two-user`), it also writes `postfiat-<validator>-signer.service` and
+`<validator>.signer.env` and records `signer_unit_file` on that validator's
+row in `stage-report.json`. Pass `--signer-shape key-file` for local test
+networks, or `--key-file-validators ID,...` to keep selected validators on
+key-file units during a mixed rollout. Key-file rows omit `signer_unit_file`.
+The host-local `/etc/postfiat/signer/<validator>.env` file holds only
+`POSTFIAT_SIGNER_ALLOW_PEER_UID` and is never staged or bound by the manifest.
+
+The generator deliberately emits no systemd drop-ins. The RPC unit always
+carries the durable spool and readiness arguments; the transport unit always
+prewarms both shielded verifiers before publishing readiness. Every staged
+unit verifies the signed manifest and the actual runtime binary, topology,
+and circuit metadata in `ExecStartPre`.
 
 The RPC unit passes `--max-requests 100000` with `Restart=always` and
 `RestartSec=1`. At that budget `rpc-serve` stops accepting, finishes in-flight
@@ -79,7 +89,8 @@ generator and its regression test, followed by a newly signed release.
 First create a canonical binding file on the release host. It names the exact
 unit/environment files for each validator; the signed manifest contains only
 their hashes, not the file paths. The entries and services must be strictly
-sorted. Every validator has exactly `rpc` and `transport` entries.
+sorted. Key-file validators have `rpc` and `transport` entries. Validators
+with a separate signer have `rpc`, `signer`, and `transport` entries.
 
 ```json
 {
@@ -153,6 +164,10 @@ POSTFIAT_DEPLOYMENT_VERIFIED_RECORD=/var/lib/postfiat/validator-N/readiness/rpc.
 ```
 
 The transport unit uses `transport.deployment-verified.json` for the record path.
+When a validator uses a separate signer, its staged `<validator>.signer.env`
+carries the shared `POSTFIAT_DEPLOYMENT_*` variables for the signer unit's
+`ExecStartPre` check, while `/etc/postfiat/signer/<validator>.env` on the host
+supplies `POSTFIAT_SIGNER_ALLOW_PEER_UID`.
 
 Before either service starts, its unit runs:
 
@@ -207,11 +222,14 @@ failure. Do not replace it with a warning or quorum rule.
 ## Rollout and rollback
 
 Use `scripts/postfiat-safe-rollout` as documented in
-`docs/runbooks/safe-validator-rollout.md`. Manual fleet copies and rsync-based
-deployment are unsupported. The tool enforces a read-only six-host preflight,
-Vultr inventory reconciliation, a verified signed backup, canary-first order,
-allowlisted atomic file promotion, manifest verification, and six-node
-convergence before its durable state can advance.
+[Safe validator fleet rollout](safe-validator-rollout.md). Manual fleet copies
+and rsync-based deployment are unsupported. The tool enforces a read-only
+six-host preflight, Vultr inventory reconciliation, a verified signed backup,
+canary-first order, allowlisted atomic file promotion, manifest verification,
+and six-node convergence before its durable state can advance. When a
+validator's row includes `signer_unit_file`, the tool also promotes
+`postfiat-<validator>-signer.service` and `<validator>.signer.env`, and starts
+and checks the signer unit before starting transport and RPC.
 
 On mismatch, the tool exits without advancing the rollout state. Stop the
 affected validator if its service is unhealthy, preserve the incoming files

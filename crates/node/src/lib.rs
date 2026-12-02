@@ -274,6 +274,7 @@ use postfiat_types::{
 use postfiat_types::{AtomicSwapAuthorization, AtomicSwapLeg, UnsignedAtomicSwapTransaction};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
+pub mod block_clock;
 pub mod block_vote_records;
 pub mod cobalt_authority_certificate;
 pub mod cobalt_e5_live_drill;
@@ -357,11 +358,12 @@ use mempool_proposals::{
 };
 pub use mempool_proposals::{
     admit_fastlane_primary_to_mempool, check_operator_batch_submission, create_mempool_batch,
+    create_mempool_batch_with_max_bytes, create_mempool_batch_with_max_bytes_retaining_pending,
     create_signed_asset_transaction_batch, create_transfer_batch,
     fastlane_primary_receipt_is_success, mempool_state, propose_batch,
     propose_batch_with_required_parent_with_timings, propose_batch_with_timings,
-    recipient_address_error_code, reconcile_terminal_mempool_entries,
-    submit_signed_asset_transaction_json_to_mempool,
+    prune_unexecutable_mempool_entries, recipient_address_error_code,
+    reconcile_terminal_mempool_entries, submit_signed_asset_transaction_json_to_mempool,
     submit_signed_escrow_transaction_json_to_mempool,
     submit_signed_nft_transaction_json_to_mempool, submit_signed_offer_transaction_json_to_mempool,
     submit_signed_payment_v2_json_to_mempool, submit_signed_transfer_json_to_mempool,
@@ -454,6 +456,10 @@ mod state_commitment;
 mod state_commitment_governance;
 mod storage_vote_guard;
 mod store_lease;
+pub use fastpay_recovery_node::{
+    read_transactional_tip_sidecar, reconcile_transactional_tip_sidecar,
+    transactional_database_present,
+};
 pub use state_commitment::global_issued_asset_supply;
 #[allow(unused_imports)]
 use state_commitment::{
@@ -617,6 +623,7 @@ mod fastpay_committee_prepare;
 mod fastpay_recovery_node;
 pub mod fastpay_rpc_v2;
 mod fastswap_control_signing;
+pub use consensus_artifacts::tx_finality_proof_id_for_domain;
 pub use consensus_artifacts::*;
 #[allow(unused_imports)]
 use consensus_artifacts::{
@@ -688,3 +695,6 @@ pub mod validator_uptime;
 
 #[cfg(test)]
 include!("lib_tests.rs");
+#[cfg(test)]
+#[path = "block_format_golden_tests.rs"]
+mod block_format_golden_tests;

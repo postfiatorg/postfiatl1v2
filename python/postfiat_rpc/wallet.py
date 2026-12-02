@@ -20,7 +20,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Sequence
 
-from .client import PostFiatRpcClient, PostFiatWebSocketRpcClient
+from .client import PostFiatRpcClient, PostFiatWebSocketRpcClient, RpcError
+from .fastpay_fence_status import FenceStatusRefused, validate_committee as _validate_fastpay_committee
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -53,6 +54,23 @@ MAX_PAYMENT_MEMO_FORMAT_BYTES = 64
 MAX_PAYMENT_MEMO_DATA_BYTES = 256
 FASTPAY_OWNED_OBJECT_LOOKUP_LIMIT = 2048
 FASTPAY_SEND_JOURNAL_SCHEMA = "postfiat-fastpay-send-journal-v1"
+FASTPAY_RECOVERY_COMMITTEE_REPORT_SCHEMA = "postfiat-fastpay-recovery-committee-v1"
+FASTPAY_RECOVERY_COMMITTEE_SCHEMAS = frozenset(
+    {
+        "postfiat-fastpay-recovery-committee-v1",
+        "postfiat-fastpay-recovery-committee-v2",
+    }
+)
+FASTPAY_LEGACY_COMMITTEE_FALLBACK_RPC_CODES = frozenset(
+    {
+        "rpc_method_not_allowed",
+        "method_not_served_by_profile",
+        "unknown_method",
+        "method_not_found",
+        "unsupported_method",
+        "rpc_unknown_method",
+    }
+)
 
 
 def _elapsed_ms(started: float) -> float:
@@ -389,6 +407,7 @@ def create_orchard_wallet(
 def request_faucet_pft(
     *,
     data_dir: str | Path,
+    faucet_key_file: str | Path | None = None,
     to_address: str,
     amount: int,
     validator_data_dirs: Sequence[str | Path] | None = None,
@@ -403,17 +422,24 @@ def request_faucet_pft(
 ) -> FaucetPftResult:
     """Fund an address from the operator faucet.
 
-    By default this is the local devnet helper: it creates a transparent
-    transfer batch and applies it to ``validator_data_dirs``. When
-    ``certify_topology`` and ``certify_key_file`` are supplied, it instead
-    submits the same batch through the peer-certified finality path.
+    Requires ``faucet_key_file``, the faucet signing key stored outside every
+    validator data directory. By default this creates a transparent transfer
+    batch and applies it to ``validator_data_dirs``. When ``certify_topology``
+    and ``certify_key_file`` are supplied, it submits the same batch through
+    the peer-certified finality path.
     """
 
     if amount < 1:
         raise ValueError("amount must be positive")
     if not to_address:
         raise ValueError("to_address is required")
+    if faucet_key_file is None:
+        raise ValueError("faucet_key_file is required")
+    raw_faucet_key = str(faucet_key_file).strip()
+    if not raw_faucet_key or (isinstance(faucet_key_file, Path) and not faucet_key_file.parts):
+        raise ValueError("faucet_key_file is required")
     data_dir = Path(data_dir)
+    faucet_key_path = Path(raw_faucet_key).expanduser()
     work_dir = _work_dir(work_dir)
     batch_file = work_dir / f"faucet-{secrets.token_hex(8)}.batch.json"
     batch = _run_json(
@@ -422,6 +448,8 @@ def request_faucet_pft(
             "batch-transfer",
             "--data-dir",
             str(data_dir),
+            "--key-file",
+            str(faucet_key_path),
             "--to",
             to_address,
             "--amount",
@@ -1368,18 +1396,22 @@ def unwrap_fastpay(
         raise ValueError("selected FastPay object does not cover amount plus fee")
 
     started = time.monotonic()
-    validator_records = list(validators or _fastpay_validator_records(client))
-    timings["validators_ms"] = _elapsed_ms(started)
-    if not validator_records:
-        raise ValueError("validator list is empty")
-    started = time.monotonic()
     recovery_capabilities = client.owned_recovery_capabilities()
+    timings["recovery_capabilities_ms"] = _elapsed_ms(started)
+    started = time.monotonic()
+    validator_records, recovery_committee = _fastpay_v3_committee_records(
+        client,
+        recovery_capabilities,
+        wallet=wallet,
+        validators=validators,
+    )
+    timings["validators_ms"] = _elapsed_ms(started)
     recovery = _fastpay_recovery_window(
         recovery_capabilities,
         wallet=wallet,
         validators=validator_records,
+        committee_strict=recovery_committee is not None,
     )
-    timings["recovery_capabilities_ms"] = _elapsed_ms(started)
     order = {
         "domain": recovery_capabilities["domain"],
         "recovery": recovery,
@@ -1432,6 +1464,7 @@ def unwrap_fastpay(
         apply_response=apply_result,
         capabilities=recovery_capabilities,
         validators=validator_records,
+        committee=recovery_committee,
         work_dir=work_dir,
     )
     timings["apply_verification_ms"] = _elapsed_ms(started)
@@ -1548,18 +1581,22 @@ def send_fastpay(
             }
         )
     started = time.monotonic()
-    validator_records = list(validators or _fastpay_validator_records(client))
-    timings["validators_ms"] = _elapsed_ms(started)
-    if not validator_records:
-        raise ValueError("validator list is empty")
-    started = time.monotonic()
     recovery_capabilities = client.owned_recovery_capabilities()
+    timings["recovery_capabilities_ms"] = _elapsed_ms(started)
+    started = time.monotonic()
+    validator_records, recovery_committee = _fastpay_v3_committee_records(
+        client,
+        recovery_capabilities,
+        wallet=wallet,
+        validators=validators,
+    )
+    timings["validators_ms"] = _elapsed_ms(started)
     recovery = _fastpay_recovery_window(
         recovery_capabilities,
         wallet=wallet,
         validators=validator_records,
+        committee_strict=recovery_committee is not None,
     )
-    timings["recovery_capabilities_ms"] = _elapsed_ms(started)
     order = {
         "domain": recovery_capabilities["domain"],
         "recovery": recovery,
@@ -1591,6 +1628,8 @@ def send_fastpay(
         "capabilities": recovery_capabilities,
         "validators": validator_records,
     }
+    if recovery_committee is not None:
+        journal["committee"] = recovery_committee
     _write_json_durable(journal_file, journal)
     quorum = int(recovery_capabilities["quorum"])
     started = time.monotonic()
@@ -1745,6 +1784,7 @@ def _apply_fastpay_send_journal(
         apply_response=apply_result,
         capabilities=journal["capabilities"],
         validators=journal["validators"],
+        committee=journal.get("committee"),
         work_dir=work_dir,
     )
     timings["apply_verification_ms"] = _elapsed_ms(started)
@@ -4724,21 +4764,36 @@ def _require_fastpay_broadcast_rpc(client: PostFiatRpcClient) -> None:
     )
 
 
-def _fastpay_recovery_window(
+class _FastPayLegacyCommitteeFallback(Exception):
+    """Internal signal that the node does not serve fastpay_recovery_committee."""
+
+
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _validate_fastpay_recovery_capabilities(
     capabilities: dict[str, Any],
     *,
     wallet: TransparentWallet,
-    validators: Sequence[dict[str, Any]],
 ) -> dict[str, Any]:
     if not isinstance(capabilities, dict):
         raise WalletCommandError("FastPay recovery capabilities are malformed")
     domain = capabilities.get("domain")
     policy = capabilities.get("policy")
+    protocol_version = domain.get("protocol_version") if isinstance(domain, dict) else None
     if (
         capabilities.get("schema") != "postfiat-fastpay-recovery-capabilities-v1"
         or not isinstance(domain, dict)
         or domain.get("schema") != "postfiat-owned-certificate-domain-v3"
         or domain.get("chain_id") != wallet.chain_id
+        or not isinstance(domain.get("genesis_hash"), str)
+        or not domain.get("genesis_hash")
+        or not _is_strict_int(protocol_version)
+        or protocol_version < 0
+        or protocol_version > 0xFFFFFFFF
+        or not isinstance(domain.get("registry_id"), str)
+        or not domain.get("registry_id")
         or not isinstance(policy, dict)
         or policy.get("schema") != "postfiat-fastpay-recovery-policy-v1"
     ):
@@ -4759,22 +4814,19 @@ def _fastpay_recovery_window(
         validity_blocks,
         recovery_blocks,
     )
-    if any(isinstance(value, bool) or not isinstance(value, int) for value in numeric):
+    if any(not _is_strict_int(value) for value in numeric):
         raise WalletCommandError("FastPay recovery capability heights are malformed")
-    validator_ids = [_validator_id(record) for record in validators]
-    validator_keys = [record.get("public_key_hex") for record in validators]
     expected_quorum = validator_count - (validator_count - 1) // 3 if validator_count > 0 else 0
     if (
-        current_height < activation_height
+        activation_height < 1
+        or current_height < activation_height
         or current_height < 1
         or committee_epoch < 1
+        or validator_count < 1
         or validity_blocks < 1
         or recovery_blocks < 1
-        or validator_count != len(validators)
         or quorum != expected_quorum
-        or any(not isinstance(value, str) or not value for value in validator_ids)
-        or len(set(validator_ids)) != validator_count
-        or any(not isinstance(value, str) or not value for value in validator_keys)
+        or quorum < 1
     ):
         raise WalletCommandError("FastPay recovery capability or validator roster is invalid")
     expires_at_height = current_height + validity_blocks
@@ -4782,12 +4834,235 @@ def _fastpay_recovery_window(
     if recovery_closes_at_height > (1 << 64) - 1:
         raise WalletCommandError("FastPay recovery window overflows u64")
     return {
-        "schema": "postfiat-fastpay-order-recovery-v1",
+        "domain": domain,
+        "current_height": current_height,
         "committee_epoch": committee_epoch,
-        "lock_id": "0" * 96,
-        "valid_from_height": current_height,
+        "validator_count": validator_count,
+        "quorum": quorum,
         "expires_at_height": expires_at_height,
         "recovery_closes_at_height": recovery_closes_at_height,
+    }
+
+
+def _parse_fastpay_recovery_committee_report(
+    report: Any,
+    *,
+    capabilities: dict[str, Any],
+    wallet: TransparentWallet,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    validated = _validate_fastpay_recovery_capabilities(capabilities, wallet=wallet)
+    domain = validated["domain"]
+    committee_epoch = validated["committee_epoch"]
+    validator_count = validated["validator_count"]
+    quorum = validated["quorum"]
+    current_height = validated["current_height"]
+    if (
+        not isinstance(report, dict)
+        or report.get("schema") != FASTPAY_RECOVERY_COMMITTEE_REPORT_SCHEMA
+    ):
+        raise WalletCommandError("FastPay recovery committee response schema is invalid")
+    if report.get("active") is not True:
+        raise WalletCommandError("FastPay recovery committee report is not active")
+    if report.get("chain_id") is not None and report.get("chain_id") != wallet.chain_id:
+        raise WalletCommandError("FastPay recovery committee chain_id does not match wallet")
+    if (
+        report.get("genesis_hash") is not None
+        and report.get("genesis_hash") != domain["genesis_hash"]
+    ):
+        raise WalletCommandError(
+            "FastPay recovery committee genesis_hash does not match capabilities"
+        )
+    report_protocol_version = report.get("protocol_version")
+    if report_protocol_version is not None and (
+        not _is_strict_int(report_protocol_version)
+        or report_protocol_version != domain["protocol_version"]
+    ):
+        raise WalletCommandError(
+            "FastPay recovery committee protocol_version does not match capabilities"
+        )
+    committee = report.get("committee")
+    if not isinstance(committee, dict):
+        raise WalletCommandError("FastPay recovery committee payload is missing committee object")
+    try:
+        _validate_fastpay_committee(committee, domain["registry_id"])
+    except FenceStatusRefused as error:
+        raise WalletCommandError(
+            f"FastPay recovery committee failed cryptographic validation: {error}"
+        ) from error
+    committee_schema = committee.get("schema")
+    committee_epoch_value = committee.get("committee_epoch")
+    committee_protocol_version = committee.get("protocol_version")
+    committee_quorum = committee.get("quorum")
+    valid_from_height = committee.get("valid_from_height")
+    new_orders_through_height = committee.get("new_orders_through_height")
+    if (
+        committee_schema not in FASTPAY_RECOVERY_COMMITTEE_SCHEMAS
+        or not _is_strict_int(committee_epoch_value)
+        or committee_epoch_value != committee_epoch
+        or committee.get("chain_id") != wallet.chain_id
+        or committee.get("genesis_hash") != domain["genesis_hash"]
+        or not _is_strict_int(committee_protocol_version)
+        or committee_protocol_version != domain["protocol_version"]
+        or committee.get("registry_root") != domain["registry_id"]
+        or not _is_strict_int(committee_quorum)
+        or committee_quorum != quorum
+        or not _is_strict_int(valid_from_height)
+        or valid_from_height < 1
+        or not _is_strict_int(new_orders_through_height)
+        or new_orders_through_height < valid_from_height
+    ):
+        raise WalletCommandError(
+            "FastPay recovery committee does not match recovery capabilities"
+        )
+    if not (valid_from_height <= current_height <= new_orders_through_height):
+        raise WalletCommandError(
+            "FastPay recovery committee is not active at the current height"
+        )
+    raw_validators = committee.get("validators")
+    if not isinstance(raw_validators, list) or len(raw_validators) != validator_count:
+        raise WalletCommandError(
+            "FastPay recovery committee validator count does not match capabilities"
+        )
+    seen: set[str] = set()
+    normalized: list[dict[str, Any]] = []
+    for entry in raw_validators:
+        if not isinstance(entry, dict):
+            raise WalletCommandError("FastPay recovery committee validator entry is malformed")
+        validator_id = entry.get("validator_id")
+        public_key_hex = entry.get("public_key_hex")
+        algorithm_id = entry.get("algorithm_id")
+        if (
+            not isinstance(validator_id, str)
+            or not validator_id
+            or algorithm_id != "ML-DSA-65"
+            or not isinstance(public_key_hex, str)
+            or not public_key_hex
+            or validator_id in seen
+        ):
+            raise WalletCommandError(
+                "FastPay recovery committee contains invalid or duplicate validator entries"
+            )
+        seen.add(validator_id)
+        record = dict(entry)
+        record["validator_id"] = validator_id
+        record["node_id"] = validator_id
+        record["public_key_hex"] = public_key_hex
+        normalized.append(record)
+    return normalized, json.loads(json.dumps(committee))
+
+
+def _fastpay_v3_committee_records(
+    client: PostFiatRpcClient,
+    capabilities: dict[str, Any],
+    *,
+    wallet: TransparentWallet,
+    validators: Sequence[dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    """Resolve the active FastPay v3 signing roster and validated committee object."""
+    validated = _validate_fastpay_recovery_capabilities(capabilities, wallet=wallet)
+    if validators is not None:
+        records = list(validators)
+        if not records:
+            raise ValueError("validator list is empty")
+        return records, None
+    domain = validated["domain"]
+    committee_epoch = validated["committee_epoch"]
+    registry_id = domain["registry_id"]
+    genesis_hash = domain["genesis_hash"]
+    protocol_version = domain["protocol_version"]
+    committee_fn = getattr(client, "fastpay_recovery_committee", None)
+    if not callable(committee_fn):
+        records = _fastpay_validator_records(client)
+        if not records:
+            raise ValueError("validator list is empty")
+        return records, None
+
+    def _load_committee() -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        try:
+            report = committee_fn(epoch=committee_epoch)
+        except RpcError as error:
+            code = error.error.get("code") if isinstance(error.error, dict) else None
+            if code in FASTPAY_LEGACY_COMMITTEE_FALLBACK_RPC_CODES:
+                raise _FastPayLegacyCommitteeFallback() from error
+            raise
+        return _parse_fastpay_recovery_committee_report(
+            report,
+            capabilities=capabilities,
+            wallet=wallet,
+        )
+
+    cache_key = (
+        f"fastpay.recovery_committee:{wallet.chain_id}:{genesis_hash}:"
+        f"{protocol_version}:{committee_epoch}:{registry_id}"
+    )
+    try:
+        records, committee = _fastpay_session_get_or_load(
+            client,
+            cache_key,
+            _load_committee,
+        )
+    except _FastPayLegacyCommitteeFallback:
+        records = _fastpay_validator_records(client)
+        if not records:
+            raise ValueError("validator list is empty")
+        return records, None
+    # Re-validate window bounds and counts against live capabilities even on a cache hit.
+    current_height = validated["current_height"]
+    if not (
+        committee["valid_from_height"]
+        <= current_height
+        <= committee["new_orders_through_height"]
+    ):
+        raise WalletCommandError(
+            "FastPay recovery committee is not active at the current height"
+        )
+    if (
+        committee["quorum"] != validated["quorum"]
+        or len(committee["validators"]) != validated["validator_count"]
+    ):
+        raise WalletCommandError(
+            "FastPay recovery committee does not match recovery capabilities"
+        )
+    return [dict(record) for record in records], json.loads(json.dumps(committee))
+
+
+def _fastpay_recovery_window(
+    capabilities: dict[str, Any],
+    *,
+    wallet: TransparentWallet,
+    validators: Sequence[dict[str, Any]],
+    committee_strict: bool = True,
+) -> dict[str, Any]:
+    validated = _validate_fastpay_recovery_capabilities(capabilities, wallet=wallet)
+    validator_count = validated["validator_count"]
+    quorum = validated["quorum"]
+    validator_ids = [
+        _validator_id(record) if isinstance(record, dict) else None
+        for record in validators
+    ]
+    validator_keys = [
+        record.get("public_key_hex") if isinstance(record, dict) else None
+        for record in validators
+    ]
+    count_valid = (
+        len(validators) == validator_count
+        if committee_strict
+        else len(validators) >= quorum
+    )
+    if (
+        not count_valid
+        or any(not isinstance(value, str) or not value for value in validator_ids)
+        or len(set(validator_ids)) != len(validators)
+        or any(not isinstance(value, str) or not value for value in validator_keys)
+    ):
+        raise WalletCommandError("FastPay recovery capability or validator roster is invalid")
+    return {
+        "schema": "postfiat-fastpay-order-recovery-v1",
+        "committee_epoch": validated["committee_epoch"],
+        "lock_id": "0" * 96,
+        "valid_from_height": validated["current_height"],
+        "expires_at_height": validated["expires_at_height"],
+        "recovery_closes_at_height": validated["recovery_closes_at_height"],
     }
 
 
@@ -5020,8 +5295,12 @@ def _collect_fastpay_votes_with(
     validator_ids = [
         validator_id
         for validator in validators
-        if (validator_id := _validator_id(validator)) is not None
+        if isinstance(validator, dict)
+        and (validator_id := _validator_id(validator)) is not None
     ]
+    if not validator_ids:
+        return []
+    allowed_validator_ids = set(validator_ids)
     votes: list[dict[str, Any]] = []
     seen: set[str] = set()
     executor = ThreadPoolExecutor(max_workers=len(validator_ids))
@@ -5040,6 +5319,7 @@ def _collect_fastpay_votes_with(
             signature_hex = vote.get("signature_hex") if isinstance(vote, dict) else None
             if (
                 validator_id != expected_validator_id
+                or validator_id not in allowed_validator_ids
                 or not isinstance(signature_hex, str)
                 or not signature_hex
                 or validator_id in seen
@@ -5191,7 +5471,174 @@ def _verify_fastpay_apply_v3(
     capabilities: dict[str, Any],
     validators: Sequence[dict[str, Any]],
     work_dir: Path,
+    committee: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    if operation not in ("transfer", "unwrap"):
+        raise WalletCommandError("FastPay v3 apply verification operation must be transfer or unwrap")
+    if not isinstance(capabilities, dict):
+        raise WalletCommandError("FastPay v3 capabilities are malformed")
+    quorum = capabilities.get("quorum")
+    validator_count = capabilities.get("validator_count")
+    committee_epoch = capabilities.get("committee_epoch")
+    if (
+        not _is_strict_int(quorum)
+        or quorum < 1
+        or not _is_strict_int(validator_count)
+        or validator_count < 1
+        or not _is_strict_int(committee_epoch)
+        or committee_epoch < 1
+    ):
+        raise WalletCommandError("FastPay v3 capabilities are malformed")
+    committee_ids: set[str] = set()
+    for record in validators:
+        validator_id = _validator_id(record) if isinstance(record, dict) else None
+        if not validator_id or validator_id in committee_ids:
+            raise WalletCommandError("FastPay v3 validator roster is malformed")
+        committee_ids.add(validator_id)
+    if committee is not None:
+        domain = capabilities.get("domain")
+        registry_id = domain.get("registry_id") if isinstance(domain, dict) else None
+        if not isinstance(domain, dict) or not isinstance(registry_id, str) or not registry_id:
+            raise WalletCommandError("FastPay v3 capabilities domain is malformed")
+        try:
+            member_map = _validate_fastpay_committee(committee, registry_id)
+        except FenceStatusRefused as error:
+            raise WalletCommandError(
+                f"FastPay v3 committee failed cryptographic validation: {error}"
+            ) from error
+        if (
+            committee["committee_epoch"] != committee_epoch
+            or committee["quorum"] != quorum
+            or len(member_map) != validator_count
+            or committee["chain_id"] != domain.get("chain_id")
+            or committee["genesis_hash"] != domain.get("genesis_hash")
+            or not _is_strict_int(domain.get("protocol_version"))
+            or committee["protocol_version"] != domain.get("protocol_version")
+            or set(member_map) != committee_ids
+        ):
+            raise WalletCommandError(
+                "FastPay v3 committee does not match capabilities or validator roster"
+            )
+    votes = certificate.get("votes") if isinstance(certificate, dict) else None
+    if not isinstance(votes, list):
+        raise WalletCommandError("FastPay v3 certificate votes are malformed")
+    seen_vote_ids: set[str] = set()
+    for vote in votes:
+        if not isinstance(vote, dict):
+            raise WalletCommandError("FastPay v3 certificate vote is malformed")
+        vote_validator_id = vote.get("validator_id")
+        signature_hex = vote.get("signature_hex")
+        if (
+            not isinstance(vote_validator_id, str)
+            or not vote_validator_id
+            or vote_validator_id not in committee_ids
+            or vote_validator_id in seen_vote_ids
+            or not isinstance(signature_hex, str)
+            or not signature_hex
+        ):
+            raise WalletCommandError(
+                "FastPay v3 certificate contains an unknown, duplicate, or malformed validator vote"
+            )
+        seen_vote_ids.add(vote_validator_id)
+    if len(seen_vote_ids) < quorum:
+        raise WalletCommandError("FastPay v3 certificate lacks a committee vote quorum")
+    if not isinstance(apply_response, dict):
+        raise WalletCommandError("FastPay v3 apply response is malformed")
+    if apply_response.get("schema") == "postfiat-fastpay-certificate-finality-v1":
+        expected_method = "owned_apply_v3" if operation == "transfer" else "owned_unwrap_apply_v3"
+        if apply_response.get("certificate_final") is not True:
+            raise WalletCommandError("compact FastPay response is not certificate-final")
+        if apply_response.get("method") != expected_method:
+            raise WalletCommandError("compact FastPay response method does not match the operation")
+        response_quorum = apply_response.get("certificate_quorum")
+        response_vote_count = apply_response.get("certificate_vote_count")
+        if (
+            not _is_strict_int(response_quorum)
+            or response_quorum != quorum
+            or not _is_strict_int(response_vote_count)
+            or response_vote_count != len(seen_vote_ids)
+        ):
+            raise WalletCommandError(
+                "compact FastPay response counts do not match the verified certificate"
+            )
+        # fleet_count reflects the wider validator fleet and may exceed committee validator_count.
+        response_fleet_count = apply_response.get("fleet_count")
+        if response_fleet_count is not None and (
+            not _is_strict_int(response_fleet_count)
+            or response_fleet_count < quorum
+        ):
+            raise WalletCommandError("compact FastPay response fleet_count is invalid")
+        response_committee_count = apply_response.get("committee_validator_count")
+        if response_committee_count is not None and (
+            not _is_strict_int(response_committee_count)
+            or response_committee_count != validator_count
+        ):
+            raise WalletCommandError(
+                "compact FastPay response committee_validator_count does not match capabilities"
+            )
+        response_committee_epoch = apply_response.get("committee_epoch")
+        if response_committee_epoch is not None and (
+            not _is_strict_int(response_committee_epoch)
+            or response_committee_epoch != committee_epoch
+        ):
+            raise WalletCommandError(
+                "compact FastPay response committee_epoch does not match capabilities"
+            )
+        raw_acks = apply_response.get("apply_acknowledgements")
+        if not isinstance(raw_acks, list):
+            raise WalletCommandError(
+                "compact FastPay finality omitted the signed apply acknowledgement quorum"
+            )
+        response_ack_ids: set[str] = set()
+        for ack in raw_acks:
+            if not isinstance(ack, dict):
+                continue
+            ack_validator_id = ack.get("validator_id")
+            if (
+                not isinstance(ack_validator_id, str)
+                or ack_validator_id not in committee_ids
+                or ack_validator_id in response_ack_ids
+            ):
+                continue
+            ack_epoch = ack.get("committee_epoch")
+            if ack_epoch is not None and (
+                not _is_strict_int(ack_epoch) or ack_epoch != committee_epoch
+            ):
+                continue
+            response_ack_ids.add(ack_validator_id)
+        if len(response_ack_ids) < quorum:
+            raise WalletCommandError(
+                f"compact FastPay finality has {len(response_ack_ids)}/{quorum} committee acknowledgements"
+            )
+    else:
+        rows = apply_response.get("validators")
+        if not isinstance(rows, list):
+            raise WalletCommandError("FastPay apply response omitted validator results")
+        response_ack_ids = set()
+        for row in rows:
+            if not isinstance(row, dict) or row.get("ok") is not True:
+                continue
+            row_validator_id = row.get("validator_id")
+            result_obj = row.get("result")
+            if (
+                not isinstance(row_validator_id, str)
+                or row_validator_id not in committee_ids
+                or row_validator_id in response_ack_ids
+                or not isinstance(result_obj, dict)
+                or result_obj.get("validator_id") != row_validator_id
+            ):
+                continue
+            ack_epoch = result_obj.get("committee_epoch")
+            if ack_epoch is not None and (
+                not _is_strict_int(ack_epoch) or ack_epoch != committee_epoch
+            ):
+                continue
+            response_ack_ids.add(row_validator_id)
+        if len(response_ack_ids) < quorum:
+            raise WalletCommandError(
+                f"FastPay apply has {len(response_ack_ids)}/{quorum} committee acknowledgements"
+            )
+
     certificate_file = work_dir / f"fastpay-v3-{operation}-certificate-{secrets.token_hex(8)}.json"
     response_file = work_dir / f"fastpay-v3-{operation}-apply-{secrets.token_hex(8)}.json"
     capabilities_file = work_dir / f"fastpay-v3-{operation}-capabilities-{secrets.token_hex(8)}.json"
@@ -5201,35 +5648,56 @@ def _verify_fastpay_apply_v3(
     _write_json(response_file, apply_response)
     _write_json(capabilities_file, capabilities)
     _write_json(validators_file, {"validators": list(validators)})
-    _run(
-        [
-            *_sdk_bin(),
-            "wallet-verify-fastpay-apply-v3",
-            "--operation",
-            operation,
-            "--certificate-file",
-            str(certificate_file),
-            "--apply-response-file",
-            str(response_file),
-            "--capabilities-file",
-            str(capabilities_file),
-            "--validators-file",
-            str(validators_file),
-            "--output",
-            str(output_file),
-        ],
-        json_output=False,
-    )
+    command = [
+        *_sdk_bin(),
+        "wallet-verify-fastpay-apply-v3",
+        "--operation",
+        operation,
+        "--certificate-file",
+        str(certificate_file),
+        "--apply-response-file",
+        str(response_file),
+        "--capabilities-file",
+        str(capabilities_file),
+        "--validators-file",
+        str(validators_file),
+        "--output",
+        str(output_file),
+    ]
+    if committee is not None:
+        committee_file = work_dir / f"fastpay-v3-{operation}-committee-{secrets.token_hex(8)}.json"
+        _write_json(committee_file, committee)
+        command.extend(["--committee-file", str(committee_file)])
+    _run(command, json_output=False)
     verification = _read_json(output_file)
     acknowledgements = verification.get("authenticated_acknowledgements")
-    quorum = capabilities.get("quorum")
     if (
         verification.get("schema") != "postfiat-fastpay-apply-verification-v1"
         or verification.get("operation") != operation
         or not isinstance(acknowledgements, list)
-        or not isinstance(quorum, int)
-        or len(acknowledgements) < quorum
         or not isinstance(verification.get("verified_effects"), dict)
     ):
         raise WalletCommandError("FastPay v3 apply verification omitted an authenticated quorum")
+    committee_acks: list[dict[str, Any]] = []
+    seen_ack_ids: set[str] = set()
+    for ack in acknowledgements:
+        if not isinstance(ack, dict):
+            continue
+        ack_validator_id = ack.get("validator_id")
+        if (
+            not isinstance(ack_validator_id, str)
+            or ack_validator_id not in committee_ids
+            or ack_validator_id in seen_ack_ids
+        ):
+            continue
+        ack_epoch = ack.get("committee_epoch")
+        if ack_epoch is not None and (
+            not _is_strict_int(ack_epoch) or ack_epoch != committee_epoch
+        ):
+            continue
+        seen_ack_ids.add(ack_validator_id)
+        committee_acks.append(ack)
+    if len(committee_acks) < quorum:
+        raise WalletCommandError("FastPay v3 apply verification omitted an authenticated quorum")
+    verification["authenticated_acknowledgements"] = committee_acks
     return verification

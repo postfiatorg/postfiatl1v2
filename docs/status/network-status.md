@@ -2,7 +2,7 @@
 
 **Rehearsal archive compatibility.** Rehearsal archives containing public-payer issued Internal or Exit actions require their original decoder. This includes rejected and mixed batches, historical commits and snapshot replay. Bare-schedule native payments and issued deposits retain base validation. The integration specification lists the affected relay and wallet records.
 
-**Guidance reviewed 2026-11-30; latest fleet observation 2026-11-30.**
+**Guidance reviewed 2026-12-01; latest fleet observation 2026-11-30.**
 This page summarizes recorded observations and separately labels newer source
 work. It is not a live query. The full, dated operating log is
 [Current State](chain-state-current.md); when the two disagree, the log wins.
@@ -81,7 +81,9 @@ reported in the owner's handoff, not re-established by this read.
 A merge is not deployment evidence. The latest lane-export identity result
 retained in the observation table is the failed 27 November run at
 `99e05d1dc`, not a claim about every later build. It was not re-run or
-re-qualified by this docs pass.
+re-qualified by this docs pass. Since #380, `main` records its identity (at
+`9119f856e`), and the check fails on `main` and in the release build when the
+identity moves.
 
 The chain makes blocks only when there are transactions to order, so height
 does not advance with wall-clock time. A height that has not moved for days is
@@ -148,6 +150,20 @@ the [23 November handoff](https://github.com/postfiatorg/postfiatl1v2/blob/main/
 [Master State](master-state.md) and the [Bridge Audit Map](bridge-audit-map.md).
 
 ## This week's source and application changes
+
+**Merges of 30 November to 1 December, reviewed 2026-12-01 against `main` at
+`6814cbc97`.** At this review no release had been cut from them, and the
+30 November fleet read above predates them. Consensus changes wait behind their
+own governed activation heights: a BFT quorum for every governance action
+(#386), merged same-block QCs in timeout certificates (#367), the FastPay
+committee rules v1 (#365), FastPay v3 recovery with cancel attestations (#366)
+and NAVCoin vault rounding (#368). Without a height: a proposer moves on once a
+quorum holds its blocks and a returning validator pulls what it missed (#377);
+generated units default to the separate signer (#364); chain creation keeps
+the spendable faucet key out of validator data directories and release builds
+have no `faucet` command or RPC method (#390); a genesis can set its native
+supply (#391). Each item, with its activation height and runbook, is listed in
+[Master State](master-state.md#source-changes-after-the-observed-release-2026-12-01).
 
 **Reviewed 2026-11-30.** #334's block-log and catch-up fixes are included in
 `v0.5.0-devnet2`, but that release still refuses the height-2059 full snapshot

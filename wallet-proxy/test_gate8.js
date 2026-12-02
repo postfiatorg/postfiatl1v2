@@ -73,10 +73,10 @@ async function main() {
   else
     fail('README', 'missing');
 
-  // Test 8: Extension packaged as zip
+  // Test 8: Extension packaged as zip (1.5 MB ceiling accommodates rebuilt WASM with Pillar 4/6/7/8 + k256 + BigInt)
   if (fs.existsSync(packagePath)) {
     const stat = fs.statSync(packagePath);
-    if (stat.size > 100000 && stat.size < 1000000)
+    if (stat.size > 100000 && stat.size < 1500000)
       ok('extension packaged: ' + (stat.size / 1024).toFixed(0) + ' KB zip');
     else
       fail('package size', stat.size + ' bytes');

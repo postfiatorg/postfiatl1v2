@@ -20,7 +20,7 @@ A method being listed here does not authorize exposing it remotely.
 
 | Method | Posture | Current dispatch behavior |
 | --- | --- | --- |
-| `faucet` | operator/local only | Returns the complete local development-key record, including private key material. Keep this method off every remote RPC edge. |
+| `faucet` | operator/local only | Debug builds only since #390; a release build does not dispatch it. Returns the complete local development-key record from `<data-dir>/faucet_key.json`, including private key material; chains created since #390 keep no such file in a data directory. Keep this method off every remote RPC edge. |
 | `validate_local_keys` | operator/local only | Validates the local validator key set and its local-only constraint. |
 | `owned-sign` | operator/local only | Hyphenated local compatibility alias for `owned_sign`; loads the selected validator signing key and returns a vote. |
 | `owned-unwrap-sign` | operator/local only | Hyphenated local compatibility alias for `owned_unwrap_sign`; loads the selected validator signing key and returns an unwrap vote. |

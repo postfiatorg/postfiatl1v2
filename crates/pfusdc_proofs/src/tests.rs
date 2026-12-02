@@ -187,6 +187,8 @@ fn signed_block_record(
             bridge_exit_root,
             pftl_uniswap_receipt_root: None,
             external_lane_export_root: None,
+            block_time_ms: None,
+            late_votes: Vec::new(),
             receipt_count: receipt_ids.len() as u64,
             certificate_id: "dd".repeat(48),
             certificate: BlockCertificate {
@@ -365,6 +367,8 @@ fn fixture() -> PfUsdcEgressProofWitnessV1 {
             bridge_exit_root: Some(exit_root),
             pftl_uniswap_receipt_root: None,
             external_lane_export_root: None,
+            block_time_ms: None,
+            late_votes: Vec::new(),
             receipt_count: 1,
             certificate_id: "dd".repeat(48),
             certificate: BlockCertificate {

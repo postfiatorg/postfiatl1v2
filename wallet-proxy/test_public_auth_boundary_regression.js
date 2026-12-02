@@ -381,10 +381,11 @@ async function main() {
     assert.strictEqual(signer.error.code, 'proxy_method_removed');
     assert.match(signer.error.message, /sign locally/);
 
-    // Timeout votes mutate durable consensus safety state and are available
-    // only to the proxy's bounded view-recovery orchestrator, never browsers.
+    // Timeout votes mutate durable consensus safety state and are internal
+    // to validators, never exposed to browsers.
     const timeoutVote = await callAuthenticatedRpc(port, 'consensus_v2_timeout_vote');
     assert.strictEqual(timeoutVote.error.code, 'proxy_internal_method');
+    assert.strictEqual(timeoutVote.error.message, 'consensus timeout votes are internal to validators');
 
     // A666 R4 step-3 vector (proxy allowlist fix, read-only diagnosis B):
     // a browser-origin unauthenticated nav_reserve_proof_status read is a

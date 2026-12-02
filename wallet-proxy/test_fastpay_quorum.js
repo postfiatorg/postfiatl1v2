@@ -25,6 +25,28 @@ function makeStubServer(validatorId, applySucceeds) {
         buffer = buffer.slice(idx + 1);
         const request = JSON.parse(line);
         SEEN_REQUESTS.push({ validatorId, request });
+        if (request.method === 'fastpay_recovery_committee') {
+          socket.write(JSON.stringify({
+            version: 'postfiat-local-rpc-v1',
+            id: request.id,
+            ok: true,
+            result: {
+              schema: 'postfiat-fastpay-recovery-committee-v1',
+              active: true,
+              committee: {
+                committee_epoch: 1,
+                registry_root: 'root-epoch-1',
+                quorum: 5,
+                validators: Array.from({ length: VALIDATOR_COUNT }, (_, idx) => ({
+                  validator_id: `validator-${idx}`,
+                })),
+              },
+            },
+            error: null,
+            events: [],
+          }) + '\n');
+          continue;
+        }
         // Status always succeeds so the validator counts as converged. The
         // broadcast certificate-apply methods succeed only
         // if applySucceeds — modeling a validator that is up but rejects/fails

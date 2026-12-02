@@ -1,6 +1,6 @@
 # Master State
 
-Recorded: `2026-11-21`; updated `2026-11-30`. Status: **the one source of truth for what the
+Recorded: `2026-11-21`; updated `2026-12-01`. Status: **the one source of truth for what the
 code is and what the network runs.**
 
 ## The rule
@@ -65,6 +65,83 @@ PFSH03 from block 1910), followed by the Train A releases and the
 ([Current State](chain-state-current.md)). The roll of `sol-exit-r3` was interrupted after three
 validators; Solana withdrawals were closed from 21:03 to 21:32 UTC
 ([26 November handoff](handoff-2026-11-26.md)).
+
+### Source changes after the observed release (2026-12-01)
+
+Checked against `main` at `6814cbc97`. These merges are not a fleet rollout:
+at this review no release had been cut from them, and the 30 November read
+above predates them. A consensus change below applies only from its own
+governed activation height; where that height is unset, existing blocks
+replay unchanged.
+
+Behind an activation height:
+
+- #386 (`7e7a9e2d0`): from `governance_bft_quorum_v1_activation_height`, every
+  signed governance action needs at least ⌊2n/3⌋ + 1 of the `n` active
+  validators ([activation runbook](../runbooks/governance-bft-quorum-v1-activation.md)).
+  Without a height, the same merge makes a block's committee the governed
+  active set with its registry keys, not the genesis validator names, and
+  makes a FastPay vote lock an input version across committees.
+- #367 (`0bbd1d07f`): from `consensus_v2_timeout_qc_merge_activation_height`,
+  a timeout certificate whose top prepare QCs name one block takes the one
+  with the smallest certificate ID instead of being refused; the change also
+  moves the verifying keys of three SP1 guests
+  ([runbook](../runbooks/consensus-v2-timeout-qc-merge.md)).
+- #365 (`60d33747a`): `fastpay-committee-prepare` builds a committee of any
+  size from the governed validator set, and `status` and
+  `fastpay-committee-check` report committee health. From
+  `fastpay_committee_rules_v1_activation_height`, an install needs the BFT
+  quorum of the active validators, members equal to the active set with their
+  registered keys, at least 4 members and an order window of 1000 to
+  1,000,000 blocks ([next-epoch runbook](../runbooks/fastpay-committee-next-epoch.md)).
+  #404 (`6814cbc97`) makes that health count only active validators as
+  eligible signers.
+- #366 (`9aa76b4c1`): from `fastpay_recovery_v2_activation_height`, a FastPay
+  v3 cancellation needs a quorum of cancel attestations (`owned_cancel_attest_v3`)
+  whenever a committee can still certify the inputs, and the reveal rules
+  are fixed for certificates from different signer subsets and for a full
+  reveal table.
+- #368 (`9119f856e`): from `navcoin_vault_safety_v1_activation_height`,
+  NAVCoin redemptions round the base value down, backing capacity and the
+  alignment reserve requirement round up, and a B23 facility mint is refused
+  while its route is paused or its live value disabled
+  ([runbook](../runbooks/navcoin-vault-safety-v1-activation.md)).
+
+Without an activation height:
+
+- #377 (`3bd944ed4`): a proposer moves on once a quorum holds the blocks it
+  owes, and a returning validator pulls the blocks it missed from its peers.
+  While versions are mixed, an old-version proposer still waits for every
+  peer ([rollout](../runbooks/quorum-delivery-rollout.md)).
+- #364 (`c7ace243e`): `deployment-validator-units-stage` writes the
+  separate-signer units by default, the signer keeps the node's cross-phase
+  vote rule, and the release build runs chains of 11, 12, 16 and 25
+  validators ([move guide](../runbooks/validator-signer-move.md)). #389
+  (`ac6583234`) keeps signer-owned FastPay input reservations across
+  committee changes and imports.
+- #390 (`f07e0ef21`): chain creation writes no spendable faucet key into a
+  validator data directory, and release builds have no `faucet` command or
+  RPC method ([faucet runbook](../runbooks/faucet-testnet-transactions.md)).
+- #391 (`6b45fa224`): a genesis can set its native supply
+  (`--native-supply-atoms` or the genesis file), tested at 100 billion PFT;
+  the default stays 1,000,000,000 atoms. The web wallet, extension, WASM
+  module and wallet proxy keep such amounts exact.
+- #387 (`c6a136886`): consensus v2 loads only the certificates it references
+  instead of scanning the full history.
+- #363 (`fbe1c32c7`) and #385 (`27b0df753`): the uptime feed accepts two fresh
+  observers that agree, and treats first-active dates before the window as
+  equal ([spec](../specs/validator-uptime-feed-v1.md)).
+- #380 (`e14e6c95c`) and #388 (`30346158b`): the lane-export identity of
+  `main` at `9119f856e` is recorded; the identity check fails on `main` and in
+  the release build when it moves, and the refresh script checks its inputs.
+  The identity row on [Network Status](network-status.md) still shows the
+  last run read.
+- #362 (`079263e60`): `ops/chain-watch`, a stall alarm for an operator's
+  machine ([Monitors](../validators/monitors.md#chain-watch)).
+- #369 (`816b6fa34`) adds a Lean 4 model checker and bridge models; #366,
+  #367 and #368 add their own Lean packages. All are hand-written models with
+  no mechanical link to the Rust code.
+- #396, #397 and #400 change tests only.
 
 ### Source changes after the observed release (2026-11-30)
 

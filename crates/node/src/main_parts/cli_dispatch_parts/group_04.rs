@@ -1999,6 +1999,32 @@ fn run_cli_group_04(command: &str, flags: &[String]) -> Result<(), String> {
             println!("{json}");
             Ok(())
         }
+        "block-attendance" => {
+            // Per height and validator, from blocks alone: in the block's
+            // certificate, carried later as a signed late vote, or absent.
+            let data_dir = flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR);
+            let from_height = flag_value(flags, "--from-height")
+                .ok_or("missing --from-height")?
+                .parse::<u64>()
+                .map_err(|_| "--from-height must be a u64".to_string())?;
+            let to_height = flag_value(flags, "--to-height")
+                .map(|value| {
+                    value
+                        .parse::<u64>()
+                        .map_err(|_| "--to-height must be a u64".to_string())
+                })
+                .transpose()?;
+            let report = postfiat_node::block_clock::block_attendance(
+                Path::new(data_dir),
+                from_height,
+                to_height,
+            )
+            .map_err(|error| format!("block attendance failed: {error}"))?;
+            let json = serde_json::to_string_pretty(&report)
+                .map_err(|error| format!("block attendance serialization failed: {error}"))?;
+            println!("{json}");
+            Ok(())
+        }
         "blocks" => {
             let data_dir = flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR);
             let from_height = flag_value(flags, "--from-height")

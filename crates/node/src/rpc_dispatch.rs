@@ -298,6 +298,31 @@ pub(super) fn run_rpc(flags: &[String]) -> Result<(), String> {
                 )],
             )
         }
+        "block_attendance" => {
+            let from_height = flag_value(flags, "--from-height")
+                .ok_or("missing --from-height")?
+                .parse::<u64>()
+                .map_err(|_| "--from-height must be a u64".to_string())?;
+            let to_height = flag_value(flags, "--to-height")
+                .map(|value| {
+                    value
+                        .parse::<u64>()
+                        .map_err(|_| "--to-height must be a u64".to_string())
+                })
+                .transpose()?;
+            let report =
+                postfiat_node::block_clock::block_attendance(&data_dir, from_height, to_height)
+                    .map_err(|error| format!("rpc block_attendance failed: {error}"))?;
+            print_rpc_success(
+                id,
+                &report,
+                vec![RpcEvent::new(
+                    "block_attendance",
+                    from_height.to_string(),
+                    "block attendance queried",
+                )],
+            )
+        }
         "block_vote_records" => {
             let from_height = flag_value(flags, "--from-height")
                 .ok_or("missing --from-height")?
@@ -2089,7 +2114,7 @@ pub(super) fn run_rpc(flags: &[String]) -> Result<(), String> {
             require_direct_state_enabled("rpc transfer")?;
             let to = flag_value(flags, "--to").ok_or("missing --to")?;
             let amount = parse_u64_flag(flags, "--amount")?;
-            let key_file = flag_value(flags, "--key-file").map(PathBuf::from);
+            let key_file = parse_transfer_key_file(flags, "rpc transfer", &data_dir)?;
             let receipt = transfer(TransferOptions {
                 data_dir,
                 key_file,
@@ -2111,7 +2136,7 @@ pub(super) fn run_rpc(flags: &[String]) -> Result<(), String> {
             let to = flag_value(flags, "--to").ok_or("missing --to")?;
             let amount = parse_u64_flag(flags, "--amount")?;
             let batch_file = flag_value(flags, "--batch-file").ok_or("missing --batch-file")?;
-            let key_file = flag_value(flags, "--key-file").map(PathBuf::from);
+            let key_file = parse_transfer_key_file(flags, "rpc batch_transfer", &data_dir)?;
             let batch = create_transfer_batch(BatchTransferOptions {
                 data_dir,
                 key_file,
@@ -2133,7 +2158,8 @@ pub(super) fn run_rpc(flags: &[String]) -> Result<(), String> {
         "mempool_submit_transfer" => {
             let to = flag_value(flags, "--to").ok_or("missing --to")?;
             let amount = parse_u64_flag(flags, "--amount")?;
-            let key_file = flag_value(flags, "--key-file").map(PathBuf::from);
+            let key_file =
+                parse_transfer_key_file(flags, "rpc mempool_submit_transfer", &data_dir)?;
             let entry = submit_transfer_to_mempool(TransferOptions {
                 data_dir,
                 key_file,
@@ -3835,6 +3861,9 @@ mod rpc_cli_tests {
             state_root: "b".repeat(96),
             block_height: 1,
             block_tip_hash: "c".repeat(96),
+            block_tip_time_ms: None,
+            clock_warning: None,
+            late_vote_window_ms: None,
             mempool_pending: 0,
             storage: None,
             fastpay_committee: None,

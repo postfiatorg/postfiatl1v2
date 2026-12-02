@@ -35,20 +35,6 @@ pub fn fastpay_committee_quorum_for_size(size: usize) -> Result<usize, String> {
     Ok(fastpay)
 }
 
-/// Every `(validator_id, public_key_hex)` in the node's current
-/// `validator_registry.json`. This is the list the FastPay signing path checks
-/// a local signer against, and it follows governance: an admitted validator is
-/// added, a removed or suspended one is dropped, a rotated key is replaced.
-pub(super) fn registered_validator_keys(data_dir: &Path) -> io::Result<Vec<(String, String)>> {
-    let registry = read_validator_registry_file(&data_dir.join(VALIDATOR_REGISTRY_FILE))?;
-    validate_validator_registry(&registry)?;
-    Ok(registry
-        .validators
-        .into_iter()
-        .map(|record| (record.node_id, record.public_key_hex))
-        .collect())
-}
-
 fn health_settings(
     governance: &GovernanceState,
     height: u64,
@@ -71,8 +57,11 @@ pub(super) fn fastpay_committee_health_for_status(
     if ledger.fastpay_recovery_committees.is_empty() {
         return None;
     }
-    let inputs = active_validator_ids(governance).and_then(|active| {
-        registered_validator_keys(data_dir).map(|registered| (active, registered))
+    // The signing path's list: the next block's active set with its current
+    // keys, so health counts exactly the validators that can sign.
+    let inputs = load_active_validator_pubkeys(data_dir).map(|registered| {
+        let active: Vec<String> = registered.iter().map(|(id, _)| id.clone()).collect();
+        (active, registered)
     });
     Some(match inputs {
         Ok((active, registered)) => postfiat_types::fastpay_committee_health_v1(
@@ -324,6 +313,7 @@ fn dry_run_fastpay_committee_batch(
         height,
         false,
         shielded.asset_orchard_balances(),
+        None,
     );
     match receipts.as_slice() {
         [receipt] if receipt.accepted && receipt.code == "fastpay_recovery_committee_rotated" => {

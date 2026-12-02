@@ -82,12 +82,20 @@ source revision with the same toolchain.
 
 ## 2. Key generation and custody
 
-l1v2 validator identity is an ML-DSA-65 (FIPS 204) key pair. The current,
-real custody posture is a **plaintext software key file**:
+l1v2 validator identity is an ML-DSA-65 (FIPS 204) key pair. The custody
+posture of the recorded fleet is a **plaintext software key file**:
 `validator_keys.json` inside the validator data directory, protected only by
-host filesystem permissions. The long-running services make this explicit —
-they refuse to start without the `--unsafe-devnet-file-signer`
-acknowledgement flag.
+host filesystem permissions. In that key-file mode the long-running services
+make this explicit — they refuse to start without the
+`--unsafe-devnet-file-signer` acknowledgement flag.
+
+Since #364, `deployment-validator-units-stage` writes units for a separate
+signer process by default: the key file sits under the signer's own user,
+outside the node's data directory, and the node signs through
+`--finality-signer-socket`. `--signer-shape key-file` keeps the key-file units
+for local test networks. The key is still a software key; see
+[Run a validator with a separate signer](validator-signer-move.md) and the
+[signer policy](public-rpc-operator-policy.md#two-user-units).
 
 !!! danger "Open custody gap — do not place real value behind these keys"
 
@@ -175,7 +183,8 @@ lists the read servers. This does not close the voting-admission gates below.
 ```bash
 # single node
 target/release/postfiat-node init --data-dir .postfiat/node0 \
-  --chain-id postfiat-local --node-id validator-0
+  --chain-id postfiat-local --node-id validator-0 \
+  --faucet-key-output .postfiat/node0.faucet_key.json
 target/release/postfiat-node run --unsafe-devnet-json-storage --data-dir .postfiat/node0
 target/release/postfiat-node status --data-dir .postfiat/node0
 

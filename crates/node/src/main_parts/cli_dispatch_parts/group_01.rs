@@ -8,6 +8,7 @@ fn parse_genesis_faucet_key_target(flags: &[String]) -> Result<GenesisFaucetKeyT
     }
     if key_output_present {
         let path = flag_value(flags, "--faucet-key-output")
+            .filter(|value| !value.is_empty())
             .ok_or_else(|| "missing value for --faucet-key-output".to_string())?;
         return Ok(GenesisFaucetKeyTarget::WriteOutsideDataDir(PathBuf::from(
             path,
@@ -15,12 +16,16 @@ fn parse_genesis_faucet_key_target(flags: &[String]) -> Result<GenesisFaucetKeyT
     }
     if account_file_present {
         let path = flag_value(flags, "--faucet-account-file")
+            .filter(|value| !value.is_empty())
             .ok_or_else(|| "missing value for --faucet-account-file".to_string())?;
         return Ok(GenesisFaucetKeyTarget::PublicAccountFile(PathBuf::from(
             path,
         )));
     }
-    Ok(GenesisFaucetKeyTarget::None)
+    Err(
+        "missing faucet key target: pass --faucet-key-output PATH or --faucet-account-file PATH so the genesis supply is not locked to an unrecoverable key"
+            .to_string(),
+    )
 }
 
 fn run_cli_group_01(command: &str, flags: &[String]) -> Result<(), String> {
@@ -30,9 +35,12 @@ fn run_cli_group_01(command: &str, flags: &[String]) -> Result<(), String> {
             let node_id = flag_value(flags, "--node-id").unwrap_or(DEFAULT_NODE_ID);
             let faucet = parse_genesis_faucet_key_target(flags)?;
             let report = if let Some(genesis_file) = flag_value(flags, "--genesis-file") {
-                if flag_present(flags, "--chain-id") || flag_present(flags, "--validators") {
+                if flag_present(flags, "--chain-id")
+                    || flag_present(flags, "--validators")
+                    || flag_present(flags, "--native-supply-atoms")
+                {
                     return Err(
-                        "--genesis-file sets the chain id and validator count; drop --chain-id and --validators"
+                        "--genesis-file sets the chain id, validator count, and native supply; drop --chain-id, --validators, and --native-supply-atoms"
                             .to_string(),
                     );
                 }
@@ -50,15 +58,25 @@ fn run_cli_group_01(command: &str, flags: &[String]) -> Result<(), String> {
                     .unwrap_or("1")
                     .parse::<u32>()
                     .map_err(|_| "--validators must be a u32".to_string())?;
-                init_chain(
-                    InitOptions {
-                        data_dir: PathBuf::from(data_dir),
-                        chain_id: chain_id.to_string(),
-                        node_id: node_id.to_string(),
-                        validator_count,
-                    },
-                    faucet,
-                )
+                let native_supply_atoms = flag_value(flags, "--native-supply-atoms")
+                    .map(|value| {
+                        value
+                            .parse::<u64>()
+                            .map_err(|_| "--native-supply-atoms must be a u64".to_string())
+                    })
+                    .transpose()?;
+                let options = InitOptions {
+                    data_dir: PathBuf::from(data_dir),
+                    chain_id: chain_id.to_string(),
+                    node_id: node_id.to_string(),
+                    validator_count,
+                };
+                match native_supply_atoms {
+                    Some(native_supply_atoms) => {
+                        init_chain_with_native_supply(options, native_supply_atoms, faucet)
+                    }
+                    None => init_chain(options, faucet),
+                }
             }
             .map_err(|error| format!("init failed: {error}"))?;
             let json = report
@@ -76,6 +94,13 @@ fn run_cli_group_01(command: &str, flags: &[String]) -> Result<(), String> {
                 .unwrap_or("1")
                 .parse::<u32>()
                 .map_err(|_| "--validators must be a u32".to_string())?;
+            let native_supply_atoms = flag_value(flags, "--native-supply-atoms")
+                .map(|value| {
+                    value
+                        .parse::<u64>()
+                        .map_err(|_| "--native-supply-atoms must be a u64".to_string())
+                })
+                .transpose()?;
             let activation_height = flag_value(flags, "--activation-height")
                 .ok_or("missing --activation-height")?
                 .parse::<u64>()
@@ -87,15 +112,34 @@ fn run_cli_group_01(command: &str, flags: &[String]) -> Result<(), String> {
                         .map_err(|_| "--storage-activation-height must be a u64".to_string())
                 })
                 .transpose()?;
-            let report = init_chain_consensus_v2(
-                InitConsensusV2Options {
-                    data_dir: PathBuf::from(data_dir),
-                    chain_id: chain_id.to_string(),
-                    node_id: node_id.to_string(),
-                    validator_count,
-                    activation_height,
-                    storage_activation_height,
-                },
+            let heartbeat_activation_height = flag_value(flags, "--heartbeat-activation-height")
+                .map(|value| {
+                    value
+                        .parse::<u64>()
+                        .map_err(|_| "--heartbeat-activation-height must be a u64".to_string())
+                })
+                .transpose()?;
+            let block_clock_activation_height =
+                flag_value(flags, "--block-clock-activation-height")
+                    .map(|value| {
+                        value.parse::<u64>().map_err(|_| {
+                            "--block-clock-activation-height must be a u64".to_string()
+                        })
+                    })
+                    .transpose()?;
+            let options = InitConsensusV2Options {
+                data_dir: PathBuf::from(data_dir),
+                chain_id: chain_id.to_string(),
+                node_id: node_id.to_string(),
+                validator_count,
+                activation_height,
+                storage_activation_height,
+            };
+            let report = init_chain_consensus_v2_with_native_supply_and_activations(
+                options,
+                native_supply_atoms.unwrap_or(postfiat_types::GENESIS_NATIVE_SUPPLY_ATOMS),
+                heartbeat_activation_height,
+                block_clock_activation_height,
                 faucet,
             )
             .map_err(|error| format!("init-consensus-v2 failed: {error}"))?;
@@ -106,18 +150,9 @@ fn run_cli_group_01(command: &str, flags: &[String]) -> Result<(), String> {
             Ok(())
         }
         "topology" => {
-            let chain_id = flag_value(flags, "--chain-id").unwrap_or(DEFAULT_CHAIN_ID);
             let hosts = flag_value(flags, "--hosts")
                 .map(parse_csv_values)
                 .transpose()?;
-            let validators = match (flag_value(flags, "--validators"), hosts.as_ref()) {
-                (Some(value), _) => value
-                    .parse::<u32>()
-                    .map_err(|_| "--validators must be a u32".to_string())?,
-                (None, Some(hosts)) => u32::try_from(hosts.len())
-                    .map_err(|_| "--hosts contains too many validators".to_string())?,
-                (None, None) => 4,
-            };
             let base_port = flag_value(flags, "--base-port")
                 .map(|value| {
                     value
@@ -134,14 +169,55 @@ fn run_cli_group_01(command: &str, flags: &[String]) -> Result<(), String> {
                 })
                 .transpose()?;
             let output_file = flag_value(flags, "--output").unwrap_or(DEFAULT_TOPOLOGY_FILE);
-            let topology = write_local_topology(TopologyOptions {
-                chain_id: chain_id.to_string(),
-                validators,
-                base_port,
-                rpc_base_port,
-                hosts,
-                output_file: PathBuf::from(output_file),
-            })
+            let topology = if let Some(genesis_file) = flag_value(flags, "--genesis-file") {
+                if flag_present(flags, "--chain-id")
+                    || flag_present(flags, "--validators")
+                    || flag_present(flags, "--native-supply-atoms")
+                {
+                    return Err(
+                        "--genesis-file sets the chain id, validator count, and native supply; drop --chain-id, --validators, and --native-supply-atoms"
+                            .to_string(),
+                    );
+                }
+                write_topology_from_genesis_file(TopologyFromGenesisFileOptions {
+                    genesis_file: PathBuf::from(genesis_file),
+                    base_port,
+                    rpc_base_port,
+                    hosts,
+                    output_file: PathBuf::from(output_file),
+                })
+            } else {
+                let chain_id = flag_value(flags, "--chain-id").unwrap_or(DEFAULT_CHAIN_ID);
+                let validators = match (flag_value(flags, "--validators"), hosts.as_ref()) {
+                    (Some(value), _) => value
+                        .parse::<u32>()
+                        .map_err(|_| "--validators must be a u32".to_string())?,
+                    (None, Some(hosts)) => u32::try_from(hosts.len())
+                        .map_err(|_| "--hosts contains too many validators".to_string())?,
+                    (None, None) => 4,
+                };
+                let native_supply_atoms = flag_value(flags, "--native-supply-atoms")
+                    .map(|value| {
+                        value
+                            .parse::<u64>()
+                            .map_err(|_| "--native-supply-atoms must be a u64".to_string())
+                    })
+                    .transpose()?;
+                let options = TopologyOptions {
+                    chain_id: chain_id.to_string(),
+                    validators,
+                    base_port,
+                    rpc_base_port,
+                    hosts,
+                    output_file: PathBuf::from(output_file),
+                };
+                match native_supply_atoms {
+                    Some(native_supply_atoms) => {
+                        write_local_topology_with_native_supply(options, native_supply_atoms)
+                    }
+                    None => write_local_topology(options),
+                }
+            }
             .map_err(|error| format!("topology failed: {error}"))?;
             let json = serde_json::to_string_pretty(&topology)
                 .map_err(|error| format!("topology serialization failed: {error}"))?;
@@ -161,6 +237,13 @@ fn run_cli_group_01(command: &str, flags: &[String]) -> Result<(), String> {
                     .map_err(|_| "--hosts contains too many validators".to_string())?,
                 (None, None) => 4,
             };
+            let native_supply_atoms = flag_value(flags, "--native-supply-atoms")
+                .map(|value| {
+                    value
+                        .parse::<u64>()
+                        .map_err(|_| "--native-supply-atoms must be a u64".to_string())
+                })
+                .transpose()?;
             let base_port = flag_value(flags, "--base-port")
                 .map(|value| {
                     value
@@ -188,7 +271,22 @@ fn run_cli_group_01(command: &str, flags: &[String]) -> Result<(), String> {
                 })
                 .transpose()?;
             let output_file = flag_value(flags, "--output").unwrap_or(DEFAULT_TOPOLOGY_FILE);
-            let topology = write_consensus_v2_topology(TopologyConsensusV2Options {
+            let heartbeat_activation_height = flag_value(flags, "--heartbeat-activation-height")
+                .map(|value| {
+                    value
+                        .parse::<u64>()
+                        .map_err(|_| "--heartbeat-activation-height must be a u64".to_string())
+                })
+                .transpose()?;
+            let block_clock_activation_height =
+                flag_value(flags, "--block-clock-activation-height")
+                    .map(|value| {
+                        value.parse::<u64>().map_err(|_| {
+                            "--block-clock-activation-height must be a u64".to_string()
+                        })
+                    })
+                    .transpose()?;
+            let options = TopologyConsensusV2Options {
                 chain_id: chain_id.to_string(),
                 validators,
                 base_port,
@@ -197,7 +295,13 @@ fn run_cli_group_01(command: &str, flags: &[String]) -> Result<(), String> {
                 output_file: PathBuf::from(output_file),
                 activation_height,
                 storage_activation_height,
-            })
+            };
+            let topology = write_consensus_v2_topology_with_native_supply_and_activations(
+                options,
+                native_supply_atoms.unwrap_or(postfiat_types::GENESIS_NATIVE_SUPPLY_ATOMS),
+                heartbeat_activation_height,
+                block_clock_activation_height,
+            )
             .map_err(|error| format!("topology-consensus-v2 failed: {error}"))?;
             let json = serde_json::to_string_pretty(&topology)
                 .map_err(|error| format!("topology serialization failed: {error}"))?;

@@ -254,10 +254,69 @@ pub fn build_mixed_transaction_batch_with_atomic_swaps(
     Ok(AvailableTransactionBatch { reference, batch })
 }
 
+/// An empty heartbeat batch for `height`: an idle chain's block. Its batch
+/// id covers the height, so each one is unique in the ordered history. The
+/// node accepts it only from the genesis heartbeat activation height on and
+/// only at the height it names.
+pub fn build_heartbeat_batch(
+    domain: &MempoolBatchDomain,
+    height: u64,
+) -> Result<AvailableTransactionBatch, AvailabilityError> {
+    let reference = reference_for_heartbeat(domain, height)?;
+    let mut batch = TransactionBatch::new(reference.batch_id.clone(), Vec::new());
+    batch.heartbeat_height = Some(height);
+    Ok(AvailableTransactionBatch { reference, batch })
+}
+
+fn reference_for_heartbeat(
+    domain: &MempoolBatchDomain,
+    height: u64,
+) -> Result<BatchReference, AvailabilityError> {
+    validate_domain(domain)?;
+    if height == 0 {
+        return Err(AvailabilityError::new(
+            "heartbeat batch height must be positive",
+        ));
+    }
+    let payload = serde_json::to_vec(&(
+        domain.chain_id.as_str(),
+        domain.genesis_hash.as_str(),
+        domain.protocol_version,
+        "heartbeat",
+        height,
+    ))
+    .map_err(|error| AvailabilityError::new(error.to_string()))?;
+    let payload_hash = hash_hex("postfiat.mempool.heartbeat.payload.v1", &payload);
+    let batch_id = hash_hex(
+        "postfiat.mempool.heartbeat.batch.v1",
+        format!("{payload_hash}:0").as_bytes(),
+    );
+    Ok(BatchReference {
+        batch_id,
+        payload_hash,
+        transaction_count: 0,
+    })
+}
+
 pub fn reference_for_batch(
     domain: &MempoolBatchDomain,
     batch: &TransactionBatch,
 ) -> Result<BatchReference, AvailabilityError> {
+    if let Some(height) = batch.heartbeat_height {
+        if !batch.is_empty() {
+            return Err(AvailabilityError::new(
+                "a heartbeat batch must carry no transactions",
+            ));
+        }
+        let reference = reference_for_heartbeat(domain, height)?;
+        if reference.batch_id != batch.batch_id {
+            return Err(AvailabilityError::new(format!(
+                "batch id mismatch expected {} got {}",
+                reference.batch_id, batch.batch_id
+            )));
+        }
+        return Ok(reference);
+    }
     let reference = if !batch.fastlane_primary_transactions.is_empty() {
         reference_for_batch_with_fastlane_primary(domain, batch)?
     } else if !batch.atomic_swap_transactions.is_empty() {
@@ -1689,5 +1748,34 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert!(build_transaction_batch(&domain, transactions).is_err());
+    }
+
+    #[test]
+    fn heartbeat_batches_have_one_id_per_height_and_carry_nothing() {
+        let domain = batch_domain("postfiat-heartbeat-test");
+        let first = build_heartbeat_batch(&domain, 7).expect("heartbeat 7");
+        let second = build_heartbeat_batch(&domain, 8).expect("heartbeat 8");
+        assert_ne!(first.batch.batch_id, second.batch.batch_id);
+        assert_eq!(first.reference.transaction_count, 0);
+        assert_eq!(
+            reference_for_batch(&domain, &first.batch).expect("verifies"),
+            first.reference
+        );
+        // A plain empty batch keeps its old id, and that id differs from any
+        // heartbeat id.
+        let plain = build_transaction_batch(&domain, Vec::new()).expect("plain empty");
+        assert!(plain.batch.heartbeat_height.is_none());
+        assert!(!serde_json::to_string(&plain.batch)
+            .expect("json")
+            .contains("heartbeat_height"));
+        assert_ne!(plain.batch.batch_id, first.batch.batch_id);
+        // The height is bound into the id and the batch must stay empty.
+        let mut moved = first.batch.clone();
+        moved.heartbeat_height = Some(9);
+        assert!(reference_for_batch(&domain, &moved).is_err());
+        let mut loaded = first.batch.clone();
+        loaded.transactions.push(signed(1));
+        assert!(reference_for_batch(&domain, &loaded).is_err());
+        assert!(build_heartbeat_batch(&domain, 0).is_err());
     }
 }

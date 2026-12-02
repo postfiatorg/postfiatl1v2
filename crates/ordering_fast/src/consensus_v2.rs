@@ -28,6 +28,7 @@ const CONSENSUS_V2_PFTL_UNISWAP_BLOCK_ID_DOMAIN: &str =
     "postfiat.consensus.block-id.pftl-uniswap-receipt-root.v1";
 const CONSENSUS_V2_EXTERNAL_LANE_EXPORT_BLOCK_ID_DOMAIN: &str =
     "postfiat.consensus.block-id.external-lane-export-root.v1";
+const CONSENSUS_V2_BLOCK_CLOCK_BLOCK_ID_DOMAIN: &str = "postfiat.consensus.block-id.block-clock.v1";
 const CONSENSUS_V2_GENESIS_PARENT_ID_DOMAIN: &str = "postfiat.consensus.genesis-parent-id.v2";
 const CONSENSUS_V2_PROPOSAL_ID_DOMAIN: &str = "postfiat.consensus.proposal-id.v2";
 const CONSENSUS_V2_QC_ID_DOMAIN: &str = "postfiat.consensus.qc-id.v2";
@@ -198,6 +199,7 @@ pub fn consensus_v2_block_ref(
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -216,6 +218,7 @@ pub fn consensus_v2_block_ref_with_bridge_exit_root(
         payload_hash.into(),
         state_root.into(),
         Some(bridge_exit_root.into()),
+        None,
         None,
         None,
     )
@@ -238,6 +241,7 @@ pub fn consensus_v2_block_ref_with_commitment_roots(
         state_root.into(),
         bridge_exit_root,
         Some(pftl_uniswap_receipt_root.into()),
+        None,
         None,
     )
 }
@@ -263,6 +267,33 @@ pub fn consensus_v2_block_ref_with_external_lane_export_root(
         bridge_exit_root,
         pftl_uniswap_receipt_root,
         Some(external_lane_export_root.into()),
+        None,
+    )
+}
+
+/// A block from the block clock activation height on: it binds the root over
+/// the block time and late votes, and every other root that is present.
+pub fn consensus_v2_block_ref_with_time_and_late_votes_root(
+    domain: &ConsensusV2Domain,
+    height: u64,
+    parent_block_id: impl Into<String>,
+    payload_hash: impl Into<String>,
+    state_root: impl Into<String>,
+    bridge_exit_root: Option<String>,
+    pftl_uniswap_receipt_root: Option<String>,
+    external_lane_export_root: Option<String>,
+    time_and_late_votes_root: impl Into<String>,
+) -> Result<ConsensusV2BlockRef, OrderingError> {
+    consensus_v2_block_ref_internal(
+        domain,
+        height,
+        parent_block_id.into(),
+        payload_hash.into(),
+        state_root.into(),
+        bridge_exit_root,
+        pftl_uniswap_receipt_root,
+        external_lane_export_root,
+        Some(time_and_late_votes_root.into()),
     )
 }
 
@@ -275,6 +306,7 @@ fn consensus_v2_block_ref_internal(
     bridge_exit_root: Option<String>,
     pftl_uniswap_receipt_root: Option<String>,
     external_lane_export_root: Option<String>,
+    time_and_late_votes_root: Option<String>,
 ) -> Result<ConsensusV2BlockRef, OrderingError> {
     validate_consensus_v2_domain(domain)?;
     if height == 0 {
@@ -294,7 +326,12 @@ fn consensus_v2_block_ref_internal(
     if let Some(root) = external_lane_export_root.as_deref() {
         validate_hash("external lane export root", root)?;
     }
-    let block_id_domain = if external_lane_export_root.is_some() {
+    if let Some(root) = time_and_late_votes_root.as_deref() {
+        validate_hash("block time and late votes root", root)?;
+    }
+    let block_id_domain = if time_and_late_votes_root.is_some() {
+        CONSENSUS_V2_BLOCK_CLOCK_BLOCK_ID_DOMAIN
+    } else if external_lane_export_root.is_some() {
         CONSENSUS_V2_EXTERNAL_LANE_EXPORT_BLOCK_ID_DOMAIN
     } else if pftl_uniswap_receipt_root.is_some() {
         CONSENSUS_V2_PFTL_UNISWAP_BLOCK_ID_DOMAIN
@@ -318,6 +355,9 @@ fn consensus_v2_block_ref_internal(
         if let Some(root) = external_lane_export_root.as_deref() {
             append_str_field(bytes, "external_lane_export_root", root);
         }
+        if let Some(root) = time_and_late_votes_root.as_deref() {
+            append_str_field(bytes, "time_and_late_votes_root", root);
+        }
     });
     Ok(ConsensusV2BlockRef {
         height,
@@ -328,6 +368,7 @@ fn consensus_v2_block_ref_internal(
         bridge_exit_root,
         pftl_uniswap_receipt_root,
         external_lane_export_root,
+        time_and_late_votes_root,
     })
 }
 
@@ -349,6 +390,19 @@ fn recompute_consensus_v2_block_ref(
     domain: &ConsensusV2Domain,
     block: &ConsensusV2BlockRef,
 ) -> Result<ConsensusV2BlockRef, OrderingError> {
+    if let Some(root) = block.time_and_late_votes_root.as_deref() {
+        return consensus_v2_block_ref_with_time_and_late_votes_root(
+            domain,
+            block.height,
+            block.parent_block_id.clone(),
+            block.payload_hash.clone(),
+            block.state_root.clone(),
+            block.bridge_exit_root.clone(),
+            block.pftl_uniswap_receipt_root.clone(),
+            block.external_lane_export_root.clone(),
+            root.to_string(),
+        );
+    }
     if let Some(root) = block.external_lane_export_root.as_deref() {
         return consensus_v2_block_ref_with_external_lane_export_root(
             domain,
@@ -1410,6 +1464,9 @@ fn append_block(bytes: &mut Vec<u8>, block: &ConsensusV2BlockRef) {
     }
     if let Some(root) = block.external_lane_export_root.as_deref() {
         append_str_field(bytes, "block.external_lane_export_root", root);
+    }
+    if let Some(root) = block.time_and_late_votes_root.as_deref() {
+        append_str_field(bytes, "block.time_and_late_votes_root", root);
     }
 }
 

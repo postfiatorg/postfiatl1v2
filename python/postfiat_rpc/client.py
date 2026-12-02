@@ -1452,6 +1452,22 @@ class PostFiatRpcClient:
             {"order_json": order_json, "validator_id": validator_id},
         )
 
+    def owned_cancel_attest_v3(
+        self,
+        signed_order_json: str,
+        validator_id: str,
+    ) -> dict[str, Any]:
+        """Request a validator's cancel attestation for an expired FastPay v3 order.
+
+        ``signed_order_json`` is a ``FastPaySignedOrderV1`` (``operation`` plus
+        ``signed_order``). The validator locks the order's inputs to its lock id
+        before answering. Required by recovery v2 to cancel a lock.
+        """
+        return self._call(
+            "owned_cancel_attest_v3",
+            {"order_json": signed_order_json, "validator_id": validator_id},
+        )
+
     def owned_apply_v3(self, cert_json: str) -> dict[str, Any]:
         """Broadcast a recovery-safe transfer certificate for durable apply."""
         return self._call("owned_apply_v3", {"cert_json": cert_json})
@@ -1691,6 +1707,25 @@ class PostFiatRpcClient:
             raise RpcProtocolError("block_vote_records result has wrong schema")
         if not isinstance(result.get("records"), list):
             raise RpcProtocolError("block_vote_records result has no records list")
+        return result
+
+    def block_attendance(self, *, from_height: int, to_height: int | None = None) -> dict[str, Any]:
+        """Per height and validator, read from blocks alone.
+
+        Each validator of a block is in its certificate, carried by a later
+        block as a signed late vote, or absent. Heights above
+        `final_through_height` may still gain a late vote.
+        """
+        if from_height < 1:
+            raise ValueError("from_height must be at least 1")
+        params: dict[str, Any] = {"from_height": from_height}
+        if to_height is not None:
+            params["to_height"] = to_height
+        result = self._call("block_attendance", params)
+        if not isinstance(result, dict) or result.get("schema") != "postfiat.block_attendance.v1":
+            raise RpcProtocolError("block_attendance result has wrong schema")
+        if not isinstance(result.get("validators"), list) or not isinstance(result.get("heights"), list):
+            raise RpcProtocolError("block_attendance result has no validators or heights list")
         return result
 
     def account_tx_index_status(self) -> AccountTxIndexStatus:

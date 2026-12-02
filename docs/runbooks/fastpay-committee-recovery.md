@@ -80,7 +80,9 @@ installing block, and the order window must be 1000 to 1,000,000 blocks long.
 The rules take member keys from the registry, and today a single validator can
 also change the registry (any governance action is accepted with the quorum it
 declares, issue #382), so on their own they do not stop one validator from
-installing a committee; the governance BFT-quorum change closes that. The batch is ordered in a block, and every node applies it
+installing a committee; the governance BFT-quorum change closes that from its
+own activation height (on `main` since #386;
+[activation runbook](governance-bft-quorum-v1-activation.md)). The batch is ordered in a block, and every node applies it
 and commits the committee list to the state root.
 
 A rotation is accepted only when the record is the next epoch, keeps the

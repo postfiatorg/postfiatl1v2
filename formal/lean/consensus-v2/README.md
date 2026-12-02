@@ -15,7 +15,8 @@ These hold for every input, with the hypotheses stated in each theorem:
 
 - **Quorum intersection** (`Quorum.lean`): for every `n ≥ 1`, with `q = 2n/3 + 1` and `f = (n-1)/3`, two quorums share at least `f + 1` validators, so at least one honest one (`bft_quorum_intersection_honest`).
 - **Per-validator invariants** (`Invariants.lean`): the timeout, prepare and precommit steps keep the safety-state invariant, never move rounds or locks backwards, and an honest validator signs at most one prepare, one precommit and one timeout per view.
-- **Agreement with up to `f` Byzantine validators** (`Safety.lean`): two different blocks cannot both pass `verifyCommit` at one height, for any views and any committee size (`bft_commit_agreement`). This is under the authenticity hypotheses above.
+- **Agreement with up to `f` Byzantine validators** (`Safety.lean`): two different blocks cannot both commit at one height, for any views and any committee size (`bft_commit_agreement` for `commitFromPrecommitQC`, and `bft_verifyCommit_agreement` via `verifyCommit_implies_commitFromPrecommitQC` for `verifyCommit`). This is under the authenticity hypotheses above. Safety holds independent of the timeout-certificate rule because `verifyCommit` checks `commitFromPrecommitQC` on the authentic precommit QC.
+- **Non-vacuity of `SystemExecution`** (`Safety.lean`): `systemExecution_nonvacuous_commit_f0` (`f = 0`, `Byz = []`) and `systemExecution_nonvacuous_commit_f1` (`f = 1`, `Byz = [3]`, with validator `3` participating in the commit quorum without an honest trace) build concrete executions that reach an authentic commit passing `verifyCommit` and `commitFromPrecommitQC`.
 - **The timeout-QC rules** (`TimeoutQc.lean`), for every list of timeout votes:
   - `highestTimeoutQcFixed_some_spec`: the result is a reported QC of top rank, with the smallest certificate id at that rank; all QCs at that rank name its block.
   - `highestTimeoutQcFixed_none_iff`: no high QC exactly when no vote reports one.
@@ -23,25 +24,28 @@ These hold for every input, with the hypotheses stated in each theorem:
   - `highestTimeoutQcFixed_perm`, `highestTimeoutQcFixed_eq_of_same_reported`: vote order does not matter; only the set of reported QCs does.
   - `highestTimeoutQcFixed_extends_strict`: whenever the released rule accepts, the merged rule accepts with the same result.
   - `tc_high_qc_dominates_reported`: a verified certificate's high QC ranks at or above every QC its votes report.
+- **General timeout-QC liveness** (`ViewChangeLiveness.lean`): for any committee size `n`, quorum `q`, and fault bound `f` with `2q > n + f` and `|Byz| ≤ f`:
+  - `highestTimeoutQcFixed_ok_of_authentic_prepare_qcs`: when every reported QC is backed by an authentic prepare QC, the merged rule never refuses the timeout votes.
+  - `verifyTimeoutCertificate_ok_of_authentic_votes`: when a QC graph resolves only authentic QCs and a canonical quorum of timeout votes passes `verifyTimeoutVote` for one `(round, phase)`, a valid timeout certificate exists under `verifyTimeoutCertificate`.
 - **Proposer guards** (`ViewChangeLiveness.lean`): the guarded proposer refuses a wrong or spent view without touching its vote lock.
 
 ## What is only shown by example
 
 `decide` on fixed small inputs (four validators, specific ids):
 
-- `bug1_*` in `BugHunt.lean`: the released rule refuses every timeout quorum when the validators hold two QCs for one block, the merged rule accepts them, and the released rule depends on vote order.
+- `bug1_*` in `BugHunt.lean`: concrete four-validator examples showing how the released rule refuses every timeout quorum when validators hold two QCs for one block and depends on vote order, while the merged rule accepts them. The general merged-rule liveness result for arbitrary `n`, `q`, and `f` is proved in `ViewChangeLiveness.lean` (`highestTimeoutQcFixed_ok_of_authentic_prepare_qcs`, `verifyTimeoutCertificate_ok_of_authentic_votes`).
 - `bug2_*`: a validator may time out with no QC and then precommit in the same view; the next view's fresh proposal is then refused by that validator. Rust keeps this behaviour; it costs one extra view (Rust test `timeout_then_same_view_precommit_costs_one_view_then_commits_n4`, issue #375).
 - `pre_fix_reproposal_burns_vote_lock`: the proposer pipeline before commits `eb0981e71` and `f684e216a`.
 
 ## What is assumed or not covered
 
-- **Liveness is not proved.** `prepare_vote_ok_if_lock_dominated`, `prepare_vote_ok_if_unlocked` and `precommit_vote_ok_after_prepare` are single-validator lemmas: one validator's state accepts one proposal. They say nothing about how many validators accept. The first one assumes `hlock_dom` (the validator's lock is no higher than the certificate's QC).
+- **End-to-end network liveness is not proved.** `prepare_vote_ok_if_lock_dominated`, `prepare_vote_ok_if_unlocked` and `precommit_vote_ok_after_prepare` are single-validator lemmas: one validator's state accepts one proposal. They say nothing about how many validators accept. The first one assumes `hlock_dom` (the validator's lock is no higher than the certificate's QC).
 - `prepare_vote_ok_if_tc_reports_lock` replaces `hlock_dom` by "some vote in the certificate reports a QC at least as high as the lock". That holds when an honest validator in the certificate locked before it timed out. By quorum intersection that covers a lock backed by a precommit quorum at an earlier view. It is not proved from the model, and it can fail for a lock taken after a timeout in the same view (finding 2) or for a lock that no precommit quorum backs.
 - Not modelled: networking, timers, message delivery, the validator loop, storage and restarts, block contents and execution, hashing, signature checks, committee changes, the activation-height gate itself (the Rust tests cover it), the SP1 guests.
 
 ## Counts
 
-`130` theorem declarations (`127` public, `3` private helpers). All `130` are listed in `lean-check.toml`, and the checker requires that list to match the package exactly.
+`136` theorem declarations (`133` public, `3` private helpers) and `229` transitively referenced package-local definitions. All `136` theorem statements and `229` definitions are pinned by SHA-256 fingerprint in `lean-check.toml`, and the checker requires an exact match.
 
 ## Check it
 
@@ -49,6 +53,6 @@ These hold for every input, with the hypotheses stated in each theorem:
 scripts/check-lean-formal-proofs   # from the repository root; CI job lean-models
 ```
 
-It reads `formal/lean/consensus-v2/lean-check.toml` and runs every gate: allowed `lakefile.toml` keys, the pinned toolchain, a source scan for forbidden tokens, `lake build --wfail`, an axiom audit of every declaration, a kernel replay with `lean4checker`, an exact theorem-list match, and the `consensus_v2_check` executable. Allowed axioms: `propext`, `Quot.sound`, `Classical.choice`.
+It reads `formal/lean/consensus-v2/lean-check.toml` and runs every gate: allowed `lakefile.toml` keys, the pinned toolchain, a source scan for forbidden tokens, `lake build --wfail`, an axiom audit of every declaration, a kernel replay with `lean4checker`, exact theorem-statement and definition fingerprint checks, and the `consensus_v2_check` executable. Allowed axioms: `propext`, `Quot.sound`, `Classical.choice`.
 
 By hand: `lake build`, `lake env lean ConsensusV2/Verify.lean` (one `#print axioms` result per public theorem), `lake exe consensus_v2_check`.

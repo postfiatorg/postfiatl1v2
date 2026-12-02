@@ -20,9 +20,15 @@ mod validator_set_change_tests {
     use std::io;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     const CHAIN_ID: &str = "postfiat-validator-set-change-test";
+    /// A voter's service serves until its round has finished. How many
+    /// connections a round opens depends on timing: the proposer dials a new
+    /// one whenever a pooled stream has gone stale or slow.
+    const ROUND_CONNECTION_BUDGET: usize = 100_000;
 
     struct Net {
         root: PathBuf,
@@ -200,6 +206,7 @@ mod validator_set_change_tests {
             let proposer =
                 postfiat_ordering_fast::leader_for_view(&active, height, 0).expect("leader");
             let label = format!("h{height}");
+            let shutdown = Arc::new(AtomicBool::new(false));
             let mut handles = Vec::new();
             for id in &active {
                 if id == &proposer {
@@ -211,16 +218,16 @@ mod validator_set_change_tests {
                 let vote_dir = data_dir.join(format!("{label}-votes"));
                 let key_file = data_dir.join(VALIDATOR_KEYS_FILE);
                 let listener = self.listeners[index].try_clone().expect("listener");
+                let shutdown = Arc::clone(&shutdown);
                 handles.push(std::thread::spawn(move || {
-                    let shutdown = std::sync::atomic::AtomicBool::new(false);
                     crate::transport_runtime::transport_validator_serve_inner(
                         data_dir,
                         topology_file,
                         key_file,
                         vote_dir,
                         Some("127.0.0.1".to_string()),
-                        2,
-                        30_000,
+                        ROUND_CONNECTION_BUDGET,
+                        60_000,
                         None,
                         true,
                         Some(TransportShieldedVerifierPrewarmReport {
@@ -255,35 +262,39 @@ mod validator_set_change_tests {
                 .unwrap_or_else(|error| panic!("peer health at {height}: {error}"));
             assert_eq!(authenticated, active.len() - 1);
             assert_eq!(required, active.len() - 1);
-            transport_peer_certified_batch_round(TransportPeerCertifiedBatchRoundOptions {
-                data_dir: data_dir.clone(),
-                topology_file: self.topology_file.clone(),
-                batch_kind: Some(kind.to_string()),
-                batch_file,
-                key_file: data_dir.join(VALIDATOR_KEYS_FILE),
-                proposal_key_file: Some(data_dir.join(VALIDATOR_KEYS_FILE)),
-                require_local_proposer: true,
-                require_signed_proposal: true,
-                allow_peer_failures: false,
-                quorum_early_full_propagation: false,
-                artifact_dir: self.root.join(format!("{label}-artifacts")),
-                block_height: Some(height),
-                view: Some(0),
-                timeout_certificate_file: None,
-                timeout_ms: 15_000,
-                send_retries: 2,
-                retry_backoff_ms: 50,
-                vote_phase_deadline_ms: PEER_VOTE_PHASE_DEADLINE_MS,
-                local_apply_before_certified_send: false,
-                defer_certified_sends: false,
-                commit_processed_dir: None,
-                required_parent: None,
-            })
-            .unwrap_or_else(|error| panic!("round at {height} by {proposer}: {error}"));
+            let round =
+                transport_peer_certified_batch_round(TransportPeerCertifiedBatchRoundOptions {
+                    data_dir: data_dir.clone(),
+                    topology_file: self.topology_file.clone(),
+                    batch_kind: Some(kind.to_string()),
+                    batch_file,
+                    key_file: data_dir.join(VALIDATOR_KEYS_FILE),
+                    proposal_key_file: Some(data_dir.join(VALIDATOR_KEYS_FILE)),
+                    require_local_proposer: true,
+                    require_signed_proposal: true,
+                    allow_peer_failures: false,
+                    quorum_early_full_propagation: false,
+                    artifact_dir: self.root.join(format!("{label}-artifacts")),
+                    block_height: Some(height),
+                    view: Some(0),
+                    timeout_certificate_file: None,
+                    timeout_ms: 60_000,
+                    send_retries: 2,
+                    retry_backoff_ms: 50,
+                    vote_phase_deadline_ms: PEER_VOTE_PHASE_DEADLINE_MS,
+                    local_apply_before_certified_send: false,
+                    defer_certified_sends: false,
+                    commit_processed_dir: None,
+                    required_parent: None,
+                });
+            // The round has finished: close the proposer's pooled streams, then
+            // stop the services.
             crate::transport_runtime::clear_transport_vote_stream_pool_for_test(
                 &self.topology_file,
             )
             .expect("close vote sessions");
+            shutdown.store(true, Ordering::Release);
+            round.unwrap_or_else(|error| panic!("round at {height} by {proposer}: {error}"));
             for handle in handles {
                 let report = handle.join().expect("thread").expect("validator service");
                 assert!(report.rejected.is_empty(), "{:?}", report.rejected);
@@ -512,12 +523,225 @@ mod validator_set_change_tests {
                 },
             );
         }
+
+        /// A copy of `index`'s state now, to rewind it to later.
+        fn snapshot(&self, index: usize, tag: &str) -> PathBuf {
+            let snapshot = self.root.join(format!("{tag}-validator-{index}"));
+            export_snapshot(SnapshotExportOptions {
+                data_dir: self.dirs[index].clone(),
+                snapshot_dir: snapshot.clone(),
+            })
+            .expect("export snapshot");
+            snapshot
+        }
+
+        /// Rewinds `index` to `snapshot`, as a validator that was switched off
+        /// there, and pulls one default 64-block window from validator-0 over
+        /// the validator link, as its catch-up worker does.
+        fn pull_one_window(&self, index: usize, snapshot: PathBuf) -> Result<u64, String> {
+            std::fs::remove_dir_all(&self.dirs[index]).expect("rewind");
+            import_snapshot(SnapshotImportOptions {
+                data_dir: self.dirs[index].clone(),
+                snapshot_dir: snapshot,
+                node_id: Some(format!("validator-{index}")),
+            })
+            .expect("restore the earlier state");
+            write_private_json(
+                &self.dirs[index].join(VALIDATOR_KEYS_FILE),
+                &ValidatorKeyFile {
+                    validators: vec![self.keys[index].clone()],
+                },
+            );
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let server = {
+                let stop = Arc::clone(&stop);
+                let data_dir = self.dirs[0].clone();
+                let topology_file = self.topology_file.clone();
+                let listener = self.listeners[0].try_clone().expect("listener");
+                std::thread::spawn(move || {
+                    crate::transport_runtime::transport_validator_serve_inner(
+                        data_dir.clone(),
+                        topology_file,
+                        data_dir.join(VALIDATOR_KEYS_FILE),
+                        data_dir.join("catch-up-source-votes"),
+                        Some("127.0.0.1".to_string()),
+                        100,
+                        5_000,
+                        None,
+                        true,
+                        Some(TransportShieldedVerifierPrewarmReport {
+                            schema: "postfiat-transport-shielded-verifier-prewarm-v1".to_string(),
+                            requested: true,
+                            total_ms: 0.0,
+                            asset_orchard_swap_verifier_warm: true,
+                            asset_orchard_swap_verifier_ms: Some(0.0),
+                            asset_orchard_private_egress_verifier_warm: true,
+                            asset_orchard_private_egress_verifier_ms: Some(0.0),
+                            asset_orchard_private_egress_verifier_breakdown: None,
+                        }),
+                        false,
+                        Some(listener),
+                        &stop,
+                    )
+                })
+            };
+            let topology = read_topology_file(&self.topology_file).expect("topology");
+            let port = topology.peer("validator-0").expect("source").p2p_port;
+            let session = TransportCatchUpSession::new(
+                topology,
+                format!("validator-{index}"),
+                "validator-0".to_string(),
+                status(NodeOptions {
+                    data_dir: self.dirs[index].clone(),
+                })
+                .expect("returning status"),
+            );
+            let pulled = rpc_catch_up_follow(RpcCatchUpOptions {
+                data_dir: self.dirs[index].clone(),
+                source_host: "127.0.0.1".to_string(),
+                source_rpc_port: port,
+                work_dir: self.root.join(format!("catch-up-validator-{index}")),
+                max_blocks: 64,
+                timeout_ms: 5_000,
+                transport_source: Some(Arc::clone(&session)),
+            });
+            stop.store(true, Ordering::Release);
+            drop(session);
+            server
+                .join()
+                .expect("source thread")
+                .expect("source service");
+            pulled.map(|_| {
+                status(NodeOptions {
+                    data_dir: self.dirs[index].clone(),
+                })
+                .expect("status after the pull")
+                .block_height
+            })
+        }
+
+        /// `index` holds validator-0's tip and state.
+        fn assert_same_tip(&self, index: usize) {
+            let tip = |dir: &PathBuf| {
+                let report = status(NodeOptions {
+                    data_dir: dir.clone(),
+                })
+                .expect("status");
+                (
+                    report.block_height,
+                    report.block_tip_hash,
+                    report.state_root,
+                )
+            };
+            assert_eq!(tip(&self.dirs[index]), tip(&self.dirs[0]));
+        }
     }
 
     fn ids(list: &[usize]) -> Vec<String> {
         let mut ids: Vec<String> = list.iter().map(|i| format!("validator-{i}")).collect();
         ids.sort();
         ids
+    }
+
+    /// A validator switched off before a key rotation pulls the rotation and
+    /// the next block, certified under the new key, in one window: each block
+    /// is checked against the registry in force at its height.
+    #[test]
+    #[ignore = "a real-transport network; CI runs it alone (rust-ci.yml)"]
+    fn a_returning_validator_pulls_one_window_across_a_key_rotation() {
+        let mut net = net();
+        net.transfer_round();
+        net.transfer_round();
+        let before = net.snapshot(5, "before-rotation");
+        let previous = net.entry(1, true);
+        let replacement = postfiat_crypto_provider::ml_dsa_65_keygen_from_seed(&[113; 32]);
+        let mut rotated = previous.clone();
+        rotated.public_key_hex = bytes_to_hex(&replacement.public_key);
+        net.registry_round(
+            "rotate_key",
+            "validator-1",
+            Some(previous),
+            Some(rotated),
+            ids(&[0, 1, 2, 3, 4, 5]),
+        );
+        net.keys[1].public_key_hex = bytes_to_hex(&replacement.public_key);
+        net.keys[1].private_key_hex = bytes_to_hex(&replacement.private_key);
+        write_private_json(
+            &net.dirs[1].join(VALIDATOR_KEYS_FILE),
+            &ValidatorKeyFile {
+                validators: vec![net.keys[1].clone()],
+            },
+        );
+        net.transfer_round();
+        assert_eq!(net.height(), 4);
+
+        let height = net
+            .pull_one_window(5, before)
+            .unwrap_or_else(|error| panic!("pull across the key rotation: {error}"));
+        assert_eq!(height, 4);
+        net.assert_same_tip(5);
+    }
+
+    /// The same across a removal: the block after it is certified by the
+    /// five remaining validators. (The registry before the removal holds
+    /// their keys too, so this window also verified before blocks were
+    /// checked one by one.)
+    #[test]
+    #[ignore = "a real-transport network; CI runs it alone (rust-ci.yml)"]
+    fn a_returning_validator_pulls_one_window_across_a_removal() {
+        let net = net();
+        net.transfer_round();
+        net.transfer_round();
+        let before = net.snapshot(5, "before-removal");
+        net.registry_round(
+            "remove",
+            "validator-4",
+            Some(net.entry(4, true)),
+            None,
+            ids(&[0, 1, 2, 3, 5]),
+        );
+        net.transfer_round();
+        assert_eq!(net.active(), ids(&[0, 1, 2, 3, 5]));
+        assert_eq!(net.height(), 4);
+
+        let height = net
+            .pull_one_window(5, before)
+            .unwrap_or_else(|error| panic!("pull across the removal: {error}"));
+        assert_eq!(height, 4);
+        net.assert_same_tip(5);
+    }
+
+    /// The same across an admission: the block after it is certified by
+    /// seven validators, one of them unknown to the registry before it.
+    #[test]
+    #[ignore = "a real-transport network; CI runs it alone (rust-ci.yml)"]
+    fn a_returning_validator_pulls_one_window_across_an_admission() {
+        let net = net();
+        net.transfer_round();
+        net.transfer_round();
+        let before = net.snapshot(5, "before-admission");
+        std::fs::write(
+            &net.topology_file,
+            serde_json::to_vec_pretty(&net.full_topology).unwrap(),
+        )
+        .unwrap();
+        net.registry_round(
+            "admit",
+            "validator-6",
+            None,
+            Some(net.entry(6, true)),
+            ids(&[0, 1, 2, 3, 4, 5, 6]),
+        );
+        net.sync_from_primary(6);
+        net.transfer_round();
+        assert_eq!(net.active(), ids(&[0, 1, 2, 3, 4, 5, 6]));
+        assert_eq!(net.height(), 4);
+
+        let height = net
+            .pull_one_window(5, before)
+            .unwrap_or_else(|error| panic!("pull across the admission: {error}"));
+        assert_eq!(height, 4);
+        net.assert_same_tip(5);
     }
 
     #[test]

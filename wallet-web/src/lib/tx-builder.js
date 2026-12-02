@@ -1,6 +1,58 @@
 // Transaction builder - orchestrates quote -> sign -> submit -> poll.
 
-import { rpcErrorMessage } from './rpc-client.js';
+import { rpcErrorMessage, stringifyRpcJson } from './rpc-client.js';
+import { parsePftToAtomsBigInt } from './utils.js';
+
+const MAX_UINT64 = 18_446_744_073_709_551_615n;
+const MAX_SAFE_INT_BIG = BigInt(Number.MAX_SAFE_INTEGER);
+
+const QUOTE_UINT64_FIELDS = new Set([
+  'amount',
+  'sequence',
+  'sender_balance',
+  'sender_sequence',
+  'mempool_pending_for_sender',
+  'base_transfer_fee',
+  'state_expansion_fee',
+  'minimum_fee',
+  'account_reserve',
+  'transfer_account_creation_fee',
+  'transfer_fee_byte_quantum',
+  'transfer_fee_per_quantum',
+  'transfer_weight_bytes',
+  'sender_balance_after_amount_and_fee',
+  'recipient_balance_after_amount',
+]);
+
+function parseExactUint64(value) {
+  if (typeof value === 'bigint') {
+    return value >= 0n && value <= MAX_UINT64 ? value : null;
+  }
+  if (typeof value === 'number') {
+    return Number.isSafeInteger(value) && value >= 0 ? BigInt(value) : null;
+  }
+  if (typeof value === 'string' && /^(0|[1-9][0-9]*)$/.test(value)) {
+    const parsed = BigInt(value);
+    return parsed <= MAX_UINT64 ? parsed : null;
+  }
+  return null;
+}
+
+function jsonAtomValue(atomsBig) {
+  return atomsBig <= MAX_SAFE_INT_BIG ? Number(atomsBig) : atomsBig;
+}
+
+function normalizeQuoteForWasm(quote) {
+  if (!quote || typeof quote !== 'object') return quote;
+  const normalized = { ...quote };
+  for (const key of QUOTE_UINT64_FIELDS) {
+    if (typeof normalized[key] === 'string') {
+      const parsed = parseExactUint64(normalized[key]);
+      if (parsed !== null) normalized[key] = parsed;
+    }
+  }
+  return normalized;
+}
 
 export const PAYMENT_MEMO_LIMITS = {
   memo_type: 64,
@@ -20,10 +72,14 @@ export function assertTransferQuoteMatchesIntent(quote, fromAddress, toAddress, 
   if (!quote || typeof quote !== 'object') {
     throw new Error('Transfer fee quote is missing');
   }
+  const quoteAmount = parseExactUint64(quote.amount);
+  const intentAmount = parseExactUint64(amount);
   if (
     quote.from !== fromAddress
     || quote.to !== toAddress
-    || quote.amount !== amount
+    || quoteAmount === null
+    || intentAmount === null
+    || quoteAmount !== intentAmount
   ) {
     throw new Error('Transfer fee quote does not match the reviewed sender, recipient, and amount');
   }
@@ -73,6 +129,20 @@ const INTEGER_OPERATION_FIELDS = new Set([
   'settlement_amount',
   'settlement_amount_atoms',
 ]);
+
+function normalizeOperationForWasm(value, key = null) {
+  if (INTEGER_OPERATION_FIELDS.has(key) && typeof value === 'string') {
+    const parsed = parseExactUint64(value);
+    if (parsed !== null) return parsed;
+  }
+  if (value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map(item => normalizeOperationForWasm(item, null));
+  const out = {};
+  for (const [childKey, childVal] of Object.entries(value)) {
+    out[childKey] = normalizeOperationForWasm(childVal, childKey);
+  }
+  return out;
+}
 
 function stableOperationJson(value, key = null) {
   if (INTEGER_OPERATION_FIELDS.has(key)) {
@@ -259,7 +329,7 @@ export class TxBuilder {
   }
 
   async collectFastPayV3Votes(signedOrder, validators, quorum, unwrap = false) {
-    const signedOrderJson = JSON.stringify(signedOrder);
+    const signedOrderJson = stringifyRpcJson(signedOrder);
     const pending = new Set(validators.map((validator) => {
       const validatorId = validator.node_id || validator.validator_id || validator.id;
       const request = (unwrap ? this.rpc.ownedUnwrapSignV3 : this.rpc.ownedSignV3)
@@ -319,7 +389,7 @@ export class TxBuilder {
         || (orderDigest !== null && ack.order_digest !== orderDigest)
       ) continue;
       try {
-        if (!wasm.wallet_verify_fastpay_apply_ack(JSON.stringify(ack), publicKeyHex)) continue;
+        if (!wasm.wallet_verify_fastpay_apply_ack(stringifyRpcJson(ack), publicKeyHex)) continue;
       } catch (_) {
         continue;
       }
@@ -386,7 +456,7 @@ export class TxBuilder {
           },
         },
       };
-      const submit = await this.rpc.submitFastlanePrimary(JSON.stringify(reveal));
+      const submit = await this.rpc.submitFastlanePrimary(stringifyRpcJson(reveal));
       if (!submit?.ok || !submit.result?.tx_id) {
         throw new FastPayRecoveryPendingError(
           `FastPay recovery reveal submit failed: ${rpcErrorMessage(submit)}`,
@@ -421,7 +491,7 @@ export class TxBuilder {
         },
       },
     };
-    const submit = await this.rpc.submitFastlanePrimary(JSON.stringify(decision));
+    const submit = await this.rpc.submitFastlanePrimary(stringifyRpcJson(decision));
     if (!submit?.ok || !submit.result?.tx_id) {
       throw new FastPayRecoveryPendingError(
         `FastPay recovery decision submit failed: ${rpcErrorMessage(submit)}`,
@@ -462,15 +532,20 @@ export class TxBuilder {
 
     // 3. Sign with WASM
     const wasm = await this.getWasm();
+    const intentAmount = parseExactUint64(amount);
     const signed = wasm.wallet_sign_transfer(
       backupJson,
-      JSON.stringify(quote),
-      JSON.stringify({ from: fromAddress, to: toAddress, amount }),
+      stringifyRpcJson(normalizeQuoteForWasm(quote)),
+      stringifyRpcJson({
+        from: fromAddress,
+        to: toAddress,
+        amount: intentAmount !== null ? jsonAtomValue(intentAmount) : amount,
+      }),
     );
 
     // 4. Submit through the peer-certified finality RPC. The demo wallet must
     // not silently downgrade to a mempool-only submit.
-    const signedJson = JSON.stringify(signed);
+    const signedJson = stringifyRpcJson(signed);
     const submitResp = await this.rpc.submitSignedTransferFinality(signedJson);
     if (!submitResp.ok) throw new Error('Finality submit failed: ' + (submitResp.error?.message || 'unknown'));
     const txId = submitResp.result.tx_id;
@@ -549,9 +624,9 @@ export class TxBuilder {
   // sequence-bound transaction committed by normal consensus.
   async depositToFastPay(backupJson, sourceAddress, sourcePubkeyHex, amountPft) {
     if (!backupJson) throw new Error('Wallet not unlocked');
-    const amountAtoms = Math.round(Number(amountPft) * 1_000_000);
-    if (!Number.isSafeInteger(amountAtoms) || amountAtoms <= 0) {
-      throw new Error('FastPay deposit amount must be a positive safe amount');
+    const amountAtomsBig = parsePftToAtomsBigInt(amountPft);
+    if (amountAtomsBig === null || amountAtomsBig <= 0n || amountAtomsBig > MAX_UINT64) {
+      throw new Error('FastPay deposit amount must be a positive u64 amount');
     }
     if (!globalThis.crypto?.getRandomValues) {
       throw new Error('Secure browser randomness is unavailable');
@@ -572,12 +647,12 @@ export class TxBuilder {
     const account = accountResp.result.account || accountResp.result;
     const sequence = Number(account.sequence ?? 0) + 1;
     const feePft = 1;
-    const balance = Number(account.balance ?? 0);
-    if (!Number.isSafeInteger(sequence) || !Number.isSafeInteger(balance)) {
-      throw new Error('FastPay deposit account values exceed browser-safe integers');
+    const balance = parseExactUint64(account.balance ?? 0);
+    if (!Number.isSafeInteger(sequence) || balance === null) {
+      throw new Error('FastPay deposit account values are invalid');
     }
-    if (balance < amountAtoms + feePft) {
-      throw new Error(`Insufficient Account balance for ${amountAtoms} atoms plus fee`);
+    if (balance < amountAtomsBig + BigInt(feePft)) {
+      throw new Error(`Insufficient Account balance for ${amountAtomsBig} atoms plus fee`);
     }
     const nonce = new Uint8Array(32);
     globalThis.crypto.getRandomValues(nonce);
@@ -593,13 +668,13 @@ export class TxBuilder {
       fee_pft: feePft,
       destination_owner_pubkey: strictHexToBytes(sourcePubkeyHex, 1952, 'FastPay owner public key'),
       asset: 'PFT',
-      amount_atoms: amountAtoms,
+      amount_atoms: jsonAtomValue(amountAtomsBig),
       valid_through_height: Number(capabilities.block_height) + 100,
       nonce: Array.from(nonce),
     };
     const wasm = await this.getWasm();
-    const transaction = wasm.wallet_sign_owned_deposit(backupJson, JSON.stringify(deposit));
-    const submit = await this.rpc.submitFastlanePrimary(JSON.stringify(transaction));
+    const transaction = wasm.wallet_sign_owned_deposit(backupJson, stringifyRpcJson(deposit));
+    const submit = await this.rpc.submitFastlanePrimary(stringifyRpcJson(transaction));
     if (!submit?.ok || !submit.result?.tx_id) {
       throw new Error('Signed FastPay deposit submit failed: ' + rpcErrorMessage(submit));
     }
@@ -626,20 +701,22 @@ export class TxBuilder {
       throw new Error('Insufficient balance after transfer. Balance after: ' + quote.sender_balance_after_amount_and_fee);
     }
 
+    const intentAmount = parseExactUint64(amount);
+    const feeBig = parseExactUint64(quote.minimum_fee);
     const fields = {
       chain_id: quote.chain_id,
       genesis_hash: quote.genesis_hash,
       protocol_version: quote.protocol_version,
       to: toAddress,
-      amount,
-      fee: quote.minimum_fee,
+      amount: intentAmount !== null ? jsonAtomValue(intentAmount) : amount,
+      fee: feeBig !== null ? jsonAtomValue(feeBig) : quote.minimum_fee,
       sequence: quote.sequence,
       memos: [memoFields],
     };
 
     const wasm = await this.getWasm();
-    const signed = wasm.wallet_sign_payment_v2(backupJson, JSON.stringify(fields));
-    const signedJson = JSON.stringify(signed);
+    const signed = wasm.wallet_sign_payment_v2(backupJson, stringifyRpcJson(fields));
+    const signedJson = stringifyRpcJson(signed);
     const submitResp = await this.rpc.submitSignedPaymentV2Finality(signedJson);
     if (!submitResp.ok) throw new Error('Finality submit failed: ' + (submitResp.error?.message || 'unknown'));
     const txId = submitResp.result.tx_id;
@@ -655,10 +732,9 @@ export class TxBuilder {
   }
 
   async sendAssetTransfer(backupJson, sourceAddress, fields) {
-    const { quote, signed } = await this.signAssetTransaction(backupJson, sourceAddress, fields);
+    const { quote, signed, signedJson } = await this.signAssetTransaction(backupJson, sourceAddress, fields);
 
     // Submit
-    const signedJson = JSON.stringify(signed);
     const submitAsset = typeof this.rpc.submitSignedAssetTransactionFinality === 'function'
       ? this.rpc.submitSignedAssetTransactionFinality.bind(this.rpc)
       : this.rpc.submitSignedAssetTransaction.bind(this.rpc);
@@ -681,7 +757,7 @@ export class TxBuilder {
     // fields: { chain_id, genesis_hash, protocol_version, source, fee, sequence, operation }
     const wasm = await this.getWasm();
 
-    const operationJson = JSON.stringify(fields.operation);
+    const operationJson = stringifyRpcJson(fields.operation);
     const quoteResp = await this.rpc.assetFeeQuote(sourceAddress, operationJson);
     if (!quoteResp.ok) throw new Error('Asset fee quote failed: ' + (quoteResp.error?.message || 'unknown'));
     const quote = quoteResp.result;
@@ -696,21 +772,22 @@ export class TxBuilder {
       throw new Error('Asset fee quote operation does not match the reviewed action.');
     }
 
+    const normalizedQuote = normalizeQuoteForWasm(quote);
     const signFields = {
-      chain_id: quote.chain_id,
-      genesis_hash: quote.genesis_hash,
-      protocol_version: quote.protocol_version,
-      source: quote.source,
-      fee: quote.minimum_fee,
-      sequence: quote.sequence,
-      operation: quote.operation || fields.operation,
+      chain_id: normalizedQuote.chain_id,
+      genesis_hash: normalizedQuote.genesis_hash,
+      protocol_version: normalizedQuote.protocol_version,
+      source: normalizedQuote.source,
+      fee: normalizedQuote.minimum_fee,
+      sequence: normalizedQuote.sequence,
+      operation: normalizeOperationForWasm(quote.operation || fields.operation),
     };
 
-    const signed = wasm.wallet_sign_asset_transaction_fields(backupJson, JSON.stringify(signFields));
+    const signed = wasm.wallet_sign_asset_transaction_fields(backupJson, stringifyRpcJson(signFields));
     return {
       quote,
       signed,
-      signedJson: JSON.stringify(signed),
+      signedJson: stringifyRpcJson(signed),
       signFields,
     };
   }
@@ -722,13 +799,13 @@ export class TxBuilder {
     }
     return wasm.wallet_prepare_pftl_uniswap_mint_packet(
       String(policyHash || ''),
-      JSON.stringify(mintPacket),
+      stringifyRpcJson(mintPacket),
     );
   }
 
   async sendEscrowTransaction(backupJson, sourceAddress, fields, options = {}) {
     const wasm = await this.getWasm();
-    const operationJson = JSON.stringify(fields.operation);
+    const operationJson = stringifyRpcJson(fields.operation);
     const quoteResp = await this.rpc.escrowFeeQuote(sourceAddress, operationJson, options.sequence);
     if (!quoteResp.ok) throw new Error('Escrow fee quote failed: ' + (quoteResp.error?.message || 'unknown'));
     const quote = quoteResp.result;
@@ -747,18 +824,19 @@ export class TxBuilder {
       throw new Error('Escrow fee quote operation does not match the reviewed template.');
     }
 
+    const normalizedQuote = normalizeQuoteForWasm(quote);
     const signFields = {
-      chain_id: quote.chain_id,
-      genesis_hash: quote.genesis_hash,
-      protocol_version: quote.protocol_version,
-      source: quote.source,
-      fee: quote.minimum_fee,
-      sequence: quote.sequence,
-      operation: quote.operation || fields.operation,
+      chain_id: normalizedQuote.chain_id,
+      genesis_hash: normalizedQuote.genesis_hash,
+      protocol_version: normalizedQuote.protocol_version,
+      source: normalizedQuote.source,
+      fee: normalizedQuote.minimum_fee,
+      sequence: normalizedQuote.sequence,
+      operation: normalizeOperationForWasm(quote.operation || fields.operation),
     };
 
-    const signed = wasm.wallet_sign_escrow_transaction_fields(backupJson, JSON.stringify(signFields));
-    const signedJson = JSON.stringify(signed);
+    const signed = wasm.wallet_sign_escrow_transaction_fields(backupJson, stringifyRpcJson(signFields));
+    const signedJson = stringifyRpcJson(signed);
     const submitEscrow = typeof this.rpc.submitSignedEscrowTransactionFinality === 'function'
       ? this.rpc.submitSignedEscrowTransactionFinality.bind(this.rpc)
       : this.rpc.submitSignedEscrowTransaction.bind(this.rpc);
@@ -779,7 +857,7 @@ export class TxBuilder {
     const wasm = await this.getWasm();
 
     // Get the offer fee quote
-    const operationJson = JSON.stringify(fields.operation);
+    const operationJson = stringifyRpcJson(fields.operation);
     const quoteResp = await this.rpc.offerFeeQuote(sourceAddress, operationJson);
     if (!quoteResp.ok) throw new Error('Offer fee quote failed: ' + (quoteResp.error?.message || 'unknown'));
     const quote = quoteResp.result;
@@ -791,21 +869,22 @@ export class TxBuilder {
       throw new Error('Insufficient balance for offer transaction amount and reserve.');
     }
 
+    const normalizedQuote = normalizeQuoteForWasm(quote);
     // Build fields for signing
     const signFields = {
-      chain_id: quote.chain_id,
-      genesis_hash: quote.genesis_hash,
-      protocol_version: quote.protocol_version,
-      source: quote.source,
-      fee: quote.minimum_fee,
-      sequence: quote.sequence,
-      operation: fields.operation,
+      chain_id: normalizedQuote.chain_id,
+      genesis_hash: normalizedQuote.genesis_hash,
+      protocol_version: normalizedQuote.protocol_version,
+      source: normalizedQuote.source,
+      fee: normalizedQuote.minimum_fee,
+      sequence: normalizedQuote.sequence,
+      operation: normalizeOperationForWasm(fields.operation),
     };
 
-    const signed = wasm.wallet_sign_offer_transaction_fields(backupJson, JSON.stringify(signFields));
+    const signed = wasm.wallet_sign_offer_transaction_fields(backupJson, stringifyRpcJson(signFields));
 
     // Submit
-    const signedJson = JSON.stringify(signed);
+    const signedJson = stringifyRpcJson(signed);
     const submitResp = await this.rpc.submitSignedOfferTransaction(signedJson);
     if (!submitResp.ok) throw new Error('Offer submit failed: ' + (submitResp.error?.message || 'unknown'));
     const txId = submitResp.result?.tx_id;
@@ -848,9 +927,20 @@ export class TxBuilder {
     if (!capabilities?.owned_lane_enabled || !ownedDomain) {
       throw new Error('FastPay certificate domain is unavailable');
     }
-    const amountAtoms = Math.round(amountPft * 1_000_000);
-    const feeAtoms = Math.round(feePft * 1_000_000);
-    const requiredAtoms = amountAtoms + feeAtoms;
+    const amountAtomsBig = parsePftToAtomsBigInt(amountPft);
+    const feeAtomsBig = parsePftToAtomsBigInt(feePft, { allowZero: true });
+    if (
+      amountAtomsBig === null
+      || amountAtomsBig <= 0n
+      || feeAtomsBig === null
+      || feeAtomsBig < 0n
+    ) {
+      throw new Error('FastPay amount or fee is invalid');
+    }
+    const requiredAtomsBig = amountAtomsBig + feeAtomsBig;
+    if (amountAtomsBig > MAX_UINT64 || feeAtomsBig > MAX_UINT64 || requiredAtomsBig > MAX_UINT64) {
+      throw new Error('FastPay amount exceeds u64 range');
+    }
 
     if (!ownedObjects || ownedObjects.length === 0) {
       throw new Error('No owned objects available for FastPay transfer');
@@ -859,10 +949,16 @@ export class TxBuilder {
       throw new Error('No FastPay validators available');
     }
 
-    const candidates = ownedObjects.filter(o => Number(o?.value ?? 0) >= requiredAtoms);
+    const candidates = ownedObjects.filter(o => {
+      const value = parseExactUint64(o?.value ?? 0);
+      return value !== null && value >= requiredAtomsBig;
+    });
     if (candidates.length === 0) {
-      const largest = ownedObjects.reduce((max, obj) => Math.max(max, Number(obj?.value ?? 0)), 0);
-      throw new Error(`Insufficient owned object balance. Need ${requiredAtoms} atoms, largest object has ${largest}`);
+      const largest = ownedObjects.reduce((max, obj) => {
+        const value = parseExactUint64(obj?.value ?? 0) ?? 0n;
+        return value > max ? value : max;
+      }, 0n);
+      throw new Error(`Insufficient owned object balance. Need ${requiredAtomsBig} atoms, largest object has ${largest}`);
     }
 
     const validatorCount = Array.isArray(validators) ? validators.length : 0;
@@ -871,33 +967,33 @@ export class TxBuilder {
 
     for (let attemptIndex = 0; attemptIndex < candidates.length; attemptIndex += 1) {
       const input = candidates[attemptIndex];
-      const inputValue = Number(input.value);
-      const change = inputValue - requiredAtoms;
+      const inputValue = parseExactUint64(input.value);
+      const change = inputValue - requiredAtomsBig;
       const nonce = (Date.now() * 1000) + attemptIndex;
 
       // Build the order: 1 input, 1 output to recipient (+ optional change output)
       const outputs = [
-        { owner_pubkey_hex: recipientPubkeyHex, value: amountAtoms, asset: input.asset },
+        { owner_pubkey_hex: recipientPubkeyHex, value: jsonAtomValue(amountAtomsBig), asset: input.asset },
       ];
-      if (change > 0) {
-        outputs.push({ owner_pubkey_hex: ownerPubkeyHex, value: change, asset: input.asset });
+      if (change > 0n) {
+        outputs.push({ owner_pubkey_hex: ownerPubkeyHex, value: jsonAtomValue(change), asset: input.asset });
       }
 
       const order = {
         domain: ownedDomain,
         inputs: [{ id: input.id, version: input.version }],
         outputs,
-        fee: feeAtoms,
+        fee: jsonAtomValue(feeAtomsBig),
         nonce,
         memos: [],
       };
 
       // 1. Sign the order with the wallet owner's key (WASM)
-      const orderJson = JSON.stringify(order);
+      const orderJson = stringifyRpcJson(order);
       const signResult = await this.signOwnedTransferOrder(wasm, backupJson, orderJson);
       const ownerSignatureHex = signResult.owner_signature_hex;
       const signedOwnerPubkeyHex = signResult.owner_pubkey_hex;
-      const signedOrderEnvelopeJson = JSON.stringify({
+      const signedOrderEnvelopeJson = stringifyRpcJson({
         order,
         owner_pubkey_hex: signedOwnerPubkeyHex,
         owner_signature_hex: ownerSignatureHex,
@@ -962,7 +1058,7 @@ export class TxBuilder {
         owner_signature_hex: ownerSignatureHex,
         votes,
       };
-      const certJson = JSON.stringify(cert);
+      const certJson = stringifyRpcJson(cert);
 
       // 4. Apply the certificate via owned_apply RPC. A quorum-voted
       // certificate that fails apply is not treated as a stale-input retry,
@@ -1018,47 +1114,52 @@ export class TxBuilder {
     validators,
     capabilities,
   ) {
-    const amountAtoms = Math.round(amountPft * 1_000_000);
-    const feeAtoms = Math.round(feePft * 1_000_000);
-    const requiredAtoms = amountAtoms + feeAtoms;
+    const amountAtomsBig = parsePftToAtomsBigInt(amountPft);
+    const feeAtomsBig = parsePftToAtomsBigInt(feePft, { allowZero: true });
     if (
-      ![amountAtoms, feeAtoms, requiredAtoms].every(Number.isSafeInteger)
-      || amountAtoms <= 0
-      || feeAtoms < 0
+      amountAtomsBig === null
+      || amountAtomsBig <= 0n
+      || feeAtomsBig === null
+      || feeAtomsBig < 0n
     ) {
-      throw new Error('FastPay amount is outside the safe integer range');
+      throw new Error('FastPay amount is invalid');
+    }
+    const requiredAtomsBig = amountAtomsBig + feeAtomsBig;
+    if (amountAtomsBig > MAX_UINT64 || feeAtomsBig > MAX_UINT64 || requiredAtomsBig > MAX_UINT64) {
+      throw new Error('FastPay amount exceeds u64 range');
     }
     const validatorContext = this.fastPayValidatorContext(validators, capabilities);
-    const input = (ownedObjects || []).find(object => (
-      Number.isSafeInteger(Number(object?.value))
-      && Number(object.value) >= requiredAtoms
-      && object?.id
-      && object?.version !== undefined
-    ));
-    if (!input) throw new Error(`Insufficient owned object balance. Need ${requiredAtoms} atoms`);
+    const input = (ownedObjects || []).find(object => {
+      const value = parseExactUint64(object?.value);
+      return value !== null
+        && value >= requiredAtomsBig
+        && object?.id
+        && object?.version !== undefined;
+    });
+    if (!input) throw new Error(`Insufficient owned object balance. Need ${requiredAtomsBig} atoms`);
     const outputs = [{
       owner_pubkey_hex: recipientPubkeyHex,
-      value: amountAtoms,
+      value: jsonAtomValue(amountAtomsBig),
       asset: input.asset,
     }];
-    const change = Number(input.value) - requiredAtoms;
-    if (change > 0) {
-      outputs.push({ owner_pubkey_hex: ownerPubkeyHex, value: change, asset: input.asset });
+    const change = parseExactUint64(input.value) - requiredAtomsBig;
+    if (change > 0n) {
+      outputs.push({ owner_pubkey_hex: ownerPubkeyHex, value: jsonAtomValue(change), asset: input.asset });
     }
     const order = {
       domain: capabilities.domain,
       recovery: this.fastPayRecoveryWindow(capabilities),
       inputs: [{ id: input.id, version: input.version }],
       outputs,
-      fee: feeAtoms,
+      fee: jsonAtomValue(feeAtomsBig),
       nonce: Date.now() * 1000,
       memos: [],
     };
-    order.recovery.lock_id = wasm.wallet_fastpay_transfer_lock_id(JSON.stringify(order));
+    order.recovery.lock_id = wasm.wallet_fastpay_transfer_lock_id(stringifyRpcJson(order));
     const signedOrder = wasm.wallet_sign_owned_transfer_v3(
       backupJson,
-      JSON.stringify(order),
-      JSON.stringify(capabilities),
+      stringifyRpcJson(order),
+      stringifyRpcJson(capabilities),
     );
     if (
       signedOrder?.owner_pubkey_hex !== ownerPubkeyHex
@@ -1084,7 +1185,7 @@ export class TxBuilder {
       owner_signature_hex: signedOrder.owner_signature_hex,
       votes,
     };
-    const certificateJson = JSON.stringify(certificate);
+    const certificateJson = stringifyRpcJson(certificate);
     const certificateDigest = wasm.wallet_fastpay_transfer_certificate_digest(certificateJson);
     let applyResponse;
     try {
@@ -1145,9 +1246,8 @@ export class TxBuilder {
     if (!capabilities?.owned_lane_enabled || !ownedDomain) {
       throw new Error('FastPay certificate domain is unavailable');
     }
-    const amountAtoms = Math.round(amountPft * 1_000_000);
-    const feeAtoms = Math.round(feePft * 1_000_000);
-    const requiredAtoms = amountAtoms + feeAtoms;
+    const amountAtomsBig = parsePftToAtomsBigInt(amountPft, { allowZero: true, allowNegative: true });
+    const feeAtomsBig = parsePftToAtomsBigInt(feePft, { allowZero: true, allowNegative: true });
     const maxInputs = 2048;
 
     if (!ownedObjects || ownedObjects.length === 0) {
@@ -1159,16 +1259,16 @@ export class TxBuilder {
     if (!toAddress) {
       throw new Error('Account address is required for FastPay unwrap');
     }
-    if (amountAtoms <= 0) {
+    if (amountAtomsBig === null || amountAtomsBig <= 0n) {
       throw new Error('Unwrap amount must be positive');
     }
-    if (feeAtoms < 0) {
+    if (feeAtomsBig === null || feeAtomsBig < 0n) {
       throw new Error('Unwrap fee cannot be negative');
     }
-    if (!Number.isSafeInteger(amountAtoms) || !Number.isSafeInteger(feeAtoms) || !Number.isSafeInteger(requiredAtoms)) {
-      throw new Error('Unwrap amount is outside the safe integer range');
+    const requiredAtomsBig = amountAtomsBig + feeAtomsBig;
+    if (amountAtomsBig > MAX_UINT64 || feeAtomsBig > MAX_UINT64 || requiredAtomsBig > MAX_UINT64) {
+      throw new Error('Unwrap amount exceeds u64 range');
     }
-    const requiredAtomsBig = BigInt(requiredAtoms);
 
     const usableObjects = ownedObjects
       .map((object, index) => {
@@ -1181,7 +1281,7 @@ export class TxBuilder {
       .filter(item => item && item.value > 0n && item.object?.id && item.object?.version !== undefined && (item.object?.asset || 'PFT') === 'PFT');
     const totalUsable = usableObjects.reduce((sum, item) => sum + item.value, 0n);
     if (totalUsable < requiredAtomsBig) {
-      throw new Error(`Insufficient FastPay balance. Need ${requiredAtoms} atoms, available objects total ${totalUsable.toString()}`);
+      throw new Error(`Insufficient FastPay balance. Need ${requiredAtomsBig} atoms, available objects total ${totalUsable.toString()}`);
     }
 
     const singleCoverSets = usableObjects
@@ -1221,7 +1321,7 @@ export class TxBuilder {
       candidates.push(group);
     }
     if (candidates.length === 0) {
-      throw new Error(`No combination of up to ${maxInputs} FastPay objects covers ${requiredAtoms} atoms`);
+      throw new Error(`No combination of up to ${maxInputs} FastPay objects covers ${requiredAtomsBig} atoms`);
     }
 
     const validatorCount = validators.length;
@@ -1235,14 +1335,14 @@ export class TxBuilder {
         domain: ownedDomain,
         inputs: inputs.map(input => ({ id: input.id, version: input.version })),
         to_address: toAddress,
-        amount: amountAtoms,
+        amount: jsonAtomValue(amountAtomsBig),
         asset: inputs[0]?.asset || 'PFT',
-        fee: feeAtoms,
+        fee: jsonAtomValue(feeAtomsBig),
         nonce,
         memos: [],
       };
 
-      const orderJson = JSON.stringify(order);
+      const orderJson = stringifyRpcJson(order);
       const signResult = await this.signOwnedUnwrapOrder(wasm, backupJson, orderJson);
       const ownerSignatureHex = signResult.owner_signature_hex;
       const signedOwnerPubkeyHex = signResult.owner_pubkey_hex;
@@ -1253,7 +1353,7 @@ export class TxBuilder {
       ) {
         throw new Error('Wallet signer returned a different FastPay owner public key');
       }
-      const signedOrderEnvelopeJson = JSON.stringify({
+      const signedOrderEnvelopeJson = stringifyRpcJson({
         order,
         owner_pubkey_hex: signedOwnerPubkeyHex,
         owner_signature_hex: ownerSignatureHex,
@@ -1315,7 +1415,7 @@ export class TxBuilder {
         owner_signature_hex: ownerSignatureHex,
         votes,
       };
-      const certJson = JSON.stringify(cert);
+      const certJson = stringifyRpcJson(cert);
       const applyResp = await this.rpc.ownedUnwrapApply(certJson);
       if (!applyResp.ok) {
         const validatorDetails = Array.isArray(applyResp.error?.validators)
@@ -1368,21 +1468,25 @@ export class TxBuilder {
     validators,
     capabilities,
   ) {
-    const amountAtoms = Math.round(amountPft * 1_000_000);
-    const feeAtoms = Math.round(feePft * 1_000_000);
-    const requiredAtoms = amountAtoms + feeAtoms;
+    const amountAtomsBig = parsePftToAtomsBigInt(amountPft);
+    const feeAtomsBig = parsePftToAtomsBigInt(feePft, { allowZero: true });
     if (
       !toAddress
-      || ![amountAtoms, feeAtoms, requiredAtoms].every(Number.isSafeInteger)
-      || amountAtoms <= 0
-      || feeAtoms < 0
+      || amountAtomsBig === null
+      || amountAtomsBig <= 0n
+      || feeAtomsBig === null
+      || feeAtomsBig < 0n
     ) {
+      throw new Error('FastPay unwrap destination or amount is invalid');
+    }
+    const requiredAtomsBig = amountAtomsBig + feeAtomsBig;
+    if (amountAtomsBig > MAX_UINT64 || feeAtomsBig > MAX_UINT64 || requiredAtomsBig > MAX_UINT64) {
       throw new Error('FastPay unwrap destination or amount is invalid');
     }
     const validatorContext = this.fastPayValidatorContext(validators, capabilities);
     const candidates = (ownedObjects || [])
       .filter(object => object?.id && object?.version !== undefined && (object.asset || 'PFT') === 'PFT')
-      .map(object => ({ object, value: BigInt(object.value) }))
+      .map(object => ({ object, value: parseExactUint64(object.value) ?? 0n }))
       .filter(candidate => candidate.value > 0n)
       .sort((left, right) => (left.value > right.value ? -1 : left.value < right.value ? 1 : 0));
     const inputs = [];
@@ -1390,28 +1494,28 @@ export class TxBuilder {
     for (const candidate of candidates) {
       inputs.push(candidate.object);
       total += candidate.value;
-      if (total >= BigInt(requiredAtoms)) break;
+      if (total >= requiredAtomsBig) break;
       if (inputs.length >= 2048) break;
     }
-    if (total < BigInt(requiredAtoms)) {
-      throw new Error(`Insufficient FastPay balance. Need ${requiredAtoms} atoms, available ${total}`);
+    if (total < requiredAtomsBig) {
+      throw new Error(`Insufficient FastPay balance. Need ${requiredAtomsBig} atoms, available ${total}`);
     }
     const order = {
       domain: capabilities.domain,
       recovery: this.fastPayRecoveryWindow(capabilities),
       inputs: inputs.map(input => ({ id: input.id, version: input.version })),
       to_address: toAddress,
-      amount: amountAtoms,
+      amount: jsonAtomValue(amountAtomsBig),
       asset: 'PFT',
-      fee: feeAtoms,
+      fee: jsonAtomValue(feeAtomsBig),
       nonce: Date.now() * 1000,
       memos: [],
     };
-    order.recovery.lock_id = wasm.wallet_fastpay_unwrap_lock_id(JSON.stringify(order));
+    order.recovery.lock_id = wasm.wallet_fastpay_unwrap_lock_id(stringifyRpcJson(order));
     const signedOrder = wasm.wallet_sign_owned_unwrap_v3(
       backupJson,
-      JSON.stringify(order),
-      JSON.stringify(capabilities),
+      stringifyRpcJson(order),
+      stringifyRpcJson(capabilities),
     );
     if (
       signedOrder?.owner_pubkey_hex !== ownerPubkeyHex
@@ -1437,7 +1541,7 @@ export class TxBuilder {
       owner_signature_hex: signedOrder.owner_signature_hex,
       votes,
     };
-    const certificateJson = JSON.stringify(certificate);
+    const certificateJson = stringifyRpcJson(certificate);
     const certificateDigest = wasm.wallet_fastpay_unwrap_certificate_digest(certificateJson);
     let applyResponse;
     try {

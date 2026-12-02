@@ -19,6 +19,7 @@ const {
 } = require('./native-session');
 const { createPrivateActions } = require('./private-actions');
 const { PUBLIC_READ_CACHE_METHODS, createPublicReadCache } = require('./public-read-cache');
+const { parseJsonWithBigInts, stringifyJsonWithBigInts } = require('./json-exact');
 const {
     handleRetiredLegacyRoute,
     legacyShieldedCertificationEnabled,
@@ -64,8 +65,7 @@ const RPC_HOST = process.env.RPC_HOST || '127.0.0.1';
 const RPC_PORT = parseBoundedIntegerEnv('RPC_PORT', 27650, 1, 65_535);
 const LISTEN_PORT = parseBoundedIntegerEnv('LISTEN_PORT', 8080, 0, 65_535);
 const LISTEN_HOST = parseListenHost(process.env.LISTEN_HOST);
-// Client ids are bounded below rpc-serve's 256-byte id limit, so ids the proxy
-// derives from them (timeout votes append `-timeout-v<view>-<validator>`) still fit.
+// Client ids are bounded below rpc-serve's 256-byte id limit.
 const PROXY_MAX_CLIENT_ID_BYTES = 192;
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS
     ?? 'http://127.0.0.1:5173,http://localhost:5173')
@@ -93,8 +93,8 @@ const DEFAULT_RPC_FLEET = [
     'validator-4=127.0.0.1:27654',
     'validator-5=127.0.0.1:27655',
 ].join(',');
-const RPC_FLEET = parseRpcFleet(process.env.RPC_FLEET || DEFAULT_RPC_FLEET);
-const ENABLE_PROPOSER_ROUTING = parseBooleanEnv('ENABLE_PROPOSER_ROUTING', true);
+const RPC_FLEET_CONFIGURED = typeof process.env.RPC_FLEET === 'string' && process.env.RPC_FLEET.trim().length > 0;
+const RPC_FLEET = parseRpcFleet(RPC_FLEET_CONFIGURED ? process.env.RPC_FLEET : DEFAULT_RPC_FLEET);
 
 function parseListenHost(value) {
     const host = (value || '127.0.0.1').trim();
@@ -538,10 +538,10 @@ async function serveWalletStatic(req, res, url, staticDir = WALLET_STATIC_DIR) {
 }
 
 // Capability injection: the wallet-facing proxy narrows the upstream WAN RPC
-// surface to proposer-routed finality submits plus controlled-devnet FastPay
-// broadcasts. Keep the exposed rate limits aligned with the upstream validator
-// RPC limit; overstating them makes wallet/tooling latency runs fail with
-// server-side rate-limit errors after clients have already trusted server_info.
+// surface to finality submits plus controlled-devnet FastPay broadcasts. Keep
+// the exposed rate limits aligned with the upstream validator RPC limit;
+// overstating them makes wallet/tooling latency runs fail with server-side
+// rate-limit errors after clients have already trusted server_info.
 const INJECT_RPC_CAPS = parseBooleanEnv('INJECT_RPC_CAPS', true);
 const RPC_CAPS = {
     read_only: false,
@@ -763,26 +763,14 @@ function clearMutationAdmissionForTest() {
 }
 // S3.4: TCP connection timeout
 const TCP_TIMEOUT_MS = 30000;
-const PROPOSER_ROUTE_TIMEOUT_MS = parseBoundedPositiveIntegerEnv('PROPOSER_ROUTE_TIMEOUT_MS', 10_000, 600_000);
-const PROPOSER_ROUTE_RETRY_MS = parseBoundedIntegerEnv('PROPOSER_ROUTE_RETRY_MS', 250, 0, 60_000);
-const PROPOSER_ROUTE_CACHE_MS = parseBoundedIntegerEnv('PROPOSER_ROUTE_CACHE_MS', 10_000, 0, 600_000);
-const PROPOSER_READY_RETRY_MS = parseBoundedIntegerEnv('PROPOSER_READY_RETRY_MS', 50, 0, 60_000);
-const ENABLE_FIRST_READY_SEQUENCED_READ = parseBooleanEnv('ENABLE_FIRST_READY_SEQUENCED_READ', true);
-const ENABLE_RPC_PARENT_WAIT_FINALITY_ROUTE = parseBooleanEnv('ENABLE_RPC_PARENT_WAIT_FINALITY_ROUTE', true);
-const OPTIMISTIC_CACHED_FINALITY_ROUTE = parseBooleanEnv('OPTIMISTIC_CACHED_FINALITY_ROUTE', false);
-const ENABLE_FINALITY_RESPONDER_READ_CACHE = parseBooleanEnv('ENABLE_FINALITY_RESPONDER_READ_CACHE', false);
-const ENABLE_RPC_PARENT_WAIT_SEQUENCED_READ_ROUTE = parseBooleanEnv('ENABLE_RPC_PARENT_WAIT_SEQUENCED_READ_ROUTE', true);
-const PREFERRED_SEQUENCED_READ_VALIDATORS = (process.env.PREFERRED_SEQUENCED_READ_VALIDATORS || 'validator-2,validator-5')
-    .split(',')
-    .map((part) => part.trim())
-    .filter(Boolean);
-const FIRST_READY_SEQUENCED_READ_PROPOSERS = new Set(
-    (process.env.FIRST_READY_SEQUENCED_READ_PROPOSERS || '')
-        .split(',')
-        .map((part) => part.trim())
-        .filter(Boolean),
-);
+const FINALITY_TCP_TIMEOUT_MS = parseBoundedPositiveIntegerEnv('FINALITY_TCP_TIMEOUT_MS', 120_000, 600_000);
 const FASTPAY_FLEET_STATUS_CACHE_MS = parseBoundedIntegerEnv('FASTPAY_FLEET_STATUS_CACHE_MS', 10_000, 0, 600_000);
+const FASTPAY_COMMITTEE_CACHE_MS = parseBoundedIntegerEnv(
+    'FASTPAY_COMMITTEE_CACHE_MS',
+    FASTPAY_FLEET_STATUS_CACHE_MS,
+    0,
+    600_000,
+);
 const FASTPAY_ROUTE_WARMUP_ENABLED = parseBooleanEnv('FASTPAY_ROUTE_WARMUP_ENABLED', true);
 const FASTPAY_ROUTE_REFRESH_MS = parseBoundedIntegerEnv(
     'FASTPAY_ROUTE_REFRESH_MS',
@@ -790,8 +778,8 @@ const FASTPAY_ROUTE_REFRESH_MS = parseBoundedIntegerEnv(
     250,
     600_000,
 );
-const FASTPAY_ROUTE_TIMEOUT_MS = parseBoundedPositiveIntegerEnv('FASTPAY_ROUTE_TIMEOUT_MS', PROPOSER_ROUTE_TIMEOUT_MS, 600_000);
-const FASTPAY_ROUTE_RETRY_MS = parseBoundedIntegerEnv('FASTPAY_ROUTE_RETRY_MS', PROPOSER_READY_RETRY_MS, 0, 60_000);
+const FASTPAY_ROUTE_TIMEOUT_MS = parseBoundedPositiveIntegerEnv('FASTPAY_ROUTE_TIMEOUT_MS', 10_000, 600_000);
+const FASTPAY_ROUTE_RETRY_MS = parseBoundedIntegerEnv('FASTPAY_ROUTE_RETRY_MS', 50, 0, 60_000);
 const FASTPAY_REQUIRE_PRIMARY_SUCCESS = parseBooleanEnv('FASTPAY_REQUIRE_PRIMARY_SUCCESS', false);
 const ENABLE_UPSTREAM_KEEPALIVE = parseBooleanEnv('ENABLE_UPSTREAM_KEEPALIVE', true);
 const FASTPAY_CERTIFICATE_FINALITY_ENABLED = parseBooleanEnv('FASTPAY_CERTIFICATE_FINALITY_ENABLED', true);
@@ -831,18 +819,6 @@ const FINALITY_METHODS = new Set([
     atomicNavswapModule.ATOMIC_FINALITY_METHOD,
 ]);
 
-const SEQUENCED_ACCOUNT_METHODS = new Set([
-    'transfer_fee_quote',
-    'asset_fee_quote',
-    'escrow_fee_quote',
-    'nft_fee_quote',
-    'offer_fee_quote',
-    atomicNavswapModule.ATOMIC_QUOTE_METHOD,
-    'account',
-    'account_assets',
-    'account_lines',
-]);
-
 const FASTPAY_BROADCAST_METHODS = new Set([
     'owned_apply',
     'owned_unwrap_apply',
@@ -850,11 +826,8 @@ const FASTPAY_BROADCAST_METHODS = new Set([
     'owned_unwrap_apply_v3',
 ]);
 
-let proposerRouteCache = null;
-let latestFinalizedReadCache = null;
 let fastpayFleetStatusCache = null;
 let fastpayFleetStatusInFlight = null;
-let preferredSequencedReadIndex = 0;
 const navswapRuns = new Map();
 const navswapRunStreams = new Map();
 const navswapDevnetFundingUsage = new Map();
@@ -891,23 +864,19 @@ ASSET_ORCHARD_SWAP_ACTION_SCHEMA,
 DEFAULT_ASSET_ORCHARD_LOCAL_SERVICE_READINESS_TIMEOUT_MS,
 DEFAULT_ASSET_ORCHARD_LOCAL_SERVICE_URL,
 DEFAULT_RPC_FLEET,
-ENABLE_FINALITY_RESPONDER_READ_CACHE,
-ENABLE_FIRST_READY_SEQUENCED_READ,
-ENABLE_PROPOSER_ROUTING,
-ENABLE_RPC_PARENT_WAIT_FINALITY_ROUTE,
-ENABLE_RPC_PARENT_WAIT_SEQUENCED_READ_ROUTE,
 ENABLE_UPSTREAM_KEEPALIVE,
 ETHEREUM_USDC_TOKEN,
 FASTPAY_BROADCAST_METHODS,
 FASTPAY_CERTIFICATE_FINALITY_ENABLED,
 FASTPAY_CERTIFICATE_RETRY_MS,
+FASTPAY_COMMITTEE_CACHE_MS,
 FASTPAY_FLEET_STATUS_CACHE_MS,
 FASTPAY_OWNED_OBJECT_LOOKUP_LIMIT,
 FASTPAY_REQUIRE_PRIMARY_SUCCESS,
 FASTPAY_ROUTE_RETRY_MS,
 FASTPAY_ROUTE_TIMEOUT_MS,
 FINALITY_METHODS,
-FIRST_READY_SEQUENCED_READ_PROPOSERS,
+FINALITY_TCP_TIMEOUT_MS,
 INJECT_RPC_CAPS,
 LEGACY_A651_ETH_TOKEN,
 LEGACY_A651_UNISWAP_POOL_ID,
@@ -940,18 +909,12 @@ NAVSWAP_TRANSPARENT_PLANNER_INPUTS_SCHEMA,
 NAVSWAP_WALLET_ACTION_BATCH_PREPARE_SCHEMA,
 NAVSWAP_WALLET_ACTION_PREPARE_SCHEMA,
 NAVSWAP_WALLET_ACTION_SCHEMA,
-OPTIMISTIC_CACHED_FINALITY_ROUTE,
 PFUSDC_ASSET_ID,
-PREFERRED_SEQUENCED_READ_VALIDATORS,
-PROPOSER_READY_RETRY_MS,
-PROPOSER_ROUTE_CACHE_MS,
-PROPOSER_ROUTE_RETRY_MS,
-PROPOSER_ROUTE_TIMEOUT_MS,
 RPC_CAPS,
 RPC_FLEET,
+RPC_FLEET_CONFIGURED,
 RPC_HOST,
 RPC_PORT,
-SEQUENCED_ACCOUNT_METHODS,
 SHIELDED_NAVSWAP_EGRESS_POLICY_ID,
 SHIELDED_NAVSWAP_EGRESS_SCHEMA,
 SHIELDED_NAVSWAP_INGRESS_SCHEMA,
@@ -992,7 +955,6 @@ httpMutationAuthentication,
 httpMutationAuthorized,
 httpMutationPrincipal,
 httpRequestRequiresAuth,
-latestFinalizedReadCache,
 navswapDevnetFundingUsage,
 navswapIdempotencyRecords,
 navswapRunStreams,
@@ -1000,9 +962,7 @@ navswapRuns,
 net,
 os,
 parseRpcFleet,
-path,
-preferredSequencedReadIndex,
-proposerRouteCache };
+path };
 Object.assign(walletProxyRuntime, {
     execFile,
     execFileSync,
@@ -1016,48 +976,38 @@ readFastpayFenceStatuses,
 addProxyRouteEvent,
 bftQuorumThreshold,
 broadcastFastpayMutation,
-cachedSelection,
 canonicalReadResult,
 chooseOwnedVoteEndpoint,
-chooseProposerEndpointCached,
-chooseProposerEndpointFromStatuses,
-chooseProposerEndpointWithRetry,
-chooseSequencedAccountReadEndpoint,
+clearFastpayCommitteeCache,
 clearFastpayFleetStatusCache,
+clearUnhealthyEndpoints,
 closeUpstreamRpcConnections,
 collectFastpayFleetStatuses,
 collectFleetStatuses,
 conciseRpcError,
 convergedFleetGroup,
-deterministicProposer,
-endpointStatusMeetsRoute,
-endpointStatusMeetsSequencedReadRoute,
+fastpayRequestCommitteeEpoch,
 fetchWalletSnapshot,
-firstReadyEndpointForRoute,
 firstStructuredFastpayResult,
-invalidateProposerRouteCache,
+fleetFallbackCommittee,
 isFastpayBroadcastMethod,
+isFastpayCommitteeMember,
 isFinalityMethod,
-isSequencedAccountMethod,
 normalizeFastpayBroadcastRequest,
 normalizeWalletSubscriptionParams,
-preferredSequencedReadEndpoint,
-primeNextProposerRouteCache,
-primeNextProposerRouteCacheFromResponse,
-proposerEndpointForHeight,
+parseFastpayCapabilitiesReport,
+parseFastpayCommitteeReport,
 readFleetRpcMajority,
 readGroupKey,
-rememberFinalizedReadEndpoint,
-requestWithProxyReadiness: requestWithProxyReadinessBase,
+resolveFastpayCommittee,
 resolveRpcTarget,
 responseEnvelope,
+rpcForwardLine,
 rpcTcpRequest,
 rpcTcpRequestLine,
 rpcTcpRequestOneShotLine,
 sendWalletNotification,
-shouldUseFirstReadySequencedRead,
 sleep,
-startCachedSelectionReadinessProbe,
 startFastpayCertificateRecovery,
 startFastpayRouteWarmup,
 startWalletSubscription,
@@ -1065,18 +1015,8 @@ stopWalletSubscription,
 upstreamEndpointKey,
 upstreamRpcConnection,
 upstreamRpcConnections,
-waitForCachedSelectionReady,
 waitForFastpayConvergedGroup,
 walletSnapshotDigest } = walletProxyRuntime;
-const finalityFailureCanAdvanceView = walletProxyRuntime.finalityFailureCanAdvanceView;
-const recoverFinalityAcrossViews = walletProxyRuntime.recoverFinalityAcrossViews;
-function requestWithProxyReadiness(request, route) {
-    if (request?.method === atomicNavswapModule.ATOMIC_FINALITY_METHOD) {
-        return request;
-    }
-    return requestWithProxyReadinessBase(request, route);
-}
-walletProxyRuntime.requestWithProxyReadiness = requestWithProxyReadiness;
 Object.assign(walletProxyRuntime, require('./navswap-config-bridge').create(walletProxyRuntime));
 const { SHIELDED_PRIVATE_KEY_PATTERNS,
 assertNoShieldedPrivateMaterial,
@@ -1472,7 +1412,7 @@ wss.on('connection', (ws, req) => {
         // S3.2: Validate JSON before forwarding to TCP
         let parsed;
         try {
-            parsed = JSON.parse(msg);
+            parsed = parseJsonWithBigInts(msg);
         } catch (e) {
             ws.send(JSON.stringify({
                 version: 'postfiat-local-rpc-v1',
@@ -1503,8 +1443,7 @@ wss.on('connection', (ws, req) => {
             return;
         }
 
-        // S3.2b: the proxy derives ids from a client's id (timeout votes add about
-        // 30 bytes), and rpc-serve refuses ids over 256 bytes: bound them here.
+        // S3.2b: rpc-serve refuses ids over 256 bytes; bound client ids here.
         if (typeof parsed.id === 'string' && Buffer.byteLength(parsed.id, 'utf8') > PROXY_MAX_CLIENT_ID_BYTES) {
             ws.send(JSON.stringify({
                 version: 'postfiat-local-rpc-v1',
@@ -1590,7 +1529,7 @@ wss.on('connection', (ws, req) => {
                 null,
                 {
                     code: 'proxy_internal_method',
-                    message: 'consensus timeout votes are internal to finality recovery',
+                    message: 'consensus timeout votes are internal to validators',
                 },
                 [],
             )));
@@ -1734,12 +1673,18 @@ wss.on('connection', (ws, req) => {
             return;
         }
 
+        const isFastpayVote = [
+            'owned_sign',
+            'owned_unwrap_sign',
+            'owned_sign_v3',
+            'owned_unwrap_sign_v3',
+        ].includes(parsed.method);
         let target;
         try {
-            target = ['owned_sign', 'owned_unwrap_sign', 'owned_sign_v3', 'owned_unwrap_sign_v3'].includes(parsed.method)
+            target = isFastpayVote
                 ? await chooseOwnedVoteEndpoint(parsed, parsed.method)
                 : await resolveRpcTarget(parsed.method);
-            if (['owned_sign', 'owned_unwrap_sign', 'owned_sign_v3', 'owned_unwrap_sign_v3'].includes(parsed.method)) {
+            if (isFastpayVote) {
                 console.log(`[fastpay-${parsed.method}] routed to ${target.endpoint.validatorId} (${target.endpoint.host}:${target.endpoint.port})`);
             }
         } catch (e) {
@@ -1749,9 +1694,9 @@ wss.on('connection', (ws, req) => {
                 ok: false,
                 result: null,
                 error: {
-                    code: ['owned_sign', 'owned_unwrap_sign', 'owned_sign_v3', 'owned_unwrap_sign_v3'].includes(parsed.method)
+                    code: isFastpayVote
                         ? 'proxy_fastpay_vote_route_unavailable'
-                        : 'proxy_proposer_route_unavailable',
+                        : 'proxy_rpc_route_unavailable',
                     message: e.message || 'could not route request',
                 },
                 events: []
@@ -1762,47 +1707,47 @@ wss.on('connection', (ws, req) => {
 
         activeTcpConnections++;
         try {
-            const originalOutbound = requestWithProxyReadiness(parsed, target.route);
-            const outbound = compactFastpayVoteRequest(originalOutbound);
+            const timeoutMs = isFinalityMethod(parsed.method)
+                ? FINALITY_TCP_TIMEOUT_MS
+                : TCP_TIMEOUT_MS;
+            const outbound = compactFastpayVoteRequest(parsed);
             if (PUBLIC_READ_CACHE_METHODS.has(parsed.method)) {
-                const response = await publicReadCache.read(parsed.method, parsed.params, parsed.id, async () => JSON.parse(
-                    await rpcTcpRequestLine(target.endpoint.host, target.endpoint.port, outbound, TCP_TIMEOUT_MS, 'default'),
-                ), `${target.endpoint.host}:${target.endpoint.port}`);
-                ws.send(addProxyRouteEvent(JSON.stringify(response), target.route));
+                const response = await publicReadCache.read(parsed.method, parsed.params, parsed.id, async () => {
+                    const forwarded = await rpcForwardLine(outbound, timeoutMs, 'default', target.endpoint);
+                    return parseJsonWithBigInts(forwarded.line);
+                }, `${target.endpoint.host}:${target.endpoint.port}`);
+                ws.send(addProxyRouteEvent(stringifyJsonWithBigInts(response), target.route));
                 return;
             }
-            let line = await rpcTcpRequestLine(
-                target.endpoint.host,
-                target.endpoint.port,
-                outbound,
-                TCP_TIMEOUT_MS,
-                ['owned_sign', 'owned_unwrap_sign', 'owned_sign_v3', 'owned_unwrap_sign_v3'].includes(parsed.method)
-                    ? 'fastpay-vote'
-                    : 'default',
-            );
-            if (outbound !== originalOutbound) {
-                try {
-                    const compactResponse = JSON.parse(line);
-                    if (
-                        compactResponse?.error?.code === 'rpc_protocol_error'
-                        && String(compactResponse.error.message || '').includes('order_json_gzip_base64')
-                    ) {
-                        line = await rpcTcpRequestLine(
-                            target.endpoint.host,
-                            target.endpoint.port,
-                            originalOutbound,
-                            TCP_TIMEOUT_MS,
-                            'fastpay-vote',
-                        );
-                    }
-                } catch (_) { /* preserve the original response */ }
-            }
-            if (isFinalityMethod(parsed.method) && finalityFailureCanAdvanceView(line)) {
-                const recovered = await recoverFinalityAcrossViews(parsed, target.route, {
-                    initialLine: line,
-                });
-                line = recovered.line;
-                target = { endpoint: recovered.endpoint, route: recovered.route };
+            let line;
+            if (isFastpayVote) {
+                line = await rpcTcpRequestLine(
+                    target.endpoint.host,
+                    target.endpoint.port,
+                    outbound,
+                    timeoutMs,
+                    'fastpay-vote',
+                );
+                if (outbound !== parsed) {
+                    try {
+                        const compactResponse = JSON.parse(line);
+                        if (
+                            compactResponse?.error?.code === 'rpc_protocol_error'
+                            && String(compactResponse.error.message || '').includes('order_json_gzip_base64')
+                        ) {
+                            line = await rpcTcpRequestLine(
+                                target.endpoint.host,
+                                target.endpoint.port,
+                                parsed,
+                                timeoutMs,
+                                'fastpay-vote',
+                            );
+                        }
+                    } catch (_) { /* preserve the original response */ }
+                }
+            } else {
+                const forwarded = await rpcForwardLine(outbound, timeoutMs, 'default', target.endpoint);
+                line = forwarded.line;
             }
             // Inject RPC capability fields into server_info responses
             if (INJECT_RPC_CAPS && parsed.method === 'server_info') {
@@ -1817,28 +1762,15 @@ wss.on('connection', (ws, req) => {
                 } catch (e) { /* fall through to send raw line */ }
             }
             if (isFinalityMethod(parsed.method)) {
-                clearFastpayFleetStatusCache();
-                rememberFinalizedReadEndpoint(line, target);
-                primeNextProposerRouteCacheFromResponse(line, target.route, {
-                    warmReadiness: true,
-                });
+                try {
+                    if (JSON.parse(line)?.ok === true) {
+                        clearFastpayFleetStatusCache();
+                        clearFastpayCommitteeCache();
+                    }
+                } catch (_) { /* ignore malformed upstream response */ }
             }
             ws.send(addProxyRouteEvent(line, target.route));
         } catch (initialError) {
-            if (isFinalityMethod(parsed.method) && target?.route) {
-                try {
-                    const recovered = await recoverFinalityAcrossViews(parsed, target.route, {
-                        initialError,
-                    });
-                    clearFastpayFleetStatusCache();
-                    rememberFinalizedReadEndpoint(recovered.line, recovered);
-                    primeNextProposerRouteCacheFromResponse(recovered.line, recovered.route, {
-                        warmReadiness: true,
-                    });
-                    ws.send(addProxyRouteEvent(recovered.line, recovered.route));
-                    return;
-                } catch (_) { /* return the stable public connection error below */ }
-            }
             // S3.3: Don't leak internal error details — send generic message
             ws.send(JSON.stringify({
                 version: 'postfiat-local-rpc-v1',
@@ -1927,29 +1859,13 @@ if (require.main === module) {
         } else {
             console.log('NAVSwap idempotency store: disabled');
         }
-        if (ENABLE_PROPOSER_ROUTING) {
-            console.log(`Finality proposer routing: enabled across ${RPC_FLEET.length} validators`);
-            console.log(
-                `First-ready sequenced reads: ${ENABLE_FIRST_READY_SEQUENCED_READ ? 'enabled' : 'disabled'}`,
-            );
-            console.log(
-                `Upstream RPC keep-alive: ${ENABLE_UPSTREAM_KEEPALIVE ? 'enabled' : 'disabled'}`,
-            );
-            console.log(
-                `Finality responder read cache: ${ENABLE_FINALITY_RESPONDER_READ_CACHE ? 'enabled' : 'disabled'}`,
-            );
-            console.log(
-                `Sequenced read RPC parent-wait: ${ENABLE_RPC_PARENT_WAIT_SEQUENCED_READ_ROUTE ? 'enabled' : 'disabled'}`,
-            );
-            console.log(
-                `Preferred sequenced read validators: ${PREFERRED_SEQUENCED_READ_VALIDATORS.join(',') || 'fleet order'}`,
-            );
-            console.log(
-                `Adaptive first-ready proposers: ${[...FIRST_READY_SEQUENCED_READ_PROPOSERS].join(',') || 'none'}`,
-            );
+        if (RPC_FLEET_CONFIGURED) {
+            console.log(`RPC forwarding: enabled across ${RPC_FLEET.length} validators`);
         } else {
-            console.log('Finality proposer routing: disabled');
+            console.log(`RPC forwarding: single upstream ${RPC_HOST}:${RPC_PORT}`);
         }
+        console.log(`Upstream RPC keep-alive: ${ENABLE_UPSTREAM_KEEPALIVE ? 'enabled' : 'disabled'}`);
+        console.log(`Finality RPC timeout: ${FINALITY_TCP_TIMEOUT_MS}ms`);
         if (ALLOWED_ORIGINS.length > 0) {
             console.log(`Allowed origins: ${ALLOWED_ORIGINS.join(', ')}`);
         } else {
@@ -1960,10 +1876,13 @@ if (require.main === module) {
 
 module.exports = {
     DEFAULT_RPC_FLEET,
+    FINALITY_TCP_TIMEOUT_MS,
     LISTEN_HOST,
     RPC_FLEET,
+    RPC_FLEET_CONFIGURED,
     RPC_HOST,
     RPC_CAPS,
+    TCP_TIMEOUT_MS,
     WALLET_STATIC_DIR,
     acquireMutationAdmission,
     atomicRpcProxyError,
@@ -1971,24 +1890,23 @@ module.exports = {
     assertVaultBridgeEvidenceMatches,
     bftQuorumThreshold,
     broadcastFastpayMutation,
-    chooseProposerEndpointCached,
-    chooseProposerEndpointFromStatuses,
-    chooseProposerEndpointWithRetry,
     chooseOwnedVoteEndpoint,
-    chooseSequencedAccountReadEndpoint,
+    clearUnhealthyEndpoints,
     closeUpstreamRpcConnections,
+    clearFastpayCommitteeCache,
     clearFastpayFleetStatusCache,
     clearMutationAdmissionForTest,
     compactFastpayVoteRequest,
     collectFastpayFleetStatuses,
-    collectFinalityTimeoutVotes: walletProxyRuntime.collectFinalityTimeoutVotes,
-    deterministicProposer,
-    endpointStatusMeetsRoute,
-    endpointStatusMeetsSequencedReadRoute,
+    convergedFleetGroup,
+    fastpayRequestCommitteeEpoch,
+    fleetFallbackCommittee,
     isFastpayBroadcastMethod,
+    isFastpayCommitteeMember,
     isFinalityMethod,
-    isSequencedAccountMethod,
-    finalityFailureCanAdvanceView,
+    parseFastpayCapabilitiesReport,
+    parseFastpayCommitteeReport,
+    resolveFastpayCommittee,
     httpRequestRequiresAuth,
     handleLocalSessionRequest,
     isLoopbackRemoteAddress,
@@ -2060,14 +1978,9 @@ module.exports = {
     parseRpcFleet,
     parseProxyApiTokens,
     parseListenHost,
-    primeNextProposerRouteCache,
-    primeNextProposerRouteCacheFromResponse,
-    proposerEndpointForHeight,
-    recoverFinalityAcrossViews,
-    rememberFinalizedReadEndpoint,
-    requestWithProxyReadiness,
+    resolveRpcTarget,
+    rpcForwardLine,
     rpcTcpRequest,
-    shouldUseFirstReadySequencedRead,
     startFastpayRouteWarmup,
     startFastpayCertificateRecovery,
     verifyAtomicTemplateResult,

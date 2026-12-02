@@ -5,7 +5,8 @@ use postfiat_crypto_provider::{bytes_to_hex, ML_DSA_65_ALGORITHM};
 use postfiat_ordering_fast::{
     certify_consensus_v2_votes, consensus_v2_block_ref,
     consensus_v2_block_ref_with_bridge_exit_root, consensus_v2_block_ref_with_commitment_roots,
-    consensus_v2_block_ref_with_external_lane_export_root, consensus_v2_commit_from_precommit_qc,
+    consensus_v2_block_ref_with_external_lane_export_root,
+    consensus_v2_block_ref_with_time_and_late_votes_root, consensus_v2_commit_from_precommit_qc,
     consensus_v2_genesis_parent_id, consensus_v2_proposal_signing_bytes,
     consensus_v2_timeout_vote_signing_bytes, consensus_v2_vote_signing_bytes,
     verify_consensus_v2_commit, verify_consensus_v2_proposal, verify_consensus_v2_timeout_vote,
@@ -134,6 +135,23 @@ fn consensus_v2_block_ref_for_proposal(
     block_proposal: &BlockProposalFile,
 ) -> io::Result<postfiat_types::ConsensusV2BlockRef> {
     let parent_block_id = consensus_v2_parent_block_id(domain, block_proposal)?;
+    if let Some(time_root) = postfiat_types::block_time_and_late_votes_root_for(
+        block_proposal.block_time_ms,
+        &block_proposal.late_votes,
+    ) {
+        return consensus_v2_block_ref_with_time_and_late_votes_root(
+            domain,
+            block_proposal.block_height,
+            parent_block_id,
+            block_proposal.payload_hash.clone(),
+            block_proposal.state_root.clone(),
+            block_proposal.bridge_exit_root.clone(),
+            block_proposal.pftl_uniswap_receipt_root.clone(),
+            block_proposal.external_lane_export_root.clone(),
+            time_root,
+        )
+        .map_err(ordering_error);
+    }
     if let Some(export_root) = block_proposal.external_lane_export_root.clone() {
         consensus_v2_block_ref_with_external_lane_export_root(
             domain,
@@ -198,7 +216,7 @@ pub fn create_consensus_v2_prepare_vote(
         proposal.valid_qc.as_ref(),
         timeout_certificate,
     )?;
-    persist_consensus_v2_prepare_authorization_with(
+    let vote = persist_consensus_v2_prepare_authorization_with(
         data_dir,
         proposal,
         timeout_certificate,
@@ -214,7 +232,20 @@ pub fn create_consensus_v2_prepare_vote(
                 Some(proposal.block.clone()),
             )
         },
-    )
+    )?;
+    // With the block clock: note the block this validator voted for, so it
+    // can sign an attendance vote should its vote miss the certificate.
+    if proposal.block.time_and_late_votes_root.is_some() {
+        if let Ok(genesis) = crate::NodeStore::new(data_dir).read_genesis() {
+            crate::block_clock::note_prepare_vote(
+                data_dir,
+                &genesis,
+                proposal.round.height,
+                &proposal.block.block_id,
+            );
+        }
+    }
+    Ok(vote)
 }
 
 pub fn create_consensus_v2_precommit_vote(
@@ -394,6 +425,14 @@ pub fn verify_consensus_v2_finality_requirement(
     block_proposal: &BlockProposalFile,
     certificate_file: Option<&BlockCertificateFile>,
 ) -> io::Result<()> {
+    // Every certified block is applied through here: its time and late votes
+    // are checked against this validator's chain before anything is written.
+    crate::block_clock::validate_certified_block_clock(
+        data_dir,
+        genesis,
+        block_proposal.block_height,
+        certificate_file,
+    )?;
     let active = consensus_v2_active_at(genesis, block_proposal.block_height);
     match (active, certificate_file) {
         (false, Some(certificate)) if certificate.consensus_v2_commit.is_some() => Err(
@@ -407,6 +446,14 @@ pub fn verify_consensus_v2_finality_requirement(
             let commit = certificate.consensus_v2_commit.as_ref().ok_or_else(|| {
                 invalid_data("consensus v2 activation requires a precommit QC artifact")
             })?;
+            // A block built locally from the batch has no time and no late
+            // votes: the proposer chose them, and the certificate carries them.
+            if block_proposal.block_time_ms.is_none() && certificate.block_time_ms.is_some() {
+                let mut block_proposal = block_proposal.clone();
+                block_proposal.block_time_ms = certificate.block_time_ms;
+                block_proposal.late_votes = certificate.late_votes.clone();
+                return verify_consensus_v2_commit_for_block(data_dir, &block_proposal, commit);
+            }
             verify_consensus_v2_commit_for_block(data_dir, block_proposal, commit)
         }
     }
@@ -466,6 +513,11 @@ pub fn verify_consensus_v2_proposal_matches_block(
         || proposal.block.bridge_exit_root != block.bridge_exit_root
         || proposal.block.pftl_uniswap_receipt_root != block.pftl_uniswap_receipt_root
         || proposal.block.external_lane_export_root != block.external_lane_export_root
+        || proposal.block.time_and_late_votes_root
+            != postfiat_types::block_time_and_late_votes_root_for(
+                block.block_time_ms,
+                &block.late_votes,
+            )
     {
         return Err(invalid_data(
             "consensus v2 proposal does not match ordered block proposal",
@@ -585,6 +637,8 @@ mod tests {
             bridge_exit_root: None,
             pftl_uniswap_receipt_root: None,
             external_lane_export_root: None,
+            block_time_ms: None,
+            late_votes: Vec::new(),
             receipt_count: 0,
             receipt_ids: Vec::new(),
             fastpay_pre_state_effects: Vec::new(),

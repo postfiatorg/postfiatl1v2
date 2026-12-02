@@ -5741,6 +5741,12 @@ pub struct TransactionBatch {
     pub nft_transactions: Vec<SignedNftTransaction>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub offer_transactions: Vec<SignedOfferTransaction>,
+    /// Set only on an empty heartbeat batch: the block height it is for,
+    /// which makes its batch id unique. Absent on every other batch, so their
+    /// bytes and ids are unchanged. Accepted only from the genesis
+    /// `heartbeat_block_activation_height` on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heartbeat_height: Option<u64>,
 }
 
 impl TransactionBatch {
@@ -5755,6 +5761,7 @@ impl TransactionBatch {
             escrow_transactions: Vec::new(),
             nft_transactions: Vec::new(),
             offer_transactions: Vec::new(),
+            heartbeat_height: None,
         }
     }
 
@@ -5773,6 +5780,7 @@ impl TransactionBatch {
             escrow_transactions: Vec::new(),
             nft_transactions: Vec::new(),
             offer_transactions: Vec::new(),
+            heartbeat_height: None,
         }
     }
 
@@ -5792,6 +5800,7 @@ impl TransactionBatch {
             escrow_transactions: Vec::new(),
             nft_transactions: Vec::new(),
             offer_transactions: Vec::new(),
+            heartbeat_height: None,
         }
     }
 
@@ -5812,6 +5821,7 @@ impl TransactionBatch {
             escrow_transactions,
             nft_transactions: Vec::new(),
             offer_transactions: Vec::new(),
+            heartbeat_height: None,
         }
     }
 
@@ -5833,6 +5843,7 @@ impl TransactionBatch {
             escrow_transactions,
             nft_transactions,
             offer_transactions: Vec::new(),
+            heartbeat_height: None,
         }
     }
 
@@ -5855,6 +5866,7 @@ impl TransactionBatch {
             escrow_transactions,
             nft_transactions,
             offer_transactions,
+            heartbeat_height: None,
         }
     }
 
@@ -5888,6 +5900,7 @@ impl TransactionBatch {
             escrow_transactions,
             nft_transactions,
             offer_transactions,
+            heartbeat_height: None,
         }
     }
 
