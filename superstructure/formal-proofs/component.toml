@@ -4,14 +4,17 @@ kind = "tooling"
 core = true
 visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
-summary = "PFSH02 Lean 4 Formal Proofs"
+summary = "The proof system itself: the rules a Lean 4 package must meet, the checker script that enforces them, the pinned Lean release and kernel checker, and the CI job. A pass is about hand-written models, not the running code."
 depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
 tasks = ["task_fdb763f0fd35140dbd31907bdde4d55d"]
 proof_not_applicable = "Meta-component that owns the Lean 4 formal proof packages and toolchain pins themselves rather than a separate runtime protocol."
 
 [spec]
-path = "formal/lean/README.md"
+path = "docs/specs/formal-proofs-process-v1.md"
 
 [code]
 paths = ["formal"]
 keywords = []   # source files that name one of these belong to this component
+
+[[docs]]
+path = "formal/lean/README.md"
