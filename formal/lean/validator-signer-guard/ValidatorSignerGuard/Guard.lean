@@ -515,4 +515,136 @@ theorem guard_allowed_preserves_valid_and_bounds_advance
                 unfold allowanceCapMilli at *
                 omega
 
+/-- One allowed consensus step in `SignerGuard`. -/
+inductive GuardStep : GuardState → GuardState → Prop where
+  | allow {st st' : GuardState} {req : SignRequest}
+      (h : checkConsensus st req = .allowed st') : GuardStep st st'
+
+/-- Reflexive-transitive reachability over allowed consensus steps. -/
+inductive GuardReachable : GuardState → GuardState → Prop where
+  | refl (st : GuardState) : GuardReachable st st
+  | step {st₁ st₂ st₃ : GuardState}
+      (hr : GuardReachable st₁ st₂) (hs : GuardStep st₂ st₃) : GuardReachable st₁ st₃
+
+/-- Mark monotonicity relation: `m₂` is at a strictly higher `(height, view)` than `m₁`,
+    or at the exact same `(height, view)` with identical `messageDigest`. -/
+def markMono (m₁ m₂ : Mark) : Prop :=
+  roundLt (m₁.height, m₁.view) (m₂.height, m₂.view) = true ∨
+  ((m₁.height, m₁.view) = (m₂.height, m₂.view) ∧ m₁.messageDigest = m₂.messageDigest)
+
+private theorem markMono_trans {a b c : Mark} (hab : markMono a b) (hbc : markMono b c) :
+    markMono a c := by
+  unfold markMono at *
+  rcases hab with hlt1 | ⟨heq1, hd1⟩
+  · rcases hbc with hlt2 | ⟨heq2, _⟩
+    · exact Or.inl (roundLt_trans _ _ _ hlt1 hlt2)
+    · rw [← heq2]; exact Or.inl hlt1
+  · rcases hbc with hlt2 | ⟨heq2, hd2⟩
+    · rw [heq1]; exact Or.inl hlt2
+    · exact Or.inr ⟨heq1.trans heq2, hd1.trans hd2⟩
+
+/-- Every single allowed `GuardStep` preserves every previously recorded family mark
+    monotonically: the family stays present and its mark either advances strictly in
+    `(height, view)` or remains at the exact same `(height, view, messageDigest)`. -/
+theorem guardStep_mark_mono {st st' : GuardState} (hs : GuardStep st st')
+    (f : String) (m₁ : Mark) (hlook : lookupFamily st.families f = some m₁) :
+    ∃ m₂, lookupFamily st'.families f = some m₂ ∧ markMono m₁ m₂ := by
+  cases hs with
+  | allow h =>
+    rename_i req
+    unfold checkConsensus at h
+    split at h; · contradiction
+    split at h; · contradiction
+    split at h; · contradiction
+    dsimp only at h
+    cases hreq : lookupFamily st.families req.family with
+    | some old =>
+      rw [hreq] at h; dsimp only at h
+      split at h; · contradiction
+      rename_i hnotlt
+      split at h
+      · split at h
+        · injection h with hst'; subst hst'
+          exact ⟨m₁, hlook, Or.inr ⟨rfl, rfl⟩⟩
+        · contradiction
+      · rename_i hne_round
+        split at h; · contradiction
+        split at h; · contradiction
+        injection h with hst'; subst hst'
+        by_cases hf : f = req.family
+        · subst hf
+          rw [hlook] at hreq
+          injection hreq with hmeq
+          subst hmeq
+          refine ⟨{ height := req.height, view := req.view, messageDigest := req.messageDigest },
+            upsertFamily_lookup_self _ _ _, Or.inl ?_⟩
+          have hle := roundLt_total_le (req.height, req.view) (m₁.height, m₁.view) (Bool.eq_false_iff.mpr hnotlt)
+          unfold roundLe at hle
+          simp only [Bool.or_eq_true, beq_iff_eq] at hle hne_round
+          rcases hle with heq | hlt
+          · exact absurd heq.symm hne_round
+          · exact hlt
+        · refine ⟨m₁, ?_, Or.inr ⟨rfl, rfl⟩⟩
+          rw [upsertFamily_lookup_other _ _ _ _ hf]
+          exact hlook
+    | none =>
+      rw [hreq] at h; dsimp only at h
+      split at h; · contradiction
+      split at h; · contradiction
+      split at h; · contradiction
+      injection h with hst'; subst hst'
+      have hf : f ≠ req.family := by
+        intro heq; subst heq; rw [hlook] at hreq; contradiction
+      refine ⟨m₁, ?_, Or.inr ⟨rfl, rfl⟩⟩
+      rw [upsertFamily_lookup_other _ _ _ _ hf]
+      exact hlook
+
+/-- Trace-level mark monotonicity across arbitrary sequences of allowed steps. -/
+theorem guardReachable_mark_mono {st st' : GuardState} (hr : GuardReachable st st')
+    (f : String) (m₁ : Mark) (hlook : lookupFamily st.families f = some m₁) :
+    ∃ m₂, lookupFamily st'.families f = some m₂ ∧ markMono m₁ m₂ := by
+  induction hr with
+  | refl => exact ⟨m₁, hlook, Or.inr ⟨rfl, rfl⟩⟩
+  | step _ hs ih =>
+    rcases ih with ⟨m₂, hl2, hm12⟩
+    rcases guardStep_mark_mono hs f m₂ hl2 with ⟨m₃, hl3, hm23⟩
+    exact ⟨m₃, hl3, markMono_trans hm12 hm23⟩
+
+/-- Trace-level anti-equivocation theorem: once `req₁` is allowed at `st → st₁`,
+    over ANY reachable sequence `GuardReachable st₁ st₂`, no request `req₂` for the
+    same `(family, height, view)` with a different `messageDigest` can ever be allowed. -/
+theorem guard_no_double_sign_reachable
+    (st st₁ st₂ st₃ : GuardState) (req₁ req₂ : SignRequest)
+    (hval : st.Valid)
+    (hallow1 : checkConsensus st req₁ = .allowed st₁)
+    (hr : GuardReachable st₁ st₂)
+    (hfam : req₂.family = req₁.family)
+    (hh : req₂.height = req₁.height)
+    (hv : req₂.view = req₁.view)
+    (hdiff : req₂.messageDigest ≠ req₁.messageDigest) :
+    checkConsensus st₂ req₂ ≠ .allowed st₃ := by
+  have hmark1 : lookupFamily st₁.families req₁.family =
+      some { height := req₁.height, view := req₁.view, messageDigest := req₁.messageDigest } :=
+    (guard_allowed_preserves_valid_and_bounds_advance st st₁ req₁ hval hallow1).2.2.1
+  rcases guardReachable_mark_mono hr req₁.family _ hmark1 with ⟨m₂, hl2, hmono⟩
+  intro hallow2
+  unfold checkConsensus at hallow2
+  split at hallow2; · contradiction
+  split at hallow2; · contradiction
+  split at hallow2; · contradiction
+  dsimp only at hallow2
+  rw [hfam, hl2] at hallow2
+  dsimp only at hallow2
+  rcases hmono with hlt | ⟨heq, hdig⟩
+  · have hreg : roundLt (req₂.height, req₂.view) (m₂.height, m₂.view) = true := by
+      rw [hh, hv]; exact hlt
+    simp [hreg] at hallow2
+  · have hltF : roundLt (req₂.height, req₂.view) (m₂.height, m₂.view) = false := by
+      rw [hh, hv, ← heq]; unfold roundLt; simp
+    have heqB : ((req₂.height, req₂.view) == (m₂.height, m₂.view)) = true := by
+      rw [hh, hv, ← heq]; simp
+    have hmsgF : (req₂.messageDigest == m₂.messageDigest) = false := by
+      rw [← hdig]; exact beq_false_of_ne hdiff
+    simp [hltF, heqB, hmsgF] at hallow2
+
 end ValidatorSignerGuard
