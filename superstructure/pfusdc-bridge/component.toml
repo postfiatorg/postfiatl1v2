@@ -10,6 +10,10 @@ depends_on = []       # other component ids; code-level dependencies are derived
 [spec]
 path = "docs/specs/pfusdc-arc-tier4-spec-20260828.md"
 
+[[proofs]]
+package = "formal/lean/pfusdc-vault"
+covers = "crates/ethereum-contracts/src/ERC20BridgeVaultV2.sol (deposit replay, withdrawal/burn nullifier replay, pause guard, and vault balance conservation; does not cover PFTLFinalityVerifierV1.sol, Arc/Nitro contracts, crates/pfusdc_proofs, or ops/b24-replacement/contracts)"
+
 [code]
 paths = ["crates/pfusdc_proofs", "crates/arc-conformance", "crates/arc-sp1-contracts", "crates/ethereum-contracts"]
 keywords = ["pfusdc"]   # source files that name one of these belong to this component

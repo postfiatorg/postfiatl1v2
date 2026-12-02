@@ -1,0 +1,32 @@
+executables = ["pfusdc_vault_check"]
+
+[theorems]
+"PfUsdcVault.depositV2_preserves_valid_and_marks_seen" = "bd21ff041d4454be44ab33f7ea5e88f7e4ec83c22efe8022813ab71fb195e0e5"
+"PfUsdcVault.depositV2_rejects_replay" = "2f3c88c1d339493d53a80f7c4dbeeef4e3369b4df911cedc48558741bf231fc6"
+"PfUsdcVault.initVault_valid" = "d2bb210cb46dda416c1e2150e009eb9951238b55bb2d07d6064635c18f9879ec"
+"PfUsdcVault.paused_blocks_deposit" = "05d717250e539da17c8e2e63f052a94a698806c794f7dee258d42df907d1831f"
+"PfUsdcVault.paused_blocks_withdrawal" = "f0ef66bd098e06c56cb80ca114975027d42287c6d3d58a927ab01722247d2918"
+"PfUsdcVault.setPaused_preserves_valid" = "a54e9940bc04dd59626401a04d188c0298b1b343a776129e4ebb001b83f4138f"
+"PfUsdcVault.transferOwnership_preserves_valid" = "6fc469be830357efd85499f186ca98f3d4a74637eaa0ca2459f9d2cfe40ea03d"
+"PfUsdcVault.withdrawWithProof_preserves_valid_and_marks_consumed" = "31d58db1c50a30f4b0648947ebf491b35f0f6cd23df621032cf99ac0c540d42b"
+"PfUsdcVault.withdrawWithProof_rejects_withdrawal_or_burn_replay" = "e43225fe10e1dd6851cbc6beb21d676e2dabbb60295261d055e71cbcabb7e01f"
+
+[definitions]
+"PfUsdcVault.VaultState" = "48ae5eb5110a0d8a1480d86da0ffacd953518a59e9f70e9efa78251a7c889a33"
+"PfUsdcVault.VaultState.Valid" = "b6e519d303a10af5e0452ff972fd8cb407eaffbdc0d5b0f72ea73096db27f149"
+"PfUsdcVault.VaultState.consumedBurns" = "c9fd469b4089e30e94710837ccbf8d9066e8a0a8899aaa71c3e3e8990b0327c0"
+"PfUsdcVault.VaultState.consumedWithdrawals" = "c02a5c5983bf8cf63ea871ee26f4c1592e002d2b3b00412d3b0f32df1e1d1997"
+"PfUsdcVault.VaultState.depositSeen" = "9f53c0c83d6ae7ca0e6b797f0ce88e7f99f3c4f5fd788c45c19b9910d07c188e"
+"PfUsdcVault.VaultState.initialBalance" = "68ba0a5ffb3f191e2db6e3a05d52288f5428f9564945b43fae7b0f29245d9789"
+"PfUsdcVault.VaultState.mk" = "9be6a1b34f21606128ab94a0c876a263ac1bd6becb7e9213bebd20626540b490"
+"PfUsdcVault.VaultState.owner" = "5bd730472638f6b2ee0986219ebccff2c6eefe0c22f2ad2d9985bae81bc35a8d"
+"PfUsdcVault.VaultState.paused" = "648e8f4f99dcc71ee025569cbccd2d777fc8032ccfe0647244cb293186c4db6e"
+"PfUsdcVault.VaultState.totalDeposited" = "2699d7d055ee1af164f2db5b14ae5928ace4a8110e080d7bd9bbd09991243602"
+"PfUsdcVault.VaultState.totalWithdrawn" = "f0f82b9a5fa306441b6ba5b53481f70d4b24ac5580f182299bce590005859fd7"
+"PfUsdcVault.VaultState.vaultBalance" = "f9a43a8715eeca3d375da61bc639da0f0d941be998994fbfacd5bd15beedda3c"
+"PfUsdcVault.depositV2" = "7b4d096ca766166847d647c204cb71f44bfa9d42d7cd0483787e3df0ab6f9d9e"
+"PfUsdcVault.initVault" = "d0afb3c177c068a2b6c6a0e6a0f6cf11e6105946b79e08865a9748bcd2b0f415"
+"PfUsdcVault.maxPftlRecipientBytes" = "22f7bbe4afe8fc05b4ce9f045b1bedb87aaee35a3bf872a6cf4554a12991a5d3"
+"PfUsdcVault.setPaused" = "da395f41330c2507401e008359b7806104311d26fa14f482b143416566872441"
+"PfUsdcVault.transferOwnership" = "b1c227123a344ff31413915eb4950a4ace622bf147214f0cb8377d91adf9f0e8"
+"PfUsdcVault.withdrawWithProof" = "0cdf92dad7d977cbdfee1bb7b668f57689b56facaf4af1a13841f2cac020f45c"
