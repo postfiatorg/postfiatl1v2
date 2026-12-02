@@ -13,3 +13,9 @@ path = "docs/specs/identity-flag-pipeline-spec-20261023.md"
 [code]
 paths = []
 keywords = ["identity_flag", "identity-flag"]   # source files that name one of these belong to this component
+
+[[posts]]
+url = "https://postfiat.org/docs/did-credentials/"
+
+[[posts]]
+url = "https://postfiat.org/docs/onchain-identity/"

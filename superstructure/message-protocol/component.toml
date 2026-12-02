@@ -13,3 +13,9 @@ path = "docs/specs/message-protocol-v1.md"
 [code]
 paths = ["proto"]
 keywords = ["pf.msg", "pf.ptr", "message_protocol"]   # source files that name one of these belong to this component
+
+[[posts]]
+url = "https://postfiat.org/blog/post-quantum-messaging-fastpay-x402/"
+
+[[posts]]
+url = "https://postfiat.org/docs/message-protocol/"

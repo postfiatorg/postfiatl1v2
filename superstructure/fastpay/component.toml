@@ -46,3 +46,9 @@ url = "https://postfiat.org/blog/postfiat-l1v2-fastpay-latency/"
 
 [[posts]]
 url = "https://postfiat.org/research/fastpay-fastdb-async-ipfs-architecture/"
+
+[[posts]]
+url = "https://postfiat.org/blog/sub-second-post-quantum-fastpay-x402/"
+
+[[posts]]
+url = "https://postfiat.org/docs/fastpay/"
