@@ -6,6 +6,7 @@ visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
 summary = "Identity flag pipeline: specification"
 depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
+tasks = ["task_acb2d2e7f9a61516fd48c50962b09fc5"]
 
 [spec]
 path = "docs/specs/identity-flag-pipeline-spec-20261023.md"
