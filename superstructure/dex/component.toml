@@ -4,16 +4,16 @@ kind = "feature"
 core = false
 visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
-summary = "XRPL DEX V1 Design"
+summary = "Limit order book for PFT and issued assets: an offer locks its sell side, trades at once against resting offers at their price in whole-number units, and rests with what is left. The spec states the rules, the fees and reserves, and where the code departs from the original design."
 depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
 tasks = ["task_2793a219e2bbcd21504200ea18df837a"]
 
 [spec]
-path = "docs/specs/xrpl-dex-v1-design.md"
+path = "docs/specs/dex-order-book-v1.md"
 
 [[proofs]]
 package = "formal/lean/dex-orderbook"
-covers = "docs/specs/xrpl-dex-v1-design.md, crates/execution/src/fees_offer_planning.rs (compare_offer_price_for_taker reflexivity/transitivity only, apply_offer_fills limit-ratio guard and close zeroing, cancel zeroing), crates/execution/src/issued_asset_ledger_helpers.rs (model-only locked-fund conservation), crates/types/src/market_nav_asset_types.rs (Offer.WellFormed loosely based on Offer::validate; does not cover exact GCD fill sizing, multi-offer traversal, FIFO tie-breaking, account-reserve checks, issuer-cannot-offer rule, trustlines, or fees)"
+covers = "docs/specs/dex-order-book-v1.md (rules R2, R4, R6 limit only, R8, R9, R13 and the comparison of R5), crates/execution/src/fees_offer_planning.rs (compare_offer_price_for_taker reflexivity/transitivity only, apply_offer_fills limit-ratio guard and close zeroing, cancel zeroing), crates/execution/src/issued_asset_ledger_helpers.rs (model-only locked-fund conservation), crates/types/src/market_nav_asset_types.rs (Offer.WellFormed loosely based on Offer::validate; does not cover exact GCD fill sizing, multi-offer traversal, FIFO tie-breaking, account-reserve checks, issuer-cannot-offer rule, trustlines, or fees)"
 
 # What the proofs mean, in plain words. scripts/check-superstructure checks that every theorem
 # named here is pinned in the package's lean-check.toml.
@@ -71,8 +71,11 @@ checked_by = "tests"
 detail = "The proofs use unlimited whole numbers. The Rust uses fixed-size numbers."
 
 [code]
-paths = []
-keywords = ["order_book", "orderbook"]   # source files that name one of these belong to this component
+paths = ["crates/execution/src/fees_offer_planning.rs", "crates/execution/src/dex_order_book_spec_tests.rs"]
+keywords = ["order_book", "orderbook", "book_offers", "SignedOfferTransaction", "offer_prune_ineligible", "MAX_DEX_CROSSES_PER_TRANSACTION"]   # source files that name one of these belong to this component
+
+[[docs]]
+path = "docs/specs/xrpl-dex-v1-design.md"
 
 [[docs]]
 path = "docs/specs/xrpl-dex-order-fairness-policy.md"

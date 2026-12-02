@@ -31,6 +31,9 @@ every transitively referenced package-local definition for
 
 ## Scope: what this does and does not show
 
+The rules of the running code, and a table of which rule has a theorem here,
+are in `docs/specs/dex-order-book-v1.md` (Sections 3 and 4).
+
 **It is a model, not the code.** Every definition was written by hand from
 `docs/specs/xrpl-dex-v1-design.md`, `crates/execution/src/fees_offer_planning.rs`,
 `crates/execution/src/issued_asset_ledger_helpers.rs`, and
