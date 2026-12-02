@@ -15,6 +15,61 @@ path = "docs/specs/message-protocol-v1.md"
 package = "formal/lean/message-protocol"
 covers = "docs/specs/message-protocol-v1.md, proto/postfiat/message/v1/message.proto, wallet-proxy/message-protocol.js, scripts/test-message-protocol-vectors.py (pf.ptr v5 pointer flag/target validation rules, raw-byte signing preimage framing injectivity, sealed-mode empty recipientAccount rule, and spec-only badge rules; does not cover protobuf wire encoding, ML-DSA-65/X-Wing/XChaCha20 cryptography, wrap byte-length checks absent in decodeRecipientWrap, JS unspecified-visibility handling, or any badge implementation)"
 
+# What the proofs mean, in plain words. scripts/check-superstructure checks that every theorem
+# named here is pinned in the package's lean-check.toml.
+
+[[proofs.rules_out]]
+says = "A message pointer can never carry two visibility settings at once."
+detail = "Every pointer that passes the check is marked exactly one of private, public or sealed. A pointer with any unknown flag set is refused."
+theorems = ["MessageProtocol.validPointerFlags_mutually_exclusive_visibility", "MessageProtocol.validPointerFlags_rejects_unsupported_bits"]
+
+[[proofs.rules_out]]
+says = "A pointer can never hold both the message itself and a link to it."
+detail = "An inline pointer carries 1 to 256 bytes of content and no link. A link pointer carries a 36-byte content address of the one allowed type and no inline content. A pointer with no target type is refused."
+theorems = ["MessageProtocol.validPointer_inline_xor_cid", "MessageProtocol.validPointer_cid_targets_require_cidv1_raw", "MessageProtocol.validPointer_rejects_unspecified_target"]
+
+[[proofs.rules_out]]
+says = "Two different messages can never produce the same bytes to sign."
+detail = "The signed bytes are built from the version, header, encrypted header and body. If any of the four differs, the signed bytes differ, so a signature cannot be moved from one message to another by shifting bytes between fields."
+needs = "Each part is shorter than 4,294,967,296 bytes. The proof is about how the bytes are laid out. It does not cover the signature scheme."
+theorems = ["MessageProtocol.signingPreimage_injective", "MessageProtocol.lengthPrefixed_append_injective", "MessageProtocol.u32Be_injective"]
+
+[[proofs.rules_out]]
+says = "A sealed message never names its recipient's account."
+detail = "A recipient entry that passes the check in sealed mode has an empty account field. A public message with a recipient entry is refused."
+theorems = ["MessageProtocol.sealed_wrap_hides_recipient_account", "MessageProtocol.public_wrap_rejected"]
+
+[[proofs.rules_out]]
+says = "The 'Task reward' badge is never shown for a sender other than the official Task Node key."
+detail = "The badge rule requires a valid signature, a signer that matches the on-chain account, the official key, the reward message type and a private message."
+needs = "This is a rule in the spec only. No code in the repository implements the badges."
+theorems = ["MessageProtocol.reward_badge_implies_verified_official_sender", "MessageProtocol.unrecognized_sender_never_gets_reward_badge"]
+
+[[proofs.not_covered]]
+says = "That the running code matches the rules the proofs are about."
+checked_by = "nobody"
+detail = "The rules were written down by hand from the spec, the protobuf file, wallet-proxy/message-protocol.js and the test-vector script. If any of those change and the written rules do not, the proofs still pass."
+
+[[proofs.not_covered]]
+says = "That the JavaScript checks the sizes inside a recipient entry."
+checked_by = "nobody"
+detail = "The spec fixes the sizes at 32, 1120, 24 and 48 bytes and the proofs use them. decodeRecipientWrap in wallet-proxy/message-protocol.js does not check them."
+
+[[proofs.not_covered]]
+says = "That the JavaScript refuses a message with no visibility set."
+checked_by = "nobody"
+detail = "The spec says readers must refuse it and the written rules do. The JavaScript treats anything that is not public as encrypted instead of refusing."
+
+[[proofs.not_covered]]
+says = "The encryption and the signatures."
+checked_by = "tests"
+detail = "ML-DSA-65, X-Wing, XChaCha20-Poly1305, SHA-256 and key derivation are not modelled."
+
+[[proofs.not_covered]]
+says = "How messages are turned into bytes on the wire."
+checked_by = "tests"
+detail = "Protobuf encoding, field ordering, unknown fields, the old v4 pointer format and the 256-byte limit on the whole encoded pointer are left out. scripts/test-message-protocol-vectors.py checks encodings against fixed examples."
+
 [code]
 paths = ["proto"]
 keywords = ["pf.msg", "pf.ptr", "message_protocol"]   # source files that name one of these belong to this component

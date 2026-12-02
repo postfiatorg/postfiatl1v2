@@ -15,6 +15,64 @@ path = "docs/specs/shielded-perp-venue-funding-mvp-spec.md"
 package = "formal/lean/weth-vault"
 covers = "crates/ethereum-contracts/src/WETHBridgeVaultL1.sol (constructor, setPaused, depositV2, withdrawWithProof, plus unsolicited direct transfer plainTransferIn — 9-decimal 1e9 wei-per-atom solvency, u64 obligation bound, pause guard, and trace-level deposit/withdrawal/burn replay rejection; does not cover transferOwnership, constructor zero-address checks on token_/finalityVerifier_, ExitExecutorV1.sol, PFTLFinalityVerifierV1.sol, SP1 verifier, or Asset-Orchard circuits)"
 
+# What the proofs mean, in plain words. scripts/check-superstructure checks that every theorem
+# named here is pinned in the package's lean-check.toml.
+
+[[proofs.rules_out]]
+says = "The vault always holds enough WETH for every pfETH it owes."
+detail = "After any deposit, withdrawal, pause or stray transfer in, the vault's WETH is at least 1,000,000,000 wei for each pfETH atom owed."
+theorems = ["WethVault.depositAtoms_preserves_valid_and_marks_seen", "WethVault.withdrawAtoms_preserves_valid_and_marks_consumed", "WethVault.plainTransferIn_preserves_valid", "WethVault.setPaused_preserves_valid", "WethVault.initWethVault_valid"]
+
+[[proofs.rules_out]]
+says = "The total owed always fits in a 64-bit number."
+detail = "pfETH atoms owed stay at or under the largest 64-bit number, 18,446,744,073,709,551,615."
+theorems = ["WethVault.depositAtoms_preserves_valid_and_marks_seen", "WethVault.withdrawAtoms_preserves_valid_and_marks_consumed"]
+
+[[proofs.rules_out]]
+says = "The same deposit cannot be recorded twice."
+detail = "Once the vault accepts a deposit id, every later deposit with that id is refused, whatever happens in between."
+theorems = ["WethVault.depositAtoms_rejects_replay_reachable", "WethVault.reachable_sets_mono"]
+
+[[proofs.rules_out]]
+says = "The same withdrawal or the same burn cannot be paid out twice."
+detail = "Once a withdrawal is paid, every later withdrawal that reuses its withdrawal id or its burn id is refused."
+theorems = ["WethVault.withdrawAtoms_rejects_replay_reachable", "WethVault.reachable_sets_mono"]
+
+[[proofs.rules_out]]
+says = "A paused vault takes no deposits and pays no withdrawals, and only the owner can pause it."
+detail = "While the pause flag is on, every deposit and withdrawal is refused. A pause call from anyone but the owner is refused."
+theorems = ["WethVault.paused_blocks_weth_deposit", "WethVault.paused_blocks_weth_withdrawal", "WethVault.setPaused_rejects_non_owner"]
+
+[[proofs.not_covered]]
+says = "That the running Solidity code matches the rules the proofs are about."
+checked_by = "nobody"
+detail = "The rules were written down by hand from the Solidity. If the Solidity changes and the written rules do not, the proofs still pass."
+
+[[proofs.not_covered]]
+says = "That a withdrawal matches a real burn on the L1."
+checked_by = "tests"
+detail = "In the model the amount is free once the proof flag is true, up to the total owed. PFTLFinalityVerifierV1.sol and the SP1 programs are not modelled."
+
+[[proofs.not_covered]]
+says = "Handing the vault to a new owner."
+checked_by = "tests"
+detail = "transferOwnership and the constructor's zero-address checks are not modelled."
+
+[[proofs.not_covered]]
+says = "What happens to the money after it leaves the vault."
+checked_by = "tests"
+detail = "ExitExecutorV1.sol, which unwraps WETH and deposits to the trading venues, is not modelled."
+
+[[proofs.not_covered]]
+says = "The privacy of the shielded pool."
+checked_by = "tests"
+detail = "The shielding circuits are not modelled. These proofs are about the vault's money only."
+
+[[proofs.not_covered]]
+says = "Re-entry, token code checks and deposit id hashing."
+checked_by = "tests"
+detail = "These are left out of the written rules."
+
 [code]
 paths = []
 keywords = ["shielded_funding", "shielded-funding"]   # source files that name one of these belong to this component

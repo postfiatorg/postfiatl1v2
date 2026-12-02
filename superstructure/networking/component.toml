@@ -19,6 +19,61 @@ title = "Network and mempool admission review (Burn 3 A4)"
 package = "formal/lean/network-framing"
 covers = "hand-written model of crates/network/src/lib.rs (local_topology/remote_topology/topology_from_hosts port arithmetic & collision checks, validate_domain, frame_message, verify_message_payload, apply_fault_plan); EqualLenPayloadHashInjective is an assumed hypothesis; does not cover SHA3-384 or newline text preimage encoding, validate_host, multiaddr, topology_id, PeerInfo sorting, or crates/node TCP transport / ML-DSA-65 auth"
 
+# What the proofs mean, in plain words. scripts/check-superstructure checks that every theorem
+# named here is pinned in the package's lean-check.toml.
+
+[[proofs.rules_out]]
+says = "A message framed for one chain cannot pass the check on another chain."
+detail = "A frame that passes the check for one chain and payload fails it for every other chain. The chain is named by its id, genesis hash and protocol version."
+needs = "Assumes two different inputs of the same length never hash to the same value. This is an assumption in the proof. It is stronger than the usual claim about a hash, because it also covers how the fields are joined into text before hashing."
+theorems = ["NetworkFraming.verify_binds_domain_and_payload", "NetworkFraming.verify_rejects_cross_domain_or_tampered_payload"]
+
+[[proofs.rules_out]]
+says = "A changed payload cannot pass the check."
+detail = "A frame passes only when its recorded hash, length and message id match the payload exactly. A frame that passes for one payload fails for any other."
+needs = "Assumes two different inputs of the same length never hash to the same value. This is an assumption in the proof. It is stronger than the usual claim about a hash, because it also covers how the fields are joined into text before hashing."
+theorems = ["NetworkFraming.verify_implies_valid_domain_and_hash", "NetworkFraming.verify_rejects_cross_domain_or_tampered_payload", "NetworkFraming.frame_verify_roundtrip"]
+
+[[proofs.rules_out]]
+says = "A frame with a malformed chain identity is never built or accepted."
+detail = "If the chain id, genesis hash or protocol version is not well formed, both framing and checking refuse."
+theorems = ["NetworkFraming.invalid_domain_rejected_by_frame", "NetworkFraming.invalid_domain_rejected_by_verify"]
+
+[[proofs.rules_out]]
+says = "Two nodes are never given the same address and port."
+detail = "Whenever a node list is built, no host and port pair is used twice across all peer-to-peer and RPC ports, and every port is at most 65535. An empty host list is refused."
+theorems = ["NetworkFraming.buildPeers_nodup_host_ports", "NetworkFraming.buildPeers_ports_in_u16", "NetworkFraming.local_ports_disjoint_across_peers", "NetworkFraming.local_p2p_rpc_distinct", "NetworkFraming.buildPeers_rejects_empty"]
+
+[[proofs.rules_out]]
+says = "The fault-injection tool cannot invent messages."
+detail = "Every delivered message came from the input. A dropped message is delivered 0 times, a duplicated one 2 times and every other one once. A plan that drops an unknown message, or both drops and duplicates or delays one, is refused."
+theorems = ["NetworkFraming.applyFaultPlan_no_fabrication", "NetworkFraming.applyFaultPlan_exact_multiplicity", "NetworkFraming.applyFaultPlan_length_conservation", "NetworkFraming.applyFaultPlan_rejects_drop_dup_conflict", "NetworkFraming.applyFaultPlan_rejects_drop_delay_conflict", "NetworkFraming.applyFaultPlan_rejects_unknown_drop"]
+
+[[proofs.not_covered]]
+says = "That the running Rust code matches the rules the proofs are about."
+checked_by = "nobody"
+detail = "The rules were written down by hand from crates/network/src/lib.rs. If the Rust changes and the written rules do not, the proofs still pass."
+
+[[proofs.not_covered]]
+says = "The hash and the text that goes into it."
+checked_by = "nobody"
+detail = "SHA3-384 is not modelled. The Rust joins the fields with line breaks and does not refuse a line break inside the chain id. The README argues by hand that this is still safe for payloads of equal length. No machine checked that argument."
+
+[[proofs.not_covered]]
+says = "The message id for 'to everyone' and 'to nobody in particular'."
+checked_by = "nobody"
+detail = "The Rust writes both as the same text when it builds the message id, and it does not refuse a line break in the sender or topic. The proofs do not cover the message id text."
+
+[[proofs.not_covered]]
+says = "The real network connection."
+checked_by = "tests"
+detail = "TCP sockets, peer authentication with signatures, frame size limits and timeouts live in crates/node and have no Lean model."
+
+[[proofs.not_covered]]
+says = "Host name checks, node ids and peer ordering."
+checked_by = "tests"
+detail = "Host syntax checks, multiaddress text, the topology id and the sorting of peers are left out. The model also trims fewer kinds of blank character than the Rust, so the two can disagree on unusual blanks."
+
 [[verification]]
 path = "crates/fuzz_harness"
 kind = "fuzz"

@@ -30,6 +30,68 @@ path = "docs/specs/validator-uptime-feed-v1.md"
 package = "formal/lean/validator-signer-guard"
 covers = "crates/node/src/validator_signer_guard.rs (SignerGuard::reserve consensus path only: round floor, trace-level anti-equivocation mark monotonicity, bounded 512-family table, and refillable advance allowance; does not cover transport-auth/Task-Node-binding/attendance bypasses, cross-phase regression, marks import/lowering, restart/crash recovery/poison reset, lanes.wal, systemd units, or release-manifest signing)"
 
+# What the proofs mean, in plain words. scripts/check-superstructure checks that every theorem
+# named here is pinned in the package's lean-check.toml.
+
+[[proofs.rules_out]]
+says = "A validator cannot sign two different messages for the same round."
+detail = "Once the guard allows a message for a given kind, height and round, it refuses every different message for that same slot, however many other requests come in between."
+needs = "Holds for consensus signing only. Transport login, Task Node binding and block attendance signatures skip this guard."
+theorems = ["ValidatorSignerGuard.guard_no_double_sign_reachable", "ValidatorSignerGuard.guard_no_double_sign"]
+
+[[proofs.rules_out]]
+says = "A validator cannot sign for a round older than one it already signed."
+detail = "For each kind of message the recorded round only moves forward or stays on the exact same message. Requests below the recorded round, or below the configured starting height, are refused."
+needs = "Holds for consensus signing only. Transport login, Task Node binding and block attendance signatures skip this guard."
+theorems = ["ValidatorSignerGuard.guardReachable_mark_mono", "ValidatorSignerGuard.guardStep_mark_mono", "ValidatorSignerGuard.guard_rejects_regression", "ValidatorSignerGuard.guard_rejects_below_min_height"]
+
+[[proofs.rules_out]]
+says = "A validator cannot sign for another chain, or sign anything after its record failed to save."
+detail = "A request for a different chain is refused. Once the guard is marked as damaged, every consensus signing request is refused."
+needs = "Holds for consensus signing only. Transport login, Task Node binding and block attendance signatures skip this guard."
+theorems = ["ValidatorSignerGuard.guard_rejects_wrong_domain", "ValidatorSignerGuard.guard_rejects_when_poisoned"]
+
+[[proofs.rules_out]]
+says = "A validator cannot be pushed far ahead of the rounds it has signed."
+detail = "Jumping forward spends an allowance. The allowance refills at 8 steps per second and never holds more than 28,800 steps, so no single signature moves the validator more than 28,800 steps ahead."
+needs = "Holds for consensus signing only. Transport login, Task Node binding and block attendance signatures skip this guard."
+theorems = ["ValidatorSignerGuard.guard_allowed_preserves_valid_and_bounds_advance", "ValidatorSignerGuard.allowance_at_bounded"]
+
+[[proofs.rules_out]]
+says = "The signing record never forgets an earlier signature to make room."
+detail = "The record holds at most 512 kinds of message. Allowing a signature changes only that kind's entry and leaves every other entry as it was."
+theorems = ["ValidatorSignerGuard.guard_allowed_preserves_valid_and_bounds_advance"]
+
+[[proofs.not_covered]]
+says = "That the running Rust code matches the rules the proofs are about."
+checked_by = "nobody"
+detail = "The rules were written down by hand from crates/node/src/validator_signer_guard.rs. If the Rust changes and the written rules do not, the proofs still pass."
+
+[[proofs.not_covered]]
+says = "Signatures that skip the guard."
+checked_by = "tests"
+detail = "Transport login, Task Node binding and block attendance signatures return before any of these checks. The proofs say nothing about them."
+
+[[proofs.not_covered]]
+says = "Restarts, crashes and clearing the damaged flag."
+checked_by = "tests"
+detail = "The proofs follow one running guard. They do not show that the record survives a restart or a crash. Rust tests in validator_signer_guard/tests.rs cover restart cases."
+
+[[proofs.not_covered]]
+says = "Importing or lowering the recorded rounds by hand."
+checked_by = "tests"
+detail = "The operator commands that import marks or lower them are left out of the written rules."
+
+[[proofs.not_covered]]
+says = "The rule that ties different vote types together."
+checked_by = "tests"
+detail = "The Rust also refuses a vote below a round that another vote type already signed. The written rules leave this out, so they allow more than the Rust does. One proved statement, that repeating the same message is always allowed, does not carry over to the Rust for this reason."
+
+[[proofs.not_covered]]
+says = "The FastPay and FastSwap signing records, the service units and release signing."
+checked_by = "tests"
+detail = "lanes.wal, the systemd units and the release-manifest check have no Lean model."
+
 [[verification]]
 path = "crates/bench_harness"
 kind = "benchmark harness"

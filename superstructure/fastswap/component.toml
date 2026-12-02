@@ -15,6 +15,62 @@ path = "docs/specs/fastswap-v1-p0-model.md"
 package = "formal/lean/fastswap-model"
 covers = "hand-written model of crates/fastswap_model/src/lib.rs including the honest_can_prepare consumed-input guard from #461 (ModelConfig::fault_tolerance, ModelConfig::quorum, honest prepare/commit/apply local safety, EffectsWithoutConfirm, ConflictingDecisionCertificates, and ConflictingObjectConsumed over arbitrary reachable executions for all n >= 4); does not cover RotatedWithUndrainedState, commit terminal/tombstone/round/cancel-precommit-QC guards, expiry/crash/rotation BFS, ML-DSA-65 signatures, or crates/execution/src/fastswap*.rs"
 
+# What the proofs mean, in plain words. scripts/check-superstructure checks that every theorem
+# named here is pinned in the package's lean-check.toml.
+
+[[proofs.rules_out]]
+says = "The same coin cannot be spent by two different swaps."
+detail = "In the model every swap wants the same input. Two different swaps can never both collect enough votes to take effect, in any run of any length."
+needs = "At least four validators, and fewer than a third of them faulty. Faulty validators may vote any way they like. It relies on the check added in #461: a validator refuses to reserve an input that a confirmed swap already used."
+theorems = ["FastSwapModel.fastswap_no_conflicting_effects_qcs", "FastSwapModel.fastswap_no_simultaneous_active_prepare_qcs", "FastSwapModel.systemReachable_inv"]
+
+[[proofs.rules_out]]
+says = "A swap cannot be both confirmed and cancelled."
+detail = "No swap can collect a confirm certificate and a cancel certificate, in any run of any length."
+needs = "At least four validators, and fewer than a third of them faulty. Faulty validators may vote any way they like."
+theorems = ["FastSwapModel.fastswap_reachable_no_conflicting_decision_qcs", "FastSwapModel.fastswap_no_conflicting_decision_qcs"]
+
+[[proofs.rules_out]]
+says = "A swap cannot take effect unless it was confirmed first."
+detail = "Whenever a swap has collected enough votes to move the coins, it already holds a confirm certificate."
+needs = "At least four validators, and fewer than a third of them faulty. Faulty validators may vote any way they like."
+theorems = ["FastSwapModel.fastswap_effects_requires_confirm"]
+
+[[proofs.rules_out]]
+says = "An honest validator never votes both to confirm and to cancel the same swap."
+detail = "It also never confirms a swap after cancelling it, and it holds a reservation for at most one swap at a time."
+theorems = ["FastSwapModel.honestReachable_safe", "FastSwapModel.honestPrepare_preserves_safe", "FastSwapModel.honestCommit_preserves_safe", "FastSwapModel.honestApply_preserves_safe"]
+
+[[proofs.rules_out]]
+says = "Any two voting majorities always share at least one honest validator."
+detail = "A majority here means two thirds of validators plus one. For every committee of four or more with fewer than a third faulty, two such groups overlap in a validator that follows the rules."
+theorems = ["FastSwapModel.fastswap_quorum_intersection_honest", "FastSwapModel.fastswap_quorum_arithmetic"]
+
+[[proofs.not_covered]]
+says = "That the running Rust code matches the rules the proofs are about."
+checked_by = "nobody"
+detail = "The rules were written down by hand from crates/fastswap_model/src/lib.rs. If the Rust changes and the written rules do not, the proofs still pass."
+
+[[proofs.not_covered]]
+says = "The swap code that runs on the chain."
+checked_by = "tests"
+detail = "crates/fastswap_model is itself a simplified model. The code that executes swaps, crates/execution/src/fastswap*.rs, has no Lean model."
+
+[[proofs.not_covered]]
+says = "Validator set changes, crashes, restarts and expiry timers."
+checked_by = "tests"
+detail = "These are left out of the written rules. The Rust model checker explores them for four to six validators only."
+
+[[proofs.not_covered]]
+says = "Signatures."
+checked_by = "tests"
+detail = "The proofs assume an honest validator's vote cannot be forged. Signature checking is left out."
+
+[[proofs.not_covered]]
+says = "That a swap ever completes."
+checked_by = "nobody"
+detail = "The proofs show what cannot go wrong. They do not show that a swap is always confirmed or cancelled in the end."
+
 [code]
 paths = ["crates/fastswap_model"]
 keywords = ["fastswap"]   # source files that name one of these belong to this component

@@ -17,3 +17,27 @@ keywords = ["binius", "pfsh02"]   # source files that name one of these belong t
 [[proofs]]
 package = "formal/lean/PFSH02"
 covers = "models the paper maths in docs/security/peel-binius-shielded-pq-payments.md plus one abstraction of prepare_pq_account_debit in crates/execution/src/entrypoints.rs, not crates/privacy_binius or crates/privacy_binius_wallet (Mathlib package excluded from scripts/check-lean-formal-proofs; not checked in CI)"
+
+# What the proofs mean, in plain words. This package has no lean-check.toml, so
+# scripts/check-superstructure cannot validate theorem names for it. No rules_out or found
+# entries are written until its theorems are pinned.
+
+[[proofs.not_covered]]
+says = "That anyone re-checks these proofs automatically."
+checked_by = "nobody"
+detail = "The package needs a large maths library, so the repository's proof checker skips it by name and no automatic build runs it. Its theorem names are not pinned, so this page cannot yet list what the proofs rule out."
+
+[[proofs.not_covered]]
+says = "That the running code matches the maths the proofs are about."
+checked_by = "nobody"
+detail = "The proofs follow the paper in docs/security/peel-binius-shielded-pq-payments.md. Nothing ties them to crates/privacy_binius or crates/privacy_binius_wallet. The package README says outside review is still needed for this."
+
+[[proofs.not_covered]]
+says = "Results borrowed from other published papers."
+checked_by = "nobody"
+detail = "Three outside results (BCIKS20 Theorem 6.2, GHHM21 Theorem 1, AHU19 Theorem 3) are used as given and are not proved here."
+
+[[proofs.not_covered]]
+says = "The assumptions about the cryptographic building blocks."
+checked_by = "nobody"
+detail = "The proofs assume the hash-based and key-exchange building blocks behave as intended. The privacy result covers a single challenged transaction, not many."

@@ -15,6 +15,54 @@ path = "docs/specs/identity-flag-pipeline-spec-20261023.md"
 package = "formal/lean/identity-flags"
 covers = "hand-written spec-only model of docs/specs/identity-flag-pipeline-spec-20261023.md §3-§5 (isAdmissible, computeIdentityFlag, effectiveSeatHold; restates the §4 rule and is not tied to pipeline code); does not cover 4-run replay orchestration, per-slot admissibility classes (§7), stale-pin detection (§9), promotion gates (§8), model inference, JSON formatting, or subscorer_v3.py"
 
+# What the proofs mean, in plain words. scripts/check-superstructure checks that every theorem
+# named here is pinned in the package's lean-check.toml.
+
+[[proofs.rules_out]]
+says = "A flag cannot be set without two owners agreeing."
+detail = "A flag is published only when two independent owners ran the check and returned the same non-empty output, byte for byte. If their outputs differ, the result is clear."
+theorems = ["IdentityFlags.flag_requires_admissible_model_and_strict_profile_failure", "IdentityFlags.divergent_replay_never_flags"]
+
+[[proofs.rules_out]]
+says = "Missing or broken data never produces a flag."
+detail = "No evidence packet, a voided round, a missing output from either owner, or an empty output all give clear."
+theorems = ["IdentityFlags.missing_packet_never_flags", "IdentityFlags.voided_round_never_flags", "IdentityFlags.missing_owner_bytes_never_flags", "IdentityFlags.empty_owner_bytes_never_flags"]
+
+[[proofs.rules_out]]
+says = "An operator who meets the strict entry profile is never flagged."
+detail = "A flag needs two things together: the model says flag, and the operator does not meet the strict profile. Under the interim rule, an identity sub-score of exactly 80 counts as meeting it."
+theorems = ["IdentityFlags.strict_profile_met_never_flags", "IdentityFlags.verified_domain_interim_never_flags", "IdentityFlags.flag_requires_admissible_model_and_strict_profile_failure"]
+
+[[proofs.rules_out]]
+says = "In shadow mode a flag never costs anyone a seat."
+detail = "While the pipeline runs in shadow-only mode, no operator is held back, whatever the flag says."
+theorems = ["IdentityFlags.shadow_only_never_holds"]
+
+[[proofs.rules_out]]
+says = "A sitting validator is never held back by a flag."
+detail = "Even with enforcement on and a flag set, an operator who is already a validator is not held."
+theorems = ["IdentityFlags.incumbent_never_held"]
+
+[[proofs.not_covered]]
+says = "That the pipeline code follows the rule the proofs are about."
+checked_by = "nobody"
+detail = "The rule was written down by hand from the specification. The proofs restate that rule. Nothing ties them to the pipeline code."
+
+[[proofs.not_covered]]
+says = "The full four-run replay."
+checked_by = "tests"
+detail = "The specification asks for two owners with two runs each and matching request hashes. The proofs shrink this to one output per owner and a single yes-or-no for a voided round."
+
+[[proofs.not_covered]]
+says = "Per-answer checks, stale-setting detection and the gate for switching enforcement on."
+checked_by = "tests"
+detail = "These parts of the specification (sections 5, 7, 8 and 9) are left out of the written rule."
+
+[[proofs.not_covered]]
+says = "Whether the model's judgement about an operator is right."
+checked_by = "nobody"
+detail = "The proofs take the model's answer as given. They say when an answer may become a flag, not whether the answer is correct."
+
 [code]
 paths = []
 keywords = ["identity_flag", "identity-flag"]   # source files that name one of these belong to this component

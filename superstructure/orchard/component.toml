@@ -14,6 +14,64 @@ path = "docs/specs/asset-orchard-swap-circuit-design-v2.md"
 package = "formal/lean/debug-shielded-pool"
 covers = "crates/privacy/src/lib.rs (debug shielded pool only: mint_debug_note_with_creator_for_chain, spend_debug_note_for_chain, migrate_debug_note — gated to local/test/devnet chain ids at crates/proofs/src/lib.rs:186-199; no Orchard pool accounting OrchardPoolState, Orchard nullifier set, Orchard value balance, or Halo2/Orchard zk-SNARK circuits in crates/privacy_orchard are modelled)"
 
+# What the proofs mean, in plain words. scripts/check-superstructure checks that every theorem
+# named here is pinned in the package's lean-check.toml.
+
+[[proofs.rules_out]]
+says = "In the debug test pool, the same note cannot be spent twice."
+detail = "A note is one private coin record. Once a note is spent or moved out of the pool, every later attempt to spend it or move it is refused, whatever else happens in between."
+needs = "Debug test pool only. This says nothing about Orchard."
+theorems = ["DebugShieldedPool.spendNote_rejects_reuse_reachable", "DebugShieldedPool.migrateNote_rejects_reuse_reachable"]
+
+[[proofs.rules_out]]
+says = "In the debug test pool, spending cannot create or destroy value."
+detail = "A spend replaces one note with a note for the recipient and, if needed, a change note. The total unspent value in the pool is the same before and after."
+needs = "Debug test pool only. The total is added up across all assets together, not asset by asset."
+theorems = ["DebugShieldedPool.spendNote_preserves_wf_and_conserves_value"]
+
+[[proofs.rules_out]]
+says = "In the debug test pool, value never enters or leaves by a wrong amount."
+detail = "Minting raises the total unspent value by exactly the minted amount. Moving a note out lowers it by exactly that note's value."
+needs = "Debug test pool only."
+theorems = ["DebugShieldedPool.mintNote_preserves_wf_and_adds_value", "DebugShieldedPool.migrateNote_preserves_wf_and_drops_value"]
+
+[[proofs.rules_out]]
+says = "In the debug test pool, a spent note is never forgotten."
+detail = "The list of spent notes only grows. No mint, spend or move ever removes an entry from it."
+needs = "Debug test pool only."
+theorems = ["DebugShieldedPool.step_nullifiers_mono", "DebugShieldedPool.reachable_nullifiers_mono"]
+
+[[proofs.rules_out]]
+says = "In the debug test pool, two notes never share an ID and no note is worth zero."
+detail = "This holds from the empty pool onward, after any sequence of mints, spends and moves."
+needs = "Debug test pool only."
+theorems = ["DebugShieldedPool.empty_pool_wf", "DebugShieldedPool.step_preserves_wf", "DebugShieldedPool.reachable_preserves_wf"]
+
+[[proofs.not_covered]]
+says = "The real Orchard private-payment system."
+checked_by = "tests"
+detail = "These proofs do not cover Orchard at all. They cover a simple debug pool that runs only on local, test and devnet chains. The Orchard pool accounting, its spent-note list, its value balance and its zero-knowledge circuit have no Lean model."
+
+[[proofs.not_covered]]
+says = "That the running Rust code matches the rules the proofs are about."
+checked_by = "nobody"
+detail = "The rules were written down by hand from crates/privacy/src/lib.rs. If the Rust changes and the written rules do not, the proofs still pass."
+
+[[proofs.not_covered]]
+says = "A mint that fails halfway."
+checked_by = "nobody"
+detail = "The Rust mint adds the note first and records an event second. It can return an error after the note is already added. The written rules leave that error out."
+
+[[proofs.not_covered]]
+says = "Balances asset by asset."
+checked_by = "nobody"
+detail = "The proofs add up all assets into one total. They do not show each asset's total is kept separately."
+
+[[proofs.not_covered]]
+says = "The hashes that name notes, the check on which chains may use the pool, and number size limits."
+checked_by = "tests"
+detail = "The proofs use simple counting numbers for note IDs. They leave out the chain check, the checks on owner and asset names, and 64-bit overflow."
+
 [code]
 paths = ["crates/privacy_orchard", "crates/privacy"]
 keywords = ["orchard"]   # source files that name one of these belong to this component

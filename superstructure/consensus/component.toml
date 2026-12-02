@@ -39,6 +39,75 @@ path = "docs/governance/cobalt-transition-safety-proof.md"
 package = "formal/lean/consensus-v2"
 covers = "crates/ordering_fast/src/consensus_v2.rs (hand-written Consensus v2 model; does not model crates/consensus_cobalt)"
 
+# What the proofs mean, in plain words. scripts/check-superstructure checks that every theorem
+# named here is pinned in the package's lean-check.toml.
+
+[[proofs.rules_out]]
+says = "Two different blocks cannot both become final at the same height."
+detail = "Take any two finality certificates for one height, from any rounds and any number of validators. They always name the same block."
+needs = "Fewer than a third of validators are faulty, and nobody can forge an honest validator's signature. The proofs assume the second; they do not prove it."
+theorems = ["ConsensusV2.bft_commit_agreement", "ConsensusV2.bft_verifyCommit_agreement", "ConsensusV2.bft_precommit_qc_agreement"]
+
+[[proofs.rules_out]]
+says = "Once a block has enough final votes, no later round can gather votes for a different block."
+detail = "After two thirds of validators cast their final vote for a block, every first-stage certificate in any later round of that height names the same block. Two certificates in one round also never name different blocks."
+needs = "Fewer than a third of validators are faulty, and nobody can forge an honest validator's signature. The proofs assume the second; they do not prove it."
+theorems = ["ConsensusV2.cross_view_no_conflicting_prepare_qc", "ConsensusV2.same_view_prepare_qc_unique", "ConsensusV2.same_view_precommit_qc_unique"]
+
+[[proofs.rules_out]]
+says = "A validator that follows the rules never signs two different things in one round."
+detail = "In each round it signs at most one first-stage vote, one final vote and one timeout."
+theorems = ["ConsensusV2.honest_prepare_unique", "ConsensusV2.honest_precommit_unique", "ConsensusV2.honest_timeout_unique"]
+
+[[proofs.rules_out]]
+says = "A validator's record of what it has signed never moves backwards."
+detail = "Every allowed step leaves its highest signed rounds and its lock on a block the same or higher. It never returns to an older round."
+theorems = ["ConsensusV2.HonestStep.preserves", "ConsensusV2.trace_monotone_le", "ConsensusV2.trace_post_monotone_lt"]
+
+[[proofs.rules_out]]
+says = "Any two voting majorities always share at least one honest validator."
+detail = "A majority here means two thirds of validators plus one. With fewer than a third faulty, two such groups always overlap in a validator that follows the rules. This holds for every committee size."
+theorems = ["ConsensusV2.bft_quorum_intersection_honest", "ConsensusV2.quorum_intersection_honest"]
+
+[[proofs.found]]
+says = "Under the released timeout rule, a height could get stuck: every group of timeouts was refused."
+numbers = "Four validators. A faulty leader builds two certificates for the same block 42, signed by validators {0,1,2} and {0,1,3}, gives them to different validators and goes silent. The released rule then refuses every possible group of timeout votes, so the height cannot move to the next round."
+size = "The chain stops at that height. No wrong block becomes final. It needs one faulty leader or a manual re-certification."
+status = "Fixed in the code (PR #367) by a new rule that accepts two certificates for the same block. The new rule sits behind an activation height. docs/specs/mempool-and-ordering-v1.md says devnet-2 still runs the old rule."
+theorems = ["ConsensusV2.bug1_both_prepare_qcs_valid", "ConsensusV2.bug1_every_quorum_deadlocks_highestTimeoutQc", "ConsensusV2.bug1_fixed_succeeds_every_quorum"]
+
+[[proofs.found]]
+says = "A validator can time out and then still lock on a block in the same round, so it then refuses the next fresh proposal."
+numbers = "Four validators, height 1. A validator times out in round 0 holding no certificate, then casts its final vote for block A in round 0. In round 1 a fresh proposal for block B is valid, and that validator refuses it."
+size = "One extra round. A Rust test drives this case to a final block in round 2. It is not a freeze."
+status = "Not changed. The Rust keeps this behaviour. Tracked in issue #375."
+theorems = ["ConsensusV2.bug2_timeout_then_precommit_same_view_allowed", "ConsensusV2.bug2_timeout_then_precommit_stalls_next_view"]
+
+[[proofs.not_covered]]
+says = "That the running Rust code matches the rules the proofs are about."
+checked_by = "nobody"
+detail = "The rules were written down by hand from crates/ordering_fast/src/consensus_v2.rs. If the Rust changes and the written rules do not, the proofs still pass."
+
+[[proofs.not_covered]]
+says = "That the chain keeps producing blocks."
+checked_by = "tests"
+detail = "The proofs show that conflicting blocks cannot become final. They do not show that some block always does. Tests drive particular cases to a final block. Nothing proves it for every case."
+
+[[proofs.not_covered]]
+says = "Signatures."
+checked_by = "tests"
+detail = "The proofs assume an honest validator's signature cannot be forged. Signature checking and hashing are left out of the written rules."
+
+[[proofs.not_covered]]
+says = "The older Cobalt consensus code."
+checked_by = "tests"
+detail = "crates/consensus_cobalt has no Lean model. The adversarial harnesses listed under verification exercise it."
+
+[[proofs.not_covered]]
+says = "Networking, timers, storage, restarts and changes to the validator set."
+checked_by = "tests"
+detail = "None of these are in the written rules. The switch that turns on the new timeout rule at an activation height is also left out."
+
 [[verification]]
 path = "crates/cobalt_adversarial_oracle"
 kind = "adversarial harness"

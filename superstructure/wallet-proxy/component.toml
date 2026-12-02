@@ -14,6 +14,70 @@ path = "docs/specs/wallet-proxy-v1.md"
 package = "formal/lean/wallet-proxy-safety"
 covers = "hand-written model of wallet-proxy/server.js (httpRequestRequiresAuth, rpcRequestRequiresAuth, validateProxyExposureConfig, validateLocalSessionConfig, localSessionRequestAllowed, acquireMutationAdmission) and wallet-proxy/fastpay-certificate-outbox.js (enqueue, markTerminal, complete); does not cover disk fsync/TTL compaction (completed-id conflict rejection holds only within the JS retention window), v3 ack quorum verification, regex GET routes, authority host parsing, native-session.js, private-actions.js, static serving, or job stores"
 
+# What the proofs mean, in plain words. scripts/check-superstructure checks that every theorem
+# named here is pinned in the package's lean-check.toml.
+
+[[proofs.rules_out]]
+says = "A POST request or wallet command that is not on the public list is never treated as public."
+detail = "Only 7 POST paths and 40 read-only commands are public. Everything else is marked as needing a login by default. The 14 named POST routes that change state and 9 named sensitive commands were each checked to need a login."
+theorems = ["WalletProxySafety.post_unclassified_requires_auth", "WalletProxySafety.rpc_nonpublic_requires_auth", "WalletProxySafety.named_mutating_post_paths_require_auth", "WalletProxySafety.named_mutating_rpc_methods_require_auth", "WalletProxySafety.removed_rpc_methods_require_auth"]
+
+[[proofs.rules_out]]
+says = "The proxy cannot be opened to the network without access tokens and a list of allowed sites."
+detail = "A setup that listens beyond the local machine is accepted only with at least one access token and at least one allowed site."
+theorems = ["WalletProxySafety.nonloopback_requires_tokens_and_origins"]
+
+[[proofs.rules_out]]
+says = "The local session is never given to another machine or another website."
+detail = "It is refused when the proxy listens beyond the local machine, when the request comes from another machine, or when the browser does not mark the request as coming from the wallet's own page. The setting is accepted only for a user who has a configured token."
+theorems = ["WalletProxySafety.local_session_forbidden_nonloopback_host", "WalletProxySafety.local_session_forbidden_nonloopback_remote", "WalletProxySafety.local_session_requires_same_origin", "WalletProxySafety.validLocalSessionConfig_requires_loopback_and_known"]
+
+[[proofs.rules_out]]
+says = "Letting one more request in never takes a user past the rate limit or the system past its overall cap."
+detail = "A request with no user name is refused. A user at the limit for the current time window is refused. A request arriving when the cap is full is refused. One user's requests never change another user's count."
+theorems = ["WalletProxySafety.admission_preserves_valid", "WalletProxySafety.release_preserves_valid", "WalletProxySafety.admission_rejects_empty_principal", "WalletProxySafety.admission_rejects_rate_exceeded", "WalletProxySafety.admission_rejects_concurrency_exceeded"]
+
+[[proofs.rules_out]]
+says = "A waiting payment certificate's ID cannot be reused for a different operation."
+detail = "Sending the same certificate again with the same operation changes nothing. Sending the same ID with a different operation is refused."
+needs = "Proved for certificates still waiting. For finished ones the JavaScript refuses only while the record is kept: 7 days or the latest 1024."
+theorems = ["WalletProxySafety.enqueue_rejects_pending_conflict", "WalletProxySafety.enqueue_idempotent_pending"]
+
+[[proofs.rules_out]]
+says = "A payment certificate is never marked done without a final result, and the waiting list never passes its limit."
+detail = "A certificate with no recorded result cannot be completed. A recorded result cannot be replaced by a different one. No certificate is ever both waiting and done, and no ID appears twice."
+theorems = ["WalletProxySafety.complete_requires_terminal", "WalletProxySafety.markTerminal_rejects_digest_conflict", "WalletProxySafety.enqueue_rejects_when_full", "WalletProxySafety.initOutbox_valid", "WalletProxySafety.enqueue_preserves_valid", "WalletProxySafety.markTerminal_preserves_valid", "WalletProxySafety.complete_preserves_valid"]
+
+[[proofs.not_covered]]
+says = "That the running JavaScript matches the rules the proofs are about."
+checked_by = "nobody"
+detail = "The rules were written down by hand from wallet-proxy/server.js and wallet-proxy/fastpay-certificate-outbox.js. If the JavaScript changes and the written rules do not, the proofs still pass."
+
+[[proofs.not_covered]]
+says = "That the login check itself is done correctly."
+checked_by = "tests"
+detail = "The proofs show which requests are marked as needing a login. Comparing the token, reading the request's host name, and the GET routes matched by pattern are left out."
+
+[[proofs.not_covered]]
+says = "Reuse of a finished certificate's ID after its record is cleaned up."
+checked_by = "nobody"
+detail = "The JavaScript drops finished records after 7 days or beyond 1024 entries. After that, the same ID with a different operation is accepted. The proofs keep finished records forever."
+
+[[proofs.not_covered]]
+says = "Saving the certificate list to disk, and checking validator sign-offs on a result."
+checked_by = "tests"
+detail = "The proofs keep the list in memory only. Safe file writes, the 16 MiB file limit and the check that enough validators signed a result are left out."
+
+[[proofs.not_covered]]
+says = "Releasing the same slot twice."
+checked_by = "nobody"
+detail = "The JavaScript lets each request give back its slot once. The written rules lower the count on every release without that guard."
+
+[[proofs.not_covered]]
+says = "The connection layer, the web server in front, native sessions, private actions and the job runners."
+checked_by = "tests"
+detail = "WebSocket handling, the Caddy setup, static files, native-session.js, private-actions.js and the swap and bridge job drivers have no Lean model."
+
 [code]
 paths = ["wallet-proxy", "wallet-caddy"]
 keywords = []   # source files that name one of these belong to this component

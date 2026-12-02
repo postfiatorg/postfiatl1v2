@@ -27,6 +27,89 @@ path = "docs/status/OPEN-SOURCE-PROOF-PUBLIC-INPUT-INVENTORY-20260716.json"
 package = "formal/lean/bridge-finality"
 covers = "hand-written model (SP1 soundness assumed) of crates/bridge/src/lib.rs, crates/execution/src/{nav_vault_asset_execution,pftl_uniswap_ethereum_verification,solana_bridge}.rs, crates/types/src/solana_bridge.rs, and crates/ethereum-contracts/src/{PFTLReceiptFinalityVerifierV1,PFTLReceiptFinalityVerifierV2,PFTLUniswapPrimaryMarketV2}.sol (committee ancestry, receipt replay, BFT cross-chain supply bound, Solana deposit ingress); does not cover crates/proofs, ethereum_checkpoint.rs, ethereum_receipt.rs, SP1 guests, or ops/b24-replacement/contracts"
 
+# What the proofs mean, in plain words. scripts/check-superstructure checks that every theorem
+# named here is pinned in the package's lean-check.toml.
+
+[[proofs.rules_out]]
+says = "The Ethereum verifier never accepts a receipt from a made-up validator committee."
+detail = "Every receipt the V2 verifier accepts names a committee proven to descend from the starting point fixed when the contract was deployed. A receipt naming any other committee is refused."
+needs = "Assumes the SP1 proof program is correct. The proofs do not check it."
+theorems = ["BridgeFinality.VerifierV2.v2_inductive_committee_ancestry_soundness", "BridgeFinality.VerifierV2.v2_rejects_unauthenticated_committee"]
+
+[[proofs.rules_out]]
+says = "The same receipt cannot be used twice on Ethereum."
+detail = "Once the V2 verifier accepts a receipt, any later receipt with the same receipt id or the same proof tag is refused, whatever happens in between."
+theorems = ["BridgeFinality.VerifierV2.v2_no_receipt_replay", "BridgeFinality.VerifierV2.v2_no_nullifier_replay"]
+
+[[proofs.rules_out]]
+says = "The verifier's latest checkpoint never moves backwards."
+detail = "The stored chain height only goes up. A receipt at or below the stored height changes no checkpoint."
+theorems = ["BridgeFinality.VerifierV2.v2_tip_height_monotone", "BridgeFinality.VerifierV2.v2_advanceCheckpoint_strictly_increases_tip", "BridgeFinality.VerifierV2.v2_non_advancing_does_not_record_checkpoint"]
+
+[[proofs.rules_out]]
+says = "An exported packet cannot be both delivered and refunded."
+detail = "On the L1, a packet marked delivered stays delivered and a packet marked refunded stays refunded. On Ethereum, no packet is both minted and cancelled."
+theorems = ["BridgeFinality.ExportRefund.l1_destination_consumed_absorbing", "BridgeFinality.ExportRefund.l1_source_refunded_absorbing", "BridgeFinality.ExportRefund.l1_export_refund_mutual_exclusion", "BridgeFinality.ExportRefund.eth_mint_cancel_mutual_exclusion"]
+
+[[proofs.rules_out]]
+says = "Bridging to Ethereum cannot create coins."
+detail = "Coins spendable on the L1 plus wrapped coins still outstanding on Ethereum never exceed the starting supply. A packet refunded on the L1 was not minted on Ethereum and can never be minted there."
+needs = "Holds for BFT_CHECKPOINT routes with unverified replay switched off. Assumes the Ethereum events the L1 reads are correct and final."
+theorems = ["BridgeFinality.ExportRefund.bft_route_cross_chain_supply_bound", "BridgeFinality.ExportRefund.bft_route_no_refund_and_eth_mint", "BridgeFinality.ExportRefund.bft_route_refund_blocks_future_eth_mint"]
+
+[[proofs.rules_out]]
+says = "A Solana deposit is never credited twice, and never against an unknown validator set."
+detail = "No deposit id is credited twice. Every credited deposit was checked against a validator set reached by proven handoffs from the route's pinned starting point."
+needs = "Assumes the Solana handoff proof program is correct. The proofs do not check it."
+theorems = ["BridgeFinality.SolanaBridge.solana_no_duplicate_deposit_credit", "BridgeFinality.SolanaBridge.solana_epoch_authenticated_validator_binding"]
+
+[[proofs.found]]
+says = "The first Ethereum verifier (V1) accepted receipts from a made-up validator committee. This fault was already known; the proof reproduces it exactly."
+numbers = "With the chain at height 2 or more, an attacker sends a receipt from a made-up committee, one block below the latest height, with a made-up checkpoint. V1 records that checkpoint. A second receipt built on it, for 5,000,000 atoms, is accepted."
+size = "The theorem shows the forged receipt is accepted. What an accepted receipt then allows is described in the V2 contract's header."
+status = "Fixed in the V2 contract (commit 5806f08ad). Which verifier each deployed market contract uses is not recorded in this manifest."
+theorems = ["BridgeFinality.VerifierV2.v1_p0_01_forge_checkpoint_and_accept_unauthenticated_committee"]
+
+[[proofs.not_covered]]
+says = "That the running Rust and Solidity code matches the rules the proofs are about."
+checked_by = "nobody"
+detail = "The rules were written down by hand from the Rust and Solidity. If the Rust and Solidity changes and the written rules do not, the proofs still pass."
+
+[[proofs.not_covered]]
+says = "That the SP1 proof programs are correct."
+checked_by = "tests"
+detail = "The committee and Solana results assume they are. The programs have no Lean model."
+
+[[proofs.not_covered]]
+says = "That each checkpoint has one height and the chain is a single line."
+checked_by = "nobody"
+detail = "The V2 contract can overwrite a stored checkpoint height (issue #372) and can move forward from an older checkpoint (issue #373). Both are safe only if the proof program rules them out, and the package does not check the proof program."
+
+[[proofs.not_covered]]
+says = "Operator-run (CONTROLLED) routes."
+checked_by = "tests"
+detail = "The supply result is for BFT_CHECKPOINT routes only. The model has no operator. In the model, a route that does not read Ethereum lets one packet be refunded and minted: 100 spendable plus 10 minted against a supply of 100. The Rust treats these routes as rehearsal-only."
+
+[[proofs.not_covered]]
+says = "The live B24 contracts."
+checked_by = "tests"
+detail = "ops/b24-replacement/contracts is a different contract set. None of it is modelled."
+
+[[proofs.not_covered]]
+says = "Chain id and token code checks, size limits, the mint pause and the per-packet cap."
+checked_by = "tests"
+detail = "These checks are in the contracts and left out of the written rules. So are ten of the eleven non-zero field checks on a receipt."
+
+[[proofs.not_covered]]
+says = "That a credited Solana deposit really happened."
+checked_by = "tests"
+detail = "The deposit proof is left open in the model. The cap results limit growth to what a batch claims, not to what was proven on Solana."
+
+[[proofs.not_covered]]
+says = "Numbers too large to fit."
+checked_by = "tests"
+detail = "The proofs use unlimited whole numbers. The code uses fixed-size numbers and refuses the transaction on overflow."
+
 [[verification]]
 path = "crates/fuzz_harness"
 kind = "fuzz harness"
