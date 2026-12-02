@@ -6,6 +6,7 @@ visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
 summary = "Vault Bridge NAVCoin Profile Implementation Spec"
 depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
+tasks = ["task_eea4a7f9463cee08f7d3b64bafab8ade"]
 
 [spec]
 path = "docs/specs/vault-bridge-navcoin-profile.md"
