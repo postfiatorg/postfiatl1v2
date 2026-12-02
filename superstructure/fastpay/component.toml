@@ -6,6 +6,7 @@ visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
 summary = "FastPay Payment Recovery v1"
 depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
+tasks = ["task_0430af999343e31b93002872c2e78f21"]
 
 [spec]
 path = "docs/specs/fastpay-payment-recovery-v1.md"
@@ -31,7 +32,7 @@ path = "docs/specs/improving-fastpay-latency.md"
 
 [[proofs]]
 package = "formal/lean/fastpay-v3"
-covers = ""        # which code paths the model is tied to; empty until stated
+covers = "hand-written model of recovery decision rules in crates/execution/src/owned_transfer_recovery.rs; single committee (does not cover committee rotation, cryptography, or crates/fastpay-prototype)"
 
 [[live]]
 kind = "deployment record"
