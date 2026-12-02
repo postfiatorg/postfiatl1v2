@@ -15,6 +15,66 @@ path = "docs/specs/pfusdc-solana-alpenglow-ingress-spec.md"
 package = "formal/lean/bridge-finality"
 covers = "hand-written model of crates/types/src/solana_bridge.rs and crates/execution/src/solana_bridge.rs (BridgeFinality/SolanaBridge.lean deposit ingress model; HandoffProofSound is assumed; does not cover exit/refund or solana/ on-chain programs)"
 
+# What the proofs mean, in plain words. scripts/check-superstructure checks that every theorem
+# named here is pinned in the package's lean-check.toml.
+
+[[proofs.rules_out]]
+says = "The same Solana deposit is never credited twice."
+detail = "No deposit id appears twice in the credited list. A batch that contains an already-credited deposit is refused whole."
+needs = "Assumes the Solana handoff proof program is correct. The proofs do not check it."
+theorems = ["BridgeFinality.SolanaBridge.solana_no_duplicate_deposit_credit"]
+
+[[proofs.rules_out]]
+says = "A Solana deposit is never credited against an unknown validator set."
+detail = "Every credited deposit was checked against the validator set and total stake for its epoch, reached by proven handoffs from the route's pinned starting point. It came from the route's own vault, at or after the starting slot."
+needs = "Assumes the Solana handoff proof program is correct. The proofs do not check it."
+theorems = ["BridgeFinality.SolanaBridge.solana_epoch_authenticated_validator_binding"]
+
+[[proofs.rules_out]]
+says = "A Solana deposit batch cannot add more coins than the batch total."
+detail = "An accepted batch raises issued supply by exactly the sum of its deposits and raises the cap by at most that sum. Supply ends at or under the cap."
+theorems = ["BridgeFinality.SolanaBridge.solana_batch_cap_bound", "BridgeFinality.SolanaBridge.solana_single_receipt_cap_bound"]
+
+[[proofs.rules_out]]
+says = "Nothing is credited while supply is already over the cap."
+detail = "If issued supply is above the cap, every deposit batch is refused."
+theorems = ["BridgeFinality.SolanaBridge.solana_batch_fails_atomically_when_supply_exceeds_cap"]
+
+[[proofs.not_covered]]
+says = "That the running Rust code matches the rules the proofs are about."
+checked_by = "nobody"
+detail = "The rules were written down by hand from the Rust. If the Rust changes and the written rules do not, the proofs still pass."
+
+[[proofs.not_covered]]
+says = "That the Solana proof programs are correct."
+checked_by = "tests"
+detail = "The handoff proof is assumed correct. The deposit proof is left open. Neither program has a Lean model."
+
+[[proofs.not_covered]]
+says = "That a credited Solana deposit really happened."
+checked_by = "tests"
+detail = "The deposit proof is left open in the model. The cap results limit growth to what a batch claims, not to what was proven on Solana."
+
+[[proofs.not_covered]]
+says = "Exits, refunds and the on-chain Solana programs."
+checked_by = "tests"
+detail = "Only deposits coming in are modelled. Nothing under solana/ is modelled."
+
+[[proofs.not_covered]]
+says = "Solana route start and expiry heights, the real epoch schedule, message byte formats and trustline settlement."
+checked_by = "tests"
+detail = "These checks are left out of the written rules. The model divides the slot by a fixed epoch length. The Rust uses the real schedule with warmup."
+
+[[proofs.not_covered]]
+says = "That a failed Solana batch leaves no half-applied credits."
+checked_by = "tests"
+detail = "In the model a refused batch has no result at all. The Rust undoes partial work with a scratch ledger, which is not modelled."
+
+[[proofs.not_covered]]
+says = "Numbers too large to fit."
+checked_by = "tests"
+detail = "The proofs use unlimited whole numbers. The Rust uses fixed-size numbers and refuses the transaction on overflow."
+
 [code]
 paths = ["solana"]
 keywords = ["solana"]   # source files that name one of these belong to this component

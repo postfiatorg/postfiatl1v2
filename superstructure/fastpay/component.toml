@@ -34,6 +34,93 @@ path = "docs/specs/improving-fastpay-latency.md"
 package = "formal/lean/fastpay-v3"
 covers = "hand-written model of recovery decision rules in crates/execution/src/owned_transfer_recovery.rs; single committee (does not cover committee rotation, cryptography, or crates/fastpay-prototype)"
 
+# What the proofs mean, in plain words. scripts/check-superstructure checks that every theorem
+# named here is pinned in the package's lean-check.toml.
+
+[[proofs.rules_out]]
+says = "A rival order cannot cancel a payment the validators have certified."
+detail = "If a payment holds a valid certificate, any new cancellation that touches its coins is a cancellation of that payment's own lock, never of a different order. This holds over any sequence of operations."
+needs = "Holds under the recovery v2 rules (fastpay_recovery_v2_activation_height). Assumes fewer than one validator in three is faulty, that an honest validator never signs both a payment and the cancellation of a different order on the same coin, and that signatures cannot be forged."
+theorems = ["FastPayV3.certified_payment_cannot_be_cancelled", "FastPayV3.certified_payment_cannot_be_cancelled_bft", "FastPayV3.traceFixed_certified_payment_never_cancelled", "FastPayV3.cancel_attestations_exclude_conflicting_certificate"]
+
+[[proofs.rules_out]]
+says = "Two different payments that spend the same coin cannot both be certified."
+detail = "Any two valid certificates that share a coin are for the same order."
+needs = "Assumes fewer than one validator in three is faulty, that an honest validator signs only one order per coin, and that signatures cannot be forged."
+theorems = ["FastPayV3.cross_lane_exclusivity", "FastPayV3.cross_lane_exclusivity_bft", "FastPayV3.quorum_intersection_honest"]
+
+[[proofs.rules_out]]
+says = "FastPay operations cannot create or destroy value."
+detail = "Over any sequence of wraps, transfers, unwraps, reveals and recovery decisions, live value plus burned fees stays the same, and burned fees never go down. The old recovery rules keep the total too."
+theorems = ["FastPayV3.traceFixed_conserves", "FastPayV3.wrapToOwned_conserves", "FastPayV3.recordRecoveryRevealLive_conserves", "FastPayV3.executeRecoveryDecisionLive_conserves"]
+
+[[proofs.rules_out]]
+says = "A coin that has been decided cannot be spent again."
+detail = "Once a decision or a confirmed transfer fences a coin version, the fence stays for good. Any later certificate that spends that version is refused, including a replay of the same transfer. No coin version carries two different decisions."
+theorems = ["FastPayV3.fenced_blocks_transfer_cert", "FastPayV3.fenced_blocks_unwrap_cert", "FastPayV3.confirmed_transfer_blocks_replay", "FastPayV3.traceFixed_safety", "FastPayV3.no_conflicting_fences_for_ref"]
+
+[[proofs.rules_out]]
+says = "A certified payment cannot get stuck in recovery."
+detail = "If a certified payment is revealed inside its window, any number of times and with any signer sets, the decision after the window confirms it."
+needs = "Holds under the recovery v2 rules. The reveal and decision tables must have room, the coins must not already be fenced, and the payment itself must be able to apply."
+theorems = ["FastPayV3.fixed_recovery_confirm_liveness", "FastPayV3.fixed_reveal_batch_multisubset_invariant", "FastPayV3.fixed_reveal_idempotent_multisubset"]
+
+[[proofs.found]]
+says = "A rival order could cancel a certified payment."
+numbers = "Six validators. Order A on a 100-unit coin holds a certificate. A second order B on the same coin is cancelled at height 102 with no validator evidence, before A can be revealed at height 111. A's reveal at 111 and its decision at 120 are both refused."
+size = "The recipient who was shown a certificate is never paid. The sender keeps the coin. No value is created."
+status = "Fixed in the code (PR #366) as recovery v2, behind fastpay_recovery_v2_activation_height. The repo holds no record that the height is set on a running chain."
+theorems = ["FastPayV3.live_cross_lock_cancel_before_reveal_window", "FastPayV3.live_cross_lock_cancellation_exploit"]
+
+[[proofs.found]]
+says = "Two certificates for the same payment froze its recovery."
+numbers = "Six validators. Two different signer sets certify the same order. Both certificates are revealed, at heights 111 and 112. From height 120 on, every recovery decision for that order is refused."
+size = "The payment can be neither confirmed nor cancelled through recovery."
+status = "Fixed in the code (PR #366) as recovery v2, behind fastpay_recovery_v2_activation_height. The repo holds no record that the height is set on a running chain."
+theorems = ["FastPayV3.live_multisubset_reveal_deadlock_6v", "FastPayV3.live_multisubset_reveal_deadlock_general"]
+
+[[proofs.found]]
+says = "A repeated reveal was refused when the reveal table was full."
+numbers = "With a table of size 1, the first reveal fills it. Sending the same reveal again fails with a resource limit error. Under the new rules it returns the existing entry."
+size = "The real table holds 4,096 entries and is never emptied."
+status = "Fixed in the code (PR #366) as recovery v2, behind fastpay_recovery_v2_activation_height. The repo holds no record that the height is set on a running chain."
+theorems = ["FastPayV3.live_capacity_check_before_dedup_bug"]
+
+[[proofs.not_covered]]
+says = "That the running Rust code matches the rules the proofs are about."
+checked_by = "nobody"
+detail = "The rules were written down by hand from the Rust. If the Rust changes and the written rules do not, the proofs still pass."
+
+[[proofs.not_covered]]
+says = "That an honest validator really refuses to sign both a payment and a rival cancellation."
+checked_by = "tests"
+detail = "The proofs assume it. In the Rust it is the lock table shared by owned_sign_v3 and owned_cancel_attest_v3. The model does not contain that table."
+
+[[proofs.not_covered]]
+says = "More than one committee."
+checked_by = "tests"
+detail = "The model has one fixed committee. Committee rotation, certificates that cross epochs, and the Rust rule that picks which committee may attest a cancellation are not modelled."
+
+[[proofs.not_covered]]
+says = "The switch from the old rules to the new ones."
+checked_by = "tests"
+detail = "The model holds the two rule sets side by side. It does not model the activation height."
+
+[[proofs.not_covered]]
+says = "Signatures and hashes."
+checked_by = "tests"
+detail = "Signatures are stand-ins and hashes are the data itself, so a hash clash cannot happen in the model. ML-DSA is not modelled."
+
+[[proofs.not_covered]]
+says = "Fee v1, the input-count cap, memos and the per-account coin cap."
+checked_by = "tests"
+detail = "These are left out of the written rules."
+
+[[proofs.not_covered]]
+says = "The prototype and the fast path's own machinery."
+checked_by = "tests"
+detail = "crates/fastpay-prototype, block anchoring, checkpoints and the mempool are not modelled."
+
 [[live]]
 kind = "deployment record"
 path = "deployments/combined-fastpay-20260925"

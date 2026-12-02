@@ -21,17 +21,270 @@ path = "docs/specs/account-key-rotation-boundary.md"
 package = "formal/lean/execution-ledger"
 covers = "crates/execution/src/entrypoints.rs (execute_transfer_checked), crates/execution/src/fees_offer_planning.rs (required_account_reserve), crates/execution/src/rejected_fee_claim.rs (single-signer path only: rejection_code_is_fee_claimable, single_signer_fee_claim_debit, apply_fee_claim_debit; Ledger.burnedFees is a model-only counter and supply sums account balances only; does not cover envelope parsing, ML-DSA-65 verification, two-signer atomic-swap fee claims, escrows, offers, shielded pools, or crates/storage)"
 
+# What the proofs mean, in plain words. scripts/check-superstructure checks that every theorem
+# named here is pinned in the package's lean-check.toml.
+
+[[proofs.rules_out]]
+says = "A transfer cannot create or destroy PFT."
+detail = "After any accepted transfer or fee claim, all account balances plus all fees burned add up to the same total as before."
+theorems = ["ExecutionLedger.transfer_conserves_supply", "ExecutionLedger.fee_claim_conserves_supply", "ExecutionLedger.transfer_preserves_nodup", "ExecutionLedger.fee_claim_preserves_nodup"]
+
+[[proofs.rules_out]]
+says = "The same transfer cannot be run twice."
+detail = "Each accepted transfer moves the sender's counter up by exactly one. A transfer with the wrong counter is refused, so running an accepted transfer again fails."
+theorems = ["ExecutionLedger.transfer_rejects_replay", "ExecutionLedger.transfer_rejects_bad_sequence", "ExecutionLedger.transfer_updates_sender"]
+
+[[proofs.rules_out]]
+says = "Nobody can spend more than they have, or fall below the account reserve."
+detail = "A transfer for more than the sender's balance, amount plus fee, is refused. After any accepted transfer the sender and the recipient each hold at least the required reserve of 10."
+needs = "The fee collector address has a reserve of 0."
+theorems = ["ExecutionLedger.transfer_rejects_insufficient_funds", "ExecutionLedger.transfer_updates_sender", "ExecutionLedger.transfer_preserves_recipient_reserve"]
+
+[[proofs.rules_out]]
+says = "A transfer never changes a third party's account."
+detail = "Only the sender and the recipient change. A fee claim changes only the payer."
+theorems = ["ExecutionLedger.transfer_preserves_third_party", "ExecutionLedger.fee_claim_preserves_other_accounts"]
+
+[[proofs.rules_out]]
+says = "An account's key cannot be swapped by a transfer."
+detail = "Once an account is bound to a key, a transfer naming a different key is refused, and an accepted transfer leaves the bound key as it was."
+theorems = ["ExecutionLedger.transfer_rejects_key_mismatch", "ExecutionLedger.transfer_updates_sender"]
+
+[[proofs.rules_out]]
+says = "The fee for a failed transaction cannot be charged twice."
+detail = "A fee is taken only for a rejected transaction. Taking it moves the payer's counter up by one, so the same claim fails the second time. The payer is left at or above the reserve. A receipt already marked as charged (tec_) is never charged again."
+needs = "Single-signer transactions only."
+theorems = ["ExecutionLedger.fee_claim_no_replay_with_original_code", "ExecutionLedger.fee_claim_tec_never_double_claimed", "ExecutionLedger.fee_claim_accepted_never_claimed", "ExecutionLedger.fee_claim_claimed_effects"]
+
+[[proofs.not_covered]]
+says = "That the running Rust code matches the rules the proofs are about."
+checked_by = "nobody"
+detail = "The rules were written down by hand from the Rust. If the Rust changes and the written rules do not, the proofs still pass."
+
+[[proofs.not_covered]]
+says = "That burned fees are really gone."
+checked_by = "nobody"
+detail = "The burned-fee total is a counter that exists only in the model. The Rust ledger has no such field."
+
+[[proofs.not_covered]]
+says = "Money held outside plain accounts."
+checked_by = "tests"
+detail = "The total counts account balances only. Escrows, exchange offers, shielded pools, bridge lanes and FastPay coins are outside this model."
+
+[[proofs.not_covered]]
+says = "Signatures and transaction parsing."
+checked_by = "tests"
+detail = "The model starts after the signature and the envelope have been checked. It takes signature valid as an input."
+
+[[proofs.not_covered]]
+says = "Fee claims on two-signer atomic swaps."
+checked_by = "tests"
+detail = "Only the single-signer fee claim is modelled."
+
+[[proofs.not_covered]]
+says = "Storage on disk and the state root."
+checked_by = "tests"
+detail = "crates/storage is not modelled."
+
 [[proofs]]
 package = "formal/lean/fastpay-v3"
 covers = "crates/execution/src/owned_transfer_recovery.rs (hand-written model of record_fastpay_recovery_reveal_v1/v2 and execute_fastpay_recovery_decision_v1/v2; single committee, no validator lock table or activation height switch)"
+
+# What the proofs mean, in plain words. scripts/check-superstructure checks that every theorem
+# named here is pinned in the package's lean-check.toml.
+
+[[proofs.rules_out]]
+says = "A rival order cannot cancel a payment the validators have certified."
+detail = "If a payment holds a valid certificate, any new cancellation that touches its coins is a cancellation of that payment's own lock, never of a different order. This holds over any sequence of operations."
+needs = "Holds under the recovery v2 rules (fastpay_recovery_v2_activation_height). Assumes fewer than one validator in three is faulty, that an honest validator never signs both a payment and the cancellation of a different order on the same coin, and that signatures cannot be forged."
+theorems = ["FastPayV3.certified_payment_cannot_be_cancelled", "FastPayV3.certified_payment_cannot_be_cancelled_bft", "FastPayV3.traceFixed_certified_payment_never_cancelled", "FastPayV3.cancel_attestations_exclude_conflicting_certificate"]
+
+[[proofs.rules_out]]
+says = "FastPay operations cannot create or destroy value."
+detail = "Over any sequence of wraps, transfers, unwraps, reveals and recovery decisions, live value plus burned fees stays the same, and burned fees never go down. The old recovery rules keep the total too."
+theorems = ["FastPayV3.traceFixed_conserves", "FastPayV3.wrapToOwned_conserves", "FastPayV3.recordRecoveryRevealLive_conserves", "FastPayV3.executeRecoveryDecisionLive_conserves"]
+
+[[proofs.rules_out]]
+says = "A coin that has been decided cannot be spent again."
+detail = "Once a decision or a confirmed transfer fences a coin version, the fence stays for good. Any later certificate that spends that version is refused, including a replay of the same transfer. No coin version carries two different decisions."
+theorems = ["FastPayV3.fenced_blocks_transfer_cert", "FastPayV3.fenced_blocks_unwrap_cert", "FastPayV3.confirmed_transfer_blocks_replay", "FastPayV3.traceFixed_safety", "FastPayV3.no_conflicting_fences_for_ref"]
+
+[[proofs.rules_out]]
+says = "A certified payment cannot get stuck in recovery."
+detail = "If a certified payment is revealed inside its window, any number of times and with any signer sets, the decision after the window confirms it."
+needs = "Holds under the recovery v2 rules. The reveal and decision tables must have room, the coins must not already be fenced, and the payment itself must be able to apply."
+theorems = ["FastPayV3.fixed_recovery_confirm_liveness", "FastPayV3.fixed_reveal_batch_multisubset_invariant", "FastPayV3.fixed_reveal_idempotent_multisubset"]
+
+[[proofs.found]]
+says = "A rival order could cancel a certified payment."
+numbers = "Six validators. Order A on a 100-unit coin holds a certificate. A second order B on the same coin is cancelled at height 102 with no validator evidence, before A can be revealed at height 111. A's reveal at 111 and its decision at 120 are both refused."
+size = "The recipient who was shown a certificate is never paid. The sender keeps the coin. No value is created."
+status = "Fixed in the code (PR #366) as recovery v2, behind fastpay_recovery_v2_activation_height. The repo holds no record that the height is set on a running chain."
+theorems = ["FastPayV3.live_cross_lock_cancel_before_reveal_window", "FastPayV3.live_cross_lock_cancellation_exploit"]
+
+[[proofs.found]]
+says = "Two certificates for the same payment froze its recovery."
+numbers = "Six validators. Two different signer sets certify the same order. Both certificates are revealed, at heights 111 and 112. From height 120 on, every recovery decision for that order is refused."
+size = "The payment can be neither confirmed nor cancelled through recovery."
+status = "Fixed in the code (PR #366) as recovery v2, behind fastpay_recovery_v2_activation_height. The repo holds no record that the height is set on a running chain."
+theorems = ["FastPayV3.live_multisubset_reveal_deadlock_6v", "FastPayV3.live_multisubset_reveal_deadlock_general"]
+
+[[proofs.found]]
+says = "A repeated reveal was refused when the reveal table was full."
+numbers = "With a table of size 1, the first reveal fills it. Sending the same reveal again fails with a resource limit error. Under the new rules it returns the existing entry."
+size = "The real table holds 4,096 entries and is never emptied."
+status = "Fixed in the code (PR #366) as recovery v2, behind fastpay_recovery_v2_activation_height. The repo holds no record that the height is set on a running chain."
+theorems = ["FastPayV3.live_capacity_check_before_dedup_bug"]
+
+[[proofs.not_covered]]
+says = "That the running Rust code matches the rules the proofs are about."
+checked_by = "nobody"
+detail = "The rules were written down by hand from the Rust. If the Rust changes and the written rules do not, the proofs still pass."
+
+[[proofs.not_covered]]
+says = "That an honest validator really refuses to sign both a payment and a rival cancellation."
+checked_by = "tests"
+detail = "The proofs assume it. In the Rust it is the lock table shared by owned_sign_v3 and owned_cancel_attest_v3. The model does not contain that table."
+
+[[proofs.not_covered]]
+says = "More than one committee."
+checked_by = "tests"
+detail = "The model has one fixed committee. Committee rotation, certificates that cross epochs, and the Rust rule that picks which committee may attest a cancellation are not modelled."
+
+[[proofs.not_covered]]
+says = "The switch from the old rules to the new ones."
+checked_by = "tests"
+detail = "The model holds the two rule sets side by side. It does not model the activation height."
 
 [[proofs]]
 package = "formal/lean/navcoin-vault"
 covers = "crates/execution/src/market_policy.rs (mul_div_floor, mul_div_ceil, integer_sqrt_floor, integer_sqrt_ceil, compute_nav_floor*, compute_backing_capacity*, post_mint_backing_invariant_holds*, compute_discount_boundary, compute_premium_boundary, compute_reserve_deploy_cap, compute_mint_cap), crates/execution/src/nav_vault_asset_execution.rs (pftl_uniswap_v2_base_value, apply_pftl_uniswap_primary_subscribe_v2, apply_pftl_uniswap_primary_redeem, and PFTL-Uniswap route transitions), crates/execution/src/b23_facility.rs (b23_facility_credit_minted_inventory, b23_facility_transfer_offer_inventory); hand-written model, see package README for known deviations"
 
+# What the proofs mean, in plain words. scripts/check-superstructure checks that every theorem
+# named here is pinned in the package's lean-check.toml.
+
+[[proofs.rules_out]]
+says = "You cannot take out more than you put in."
+detail = "Buy coins and redeem them at the same price, whole or in pieces. The total paid out is never more than the purchase cost."
+needs = "The split-redemption half holds only under the new rule (navcoin_vault_safety_v1), which is in the code but not switched on."
+theorems = ["NavcoinVault.primary_roundtrip_single_order_vault_favorable", "NavcoinVault.primary_split_redemption_fixed_with_floor_base_value"]
+
+[[proofs.rules_out]]
+says = "Coins cannot appear or vanish when they move to Ethereum and back."
+detail = "Export, refund, arrival and return leave total supply unchanged. Coins out on Ethereum plus coins promised for export stay at or under the route's cap."
+theorems = ["NavcoinVault.bridge_transitions_conserve_authorized_supply", "NavcoinVault.steps_preserves_valid"]
+
+[[proofs.rules_out]]
+says = "A paused route cannot issue coins or send more to Ethereum."
+detail = "While a route is paused, no operation raises the coins exposed on Ethereum, and no ordinary operation raises supply."
+needs = "For the issuer's own mint, this holds only under the new rule (navcoin_vault_safety_v1), which is in the code but not switched on."
+theorems = ["NavcoinVault.paused_blocks_exposure_increase", "NavcoinVault.paused_core_route_blocks_supply_mint", "NavcoinVault.b23_credit_v1_refuses_unless_live"]
+
+[[proofs.rules_out]]
+says = "The published price floor and mint room are never overstated."
+detail = "The NAV floor is never above the value per coin. The published room to mint is never more than the reserve can back. The mint cap is never above any of its five limits."
+needs = "The mint-room half holds only under the new rule (navcoin_vault_safety_v1), which is in the code but not switched on."
+theorems = ["NavcoinVault.computeNavFloor_satisfies_backing_invariant", "NavcoinVault.computeBackingCapacityCeil_preserves_invariant", "NavcoinVault.computeMintCap_bounded_by_all_limits"]
+
+[[proofs.found]]
+says = "Redeeming one coin at a time paid out almost double."
+numbers = "Buy 100 atoms for 101. Redeem them one at a time. The old rule rounded each payout up, so 100 redemptions paid 200."
+size = "On the live chain the leak is at most 0.000001 USDC per redemption."
+status = "Fixed in the code (PR #368). Not switched on: devnet-2 still runs the old rule."
+theorems = ["NavcoinVault.primary_split_redemption_par_extracts_profit"]
+
+[[proofs.found]]
+says = "The published room to mint could be far too high."
+numbers = "With 1.00 dollar of assets and a hair under one coin of supply, the old rule published room for 10,000,000,000 more atoms. The true room was 1."
+size = "No mint reads the figure, so no coins were minted because of it."
+status = "Fixed in the code (PR #368). Not switched on."
+theorems = ["NavcoinVault.computeBackingCapacity_floor_violates_invariant_default_scale", "NavcoinVault.computeBackingCapacity_floor_violates_invariant_general"]
+
+[[proofs.found]]
+says = "The issuer could mint into a paused route."
+numbers = "On a paused route with live value switched off, the old issuer mint still raised supply by 1,000,000 atoms."
+size = "Only the asset's issuer can sign that mint, and the issuer can also unpause the route."
+status = "Fixed in the code (PR #368). Not switched on."
+theorems = ["NavcoinVault.paused_b23_credit_mints_supply_counterexample"]
+
+[[proofs.not_covered]]
+says = "That the running Rust code matches the rules the proofs are about."
+checked_by = "nobody"
+detail = "The rules were written down by hand from the Rust. If the Rust changes and the written rules do not, the proofs still pass."
+
+[[proofs.not_covered]]
+says = "That the chain refuses a mint which would leave supply unbacked."
+checked_by = "nobody"
+detail = "The chain computes and publishes the backing figures. No mint checks them."
+
+[[proofs.not_covered]]
+says = "Overflow, replay, expiry, stale prices and signatures."
+checked_by = "tests"
+detail = "These are left out of the written rules. The proofs use unlimited whole numbers."
+
 [[proofs]]
 package = "formal/lean/bridge-finality"
 covers = "crates/types/src/solana_bridge.rs (SolanaLightClient::validate, slot_epoch, client_at, apply_verified_handoff, successor_from), crates/execution/src/solana_bridge.rs (apply_proof, credit_verified), crates/execution/src/nav_vault_asset_execution.rs (apply_pftl_uniswap_export_debit, _destination_consume, _refund_source, _return_import), crates/execution/src/pftl_uniswap_ethereum_verification.rs (verify_destination_consume, verify_source_refund, verify_return_import); package also models Solidity contracts (PFTLReceiptFinalityVerifierV1/V2.sol, PFTLUniswapPrimaryMarketV2.sol) and crates/bridge/src/lib.rs (hand-written model; SP1/handoff soundness assumed)"
+
+# What the proofs mean, in plain words. scripts/check-superstructure checks that every theorem
+# named here is pinned in the package's lean-check.toml.
+
+[[proofs.rules_out]]
+says = "An exported packet cannot be both delivered and refunded."
+detail = "On the L1, a packet marked delivered stays delivered and can never become refunded. A packet marked refunded stays refunded and can never become delivered."
+theorems = ["BridgeFinality.ExportRefund.l1_destination_consumed_absorbing", "BridgeFinality.ExportRefund.l1_source_refunded_absorbing", "BridgeFinality.ExportRefund.l1_export_refund_mutual_exclusion"]
+
+[[proofs.rules_out]]
+says = "Export, refund and return never change the total the L1 accounts for."
+detail = "Coins spendable on the L1, coins promised to packets in flight and coins the L1 counts as on Ethereum always add up to the starting supply."
+theorems = ["BridgeFinality.ExportRefund.l1_supply_conservation"]
+
+[[proofs.rules_out]]
+says = "Bridging to Ethereum cannot create coins."
+detail = "Coins spendable on the L1 plus wrapped coins still outstanding on Ethereum never exceed the starting supply. A packet refunded on the L1 was not minted on Ethereum and can never be minted there."
+needs = "Holds for BFT_CHECKPOINT routes with unverified replay switched off. Assumes the Ethereum events the L1 reads are correct and final."
+theorems = ["BridgeFinality.ExportRefund.bft_route_cross_chain_supply_bound", "BridgeFinality.ExportRefund.bft_route_no_refund_and_eth_mint", "BridgeFinality.ExportRefund.bft_route_refund_blocks_future_eth_mint"]
+
+[[proofs.rules_out]]
+says = "A Solana deposit is never credited twice, and never against an unknown validator set."
+detail = "No deposit id is credited twice. Every credited deposit was checked against a validator set reached by proven handoffs from the route's pinned starting point."
+needs = "Assumes the Solana handoff proof program is correct. The proofs do not check it."
+theorems = ["BridgeFinality.SolanaBridge.solana_no_duplicate_deposit_credit", "BridgeFinality.SolanaBridge.solana_epoch_authenticated_validator_binding"]
+
+[[proofs.rules_out]]
+says = "A Solana deposit batch cannot add more coins than the batch total."
+detail = "An accepted batch raises issued supply by exactly the sum of its deposits and raises the cap by at most that sum. Supply ends at or under the cap."
+theorems = ["BridgeFinality.SolanaBridge.solana_batch_cap_bound", "BridgeFinality.SolanaBridge.solana_single_receipt_cap_bound"]
+
+[[proofs.not_covered]]
+says = "That the running Rust code matches the rules the proofs are about."
+checked_by = "nobody"
+detail = "The rules were written down by hand from the Rust. If the Rust changes and the written rules do not, the proofs still pass."
+
+[[proofs.not_covered]]
+says = "That the proof programs and the Ethereum event proofs are correct."
+checked_by = "tests"
+detail = "The results assume them. The checkpoint and receipt-proof code is not modelled."
+
+[[proofs.not_covered]]
+says = "Operator-run (CONTROLLED) routes."
+checked_by = "tests"
+detail = "The supply result is for BFT_CHECKPOINT routes only. The model has no operator. In the model, a route that does not read Ethereum lets one packet be refunded and minted: 100 spendable plus 10 minted against a supply of 100. The Rust treats these routes as rehearsal-only."
+
+[[proofs.not_covered]]
+says = "That a credited Solana deposit really happened."
+checked_by = "tests"
+detail = "The deposit proof is left open in the model. The cap results limit growth to what a batch claims, not to what was proven on Solana."
+
+[[proofs.not_covered]]
+says = "That a failed Solana batch leaves no half-applied credits."
+checked_by = "tests"
+detail = "In the model a refused batch has no result at all. The Rust undoes partial work with a scratch ledger, which is not modelled."
+
+[[proofs.not_covered]]
+says = "Numbers too large to fit."
+checked_by = "tests"
+detail = "The proofs use unlimited whole numbers. The Rust uses fixed-size numbers and refuses the transaction on overflow."
 
 [[verification]]
 path = "crates/fuzz_harness"

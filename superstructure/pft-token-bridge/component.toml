@@ -14,6 +14,60 @@ path = "docs/specs/pft-erc20-base-bridge-phase2-design-20261026.md"
 package = "formal/lean/pft-lock"
 covers = "crates/pft-token-contracts/src/PFTLockV1.sol (constructor bounds, lock/lockWithPermit core accounting, release solvency and trace-level withdrawal/burn replay rejection, plus unsolicited plainTransferIn under the well-behaved-token assumption of PFTLockV1.sol:85; does not cover fixed-supply invariant PFTLockV1.sol:86-88, constructor ZeroAddress/NoCode checks, EIP-2612 permit fallback, PFTToken.sol, crates/pft_lane_proofs, or SP1 verifier)"
 
+# What the proofs mean, in plain words. scripts/check-superstructure checks that every theorem
+# named here is pinned in the package's lean-check.toml.
+
+[[proofs.rules_out]]
+says = "The lock contract cannot pay out more than was locked."
+detail = "Total released never exceeds total locked. A release larger than what is still locked is refused."
+theorems = ["PftLock.releaseTokens_preserves_valid_and_marks_consumed", "PftLock.lockTokens_preserves_valid", "PftLock.initLock_valid"]
+
+[[proofs.rules_out]]
+says = "The contract always holds enough PFT to cover what is still locked."
+detail = "After any lock, release or stray transfer in, the token balance is at least total locked minus total released. Tokens sent straight to the contract do not add to what can be released."
+needs = "Assumes the PFT token is well behaved: nothing lowers the contract's balance except a release."
+theorems = ["PftLock.lockTokens_preserves_valid", "PftLock.releaseTokens_preserves_valid_and_marks_consumed", "PftLock.plainTransferIn_preserves_valid"]
+
+[[proofs.rules_out]]
+says = "The same withdrawal or the same burn cannot be released twice."
+detail = "Once a release is paid, every later release that reuses its withdrawal id or its burn id is refused, whatever happens in between."
+theorems = ["PftLock.releaseTokens_rejects_replay_reachable", "PftLock.reachable_consumed_mono", "PftLock.step_consumed_mono"]
+
+[[proofs.rules_out]]
+says = "Two locks never share a number."
+detail = "Each accepted lock takes the next number in order, and total locked goes up by exactly the amount locked."
+theorems = ["PftLock.lockTokens_preserves_valid"]
+
+[[proofs.rules_out]]
+says = "No lock is recorded outside the size limits."
+detail = "The minimum lock is at least 10 and at most the maximum. Every recorded lock is between the minimum and the maximum."
+theorems = ["PftLock.initLock_valid", "PftLock.lockTokens_preserves_valid"]
+
+[[proofs.not_covered]]
+says = "That the running Solidity code matches the rules the proofs are about."
+checked_by = "nobody"
+detail = "The rules were written down by hand from the Solidity. If the Solidity changes and the written rules do not, the proofs still pass."
+
+[[proofs.not_covered]]
+says = "That a release matches a real burn on the L1."
+checked_by = "tests"
+detail = "In the model the amount is free once the proof flag is true. The SP1 finality verifier and crates/pft_lane_proofs are not modelled."
+
+[[proofs.not_covered]]
+says = "That what is still locked stays within the token's fixed supply."
+checked_by = "tests"
+detail = "This rule of the contract (PFTLockV1.sol lines 86 to 88) is not modelled. PFTToken.sol is not modelled."
+
+[[proofs.not_covered]]
+says = "That the PFT token is well behaved."
+checked_by = "tests"
+detail = "The proofs assume a standard token: no rebasing, no clawback."
+
+[[proofs.not_covered]]
+says = "The permit path, re-entry, token code checks and overflow."
+checked_by = "tests"
+detail = "lockWithPermit's fallback, the re-entry guard and the constructor's zero-address and no-code checks are left out of the written rules."
+
 [code]
 paths = ["crates/pft-token-contracts", "crates/pft_lane_proofs", "lane-mainnet"]
 keywords = ["pft_lane", "pft-lane"]   # source files that name one of these belong to this component

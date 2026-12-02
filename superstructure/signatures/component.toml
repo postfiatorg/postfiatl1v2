@@ -15,6 +15,61 @@ path = "docs/specs/mldsa-ntt-precompile-spec.md"
 package = "formal/lean/crypto-provider"
 covers = "crates/crypto_provider/src/lib.rs (the 4 signing contexts in lib.rs:19-22, MlDsa65PreparedCache, prepared_ml_dsa_65_verify, ml_dsa_65_verify_arrays_reference — cached path exists only under feature mldsa-guest-acceleration), crates/crypto_provider/src/address.rs (parse_address, format_checksummed, validate_canonical_address, recipient_error_code; does not cover ~25 signing contexts in crates/node, crates/ordering_fast, and crates/types, lib.rs:114-119 length checks, FIPS 204 lattice math, or SP1 NTT precompiles)"
 
+# What the proofs mean, in plain words. scripts/check-superstructure checks that every theorem
+# named here is pinned in the package's lean-check.toml.
+
+[[proofs.rules_out]]
+says = "The fast signature check can never give a different answer from the plain one."
+detail = "The fast path keeps recently used public keys ready in a cache. For every key, message, signature and label it returns exactly what the uncached check returns."
+needs = "The fast path is compiled only when the mldsa-guest-acceleration feature is on."
+theorems = ["CryptoProvider.preparedVerify_eq_reference"]
+
+[[proofs.rules_out]]
+says = "The key cache can never hold a wrong key or grow past 64 keys."
+detail = "After any number of lookups and evictions, the cache holds at most 64 keys, no key twice, and each stored entry is the correct prepared form of its key."
+theorems = ["CryptoProvider.empty_cache_sound", "CryptoProvider.prepareKey_preserves_sound", "CryptoProvider.preparedVerify_eq_reference"]
+
+[[proofs.rules_out]]
+says = "The four signing labels in this crate are never the same."
+detail = "Transactions, block certificates, bridge witnesses and admission receipts are each signed under their own label. The labels are what stop a signature made for one purpose being accepted for another. The proof shows only that the four labels differ."
+needs = "Covers 4 labels. About 25 more are defined in other crates and are not checked here."
+theorems = ["CryptoProvider.signature_contexts_pairwise_distinct"]
+
+[[proofs.rules_out]]
+says = "A correctly written address is never refused or read as a different address."
+detail = "Take any address of 'pf' plus 40 hex characters and write it in its checksummed mixed-case form. Reading it back always succeeds and gives the same lowercase address."
+theorems = ["CryptoProvider.checksum_roundtrip_accepted"]
+
+[[proofs.rules_out]]
+says = "A signed transaction can never carry an address in anything but its one lowercase form."
+detail = "The strict check refuses any accepted spelling that is not the lowercase form, including the mixed-case checksummed form. A 'PF', 'Pf' or 'pF' prefix is always refused. Every malformed address maps to the error code invalid_recipient_address."
+theorems = ["CryptoProvider.parseCanonicalAddress_rejects_noncanonical", "CryptoProvider.checksummed_mixed_case_rejected_as_canonical", "CryptoProvider.uppercase_prefix_rejected", "CryptoProvider.malformed_iff_invalid_recipient_address"]
+
+[[proofs.not_covered]]
+says = "That the running Rust code matches the rules the proofs are about."
+checked_by = "nobody"
+detail = "The rules were written down by hand from crates/crypto_provider/src/lib.rs and address.rs. If the Rust changes and the written rules do not, the proofs still pass."
+
+[[proofs.not_covered]]
+says = "That the signature scheme itself is secure or correctly implemented."
+checked_by = "tests"
+detail = "The ML-DSA-65 mathematics, key generation, signing and the SP1 speed-ups are treated as a black box."
+
+[[proofs.not_covered]]
+says = "The other signing labels."
+checked_by = "nobody"
+detail = "About 25 labels in crates/node, crates/ordering_fast and crates/types are outside this package. Nothing here shows that they differ from each other or from these four."
+
+[[proofs.not_covered]]
+says = "That the checksum catches a mistyped address."
+checked_by = "tests"
+detail = "The proofs treat the checksum hash as an unknown function. They show a correct address is accepted. They do not show how likely a typo is to be caught."
+
+[[proofs.not_covered]]
+says = "Key and signature length checks, and the order of error messages."
+checked_by = "tests"
+detail = "The length checks at lib.rs:114-119 are left out. For addresses with non-ASCII characters the Rust and the written rules can report different errors."
+
 [code]
 paths = ["crates/crypto_provider"]
 keywords = ["mldsa", "ml_dsa"]   # source files that name one of these belong to this component

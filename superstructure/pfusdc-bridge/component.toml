@@ -14,6 +14,60 @@ path = "docs/specs/pfusdc-arc-tier4-spec-20260828.md"
 package = "formal/lean/pfusdc-vault"
 covers = "crates/ethereum-contracts/src/ERC20BridgeVaultV2.sol (constructor, transferOwnership, setPaused, depositV2, withdrawWithProof — trace-level deposit/withdrawal/burn replay rejection, owner-only access checks, pause guards, and a ghost-ledger balance identity; withdrawals are not tied to burns and no pfUSDC supply/liability is modelled; does not cover PFTLFinalityVerifierV1.sol, ERC20BridgeVaultL1.sol, PfUsdcIngressAnchorV1.sol, Arc/Nitro contracts, crates/pfusdc_proofs, or ops/b24-replacement/contracts)"
 
+# What the proofs mean, in plain words. scripts/check-superstructure checks that every theorem
+# named here is pinned in the package's lean-check.toml.
+
+[[proofs.rules_out]]
+says = "The same deposit cannot be recorded twice."
+detail = "Once the vault accepts a deposit id, every later deposit with that id is refused, whatever happens in between."
+theorems = ["PfUsdcVault.depositV2_rejects_replay_reachable", "PfUsdcVault.depositV2_preserves_valid_and_marks_seen", "PfUsdcVault.reachable_sets_mono"]
+
+[[proofs.rules_out]]
+says = "The same withdrawal or the same burn cannot be paid out twice."
+detail = "Once a withdrawal is paid, every later withdrawal that reuses its withdrawal id or its burn id is refused."
+theorems = ["PfUsdcVault.withdrawWithProof_rejects_replay_reachable", "PfUsdcVault.withdrawWithProof_preserves_valid_and_marks_consumed", "PfUsdcVault.reachable_sets_mono"]
+
+[[proofs.rules_out]]
+says = "A paused vault takes no deposits and pays no withdrawals."
+detail = "While the pause flag is on, every deposit and every withdrawal is refused."
+theorems = ["PfUsdcVault.paused_blocks_deposit", "PfUsdcVault.paused_blocks_withdrawal"]
+
+[[proofs.rules_out]]
+says = "Only the owner can pause the vault or hand it to a new owner."
+detail = "Any other caller is refused. The vault is never left with an empty owner address."
+theorems = ["PfUsdcVault.setPaused_rejects_non_owner", "PfUsdcVault.transferOwnership_rejects_non_owner", "PfUsdcVault.transferOwnership_preserves_valid", "PfUsdcVault.initVault_valid"]
+
+[[proofs.rules_out]]
+says = "The vault's token balance never drifts from its deposits and withdrawals."
+detail = "The tokens the vault holds always equal its starting balance, plus everything deposited, minus everything withdrawn."
+needs = "The running totals exist only in the model. The contract does not store them. Tokens sent straight to the vault, outside a deposit, are not modelled."
+theorems = ["PfUsdcVault.initVault_valid", "PfUsdcVault.depositV2_preserves_valid_and_marks_seen", "PfUsdcVault.withdrawWithProof_preserves_valid_and_marks_consumed", "PfUsdcVault.setPaused_preserves_valid", "PfUsdcVault.transferOwnership_preserves_valid"]
+
+[[proofs.not_covered]]
+says = "That the running Solidity code matches the rules the proofs are about."
+checked_by = "nobody"
+detail = "The rules were written down by hand from the Solidity. If the Solidity changes and the written rules do not, the proofs still pass."
+
+[[proofs.not_covered]]
+says = "That a withdrawal matches a real burn on the L1."
+checked_by = "tests"
+detail = "In the model the amount is free once the proof flag is true. The proof check lives in PFTLFinalityVerifierV1.sol and the SP1 program, which are not modelled."
+
+[[proofs.not_covered]]
+says = "That pfUSDC in circulation is backed by the vault."
+checked_by = "nobody"
+detail = "The model has no pfUSDC supply and no record of what the bridge owes."
+
+[[proofs.not_covered]]
+says = "The other bridge contracts and the proof crates."
+checked_by = "tests"
+detail = "ERC20BridgeVaultL1.sol, PfUsdcIngressAnchorV1.sol, the Arc and Nitro contracts, crates/pfusdc_proofs and ops/b24-replacement/contracts are not modelled."
+
+[[proofs.not_covered]]
+says = "Re-entry, token code checks, deposit id hashing and overflow."
+checked_by = "tests"
+detail = "These are left out of the written rules. The proofs use unlimited whole numbers."
+
 [code]
 paths = ["crates/pfusdc_proofs", "crates/arc-conformance", "crates/arc-sp1-contracts", "crates/ethereum-contracts", "tools/pftl-ingress-groth16-verify"]
 keywords = ["pfusdc"]   # source files that name one of these belong to this component

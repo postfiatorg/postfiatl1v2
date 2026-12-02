@@ -33,6 +33,77 @@ path = "docs/review/finality-consensus-review-20260915.md"
 package = "formal/lean/consensus-v2"
 covers = "hand-written model of crates/ordering_fast/src/consensus_v2.rs (prepare/precommit/timeout safety, round monotonicity, timeout-QC merge, view-change quorum); does not model crates/mempool_dag, ML-DSA-65 signatures, crates/node persistence/transport, or end-to-end network liveness"
 
+# What the proofs mean, in plain words. scripts/check-superstructure checks that every theorem
+# named here is pinned in the package's lean-check.toml.
+
+[[proofs.rules_out]]
+says = "Two different blocks cannot be ordered at the same height."
+detail = "Any two finality certificates for one height name the same block, whatever round each came from."
+needs = "Fewer than a third of validators are faulty, and nobody can forge an honest validator's signature. The proofs assume the second; they do not prove it."
+theorems = ["ConsensusV2.bft_verifyCommit_agreement", "ConsensusV2.bft_commit_agreement"]
+
+[[proofs.rules_out]]
+says = "A validator never votes in a round older than one it has already voted in."
+detail = "Each allowed vote or timeout leaves the validator's highest signed rounds the same or higher. It signs at most one first-stage vote, one final vote and one timeout per round."
+theorems = ["ConsensusV2.HonestStep.preserves", "ConsensusV2.requireMonotoneRound_ok_iff", "ConsensusV2.honest_prepare_unique", "ConsensusV2.honest_precommit_unique", "ConsensusV2.honest_timeout_unique"]
+
+[[proofs.rules_out]]
+says = "A round change cannot hide the newest certificate a validator reported."
+detail = "When validators give up on a round, each reports the newest certificate it holds. The certificate carried into the next round ranks at or above every one that was reported."
+needs = "Proved for the new timeout rule (PR #367), which sits behind an activation height. docs/specs/mempool-and-ordering-v1.md says devnet-2 still runs the old rule."
+theorems = ["ConsensusV2.tc_high_qc_dominates_reported", "ConsensusV2.verifyTimeoutCertificate_highQc"]
+
+[[proofs.rules_out]]
+says = "The order in which timeout votes arrive cannot change the result."
+detail = "Under the new rule, the same set of timeout votes gives the same answer in any order. Wherever the old rule gave an answer, the new rule gives the same one."
+needs = "The new timeout rule (PR #367) sits behind an activation height. docs/specs/mempool-and-ordering-v1.md says devnet-2 still runs the old rule."
+theorems = ["ConsensusV2.highestTimeoutQcFixed_perm", "ConsensusV2.highestTimeoutQcFixed_eq_of_same_reported", "ConsensusV2.highestTimeoutQcFixed_extends_strict"]
+
+[[proofs.rules_out]]
+says = "Genuine timeout votes are never refused."
+detail = "Under the new rule, when two thirds of validators plus one send valid timeout votes for one round, a valid timeout certificate always exists. This holds for any number of validators."
+needs = "The new timeout rule (PR #367) sits behind an activation height. docs/specs/mempool-and-ordering-v1.md says devnet-2 still runs the old rule. It also assumes fewer than a third of validators are faulty and signatures cannot be forged."
+theorems = ["ConsensusV2.highestTimeoutQcFixed_ok_of_authentic_prepare_qcs", "ConsensusV2.verifyTimeoutCertificate_ok_of_authentic_votes"]
+
+[[proofs.rules_out]]
+says = "A refused proposal cannot use up the proposer's one vote for the round."
+detail = "The proposer now checks a proposal before it records its own vote. A wrong block or an already used round is refused with the record untouched, so the right block can still be proposed."
+theorems = ["ConsensusV2.fixed_proposer_preserves_vote_lock_on_mismatch", "ConsensusV2.fixed_proposer_preserves_vote_lock_on_spent_view"]
+
+[[proofs.found]]
+says = "The released timeout rule could refuse every group of timeout votes, and its answer depended on vote order."
+numbers = "Four validators hold two certificates for the same block 42, signed by {0,1,2} and {0,1,3}. The released rule refuses every group of three or four timeout votes. In a second example the same three votes are refused in one order and accepted in another."
+size = "The height cannot move to the next round, so ordering stops there. It needs one faulty leader or a manual re-certification."
+status = "Fixed in the code (PR #367). Not switched on: the new rule sits behind an activation height and docs/specs/mempool-and-ordering-v1.md says devnet-2 still runs the old rule."
+theorems = ["ConsensusV2.bug1_every_quorum_deadlocks_highestTimeoutQc", "ConsensusV2.bug1_highestTimeoutQc_order_dependent", "ConsensusV2.bug1_fixed_succeeds_every_quorum"]
+
+[[proofs.found]]
+says = "A proposer that tried a wrong block locked itself out of proposing the right one."
+numbers = "Height 1707, round 1. The old proposer recorded its vote for a wrong block before checking it. The proposal was refused, and its retry with the right block was then refused with 'conflicting block proposal vote already recorded'."
+size = "The retry in that round was refused."
+status = "Fixed in the code (commits eb0981e71 and f684e216a)."
+theorems = ["ConsensusV2.pre_fix_reproposal_burns_vote_lock"]
+
+[[proofs.not_covered]]
+says = "That the running Rust code matches the rules the proofs are about."
+checked_by = "nobody"
+detail = "The rules were written down by hand from crates/ordering_fast/src/consensus_v2.rs. If the Rust changes and the written rules do not, the proofs still pass."
+
+[[proofs.not_covered]]
+says = "The mempool."
+checked_by = "tests"
+detail = "crates/mempool_dag has no Lean model. The proofs say nothing about which transactions get into a block or in what order inside it."
+
+[[proofs.not_covered]]
+says = "That every round change ends in a final block."
+checked_by = "tests"
+detail = "The proofs about accepting a proposal are about one validator at a time. They do not show that enough validators accept. A validator that times out and then locks in the same round costs one extra round (issue #375)."
+
+[[proofs.not_covered]]
+says = "Signatures, storage, transport and timers."
+checked_by = "tests"
+detail = "The proofs assume signatures cannot be forged. Saving state to disk, restarts, message delivery and the activation-height switch are left out of the written rules."
+
 [[verification]]
 path = "crates/fuzz_harness"
 kind = "fuzz harness"

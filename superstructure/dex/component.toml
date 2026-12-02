@@ -15,6 +15,61 @@ path = "docs/specs/xrpl-dex-v1-design.md"
 package = "formal/lean/dex-orderbook"
 covers = "docs/specs/xrpl-dex-v1-design.md, crates/execution/src/fees_offer_planning.rs (compare_offer_price_for_taker reflexivity/transitivity only, apply_offer_fills limit-ratio guard and close zeroing, cancel zeroing), crates/execution/src/issued_asset_ledger_helpers.rs (model-only locked-fund conservation), crates/types/src/market_nav_asset_types.rs (Offer.WellFormed loosely based on Offer::validate; does not cover exact GCD fill sizing, multi-offer traversal, FIFO tie-breaking, account-reserve checks, issuer-cannot-offer rule, trustlines, or fees)"
 
+# What the proofs mean, in plain words. scripts/check-superstructure checks that every theorem
+# named here is pinned in the package's lean-check.toml.
+
+[[proofs.rules_out]]
+says = "An order never fills at a worse price than its limit."
+detail = "Every accepted fill pays the maker at least the order's asking rate for what the maker hands over. The rate is measured on what is left of the order at that moment."
+theorems = ["DexOrderbook.fillOffer_preserves_wf_and_price"]
+
+[[proofs.rules_out]]
+says = "An order never gives out more than it offered."
+detail = "A fill larger than what is left of the order is refused. After each fill the total filled is still at or under the original size."
+theorems = ["DexOrderbook.fillOffer_preserves_wf_and_price", "DexOrderbook.createOffer_wf_and_conserves_funds", "DexOrderbook.createResidualOffer_wf_and_conserves_funds"]
+
+[[proofs.rules_out]]
+says = "A maker's locked funds cannot vanish or appear from nowhere."
+detail = "Placing or cancelling an order only moves funds between the maker's free balance and locked balance. The total stays the same. A fill lowers the total by exactly what the maker sold."
+needs = "The locked balance is a bookkeeping device of the proof. The Rust code has no single record with that name."
+theorems = ["DexOrderbook.createOffer_wf_and_conserves_funds", "DexOrderbook.createResidualOffer_wf_and_conserves_funds", "DexOrderbook.fillOffer_preserves_wf_and_price", "DexOrderbook.cancelOffer_conserves_funds_and_blocks_reuse"]
+
+[[proofs.rules_out]]
+says = "An order that was just cancelled cannot be filled or cancelled again."
+detail = "Cancelling sets what is left of the order to zero and returns the locked funds. Any fill or second cancel on it is then refused."
+theorems = ["DexOrderbook.cancelOffer_conserves_funds_and_blocks_reuse"]
+
+[[proofs.rules_out]]
+says = "The price comparison never contradicts itself."
+detail = "An order is at least as good as itself. If order A is at least as good as B, and B at least as good as C, then A is at least as good as C. Prices are compared with whole numbers only."
+needs = "The middle order must still have something left to sell."
+theorems = ["DexOrderbook.priceLe_refl", "DexOrderbook.priceLe_trans"]
+
+[[proofs.not_covered]]
+says = "That the running Rust code matches the rules the proofs are about."
+checked_by = "nobody"
+detail = "The rules were written down by hand from the Rust and the design document. If the Rust changes and the written rules do not, the proofs still pass."
+
+[[proofs.not_covered]]
+says = "The exact size of each fill."
+checked_by = "tests"
+detail = "The Rust works out fill amounts with a whole-number sizing rule. The proofs only check that a given fill respects the limit price."
+
+[[proofs.not_covered]]
+says = "Matching one order against many, and who goes first at the same price."
+checked_by = "tests"
+detail = "The proofs look at one order at a time. They do not show the book is sorted, that the best price is taken first, or that equal prices fill oldest first."
+
+[[proofs.not_covered]]
+says = "Reserves, fees, trust limits, freezes, expiry and the rule that an issuer cannot place orders."
+checked_by = "tests"
+detail = "These checks are left out of the written rules."
+
+[[proofs.not_covered]]
+says = "Numbers too large to fit."
+checked_by = "tests"
+detail = "The proofs use unlimited whole numbers. The Rust uses fixed-size numbers."
+
 [code]
 paths = []
 keywords = ["order_book", "orderbook"]   # source files that name one of these belong to this component
