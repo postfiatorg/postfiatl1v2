@@ -10,6 +10,10 @@ depends_on = []       # other component ids; code-level dependencies are derived
 [spec]
 path = "docs/specs/identity-flag-pipeline-spec-20261023.md"
 
+[[proofs]]
+package = "formal/lean/identity-flags"
+covers = "docs/specs/identity-flag-pipeline-spec-20261023.md (flag decision rule, two-owner byte-convergent admissibility, SHADOW_ONLY invariant, and incumbent protection)"
+
 [code]
 paths = []
 keywords = ["identity_flag", "identity-flag"]   # source files that name one of these belong to this component
