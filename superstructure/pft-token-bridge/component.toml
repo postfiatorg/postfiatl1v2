@@ -12,7 +12,7 @@ path = "docs/specs/pft-erc20-base-bridge-phase2-design-20261026.md"
 
 [[proofs]]
 package = "formal/lean/pft-lock"
-covers = "crates/pft-token-contracts/src/PFTLockV1.sol (lock/release solvency conservation, sequential nonces, reserve floor, and withdrawal/burn replay protection; does not cover crates/pft_lane_proofs or SP1 verifier)"
+covers = "crates/pft-token-contracts/src/PFTLockV1.sol (constructor bounds, lock/lockWithPermit core accounting, release solvency and trace-level withdrawal/burn replay rejection, plus unsolicited plainTransferIn under the well-behaved-token assumption of PFTLockV1.sol:85; does not cover fixed-supply invariant PFTLockV1.sol:86-88, constructor ZeroAddress/NoCode checks, EIP-2612 permit fallback, PFTToken.sol, crates/pft_lane_proofs, or SP1 verifier)"
 
 [code]
 paths = ["crates/pft-token-contracts", "crates/pft_lane_proofs", "lane-mainnet"]

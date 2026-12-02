@@ -221,22 +221,77 @@ theorem releaseTokens_preserves_valid_and_marks_consumed
             simp only [Bool.or_eq_true, bne_iff_ne, decide_eq_true_eq, not_or] at hdelta
             refine ⟨⟨h1, h2, by dsimp only; omega, by dsimp only; omega, h5, h6, hnd, h7⟩, by simp, by simp⟩
 
-/-- Replaying either a consumed `withdrawalCommitment` or `burnCommitment` is rejected. -/
-theorem releaseTokens_rejects_replay
-    (st st' : LockState) (p1 p2 : Bool)
+/-- Single `PFTLockV1` transition (`plainTransferIn`, `lockTokens`, or `releaseTokens`). -/
+inductive Step : LockState → LockState → Prop where
+  | plainIn (st : LockState) (extra : Nat) : Step st (plainTransferIn st extra)
+  | lock {st st' : LockState} {holder amt rlen rhash rx nonce : Nat}
+      (h : lockTokens st holder amt rlen rhash rx = some (nonce, st')) : Step st st'
+  | release {st st' : LockState} {p : Bool} {rec amt wc bc s r : Nat}
+      (h : releaseTokens st p rec amt wc bc s r = some st') : Step st st'
+
+/-- Reflexive-transitive reachability over modelled `PFTLockV1` transitions. -/
+inductive Reachable : LockState → LockState → Prop where
+  | refl (st : LockState) : Reachable st st
+  | step {st₁ st₂ st₃ : LockState}
+      (hr : Reachable st₁ st₂) (hs : Step st₂ st₃) : Reachable st₁ st₃
+
+/-- Monotonicity across every single `Step`: `consumedWithdrawals` and `consumedBurns` only grow. -/
+theorem step_consumed_mono {st st' : LockState} (hs : Step st st') :
+    (∀ wc, st.consumedWithdrawals.contains wc = true → st'.consumedWithdrawals.contains wc = true) ∧
+    (∀ bc, st.consumedBurns.contains bc = true → st'.consumedBurns.contains bc = true) := by
+  cases hs with
+  | plainIn => exact ⟨fun _ h => h, fun _ h => h⟩
+  | lock h =>
+    unfold lockTokens at h
+    split at h; · contradiction
+    split at h; · contradiction
+    split at h; · contradiction
+    injection h with hpair; injection hpair with _ hst'; subst hst'
+    exact ⟨fun _ h => h, fun _ h => h⟩
+  | release h =>
+    unfold releaseTokens at h
+    split at h; · contradiction
+    split at h; · contradiction
+    split at h; · contradiction
+    split at h; · contradiction
+    split at h; · contradiction
+    injection h with hst'; subst hst'
+    refine ⟨fun wc hwc => ?_, fun bc hbc => ?_⟩
+    · simp only [List.contains_cons, hwc, Bool.or_true]
+    · simp only [List.contains_cons, hbc, Bool.or_true]
+
+/-- Monotonicity across arbitrary reachable traces. -/
+theorem reachable_consumed_mono {st st' : LockState} (hr : Reachable st st') :
+    (∀ wc, st.consumedWithdrawals.contains wc = true → st'.consumedWithdrawals.contains wc = true) ∧
+    (∀ bc, st.consumedBurns.contains bc = true → st'.consumedBurns.contains bc = true) := by
+  induction hr with
+  | refl => exact ⟨fun _ h => h, fun _ h => h⟩
+  | step _ hs ih =>
+    rcases ih with ⟨hwc, hbc⟩
+    rcases step_consumed_mono hs with ⟨hwc', hbc'⟩
+    exact ⟨fun wc h => hwc' wc (hwc wc h), fun bc h => hbc' bc (hbc bc h)⟩
+
+/-- Trace-level replay rejection: once `releaseTokens` accepts `(wc1, bc1)`, every
+    reachable state `st₂` rejects replaying either `wc1` or `bc1`. -/
+theorem releaseTokens_rejects_replay_reachable
+    (st st₁ st₂ : LockState) (p1 p2 : Bool)
     (rec1 amt1 wc1 bc1 s1 r1 rec2 amt2 wc2 bc2 s2 r2 : Nat)
     (hv : st.Valid)
-    (h : releaseTokens st p1 rec1 amt1 wc1 bc1 s1 r1 = some st')
+    (h : releaseTokens st p1 rec1 amt1 wc1 bc1 s1 r1 = some st₁)
+    (hr : Reachable st₁ st₂)
     (hrep : wc2 = wc1 ∨ bc2 = bc1) :
-    releaseTokens st' p2 rec2 amt2 wc2 bc2 s2 r2 = none := by
-  have hmarks := releaseTokens_preserves_valid_and_marks_consumed st st' p1 rec1 amt1 wc1 bc1 s1 r1 hv h
+    releaseTokens st₂ p2 rec2 amt2 wc2 bc2 s2 r2 = none := by
+  have hmarks1 := releaseTokens_preserves_valid_and_marks_consumed st st₁ p1 rec1 amt1 wc1 bc1 s1 r1 hv h
+  have hmono := reachable_consumed_mono hr
   unfold releaseTokens
   split
   · rfl
   · rcases hrep with rfl | rfl
-    · simp only [hmarks.2.1, ↓reduceIte]
+    · have hwc2 := hmono.1 wc2 hmarks1.2.1
+      simp only [hwc2, ↓reduceIte]
     · split
       · rfl
-      · simp only [hmarks.2.2, ↓reduceIte]
+      · have hbc2 := hmono.2 bc2 hmarks1.2.2
+        simp only [hbc2, ↓reduceIte]
 
 end PftLock

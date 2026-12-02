@@ -31,8 +31,12 @@ every transitively referenced package-local definition for
 `bf29d01d7`). Nothing links the Lean model mechanically to the Solidity source:
 no code extraction, no generated code, and no differential test.
 
-**What this model omits:**
+**Assumptions and omissions:**
 
+- **Well-behaved-token assumption (Contract Invariant 3, `PFTLockV1.sol:85`):**
+  This model assumes no function or external mechanism lowers the contract's
+  token balance except `release` (i.e., a standard, non-rebasing ERC-20 token
+  without admin clawback or balance shrinkage outside `release`).
 - Fixed-supply invariant (`PFTLockV1.sol:86-88`, bounding `totalLocked - totalReleased`
   by the token's fixed supply) and constructor `ZeroAddress`/`NoCode` checks
   (`PFTLockV1.sol:158-161`).
@@ -53,8 +57,16 @@ no code extraction, no generated code, and no differential test.
 - `lockTokens_preserves_valid`: every accepted lock assigns sequential unique
   `nonce = nextNonce`, increments `totalLocked` and `tokenBalance` by `amount`,
   and preserves all invariants.
-- `releaseTokens_preserves_valid_and_marks_consumed` and
-  `releaseTokens_rejects_replay`: every accepted release preserves
-  `totalReleased ≤ totalLocked` and `tokenBalance ≥ totalLocked - totalReleased`,
-  records both `withdrawalIdCommitment` and `burnTxIdCommitment`, and
-  immediately rejects a single-step replay of either commitment on the next state.
+- `releaseTokens_preserves_valid_and_marks_consumed`: every accepted release
+  preserves `totalReleased ≤ totalLocked` and `tokenBalance ≥ totalLocked - totalReleased`,
+  recording both `withdrawalIdCommitment` and `burnTxIdCommitment`.
+- `step_consumed_mono` and `reachable_consumed_mono`: `consumedWithdrawals` and
+  `consumedBurns` grow monotonically across every `Step` and `Reachable` trace.
+- `releaseTokens_rejects_replay_reachable`: once accepted, either
+  `withdrawalIdCommitment` or `burnTxIdCommitment` is rejected across **every
+  reachable state** `st₂`.
+
+## Guard checks
+
+- None (all public theorems are invariant preservation, monotonicity, or
+  trace-level replay rejection theorems).
