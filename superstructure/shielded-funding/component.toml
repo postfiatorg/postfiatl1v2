@@ -6,6 +6,7 @@ visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
 summary = "Shielded Perp-Venue Funding MVP Spec (Hyperliquid + Lighter), ETH-first"
 depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
+tasks = ["task_7f7126b1ac1299b45a9d96ddfe874497"]
 
 [spec]
 path = "docs/specs/shielded-perp-venue-funding-mvp-spec.md"
