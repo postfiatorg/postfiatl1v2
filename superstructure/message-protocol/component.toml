@@ -6,9 +6,14 @@ visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
 summary = "Post Fiat Message Protocol v1 Specification (Contract C1)"
 depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
+tasks = ["task_725e36c267cff2de3b45c804f34eb42a"]
 
 [spec]
 path = "docs/specs/message-protocol-v1.md"
+
+[[proofs]]
+package = "formal/lean/message-protocol"
+covers = "docs/specs/message-protocol-v1.md, proto/postfiat/message/v1/message.proto, wallet-proxy/message-protocol.js, scripts/test-message-protocol-vectors.py (pf.ptr v5 pointer flag/target validation rules, raw-byte signing preimage framing injectivity, sealed-mode empty recipientAccount rule, and spec-only badge rules; does not cover protobuf wire encoding, ML-DSA-65/X-Wing/XChaCha20 cryptography, wrap byte-length checks absent in decodeRecipientWrap, JS unspecified-visibility handling, or any badge implementation)"
 
 [code]
 paths = ["proto"]
