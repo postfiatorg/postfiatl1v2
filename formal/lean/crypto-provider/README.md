@@ -3,8 +3,9 @@
 This package is a hand-written Lean 4 (`v4.20.0`, no Mathlib) model of two
 parts of `crates/crypto_provider`:
 
-1. `CryptoProvider/PreparedCache.lean`: the four ML-DSA-65 signing contexts and
-   the 64-entry FIFO prepared-key verification cache (`MlDsa65PreparedCache`,
+1. `CryptoProvider/PreparedCache.lean`: the four ML-DSA-65 signing contexts
+   defined in `crates/crypto_provider/src/lib.rs:19-22` and the 64-entry FIFO
+   prepared-key verification cache (`MlDsa65PreparedCache`,
    `prepared_ml_dsa_65_verify`, `ml_dsa_65_verify_arrays_reference`) in
    `crates/crypto_provider/src/lib.rs`.
 2. `CryptoProvider/Address.lean`: the `pf` + 40-hex address parser, EIP-55-style
@@ -41,14 +42,21 @@ differential test.
 
 **What this model omits:**
 
+- **Other signing contexts:** `PreparedCache.lean` models only the four signing
+  contexts defined in `crates/crypto_provider/src/lib.rs:19-22`; roughly 25
+  additional signing contexts live in `crates/node`, `crates/ordering_fast`,
+  and `crates/types/src/fastswap_types.rs` and are outside this model.
+- **Cache implementation details and feature gate:** Rust keeps a `BTreeMap`
+  plus a `VecDeque` under `OnceLock<Mutex<MlDsa65PreparedCache>>` (modelled as
+  one `List` in Lean), the cached path is compiled only under Cargo feature
+  `mldsa-guest-acceleration`, and the public-key/signature byte-length checks
+  at `crates/crypto_provider/src/lib.rs:114-119` are not modelled.
 - FIPS 204 ML-DSA-65 lattice cryptography, NTT/polynomial arithmetic, SP1 guest
   NTT precompile circuits, key generation, signing, and constant-time or
   `Zeroizing` memory handling.
 - SHA3-384 (`hash_hex` / `address_from_public_key`) and SHA3-256
   (`ADDRESS_CHECKSUM_DOMAIN`) hash implementations (abstracted in `Address.lean`
   as an arbitrary `upperMask : List Char → Nat → Bool` function).
-- Rust mutex locking (`OnceLock<Mutex<MlDsa65PreparedCache>>`) and `BTreeMap`
-  data structure internals.
 - Non-ASCII error precedence in `crates/crypto_provider/src/address.rs`: Rust
   `address_hex_part` checks `is_ascii()` (returning `NonHex`) before checking
   `bytes.len() != 42` (`WrongLength`), whereas `Address.lean::parseAddress`
@@ -59,9 +67,6 @@ differential test.
 ## Main proved theorems
 
 ### `CryptoProvider/PreparedCache.lean`
-- `signature_contexts_pairwise_distinct`: the four signing contexts (`tx/v1`,
-  `block-certificate/v1`, `bridge-witness/v1`, `admission-receipt/v1`) are
-  pairwise distinct.
 - `empty_cache_sound` and `prepareKey_preserves_sound`: FIFO preparation and
   eviction always preserve cache capacity (`<= 64`), unique keys, and sound
   `parseKey` bindings.
@@ -70,13 +75,14 @@ differential test.
   and preserves cache soundness.
 
 ### `CryptoProvider/Address.lean`
-- `malformed_iff_invalid_recipient_address`: `AddressError.isMalformed` holds
-  if and only if `recipientErrorCode = "invalid_recipient_address"`.
 - `checksum_roundtrip_accepted`: any valid 40-char lowercase hex payload
   formatted with `applyChecksumMask` always parses back to the exact canonical
   lowercase `pf` address.
-- `uppercase_prefix_rejected`: `PF`, `Pf`, and `pF` prefixes always fail with
-  `AddressError.uppercasePrefix`.
-- `parseCanonicalAddress_rejects_noncanonical`: mixed-case checksummed
-  addresses always fail canonical transaction parsing with
-  `AddressError.notCanonical`.
+
+## Guard checks
+
+Finite-decision and one-step guard unfoldings:
+- `CryptoProvider/PreparedCache.lean`: `signature_contexts_pairwise_distinct`
+  (the four contexts in `crates/crypto_provider/src/lib.rs:19-22` only).
+- `CryptoProvider/Address.lean`: `malformed_iff_invalid_recipient_address`,
+  `uppercase_prefix_rejected`, `parseCanonicalAddress_rejects_noncanonical`.

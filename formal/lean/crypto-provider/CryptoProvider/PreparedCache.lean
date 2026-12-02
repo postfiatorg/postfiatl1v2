@@ -16,7 +16,9 @@ namespace CryptoProvider
 /-- FIFO prepared-key cache capacity (`ML_DSA_65_PREPARED_CACHE_CAPACITY`). -/
 def preparedCacheCapacity : Nat := 64
 
-/-- The four ML-DSA-65 signing contexts defined in `crates/crypto_provider/src/lib.rs`. -/
+/-- The four ML-DSA-65 signing contexts defined in `crates/crypto_provider/src/lib.rs:19-22`
+    (about 25 additional signing contexts live in `crates/node`, `crates/ordering_fast`,
+    and `crates/types/src/fastswap_types.rs` and are not modelled here). -/
 def txSignatureContext : String := "postfiat-l1-v2/tx/v1"
 def blockCertificateSignatureContext : String := "postfiat-l1-v2/block-certificate/v1"
 def bridgeWitnessSignatureContext : String := "postfiat-l1-v2/bridge-witness/v1"
