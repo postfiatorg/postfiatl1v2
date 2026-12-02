@@ -6,6 +6,7 @@ visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
 summary = "Post Fiat Message Protocol v1 Specification (Contract C1)"
 depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
+tasks = ["task_725e36c267cff2de3b45c804f34eb42a"]
 
 [spec]
 path = "docs/specs/message-protocol-v1.md"
