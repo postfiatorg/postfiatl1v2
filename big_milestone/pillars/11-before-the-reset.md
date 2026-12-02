@@ -6,14 +6,14 @@
 
 Tick each one as it is settled. The first option is the recommendation.
 
-- [ ] **1. A second signature family before the reset.** Today the code accepts ML-DSA-65 and nothing else.
-  - **Recommended: add SLH-DSA (hash-based) as a choice for accounts.** Treasury and issuer accounts use it. Validators stay on ML-DSA, with a tested way to switch.
-  - Option: ML-DSA only. Simplest. If it weakens, the chain is reset again.
-  - Option: every validator vote signed with both. Safest. Blocks grow several times over.
+- [x] **1. Signature schemes on the new chain.** Today the code accepts ML-DSA-65 and nothing else.
+  - **Decided 2 December: ML-DSA-87 by default, SLH-DSA for accounts.** ML-DSA-87 is the level CNSA 2.0 names. It is used for accounts, validators, governance, fast payments, release signing and observers. SLH-DSA-256s is hash-based and outside CNSA 2.0. Accounts can choose it from the first block; it is for accounts that sign rarely, such as the treasury and issuers, and it is the fallback. The rules are in the [signatures spec](https://github.com/postfiatorg/postfiatl1v2/pull/480); the work is on [Network P0s](12-network-p0s.md).
+  - Not chosen: ML-DSA only. Not chosen: every validator vote signed with both, which is 37 KB a vote against 7 KB.
+  - Still open: whether validators get a path that does not rest on lattices.
 
 - [ ] **2. Address length.** Today 20 bytes, which gives 80 bits against a quantum search.
   - **Recommended: 32 bytes, with the signature scheme folded into the address.** It can only be changed at a reset.
-  - Option: keep 20 bytes. Shorter to read and type. Below the strength the signatures claim.
+  - Option: keep 20 bytes. Shorter to read and type. Below the strength the signatures claim; ML-DSA-87 is the highest level, category 5.
 
 - [ ] **3. One place for the first block's settings.** Today two chains with the same name share a first-block hash, even with different validators and balances.
   - **Recommended: one signed parameters file, hashed whole into the first block:** name, supply, validator keys, starting balances, every feature switch, signature schemes, timing.
@@ -68,7 +68,7 @@ Tick each one as it is settled. The first option is the recommendation.
 | 2 | One validator down stops the chain | **Fixed in the validators. Still stops through the wallet proxy.** The proper fix is decided and not yet working on real machines. |
 | 3 | Block time swings between 2 and 9 seconds | **Half explained.** 2 s is distance. 9 s is our live machines. The cause on the live machines is not found. |
 | 4 | Other serious faults, found with the Lean work and the reviews | **Eight fixed and merged. Five repairs still open.** |
-| 5 | Anthropic's lattice papers | **No break of our signatures.** One design gap to close before the reset. |
+| 5 | Anthropic's lattice papers | **No break of our signatures.** Decided 2 December: ML-DSA-87 by default, SLH-DSA for accounts. Address length still open. |
 | 6 | Chain name and supply fixed in the wrong place | **Supply fixed in code. Name was never hard-coded.** The first block still does not pin everything it should. |
 
 ```mermaid
@@ -189,20 +189,20 @@ Paper 1's own words: the algorithms are "galactic". The running times are asympt
 
 | Where | What we use | Depends on lattices |
 | --- | --- | --- |
-| Account signatures | ML-DSA-65 only. Any other scheme is refused. | Yes |
-| Validator votes, governance, fast payments | ML-DSA-65 | Yes |
-| Validator link (parked, #370) | ML-KEM-768 with X25519 | Yes |
+| Account signatures | ML-DSA-65 only today. New chain: ML-DSA-87 by default, SLH-DSA-256s by choice. | Default yes; SLH-DSA no |
+| Validator votes, governance, fast payments | ML-DSA-65 today. New chain: ML-DSA-87. | Yes |
+| Validator link (parked, #370) | ML-KEM-768 with X25519. Below CNSA 2.0, which names ML-KEM-1024. | Yes |
 | Private transfers (PFSH02 and PFSH03) | Hash-based proofs | No |
-| Addresses | 20 bytes of a SHA3-384 hash of the public key | No |
+| Addresses | 20 bytes of a SHA3-384 hash of the public key. CNSA 2.0 lists SHA-384 and SHA-512, not SHA3-384. | No |
 
-**The gap.** We are not flexible today. Every transaction carries a field naming its signature scheme, but the code accepts exactly one value. If ML-DSA weakens, there is no second scheme to move to, and no tested way for an account or a validator to move.
+**The gap.** We are not flexible today. Every transaction carries a field naming its signature scheme, but the code accepts exactly one value. If ML-DSA weakens, there is no second scheme to move to, and no tested way for an account or a validator to move. Decided 2 December; see the [signatures spec](https://github.com/postfiatorg/postfiatl1v2/pull/480).
 
 **Before the reset.** These cannot be added cleanly afterwards, because they touch the address and the transaction format.
 
-1. **A second signature family that does not rest on lattices.** The standard one is SLH-DSA (hash-based, FIPS 205). Its signatures are 8 to 50 KB against 3.3 KB, so it suits accounts that sign rarely, such as the treasury and issuers, not validator votes.
+1. **A second signature family that does not rest on lattices.** The standard one is SLH-DSA (hash-based, FIPS 205). At the highest level its signatures are 29.8 KB against 4.6 KB for ML-DSA-87, so it suits accounts that sign rarely, such as the treasury and issuers, not validator votes.
 2. **The scheme is part of the address.** Today the address is a hash of the key alone, with no scheme in it.
 3. **A tested way to change a key's scheme,** for an account and for a validator, without moving funds.
-4. **Decide the address length.** 20 bytes gives 80 bits against a quantum search. ML-DSA-65 is sold as 192-bit class. 32 bytes would match.
+4. **Decide the address length.** 20 bytes gives 80 bits against a quantum search. ML-DSA-87 is category 5, the highest. 32 bytes would match.
 
 None of this is a reason to delay the validator work. It is a reason not to cut the first block before the address format is settled.
 
@@ -222,7 +222,7 @@ None of this is a reason to delay the validator work. It is a reason not to cut 
 | **Validator keys** | A separate registry file | **Not covered by the first block's hash** |
 | **Who holds the starting balance** | Written at creation | **Not covered by the first block's hash** |
 | Twelve feature switches, and more set by governance | First block, each optional | A new chain must remember to set every one |
-| Signature scheme | Code | One scheme, fixed |
+| Signature scheme | Code | One scheme today. The new chain lists the allowed schemes in the parameters file |
 | Address length and prefix | Code | Fixed |
 | Heartbeat interval, late-vote window | Start-up flag; first block in #371 | Not in one place |
 
@@ -248,7 +248,7 @@ Domagoj's finding is the sharp one: **two chains with the same name share the sa
 | 3 | The live slowdown explained | 7.4 |
 | 4 | 16 validators on real machines | 3 |
 | 5 | The first block pins validator keys, balances and every switch | new |
-| 6 | A second signature family, the scheme in the address, the address length decided | new |
+| 6 | ML-DSA-87 and SLH-DSA-256s built, the scheme in the address, the address length decided | [Network P0s](12-network-p0s.md) |
 | 7 | A fresh issuer key for B24 and the NAVCoins | 6 |
 | 8 | The copy of balances and NFTs into the first block, rehearsed | 7.12 |
 | 9 | Fast payment take-back fix made safe to switch on, or left off with that written down | 7.15 |
