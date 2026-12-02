@@ -1,8 +1,10 @@
 # WETH Bridge Vault (`WETHBridgeVaultL1`): Lean 4 Model and Proofs
 
 This package is a hand-written Lean 4 (`v4.20.0`, no Mathlib) model of
-`crates/ethereum-contracts/src/WETHBridgeVaultL1.sol`, the nine-decimal pfETH
-WETH vault used by the shielded perp-venue funding pipeline
+`crates/ethereum-contracts/src/WETHBridgeVaultL1.sol` (`constructor`,
+`setPaused`, `depositV2`, `withdrawWithProof`, plus unsolicited direct WETH
+transfers `plainTransferIn`), the nine-decimal pfETH WETH vault used by the
+shielded perp-venue funding pipeline
 (`docs/specs/shielded-perp-venue-funding-mvp-spec.md`).
 
 Run it with Lean 4.20.0:
@@ -35,10 +37,8 @@ no differential test.
 
 **What this model omits:**
 
-- Owner administration functions (`transferOwnership`, `setPaused`, `onlyOwner`
-  access control; no transition in `Vault.lean` toggles `paused` or changes
-  `owner`), constructor zero-address checks on `token_`/`finalityVerifier_`, and
-  unsolicited direct WETH transfers.
+- `transferOwnership` and constructor zero-address checks on
+  `token_`/`finalityVerifier_`.
 - Solidity storage slot packing (`DepositRecord`), `keccak256` depositId
   derivation, `token.codehash` check, `nonReentrant` mutex, and external
   ERC-20/verifier call mechanics.
@@ -51,14 +51,28 @@ no differential test.
 ### `WethVault/Vault.lean`
 - `initWethVault_valid`: initializing with a non-zero owner establishes
   `WethVaultState.Valid`.
-- `paused_blocks_weth_deposit` / `paused_blocks_weth_withdrawal`: a paused
-  vault rejects every deposit and withdrawal.
-- `depositAtoms_preserves_valid_and_marks_seen` and `depositAtoms_rejects_replay`:
-  accepted deposits preserve `totalObligations ≤ u64::MAX` and exact `10^9`
-  wei-per-atom backing (`wethBalance ≥ totalObligations * 1e9`), record
-  `depositId`, and immediately reject a single-step replay on the next state.
-- `withdrawAtoms_preserves_valid_and_marks_consumed` and
-  `withdrawAtoms_rejects_replay`: accepted withdrawals preserve `10^9`
-  wei-per-atom backing, record both `withdrawalIdCommitment` and
-  `burnTxIdCommitment`, and immediately reject a single-step replay of either
-  commitment on the next state.
+- `setPaused_preserves_valid`: owner-gated pause toggles preserve
+  `WethVaultState.Valid`.
+- `plainTransferIn_preserves_valid`: unsolicited direct WETH transfers to the
+  vault preserve `wethBalance ≥ totalObligations * 1e9` without expanding
+  obligations.
+- `depositAtoms_preserves_valid_and_marks_seen` and
+  `withdrawAtoms_preserves_valid_and_marks_consumed`: accepted deposits and
+  withdrawals preserve `totalObligations ≤ u64::MAX` and exact `10^9`
+  wei-per-atom backing (`wethBalance ≥ totalObligations * 1e9`), recording
+  `depositId` / `(withdrawalIdCommitment, burnTxIdCommitment)`.
+- `step_sets_mono` and `reachable_sets_mono`: `depositSeen`,
+  `consumedWithdrawals`, and `consumedBurns` grow monotonically across every
+  `Step` and `Reachable` trace.
+- `depositAtoms_rejects_replay_reachable` and
+  `withdrawAtoms_rejects_replay_reachable`: once accepted, `depositId`,
+  `withdrawalIdCommitment`, and `burnTxIdCommitment` are rejected across **every
+  reachable state** `st₂`.
+
+## Guard checks
+
+One-step unfoldings of guard checks in `WethVault/Vault.lean`:
+- `paused_blocks_weth_deposit`, `paused_blocks_weth_withdrawal`: a paused vault
+  rejects every deposit and withdrawal.
+- `setPaused_rejects_non_owner`: a caller other than `st.owner` is rejected by
+  `setPaused`.
