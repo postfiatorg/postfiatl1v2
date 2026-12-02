@@ -1569,6 +1569,134 @@ fn write_wallet_signed_owned_unwrap_v3(flags: &[String]) -> Result<(), String> {
     write_private_json_output(output, &signed)
 }
 
+fn parse_fastpay_recovery_committee_value(
+    value: &serde_json::Value,
+) -> Option<Result<postfiat_types::FastPayRecoveryCommitteeV1, String>> {
+    if let Some(committee_value) = value.get("committee") {
+        if let Some(schema_value) = value.get("schema") {
+            if schema_value.as_str() != Some(postfiat_types::FASTPAY_RECOVERY_COMMITTEE_SCHEMA_V1) {
+                return Some(Err("FastPay committee report schema mismatch".to_string()));
+            }
+        }
+        return Some(
+            serde_json::from_value::<postfiat_types::FastPayRecoveryCommitteeV1>(
+                committee_value.clone(),
+            )
+            .map_err(|error| format!("FastPay committee parse failed: {error}")),
+        );
+    }
+    let is_committee_schema = value
+        .get("schema")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|schema| {
+            schema == postfiat_types::FASTPAY_RECOVERY_COMMITTEE_SCHEMA_V1
+                || schema == postfiat_types::FASTPAY_RECOVERY_COMMITTEE_SCHEMA_V2
+        });
+    if is_committee_schema
+        || (value.get("committee_epoch").is_some()
+            && value.get("registry_root").is_some()
+            && value.get("validators").is_some())
+    {
+        return Some(
+            serde_json::from_value::<postfiat_types::FastPayRecoveryCommitteeV1>(value.clone())
+                .map_err(|error| format!("FastPay committee parse failed: {error}")),
+        );
+    }
+    None
+}
+
+fn extract_verified_committee_keys(
+    committee: &postfiat_types::FastPayRecoveryCommitteeV1,
+    capabilities: &postfiat_types::FastPayRecoveryCapabilitiesV1,
+) -> Result<BTreeMap<String, String>, String> {
+    committee
+        .validate()
+        .map_err(|error| format!("FastPay committee invalid: {error}"))?;
+    if committee.certificate_domain() != capabilities.domain
+        || committee.committee_epoch != capabilities.committee_epoch
+        || committee.quorum != capabilities.quorum
+        || committee.validators.len() != capabilities.validator_count
+    {
+        return Err("FastPay committee does not match the live governed capability".to_string());
+    }
+    let mut validator_keys = BTreeMap::new();
+    for validator in &committee.validators {
+        if validator_keys
+            .insert(
+                validator.validator_id.clone(),
+                validator.public_key_hex.clone(),
+            )
+            .is_some()
+        {
+            return Err("FastPay committee contains a duplicate ID".to_string());
+        }
+    }
+    Ok(validator_keys)
+}
+
+fn load_fastpay_v3_validator_keys(
+    committee_file: Option<&str>,
+    validators_file: Option<&str>,
+    capabilities: &postfiat_types::FastPayRecoveryCapabilitiesV1,
+) -> Result<BTreeMap<String, String>, String> {
+    if let Some(committee_file) = committee_file {
+        let committee_value: serde_json::Value =
+            serde_json::from_slice(&fs::read(committee_file).map_err(|error| {
+                format!("FastPay committee read failed at {committee_file}: {error}")
+            })?)
+            .map_err(|error| format!("FastPay committee parse failed: {error}"))?;
+        let committee = match parse_fastpay_recovery_committee_value(&committee_value) {
+            Some(parsed) => parsed?,
+            None => serde_json::from_value::<postfiat_types::FastPayRecoveryCommitteeV1>(
+                committee_value,
+            )
+            .map_err(|error| format!("FastPay committee parse failed: {error}"))?,
+        };
+        return extract_verified_committee_keys(&committee, capabilities);
+    }
+
+    let validators_file = validators_file.ok_or("missing --committee-file or --validators-file")?;
+    let validators_value: serde_json::Value =
+        serde_json::from_slice(&fs::read(validators_file).map_err(|error| {
+            format!("FastPay validators read failed at {validators_file}: {error}")
+        })?)
+        .map_err(|error| format!("FastPay validators parse failed: {error}"))?;
+    if let Some(parsed_committee) = parse_fastpay_recovery_committee_value(&validators_value) {
+        let committee = parsed_committee?;
+        return extract_verified_committee_keys(&committee, capabilities);
+    }
+    let validator_rows = validators_value
+        .get("validators")
+        .and_then(serde_json::Value::as_array)
+        .or_else(|| validators_value.as_array())
+        .ok_or("FastPay validators response omitted validators")?;
+    let mut validator_keys = BTreeMap::new();
+    for row in validator_rows {
+        let validator_id = row
+            .get("node_id")
+            .or_else(|| row.get("validator_id"))
+            .or_else(|| row.get("id"))
+            .and_then(serde_json::Value::as_str)
+            .ok_or("FastPay validator row omitted ID")?;
+        let public_key_hex = row
+            .get("public_key_hex")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("FastPay validator row omitted public key")?;
+        if validator_keys
+            .insert(validator_id.to_string(), public_key_hex.to_string())
+            .is_some()
+        {
+            return Err("FastPay validator response contains a duplicate ID".to_string());
+        }
+    }
+    if validator_keys.len() < capabilities.quorum {
+        return Err(
+            "FastPay validator response has fewer validators than the governed quorum".to_string(),
+        );
+    }
+    Ok(validator_keys)
+}
+
 fn write_verified_fastpay_apply_v3(flags: &[String]) -> Result<(), String> {
     let operation = flag_value(flags, "--operation").ok_or("missing --operation")?;
     let certificate_file =
@@ -1577,8 +1705,11 @@ fn write_verified_fastpay_apply_v3(flags: &[String]) -> Result<(), String> {
         flag_value(flags, "--apply-response-file").ok_or("missing --apply-response-file")?;
     let capabilities_file =
         flag_value(flags, "--capabilities-file").ok_or("missing --capabilities-file")?;
-    let validators_file =
-        flag_value(flags, "--validators-file").ok_or("missing --validators-file")?;
+    let committee_file = flag_value(flags, "--committee-file");
+    let validators_file = flag_value(flags, "--validators-file");
+    if committee_file.is_none() && validators_file.is_none() {
+        return Err("missing --committee-file or --validators-file".to_string());
+    }
     let output = flag_value(flags, "--output").ok_or("missing --output")?;
     let capabilities = serde_json::from_slice::<postfiat_types::FastPayRecoveryCapabilitiesV1>(
         &fs::read(capabilities_file).map_err(|error| {
@@ -1629,38 +1760,8 @@ fn write_verified_fastpay_apply_v3(flags: &[String]) -> Result<(), String> {
         return Err("FastPay certificate does not match the live governed capability".to_string());
     }
 
-    let validators_value: serde_json::Value =
-        serde_json::from_slice(&fs::read(validators_file).map_err(|error| {
-            format!("FastPay validators read failed at {validators_file}: {error}")
-        })?)
-        .map_err(|error| format!("FastPay validators parse failed: {error}"))?;
-    let validator_rows = validators_value
-        .get("validators")
-        .and_then(serde_json::Value::as_array)
-        .or_else(|| validators_value.as_array())
-        .ok_or("FastPay validators response omitted validators")?;
-    let mut validator_keys = BTreeMap::new();
-    for row in validator_rows {
-        let validator_id = row
-            .get("node_id")
-            .or_else(|| row.get("validator_id"))
-            .or_else(|| row.get("id"))
-            .and_then(serde_json::Value::as_str)
-            .ok_or("FastPay validator row omitted ID")?;
-        let public_key_hex = row
-            .get("public_key_hex")
-            .and_then(serde_json::Value::as_str)
-            .ok_or("FastPay validator row omitted public key")?;
-        if validator_keys
-            .insert(validator_id.to_string(), public_key_hex.to_string())
-            .is_some()
-        {
-            return Err("FastPay validator response contains a duplicate ID".to_string());
-        }
-    }
-    if validator_keys.len() != capabilities.validator_count {
-        return Err("FastPay validator response does not match the governed count".to_string());
-    }
+    let validator_keys =
+        load_fastpay_v3_validator_keys(committee_file, validators_file, &capabilities)?;
 
     let apply_response: serde_json::Value =
         serde_json::from_slice(&fs::read(apply_response_file).map_err(|error| {
@@ -1758,13 +1859,21 @@ fn write_verified_fastpay_apply_v3(flags: &[String]) -> Result<(), String> {
             .get("certificate_vote_count")
             .and_then(serde_json::Value::as_u64)
             .and_then(|value| usize::try_from(value).ok());
-        let response_fleet_count = apply_response
-            .get("fleet_count")
-            .and_then(serde_json::Value::as_u64)
-            .and_then(|value| usize::try_from(value).ok());
+        let committee_validator_count_mismatch = apply_response
+            .get("committee_validator_count")
+            .filter(|value| !value.is_null())
+            .is_some_and(|value| {
+                value.as_u64().and_then(|count| usize::try_from(count).ok())
+                    != Some(capabilities.validator_count)
+            });
+        let committee_epoch_mismatch = apply_response
+            .get("committee_epoch")
+            .filter(|value| !value.is_null())
+            .is_some_and(|value| value.as_u64() != Some(capabilities.committee_epoch));
         if response_quorum != Some(capabilities.quorum)
             || response_vote_count != Some(verified_votes)
-            || response_fleet_count != Some(capabilities.validator_count)
+            || committee_validator_count_mismatch
+            || committee_epoch_mismatch
         {
             return Err(
                 "compact FastPay response counts do not match the verified certificate".to_string(),
@@ -2691,7 +2800,7 @@ fn print_usage() {
   postfiat-rpc-sdk wallet-sign-owned-unwrap --backup-file PATH --order-file PATH --output PATH
   postfiat-rpc-sdk wallet-sign-owned-transfer-v3 --backup-file PATH --order-file PATH --capabilities-file PATH --output PATH
   postfiat-rpc-sdk wallet-sign-owned-unwrap-v3 --backup-file PATH --order-file PATH --capabilities-file PATH --output PATH
-  postfiat-rpc-sdk wallet-verify-fastpay-apply-v3 --operation transfer|unwrap --certificate-file PATH --apply-response-file PATH --capabilities-file PATH --validators-file PATH --output PATH
+  postfiat-rpc-sdk wallet-verify-fastpay-apply-v3 --operation transfer|unwrap --certificate-file PATH --apply-response-file PATH --capabilities-file PATH [--committee-file PATH] [--validators-file PATH] --output PATH
 
 Supported request methods: {core_request_methods}.
 FastSwap methods: {fastswap_request_methods}.
@@ -3424,6 +3533,625 @@ mod atomic_swap_cli_tests {
         assert!(write_verified_fastpay_apply_v3(&verification_flags)
             .expect_err("tampered ack must drop below quorum")
             .contains("2/3 authenticated"));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn fastpay_v3_cli_allows_fleet_size_different_from_committee_size() {
+        let root = env::temp_dir().join(format!(
+            "postfiat-rpc-sdk-fastpay-v3-fleet-size-{}",
+            process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create FastPay v3 fleet size test directory");
+        let backup_path = root.join("wallet.json");
+        let order_path = root.join("order.json");
+        let capabilities_path = root.join("capabilities.json");
+        let signed_path = root.join("signed.json");
+        let certificate_path = root.join("certificate.json");
+        let validators_path = root.join("validators.json");
+        let apply_path = root.join("apply.json");
+        let verification_path = root.join("verification.json");
+
+        let backup = wallet_backup_from_master_seed("postfiat-fastpay-v3", "81".repeat(32), 0)
+            .expect("FastPay v3 wallet backup");
+        let identity = wallet_identity_from_backup(&backup).expect("FastPay v3 wallet identity");
+        write_private_json_output(backup_path.to_str().expect("backup path"), &backup)
+            .expect("write FastPay v3 backup");
+        let domain = postfiat_types::OwnedCertificateDomain {
+            schema: postfiat_types::OWNED_CERTIFICATE_DOMAIN_SCHEMA_V3.to_string(),
+            chain_id: backup.chain_id.clone(),
+            genesis_hash: "82".repeat(48),
+            protocol_version: 3,
+            registry_id: "83".repeat(48),
+        };
+        let capabilities = postfiat_types::FastPayRecoveryCapabilitiesV1 {
+            schema: postfiat_types::FASTPAY_RECOVERY_CAPABILITIES_SCHEMA_V1.to_string(),
+            domain: domain.clone(),
+            committee_epoch: 7,
+            current_height: 100,
+            validator_count: 4,
+            quorum: 3,
+            policy: postfiat_types::FastPayRecoveryPolicyV1 {
+                schema: postfiat_types::FASTPAY_RECOVERY_POLICY_SCHEMA_V1.to_string(),
+                activation_height: 90,
+                max_validity_blocks: 10,
+                max_recovery_blocks: 10,
+            },
+        };
+        let order = postfiat_types::OwnedTransferOrderV3 {
+            domain: domain.clone(),
+            recovery: postfiat_types::FastPayOrderRecoveryV1 {
+                schema: postfiat_types::FASTPAY_ORDER_RECOVERY_SCHEMA_V1.to_string(),
+                committee_epoch: 7,
+                lock_id: "00".repeat(48),
+                valid_from_height: 100,
+                expires_at_height: 110,
+                recovery_closes_at_height: 120,
+            },
+            inputs: vec![postfiat_types::OwnedObjectRef {
+                id: "84".repeat(32),
+                version: 2,
+            }],
+            outputs: vec![postfiat_types::OwnedOutputSpec {
+                owner_pubkey_hex: identity.public_key_hex.clone(),
+                value: 9,
+                asset: "PFT".to_string(),
+            }],
+            fee: 1,
+            nonce: 9,
+            memos: Vec::new(),
+        };
+        write_json_output(order_path.to_str().unwrap(), &order).unwrap();
+        write_json_output(capabilities_path.to_str().unwrap(), &capabilities).unwrap();
+        write_wallet_signed_owned_transfer_v3(&[
+            "--backup-file".to_string(),
+            backup_path.display().to_string(),
+            "--order-file".to_string(),
+            order_path.display().to_string(),
+            "--capabilities-file".to_string(),
+            capabilities_path.display().to_string(),
+            "--output".to_string(),
+            signed_path.display().to_string(),
+        ])
+        .expect("sign FastPay v3 transfer");
+        let signed: postfiat_types::SignedOwnedTransferOrderV3 =
+            serde_json::from_slice(&fs::read(&signed_path).unwrap()).unwrap();
+
+        let six_key_pairs = (0..6_u8)
+            .map(|index| {
+                (
+                    format!("validator-{index}"),
+                    postfiat_crypto_provider::ml_dsa_65_keygen_from_seed(&[index + 21; 32]),
+                )
+            })
+            .collect::<Vec<_>>();
+        let transfer_signing_bytes =
+            postfiat_execution::owned_transfer_v3_signing_bytes(&signed.order);
+        let certificate = postfiat_types::OwnedTransferCertificateV3 {
+            order: signed.order.clone(),
+            owner_pubkey_hex: signed.owner_pubkey_hex,
+            owner_signature_hex: signed.owner_signature_hex,
+            votes: six_key_pairs
+                .iter()
+                .take(3)
+                .map(
+                    |(validator_id, key_pair)| postfiat_types::OwnedTransferVote {
+                        validator_id: validator_id.clone(),
+                        signature_hex: postfiat_crypto_provider::bytes_to_hex(
+                            &postfiat_crypto_provider::ml_dsa_65_sign_with_context(
+                                &key_pair.private_key,
+                                &transfer_signing_bytes,
+                                postfiat_execution::OWNED_TRANSFER_CONTEXT_V3,
+                            )
+                            .unwrap(),
+                        ),
+                    },
+                )
+                .collect(),
+        };
+        let certificate_digest =
+            wallet_fastpay_transfer_certificate_digest_v3(&certificate).unwrap();
+        write_json_output(certificate_path.to_str().unwrap(), &certificate).unwrap();
+
+        let make_ack = |validator_id: &str, key_pair: &postfiat_crypto_provider::MlDsa65KeyPair| {
+            let mut ack = postfiat_types::FastPayApplyAckV1 {
+                schema: postfiat_types::FASTPAY_APPLY_ACK_SCHEMA_V1.to_string(),
+                domain: domain.clone(),
+                committee_epoch: 7,
+                lock_id: certificate.order.recovery.lock_id.clone(),
+                order_digest: "85".repeat(48),
+                certificate_digest: certificate_digest.clone(),
+                terminal_state_digest: "86".repeat(48),
+                validator_id: validator_id.to_string(),
+                signature_hex: String::new(),
+            };
+            let signing_bytes =
+                postfiat_execution::fastpay_apply_ack_signing_bytes_v1(&ack).unwrap();
+            ack.signature_hex = postfiat_crypto_provider::bytes_to_hex(
+                &postfiat_crypto_provider::ml_dsa_65_sign_with_context(
+                    &key_pair.private_key,
+                    &signing_bytes,
+                    postfiat_execution::FASTPAY_APPLY_ACK_CONTEXT_V1,
+                )
+                .unwrap(),
+            );
+            ack
+        };
+        let compact_acks = six_key_pairs
+            .iter()
+            .take(3)
+            .map(|(validator_id, key_pair)| make_ack(validator_id, key_pair))
+            .collect::<Vec<_>>();
+        let six_validator_rows = six_key_pairs
+            .iter()
+            .map(|(validator_id, key_pair)| {
+                serde_json::json!({
+                    "node_id": validator_id,
+                    "public_key_hex": postfiat_crypto_provider::bytes_to_hex(&key_pair.public_key),
+                })
+            })
+            .collect::<Vec<_>>();
+        write_json_output(
+            validators_path.to_str().unwrap(),
+            &serde_json::json!({ "validators": six_validator_rows }),
+        )
+        .unwrap();
+
+        let flags = vec![
+            "--operation".to_string(),
+            "transfer".to_string(),
+            "--certificate-file".to_string(),
+            certificate_path.display().to_string(),
+            "--apply-response-file".to_string(),
+            apply_path.display().to_string(),
+            "--capabilities-file".to_string(),
+            capabilities_path.display().to_string(),
+            "--validators-file".to_string(),
+            validators_path.display().to_string(),
+            "--output".to_string(),
+            verification_path.display().to_string(),
+        ];
+
+        for fleet_count in [6_u64, 3_u64, 16_u64] {
+            write_json_output(
+                apply_path.to_str().unwrap(),
+                &serde_json::json!({
+                    "schema": "postfiat-fastpay-certificate-finality-v1",
+                    "method": "owned_apply_v3",
+                    "certificate_final": true,
+                    "certificate_quorum": 3,
+                    "certificate_vote_count": 3,
+                    "committee_epoch": 7,
+                    "committee_validator_count": 4,
+                    "fleet_count": fleet_count,
+                    "apply_acknowledgements": compact_acks,
+                }),
+            )
+            .unwrap();
+            write_verified_fastpay_apply_v3(&flags)
+                .unwrap_or_else(|err| panic!("fleet_count {fleet_count} must pass: {err}"));
+        }
+
+        // Mismatched committee_validator_count must fail.
+        write_json_output(
+            apply_path.to_str().unwrap(),
+            &serde_json::json!({
+                "schema": "postfiat-fastpay-certificate-finality-v1",
+                "method": "owned_apply_v3",
+                "certificate_final": true,
+                "certificate_quorum": 3,
+                "certificate_vote_count": 3,
+                "committee_epoch": 7,
+                "committee_validator_count": 6,
+                "fleet_count": 6,
+                "apply_acknowledgements": compact_acks,
+            }),
+        )
+        .unwrap();
+        assert!(write_verified_fastpay_apply_v3(&flags).is_err());
+
+        // Mismatched committee_epoch must fail.
+        write_json_output(
+            apply_path.to_str().unwrap(),
+            &serde_json::json!({
+                "schema": "postfiat-fastpay-certificate-finality-v1",
+                "method": "owned_apply_v3",
+                "certificate_final": true,
+                "certificate_quorum": 3,
+                "certificate_vote_count": 3,
+                "committee_epoch": 8,
+                "committee_validator_count": 4,
+                "fleet_count": 6,
+                "apply_acknowledgements": compact_acks,
+            }),
+        )
+        .unwrap();
+        assert!(write_verified_fastpay_apply_v3(&flags).is_err());
+
+        // Fewer than quorum validator keys in legacy --validators-file must fail closed.
+        write_json_output(
+            apply_path.to_str().unwrap(),
+            &serde_json::json!({
+                "schema": "postfiat-fastpay-certificate-finality-v1",
+                "method": "owned_apply_v3",
+                "certificate_final": true,
+                "certificate_quorum": 3,
+                "certificate_vote_count": 3,
+                "fleet_count": 6,
+                "apply_acknowledgements": compact_acks,
+            }),
+        )
+        .unwrap();
+        write_json_output(
+            validators_path.to_str().unwrap(),
+            &serde_json::json!({ "validators": &six_validator_rows[..2] }),
+        )
+        .unwrap();
+        assert!(write_verified_fastpay_apply_v3(&flags).is_err());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn fastpay_v3_cli_committee_file_pins_votes_and_acks_to_committee() {
+        let root = env::temp_dir().join(format!(
+            "postfiat-rpc-sdk-fastpay-v3-committee-file-{}",
+            process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create FastPay v3 committee file test directory");
+        let backup_path = root.join("wallet.json");
+        let order_path = root.join("order.json");
+        let capabilities_path = root.join("capabilities.json");
+        let signed_path = root.join("signed.json");
+        let certificate_path = root.join("certificate.json");
+        let committee_path = root.join("committee.json");
+        let validators_path = root.join("validators.json");
+        let apply_path = root.join("apply.json");
+        let verification_path = root.join("verification.json");
+
+        let backup = wallet_backup_from_master_seed("postfiat-fastpay-v3", "91".repeat(32), 0)
+            .expect("FastPay v3 wallet backup");
+        let identity = wallet_identity_from_backup(&backup).expect("FastPay v3 wallet identity");
+        write_private_json_output(backup_path.to_str().unwrap(), &backup).unwrap();
+
+        let six_key_pairs = (0..6_u8)
+            .map(|index| {
+                (
+                    format!("validator-{index}"),
+                    postfiat_crypto_provider::ml_dsa_65_keygen_from_seed(&[index + 41; 32]),
+                )
+            })
+            .collect::<Vec<_>>();
+        let committee_pks = six_key_pairs
+            .iter()
+            .take(4)
+            .map(|(validator_id, key_pair)| {
+                (
+                    validator_id.clone(),
+                    postfiat_crypto_provider::bytes_to_hex(&key_pair.public_key),
+                )
+            })
+            .collect::<Vec<_>>();
+        let committee = postfiat_types::FastPayRecoveryCommitteeV1::from_public_keys(
+            backup.chain_id.clone(),
+            "92".repeat(48),
+            3,
+            7,
+            90,
+            200,
+            committee_pks,
+        )
+        .expect("construct 4-member committee");
+        let domain = committee.certificate_domain();
+        let capabilities = postfiat_types::FastPayRecoveryCapabilitiesV1 {
+            schema: postfiat_types::FASTPAY_RECOVERY_CAPABILITIES_SCHEMA_V1.to_string(),
+            domain: domain.clone(),
+            committee_epoch: 7,
+            current_height: 100,
+            validator_count: 4,
+            quorum: 3,
+            policy: postfiat_types::FastPayRecoveryPolicyV1 {
+                schema: postfiat_types::FASTPAY_RECOVERY_POLICY_SCHEMA_V1.to_string(),
+                activation_height: 90,
+                max_validity_blocks: 10,
+                max_recovery_blocks: 10,
+            },
+        };
+        let order = postfiat_types::OwnedTransferOrderV3 {
+            domain: domain.clone(),
+            recovery: postfiat_types::FastPayOrderRecoveryV1 {
+                schema: postfiat_types::FASTPAY_ORDER_RECOVERY_SCHEMA_V1.to_string(),
+                committee_epoch: 7,
+                lock_id: "00".repeat(48),
+                valid_from_height: 100,
+                expires_at_height: 110,
+                recovery_closes_at_height: 120,
+            },
+            inputs: vec![postfiat_types::OwnedObjectRef {
+                id: "94".repeat(32),
+                version: 2,
+            }],
+            outputs: vec![postfiat_types::OwnedOutputSpec {
+                owner_pubkey_hex: identity.public_key_hex.clone(),
+                value: 9,
+                asset: "PFT".to_string(),
+            }],
+            fee: 1,
+            nonce: 10,
+            memos: Vec::new(),
+        };
+        write_json_output(order_path.to_str().unwrap(), &order).unwrap();
+        write_json_output(capabilities_path.to_str().unwrap(), &capabilities).unwrap();
+        write_wallet_signed_owned_transfer_v3(&[
+            "--backup-file".to_string(),
+            backup_path.display().to_string(),
+            "--order-file".to_string(),
+            order_path.display().to_string(),
+            "--capabilities-file".to_string(),
+            capabilities_path.display().to_string(),
+            "--output".to_string(),
+            signed_path.display().to_string(),
+        ])
+        .unwrap();
+        let signed: postfiat_types::SignedOwnedTransferOrderV3 =
+            serde_json::from_slice(&fs::read(&signed_path).unwrap()).unwrap();
+        let transfer_signing_bytes =
+            postfiat_execution::owned_transfer_v3_signing_bytes(&signed.order);
+
+        let sign_vote =
+            |validator_id: &str, key_pair: &postfiat_crypto_provider::MlDsa65KeyPair| {
+                postfiat_types::OwnedTransferVote {
+                    validator_id: validator_id.to_string(),
+                    signature_hex: postfiat_crypto_provider::bytes_to_hex(
+                        &postfiat_crypto_provider::ml_dsa_65_sign_with_context(
+                            &key_pair.private_key,
+                            &transfer_signing_bytes,
+                            postfiat_execution::OWNED_TRANSFER_CONTEXT_V3,
+                        )
+                        .unwrap(),
+                    ),
+                }
+            };
+        let valid_certificate = postfiat_types::OwnedTransferCertificateV3 {
+            order: signed.order.clone(),
+            owner_pubkey_hex: signed.owner_pubkey_hex.clone(),
+            owner_signature_hex: signed.owner_signature_hex.clone(),
+            votes: six_key_pairs
+                .iter()
+                .take(3)
+                .map(|(validator_id, key_pair)| sign_vote(validator_id, key_pair))
+                .collect(),
+        };
+        let valid_digest =
+            wallet_fastpay_transfer_certificate_digest_v3(&valid_certificate).unwrap();
+        write_json_output(certificate_path.to_str().unwrap(), &valid_certificate).unwrap();
+
+        let make_ack = |validator_id: &str,
+                        key_pair: &postfiat_crypto_provider::MlDsa65KeyPair,
+                        digest: &str| {
+            let mut ack = postfiat_types::FastPayApplyAckV1 {
+                schema: postfiat_types::FASTPAY_APPLY_ACK_SCHEMA_V1.to_string(),
+                domain: domain.clone(),
+                committee_epoch: 7,
+                lock_id: valid_certificate.order.recovery.lock_id.clone(),
+                order_digest: "95".repeat(48),
+                certificate_digest: digest.to_string(),
+                terminal_state_digest: "96".repeat(48),
+                validator_id: validator_id.to_string(),
+                signature_hex: String::new(),
+            };
+            let signing_bytes =
+                postfiat_execution::fastpay_apply_ack_signing_bytes_v1(&ack).unwrap();
+            ack.signature_hex = postfiat_crypto_provider::bytes_to_hex(
+                &postfiat_crypto_provider::ml_dsa_65_sign_with_context(
+                    &key_pair.private_key,
+                    &signing_bytes,
+                    postfiat_execution::FASTPAY_APPLY_ACK_CONTEXT_V1,
+                )
+                .unwrap(),
+            );
+            ack
+        };
+
+        let committee_report = serde_json::json!({
+            "schema": postfiat_types::FASTPAY_RECOVERY_COMMITTEE_SCHEMA_V1,
+            "chain_id": backup.chain_id,
+            "genesis_hash": "92".repeat(48),
+            "protocol_version": 3,
+            "height": 100,
+            "active": true,
+            "committee": committee,
+            "policy": capabilities.policy,
+        });
+        write_json_output(committee_path.to_str().unwrap(), &committee_report).unwrap();
+        let six_validator_rows = six_key_pairs
+            .iter()
+            .map(|(validator_id, key_pair)| {
+                serde_json::json!({
+                    "node_id": validator_id,
+                    "public_key_hex": postfiat_crypto_provider::bytes_to_hex(&key_pair.public_key),
+                })
+            })
+            .collect::<Vec<_>>();
+        write_json_output(
+            validators_path.to_str().unwrap(),
+            &serde_json::json!({ "validators": six_validator_rows }),
+        )
+        .unwrap();
+
+        let valid_acks = six_key_pairs
+            .iter()
+            .take(3)
+            .map(|(validator_id, key_pair)| make_ack(validator_id, key_pair, &valid_digest))
+            .collect::<Vec<_>>();
+        write_json_output(
+            apply_path.to_str().unwrap(),
+            &serde_json::json!({
+                "schema": "postfiat-fastpay-certificate-finality-v1",
+                "method": "owned_apply_v3",
+                "certificate_final": true,
+                "certificate_quorum": 3,
+                "certificate_vote_count": 3,
+                "committee_epoch": 7,
+                "committee_validator_count": 4,
+                "fleet_count": 6,
+                "apply_acknowledgements": valid_acks,
+            }),
+        )
+        .unwrap();
+
+        // 1. Valid 3-of-4 passes with --committee-file even when 6-validator --validators-file and fleet_count: 6 are present.
+        let both_flags = vec![
+            "--operation".to_string(),
+            "transfer".to_string(),
+            "--certificate-file".to_string(),
+            certificate_path.display().to_string(),
+            "--apply-response-file".to_string(),
+            apply_path.display().to_string(),
+            "--capabilities-file".to_string(),
+            capabilities_path.display().to_string(),
+            "--committee-file".to_string(),
+            committee_path.display().to_string(),
+            "--validators-file".to_string(),
+            validators_path.display().to_string(),
+            "--output".to_string(),
+            verification_path.display().to_string(),
+        ];
+        write_verified_fastpay_apply_v3(&both_flags).expect(
+            "valid 3-of-4 must pass with --committee-file and 6-validator --validators-file",
+        );
+
+        // 2. Bare committee-shaped --validators-file (auto-detected) also passes without --committee-file.
+        let bare_committee_path = root.join("bare-committee.json");
+        write_json_output(bare_committee_path.to_str().unwrap(), &committee).unwrap();
+        let committee_as_validators_flags = vec![
+            "--operation".to_string(),
+            "transfer".to_string(),
+            "--certificate-file".to_string(),
+            certificate_path.display().to_string(),
+            "--apply-response-file".to_string(),
+            apply_path.display().to_string(),
+            "--capabilities-file".to_string(),
+            capabilities_path.display().to_string(),
+            "--validators-file".to_string(),
+            bare_committee_path.display().to_string(),
+            "--output".to_string(),
+            verification_path.display().to_string(),
+        ];
+        write_verified_fastpay_apply_v3(&committee_as_validators_flags)
+            .expect("bare committee-shaped --validators-file must auto-detect and pass");
+
+        // 3. Non-committee vote (validator-4) must be rejected even though validator-4 is in --validators-file.
+        let non_committee_vote_cert = postfiat_types::OwnedTransferCertificateV3 {
+            order: signed.order.clone(),
+            owner_pubkey_hex: signed.owner_pubkey_hex.clone(),
+            owner_signature_hex: signed.owner_signature_hex.clone(),
+            votes: vec![
+                sign_vote(&six_key_pairs[0].0, &six_key_pairs[0].1),
+                sign_vote(&six_key_pairs[1].0, &six_key_pairs[1].1),
+                sign_vote(&six_key_pairs[4].0, &six_key_pairs[4].1),
+            ],
+        };
+        write_json_output(certificate_path.to_str().unwrap(), &non_committee_vote_cert).unwrap();
+        assert!(
+            write_verified_fastpay_apply_v3(&both_flags).is_err(),
+            "non-committee vote must be rejected under --committee-file"
+        );
+        write_json_output(certificate_path.to_str().unwrap(), &valid_certificate).unwrap();
+
+        // 4. Non-committee ack (validator-4) must be rejected even though validator-4 is in --validators-file.
+        let non_committee_acks = vec![
+            make_ack(&six_key_pairs[0].0, &six_key_pairs[0].1, &valid_digest),
+            make_ack(&six_key_pairs[1].0, &six_key_pairs[1].1, &valid_digest),
+            make_ack(&six_key_pairs[4].0, &six_key_pairs[4].1, &valid_digest),
+        ];
+        write_json_output(
+            apply_path.to_str().unwrap(),
+            &serde_json::json!({
+                "schema": "postfiat-fastpay-certificate-finality-v1",
+                "method": "owned_apply_v3",
+                "certificate_final": true,
+                "certificate_quorum": 3,
+                "certificate_vote_count": 3,
+                "committee_epoch": 7,
+                "committee_validator_count": 4,
+                "fleet_count": 6,
+                "apply_acknowledgements": non_committee_acks,
+            }),
+        )
+        .unwrap();
+        assert!(write_verified_fastpay_apply_v3(&both_flags)
+            .expect_err("non-committee ack must fail quorum")
+            .contains("2/3 authenticated"));
+        write_json_output(
+            apply_path.to_str().unwrap(),
+            &serde_json::json!({
+                "schema": "postfiat-fastpay-certificate-finality-v1",
+                "method": "owned_apply_v3",
+                "certificate_final": true,
+                "certificate_quorum": 3,
+                "certificate_vote_count": 3,
+                "committee_epoch": 7,
+                "committee_validator_count": 4,
+                "fleet_count": 6,
+                "apply_acknowledgements": valid_acks,
+            }),
+        )
+        .unwrap();
+
+        // 5. Mismatched committee epoch, registry_root, and quorum must be rejected.
+        let wrong_epoch_committee = postfiat_types::FastPayRecoveryCommitteeV1::from_public_keys(
+            backup.chain_id.clone(),
+            "92".repeat(48),
+            3,
+            8,
+            90,
+            200,
+            six_key_pairs
+                .iter()
+                .take(4)
+                .map(|(id, kp)| {
+                    (
+                        id.clone(),
+                        postfiat_crypto_provider::bytes_to_hex(&kp.public_key),
+                    )
+                })
+                .collect(),
+        )
+        .unwrap();
+        write_json_output(committee_path.to_str().unwrap(), &wrong_epoch_committee).unwrap();
+        assert!(write_verified_fastpay_apply_v3(&both_flags).is_err());
+
+        let wrong_root_committee = postfiat_types::FastPayRecoveryCommitteeV1::from_public_keys(
+            backup.chain_id.clone(),
+            "92".repeat(48),
+            3,
+            7,
+            90,
+            200,
+            six_key_pairs
+                .iter()
+                .skip(2)
+                .take(4)
+                .map(|(id, kp)| {
+                    (
+                        id.clone(),
+                        postfiat_crypto_provider::bytes_to_hex(&kp.public_key),
+                    )
+                })
+                .collect(),
+        )
+        .unwrap();
+        write_json_output(committee_path.to_str().unwrap(), &wrong_root_committee).unwrap();
+        assert!(write_verified_fastpay_apply_v3(&both_flags).is_err());
+
+        let mut wrong_quorum_committee = committee.clone();
+        wrong_quorum_committee.quorum = 4;
+        write_json_output(committee_path.to_str().unwrap(), &wrong_quorum_committee).unwrap();
+        assert!(write_verified_fastpay_apply_v3(&both_flags).is_err());
 
         let _ = fs::remove_dir_all(root);
     }

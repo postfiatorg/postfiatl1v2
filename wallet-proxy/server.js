@@ -765,6 +765,12 @@ function clearMutationAdmissionForTest() {
 const TCP_TIMEOUT_MS = 30000;
 const FINALITY_TCP_TIMEOUT_MS = parseBoundedPositiveIntegerEnv('FINALITY_TCP_TIMEOUT_MS', 120_000, 600_000);
 const FASTPAY_FLEET_STATUS_CACHE_MS = parseBoundedIntegerEnv('FASTPAY_FLEET_STATUS_CACHE_MS', 10_000, 0, 600_000);
+const FASTPAY_COMMITTEE_CACHE_MS = parseBoundedIntegerEnv(
+    'FASTPAY_COMMITTEE_CACHE_MS',
+    FASTPAY_FLEET_STATUS_CACHE_MS,
+    0,
+    600_000,
+);
 const FASTPAY_ROUTE_WARMUP_ENABLED = parseBooleanEnv('FASTPAY_ROUTE_WARMUP_ENABLED', true);
 const FASTPAY_ROUTE_REFRESH_MS = parseBoundedIntegerEnv(
     'FASTPAY_ROUTE_REFRESH_MS',
@@ -863,6 +869,7 @@ ETHEREUM_USDC_TOKEN,
 FASTPAY_BROADCAST_METHODS,
 FASTPAY_CERTIFICATE_FINALITY_ENABLED,
 FASTPAY_CERTIFICATE_RETRY_MS,
+FASTPAY_COMMITTEE_CACHE_MS,
 FASTPAY_FLEET_STATUS_CACHE_MS,
 FASTPAY_OWNED_OBJECT_LOOKUP_LIMIT,
 FASTPAY_REQUIRE_PRIMARY_SUCCESS,
@@ -971,6 +978,7 @@ bftQuorumThreshold,
 broadcastFastpayMutation,
 canonicalReadResult,
 chooseOwnedVoteEndpoint,
+clearFastpayCommitteeCache,
 clearFastpayFleetStatusCache,
 clearUnhealthyEndpoints,
 closeUpstreamRpcConnections,
@@ -978,14 +986,20 @@ collectFastpayFleetStatuses,
 collectFleetStatuses,
 conciseRpcError,
 convergedFleetGroup,
+fastpayRequestCommitteeEpoch,
 fetchWalletSnapshot,
 firstStructuredFastpayResult,
+fleetFallbackCommittee,
 isFastpayBroadcastMethod,
+isFastpayCommitteeMember,
 isFinalityMethod,
 normalizeFastpayBroadcastRequest,
 normalizeWalletSubscriptionParams,
+parseFastpayCapabilitiesReport,
+parseFastpayCommitteeReport,
 readFleetRpcMajority,
 readGroupKey,
+resolveFastpayCommittee,
 resolveRpcTarget,
 responseEnvelope,
 rpcForwardLine,
@@ -1751,6 +1765,7 @@ wss.on('connection', (ws, req) => {
                 try {
                     if (JSON.parse(line)?.ok === true) {
                         clearFastpayFleetStatusCache();
+                        clearFastpayCommitteeCache();
                     }
                 } catch (_) { /* ignore malformed upstream response */ }
             }
@@ -1878,12 +1893,20 @@ module.exports = {
     chooseOwnedVoteEndpoint,
     clearUnhealthyEndpoints,
     closeUpstreamRpcConnections,
+    clearFastpayCommitteeCache,
     clearFastpayFleetStatusCache,
     clearMutationAdmissionForTest,
     compactFastpayVoteRequest,
     collectFastpayFleetStatuses,
+    convergedFleetGroup,
+    fastpayRequestCommitteeEpoch,
+    fleetFallbackCommittee,
     isFastpayBroadcastMethod,
+    isFastpayCommitteeMember,
     isFinalityMethod,
+    parseFastpayCapabilitiesReport,
+    parseFastpayCommitteeReport,
+    resolveFastpayCommittee,
     httpRequestRequiresAuth,
     handleLocalSessionRequest,
     isLoopbackRemoteAddress,
