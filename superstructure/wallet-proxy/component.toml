@@ -4,11 +4,16 @@ kind = "service"
 core = true
 visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
-summary = ""
+summary = "HTTP, WebSocket JSON-RPC, and static-asset gateway for browser and native Post Fiat wallets (wallet-proxy/ behind wallet-caddy/), with fail-closed auth, bounded mutation admission, private action relay, and durable FastPay certificate outbox."
 depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
 
 [spec]
-path = ""     # no spec document exists for this component yet
+path = "docs/specs/wallet-proxy-v1.md"
+
+[[proofs]]
+package = "formal/lean/wallet-proxy-safety"
+kind = "lean4"
+covers = "wallet-proxy/server.js, wallet-proxy/fastpay-certificate-outbox.js"
 
 [code]
 paths = ["wallet-proxy", "wallet-caddy"]
