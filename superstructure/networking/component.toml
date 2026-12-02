@@ -4,11 +4,24 @@ kind = "module"
 core = true
 visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
-summary = ""
+summary = "Pure validator topology builder, SHA3-384 domain-bound message framing, and deterministic fault-plan simulator (crates/network); TCP transport and ML-DSA-65 envelope auth live in crates/node."
 depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
+tasks = ["task_dea159052ff59adf351a0aed6ef0a310"]
 
 [spec]
-path = ""     # no spec document exists for this component yet
+path = "docs/specs/networking-v1.md"
+
+[[docs]]
+path = "docs/review/network-mempool-review-20260911.md"
+title = "Network and mempool admission review (Burn 3 A4)"
+
+[[proofs]]
+package = "formal/lean/network-framing"
+covers = "hand-written model of crates/network/src/lib.rs (local_topology/remote_topology/topology_from_hosts port arithmetic & collision checks, validate_domain, frame_message, verify_message_payload, apply_fault_plan); EqualLenPayloadHashInjective is an assumed hypothesis; does not cover SHA3-384 or newline text preimage encoding, validate_host, multiaddr, topology_id, PeerInfo sorting, or crates/node TCP transport / ML-DSA-65 auth"
+
+[[verification]]
+path = "crates/fuzz_harness"
+kind = "fuzz"
 
 [code]
 paths = ["crates/network"]
