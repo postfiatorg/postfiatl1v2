@@ -349,7 +349,25 @@ use postfiat_node::TRANSPORT_AUTH_CONTEXT;
 use postfiat_node::BLOCK_CERTIFICATE_FILE_SCHEMA;
 const MAX_RPC_SERVE_ACTIVE_CONNECTIONS: usize = 64;
 const TRANSPORT_BLOCK_VOTE_LISTEN_MAX_IN_FLIGHT: usize = 16;
+/// Requests one validator transport service answers at once. A slot is held
+/// from the arrival of a request until its answer is written; an open
+/// connection that waits for its next request holds none (N13).
 const TRANSPORT_VALIDATOR_MAX_IN_FLIGHT: usize = 16;
+/// Connections one validator transport service keeps open at once. One more
+/// gets a `connection` rejection line and is closed, instead of waiting in
+/// the listener's queue. Each open connection takes two descriptors (the
+/// stream and the clone kept to stop it), so 256 stays within the default
+/// soft limit of 1,024 with room for the validator's own outgoing streams.
+const TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS: usize = 256;
+/// An open connection with no request for this long is closed. `--timeout-ms`
+/// applies only inside a request, from its first byte to its answer.
+const TRANSPORT_VALIDATOR_IDLE_CLOSE_MS: u64 = 10_000;
+/// How often a connection waiting for its next request checks whether the
+/// service is ending its pass.
+const TRANSPORT_VALIDATOR_IDLE_POLL_MS: u64 = 250;
+/// How long a refused connection stays half-open so its peer can read the
+/// rejection line before the socket closes.
+const TRANSPORT_VALIDATOR_REFUSAL_LINGER_MS: u64 = 1_000;
 const TRANSPORT_VALIDATOR_MAX_REQUESTS_PER_CONNECTION: u64 = 4_096;
 const TRANSPORT_VALIDATOR_RETAINED_SUMMARY_LIMIT: usize = 1_024;
 const TRANSPORT_BATCH_SERVE_MAX_REJECTIONS: usize = 4_096;

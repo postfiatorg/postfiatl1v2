@@ -526,6 +526,11 @@ mod request_slot_tests {
 
     impl ServedValidator {
         fn start(label: &str, timeout_ms: u64) -> Self {
+            Self::start_with_budget(label, 100_000, timeout_ms)
+        }
+
+        /// The service ends its pass after `max_connections` accepts.
+        fn start_with_budget(label: &str, max_connections: usize, timeout_ms: u64) -> Self {
             let root = std::env::temp_dir().join(format!(
                 "postfiat-transport-slots-{label}-{}-{}",
                 std::process::id(),
@@ -582,7 +587,7 @@ mod request_slot_tests {
                     serve_dir.join(VALIDATOR_KEYS_FILE),
                     serve_dir.join("transport-votes"),
                     Some("127.0.0.1".to_string()),
-                    100_000,
+                    max_connections,
                     timeout_ms,
                     None,
                     true,
@@ -707,5 +712,131 @@ mod request_slot_tests {
         validator
             .exchange(&mut held[0], NEW_REQUEST_BOUND)
             .expect("a held connection serves its next request");
+    }
+
+    #[test]
+    fn idle_connection_closes_and_pooled_stream_redials_without_error() {
+        // `--timeout-ms` below the idle close bounds it, so the idle close
+        // happens after 1.5 s here instead of after 10 s.
+        let validator = ServedValidator::start("idle-close", 1_500);
+        let mut idle = TcpStream::connect(&validator.address).expect("connect idle peer");
+        validator
+            .exchange(&mut idle, Duration::from_secs(10))
+            .expect("first request answered");
+        assert!(
+            !pooled_transport_stream_closed(&idle),
+            "a connection that just got its answer is open"
+        );
+        thread::sleep(Duration::from_millis(2_500));
+        assert!(
+            pooled_transport_stream_closed(&idle),
+            "the service closes a connection with no request for its idle time"
+        );
+        // A validator without this change writes on the closed stream with
+        // no check first; the exchange it shares with this one reports a
+        // stale stream, after which it dials again (as before this change).
+        let mut written_blind = idle.try_clone().expect("clone closed stream");
+        assert!(matches!(
+            transport_vote_exchange_on_stream(
+                &mut written_blind,
+                &validator.health_request(),
+                2_000,
+                None
+            ),
+            Err(TransportVoteExchangeError::StaleStream(_))
+        ));
+
+        // The pool holds the closed stream, as after a validator's last turn
+        // as leader; the next exchange dials again and gets its answer.
+        transport_vote_stream_pool()
+            .lock()
+            .expect("pool lock")
+            .insert(validator.address.clone(), idle);
+        let request = validator.health_request();
+        let (line, connect_ms, _, _) =
+            transport_block_vote_request_exchange(&validator.address, &request, 5_000, None)
+                .expect("a closed pooled stream is replaced without an error");
+        assert_eq!(
+            transport_envelope_schema(&line).expect("answer schema"),
+            TRANSPORT_HEALTH_RESPONSE_SCHEMA
+        );
+        assert!(connect_ms > 0.0, "the exchange dialed a fresh connection");
+        let fresh_pooled = transport_vote_stream_pool()
+            .lock()
+            .expect("pool lock")
+            .remove(&validator.address)
+            .expect("the fresh stream is pooled");
+        assert!(!pooled_transport_stream_closed(&fresh_pooled));
+    }
+
+    #[test]
+    fn pass_end_does_not_wait_for_idle_connections() {
+        // Two accepts end the pass. Before N13 the pass then waited for both
+        // idle connections until `--timeout-ms` (15 s here, 15 min live).
+        let mut validator = ServedValidator::start_with_budget("pass-end", 2, 15_000);
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            let mut stream = TcpStream::connect(&validator.address).expect("connect peer");
+            validator
+                .exchange(&mut stream, Duration::from_secs(10))
+                .expect("request answered");
+            held.push(stream);
+        }
+        let serve = validator.serve.take().expect("service thread");
+        let started = Instant::now();
+        while !serve.is_finished() && started.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            serve.is_finished(),
+            "the pass still waits for idle connections after {:?}",
+            started.elapsed()
+        );
+        let report = serve
+            .join()
+            .expect("service thread")
+            .expect("the pass ends without an error");
+        assert_eq!(report.connection_count, 2);
+        assert!(held.iter().all(pooled_transport_stream_closed));
+    }
+
+    #[test]
+    fn connection_over_the_open_cap_gets_a_rejection_line() {
+        let validator = ServedValidator::start("open-cap", 15_000);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind refusal listener");
+        let client = TcpStream::connect(listener.local_addr().expect("address"))
+            .expect("connect refused peer");
+        let (server_side, _) = listener.accept().expect("accept refused peer");
+        let shared_state = Arc::new(Mutex::new(TransportValidatorServeSharedState {
+            identity_status: Some(validator.local_status.clone()),
+            ..Default::default()
+        }));
+        let event_writer = Arc::new(Mutex::new(None));
+        let kept = refuse_transport_validator_connection(
+            server_side,
+            &validator.topology,
+            &shared_state,
+            &event_writer,
+            7,
+            TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS,
+        )
+        .expect("refusal");
+        assert!(kept.is_some(), "the refused stream lingers for its peer");
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("read timeout");
+        let line = read_transport_line(&client, "refusal").expect("rejection line");
+        let rejection: serde_json::Value = serde_json::from_str(&line).expect("rejection json");
+        assert_eq!(
+            rejection["schema"],
+            "postfiat-transport-validator-serve-rejection-v1"
+        );
+        assert_eq!(rejection["kind"], "connection");
+        assert!(rejection["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("connections open, the limit is")));
+        assert_eq!(shared_state.lock().expect("state").rejected_count, 1);
+        drop(kept);
+        assert!(pooled_transport_stream_closed(&client));
     }
 }

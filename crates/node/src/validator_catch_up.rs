@@ -278,9 +278,12 @@ impl TransportCatchUpSession {
                 .stream
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let reusable = slot
-                .as_ref()
-                .is_some_and(|(_, used)| *used < CATCH_UP_REQUESTS_PER_CONNECTION);
+            // A connection the source closed while idle is replaced before a
+            // request is written on it.
+            let reusable = slot.as_ref().is_some_and(|(stream, used)| {
+                *used < CATCH_UP_REQUESTS_PER_CONNECTION
+                    && !crate::transport_runtime::pooled_transport_stream_closed(stream)
+            });
             if !reusable {
                 *slot = None;
             }

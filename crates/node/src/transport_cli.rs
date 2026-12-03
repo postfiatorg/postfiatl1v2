@@ -116,7 +116,10 @@ struct TransportValidatorServeReadyReport<'a> {
     bind_address: &'a str,
     vote_dir: String,
     max_connections: usize,
+    /// Requests answered at once; an idle open connection holds none.
     max_in_flight: usize,
+    max_open_connections: usize,
+    idle_close_ms: u64,
     max_requests_per_connection: u64,
     retained_summary_limit: usize,
     timeout_ms: u64,

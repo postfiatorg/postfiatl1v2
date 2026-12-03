@@ -208,6 +208,24 @@ its finality submits wait for the loop. The example unit is
 [`systemd/postfiat-validator-node.service.example`](https://github.com/postfiatorg/postfiatl1v2/blob/main/systemd/postfiat-validator-node.service.example).
 The controlled devnet's release predates it.
 
+**Transport connection limits.** Both commands answer at most 16 requests at
+once. A request holds its slot from its first byte to its answer; an open
+connection waiting for its next request holds none. Peers keep connections
+open: a validator that has proposed keeps one to every peer for its vote
+requests (`POSTFIAT_TRANSPORT_PERSISTENT_VOTE_STREAMS`, on by default, `0`
+turns it off), and catch-up keeps one per source for a pass. The service closes
+a connection with no request for 10 s (or for `--timeout-ms`, if lower);
+`--timeout-ms` bounds a request in progress. A peer whose stream was closed
+dials again before it sends, so its round sees no error. At most 256
+connections stay open (each takes two file descriptors); one more gets a
+`postfiat-transport-validator-serve-rejection-v1` line of kind `connection`
+and is closed. `--max-connections` counts accepts per pass: at the end of a
+pass, waiting connections close at once and only requests being answered
+finish before the next pass binds the port again. Before this change (N13 of
+3 December 2026) an open connection held its slot until its idle timeout, so
+at 16 validators and more the pooled vote streams alone took every slot and the
+chain stopped.
+
 **First sync.** A joining node catches up from an existing RPC endpoint:
 
 ```bash
