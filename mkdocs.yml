@@ -211,6 +211,7 @@ nav:
           - Signed Deployment Manifest: runbooks/signed-deployment-manifest.md
           - Signed Validator Snapshot Recovery: runbooks/signed-validator-snapshot-recovery.md
           - Public RPC Operator Policy: runbooks/public-rpc-operator-policy.md
+          - Validator Host Sandbox: runbooks/validator-host-sandbox.md
           - Two-User Signer Deploy Sheet: runbooks/validator-signer-two-user-deploy-sheet.md
           - Run a Validator with a Separate Signer: runbooks/validator-signer-move.md
           - Validator Identity Packets: runbooks/validator-identity-packets.md
