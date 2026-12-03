@@ -14,7 +14,7 @@ Formats:
   today   as stored now: hex signature and hex public key in every v2 vote
   b       JSON as today, public key dropped, signature in base64
   c       each certificate's votes replaced by one base64 field holding the
-          binary vote set of the spec (Section 6), the proposal's signature too
+          binary vote set of the spec (Section 4), the proposal's signature too
 
 The first table starts with each STORE's measured size beside the model's
 "today, ML-DSA-65, all votes" size; the two are equal when the model is right.
@@ -34,7 +34,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 SCHEMES = {"ML-DSA-65": (1952, 3309), "ML-DSA-87": (2592, 4627)}
 FRAME_CAP = 4_194_304
-# Vote set (spec Section 6): version, kind, committee root (48), committee
+# Vote set (spec Section 4): version, kind, committee root (48), committee
 # size (u16), vote count (u16); each vote: position (u16), scheme tag (u8),
 # signature length (u16), signature.
 SET_HEADER = 1 + 1 + 48 + 2 + 2
@@ -47,6 +47,9 @@ def load_account():
     module = importlib.util.module_from_spec(spec)
     loader.exec_module(module)
     return module
+
+
+ACCOUNT = load_account()
 
 
 def size(value) -> int:
@@ -112,7 +115,8 @@ def build(template: dict, n: int, v: int, scheme: str, fmt: str, sets=("block", 
         for name in ("prepare_qc", "precommit_qc"):
             commit[name].pop("votes")
             commit[name]["vote_set"] = "A" * b64_len(vote_set_len(v, sig))
-        proposal["signature"] = "A" * b64_len(vote_set_len(1, sig))
+        proposal.pop("signature")
+        proposal["signature_set"] = "A" * b64_len(vote_set_len(1, sig))
     elif fmt != "today":
         raise ValueError(fmt)
 
@@ -125,11 +129,8 @@ def build(template: dict, n: int, v: int, scheme: str, fmt: str, sets=("block", 
 
 
 def certificate_part(block: dict) -> int:
-    """The certificate file part as escaped in a transport frame (see block-byte-account)."""
-    header = block["header"]
-    carried = {k: header[k] for k in ("certificate_id", "certificate", "consensus_v2_commit") if k in header}
-    text = json.dumps(carried, separators=(",", ":"), ensure_ascii=False)
-    return len(json.dumps(text, ensure_ascii=False).encode()) - 2
+    """The certificate file as written and escaped in a transport frame (see block-byte-account)."""
+    return ACCOUNT.certificate_file_frame_bytes(block)
 
 
 def first_n_over(template, fmt, scheme, batch_bytes, envelope=16_384, all_votes=True, top=400):
@@ -145,12 +146,11 @@ def main(argv=None) -> int:
     parser.add_argument("stores", type=Path, nargs="+")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
-    account = load_account()
     templates = {}
     for store in args.stores:
-        block = account.load_blocks(store)[-1]
+        block = ACCOUNT.load_blocks(store)[-1]
         templates[len(block["header"]["certificate"]["validators"])] = block
-    last = account.load_blocks(args.stores[-1])[-1]
+    last = ACCOUNT.load_blocks(args.stores[-1])[-1]
     out = {"checks": [], "options": [], "decisions": [], "frame": []}
 
     def template_for(n):

@@ -270,16 +270,16 @@ Three options, each counted as a whole record at 6, 16 and 25 validators with ev
 
 - **(a) today:** A2 and A4 as they are.
 - **(b) JSON, no key, base64 signature:** the same JSON objects, the v2 votes and the proposal without `public_key_hex`, every signature in base64 instead of hexadecimal.
-- **(c) binary vote set in one field:** Section 4, carried as B8 says.
+- **(c) binary vote set in one field:** Section 4, carried as B8 says, the proposal's under the key `signature_set`.
 
 | Scheme | Validators | (a) today | (b) | (c) | (c) against (a) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| ML-DSA-65 | 6 | 195,549 | 102,623 | 88,667 | −54.7% |
-| ML-DSA-65 | 16 | 496,938 | 259,352 | 221,677 | −55.4% |
-| ML-DSA-65 | 25 | 768,198 | 400,418 | 341,386 | −55.6% |
-| ML-DSA-87 | 6 | 262,273 | 136,063 | 122,055 | −53.5% |
-| ML-DSA-87 | 16 | 668,342 | 345,592 | 307,781 | −53.9% |
-| ML-DSA-87 | 25 | 1,033,814 | 534,178 | 474,938 | −54.1% |
+| ML-DSA-65 | 6 | 195,549 | 102,623 | 88,671 | −54.7% |
+| ML-DSA-65 | 16 | 496,938 | 259,352 | 221,681 | −55.4% |
+| ML-DSA-65 | 25 | 768,198 | 400,418 | 341,390 | −55.6% |
+| ML-DSA-87 | 6 | 262,273 | 136,063 | 122,059 | −53.5% |
+| ML-DSA-87 | 16 | 668,342 | 345,592 | 307,785 | −53.9% |
+| ML-DSA-87 | 25 | 1,033,814 | 534,178 | 474,942 | −54.1% |
 
 Per vote, on the 6-validator chain:
 
@@ -290,7 +290,7 @@ Per vote, on the 6-validator chain:
 
 **Recommendation: (c).**
 
-- It is the smallest: 88,667 bytes at 6 validators and 341,386 at 25 on ML-DSA-65, 10% to 15% below (b) on both schemes. On ML-DSA-87 it is below today's ML-DSA-65 block at every count.
+- It is the smallest: 88,671 bytes at 6 validators and 341,390 at 25 on ML-DSA-65, 10% to 15% below (b) on both schemes. On ML-DSA-87 it is below today's ML-DSA-65 block at every count.
 - (b) changes the same ids as (c) (A8 hashes the key and the signature text) and still repeats about 925 bytes of schema, domain, round and block reference in every v2 vote.
 - What (c) costs: one encoder and decoder, a base64 field that a person cannot read without a tool, and certificate ids over bytes (B9). The signed bytes of block certificate, prepare and precommit votes do not change; those of a timeout vote and a view-change proposal change with the ids they quote (B7).
 - Storage and the wire carry JSON text (A10), so the vote set pays base64's third. If records ever become binary, (c) is carried as raw bytes and drops another quarter; (b) cannot.
@@ -356,27 +356,27 @@ Facts only. Sizes are format (c), record bytes, from `scripts/compact-vote-size-
 
 | Scheme | `n` | `q` | (c), all votes | (c), quorum only | (c), no block certificate | (c), precommit only | (c), quorum and precommit only |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| ML-DSA-65 | 6 | 5 | 88,667 | 75,419 | 61,712 | 33,950 | 29,534 |
-| ML-DSA-65 | 16 | 11 | 221,677 | 155,401 | 150,387 | 78,289 | 56,197 |
-| ML-DSA-65 | 25 | 17 | 341,386 | 235,342 | 230,193 | 118,192 | 82,844 |
-| ML-DSA-87 | 6 | 5 | 122,055 | 103,527 | 84,556 | 46,250 | 40,074 |
-| ML-DSA-87 | 16 | 11 | 307,781 | 215,141 | 208,375 | 108,161 | 77,281 |
-| ML-DSA-87 | 25 | 17 | 474,938 | 326,714 | 319,813 | 163,880 | 114,472 |
+| ML-DSA-65 | 6 | 5 | 88,671 | 75,423 | 61,716 | 33,954 | 29,538 |
+| ML-DSA-65 | 16 | 11 | 221,681 | 155,405 | 150,391 | 78,293 | 56,201 |
+| ML-DSA-65 | 25 | 17 | 341,390 | 235,346 | 230,197 | 118,196 | 82,848 |
+| ML-DSA-87 | 6 | 5 | 122,059 | 103,531 | 84,560 | 46,254 | 40,078 |
+| ML-DSA-87 | 16 | 11 | 307,785 | 215,145 | 208,379 | 108,165 | 77,285 |
+| ML-DSA-87 | 25 | 17 | 474,942 | 326,718 | 319,817 | 163,884 | 114,476 |
 
-"Precommit only" keeps the proposal and the precommit certificate and drops the block and prepare certificates. The page's proposed budget, a one-transfer block under 250 KB at 16 validators on the new formats, is not met by (c) alone on ML-DSA-87 (307,781 bytes); each cut in this table meets it (215,141 bytes or fewer).
+"Precommit only" keeps the proposal and the precommit certificate and drops the block and prepare certificates. The page's proposed budget, a one-transfer block under 250 KB at 16 validators on the new formats, is not met by (c) alone on ML-DSA-87 (307,785 bytes); each cut in this table meets it (215,145 bytes or fewer).
 
 ### 8.4 The 4 MB message
 
 - **A block's certificates must fit one message with its batch** (A12). The sender checks the batch and the certificate file against 4,194,304 bytes each (`transport_cli.rs:1822-1830`) and the line writer and reader check the whole frame (`transport_protocol.rs:654-700, 762-775`).
 - **The batch is capped apart:** `DEFAULT_MAX_BLOCK_BYTES` 2,000,000 (`crates/node/src/validator_loop.rs:96`), configurable to `MAX_VALIDATOR_LOOP_BLOCK_BYTES` 3,000,000 (`:99`). The certificates, the fast payment effects and the late votes are outside that cap.
-- **First validator count at which the certificates, a full batch and 16 KiB for the envelope pass 4,194,304 bytes** (no view change, no fast payment effects; the envelope's ML-DSA-65 authentication is about 10.5 KB of hexadecimal today):
+- **First validator count at which the certificate file, a full batch and 16 KiB for the envelope pass 4,194,304 bytes** (no view change, no fast payment effects; the envelope's ML-DSA-65 authentication is about 10.5 KB of hexadecimal today). The certificate file is counted as the code writes and sends it: pretty-printed by `write_block_certificate_file` (`crates/node/src/storage_commit.rs:1733-1738`), read as it is by `read_transport_payload_file` (`transport_protocol.rs:532-547`) and escaped as one JSON string of the envelope (`transport_runtime.rs:564-591`). Formats (b) and (c) are counted with the same writer:
 
 | Scheme | Batch | (a) all votes | (a) quorum | (b) all votes | (b) quorum | (c) all votes | (c) quorum |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| ML-DSA-65 | 2,000,000 | 72 | 107 | 137 | 204 | 164 | 243 |
-| ML-DSA-65 | 3,000,000 | 39 | 57 | 74 | 110 | 88 | 131 |
-| ML-DSA-87 | 2,000,000 | 53 | 78 | 103 | 153 | 117 | 174 |
-| ML-DSA-87 | 3,000,000 | 29 | 42 | 56 | 83 | 63 | 93 |
+| ML-DSA-65 | 2,000,000 | 70 | 104 | 130 | 194 | 163 | 243 |
+| ML-DSA-65 | 3,000,000 | 38 | 56 | 70 | 104 | 88 | 131 |
+| ML-DSA-87 | 2,000,000 | 52 | 77 | 99 | 147 | 117 | 174 |
+| ML-DSA-87 | 3,000,000 | 28 | 41 | 53 | 78 | 63 | 93 |
 
 - **Three things move these counts down.** A view change adds a timeout certificate of up to `n` more votes (live block 1941 carries one of 56,250 bytes) and up to `n` earlier prepare certificates (`prior_qcs`, bounded at `n` by `verify_consensus_v2_commit`, `consensus_v2.rs:1081-1085`), each of at least `q` votes. The certificate file carries the block's late votes (`node_types.rs:4379-4380`). Fast payment effects ride in the same frame: live block 1941 carries 1,713,362 bytes of them, which is why the largest record in the archive copy to height 2255 is 1,938,606 bytes.
 
@@ -451,3 +451,5 @@ cargo test -p postfiat-node --lib a_chain_without_the_block_clock_makes_the_byte
 | `prior_qcs` and late votes in the frame; the 1,024 cap stated as a decoding bound | 4.4, 8.4 |
 | The decoder's refusals, root encoding and canonical claim stated exactly | 4.2, 4.3 |
 | The per-validator average of Section 2 adds up; "measured" and "computed" told apart | 2, header |
+| The frame counts redone with the certificate file as the code writes it, pretty-printed; the counts fall by up to 10 validators | 8.4 |
+| Format (c) records are 4 bytes larger: the proposal's vote set is under the key `signature_set` that B8 names | 5, 8.3 |

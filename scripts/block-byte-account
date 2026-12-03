@@ -23,9 +23,10 @@ Printed:
   3. the transactions: the batch's payload_json from the batch archive (not in
      the block record);
   4. the certificate file (certificates, commit, late votes, fast payment
-     effects) as one transport frame carries it (a JSON string
-     inside TransportBatchEnvelope, crates/node/src/transport_runtime.rs), next
-     to the 4,194,304-byte frame cap (MAX_NODE_TRANSPORT_FRAME_BYTES).
+     effects) as write_block_certificate_file writes it (pretty-printed) and as
+     one transport frame carries it (a JSON string inside TransportBatchEnvelope,
+     crates/node/src/transport_runtime.rs), next to the 4,194,304-byte frame
+     cap (MAX_NODE_TRANSPORT_FRAME_BYTES).
 """
 
 from __future__ import annotations
@@ -36,6 +37,9 @@ import sys
 from pathlib import Path
 
 FRAME_CAP = 4_194_304
+# BLOCK_CERTIFICATE_FILE_SCHEMA, crates/node/src/lifecycle_queries.rs.
+CERTIFICATE_FILE_SCHEMA = "postfiat.block_certificate.v1"
+HASH_HEX_CHARS = 96
 
 
 def size(value) -> int:
@@ -95,6 +99,30 @@ def find_batch(archive: Path | None, batch_id: str):
 
 def hex_bytes(text: str) -> int:
     return len(text) // 2
+
+
+def certificate_file_frame_bytes(block: dict) -> int:
+    """The certificate file (BlockCertificateFile, crates/node/src/node_types.rs)
+    as write_block_certificate_file writes it, pretty-printed with a final
+    newline, and as the certified send carries it beside the batch: escaped as
+    one JSON string of the frame. Its chain id, genesis hash and protocol
+    version come from the consensus v2 domain (empty for a block without one);
+    its proposal hash, not in the record, is filler of a hash's length."""
+    header = block["header"]
+    domain = ((header.get("consensus_v2_commit") or {}).get("proposal") or {}).get("domain") or {}
+    certificate_file = {
+        "schema": CERTIFICATE_FILE_SCHEMA, "chain_id": domain.get("chain_id", ""),
+        "genesis_hash": domain.get("genesis_hash", ""), "protocol_version": domain.get("protocol_version", 0),
+        "block_height": header["height"], "view": header.get("view", 0), "proposer": header.get("proposer", ""),
+        "block_hash": header["block_hash"], "proposal_hash": "0" * HASH_HEX_CHARS,
+    }
+    certificate_file.update({k: header[k] for k in ("certificate_id", "certificate") if k in header})
+    if block.get("fastpay_pre_state_effects"):
+        certificate_file["fastpay_pre_state_effects"] = block["fastpay_pre_state_effects"]
+    certificate_file.update({k: header[k] for k in ("consensus_v2_commit", "block_time_ms", "late_votes")
+                             if header.get(k) not in (None, [])})
+    text = json.dumps(certificate_file, indent=2, ensure_ascii=False) + "\n"
+    return len(json.dumps(text, ensure_ascii=False).encode()) - 2
 
 
 def account(block: dict, batch: dict | None) -> dict:
@@ -158,13 +186,6 @@ def account(block: dict, batch: dict | None) -> dict:
             "fields": rows,
         }
 
-    # What BlockCertificateFile (crates/node/src/node_types.rs) carries beside
-    # the batch: the certificates, the fast payment effects and the block clock.
-    carried = {k: header[k] for k in ("certificate_id", "certificate", "consensus_v2_commit", "late_votes", "block_time_ms") if k in header}
-    if block.get("fastpay_pre_state_effects"):
-        carried["fastpay_pre_state_effects"] = block["fastpay_pre_state_effects"]
-    carried_json = json.dumps(carried, separators=(",", ":"), ensure_ascii=False)
-    carried_escaped = len(json.dumps(carried_json, ensure_ascii=False).encode()) - 2
     transactions = None
     if batch is not None:
         payload = batch.get("payload_json", "")
@@ -180,7 +201,7 @@ def account(block: dict, batch: dict | None) -> dict:
         "parts": parts,
         "votes": vote_tables,
         "transactions": transactions,
-        "certificate_part_escaped_bytes": carried_escaped,
+        "certificate_part_escaped_bytes": certificate_file_frame_bytes(block),
         "frame_cap_bytes": FRAME_CAP,
     }
 
