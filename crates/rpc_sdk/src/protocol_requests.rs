@@ -270,7 +270,54 @@ pub const ORCHARD_WITHDRAW_POLICY_ID: &str = "postfiat.orchard.withdraw.v1";
 const ASSET_ORCHARD_SWAP_ACTION_SCHEMA_V1: &str = "postfiat-asset-orchard-swap-action-v1";
 const ASSET_ORCHARD_POOL_ID_V1: &str = "asset-orchard-v1";
 const ASSET_ORCHARD_PROOF_SYSTEM_ID_V1: &str = "postfiat.privacy.asset-orchard-halo2.v1";
-const ASSET_ORCHARD_CIRCUIT_ID_V1: &str = "asset_orchard.swap.pricing_bound.v5";
+pub const ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER: &str =
+    "asset_orchard.swap.pricing_bound.v4";
+pub const ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1: &str = "asset_orchard.swap.pricing_bound.v5";
+pub const ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER: &str =
+    "asset_orchard.private_egress.v2";
+pub const ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1: &str =
+    "asset_orchard.private_egress.v3";
+#[cfg(test)]
+const ASSET_ORCHARD_CIRCUIT_ID_V1: &str = ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1;
+
+/// Returns whether the sound Asset-Orchard circuits (`v5` swap, `v3` private egress/primary)
+/// are active for the next block after `block_height` (`block_height + 1 >= activation_height`).
+/// Returns `false` when `activation_height` is unset (`None`).
+pub fn asset_orchard_sound_circuits_active_for_next_block(
+    block_height: u64,
+    activation_height: Option<u64>,
+) -> bool {
+    activation_height
+        .is_some_and(|height| height > 0 && block_height.saturating_add(1) >= height)
+}
+
+/// Chooses the active Asset-Orchard swap circuit id (`v4` before cutover or unset, `v5` from
+/// the activation height on) from the chain's reported finalized tip `block_height` and
+/// governed `activation_height`.
+pub fn expected_asset_orchard_swap_circuit_id_for_height(
+    block_height: u64,
+    activation_height: Option<u64>,
+) -> &'static str {
+    if asset_orchard_sound_circuits_active_for_next_block(block_height, activation_height) {
+        ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1
+    } else {
+        ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER
+    }
+}
+
+/// Chooses the active Asset-Orchard private-egress / private-primary circuit id (`v2` before
+/// cutover or unset, `v3` from the activation height on) from the chain's reported finalized
+/// tip `block_height` and governed `activation_height`.
+pub fn expected_asset_orchard_private_egress_circuit_id_for_height(
+    block_height: u64,
+    activation_height: Option<u64>,
+) -> &'static str {
+    if asset_orchard_sound_circuits_active_for_next_block(block_height, activation_height) {
+        ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1
+    } else {
+        ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RpcRequest {
@@ -1122,6 +1169,41 @@ pub fn shield_batch_swap_json_request(
 ) -> RpcRequest {
     RpcRequest::empty(id, METHOD_SHIELD_BATCH_SWAP)
         .with_param_value("swap_json", string_value(swap_json))
+}
+
+/// Builds a `shield_batch_swap` JSON request after validating that the swap action carries
+/// the exact Asset-Orchard circuit generation required for the next block (`block_height + 1`)
+/// given `activation_height` (`v4` while unset or below the height, `v5` from the height on).
+pub fn shield_batch_swap_json_request_for_height(
+    id: impl Into<String>,
+    swap_json: impl Into<String>,
+    block_height: u64,
+    activation_height: Option<u64>,
+) -> Result<RpcRequest, RpcRequestValidationError> {
+    let swap_json = swap_json.into();
+    validate_asset_orchard_swap_action_json_for_height(
+        &swap_json,
+        block_height,
+        activation_height,
+    )?;
+    Ok(shield_batch_swap_json_request(id, swap_json))
+}
+
+pub fn validate_asset_orchard_swap_action_json_for_height(
+    swap_json: &str,
+    block_height: u64,
+    activation_height: Option<u64>,
+) -> Result<(), RpcRequestValidationError> {
+    let parsed = validate_shielded_swap_json_request_param(swap_json)?;
+    if parsed
+        .as_object()
+        .is_some_and(|obj| obj.contains_key("pool_domain") || obj.contains_key("randomized_verification_keys"))
+    {
+        let expected_circuit_id =
+            expected_asset_orchard_swap_circuit_id_for_height(block_height, activation_height);
+        validate_json_string_eq_field(&parsed, "circuit_id", expected_circuit_id, "swap_json")?;
+    }
+    Ok(())
 }
 
 pub fn apply_shield_batch_request(
@@ -4036,12 +4118,25 @@ fn validate_asset_orchard_swap_action_json_object(
         ASSET_ORCHARD_PROOF_SYSTEM_ID_V1,
         field_prefix,
     )?;
-    validate_json_string_eq_field(
-        parsed,
-        "circuit_id",
-        ASSET_ORCHARD_CIRCUIT_ID_V1,
-        field_prefix,
-    )?;
+    let circuit_id = parsed
+        .get("circuit_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            invalid_request_params(
+                format!("{field_prefix}.circuit_id"),
+                "expected string",
+            )
+        })?;
+    if circuit_id != ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER
+        && circuit_id != ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1
+    {
+        return Err(invalid_request_params(
+            format!("{field_prefix}.circuit_id"),
+            format!(
+                "expected `{ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER}` or `{ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1}`"
+            ),
+        ));
+    }
     validate_json_lower_hex_field(parsed, "pool_domain", 64, field_prefix)?;
     validate_json_lower_hex_field(parsed, "anchor", 64, field_prefix)?;
     validate_json_hex_array(parsed, "nullifiers", 2, 64, field_prefix)?;

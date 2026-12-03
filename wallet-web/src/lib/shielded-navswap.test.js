@@ -14,6 +14,7 @@ import {
   normalizeShieldedNavswapQuote,
   openShieldedNoteVault,
   reconcileShieldedNotes,
+  resolveAssetOrchardSoundCircuitsState,
   sealShieldedNoteVault,
   shieldedPrivateEgressDisclosureFields,
   shieldedPrivateEgressDisclosureHash,
@@ -21,9 +22,13 @@ import {
   verifyAssetOrchardPrivateEgressJson,
   verifyAssetOrchardSwapActionJson,
   ASSET_ORCHARD_PRIVATE_EGRESS_ACTION_SCHEMA,
+  ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER,
+  ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1,
   ASSET_ORCHARD_PRIVATE_EGRESS_FILE_SCHEMA,
   ASSET_ORCHARD_POOL_ID,
   ASSET_ORCHARD_SWAP_ACTION_SCHEMA,
+  ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER,
+  ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1,
   SHIELDED_NAVSWAP_EGRESS_POLICY_ID,
   SHIELDED_NAVSWAP_ROUTE,
 } from './shielded-navswap.js';
@@ -891,4 +896,171 @@ test('Asset-Orchard ingress helpers gate commitment_opening on chain status and 
     }),
     /PFAOENC1/i,
   );
+});
+
+test('sound-circuits height cutover selects pre-cutover circuits before H and sound v1 from H on', () => {
+  // Unset activation height -> pre-cutover v4/v2.
+  const unset = resolveAssetOrchardSoundCircuitsState({
+    chainStatus: { block_height: 10 },
+  });
+  assert.equal(unset.active, false);
+  assert.equal(unset.activation_height, null);
+  assert.equal(unset.next_height, 11);
+  assert.equal(unset.swap_circuit_id, ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER);
+  assert.equal(unset.private_egress_circuit_id, ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER);
+  assert.equal(unset.private_primary_circuit_id, ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER);
+
+  // Before H=12 (tip 10 => next block 11 < 12) -> pre-cutover v4/v2.
+  const before = resolveAssetOrchardSoundCircuitsState({
+    chainStatus: {
+      block_height: 10,
+      asset_orchard_sound_circuits_v1_activation_height: 12,
+      asset_orchard_sound_circuits_v1_active: false,
+    },
+  });
+  assert.equal(before.active, false);
+  assert.equal(before.swap_circuit_id, ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER);
+  assert.equal(before.private_egress_circuit_id, ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER);
+
+  // At H=12 (tip 11 => next block 12 >= 12) -> sound v5/v3.
+  const atHeight = resolveAssetOrchardSoundCircuitsState({
+    chainStatus: {
+      block_height: 11,
+      asset_orchard_sound_circuits_v1_activation_height: 12,
+      asset_orchard_sound_circuits_v1_active: true,
+    },
+  });
+  assert.equal(atHeight.active, true);
+  assert.equal(atHeight.swap_circuit_id, ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1);
+  assert.equal(atHeight.private_egress_circuit_id, ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1);
+
+  // After H=12 (via private_readiness) -> sound v5/v3.
+  const after = resolveAssetOrchardSoundCircuitsState({
+    privateReadiness: {
+      finalized_height: 15,
+      next_height: 16,
+      sound_circuits: { effective_height: 12, active_at_next_height: true },
+    },
+  });
+  assert.equal(after.active, true);
+  assert.equal(after.swap_circuit_id, ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1);
+  assert.equal(after.private_egress_circuit_id, ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1);
+
+  // Conflicting status active boolean fails closed.
+  assert.throws(
+    () => resolveAssetOrchardSoundCircuitsState({
+      chainStatus: {
+        block_height: 10,
+        asset_orchard_sound_circuits_v1_activation_height: 12,
+        asset_orchard_sound_circuits_v1_active: true,
+      },
+    }),
+    /disagrees/,
+  );
+
+  // Swap & private-egress verifiers enforce expected circuit_id before, at, and after H.
+  const baseSwap = {
+    schema: ASSET_ORCHARD_SWAP_ACTION_SCHEMA,
+    pool_id: ASSET_ORCHARD_POOL_ID,
+    anchor: 'anchor-1',
+    nullifiers: ['nf1', 'nf2'],
+    output_commitments: ['cm1', 'cm2'],
+    accounting_inputs: [{ output_commitment: 'ai1' }, { output_commitment: 'ai2' }],
+    accounting_outputs: [{ output_commitment: 'ao1' }, { output_commitment: 'ao2' }],
+    proof: 'proof-bytes',
+  };
+  const baseEgress = {
+    schema: ASSET_ORCHARD_PRIVATE_EGRESS_FILE_SCHEMA,
+    payload: {
+      version: 1,
+      schema: ASSET_ORCHARD_PRIVATE_EGRESS_ACTION_SCHEMA,
+      pool_id: ASSET_ORCHARD_POOL_ID,
+      to: 'pf124071fd53a12ca4556b7aa1f5ec98b585e73468',
+      asset_id: 'aa'.repeat(48),
+      amount: 2000,
+      fee: 0,
+      policy_id: SHIELDED_NAVSWAP_EGRESS_POLICY_ID,
+      disclosure_hash: '11'.repeat(32),
+      anchor: '33'.repeat(32),
+      nullifier: '44'.repeat(32),
+      exit_binding_hash: '66'.repeat(64),
+      proof: '77'.repeat(64),
+    },
+  };
+
+  for (const [label, ctx, expectedSwap, wrongSwap, expectedEgress, wrongEgress] of [
+    [
+      'unset',
+      { chainStatus: { block_height: 10 } },
+      ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER,
+      ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1,
+      ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER,
+      ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1,
+    ],
+    [
+      'before',
+      { chainStatus: { block_height: 10, asset_orchard_sound_circuits_v1_activation_height: 12 } },
+      ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER,
+      ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1,
+      ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER,
+      ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1,
+    ],
+    [
+      'at',
+      { chainStatus: { block_height: 11, asset_orchard_sound_circuits_v1_activation_height: 12 } },
+      ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1,
+      ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER,
+      ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1,
+      ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER,
+    ],
+    [
+      'after',
+      { chainStatus: { block_height: 20, asset_orchard_sound_circuits_v1_activation_height: 12 } },
+      ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1,
+      ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER,
+      ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1,
+      ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER,
+    ],
+  ]) {
+    const swapOk = verifyAssetOrchardSwapActionJson({ ...baseSwap, circuit_id: expectedSwap }, ctx);
+    assert.equal(swapOk.circuit_id, expectedSwap, `${label}: swap circuit_id`);
+    assert.throws(
+      () => verifyAssetOrchardSwapActionJson({ ...baseSwap, circuit_id: wrongSwap }, ctx),
+      /circuit_id mismatch/,
+      `${label}: wrong swap circuit_id must fail`,
+    );
+
+    const egressOk = verifyAssetOrchardPrivateEgressJson(
+      { ...baseEgress, payload: { ...baseEgress.payload, circuit_id: expectedEgress } },
+      ctx,
+    );
+    assert.equal(egressOk.circuit_id, expectedEgress, `${label}: egress circuit_id`);
+    assert.throws(
+      () => verifyAssetOrchardPrivateEgressJson(
+        { ...baseEgress, payload: { ...baseEgress.payload, circuit_id: wrongEgress } },
+        ctx,
+      ),
+      /circuit_id mismatch/,
+      `${label}: wrong egress circuit_id must fail`,
+    );
+  }
+
+  // normalizeLocalProverReadiness surfaces sound_circuits metadata.
+  const readiness = normalizeLocalProverReadiness({
+    local_only: true,
+    ready: true,
+    pool_id: ASSET_ORCHARD_POOL_ID,
+    circuit_id: 'asset-orchard-swap-v1',
+    k: 15,
+    params_hash: 'a'.repeat(96),
+    vk_hash: 'b'.repeat(96),
+    sound_circuits: {
+      effective_height: 12,
+      next_height: 11,
+      active_at_next_height: false,
+    },
+  });
+  assert.equal(readiness.sound_circuits.activation_height, 12);
+  assert.equal(readiness.sound_circuits.active, false);
+  assert.equal(readiness.sound_circuits.swap_circuit_id, ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER);
 });

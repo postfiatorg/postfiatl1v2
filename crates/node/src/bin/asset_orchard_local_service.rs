@@ -16,12 +16,13 @@ use postfiat_node::{
     create_asset_orchard_private_primary_issue, create_asset_orchard_private_primary_issue_batch,
     create_asset_orchard_private_primary_redeem, create_asset_orchard_private_primary_redeem_batch,
     create_asset_orchard_swap_action, create_shielded_swap_action_batch,
-    AssetOrchardPrivateEgressCreateOptions, AssetOrchardPrivatePrimaryIssueBatchOptions,
-    AssetOrchardPrivatePrimaryIssueCreateOptions, AssetOrchardPrivatePrimaryRedeemBatchOptions,
-    AssetOrchardPrivatePrimaryRedeemCreateOptions, AssetOrchardSwapCreateOptions,
-    ShieldedSwapActionBatchOptions,
+    sound_circuits_v1_state_for_next_block_in_data_dir, AssetOrchardPrivateEgressCreateOptions,
+    AssetOrchardPrivatePrimaryIssueBatchOptions, AssetOrchardPrivatePrimaryIssueCreateOptions,
+    AssetOrchardPrivatePrimaryRedeemBatchOptions, AssetOrchardPrivatePrimaryRedeemCreateOptions,
+    AssetOrchardSwapCreateOptions, ShieldedSwapActionBatchOptions,
 };
 use postfiat_privacy_orchard::{
+    active_asset_orchard_private_egress_circuit_id, active_asset_orchard_swap_circuit_id,
     asset_orchard_domain_genesis_hash, build_asset_orchard_wallet_note,
     encrypt_asset_orchard_wallet_note, reset_asset_orchard_private_egress_timings,
     take_asset_orchard_private_egress_timings, AssetOrchardPricingClaim,
@@ -463,12 +464,18 @@ fn start_prover_prewarm(config: &Config) -> io::Result<()> {
         return Ok(());
     }
 
+    let sound_circuits_active =
+        sound_circuits_v1_state_for_next_block_in_data_dir(&config.data_dir)
+            .map(|(_, _, active)| active)
+            .unwrap_or(false);
+
     if swap_enabled {
         thread::Builder::new()
             .name("asset-orchard-prewarm-swap".to_string())
-            .spawn(|| {
+            .spawn(move || {
                 let start = Instant::now();
-                let result = prewarm_swap_keys().map_err(|error| error.to_string());
+                let result =
+                    prewarm_swap_keys(sound_circuits_active).map_err(|error| error.to_string());
                 finish_prewarm_circuit("swap", start, result);
             })?;
     }
@@ -476,9 +483,10 @@ fn start_prover_prewarm(config: &Config) -> io::Result<()> {
     if private_egress_enabled {
         thread::Builder::new()
             .name("asset-orchard-prewarm-private-egress".to_string())
-            .spawn(|| {
+            .spawn(move || {
                 let start = Instant::now();
-                let result = prewarm_private_egress_keys().map_err(|error| error.to_string());
+                let result = prewarm_private_egress_keys(sound_circuits_active)
+                    .map_err(|error| error.to_string());
                 finish_prewarm_circuit("private_egress", start, result);
             })?;
     }
@@ -487,9 +495,14 @@ fn start_prover_prewarm(config: &Config) -> io::Result<()> {
     Ok(())
 }
 
-fn prewarm_swap_keys() -> Result<(u32, String, String), Box<dyn std::error::Error>> {
-    let proving_key = AssetOrchardSwapProvingKey::cached()?;
+fn prewarm_swap_keys(
+    sound_circuits_active: bool,
+) -> Result<(u32, String, String), Box<dyn std::error::Error>> {
+    let proving_key = AssetOrchardSwapProvingKey::cached_for_cutover(sound_circuits_active)?;
     let _verifying_key = AssetOrchardSwapVerifyingKey::cached()?;
+    if !sound_circuits_active {
+        let _pre_cutover_vk = AssetOrchardSwapVerifyingKey::cached_for_pre_cutover()?;
+    }
     let metadata = proving_key.metadata();
     Ok((
         metadata.k,
@@ -498,9 +511,15 @@ fn prewarm_swap_keys() -> Result<(u32, String, String), Box<dyn std::error::Erro
     ))
 }
 
-fn prewarm_private_egress_keys() -> Result<(u32, String, String), Box<dyn std::error::Error>> {
-    let proving_key = AssetOrchardPrivateEgressProvingKey::cached()?;
+fn prewarm_private_egress_keys(
+    sound_circuits_active: bool,
+) -> Result<(u32, String, String), Box<dyn std::error::Error>> {
+    let proving_key =
+        AssetOrchardPrivateEgressProvingKey::cached_for_cutover(sound_circuits_active)?;
     let _verifying_key = AssetOrchardPrivateEgressVerifyingKey::cached()?;
+    if !sound_circuits_active {
+        let _pre_cutover_vk = AssetOrchardPrivateEgressVerifyingKey::cached_for_pre_cutover()?;
+    }
     let metadata = proving_key.metadata();
     Ok((
         metadata.k,
@@ -2912,6 +2931,27 @@ fn local_readiness(config: &Config) -> Value {
     };
     let mirror_ready = mirror.get("height").and_then(Value::as_u64).is_some()
         && mirror.get("state_root").and_then(Value::as_str).is_some();
+    let sound_circuits = match sound_circuits_v1_state_for_next_block_in_data_dir(&config.data_dir)
+    {
+        Ok((effective_height, next_height, active_at_next_height)) => json!({
+            "governance_kind": postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
+            "effective_height": effective_height,
+            "next_height": next_height,
+            "active_at_next_height": active_at_next_height,
+            "swap_circuit_id": active_asset_orchard_swap_circuit_id(active_at_next_height),
+            "private_egress_circuit_id": active_asset_orchard_private_egress_circuit_id(active_at_next_height),
+            "private_primary_circuit_id": active_asset_orchard_private_egress_circuit_id(active_at_next_height),
+        }),
+        Err(_) => json!({
+            "governance_kind": postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
+            "effective_height": null,
+            "next_height": null,
+            "active_at_next_height": false,
+            "swap_circuit_id": active_asset_orchard_swap_circuit_id(false),
+            "private_egress_circuit_id": active_asset_orchard_private_egress_circuit_id(false),
+            "private_primary_circuit_id": active_asset_orchard_private_egress_circuit_id(false),
+        }),
+    };
     let prover_warm = prover_warm_snapshot(config);
     let prover_ready = prover_warm.get("ready").and_then(Value::as_bool) == Some(true)
         || prover_warm.get("enabled").and_then(Value::as_bool) == Some(false);
@@ -2927,6 +2967,7 @@ fn local_readiness(config: &Config) -> Value {
         "mirror": mirror,
         "pool_id": "asset-orchard-v1",
         "circuit_id": "asset-orchard-swap-v1",
+        "sound_circuits": sound_circuits,
         "k": 15,
         "vault_schema": NOTE_VAULT_SCHEMA,
         "capabilities": {
@@ -4458,5 +4499,130 @@ mod tests {
 
         assert_eq!(note_record_id(&wallet).unwrap(), "1".repeat(64));
         assert_eq!(note_record_id(&pool).unwrap(), "2".repeat(64));
+    }
+
+    #[test]
+    fn local_readiness_reports_sound_circuits_before_at_and_after_cutover() {
+        let root = asset_orchard_local_service_test_dir("sound_circuits_readiness");
+        let config = asset_orchard_local_service_test_config(&root);
+        postfiat_node::init(postfiat_node::InitOptions {
+            data_dir: config.data_dir.clone(),
+            chain_id: "postfiat-local-service-test".to_string(),
+            node_id: "validator-0".to_string(),
+            validator_count: 1,
+        })
+        .expect("init node");
+        let store = NodeStore::new(&config.data_dir);
+
+        // Unset activation height -> pre-cutover circuits.
+        let unset = local_readiness(&config);
+        assert_eq!(unset["sound_circuits"]["effective_height"], Value::Null);
+        assert_eq!(unset["sound_circuits"]["next_height"], json!(1));
+        assert_eq!(
+            unset["sound_circuits"]["active_at_next_height"],
+            json!(false)
+        );
+        assert_eq!(
+            unset["sound_circuits"]["swap_circuit_id"],
+            json!("asset_orchard.swap.pricing_bound.v4")
+        );
+        assert_eq!(
+            unset["sound_circuits"]["private_egress_circuit_id"],
+            json!("asset_orchard.private_egress.v2")
+        );
+        assert_eq!(
+            unset["sound_circuits"]["private_primary_circuit_id"],
+            json!("asset_orchard.private_egress.v2")
+        );
+
+        let mut governance = store.read_governance().expect("read governance");
+        let genesis = store.read_genesis().expect("read genesis");
+        governance.apply(postfiat_types::GovernanceAmendment {
+            amendment_id: "sound-circuits-5".to_string(),
+            chain_id: genesis.chain_id.clone(),
+            genesis_hash: postfiat_execution::genesis_hash(&genesis),
+            protocol_version: genesis.protocol_version,
+            instance_id: "local-service-test".to_string(),
+            proposal_id: "sound-circuits-5".to_string(),
+            certificate_id: "sound-circuits-5".to_string(),
+            proposer: "validator-0".to_string(),
+            validators: vec!["validator-0".to_string()],
+            quorum: 1,
+            kind: postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT
+                .to_string(),
+            value: 5,
+            activation_height: 0,
+            veto_until_height: 0,
+            paused: false,
+            support: vec!["validator-0".to_string()],
+            votes: Vec::new(),
+            signed_authorizations: Vec::new(),
+        });
+        store
+            .write_governance(&governance)
+            .expect("write governance");
+
+        // Before height H=5 (tip height 3 => next_height 4 < 5) -> pre-cutover circuits.
+        let mut tip = store.read_chain_tip().expect("read tip");
+        assert_eq!(tip.height, 0);
+        tip.height = 3;
+        store.write_chain_tip(&tip).expect("write tip height 3");
+        let before = local_readiness(&config);
+        assert_eq!(before["sound_circuits"]["effective_height"], json!(5));
+        assert_eq!(before["sound_circuits"]["next_height"], json!(4));
+        assert_eq!(
+            before["sound_circuits"]["active_at_next_height"],
+            json!(false)
+        );
+        assert_eq!(
+            before["sound_circuits"]["swap_circuit_id"],
+            json!("asset_orchard.swap.pricing_bound.v4")
+        );
+        assert_eq!(
+            before["sound_circuits"]["private_egress_circuit_id"],
+            json!("asset_orchard.private_egress.v2")
+        );
+
+        // At height H=5 (tip height 4 => next_height 5 >= 5) -> sound v1 circuits.
+        tip.height = 4;
+        store.write_chain_tip(&tip).expect("write tip height 4");
+        let at_height = local_readiness(&config);
+        assert_eq!(at_height["sound_circuits"]["effective_height"], json!(5));
+        assert_eq!(at_height["sound_circuits"]["next_height"], json!(5));
+        assert_eq!(
+            at_height["sound_circuits"]["active_at_next_height"],
+            json!(true)
+        );
+        assert_eq!(
+            at_height["sound_circuits"]["swap_circuit_id"],
+            json!("asset_orchard.swap.pricing_bound.v5")
+        );
+        assert_eq!(
+            at_height["sound_circuits"]["private_egress_circuit_id"],
+            json!("asset_orchard.private_egress.v3")
+        );
+        assert_eq!(
+            at_height["sound_circuits"]["private_primary_circuit_id"],
+            json!("asset_orchard.private_egress.v3")
+        );
+
+        // After height H=5 (tip height 6 => next_height 7 >= 5) -> sound v1 circuits.
+        tip.height = 6;
+        store.write_chain_tip(&tip).expect("write tip height 6");
+        let after = local_readiness(&config);
+        assert_eq!(after["sound_circuits"]["effective_height"], json!(5));
+        assert_eq!(after["sound_circuits"]["next_height"], json!(7));
+        assert_eq!(
+            after["sound_circuits"]["active_at_next_height"],
+            json!(true)
+        );
+        assert_eq!(
+            after["sound_circuits"]["swap_circuit_id"],
+            json!("asset_orchard.swap.pricing_bound.v5")
+        );
+        assert_eq!(
+            after["sound_circuits"]["private_egress_circuit_id"],
+            json!("asset_orchard.private_egress.v3")
+        );
     }
 }

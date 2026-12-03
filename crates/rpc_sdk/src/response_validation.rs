@@ -29,6 +29,27 @@ fn validate_status_result(result: &Value) -> Result<(), RpcResponseValidationErr
         "block_tip_hash",
     )?;
     u64_field(result, "mempool_pending")?;
+    if result
+        .get("asset_orchard_sound_circuits_v1_activation_height")
+        .is_some()
+    {
+        if let Some(height) =
+            optional_u64_field_value(result, "asset_orchard_sound_circuits_v1_activation_height")?
+        {
+            if height == 0 {
+                return Err(invalid_result(
+                    "asset_orchard_sound_circuits_v1_activation_height",
+                    "expected positive integer",
+                ));
+            }
+        }
+    }
+    if result
+        .get("asset_orchard_sound_circuits_v1_active")
+        .is_some()
+    {
+        optional_bool_result_field(result, "asset_orchard_sound_circuits_v1_active")?;
+    }
     Ok(())
 }
 

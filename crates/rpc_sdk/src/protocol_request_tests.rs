@@ -5034,3 +5034,160 @@
         validate_response_kind(&apply_bridge_domain, RpcResponseKind::ApplyBridgeBatch)
             .expect("valid semantic bridge receipt id");
     }
+
+    #[test]
+    fn asset_orchard_sound_circuits_height_helpers_switch_before_at_and_after_cutover() {
+        assert!(!asset_orchard_sound_circuits_active_for_next_block(10, None));
+        assert_eq!(
+            expected_asset_orchard_swap_circuit_id_for_height(10, None),
+            ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER
+        );
+        assert_eq!(
+            expected_asset_orchard_private_egress_circuit_id_for_height(10, None),
+            ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER
+        );
+
+        // Tip 10 => next block 11 < 12 => pre-cutover
+        assert!(!asset_orchard_sound_circuits_active_for_next_block(10, Some(12)));
+        assert_eq!(
+            expected_asset_orchard_swap_circuit_id_for_height(10, Some(12)),
+            ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER
+        );
+        assert_eq!(
+            expected_asset_orchard_private_egress_circuit_id_for_height(10, Some(12)),
+            ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER
+        );
+
+        // Tip 11 => next block 12 >= 12 => sound v1
+        assert!(asset_orchard_sound_circuits_active_for_next_block(11, Some(12)));
+        assert_eq!(
+            expected_asset_orchard_swap_circuit_id_for_height(11, Some(12)),
+            ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1
+        );
+        assert_eq!(
+            expected_asset_orchard_private_egress_circuit_id_for_height(11, Some(12)),
+            ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1
+        );
+
+        // Tip 15 => next block 16 >= 12 => sound v1
+        assert!(asset_orchard_sound_circuits_active_for_next_block(15, Some(12)));
+        assert_eq!(
+            expected_asset_orchard_swap_circuit_id_for_height(15, Some(12)),
+            ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1
+        );
+        assert_eq!(
+            expected_asset_orchard_private_egress_circuit_id_for_height(15, Some(12)),
+            ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1
+        );
+
+        let v5_swap = valid_asset_orchard_swap_json();
+        let v4_swap = v5_swap.replace(
+            ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1,
+            ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER,
+        );
+
+        // Unset: v4 accepted, v5 refused.
+        let unset_req = shield_batch_swap_json_request_for_height("swap-unset", &v4_swap, 10, None)
+            .expect("v4 accepted while activation height is unset");
+        validate_request(
+            &unset_req,
+            Some("swap-unset"),
+            Some(RpcRequestKind::ShieldBatchSwap),
+        )
+        .expect("v4 request passes wire validation");
+        assert!(
+            shield_batch_swap_json_request_for_height("swap-unset-v5", &v5_swap, 10, None).is_err()
+        );
+
+        // Before height H=12 (tip 10 -> next 11): v4 accepted, v5 refused.
+        let before_req =
+            shield_batch_swap_json_request_for_height("swap-before", &v4_swap, 10, Some(12))
+                .expect("v4 accepted before activation height");
+        validate_request(
+            &before_req,
+            Some("swap-before"),
+            Some(RpcRequestKind::ShieldBatchSwap),
+        )
+        .expect("v4 request passes wire validation");
+        assert!(
+            shield_batch_swap_json_request_for_height("swap-before-v5", &v5_swap, 10, Some(12))
+                .is_err()
+        );
+
+        // At height H=12 (tip 11 -> next 12): v5 accepted, v4 refused.
+        let at_req = shield_batch_swap_json_request_for_height("swap-at", &v5_swap, 11, Some(12))
+            .expect("v5 accepted at activation height");
+        validate_request(
+            &at_req,
+            Some("swap-at"),
+            Some(RpcRequestKind::ShieldBatchSwap),
+        )
+        .expect("v5 request passes wire validation");
+        assert!(
+            shield_batch_swap_json_request_for_height("swap-at-v4", &v4_swap, 11, Some(12))
+                .is_err()
+        );
+
+        // After height H=12 (tip 15 -> next 16): v5 accepted, v4 refused.
+        let after_req =
+            shield_batch_swap_json_request_for_height("swap-after", &v5_swap, 15, Some(12))
+                .expect("v5 accepted after activation height");
+        validate_request(
+            &after_req,
+            Some("swap-after"),
+            Some(RpcRequestKind::ShieldBatchSwap),
+        )
+        .expect("v5 request passes wire validation");
+        assert!(
+            shield_batch_swap_json_request_for_height("swap-after-v4", &v4_swap, 15, Some(12))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn status_response_validation_handles_optional_sound_circuits_fields() {
+        let hex96 = "aa".repeat(48);
+        let base_status = json!({
+            "chain_id": "postfiat-local",
+            "genesis_hash": hex96,
+            "protocol_version": 1,
+            "validator_count": 4,
+            "node_id": "validator-0",
+            "status": "running",
+            "last_run_unix": 1,
+            "state_root": hex96,
+            "block_height": 10,
+            "block_tip_hash": hex96,
+            "mempool_pending": 0
+        });
+        let unset_resp = success_response("status-unset", &base_status, vec![]).expect("unset");
+        validate_response_kind(&unset_resp, RpcResponseKind::Status)
+            .expect("status without sound-circuits fields passes");
+
+        let mut pending = base_status.clone();
+        pending["asset_orchard_sound_circuits_v1_activation_height"] = json!(12);
+        pending["asset_orchard_sound_circuits_v1_active"] = json!(false);
+        let pending_resp = success_response("status-pending", &pending, vec![]).expect("pending");
+        validate_response_kind(&pending_resp, RpcResponseKind::Status)
+            .expect("status with pending sound-circuits fields passes");
+
+        let mut active = base_status.clone();
+        active["block_height"] = json!(11);
+        active["asset_orchard_sound_circuits_v1_activation_height"] = json!(12);
+        active["asset_orchard_sound_circuits_v1_active"] = json!(true);
+        let active_resp = success_response("status-active", &active, vec![]).expect("active");
+        validate_response_kind(&active_resp, RpcResponseKind::Status)
+            .expect("status with active sound-circuits fields passes");
+
+        let mut bad_height = base_status.clone();
+        bad_height["asset_orchard_sound_circuits_v1_activation_height"] = json!(0);
+        let bad_height_resp =
+            success_response("status-bad-height", &bad_height, vec![]).expect("bad height");
+        assert!(validate_response_kind(&bad_height_resp, RpcResponseKind::Status).is_err());
+
+        let mut bad_active = base_status;
+        bad_active["asset_orchard_sound_circuits_v1_active"] = json!("yes");
+        let bad_active_resp =
+            success_response("status-bad-active", &bad_active, vec![]).expect("bad active");
+        assert!(validate_response_kind(&bad_active_resp, RpcResponseKind::Status).is_err());
+    }

@@ -733,6 +733,167 @@ wss } = runtime;
         };
     }
 
+    const ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER = 'asset_orchard.swap.pricing_bound.v4';
+    const ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1 = 'asset_orchard.swap.pricing_bound.v5';
+    const ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER = 'asset_orchard.private_egress.v2';
+    const ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1 = 'asset_orchard.private_egress.v3';
+
+    function optionalSoundCircuitsHeight(value, label, { allowZero = false } = {}) {
+        if (value === undefined || value === null || value === '') return null;
+        if (typeof value === 'boolean') {
+            const err = new Error(`${label} must be an integer height`);
+            err.code = 'shielded_sound_circuits_height_invalid';
+            throw err;
+        }
+        const parsed = typeof value === 'number' ? value : Number.parseInt(String(value), 10);
+        if (
+            !Number.isSafeInteger(parsed)
+            || (allowZero ? parsed < 0 : parsed < 1)
+            || (typeof value === 'string' && !/^\d+$/.test(value.trim()))
+        ) {
+            const err = new Error(`${label} must be ${allowZero ? 'a non-negative' : 'a positive'} safe integer height`);
+            err.code = 'shielded_sound_circuits_height_invalid';
+            throw err;
+        }
+        return parsed;
+    }
+
+    function optionalSoundCircuitsBool(value, label) {
+        if (value === undefined || value === null) return null;
+        if (typeof value !== 'boolean') {
+            const err = new Error(`${label} must be a boolean`);
+            err.code = 'shielded_sound_circuits_state_invalid';
+            throw err;
+        }
+        return value;
+    }
+
+    function resolveAssetOrchardSoundCircuitsState({
+        chainStatus = null,
+        privateReadiness = null,
+        soundCircuits = null,
+        blockHeight = undefined,
+        nextHeight = undefined,
+        activationHeight = undefined,
+    } = {}) {
+        const statusObj = chainStatus && typeof chainStatus === 'object' && !Array.isArray(chainStatus)
+            ? chainStatus
+            : null;
+        const readinessObj = privateReadiness && typeof privateReadiness === 'object' && !Array.isArray(privateReadiness)
+            ? privateReadiness
+            : null;
+        const soundObj = soundCircuits && typeof soundCircuits === 'object' && !Array.isArray(soundCircuits)
+            ? soundCircuits
+            : (readinessObj?.sound_circuits && typeof readinessObj.sound_circuits === 'object' && !Array.isArray(readinessObj.sound_circuits)
+                ? readinessObj.sound_circuits
+                : null);
+
+        const resolvedBlockHeight = optionalSoundCircuitsHeight(
+            blockHeight !== undefined
+                ? blockHeight
+                : statusObj?.block_height ?? statusObj?.height ?? readinessObj?.finalized_height,
+            'blockHeight',
+            { allowZero: true },
+        );
+        const explicitNextHeight = optionalSoundCircuitsHeight(
+            nextHeight !== undefined
+                ? nextHeight
+                : readinessObj?.next_height ?? soundObj?.next_height,
+            'nextHeight',
+        );
+        if (
+            resolvedBlockHeight !== null
+            && explicitNextHeight !== null
+            && explicitNextHeight !== resolvedBlockHeight + 1
+        ) {
+            const err = new Error('Asset-Orchard sound circuits nextHeight disagrees with blockHeight + 1');
+            err.code = 'shielded_sound_circuits_state_mismatch';
+            throw err;
+        }
+        const resolvedNextHeight = explicitNextHeight !== null
+            ? explicitNextHeight
+            : resolvedBlockHeight !== null
+                ? resolvedBlockHeight + 1
+                : null;
+
+        const statusActivation = optionalSoundCircuitsHeight(
+            statusObj?.asset_orchard_sound_circuits_v1_activation_height,
+            'chainStatus.asset_orchard_sound_circuits_v1_activation_height',
+        );
+        const soundActivation = optionalSoundCircuitsHeight(
+            soundObj?.effective_height ?? soundObj?.activation_height,
+            'soundCircuits.effective_height',
+        );
+        const explicitActivation = optionalSoundCircuitsHeight(activationHeight, 'activationHeight');
+        if (statusActivation !== null && soundActivation !== null && statusActivation !== soundActivation) {
+            const err = new Error('Asset-Orchard sound circuits activation height disagrees between chainStatus and readiness');
+            err.code = 'shielded_sound_circuits_state_mismatch';
+            throw err;
+        }
+        const resolvedActivationHeight = explicitActivation !== null
+            ? explicitActivation
+            : statusActivation !== null
+                ? statusActivation
+                : soundActivation;
+
+        const explicitActive = optionalSoundCircuitsBool(
+            statusObj?.asset_orchard_sound_circuits_v1_active
+                ?? soundObj?.active_at_next_height
+                ?? soundObj?.active,
+            'asset_orchard_sound_circuits_v1_active',
+        );
+
+        let active;
+        if (resolvedActivationHeight === null) {
+            if (explicitActive === true) {
+                const err = new Error('Asset-Orchard sound circuits cannot be active while activation height is unset');
+                err.code = 'shielded_sound_circuits_state_mismatch';
+                throw err;
+            }
+            active = false;
+        } else if (resolvedNextHeight !== null) {
+            active = resolvedNextHeight >= resolvedActivationHeight;
+            if (explicitActive !== null && explicitActive !== active) {
+                const err = new Error('Asset-Orchard sound circuits active flag disagrees with chain height and activation height');
+                err.code = 'shielded_sound_circuits_state_mismatch';
+                throw err;
+            }
+        } else if (explicitActive !== null) {
+            active = explicitActive;
+        } else {
+            const err = new Error('Asset-Orchard sound circuits cutover requires blockHeight, nextHeight, chainStatus, or privateReadiness');
+            err.code = 'shielded_sound_circuits_height_required';
+            throw err;
+        }
+
+        return {
+            activation_height: resolvedActivationHeight,
+            block_height: resolvedBlockHeight,
+            next_height: resolvedNextHeight,
+            active,
+            swap_circuit_id: active
+                ? ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1
+                : ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER,
+            private_egress_circuit_id: active
+                ? ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1
+                : ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER,
+            private_primary_circuit_id: active
+                ? ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1
+                : ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER,
+        };
+    }
+
+    function hasSoundCircuitsCutoverContext(expected = {}) {
+        return Boolean(
+            expected?.chainStatus
+            || expected?.privateReadiness
+            || expected?.soundCircuits
+            || expected?.blockHeight !== undefined
+            || expected?.nextHeight !== undefined
+            || expected?.activationHeight !== undefined,
+        );
+    }
+
     async function executeShieldedNavswapProverReadiness() {
         const config = assetOrchardLocalServiceConfig();
         if (!config.local_only || !config.readiness_endpoint) {
@@ -767,6 +928,7 @@ wss } = runtime;
                     : 'Asset-Orchard local prover service is reachable; prover may still be warming.',
                 pool_id: service?.pool_id || ASSET_ORCHARD_POOL_ID,
                 circuit_id: service?.circuit_id || 'asset-orchard-swap-v1',
+                sound_circuits: service?.sound_circuits || null,
                 k: service?.k || 15,
                 params_hash: proverWarm?.circuits?.swap?.params_hash || null,
                 vk_hash: proverWarm?.circuits?.swap?.vk_hash || null,
@@ -1112,7 +1274,7 @@ wss } = runtime;
         return { raw, action };
     }
 
-    function validateShieldedSwapAction(action) {
+    function validateShieldedSwapAction(action, expected = {}) {
         if (!action || typeof action !== 'object' || Array.isArray(action)) {
             const err = new Error('swap action must be a JSON object');
             err.code = 'shielded_swap_action_invalid';
@@ -1126,6 +1288,16 @@ wss } = runtime;
         if (action.pool_id !== ASSET_ORCHARD_POOL_ID) {
             const err = new Error(`swap action pool_id must be ${ASSET_ORCHARD_POOL_ID}`);
             err.code = 'shielded_swap_action_pool_mismatch';
+            throw err;
+        }
+        const expectedCircuitId = expected?.circuit_id || (
+            hasSoundCircuitsCutoverContext(expected)
+                ? resolveAssetOrchardSoundCircuitsState(expected).swap_circuit_id
+                : null
+        );
+        if (expectedCircuitId && action.circuit_id !== expectedCircuitId) {
+            const err = new Error(`swap action circuit_id must be ${expectedCircuitId}`);
+            err.code = 'shielded_swap_action_circuit_mismatch';
             throw err;
         }
         const cleartext = findAssetOrchardActionCleartext(action);
@@ -1151,6 +1323,7 @@ wss } = runtime;
         return {
             schema: action.schema,
             pool_id: action.pool_id,
+            circuit_id: action.circuit_id || null,
             swap_binding_hash: action.swap_binding_hash || null,
             nullifier_count: nullifiers.length,
             output_count: outputCommitments.length,
@@ -1159,7 +1332,7 @@ wss } = runtime;
         };
     }
 
-    function validateShieldedSwapSubmit(body, config) {
+    function validateShieldedSwapSubmit(body, config, cutoverContext = {}) {
         assertNoShieldedPrivateMaterial(body);
         const quote = shieldedQuoteFromSubmitBody(body);
         if (quote.ok !== true || quote.schema !== SHIELDED_NAVSWAP_QUOTE_SCHEMA) {
@@ -1206,7 +1379,15 @@ wss } = runtime;
             throw err;
         }
         const { raw, action } = parseShieldedSwapActionJson(body);
-        const actionVerification = validateShieldedSwapAction(action);
+        const actionVerification = validateShieldedSwapAction(action, {
+            chainStatus: cutoverContext?.chainStatus ?? body.chain_status ?? body.chainStatus ?? null,
+            privateReadiness: cutoverContext?.privateReadiness ?? body.private_readiness ?? body.privateReadiness ?? null,
+            soundCircuits: cutoverContext?.soundCircuits ?? body.sound_circuits ?? null,
+            blockHeight: cutoverContext?.blockHeight,
+            nextHeight: cutoverContext?.nextHeight,
+            activationHeight: cutoverContext?.activationHeight,
+            circuit_id: cutoverContext?.circuit_id,
+        });
         return {
             walletAddress,
             quote,
@@ -1298,6 +1479,16 @@ wss } = runtime;
             err.code = 'shielded_egress_pool_mismatch';
             throw err;
         }
+        const expectedCircuitId = expected?.circuit_id || (
+            hasSoundCircuitsCutoverContext(expected)
+                ? resolveAssetOrchardSoundCircuitsState(expected).private_egress_circuit_id
+                : null
+        );
+        if (expectedCircuitId && payload.circuit_id !== expectedCircuitId) {
+            const err = new Error(`private egress circuit_id must be ${expectedCircuitId}`);
+            err.code = 'shielded_egress_circuit_mismatch';
+            throw err;
+        }
         const checks = [
             ['to', expected.to],
             ['asset_id', expected.assetId],
@@ -1342,6 +1533,7 @@ wss } = runtime;
             schema: file.schema,
             action_schema: payload.schema,
             pool_id: payload.pool_id,
+            circuit_id: payload.circuit_id || null,
             to: payload.to,
             asset_id: payload.asset_id,
             amount_atoms: String(payload.amount),
@@ -1355,7 +1547,7 @@ wss } = runtime;
         };
     }
 
-    function validateShieldedEgressSubmit(body, config) {
+    function validateShieldedEgressSubmit(body, config, cutoverContext = {}) {
         assertNoShieldedPrivateMaterial(body);
         if (body.disclosure_ack !== true) {
             const err = new Error('Private egress requires explicit disclosure_ack=true.');
@@ -1414,6 +1606,13 @@ wss } = runtime;
             amountAtoms,
             policyId,
             disclosureHash,
+            chainStatus: cutoverContext?.chainStatus ?? body.chain_status ?? body.chainStatus ?? null,
+            privateReadiness: cutoverContext?.privateReadiness ?? body.private_readiness ?? body.privateReadiness ?? null,
+            soundCircuits: cutoverContext?.soundCircuits ?? body.sound_circuits ?? null,
+            blockHeight: cutoverContext?.blockHeight,
+            nextHeight: cutoverContext?.nextHeight,
+            activationHeight: cutoverContext?.activationHeight,
+            circuit_id: cutoverContext?.circuit_id,
         });
         return {
             walletAddress,
@@ -2797,6 +2996,10 @@ wss } = runtime;
 
 
     return { ASSET_ORCHARD_ACTION_CLEAR_KEYS,
+ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER,
+ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1,
+ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER,
+ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1,
 buildShieldedCertifiedRoundArgs,
 certifiedRoundFailure,
 certifiedRoundHasQuorumCertificate,
@@ -2830,6 +3033,7 @@ navswapValidateIdempotencyKey,
 newNavswapRunId,
 parseShieldedPrivateEgressJson,
 parseShieldedSwapActionJson,
+resolveAssetOrchardSoundCircuitsState,
 runShieldedLaggardCatchUp,
 runShieldedRpcCatchUp,
 shellQuote,
