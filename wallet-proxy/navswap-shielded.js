@@ -868,6 +868,23 @@ wss } = runtime;
                 asset_info: assetInfo,
             };
         }
+        let chainStatus = null;
+        try {
+            chainStatus = await navswapRpcRead('status', {});
+        } catch (_) {
+            chainStatus = null;
+        }
+        const bindingHeight = Number.isSafeInteger(chainStatus?.orchard_ingress_binding_v1_activation_height)
+            && chainStatus.orchard_ingress_binding_v1_activation_height > 0
+            ? chainStatus.orchard_ingress_binding_v1_activation_height
+            : null;
+        const bindingActive = bindingHeight !== null
+            ? Boolean(chainStatus?.orchard_ingress_binding_v1_active)
+            : null;
+        const publicDisclosure = ['wallet_address', 'asset_id', 'amount_atoms', 'burn_transaction', 'output_commitment'];
+        if (bindingHeight !== null) {
+            publicDisclosure.push('commitment_opening');
+        }
         const operation = {
             operation: 'asset_burn',
             owner: walletAddress,
@@ -888,7 +905,9 @@ wss } = runtime;
             asset_info: assetInfo,
             amount_atoms: String(amountAtoms),
             operation,
-            public_disclosure: ['wallet_address', 'asset_id', 'amount_atoms', 'burn_transaction', 'output_commitment'],
+            orchard_ingress_binding_v1_activation_height: bindingHeight,
+            orchard_ingress_binding_v1_active: bindingActive,
+            public_disclosure: publicDisclosure,
             ingress_endpoint: config.endpoint,
             relay_missing: config.missing,
         };
@@ -974,7 +993,9 @@ wss } = runtime;
             const openingKeys = Object.keys(opening);
             if (
                 openingKeys.length !== openingFields.length
-                || openingFields.some((field) => !/^[0-9a-f]{64}$/.test(String(opening[field] || '')))
+                || openingFields.some(
+                    (field) => typeof opening[field] !== 'string' || !/^[0-9a-f]{64}$/.test(opening[field]),
+                )
             ) {
                 const err = new Error('ingress_payload.commitment_opening must provide 64-char lowercase hex g_d, pk_d, rho, psi, and rcm');
                 err.code = 'shielded_ingress_commitment_opening_invalid';
@@ -2170,7 +2191,7 @@ wss } = runtime;
     async function executeShieldedNavswapIngress(body = {}) {
         const retired = legacyCertificationRefusal(SHIELDED_NAVSWAP_INGRESS_SCHEMA);
         if (retired) return retired;
-        assertNoShieldedPrivateMaterial(body);
+        assertNoShieldedPrivateMaterial(body, { allowIngressCommitmentOpening: true });
         const config = shieldedNavswapIngressConfig();
         if (!config.configured) {
             return {

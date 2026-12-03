@@ -8,6 +8,7 @@ const os = require('os');
 const path = require('path');
 
 const {
+  assertNoShieldedPrivateMaterial,
   buildNavswapQuoteResponse,
   buildNavswapRunResponse,
   buildShieldedCertifiedRoundArgs,
@@ -43,6 +44,7 @@ const {
   prepareNavswapWalletActionBatch,
   server: navswapHttpServer,
   runShieldedLaggardCatchUp,
+  validateShieldedIngressPayload,
   shieldedPrivateEgressDisclosureFields,
   shieldedPrivateEgressDisclosureHash,
   verifyAtomicTemplateResult,
@@ -555,6 +557,94 @@ async function testShieldedNavswapSwapGateRequiresFreshOpaqueAction() {
         privateField,
       );
     }
+
+    // Narrowed commitment_opening guard: swap payloads must NEVER allow commitment_opening,
+    // and non-ingress / malformed openings must fail closed.
+    const swapWithCommitmentOpening = await executeShieldedNavswapSwap({
+      route: 'shielded_navswap',
+      wallet_address: quote.wallet_address,
+      quote,
+      quote_binding_hash: quote.quote_binding_hash,
+      commitment_opening: {
+        g_d: '22'.repeat(32),
+        pk_d: '33'.repeat(32),
+        rho: '44'.repeat(32),
+        psi: '55'.repeat(32),
+        rcm: '66'.repeat(32),
+      },
+      swap_action_json: JSON.stringify(opaqueAction),
+    });
+    assert.strictEqual(swapWithCommitmentOpening.ok, false);
+    assert.strictEqual(
+      swapWithCommitmentOpening.code,
+      'shielded_navswap_private_material_rejected',
+      'swap request must reject commitment_opening',
+    );
+
+    const sampleIngressBody = {
+      wallet_address: 'pf0123456789abcdef0123456789abcdef01234567',
+      ingress_payload: {
+        pool_id: 'asset-orchard-v1',
+        asset_id: 'aa'.repeat(48),
+        amount: 7,
+        output_commitment: 'bb'.repeat(32),
+        encrypted_output: `5046414f454e4331${'00'.repeat(64)}`,
+        burn_transaction: {
+          unsigned: {
+            source: 'pf0123456789abcdef0123456789abcdef01234567',
+            transaction_kind: 'asset_burn',
+            asset_burn: {
+              owner: 'pf0123456789abcdef0123456789abcdef01234567',
+              issuer: 'pf1111111111111111111111111111111111111111',
+              asset_id: 'aa'.repeat(48),
+              amount: 7,
+            },
+          },
+          signature_hex: '77',
+        },
+        commitment_opening: {
+          g_d: '22'.repeat(32),
+          pk_d: '33'.repeat(32),
+          rho: '44'.repeat(32),
+          psi: '55'.repeat(32),
+          rcm: '66'.repeat(32),
+        },
+      },
+    };
+    const sampleIngressConfig = {
+      max_amount_atoms: '1000',
+      supported_assets: [{ asset_id: 'aa'.repeat(48), symbol: 'a651' }],
+    };
+    // Default call (non-ingress) rejects commitment_opening; explicit ingress option accepts exact 5-field hex.
+    assert.throws(
+      () => assertNoShieldedPrivateMaterial(sampleIngressBody),
+      (err) => err.code === 'shielded_navswap_private_material_rejected',
+    );
+    assert.doesNotThrow(
+      () => assertNoShieldedPrivateMaterial(sampleIngressBody, { allowIngressCommitmentOpening: true }),
+    );
+    // Non-string array value must fail both the private-material guard and validateShieldedIngressPayload.
+    const arrayOpeningBody = {
+      ...sampleIngressBody,
+      ingress_payload: {
+        ...sampleIngressBody.ingress_payload,
+        commitment_opening: {
+          ...sampleIngressBody.ingress_payload.commitment_opening,
+          g_d: ['22'.repeat(32)],
+        },
+      },
+    };
+    assert.throws(
+      () => assertNoShieldedPrivateMaterial(arrayOpeningBody, { allowIngressCommitmentOpening: true }),
+      (err) => err.code === 'shielded_navswap_private_material_rejected',
+    );
+    assert.throws(
+      () => validateShieldedIngressPayload(arrayOpeningBody, sampleIngressConfig),
+      (err) => err.code === 'shielded_ingress_commitment_opening_invalid',
+    );
+    assert.doesNotThrow(
+      () => validateShieldedIngressPayload(sampleIngressBody, sampleIngressConfig),
+    );
 
     const mismatchedBinding = await executeShieldedNavswapSwap({
       route: 'shielded_navswap',
