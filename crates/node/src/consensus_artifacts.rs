@@ -3522,13 +3522,14 @@ fn validator_public_key_bytes(
 /// is registry updates rotating or removing one of the sharing ids; each
 /// strictly reduces the sharing and pairs no id with a key it did not share
 /// before (one update per batch, so several shared keys are repaired one
-/// step at a time), and its quorum counts distinct keys.
+/// step at a time), and its quorum counts distinct keys. Returns whether
+/// the batch is such a repair.
 fn verify_governance_bft_distinct_active_keys(
     governance: &GovernanceState,
     registry: &ValidatorRegistry,
     batch: &GovernanceActionBatch,
     proposal_slot: u64,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     verify_validator_set_within_registry(registry, batch)?;
     let validators = active_validator_ids(governance)?;
     let mut repair = false;
@@ -3584,7 +3585,8 @@ fn verify_governance_bft_distinct_active_keys(
             )?;
         }
     }
-    verify_projected_active_keys(governance, registry, batch, proposal_slot)
+    verify_projected_active_keys(governance, registry, batch, proposal_slot)?;
+    Ok(repair)
 }
 
 /// Governance BFT quorum v1: a `validator_set` amendment's value is read
@@ -4119,9 +4121,12 @@ pub(super) fn verify_signed_governance_batch(
     {
         verify_one_pending_validator_registry_update(governance, registry, batch, proposal_slot)?;
     }
-    if postfiat_types::governance_bft_quorum_v1_active(genesis, governance, proposal_slot) {
-        verify_governance_bft_distinct_active_keys(governance, registry, batch, proposal_slot)?;
-    }
+    let repair =
+        if postfiat_types::governance_bft_quorum_v1_active(genesis, governance, proposal_slot) {
+            verify_governance_bft_distinct_active_keys(governance, registry, batch, proposal_slot)?
+        } else {
+            false
+        };
     match crate::cobalt_handoff::verify_governance_authority_batch(
         genesis,
         governance,
@@ -4143,7 +4148,21 @@ pub(super) fn verify_signed_governance_batch(
         .count() as u64;
     let bft_quorum_v1 =
         postfiat_types::governance_bft_quorum_v1_active(genesis, governance, proposal_slot);
-    let bft_required = bft_quorum_threshold(validators.len()).map_err(invalid_data)?;
+    // A repair of key sharing from before the gate (the only batch admitted
+    // while active ids share a key) needs the BFT quorum of the active set's
+    // distinct keys: its signers count as keys, and shared keys leave fewer
+    // keys than ids (six ids on four keys could never reach five). Every
+    // other batch needs the BFT quorum of the ids.
+    let quorum_base = if repair {
+        distinct_validator_key_count(
+            "active validator set",
+            registry,
+            validators.iter().map(String::as_str),
+        )?
+    } else {
+        validators.len()
+    };
+    let bft_required = bft_quorum_threshold(quorum_base).map_err(invalid_data)?;
     // With the governance BFT quorum v1 every signed action needs a declared
     // quorum of at least the BFT quorum of the active validators. The
     // authorization-set check below then requires that many distinct valid

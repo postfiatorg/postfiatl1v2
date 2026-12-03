@@ -2582,11 +2582,14 @@ fn governance_bft_admits_a_correction_at_the_refused_updates_activation() {
 /// shared key from before the gate is repaired one update at a time. Each
 /// step must strictly reduce the sharing and pair no id with a key it did
 /// not share before; three ids on one key and two separate pairs both
-/// reach a unique set in two steps.
+/// reach a unique set in two steps. Second read of #403, point 4: at six
+/// validators, the live chain's size, both leave four distinct keys while
+/// the quorum over ids is five; a repair's quorum is the BFT quorum of the
+/// active set's distinct keys (three of four), so it is reachable.
 #[test]
 fn governance_bft_repairs_several_shared_keys_one_update_at_a_time() {
-    for (label, shares) in [("one-key", [(5, 0), (6, 0)]), ("two-pairs", [(5, 0), (6, 1)])] {
-        let mut c = chain(&format!("repair-stepwise-{label}"), 7);
+    for (label, shares) in [("one-key", [(4, 0), (5, 0)]), ("two-pairs", [(4, 0), (5, 1)])] {
+        let mut c = chain(&format!("repair-stepwise-{label}"), 6);
         let mut registry =
             read_validator_registry_file(&c.dir.join(VALIDATOR_REGISTRY_FILE)).unwrap();
         for (id, owner) in shares {
@@ -2602,16 +2605,34 @@ fn governance_bft_repairs_several_shared_keys_one_update_at_a_time() {
         schedule_gate(&c, 1);
         let other = registry.validators[2].public_key_hex.clone();
         // Refused at assembly (admission runs there) or else when applied.
-        let error = match signed_key_rotation_batch(&c, 5, &other, "onto-other") {
+        let error = match signed_key_rotation_batch(&c, 4, &other, "onto-other") {
             Ok(onto_other) => apply_file(&c, onto_other).unwrap_err().to_string(),
             Err(error) => error.to_string(),
         };
         assert!(error.contains("share one public key"), "{label}: {error}");
         assert_eq!(tip(&c), 0);
-        for (step, (id, seed)) in [(5, 240u8), (6, 241u8)].into_iter().enumerate() {
+        // Not a repair: refused while keys are shared, whatever its quorum.
+        let error = signed_amendment_batch(
+            &c,
+            postfiat_types::GOVERNANCE_KIND_FASTPAY_FEE_V1_ACTIVATION_HEIGHT,
+            500,
+            4,
+            &[0, 1, 2, 3],
+            "not-a-repair",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("share one public key"), "{label}: {error}");
+        for (step, (id, seed)) in [(4, 240u8), (5, 241u8)].into_iter().enumerate() {
             let fresh = bytes_to_hex(&ml_dsa_65_keygen_from_seed(&[seed; 32]).public_key);
-            let repair =
-                signed_key_rotation_batch(&c, id, &fresh, &format!("repair-{id}")).unwrap();
+            let repair = signed_key_rotation_batch_by(
+                &c,
+                id,
+                &fresh,
+                &format!("repair-{id}"),
+                &[0, 1, 2, 3],
+            )
+            .unwrap_or_else(|error| panic!("{label} step {step}: {error}"));
             let receipts = apply_file(&c, repair)
                 .unwrap_or_else(|error| panic!("{label} step {step}: {error}"));
             assert!(receipts.iter().all(|r| r.accepted), "{label}: {receipts:?}");
@@ -2626,7 +2647,19 @@ fn governance_bft_repairs_several_shared_keys_one_update_at_a_time() {
             active.iter().map(String::as_str),
         )
         .unwrap();
-        assert_eq!(distinct, 7, "{label}");
+        assert_eq!(distinct, 6, "{label}");
+        // Unique again: the quorum is five over ids for everything.
+        let error = signed_amendment_batch(
+            &c,
+            postfiat_types::GOVERNANCE_KIND_FASTPAY_FEE_V1_ACTIVATION_HEIGHT,
+            500,
+            4,
+            &[0, 1, 2, 3],
+            "four-after-repair",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("at least 5 of the 6"), "{label}: {error}");
         let receipts = apply_file(&c, filler_batch(&c, "after-repair", 500, &[0, 1, 2, 3, 4]))
             .unwrap();
         assert!(receipts.iter().all(|r| r.accepted), "{label}: {receipts:?}");
