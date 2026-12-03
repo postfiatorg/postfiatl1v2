@@ -3228,6 +3228,44 @@ fn the_early_vote_buffer_keeps_one_small_vote_per_committee_member_and_height() 
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[test]
+fn without_the_block_clock_a_relay_is_answered_as_before_and_costs_nothing() {
+    let root = fresh_temp_dir("relay-without-block-clock");
+    let data_dir = root.join("v0");
+    postfiat_node::init_consensus_v2_with_native_supply_and_activations(
+        InitConsensusV2Options {
+            data_dir: data_dir.clone(),
+            chain_id: "postfiat-relay-without-block-clock".to_string(),
+            node_id: "validator-0".to_string(),
+            validator_count: 4,
+            activation_height: 1,
+            storage_activation_height: None,
+        },
+        postfiat_types::GENESIS_NATIVE_SUPPLY_ATOMS,
+        Some(1),
+        None,
+    )
+    .expect("init without the block clock");
+    let sender = "validator-relay-without-block-clock";
+    let votes = (1..=64)
+        .map(|height| LateBlockVote {
+            block_height: height,
+            block_id: "00".repeat(48),
+            validator: sender.to_string(),
+            algorithm_id: "ml-dsa-65".to_string(),
+            signature_hex: "00".to_string(),
+        })
+        .collect::<Vec<_>>();
+    for _ in 0..20 {
+        assert_eq!(
+            postfiat_node::block_clock::admit_late_votes_to_pool(&data_dir, Some(sender), &votes)
+                .expect("no budget is spent while the block clock is unset"),
+            0
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 fn init_single_validator_redb_chain(root: &Path) -> PathBuf {
     let data_dir = root.join("validator-0");
     postfiat_node::init_consensus_v2_with_heartbeat_activation(

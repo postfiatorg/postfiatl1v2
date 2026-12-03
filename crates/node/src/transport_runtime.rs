@@ -1879,6 +1879,16 @@ pub(super) fn broadcast_own_attendance_after_apply(
     topology: &NetworkTopology,
     local_status: &StatusReport,
 ) {
+    // Neither directory exists until the block clock is active: no thread.
+    if !data_dir
+        .join(postfiat_node::block_clock::LATE_VOTE_EARLY_DIR)
+        .exists()
+        && !data_dir
+            .join(postfiat_node::block_clock::ATTENDANCE_VOTED_DIR)
+            .exists()
+    {
+        return;
+    }
     let data_dir = data_dir.to_path_buf();
     let key_file = key_file.to_path_buf();
     let topology = topology.clone();

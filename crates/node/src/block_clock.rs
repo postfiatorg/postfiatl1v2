@@ -1122,6 +1122,10 @@ pub fn admit_late_votes_to_pool(
     let store = NodeStore::new(data_dir);
     let genesis = store.read_genesis()?;
     let tip = store.read_chain_tip()?.height;
+    // Without the block clock no vote is usable: answered as ever, no budget.
+    if genesis.block_clock_activation_height.is_none() {
+        return Ok(0);
+    }
     let dir = data_dir.join(LATE_VOTE_POOL_DIR);
     let slot =
         |vote: &LateBlockVote| late_vote_pool_slot(data_dir, vote.block_height, &vote.validator);
