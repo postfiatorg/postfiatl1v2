@@ -5,6 +5,15 @@
 # SEEDED from big_milestone/pillars in pillar-number order. The order, owners and component links are the founder's to set.
 
 [[priority]]
+id = "network-p0s"
+title = "Network P0s: signature types, latency and jitter, bloat, performance"
+document = "big_milestone/pillars/12-network-p0s.md"
+owner = ""
+components = ["signatures", "consensus", "networking"]
+tasks = []
+terms = ["network p0", "ml-dsa-87", "slh-dsa", "signature scheme", "cnsa", "vote bloat", "jitter", "pillar 12"]
+
+[[priority]]
 id = "hive-governance"
 title = "Hive Chat governance module"
 document = "big_milestone/pillars/01-hive-governance.md"
