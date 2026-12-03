@@ -225,6 +225,73 @@ class ChainWatchTests(unittest.TestCase):
         self.assertIn("no new block for 4200s", out)
         self.assertEqual(self._read_state()["last_alert"], 8_200.0)
 
+    def test_17_new_problem_inside_cooldown_alerts(self):
+        # Validator down twice: alert. The chain then stalls inside the cooldown
+        # of that alert: the stall alerts on its first stalled check (#494).
+        servers = self._start_servers(count=3, height=40)
+        clock = _Clock(4_000.0)
+        servers[2].stop()
+
+        self.assertEqual(self._run(self._base_args(servers), clock=clock)[0], 0)
+        clock.advance(120.0)
+        code, out, _ = self._run(self._base_args(servers), clock=clock)
+        self.assertEqual(code, 1)
+        self.assertNotIn("no new block", out)
+
+        # Height has been 40 since t=4000; at t=4600 the stall threshold (600s)
+        # is reached, 480s into the 3600s cooldown of the first alert.
+        clock.advance(360.0)
+        code, out, _ = self._run(self._base_args(servers), clock=clock)
+        self.assertEqual(code, 0)
+        self.assertNotIn("no new block", out)
+        clock.advance(120.0)
+        code, out, _ = self._run(self._base_args(servers), clock=clock)
+        self.assertEqual(code, 1)
+        self.assertIn("not answering: validator-2", out)
+        self.assertIn("no new block for 600s", out)
+        state = self._read_state()
+        self.assertEqual(state["last_alert"], 4_600.0)
+        self.assertEqual(state["alerted_kinds"], ["not-answering", "stall"])
+
+        # Both kinds already alerted: the cooldown holds the repeat.
+        clock.advance(120.0)
+        code, out, _ = self._run(self._base_args(servers), clock=clock)
+        self.assertEqual(code, 0)
+        self.assertIn("no new block for 720s", out)
+
+        # A healthy check clears the alerted kinds.
+        servers[2] = self._start_servers(count=1, height=41)[0]
+        for srv in servers[:2]:
+            srv.set_tip(41)
+        clock.advance(120.0)
+        code, out, _ = self._run(self._base_args(servers), clock=clock)
+        self.assertEqual(code, 0)
+        self.assertIn("(recovered)", out)
+        self.assertEqual(self._read_state()["alerted_kinds"], [])
+
+    def test_18_old_state_without_alerted_kinds_keeps_cooldown(self):
+        # A state file written before `alerted_kinds` existed: inside the
+        # cooldown a new kind does not alert, as before.
+        servers = self._start_servers(count=2, height=40)
+        servers[1].stop()
+        self.state_file.write_text(
+            json.dumps(
+                {
+                    "bad_checks": 2,
+                    "last_alert": 4_000.0,
+                    "height": 40,
+                    "height_since": 3_400.0,
+                    "checked": 4_000.0,
+                }
+            ),
+            encoding="utf-8",
+        )
+        clock = _Clock(4_120.0)
+        code, out, _ = self._run(self._base_args(servers), clock=clock)
+        self.assertEqual(code, 0)
+        self.assertIn("no new block for 720s", out)
+        self.assertNotIn("alerted_kinds", self._read_state())
+
     def test_05_recovery_when_height_advances(self):
         servers = self._start_servers(count=2, height=50)
         clock = _Clock(5_000.0)
