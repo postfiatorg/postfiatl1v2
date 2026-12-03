@@ -34,7 +34,7 @@ def reader_worker(endpoint, cursor_file, stop):
             os._exit(73)  # Drop the process and its in-memory RPC client immediately.
 
 
-def replay(binary, root, source, genesis, endpoint):
+def replay(binary, root, genesis, endpoint):
     client = PostFiatRpcClient(endpoint)
     headers = [b["header"] for b in client.blocks(from_height=1, limit=4)]
     expected = [(h["height"], h["block_hash"], h["state_root"]) for h in headers]
@@ -124,7 +124,7 @@ def main(binary):
                     if server.poll() is not None or time.monotonic() >= deadline:
                         raise RuntimeError("local RPC server did not start")
                     time.sleep(0.05)
-                replay(binary, root, source, genesis, f"127.0.0.1:{port}")
+                replay(binary, root, genesis, f"127.0.0.1:{port}")
             finally:
                 server.terminate()
 

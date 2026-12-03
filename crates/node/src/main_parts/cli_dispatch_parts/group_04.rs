@@ -2369,6 +2369,10 @@ fn run_cli_group_04(command: &str, flags: &[String]) -> Result<(), String> {
             let work_dir = flag_value(flags, "--work-dir")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| data_dir.join("rpc_catchup"));
+            let checkpoint_history = flag_present(flags, "--checkpoint-history");
+            if checkpoint_history && (command != "rpc-catch-up" || flag_present(flags, "--follow")) {
+                return Err("--checkpoint-history requires full-audit rpc-catch-up".into());
+            }
             // A full state audit holds the store for minutes. The follower
             // does not queue behind it: it leaves, the source tip record is
             // not renewed, and the replica refuses reads until the audit is over.
@@ -2390,10 +2394,7 @@ fn run_cli_group_04(command: &str, flags: &[String]) -> Result<(), String> {
                 timeout_ms,
                 transport_source: None,
             };
-            let report = if flag_present(flags, "--checkpoint-history") {
-                if command != "rpc-catch-up" || flag_present(flags, "--follow") {
-                    return Err("--checkpoint-history requires full-audit rpc-catch-up".into());
-                }
+            let report = if checkpoint_history {
                 let progress = ledger_history_checkpoint::Progress::open(&options.data_dir)?;
                 rpc_catch_up_run(options, RpcCatchUpAuditMode::Full, Some(&progress))?
             } else if command == "rpc-catch-up-certified-delta" {

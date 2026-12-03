@@ -1,5 +1,5 @@
 //! Portable progress for the opt-in certified catch-up command.
-use super::{BlockQueryOptions, StatusReport, blocks};
+use super::{blocks, BlockQueryOptions, StatusReport};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::ErrorKind;
