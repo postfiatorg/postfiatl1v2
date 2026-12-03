@@ -494,7 +494,7 @@ test('local Asset-Orchard prover client is loopback-only and verifies returned a
     chain_id: 'postfiat-wan-devnet',
     genesis_hash: 'genesis',
     pool_id: ASSET_ORCHARD_POOL_ID,
-    circuit_id: 'asset-orchard-swap-v1',
+    circuit_id: ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER,
     anchor: 'anchor-1',
     nullifiers: ['nf1', 'nf2'],
     output_commitments: ['cm1', 'cm2'],
@@ -514,6 +514,15 @@ test('local Asset-Orchard prover client is loopback-only and verifies returned a
       };
     },
   });
+  await assert.rejects(
+    () => client.buildSwapAction({
+      route: SHIELDED_NAVSWAP_ROUTE,
+      note_refs: ['note-local-ref-1', 'note-local-ref-2'],
+      quote_commitment: 'quote-commitment',
+    }),
+    /requires a valid blockHeight or nextHeight/i,
+  );
+  assert.equal(calls.length, 0, 'buildSwapAction must fail closed before calling prover when status is missing');
   const result = await client.buildSwapAction({
     route: SHIELDED_NAVSWAP_ROUTE,
     note_refs: ['note-local-ref-1', 'note-local-ref-2'],
@@ -525,6 +534,7 @@ test('local Asset-Orchard prover client is loopback-only and verifies returned a
     anchor: 'anchor-1',
     nullifier_count: 2,
     output_count: 2,
+    chainStatus: { block_height: 10 },
   });
   assert.equal(result.ok, true);
   assert.equal(calls[0].url, 'http://127.0.0.1:8789/asset-orchard/swap-actions');
@@ -922,17 +932,29 @@ test('sound-circuits height cutover selects pre-cutover circuits before H and so
   assert.equal(before.swap_circuit_id, ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER);
   assert.equal(before.private_egress_circuit_id, ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER);
 
-  // At H=12 (tip 11 => next block 12 >= 12) -> sound v5/v3.
+  // At H=12 (tip 11 => next block 12 >= 12): finalized tip active flag is false,
+  // while next_height=12 selects sound v5/v3 circuits.
   const atHeight = resolveAssetOrchardSoundCircuitsState({
     chainStatus: {
       block_height: 11,
       asset_orchard_sound_circuits_v1_activation_height: 12,
-      asset_orchard_sound_circuits_v1_active: true,
+      asset_orchard_sound_circuits_v1_active: false,
     },
   });
   assert.equal(atHeight.active, true);
   assert.equal(atHeight.swap_circuit_id, ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1);
   assert.equal(atHeight.private_egress_circuit_id, ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1);
+
+  // Finalized tip at H=12 (block_height 12 >= 12): status active is true and next_height 13 selects v5/v3.
+  const finalizedAtHeight = resolveAssetOrchardSoundCircuitsState({
+    chainStatus: {
+      block_height: 12,
+      asset_orchard_sound_circuits_v1_activation_height: 12,
+      asset_orchard_sound_circuits_v1_active: true,
+    },
+  });
+  assert.equal(finalizedAtHeight.active, true);
+  assert.equal(finalizedAtHeight.swap_circuit_id, ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1);
 
   // After H=12 (via private_readiness) -> sound v5/v3.
   const after = resolveAssetOrchardSoundCircuitsState({
@@ -946,17 +968,51 @@ test('sound-circuits height cutover selects pre-cutover circuits before H and so
   assert.equal(after.swap_circuit_id, ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1);
   assert.equal(after.private_egress_circuit_id, ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1);
 
-  // Conflicting status active boolean fails closed.
-  assert.throws(
-    () => resolveAssetOrchardSoundCircuitsState({
-      chainStatus: {
-        block_height: 10,
-        asset_orchard_sound_circuits_v1_activation_height: 12,
-        asset_orchard_sound_circuits_v1_active: true,
-      },
-    }),
-    /disagrees/,
-  );
+  // Fail closed on missing, empty, malformed, non-plain-object, error, or split-brain status.
+  for (const badInput of [
+    undefined,
+    null,
+    'bad',
+    [],
+    {},
+    { chainStatus: {} },
+    { chainStatus: 'bad' },
+    { chainStatus: [] },
+    { chainStatus: { ok: false, block_height: 10 } },
+    { privateReadiness: 'bad' },
+    { privateReadiness: [] },
+    { privateReadiness: { ok: false, finalized_height: 10 } },
+    { soundCircuits: 'bad' },
+    { soundCircuits: [] },
+    { soundCircuits: { effective_height: null, next_height: null, active_at_next_height: false } },
+    { soundCircuits: { effective_height: null, next_height: null, active_at_next_height: null, error: 'InvalidData' } },
+    { chainStatus: { block_height: '' } },
+    { chainStatus: { block_height: ['10'] } },
+    { chainStatus: { block_height: 10, asset_orchard_sound_circuits_v1_activation_height: '' } },
+    { chainStatus: { block_height: 10, asset_orchard_sound_circuits_v1_activation_height: ['12'] } },
+    {
+      chainStatus: { block_height: 10, asset_orchard_sound_circuits_v1_activation_height: 12, asset_orchard_sound_circuits_v1_active: true },
+    },
+    {
+      chainStatus: { block_height: 11, asset_orchard_sound_circuits_v1_activation_height: 12, asset_orchard_sound_circuits_v1_active: true },
+    },
+    {
+      chainStatus: { block_height: 12, asset_orchard_sound_circuits_v1_activation_height: 12, asset_orchard_sound_circuits_v1_active: false },
+    },
+    {
+      chainStatus: { block_height: 10, asset_orchard_sound_circuits_v1_activation_height: 12 },
+      soundCircuits: { effective_height: null, next_height: 11, active_at_next_height: false },
+    },
+    {
+      chainStatus: { block_height: 15, asset_orchard_sound_circuits_v1_activation_height: 12, asset_orchard_sound_circuits_v1_active: true },
+      soundCircuits: { effective_height: 12, next_height: 16, active_at_next_height: false },
+    },
+  ]) {
+    assert.throws(
+      () => resolveAssetOrchardSoundCircuitsState(badInput),
+      `expected fail-closed throw for ${JSON.stringify(badInput)}`,
+    );
+  }
 
   // Swap & private-egress verifiers enforce expected circuit_id before, at, and after H.
   const baseSwap = {
@@ -1063,4 +1119,24 @@ test('sound-circuits height cutover selects pre-cutover circuits before H and so
   assert.equal(readiness.sound_circuits.activation_height, 12);
   assert.equal(readiness.sound_circuits.active, false);
   assert.equal(readiness.sound_circuits.swap_circuit_id, ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER);
+
+  // normalizeLocalProverReadiness fails closed when sound_circuits reports an error or malformed state.
+  const badReadiness = normalizeLocalProverReadiness({
+    local_only: true,
+    ready: true,
+    pool_id: ASSET_ORCHARD_POOL_ID,
+    circuit_id: 'asset-orchard-swap-v1',
+    k: 15,
+    params_hash: 'a'.repeat(96),
+    vk_hash: 'b'.repeat(96),
+    sound_circuits: {
+      effective_height: null,
+      next_height: null,
+      active_at_next_height: null,
+      error: 'InvalidData',
+    },
+  });
+  assert.equal(badReadiness.ready, false);
+  assert.equal(badReadiness.sound_circuits, null);
+  assert.ok(badReadiness.missing.includes('sound_circuits'));
 });

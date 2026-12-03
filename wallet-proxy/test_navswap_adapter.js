@@ -718,6 +718,7 @@ process.stdout.write(JSON.stringify({
   const opaqueAction = {
     schema: 'postfiat-asset-orchard-swap-action-v1',
     pool_id: 'asset-orchard-v1',
+    circuit_id: ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER,
     nullifiers: ['11'.repeat(32), '22'.repeat(32)],
     output_commitments: ['33'.repeat(32), '44'.repeat(32)],
     accounting_inputs: [{ value_commitment: '55'.repeat(32) }, { value_commitment: '66'.repeat(32) }],
@@ -765,13 +766,17 @@ process.stdout.write(JSON.stringify({
         amount_atoms: '2000000',
       });
       assert.strictEqual(quote.ok, true);
+      const mockStatusRpc = async (_host, _port, req) => {
+        assert.strictEqual(req.method, 'status');
+        return { ok: true, result: { block_height: 10 } };
+      };
       const response = await executeShieldedNavswapSwap({
         route: 'shielded_navswap',
         wallet_address: quote.wallet_address,
         quote,
         quote_binding_hash: quote.quote_binding_hash,
         swap_action_json: rawAction,
-      });
+      }, mockStatusRpc);
       assert.strictEqual(response.ok, true);
       assert.strictEqual(response.status, 'swap_certified');
       assert.deepStrictEqual(response.batch, batch);
@@ -1176,7 +1181,16 @@ async function testShieldedSoundCircuitsCutoverBeforeAtAndAfterHeight() {
     ],
     [
       'at',
-      { chainStatus: { block_height: 11, asset_orchard_sound_circuits_v1_activation_height: 12, asset_orchard_sound_circuits_v1_active: true } },
+      { chainStatus: { block_height: 11, asset_orchard_sound_circuits_v1_activation_height: 12, asset_orchard_sound_circuits_v1_active: false } },
+      true,
+      ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1,
+      ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER,
+      ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1,
+      ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER,
+    ],
+    [
+      'finalized_at',
+      { chainStatus: { block_height: 12, asset_orchard_sound_circuits_v1_activation_height: 12, asset_orchard_sound_circuits_v1_active: true } },
       true,
       ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1,
       ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER,
@@ -1256,20 +1270,184 @@ async function testShieldedSoundCircuitsCutoverBeforeAtAndAfterHeight() {
     );
   }
 
-  assert.throws(
-    () => resolveAssetOrchardSoundCircuitsState({
+  // Fail closed on missing, empty, malformed, non-plain-object, error, or split-brain status.
+  for (const badInput of [
+    undefined,
+    null,
+    'bad',
+    [],
+    {},
+    { chainStatus: {} },
+    { chainStatus: 'bad' },
+    { chainStatus: [] },
+    { chainStatus: { ok: false, block_height: 10 } },
+    { privateReadiness: 'bad' },
+    { privateReadiness: [] },
+    { soundCircuits: 'bad' },
+    { soundCircuits: [] },
+    { soundCircuits: { effective_height: null, next_height: null, active_at_next_height: false } },
+    { soundCircuits: { effective_height: null, next_height: null, active_at_next_height: null, error: 'InvalidData' } },
+    { chainStatus: { block_height: '' } },
+    { chainStatus: { block_height: ['10'] } },
+    { chainStatus: { block_height: 10, asset_orchard_sound_circuits_v1_activation_height: '' } },
+    { chainStatus: { block_height: 10, asset_orchard_sound_circuits_v1_activation_height: ['12'] } },
+    {
       chainStatus: {
         block_height: 10,
         asset_orchard_sound_circuits_v1_activation_height: 12,
         asset_orchard_sound_circuits_v1_active: true,
       },
-    }),
-    (err) => err.code === 'shielded_sound_circuits_state_mismatch',
-  );
+    },
+    {
+      chainStatus: {
+        block_height: 11,
+        asset_orchard_sound_circuits_v1_activation_height: 12,
+        asset_orchard_sound_circuits_v1_active: true,
+      },
+    },
+    {
+      chainStatus: {
+        block_height: 12,
+        asset_orchard_sound_circuits_v1_activation_height: 12,
+        asset_orchard_sound_circuits_v1_active: false,
+      },
+    },
+    {
+      chainStatus: { block_height: 10, asset_orchard_sound_circuits_v1_activation_height: 12 },
+      soundCircuits: { effective_height: null, next_height: 11, active_at_next_height: false },
+    },
+    {
+      chainStatus: { block_height: 15, asset_orchard_sound_circuits_v1_activation_height: 12, asset_orchard_sound_circuits_v1_active: true },
+      soundCircuits: { effective_height: 12, next_height: 16, active_at_next_height: false },
+    },
+  ]) {
+    assert.throws(
+      () => resolveAssetOrchardSoundCircuitsState(badInput),
+      `expected fail-closed throw for ${JSON.stringify(badInput)}`,
+    );
+  }
 
-  // Verify executeShieldedNavswapProverReadiness propagates sound_circuits from local service.
+  // Proxy submit handlers must fail closed when server status is unavailable/malformed,
+  // and must ignore spoofed client-body status fields in favor of authoritative server status.
+  await withEnvAsync(shieldedSwapEnv({}), async () => {
+    const quote = await executeShieldedNavswapQuote({
+      route: 'shielded_navswap',
+      wallet_address: 'pf124071fd53a12ca4556b7aa1f5ec98b585e73468',
+      from_asset: 'a651',
+      to_asset: 'a652',
+      amount_atoms: '2000000',
+    });
+    assert.strictEqual(quote.ok, true);
+    const swapBodyV4 = {
+      route: 'shielded_navswap',
+      wallet_address: quote.wallet_address,
+      quote,
+      quote_binding_hash: quote.quote_binding_hash,
+      swap_action_json: JSON.stringify({ ...baseSwap, circuit_id: ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER }),
+      // Attempt to spoof pre-cutover status in the untrusted request body:
+      chain_status: { block_height: 10 },
+      sound_circuits: { effective_height: null, next_height: 11, active_at_next_height: false },
+    };
+    const swapUnavailable = await executeShieldedNavswapSwap(swapBodyV4, async () => {
+      throw new Error('rpc down');
+    });
+    assert.strictEqual(swapUnavailable.ok, false);
+    assert.strictEqual(swapUnavailable.code, 'shielded_swap_status_unavailable');
+
+    const swapMalformed = await executeShieldedNavswapSwap(swapBodyV4, async () => ({
+      ok: true,
+      result: [],
+    }));
+    assert.strictEqual(swapMalformed.ok, false);
+    assert.strictEqual(swapMalformed.code, 'shielded_swap_status_unavailable');
+
+    // Server says H=12 is active at next height (tip=11 -> next=12); spoofed body status
+    // claiming unset must be ignored and the v4 swap action must be refused.
+    const swapSpoofRefused = await executeShieldedNavswapSwap(swapBodyV4, async () => ({
+      ok: true,
+      result: { block_height: 11, asset_orchard_sound_circuits_v1_activation_height: 12, asset_orchard_sound_circuits_v1_active: false },
+    }));
+    assert.strictEqual(swapSpoofRefused.ok, false);
+    assert.strictEqual(swapSpoofRefused.code, 'shielded_swap_action_circuit_mismatch');
+  });
+
+  await withEnvAsync({
+    ...shieldedSwapEnv({}),
+    NAVSWAP_SHIELDED_EGRESS_ENABLED: 'true',
+    NAVSWAP_SHIELDED_EGRESS_POLICY_ID: baseEgressExpected.policyId,
+  }, async () => {
+    const disclosure = shieldedPrivateEgressDisclosureFields({
+      walletAddress: baseEgressExpected.to,
+      to: baseEgressExpected.to,
+      assetId: baseEgressExpected.assetId,
+      amountAtoms: baseEgressExpected.amountAtoms,
+      noteCommitment: '',
+      policyId: baseEgressExpected.policyId,
+    });
+    const disclosureHash = shieldedPrivateEgressDisclosureHash(disclosure);
+    const egressV2File = {
+      ...baseEgressFile,
+      payload: {
+        ...baseEgressFile.payload,
+        disclosure_hash: disclosureHash,
+        circuit_id: ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER,
+      },
+    };
+    const egressBodyV2 = {
+      route: 'shielded_navswap',
+      wallet_address: baseEgressExpected.to,
+      to: baseEgressExpected.to,
+      asset_id: baseEgressExpected.assetId,
+      amount_atoms: baseEgressExpected.amountAtoms,
+      policy_id: baseEgressExpected.policyId,
+      disclosure_hash: disclosureHash,
+      disclosure_ack: true,
+      egress_json: JSON.stringify(egressV2File),
+      // Attempt to spoof unset status in request body:
+      chain_status: { block_height: 10 },
+      sound_circuits: { effective_height: null, next_height: 11, active_at_next_height: false },
+    };
+    const egressUnavailable = await executeShieldedNavswapEgress(egressBodyV2, async () => {
+      throw new Error('rpc down');
+    });
+    assert.strictEqual(egressUnavailable.ok, false);
+    assert.strictEqual(egressUnavailable.code, 'shielded_egress_status_unavailable');
+
+    const egressSpoofRefused = await executeShieldedNavswapEgress(egressBodyV2, async () => ({
+      ok: true,
+      result: { block_height: 11, asset_orchard_sound_circuits_v1_activation_height: 12, asset_orchard_sound_circuits_v1_active: false },
+    }));
+    assert.strictEqual(egressSpoofRefused.ok, false);
+    assert.strictEqual(egressSpoofRefused.code, 'shielded_egress_circuit_mismatch');
+  });
+
+  // Verify executeShieldedNavswapProverReadiness propagates sound_circuits from local service
+  // and fails closed (ready=false) when sound_circuits reports an error.
+  let serveCorruptSoundCircuits = false;
   const localService = http.createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' });
+    if (serveCorruptSoundCircuits) {
+      res.end(JSON.stringify({
+        ok: false,
+        ready: false,
+        local_only: true,
+        pool_id: 'asset-orchard-v1',
+        circuit_id: 'asset-orchard-swap-v1',
+        k: 15,
+        sound_circuits: {
+          governance_kind: 'asset_orchard_sound_circuits_v1_activation_height',
+          effective_height: null,
+          next_height: null,
+          active_at_next_height: null,
+          swap_circuit_id: null,
+          private_egress_circuit_id: null,
+          private_primary_circuit_id: null,
+          error: 'InvalidData',
+        },
+        prover_warm: { ready: true, status: 'ready', circuits: { swap: { params_hash: 'p', vk_hash: 'v' } } },
+      }));
+      return;
+    }
     res.end(JSON.stringify({
       ok: true,
       ready: true,
@@ -1298,9 +1476,15 @@ async function testShieldedSoundCircuitsCutoverBeforeAtAndAfterHeight() {
     }, async () => {
       const readiness = await executeShieldedNavswapProverReadiness();
       assert.strictEqual(readiness.ok, true);
+      assert.strictEqual(readiness.ready, true);
       assert.strictEqual(readiness.sound_circuits.effective_height, 12);
       assert.strictEqual(readiness.sound_circuits.active_at_next_height, false);
       assert.strictEqual(readiness.sound_circuits.swap_circuit_id, ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER);
+
+      serveCorruptSoundCircuits = true;
+      const failedReadiness = await executeShieldedNavswapProverReadiness();
+      assert.strictEqual(failedReadiness.ready, false);
+      assert.strictEqual(failedReadiness.status, 'sound_circuits_status_invalid');
     });
   } finally {
     await new Promise((resolve) => localService.close(resolve));

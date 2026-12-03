@@ -418,14 +418,24 @@ export function normalizeShieldedNavswapQuote(rawQuote = {}, nowMs = Date.now())
 }
 
 function optionalSafeHeight(value, label, { allowZero = false } = {}) {
-  if (value === undefined || value === null || value === '') return null;
-  if (typeof value === 'boolean') throw new Error(`${label} must be an integer height`);
-  const parsed = typeof value === 'number' ? value : Number.parseInt(String(value), 10);
-  if (
-    !Number.isSafeInteger(parsed)
-    || (allowZero ? parsed < 0 : parsed < 1)
-    || (typeof value === 'string' && !/^\d+$/.test(value.trim()))
-  ) {
+  if (value === undefined || value === null) return null;
+  let parsed;
+  if (typeof value === 'number') {
+    parsed = value;
+  } else if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      throw new Error(`${label} must be ${allowZero ? 'a non-negative' : 'a positive'} safe integer height`);
+    }
+    parsed = Number(trimmed);
+    const canonical = trimmed.replace(/^0+(?=\d)/, '');
+    if (!Number.isSafeInteger(parsed) || String(parsed) !== canonical) {
+      throw new Error(`${label} must be ${allowZero ? 'a non-negative' : 'a positive'} safe integer height`);
+    }
+  } else {
+    throw new Error(`${label} must be an integer height`);
+  }
+  if (!Number.isSafeInteger(parsed) || (allowZero ? parsed < 0 : parsed < 1)) {
     throw new Error(`${label} must be ${allowZero ? 'a non-negative' : 'a positive'} safe integer height`);
   }
   return parsed;
@@ -437,33 +447,114 @@ function optionalBool(value, label) {
   return value;
 }
 
-export function resolveAssetOrchardSoundCircuitsState({
-  chainStatus = null,
-  privateReadiness = null,
-  soundCircuits = null,
-  blockHeight = undefined,
-  nextHeight = undefined,
-  activationHeight = undefined,
-} = {}) {
-  const statusObj = isPlainObject(chainStatus) ? chainStatus : null;
-  const readinessObj = isPlainObject(privateReadiness) ? privateReadiness : null;
-  const soundObj = isPlainObject(soundCircuits)
-    ? soundCircuits
-    : isPlainObject(readinessObj?.sound_circuits)
-      ? readinessObj.sound_circuits
-      : null;
+export function resolveAssetOrchardSoundCircuitsState(options) {
+  if (!isPlainObject(options)) {
+    throw new Error('Asset-Orchard sound circuits cutover requires a status or readiness object');
+  }
+  const {
+    chainStatus = null,
+    privateReadiness = null,
+    soundCircuits = null,
+    blockHeight = undefined,
+    nextHeight = undefined,
+    activationHeight = undefined,
+  } = options;
 
-  const resolvedBlockHeight = optionalSafeHeight(
-    blockHeight !== undefined
-      ? blockHeight
-      : statusObj?.block_height ?? statusObj?.height ?? readinessObj?.finalized_height,
-    'blockHeight',
+  if (chainStatus !== null && chainStatus !== undefined && !isPlainObject(chainStatus)) {
+    throw new Error('Asset-Orchard sound circuits chainStatus must be a plain object');
+  }
+  if (privateReadiness !== null && privateReadiness !== undefined && !isPlainObject(privateReadiness)) {
+    throw new Error('Asset-Orchard sound circuits privateReadiness must be a plain object');
+  }
+  if (soundCircuits !== null && soundCircuits !== undefined && !isPlainObject(soundCircuits)) {
+    throw new Error('Asset-Orchard sound circuits soundCircuits must be a plain object');
+  }
+
+  const statusObj = chainStatus || null;
+  const readinessObj = privateReadiness || null;
+  if (statusObj?.ok === false) {
+    throw new Error('Asset-Orchard sound circuits chainStatus reported ok=false');
+  }
+  if (readinessObj?.ok === false) {
+    throw new Error('Asset-Orchard sound circuits privateReadiness reported ok=false');
+  }
+  if (
+    readinessObj
+    && readinessObj.sound_circuits !== undefined
+    && readinessObj.sound_circuits !== null
+    && !isPlainObject(readinessObj.sound_circuits)
+  ) {
+    throw new Error('Asset-Orchard sound circuits privateReadiness.sound_circuits must be a plain object');
+  }
+  const readinessSoundObj = readinessObj?.sound_circuits || null;
+  if (soundCircuits && readinessSoundObj) {
+    const directEff = optionalSafeHeight(
+      soundCircuits.effective_height ?? soundCircuits.activation_height,
+      'soundCircuits.effective_height',
+    );
+    const nestedEff = optionalSafeHeight(
+      readinessSoundObj.effective_height ?? readinessSoundObj.activation_height,
+      'privateReadiness.sound_circuits.effective_height',
+    );
+    if (directEff !== nestedEff) {
+      throw new Error('Asset-Orchard sound circuits effective_height disagrees between soundCircuits and privateReadiness');
+    }
+    const directAct = optionalBool(
+      soundCircuits.active_at_next_height ?? soundCircuits.active,
+      'soundCircuits.active_at_next_height',
+    );
+    const nestedAct = optionalBool(
+      readinessSoundObj.active_at_next_height ?? readinessSoundObj.active,
+      'privateReadiness.sound_circuits.active_at_next_height',
+    );
+    if (directAct !== null && nestedAct !== null && directAct !== nestedAct) {
+      throw new Error('Asset-Orchard sound circuits active flag disagrees between soundCircuits and privateReadiness');
+    }
+  }
+  const soundObj = soundCircuits || readinessSoundObj || null;
+  if (soundObj?.error !== undefined && soundObj?.error !== null && soundObj?.error !== '') {
+    throw new Error(`Asset-Orchard sound circuits readiness reported error: ${soundObj.error}`);
+  }
+
+  const statusBlockHeight = optionalSafeHeight(
+    statusObj?.block_height ?? statusObj?.height,
+    'chainStatus.block_height',
     { allowZero: true },
   );
+  const readinessBlockHeight = optionalSafeHeight(
+    readinessObj?.finalized_height,
+    'privateReadiness.finalized_height',
+    { allowZero: true },
+  );
+  if (
+    statusBlockHeight !== null
+    && readinessBlockHeight !== null
+    && statusBlockHeight !== readinessBlockHeight
+  ) {
+    throw new Error('Asset-Orchard sound circuits block height disagrees between chainStatus and privateReadiness');
+  }
+  const explicitBlockHeight = optionalSafeHeight(blockHeight, 'blockHeight', { allowZero: true });
+  if (explicitBlockHeight !== null && statusBlockHeight !== null && explicitBlockHeight !== statusBlockHeight) {
+    throw new Error('Asset-Orchard sound circuits blockHeight disagrees with chainStatus.block_height');
+  }
+  if (explicitBlockHeight !== null && readinessBlockHeight !== null && explicitBlockHeight !== readinessBlockHeight) {
+    throw new Error('Asset-Orchard sound circuits blockHeight disagrees with privateReadiness.finalized_height');
+  }
+  const resolvedBlockHeight = explicitBlockHeight !== null
+    ? explicitBlockHeight
+    : statusBlockHeight !== null
+      ? statusBlockHeight
+      : readinessBlockHeight;
+
+  const readinessNextHeight = optionalSafeHeight(readinessObj?.next_height, 'privateReadiness.next_height');
+  const soundNextHeight = optionalSafeHeight(soundObj?.next_height, 'soundCircuits.next_height');
+  if (readinessNextHeight !== null && soundNextHeight !== null && readinessNextHeight !== soundNextHeight) {
+    throw new Error('Asset-Orchard sound circuits next_height disagrees between privateReadiness and soundCircuits');
+  }
   const explicitNextHeight = optionalSafeHeight(
     nextHeight !== undefined
       ? nextHeight
-      : readinessObj?.next_height ?? soundObj?.next_height,
+      : readinessNextHeight ?? soundNextHeight,
     'nextHeight',
   );
   if (
@@ -478,6 +569,14 @@ export function resolveAssetOrchardSoundCircuitsState({
     : resolvedBlockHeight !== null
       ? resolvedBlockHeight + 1
       : null;
+  if (resolvedNextHeight === null) {
+    throw new Error('Asset-Orchard sound circuits cutover requires a valid blockHeight or nextHeight from chainStatus or privateReadiness');
+  }
+  const derivedBlockHeight = resolvedBlockHeight !== null
+    ? resolvedBlockHeight
+    : resolvedNextHeight > 0
+      ? resolvedNextHeight - 1
+      : null;
 
   const statusActivation = optionalSafeHeight(
     statusObj?.asset_orchard_sound_circuits_v1_activation_height,
@@ -488,37 +587,55 @@ export function resolveAssetOrchardSoundCircuitsState({
     'soundCircuits.effective_height',
   );
   const explicitActivation = optionalSafeHeight(activationHeight, 'activationHeight');
-  if (statusActivation !== null && soundActivation !== null && statusActivation !== soundActivation) {
+  if (statusObj && soundObj && statusActivation !== soundActivation) {
     throw new Error('Asset-Orchard sound circuits activation height disagrees between chainStatus and readiness');
   }
-  const resolvedActivationHeight = explicitActivation !== null
+  if (activationHeight !== undefined) {
+    if (statusObj && explicitActivation !== statusActivation) {
+      throw new Error('Asset-Orchard sound circuits activationHeight disagrees with chainStatus');
+    }
+    if (soundObj && explicitActivation !== soundActivation) {
+      throw new Error('Asset-Orchard sound circuits activationHeight disagrees with readiness');
+    }
+  }
+  const resolvedActivationHeight = activationHeight !== undefined
     ? explicitActivation
-    : statusActivation !== null
+    : statusObj
       ? statusActivation
       : soundActivation;
 
-  const explicitActive = optionalBool(
-    statusObj?.asset_orchard_sound_circuits_v1_active
-      ?? soundObj?.active_at_next_height
-      ?? soundObj?.active,
-    'asset_orchard_sound_circuits_v1_active',
+  const statusActive = optionalBool(
+    statusObj?.asset_orchard_sound_circuits_v1_active,
+    'chainStatus.asset_orchard_sound_circuits_v1_active',
   );
+  const soundActiveAtNext = optionalBool(
+    soundObj?.active_at_next_height,
+    'soundCircuits.active_at_next_height',
+  );
+  const soundActiveAlias = optionalBool(soundObj?.active, 'soundCircuits.active');
+  if (soundActiveAtNext !== null && soundActiveAlias !== null && soundActiveAtNext !== soundActiveAlias) {
+    throw new Error('Asset-Orchard sound circuits active_at_next_height disagrees with active');
+  }
+  const resolvedSoundActive = soundActiveAtNext !== null ? soundActiveAtNext : soundActiveAlias;
 
   let active;
   if (resolvedActivationHeight === null) {
-    if (explicitActive === true) {
+    if (statusActive === true || resolvedSoundActive === true) {
       throw new Error('Asset-Orchard sound circuits cannot be active while activation height is unset');
     }
     active = false;
-  } else if (resolvedNextHeight !== null) {
-    active = resolvedNextHeight >= resolvedActivationHeight;
-    if (explicitActive !== null && explicitActive !== active) {
-      throw new Error('Asset-Orchard sound circuits active flag disagrees with chain height and activation height');
-    }
-  } else if (explicitActive !== null) {
-    active = explicitActive;
   } else {
-    throw new Error('Asset-Orchard sound circuits cutover requires blockHeight, nextHeight, chainStatus, or privateReadiness');
+    active = resolvedNextHeight >= resolvedActivationHeight;
+    if (
+      statusActive !== null
+      && derivedBlockHeight !== null
+      && statusActive !== (derivedBlockHeight >= resolvedActivationHeight)
+    ) {
+      throw new Error('Asset-Orchard sound circuits chainStatus active flag disagrees with finalized block height and activation height');
+    }
+    if (resolvedSoundActive !== null && resolvedSoundActive !== active) {
+      throw new Error('Asset-Orchard sound circuits readiness active_at_next_height disagrees with next height and activation height');
+    }
   }
 
   return {
@@ -539,14 +656,20 @@ export function resolveAssetOrchardSoundCircuitsState({
 }
 
 function hasSoundCircuitsCutoverContext(expected = {}) {
-  return Boolean(
-    expected.chainStatus
-    || expected.privateReadiness
-    || expected.soundCircuits
-    || expected.blockHeight !== undefined
-    || expected.nextHeight !== undefined
-    || expected.activationHeight !== undefined,
-  );
+  if (!isPlainObject(expected)) return false;
+  for (const key of [
+    'chainStatus',
+    'privateReadiness',
+    'soundCircuits',
+    'blockHeight',
+    'nextHeight',
+    'activationHeight',
+  ]) {
+    if (Object.prototype.hasOwnProperty.call(expected, key) && expected[key] !== undefined) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function normalizeLocalProverReadiness(payload = {}) {
@@ -557,14 +680,25 @@ export function normalizeLocalProverReadiness(payload = {}) {
   const paramsHash = stringField(readiness, ['params_hash', 'paramsHash']);
   const vkHash = stringField(readiness, ['vk_hash', 'vkHash']);
   const provingKeyHash = stringField(readiness, ['proving_key_hash', 'provingKeyHash', 'pk_hash']);
-  const rawSoundCircuits = isPlainObject(readiness.sound_circuits)
+  const hasRawSoundCircuits = (
+    (Object.prototype.hasOwnProperty.call(readiness, 'sound_circuits') && readiness.sound_circuits !== undefined && readiness.sound_circuits !== null)
+    || (isPlainObject(readiness.service_readiness)
+      && Object.prototype.hasOwnProperty.call(readiness.service_readiness, 'sound_circuits')
+      && readiness.service_readiness.sound_circuits !== undefined
+      && readiness.service_readiness.sound_circuits !== null)
+  );
+  const rawSoundCircuits = readiness.sound_circuits !== undefined && readiness.sound_circuits !== null
     ? readiness.sound_circuits
-    : isPlainObject(readiness.service_readiness?.sound_circuits)
-      ? readiness.service_readiness.sound_circuits
-      : null;
-  const soundCircuits = rawSoundCircuits
-    ? resolveAssetOrchardSoundCircuitsState({ soundCircuits: rawSoundCircuits })
-    : null;
+    : readiness.service_readiness?.sound_circuits ?? null;
+  let soundCircuits = null;
+  let soundCircuitsError = null;
+  if (hasRawSoundCircuits) {
+    try {
+      soundCircuits = resolveAssetOrchardSoundCircuitsState({ soundCircuits: rawSoundCircuits });
+    } catch (error) {
+      soundCircuitsError = error?.message || 'invalid sound_circuits readiness';
+    }
+  }
   const missing = [];
   if (!poolId) missing.push('pool_id');
   if (!circuitId) missing.push('circuit_id');
@@ -572,6 +706,7 @@ export function normalizeLocalProverReadiness(payload = {}) {
   if (!paramsHash) missing.push('params_hash');
   if (!vkHash) missing.push('vk_hash');
   if (boolField(readiness, ['local_only', 'localOnly'], false) !== true) missing.push('local_only');
+  if (soundCircuitsError) missing.push('sound_circuits');
   return {
     local_only: boolField(readiness, ['local_only', 'localOnly'], false),
     ready: boolField(readiness, ['ready'], false) && missing.length === 0,
@@ -583,6 +718,7 @@ export function normalizeLocalProverReadiness(payload = {}) {
     vk_hash: vkHash,
     proving_key_hash: provingKeyHash,
     sound_circuits: soundCircuits,
+    ...(soundCircuitsError ? { sound_circuits_error: soundCircuitsError } : {}),
     missing,
   };
 }
@@ -636,6 +772,8 @@ export class LocalAssetOrchardProverClient {
 
   async buildSwapAction(body, expected = {}) {
     assertNoShieldedPrivateMaterial(body, 'local Asset-Orchard prover request');
+    const resolvedCircuitId = expected?.circuit_id
+      || resolveAssetOrchardSoundCircuitsState(expected).swap_circuit_id;
     const payload = await this._request('POST', '/asset-orchard/swap-actions', body);
     const actionJson = typeof payload?.action_json === 'string'
       ? payload.action_json
@@ -643,7 +781,10 @@ export class LocalAssetOrchardProverClient {
         ? JSON.stringify(payload.action)
         : JSON.stringify(payload);
     const action = payload?.action || JSON.parse(actionJson);
-    const verification = verifyAssetOrchardSwapActionJson(action, expected);
+    const verification = verifyAssetOrchardSwapActionJson(action, {
+      ...expected,
+      circuit_id: resolvedCircuitId,
+    });
     return {
       ok: true,
       swap_id: payload?.swap_id || null,
@@ -668,13 +809,18 @@ export class LocalAssetOrchardProverClient {
 
   async buildPrivateEgressAction(body, expected = {}) {
     assertNoShieldedPrivateMaterial(body, 'local Asset-Orchard private egress request');
+    const resolvedCircuitId = expected?.circuit_id
+      || resolveAssetOrchardSoundCircuitsState(expected).private_egress_circuit_id;
     const payload = await this._request('POST', '/asset-orchard/private-egress-actions', body);
     const egressJson = typeof payload?.egress_json === 'string'
       ? payload.egress_json
       : payload?.egress
         ? JSON.stringify(payload.egress)
         : JSON.stringify(payload);
-    const verification = verifyAssetOrchardPrivateEgressJson(egressJson, expected);
+    const verification = verifyAssetOrchardPrivateEgressJson(egressJson, {
+      ...expected,
+      circuit_id: resolvedCircuitId,
+    });
     return {
       ok: true,
       egress_id: payload?.egress_id || null,
