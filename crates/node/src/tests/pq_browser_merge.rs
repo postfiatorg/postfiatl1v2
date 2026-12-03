@@ -27,7 +27,7 @@ fn two_browser_wallets_and_orchard_migration() {
         asset_id: f.child.clone(),
         amount: 9,
         fee: 0,
-        note_seed_hex: seed.clone(),
+        note_seed_hex: Some(seed.clone()),
         encrypted_output_hex: None,
         ingress_file: ingress.clone(),
         note_file: f.dir.join("initial.note"),

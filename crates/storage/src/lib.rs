@@ -4,14 +4,20 @@ use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
+use std::collections::HashMap;
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+#[cfg(unix)]
+use std::sync::{Mutex, OnceLock};
+#[cfg(unix)]
+use std::thread::ThreadId;
 
 use postfiat_types::{
     BatchArchive, BatchArchiveEntry, BlockLog, BlockRecord, BridgeState, ChainTipState, Genesis,
@@ -65,8 +71,8 @@ pub const ORDERED_COMMIT_JOURNAL_FILE: &str = "ordered_commit_journal.json";
 const MEMPOOL_MUTATION_LOCK_FILE: &str = ".mempool.mutation.lock";
 const ORDERED_COMMIT_MUTATION_LOCK_FILE: &str = ".ordered-commit.mutation.lock";
 const JSONL_LOCK_SUFFIX: &str = ".mutation.lock";
-/// How long an unlocked JSONL reader waits for the log's mutation lock after
-/// it saw the log and its head at two different moments of an append.
+/// How long an unlocked JSONL reader waits for the writer mutation locks after
+/// it saw the log, its head, and the chain tip at different moments.
 const JSONL_READ_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 const ATOMIC_WRITE_TEMP_ATTEMPTS: u32 = 128;
 pub const MAX_STATE_FILE_BYTES: u64 = 256 * 1024 * 1024;
@@ -904,7 +910,10 @@ impl NodeStore {
 
     pub fn lock_ordered_commit(&self) -> io::Result<StorageMutationLock> {
         self.ensure_writable()?;
-        acquire_mutation_lock(&self.data_dir, ORDERED_COMMIT_MUTATION_LOCK_FILE)
+        let lock = acquire_mutation_lock(&self.data_dir, ORDERED_COMMIT_MUTATION_LOCK_FILE)?;
+        #[cfg(unix)]
+        let lock = track_ordered_commit_owner(lock);
+        Ok(lock)
     }
 
     fn file_mac(&self, label: &str, body: &[u8]) -> [u8; MAC_BYTES] {
@@ -1111,12 +1120,13 @@ impl NodeStore {
     /// records. A legacy (untagged) prefix is upgraded in place after its
     /// records parse cleanly; any MAC mismatch is fatal.
     ///
-    /// Reads take no lock. An append writes and syncs its record before it
-    /// replaces the head, so an unlocked read can see the log and the head
-    /// at two different moments. Only when the log and head disagree does
-    /// the read wait (bounded) for a shared hold on the log's mutation lock
-    /// and read once more; a disagreement that survives that read is
-    /// returned unchanged.
+    /// Reads take no lock on the fast path. An append writes and syncs its
+    /// record before it replaces the head, and a commit updates the chain tip
+    /// before it rebinds the log heads. An unlocked read can see the log, its
+    /// head, and the chain tip at different moments. Only when they disagree
+    /// does the read wait (bounded) for shared holds on the ordered-commit and
+    /// log mutation locks and read once more. Any disagreement that survives
+    /// that reread is returned unchanged.
     fn read_jsonl_records<T: serde::de::DeserializeOwned>(
         &self,
         path: &Path,
@@ -1125,7 +1135,7 @@ impl NodeStore {
         match self.read_jsonl_records_once(path, label) {
             Err(error) if is_jsonl_tail_mismatch(&error) => {
                 match self.lock_jsonl_for_reread(path, JSONL_READ_LOCK_TIMEOUT)? {
-                    Some(_lock) => self.read_jsonl_records_once(path, label),
+                    Some(_locks) => self.read_jsonl_records_once(path, label),
                     None => Err(error),
                 }
             }
@@ -1133,26 +1143,74 @@ impl NodeStore {
         }
     }
 
-    /// Wait up to `timeout` for a shared hold on the mutation lock of the
-    /// JSONL log at `path`. Returns `None` when the lock file is missing or
-    /// cannot be opened or locked, so the caller keeps its original error;
-    /// the read path never creates the lock file.
+    /// Wait up to `timeout` for shared holds on the ordered-commit lock and the
+    /// JSONL log's mutation lock, acquired in writer order (commit lock before
+    /// log lock). Returns `None` when neither lock is acquired, so the caller
+    /// keeps its original error; the read path never creates lock files.
     ///
-    /// The wait is a blocking `flock` on a helper thread, so the reader
-    /// queues in the kernel behind the current append instead of polling,
-    /// which back-to-back appends would starve. If the timeout passes first,
-    /// the helper releases the lock as soon as it gets it.
+    /// Same-thread holders of the ordered-commit lock skip re-locking it so a
+    /// writer calling a read helper does not stall on itself.
     fn lock_jsonl_for_reread(
         &self,
         path: &Path,
         timeout: Duration,
+    ) -> io::Result<Option<JsonlRereadLocks>> {
+        let deadline = Instant::now() + timeout;
+        let commit_lock_path = self.data_dir.join(ORDERED_COMMIT_MUTATION_LOCK_FILE);
+        let jsonl_lock_path = self.data_dir.join(Self::jsonl_lock_file_name(path)?);
+        let commit_lock =
+            self.lock_file_for_reread(&commit_lock_path, path, timeout, deadline, true)?;
+        let jsonl_lock =
+            self.lock_file_for_reread(&jsonl_lock_path, path, timeout, deadline, false)?;
+        if commit_lock.is_none() && jsonl_lock.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(JsonlRereadLocks {
+            _jsonl_lock: jsonl_lock,
+            _commit_lock: commit_lock,
+        }))
+    }
+
+    /// Wait until `deadline` for a shared hold on `lock_path`. Returns `None`
+    /// when the lock file is missing, unopenable, or skipped because the
+    /// current thread already owns the ordered-commit lock.
+    ///
+    /// Tries a non-blocking shared `flock` first so an uncontended reread does
+    /// not spawn a helper thread. Only when a writer holds the lock does it
+    /// queue in the kernel with a blocking `flock` on a helper thread; if the
+    /// deadline passes first, the helper releases the lock as soon as it gets it.
+    fn lock_file_for_reread(
+        &self,
+        lock_path: &Path,
+        log_path: &Path,
+        timeout: Duration,
+        deadline: Instant,
+        skip_if_owned_by_current_thread: bool,
     ) -> io::Result<Option<StorageMutationLock>> {
-        let lock_path = self.data_dir.join(Self::jsonl_lock_file_name(path)?);
-        let Ok(file) = File::open(&lock_path) else {
+        let Ok(file) = File::open(lock_path) else {
             return Ok(None);
         };
         #[cfg(unix)]
         {
+            if skip_if_owned_by_current_thread && is_ordered_commit_held_by_current_thread(&file) {
+                return Ok(None);
+            }
+            loop {
+                // SAFETY: `file` stays open for the returned lock's lifetime
+                // and `flock` only observes its valid borrowed descriptor.
+                if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+                    return Ok(Some(StorageMutationLock::from_file(file)));
+                }
+                match io::Error::last_os_error().kind() {
+                    io::ErrorKind::Interrupted => continue,
+                    io::ErrorKind::WouldBlock => break,
+                    _ => return Ok(None),
+                }
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(jsonl_head_busy_error(log_path, timeout));
+            }
             let (sender, receiver) = std::sync::mpsc::sync_channel(1);
             let spawned = std::thread::Builder::new()
                 .name("jsonl-read-lock".to_owned())
@@ -1175,22 +1233,23 @@ impl NodeStore {
             if spawned.is_err() {
                 return Ok(None);
             }
-            match receiver.recv_timeout(timeout) {
-                Ok(Some(file)) => Ok(Some(StorageMutationLock { _file: file })),
+            match receiver.recv_timeout(remaining) {
+                Ok(Some(file)) => Ok(Some(StorageMutationLock::from_file(file))),
                 Ok(None) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(None),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    format!(
-                        "storage_legacy_jsonl_head_busy: JSONL log `{}` stayed locked by a writer for {} ms while its head disagreed with the log; retry the read",
-                        path.display(),
-                        timeout.as_millis()
-                    ),
-                )),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    Err(jsonl_head_busy_error(log_path, timeout))
+                }
             }
         }
         #[cfg(not(unix))]
         {
-            let _ = (file, timeout);
+            let _ = (
+                file,
+                log_path,
+                timeout,
+                deadline,
+                skip_if_owned_by_current_thread,
+            );
             Ok(None)
         }
     }
@@ -1968,13 +2027,10 @@ impl NodeStore {
         if chain_tip_missing && same_domain {
             return Ok(());
         }
-        Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "storage_legacy_jsonl_head_tip_mismatch: JSONL head `{}` does not match the current chain tip",
-                Self::jsonl_head_path(path).display()
-            ),
-        ))
+        Err(jsonl_tail_mismatch(format!(
+            "storage_legacy_jsonl_head_tip_mismatch: JSONL head `{}` does not match the current chain tip",
+            Self::jsonl_head_path(path).display()
+        )))
     }
 
     fn verify_jsonl_head_v1(
@@ -2373,14 +2429,93 @@ fn filesystem_capacity(_path: &Path) -> io::Result<FilesystemCapacity> {
     ))
 }
 
+#[cfg(unix)]
+static ORDERED_COMMIT_LOCK_OWNERS: OnceLock<Mutex<HashMap<(u64, u64), ThreadId>>> = OnceLock::new();
+
+#[cfg(unix)]
+fn ordered_commit_lock_owners() -> &'static Mutex<HashMap<(u64, u64), ThreadId>> {
+    ORDERED_COMMIT_LOCK_OWNERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(unix)]
+fn track_ordered_commit_owner(mut lock: StorageMutationLock) -> StorageMutationLock {
+    if let Ok(metadata) = lock._file.metadata() {
+        let key = (metadata.dev(), metadata.ino());
+        ordered_commit_lock_owners()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key, std::thread::current().id());
+        lock.ordered_commit_owner_key = Some(key);
+    }
+    lock
+}
+
+#[cfg(unix)]
+fn is_ordered_commit_held_by_current_thread(file: &File) -> bool {
+    let Ok(metadata) = file.metadata() else {
+        return false;
+    };
+    let key = (metadata.dev(), metadata.ino());
+    ordered_commit_lock_owners()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&key)
+        .copied()
+        == Some(std::thread::current().id())
+}
+
 #[derive(Debug)]
 pub struct StorageMutationLock {
+    #[cfg(unix)]
+    ordered_commit_owner_key: Option<(u64, u64)>,
     _file: File,
 }
 
-/// A JSONL log/head disagreement that an in-flight append can also produce.
-/// It displays as its original message, so the reason code is unchanged; it
-/// only lets [`NodeStore::read_jsonl_records`] re-read once under the lock.
+impl StorageMutationLock {
+    fn from_file(file: File) -> Self {
+        Self {
+            #[cfg(unix)]
+            ordered_commit_owner_key: None,
+            _file: file,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for StorageMutationLock {
+    fn drop(&mut self) {
+        // Clear ownership before `_file` drops and releases the flock.
+        if let Some(key) = self.ordered_commit_owner_key.take() {
+            ordered_commit_lock_owners()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&key);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct JsonlRereadLocks {
+    _jsonl_lock: Option<StorageMutationLock>,
+    _commit_lock: Option<StorageMutationLock>,
+}
+
+#[cfg(unix)]
+fn jsonl_head_busy_error(log_path: &Path, timeout: Duration) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::WouldBlock,
+        format!(
+            "storage_legacy_jsonl_head_busy: JSONL log `{}` stayed locked by a writer for {} ms while its head disagreed with the log; retry the read",
+            log_path.display(),
+            timeout.as_millis()
+        ),
+    )
+}
+
+/// A JSONL log, head, or chain-tip disagreement that an in-flight append or
+/// commit can also produce. It displays as its original message, so the reason
+/// code is unchanged; it only lets [`NodeStore::read_jsonl_records`] re-read
+/// once under the shared reread locks.
 #[derive(Debug)]
 struct JsonlTailMismatch(String);
 
@@ -2488,7 +2623,7 @@ fn acquire_mutation_lock(data_dir: &Path, file_name: &str) -> io::Result<Storage
         ));
     }
 
-    Ok(StorageMutationLock { _file: file })
+    Ok(StorageMutationLock::from_file(file))
 }
 
 fn merge_appended_block(blocks: &mut BlockLog, block: BlockRecord) -> io::Result<()> {
@@ -4017,6 +4152,61 @@ mod tests {
         );
     }
 
+    fn assert_head_tip_mismatch(error: &io::Error) {
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("storage_legacy_jsonl_head_tip_mismatch"),
+            "{error}"
+        );
+    }
+
+    /// Initialize a legacy store with one receipt bound to tip 1, then advance
+    /// `chain_tip.json` to tip 2 without rebinding the JSONL heads yet.
+    fn receipt_head_behind_advanced_chain_tip(dir: &Path) -> (ChainTipState, ChainTipState) {
+        let store = NodeStore::new(dir);
+        let genesis = Genesis::new("postfiat-local");
+        store
+            .init(&genesis, &NodeState::initialized("validator-0"))
+            .expect("init store");
+        let genesis_json = genesis.to_json().expect("genesis json");
+        let genesis_hash = to_hex(&legacy_checksum(
+            b"postfiat.genesis.v1",
+            genesis_json.as_bytes(),
+        ));
+        let tip_1 = ChainTipState {
+            schema: "postfiat-chain-tip-v1".to_owned(),
+            chain_id: genesis.chain_id.clone(),
+            genesis_hash: genesis_hash.clone(),
+            protocol_version: genesis.protocol_version,
+            height: 1,
+            block_hash: "block-1".to_owned(),
+            state_root: "state-root-1".to_owned(),
+            ordered_batch_count: 1,
+            receipt_count: 1,
+            history_base_height: 0,
+        };
+        let tip_2 = ChainTipState {
+            height: 2,
+            block_hash: "block-2".to_owned(),
+            state_root: "state-root-2".to_owned(),
+            ordered_batch_count: 2,
+            receipt_count: 1,
+            ..tip_1.clone()
+        };
+        store
+            .write_chain_tip(&tip_1)
+            .expect("write initial chain tip");
+        store
+            .append_receipt_record(&sample_receipt("tx-1", "tesSUCCESS"))
+            .expect("append receipt bound to tip 1");
+        store
+            .write_chain_tip(&tip_2)
+            .expect("advance chain tip before rebinding head");
+        (tip_1, tip_2)
+    }
+
     #[test]
     fn jsonl_read_during_append_waits_for_the_head_then_succeeds() {
         let dir = unique_test_dir("postfiat-storage-jsonl-mid-append-test");
@@ -4121,6 +4311,114 @@ mod tests {
             &NodeStore::new(&dir)
                 .read_receipts()
                 .expect_err("no writer: rollback"),
+        );
+
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn jsonl_read_during_commit_tip_advance_waits_for_head_rebind_then_succeeds() {
+        let dir = unique_test_dir("postfiat-storage-jsonl-tip-advance-test");
+        let (tip_1, tip_2) = receipt_head_behind_advanced_chain_tip(&dir);
+        let store = NodeStore::new(&dir);
+        let commit_lock = store
+            .lock_ordered_commit()
+            .expect("hold ordered commit lock");
+        let reader_dir = dir.clone();
+        let reader = std::thread::spawn(move || NodeStore::new(&reader_dir).read_receipts());
+        std::thread::sleep(Duration::from_millis(300));
+        store
+            .bind_jsonl_checkpoints_to_chain_tip(&tip_2, &tip_1.block_hash)
+            .expect("rebind jsonl heads to new chain tip");
+        drop(commit_lock);
+
+        let receipts = reader
+            .join()
+            .expect("reader thread")
+            .expect("a read racing a commit tip advance must wait for head rebind");
+        let ids: Vec<_> = receipts
+            .iter()
+            .map(|receipt| receipt.tx_id.as_str())
+            .collect();
+        assert_eq!(ids, ["tx-1"]);
+
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn jsonl_tip_mismatch_without_commit_writer_still_fails_closed() {
+        let dir = unique_test_dir("postfiat-storage-jsonl-tip-mismatch-unlocked-test");
+        let _ = receipt_head_behind_advanced_chain_tip(&dir);
+        let started = Instant::now();
+        let error = NodeStore::new(&dir)
+            .read_receipts()
+            .expect_err("mismatched head with no active commit writer must fail closed");
+        assert_head_tip_mismatch(&error);
+        assert!(
+            started.elapsed() < READ_LOCK_TIMEOUT,
+            "an unlocked store must not wait for the timeout"
+        );
+
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn jsonl_tip_mismatch_while_same_thread_holds_commit_lock_fails_closed_without_stalling() {
+        let dir = unique_test_dir("postfiat-storage-jsonl-tip-mismatch-same-thread-test");
+        let _ = receipt_head_behind_advanced_chain_tip(&dir);
+        let store = NodeStore::new(&dir);
+        let commit_lock = store
+            .lock_ordered_commit()
+            .expect("hold ordered commit lock");
+        let started = Instant::now();
+        let error = store
+            .read_receipts()
+            .expect_err("same-thread commit holder must fail closed without self-blocking");
+        let waited = started.elapsed();
+        drop(commit_lock);
+        assert_head_tip_mismatch(&error);
+        assert!(
+            waited < READ_LOCK_TIMEOUT,
+            "same-thread commit lock holder stalled for {waited:?}"
+        );
+
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn jsonl_read_during_stalled_commit_reports_head_busy() {
+        let dir = unique_test_dir("postfiat-storage-jsonl-stalled-commit-busy-test");
+        let _ = receipt_head_behind_advanced_chain_tip(&dir);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let writer_dir = dir.clone();
+        let writer = std::thread::spawn(move || {
+            let commit_lock = NodeStore::new(&writer_dir)
+                .lock_ordered_commit()
+                .expect("hold ordered commit lock");
+            ready_tx.send(()).expect("signal commit lock held");
+            release_rx.recv().expect("wait for release signal");
+            drop(commit_lock);
+        });
+        ready_rx.recv().expect("commit writer locked");
+
+        let started = Instant::now();
+        let error = NodeStore::new(&dir)
+            .read_receipts()
+            .expect_err("a stalled commit past the timeout must report head busy");
+        let waited = started.elapsed();
+        release_tx.send(()).expect("release commit lock");
+        writer.join().expect("writer thread");
+
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
+        assert!(
+            error.to_string().contains("storage_legacy_jsonl_head_busy"),
+            "{error}"
+        );
+        assert!(waited >= READ_LOCK_TIMEOUT, "waited {waited:?}");
+        assert!(
+            waited < READ_LOCK_TIMEOUT + Duration::from_secs(2),
+            "waited {waited:?}"
         );
 
         fs::remove_dir_all(dir).expect("cleanup");

@@ -242,12 +242,16 @@ fn status_report_to_json_uses_strict_json_escaping() {
             mempool_pending: 0,
             storage: None,
             fastpay_committee: None,
+            orchard_ingress_binding_v1_activation_height: None,
+            orchard_ingress_binding_v1_active: None,
         };
     let json = report.to_json().expect("serialize status report");
     let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid status JSON");
 
     assert_eq!(parsed["node_id"], "validator-\u{0008}-0");
     assert_eq!(parsed["status"], "running\u{000c}ready");
+    assert!(parsed.get("orchard_ingress_binding_v1_activation_height").is_none());
+    assert!(parsed.get("orchard_ingress_binding_v1_active").is_none());
 }
 
 #[test]
@@ -1014,6 +1018,56 @@ fn signed_transfer_validation_rejects_malformed_or_oversized_hex() {
     assert!(transfer.validate().is_err());
     transfer.signature_hex = "b".repeat(MAX_TRANSFER_SIGNATURE_HEX_LEN + 2);
     assert!(transfer.validate().is_err());
+}
+
+#[test]
+fn transfer_hex_caps_track_allowed_schemes_and_preserve_default() {
+    let default_schemes = postfiat_crypto_provider::AllowedSchemes::default();
+    assert_eq!(transfer_public_key_hex_cap(&default_schemes), 4_096);
+    assert_eq!(transfer_signature_hex_cap(&default_schemes), 8_192);
+
+    let allow_87 = postfiat_crypto_provider::AllowedSchemes::new(
+        postfiat_crypto_provider::SignatureScheme::MlDsa87,
+        &[],
+    )
+    .expect("ml-dsa-87 allowed set");
+    assert_eq!(transfer_public_key_hex_cap(&allow_87), 5_184);
+    assert_eq!(transfer_signature_hex_cap(&allow_87), 9_254);
+
+    let allow_both = postfiat_crypto_provider::AllowedSchemes::new(
+        postfiat_crypto_provider::SignatureScheme::MlDsa87,
+        &[postfiat_crypto_provider::SignatureScheme::MlDsa65],
+    )
+    .expect("both allowed set");
+    assert_eq!(transfer_public_key_hex_cap(&allow_both), 5_184);
+    assert_eq!(transfer_signature_hex_cap(&allow_both), 9_254);
+
+    let mut transfer = SignedTransfer {
+        unsigned: UnsignedTransfer {
+            chain_id: "postfiat-local".to_string(),
+            genesis_hash: "a".repeat(96),
+            protocol_version: 1,
+            address_namespace: ADDRESS_NAMESPACE.to_string(),
+            transaction_kind: TRANSFER_TRANSACTION_KIND.to_string(),
+            signature_algorithm_id: "ML-DSA-87".to_string(),
+            from: "pfsender00000000000000000000000000000000".to_string(),
+            to: "bridge-recipient-000000000000000000000000".to_string(),
+            amount: 1,
+            fee: 30,
+            sequence: 1,
+        },
+        algorithm_id: "ML-DSA-87".to_string(),
+        public_key_hex: "a".repeat(5_184),
+        signature_hex: "b".repeat(9_254),
+    };
+    assert!(transfer.validate().is_err());
+    assert!(transfer.validate_with_allowed_schemes(&allow_87).is_ok());
+
+    transfer.public_key_hex = "a".repeat(5_186);
+    assert!(transfer.validate_with_allowed_schemes(&allow_87).is_err());
+    transfer.public_key_hex = "a".repeat(5_184);
+    transfer.signature_hex = "b".repeat(9_256);
+    assert!(transfer.validate_with_allowed_schemes(&allow_87).is_err());
 }
 
 fn payment_v2_with_memos(memos: Vec<PaymentMemo>) -> UnsignedPaymentV2 {
@@ -4279,6 +4333,7 @@ fn train_a_activation_heights_are_one_way() {
         GOVERNANCE_KIND_NFT_SCALING_V1_ACTIVATION_HEIGHT,
         GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT,
         GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT,
+        GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT,
     ] {
         let read = |governance: &GovernanceState| match kind {
             GOVERNANCE_KIND_FASTPAY_FEE_V1_ACTIVATION_HEIGHT => {
@@ -4289,6 +4344,9 @@ fn train_a_activation_heights_are_one_way() {
             }
             GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT => {
                 governance.navcoin_vault_safety_v1_activation_height()
+            }
+            GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT => {
+                governance.orchard_ingress_binding_v1_activation_height()
             }
             _ => governance.asset_gate_v1_activation_height(),
         };
@@ -4302,6 +4360,82 @@ fn train_a_activation_heights_are_one_way() {
         governance.apply(amendment(kind, 0));
         assert_eq!(read(&governance), Some(500), "{kind} unset after activation");
     }
+}
+
+#[test]
+fn orchard_ingress_binding_v1_activation_height_sources() {
+    let genesis = Genesis::new("postfiat-local");
+    let json = genesis.to_json().expect("serialize genesis");
+    assert!(!json.contains("orchard_ingress_binding_v1_activation_height"));
+    let mut zero = genesis.clone();
+    zero.orchard_ingress_binding_v1_activation_height = Some(0);
+    assert!(zero.validate().is_err());
+
+    let mut set = genesis.clone();
+    set.orchard_ingress_binding_v1_activation_height = Some(100);
+    set.validate().expect("positive genesis height validates");
+
+    let mut governance = GovernanceState::new(1);
+    assert_eq!(
+        orchard_ingress_binding_v1_activation_height(&genesis, &governance),
+        None
+    );
+    assert_eq!(
+        orchard_ingress_binding_v1_activation_height(&set, &governance),
+        Some(100)
+    );
+    governance.apply(GovernanceAmendment {
+        amendment_id: "amend-200".to_string(),
+        chain_id: "postfiat-local".to_string(),
+        genesis_hash: "00".repeat(48),
+        protocol_version: PROTOCOL_VERSION,
+        instance_id: "i".to_string(),
+        proposal_id: "p-200".to_string(),
+        certificate_id: "c-200".to_string(),
+        proposer: "validator-0".to_string(),
+        validators: vec!["validator-0".to_string()],
+        quorum: 1,
+        kind: GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT.to_string(),
+        value: 200,
+        activation_height: 0,
+        veto_until_height: 0,
+        paused: false,
+        support: vec!["validator-0".to_string()],
+        votes: Vec::new(),
+        signed_authorizations: Vec::new(),
+    });
+    assert_eq!(
+        orchard_ingress_binding_v1_activation_height(&genesis, &governance),
+        Some(200)
+    );
+    assert_eq!(
+        orchard_ingress_binding_v1_activation_height(&set, &governance),
+        Some(100)
+    );
+    governance.apply(GovernanceAmendment {
+        amendment_id: "amend-50".to_string(),
+        chain_id: "postfiat-local".to_string(),
+        genesis_hash: "00".repeat(48),
+        protocol_version: PROTOCOL_VERSION,
+        instance_id: "i".to_string(),
+        proposal_id: "p-50".to_string(),
+        certificate_id: "c-50".to_string(),
+        proposer: "validator-0".to_string(),
+        validators: vec!["validator-0".to_string()],
+        quorum: 1,
+        kind: GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT.to_string(),
+        value: 50,
+        activation_height: 0,
+        veto_until_height: 0,
+        paused: false,
+        support: vec!["validator-0".to_string()],
+        votes: Vec::new(),
+        signed_authorizations: Vec::new(),
+    });
+    assert_eq!(
+        orchard_ingress_binding_v1_activation_height(&set, &governance),
+        Some(50)
+    );
 }
 
 /// The timeout-QC merge activation: absent from existing genesis files (so

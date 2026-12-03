@@ -1108,7 +1108,44 @@ wss } = runtime;
             .toLowerCase();
     }
 
-    function findShieldedPrivateMaterialPaths(value, pathLabel = '$', seen = new WeakSet(), depth = 0) {
+    const INGRESS_COMMITMENT_OPENING_KEYS = new Set(['g_d', 'pk_d', 'rho', 'psi', 'rcm']);
+    const INGRESS_COMMITMENT_OPENING_HEX_RE = /^[0-9a-f]{64}$/;
+
+    function isPlainObject(value) {
+        return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+    }
+
+    function isValidIngressCommitmentOpeningObject(value) {
+        if (!isPlainObject(value)) return false;
+        const keys = Object.keys(value);
+        if (keys.length !== INGRESS_COMMITMENT_OPENING_KEYS.size) return false;
+        for (const field of INGRESS_COMMITMENT_OPENING_KEYS) {
+            if (!Object.prototype.hasOwnProperty.call(value, field)) return false;
+            const fieldValue = value[field];
+            if (typeof fieldValue !== 'string' || !INGRESS_COMMITMENT_OPENING_HEX_RE.test(fieldValue)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    function isAssetOrchardIngressPayloadObject(value) {
+        if (!isPlainObject(value)) return false;
+        return value.pool_id === 'asset-orchard-v1'
+            && isPlainObject(value.burn_transaction)
+            && typeof value.output_commitment === 'string'
+            && typeof value.encrypted_output === 'string';
+    }
+
+    function findShieldedPrivateMaterialPaths(
+        value,
+        pathLabel = '$',
+        seen = new WeakSet(),
+        depth = 0,
+        options = {},
+    ) {
+        const allowIngressCommitmentOpening = options?.allowIngressCommitmentOpening === true;
+        const inValidatedIngressOpening = options?.inValidatedIngressOpening === true;
         if (depth > 32) return [`${pathLabel}.inspection_depth_exceeded`];
         if (typeof value === 'string') {
             const trimmed = value.trim();
@@ -1117,7 +1154,13 @@ wss } = runtime;
                     return [`${pathLabel}.serialized_json_inspection_limit_exceeded`];
                 }
                 try {
-                    return findShieldedPrivateMaterialPaths(JSON.parse(trimmed), `${pathLabel}<json>`, seen, depth + 1);
+                    return findShieldedPrivateMaterialPaths(
+                        JSON.parse(trimmed),
+                        `${pathLabel}<json>`,
+                        seen,
+                        depth + 1,
+                        { allowIngressCommitmentOpening: false },
+                    );
                 } catch (_) {
                     return [];
                 }
@@ -1128,25 +1171,50 @@ wss } = runtime;
         if (seen.has(value)) return [];
         seen.add(value);
         if (Array.isArray(value)) {
-            return value.flatMap((item, index) => findShieldedPrivateMaterialPaths(item, `${pathLabel}[${index}]`, seen, depth + 1));
+            return value.flatMap((item, index) => findShieldedPrivateMaterialPaths(
+                item,
+                `${pathLabel}[${index}]`,
+                seen,
+                depth + 1,
+                { allowIngressCommitmentOpening: false },
+            ));
         }
+        const isIngressContainerPath = pathLabel === '$.ingress_payload'
+            || pathLabel === '$.payload'
+            || pathLabel === '$';
+        const canExemptCommitmentOpening = allowIngressCommitmentOpening
+            && isIngressContainerPath
+            && isAssetOrchardIngressPayloadObject(value);
         const hits = [];
         for (const [key, child] of Object.entries(value)) {
             const normalized = normalizeShieldedKey(key);
             const childPath = `${pathLabel}.${key}`;
             const publicSpendAuthorization = normalized === 'spend_authorization_signature'
                 || normalized === 'spend_authorization_signatures';
+            const publicIngressCommitmentBinding = inValidatedIngressOpening
+                && INGRESS_COMMITMENT_OPENING_KEYS.has(normalized)
+                && typeof child === 'string'
+                && INGRESS_COMMITMENT_OPENING_HEX_RE.test(child);
             if (!publicSpendAuthorization
+                && !publicIngressCommitmentBinding
                 && SHIELDED_PRIVATE_KEY_PATTERNS.some((pattern) => pattern.test(normalized))) {
                 hits.push(childPath);
             }
-            hits.push(...findShieldedPrivateMaterialPaths(child, childPath, seen, depth + 1));
+            const enterValidatedOpening = canExemptCommitmentOpening
+                && key === 'commitment_opening'
+                && isValidIngressCommitmentOpeningObject(child);
+            const childOptions = enterValidatedOpening
+                ? { allowIngressCommitmentOpening: false, inValidatedIngressOpening: true }
+                : allowIngressCommitmentOpening && pathLabel === '$' && (key === 'ingress_payload' || key === 'payload')
+                    ? { allowIngressCommitmentOpening: true, inValidatedIngressOpening: false }
+                    : { allowIngressCommitmentOpening: false, inValidatedIngressOpening: false };
+            hits.push(...findShieldedPrivateMaterialPaths(child, childPath, seen, depth + 1, childOptions));
         }
         return hits;
     }
 
-    function assertNoShieldedPrivateMaterial(body) {
-        const hits = findShieldedPrivateMaterialPaths(body);
+    function assertNoShieldedPrivateMaterial(body, options = {}) {
+        const hits = findShieldedPrivateMaterialPaths(body, '$', new WeakSet(), 0, options);
         if (hits.length > 0) {
             const err = new Error(`shielded NAVSwap request contains forbidden private wallet material at ${hits[0]}`);
             err.code = 'shielded_navswap_private_material_rejected';

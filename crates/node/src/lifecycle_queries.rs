@@ -1608,6 +1608,11 @@ pub fn status(options: NodeOptions) -> io::Result<StatusReport> {
             &governance,
             block_height,
         ),
+        orchard_ingress_binding_v1_activation_height:
+            postfiat_types::orchard_ingress_binding_v1_activation_height(&genesis, &governance),
+        orchard_ingress_binding_v1_active:
+            postfiat_types::orchard_ingress_binding_v1_activation_height(&genesis, &governance)
+                .map(|activation_height| block_height >= activation_height),
     })
 }
 

@@ -816,6 +816,7 @@ fn print_usage() {
   postfiat-node ratify-nft-scaling-v1-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH
   postfiat-node ratify-asset-gate-v1-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH
   postfiat-node ratify-navcoin-vault-safety-v1-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH
+  postfiat-node ratify-orchard-ingress-binding-v1-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH
   postfiat-node ratify-governance-bft-quorum-v1-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH
   postfiat-node ratify-fastpay-committee-rules-v1-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH
   postfiat-node ratify-fastpay-recovery-v2-activation-height [--data-dir PATH] --validators CSV [--support CSV] --height H [--activation-height H] [--veto-until-height H] [--paused] --amendment-file PATH
@@ -970,7 +971,7 @@ fn print_usage() {
   postfiat-node orchard-pool-report [--data-dir PATH]
   postfiat-node orchard-output-create [--data-dir PATH] (--recipient-view-key-file PATH | --recipient-key-file PATH | --recipient-address-raw-hex HEX) --action-file PATH [--value N] [--memo-hex HEX] [--fee N] [--overwrite]
   postfiat-node orchard-deposit-create [--data-dir PATH] [--key-file PATH] (--recipient-view-key-file PATH | --recipient-key-file PATH | --recipient-address-raw-hex HEX) --deposit-file PATH --amount N [--fee N] [--memo-hex HEX] [--policy-id ID] [--disclosure-hash HEX] [--overwrite]
-  postfiat-node asset-orchard-ingress-create [--data-dir PATH] --key-file PATH --asset-id ASSET --amount N --note-seed-hex HEX --ingress-file PATH --note-file PATH [--fee N] [--overwrite]
+  postfiat-node asset-orchard-ingress-create [--data-dir PATH] --key-file PATH --asset-id ASSET --amount N [--note-seed-hex HEX] --ingress-file PATH --note-file PATH [--fee N] [--overwrite]
   postfiat-node pftl-swap-quote [--data-dir PATH] --route-id ID --direction issue|redeem --amount-atoms N [--output-mode private|transparent] [--ttl-blocks N] [--maximum-fee-atoms N]
   postfiat-node asset-orchard-egress-create [--data-dir PATH] --note-file PATH --to ACCOUNT --egress-file PATH [--amount N] [--overwrite]
   postfiat-node asset-orchard-private-egress-create [--data-dir PATH] --note-file PATH --to ACCOUNT --policy-id ID --disclosure-hash HASH --egress-file PATH [--asset-id ASSET] [--amount N] [--fee 0] [--pending-output-commitments HEX[,HEX]] [--overwrite]

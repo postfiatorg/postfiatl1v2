@@ -4028,7 +4028,7 @@ fn a666_successor_lifecycle_from_network(
         asset_id: PFUSDC_ASSET_ID.to_string(),
         amount: private_settlement_atoms,
         fee: 0,
-        note_seed_hex: bytes_to_hex(&[0x41; 32]),
+        note_seed_hex: Some(bytes_to_hex(&[0x41; 32])),
         encrypted_output_hex: None,
         ingress_file: private_ingress_file.clone(),
         note_file: private_pfusdc_note.clone(),

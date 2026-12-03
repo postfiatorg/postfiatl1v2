@@ -25,7 +25,9 @@ export class SwapServer {
 
   async _request(method, path, body) {
     if (isShieldedNavswapRequest(path, body) && body) {
-      assertNoShieldedPrivateMaterial(body);
+      assertNoShieldedPrivateMaterial(body, 'shielded NAVSwap request', {
+        allowIngressCommitmentOpening: String(path || '') === '/api/shielded-nav-swap/ingress',
+      });
     }
     if (body) assertNoCustodyMaterial(body, `wallet HTTP ${method} ${path}`);
     const url = this.baseUrl.replace(/\/+$/, '') + path;

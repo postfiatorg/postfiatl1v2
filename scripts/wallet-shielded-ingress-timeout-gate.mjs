@@ -293,6 +293,7 @@ async function main() {
       amountAtoms: AMOUNT_ATOMS.toString(),
       walletNote: noteResult.wallet_note,
       encryptedOutput: noteResult.encrypted_output,
+      chainStatus: preflight,
     });
     const ingress = await proxyPost('/api/shielded-nav-swap/ingress', {
       route: SHIELDED_NAVSWAP_ROUTE,

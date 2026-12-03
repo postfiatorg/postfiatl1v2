@@ -275,6 +275,7 @@ pub fn create_shielded_atomic_batch(
     }
     let batch = build_atomic_shielded_action_batch(&genesis, actions)?;
     consensus_artifacts::check_pq_block(&genesis, &governance, execution_height, [&batch])?;
+    reject_unset_orchard_ingress_binding_openings(&genesis, &governance, &batch)?;
     write_shielded_action_batch_file(&options.batch_file, &batch)?;
     Ok(batch)
 }
@@ -425,6 +426,7 @@ pub fn conformance_shielded_batch(
         consensus_artifacts::check_pq_block(&genesis, &governance, execution_height, [&prefix])?;
         verify_shielded_action_batch_id(&genesis, &prefix)?;
         reject_live_legacy_cleartext_shielded_actions(&prefix)?;
+        reject_unset_orchard_ingress_binding_openings(&genesis, &governance, &prefix)?;
         if ordered_batches.contains(&prefix.batch_id) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -464,6 +466,7 @@ pub fn conformance_shielded_batch(
     consensus_artifacts::check_pq_block(&genesis, &governance, execution_height, [&source])?;
     verify_shielded_action_batch_id(&genesis, &source)?;
     reject_live_legacy_cleartext_shielded_actions(&source)?;
+    reject_unset_orchard_ingress_binding_openings(&genesis, &governance, &source)?;
     if !source.atomic {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -1405,6 +1408,7 @@ pub fn apply_shielded_batch_with_replay(
         .checked_add(1)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "block height overflow"))?;
     consensus_artifacts::check_pq_block(&genesis, &governance, block_height, [&batch])?;
+    reject_unset_orchard_ingress_binding_openings(&genesis, &governance, &batch)?;
     verify_shielded_action_batch_id(&genesis, &batch)?;
     let parent_hash = chain_tip.block_hash.clone();
     let (proposed_ordered_batches, ordered_history) =

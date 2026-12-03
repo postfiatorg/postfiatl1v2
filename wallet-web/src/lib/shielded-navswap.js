@@ -157,7 +157,38 @@ function forbiddenPrivateKey(key) {
   return PRIVATE_KEY_PATTERNS.some(pattern => pattern.test(normalized));
 }
 
-export function findShieldedPrivateMaterial(value, path = '$', seen = new WeakSet(), depth = 0) {
+const INGRESS_COMMITMENT_OPENING_KEYS = new Set(['g_d', 'pk_d', 'rho', 'psi', 'rcm']);
+const HEX_64_LOWER_RE = /^[0-9a-f]{64}$/;
+
+function isValidIngressCommitmentOpeningObject(value) {
+  if (!isPlainObject(value)) return false;
+  const keys = Object.keys(value);
+  if (keys.length !== INGRESS_COMMITMENT_OPENING_KEYS.size) return false;
+  for (const field of INGRESS_COMMITMENT_OPENING_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(value, field)) return false;
+    const fieldValue = value[field];
+    if (typeof fieldValue !== 'string' || !HEX_64_LOWER_RE.test(fieldValue)) return false;
+  }
+  return true;
+}
+
+function isAssetOrchardIngressPayloadObject(value) {
+  if (!isPlainObject(value)) return false;
+  return value.pool_id === ASSET_ORCHARD_POOL_ID
+    && isPlainObject(value.burn_transaction)
+    && typeof value.output_commitment === 'string'
+    && typeof value.encrypted_output === 'string';
+}
+
+export function findShieldedPrivateMaterial(
+  value,
+  path = '$',
+  seen = new WeakSet(),
+  depth = 0,
+  options = {},
+) {
+  const allowIngressCommitmentOpening = options?.allowIngressCommitmentOpening === true;
+  const inValidatedIngressOpening = options?.inValidatedIngressOpening === true;
   const hits = [];
   if (depth > 32) return [{ path, key: 'inspection_depth_exceeded' }];
   if (typeof value === 'string') {
@@ -167,7 +198,9 @@ export function findShieldedPrivateMaterial(value, path = '$', seen = new WeakSe
         return [{ path, key: 'serialized_json_inspection_limit_exceeded' }];
       }
       try {
-        return findShieldedPrivateMaterial(JSON.parse(trimmed), `${path}<json>`, seen, depth + 1);
+        return findShieldedPrivateMaterial(JSON.parse(trimmed), `${path}<json>`, seen, depth + 1, {
+          allowIngressCommitmentOpening: false,
+        });
       } catch (_) {
         return hits;
       }
@@ -180,10 +213,17 @@ export function findShieldedPrivateMaterial(value, path = '$', seen = new WeakSe
 
   if (Array.isArray(value)) {
     value.forEach((item, index) => {
-      hits.push(...findShieldedPrivateMaterial(item, `${path}[${index}]`, seen, depth + 1));
+      hits.push(...findShieldedPrivateMaterial(item, `${path}[${index}]`, seen, depth + 1, {
+        allowIngressCommitmentOpening: false,
+      }));
     });
     return hits;
   }
+
+  const isIngressContainerPath = path === '$.ingress_payload' || path === '$.payload' || path === '$';
+  const canExemptCommitmentOpening = allowIngressCommitmentOpening
+    && isIngressContainerPath
+    && isAssetOrchardIngressPayloadObject(value);
 
   for (const [key, child] of Object.entries(value)) {
     const childPath = `${path}.${key}`;
@@ -192,16 +232,32 @@ export function findShieldedPrivateMaterial(value, path = '$', seen = new WeakSe
       'spend_authorization_signature',
       'spend_authorization_signatures',
     ].includes(normalized);
-    if (!publicSpendAuthorization && forbiddenPrivateKey(key)) {
+    const publicIngressCommitmentBinding = inValidatedIngressOpening
+      && INGRESS_COMMITMENT_OPENING_KEYS.has(normalized)
+      && typeof child === 'string'
+      && HEX_64_LOWER_RE.test(child);
+    if (!publicSpendAuthorization && !publicIngressCommitmentBinding && forbiddenPrivateKey(key)) {
       hits.push({ path: childPath, key });
     }
-    hits.push(...findShieldedPrivateMaterial(child, childPath, seen, depth + 1));
+    const enterValidatedOpening = canExemptCommitmentOpening
+      && key === 'commitment_opening'
+      && isValidIngressCommitmentOpeningObject(child);
+    const childOptions = enterValidatedOpening
+      ? { allowIngressCommitmentOpening: false, inValidatedIngressOpening: true }
+      : allowIngressCommitmentOpening && path === '$' && (key === 'ingress_payload' || key === 'payload')
+        ? { allowIngressCommitmentOpening: true, inValidatedIngressOpening: false }
+        : { allowIngressCommitmentOpening: false, inValidatedIngressOpening: false };
+    hits.push(...findShieldedPrivateMaterial(child, childPath, seen, depth + 1, childOptions));
   }
   return hits;
 }
 
-export function assertNoShieldedPrivateMaterial(value, label = 'shielded NAVSwap request') {
-  const hits = findShieldedPrivateMaterial(value);
+export function assertNoShieldedPrivateMaterial(
+  value,
+  label = 'shielded NAVSwap request',
+  options = {},
+) {
+  const hits = findShieldedPrivateMaterial(value, '$', new WeakSet(), 0, options);
   if (hits.length) {
     const first = hits[0];
     throw new Error(`${label} contains forbidden private wallet material at ${first.path}`);
@@ -425,6 +481,7 @@ export class LocalAssetOrchardProverClient {
     if (typeof fetchImpl !== 'function') throw new Error('Local prover fetch implementation is required');
     this.baseUrl = String(baseUrl).replace(/\/+$/, '');
     this.fetchImpl = fetchImpl;
+    this._seenIngressRecipients = new Set();
   }
 
   async readiness() {
@@ -490,11 +547,20 @@ export class LocalAssetOrchardProverClient {
   }
 
   async buildIngressNote(body) {
+    // assertNoShieldedPrivateMaterial forbids sending note_seed_hex over HTTP;
+    // asset-orchard-local-service derives each note from fresh OS CSPRNG entropy.
     assertNoShieldedPrivateMaterial(body, 'local Asset-Orchard ingress note request');
     const payload = await this._request('POST', '/asset-orchard/ingress-notes', body);
     if (!payload?.wallet_note) {
       throw new Error('Local prover did not return a wallet note');
     }
+    const recipientKey = assetOrchardIngressRecipientKey(payload.wallet_note);
+    if (recipientKey && this._seenIngressRecipients.has(recipientKey)) {
+      const err = new Error('Asset-Orchard ingress note recipient (g_d, pk_d) must be fresh for every deposit');
+      err.code = 'asset_orchard_ingress_reused_note_seed';
+      throw err;
+    }
+    if (recipientKey) this._seenIngressRecipients.add(recipientKey);
     return payload;
   }
 
@@ -522,13 +588,70 @@ export function randomAssetOrchardNoteSeedHex({ cryptoImpl = globalThis.crypto }
   return Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
+export function orchardIngressBindingActivationHeightFromStatus(source) {
+  if (source === null || source === undefined) return null;
+  if (typeof source === 'number') {
+    if (!Number.isSafeInteger(source) || source <= 0) {
+      throw new Error('orchard_ingress_binding_v1_activation_height must be a positive safe integer');
+    }
+    return source;
+  }
+  if (!isPlainObject(source)) {
+    throw new Error('orchard_ingress_binding_v1_activation_height source must be an object, positive safe integer, or null');
+  }
+  if (source.ok === false) {
+    throw new Error('orchard_ingress_binding_v1_activation_height status source reported ok=false');
+  }
+  const root = isPlainObject(source.result) ? source.result : source;
+  if (root.ok === false) {
+    throw new Error('orchard_ingress_binding_v1_activation_height status source reported ok=false');
+  }
+  const raw = root.orchard_ingress_binding_v1_activation_height !== undefined
+    ? root.orchard_ingress_binding_v1_activation_height
+    : root.orchard_ingress_binding?.effective_height !== undefined
+      ? root.orchard_ingress_binding.effective_height
+      : root.ingress?.orchard_ingress_binding_v1_activation_height;
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw <= 0) {
+    throw new Error('orchard_ingress_binding_v1_activation_height must be a positive safe integer');
+  }
+  return raw;
+}
+
+export function assetOrchardIngressRecipientKey(source) {
+  if (!source || typeof source !== 'object') return null;
+  const opening = source.commitment_opening || source.note || source;
+  if (!opening || typeof opening !== 'object' || Array.isArray(opening)) return null;
+  const gD = opening.g_d;
+  const pkD = opening.pk_d;
+  if (typeof gD !== 'string' || typeof pkD !== 'string') return null;
+  if (!HEX_64_LOWER_RE.test(gD) || !HEX_64_LOWER_RE.test(pkD)) return null;
+  return `${gD}:${pkD}`;
+}
+
 export function buildAssetOrchardIngressPayload({
   signedBurnTransaction,
   assetId,
   amountAtoms,
   walletNote,
   encryptedOutput,
+  commitmentOpening = null,
+  chainStatus = undefined,
+  privateReadiness = undefined,
+  orchardIngressBindingActivationHeight = undefined,
+  seenNoteSeeds = null,
+  noteSeedHex = null,
+  existingNotes = null,
 }) {
+  if (
+    chainStatus === undefined
+    && privateReadiness === undefined
+    && orchardIngressBindingActivationHeight === undefined
+  ) {
+    throw new Error(
+      'Asset-Orchard ingress builder requires chainStatus, privateReadiness, or orchardIngressBindingActivationHeight (pass explicit null when unset)',
+    );
+  }
   if (!signedBurnTransaction || typeof signedBurnTransaction !== 'object') {
     throw new Error('Signed burn transaction is required for Asset-Orchard ingress');
   }
@@ -550,7 +673,41 @@ export function buildAssetOrchardIngressPayload({
   ) {
     throw new Error('Asset-Orchard ingress encrypted output must be lowercase PFAOENC1 ciphertext hex');
   }
-  return {
+  const normalizedSeed = typeof noteSeedHex === 'string' && noteSeedHex.trim().length > 0
+    ? noteSeedHex.trim().toLowerCase()
+    : null;
+  const candidateRecipientKey = assetOrchardIngressRecipientKey(
+    commitmentOpening || walletNote?.commitment_opening || walletNote?.note,
+  );
+  const seenContains = (value) => {
+    if (!value || !seenNoteSeeds) return false;
+    if (seenNoteSeeds instanceof Set) return seenNoteSeeds.has(value);
+    if (Array.isArray(seenNoteSeeds)) return seenNoteSeeds.includes(value);
+    return false;
+  };
+  const existingNoteReuse = Boolean(
+    candidateRecipientKey
+    && Array.isArray(existingNotes)
+    && existingNotes.some((existing) => assetOrchardIngressRecipientKey(existing) === candidateRecipientKey),
+  );
+  if (seenContains(normalizedSeed) || seenContains(candidateRecipientKey) || existingNoteReuse) {
+    const err = new Error(
+      'Asset-Orchard ingress note seed must be fresh for every deposit; reusing a seed publishes identical (g_d, pk_d) values and links deposits',
+    );
+    err.code = 'asset_orchard_ingress_reused_note_seed';
+    throw err;
+  }
+
+  const explicitHeight = orchardIngressBindingActivationHeightFromStatus(orchardIngressBindingActivationHeight);
+  const statusHeight = orchardIngressBindingActivationHeightFromStatus(chainStatus);
+  const readinessHeight = orchardIngressBindingActivationHeightFromStatus(privateReadiness);
+  const resolvedHeights = [explicitHeight, statusHeight, readinessHeight].filter((h) => h !== null);
+  if (resolvedHeights.length > 1 && new Set(resolvedHeights).size > 1) {
+    throw new Error('Conflicting orchard_ingress_binding_v1_activation_height values supplied to ingress builder');
+  }
+  const activationHeight = resolvedHeights.length > 0 ? resolvedHeights[0] : null;
+
+  const payload = {
     burn_transaction: signedBurnTransaction,
     pool_id: ASSET_ORCHARD_POOL_ID,
     asset_id: String(assetId || '').toLowerCase(),
@@ -558,6 +715,37 @@ export function buildAssetOrchardIngressPayload({
     output_commitment: outputCommitment,
     encrypted_output: encryptedOutput,
   };
+  const recordSeen = (value) => {
+    if (!value || !seenNoteSeeds) return;
+    if (seenNoteSeeds instanceof Set) {
+      seenNoteSeeds.add(value);
+    } else if (Array.isArray(seenNoteSeeds) && !seenNoteSeeds.includes(value)) {
+      seenNoteSeeds.push(value);
+    }
+  };
+  if (activationHeight === null) {
+    recordSeen(normalizedSeed);
+    recordSeen(candidateRecipientKey);
+    return payload;
+  }
+
+  const openingSource = commitmentOpening || walletNote?.commitment_opening || walletNote?.note;
+  if (!openingSource || typeof openingSource !== 'object' || Array.isArray(openingSource)) {
+    throw new Error('Asset-Orchard ingress commitment opening is required once orchard_ingress_binding_v1_activation_height is set');
+  }
+  const parsedOpening = {};
+  for (const field of ['g_d', 'pk_d', 'rho', 'psi', 'rcm']) {
+    const fieldValue = openingSource[field];
+    if (typeof fieldValue !== 'string' || !/^[0-9a-f]{64}$/.test(fieldValue)) {
+      throw new Error(`Asset-Orchard ingress commitment opening ${field} is invalid`);
+    }
+    parsedOpening[field] = fieldValue;
+  }
+  const parsedRecipientKey = `${parsedOpening.g_d}:${parsedOpening.pk_d}`;
+  recordSeen(normalizedSeed);
+  recordSeen(parsedRecipientKey);
+  payload.commitment_opening = parsedOpening;
+  return payload;
 }
 
 function assertLocalProverUrl(baseUrl) {
