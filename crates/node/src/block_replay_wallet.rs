@@ -1739,16 +1739,32 @@ pub(super) fn validator_set_state_for_block(
     genesis: &Genesis,
     block_height: u64,
 ) -> io::Result<(GovernanceState, ValidatorRegistry)> {
+    validator_set_state_for_block_from(store, genesis, block_height, None)
+}
+
+/// [`validator_set_state_for_block`] starting from `committed_registry`
+/// instead of `validator_registry.json` when given: the registry a commit
+/// is writing, before the file mirrors it.
+pub(super) fn validator_set_state_for_block_from(
+    store: &NodeStore,
+    genesis: &Genesis,
+    block_height: u64,
+    committed_registry: Option<&ValidatorRegistry>,
+) -> io::Result<(GovernanceState, ValidatorRegistry)> {
     let mut governance = store.read_governance()?;
-    let due = activate_due_validator_registry_updates_for_commit(
+    let due = activate_due_validator_registry_updates_from(
         store,
         genesis,
         &mut governance,
         block_height,
+        committed_registry.cloned(),
     )?;
     let registry = match due.registry {
         Some(registry) => registry,
-        None => read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?,
+        None => match committed_registry {
+            Some(registry) => registry.clone(),
+            None => read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?,
+        },
     };
     Ok((governance, registry))
 }
@@ -1848,14 +1864,26 @@ pub(super) fn activate_due_validator_registry_updates_for_commit(
     governance: &mut GovernanceState,
     block_height: u64,
 ) -> io::Result<DueValidatorRegistryActivations> {
+    activate_due_validator_registry_updates_from(store, genesis, governance, block_height, None)
+}
+
+fn activate_due_validator_registry_updates_from(
+    store: &NodeStore,
+    genesis: &Genesis,
+    governance: &mut GovernanceState,
+    block_height: u64,
+    registry: Option<ValidatorRegistry>,
+) -> io::Result<DueValidatorRegistryActivations> {
     crate::solana_exit_governance::verify_checker_activation(
         genesis,
         governance,
         || store.read_ledger(),
         block_height,
     )?;
-    let mut registry =
-        read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
+    let mut registry = match registry {
+        Some(registry) => registry,
+        None => read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?,
+    };
     let applied_prefix_len = applied_validator_registry_update_prefix_len(
         &registry,
         &governance.validator_registry_updates,

@@ -1,0 +1,405 @@
+//! `rpc_read_summary.v1` on a transactional chain with a FastPay committee and
+//! a NAV asset: its `status`, `server_info` inputs and
+//! `fastpay_recovery_committee` answers equal the store's right after every
+//! commit, including the block where a key rotation or an admission takes
+//! effect, and it is never answered for another store or an older commit.
+
+use super::replicated_state_activation::{activation_test_journal, apply_activation_journal};
+use super::*;
+
+const WORK_COUNTERS: [&str; 14] = [
+    "read_transactions",
+    "write_transactions",
+    "committed_write_transactions",
+    "records_read",
+    "records_written",
+    "bytes_read",
+    "bytes_written",
+    "pages_read",
+    "pages_written",
+    "full_history_scans",
+    "full_history_records_read",
+    "full_history_bytes_read",
+    "fsync_count",
+    "durable_commit_micros",
+];
+
+/// The storage work counters count the reading call's own database work; the
+/// summary read does none. Every other field must be equal.
+fn without_work_counters(report: &StatusReport) -> serde_json::Value {
+    let mut value = serde_json::to_value(report).expect("status json");
+    if let Some(storage) = value
+        .get_mut("storage")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        for key in WORK_COUNTERS {
+            storage.remove(key);
+        }
+    }
+    value
+}
+
+pub(super) struct SummaryChain {
+    pub(super) root: PathBuf,
+    pub(super) dir: PathBuf,
+    pub(super) store: NodeStore,
+    pub(super) validators: Vec<String>,
+}
+
+impl SummaryChain {
+    /// Four validators and transactional storage from block 1; block 1
+    /// installs FastPay epoch 1 over the genesis keys and a NAV asset. (The
+    /// block clock needs consensus v2, whose blocks need a precommit QC that
+    /// this self-certified fixture does not build.)
+    pub(super) fn new(label: &str) -> Self {
+        let root = unique_test_dir(&format!("postfiat-read-summary-{label}"));
+        let dir = root.join("validator-0");
+        let chain_id = format!("postfiat-read-summary-{label}");
+        let mut genesis = Genesis::try_new_with_validator_count(&chain_id, 4).expect("genesis");
+        genesis.ordered_history_v2_activation_height = Some(1);
+        genesis.validate().expect("valid genesis");
+        lifecycle_queries::init_with_genesis(dir.clone(), "validator-0".to_owned(), genesis.clone())
+            .expect("init");
+        let store = NodeStore::new(&dir);
+        let keys = read_validator_key_file(&dir.join(VALIDATOR_KEYS_FILE)).expect("keys");
+        let mut ledger = store.read_ledger().expect("ledger");
+        ledger.fastpay_recovery_policy = Some(postfiat_types::FastPayRecoveryPolicyV1 {
+            schema: postfiat_types::FASTPAY_RECOVERY_POLICY_SCHEMA_V1.to_string(),
+            activation_height: 1,
+            max_validity_blocks: 20,
+            max_recovery_blocks: 20,
+        });
+        ledger.fastpay_recovery_committees.push(
+            postfiat_types::FastPayRecoveryCommitteeV1::from_public_keys(
+                genesis.chain_id.clone(),
+                genesis_hash(&genesis),
+                genesis.protocol_version,
+                1,
+                1,
+                1_000,
+                keys.validators
+                    .iter()
+                    .map(|record| (record.node_id.clone(), record.public_key_hex.clone()))
+                    .collect(),
+            )
+            .expect("epoch 1"),
+        );
+        let issuer = "read-summary-issuer".to_string();
+        let profile = postfiat_types::NavProofProfile::new(
+            issuer.clone(),
+            postfiat_types::NAV_PROFILE_VERIFIER_MULTI_FETCH.to_string(),
+            "vault_bridge:read-summary".to_string(),
+            100,
+            0,
+            100,
+            0,
+            0,
+            1,
+            0,
+            "77".repeat(48),
+            String::new(),
+            String::new(),
+            0,
+            0,
+        )
+        .expect("NAV profile");
+        let asset = postfiat_types::NavTrackedAsset::new(
+            "52".repeat(48),
+            issuer.clone(),
+            issuer.clone(),
+            profile.profile_id.clone(),
+            "SOURCE_UNIT",
+            issuer,
+        )
+        .expect("NAV asset");
+        ledger.nav_proof_profiles.push(profile);
+        ledger.nav_assets.push(asset);
+        let chain = Self {
+            root,
+            dir,
+            store,
+            validators: local_validator_ids(4).expect("validator ids"),
+        };
+        let journal = chain.empty_block_journal(&ledger);
+        apply_activation_journal(&chain.store, &journal);
+        assert!(chain.store.transactional_storage_active().expect("active"));
+        chain
+    }
+
+    fn empty_block_journal(&self, ledger: &LedgerState) -> OrderedCommitDeltaJournal {
+        let genesis = self.store.read_genesis().expect("genesis");
+        let batch = postfiat_mempool_dag::build_transaction_batch(
+            &mempool_batch_domain(&genesis),
+            Vec::new(),
+        )
+        .expect("empty batch")
+        .batch;
+        activation_test_journal(
+            &self.store,
+            &genesis,
+            &self.store.read_governance().expect("governance"),
+            ledger,
+            BATCH_KIND_TRANSPARENT,
+            &batch.batch_id,
+            &batch,
+            &[],
+            false,
+        )
+    }
+
+    pub(super) fn tip(&self) -> u64 {
+        self.store.read_chain_tip().expect("tip").height
+    }
+
+    /// One block with a faucet transfer, through the validator's commit path.
+    pub(super) fn commit_block(&self) {
+        let write = self.transfer_block_write();
+        let lock = self.store.lock_ordered_commit().expect("commit lock");
+        write_ordered_commit_with_journal_timed_locked(&self.store, &lock, write)
+            .expect("commit block");
+    }
+
+    pub(super) fn transfer_block_write(&self) -> OrderedCommitWrite {
+        let genesis = self.store.read_genesis().expect("genesis");
+        let mut ledger = self.store.read_ledger().expect("ledger");
+        let governance = self.store.read_governance().expect("governance");
+        let faucet = read_transfer_key_file(&self.dir, None).expect("faucet key");
+        let transfer =
+            build_signed_transfer(&genesis, &ledger, &self.dir, None, faucet.address, 1)
+                .expect("transfer");
+        let batch = postfiat_mempool_dag::build_transaction_batch(
+            &mempool_batch_domain(&genesis),
+            vec![transfer],
+        )
+        .expect("batch")
+        .batch;
+        let receipts = execute_transparent_batch(
+            &genesis,
+            &governance,
+            &mut ledger,
+            &batch,
+            self.tip() + 1,
+            AssetExecutionCompatibility::strict(),
+        );
+        assert!(receipts[0].accepted, "{receipts:?}");
+        self.block_write(&genesis, &governance, &ledger, &batch, &receipts)
+    }
+
+    fn block_write(
+        &self,
+        genesis: &Genesis,
+        governance: &GovernanceState,
+        ledger: &LedgerState,
+        batch: &TransactionBatch,
+        receipts: &[Receipt],
+    ) -> OrderedCommitWrite {
+        let tip = self.store.read_chain_tip().expect("tip");
+        let block_height = tip.height + 1;
+        let (proposed, ordered_history) =
+            proposed_ordered_state(&self.store, genesis, &batch.batch_id, block_height)
+                .expect("ordered history");
+        let mut ordered_batches = proposed;
+        if ordered_history.is_none() {
+            ordered_batches.pop();
+        } else {
+            ordered_batches.clear();
+        }
+        let validator_keys =
+            read_validator_key_file(&self.dir.join(VALIDATOR_KEYS_FILE)).expect("keys");
+        let certificate_validators = active_validator_ids(governance).expect("validator ids");
+        let commit = prepare_ordered_commit(OrderedCommitPlan {
+            genesis,
+            governance,
+            ledger,
+            ordered_batches: &ordered_batches,
+            ordered_history: ordered_history.as_ref(),
+            shielded: &self.store.read_shielded().expect("shielded"),
+            bridge: &self.store.read_bridge().expect("bridge"),
+            block_height,
+            parent_hash: tip.block_hash,
+            batch_kind: BATCH_KIND_TRANSPARENT,
+            batch_id: &batch.batch_id,
+            payload: batch,
+            batch_receipts: receipts,
+            archived_payload_json: None,
+            validator_keys: Some(&validator_keys),
+            external_certificate: None,
+            external_validator_registry: None,
+            external_certificate_preverified: false,
+            historical_replay: None,
+            certificate_validators: &certificate_validators,
+            fastpay_pre_state_effects: &[],
+        })
+        .expect("prepare empty block");
+        OrderedCommitWrite {
+            ledger: Some(ledger.clone()),
+            governance: None,
+            shielded: None,
+            bridge: None,
+            commit,
+            validator_registry: None,
+        }
+    }
+
+    /// A governed registry update taking effect in the next block, committed
+    /// through the validator's commit path (the live mechanism).
+    fn registry_update(
+        &mut self,
+        tag: &str,
+        operation: &str,
+        subject: &str,
+        previous: Option<ValidatorRegistryEntry>,
+        new: Option<ValidatorRegistryEntry>,
+    ) {
+        let registry =
+            read_validator_registry_file(&self.dir.join(VALIDATOR_REGISTRY_FILE)).expect("registry");
+        let mut updated = registry.clone();
+        updated.validators.retain(|record| record.node_id != subject);
+        if let Some(entry) = &new {
+            updated
+                .validators
+                .push(validator_registry_record_from_entry(entry));
+        }
+        sort_validator_registry_records(&mut updated.validators);
+        let mut new_validators = self.validators.clone();
+        if operation == VALIDATOR_REGISTRY_OP_ADMIT {
+            new_validators.push(subject.to_string());
+            new_validators.sort();
+        }
+        let write_entry = |name: &str, entry: &Option<ValidatorRegistryEntry>| {
+            entry.as_ref().map(|entry| {
+                let file = self.root.join(format!("{tag}-{name}.json"));
+                atomic_write(&file, serde_json::to_vec(entry).expect("entry")).expect("entry");
+                file
+            })
+        };
+        let update_file = self.root.join(format!("{tag}-update.json"));
+        create_validator_registry_update(ValidatorRegistryUpdateOptions {
+            data_dir: self.dir.clone(),
+            validators: self.validators.clone(),
+            support: self.validators.clone(),
+            activation_height: self.tip() + 1,
+            previous_registry_root: validator_registry_root(&registry, &self.validators)
+                .expect("previous root"),
+            new_registry_root: validator_registry_root(&updated, &new_validators)
+                .expect("new root"),
+            previous_validators: self.validators.clone(),
+            new_validators: new_validators.clone(),
+            operation: operation.to_string(),
+            subject_node_id: subject.to_string(),
+            previous_record_file: write_entry("previous", &previous),
+            new_record_file: write_entry("new", &new),
+            update_file: update_file.clone(),
+        })
+        .expect("registry update");
+        let batch_file = self.root.join(format!("{tag}-batch.json"));
+        create_governance_batch(GovernanceBatchOptions {
+            data_dir: self.dir.clone(),
+            amendment_file: None,
+            registry_update_file: Some(update_file),
+            batch_file: batch_file.clone(),
+        })
+        .expect("governance batch");
+        let receipts = apply_unsigned_governance_fixture_for_test(ApplyBatchOptions {
+            data_dir: self.dir.clone(),
+            batch_file,
+            certificate_file: None,
+        })
+        .expect("commit registry update");
+        assert!(
+            receipts.iter().any(|receipt| receipt.accepted),
+            "{receipts:?}"
+        );
+        self.validators = new_validators;
+    }
+
+    fn rotate_key(&mut self, validator: &str, seed: u8) {
+        let registry =
+            read_validator_registry_file(&self.dir.join(VALIDATOR_REGISTRY_FILE)).expect("registry");
+        let record = registry
+            .validators
+            .iter()
+            .find(|record| record.node_id == validator)
+            .expect("validator");
+        let previous = ValidatorRegistryEntry {
+            node_id: record.node_id.clone(),
+            algorithm_id: record.algorithm_id.clone(),
+            public_key_hex: record.public_key_hex.clone(),
+            active: true,
+        };
+        let new = ValidatorRegistryEntry {
+            public_key_hex: bytes_to_hex(&ml_dsa_65_keygen_from_seed(&[seed; 32]).public_key),
+            ..previous.clone()
+        };
+        let tag = format!("rotate-{validator}-{}", self.tip());
+        self.registry_update(
+            &tag,
+            VALIDATOR_REGISTRY_OP_ROTATE_KEY,
+            validator,
+            Some(previous),
+            Some(new),
+        );
+    }
+
+    /// `status`, the `server_info` registry count and `fastpay_recovery_committee`
+    /// (current, each epoch, an unknown one) from the summary, then from the
+    /// store with the summary removed: equal except the work counters. Returns
+    /// the store's status. Restores the summary.
+    pub(super) fn assert_summary_equals_store(&self, case: &str) -> StatusReport {
+        let summary_path = self.dir.join(crate::rpc_read_summary::RPC_READ_SUMMARY_FILE);
+        let summary_bytes = std::fs::read(&summary_path)
+            .unwrap_or_else(|error| panic!("{case}: the commit wrote no summary: {error}"));
+        let (from_summary, summary_count) = status_from_rpc_read_summary(&self.dir)
+            .expect("summary read")
+            .unwrap_or_else(|| panic!("{case}: the summary does not name the tip"));
+        let committee = |epoch| {
+            fastpay_recovery_committee(&self.dir, epoch)
+                .map(|report| serde_json::to_value(report).expect("committee json"))
+                .map_err(|error| (error.kind(), error.to_string()))
+        };
+        let epochs = [None, Some(1), Some(2)];
+        let summary_committees = epochs.map(committee);
+        std::fs::remove_file(&summary_path).expect("remove summary");
+        let from_store = status(NodeOptions {
+            data_dir: self.dir.clone(),
+        })
+        .expect("store status");
+        let store_count = self
+            .store
+            .read_governance()
+            .expect("governance")
+            .validator_registry_updates
+            .len() as u64;
+        let store_committees = epochs.map(committee);
+        std::fs::write(&summary_path, summary_bytes).expect("restore summary");
+        assert_eq!(
+            without_work_counters(&from_summary),
+            without_work_counters(&from_store),
+            "{case}: status from the summary differs from the store's"
+        );
+        assert_eq!(summary_count, store_count, "{case}: registry update count");
+        assert_eq!(summary_committees, store_committees, "{case}: committee");
+        from_store
+    }
+}
+
+/// Review point 1. On the block where a key rotation takes effect, the
+/// summary's FastPay committee health is the one `status` reads from the
+/// store right after that commit (the rotated key), not the one of the
+/// registry file before the commit mirrors it.
+#[test]
+fn read_summary_fastpay_health_uses_the_rotated_key_on_the_rotation_block() {
+    let mut chain = SummaryChain::new("rotation");
+    chain.commit_block();
+    chain.rotate_key("validator-3", 93);
+    let report = chain.assert_summary_equals_store("key rotation block");
+    let health = report.fastpay_committee.expect("FastPay committee");
+    assert_eq!(
+        health.active.as_ref().expect("epoch 1").eligible_signers,
+        3,
+        "validator-3's epoch-1 key is rotated away"
+    );
+    chain.commit_block();
+    chain.assert_summary_equals_store("block after the rotation");
+    let _ = std::fs::remove_dir_all(&chain.root);
+}

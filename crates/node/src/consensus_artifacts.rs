@@ -5755,6 +5755,15 @@ pub(super) fn load_validator_pubkeys(
 pub(super) fn load_active_validator_pubkeys(
     data_dir: &std::path::Path,
 ) -> io::Result<Vec<(String, String)>> {
+    load_active_validator_pubkeys_from(data_dir, None)
+}
+
+/// [`load_active_validator_pubkeys`] from `committed_registry` instead of
+/// `validator_registry.json` when given.
+pub(super) fn load_active_validator_pubkeys_from(
+    data_dir: &std::path::Path,
+    committed_registry: Option<&ValidatorRegistry>,
+) -> io::Result<Vec<(String, String)>> {
     let store = NodeStore::new(data_dir);
     let genesis = store.read_genesis()?;
     let tip = read_chain_tip_or_reconstruct_for_genesis_read_only(&store, &genesis)?;
@@ -5762,7 +5771,8 @@ pub(super) fn load_active_validator_pubkeys(
         .height
         .checked_add(1)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "block height overflow"))?;
-    let (governance, registry) = validator_set_state_for_block(&store, &genesis, next_height)?;
+    let (governance, registry) =
+        validator_set_state_for_block_from(&store, &genesis, next_height, committed_registry)?;
     active_validator_pubkeys_in(&registry, &governance)
 }
 

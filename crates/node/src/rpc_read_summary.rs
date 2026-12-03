@@ -62,12 +62,20 @@ pub(super) fn write_rpc_read_summary(
     tip_block_time_ms: Option<u64>,
     ledger: &LedgerState,
     governance: &GovernanceState,
+    committed_registry: Option<&ValidatorRegistry>,
 ) {
     let path = store.data_dir().join(RPC_READ_SUMMARY_FILE);
-    let written =
-        build_rpc_read_summary(store, genesis, meta, tip_block_time_ms, ledger, governance)
-            .and_then(|summary| serde_json::to_vec(&summary).map_err(invalid_data))
-            .and_then(|bytes| postfiat_storage::atomic_write(&path, bytes));
+    let written = build_rpc_read_summary(
+        store,
+        genesis,
+        meta,
+        tip_block_time_ms,
+        ledger,
+        governance,
+        committed_registry,
+    )
+    .and_then(|summary| serde_json::to_vec(&summary).map_err(invalid_data))
+    .and_then(|bytes| postfiat_storage::atomic_write(&path, bytes));
     if written.is_err() {
         let _ = std::fs::remove_file(&path);
     }
@@ -86,6 +94,7 @@ fn build_rpc_read_summary(
     tip_block_time_ms: Option<u64>,
     ledger: &LedgerState,
     governance: &GovernanceState,
+    committed_registry: Option<&ValidatorRegistry>,
 ) -> io::Result<RpcReadSummaryV1> {
     let height = meta.finalized_height;
     Ok(RpcReadSummaryV1 {
@@ -103,11 +112,15 @@ fn build_rpc_read_summary(
         orchard_ingress_binding_v1_activation_height:
             postfiat_types::orchard_ingress_binding_v1_activation_height(genesis, governance),
         active_nav_profiles: active_nav_profile_statuses(ledger)?,
-        fastpay_committee: fastpay_committee_health_for_status(
+        // The registry this commit writes: `validator_registry.json` mirrors
+        // it only after the commit, and a key rotation reaches the health
+        // check through the registry alone.
+        fastpay_committee: fastpay_committee_health_from(
             store.data_dir(),
             ledger,
             governance,
             height,
+            committed_registry,
         ),
         fastpay_recovery_policy: ledger.fastpay_recovery_policy.clone(),
         fastpay_recovery_committees: ledger.fastpay_recovery_committees.clone(),
@@ -262,6 +275,7 @@ mod tests {
                 tip_time,
                 &store.read_ledger().expect("ledger"),
                 &store.read_governance().expect("governance"),
+                None,
             );
         }
         let bytes = std::fs::metadata(data_dir.join(RPC_READ_SUMMARY_FILE))

@@ -2840,6 +2840,7 @@ fn apply_transactional_ordered_commit_delta(
                     journal.block.header.block_time_ms,
                     ledger.as_ref(),
                     governance.as_ref(),
+                    journal.validator_registry.as_ref(),
                 );
             }
         }
