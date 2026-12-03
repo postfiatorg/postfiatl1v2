@@ -270,7 +270,7 @@ pub const ORCHARD_WITHDRAW_POLICY_ID: &str = "postfiat.orchard.withdraw.v1";
 const ASSET_ORCHARD_SWAP_ACTION_SCHEMA_V1: &str = "postfiat-asset-orchard-swap-action-v1";
 const ASSET_ORCHARD_POOL_ID_V1: &str = "asset-orchard-v1";
 const ASSET_ORCHARD_PROOF_SYSTEM_ID_V1: &str = "postfiat.privacy.asset-orchard-halo2.v1";
-const ASSET_ORCHARD_CIRCUIT_ID_V1: &str = "asset_orchard.swap.pricing_bound.v4";
+const ASSET_ORCHARD_CIRCUIT_ID_V1: &str = "asset_orchard.swap.pricing_bound.v5";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RpcRequest {

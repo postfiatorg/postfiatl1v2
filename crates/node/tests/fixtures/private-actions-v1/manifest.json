@@ -18,27 +18,27 @@
   "verifiers": {
     "shielded_swap_v1": {
       "proof_system_id": "postfiat.privacy.asset-orchard-halo2.v1",
-      "circuit_id": "asset_orchard.swap.pricing_bound.v4",
+      "circuit_id": "asset_orchard.swap.pricing_bound.v5",
       "proof_system": "halo2-ipa",
       "curve": "vesta",
       "k": 15,
       "params_hash": "9be0057af858459fe2b4545dec144e83f4951be0bef2bc90e30e5f26e75f88ba69f1be10ac376a6af5ce973c6b7ad0d8",
-      "vk_hash": "640e83ff0edc500eae1499eebf8c658097088de0b0e44ed6dd10906f158bbf55b781772a43fff839095ed7431823b828",
-      "runtime_pinned_vk_fingerprint": "1b38a9d9906cbfce9addf9a500a1b4bec720a33118507946f427a628772fac48f1786bffa390a5254db215fadf7f3460",
+      "vk_hash": "2fe02278a0688ac3f3a4c6f06b6e6d46e64830b599cd064e0829e0d99da58e88920432e3af7f3c0a7466ec8186012eca",
+      "runtime_pinned_vk_fingerprint": "bb7b76d052d63ddf3ad1ca7ca08a2a81959e65a99460c4eef01101e7781db0494c7d3c8d9c1ae8bebd434ad9115972f2",
       "public_instance_layout_hash": "4a97e6254fe6ce1416723ebc0908f6a2a617a8d223f902905a91d7f006a8d1e8cee4cb2ccd81decd29c85b4a2c0f7ed1",
-      "source": "live read: private_readiness (pool asset-orchard-v1) on all six validators, 2026-10-30 11:31Z, identical answers at finalized height 1168, block a20e406e\u2026, state root 39771b74\u2026: the verifier is loaded and its loaded identity equals the pin (matches_pin true) on all six; code constants ASSET_ORCHARD_SWAP_V1_* in crates/privacy_orchard/src/asset_orchard_circuit.rs"
+      "source": "Regenerated from the sound AssetOrchard swap v5 circuit (asset_orchard.swap.pricing_bound.v5); prior v4 key retained as replay-only until asset_orchard_sound_circuits_v1_activation_height; code constants ASSET_ORCHARD_SWAP_V1_* in crates/privacy_orchard/src/asset_orchard_circuit.rs"
     },
     "asset_orchard_private_egress_v1": {
       "proof_system_id": "postfiat.privacy.asset-orchard-halo2.v1",
-      "circuit_id": "asset_orchard.private_egress.v2",
+      "circuit_id": "asset_orchard.private_egress.v3",
       "proof_system": "halo2-ipa",
       "curve": "vesta",
       "k": 15,
       "params_hash": "bcd57a07fc6729861fa7524a16825722d7c96e1703990f673d95e7c28c77db2da7844a4a9f981dd54b4499edddd3d555",
-      "vk_hash": "a8e020b877a45f9691a266990e3466b52b1518518d3a5264f9725be201b9884db80d4c9cb457c29020e65cfefa85d6be",
-      "runtime_pinned_vk_fingerprint": "d29cab6577eb9d968ec67d9134844c605f88ddd0241ce1147fc364e882f259a35318b869a95927be3fdb1e2e521ed4cc",
+      "vk_hash": "7714628936ba25d3220644444d776559b5b746ba91b23b0b6cea99e29a0e194c3e5e8e3d16a5f60e09ee04ca1af1b04f",
+      "runtime_pinned_vk_fingerprint": "486b9a03e593c96670849d47519a6b65fb8ff5cf65070ea2a1f97c836f0489f6ed79e265e35406a8cbaa1db4ebfdab70",
       "public_instance_layout_hash": "21e4ba88556d23e3d1c53d3f309ee90bc6321a9f6f8e7b1662083e2d712c9d576020248dd1727b2ca154e8203d09dc44",
-      "source": "live read: private_readiness (pool asset-orchard-v1) on all six validators, 2026-10-30 11:31Z, identical answers at finalized height 1168, block a20e406e\u2026, state root 39771b74\u2026: the verifier is loaded and its loaded identity equals the pin (matches_pin true) on all six; code constants ASSET_ORCHARD_PRIVATE_EGRESS_V1_* in crates/privacy_orchard/src/asset_orchard_circuit.rs"
+      "source": "Regenerated from the sound AssetOrchard private-egress v3 circuit (asset_orchard.private_egress.v3); prior v2 key retained as replay-only until asset_orchard_sound_circuits_v1_activation_height; code constants ASSET_ORCHARD_PRIVATE_EGRESS_V1_* in crates/privacy_orchard/src/asset_orchard_circuit.rs"
     },
     "asset_orchard_ingress_v2": {
       "proof_system_id": null,

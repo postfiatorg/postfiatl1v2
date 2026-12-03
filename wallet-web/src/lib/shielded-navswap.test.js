@@ -335,7 +335,7 @@ test('private egress verifier permits public proof fields and rejects note openi
       policy_id: SHIELDED_NAVSWAP_EGRESS_POLICY_ID,
       disclosure_hash: '11'.repeat(32),
       proof_system_id: 'postfiat.privacy.asset-orchard-halo2.v1',
-      circuit_id: 'asset_orchard.private_egress.v1',
+      circuit_id: 'asset_orchard.private_egress.v3',
       pool_domain: '22'.repeat(32),
       anchor: '33'.repeat(32),
       nullifier: '44'.repeat(32),

@@ -3,9 +3,9 @@
   "audit_date": "2026-08-02",
   "baseline_commit": "bfe0ded03033085ab1db9df274f93cc41d0d2690",
   "source_hashes": {
-    "crates/privacy_orchard/src/asset_orchard.rs": "187a742085453f6dff6c3972626c79c8f9f8336e154118fd404e7bdd90acfa86",
-    "crates/privacy_orchard/src/asset_orchard_circuit.rs": "91b616b8fd562e0bba1ccc7cbe1cc17d5ee003928686f420ce9b39efcf59be55",
-    "crates/privacy_orchard/src/verify.rs": "f0f8f017cbf4b3b3d667008bac3a8be04122377cbf1ffa46662c4629678a086b",
+    "crates/privacy_orchard/src/asset_orchard.rs": "43f80bea920e1354ba15723b39d8e34f1d37b13d804471ed5d7e440c970aee8c",
+    "crates/privacy_orchard/src/asset_orchard_circuit.rs": "533f28d79d9ccc11239c425c316da113c1c2b65855abadc11aebe3065010b0a4",
+    "crates/privacy_orchard/src/verify.rs": "9b673943428abcd42d36c6c0cd8ff96c67f4c30eb337f361158d41c1764d9f3b",
     "crates/execution/src/nav_sp1_verifier.rs": "04ba754797c122c326e71fe2ed99452f559f387367b4128c0979eb6574d4ff54",
     "crates/nav_reserve_protocol/src/lib.rs": "8de1f518993479564da9bd6c400826490cd4875abf8fd18ecc0008216b8ce228",
     "crates/proofs/src/lib.rs": "6ad08dd265fc25958daf6e0ae3d55bbecaa13cdebdcafc9739c2d682d0eb4527",
@@ -119,15 +119,19 @@
     "crates/types/src/market_nav_asset_types.rs": "c7ad8d745bce6a2ed67a10162f4675cbaf0543304ddea5cb2602892a24cf59fc",
     "crates/ethereum-contracts/src/ERC20BridgeVaultL1.sol": "0ccced8deed6a10d1ec631c7b78cfa14dcf5b5490cf50a9ca4bfcd1cdc6aa08a",
     "crates/execution/src/vault_bridge_profile_resolution.rs": "8ffdb016183c6afce588c08625b00071bab0c231506d1065787a963c9962ae16",
-    "crates/node/src/execution_actions.rs": "d252cd7c5a9c421a5fadfa2a328f1fe55c7d7005f7f65aabcb3b03c8646c9adc"
+    "crates/node/src/execution_actions.rs": "54a51d9948d2610006a53b7d1530532d48cde6dcf1fb6a5f34a910d7807b7de3"
   },
   "systems": [
     {
       "name": "AssetOrchard swap",
       "status": "live",
       "proof_system_id": "postfiat.privacy.asset-orchard-halo2.v1",
-      "live_circuit_id": "asset_orchard.swap.pricing_bound.v4",
-      "replay_only_circuit_id": "asset_orchard.swap.pricing_bound.v3",
+      "live_circuit_id": "asset_orchard.swap.pricing_bound.v5",
+      "replay_only_circuit_id": "asset_orchard.swap.pricing_bound.v4",
+      "replay_only_circuit_ids": [
+        "asset_orchard.swap.pricing_bound.v4",
+        "asset_orchard.swap.pricing_bound.v3"
+      ],
       "public_instance_length": 28,
       "public_instance_layout_hash": "4a97e6254fe6ce1416723ebc0908f6a2a617a8d223f902905a91d7f006a8d1e8cee4cb2ccd81decd29c85b4a2c0f7ed1",
       "public_instances": [
@@ -287,14 +291,18 @@
         "RedPallas spend signatures over the action sighash",
         "nullifier uniqueness and replicated-state availability"
       ],
-      "compatibility_note": "H_action retains the v3 proof-binding constant while live proof verification requires the v4 VK; replay v3 is reachable only through the archive policy. Circuit selection, not H_action alone, prevents cross-version acceptance."
+      "compatibility_note": "H_action retains the v3 proof-binding constant while live proof verification switches from v4 to sound v5 at governed asset_orchard_sound_circuits_v1_activation_height; v4 and v3 remain archive-replay-only after cutover. Circuit selection, not H_action alone, prevents cross-version acceptance."
     },
     {
       "name": "AssetOrchard private egress",
       "status": "live",
       "proof_system_id": "postfiat.privacy.asset-orchard-halo2.v1",
-      "live_circuit_id": "asset_orchard.private_egress.v2",
-      "replay_only_circuit_id": "asset_orchard.private_egress.v1",
+      "live_circuit_id": "asset_orchard.private_egress.v3",
+      "replay_only_circuit_id": "asset_orchard.private_egress.v2",
+      "replay_only_circuit_ids": [
+        "asset_orchard.private_egress.v2",
+        "asset_orchard.private_egress.v1"
+      ],
       "public_instance_length": 13,
       "public_instance_layout_hash": "21e4ba88556d23e3d1c53d3f309ee90bc6321a9f6f8e7b1662083e2d712c9d576020248dd1727b2ca154e8203d09dc44",
       "public_instances": [
@@ -341,7 +349,7 @@
         {
           "index": 8,
           "name": "fee",
-          "binding": "v1 action requires zero"
+          "binding": "constant-constrained to zero in circuit and required zero by host validation"
         },
         {
           "index": 9,
@@ -376,7 +384,7 @@
         "RedPallas spend signature",
         "nullifier uniqueness and public-credit state transition"
       ],
-      "compatibility_note": "H_action retains the v1 proof-binding constant while live proof verification requires the v2 VK; v1 is archive-replay-only."
+      "compatibility_note": "H_action retains the v1 proof-binding constant while live proof verification switches from v2 to sound v3 at governed asset_orchard_sound_circuits_v1_activation_height; v2 and v1 remain archive-replay-only after cutover."
     },
     {
       "name": "Legacy NAV SP1 Groth16 aggregate",
