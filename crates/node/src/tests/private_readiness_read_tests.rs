@@ -325,18 +325,21 @@
 
     #[test]
     fn private_readiness_follows_the_governed_sound_circuits_activation() {
-        for (sound_height, ready, reason) in [
+        for (sound_height, ready, reason, expected_status_active) in [
             (
                 None,
                 false,
                 Some("asset_orchard_sound_circuits_activation_absent"),
+                None,
             ),
             (
                 Some(800),
                 false,
                 Some("asset_orchard_sound_circuits_activation_pending"),
+                Some(false),
             ),
-            (Some(701), true, None),
+            (Some(701), true, None, Some(false)),
+            (Some(700), true, None, Some(true)),
         ] {
             let fixture = pricing_read_fixture(700, move |ledger, governance| {
                 let base = ledger.nav_assets[0].asset_id.clone();
@@ -394,6 +397,18 @@
                 }
                 None => assert!(report.reasons.is_empty(), "{report:?}"),
             }
+            let status_report = status(NodeOptions {
+                data_dir: fixture.data_dir.clone(),
+            })
+            .expect("status");
+            assert_eq!(
+                status_report.asset_orchard_sound_circuits_v1_activation_height,
+                sound_height.map(u64::from)
+            );
+            assert_eq!(
+                status_report.asset_orchard_sound_circuits_v1_active,
+                expected_status_active
+            );
             fs::remove_dir_all(&fixture.data_dir).expect("cleanup");
         }
     }

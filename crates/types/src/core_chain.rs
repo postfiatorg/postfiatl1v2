@@ -834,8 +834,11 @@ pub struct StatusReport {
     /// A local read, not part of any signed or hashed bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asset_orchard_sound_circuits_v1_activation_height: Option<u64>,
-    /// Whether `asset_orchard_sound_circuits_v1` is active at `block_height`
-    /// (`false` before the activation height, `true` at/after activation).
+    /// Whether `asset_orchard_sound_circuits_v1` is active at finalized `block_height`
+    /// (`false` before the activation height including at `activation_height - 1`, `true`
+    /// at/after `activation_height`; mirrors `orchard_ingress_binding_v1_active`). Clients
+    /// selecting the proving circuit for the next block check `block_height + 1 >= activation_height`
+    /// (also reported as `private_readiness.sound_circuits.active_at_next_height`).
     /// Omitted while unset. A local read, not part of any signed or hashed bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asset_orchard_sound_circuits_v1_active: Option<bool>,

@@ -1469,6 +1469,23 @@ pub(super) fn execute_governance_batch_with_replay(
                     amendment.value
                 ),
             ));
+        } else if amendment.kind
+            == postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT
+            && governance
+                .asset_orchard_sound_circuits_v1_activation_height()
+                .is_some_and(|existing| u64::from(amendment.value) >= existing)
+        {
+            let existing = governance
+                .asset_orchard_sound_circuits_v1_activation_height()
+                .unwrap_or(0);
+            receipts.push(Receipt::rejected(
+                amendment.amendment_id.clone(),
+                ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_NOT_EARLIER,
+                format!(
+                    "asset-orchard-sound-circuits-v1 activation height {} does not move existing height {existing} earlier",
+                    amendment.value
+                ),
+            ));
         } else if governance
             .amendments
             .iter()
@@ -2871,6 +2888,9 @@ pub(super) fn governance_amendment_lifecycle_rejection(
 pub(super) const ORCHARD_INGRESS_BINDING_V1_ACTIVATION_NOT_EARLIER: &str =
     "orchard_ingress_binding_v1_activation_not_earlier";
 
+pub(super) const ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_NOT_EARLIER: &str =
+    "asset_orchard_sound_circuits_v1_activation_not_earlier";
+
 pub(super) fn ensure_orchard_ingress_binding_v1_activation_earlier(
     genesis: &Genesis,
     governance: &GovernanceState,
@@ -2891,6 +2911,33 @@ pub(super) fn ensure_orchard_ingress_binding_v1_activation_earlier(
                     io::ErrorKind::InvalidInput,
                     format!(
                         "{ORCHARD_INGRESS_BINDING_V1_ACTIVATION_NOT_EARLIER}: orchard-ingress-binding-v1 activation height {candidate} does not move existing height {existing} earlier"
+                    ),
+                ));
+            }
+        }
+        current = Some(candidate);
+    }
+    Ok(())
+}
+
+pub(super) fn ensure_asset_orchard_sound_circuits_v1_activation_earlier(
+    governance: &GovernanceState,
+    batch: &GovernanceActionBatch,
+) -> io::Result<()> {
+    let mut current = governance.asset_orchard_sound_circuits_v1_activation_height();
+    for amendment in &batch.amendments {
+        if amendment.kind
+            != postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT
+        {
+            continue;
+        }
+        let candidate = u64::from(amendment.value);
+        if let Some(existing) = current {
+            if candidate >= existing {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "{ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_NOT_EARLIER}: asset-orchard-sound-circuits-v1 activation height {candidate} does not move existing height {existing} earlier"
                     ),
                 ));
             }

@@ -119,7 +119,7 @@
     "crates/types/src/market_nav_asset_types.rs": "c7ad8d745bce6a2ed67a10162f4675cbaf0543304ddea5cb2602892a24cf59fc",
     "crates/ethereum-contracts/src/ERC20BridgeVaultL1.sol": "0ccced8deed6a10d1ec631c7b78cfa14dcf5b5490cf50a9ca4bfcd1cdc6aa08a",
     "crates/execution/src/vault_bridge_profile_resolution.rs": "8ffdb016183c6afce588c08625b00071bab0c231506d1065787a963c9962ae16",
-    "crates/node/src/execution_actions.rs": "1792542008dee5f505a74833c985972204f96000c8e6a4f5f0acea5f70641387"
+    "crates/node/src/execution_actions.rs": "5ed9e0d0f9b3f4eff0f11050f935cb3540d60c3853ef603a6264bf84eafd1b07"
   },
   "systems": [
     {

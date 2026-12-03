@@ -1487,8 +1487,54 @@ fn status_read_only_fields_and_verifier_prewarm_follow_sound_circuits_cutover() 
     )
     .expect("prewarm pending");
 
-    // 3. At H=12 (tip=11 => next=12 >= 12): active=Some(true) and pre-cutover prewarm is no longer required.
+    // 3. At tip = H - 1 (tip=11, H=12): StatusReport `*_active` reports finalized tip (false,
+    //    matching `orchard_ingress_binding_v1_active`), while next_height=12 >= 12 flips
+    //    `active_at_next_height` to true and drops pre-cutover verifier prewarm.
     set_governed_sound_circuits_height_for_test(&store, Some(12), 11);
+    let mut gov_with_both = store.read_governance().expect("governance");
+    gov_with_both.apply(pricing_enforcement_amendment(
+        postfiat_types::GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT,
+        12,
+    ));
+    store
+        .write_governance(&gov_with_both)
+        .expect("write governance with both activation heights");
+    let pre_tip_status = status(NodeOptions {
+        data_dir: fixture.data_dir.clone(),
+    })
+    .expect("status at H - 1");
+    assert_eq!(
+        pre_tip_status.asset_orchard_sound_circuits_v1_activation_height,
+        Some(12)
+    );
+    assert_eq!(
+        pre_tip_status.asset_orchard_sound_circuits_v1_active,
+        Some(false)
+    );
+    assert_eq!(
+        pre_tip_status.orchard_ingress_binding_v1_active,
+        pre_tip_status.asset_orchard_sound_circuits_v1_active,
+        "StatusReport *_active flags must agree at finalized tip H - 1"
+    );
+    assert!(
+        sound_circuits_v1_state_for_next_block_in_data_dir(&fixture.data_dir)
+            .expect("sound circuits next-block state")
+            .active_at_next_height
+    );
+    assert!(!should_prewarm_pre_cutover_asset_orchard_verifying_keys(
+        &fixture.data_dir
+    ));
+
+    // 4. At tip = H (tip=12, H=12): both StatusReport *_active flags flip to Some(true).
+    set_governed_sound_circuits_height_for_test(&store, Some(12), 12);
+    let mut gov_at_h = store.read_governance().expect("governance");
+    gov_at_h.apply(pricing_enforcement_amendment(
+        postfiat_types::GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT,
+        12,
+    ));
+    store
+        .write_governance(&gov_at_h)
+        .expect("write governance at H");
     let at_status = status(NodeOptions {
         data_dir: fixture.data_dir.clone(),
     })
@@ -1498,11 +1544,16 @@ fn status_read_only_fields_and_verifier_prewarm_follow_sound_circuits_cutover() 
         Some(12)
     );
     assert_eq!(at_status.asset_orchard_sound_circuits_v1_active, Some(true));
+    assert_eq!(
+        at_status.orchard_ingress_binding_v1_active,
+        at_status.asset_orchard_sound_circuits_v1_active,
+        "StatusReport *_active flags must agree at finalized tip H"
+    );
     assert!(!should_prewarm_pre_cutover_asset_orchard_verifying_keys(
         &fixture.data_dir
     ));
 
-    // 4. After H=12 (tip=15 => next=16 >= 12): active=Some(true), and status read never mutates state.
+    // 5. After H=12 (tip=15): active=Some(true), and status read never mutates state.
     set_governed_sound_circuits_height_for_test(&store, Some(12), 15);
     assert!(!should_prewarm_pre_cutover_asset_orchard_verifying_keys(
         &fixture.data_dir
@@ -2514,4 +2565,633 @@ fn builders_batch_wrappers_and_real_proof_differential_switch_at_cutover_height(
     }
 
     fs::remove_dir_all(data_dir).expect("cleanup");
+}
+
+#[test]
+fn asset_orchard_sound_circuits_v1_governance_ratifies_strictly_future_and_one_way() {
+    let data_dir = unique_test_dir("postfiat-sound-circuits-v1-gov");
+    init(InitOptions {
+        data_dir: data_dir.clone(),
+        chain_id: "postfiat-sound-circuits-v1-gov".to_string(),
+        node_id: "validator-0".to_string(),
+        validator_count: 3,
+    })
+    .expect("init node");
+    let store = NodeStore::new(&data_dir);
+    let genesis = store.read_genesis().expect("genesis");
+    let validators = local_validator_ids(3).expect("validators");
+    let validator_keys =
+        read_validator_key_file(&data_dir.join(VALIDATOR_KEYS_FILE)).expect("validator keys");
+    let split_key_files = write_split_validator_key_files(&data_dir, &validator_keys);
+
+    let build_signed_amendment =
+        |name: &str, height: u32, paused: bool| -> io::Result<(PathBuf, GovernanceAmendment)> {
+            let amendment_file = data_dir.join(format!("{name}.amendment.json"));
+            ratify_governance(RatifyGovernanceOptions {
+                data_dir: data_dir.clone(),
+                validators: validators.clone(),
+                support: validators.clone(),
+                kind: postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT
+                    .to_string(),
+                value: height,
+                activation_height: if paused { 10 } else { 0 },
+                veto_until_height: 0,
+                paused,
+                amendment_file: amendment_file.clone(),
+            })?;
+            let slot = read_chain_tip_or_reconstruct_for_genesis(&store, &genesis)?
+                .height
+                .saturating_add(1);
+            let mut auth_files = Vec::new();
+            for (validator, key_file) in &split_key_files {
+                let auth_file = data_dir.join(format!("{name}-{validator}.auth.json"));
+                sign_governance_amendment_authorization(GovernanceAuthorizationSignOptions {
+                    data_dir: data_dir.clone(),
+                    amendment_file: amendment_file.clone(),
+                    validator: validator.clone(),
+                    validator_key_file: key_file.clone(),
+                    proposal_slot: slot,
+                    expires_at_height: slot + 5,
+                    authorization_file: auth_file.clone(),
+                })?;
+                auth_files.push(auth_file);
+            }
+            let signed_file = data_dir.join(format!("{name}.signed.json"));
+            let signed_amendment = assemble_signed_governance_amendment(
+                GovernanceAmendmentAssembleOptions {
+                    data_dir: data_dir.clone(),
+                    amendment_file,
+                    authorization_files: auth_files,
+                    proposal_slot: slot,
+                    output_file: signed_file.clone(),
+                },
+            )?;
+            Ok((signed_file, signed_amendment))
+        };
+
+    let build_signed_batch = |name: &str, height: u32, paused: bool| -> io::Result<PathBuf> {
+        let (signed_file, _) = build_signed_amendment(name, height, paused)?;
+        let batch_file = data_dir.join(format!("{name}.batch.json"));
+        create_governance_batch(GovernanceBatchOptions {
+            data_dir: data_dir.clone(),
+            amendment_file: Some(signed_file),
+            registry_update_file: None,
+            batch_file: batch_file.clone(),
+        })?;
+        Ok(batch_file)
+    };
+
+    let apply_signed_height = |name: &str, height: u32, paused: bool| {
+        let batch_file = build_signed_batch(name, height, paused)?;
+        apply_governance_batch(ApplyBatchOptions {
+            data_dir: data_dir.clone(),
+            batch_file,
+            certificate_file: None,
+        })
+    };
+
+    assert_eq!(
+        store
+            .read_governance()
+            .expect("governance")
+            .asset_orchard_sound_circuits_v1_activation_height(),
+        None
+    );
+
+    // Zero activation height is refused at ratification.
+    let zero_err = apply_signed_height("zero", 0, false)
+        .expect_err("zero activation height must be refused");
+    assert!(
+        zero_err.to_string().contains("positive")
+            || zero_err.to_string().contains("nonzero")
+            || zero_err.to_string().contains("zero"),
+        "{zero_err}"
+    );
+
+    // Paused amendment is refused with governance_amendment_paused.
+    let paused_err = apply_signed_height("paused", 500, true)
+        .expect_err("paused amendment must be refused");
+    assert!(
+        paused_err.to_string().contains("governance_amendment_paused"),
+        "{paused_err}"
+    );
+
+    // Height 1 is not strictly after block 1 -> refused without duplicate "v2" wording.
+    let early_err = apply_signed_height("early-at-1", 1, false)
+        .expect_err("non-future activation height must be refused at block 1");
+    let early_msg = early_err.to_string();
+    assert!(
+        early_msg.contains("invalid_asset_orchard_sound_circuits_v1_activation_height"),
+        "{early_msg}"
+    );
+    assert!(
+        early_msg.contains(
+            "asset-orchard-sound-circuits-v1 activation must be scheduled strictly after the amendment block"
+        ),
+        "{early_msg}"
+    );
+    assert!(!early_msg.contains("v1 v2"), "{early_msg}");
+
+    // 1st amendment: schedule activation at height 500 (block 1).
+    let first = apply_signed_height("first-500", 500, false).expect("apply height 500");
+    assert!(first[0].accepted, "{first:?}");
+    assert_eq!(
+        store
+            .read_governance()
+            .expect("governance")
+            .asset_orchard_sound_circuits_v1_activation_height(),
+        Some(500)
+    );
+    assert!(
+        verify_governance(NodeOptions {
+            data_dir: data_dir.clone(),
+        })
+        .expect("verify_governance after 1st amendment")
+        .verified
+    );
+    assert!(
+        verify_blocks(NodeOptions {
+            data_dir: data_dir.clone(),
+        })
+        .expect("verify_blocks after 1st amendment")
+        .verified
+    );
+
+    // Non-earlier heights (same 500 and higher 600) are refused at proposal, commit, and
+    // direct execution with `asset_orchard_sound_circuits_v1_activation_not_earlier`, leaving
+    // governance state and verification intact.
+    for (tag, bad_height) in [("same-500", 500u32), ("later-600", 600u32)] {
+        let batch_file = build_signed_batch(tag, bad_height, false).expect("build bad batch");
+        let propose_err = crate::mempool_proposals::build_ordered_batch_proposal_with_timings(
+            &store,
+            BATCH_KIND_GOVERNANCE,
+            &batch_file,
+            None,
+            None,
+        )
+        .expect_err("proposal must refuse non-earlier sound_circuits height");
+        assert!(
+            propose_err
+                .to_string()
+                .contains("asset_orchard_sound_circuits_v1_activation_not_earlier"),
+            "{tag}: {propose_err}"
+        );
+        let apply_err = apply_governance_batch(ApplyBatchOptions {
+            data_dir: data_dir.clone(),
+            batch_file: batch_file.clone(),
+            certificate_file: None,
+        })
+        .expect_err("commit must refuse non-earlier sound_circuits height");
+        assert!(
+            apply_err
+                .to_string()
+                .contains("asset_orchard_sound_circuits_v1_activation_not_earlier"),
+            "{tag}: {apply_err}"
+        );
+        let raw_batch: GovernanceActionBatch =
+            read_json_file(&batch_file, "non-earlier governance batch").expect("read batch");
+        let mut trial_governance = store.read_governance().expect("governance");
+        let before_trial = trial_governance.clone();
+        let direct_receipts = crate::execution_actions::execute_governance_batch_with_replay(
+            &mut trial_governance,
+            None,
+            Some(&genesis),
+            &raw_batch,
+            2,
+            false,
+            &[],
+            None,
+        );
+        assert!(!direct_receipts[0].accepted, "{tag}: {direct_receipts:?}");
+        assert_eq!(
+            direct_receipts[0].code,
+            "asset_orchard_sound_circuits_v1_activation_not_earlier",
+            "{tag}: {direct_receipts:?}"
+        );
+        assert_eq!(trial_governance, before_trial);
+    }
+    assert_eq!(
+        store
+            .read_governance()
+            .expect("governance")
+            .asset_orchard_sound_circuits_v1_activation_height(),
+        Some(500)
+    );
+    assert!(
+        verify_governance(NodeOptions {
+            data_dir: data_dir.clone(),
+        })
+        .expect("verify_governance after refused non-earlier attempts")
+        .verified
+    );
+
+    // Intra-batch two-amendment checks in ensure_asset_orchard_sound_circuits_v1_activation_earlier
+    // (while current committed height is 500):
+    // - [400, 400] and [400, 450] move earlier on the first amendment but fail the second.
+    // - [400, 350] moves strictly earlier on both amendments and executes cleanly.
+    let (_, signed_400) = build_signed_amendment("intra-400", 400, false).expect("signed 400");
+    let (_, signed_400_dup) =
+        build_signed_amendment("intra-400-dup", 400, false).expect("signed 400 dup");
+    let (_, signed_450) = build_signed_amendment("intra-450", 450, false).expect("signed 450");
+    let (_, signed_350) = build_signed_amendment("intra-350", 350, false).expect("signed 350");
+    let gov_at_500 = store.read_governance().expect("governance at 500");
+    for (tag, second_amendment) in [
+        ("intra-same-400-400", signed_400_dup),
+        ("intra-later-400-450", signed_450),
+    ] {
+        let two_bad_batch = build_governance_action_batch(
+            &genesis,
+            vec![signed_400.clone(), second_amendment],
+            Vec::new(),
+        )
+        .expect("build two-amendment bad batch");
+        let guard_err =
+            crate::execution_actions::ensure_asset_orchard_sound_circuits_v1_activation_earlier(
+                &gov_at_500,
+                &two_bad_batch,
+            )
+            .expect_err("intra-batch non-earlier pair must be refused");
+        assert!(
+            guard_err
+                .to_string()
+                .contains("asset_orchard_sound_circuits_v1_activation_not_earlier"),
+            "{tag}: {guard_err}"
+        );
+        let two_bad_file = data_dir.join(format!("{tag}.batch.json"));
+        write_governance_action_batch_file(&two_bad_file, &two_bad_batch)
+            .expect("write two-amendment bad batch");
+        let prop_err = crate::mempool_proposals::build_ordered_batch_proposal_with_timings(
+            &store,
+            BATCH_KIND_GOVERNANCE,
+            &two_bad_file,
+            None,
+            None,
+        )
+        .expect_err("proposal must refuse intra-batch non-earlier pair");
+        assert!(
+            prop_err
+                .to_string()
+                .contains("asset_orchard_sound_circuits_v1_activation_not_earlier"),
+            "{tag}: {prop_err}"
+        );
+        let commit_err = apply_governance_batch(ApplyBatchOptions {
+            data_dir: data_dir.clone(),
+            batch_file: two_bad_file,
+            certificate_file: None,
+        })
+        .expect_err("commit must refuse intra-batch non-earlier pair");
+        assert!(
+            commit_err
+                .to_string()
+                .contains("asset_orchard_sound_circuits_v1_activation_not_earlier"),
+            "{tag}: {commit_err}"
+        );
+    }
+    let two_good_batch = build_governance_action_batch(
+        &genesis,
+        vec![signed_400, signed_350],
+        Vec::new(),
+    )
+    .expect("build two-amendment earlier pair");
+    crate::execution_actions::ensure_asset_orchard_sound_circuits_v1_activation_earlier(
+        &gov_at_500,
+        &two_good_batch,
+    )
+    .expect("strictly earlier intra-batch pair [400, 350] must pass");
+    let mut trial_two_good = gov_at_500;
+    let two_good_receipts = crate::execution_actions::execute_governance_batch_with_replay(
+        &mut trial_two_good,
+        None,
+        Some(&genesis),
+        &two_good_batch,
+        2,
+        false,
+        &[],
+        None,
+    );
+    assert_eq!(two_good_receipts.len(), 2);
+    assert!(
+        two_good_receipts.iter().all(|r| r.accepted),
+        "{two_good_receipts:?}"
+    );
+    assert_eq!(
+        trial_two_good.asset_orchard_sound_circuits_v1_activation_height(),
+        Some(350)
+    );
+
+    // At block_height > 1 (next block is height 2), past (1) and current (2) heights are refused.
+    for bad_past in [1u32, 2u32] {
+        let past_err = apply_signed_height(&format!("past-{bad_past}"), bad_past, false)
+            .expect_err("past/current height must be refused when block_height > 1");
+        assert!(
+            past_err
+                .to_string()
+                .contains("invalid_asset_orchard_sound_circuits_v1_activation_height"),
+            "{past_err}"
+        );
+    }
+
+    // 2nd amendment: pull activation earlier from 500 -> 300; verify_governance and verify_blocks pass.
+    let second = apply_signed_height("second-300", 300, false).expect("apply height 300");
+    assert!(second[0].accepted, "{second:?}");
+    assert_eq!(
+        store
+            .read_governance()
+            .expect("governance")
+            .asset_orchard_sound_circuits_v1_activation_height(),
+        Some(300),
+        "second earlier height must pull activation forward"
+    );
+    assert!(
+        verify_governance(NodeOptions {
+            data_dir: data_dir.clone(),
+        })
+        .expect("verify_governance after 2nd amendment")
+        .verified
+    );
+    assert!(
+        verify_blocks(NodeOptions {
+            data_dir: data_dir.clone(),
+        })
+        .expect("verify_blocks after 2nd amendment")
+        .verified
+    );
+
+    // 3rd amendment: pull activation earlier again from 300 -> 100; verify_governance and verify_blocks pass.
+    let third = apply_signed_height("third-100", 100, false).expect("apply height 100");
+    assert!(third[0].accepted, "{third:?}");
+    let governance = store.read_governance().expect("governance");
+    assert_eq!(
+        governance.asset_orchard_sound_circuits_v1_activation_height(),
+        Some(100),
+        "third earlier height must pull activation forward"
+    );
+    assert_eq!(governance.amendment_supersession_records.len(), 2);
+    assert_eq!(governance.amendment_supersession_records[0].previous_value, 500);
+    assert_eq!(governance.amendment_supersession_records[0].new_value, 300);
+    assert_eq!(governance.amendment_supersession_records[1].previous_value, 300);
+    assert_eq!(governance.amendment_supersession_records[1].new_value, 100);
+    let gov_report = verify_governance(NodeOptions {
+        data_dir: data_dir.clone(),
+    })
+    .expect("verify_governance after 3rd amendment");
+    assert!(gov_report.verified);
+    assert!(
+        verify_blocks(NodeOptions {
+            data_dir: data_dir.clone(),
+        })
+        .expect("verify_blocks after 3rd amendment")
+        .verified
+    );
+
+    // Replay-bundle supersession verification (500 -> 300 -> 100) passes cleanly and
+    // rejects a tampered previous_value with recomputed record ID.
+    let supersession_bundle = GovernanceAmendmentReplayBundle {
+        schema: "postfiat-cobalt-amendment-replay-bundle-v0".to_string(),
+        ordered_amendment_count: governance.amendments.len(),
+        ordered_activation_record_count: governance.amendment_activation_records.len(),
+        ordered_supersession_record_count: governance.amendment_supersession_records.len(),
+        ordered_rollback_record_count: governance.amendment_rollback_records.len(),
+        ordered_amendments: governance.amendments.clone(),
+        ordered_activation_records: governance.amendment_activation_records.clone(),
+        ordered_supersession_records: governance.amendment_supersession_records.clone(),
+        ordered_rollback_records: governance.amendment_rollback_records.clone(),
+        final_governance: GovernanceAmendmentReplayFinalGovernance {
+            active_validator_count: gov_report.active_validator_count,
+            crypto_policy_version: gov_report.crypto_policy_version,
+            bridge_witness_epoch: gov_report.bridge_witness_epoch,
+            authority_mode: gov_report.authority_mode,
+            amendment_count: gov_report.amendment_count,
+            latest_amendment_id: gov_report.latest_amendment_id,
+            amendment_activation_record_count: gov_report.amendment_activation_record_count,
+            latest_amendment_activation_record_id: gov_report.latest_amendment_activation_record_id,
+            amendment_supersession_record_count: gov_report.amendment_supersession_record_count,
+            latest_amendment_supersession_record_id: gov_report
+                .latest_amendment_supersession_record_id,
+            amendment_rollback_record_count: gov_report.amendment_rollback_record_count,
+            latest_amendment_rollback_record_id: gov_report.latest_amendment_rollback_record_id,
+        },
+    };
+    let supersession_bundle_file = data_dir.join("sound-circuits-supersession-replay-bundle.json");
+    atomic_write(
+        &supersession_bundle_file,
+        serde_json::to_string_pretty(&supersession_bundle).expect("serialize bundle"),
+    )
+    .expect("write supersession replay bundle");
+    assert!(
+        verify_governance_amendment_replay_bundle(GovernanceAmendmentReplayVerifyOptions {
+            bundle_file: supersession_bundle_file,
+        })
+        .expect("verify supersession replay bundle")
+        .verified
+    );
+    let mut tampered_supersession_bundle = supersession_bundle;
+    tampered_supersession_bundle.ordered_supersession_records[1].previous_value = 500;
+    let tampered_supersession_id = governance_amendment_supersession_record_id(
+        &tampered_supersession_bundle.ordered_supersession_records[1],
+    );
+    tampered_supersession_bundle.ordered_supersession_records[1].supersession_record_id =
+        tampered_supersession_id.clone();
+    tampered_supersession_bundle
+        .final_governance
+        .latest_amendment_supersession_record_id = tampered_supersession_id;
+    let tampered_supersession_file =
+        data_dir.join("sound-circuits-tampered-supersession-replay-bundle.json");
+    atomic_write(
+        &tampered_supersession_file,
+        serde_json::to_string_pretty(&tampered_supersession_bundle)
+            .expect("serialize tampered bundle"),
+    )
+    .expect("write tampered supersession bundle");
+    let tampered_supersession_err =
+        verify_governance_amendment_replay_bundle(GovernanceAmendmentReplayVerifyOptions {
+            bundle_file: tampered_supersession_file,
+        })
+        .expect_err(
+            "replay bundle verification must reject mismatched supersession previous_value",
+        );
+    assert!(
+        tampered_supersession_err
+            .to_string()
+            .contains("governance amendment supersession record previous value mismatch"),
+        "unexpected tampered supersession error: {tampered_supersession_err}"
+    );
+
+    let compat = asset_execution_compatibility_for_genesis_and_governance(&genesis, &governance);
+    assert!(!compat.asset_orchard_sound_circuits_v1_active(99));
+    assert!(compat.asset_orchard_sound_circuits_v1_active(100));
+    assert!(compat.asset_orchard_sound_circuits_v1_active(101));
+
+    // Direct supersession-record replay check for a synthetic non-monotonic 3-amendment
+    // earliest-wins sequence (200 -> 500 -> 300): previous_value at the 3rd amendment is
+    // the earliest materialized value (200), not the 2nd amendment's value (500).
+    let mut synthetic = GovernanceState::new(genesis.validator_count);
+    for (idx, value) in [(1u64, 200u32), (2, 500), (3, 300)] {
+        let amendment = postfiat_consensus_cobalt::ratify_governance_amendment(
+            &cobalt_domain(&genesis),
+            &EssentialSubsetConfig {
+                validators: validators.clone(),
+                quorum: validators.len(),
+            },
+            postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
+            value,
+            validators.clone(),
+        )
+        .expect("ratify synthetic amendment");
+        apply_governance_amendment_with_lifecycle_records(
+            &mut synthetic,
+            amendment,
+            &format!("synthetic-batch-{idx}"),
+            idx,
+        );
+    }
+    assert_eq!(synthetic.amendment_supersession_records.len(), 2);
+    assert_eq!(synthetic.amendment_supersession_records[0].previous_value, 200);
+    assert_eq!(synthetic.amendment_supersession_records[1].previous_value, 200);
+    verify_governance_amendment_supersession_records(&genesis, &synthetic)
+        .expect("supersession verification must track replayed earliest-wins value across 3 amendments");
+
+    // Rollback-record and replay-bundle rollback verification (500 -> 300 -> 500):
+    // live consensus blocks non-earlier heights, but replay-bundle rollback helpers
+    // must still compute the exact replayed previous_value (300) and fail on tampering
+    // with a recomputed rollback record ID.
+    let mut rollback_state = GovernanceState::new(genesis.validator_count);
+    let rollback_specs = [
+        (
+            1u64,
+            500u32,
+            postfiat_consensus_cobalt::GovernanceAmendmentLifecycle::immediate(),
+        ),
+        (
+            2u64,
+            300u32,
+            postfiat_consensus_cobalt::GovernanceAmendmentLifecycle::immediate(),
+        ),
+        (
+            3u64,
+            500u32,
+            postfiat_consensus_cobalt::GovernanceAmendmentLifecycle {
+                activation_height: 1,
+                veto_until_height: 0,
+                paused: false,
+            },
+        ),
+    ];
+    for (idx, value, lifecycle) in rollback_specs {
+        let amendment = postfiat_consensus_cobalt::ratify_governance_amendment_with_lifecycle(
+            &cobalt_domain(&genesis),
+            &EssentialSubsetConfig {
+                validators: validators.clone(),
+                quorum: validators.len(),
+            },
+            postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
+            value,
+            validators.clone(),
+            lifecycle,
+        )
+        .expect("ratify synthetic rollback amendment");
+        apply_governance_amendment_with_lifecycle_records(
+            &mut rollback_state,
+            amendment,
+            &format!("rollback-batch-{idx}"),
+            idx,
+        );
+    }
+    let expected_rollbacks =
+        crate::execution_actions::expected_governance_amendment_rollbacks_with_previous(
+            genesis.validator_count,
+            &rollback_state.amendments,
+        );
+    assert_eq!(expected_rollbacks.len(), 1);
+    assert_eq!(expected_rollbacks[0].3, 300);
+    assert_eq!(rollback_state.amendment_rollback_records.len(), 1);
+    assert_eq!(rollback_state.amendment_rollback_records[0].previous_value, 300);
+    assert_eq!(rollback_state.amendment_rollback_records[0].restored_value, 500);
+    let rollback_bundle = GovernanceAmendmentReplayBundle {
+        schema: "postfiat-cobalt-amendment-replay-bundle-v0".to_string(),
+        ordered_amendment_count: rollback_state.amendments.len(),
+        ordered_activation_record_count: rollback_state.amendment_activation_records.len(),
+        ordered_supersession_record_count: rollback_state.amendment_supersession_records.len(),
+        ordered_rollback_record_count: rollback_state.amendment_rollback_records.len(),
+        ordered_amendments: rollback_state.amendments.clone(),
+        ordered_activation_records: rollback_state.amendment_activation_records.clone(),
+        ordered_supersession_records: rollback_state.amendment_supersession_records.clone(),
+        ordered_rollback_records: rollback_state.amendment_rollback_records.clone(),
+        final_governance: GovernanceAmendmentReplayFinalGovernance {
+            active_validator_count: rollback_state.active_validator_count,
+            crypto_policy_version: rollback_state.crypto_policy_version,
+            bridge_witness_epoch: rollback_state.bridge_witness_epoch,
+            authority_mode: rollback_state.authority_mode,
+            amendment_count: rollback_state.amendments.len(),
+            latest_amendment_id: rollback_state
+                .amendments
+                .last()
+                .map(|a| a.amendment_id.clone())
+                .unwrap_or_default(),
+            amendment_activation_record_count: rollback_state.amendment_activation_records.len(),
+            latest_amendment_activation_record_id: rollback_state
+                .amendment_activation_records
+                .last()
+                .map(|r| r.activation_record_id.clone())
+                .unwrap_or_default(),
+            amendment_supersession_record_count: rollback_state
+                .amendment_supersession_records
+                .len(),
+            latest_amendment_supersession_record_id: rollback_state
+                .amendment_supersession_records
+                .last()
+                .map(|r| r.supersession_record_id.clone())
+                .unwrap_or_default(),
+            amendment_rollback_record_count: rollback_state.amendment_rollback_records.len(),
+            latest_amendment_rollback_record_id: rollback_state
+                .amendment_rollback_records
+                .last()
+                .map(|r| r.rollback_record_id.clone())
+                .unwrap_or_default(),
+        },
+    };
+    let rollback_bundle_file = data_dir.join("sound-circuits-rollback-replay-bundle.json");
+    atomic_write(
+        &rollback_bundle_file,
+        serde_json::to_string_pretty(&rollback_bundle).expect("serialize rollback bundle"),
+    )
+    .expect("write rollback replay bundle");
+    assert!(
+        verify_governance_amendment_replay_bundle(GovernanceAmendmentReplayVerifyOptions {
+            bundle_file: rollback_bundle_file,
+        })
+        .expect("verify rollback replay bundle")
+        .verified
+    );
+    let mut tampered_rollback_bundle = rollback_bundle;
+    tampered_rollback_bundle.ordered_rollback_records[0].previous_value = 500;
+    let tampered_rollback_id = governance_amendment_rollback_record_id(
+        &tampered_rollback_bundle.ordered_rollback_records[0],
+    );
+    tampered_rollback_bundle.ordered_rollback_records[0].rollback_record_id =
+        tampered_rollback_id.clone();
+    tampered_rollback_bundle
+        .final_governance
+        .latest_amendment_rollback_record_id = tampered_rollback_id;
+    let tampered_rollback_file =
+        data_dir.join("sound-circuits-tampered-rollback-replay-bundle.json");
+    atomic_write(
+        &tampered_rollback_file,
+        serde_json::to_string_pretty(&tampered_rollback_bundle)
+            .expect("serialize tampered rollback bundle"),
+    )
+    .expect("write tampered rollback bundle");
+    let tampered_rollback_err =
+        verify_governance_amendment_replay_bundle(GovernanceAmendmentReplayVerifyOptions {
+            bundle_file: tampered_rollback_file,
+        })
+        .expect_err("replay bundle verification must reject mismatched rollback previous_value");
+    assert!(
+        tampered_rollback_err
+            .to_string()
+            .contains("governance amendment rollback record previous value mismatch"),
+        "unexpected tampered rollback error: {tampered_rollback_err}"
+    );
+
+    fs::remove_dir_all(&data_dir).expect("cleanup");
 }

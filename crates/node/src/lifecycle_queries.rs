@@ -1612,12 +1612,12 @@ pub fn status(options: NodeOptions) -> io::Result<StatusReport> {
             postfiat_types::orchard_ingress_binding_v1_activation_height(&genesis, &governance),
         orchard_ingress_binding_v1_active:
             postfiat_types::orchard_ingress_binding_v1_activation_height(&genesis, &governance)
-                .map(|activation_height| block_height >= activation_height),
+                .map(|activation_height| activation_height > 0 && block_height >= activation_height),
         asset_orchard_sound_circuits_v1_activation_height: governance
             .asset_orchard_sound_circuits_v1_activation_height(),
         asset_orchard_sound_circuits_v1_active: governance
             .asset_orchard_sound_circuits_v1_activation_height()
-            .map(|activation_height| block_height.saturating_add(1) >= activation_height),
+            .map(|activation_height| activation_height > 0 && block_height >= activation_height),
     })
 }
 
