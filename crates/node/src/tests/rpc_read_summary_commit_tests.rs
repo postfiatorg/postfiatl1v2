@@ -341,6 +341,17 @@ impl SummaryChain {
         );
     }
 
+    fn admit(&mut self, validator: &str, seed: u8) {
+        let new = ValidatorRegistryEntry {
+            node_id: validator.to_string(),
+            algorithm_id: postfiat_crypto_provider::ML_DSA_65_ALGORITHM.to_string(),
+            public_key_hex: bytes_to_hex(&ml_dsa_65_keygen_from_seed(&[seed; 32]).public_key),
+            active: true,
+        };
+        let tag = format!("admit-{validator}-{}", self.tip());
+        self.registry_update(&tag, VALIDATOR_REGISTRY_OP_ADMIT, validator, None, Some(new));
+    }
+
     /// `status`, the `server_info` registry count and `fastpay_recovery_committee`
     /// (current, each epoch, an unknown one) from the summary, then from the
     /// store with the summary removed: equal except the work counters. Returns
@@ -383,6 +394,22 @@ impl SummaryChain {
     }
 }
 
+/// Review point 5: the states at risk are present (FastPay committee and
+/// policy, NAV asset) and both paths answer them equally.
+#[test]
+fn read_summary_equals_the_store_with_fastpay_committee_and_nav_asset() {
+    let chain = SummaryChain::new("equal");
+    chain.commit_block();
+    let report = chain.assert_summary_equals_store("empty block");
+    assert_eq!(report.block_height, 2);
+    assert_eq!(report.active_nav_profiles.len(), 1, "NAV asset present");
+    let health = report.fastpay_committee.expect("FastPay committee present");
+    assert_eq!(health.active.as_ref().expect("epoch 1").eligible_signers, 4);
+    let committee = fastpay_recovery_committee(&chain.dir, None).expect("committee");
+    assert_eq!(committee.committee.committee_epoch, 1);
+    let _ = std::fs::remove_dir_all(&chain.root);
+}
+
 /// Review point 1. On the block where a key rotation takes effect, the
 /// summary's FastPay committee health is the one `status` reads from the
 /// store right after that commit (the rotated key), not the one of the
@@ -401,6 +428,19 @@ fn read_summary_fastpay_health_uses_the_rotated_key_on_the_rotation_block() {
     );
     chain.commit_block();
     chain.assert_summary_equals_store("block after the rotation");
+    let _ = std::fs::remove_dir_all(&chain.root);
+}
+
+/// Review points 1 and 5: the same on the block where an admission takes
+/// effect, and the block after it.
+#[test]
+fn read_summary_equals_the_store_on_and_after_an_admission_block() {
+    let mut chain = SummaryChain::new("admission");
+    chain.commit_block();
+    chain.admit("validator-4", 94);
+    chain.assert_summary_equals_store("admission block");
+    chain.commit_block();
+    chain.assert_summary_equals_store("block after the admission");
     let _ = std::fs::remove_dir_all(&chain.root);
 }
 

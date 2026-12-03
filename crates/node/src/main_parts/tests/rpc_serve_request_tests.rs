@@ -1725,6 +1725,104 @@ mod rpc_serve_request_tests {
         std::fs::remove_dir_all(root).expect("cleanup health stamp root");
     }
 
+    /// A one-validator transactional chain at height 2, committed by
+    /// `apply_batch` (the commit writes the read summary).
+    fn read_summary_fixture(label: &str) -> PathBuf {
+        let root = env::temp_dir().join(format!(
+            "postfiat-read-summary-{label}-{}-{}",
+            process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        init_consensus_v2(InitConsensusV2Options {
+            data_dir: root.clone(),
+            chain_id: format!("read-summary-{label}"),
+            node_id: "validator-0".to_string(),
+            validator_count: 1,
+            activation_height: 1000,
+            storage_activation_height: Some(1),
+        })
+        .expect("initialize transactional fixture");
+        for _ in 0..2 {
+            let batch_file = root.join("transfer.batch.json");
+            create_transfer_batch(BatchTransferOptions {
+                data_dir: root.clone(),
+                key_file: Some(root.join(postfiat_node::FAUCET_KEY_FILE)),
+                to: "pfreadsummary00000000000000000000000000001".to_string(),
+                amount: 250_000,
+                batch_file: batch_file.clone(),
+            })
+            .expect("build transfer");
+            let receipts = apply_batch(ApplyBatchOptions {
+                data_dir: root.clone(),
+                batch_file,
+                certificate_file: None,
+            })
+            .expect("commit transfer");
+            assert!(receipts.iter().all(|receipt| receipt.accepted), "{receipts:?}");
+        }
+        assert!(root.join("rpc_read_summary.v1").is_file());
+        root
+    }
+
+    fn redb_file(dir: &Path) -> PathBuf {
+        fn find(dir: &Path) -> Option<PathBuf> {
+            for entry in fs::read_dir(dir).ok()?.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    if let Some(found) = find(&path) {
+                        return Some(found);
+                    }
+                } else if path.extension().is_some_and(|extension| extension == "redb") {
+                    return Some(path);
+                }
+            }
+            None
+        }
+        find(dir).expect("transactional database file")
+    }
+
+    /// Review point 5, the common case: the validator holds the database (its
+    /// writer lease) and the summary names the tip. `status`, `server_info`
+    /// and `fastpay_recovery_committee` answer the current tip at once, with
+    /// no earlier report cached, instead of waiting for the lease.
+    #[test]
+    fn rpc_serve_answers_from_the_summary_at_once_while_the_database_is_held() {
+        let root = read_summary_fixture("held");
+        postfiat_storage::transactional::release_inactive_shared_transactional_stores()
+            .expect("close this process's idle handle");
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(redb_file(&root))
+            .expect("open database file");
+        held.try_lock().expect("hold the database as the validator does");
+        let started = Instant::now();
+        let (status_answer, info_answer, committee_answer) =
+            postfiat_storage::transactional::with_writer_lease_deadline(
+                Duration::from_millis(250),
+                || {
+                    (
+                        rpc_serve_cached_status(&root, &Mutex::new(RpcServeHealthCache::default())),
+                        rpc_serve_server_info(&root, &Mutex::new(RpcServeHealthCache::default())),
+                        postfiat_node::fastpay_recovery_committee(&root, None),
+                    )
+                },
+            );
+        let elapsed = started.elapsed();
+        let (report, hit) = status_answer.expect("status while the database is held");
+        assert!(!hit, "a fresh answer, not a cached one");
+        assert_eq!(report.block_height, 2);
+        let (info, _) = info_answer.expect("server_info while the database is held");
+        assert_eq!(info["ledger"]["height"], 2);
+        // No FastPay policy on this chain: the committee read answers that,
+        // not `storage_writer_busy`.
+        let error = committee_answer.expect_err("no FastPay policy");
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported, "{error}");
+        assert!(elapsed < Duration::from_millis(250), "waited {elapsed:?}");
+        drop(held);
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
     #[test]
     fn rpc_serve_status_cache_expires_after_transactional_commit() {
         let root = env::temp_dir().join(format!(
