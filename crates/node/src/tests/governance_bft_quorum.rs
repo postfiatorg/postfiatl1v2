@@ -2884,24 +2884,29 @@ fn commit_non_governance_block(c: &C) {
 }
 
 /// Review of 36e1a4c48, point 5: the block clock's committee look-back after a
-/// refused rotation and its correction.
+/// refused rotation. Second read of #403: the refused rotation must name a
+/// key the validator no longer had, or skipping it changes nothing. Here
+/// validator-1's second rotation, bound to the genesis root, is refused at 5
+/// (stale root) after the first applied at 4; its recorded previous key is
+/// the genesis key, while blocks above 4 are signed with the first's key.
 #[test]
 fn block_clock_committee_after_a_refused_rotation_and_correction() {
-    let (c, fresh) = chain_with_refused_rotation_and_correction("clock-refused");
+    let (c, ids, first_key, _) = chain_with_pre_gate_stale_rotation("clock-refused", 1);
     let governance = c.store.read_governance().unwrap();
+    assert_eq!(governance.refused_validator_registry_update_ids, [ids[1].clone()]);
     let registry = read_validator_registry_file(&c.dir.join(VALIDATOR_REGISTRY_FILE)).unwrap();
     let original =
         read_validator_registry_file(&c.dir.join(VALIDATOR_REGISTRY_GENESIS_FILE)).unwrap()
-            .validators[0]
+            .validators[1]
             .public_key_hex
             .clone();
-    for (height, key) in [(3, &original), (4, &original), (5, &original), (6, &fresh)] {
+    for (height, key) in [(3, &original), (4, &original), (5, &first_key), (6, &first_key)] {
         let committee = crate::block_clock::committee_at(&governance, &registry, height).unwrap();
         assert_eq!(committee.validators, c.validators, "members at {height}");
         assert_eq!(
-            committee.key("validator-0").map(|(_, key)| key),
+            committee.key("validator-1").map(|(_, key)| key),
             Some(key),
-            "validator-0 key at {height}"
+            "validator-1 key at {height}"
         );
     }
 }
@@ -3075,14 +3080,12 @@ fn governance_bft_refuses_a_validator_set_larger_than_the_registry_unbuilt() {
     assert!(built() - before <= 6, "built {} ids", built() - before);
 }
 
-/// Second read of #403, point 2: two rotations admitted before the gate,
-/// both bound to the genesis registry root; the first applies at the gate,
-/// so the second's root is stale at its activation after the gate. It is
-/// recorded as refused (the same in replay) and its activation height
-/// commits instead of failing for every node.
-#[test]
-fn governance_bft_refuses_a_pre_gate_update_with_a_stale_root_at_activation() {
-    let mut c = chain("pre-gate-stale-root", 6);
+/// A chain of six with the gate at 4 and two rotations admitted before it,
+/// both bound to the genesis registry root: validator-1 onto a fresh key due
+/// at 4 (it applies), then validator-`second` due at 5 (its root is stale
+/// there). Returns at tip 5 with the update ids and the two keys.
+fn chain_with_pre_gate_stale_rotation(label: &str, second: usize) -> (C, Vec<String>, String, String) {
+    let mut c = chain(label, 6);
     crate::storage_commit::ensure_validator_registry_genesis(&c.store).unwrap();
     let (gate, _) = signed_amendment_batch(
         &c,
@@ -3100,10 +3103,10 @@ fn governance_bft_refuses_a_pre_gate_update_with_a_stale_root_at_activation() {
             .unwrap();
     assert!(apply_file(&c, first).unwrap().iter().all(|r| r.accepted));
     let second_key = bytes_to_hex(&ml_dsa_65_keygen_from_seed(&[236; 32]).public_key);
-    let second =
-        signed_key_rotation_batch_activating(&c, 2, &second_key, "second", &[0, 1, 2, 3, 4], 2)
+    let second_batch =
+        signed_key_rotation_batch_activating(&c, second, &second_key, "second", &[0, 1, 2, 3, 4], 2)
             .unwrap();
-    assert!(apply_file(&c, second).unwrap().iter().all(|r| r.accepted));
+    assert!(apply_file(&c, second_batch).unwrap().iter().all(|r| r.accepted));
     assert_eq!(tip(&c), 3);
     let governance = c.store.read_governance().unwrap();
     let ids: Vec<String> = governance
@@ -3125,6 +3128,18 @@ fn governance_bft_refuses_a_pre_gate_update_with_a_stale_root_at_activation() {
         .unwrap_or_else(|error| panic!("the second's activation height commits: {error}"));
     assert!(receipts.iter().all(|r| r.accepted), "{receipts:?}");
     assert_eq!(tip(&c), 5);
+    (c, ids, first_key, second_key)
+}
+
+/// Second read of #403, point 2: two rotations admitted before the gate,
+/// both bound to one root; the first applies at the gate, so the second's
+/// root is stale at its activation after the gate. It is recorded as
+/// refused (the same in replay) and its activation height commits instead
+/// of failing for every node.
+#[test]
+fn governance_bft_refuses_a_pre_gate_update_with_a_stale_root_at_activation() {
+    let (c, ids, first_key, second_key) =
+        chain_with_pre_gate_stale_rotation("pre-gate-stale-root", 2);
     let governance = c.store.read_governance().unwrap();
     assert_eq!(governance.refused_validator_registry_update_ids, [ids[1].clone()]);
     let registry = read_validator_registry_file(&c.dir.join(VALIDATOR_REGISTRY_FILE)).unwrap();
