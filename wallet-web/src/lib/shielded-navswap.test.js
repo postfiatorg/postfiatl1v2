@@ -638,6 +638,7 @@ test('Asset-Orchard ingress helpers gate commitment_opening on chain status and 
     { ok: false, error: { code: 'status_unavailable', message: 'validator status RPC unavailable' } },
     { ok: false, code: 'shielded_ingress_status_unavailable', message: 'Could not read chain status' },
     { ok: false, orchard_ingress_binding_v1_activation_height: 500 },
+    { ok: false, result: { orchard_ingress_binding_v1_activation_height: null } },
     { result: { ok: false, code: 'status_unavailable' } },
   ]) {
     assert.throws(
