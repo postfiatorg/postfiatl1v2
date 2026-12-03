@@ -2761,22 +2761,31 @@ fn copy_data_dir(source: &Path, target: &Path) {
 /// block 1. `v0` is validator-3's node under test and holds every key; `v1`
 /// to `v3` are copies that keep the consensus v2 safety state of validators
 /// 0-2. Every certificate holds validators 0-2, so validator-3's vote is never
-/// in one.
+/// in one. The late-vote window is the largest a genesis may set: a debug
+/// build takes about 7 s of wall clock per block here (more on a shared
+/// runner), so three blocks can outlast the default 30 s window, and the
+/// tests would then hinge on how fast the machine is.
 fn four_validator_block_clock_chain(root: &Path) -> PathBuf {
     let data_dir = root.join("v0");
-    postfiat_node::init_consensus_v2_with_native_supply_and_activations(
-        InitConsensusV2Options {
-            data_dir: data_dir.clone(),
-            chain_id: "postfiat-attendance-resend-test".to_string(),
-            node_id: "validator-0".to_string(),
-            validator_count: 4,
-            activation_height: 1,
-            storage_activation_height: None,
-        },
-        postfiat_types::GENESIS_NATIVE_SUPPLY_ATOMS,
-        Some(1),
-        Some(1),
+    let mut genesis =
+        postfiat_types::Genesis::new_with_validator_count("postfiat-attendance-resend-test", 4)
+            .with_native_supply_atoms(postfiat_types::GENESIS_NATIVE_SUPPLY_ATOMS);
+    genesis.consensus_v2_activation_height = Some(1);
+    genesis.heartbeat_block_activation_height = Some(1);
+    genesis.block_clock_activation_height = Some(1);
+    genesis.late_vote_window_ms = Some(postfiat_types::MAX_LATE_VOTE_WINDOW_MS);
+    let genesis_file = root.join("genesis.json");
+    std::fs::create_dir_all(root).expect("root");
+    std::fs::write(
+        &genesis_file,
+        serde_json::to_vec(&genesis).expect("genesis json"),
     )
+    .expect("write genesis");
+    postfiat_node::init_from_genesis_file(postfiat_node::InitFromGenesisFileOptions {
+        data_dir: data_dir.clone(),
+        node_id: "validator-0".to_string(),
+        genesis_file,
+    })
     .expect("init four validators with the block clock");
     validator_keys(ValidatorKeysOptions {
         data_dir: data_dir.clone(),

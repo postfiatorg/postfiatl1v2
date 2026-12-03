@@ -995,6 +995,7 @@ pub fn own_attendance_votes_to_send(
     let mut committees = Committees::new(&governance, &registry);
     let mut signer = None;
     let mut votes = Vec::new();
+    let mut sent = Vec::new();
     for (height, notes) in noted {
         for (block_id, note) in notes {
             let pending = match recent_block(&blocks, height) {
@@ -1053,9 +1054,15 @@ pub fn own_attendance_votes_to_send(
                     vote
                 }
             };
-            atomic_write(&note, now.to_string().as_bytes())?;
             votes.push(vote);
+            sent.push(note);
         }
+    }
+    // Stamped when handed out for sending, after any signing: the resend
+    // interval runs from then, however long signing took.
+    let sent_at = unix_now_ms().to_string();
+    for note in sent {
+        atomic_write(&note, sent_at.as_bytes())?;
     }
     Ok(votes)
 }
