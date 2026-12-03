@@ -495,3 +495,217 @@ mod bounded_accept_tests {
         );
     }
 }
+
+/// N13 (16 validators and above stop making blocks): the persistent vote
+/// streams leave one open connection from every peer that has proposed. An
+/// open connection that waits between requests must not keep a request slot,
+/// or at 16 validators and above no slot is left for blocks, timeout votes
+/// and catch-up.
+#[cfg(test)]
+mod request_slot_tests {
+    use super::*;
+    use std::io::Write;
+    use std::sync::atomic::AtomicBool;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// Peers that each keep one connection open after one request, as the
+    /// vote stream pool does: the request cap of the service before N13.
+    const HELD_CONNECTIONS: usize = 16;
+    /// How long a request on one more connection may wait for its answer.
+    const NEW_REQUEST_BOUND: Duration = Duration::from_secs(2);
+
+    struct ServedValidator {
+        root: PathBuf,
+        data_dir: PathBuf,
+        topology: NetworkTopology,
+        local_status: StatusReport,
+        address: String,
+        shutdown: Arc<AtomicBool>,
+        serve: Option<thread::JoinHandle<Result<TransportValidatorServeReport, String>>>,
+    }
+
+    impl ServedValidator {
+        fn start(label: &str, timeout_ms: u64) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "postfiat-transport-slots-{label}-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .expect("clock")
+                    .as_nanos()
+            ));
+            let data_dir = root.join("validator-0");
+            postfiat_node::init_consensus_v2_with_heartbeat_activation(
+                InitConsensusV2Options {
+                    data_dir: data_dir.clone(),
+                    chain_id: "postfiat-transport-slots".to_string(),
+                    node_id: "validator-0".to_string(),
+                    validator_count: 1,
+                    activation_height: 1,
+                    storage_activation_height: None,
+                },
+                Some(1),
+            )
+            .expect("init validator chain");
+            let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind transport");
+            let port = listener.local_addr().expect("listener address").port();
+            let local_status = status(NodeOptions {
+                data_dir: data_dir.clone(),
+            })
+            .expect("status");
+            let topology = NetworkTopology {
+                topology_id: "transport-slots-topology".to_string(),
+                chain_id: local_status.chain_id.clone(),
+                genesis_hash: local_status.genesis_hash.clone(),
+                protocol_version: local_status.protocol_version,
+                peers: vec![postfiat_network::PeerInfo {
+                    node_id: local_status.node_id.clone(),
+                    host: "127.0.0.1".to_string(),
+                    p2p_port: port,
+                    rpc_port: port.saturating_add(1),
+                    p2p_address: format!("127.0.0.1:{port}"),
+                }],
+            };
+            let topology_file = root.join("topology.json");
+            std::fs::write(
+                &topology_file,
+                serde_json::to_vec_pretty(&topology).expect("topology json"),
+            )
+            .expect("write topology");
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let serve_shutdown = Arc::clone(&shutdown);
+            let serve_dir = data_dir.clone();
+            let serve = thread::spawn(move || {
+                transport_validator_serve_inner(
+                    serve_dir.clone(),
+                    topology_file,
+                    serve_dir.join(VALIDATOR_KEYS_FILE),
+                    serve_dir.join("transport-votes"),
+                    Some("127.0.0.1".to_string()),
+                    100_000,
+                    timeout_ms,
+                    None,
+                    true,
+                    Some(TransportShieldedVerifierPrewarmReport {
+                        schema: "postfiat-transport-shielded-verifier-prewarm-v1".to_string(),
+                        requested: true,
+                        total_ms: 0.0,
+                        asset_orchard_swap_verifier_warm: true,
+                        asset_orchard_swap_verifier_ms: Some(0.0),
+                        asset_orchard_private_egress_verifier_warm: true,
+                        asset_orchard_private_egress_verifier_ms: Some(0.0),
+                        asset_orchard_private_egress_verifier_breakdown: None,
+                    }),
+                    false,
+                    Some(listener),
+                    &serve_shutdown,
+                )
+            });
+            Self {
+                root,
+                data_dir,
+                topology,
+                local_status,
+                address: format!("127.0.0.1:{port}"),
+                shutdown,
+                serve: Some(serve),
+            }
+        }
+
+        /// A signed health request, the cheapest request the service answers
+        /// on the same connection.
+        fn health_request(&self) -> String {
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let nonce = hash_hex(
+                "postfiat.transport.health.nonce.v1",
+                format!("request-slot-test:{}:{counter}", std::process::id()).as_bytes(),
+            );
+            let payload = transport_health_request_payload(&self.topology.topology_id, &nonce)
+                .expect("health payload");
+            let frame = frame_message(
+                &network_domain_from_topology(&self.topology),
+                self.local_status.node_id.clone(),
+                Some(self.local_status.node_id.clone()),
+                TRANSPORT_HEALTH_REQUEST_TOPIC,
+                &payload,
+            )
+            .expect("health frame");
+            let auth = sign_transport_envelope_auth(
+                &self.data_dir,
+                &self.topology,
+                &self.local_status.node_id,
+                &frame,
+            )
+            .expect("sign health request");
+            serde_json::to_string(&TransportHealthRequestEnvelope {
+                schema: TRANSPORT_HEALTH_REQUEST_SCHEMA.to_string(),
+                topology_id: self.topology.topology_id.clone(),
+                frame,
+                auth,
+                nonce,
+            })
+            .expect("health request json")
+        }
+
+        /// One request and its answer on `stream`, which stays open.
+        fn exchange(&self, stream: &mut TcpStream, read_bound: Duration) -> Result<String, String> {
+            stream
+                .set_read_timeout(Some(read_bound))
+                .map_err(|error| error.to_string())?;
+            let request = self.health_request();
+            stream
+                .write_all(request.as_bytes())
+                .and_then(|_| stream.write_all(b"\n"))
+                .and_then(|_| stream.flush())
+                .map_err(|error| format!("request write failed: {error}"))?;
+            let line = read_transport_line(stream, "health response")?;
+            let schema = transport_envelope_schema(&line)?;
+            if schema != TRANSPORT_HEALTH_RESPONSE_SCHEMA {
+                return Err(format!("unexpected answer: {line}"));
+            }
+            Ok(line)
+        }
+    }
+
+    impl Drop for ServedValidator {
+        fn drop(&mut self) {
+            self.shutdown.store(true, Ordering::Release);
+            if let Some(serve) = self.serve.take() {
+                let _ = serve.join();
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn idle_open_connections_leave_request_slots_free() {
+        // The long timeout of the live units (`--timeout-ms 900000`) is cut
+        // to 15 s, which is still far above the bound asserted here.
+        let validator = ServedValidator::start("idle-held", 15_000);
+        let mut held = Vec::with_capacity(HELD_CONNECTIONS);
+        for peer in 0..HELD_CONNECTIONS {
+            let mut stream = TcpStream::connect(&validator.address).expect("connect held peer");
+            validator
+                .exchange(&mut stream, Duration::from_secs(10))
+                .unwrap_or_else(|error| panic!("held peer {peer} was not served: {error}"));
+            held.push(stream);
+        }
+
+        let mut fresh = TcpStream::connect(&validator.address).expect("connect one more peer");
+        let started = Instant::now();
+        let answer = validator.exchange(&mut fresh, NEW_REQUEST_BOUND);
+        assert!(
+            answer.is_ok(),
+            "a request on connection {} was not answered within {:?} while {HELD_CONNECTIONS} \
+             peers each keep one idle connection open (waited {:?}): {answer:?}",
+            HELD_CONNECTIONS + 1,
+            NEW_REQUEST_BOUND,
+            started.elapsed()
+        );
+        // The idle connections are still open and still served.
+        validator
+            .exchange(&mut held[0], NEW_REQUEST_BOUND)
+            .expect("a held connection serves its next request");
+    }
+}
