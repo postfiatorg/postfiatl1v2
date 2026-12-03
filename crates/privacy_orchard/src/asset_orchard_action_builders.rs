@@ -1720,23 +1720,25 @@ fn build_asset_orchard_private_primary_action(
         proof: AssetOrchardProofBytes::from_bytes(&proof)?,
         spend_authorization_signature: placeholder,
     };
-    let sighash = action.sighash(
+    let sighash = action.sighash_for_sound_circuits(
         chain_id,
         genesis_hash,
         protocol_version,
         settlement_asset_id,
         native_nav_asset_id,
+        sound_circuits_active,
     )?;
     action.spend_authorization_signature = AssetOrchardSpendAuthSignature::from_orchard(
         &signing_key.randomize(&alpha).sign(OsRng, &sighash),
     );
     action.validate_for_sound_circuits(sound_circuits_active)?;
-    action.verify_spend_authorization(
+    action.verify_spend_authorization_for_sound_circuits(
         chain_id,
         genesis_hash,
         protocol_version,
         settlement_asset_id,
         native_nav_asset_id,
+        sound_circuits_active,
     )?;
     let action_assembly_and_authorization_ns = private_primary_elapsed_ns(assembly_start);
     Ok(AssetOrchardPrivatePrimaryIssueBuildResult {

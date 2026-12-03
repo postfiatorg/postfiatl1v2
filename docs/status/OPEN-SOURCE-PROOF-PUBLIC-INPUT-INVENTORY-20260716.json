@@ -5,7 +5,7 @@
   "source_hashes": {
     "crates/privacy_orchard/src/asset_orchard.rs": "00400991596de687b302ac6efe2151436569d392d76206ab109aedaf67a38b4f",
     "crates/privacy_orchard/src/asset_orchard_circuit.rs": "9406e50bde2a871c2629d0f47c48a5f3908c3fd933026e7a256efaa8d84e5b64",
-    "crates/privacy_orchard/src/verify.rs": "7c6748922d2d29081505746d7f43ba881e40d1ab73927fe93ef9e38a166c31ac",
+    "crates/privacy_orchard/src/verify.rs": "0d364c5c749466b77bbf8dcb17dbc796603a0ad8849d8bffeac5de45a6f07549",
     "crates/execution/src/nav_sp1_verifier.rs": "04ba754797c122c326e71fe2ed99452f559f387367b4128c0979eb6574d4ff54",
     "crates/nav_reserve_protocol/src/lib.rs": "8de1f518993479564da9bd6c400826490cd4875abf8fd18ecc0008216b8ce228",
     "crates/proofs/src/lib.rs": "6ad08dd265fc25958daf6e0ae3d55bbecaa13cdebdcafc9739c2d682d0eb4527",

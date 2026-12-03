@@ -340,11 +340,12 @@ fn private_primary_issue_builder_proves_exact_output_and_verifies_both_proofs() 
         ASSET_ORCHARD_POOL_ID_V1,
     )
     .expect("domain");
-    crate::verify_serialized_asset_orchard_private_primary_issue_action(
+    crate::verify_serialized_asset_orchard_private_primary_issue_action_with_cutover(
         &built.action,
         &domain,
         &settlement_asset_id,
         &native_nav_asset_id,
+        true,
     )
     .expect("both proofs verify");
     assert_eq!(built.output_note.value, 1_000_000);
@@ -405,11 +406,12 @@ fn private_primary_redeem_builder_proves_exact_output_and_verifies_both_proofs()
         ASSET_ORCHARD_POOL_ID_V1,
     )
     .expect("domain");
-    crate::verify_serialized_asset_orchard_private_primary_issue_action(
+    crate::verify_serialized_asset_orchard_private_primary_issue_action_with_cutover(
         &built.action,
         &domain,
         &settlement_asset_id,
         &native_nav_asset_id,
+        true,
     )
     .expect("both proofs verify");
     assert!(built.action.is_private_primary_redeem());
@@ -1884,7 +1886,7 @@ fn swap_consensus_verifier_accepts_real_proof_and_rejects_forged_nonconservation
     );
 
     crate::reset_asset_orchard_swap_timings();
-    crate::verify_serialized_asset_orchard_swap_action(&action, &domain)
+    crate::verify_serialized_asset_orchard_swap_action_with_cutover(&action, &domain, true)
         .expect("real asset-orchard proof verifies at consensus boundary");
     let valid_timings = crate::take_asset_orchard_swap_timings();
     assert_eq!(valid_timings.proof_verifications.len(), 1);
@@ -1922,7 +1924,7 @@ fn swap_consensus_verifier_accepts_real_proof_and_rejects_forged_nonconservation
         .collect();
     crate::reset_asset_orchard_swap_timings();
     assert_eq!(
-        crate::verify_serialized_asset_orchard_swap_action(&tampered, &domain)
+        crate::verify_serialized_asset_orchard_swap_action_with_cutover(&tampered, &domain, true)
             .expect_err("proof must not replay across a changed public instance")
             .code(),
         "asset_orchard_swap_proof_verification_failed"
@@ -1958,7 +1960,11 @@ fn swap_consensus_verifier_accepts_real_proof_and_rejects_forged_nonconservation
             forged_proof,
         );
         assert_eq!(
-            crate::verify_serialized_asset_orchard_swap_action(&forged_action, &domain)
+            crate::verify_serialized_asset_orchard_swap_action_with_cutover(
+                &forged_action,
+                &domain,
+                true,
+            )
                 .expect_err("non-conserving swap proof must be rejected")
                 .code(),
             "asset_orchard_swap_proof_verification_failed"

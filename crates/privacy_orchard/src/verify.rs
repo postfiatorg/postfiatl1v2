@@ -955,17 +955,6 @@ fn validate_asset_orchard_private_primary_vk_policy(
     }
 }
 
-pub fn verify_serialized_asset_orchard_swap_action(
-    action: &AssetOrchardSwapAction,
-    domain: &OrchardAuthorizingDomain,
-) -> Result<VerifiedAssetOrchardSwap, OrchardVerificationError> {
-    verify_serialized_asset_orchard_swap_action_with_policy(
-        action,
-        domain,
-        AssetOrchardVkVerificationPolicy::LiveCurrent,
-    )
-}
-
 /// Verifies a live swap action under the governed sound-circuits activation state.
 /// When `sound_circuits_active` is false, only the prior live `v4` circuit is accepted;
 /// when true, only the sound `v5` circuit is accepted and legacy IDs fail with
@@ -1002,19 +991,6 @@ pub fn verify_serialized_asset_orchard_swap_action_for_execution(
         AssetOrchardVkVerificationPolicy::LivePreSoundCutover
     };
     verify_serialized_asset_orchard_swap_action_with_policy(action, domain, policy)
-}
-
-/// Verifies an immutable pre-cutover archived swap action (`v4` or `v3`) using the exact
-/// VK named by its circuit ID. Never admits `v5` before cutover.
-pub fn verify_serialized_asset_orchard_swap_action_for_archive_replay(
-    action: &AssetOrchardSwapAction,
-    domain: &OrchardAuthorizingDomain,
-) -> Result<VerifiedAssetOrchardSwap, OrchardVerificationError> {
-    verify_serialized_asset_orchard_swap_action_with_policy(
-        action,
-        domain,
-        AssetOrchardVkVerificationPolicy::ArchiveReplayPreSoundCutover,
-    )
 }
 
 fn verify_serialized_asset_orchard_swap_action_with_policy(
@@ -1130,25 +1106,6 @@ fn verify_serialized_asset_orchard_swap_action_with_policy(
     })
 }
 
-pub fn verify_serialized_asset_orchard_private_egress_action(
-    action: &AssetOrchardPrivateEgressAction,
-    domain: &OrchardAuthorizingDomain,
-    to: &str,
-    asset_id: &str,
-    policy_id: &str,
-    disclosure_hash: &str,
-) -> Result<VerifiedAssetOrchardPrivateEgress, OrchardVerificationError> {
-    verify_serialized_asset_orchard_private_egress_action_with_policy(
-        action,
-        domain,
-        to,
-        asset_id,
-        policy_id,
-        disclosure_hash,
-        AssetOrchardVkVerificationPolicy::LiveCurrent,
-    )
-}
-
 /// Verifies a live private-egress action under the governed sound-circuits activation state.
 /// When `sound_circuits_active` is false, only the prior live `v2` circuit is accepted;
 /// when true, only the sound `v3` circuit is accepted and legacy IDs fail with
@@ -1208,21 +1165,6 @@ pub fn verify_serialized_asset_orchard_private_egress_action_for_execution(
         policy_id,
         disclosure_hash,
         policy,
-    )
-}
-
-pub fn verify_serialized_asset_orchard_private_primary_issue_action(
-    action: &AssetOrchardPrivatePrimaryIssueAction,
-    domain: &OrchardAuthorizingDomain,
-    settlement_asset_id: &str,
-    native_nav_asset_id: &str,
-) -> Result<VerifiedAssetOrchardPrivatePrimaryIssue, OrchardVerificationError> {
-    verify_serialized_asset_orchard_private_primary_issue_action_with_policy(
-        action,
-        domain,
-        settlement_asset_id,
-        native_nav_asset_id,
-        AssetOrchardVkVerificationPolicy::LiveCurrent,
     )
 }
 
@@ -1371,27 +1313,6 @@ fn verify_serialized_asset_orchard_private_primary_issue_action_with_policy(
         output_commitment: action.output_commitment.clone(),
         primary_binding_hash: action.primary_binding_hash.clone(),
     })
-}
-
-/// Verifies immutable pre-cutover archived private egress (`v2` or `v1`) using the VK
-/// named by its circuit ID. Never admits `v3` before cutover.
-pub fn verify_serialized_asset_orchard_private_egress_action_for_archive_replay(
-    action: &AssetOrchardPrivateEgressAction,
-    domain: &OrchardAuthorizingDomain,
-    to: &str,
-    asset_id: &str,
-    policy_id: &str,
-    disclosure_hash: &str,
-) -> Result<VerifiedAssetOrchardPrivateEgress, OrchardVerificationError> {
-    verify_serialized_asset_orchard_private_egress_action_with_policy(
-        action,
-        domain,
-        to,
-        asset_id,
-        policy_id,
-        disclosure_hash,
-        AssetOrchardVkVerificationPolicy::ArchiveReplayPreSoundCutover,
-    )
 }
 
 fn verify_serialized_asset_orchard_private_egress_action_with_policy(

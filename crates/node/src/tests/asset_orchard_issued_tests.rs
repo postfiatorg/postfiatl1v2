@@ -1294,9 +1294,12 @@
         }
         let pricing_domain = orchard_authorizing_domain(&genesis, &parsed_action.pool_id)
             .expect("pricing authorizing domain");
-        let verified_pricing = verify_serialized_asset_orchard_swap_action(
+        let sound_circuits_active = sound_circuits_v1_active_for_next_block(&data_dir)
+            .expect("sound circuits cutover state");
+        let verified_pricing = verify_serialized_asset_orchard_swap_action_with_cutover(
             &parsed_action,
             &pricing_domain,
+            sound_circuits_active,
         )
         .expect("verify pricing-bound action");
         asset_orchard_swap_pricing_plan(&pricing_ledger, &verified_pricing, 1)

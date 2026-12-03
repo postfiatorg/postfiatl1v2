@@ -127,8 +127,6 @@ use postfiat_privacy::{
     migrate_debug_note, mint_debug_note_with_creator_for_chain, note_tree_root, scan_owner,
     spend_debug_note_for_chain, turnstile_summary, ShieldedError, TRANSPARENT_BOOTSTRAP_POOL_ID,
 };
-#[cfg(test)]
-use postfiat_privacy_orchard::verify_serialized_asset_orchard_swap_action;
 use postfiat_privacy_orchard::DEFAULT_MAX_ORCHARD_ACTIONS;
 use postfiat_privacy_orchard::{
     asset_orchard_accounting_commitment_sum, asset_orchard_domain_genesis_hash,
