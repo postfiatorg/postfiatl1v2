@@ -1225,6 +1225,11 @@ pub fn admit_buffered_late_votes(data_dir: &Path) -> io::Result<usize> {
     let mut ready = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
+        // Only vote files: never `atomic_write`'s `.{name}…tmp` file, which a
+        // connection thread may still be writing.
+        if !is_vote_file_name(&entry.file_name()) {
+            continue;
+        }
         let vote = entry
             .metadata()
             .ok()
@@ -1252,6 +1257,12 @@ pub fn admit_buffered_late_votes(data_dir: &Path) -> io::Result<usize> {
         admitted += admit_late_votes_to_pool(data_dir, None, chunk)?;
     }
     Ok(admitted)
+}
+
+/// A pool or buffer entry that holds a vote: `*.json`, not a hidden file.
+fn is_vote_file_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|name| !name.starts_with('.') && name.ends_with(".json"))
 }
 
 /// A validator id that is safe as part of a file name.

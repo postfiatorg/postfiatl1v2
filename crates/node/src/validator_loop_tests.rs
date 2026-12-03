@@ -3064,6 +3064,36 @@ fn a_validator_that_catches_up_sends_its_pending_attendance_votes() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// The chain of `four_validator_block_clock_chain` at block 1 (every
+/// certificate without validator-3): its data dir and block 1's id.
+fn block_clock_chain_at_block_1(root: &Path) -> (PathBuf, String) {
+    let data_dir = four_validator_block_clock_chain(root);
+    let (batch, certificate_file, certificate) =
+        certify_heartbeat_without_validator_3(root, &data_dir, 1);
+    apply_certified(&data_dir, &batch, &certificate_file);
+    (data_dir, certificate.block_hash.expect("block id"))
+}
+
+#[test]
+fn draining_the_early_vote_buffer_leaves_a_file_still_being_written() {
+    let root = fresh_temp_dir("early-vote-temp-file");
+    let (data_dir, _) = block_clock_chain_at_block_1(&root);
+    let early_dir = data_dir.join(postfiat_node::block_clock::LATE_VOTE_EARLY_DIR);
+    std::fs::create_dir_all(&early_dir).expect("early dir");
+    // `atomic_write`'s temporary name, half written by a connection thread.
+    let temp = early_dir.join(".h00000000000000000002-validator-3.json.1.0.1.0.tmp");
+    std::fs::write(&temp, b"{\"block_height\":2,").expect("temp");
+    let other = early_dir.join("notes.txt");
+    std::fs::write(&other, b"not a vote").expect("other");
+    assert_eq!(
+        postfiat_node::block_clock::admit_buffered_late_votes(&data_dir).expect("drain"),
+        0
+    );
+    assert!(temp.exists(), "a write in progress is left alone");
+    assert!(other.exists(), "only vote files are the buffer's to remove");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 fn init_single_validator_redb_chain(root: &Path) -> PathBuf {
     let data_dir = root.join("validator-0");
     postfiat_node::init_consensus_v2_with_heartbeat_activation(
