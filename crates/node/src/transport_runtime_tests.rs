@@ -531,6 +531,15 @@ mod request_slot_tests {
 
         /// The service ends its pass after `max_connections` accepts.
         fn start_with_budget(label: &str, max_connections: usize, timeout_ms: u64) -> Self {
+            Self::start_with(label, max_connections, timeout_ms, None)
+        }
+
+        fn start_with(
+            label: &str,
+            max_connections: usize,
+            timeout_ms: u64,
+            event_log: Option<PathBuf>,
+        ) -> Self {
             let root = std::env::temp_dir().join(format!(
                 "postfiat-transport-slots-{label}-{}-{}",
                 std::process::id(),
@@ -589,7 +598,7 @@ mod request_slot_tests {
                     Some("127.0.0.1".to_string()),
                     max_connections,
                     timeout_ms,
-                    None,
+                    event_log,
                     true,
                     Some(TransportShieldedVerifierPrewarmReport {
                         schema: "postfiat-transport-shielded-verifier-prewarm-v1".to_string(),
@@ -838,5 +847,130 @@ mod request_slot_tests {
         assert_eq!(shared_state.lock().expect("state").rejected_count, 1);
         drop(kept);
         assert!(pooled_transport_stream_closed(&client));
+    }
+
+    /// A pipe as the event log. Once it is full, a handler that has written
+    /// its answer blocks on its event line while it holds its request slot.
+    struct BlockedEventLog {
+        path: PathBuf,
+        reader: Option<std::fs::File>,
+    }
+
+    impl BlockedEventLog {
+        fn new(label: &str) -> Self {
+            use std::os::unix::fs::OpenOptionsExt;
+            let path = std::env::temp_dir().join(format!(
+                "postfiat-transport-slots-{label}-{}-{}.fifo",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .expect("clock")
+                    .as_nanos()
+            ));
+            let made = std::process::Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .expect("run mkfifo");
+            assert!(made.success(), "mkfifo failed");
+            let reader = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&path)
+                .expect("open event pipe reader");
+            Self {
+                path,
+                reader: Some(reader),
+            }
+        }
+
+        fn fill(&self) {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut writer = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&self.path)
+                .expect("open event pipe filler");
+            let chunk = [b' '; 512];
+            loop {
+                match writer.write(&chunk) {
+                    Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(error) => panic!("event pipe fill failed: {error}"),
+                }
+            }
+        }
+
+        /// Reads the pipe from now on, so blocked handlers finish.
+        fn drain(&mut self) -> thread::JoinHandle<()> {
+            let mut reader = self.reader.take().expect("event pipe reader");
+            thread::spawn(move || {
+                use std::io::Read;
+                let started = Instant::now();
+                let mut buffer = [0u8; 8192];
+                while started.elapsed() < Duration::from_secs(60) {
+                    match reader.read(&mut buffer) {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+        }
+    }
+
+    impl Drop for BlockedEventLog {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    fn write_request(stream: &mut TcpStream, request: &str) {
+        stream
+            .write_all(request.as_bytes())
+            .and_then(|_| stream.write_all(b"\n"))
+            .and_then(|_| stream.flush())
+            .expect("write request");
+    }
+
+    #[test]
+    fn pass_end_answers_a_request_waiting_for_a_slot() {
+        // The pass ends at the 17th accept, while 16 requests hold every slot
+        // and the 17th request, fully read, waits for one.
+        let mut event_log = BlockedEventLog::new("slot-wait");
+        let validator = ServedValidator::start_with(
+            "slot-wait",
+            HELD_CONNECTIONS + 1,
+            15_000,
+            Some(event_log.path.clone()),
+        );
+        event_log.fill();
+        let mut busy = Vec::with_capacity(HELD_CONNECTIONS);
+        for peer in 0..HELD_CONNECTIONS {
+            let mut stream = TcpStream::connect(&validator.address).expect("connect busy peer");
+            validator
+                .exchange(&mut stream, Duration::from_secs(10))
+                .unwrap_or_else(|error| panic!("busy peer {peer} was not served: {error}"));
+            busy.push(stream);
+        }
+        let mut waiting = TcpStream::connect(&validator.address).expect("connect 17th peer");
+        write_request(&mut waiting, &validator.health_request());
+        thread::sleep(Duration::from_millis(1_000));
+        let drain = event_log.drain();
+        waiting
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("read timeout");
+        let answer = read_transport_line(&waiting, "answer after the slot wait");
+        assert!(
+            answer
+                .as_deref()
+                .is_ok_and(|line| transport_envelope_schema(line).as_deref()
+                    == Ok(TRANSPORT_HEALTH_RESPONSE_SCHEMA)),
+            "a request read before the pass ended was not answered: {answer:?}"
+        );
+        drop(validator);
+        drain.join().expect("drain thread");
     }
 }

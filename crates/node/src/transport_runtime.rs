@@ -1019,8 +1019,11 @@ pub(super) fn transport_validator_serve_inner(
     ));
     let open_connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     // Set once this pass accepts no more: connections waiting for their next
-    // request close, requests already being answered finish.
+    // request close, requests already read are answered.
     let pass_ending = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Set on a real shutdown: a request waiting for a slot then gets a
+    // `connection` rejection instead of an answer.
+    let shutting_down = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut refused_streams = std::collections::VecDeque::<(Instant, TcpStream)>::new();
     let mut handles = Vec::with_capacity(max_connections);
     let (listener, shielded_verifier_prewarm) = transport_startup_after_prewarm(
@@ -1080,6 +1083,7 @@ pub(super) fn transport_validator_serve_inner(
             accept_transport_validator_connection(&listener, shutdown_signal)?
         else {
             was_shutdown = true;
+            shutting_down.store(true, Ordering::Release);
             break 'accept_connections;
         };
         let linger = Duration::from_millis(TRANSPORT_VALIDATOR_REFUSAL_LINGER_MS);
@@ -1126,6 +1130,7 @@ pub(super) fn transport_validator_serve_inner(
         let request_slots = TransportValidatorRequestSlots {
             slots: Arc::clone(&in_flight_slots),
             pass_ending: Arc::clone(&pass_ending),
+            shutting_down: Arc::clone(&shutting_down),
             idle_close_ms: TRANSPORT_VALIDATOR_IDLE_CLOSE_MS,
             request_timeout_ms: timeout_ms,
         };
@@ -1156,14 +1161,16 @@ pub(super) fn transport_validator_serve_inner(
         }));
     }
     // The pass accepts no more. Connections waiting for their next request
-    // close within one idle poll; only requests being answered are waited
-    // for, so the next pass binds again without waiting for idle peers.
+    // close within one idle poll; only requests already read (being answered
+    // or waiting for a slot) are waited for, so the next pass binds again
+    // without waiting for idle peers.
     pass_ending.store(true, Ordering::Release);
     refused_streams.clear();
 
     while handles.iter().any(|handle| !handle.is_finished()) {
         if shutdown_signal.load(Ordering::Acquire) {
             was_shutdown = true;
+            shutting_down.store(true, Ordering::Release);
             let streams = active_streams
                 .lock()
                 .map_err(|_| "transport validator active stream lock poisoned".to_string())?;
@@ -1251,6 +1258,7 @@ impl Drop for TransportValidatorOpenConnection {
 struct TransportValidatorRequestSlots {
     slots: Arc<(Mutex<usize>, Condvar)>,
     pass_ending: Arc<std::sync::atomic::AtomicBool>,
+    shutting_down: Arc<std::sync::atomic::AtomicBool>,
     idle_close_ms: u64,
     request_timeout_ms: u64,
 }
@@ -1315,14 +1323,46 @@ fn refuse_transport_validator_connection(
     connection_index: u64,
     open_connections: usize,
 ) -> Result<Option<TcpStream>, String> {
+    let linger = Duration::from_millis(TRANSPORT_VALIDATOR_REFUSAL_LINGER_MS);
+    let _ = stream.set_write_timeout(Some(linger));
+    let written = write_transport_validator_connection_refusal(
+        &mut stream,
+        topology,
+        shared_state,
+        event_writer,
+        connection_index,
+        format!(
+            "transport validator service refused the connection: {open_connections} connections \
+             open, the limit is {TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS}; connect again later"
+        ),
+    )?;
+    let _ = stream.shutdown(if written {
+        std::net::Shutdown::Write
+    } else {
+        std::net::Shutdown::Both
+    });
+    Ok(written.then_some(stream))
+}
+
+/// Writes a `connection` rejection line, the answer for a request or
+/// connection the service did not take (connect again later), and records it
+/// in the event log. Returns whether the line was written. No store read: the
+/// rejection carries the identity status this service read at start.
+fn write_transport_validator_connection_refusal(
+    stream: &mut TcpStream,
+    topology: &NetworkTopology,
+    shared_state: &Arc<Mutex<TransportValidatorServeSharedState>>,
+    event_writer: &Arc<Mutex<Option<std::fs::File>>>,
+    connection_index: u64,
+    error: String,
+) -> Result<bool, String> {
     let identity_status = shared_state
         .lock()
         .map_err(|_| "transport validator service state lock poisoned".to_string())?
         .identity_status
         .clone();
     let Some(identity_status) = identity_status else {
-        let _ = stream.shutdown(std::net::Shutdown::Both);
-        return Ok(None);
+        return Ok(false);
     };
     let rejection = TransportValidatorServeRejection {
         schema: "postfiat-transport-validator-serve-rejection-v1".to_string(),
@@ -1330,16 +1370,10 @@ fn refuse_transport_validator_connection(
         topology_id: topology.topology_id.clone(),
         connection_index,
         kind: "connection".to_string(),
-        error: format!(
-            "transport validator service refused the connection: {open_connections} connections \
-             open, the limit is {TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS}; connect again later"
-        ),
+        error,
         state: transport_hello(topology, &identity_status),
     };
-    let linger = Duration::from_millis(TRANSPORT_VALIDATOR_REFUSAL_LINGER_MS);
-    let _ = stream.set_write_timeout(Some(linger));
-    let written = write_transport_validator_rejection_response(&mut stream, &rejection).is_ok();
-    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let written = write_transport_validator_rejection_response(stream, &rejection).is_ok();
     {
         let mut writer = event_writer
             .lock()
@@ -1361,7 +1395,7 @@ fn refuse_transport_validator_connection(
         .lock()
         .map_err(|_| "transport validator service state lock poisoned".to_string())?
         .record_rejection(rejection);
-    Ok(written.then_some(stream))
+    Ok(written)
 }
 
 fn transport_connection_idle_or_closed(error: &str) -> bool {
@@ -1409,11 +1443,24 @@ fn handle_transport_validator_connection(
                 break;
             }
         }
+        // A request that has arrived waits for a slot also after the pass has
+        // ended (the requests holding the slots finish); only a shutdown stops
+        // the wait, and the peer then gets a `connection` rejection.
         let Some(slot) = acquire_transport_validator_in_flight_permit(
             &request_slots.slots,
-            &request_slots.pass_ending,
+            &request_slots.shutting_down,
         )?
         else {
+            write_transport_validator_connection_refusal(
+                &mut stream,
+                &topology,
+                &shared_state,
+                &event_writer,
+                connection_index,
+                "transport validator service is shutting down and did not take the request; \
+                 connect again later"
+                    .to_string(),
+            )?;
             break;
         };
         request_slot = Some(slot);
