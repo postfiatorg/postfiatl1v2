@@ -2990,3 +2990,22 @@ fn refusal_at_activation_covers_a_pre_gate_reactivation() {
     assert_eq!(refused.len(), 1);
     assert_eq!(refused[0].update_id, update.update_id);
 }
+
+/// The committee epoch counts the registry updates that applied: a refused
+/// one changes no committee, so it does not advance the epoch a governance
+/// authorization signs (nor the consensus v2 domain, which counts the same
+/// way; pfUSDC Tier-4 refuses an epoch change without a committee change).
+#[test]
+fn governance_bft_committee_epoch_skips_a_refused_registry_update() {
+    let (c, _) = chain_with_refused_rotation_and_correction("epoch-refused");
+    let batch_file = filler_batch(&c, "epoch-after", 503, &[0, 1, 2, 3, 4]);
+    let batch = read_governance_action_batch_file(&batch_file).unwrap();
+    let epochs: Vec<u64> = batch.amendments[0]
+        .signed_authorizations
+        .iter()
+        .map(|authorization| authorization.committee_epoch)
+        .collect();
+    assert_eq!(epochs, [1; 5], "only the corrective rotation counts");
+    let receipts = apply_file(&c, batch_file).unwrap();
+    assert!(receipts.iter().all(|r| r.accepted), "{receipts:?}");
+}

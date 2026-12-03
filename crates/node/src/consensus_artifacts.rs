@@ -4079,8 +4079,7 @@ pub(super) fn verify_signed_governance_batch(
     let validators = active_validator_ids(governance)?;
     let registry_root = validator_registry_root(registry, &validators)?;
     let committee_epoch = governance
-        .validator_registry_updates
-        .iter()
+        .applying_validator_registry_updates()
         .filter(|update| update.activation_height < proposal_slot)
         .count() as u64;
     let bft_quorum_v1 =

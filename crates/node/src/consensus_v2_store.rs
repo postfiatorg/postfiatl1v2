@@ -58,8 +58,7 @@ pub fn live_consensus_v2_context(
     let committee_epoch = 1u64
         .checked_add(
             governance
-                .validator_registry_updates
-                .iter()
+                .applying_validator_registry_updates()
                 .filter(|update| update.activation_height <= committed_height)
                 .count() as u64,
         )

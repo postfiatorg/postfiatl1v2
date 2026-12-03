@@ -165,8 +165,7 @@ pub(super) fn verify_blocks_from_store(
         .map(|checkpoint| checkpoint.validator_registry.clone())
         .unwrap_or(certificate_validator_registry);
     let mut certificate_registry_update_ids = certificate_governance
-        .validator_registry_updates
-        .iter()
+        .applying_validator_registry_updates()
         .filter(|update| update.activation_height <= history_base_height)
         .map(|update| update.update_id.clone())
         .collect::<HashSet<_>>();
@@ -359,8 +358,7 @@ pub(super) fn verify_blocks_from_store(
             let committee_epoch = 1u64
                 .checked_add(
                     certificate_governance
-                        .validator_registry_updates
-                        .iter()
+                        .applying_validator_registry_updates()
                         // A registry update recorded for height H is committed by
                         // the committee that was active at the start of H.  The
                         // replacement committee signs from H + 1 onward.  This
@@ -1538,14 +1536,10 @@ fn apply_due_validator_registry_updates_for_height(
         }
     }
     let due_updates = governance
-        .validator_registry_updates
-        .iter()
+        .applying_validator_registry_updates()
         .filter(|update| {
             update.activation_height < block_height
                 && !applied_update_ids.contains(&update.update_id)
-                && !governance
-                    .refused_validator_registry_update_ids
-                    .contains(&update.update_id)
         })
         .cloned()
         .collect::<Vec<_>>();
@@ -1716,10 +1710,10 @@ pub(super) fn live_validator_registry_after_due_updates(
 ) -> io::Result<Option<ValidatorRegistry>> {
     let mut registry =
         read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
-    let applied_prefix_len = applied_validator_registry_update_prefix_len(
-        &registry,
-        &governance.validator_registry_updates,
-    );
+    let updates: Vec<&ValidatorRegistryUpdateRecord> =
+        governance.applying_validator_registry_updates().collect();
+    let applied_prefix_len =
+        applied_validator_registry_update_prefix_len(&registry, updates.iter().copied());
     // Governance BFT quorum v1, defense in depth: the commit's due
     // activation records every update refused at activation, and admission
     // refuses a batch leading to another one.
@@ -1735,16 +1729,8 @@ pub(super) fn live_validator_registry_after_due_updates(
         return Err(refusal.error("live validator registry activation"));
     }
     let mut changed = false;
-    for update in governance
-        .validator_registry_updates
-        .iter()
-        .skip(applied_prefix_len)
-    {
-        if update.activation_height > block_height
-            || governance
-                .refused_validator_registry_update_ids
-                .contains(&update.update_id)
-        {
+    for update in updates[applied_prefix_len..].iter().copied() {
+        if update.activation_height > block_height {
             continue;
         }
         if !validator_registry_update_can_live_apply(update, governance)? {
@@ -1904,15 +1890,12 @@ pub(super) fn validator_registry_for_committed_block(
     governance: &GovernanceState,
     block_height: u64,
 ) -> io::Result<ValidatorRegistry> {
-    let applied_prefix_len = applied_validator_registry_update_prefix_len(
-        live_registry,
-        &governance.validator_registry_updates,
-    );
+    let updates: Vec<&ValidatorRegistryUpdateRecord> =
+        governance.applying_validator_registry_updates().collect();
+    let applied_prefix_len =
+        applied_validator_registry_update_prefix_len(live_registry, updates.iter().copied());
     let mut registry = live_registry.clone();
-    for update in governance.validator_registry_updates[..applied_prefix_len]
-        .iter()
-        .rev()
-    {
+    for update in updates[..applied_prefix_len].iter().copied().rev() {
         if update.activation_height < block_height
             || !validator_registry_update_effect_already_reflected(&registry, update)
         {
@@ -1992,23 +1975,16 @@ pub(super) fn activate_due_validator_registry_updates_for_commit(
     )?;
     let mut registry =
         read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
-    let applied_prefix_len = applied_validator_registry_update_prefix_len(
-        &registry,
-        &governance.validator_registry_updates,
-    );
+    let updates: Vec<ValidatorRegistryUpdateRecord> = governance
+        .applying_validator_registry_updates()
+        .cloned()
+        .collect();
+    let applied_prefix_len = applied_validator_registry_update_prefix_len(&registry, &updates);
     let mut registry_changed = false;
     let mut governance_changed = false;
-    for (index, update) in governance
-        .validator_registry_updates
-        .clone()
-        .iter()
-        .enumerate()
-    {
+    for (index, update) in updates.iter().enumerate() {
         if update.activation_height >= block_height
             || update.operation == VALIDATOR_REGISTRY_OP_ROTATE_KEY
-            || governance
-                .refused_validator_registry_update_ids
-                .contains(&update.update_id)
         {
             continue;
         }
@@ -2320,8 +2296,7 @@ pub(super) fn verify_replayed_blocks_with_exports(
         validator_registry = checkpoint.validator_registry;
         governance = checkpoint.governance;
         registry_update_ids = governance
-            .validator_registry_updates
-            .iter()
+            .applying_validator_registry_updates()
             .filter(|update| update.activation_height <= checkpoint.pruned_up_to_height)
             .map(|update| update.update_id.clone())
             .collect::<HashSet<_>>();

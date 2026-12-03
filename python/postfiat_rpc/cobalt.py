@@ -351,8 +351,18 @@ def live_status_result(
     governance = read_node_json(node_data_dir / "governance.json")
     transitions = governance.get("cobalt_authority_transitions", [])
     updates = governance.get("validator_registry_updates", [])
+    refused = governance.get("refused_validator_registry_update_ids", [])
     if not isinstance(transitions, list) or not isinstance(updates, list):
         raise CobaltCliError("governance transition history is malformed")
+    if not isinstance(refused, list):
+        raise CobaltCliError("governance refused update ids are malformed")
+    # An update refused at activation never applied: the live roots are the
+    # last applied update's.
+    updates = [
+        update
+        for update in updates
+        if not (isinstance(update, dict) and update.get("update_id") in refused)
+    ]
     latest_transition = transitions[-1] if transitions and isinstance(transitions[-1], dict) else {}
     latest_update = updates[-1] if updates and isinstance(updates[-1], dict) else {}
     trust_graph_root = latest_update.get("new_trust_graph_root")
