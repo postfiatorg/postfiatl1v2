@@ -1,0 +1,35 @@
+name: Ledger history resume
+on:
+  push:
+    paths:
+      - 'crates/node/src/ledger_history_checkpoint.rs'
+      - 'python/postfiat_rpc/history_sync.py'
+      - 'scripts/test-ledger-history-resume.py'
+      - '.github/workflows/ledger-history-resume.yml'
+  pull_request:
+    paths:
+      - 'crates/node/src/ledger_history_checkpoint.rs'
+      - 'crates/node/src/rpc_cli.rs'
+      - 'crates/node/src/main_parts/cli_dispatch_parts/group_04.rs'
+      - 'python/postfiat_rpc/history_sync.py'
+      - 'python/tests/test_ledger_history_resume.py'
+      - 'scripts/test-ledger-history-resume.py'
+      - '.github/workflows/ledger-history-resume.yml'
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      PYTHONPATH: python
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: SDK checkpoint tests
+        run: python3 -m unittest discover -s python/tests -p test_ledger_history_resume.py -v
+      - name: Build pinned node
+        run: cargo build --locked -p postfiat-node --bin postfiat-node
+      - name: Replay interrupted Rust and Python syncs
+        run: python3 scripts/test-ledger-history-resume.py --node target/debug/postfiat-node

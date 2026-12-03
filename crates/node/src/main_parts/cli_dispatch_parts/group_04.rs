@@ -2390,7 +2390,13 @@ fn run_cli_group_04(command: &str, flags: &[String]) -> Result<(), String> {
                 timeout_ms,
                 transport_source: None,
             };
-            let report = if command == "rpc-catch-up-certified-delta" {
+            let report = if flag_present(flags, "--checkpoint-history") {
+                if command != "rpc-catch-up" || flag_present(flags, "--follow") {
+                    return Err("--checkpoint-history requires full-audit rpc-catch-up".into());
+                }
+                let progress = ledger_history_checkpoint::Progress::open(&options.data_dir)?;
+                rpc_catch_up_run(options, RpcCatchUpAuditMode::Full, Some(&progress))?
+            } else if command == "rpc-catch-up-certified-delta" {
                 let expected_height = flag_value(flags, "--expected-height")
                     .ok_or("missing --expected-height")?
                     .parse::<u64>()

@@ -5239,6 +5239,14 @@ fn rpc_catch_up_with_audit(
     options: RpcCatchUpOptions,
     audit_mode: RpcCatchUpAuditMode,
 ) -> Result<serde_json::Value, String> {
+    rpc_catch_up_run(options, audit_mode, None)
+}
+
+fn rpc_catch_up_run(
+    options: RpcCatchUpOptions,
+    audit_mode: RpcCatchUpAuditMode,
+    checkpoint: Option<&ledger_history_checkpoint::Progress>,
+) -> Result<serde_json::Value, String> {
     if options.max_blocks == 0 || options.max_blocks > DEFAULT_RPC_CATCH_UP_MAX_BLOCKS {
         return Err(format!(
             "rpc catch-up --max-blocks must be between 1 and {DEFAULT_RPC_CATCH_UP_MAX_BLOCKS}"
@@ -5256,6 +5264,10 @@ fn rpc_catch_up_with_audit(
         "rpc-catch-up-source-status",
     )?;
     validate_rpc_catch_up_domain(&local_before, &source_status)?;
+
+    if let Some(progress) = checkpoint {
+        progress.reconcile(&options.data_dir, &local_before)?;
+    }
 
     let local_height = local_before.block_height;
     let source_height = source_status.block_height;
@@ -5427,6 +5439,9 @@ fn rpc_catch_up_with_audit(
                 "rpc catch-up local state root does not match block {}",
                 block.header.height
             ));
+        }
+        if let Some(progress) = checkpoint {
+            progress.save(&status_after)?;
         }
         let accepted_receipts = receipts.iter().filter(|receipt| receipt.accepted).count();
         let rejected_receipts = receipts.len().saturating_sub(accepted_receipts);

@@ -102,3 +102,8 @@ Use a separate cursor per reader. Save after committing application work;
 a crash between those operations can redeliver the last block. A reader that
 requires atomic application effects can store the cursor and its updates in
 the same transaction.
+
+To stream newline-delimited JSON from the repository checkout, run
+`PYTHONPATH=python python -m postfiat_rpc.history_sync --endpoint 127.0.0.1:27650 --checkpoint reader-progress.json`.
+The CLI advances its cursor after flushing each block to stdout. When downstream
+processing needs its own acknowledgement, use the iterator instead.

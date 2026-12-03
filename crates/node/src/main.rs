@@ -18,6 +18,7 @@ include!("rpc_probe.rs");
 include!("finality_view_recovery.rs");
 include!("atomic_swap_rpc_server.rs");
 mod fastswap_service;
+mod ledger_history_checkpoint;
 mod rpc_dispatch;
 mod validator_loop;
 use rpc_dispatch::run_rpc;
