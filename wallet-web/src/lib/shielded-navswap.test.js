@@ -572,6 +572,33 @@ test('Asset-Orchard ingress helpers gate commitment_opening on chain status and 
   };
   const ciphertext = `5046414f454e4331${'00'.repeat(64)}`;
 
+  // Omitting all status/readiness/height arguments fails closed (explicit null means unset).
+  assert.throws(
+    () => buildAssetOrchardIngressPayload({
+      signedBurnTransaction: signedBurn,
+      assetId: 'aa'.repeat(48),
+      amountAtoms: '7',
+      walletNote,
+      encryptedOutput: ciphertext,
+    }),
+    /requires chainStatus, privateReadiness, or orchardIngressBindingActivationHeight/i,
+  );
+  for (const explicitUnset of [
+    { chainStatus: null },
+    { privateReadiness: null },
+    { orchardIngressBindingActivationHeight: null },
+  ]) {
+    const unsetExplicitPayload = buildAssetOrchardIngressPayload({
+      signedBurnTransaction: signedBurn,
+      assetId: 'aa'.repeat(48),
+      amountAtoms: '7',
+      walletNote,
+      encryptedOutput: ciphertext,
+      ...explicitUnset,
+    });
+    assert.equal(Object.hasOwn(unsetExplicitPayload, 'commitment_opening'), false);
+  }
+
   // Rollout step 1 (height unset): builder MUST NOT attach commitment_opening.
   for (const unsetStatus of [
     null,
@@ -760,6 +787,30 @@ test('Asset-Orchard ingress helpers gate commitment_opening on chain status and 
     (err) => err.code === 'asset_orchard_ingress_reused_note_seed',
   );
 
+  const seenArray = [];
+  buildAssetOrchardIngressPayload({
+    signedBurnTransaction: signedBurn,
+    assetId: 'aa'.repeat(48),
+    amountAtoms: '7',
+    walletNote,
+    encryptedOutput: ciphertext,
+    orchardIngressBindingActivationHeight: 500,
+    seenNoteSeeds: seenArray,
+    noteSeedHex: 'cd'.repeat(32),
+  });
+  assert.throws(
+    () => buildAssetOrchardIngressPayload({
+      signedBurnTransaction: signedBurn,
+      assetId: 'aa'.repeat(48),
+      amountAtoms: '7',
+      walletNote,
+      encryptedOutput: ciphertext,
+      orchardIngressBindingActivationHeight: 500,
+      seenNoteSeeds: seenArray,
+    }),
+    (err) => err.code === 'asset_orchard_ingress_reused_note_seed',
+  );
+
   const proverClient = new LocalAssetOrchardProverClient({
     baseUrl: 'http://127.0.0.1:8789',
     fetchImpl: async () => ({
@@ -770,6 +821,14 @@ test('Asset-Orchard ingress helpers gate commitment_opening on chain status and 
       },
     }),
   });
+  await assert.rejects(
+    () => proverClient.buildIngressNote({
+      asset_id: 'aa'.repeat(48),
+      amount_atoms: '7',
+      note_seed_hex: 'ab'.repeat(32),
+    }),
+    /forbidden private wallet material/i,
+  );
   await proverClient.buildIngressNote({ asset_id: 'aa'.repeat(48), amount_atoms: '7' });
   await assert.rejects(
     () => proverClient.buildIngressNote({ asset_id: 'aa'.repeat(48), amount_atoms: '7' }),
@@ -782,6 +841,7 @@ test('Asset-Orchard ingress helpers gate commitment_opening on chain status and 
       assetId: 'aa'.repeat(48),
       amountAtoms: '7',
       walletNote,
+      chainStatus: null,
     }),
     /encrypted output is required/i,
   );
@@ -792,6 +852,7 @@ test('Asset-Orchard ingress helpers gate commitment_opening on chain status and 
       amountAtoms: '7',
       walletNote,
       encryptedOutput: '00'.repeat(72),
+      chainStatus: null,
     }),
     /PFAOENC1/i,
   );

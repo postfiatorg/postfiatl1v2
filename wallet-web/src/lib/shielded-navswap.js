@@ -481,7 +481,6 @@ export class LocalAssetOrchardProverClient {
     if (typeof fetchImpl !== 'function') throw new Error('Local prover fetch implementation is required');
     this.baseUrl = String(baseUrl).replace(/\/+$/, '');
     this.fetchImpl = fetchImpl;
-    this._seenIngressSeeds = new Set();
     this._seenIngressRecipients = new Set();
   }
 
@@ -548,15 +547,9 @@ export class LocalAssetOrchardProverClient {
   }
 
   async buildIngressNote(body) {
+    // assertNoShieldedPrivateMaterial forbids sending note_seed_hex over HTTP;
+    // asset-orchard-local-service derives each note from fresh OS CSPRNG entropy.
     assertNoShieldedPrivateMaterial(body, 'local Asset-Orchard ingress note request');
-    const normalizedSeed = typeof body?.note_seed_hex === 'string'
-      ? body.note_seed_hex.trim().toLowerCase()
-      : null;
-    if (normalizedSeed && this._seenIngressSeeds.has(normalizedSeed)) {
-      const err = new Error('Asset-Orchard ingress note seed must be fresh for every deposit');
-      err.code = 'asset_orchard_ingress_reused_note_seed';
-      throw err;
-    }
     const payload = await this._request('POST', '/asset-orchard/ingress-notes', body);
     if (!payload?.wallet_note) {
       throw new Error('Local prover did not return a wallet note');
@@ -567,7 +560,6 @@ export class LocalAssetOrchardProverClient {
       err.code = 'asset_orchard_ingress_reused_note_seed';
       throw err;
     }
-    if (normalizedSeed) this._seenIngressSeeds.add(normalizedSeed);
     if (recipientKey) this._seenIngressRecipients.add(recipientKey);
     return payload;
   }
@@ -638,13 +630,22 @@ export function buildAssetOrchardIngressPayload({
   walletNote,
   encryptedOutput,
   commitmentOpening = null,
-  chainStatus = null,
-  privateReadiness = null,
-  orchardIngressBindingActivationHeight = null,
+  chainStatus = undefined,
+  privateReadiness = undefined,
+  orchardIngressBindingActivationHeight = undefined,
   seenNoteSeeds = null,
   noteSeedHex = null,
   existingNotes = null,
 }) {
+  if (
+    chainStatus === undefined
+    && privateReadiness === undefined
+    && orchardIngressBindingActivationHeight === undefined
+  ) {
+    throw new Error(
+      'Asset-Orchard ingress builder requires chainStatus, privateReadiness, or orchardIngressBindingActivationHeight (pass explicit null when unset)',
+    );
+  }
   if (!signedBurnTransaction || typeof signedBurnTransaction !== 'object') {
     throw new Error('Signed burn transaction is required for Asset-Orchard ingress');
   }
@@ -708,11 +709,17 @@ export function buildAssetOrchardIngressPayload({
     output_commitment: outputCommitment,
     encrypted_output: encryptedOutput,
   };
-  if (activationHeight === null) {
+  const recordSeen = (value) => {
+    if (!value || !seenNoteSeeds) return;
     if (seenNoteSeeds instanceof Set) {
-      if (normalizedSeed) seenNoteSeeds.add(normalizedSeed);
-      if (candidateRecipientKey) seenNoteSeeds.add(candidateRecipientKey);
+      seenNoteSeeds.add(value);
+    } else if (Array.isArray(seenNoteSeeds) && !seenNoteSeeds.includes(value)) {
+      seenNoteSeeds.push(value);
     }
+  };
+  if (activationHeight === null) {
+    recordSeen(normalizedSeed);
+    recordSeen(candidateRecipientKey);
     return payload;
   }
 
@@ -729,10 +736,8 @@ export function buildAssetOrchardIngressPayload({
     parsedOpening[field] = fieldValue;
   }
   const parsedRecipientKey = `${parsedOpening.g_d}:${parsedOpening.pk_d}`;
-  if (seenNoteSeeds instanceof Set) {
-    if (normalizedSeed) seenNoteSeeds.add(normalizedSeed);
-    seenNoteSeeds.add(parsedRecipientKey);
-  }
+  recordSeen(normalizedSeed);
+  recordSeen(parsedRecipientKey);
   payload.commitment_opening = parsedOpening;
   return payload;
 }
