@@ -32,12 +32,19 @@ and archive replay:
      `shielded_action_rejection_id` format) with `unsupported_asset_orchard_private_egress_circuit`.
    - **Private Primary Issue & Redeem (`AssetOrchardPrivatePrimaryIssueV1` / `AssetOrchardPrivatePrimaryRedeemV1`):**
      `asset_orchard.private_egress.v2` is active on all paths (outer and inner
-     `output_validity_action`). `asset_orchard.private_egress.v3` and
-     `asset_orchard.private_egress.v1` are refused on every path at pre-application
-     payload validation (`asset_orchard_private_primary_issue_bad_payload` /
+     `output_validity_action`). Outer `asset_orchard.private_egress.v3` or `v1`
+     (and inner `v3`) are refused on every path at pre-application payload
+     validation (`asset_orchard_private_primary_issue_bad_payload` /
      `asset_orchard_private_primary_redeem_bad_payload`,
      `shielded_action_rejection_id` format) with
-     `unsupported_asset_orchard_private_primary_issue_circuit`.
+     `unsupported_asset_orchard_private_primary_issue_circuit` /
+     `unsupported_asset_orchard_private_egress_circuit`. For pre-upgrade parity,
+     a mixed `(outer=v2, inner=v1)` payload below `H` passes pre-application
+     validation and is refused inside state application
+     (`apply_asset_orchard_private_primary_*_action_to_state`) with
+     `asset_orchard_private_primary_issue_bad_proof`
+     (`asset_orchard_private_primary_issue_binding_mismatch` or
+     `asset_orchard_private_egress_legacy_circuit_replay_only`).
 2. **At and after `H` (`block_height >= H`), on every path (live, catch-up, and archive replay):**
    - **Swap:** requires `asset_orchard.swap.pricing_bound.v5` pinned verifying key.
      Both `v4` and `v3` are refused on every path with
@@ -75,11 +82,15 @@ do not experience broken tooling across the upgrade window.
    `asset_orchard_sound_circuits_v1_activation_height` still **unset**:
    - While unset, upgraded nodes match pre-upgrade nodes field-for-field on all
      accepted and refused receipts, batch IDs, and state roots.
-   - Verifier prewarm (`POSTFIAT_PREWARM_ASSET_ORCHARD_SWAP_VERIFIER=1` and
-     `POSTFIAT_PREWARM_ASSET_ORCHARD_PRIVATE_EGRESS_VERIFIER=1`) automatically
-     warms **both** verifying-key generations (`v4`/`v2` and `v5`/`v3`) while
-     the height is unset or pending, avoiding cold key reconstruction during
-     pre-cutover voting and at the cutover block `H`.
+   - Verifier prewarm requires the master switch
+     `POSTFIAT_PREWARM_SHIELDED_VERIFIER=1` together with
+     `POSTFIAT_PREWARM_ASSET_ORCHARD_SWAP_VERIFIER=1` and
+     `POSTFIAT_PREWARM_ASSET_ORCHARD_PRIVATE_EGRESS_VERIFIER=1` (if
+     `POSTFIAT_PREWARM_SHIELDED_VERIFIER` is unset, verifier prewarm does not
+     run). With all three set, the node automatically warms **both**
+     verifying-key generations (`v4`/`v2` and `v5`/`v3`) while the height is
+     unset or pending, avoiding cold key reconstruction during pre-cutover
+     voting and at the cutover block `H`.
    - Confirm every validator has loaded and pinned both `v5`/`v3` verifying keys
      via `private_readiness` (see **What `private_readiness.ready` means before
      `H`** below).
@@ -93,8 +104,17 @@ do not experience broken tooling across the upgrade window.
    - While the height is unset or `next_height < H`, builders emit `v4` swap and
      `v2` private-egress / private-primary proofs, and batch wrappers accept
      `v4`/`v2` and refuse `v5`/`v3`.
-   - `asset-orchard-local-service` prewarms the active proving key and both
-     generations' verifying keys while unset or pending.
+   - `asset-orchard-local-service` fails closed if governance or chain-tip state
+     is unreadable (`ready: false`, `sound_circuits.error` set, null circuit
+     fields). While the height is unset, it warms the active `v4`/`v2` proving
+     keys and both verifying-key generations; once a future activation height `H`
+     is scheduled, it proactively warms the `v5`/`v3` proving keys in the
+     background before `H` arrives so the first post-`H` request avoids cold
+     `keygen_pk` latency.
+   - `wallet-web` and `wallet-proxy` fail closed when chain status is missing,
+     empty, malformed, or inconsistent, and `wallet-proxy` submit routes derive
+     the expected circuit generation strictly from the proxy's authoritative
+     server `status` read (never from client-supplied request-body status fields).
 4. **Ratify `asset_orchard_sound_circuits_v1_activation_height` at a strictly
    future block `H`** through validator governance:
 
@@ -110,13 +130,24 @@ do not experience broken tooling across the upgrade window.
    An activation height at or before the amendment block is refused
    (`invalid_asset_orchard_sound_circuits_v1_activation_height`); zero and
    paused amendments are refused.
-5. **Cutover at height `H` (finalized tip `H - 1`, `next_height == H`):**
-   - `status` flips read-only `asset_orchard_sound_circuits_v1_active` from
-     `false` to `true` at finalized height `H - 1` (`next_height == H`).
-   - `private_readiness` flips `sound_circuits.active_at_next_height` from
-     `false` to `true` and clears `asset_orchard_sound_circuits_activation_pending`.
-   - All upgraded builders and batch wrappers automatically switch from `v4`/`v2`
-     to `v5`/`v3` without requiring a binary swap.
+5. **Cutover at height `H` (next block `next_height == H` from finalized tip `H - 1`; finalized tip `block_height == H`):**
+   - At finalized tip `H - 1` (`next_height == H`):
+     - `private_readiness` flips `sound_circuits.active_at_next_height` from
+       `false` to `true` and clears `asset_orchard_sound_circuits_activation_pending`.
+     - `/asset-orchard/readiness` on `asset-orchard-local-service` flips
+       `sound_circuits.active_at_next_height` to `true`, automatically drops the
+       pre-cutover `v4`/`v2` proving keys from memory, and refreshes
+       `prover_warm.circuits.*.vk_hash` to the active `v5`/`v3` keys.
+     - All upgraded builders, batch wrappers, `rpc_sdk`, `wallet-proxy`, and
+       `wallet-web` automatically switch from `v4`/`v2` to `v5`/`v3` without
+       requiring a binary swap.
+   - At finalized tip `H` (`block_height >= H`):
+     - `status` flips read-only `asset_orchard_sound_circuits_v1_active` from
+       `false` to `true` (matching `orchard_ingress_binding_v1_active`, which
+       likewise reports whether activation is active at finalized `block_height`).
+   - Optionally restart `asset-orchard-local-service` after `H` if operators
+     want the OS allocator to return freed pre-cutover proving-key heap pages
+     immediately.
    - If the pool was paused in Optional Step 0, ratify `orchard_pool_paused = 0`
      at or after block `H`.
 
@@ -154,7 +185,10 @@ lightweight read-only fields on `status`:
 - `asset_orchard_sound_circuits_v1_activation_height` (omitted while unset; `H`
   once ratified),
 - `asset_orchard_sound_circuits_v1_active` (omitted while unset; `false` while
-  `block_height + 1 < H`; `true` from `block_height + 1 >= H`).
+  finalized `block_height < H`, including at tip `H - 1`; `true` once finalized
+  `block_height >= H` — consistent with `orchard_ingress_binding_v1_active`).
+  Clients building actions for the next block evaluate
+  `block_height + 1 >= H` (matching `sound_circuits.active_at_next_height`).
 
 These status and readiness fields are strictly read-only and are never hashed
 into consensus state roots, block headers, or snapshots.
@@ -164,15 +198,16 @@ into consensus state roots, block headers, or snapshots.
 - `postfiat-node verify-governance` passes on every validator and reports the
   committed `asset_orchard_sound_circuits_v1_activation_height = H`.
 - `status` reports `asset_orchard_sound_circuits_v1_activation_height: H` and
-  `asset_orchard_sound_circuits_v1_active: false` before tip `H - 1` (`true`
-  from tip `H - 1` onward).
+  `asset_orchard_sound_circuits_v1_active: false` while finalized
+  `block_height < H`, flipping to `true` at finalized tip `block_height >= H`.
 - `private_readiness` reports `sound_circuits.effective_height == H`,
   `sound_circuits.active_at_next_height == true` from tip `H - 1`, and
   `ready == true` once unpaused and custody/route checks pass.
 - `/asset-orchard/readiness` on `asset-orchard-local-service` reports
   `sound_circuits.swap_circuit_id == "asset_orchard.swap.pricing_bound.v5"` and
   `sound_circuits.private_egress_circuit_id == "asset_orchard.private_egress.v3"`
-  from tip `H - 1` onward.
+  from tip `H - 1` onward, with `prover_warm.circuits.*.vk_hash` refreshed to
+  the `v5`/`v3` verifying-key hashes.
 - After `H`, `postfiat-node verify-blocks` passes on every validator (replaying
   pre-`H` blocks under pre-cutover rules and blocks at/after `H` strictly under
   `v5`/`v3`).
@@ -180,9 +215,12 @@ into consensus state roots, block headers, or snapshots.
 ## The way back
 
 - **Before the amendment block:** do not submit the amendment, or ratify with
-  `--paused` / `--veto-until-height`.
+  `--veto-until-height` or `--paused` paired with `--activation-height` or
+  `--veto-until-height` (`--paused` alone is rejected at ratification because a
+  paused governance amendment must declare activation or veto metadata).
 - **After the amendment block:** `asset_orchard_sound_circuits_v1_activation_height`
   is one-way (the earliest committed height wins). Moving activation earlier
   requires a strictly earlier future height (`block_height < value < current`);
-  stopping activation before `H` or changing circuit rules after `H` requires a
-  software release.
+  equal or later heights are refused at proposal, commit, and execution with
+  `asset_orchard_sound_circuits_v1_activation_not_earlier`. Stopping activation
+  before `H` or changing circuit rules after `H` requires a software release.
