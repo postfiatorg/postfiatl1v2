@@ -3109,7 +3109,7 @@ fn draining_the_early_vote_buffer_leaves_a_file_still_being_written() {
 }
 
 #[test]
-fn with_no_noted_vote_own_attendance_votes_read_no_store() {
+fn with_no_noted_or_buffered_vote_no_store_is_read() {
     let root = fresh_temp_dir("own-attendance-no-store");
     // No genesis, no chain: only the note directory is looked at.
     let data_dir = root.join("no-store");
@@ -3126,6 +3126,18 @@ fn with_no_noted_vote_own_attendance_votes_read_no_store() {
     std::fs::create_dir_all(data_dir.join(postfiat_node::block_clock::ATTENDANCE_VOTED_DIR))
         .expect("notes");
     assert!(own_votes().expect("an empty note directory").is_empty());
+    // Nor does draining an early buffer without a vote file.
+    let early_dir = data_dir.join(postfiat_node::block_clock::LATE_VOTE_EARLY_DIR);
+    std::fs::create_dir_all(&early_dir).expect("early dir");
+    std::fs::write(
+        early_dir.join(".h00000000000000000002-validator-3.json.tmp"),
+        b"{",
+    )
+    .expect("temp");
+    assert_eq!(
+        postfiat_node::block_clock::admit_buffered_late_votes(&data_dir).expect("no vote file"),
+        0
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -3158,6 +3170,7 @@ fn a_relay_costs_its_sender_budget_even_when_nothing_is_kept() {
             signature_hex: "00".to_string(),
         })
         .collect::<Vec<_>>();
+    let minute = postfiat_node::block_clock::unix_now_ms() / 60_000;
     let refused = (0..20)
         .map(|_| relay(sender, &out_of_range))
         .position(|result| result.is_err());
@@ -3167,6 +3180,22 @@ fn a_relay_costs_its_sender_budget_even_when_nothing_is_kept() {
         refused.is_some(),
         "twenty relays of 64 out-of-range votes all passed"
     );
+    // A relay of only held votes costs exactly one: with 585 spent, fifteen
+    // pass and the sixteenth does not.
+    let held_only = vec![LateBlockVote {
+        block_height: 1,
+        ..out_of_range[0].clone()
+    }];
+    let pool = data_dir.join(postfiat_node::block_clock::LATE_VOTE_POOL_DIR);
+    let slot = pool.join(format!("h{:020}-{sender}.json", 1));
+    std::fs::write(&slot, serde_json::to_vec(&held_only[0]).expect("json")).expect("held");
+    let passed = (0..16)
+        .take_while(|_| relay(sender, &held_only).is_ok())
+        .count();
+    if postfiat_node::block_clock::unix_now_ms() / 60_000 == minute {
+        assert_eq!(refused, Some(9));
+        assert_eq!(passed, 15, "a relay of only held votes costs one");
+    }
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -3229,7 +3258,7 @@ fn the_early_vote_buffer_keeps_one_small_vote_per_committee_member_and_height() 
 }
 
 #[test]
-fn without_the_block_clock_a_relay_is_answered_as_before_and_costs_nothing() {
+fn without_the_block_clock_a_relay_costs_one_per_vote_and_past_600_a_minute_is_refused_as_before() {
     let root = fresh_temp_dir("relay-without-block-clock");
     let data_dir = root.join("v0");
     postfiat_node::init_consensus_v2_with_native_supply_and_activations(
@@ -3256,12 +3285,28 @@ fn without_the_block_clock_a_relay_is_answered_as_before_and_costs_nothing() {
             signature_hex: "00".to_string(),
         })
         .collect::<Vec<_>>();
-    for _ in 0..20 {
-        assert_eq!(
+    let minute = postfiat_node::block_clock::unix_now_ms() / 60_000;
+    let answers = (0..20)
+        .map(|_| {
             postfiat_node::block_clock::admit_late_votes_to_pool(&data_dir, Some(sender), &votes)
-                .expect("no budget is spent while the block clock is unset"),
-            0
-        );
+        })
+        .collect::<Vec<_>>();
+    let refused = answers
+        .iter()
+        .position(Result::is_err)
+        .expect("twenty relays of 64 votes all passed without the block clock");
+    assert!(answers[..refused]
+        .iter()
+        .all(|answer| matches!(answer, Ok(0))));
+    let error = answers[refused].as_ref().expect_err("refused");
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(
+        error.to_string(),
+        format!("`{sender}` relayed more than 600 votes this minute")
+    );
+    // 64 a relay: nine pass (576), the tenth would pass 600 a minute.
+    if postfiat_node::block_clock::unix_now_ms() / 60_000 == minute {
+        assert_eq!(refused, 9);
     }
     let _ = std::fs::remove_dir_all(&root);
 }

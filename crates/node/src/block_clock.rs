@@ -1097,13 +1097,15 @@ fn take_relay_budget(sender: &str, votes: usize) -> bool {
 
 /// Keeps attendance votes in this validator's pool. When `sender` is given
 /// (a relay), each vote must be the sender's own and the relay is charged to
-/// the sender's budget. A vote for a block this node holds is checked in full
-/// before it is kept: the block id is that block's, the signer was a member
-/// then, and the signature is good with its key then. A vote for a block at
-/// most `EARLY_LATE_VOTE_AHEAD_BLOCKS` above the tip waits in a buffer and is
-/// checked in full the same way when `admit_buffered_late_votes` admits it
-/// after the block arrives. A vote that fails is dropped; it cannot take the
-/// place of a real one. Returns how many entered the pool now.
+/// the sender's budget: one per vote without the block clock, as before; with
+/// it one per relay and one per vote not already held. A vote for a block
+/// this node holds is checked in full before it is kept: the block id is that
+/// block's, the signer was a member then, and the signature is good with its
+/// key then. A vote for a block at most `EARLY_LATE_VOTE_AHEAD_BLOCKS` above
+/// the tip waits in a buffer and is checked in full the same way when
+/// `admit_buffered_late_votes` admits it after the block arrives. A vote that
+/// fails is dropped; it cannot take the place of a real one. Returns how many
+/// entered the pool now.
 pub fn admit_late_votes_to_pool(
     data_dir: &Path,
     sender: Option<&str>,
@@ -1122,8 +1124,16 @@ pub fn admit_late_votes_to_pool(
     let store = NodeStore::new(data_dir);
     let genesis = store.read_genesis()?;
     let tip = store.read_chain_tip()?.height;
-    // Without the block clock no vote is usable: answered as ever, no budget.
+    // Without the block clock no vote is usable: charged and answered as
+    // before, one per vote.
     if genesis.block_clock_activation_height.is_none() {
+        if let Some(sender) = sender {
+            if !take_relay_budget(sender, late_votes.len()) {
+                return Err(invalid(format!(
+                    "`{sender}` relayed more than {MAX_RELAYED_VOTES_PER_SENDER_PER_MINUTE} votes this minute"
+                )));
+            }
+        }
         return Ok(0);
     }
     let dir = data_dir.join(LATE_VOTE_POOL_DIR);
@@ -1268,7 +1278,8 @@ fn buffer_early_late_votes(
 
 /// Admits the buffered votes whose blocks this node now holds (each checked
 /// in full, as on arrival) and drops those that can no longer count. Run
-/// after every apply. Returns how many reached the pool.
+/// after an apply; with no vote file in the buffer no store is opened.
+/// Returns how many reached the pool.
 pub fn admit_buffered_late_votes(data_dir: &Path) -> io::Result<usize> {
     let early_dir = data_dir.join(LATE_VOTE_EARLY_DIR);
     let entries = match std::fs::read_dir(&early_dir) {
@@ -1276,15 +1287,19 @@ pub fn admit_buffered_late_votes(data_dir: &Path) -> io::Result<usize> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
         Err(error) => return Err(error),
     };
+    // Only vote files: never `atomic_write`'s `.{name}…tmp` file, which a
+    // connection thread may still be writing.
+    let entries = entries
+        .flatten()
+        .filter(|entry| is_vote_file_name(&entry.file_name()))
+        .collect::<Vec<_>>();
+    if entries.is_empty() {
+        return Ok(0);
+    }
     let tip = NodeStore::new(data_dir).read_chain_tip()?.height;
     let mut ready = Vec::new();
-    for entry in entries.flatten() {
+    for entry in entries {
         let path = entry.path();
-        // Only vote files: never `atomic_write`'s `.{name}…tmp` file, which a
-        // connection thread may still be writing.
-        if !is_vote_file_name(&entry.file_name()) {
-            continue;
-        }
         let vote = entry
             .metadata()
             .ok()
