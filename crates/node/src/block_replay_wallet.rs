@@ -165,8 +165,7 @@ pub(super) fn verify_blocks_from_store(
         .map(|checkpoint| checkpoint.validator_registry.clone())
         .unwrap_or(certificate_validator_registry);
     let mut certificate_registry_update_ids = certificate_governance
-        .validator_registry_updates
-        .iter()
+        .applying_validator_registry_updates()
         .filter(|update| update.activation_height <= history_base_height)
         .map(|update| update.update_id.clone())
         .collect::<HashSet<_>>();
@@ -359,8 +358,7 @@ pub(super) fn verify_blocks_from_store(
             let committee_epoch = 1u64
                 .checked_add(
                     certificate_governance
-                        .validator_registry_updates
-                        .iter()
+                        .applying_validator_registry_updates()
                         // A registry update recorded for height H is committed by
                         // the committee that was active at the start of H.  The
                         // replacement committee signs from H + 1 onward.  This
@@ -1481,7 +1479,40 @@ fn validator_registry_update_effect_already_reflected(
 ///   is rewound while they stay marked as applied (the never-applied
 ///   drill-rotation case). Certificate vote verification then still
 ///   fail-closes on the reconstructed registry.
+///
+/// Updates refused at activation (governance BFT quorum v1) never apply:
+/// replay records each refusal at the height whose commit recorded it,
+/// before that block's state root, as the commit's due activation does.
 pub(super) fn activate_validator_registry_updates_for_height(
+    genesis: &Genesis,
+    registry: &mut ValidatorRegistry,
+    governance: &mut GovernanceState,
+    applied_update_ids: &mut HashSet<String>,
+    block: &BlockRecord,
+    policy: RegistryReplayPolicy<'_>,
+) -> io::Result<()> {
+    apply_due_validator_registry_updates_for_height(
+        genesis,
+        registry,
+        governance,
+        applied_update_ids,
+        block,
+        policy,
+    )?;
+    for refusal in validator_registry_updates_refused_at_activation(
+        genesis,
+        governance,
+        registry,
+        block.header.height,
+    )? {
+        governance
+            .refused_validator_registry_update_ids
+            .push(refusal.update_id);
+    }
+    Ok(())
+}
+
+fn apply_due_validator_registry_updates_for_height(
     genesis: &Genesis,
     registry: &mut ValidatorRegistry,
     governance: &mut GovernanceState,
@@ -1505,8 +1536,7 @@ pub(super) fn activate_validator_registry_updates_for_height(
         }
     }
     let due_updates = governance
-        .validator_registry_updates
-        .iter()
+        .applying_validator_registry_updates()
         .filter(|update| {
             update.activation_height < block_height
                 && !applied_update_ids.contains(&update.update_id)
@@ -1655,12 +1685,12 @@ pub(super) fn backfill_legacy_validator_registry_records(
 /// from the latest matching update instead. Updates after the prefix remain
 /// subject to the fail-closed previous-root and new-root checks when they
 /// are applied.
-pub(super) fn applied_validator_registry_update_prefix_len(
+pub(super) fn applied_validator_registry_update_prefix_len<'a>(
     registry: &ValidatorRegistry,
-    updates: &[ValidatorRegistryUpdateRecord],
+    updates: impl IntoIterator<Item = &'a ValidatorRegistryUpdateRecord>,
 ) -> usize {
     let mut applied_prefix_len = 0;
-    for (index, update) in updates.iter().enumerate() {
+    for (index, update) in updates.into_iter().enumerate() {
         let new_validators = validator_registry_update_new_validators(update);
         let reflects_registry = validator_registry_root(registry, &new_validators)
             .map(|current_new_root| current_new_root == update.new_registry_root)
@@ -1680,16 +1710,26 @@ pub(super) fn live_validator_registry_after_due_updates(
 ) -> io::Result<Option<ValidatorRegistry>> {
     let mut registry =
         read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
-    let applied_prefix_len = applied_validator_registry_update_prefix_len(
+    let updates: Vec<&ValidatorRegistryUpdateRecord> =
+        governance.applying_validator_registry_updates().collect();
+    let applied_prefix_len =
+        applied_validator_registry_update_prefix_len(&registry, updates.iter().copied());
+    // Governance BFT quorum v1, defense in depth: the commit's due
+    // activation records every update refused at activation, and admission
+    // refuses a batch leading to another one.
+    if let Some(refusal) = validator_registry_updates_refused_at_activation(
+        genesis,
+        governance,
         &registry,
-        &governance.validator_registry_updates,
-    );
-    let mut changed = false;
-    for update in governance
-        .validator_registry_updates
-        .iter()
-        .skip(applied_prefix_len)
+        block_height,
+    )?
+    .into_iter()
+    .next()
     {
+        return Err(refusal.error("live validator registry activation"));
+    }
+    let mut changed = false;
+    for update in updates[applied_prefix_len..].iter().copied() {
         if update.activation_height > block_height {
             continue;
         }
@@ -1706,6 +1746,113 @@ pub(super) fn live_validator_registry_after_due_updates(
         changed = true;
     }
     Ok(changed.then_some(registry))
+}
+
+/// A recorded validator registry update refused at activation, with the
+/// reason: it cannot apply there, or it would pair two active ids on one
+/// key that did not share it before.
+pub(super) struct RefusedRegistryActivation {
+    pub(super) update_id: String,
+    reason: RefusalReason,
+}
+
+enum RefusalReason {
+    CannotApply(String),
+    SharesKey { id: String, other: String },
+}
+
+impl RefusedRegistryActivation {
+    fn error(&self, label: &str) -> io::Error {
+        match &self.reason {
+            RefusalReason::CannotApply(error) => io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "governance_bft_quorum_v1: {label}: validator registry update `{}` cannot \
+                     apply at its activation: {error}",
+                    self.update_id
+                ),
+            ),
+            RefusalReason::SharesKey { id, other } => io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "governance_bft_quorum_v1: {label}: validators `{id}` and `{other}` share \
+                     one public key"
+                ),
+            ),
+        }
+    }
+}
+
+/// Governance BFT quorum v1: the recorded registry updates that reach
+/// activation at `block_height` (as the live activation walks them) and
+/// either cannot apply to the registry there (a previous root gone stale
+/// under an earlier update, a record that no longer fits) or would pair an
+/// active id with an id it did not share a public key with before (the
+/// pair rule of admission's repair, so the two cannot disagree). Admission
+/// refuses such an update once the gate is active, but one admitted before
+/// the gate can activate after it. Refusing it at activation, instead of
+/// failing the commit, keeps the block committable; the commit records the
+/// refusal before its state root, so every node and block replay skip the
+/// update from then on. Below the gate nothing is refused.
+pub(super) fn validator_registry_updates_refused_at_activation(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+    registry: &ValidatorRegistry,
+    block_height: u64,
+) -> io::Result<Vec<RefusedRegistryActivation>> {
+    let mut refused = Vec::new();
+    if !postfiat_types::governance_bft_quorum_v1_active(genesis, governance, block_height) {
+        return Ok(refused);
+    }
+    let updates: Vec<&ValidatorRegistryUpdateRecord> =
+        governance.applying_validator_registry_updates().collect();
+    let applied_prefix_len =
+        applied_validator_registry_update_prefix_len(registry, updates.iter().copied());
+    let mut projected_registry = registry.clone();
+    let mut projected = governance.clone();
+    for update in updates[applied_prefix_len..].iter().copied() {
+        if update.activation_height > block_height
+            || !validator_registry_update_can_live_apply(update, governance)?
+        {
+            continue;
+        }
+        // The root checks activation applies: an update binding another
+        // registry cannot apply at all and is refused.
+        let mut next_registry = projected_registry.clone();
+        if let Err(error) = apply_verified_validator_registry_update_to_registry_inner(
+            &mut next_registry,
+            update,
+            block_height,
+            "refusal at activation",
+        ) {
+            refused.push(RefusedRegistryActivation {
+                update_id: update.update_id.clone(),
+                reason: RefusalReason::CannotApply(error.to_string()),
+            });
+            continue;
+        }
+        let mut next = projected.clone();
+        if update.operation != VALIDATOR_REGISTRY_OP_ROTATE_KEY {
+            set_active_validator_ids(&mut next, validator_registry_update_new_validators(update))?;
+        }
+        // Admission's pair rule: refused when it pairs an id with an id it
+        // did not share a key with before.
+        let before = consensus_artifacts::active_key_partners(&projected, &projected_registry)?;
+        let after = consensus_artifacts::active_key_partners(&next, &next_registry)?;
+        if let Some((id, other)) = consensus_artifacts::new_key_pair(&before, &after) {
+            refused.push(RefusedRegistryActivation {
+                update_id: update.update_id.clone(),
+                reason: RefusalReason::SharesKey {
+                    id: id.clone(),
+                    other: other.clone(),
+                },
+            });
+        } else {
+            projected_registry = next_registry;
+            projected = next;
+        }
+    }
+    Ok(refused)
 }
 
 pub(super) struct DueValidatorRegistryActivations {
@@ -1768,15 +1915,12 @@ pub(super) fn validator_registry_for_committed_block(
     governance: &GovernanceState,
     block_height: u64,
 ) -> io::Result<ValidatorRegistry> {
-    let applied_prefix_len = applied_validator_registry_update_prefix_len(
-        live_registry,
-        &governance.validator_registry_updates,
-    );
+    let updates: Vec<&ValidatorRegistryUpdateRecord> =
+        governance.applying_validator_registry_updates().collect();
+    let applied_prefix_len =
+        applied_validator_registry_update_prefix_len(live_registry, updates.iter().copied());
     let mut registry = live_registry.clone();
-    for update in governance.validator_registry_updates[..applied_prefix_len]
-        .iter()
-        .rev()
-    {
+    for update in updates[..applied_prefix_len].iter().copied().rev() {
         if update.activation_height < block_height
             || !validator_registry_update_effect_already_reflected(&registry, update)
         {
@@ -1848,26 +1992,16 @@ pub(super) fn activate_due_validator_registry_updates_for_commit(
     governance: &mut GovernanceState,
     block_height: u64,
 ) -> io::Result<DueValidatorRegistryActivations> {
-    crate::solana_exit_governance::verify_checker_activation(
-        genesis,
-        governance,
-        || store.read_ledger(),
-        block_height,
-    )?;
     let mut registry =
         read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
-    let applied_prefix_len = applied_validator_registry_update_prefix_len(
-        &registry,
-        &governance.validator_registry_updates,
-    );
+    let updates: Vec<ValidatorRegistryUpdateRecord> = governance
+        .applying_validator_registry_updates()
+        .cloned()
+        .collect();
+    let applied_prefix_len = applied_validator_registry_update_prefix_len(&registry, &updates);
     let mut registry_changed = false;
     let mut governance_changed = false;
-    for (index, update) in governance
-        .validator_registry_updates
-        .clone()
-        .iter()
-        .enumerate()
-    {
+    for (index, update) in updates.iter().enumerate() {
         if update.activation_height >= block_height
             || update.operation == VALIDATOR_REGISTRY_OP_ROTATE_KEY
         {
@@ -1890,6 +2024,25 @@ pub(super) fn activate_due_validator_registry_updates_for_commit(
             governance_changed = true;
         }
     }
+    for refusal in validator_registry_updates_refused_at_activation(
+        genesis,
+        governance,
+        &registry,
+        block_height,
+    )? {
+        governance
+            .refused_validator_registry_update_ids
+            .push(refusal.update_id);
+        governance_changed = true;
+    }
+    // After this height's refusals are recorded, as replay checks it
+    // (`replay_archived_payload`): a refused update changes no committee.
+    crate::solana_exit_governance::verify_checker_activation(
+        genesis,
+        governance,
+        || store.read_ledger(),
+        block_height,
+    )?;
     Ok(DueValidatorRegistryActivations {
         registry: registry_changed.then_some(registry),
         governance_changed,
@@ -2170,8 +2323,7 @@ pub(super) fn verify_replayed_blocks_with_exports(
         validator_registry = checkpoint.validator_registry;
         governance = checkpoint.governance;
         registry_update_ids = governance
-            .validator_registry_updates
-            .iter()
+            .applying_validator_registry_updates()
             .filter(|update| update.activation_height <= checkpoint.pruned_up_to_height)
             .map(|update| update.update_id.clone())
             .collect::<HashSet<_>>();

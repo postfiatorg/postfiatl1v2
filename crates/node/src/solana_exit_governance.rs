@@ -325,8 +325,7 @@ fn checker_accepts_authorization_form(
         return false;
     }
     let finality_epoch = 1 + governance
-        .validator_registry_updates
-        .iter()
+        .applying_validator_registry_updates()
         .filter(|prior| prior.activation_height < update.activation_height)
         .count() as u64;
     signatures
@@ -360,7 +359,7 @@ pub(super) fn verify_checkpoint_history(
         }
     }
     let anchor = solana_exit::TRUSTED_CHECKPOINT_HEIGHT;
-    for update in &governance.validator_registry_updates {
+    for update in governance.applying_validator_registry_updates() {
         // A Foundation update may have been ordered for a different activation height.
         let reaches_checkpoint = update.activation_height >= anchor
             || update
@@ -529,8 +528,7 @@ pub(super) fn verify_checker_activation<L: Borrow<LedgerState>>(
         .map(|format| format.amendment)
         .or_else(|| {
             governance
-                .validator_registry_updates
-                .iter()
+                .applying_validator_registry_updates()
                 .any(|update| {
                     update.activation_height >= solana_exit::TRUSTED_CHECKPOINT_HEIGHT
                         && update.activation_height <= height

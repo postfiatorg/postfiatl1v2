@@ -1548,6 +1548,11 @@ pub struct GovernanceState {
     pub atomic_swap_paused: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub validator_registry_updates: Vec<ValidatorRegistryUpdateRecord>,
+    /// Ids of recorded validator registry updates refused at activation
+    /// (governance BFT quorum v1: they would leave two active validators on
+    /// one public key). They never apply.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused_validator_registry_update_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cobalt_authority_transitions: Vec<CobaltGovernanceAuthorityTransitionV1>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1578,6 +1583,7 @@ impl GovernanceState {
             orchard_pool_paused: false,
             atomic_swap_paused: false,
             validator_registry_updates: Vec::new(),
+            refused_validator_registry_update_ids: Vec::new(),
             cobalt_authority_transitions: Vec::new(),
             amendment_activation_records: Vec::new(),
             amendment_supersession_records: Vec::new(),
@@ -1588,6 +1594,21 @@ impl GovernanceState {
             storage_commitment_cancellations: Vec::new(),
             amendments: Vec::new(),
         }
+    }
+
+    /// The recorded validator registry updates that apply, in record order:
+    /// every one except those refused at activation. Readers that derive a
+    /// committee, a registry or a pending update use this; readers of the
+    /// recorded history itself (ids, signatures, counts, the state root) use
+    /// `validator_registry_updates`.
+    pub fn applying_validator_registry_updates(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = &ValidatorRegistryUpdateRecord> + Clone + '_ {
+        self.validator_registry_updates.iter().filter(move |update| {
+            !self
+                .refused_validator_registry_update_ids
+                .contains(&update.update_id)
+        })
     }
 
     pub fn apply(&mut self, amendment: GovernanceAmendment) {

@@ -1670,8 +1670,7 @@ pub fn verify_finalized_checkpoint(
     let committee_epoch = 1u64
         .checked_add(
             governance
-                .validator_registry_updates
-                .iter()
+                .applying_validator_registry_updates()
                 .filter(|update| update.activation_height < checkpoint.header.height)
                 .count() as u64,
         )

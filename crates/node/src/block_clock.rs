@@ -126,13 +126,14 @@ impl Committee {
             })
     }
 
-    fn key(&self, validator: &str) -> Option<&(String, String)> {
+    pub(crate) fn key(&self, validator: &str) -> Option<&(String, String)> {
         self.keys.get(validator)
     }
 }
 
 /// The committee in force at `height`: today's registry and validators with
-/// every registry update not yet in force at `height` undone. An update
+/// every registry update not yet in force at `height` undone (one refused at
+/// activation never applied and is not undone). An update
 /// applies to blocks above its `activation_height`, and records the
 /// validators and the subject's key before it, so the state at `height` is
 /// read from the first such update; validators no update touches keep
@@ -144,8 +145,7 @@ pub(crate) fn committee_at(
     height: u64,
 ) -> io::Result<Committee> {
     let mut later = governance
-        .validator_registry_updates
-        .iter()
+        .applying_validator_registry_updates()
         .enumerate()
         .filter(|(_, update)| update.activation_height >= height)
         .collect::<Vec<_>>();

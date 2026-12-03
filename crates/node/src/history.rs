@@ -1708,8 +1708,7 @@ fn build_history_checkpoint_state_from_sources(
         shielded = checkpoint.shielded;
         bridge = checkpoint.bridge;
         registry_update_ids = governance
-            .validator_registry_updates
-            .iter()
+            .applying_validator_registry_updates()
             .filter(|update| update.activation_height <= base_height)
             .map(|update| update.update_id.clone())
             .collect::<HashSet<_>>();

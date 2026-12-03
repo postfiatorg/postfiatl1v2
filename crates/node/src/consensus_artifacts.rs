@@ -1089,11 +1089,20 @@ pub(super) fn local_validator_ids(validator_count: u32) -> io::Result<Vec<String
             "block certificate validator count must be positive",
         ));
     }
+    #[cfg(test)]
+    LOCAL_VALIDATOR_IDS_BUILT.with(|built| built.set(built.get() + u64::from(validator_count)));
     let mut validators = (0..validator_count)
         .map(|index| format!("validator-{index}"))
         .collect::<Vec<_>>();
     validators.sort();
     Ok(validators)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Ids `local_validator_ids` was asked to build on this thread.
+    pub(crate) static LOCAL_VALIDATOR_IDS_BUILT: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
 }
 
 pub fn active_validator_ids_for_node(options: NodeOptions) -> io::Result<Vec<String>> {
@@ -3372,11 +3381,13 @@ fn verify_signed_governance_authorization_set<F>(
     expected_registry_root: &str,
     expected_committee_epoch: u64,
     expected_proposal_slot: u64,
+    distinct_keys: bool,
     signing_bytes: F,
 ) -> io::Result<()>
 where
     F: Fn(&SignedGovernanceAuthorizationV2) -> io::Result<Vec<u8>>,
 {
+    let mut signers = Vec::new();
     if authorizations.len() != votes.len() || authorizations.len() != support.len() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -3441,6 +3452,416 @@ where
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!("{label} signed authorization signature verification failed"),
+            ));
+        }
+        signers.push(authorization.validator.as_str());
+    }
+    // With governance BFT quorum v1 a quorum counts public keys, not ids: one
+    // key registered under several ids is one signer.
+    if distinct_keys {
+        require_distinct_key_quorum(label, registry, signers, quorum)?;
+    }
+    Ok(())
+}
+
+/// The number of distinct public keys registered for `validators`, compared
+/// as decoded bytes (hex case does not matter).
+pub(crate) fn distinct_validator_key_count<'a>(
+    label: &str,
+    registry: &ValidatorRegistry,
+    validators: impl IntoIterator<Item = &'a str>,
+) -> io::Result<usize> {
+    let mut keys = HashSet::new();
+    for validator in validators {
+        let record = validator_registry_record(registry, validator)?;
+        keys.insert(validator_public_key_bytes(label, record)?);
+    }
+    Ok(keys.len())
+}
+
+/// Governance BFT quorum v1: `signers` (each already verified) reach
+/// `quorum` only as distinct public keys.
+pub(crate) fn require_distinct_key_quorum<'a>(
+    label: &str,
+    registry: &ValidatorRegistry,
+    signers: impl IntoIterator<Item = &'a str>,
+    quorum: usize,
+) -> io::Result<()> {
+    let distinct = distinct_validator_key_count(label, registry, signers)?;
+    if distinct < quorum {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "governance_bft_quorum_v1: {label} is signed by {distinct} distinct validator \
+                 public keys, below its quorum of {quorum}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn validator_public_key_bytes(
+    label: &str,
+    record: &ValidatorRegistryRecord,
+) -> io::Result<Vec<u8>> {
+    hex_to_bytes(&record.public_key_hex).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{label} validator `{}` public key hex: {error}",
+                record.node_id
+            ),
+        )
+    })
+}
+
+/// Governance BFT quorum v1, for every authority (Foundation and Cobalt):
+/// the active set after each action that changes it (a registry update, a
+/// `validator_set` amendment) has one public key per id. If the current set
+/// already shares a key (state from before the gate) the only batch admitted
+/// is registry updates rotating or removing one of the sharing ids; each
+/// strictly reduces the sharing and pairs no id with a key it did not share
+/// before (one update per batch, so several shared keys are repaired one
+/// step at a time), and its quorum counts distinct keys. Returns whether
+/// the batch is such a repair.
+fn verify_governance_bft_distinct_active_keys(
+    governance: &GovernanceState,
+    registry: &ValidatorRegistry,
+    batch: &GovernanceActionBatch,
+    proposal_slot: u64,
+) -> io::Result<bool> {
+    verify_validator_set_within_registry(registry, batch)?;
+    let validators = active_validator_ids(governance)?;
+    let mut repair = false;
+    if let Err(error) =
+        verify_distinct_validator_public_keys("active validator set", registry, &validators)
+    {
+        let shared = validators_sharing_a_key(registry, &validators)?;
+        repair = !batch.validator_registry_updates.is_empty()
+            && crate::cobalt_handoff::governance_batch_action_count(batch)
+                == batch.validator_registry_updates.len()
+            && batch.validator_registry_updates.iter().all(|update| {
+                matches!(
+                    update.operation.as_str(),
+                    VALIDATOR_REGISTRY_OP_ROTATE_KEY | VALIDATOR_REGISTRY_OP_REMOVE
+                ) && shared.contains(&update.subject_node_id)
+            });
+        if !repair {
+            return Err(error);
+        }
+    }
+    for update in &batch.validator_registry_updates {
+        let mut projected = registry.clone();
+        apply_validator_registry_update_to_registry(&mut projected, update)?;
+        let new_validators = validator_registry_update_new_validators(update);
+        if repair {
+            verify_key_sharing_reduced(
+                "validator registry update",
+                (registry, &validators),
+                (&projected, &new_validators),
+            )?;
+        } else {
+            verify_distinct_validator_public_keys(
+                "validator registry update",
+                &projected,
+                &new_validators,
+            )?;
+        }
+    }
+    for amendment in &batch.amendments {
+        if amendment.kind == GOVERNANCE_KIND_VALIDATOR_SET {
+            let mut projected = governance.clone();
+            projected.apply(amendment.clone());
+            // Ids without a registry record have no key to share; whether
+            // such a set may be scheduled is left to the existing checks.
+            let registered: Vec<String> = active_validator_ids(&projected)?
+                .into_iter()
+                .filter(|id| validator_registry_record(registry, id).is_ok())
+                .collect();
+            verify_distinct_validator_public_keys(
+                "validator_set amendment",
+                registry,
+                &registered,
+            )?;
+        }
+    }
+    verify_projected_active_keys(governance, registry, batch, proposal_slot)?;
+    Ok(repair)
+}
+
+/// Governance BFT quorum v1: a `validator_set` amendment's value is read
+/// here before its signatures are checked. A set larger than the registry
+/// cannot be registered (each id needs a record), so it is refused before
+/// any list of that many ids is built.
+fn verify_validator_set_within_registry(
+    registry: &ValidatorRegistry,
+    batch: &GovernanceActionBatch,
+) -> io::Result<()> {
+    let records = registry.validators.len();
+    for amendment in &batch.amendments {
+        if amendment.kind == GOVERNANCE_KIND_VALIDATOR_SET
+            && usize::try_from(amendment.value).map_or(true, |value| value > records)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "governance_bft_quorum_v1: validator_set amendment value {} exceeds the \
+                     {records} validator registry records",
+                    amendment.value
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Governance BFT quorum v1: the checks above look at each action alone. The
+/// active set must also stay one key per id through the states the batch
+/// leads to together with the registry updates still pending: the batch's
+/// `validator_set` amendments execute first, then the pending updates and the
+/// batch's own activate in activation order (a rotation keeps the active ids,
+/// any other update sets them). The batch is refused when, at some step, active
+/// ids come to share a key they did not share before and would not come to
+/// share under the pending updates alone: whichever of two actions comes
+/// second is refused when admitted, and a pending update that predates the
+/// gate does not block an unrelated or repairing batch.
+fn verify_projected_active_keys(
+    governance: &GovernanceState,
+    registry: &ValidatorRegistry,
+    batch: &GovernanceActionBatch,
+    proposal_slot: u64,
+) -> io::Result<()> {
+    // Recorded updates not yet in `registry`; earlier ones that never
+    // applied live stay out, as at activation, and so do refused ones.
+    let updates: Vec<&ValidatorRegistryUpdateRecord> =
+        governance.applying_validator_registry_updates().collect();
+    let applied = applied_validator_registry_update_prefix_len(registry, updates.iter().copied());
+    let pending: Vec<&ValidatorRegistryUpdateRecord> = updates[applied..]
+        .iter()
+        .copied()
+        .filter(|update| update.activation_height >= proposal_slot)
+        .collect();
+    let mut projected = governance.clone();
+    for amendment in &batch.amendments {
+        if amendment.kind == GOVERNANCE_KIND_VALIDATOR_SET {
+            projected.apply(amendment.clone());
+        }
+    }
+    let with_batch = pending
+        .iter()
+        .copied()
+        .chain(&batch.validator_registry_updates)
+        .collect();
+    let mut introduced = keys_shared_by_activation(projected, registry, with_batch)?;
+    let baseline = keys_shared_by_activation(governance.clone(), registry, pending)?;
+    introduced.retain(|id| !baseline.contains(id));
+    if introduced.is_empty() {
+        return Ok(());
+    }
+    verify_no_new_shared_active_key(
+        "projected active validator set",
+        &HashSet::new(),
+        &introduced,
+    )
+}
+
+/// The active ids that come to share a key they did not share just before,
+/// at any step of activating `updates` in activation order from `governance`
+/// over `registry`. An update that would not live-apply, or cannot apply to
+/// the projected registry, installs nothing (its activation refuses it).
+fn keys_shared_by_activation(
+    mut governance: GovernanceState,
+    registry: &ValidatorRegistry,
+    mut updates: Vec<&ValidatorRegistryUpdateRecord>,
+) -> io::Result<HashSet<String>> {
+    updates.sort_by_key(|update| update.activation_height);
+    let mut registry = registry.clone();
+    let mut shared = active_ids_sharing_a_key(&governance, &registry)?;
+    let mut introduced = HashSet::new();
+    for update in updates {
+        if !validator_registry_update_can_live_apply(update, &governance)? {
+            continue;
+        }
+        let mut next = registry.clone();
+        if apply_validator_registry_update_to_registry(&mut next, update).is_err() {
+            continue;
+        }
+        registry = next;
+        if update.operation != VALIDATOR_REGISTRY_OP_ROTATE_KEY {
+            set_active_validator_ids(
+                &mut governance,
+                validator_registry_update_new_validators(update),
+            )?;
+        }
+        let after = active_ids_sharing_a_key(&governance, &registry)?;
+        introduced.extend(after.difference(&shared).cloned());
+        shared = after;
+    }
+    Ok(introduced)
+}
+
+/// The active ids of `governance` that share a decoded public key in
+/// `registry`; ids without a registry record have no key and are skipped.
+pub(super) fn active_ids_sharing_a_key(
+    governance: &GovernanceState,
+    registry: &ValidatorRegistry,
+) -> io::Result<HashSet<String>> {
+    let registered: Vec<String> = active_validator_ids(governance)?
+        .into_iter()
+        .filter(|id| validator_registry_record(registry, id).is_ok())
+        .collect();
+    validators_sharing_a_key(registry, &registered)
+}
+
+/// Refuses `after` when an id in it shares a key and did not in `before`: a
+/// shared key that predates the gate is left to the repair rule.
+pub(super) fn verify_no_new_shared_active_key(
+    label: &str,
+    before: &HashSet<String>,
+    after: &HashSet<String>,
+) -> io::Result<()> {
+    if after.is_subset(before) {
+        return Ok(());
+    }
+    let mut ids: Vec<&String> = after.iter().collect();
+    ids.sort();
+    let ids = ids
+        .iter()
+        .map(|id| format!("`{id}`"))
+        .collect::<Vec<_>>()
+        .join(" and ");
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("governance_bft_quorum_v1: {label}: validators {ids} share one public key"),
+    ))
+}
+
+/// The ids in `validators` whose public key another id in it also has.
+fn validators_sharing_a_key(
+    registry: &ValidatorRegistry,
+    validators: &[String],
+) -> io::Result<HashSet<String>> {
+    let mut by_key: HashMap<Vec<u8>, Vec<&String>> = HashMap::new();
+    for validator in validators {
+        let record = validator_registry_record(registry, validator)?;
+        by_key
+            .entry(validator_public_key_bytes("active validator set", record)?)
+            .or_default()
+            .push(validator);
+    }
+    Ok(by_key
+        .into_values()
+        .filter(|ids| ids.len() > 1)
+        .flatten()
+        .cloned()
+        .collect())
+}
+
+/// For each id in `validators` that shares its decoded public key, the other
+/// ids with that key.
+fn key_partners(
+    registry: &ValidatorRegistry,
+    validators: &[String],
+) -> io::Result<BTreeMap<String, BTreeSet<String>>> {
+    let mut by_key: HashMap<Vec<u8>, BTreeSet<String>> = HashMap::new();
+    for validator in validators {
+        let record = validator_registry_record(registry, validator)?;
+        by_key
+            .entry(validator_public_key_bytes("active validator set", record)?)
+            .or_default()
+            .insert(validator.clone());
+    }
+    let mut partners = BTreeMap::new();
+    for ids in by_key.into_values().filter(|ids| ids.len() > 1) {
+        for id in &ids {
+            let mut others = ids.clone();
+            others.remove(id);
+            partners.insert(id.clone(), others);
+        }
+    }
+    Ok(partners)
+}
+
+/// `key_partners` of the active ids of `governance` that have a record in
+/// `registry` (an id without one has no key to share).
+pub(super) fn active_key_partners(
+    governance: &GovernanceState,
+    registry: &ValidatorRegistry,
+) -> io::Result<BTreeMap<String, BTreeSet<String>>> {
+    let registered: Vec<String> = active_validator_ids(governance)?
+        .into_iter()
+        .filter(|id| validator_registry_record(registry, id).is_ok())
+        .collect();
+    key_partners(registry, &registered)
+}
+
+/// The pair rule shared by admission's repair and the refusal at
+/// activation: the first id in `after` paired with an id it did not share
+/// a key with in `before`.
+pub(super) fn new_key_pair<'a>(
+    before: &BTreeMap<String, BTreeSet<String>>,
+    after: &'a BTreeMap<String, BTreeSet<String>>,
+) -> Option<(&'a String, &'a String)> {
+    after.iter().find_map(|(id, partners)| {
+        partners
+            .iter()
+            .find(|other| !before.get(id).is_some_and(|known| known.contains(*other)))
+            .map(|other| (id, other))
+    })
+}
+
+/// Governance BFT quorum v1, repair of key sharing from before the gate:
+/// `after` (registry, active ids) pairs no id with an id it did not share a
+/// key with in `before`, and has strictly fewer sharing pairs.
+fn verify_key_sharing_reduced(
+    label: &str,
+    before: (&ValidatorRegistry, &[String]),
+    after: (&ValidatorRegistry, &[String]),
+) -> io::Result<()> {
+    let before = key_partners(before.0, before.1)?;
+    let after = key_partners(after.0, after.1)?;
+    if let Some((id, other)) = new_key_pair(&before, &after) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "governance_bft_quorum_v1: {label}: validators `{id}` and `{other}` share one \
+                 public key"
+            ),
+        ));
+    }
+    let pairs = |partners: &BTreeMap<String, BTreeSet<String>>| {
+        partners.values().map(BTreeSet::len).sum::<usize>()
+    };
+    if pairs(&after) >= pairs(&before) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "governance_bft_quorum_v1: {label} does not reduce the key sharing that \
+                 predates the gate"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Governance BFT quorum v1 refuses a validator set in which two ids share
+/// one decoded public key: whoever holds that key would count as several
+/// validators.
+fn verify_distinct_validator_public_keys(
+    label: &str,
+    registry: &ValidatorRegistry,
+    validators: &[String],
+) -> io::Result<()> {
+    let mut seen = HashMap::new();
+    for validator in validators {
+        let record = validator_registry_record(registry, validator)?;
+        if let Some(other) = seen.insert(validator_public_key_bytes(label, record)?, validator) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "governance_bft_quorum_v1: {label}: validators `{other}` and `{validator}` \
+                     share one public key"
+                ),
             ));
         }
     }
@@ -3700,6 +4121,12 @@ pub(super) fn verify_signed_governance_batch(
     {
         verify_one_pending_validator_registry_update(governance, registry, batch, proposal_slot)?;
     }
+    let repair =
+        if postfiat_types::governance_bft_quorum_v1_active(genesis, governance, proposal_slot) {
+            verify_governance_bft_distinct_active_keys(governance, registry, batch, proposal_slot)?
+        } else {
+            false
+        };
     match crate::cobalt_handoff::verify_governance_authority_batch(
         genesis,
         governance,
@@ -3716,13 +4143,26 @@ pub(super) fn verify_signed_governance_batch(
     let validators = active_validator_ids(governance)?;
     let registry_root = validator_registry_root(registry, &validators)?;
     let committee_epoch = governance
-        .validator_registry_updates
-        .iter()
+        .applying_validator_registry_updates()
         .filter(|update| update.activation_height < proposal_slot)
         .count() as u64;
     let bft_quorum_v1 =
         postfiat_types::governance_bft_quorum_v1_active(genesis, governance, proposal_slot);
-    let bft_required = bft_quorum_threshold(validators.len()).map_err(invalid_data)?;
+    // A repair of key sharing from before the gate (the only batch admitted
+    // while active ids share a key) needs the BFT quorum of the active set's
+    // distinct keys: its signers count as keys, and shared keys leave fewer
+    // keys than ids (six ids on four keys could never reach five). Every
+    // other batch needs the BFT quorum of the ids.
+    let quorum_base = if repair {
+        distinct_validator_key_count(
+            "active validator set",
+            registry,
+            validators.iter().map(String::as_str),
+        )?
+    } else {
+        validators.len()
+    };
+    let bft_required = bft_quorum_threshold(quorum_base).map_err(invalid_data)?;
     // With the governance BFT quorum v1 every signed action needs a declared
     // quorum of at least the BFT quorum of the active validators. The
     // authorization-set check below then requires that many distinct valid
@@ -3816,6 +4256,7 @@ pub(super) fn verify_signed_governance_batch(
             &registry_root,
             committee_epoch,
             proposal_slot,
+            bft_quorum_v1,
             |authorization| {
                 governance_amendment_authorization_signing_bytes(amendment, authorization)
             },
@@ -3847,6 +4288,7 @@ pub(super) fn verify_signed_governance_batch(
             &registry_root,
             committee_epoch,
             proposal_slot,
+            bft_quorum_v1,
             |authorization| {
                 validator_registry_update_authorization_signing_bytes(update, authorization)
             },
@@ -3876,6 +4318,7 @@ pub(super) fn verify_signed_governance_batch(
             &registry_root,
             committee_epoch,
             proposal_slot,
+            bft_quorum_v1,
             |authorization| {
                 governance_amendment_authorization_signing_bytes(amendment, authorization)
             },
@@ -3908,6 +4351,7 @@ pub(super) fn verify_signed_governance_batch(
             &registry_root,
             committee_epoch,
             proposal_slot,
+            bft_quorum_v1,
             |authorization| {
                 governance_amendment_authorization_signing_bytes(amendment, authorization)
             },
@@ -3956,6 +4400,7 @@ pub(super) fn verify_signed_governance_batch(
             &registry_root,
             committee_epoch,
             proposal_slot,
+            bft_quorum_v1,
             |authorization| {
                 governance_amendment_authorization_signing_bytes(amendment, authorization)
             },

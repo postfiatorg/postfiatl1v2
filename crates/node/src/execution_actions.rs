@@ -2332,7 +2332,9 @@ pub(super) fn gated_registry_update_refusal(
 
 /// The recorded validator registry update not yet resolved at `block_height`.
 /// An update applies to the registry when the block at its activation height
-/// commits, so it is pending through that block. Each update binds the
+/// commits, so it is pending through that block; one refused at activation
+/// is resolved (the refusal is recorded before that block executes). Each
+/// update binds the
 /// registry root current when it was signed; with governance BFT quorum v1 a
 /// second update is refused while one is pending, because applying both in
 /// sequence fails the second one's previous-root check and no node could
@@ -2342,8 +2344,7 @@ pub(super) fn pending_validator_registry_update(
     block_height: u64,
 ) -> Option<&ValidatorRegistryUpdateRecord> {
     governance
-        .validator_registry_updates
-        .iter()
+        .applying_validator_registry_updates()
         .find(|update| update.activation_height >= block_height)
 }
 

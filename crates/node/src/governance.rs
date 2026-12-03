@@ -271,8 +271,7 @@ pub fn sign_governance_amendment_authorization(
         ));
     }
     let committee_epoch = governance
-        .validator_registry_updates
-        .iter()
+        .applying_validator_registry_updates()
         .filter(|update| update.activation_height < options.proposal_slot)
         .count() as u64;
     let mut authorization = SignedGovernanceAuthorizationV2 {
@@ -1060,8 +1059,7 @@ pub fn sign_validator_registry_update_authorization(
         ));
     }
     let committee_epoch = governance
-        .validator_registry_updates
-        .iter()
+        .applying_validator_registry_updates()
         .filter(|existing| existing.activation_height < options.proposal_slot)
         .count() as u64;
     let mut authorization = SignedGovernanceAuthorizationV2 {

@@ -430,7 +430,18 @@ def native_registry_from_archive(archive_dir: Path) -> dict[str, Any]:
     if tip.get("height") != manifest.get("block_height"):
         raise TaskNodeUnlError("native_archive_tip_mismatch", "blocks.json")
     certificate = tip["certificate"]
-    updates = governance.get("validator_registry_updates") or []
+    refused = {
+        update_id
+        for update_id in governance.get("refused_validator_registry_update_ids") or []
+        if isinstance(update_id, str)
+    }
+    # An update refused at activation never applied; the live root is the
+    # last applied update's.
+    updates = [
+        update
+        for update in governance.get("validator_registry_updates") or []
+        if not (isinstance(update, Mapping) and update.get("update_id") in refused)
+    ]
     if not updates:
         raise TaskNodeUnlError("native_registry_update_missing", "governance.json")
     records = {

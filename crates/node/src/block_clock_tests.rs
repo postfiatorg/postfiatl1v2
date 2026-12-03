@@ -848,3 +848,43 @@ fn a_replayed_committee_is_the_one_each_block_was_verified_with() {
         "{error}"
     );
 }
+
+/// Review of 36e1a4c48, point 3: an update refused at activation never
+/// applied, so a look-back across its activation height ignores it. Here
+/// (second read of #403, a state the chain reaches) two rotations of
+/// validator-0 were admitted before the gate on one registry root: the first
+/// applied at 8, the second's root was stale at 10 and it was refused. Its
+/// recorded previous key is the one the first rotation replaced.
+#[test]
+fn committee_at_skips_a_refused_registry_update() {
+    let mut governance = GovernanceState::new(4);
+    let mut registry = ValidatorRegistry {
+        validators: (0..4)
+            .map(|index| record(&format!("validator-{index}"), seed_of(index)))
+            .collect(),
+    };
+    let all = [0, 1, 2, 3];
+    governance.validator_registry_updates.push(registry_update(
+        "validator-0",
+        8,
+        &all,
+        &all,
+        Some(seed_of(0)),
+        Some(77),
+    ));
+    registry.validators[0] = record("validator-0", 77);
+    let refused = registry_update("validator-0", 10, &all, &all, Some(seed_of(0)), Some(78));
+    governance
+        .refused_validator_registry_update_ids
+        .push(refused.update_id.clone());
+    governance.validator_registry_updates.push(refused);
+    for height in [9, 10, 11] {
+        let committee = committee_at(&governance, &registry, height).expect("committee");
+        assert_eq!(committee.validators, ids(&all), "members at {height}");
+        assert_eq!(
+            key_of(&committee, "validator-0"),
+            Some(record("validator-0", 77).public_key_hex),
+            "validator-0 key at {height}"
+        );
+    }
+}

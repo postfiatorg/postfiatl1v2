@@ -196,8 +196,8 @@ fn run() -> io::Result<()> {
             }
             postfiat_node::cobalt_handoff::verify_cobalt_authority_history(&genesis, &governance)?;
             let update = governance
-                .validator_registry_updates
-                .last()
+                .applying_validator_registry_updates()
+                .next_back()
                 .ok_or_else(|| invalid("registry lineage reset requires a live validator update"))?
                 .clone();
             if update.activation_height > live_status.block_height
