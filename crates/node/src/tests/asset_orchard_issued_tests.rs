@@ -749,6 +749,14 @@
 
         let store = NodeStore::new(&data_dir);
         let genesis = store.read_genesis().expect("genesis");
+        // Activate the sound v5/v3 AssetOrchard circuits from height 1 so this live
+        // round-trip exercises the newly proven v5 swap and v3 private-egress circuits.
+        let mut governance = store.read_governance().expect("governance");
+        governance.apply(pricing_enforcement_amendment(
+            GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
+            1,
+        ));
+        store.write_governance(&governance).expect("write governance");
         let faucet_key = read_transfer_key_file(&data_dir, None).expect("faucet key");
         let holder_a_key_file = data_dir.join("asset-holder-a.key.json");
         let holder_a_key = write_test_master_key(&holder_a_key_file, [41u8; 32]);
@@ -1286,9 +1294,13 @@
         }
         let pricing_domain = orchard_authorizing_domain(&genesis, &parsed_action.pool_id)
             .expect("pricing authorizing domain");
-        let verified_pricing = verify_serialized_asset_orchard_swap_action(
+        let sound_circuits_active = sound_circuits_v1_state_for_next_block_in_data_dir(&data_dir)
+            .expect("sound circuits cutover state")
+            .2;
+        let verified_pricing = verify_serialized_asset_orchard_swap_action_with_cutover(
             &parsed_action,
             &pricing_domain,
+            sound_circuits_active,
         )
         .expect("verify pricing-bound action");
         asset_orchard_swap_pricing_plan(&pricing_ledger, &verified_pricing, 1)

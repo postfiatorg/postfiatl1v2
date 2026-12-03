@@ -125,7 +125,7 @@ mod private_action_proof_six_validator_tests {
     fn six_validators_admit_user_proven_swap_and_egress() {
         let started = Instant::now();
         let fleet = fleet_with(true);
-        assert_eq!(fleet.height(), 4);
+        assert_eq!(fleet.height(), 5);
         fleet.transparent_round();
         assert_eq!(fleet.height(), ATOMIC_ACTIVATION - 1);
         let holder = holder_address(&fleet);

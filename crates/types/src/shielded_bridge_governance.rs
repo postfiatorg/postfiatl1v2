@@ -81,6 +81,15 @@ pub const GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT: &str =
 /// check. Unset keeps the historical rules for byte-identical archive replay.
 pub const GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT: &str =
     "orchard_ingress_binding_v1_activation_height";
+/// AssetOrchard sound circuits cutover gate (one-way, earliest committed height
+/// wins): from this height live AssetOrchard swap verification requires
+/// `asset_orchard.swap.pricing_bound.v5` and live private-egress / private-primary
+/// verification requires `asset_orchard.private_egress.v3`, refusing prior
+/// circuit IDs (`v4`/`v3` swap, `v2`/`v1` private egress) as replay-only.
+/// Unset or below this height keeps the prior live `v4`/`v2` rules for
+/// byte-identical replay.
+pub const GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT: &str =
+    "asset_orchard_sound_circuits_v1_activation_height";
 /// Governance BFT quorum v1 (one-way, earliest committed height wins). From
 /// this height every signed governance action needs a declared quorum of at
 /// least the BFT quorum of the current active validators, and at least that
@@ -1947,6 +1956,13 @@ impl GovernanceState {
     /// disclosed-egress policy checks; one-way.
     pub fn orchard_ingress_binding_v1_activation_height(&self) -> Option<u64> {
         self.earliest_amendment_value(GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT)
+    }
+
+    /// Execution gate for the sound AssetOrchard v5/v3 circuits; one-way.
+    pub fn asset_orchard_sound_circuits_v1_activation_height(&self) -> Option<u64> {
+        self.earliest_amendment_value(
+            GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
+        )
     }
 
     /// Governance BFT quorum v1 scheduled by governance; one-way. Use

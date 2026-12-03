@@ -502,6 +502,11 @@ fn gateway_admits_a_user_proven_ingress_through_the_real_node() {
         GOVERNANCE_KIND_ASSET_ORCHARD_PRICING_ENFORCEMENT_ACTIVATION_HEIGHT,
         "activate-pricing-rules",
     );
+    activate(
+        &data_dir,
+        postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
+        "activate-sound-circuits",
+    );
 
     // An issued asset held by a user who signs her own burn.
     let issuer = dev_key();

@@ -36,7 +36,7 @@ mod private_action_six_validator_tests {
     /// with a BFT quorum certificate (one block vote per peer).
     const CONSENSUS_V2_ACTIVATION: u64 = 1_000;
     /// Atomic shielded batches activate at this height by governance.
-    pub(crate) const ATOMIC_ACTIVATION: u64 = 6;
+    pub(crate) const ATOMIC_ACTIVATION: u64 = 7;
     const CHAIN_ID: &str = "postfiat-private-action-six-validator-test";
 
     pub(crate) struct Fleet {
@@ -334,17 +334,23 @@ mod private_action_six_validator_tests {
         )
         .expect("parse validator keys");
         std::fs::create_dir_all(&root).expect("root");
-        let mut amendments = vec![(
-            GOVERNANCE_KIND_SHIELDED_ATOMIC_BATCH_ACTIVATION_HEIGHT,
-            ATOMIC_ACTIVATION as u32,
-        )];
+        let mut amendments = vec![
+            (
+                GOVERNANCE_KIND_SHIELDED_ATOMIC_BATCH_ACTIVATION_HEIGHT,
+                ATOMIC_ACTIVATION as u32,
+            ),
+            (
+                postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
+                ATOMIC_ACTIVATION as u32,
+            ),
+        ];
         if let Some(height) = pq_height {
             amendments.push(("pq_payment_rehearsal_v1:fee:1", height));
         }
         if pricing {
             amendments.push((
                 GOVERNANCE_KIND_ASSET_ORCHARD_PRICING_ENFORCEMENT_ACTIVATION_HEIGHT,
-                3,
+                ATOMIC_ACTIVATION as u32,
             ));
         }
         if let Some(blocks) = options.max_nav_age_blocks {
@@ -374,6 +380,13 @@ mod private_action_six_validator_tests {
         }
         assert_eq!(
             store.read_governance().unwrap().shielded_atomic_batch_activation_height(),
+            Some(ATOMIC_ACTIVATION)
+        );
+        assert_eq!(
+            store
+                .read_governance()
+                .unwrap()
+                .asset_orchard_sound_circuits_v1_activation_height(),
             Some(ATOMIC_ACTIVATION)
         );
 
@@ -860,7 +873,7 @@ mod private_action_six_validator_tests {
     fn six_validators_admit_round_and_receipt_user_proven_ingress() {
         let started = Instant::now();
         let fleet = fleet();
-        assert_eq!(fleet.height(), 3);
+        assert_eq!(fleet.height(), 4);
 
         // Inactive governance: refused at admission, nothing reserved, no state change.
         let early = fleet.ingress_action(0, 5, 31);

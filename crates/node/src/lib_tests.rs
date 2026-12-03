@@ -10,6 +10,7 @@ mod tests {
     include!("tests/private_readiness_read_tests.rs");
     include!("tests/asset_orchard_egress_policy_tests.rs");
     include!("tests/asset_orchard_ingress_binding_tests.rs");
+    mod asset_orchard_sound_circuits_cutover_tests;
     include!("tests/private_pool_receipt_market_tests.rs");
     include!("tests/yolo_target_receipt_tests.rs");
     include!("tests/nav_reserve_proof_status_tests.rs");

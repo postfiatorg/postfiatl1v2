@@ -168,7 +168,6 @@ pub(super) fn transport_batch_listen(
     if max_peers == 0 {
         return Err("--max-peers must be positive".to_string());
     }
-    prewarm_shielded_verifier_cache("transport batch listen")?;
     let topology = read_topology_file(&topology_file)?;
     let local_status = status(NodeOptions {
         data_dir: data_dir.clone(),
@@ -178,6 +177,7 @@ pub(super) fn transport_batch_listen(
         .peer(&local_status.node_id)
         .ok_or_else(|| format!("local node `{}` is not in topology", local_status.node_id))?;
     validate_status_matches_topology(&local_status, &topology)?;
+    prewarm_shielded_verifier_cache_for_status("transport batch listen", &local_status)?;
     let bind_host = bind_host.unwrap_or_else(|| local_peer.host.clone());
     validate_controlled_transport_bind_host(&bind_host)?;
     let bind_address = socket_address(&bind_host, local_peer.p2p_port);
@@ -226,7 +226,6 @@ pub(super) fn transport_batch_serve(
     if max_batches == 0 {
         return Err("--max-batches must be positive".to_string());
     }
-    prewarm_shielded_verifier_cache("transport batch service")?;
     let topology = read_topology_file(&topology_file)?;
     let local_status = status(NodeOptions {
         data_dir: data_dir.clone(),
@@ -236,6 +235,7 @@ pub(super) fn transport_batch_serve(
         .peer(&local_status.node_id)
         .ok_or_else(|| format!("local node `{}` is not in topology", local_status.node_id))?;
     validate_status_matches_topology(&local_status, &topology)?;
+    prewarm_shielded_verifier_cache_for_status("transport batch service", &local_status)?;
     let bind_host = bind_host.unwrap_or_else(|| local_peer.host.clone());
     validate_controlled_transport_bind_host(&bind_host)?;
     let bind_address = socket_address(&bind_host, local_peer.p2p_port);
@@ -720,7 +720,12 @@ pub(super) fn transport_block_vote_listen(
         clear_transport_ready_file(ready_file, "transport block vote listen")?;
     }
     let (listener, shielded_verifier_prewarm) = transport_startup_after_prewarm(
-        || prewarm_shielded_verifier_cache("transport block vote listen"),
+        || {
+            prewarm_shielded_verifier_cache_for_status(
+                "transport block vote listen",
+                &local_status,
+            )
+        },
         || {
             TcpListener::bind(&bind_address).map_err(|error| {
                 format!("transport block vote listen bind `{bind_address}` failed: {error}")
@@ -1020,7 +1025,10 @@ pub(super) fn transport_validator_serve_inner(
     let (listener, shielded_verifier_prewarm) = transport_startup_after_prewarm(
         || match prewarmed_for_test {
             Some(report) => Ok(report),
-            None => prewarm_shielded_verifier_cache("transport validator service"),
+            None => prewarm_shielded_verifier_cache_for_status(
+                "transport validator service",
+                &local_status,
+            ),
         },
         || {
             #[cfg(test)]
@@ -4494,7 +4502,6 @@ pub(super) fn transport_peer_certified_batch_round(
         &options.topology_file,
         options.vote_phase_deadline_ms,
     )?;
-    let shielded_verifier_prewarm = prewarm_shielded_verifier_cache("peer certified batch round")?;
     // One store open per round (STO-07); closed when the round returns.
     let _store_lease = postfiat_node::hold_transactional_store(&options.data_dir)?;
     let setup_start = Instant::now();
@@ -4521,6 +4528,10 @@ pub(super) fn transport_peer_certified_batch_round(
     .map_err(|error| format!("peer certified batch round status failed: {error}"))?;
     validate_status_matches_topology(&local_status, &topology)?;
     let setup_ms = monotonic_elapsed_ms(setup_start);
+    let shielded_verifier_prewarm = prewarm_shielded_verifier_cache_for_status(
+        "peer certified batch round",
+        &local_status,
+    )?;
 
     let proposal_start = Instant::now();
     let required_parent = options.required_parent.clone().unwrap_or(RequiredBlockParent {
@@ -6095,7 +6106,10 @@ pub(super) fn transport_peer_certified_batch_loop(
     })
     .map_err(|error| format!("peer certified batch loop status failed: {error}"))?;
     validate_status_matches_topology(&local_status, &topology)?;
-    let shielded_verifier_prewarm = prewarm_shielded_verifier_cache("peer certified batch loop")?;
+    let shielded_verifier_prewarm = prewarm_shielded_verifier_cache_for_status(
+        "peer certified batch loop",
+        &local_status,
+    )?;
     let ready_file = std::env::var_os(CERTIFIED_BATCH_LOOP_READY_FILE_ENV).map(PathBuf::from);
     if let Some(ready_file) = ready_file.as_ref() {
         if let Some(parent) = ready_file.parent() {
@@ -6481,8 +6495,10 @@ pub(super) fn transport_peer_certified_private_egress_loop(
     })
     .map_err(|error| format!("peer certified private egress loop status failed: {error}"))?;
     validate_status_matches_topology(&local_status, &topology)?;
-    let shielded_verifier_prewarm =
-        prewarm_shielded_verifier_cache("peer certified private egress loop")?;
+    let shielded_verifier_prewarm = prewarm_shielded_verifier_cache_for_status(
+        "peer certified private egress loop",
+        &local_status,
+    )?;
     if let Some(ready_file) = options.ready_file.as_ref() {
         write_private_egress_loop_ready_file(
             ready_file,
