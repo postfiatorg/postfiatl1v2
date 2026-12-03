@@ -403,3 +403,63 @@ fn read_summary_fastpay_health_uses_the_rotated_key_on_the_rotation_block() {
     chain.assert_summary_equals_store("block after the rotation");
     let _ = std::fs::remove_dir_all(&chain.root);
 }
+
+/// Review point 2. A summary is answered only for the store instance and the
+/// meta it was written from: not after `postfiat-storage-verify` changes the
+/// verification fields at the same tip, and not for another database file
+/// at the same tip once the tip sidecar names that file.
+#[test]
+fn read_summary_is_answered_only_for_the_store_and_meta_it_was_written_from() {
+    let chain = SummaryChain::new("binding");
+    chain.commit_block();
+    let genesis = chain.store.read_genesis().expect("genesis");
+    postfiat_storage::transactional::release_inactive_shared_transactional_stores()
+        .expect("close idle handles");
+    postfiat_storage::transactional::verify_existing_generation(
+        &chain.dir,
+        &genesis.chain_id,
+        &genesis_hash(&genesis),
+    )
+    .expect("postfiat-storage-verify");
+    let from_store = status(NodeOptions {
+        data_dir: chain.dir.clone(),
+    })
+    .expect("store status");
+    if let Some((from_summary, _)) =
+        status_from_rpc_read_summary(&chain.dir).expect("summary read")
+    {
+        assert_eq!(
+            without_work_counters(&from_summary),
+            without_work_counters(&from_store),
+            "a summary from before postfiat-storage-verify is answered"
+        );
+    }
+
+    chain.commit_block();
+    assert!(crate::rpc_read_summary::current_rpc_read_summary(&chain.store).is_some());
+    let db_path = chain
+        .store
+        .transactional_store()
+        .expect("store")
+        .database_path()
+        .to_path_buf();
+    postfiat_storage::transactional::release_inactive_shared_transactional_stores()
+        .expect("close idle handles");
+    // Another database file at the same tip (a rebuild, a restore): a copy
+    // renamed over the live path has a new inode.
+    let copy = db_path.with_extension("copy");
+    std::fs::copy(&db_path, &copy).expect("copy database");
+    std::fs::rename(&copy, &db_path).expect("replace database");
+    reconcile_transactional_tip_sidecar(&chain.dir)
+        .expect("tip sidecar")
+        .expect("transactional storage active");
+    assert!(
+        crate::fastpay_recovery_node::validated_chain_tip_generation_sidecar(&chain.dir).is_some(),
+        "the tip sidecar names the live database file"
+    );
+    assert!(
+        crate::rpc_read_summary::current_rpc_read_summary(&chain.store).is_none(),
+        "a summary written from another database file is answered"
+    );
+    let _ = std::fs::remove_dir_all(&chain.root);
+}

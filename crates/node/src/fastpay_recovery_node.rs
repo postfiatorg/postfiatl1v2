@@ -84,6 +84,31 @@ pub(super) struct ChainTipGenerationSidecarV1 {
     db_ino: u64,
 }
 
+impl ChainTipGenerationSidecarV1 {
+    /// The database file the sidecar was written from: canonical path and
+    /// inode (0 where inodes do not exist).
+    pub(super) fn database_identity(&self) -> (&std::path::Path, u64) {
+        #[cfg(unix)]
+        let ino = self.db_ino;
+        #[cfg(not(unix))]
+        let ino = 0;
+        (&self.db_path, ino)
+    }
+}
+
+/// The canonical path and inode (0 where inodes do not exist) of the database
+/// file at `db_path`, as the tip sidecar records them.
+pub(super) fn transactional_database_identity(
+    db_path: &std::path::Path,
+) -> io::Result<(PathBuf, u64)> {
+    let identity = fastpay_db_identity(db_path)?;
+    #[cfg(unix)]
+    let ino = identity.ino;
+    #[cfg(not(unix))]
+    let ino = 0;
+    Ok((identity.path, ino))
+}
+
 pub(super) fn write_chain_tip_generation_sidecar(
     data_dir: &std::path::Path,
     meta: &postfiat_storage::TransactionalStoreMetaV1,

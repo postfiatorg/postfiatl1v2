@@ -38,7 +38,8 @@ mod lease;
 pub use canonical_export::CanonicalExportReceiptV1;
 pub use export::CanonicalHistoryIndexEntryV1;
 pub use generation::{
-    verify_existing_generation, GenerationVerificationReport, TransactionalGenerationPointerV1,
+    remove_rpc_read_summary, verify_existing_generation, GenerationVerificationReport,
+    TransactionalGenerationPointerV1, RPC_READ_SUMMARY_FILE,
 };
 use lease::shared_transactional_store;
 pub use lease::{

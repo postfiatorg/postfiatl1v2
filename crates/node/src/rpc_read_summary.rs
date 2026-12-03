@@ -13,7 +13,8 @@
 
 use super::*;
 
-pub(super) const RPC_READ_SUMMARY_FILE: &str = "rpc_read_summary.v1";
+pub(super) const RPC_READ_SUMMARY_FILE: &str =
+    postfiat_storage::transactional::RPC_READ_SUMMARY_FILE;
 const RPC_READ_SUMMARY_SCHEMA_V1: &str = "postfiat.rpc-read-summary.v1";
 /// Far above any real summary (a few committees of ML-DSA keys); a larger
 /// file is not read.
@@ -25,6 +26,10 @@ pub(super) struct RpcReadSummaryV1 {
     schema: String,
     /// The store meta after the commit; binds the summary to the tip.
     meta: postfiat_storage::TransactionalStoreMetaV1,
+    /// The database file the commit wrote (canonical path and inode); binds
+    /// the summary to that store instance, as the tip sidecar is bound.
+    db_path: PathBuf,
+    db_ino: u64,
     block_tip_time_ms: Option<u64>,
     validator_count: u32,
     validator_registry_update_count: u64,
@@ -49,16 +54,19 @@ impl RpcReadSummaryV1 {
             && self.meta.finalized_state_root == sidecar.finalized_state_root
             && self.meta.ordered_history_accumulator == sidecar.ordered_history_accumulator
             && self.meta.scheduled_activation_height == sidecar.scheduled_activation_height
+            && sidecar.database_identity() == (self.db_path.as_path(), self.db_ino)
     }
 }
 
 /// Writes the summary of the commit that produced `meta`. Called by the
 /// committer, after the database commit and before the tip sidecar. A summary
 /// that cannot be built is removed, so readers fall back to the store.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn write_rpc_read_summary(
     store: &NodeStore,
     genesis: &Genesis,
     meta: &postfiat_storage::TransactionalStoreMetaV1,
+    db_path: &Path,
     tip_block_time_ms: Option<u64>,
     ledger: &LedgerState,
     governance: &GovernanceState,
@@ -69,6 +77,7 @@ pub(super) fn write_rpc_read_summary(
         store,
         genesis,
         meta,
+        db_path,
         tip_block_time_ms,
         ledger,
         governance,
@@ -87,19 +96,24 @@ pub(super) fn remove_rpc_read_summary(data_dir: &Path) {
     let _ = std::fs::remove_file(data_dir.join(RPC_READ_SUMMARY_FILE));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_rpc_read_summary(
     store: &NodeStore,
     genesis: &Genesis,
     meta: &postfiat_storage::TransactionalStoreMetaV1,
+    db_path: &Path,
     tip_block_time_ms: Option<u64>,
     ledger: &LedgerState,
     governance: &GovernanceState,
     committed_registry: Option<&ValidatorRegistry>,
 ) -> io::Result<RpcReadSummaryV1> {
     let height = meta.finalized_height;
+    let (db_path, db_ino) = crate::fastpay_recovery_node::transactional_database_identity(db_path)?;
     Ok(RpcReadSummaryV1 {
         schema: RPC_READ_SUMMARY_SCHEMA_V1.to_string(),
         meta: meta.clone(),
+        db_path,
+        db_ino,
         // `status` reads the tip block's time only from the activation on.
         block_tip_time_ms: postfiat_types::block_clock_active_at(genesis, height)
             .then_some(tip_block_time_ms)
@@ -268,10 +282,12 @@ mod tests {
                 .expect("tip block")
                 .first()
                 .and_then(|block| block.header.block_time_ms);
+            let transactional = store.transactional_store().expect("store");
             write_rpc_read_summary(
                 &store,
                 &genesis,
                 &meta,
+                transactional.database_path(),
                 tip_time,
                 &store.read_ledger().expect("ledger"),
                 &store.read_governance().expect("governance"),

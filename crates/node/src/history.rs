@@ -934,6 +934,8 @@ pub fn history_prune(options: HistoryOptions) -> io::Result<HistoryPruneReport> 
         let expected_tip = read_chain_tip_or_reconstruct_for_genesis(&store, &genesis)?;
         let checkpoint_bytes =
             serde_json::to_vec(&artifacts.pending.checkpoint).map_err(invalid_data)?;
+        // The read summary carries the meta the prune changes.
+        postfiat_storage::transactional::remove_rpc_read_summary(store.data_dir())?;
         let outcome = store.transactional_store()?.prune_retained_history(
             postfiat_storage::PruneRetainedHistory {
                 expected_tip: &expected_tip,

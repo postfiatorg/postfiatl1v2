@@ -2837,6 +2837,7 @@ fn apply_transactional_ordered_commit_delta(
                     store,
                     genesis,
                     &updated_meta,
+                    transactional.database_path(),
                     journal.block.header.block_time_ms,
                     ledger.as_ref(),
                     governance.as_ref(),
