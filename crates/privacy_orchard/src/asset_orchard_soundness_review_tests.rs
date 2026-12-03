@@ -2335,6 +2335,9 @@ fn production_helper_range_check_rem_bits_zero_and_one_bit_decomposition_and_can
             running_acc: F,
             power_of_two: F,
             seen_bit_rows: usize,
+            msb_value: F,
+            acc_126_value: F,
+            acc_254_value: F,
         }
         impl<'a, F: Field, CS: halo2_proofs::plonk::Assignment<F>>
             halo2_proofs::plonk::Assignment<F> for GenericNonCanonical255Assignment<'a, F, CS>
@@ -2386,6 +2389,9 @@ fn production_helper_range_check_rem_bits_zero_and_one_bit_decomposition_and_can
                     let _ = to();
                     let is_one = self.bits[self.bit_cursor];
                     let b = if is_one { F::ONE } else { F::ZERO };
+                    if self.bit_cursor == 254 {
+                        self.msb_value = b;
+                    }
                     if is_one {
                         self.running_acc += self.power_of_two;
                     }
@@ -2399,10 +2405,46 @@ fn production_helper_range_check_rem_bits_zero_and_one_bit_decomposition_and_can
                 if name == "range next accumulator" && self.acc_cursor < 255 {
                     let _ = to();
                     let a = self.running_acc;
+                    if self.acc_cursor == 125 {
+                        self.acc_126_value = a;
+                    }
+                    if self.acc_cursor == 253 {
+                        self.acc_254_value = a;
+                    }
                     self.acc_cursor += 1;
                     return self
                         .inner
                         .assign_advice(|| name, column, row, || Value::known(a));
+                }
+                // Propagate the injected non-canonical bit/accumulator values into
+                // `synthesize_pallas_canonicity_check`'s copied cells so all copy
+                // permutations pass and `q_pallas_canonical` itself rejects `p`.
+                if name == "pallas msb" {
+                    let _ = to();
+                    return self.inner.assign_advice(
+                        || name,
+                        column,
+                        row,
+                        || Value::known(self.msb_value),
+                    );
+                }
+                if name == "pallas acc_126" {
+                    let _ = to();
+                    return self.inner.assign_advice(
+                        || name,
+                        column,
+                        row,
+                        || Value::known(self.acc_126_value),
+                    );
+                }
+                if name == "pallas acc_254" {
+                    let _ = to();
+                    return self.inner.assign_advice(
+                        || name,
+                        column,
+                        row,
+                        || Value::known(self.acc_254_value),
+                    );
                 }
                 self.inner.assign_advice(|| name, column, row, to)
             }
@@ -2467,6 +2509,9 @@ fn production_helper_range_check_rem_bits_zero_and_one_bit_decomposition_and_can
                     running_acc: F::ZERO,
                     power_of_two: F::ONE,
                     seen_bit_rows: 0,
+                    msb_value: F::ZERO,
+                    acc_126_value: F::ZERO,
+                    acc_254_value: F::ZERO,
                 };
                 SimpleFloorPlanner::synthesize(&mut wrapper, circuit, config, constants)?;
                 assert_eq!(wrapper.seen_bit_rows, 255);
@@ -2522,6 +2567,13 @@ fn production_helper_range_check_rem_bits_zero_and_one_bit_decomposition_and_can
         .verify()
         .expect_err(
             "255-bit synthesize_range_decomposition must dispatch to synthesize_pallas_canonicity_check and reject non-canonical p == 0 mod p",
+        );
+        assert!(
+            !err.is_empty()
+                && err.iter().all(|failure| {
+                    matches!(failure, halo2_proofs::dev::VerifyFailure::ConstraintNotSatisfied { .. })
+                }),
+            "expected q_pallas_canonical constraint failure with zero permutation mismatches, got: {err:?}"
         );
         println!("RANGE 255-bit non-canonical p rejected through synthesize_range_decomposition: {err:?}");
     }

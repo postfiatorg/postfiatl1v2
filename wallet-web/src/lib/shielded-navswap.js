@@ -511,10 +511,17 @@ export function resolveAssetOrchardSoundCircuitsState(options) {
       throw new Error('Asset-Orchard sound circuits active flag disagrees between soundCircuits and privateReadiness');
     }
   }
-  const soundObj = soundCircuits || readinessSoundObj || null;
-  if (soundObj?.error !== undefined && soundObj?.error !== null && soundObj?.error !== '') {
-    throw new Error(`Asset-Orchard sound circuits readiness reported error: ${soundObj.error}`);
+  if (soundCircuits?.error !== undefined && soundCircuits?.error !== null && soundCircuits?.error !== '') {
+    throw new Error(`Asset-Orchard sound circuits readiness reported error: ${soundCircuits.error}`);
   }
+  if (
+    readinessSoundObj?.error !== undefined
+    && readinessSoundObj?.error !== null
+    && readinessSoundObj?.error !== ''
+  ) {
+    throw new Error(`Asset-Orchard sound circuits readiness reported error: ${readinessSoundObj.error}`);
+  }
+  const soundObj = soundCircuits || readinessSoundObj || null;
 
   const statusBlockHeight = optionalSafeHeight(
     statusObj?.block_height ?? statusObj?.height,
@@ -547,16 +554,30 @@ export function resolveAssetOrchardSoundCircuitsState(options) {
       : readinessBlockHeight;
 
   const readinessNextHeight = optionalSafeHeight(readinessObj?.next_height, 'privateReadiness.next_height');
-  const soundNextHeight = optionalSafeHeight(soundObj?.next_height, 'soundCircuits.next_height');
+  const directSoundNextHeight = optionalSafeHeight(soundCircuits?.next_height, 'soundCircuits.next_height');
+  const nestedSoundNextHeight = optionalSafeHeight(
+    readinessSoundObj?.next_height,
+    'privateReadiness.sound_circuits.next_height',
+  );
+  if (
+    directSoundNextHeight !== null
+    && nestedSoundNextHeight !== null
+    && directSoundNextHeight !== nestedSoundNextHeight
+  ) {
+    throw new Error('Asset-Orchard sound circuits next_height disagrees between soundCircuits and privateReadiness.sound_circuits');
+  }
+  const soundNextHeight = directSoundNextHeight ?? nestedSoundNextHeight;
   if (readinessNextHeight !== null && soundNextHeight !== null && readinessNextHeight !== soundNextHeight) {
     throw new Error('Asset-Orchard sound circuits next_height disagrees between privateReadiness and soundCircuits');
   }
-  const explicitNextHeight = optionalSafeHeight(
-    nextHeight !== undefined
-      ? nextHeight
-      : readinessNextHeight ?? soundNextHeight,
-    'nextHeight',
-  );
+  const argNextHeight = optionalSafeHeight(nextHeight, 'nextHeight');
+  if (argNextHeight !== null && readinessNextHeight !== null && argNextHeight !== readinessNextHeight) {
+    throw new Error('Asset-Orchard sound circuits nextHeight disagrees with privateReadiness.next_height');
+  }
+  if (argNextHeight !== null && soundNextHeight !== null && argNextHeight !== soundNextHeight) {
+    throw new Error('Asset-Orchard sound circuits nextHeight disagrees with soundCircuits.next_height');
+  }
+  const explicitNextHeight = argNextHeight ?? readinessNextHeight ?? soundNextHeight;
   if (
     resolvedBlockHeight !== null
     && explicitNextHeight !== null

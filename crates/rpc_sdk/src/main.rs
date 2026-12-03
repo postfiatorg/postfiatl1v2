@@ -2843,7 +2843,7 @@ fn print_usage() {
         r#"usage:
   postfiat-rpc-sdk request --method METHOD --id ID --output PATH [method flags]
   postfiat-rpc-sdk validate-request --input PATH [--expect-id ID] [--expect-kind KIND] [--validators N]
-  postfiat-rpc-sdk validate-response --input PATH [--expect-id ID] [--require-ok] [--expect-kind KIND] [--request-file PATH] [--validators N] [--chain-id ID --genesis-hash HEX --protocol-version N]
+  postfiat-rpc-sdk validate-response --input PATH [--expect-id ID] [--require-ok] [--expect-kind KIND] [--request-file PATH] [--validators N] [--chain-id ID --genesis-hash HEX --protocol-version N] [--block-height N [--sound-circuits-activation-height N]]
   postfiat-rpc-sdk wallet-backup --chain-id ID (--master-seed-hex HEX | --master-seed-hex-file PATH) [--account-index N] --output PATH
   postfiat-rpc-sdk wallet-identity --backup-file PATH --output PATH
   postfiat-rpc-sdk wallet-sign-quote --backup-file PATH --quote-request PATH --quote-response PATH --output PATH
@@ -2889,6 +2889,7 @@ Owned_certificate request supports exactly one of --lock-id or --certificate-dig
 Tx request supports --audit-block-log for full replay verification.
 Supported response kinds: {kind_methods}.
 Batch archive response validation can bind payload hashes with --chain-id, --genesis-hash, and --protocol-version.
+Asset-Orchard shield_batch_swap requests require --block-height N (and --sound-circuits-activation-height N when scheduled); validate-response --expect-kind shield_batch_swap accepts the same flags to enforce the height-bound circuit generation.
 Use --output - to print request, wallet identity, wallet backup, or signed transaction JSON to stdout.
 The request subcommand validates the built request (id, method, params) with the same rules as validate-request --expect-kind before writing it; a request that would fail is not written.
 validate-request checks the params rules for the file's own method; --expect-kind additionally asserts the method. A method this binary cannot map to a kind is reported with params=unchecked."#,

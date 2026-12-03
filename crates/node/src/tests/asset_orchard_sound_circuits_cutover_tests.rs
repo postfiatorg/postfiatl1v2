@@ -3053,8 +3053,9 @@ fn asset_orchard_sound_circuits_v1_governance_ratifies_strictly_future_and_one_w
 
     // Rollback-record and replay-bundle rollback verification (500 -> 300 -> 500):
     // live consensus blocks non-earlier heights, but replay-bundle rollback helpers
-    // must still compute the exact replayed previous_value (300) and fail on tampering
-    // with a recomputed rollback record ID.
+    // must still compute the exact replayed previous_value (300) rather than
+    // rolled_back.value (400) on a 4-step 500 -> 300 -> 400 -> 500 sequence, and
+    // fail on tampering with a recomputed rollback record ID.
     let mut rollback_state = GovernanceState::new(genesis.validator_count);
     let rollback_specs = [
         (
@@ -3069,9 +3070,18 @@ fn asset_orchard_sound_circuits_v1_governance_ratifies_strictly_future_and_one_w
         ),
         (
             3u64,
-            500u32,
+            400u32,
             postfiat_consensus_cobalt::GovernanceAmendmentLifecycle {
                 activation_height: 1,
+                veto_until_height: 0,
+                paused: false,
+            },
+        ),
+        (
+            4u64,
+            500u32,
+            postfiat_consensus_cobalt::GovernanceAmendmentLifecycle {
+                activation_height: 2,
                 veto_until_height: 0,
                 paused: false,
             },
@@ -3103,6 +3113,7 @@ fn asset_orchard_sound_circuits_v1_governance_ratifies_strictly_future_and_one_w
             &rollback_state.amendments,
         );
     assert_eq!(expected_rollbacks.len(), 1);
+    assert_eq!(expected_rollbacks[0].0.value, 400);
     assert_eq!(expected_rollbacks[0].3, 300);
     assert_eq!(rollback_state.amendment_rollback_records.len(), 1);
     assert_eq!(rollback_state.amendment_rollback_records[0].previous_value, 300);
@@ -3164,7 +3175,7 @@ fn asset_orchard_sound_circuits_v1_governance_ratifies_strictly_future_and_one_w
         .verified
     );
     let mut tampered_rollback_bundle = rollback_bundle;
-    tampered_rollback_bundle.ordered_rollback_records[0].previous_value = 500;
+    tampered_rollback_bundle.ordered_rollback_records[0].previous_value = 400;
     let tampered_rollback_id = governance_amendment_rollback_record_id(
         &tampered_rollback_bundle.ordered_rollback_records[0],
     );

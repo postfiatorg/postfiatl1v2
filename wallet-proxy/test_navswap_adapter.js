@@ -1320,6 +1320,31 @@ async function testShieldedSoundCircuitsCutoverBeforeAtAndAfterHeight() {
       chainStatus: { block_height: 15, asset_orchard_sound_circuits_v1_activation_height: 12, asset_orchard_sound_circuits_v1_active: true },
       soundCircuits: { effective_height: 12, next_height: 16, active_at_next_height: false },
     },
+    {
+      soundCircuits: { next_height: 11, effective_height: 12, active_at_next_height: false },
+      privateReadiness: {
+        finalized_height: 10,
+        next_height: 11,
+        sound_circuits: { effective_height: 12, active_at_next_height: false, error: 'NotFound' },
+      },
+    },
+    {
+      nextHeight: 15,
+      privateReadiness: {
+        next_height: 11,
+        sound_circuits: { effective_height: 12, active_at_next_height: false },
+      },
+    },
+    {
+      nextHeight: 15,
+      soundCircuits: { next_height: 11, effective_height: 12, active_at_next_height: false },
+    },
+    {
+      soundCircuits: { next_height: 11, effective_height: 12, active_at_next_height: false },
+      privateReadiness: {
+        sound_circuits: { next_height: 13, effective_height: 12, active_at_next_height: false },
+      },
+    },
   ]) {
     assert.throws(
       () => resolveAssetOrchardSoundCircuitsState(badInput),
