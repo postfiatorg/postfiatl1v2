@@ -131,6 +131,7 @@ contract PFTLReceiptFinalityVerifierV2 {
     error CommitteeRootNotProven(bytes32 supplied, bytes32 proven);
     error UnknownPriorCheckpoint(bytes32 checkpoint);
     error StaleCheckpoint(uint64 actual, uint64 pinnedTip);
+    error CheckpointAlreadyCanonical(bytes32 checkpoint, uint64 canonicalHeight);
     error ProofAlreadyConsumed(bytes32 nullifier);
     error ReceiptAlreadyConsumed(bytes32 receiptIdentifier);
 
@@ -348,6 +349,8 @@ contract PFTLReceiptFinalityVerifierV2 {
         if (finalizedHeight <= pinnedTipHeight) {
             return;
         }
+        uint64 canonicalHeight = canonicalCheckpointHeight[resulting];
+        if (canonicalHeight != 0) revert CheckpointAlreadyCanonical(resulting, canonicalHeight);
         pinnedTipCommitment = resulting;
         pinnedTipHeight = finalizedHeight;
         canonicalCheckpointHeight[resulting] = finalizedHeight;
