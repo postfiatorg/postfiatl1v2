@@ -86,7 +86,6 @@ pub struct AssetOrchardMessagePieceConstraintConfig {
     piece: Column<Advice>,
     subpiece: Column<Advice>,
     accumulator: Column<Advice>,
-    next_accumulator: Column<Advice>,
     weight: Column<Fixed>,
 }
 
@@ -96,10 +95,9 @@ impl AssetOrchardMessagePieceConstraintConfig {
         piece: Column<Advice>,
         subpiece: Column<Advice>,
         accumulator: Column<Advice>,
-        next_accumulator: Column<Advice>,
         weight: Column<Fixed>,
     ) -> Self {
-        for column in [piece, subpiece, accumulator, next_accumulator] {
+        for column in [piece, subpiece, accumulator] {
             meta.enable_equality(column);
         }
         let q_accumulate = meta.selector();
@@ -108,11 +106,11 @@ impl AssetOrchardMessagePieceConstraintConfig {
             |meta| {
                 let q = meta.query_selector(q_accumulate);
                 let subpiece = meta.query_advice(subpiece, Rotation::cur());
-                let accumulator = meta.query_advice(accumulator, Rotation::cur());
-                let next_accumulator = meta.query_advice(next_accumulator, Rotation::cur());
+                let acc_cur = meta.query_advice(accumulator, Rotation::cur());
+                let acc_next = meta.query_advice(accumulator, Rotation::next());
                 let weight = meta.query_fixed(weight);
 
-                vec![q * (next_accumulator - accumulator - subpiece * weight)]
+                vec![q * (acc_next - acc_cur - subpiece * weight)]
             },
         );
 
@@ -121,7 +119,6 @@ impl AssetOrchardMessagePieceConstraintConfig {
             piece,
             subpiece,
             accumulator,
-            next_accumulator,
             weight,
         }
     }
@@ -134,7 +131,6 @@ impl AssetOrchardMessagePieceConstraintConfig {
         Column<Advice>,
         Column<Advice>,
         Column<Advice>,
-        Column<Advice>,
         Column<Fixed>,
     ) {
         (
@@ -142,7 +138,6 @@ impl AssetOrchardMessagePieceConstraintConfig {
             self.piece,
             self.subpiece,
             self.accumulator,
-            self.next_accumulator,
             self.weight,
         )
     }
@@ -345,7 +340,10 @@ fn synthesize_message_piece_from_assigned_subpieces(
             Ok(subpiece.value())
         })
         .collect::<Result<Vec<_>, Error>>()?;
-    if total_bits == 0 || total_bits % ASSET_ORCHARD_SINSEMILLA_K != 0 {
+    if total_bits == 0
+        || total_bits % ASSET_ORCHARD_SINSEMILLA_K != 0
+        || total_bits > pallas::Base::CAPACITY as usize
+    {
         return Err(Error::Synthesis);
     }
 
@@ -376,12 +374,20 @@ fn constrain_assigned_message_piece_to_subpieces(
     piece_cell: &AssignedCell<pallas::Base, pallas::Base>,
     subpieces: &[AssetOrchardAssignedSubpiece],
 ) -> Result<(), Error> {
+    if subpieces.is_empty() {
+        return Err(Error::Synthesis);
+    }
     layouter.assign_region(
         || format!("{label} assigned subpiece binding"),
         |mut region| {
             let mut bit_offset = 0usize;
-            let mut accumulator_value = Value::known(pallas::Base::ZERO);
-            let mut final_accumulator = None;
+            let mut acc_cell = region.assign_advice_from_constant(
+                || "message piece accumulator init",
+                config.accumulator,
+                0,
+                pallas::Base::ZERO,
+            )?;
+            let mut accumulator_value = acc_cell.value().copied();
             for (row, subpiece) in subpieces.iter().enumerate() {
                 config.q_accumulate.enable(&mut region, row)?;
                 let weight = two_pow_base(bit_offset);
@@ -400,31 +406,23 @@ fn constrain_assigned_message_piece_to_subpieces(
                     row,
                     || Value::known(weight),
                 )?;
-                region.assign_advice(
-                    || "message piece accumulator",
-                    config.accumulator,
-                    row,
-                    || accumulator_value,
-                )?;
-                let next_accumulator = region.assign_advice(
+                acc_cell = region.assign_advice(
                     || "message piece next accumulator",
-                    config.next_accumulator,
-                    row,
+                    config.accumulator,
+                    row + 1,
                     || next_accumulator_value,
                 )?;
                 bit_offset += subpiece.num_bits();
                 accumulator_value = next_accumulator_value;
-                final_accumulator = Some(next_accumulator);
             }
 
-            let final_accumulator = final_accumulator.ok_or(Error::Synthesis)?;
             let piece_cell = piece_cell.copy_advice(
                 || "message piece",
                 &mut region,
                 config.piece,
                 subpieces.len(),
             )?;
-            region.constrain_equal(final_accumulator.cell(), piece_cell.cell())?;
+            region.constrain_equal(acc_cell.cell(), piece_cell.cell())?;
             Ok(())
         },
     )
@@ -674,7 +672,6 @@ mod tests {
                 advices[5],
                 advices[6],
                 advices[7],
-                advices[8],
                 message_piece_weight,
             );
 
@@ -799,10 +796,12 @@ mod tests {
         }
 
         fn configure(meta: &mut ConstraintSystem<pallas::Base>) -> Self::Config {
-            let columns: [Column<Advice>; 4] = std::array::from_fn(|_| meta.advice_column());
+            let constants = meta.fixed_column();
+            meta.enable_constant(constants);
+            let columns: [Column<Advice>; 3] = std::array::from_fn(|_| meta.advice_column());
             let weight = meta.fixed_column();
             let message_piece = AssetOrchardMessagePieceConstraintConfig::configure(
-                meta, columns[0], columns[1], columns[2], columns[3], weight,
+                meta, columns[0], columns[1], columns[2], weight,
             );
 
             MessagePieceAccumulatorTestConfig { message_piece }

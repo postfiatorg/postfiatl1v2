@@ -22,22 +22,33 @@ pub const ASSET_ORCHARD_NOTE_VERSION_V1: u16 = 1;
 pub const ASSET_ORCHARD_PROOF_SYSTEM_ID_V1: &str = "postfiat.privacy.asset-orchard-halo2.v1";
 /// Replay-only identity for the pre-Pow5 swap verifying key.
 pub const ASSET_ORCHARD_CIRCUIT_ID_V3_REPLAY: &str = "asset_orchard.swap.pricing_bound.v3";
-/// Active Pow5 swap verifying-key identity.
-pub const ASSET_ORCHARD_CIRCUIT_ID_V4: &str = "asset_orchard.swap.pricing_bound.v4";
+/// Replay-only identity for the pre-soundness-fix Pow5 swap verifying key.
+pub const ASSET_ORCHARD_CIRCUIT_ID_V4_REPLAY: &str = "asset_orchard.swap.pricing_bound.v4";
+/// Retained alias for the pre-soundness-fix Pow5 swap circuit identity.
+pub const ASSET_ORCHARD_CIRCUIT_ID_V4: &str = ASSET_ORCHARD_CIRCUIT_ID_V4_REPLAY;
+/// Active sound Pow5 swap verifying-key identity.
+pub const ASSET_ORCHARD_CIRCUIT_ID_V5: &str = "asset_orchard.swap.pricing_bound.v5";
 /// Active swap circuit identity retained under the original Rust symbol for API stability.
-pub const ASSET_ORCHARD_CIRCUIT_ID_V1: &str = ASSET_ORCHARD_CIRCUIT_ID_V4;
+pub const ASSET_ORCHARD_CIRCUIT_ID_V1: &str = ASSET_ORCHARD_CIRCUIT_ID_V5;
 /// Replay-only identity for the pre-Pow5 private-egress verifying key.
 pub const ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V1_REPLAY: &str =
     "asset_orchard.private_egress.v1";
-/// Active Pow5 private-egress verifying-key identity.
-pub const ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2: &str = "asset_orchard.private_egress.v2";
+/// Replay-only identity for the pre-soundness-fix Pow5 private-egress verifying key.
+pub const ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2_REPLAY: &str =
+    "asset_orchard.private_egress.v2";
+/// Retained alias for the pre-soundness-fix Pow5 private-egress circuit identity.
+pub const ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2: &str =
+    ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2_REPLAY;
+/// Active sound Pow5 private-egress verifying-key identity.
+pub const ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V3: &str = "asset_orchard.private_egress.v3";
 /// Active private-egress identity retained under the original Rust symbol for API stability.
 pub const ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V1: &str =
-    ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2;
+    ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V3;
 
 // The circuit identity is consensus-recorded verifier dispatch metadata. The existing
-// H_action constants stay frozen so the Pow5 proving/VK material is byte-identical to
-// 3218ec53; the recorded identity is independently bound by each spend signature.
+// H_action constants stay frozen so public-instance layout and replay hashes remain
+// byte-identical across circuit generations; the recorded identity is independently
+// bound by each spend signature and action binding hash.
 const ASSET_ORCHARD_SWAP_PROOF_BINDING_ID: &str = ASSET_ORCHARD_CIRCUIT_ID_V3_REPLAY;
 const ASSET_ORCHARD_PRIVATE_EGRESS_PROOF_BINDING_ID: &str =
     ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V1_REPLAY;
@@ -47,7 +58,8 @@ pub(crate) fn supported_asset_orchard_swap_circuit_id(
 ) -> Result<&'static str, AssetOrchardError> {
     match circuit_id {
         ASSET_ORCHARD_CIRCUIT_ID_V3_REPLAY => Ok(ASSET_ORCHARD_CIRCUIT_ID_V3_REPLAY),
-        ASSET_ORCHARD_CIRCUIT_ID_V4 => Ok(ASSET_ORCHARD_CIRCUIT_ID_V4),
+        ASSET_ORCHARD_CIRCUIT_ID_V4_REPLAY => Ok(ASSET_ORCHARD_CIRCUIT_ID_V4_REPLAY),
+        ASSET_ORCHARD_CIRCUIT_ID_V5 => Ok(ASSET_ORCHARD_CIRCUIT_ID_V5),
         _ => Err(AssetOrchardError::new(
             "unsupported_asset_orchard_circuit",
             format!("unsupported asset-orchard circuit `{circuit_id}`"),
@@ -62,12 +74,34 @@ pub(crate) fn supported_asset_orchard_private_egress_circuit_id(
         ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V1_REPLAY => {
             Ok(ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V1_REPLAY)
         }
-        ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2 => {
-            Ok(ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2)
+        ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2_REPLAY => {
+            Ok(ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2_REPLAY)
+        }
+        ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V3 => {
+            Ok(ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V3)
         }
         _ => Err(AssetOrchardError::new(
             "unsupported_asset_orchard_private_egress_circuit",
             format!("unsupported asset-orchard private egress circuit `{circuit_id}`"),
+        )),
+    }
+}
+
+pub(crate) fn supported_asset_orchard_private_primary_circuit_id(
+    circuit_id: &str,
+) -> Result<&'static str, AssetOrchardError> {
+    match circuit_id {
+        ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2_REPLAY => {
+            Ok(ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2_REPLAY)
+        }
+        ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V3 => {
+            Ok(ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V3)
+        }
+        _ => Err(AssetOrchardError::new(
+            "unsupported_asset_orchard_private_primary_issue_circuit",
+            format!(
+                "private-primary issue requires pinned one-note circuit `{ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V3}` or `{ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2_REPLAY}`, got `{circuit_id}`",
+            ),
         )),
     }
 }
@@ -1700,15 +1734,7 @@ impl AssetOrchardPrivatePrimaryIssueAction {
                 ),
             ));
         }
-        if self.circuit_id != ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2 {
-            return Err(AssetOrchardError::new(
-                "unsupported_asset_orchard_private_primary_issue_circuit",
-                format!(
-                    "private-primary issue requires pinned one-note circuit `{ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2}`, got `{}`",
-                    self.circuit_id
-                ),
-            ));
-        }
+        supported_asset_orchard_private_primary_circuit_id(&self.circuit_id)?;
         for (label, value) in [
             ("private_primary_issue.route_id", self.route_id.as_str()),
             ("private_primary_issue.subscriber", self.subscriber.as_str()),
@@ -1761,6 +1787,15 @@ impl AssetOrchardPrivatePrimaryIssueAction {
             ));
         }
         self.output_validity_action.validate()?;
+        if self.output_validity_action.circuit_id != self.circuit_id {
+            return Err(AssetOrchardError::new(
+                "asset_orchard_private_primary_issue_output_circuit_mismatch",
+                format!(
+                    "private-primary output-validity proof circuit `{}` must match primary circuit `{}`",
+                    self.output_validity_action.circuit_id, self.circuit_id
+                ),
+            ));
+        }
         if self.output_validity_action.pool_id != self.pool_id
             || self.output_validity_action.pool_domain != self.pool_domain
         {
@@ -2919,14 +2954,7 @@ pub fn asset_orchard_private_primary_issue_binding_hash(
             "protocol_version must be nonzero",
         ));
     }
-    if preimage.circuit_id != ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2 {
-        return Err(AssetOrchardError::new(
-            "unsupported_asset_orchard_private_primary_issue_circuit",
-            format!(
-                "private-primary issue requires circuit `{ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2}`"
-            ),
-        ));
-    }
+    supported_asset_orchard_private_primary_circuit_id(preimage.circuit_id)?;
     fixed_lower_hex_array::<48>(
         "private_primary_issue.reservation_id",
         preimage.reservation_id,

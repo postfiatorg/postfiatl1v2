@@ -2165,47 +2165,93 @@ fn shared_circuit_embedded_vk_artifacts_close_together() {
 #[test]
 fn current_and_replay_vk_identities_are_distinct_and_exactly_pinned() {
     assert_ne!(
-        crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V4,
+        crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V5,
+        crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V4_REPLAY
+    );
+    assert_ne!(
+        crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V5,
         crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V3_REPLAY
     );
     assert_ne!(
-        crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2,
+        crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V4_REPLAY,
+        crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V3_REPLAY
+    );
+    assert_ne!(
+        crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V3,
+        crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2_REPLAY
+    );
+    assert_ne!(
+        crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V3,
+        crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V1_REPLAY
+    );
+    assert_ne!(
+        crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2_REPLAY,
         crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V1_REPLAY
     );
     assert_eq!(
         asset_orchard_swap_vk_attestation_hash_for_circuit(
-            crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V4
+            crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V5
         )
-        .expect("current swap attestation"),
+        .expect("current v5 swap attestation"),
         ASSET_ORCHARD_SWAP_V1_VK_HASH
+    );
+    assert_eq!(
+        asset_orchard_swap_vk_attestation_hash_for_circuit(
+            crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V4_REPLAY
+        )
+        .expect("replay v4 swap attestation"),
+        ASSET_ORCHARD_SWAP_V4_REPLAY_VK_HASH
     );
     assert_eq!(
         asset_orchard_swap_vk_attestation_hash_for_circuit(
             crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V3_REPLAY
         )
-        .expect("replay swap attestation"),
+        .expect("replay v3 swap attestation"),
         ASSET_ORCHARD_SWAP_V3_REPLAY_VK_HASH
     );
     assert_eq!(
         asset_orchard_private_egress_vk_attestation_hash_for_circuit(
-            crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2
+            crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V3
         )
-        .expect("current private-egress attestation"),
+        .expect("current v3 private-egress attestation"),
         ASSET_ORCHARD_PRIVATE_EGRESS_V1_VK_HASH
+    );
+    assert_eq!(
+        asset_orchard_private_egress_vk_attestation_hash_for_circuit(
+            crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2_REPLAY
+        )
+        .expect("replay v2 private-egress attestation"),
+        ASSET_ORCHARD_PRIVATE_EGRESS_V2_REPLAY_VK_HASH
     );
     assert_eq!(
         asset_orchard_private_egress_vk_attestation_hash_for_circuit(
             crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V1_REPLAY
         )
-        .expect("replay private-egress attestation"),
+        .expect("replay v1 private-egress attestation"),
         ASSET_ORCHARD_PRIVATE_EGRESS_V1_REPLAY_VK_HASH
+    );
+    assert_ne!(
+        ASSET_ORCHARD_SWAP_V1_RUNTIME_PINNED_VK_FINGERPRINT,
+        ASSET_ORCHARD_SWAP_V4_REPLAY_RUNTIME_PINNED_VK_FINGERPRINT
     );
     assert_ne!(
         ASSET_ORCHARD_SWAP_V1_RUNTIME_PINNED_VK_FINGERPRINT,
         ASSET_ORCHARD_SWAP_V3_REPLAY_RUNTIME_PINNED_VK_FINGERPRINT
     );
     assert_ne!(
+        ASSET_ORCHARD_SWAP_V4_REPLAY_RUNTIME_PINNED_VK_FINGERPRINT,
+        ASSET_ORCHARD_SWAP_V3_REPLAY_RUNTIME_PINNED_VK_FINGERPRINT
+    );
+    assert_ne!(
         ASSET_ORCHARD_PRIVATE_EGRESS_V1_RUNTIME_PINNED_VK_FINGERPRINT,
+        ASSET_ORCHARD_PRIVATE_EGRESS_V2_REPLAY_RUNTIME_PINNED_VK_FINGERPRINT
+    );
+    assert_ne!(
+        ASSET_ORCHARD_PRIVATE_EGRESS_V1_RUNTIME_PINNED_VK_FINGERPRINT,
+        ASSET_ORCHARD_PRIVATE_EGRESS_V1_REPLAY_RUNTIME_PINNED_VK_FINGERPRINT
+    );
+    assert_ne!(
+        ASSET_ORCHARD_PRIVATE_EGRESS_V2_REPLAY_RUNTIME_PINNED_VK_FINGERPRINT,
         ASSET_ORCHARD_PRIVATE_EGRESS_V1_REPLAY_RUNTIME_PINNED_VK_FINGERPRINT
     );
     assert_eq!(
@@ -2226,32 +2272,63 @@ fn current_and_replay_vk_identities_are_distinct_and_exactly_pinned() {
 
 #[test]
 fn replay_only_vk_artifacts_reconstruct_with_historical_circuit_shapes() {
-    let swap = AssetOrchardSwapVerifyingKey::build_v3_replay()
+    let swap_v4 = AssetOrchardSwapVerifyingKey::build_v4_replay()
+        .expect("historical swap v4 VK must reconstruct");
+    swap_v4
+        .metadata()
+        .validate_release_pin()
+        .expect("historical swap v4 pin");
+    assert_eq!(
+        swap_v4.metadata().circuit_id,
+        crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V4_REPLAY
+    );
+    assert_eq!(
+        swap_v4.metadata().runtime_pinned_vk_fingerprint,
+        ASSET_ORCHARD_SWAP_V4_REPLAY_RUNTIME_PINNED_VK_FINGERPRINT
+    );
+
+    let swap_v3 = AssetOrchardSwapVerifyingKey::build_v3_replay()
         .expect("historical swap v3 VK must reconstruct");
-    swap.metadata()
+    swap_v3
+        .metadata()
         .validate_release_pin()
         .expect("historical swap v3 pin");
     assert_eq!(
-        swap.metadata().circuit_id,
+        swap_v3.metadata().circuit_id,
         crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V3_REPLAY
     );
     assert_eq!(
-        swap.metadata().runtime_pinned_vk_fingerprint,
+        swap_v3.metadata().runtime_pinned_vk_fingerprint,
         ASSET_ORCHARD_SWAP_V3_REPLAY_RUNTIME_PINNED_VK_FINGERPRINT
     );
 
-    let private_egress = AssetOrchardPrivateEgressVerifyingKey::build_v1_replay()
+    let private_egress_v2 = AssetOrchardPrivateEgressVerifyingKey::build_v2_replay()
+        .expect("historical private-egress v2 VK must reconstruct");
+    private_egress_v2
+        .metadata()
+        .validate_release_pin()
+        .expect("historical private-egress v2 pin");
+    assert_eq!(
+        private_egress_v2.metadata().circuit_id,
+        crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2_REPLAY
+    );
+    assert_eq!(
+        private_egress_v2.metadata().runtime_pinned_vk_fingerprint,
+        ASSET_ORCHARD_PRIVATE_EGRESS_V2_REPLAY_RUNTIME_PINNED_VK_FINGERPRINT
+    );
+
+    let private_egress_v1 = AssetOrchardPrivateEgressVerifyingKey::build_v1_replay()
         .expect("historical private-egress v1 VK must reconstruct");
-    private_egress
+    private_egress_v1
         .metadata()
         .validate_release_pin()
         .expect("historical private-egress v1 pin");
     assert_eq!(
-        private_egress.metadata().circuit_id,
+        private_egress_v1.metadata().circuit_id,
         crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V1_REPLAY
     );
     assert_eq!(
-        private_egress.metadata().runtime_pinned_vk_fingerprint,
+        private_egress_v1.metadata().runtime_pinned_vk_fingerprint,
         ASSET_ORCHARD_PRIVATE_EGRESS_V1_REPLAY_RUNTIME_PINNED_VK_FINGERPRINT
     );
 }
@@ -2261,38 +2338,87 @@ fn vk_artifacts_reject_cross_identity_and_replay_tampering() {
     assert_eq!(
         decode_swap_vk_artifact_for_circuit(
             ASSET_ORCHARD_SWAP_VK_EMBEDDED_ARTIFACT,
+            crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V4_REPLAY,
+        )
+        .expect_err("current v5 swap artifact must not alias replay v4")
+        .code(),
+        "asset_orchard_swap_vk_artifact_metadata_mismatch"
+    );
+    assert_eq!(
+        decode_swap_vk_artifact_for_circuit(
+            ASSET_ORCHARD_SWAP_VK_EMBEDDED_ARTIFACT,
             crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V3_REPLAY,
         )
-        .expect_err("current swap artifact must not alias replay v3")
+        .expect_err("current v5 swap artifact must not alias replay v3")
+        .code(),
+        "asset_orchard_swap_vk_artifact_metadata_mismatch"
+    );
+    assert_eq!(
+        decode_swap_vk_artifact_for_circuit(
+            ASSET_ORCHARD_SWAP_V4_REPLAY_VK_EMBEDDED_ARTIFACT,
+            crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V5,
+        )
+        .expect_err("replay v4 swap artifact must not alias current v5")
         .code(),
         "asset_orchard_swap_vk_artifact_metadata_mismatch"
     );
     assert_eq!(
         decode_swap_vk_artifact_for_circuit(
             ASSET_ORCHARD_SWAP_V3_REPLAY_VK_EMBEDDED_ARTIFACT,
-            crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V4,
+            crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V5,
         )
-        .expect_err("replay swap artifact must not alias current v4")
+        .expect_err("replay v3 swap artifact must not alias current v5")
         .code(),
         "asset_orchard_swap_vk_artifact_metadata_mismatch"
     );
     assert_eq!(
         decode_private_egress_vk_artifact_for_circuit(
             ASSET_ORCHARD_PRIVATE_EGRESS_VK_EMBEDDED_ARTIFACT,
+            crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2_REPLAY,
+        )
+        .expect_err("current v3 private-egress artifact must not alias replay v2")
+        .code(),
+        "asset_orchard_private_egress_vk_artifact_metadata_mismatch"
+    );
+    assert_eq!(
+        decode_private_egress_vk_artifact_for_circuit(
+            ASSET_ORCHARD_PRIVATE_EGRESS_VK_EMBEDDED_ARTIFACT,
             crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V1_REPLAY,
         )
-        .expect_err("current private-egress artifact must not alias replay v1")
+        .expect_err("current v3 private-egress artifact must not alias replay v1")
+        .code(),
+        "asset_orchard_private_egress_vk_artifact_metadata_mismatch"
+    );
+    assert_eq!(
+        decode_private_egress_vk_artifact_for_circuit(
+            ASSET_ORCHARD_PRIVATE_EGRESS_V2_REPLAY_VK_EMBEDDED_ARTIFACT,
+            crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V3,
+        )
+        .expect_err("replay v2 private-egress artifact must not alias current v3")
         .code(),
         "asset_orchard_private_egress_vk_artifact_metadata_mismatch"
     );
     assert_eq!(
         decode_private_egress_vk_artifact_for_circuit(
             ASSET_ORCHARD_PRIVATE_EGRESS_V1_REPLAY_VK_EMBEDDED_ARTIFACT,
-            crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2,
+            crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V3,
         )
-        .expect_err("replay private-egress artifact must not alias current v2")
+        .expect_err("replay v1 private-egress artifact must not alias current v3")
         .code(),
         "asset_orchard_private_egress_vk_artifact_metadata_mismatch"
+    );
+
+    let mut swap_v4_tampered = ASSET_ORCHARD_SWAP_V4_REPLAY_VK_EMBEDDED_ARTIFACT.to_vec();
+    let last = swap_v4_tampered.len() - 1;
+    swap_v4_tampered[last] ^= 1;
+    assert_eq!(
+        decode_swap_vk_artifact_for_circuit(
+            &swap_v4_tampered,
+            crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V4_REPLAY,
+        )
+        .expect_err("tampered replay v4 swap artifact must fail")
+        .code(),
+        "asset_orchard_swap_vk_artifact_payload_mismatch"
     );
 
     let mut swap_tampered = ASSET_ORCHARD_SWAP_V3_REPLAY_VK_EMBEDDED_ARTIFACT.to_vec();
@@ -2303,9 +2429,23 @@ fn vk_artifacts_reject_cross_identity_and_replay_tampering() {
             &swap_tampered,
             crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V3_REPLAY,
         )
-        .expect_err("tampered replay swap artifact must fail")
+        .expect_err("tampered replay v3 swap artifact must fail")
         .code(),
         "asset_orchard_swap_vk_artifact_payload_mismatch"
+    );
+
+    let mut egress_v2_tampered =
+        ASSET_ORCHARD_PRIVATE_EGRESS_V2_REPLAY_VK_EMBEDDED_ARTIFACT.to_vec();
+    let last = egress_v2_tampered.len() - 1;
+    egress_v2_tampered[last] ^= 1;
+    assert_eq!(
+        decode_private_egress_vk_artifact_for_circuit(
+            &egress_v2_tampered,
+            crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2_REPLAY,
+        )
+        .expect_err("tampered replay v2 private-egress artifact must fail")
+        .code(),
+        "asset_orchard_private_egress_vk_artifact_payload_mismatch"
     );
 
     let mut egress_tampered = ASSET_ORCHARD_PRIVATE_EGRESS_V1_REPLAY_VK_EMBEDDED_ARTIFACT.to_vec();
@@ -2316,7 +2456,7 @@ fn vk_artifacts_reject_cross_identity_and_replay_tampering() {
             &egress_tampered,
             crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V1_REPLAY,
         )
-        .expect_err("tampered replay private-egress artifact must fail")
+        .expect_err("tampered replay v1 private-egress artifact must fail")
         .code(),
         "asset_orchard_private_egress_vk_artifact_payload_mismatch"
     );
@@ -2462,7 +2602,7 @@ fn private_egress_full_shape_key_metadata_is_pinned_and_consistent() {
 
     let fingerprint = asset_orchard_private_egress_runtime_pinned_vk_fingerprint(&vk);
     let attestation = ASSET_ORCHARD_PRIVATE_EGRESS_V1_VK_ATTESTATION.replace(
-        "TODO_PRIVATE_EGRESS_RUNTIME_PINNED_VK_FINGERPRINT",
+        "TODO_PRIVATE_EGRESS_V3_RUNTIME_PINNED_VK_FINGERPRINT",
         &fingerprint,
     );
     let vk_hash = hash_bytes(

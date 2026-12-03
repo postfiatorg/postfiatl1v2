@@ -184,6 +184,35 @@ impl AssetOrchardSwapVerifyingKey {
         })
     }
 
+    fn build_v4_replay() -> Result<Self, AssetOrchardError> {
+        let params = asset_orchard_k15_params()?.clone();
+        let pinned_assembly = decode_swap_vk_artifact_for_circuit(
+            ASSET_ORCHARD_SWAP_V4_REPLAY_VK_EMBEDDED_ARTIFACT,
+            crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V4_REPLAY,
+        )?;
+        let vk = keygen_vk_from_pinned_assembly::<vesta::Affine, LegacyAssetOrchardSwapV4Circuit>(
+            &params,
+            pinned_assembly,
+        )
+        .map_err(|error| {
+            AssetOrchardError::new(
+                "asset_orchard_swap_v4_replay_vk_artifact_reconstruct_failed",
+                error.to_string(),
+            )
+        })?;
+        let metadata = AssetOrchardSwapPinnedMetadata::from_vk_for_circuit(
+            &vk,
+            ASSET_ORCHARD_SWAP_V1_K,
+            crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V4_REPLAY,
+        )?;
+        metadata.validate_release_pin()?;
+        Ok(Self {
+            params,
+            vk,
+            metadata,
+        })
+    }
+
     fn build_v3_replay() -> Result<Self, AssetOrchardError> {
         let params = asset_orchard_k15_params()?.clone();
         let pinned_assembly = decode_swap_vk_artifact_for_circuit(
@@ -241,7 +270,15 @@ impl AssetOrchardSwapVerifyingKey {
         circuit_id: &str,
     ) -> Result<&'static Self, AssetOrchardError> {
         match circuit_id {
-            crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V4 => Self::cached(),
+            crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V5 => Self::cached(),
+            crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V4_REPLAY => {
+                match ASSET_ORCHARD_SWAP_V4_REPLAY_VERIFYING_KEY
+                    .get_or_init(Self::build_v4_replay)
+                {
+                    Ok(key) => Ok(key),
+                    Err(error) => Err(error.clone()),
+                }
+            }
             crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V3_REPLAY => {
                 match ASSET_ORCHARD_SWAP_V3_REPLAY_VERIFYING_KEY
                     .get_or_init(Self::build_v3_replay)
@@ -580,6 +617,35 @@ impl AssetOrchardPrivateEgressVerifyingKey {
         })
     }
 
+    fn build_v2_replay() -> Result<Self, AssetOrchardError> {
+        let params = asset_orchard_k15_params()?.clone();
+        let pinned_assembly = decode_private_egress_vk_artifact_for_circuit(
+            ASSET_ORCHARD_PRIVATE_EGRESS_V2_REPLAY_VK_EMBEDDED_ARTIFACT,
+            crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2_REPLAY,
+        )?;
+        let vk = keygen_vk_from_pinned_assembly::<
+            vesta::Affine,
+            LegacyAssetOrchardPrivateEgressV2Circuit,
+        >(&params, pinned_assembly)
+        .map_err(|error| {
+            AssetOrchardError::new(
+                "asset_orchard_private_egress_v2_replay_vk_artifact_reconstruct_failed",
+                error.to_string(),
+            )
+        })?;
+        let metadata = AssetOrchardPrivateEgressPinnedMetadata::from_vk_for_circuit(
+            &vk,
+            ASSET_ORCHARD_PRIVATE_EGRESS_V1_K,
+            crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2_REPLAY,
+        )?;
+        metadata.validate_release_pin()?;
+        Ok(Self {
+            params,
+            vk,
+            metadata,
+        })
+    }
+
     fn build_v1_replay() -> Result<Self, AssetOrchardError> {
         let params = asset_orchard_k15_params()?.clone();
         let pinned_assembly = decode_private_egress_vk_artifact_for_circuit(
@@ -638,7 +704,15 @@ impl AssetOrchardPrivateEgressVerifyingKey {
         circuit_id: &str,
     ) -> Result<&'static Self, AssetOrchardError> {
         match circuit_id {
-            crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2 => Self::cached(),
+            crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V3 => Self::cached(),
+            crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2_REPLAY => {
+                match ASSET_ORCHARD_PRIVATE_EGRESS_V2_REPLAY_VERIFYING_KEY
+                    .get_or_init(Self::build_v2_replay)
+                {
+                    Ok(key) => Ok(key),
+                    Err(error) => Err(error.clone()),
+                }
+            }
             crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V1_REPLAY => {
                 match ASSET_ORCHARD_PRIVATE_EGRESS_V1_REPLAY_VERIFYING_KEY
                     .get_or_init(Self::build_v1_replay)
