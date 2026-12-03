@@ -4,7 +4,7 @@ kind = "feature"
 core = false
 visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
-summary = "NFT assets on the chain: escrow and offer execution, wallet signing and the metadata format. The profile NFT service itself lives in the Task Node repository."
+summary = "NFT assets on the chain: escrow and offer execution, wallet signing and the metadata format. The move of profile NFTs from the old chain to this one is live in the Task Node app; that code, its relay service and its pull requests live in the Task Node repository."
 depends_on = ["execution-and-state", "wallet"]
 tasks = []
 
@@ -20,7 +20,6 @@ paths = [
     "proto/postfiat/nft",
     "python/postfiat_rpc/proto/postfiat/nft",
 ]
-keywords = ["nft"]   # source files that name one of these belong to this component
 
 [[docs]]
 path = "big_milestone/pillars/04-nft-system.md"
