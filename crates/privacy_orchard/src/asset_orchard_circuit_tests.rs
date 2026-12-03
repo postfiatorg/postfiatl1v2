@@ -1106,6 +1106,13 @@ fn conservation_core_rejects_nonzero_fee_public_instance() {
     .expect("circuit");
     let mut instance = circuit.public_instance().expect("instance");
     instance[16] = pallas::Base::ONE;
+    let h_inputs =
+        h_action_poseidon_inputs_from_public_instance(&instance).expect("h_action inputs");
+    let h_out =
+        crate::asset_orchard::poseidon_hash2("postfiat.asset_orchard.h_action.v1", &h_inputs[2..])
+            .expect("h_action hash");
+    instance[26] = h_out[0];
+    instance[27] = h_out[1];
     circuit.public_instance = Some(instance);
     let prover = MockProver::run(
         ASSET_ORCHARD_CONSERVATION_CORE_K,
@@ -1114,7 +1121,17 @@ fn conservation_core_rejects_nonzero_fee_public_instance() {
     )
     .expect("mock prover");
 
-    assert!(prover.verify().is_err());
+    let failures = prover
+        .verify()
+        .expect_err("nonzero fee with recomputed h_action must fail constant-0 constraint");
+    assert!(
+        !failures.is_empty()
+            && failures.iter().all(|failure| matches!(
+                failure,
+                halo2_proofs::dev::VerifyFailure::Permutation { .. }
+            )),
+        "expected pure permutation/constant failure on fee row 16, got: {failures:?}"
+    );
 }
 
 #[test]
@@ -1606,7 +1623,7 @@ fn private_egress_mock_prover_binds_note_to_public_exit_instance() {
                 .expect("genesis32"),
             protocol_version: domain.protocol_version,
             pool_id: ASSET_ORCHARD_POOL_ID_V1,
-            circuit_id: ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V1,
+            circuit_id: crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V1,
             pool_domain,
             to: "alice",
             asset_id: "a651",
@@ -2649,6 +2666,160 @@ fn write_asset_orchard_k15_params_release_artifact() {
     );
     std::fs::write(&path, &bytes).expect("write K=15 params artifact");
     eprintln!("wrote_k15_params_artifact={path} bytes={}", bytes.len());
+}
+
+#[test]
+fn pre_cutover_v4_swap_and_v2_egress_builders_prove_and_verify_against_pinned_public_main_keys() {
+    let chain_id = "postfiat-pre-cutover-roundtrip-test";
+    let genesis_hash_hex = "77".repeat(48);
+    let genesis_hash =
+        crate::asset_orchard_domain_genesis_hash(&genesis_hash_hex).expect("genesis32");
+    let protocol_version = 1;
+    let domain = crate::OrchardAuthorizingDomain::new(
+        chain_id,
+        &genesis_hash_hex,
+        protocol_version,
+        ASSET_ORCHARD_POOL_ID_V1,
+    )
+    .expect("domain");
+    let base_asset_id = "11".repeat(48);
+    let quote_asset_id = "22".repeat(48);
+    let base_note = crate::build_asset_orchard_wallet_note(
+        chain_id,
+        genesis_hash,
+        protocol_version,
+        &base_asset_id,
+        10,
+        &"1a".repeat(32),
+    )
+    .expect("base note");
+    let quote_note = crate::build_asset_orchard_wallet_note(
+        chain_id,
+        genesis_hash,
+        protocol_version,
+        &quote_asset_id,
+        20,
+        &"1b".repeat(32),
+    )
+    .expect("quote note");
+    let commitments = vec![
+        base_note.output_commitment.as_hex().to_string(),
+        quote_note.output_commitment.as_hex().to_string(),
+    ];
+    let base_tag = AssetTag::derive(&base_asset_id).expect("base tag");
+    let quote_tag = AssetTag::derive(&quote_asset_id).expect("quote tag");
+    let pricing_claim = crate::asset_orchard::AssetOrchardPricingClaim {
+        nav_epoch: 1,
+        reserve_packet_hash: "aa".repeat(48),
+        ratio_numerator: 2,
+        ratio_denominator: 1,
+        mode: "at_nav_with_band".to_string(),
+        band_bps: 50,
+        base_asset_tag_lo: base_tag.lo,
+        base_asset_tag_hi: base_tag.hi,
+        quote_asset_tag_lo: quote_tag.lo,
+        quote_asset_tag_hi: quote_tag.hi,
+    };
+
+    // Pre-cutover swap (v4): proves with public/main v4 circuit and verifies against pinned pow5_v4.bin VK.
+    let v4_swap = build_asset_orchard_swap_action_with_cutover(
+        chain_id,
+        genesis_hash,
+        protocol_version,
+        [base_note.clone(), quote_note.clone()],
+        [&"2a".repeat(32), &"2b".repeat(32)],
+        &commitments,
+        pricing_claim,
+        false,
+    )
+    .expect("build pre-cutover v4 swap");
+    assert_eq!(
+        v4_swap.action.circuit_id,
+        crate::ASSET_ORCHARD_CIRCUIT_ID_V4_REPLAY
+    );
+    crate::verify_serialized_asset_orchard_swap_action_for_execution(
+        &v4_swap.action,
+        &domain,
+        false,
+        false,
+    )
+    .expect("v4 swap verifies before cutover");
+    crate::verify_serialized_asset_orchard_swap_action_for_execution(
+        &v4_swap.action,
+        &domain,
+        false,
+        true,
+    )
+    .expect("v4 swap verifies on pre-cutover archive replay");
+    assert_eq!(
+        crate::verify_serialized_asset_orchard_swap_action_for_execution(
+            &v4_swap.action,
+            &domain,
+            true,
+            false,
+        )
+        .expect_err("v4 swap refused live at/after cutover")
+        .code(),
+        "asset_orchard_legacy_circuit_replay_only"
+    );
+    assert_eq!(
+        crate::verify_serialized_asset_orchard_swap_action_for_execution(
+            &v4_swap.action,
+            &domain,
+            true,
+            true,
+        )
+        .expect_err("v4 swap refused even on archive replay at/after cutover")
+        .code(),
+        "asset_orchard_legacy_circuit_replay_only"
+    );
+
+    // Pre-cutover private egress (v2): proves with public/main v2 circuit and verifies against pinned pow5_v2.bin VK.
+    let v2_egress = build_asset_orchard_private_egress_action_with_cutover(
+        chain_id,
+        genesis_hash,
+        protocol_version,
+        base_note,
+        "pf-recipient-pre-cutover",
+        &base_asset_id,
+        10,
+        0,
+        "policy-pre-cutover",
+        &"bb".repeat(32),
+        &commitments,
+        false,
+    )
+    .expect("build pre-cutover v2 private egress");
+    assert_eq!(
+        v2_egress.action.circuit_id,
+        crate::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2_REPLAY
+    );
+    crate::verify_serialized_asset_orchard_private_egress_action_for_execution(
+        &v2_egress.action,
+        &domain,
+        "pf-recipient-pre-cutover",
+        &base_asset_id,
+        "policy-pre-cutover",
+        &"bb".repeat(32),
+        false,
+        false,
+    )
+    .expect("v2 private egress verifies before cutover");
+    assert_eq!(
+        crate::verify_serialized_asset_orchard_private_egress_action_for_execution(
+            &v2_egress.action,
+            &domain,
+            "pf-recipient-pre-cutover",
+            &base_asset_id,
+            "policy-pre-cutover",
+            &"bb".repeat(32),
+            true,
+            true,
+        )
+        .expect_err("v2 private egress refused even on archive replay at/after cutover")
+        .code(),
+        "asset_orchard_private_egress_legacy_circuit_replay_only"
+    );
 }
 
 #[path = "asset_orchard_soundness_review_tests.rs"]

@@ -2788,11 +2788,6 @@ pub(super) fn governance_amendment_lifecycle_rejection(
             "navcoin-vault-safety-v1",
         ),
         (
-            postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
-            "invalid_asset_orchard_sound_circuits_v1_activation_height",
-            "asset-orchard-sound-circuits-v1",
-        ),
-        (
             postfiat_types::GOVERNANCE_KIND_GOVERNANCE_BFT_QUORUM_V1_ACTIVATION_HEIGHT,
             "invalid_governance_bft_quorum_v1_activation_height",
             "governance-bft-quorum-v1",
@@ -2824,6 +2819,16 @@ pub(super) fn governance_amendment_lifecycle_rejection(
         return Some((
             "invalid_orchard_ingress_binding_v1_activation_height",
             "orchard-ingress-binding-v1 activation must be scheduled strictly after the amendment block"
+                .to_string(),
+        ));
+    }
+    if amendment.kind
+        == postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT
+        && u64::from(amendment.value) <= block_height
+    {
+        return Some((
+            "invalid_asset_orchard_sound_circuits_v1_activation_height",
+            "asset-orchard-sound-circuits-v1 activation must be scheduled strictly after the amendment block"
                 .to_string(),
         ));
     }
@@ -4930,7 +4935,10 @@ pub(super) fn execute_asset_orchard_private_egress_action(
             message,
         );
     }
-    if let Err(error) = validate_asset_orchard_private_egress_payload(payload) {
+    let sound_circuits_active = compatibility.asset_orchard_sound_circuits_v1_active(block_height);
+    if let Err(error) =
+        validate_asset_orchard_private_egress_payload_for_cutover(payload, sound_circuits_active)
+    {
         return Receipt::rejected(
             shielded_action_rejection_id(
                 batch_id,
@@ -5007,7 +5015,11 @@ pub(super) fn execute_asset_orchard_private_primary_issue_action(
             batch_id,
             false,
         );
-    if let Err(error) = validate_asset_orchard_private_primary_issue_payload(payload) {
+    let sound_circuits_active = compatibility.asset_orchard_sound_circuits_v1_active(block_height);
+    if let Err(error) = validate_asset_orchard_private_primary_issue_payload_for_cutover(
+        payload,
+        sound_circuits_active,
+    ) {
         return Receipt::rejected(
             shielded_action_rejection_id(
                 batch_id,
@@ -5024,7 +5036,6 @@ pub(super) fn execute_asset_orchard_private_primary_issue_action(
         shielded,
         payload,
         block_height,
-        archive_replay,
         allow_legacy_non_nav_spread_supply_omission,
         compatibility,
     ) {
@@ -5061,7 +5072,11 @@ pub(super) fn execute_asset_orchard_private_primary_redeem_action(
             batch_id,
             true,
         );
-    if let Err(error) = validate_asset_orchard_private_primary_redeem_payload(payload) {
+    let sound_circuits_active = compatibility.asset_orchard_sound_circuits_v1_active(block_height);
+    if let Err(error) = validate_asset_orchard_private_primary_redeem_payload_for_cutover(
+        payload,
+        sound_circuits_active,
+    ) {
         return Receipt::rejected(
             shielded_action_rejection_id(
                 batch_id,
@@ -5078,7 +5093,6 @@ pub(super) fn execute_asset_orchard_private_primary_redeem_action(
         shielded,
         payload,
         block_height,
-        archive_replay,
         allow_legacy_non_nav_spread_supply_omission,
         compatibility,
     ) {
@@ -5273,16 +5287,14 @@ pub(super) fn execute_shielded_swap_action(
                 );
             }
         };
-        let verified_result = if archive_replay {
-            verify_serialized_asset_orchard_swap_action_for_archive_replay(&action, &domain)
-        } else {
-            verify_serialized_asset_orchard_swap_action_with_cutover(
-                &action,
-                &domain,
-                asset_execution_compatibility
-                    .asset_orchard_sound_circuits_v1_active(block_height),
-            )
-        };
+        let sound_circuits_active =
+            asset_execution_compatibility.asset_orchard_sound_circuits_v1_active(block_height);
+        let verified_result = verify_serialized_asset_orchard_swap_action_for_execution(
+            &action,
+            &domain,
+            sound_circuits_active,
+            archive_replay,
+        );
         let verified = match verified_result {
             Ok(verified) => verified,
             Err(error) => {

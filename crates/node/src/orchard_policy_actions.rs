@@ -1309,6 +1309,94 @@ fn asset_orchard_batch_local_commitments(
     Ok(combined)
 }
 
+pub fn sound_circuits_v1_state_for_next_block_in_data_dir(
+    data_dir: &Path,
+) -> io::Result<(Option<u64>, u64, bool)> {
+    let store = NodeStore::new(data_dir);
+    let genesis = store.read_genesis()?;
+    sound_circuits_v1_state_for_next_block(&store, &genesis)
+}
+
+pub(crate) fn sound_circuits_v1_state_for_next_block(
+    store: &NodeStore,
+    genesis: &Genesis,
+) -> io::Result<(Option<u64>, u64, bool)> {
+    let governance = store.read_governance()?;
+    let chain_tip = read_chain_tip_or_reconstruct_for_genesis_read_only(store, genesis)?;
+    let next_height = chain_tip
+        .height
+        .checked_add(1)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "block height overflow"))?;
+    let activation_height = governance.asset_orchard_sound_circuits_v1_activation_height();
+    let active = asset_execution_compatibility_for_genesis_and_governance(genesis, &governance)
+        .asset_orchard_sound_circuits_v1_active(next_height);
+    Ok((activation_height, next_height, active))
+}
+
+pub(crate) fn sound_circuits_v1_active_for_next_block(
+    store: &NodeStore,
+    genesis: &Genesis,
+) -> io::Result<bool> {
+    sound_circuits_v1_state_for_next_block(store, genesis).map(|(_, _, active)| active)
+}
+
+pub fn should_prewarm_pre_cutover_asset_orchard_verifying_keys(data_dir: &Path) -> bool {
+    !sound_circuits_v1_state_for_next_block_in_data_dir(data_dir)
+        .map(|(_, _, active)| active)
+        .unwrap_or(false)
+}
+
+pub fn prewarm_asset_orchard_verifying_keys(
+    include_pre_cutover: bool,
+    warm_swap: bool,
+    warm_private_egress: bool,
+) -> Result<(), String> {
+    if warm_swap {
+        let verifying_key = postfiat_privacy_orchard::AssetOrchardSwapVerifyingKey::cached()
+            .map_err(|error| format!("shielded verifier prewarm failed: {error}"))?;
+        verifying_key
+            .metadata()
+            .validate_release_pin()
+            .map_err(|error| format!("shielded verifier release pin failed: {error}"))?;
+        if include_pre_cutover {
+            let pre_cutover_vk =
+                postfiat_privacy_orchard::AssetOrchardSwapVerifyingKey::cached_for_pre_cutover()
+                    .map_err(|error| {
+                        format!("pre-cutover swap verifier prewarm failed: {error}")
+                    })?;
+            pre_cutover_vk
+                .metadata()
+                .validate_release_pin()
+                .map_err(|error| {
+                    format!("pre-cutover swap verifier release pin failed: {error}")
+                })?;
+        }
+    }
+    if warm_private_egress {
+        let private_egress_verifying_key =
+            postfiat_privacy_orchard::AssetOrchardPrivateEgressVerifyingKey::cached()
+                .map_err(|error| format!("private-egress verifier prewarm failed: {error}"))?;
+        private_egress_verifying_key
+            .metadata()
+            .validate_release_pin()
+            .map_err(|error| format!("private-egress verifier release pin failed: {error}"))?;
+        if include_pre_cutover {
+            let pre_cutover_vk =
+                postfiat_privacy_orchard::AssetOrchardPrivateEgressVerifyingKey::cached_for_pre_cutover()
+                    .map_err(|error| {
+                        format!("pre-cutover private-egress verifier prewarm failed: {error}")
+                    })?;
+            pre_cutover_vk
+                .metadata()
+                .validate_release_pin()
+                .map_err(|error| {
+                    format!("pre-cutover private-egress verifier release pin failed: {error}")
+                })?;
+        }
+    }
+    Ok(())
+}
+
 pub fn create_asset_orchard_private_egress(
     options: AssetOrchardPrivateEgressCreateOptions,
 ) -> io::Result<AssetOrchardPrivateEgressReport> {
@@ -1352,7 +1440,8 @@ pub fn create_asset_orchard_private_egress(
         &pool.output_commitments,
         &options.pending_output_commitments,
     )?;
-    let built = build_asset_orchard_private_egress_action(
+    let sound_circuits_active = sound_circuits_v1_active_for_next_block(&store, &genesis)?;
+    let built = build_asset_orchard_private_egress_action_with_cutover(
         &genesis.chain_id,
         genesis_hash_32,
         genesis.protocol_version,
@@ -1364,6 +1453,7 @@ pub fn create_asset_orchard_private_egress(
         &options.policy_id,
         &options.disclosure_hash,
         &pool_output_commitments,
+        sound_circuits_active,
     )
     .map_err(invalid_data)?;
     timing.action_build_ms = node_timing_elapsed_ms(stage_start);
@@ -1372,13 +1462,14 @@ pub fn create_asset_orchard_private_egress(
     reset_asset_orchard_private_egress_timings();
     let stage_start = std::time::Instant::now();
     let domain = orchard_authorizing_domain(&genesis, &built.action.pool_id)?;
-    verify_serialized_asset_orchard_private_egress_action(
+    verify_serialized_asset_orchard_private_egress_action_with_cutover(
         &built.action,
         &domain,
         &options.to,
         &asset_id,
         &options.policy_id,
         &options.disclosure_hash,
+        sound_circuits_active,
     )
     .map_err(invalid_data)?;
     timing.serialized_action_verification_ms = node_timing_elapsed_ms(stage_start);
@@ -1394,7 +1485,11 @@ pub fn create_asset_orchard_private_egress(
         options.policy_id.clone(),
         options.disclosure_hash.clone(),
     );
-    validate_asset_orchard_private_egress_payload_for_genesis(&genesis, &payload)?;
+    validate_asset_orchard_private_egress_payload_for_genesis_with_cutover(
+        &genesis,
+        &payload,
+        sound_circuits_active,
+    )?;
     timing.payload_genesis_validation_ms = node_timing_elapsed_ms(stage_start);
     timing.payload_genesis_validation_breakdown =
         take_asset_orchard_private_egress_timings();
@@ -1447,9 +1542,14 @@ pub fn create_asset_orchard_private_egress_batch(
     let file = read_asset_orchard_private_egress_file(&options.egress_file)?;
     timing.egress_file_read_ms = node_timing_elapsed_ms(stage_start);
 
+    let sound_circuits_active = sound_circuits_v1_active_for_next_block(&store, &genesis)?;
     reset_asset_orchard_private_egress_timings();
     let stage_start = std::time::Instant::now();
-    validate_asset_orchard_private_egress_payload_for_genesis(&genesis, &file.payload)?;
+    validate_asset_orchard_private_egress_payload_for_genesis_with_cutover(
+        &genesis,
+        &file.payload,
+        sound_circuits_active,
+    )?;
     timing.payload_genesis_validation_ms = node_timing_elapsed_ms(stage_start);
     timing.payload_genesis_validation_breakdown =
         take_asset_orchard_private_egress_timings();
@@ -1521,7 +1621,8 @@ pub fn create_asset_orchard_private_primary_issue(
         &pool.output_commitments,
         &options.pending_output_commitments,
     )?;
-    let built = build_asset_orchard_private_primary_issue_action(
+    let sound_circuits_active = sound_circuits_v1_active_for_next_block(&store, &genesis)?;
+    let built = build_asset_orchard_private_primary_issue_action_with_cutover(
         &genesis.chain_id,
         genesis_hash_32,
         genesis.protocol_version,
@@ -1543,18 +1644,23 @@ pub fn create_asset_orchard_private_primary_issue(
         &route.settlement_asset_id,
         &route.native_nav_asset_id,
         &pool_output_commitments,
+        sound_circuits_active,
     )
     .map_err(invalid_data)?;
     let domain = orchard_authorizing_domain(&genesis, &built.action.pool_id)?;
-    verify_serialized_asset_orchard_private_primary_issue_action(
+    verify_serialized_asset_orchard_private_primary_issue_action_with_cutover(
         &built.action,
         &domain,
         &route.settlement_asset_id,
         &route.native_nav_asset_id,
+        sound_circuits_active,
     )
     .map_err(invalid_data)?;
     let payload = asset_orchard_private_primary_issue_payload_from_action(&built.action)?;
-    validate_asset_orchard_private_primary_issue_payload(&payload)?;
+    validate_asset_orchard_private_primary_issue_payload_for_cutover(
+        &payload,
+        sound_circuits_active,
+    )?;
     let file = AssetOrchardPrivatePrimaryIssueFile {
         schema: ASSET_ORCHARD_PRIVATE_PRIMARY_ISSUE_FILE_SCHEMA.to_string(),
         payload,
@@ -1596,7 +1702,28 @@ pub fn create_asset_orchard_private_primary_issue_batch(
             "AssetOrchard private-primary issue file schema mismatch",
         ));
     }
-    validate_asset_orchard_private_primary_issue_payload(&file.payload)?;
+    let sound_circuits_active = sound_circuits_v1_active_for_next_block(&store, &genesis)?;
+    validate_asset_orchard_private_primary_issue_payload_for_cutover(
+        &file.payload,
+        sound_circuits_active,
+    )?;
+    let expected_circuit_id =
+        postfiat_privacy_orchard::active_asset_orchard_private_egress_circuit_id(
+            sound_circuits_active,
+        );
+    let inner_action: AssetOrchardPrivateEgressAction =
+        serde_json::from_str(&file.payload.output_validity_action_json).map_err(invalid_data)?;
+    if file.payload.circuit_id != expected_circuit_id
+        || inner_action.circuit_id != expected_circuit_id
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "AssetOrchard private-primary issue batch requires active circuit `{expected_circuit_id}`, got outer `{}` and inner `{}`",
+                file.payload.circuit_id, inner_action.circuit_id
+            ),
+        ));
+    }
     let batch = build_shielded_action_batch(
         &genesis,
         vec![ShieldedAction::AssetOrchardPrivatePrimaryIssueV1(
@@ -1659,7 +1786,8 @@ pub fn create_asset_orchard_private_primary_redeem(
         &pool.output_commitments,
         &options.pending_output_commitments,
     )?;
-    let built = build_asset_orchard_private_primary_redeem_action(
+    let sound_circuits_active = sound_circuits_v1_active_for_next_block(&store, &genesis)?;
+    let built = build_asset_orchard_private_primary_redeem_action_with_cutover(
         &genesis.chain_id,
         genesis_hash_32,
         genesis.protocol_version,
@@ -1681,18 +1809,23 @@ pub fn create_asset_orchard_private_primary_redeem(
         &route.settlement_asset_id,
         &route.native_nav_asset_id,
         &pool_output_commitments,
+        sound_circuits_active,
     )
     .map_err(invalid_data)?;
     let domain = orchard_authorizing_domain(&genesis, &built.action.pool_id)?;
-    verify_serialized_asset_orchard_private_primary_issue_action(
+    verify_serialized_asset_orchard_private_primary_issue_action_with_cutover(
         &built.action,
         &domain,
         &route.settlement_asset_id,
         &route.native_nav_asset_id,
+        sound_circuits_active,
     )
     .map_err(invalid_data)?;
     let payload = asset_orchard_private_primary_issue_payload_from_action(&built.action)?;
-    validate_asset_orchard_private_primary_redeem_payload(&payload)?;
+    validate_asset_orchard_private_primary_redeem_payload_for_cutover(
+        &payload,
+        sound_circuits_active,
+    )?;
     let file = AssetOrchardPrivatePrimaryRedeemFile {
         schema: ASSET_ORCHARD_PRIVATE_PRIMARY_REDEEM_FILE_SCHEMA.to_string(),
         payload,
@@ -1734,7 +1867,28 @@ pub fn create_asset_orchard_private_primary_redeem_batch(
             "AssetOrchard private-primary redeem file schema mismatch",
         ));
     }
-    validate_asset_orchard_private_primary_redeem_payload(&file.payload)?;
+    let sound_circuits_active = sound_circuits_v1_active_for_next_block(&store, &genesis)?;
+    validate_asset_orchard_private_primary_redeem_payload_for_cutover(
+        &file.payload,
+        sound_circuits_active,
+    )?;
+    let expected_circuit_id =
+        postfiat_privacy_orchard::active_asset_orchard_private_egress_circuit_id(
+            sound_circuits_active,
+        );
+    let inner_action: AssetOrchardPrivateEgressAction =
+        serde_json::from_str(&file.payload.output_validity_action_json).map_err(invalid_data)?;
+    if file.payload.circuit_id != expected_circuit_id
+        || inner_action.circuit_id != expected_circuit_id
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "AssetOrchard private-primary redeem batch requires active circuit `{expected_circuit_id}`, got outer `{}` and inner `{}`",
+                file.payload.circuit_id, inner_action.circuit_id
+            ),
+        ));
+    }
     let batch = build_shielded_action_batch(
         &genesis,
         vec![ShieldedAction::AssetOrchardPrivatePrimaryRedeemV1(
@@ -1916,7 +2070,8 @@ pub fn create_asset_orchard_swap_action_verified(
     ];
     let genesis_hash_32 = asset_orchard_domain_genesis_hash(&genesis_hash(&genesis))
         .map_err(invalid_data)?;
-    let built = build_asset_orchard_swap_action(
+    let sound_circuits_active = sound_circuits_v1_active_for_next_block(&store, &genesis)?;
+    let built = build_asset_orchard_swap_action_with_cutover(
         &genesis.chain_id,
         genesis_hash_32,
         genesis.protocol_version,
@@ -1930,10 +2085,16 @@ pub fn create_asset_orchard_swap_action_verified(
             &options.pricing_claim_file,
             "AssetOrchard pricing claim",
         )?,
+        sound_circuits_active,
     )
     .map_err(invalid_data)?;
     let domain = orchard_authorizing_domain(&genesis, &built.action.pool_id)?;
-    verify_serialized_asset_orchard_swap_action(&built.action, &domain).map_err(invalid_data)?;
+    verify_serialized_asset_orchard_swap_action_with_cutover(
+        &built.action,
+        &domain,
+        sound_circuits_active,
+    )
+    .map_err(invalid_data)?;
 
     let action_json = serde_json::to_string_pretty(&built.action).map_err(invalid_data)?;
     atomic_write(&options.action_file, format!("{action_json}\n"))?;
@@ -3650,8 +3811,9 @@ fn validate_asset_orchard_egress_payload_for_genesis(
     .map_err(invalid_data)
 }
 
-fn validate_asset_orchard_private_egress_payload(
+fn validate_asset_orchard_private_egress_payload_for_cutover(
     payload: &AssetOrchardPrivateEgressActionPayload,
+    sound_circuits_active: bool,
 ) -> io::Result<()> {
     if payload.pool_id != ASSET_ORCHARD_POOL_ID_V1 {
         return Err(io::Error::new(
@@ -3693,30 +3855,35 @@ fn validate_asset_orchard_private_egress_payload(
         ));
     }
     let action = asset_orchard_private_egress_action_from_payload(payload)?;
-    action.validate().map_err(invalid_data)
+    action
+        .validate_for_sound_circuits(sound_circuits_active)
+        .map_err(invalid_data)
 }
 
-fn validate_asset_orchard_private_egress_payload_for_genesis(
+fn validate_asset_orchard_private_egress_payload_for_genesis_with_cutover(
     genesis: &Genesis,
     payload: &AssetOrchardPrivateEgressActionPayload,
+    sound_circuits_active: bool,
 ) -> io::Result<()> {
-    validate_asset_orchard_private_egress_payload(payload)?;
+    validate_asset_orchard_private_egress_payload_for_cutover(payload, sound_circuits_active)?;
     let action = asset_orchard_private_egress_action_from_payload(payload)?;
     let domain = orchard_authorizing_domain(genesis, &payload.pool_id)?;
-    verify_serialized_asset_orchard_private_egress_action(
+    verify_serialized_asset_orchard_private_egress_action_with_cutover(
         &action,
         &domain,
         &payload.to,
         &payload.asset_id,
         &payload.policy_id,
         &payload.disclosure_hash,
+        sound_circuits_active,
     )
     .map(|_| ())
     .map_err(invalid_data)
 }
 
-fn validate_asset_orchard_private_primary_issue_payload(
+fn validate_asset_orchard_private_primary_issue_payload_for_cutover(
     payload: &AssetOrchardPrivatePrimaryIssueActionPayload,
+    sound_circuits_active: bool,
 ) -> io::Result<()> {
     if payload.schema != ASSET_ORCHARD_PRIVATE_PRIMARY_ISSUE_ACTION_SCHEMA_V1 {
         return Err(io::Error::new(
@@ -3724,11 +3891,12 @@ fn validate_asset_orchard_private_primary_issue_payload(
             "AssetOrchard private-primary issue schema mismatch",
         ));
     }
-    validate_asset_orchard_private_primary_payload(payload)
+    validate_asset_orchard_private_primary_payload_for_cutover(payload, sound_circuits_active)
 }
 
-fn validate_asset_orchard_private_primary_redeem_payload(
+fn validate_asset_orchard_private_primary_redeem_payload_for_cutover(
     payload: &AssetOrchardPrivatePrimaryRedeemActionPayload,
+    sound_circuits_active: bool,
 ) -> io::Result<()> {
     if payload.schema != ASSET_ORCHARD_PRIVATE_PRIMARY_REDEEM_ACTION_SCHEMA_V1 {
         return Err(io::Error::new(
@@ -3736,11 +3904,12 @@ fn validate_asset_orchard_private_primary_redeem_payload(
             "AssetOrchard private-primary redeem schema mismatch",
         ));
     }
-    validate_asset_orchard_private_primary_payload(payload)
+    validate_asset_orchard_private_primary_payload_for_cutover(payload, sound_circuits_active)
 }
 
-fn validate_asset_orchard_private_primary_payload(
+fn validate_asset_orchard_private_primary_payload_for_cutover(
     payload: &AssetOrchardPrivatePrimaryIssueActionPayload,
+    sound_circuits_active: bool,
 ) -> io::Result<()> {
     if payload.pool_id != ASSET_ORCHARD_POOL_ID_V1 {
         return Err(io::Error::new(
@@ -3757,7 +3926,9 @@ fn validate_asset_orchard_private_primary_payload(
         ));
     }
     let action = asset_orchard_private_primary_issue_action_from_payload(payload)?;
-    action.validate().map_err(invalid_data)
+    action
+        .validate_for_sound_circuits(sound_circuits_active)
+        .map_err(invalid_data)
 }
 
 fn asset_orchard_public_note_from_ingress(

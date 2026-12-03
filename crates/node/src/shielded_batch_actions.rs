@@ -187,10 +187,16 @@ pub fn create_shielded_swap_action_batch(
 ) -> io::Result<ShieldedActionBatch> {
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
+    let sound_circuits_active = sound_circuits_v1_active_for_next_block(&store, &genesis)?;
     let raw_swap_json = read_bounded_json_text_file(&options.swap_file, "shielded swap action")?;
     let swap_json = if let Ok(action) = serde_json::from_str::<AssetOrchardSwapAction>(&raw_swap_json) {
         let domain = orchard_authorizing_domain(&genesis, &action.pool_id)?;
-        verify_serialized_asset_orchard_swap_action(&action, &domain).map_err(invalid_data)?;
+        verify_serialized_asset_orchard_swap_action_with_cutover(
+            &action,
+            &domain,
+            sound_circuits_active,
+        )
+        .map_err(invalid_data)?;
         serde_json::to_string(&action).map_err(invalid_data)?
     } else {
         let action: ShieldedSwapAction =
@@ -287,6 +293,18 @@ pub fn create_verified_asset_orchard_swap_action_batch(
 ) -> io::Result<ShieldedActionBatch> {
     let store = NodeStore::new(&data_dir);
     let genesis = store.read_genesis()?;
+    let sound_circuits_active = sound_circuits_v1_active_for_next_block(&store, &genesis)?;
+    let expected_circuit_id =
+        postfiat_privacy_orchard::active_asset_orchard_swap_circuit_id(sound_circuits_active);
+    if action.circuit_id != expected_circuit_id {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "AssetOrchard swap batch requires active circuit `{expected_circuit_id}`, got `{}`",
+                action.circuit_id
+            ),
+        ));
+    }
     let swap_json = serde_json::to_string(action).map_err(invalid_data)?;
     let actions = vec![ShieldedAction::ShieldedSwapV1(ShieldedSwapActionPayload {
         swap_json,

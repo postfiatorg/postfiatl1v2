@@ -819,14 +819,18 @@ pub fn asset_orchard_domain_genesis_hash(
 enum AssetOrchardVkVerificationPolicy {
     /// Live chain path before the sound-circuits activation height (unset or height < H).
     /// Accepts only the prior live Pow5 circuit IDs (`v4` swap, `v2` private egress/primary)
-    /// for byte-identical pre-activation consensus compatibility.
+    /// for byte-identical pre-activation consensus compatibility with `public/main`.
     LivePreSoundCutover,
-    /// Live chain path at/after the sound-circuits activation height (or standalone current verifier).
-    /// Accepts only the sound circuit IDs (`v5` swap, `v3` private egress/primary) and refuses
+    /// Archive replay strictly before the sound-circuits activation height (unset or height < H).
+    /// Preserves `public/main`'s archive-only allowance for the oldest replay circuits (`v3` swap,
+    /// `v1` private egress) alongside `v4` swap / `v2` private egress, and refuses premature
+    /// sound-generation IDs (`v5` swap, `v3` private egress).
+    ArchiveReplayPreSoundCutover,
+    /// Sound-circuits era at/after the governed activation height (`height >= H`), or standalone
+    /// current verifier. Enforced identically on live execution, catch-up, and archive replay:
+    /// accepts only the sound circuit IDs (`v5` swap, `v3` private egress/primary) and refuses
     /// legacy circuit IDs with named replay-only error codes.
     LiveCurrent,
-    /// Historical archive replay: verifies any archived circuit generation using its exact pinned VK.
-    ArchiveReplay,
 }
 
 fn validate_asset_orchard_swap_vk_policy(
@@ -854,20 +858,16 @@ fn validate_asset_orchard_swap_vk_policy(
             ASSET_ORCHARD_CIRCUIT_ID_V3_REPLAY => Err(OrchardVerificationError::new(
                 "asset_orchard_legacy_circuit_replay_only",
                 format!(
-                    "asset-orchard circuit `{circuit_id}` is replay-only; pre-cutover live verification requires `{ASSET_ORCHARD_CIRCUIT_ID_V4_REPLAY}`",
+                    "asset-orchard circuit `{circuit_id}` is replay-only; live verification requires `{ASSET_ORCHARD_CIRCUIT_ID_V4_REPLAY}`",
                 ),
             )),
             _ => Err(OrchardVerificationError::new(
                 "unsupported_asset_orchard_circuit",
-                format!(
-                    "asset-orchard circuit `{circuit_id}` is not active before the governed sound-circuits activation height",
-                ),
+                format!("unsupported asset-orchard circuit `{circuit_id}`"),
             )),
         },
-        AssetOrchardVkVerificationPolicy::ArchiveReplay => match circuit_id {
-            ASSET_ORCHARD_CIRCUIT_ID_V5
-            | ASSET_ORCHARD_CIRCUIT_ID_V4_REPLAY
-            | ASSET_ORCHARD_CIRCUIT_ID_V3_REPLAY => Ok(()),
+        AssetOrchardVkVerificationPolicy::ArchiveReplayPreSoundCutover => match circuit_id {
+            ASSET_ORCHARD_CIRCUIT_ID_V4_REPLAY | ASSET_ORCHARD_CIRCUIT_ID_V3_REPLAY => Ok(()),
             _ => Err(OrchardVerificationError::new(
                 "unsupported_asset_orchard_circuit",
                 format!("unsupported asset-orchard circuit `{circuit_id}`"),
@@ -903,20 +903,17 @@ fn validate_asset_orchard_private_egress_vk_policy(
                 Err(OrchardVerificationError::new(
                     "asset_orchard_private_egress_legacy_circuit_replay_only",
                     format!(
-                        "asset-orchard private egress circuit `{circuit_id}` is replay-only; pre-cutover live verification requires `{ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2_REPLAY}`",
+                        "asset-orchard private egress circuit `{circuit_id}` is replay-only; live verification requires `{ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2_REPLAY}`",
                     ),
                 ))
             }
             _ => Err(OrchardVerificationError::new(
                 "unsupported_asset_orchard_private_egress_circuit",
-                format!(
-                    "asset-orchard private egress circuit `{circuit_id}` is not active before the governed sound-circuits activation height",
-                ),
+                format!("unsupported asset-orchard private egress circuit `{circuit_id}`"),
             )),
         },
-        AssetOrchardVkVerificationPolicy::ArchiveReplay => match circuit_id {
-            ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V3
-            | ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2_REPLAY
+        AssetOrchardVkVerificationPolicy::ArchiveReplayPreSoundCutover => match circuit_id {
+            ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2_REPLAY
             | ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V1_REPLAY => Ok(()),
             _ => Err(OrchardVerificationError::new(
                 "unsupported_asset_orchard_private_egress_circuit",
@@ -947,21 +944,12 @@ fn validate_asset_orchard_private_primary_vk_policy(
                 "private-primary action does not name the live pinned one-note verifier",
             )),
         },
-        AssetOrchardVkVerificationPolicy::LivePreSoundCutover => match circuit_id {
+        AssetOrchardVkVerificationPolicy::LivePreSoundCutover
+        | AssetOrchardVkVerificationPolicy::ArchiveReplayPreSoundCutover => match circuit_id {
             ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2_REPLAY => Ok(()),
             _ => Err(OrchardVerificationError::new(
                 "unsupported_asset_orchard_private_primary_issue_verifier",
-                format!(
-                    "private-primary action circuit `{circuit_id}` is not active before the governed sound-circuits activation height",
-                ),
-            )),
-        },
-        AssetOrchardVkVerificationPolicy::ArchiveReplay => match circuit_id {
-            ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V3
-            | ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2_REPLAY => Ok(()),
-            _ => Err(OrchardVerificationError::new(
-                "unsupported_asset_orchard_private_primary_issue_verifier",
-                format!("unsupported archived private-primary circuit `{circuit_id}`"),
+                "private-primary action does not name the live pinned one-note verifier",
             )),
         },
     }
@@ -995,8 +983,29 @@ pub fn verify_serialized_asset_orchard_swap_action_with_cutover(
     verify_serialized_asset_orchard_swap_action_with_policy(action, domain, policy)
 }
 
-/// Verifies an immutable archived action using the exact VK named by its circuit ID.
-/// Legacy VKs are intentionally inaccessible from the live verification entrypoint.
+/// Verifies a consensus swap action under the governed sound-circuits cutover.
+/// At or after the activation height (`sound_circuits_active == true`), ONLY `v5` is
+/// accepted on every path (live, catch-up, and archive replay). Before the height (or
+/// while unset), `v5` is refused identically to `public/main`, `v4` is accepted on
+/// every path, and oldest `v3` keeps `public/main`'s exact archive-replay-only allowance.
+pub fn verify_serialized_asset_orchard_swap_action_for_execution(
+    action: &AssetOrchardSwapAction,
+    domain: &OrchardAuthorizingDomain,
+    sound_circuits_active: bool,
+    archive_replay: bool,
+) -> Result<VerifiedAssetOrchardSwap, OrchardVerificationError> {
+    let policy = if sound_circuits_active {
+        AssetOrchardVkVerificationPolicy::LiveCurrent
+    } else if archive_replay {
+        AssetOrchardVkVerificationPolicy::ArchiveReplayPreSoundCutover
+    } else {
+        AssetOrchardVkVerificationPolicy::LivePreSoundCutover
+    };
+    verify_serialized_asset_orchard_swap_action_with_policy(action, domain, policy)
+}
+
+/// Verifies an immutable pre-cutover archived swap action (`v4` or `v3`) using the exact
+/// VK named by its circuit ID. Never admits `v5` before cutover.
 pub fn verify_serialized_asset_orchard_swap_action_for_archive_replay(
     action: &AssetOrchardSwapAction,
     domain: &OrchardAuthorizingDomain,
@@ -1004,7 +1013,7 @@ pub fn verify_serialized_asset_orchard_swap_action_for_archive_replay(
     verify_serialized_asset_orchard_swap_action_with_policy(
         action,
         domain,
-        AssetOrchardVkVerificationPolicy::ArchiveReplay,
+        AssetOrchardVkVerificationPolicy::ArchiveReplayPreSoundCutover,
     )
 }
 
@@ -1030,7 +1039,8 @@ fn verify_serialized_asset_orchard_swap_action_with_policy(
             }
         }};
     }
-    action.validate()?;
+    let sound_circuits_active = matches!(vk_policy, AssetOrchardVkVerificationPolicy::LiveCurrent);
+    action.validate_for_sound_circuits(sound_circuits_active)?;
     log_timing!("action_validate");
     domain.validate()?;
     log_timing!("domain_validate");
@@ -1075,7 +1085,7 @@ fn verify_serialized_asset_orchard_swap_action_with_policy(
     let verifying_key = match vk_policy {
         AssetOrchardVkVerificationPolicy::LiveCurrent => AssetOrchardSwapVerifyingKey::cached()?,
         AssetOrchardVkVerificationPolicy::LivePreSoundCutover
-        | AssetOrchardVkVerificationPolicy::ArchiveReplay => {
+        | AssetOrchardVkVerificationPolicy::ArchiveReplayPreSoundCutover => {
             AssetOrchardSwapVerifyingKey::cached_for_archive_replay(&action.circuit_id)?
         }
     };
@@ -1168,6 +1178,39 @@ pub fn verify_serialized_asset_orchard_private_egress_action_with_cutover(
     )
 }
 
+/// Verifies a consensus private-egress action under the governed sound-circuits cutover.
+/// At or after the activation height (`sound_circuits_active == true`), ONLY `v3` is
+/// accepted on every path (live, catch-up, and archive replay). Before the height (or
+/// while unset), `v3` is refused identically to `public/main`, `v2` is accepted on
+/// every path, and oldest `v1` keeps `public/main`'s exact archive-replay-only allowance.
+pub fn verify_serialized_asset_orchard_private_egress_action_for_execution(
+    action: &AssetOrchardPrivateEgressAction,
+    domain: &OrchardAuthorizingDomain,
+    to: &str,
+    asset_id: &str,
+    policy_id: &str,
+    disclosure_hash: &str,
+    sound_circuits_active: bool,
+    archive_replay: bool,
+) -> Result<VerifiedAssetOrchardPrivateEgress, OrchardVerificationError> {
+    let policy = if sound_circuits_active {
+        AssetOrchardVkVerificationPolicy::LiveCurrent
+    } else if archive_replay {
+        AssetOrchardVkVerificationPolicy::ArchiveReplayPreSoundCutover
+    } else {
+        AssetOrchardVkVerificationPolicy::LivePreSoundCutover
+    };
+    verify_serialized_asset_orchard_private_egress_action_with_policy(
+        action,
+        domain,
+        to,
+        asset_id,
+        policy_id,
+        disclosure_hash,
+        policy,
+    )
+}
+
 pub fn verify_serialized_asset_orchard_private_primary_issue_action(
     action: &AssetOrchardPrivatePrimaryIssueAction,
     domain: &OrchardAuthorizingDomain,
@@ -1183,8 +1226,9 @@ pub fn verify_serialized_asset_orchard_private_primary_issue_action(
     )
 }
 
-/// Verifies a live private-primary issue or redeem action under the governed sound-circuits
-/// activation state.
+/// Verifies a consensus private-primary issue or redeem action under the governed
+/// sound-circuits cutover. Decision depends strictly on `sound_circuits_active`
+/// (never on `archive_replay`): `v2` before activation, `v3` from activation on.
 pub fn verify_serialized_asset_orchard_private_primary_issue_action_with_cutover(
     action: &AssetOrchardPrivatePrimaryIssueAction,
     domain: &OrchardAuthorizingDomain,
@@ -1206,23 +1250,6 @@ pub fn verify_serialized_asset_orchard_private_primary_issue_action_with_cutover
     )
 }
 
-/// Verifies an immutable archived private-primary issue or redeem action using the VK
-/// named by its circuit ID.
-pub fn verify_serialized_asset_orchard_private_primary_issue_action_for_archive_replay(
-    action: &AssetOrchardPrivatePrimaryIssueAction,
-    domain: &OrchardAuthorizingDomain,
-    settlement_asset_id: &str,
-    native_nav_asset_id: &str,
-) -> Result<VerifiedAssetOrchardPrivatePrimaryIssue, OrchardVerificationError> {
-    verify_serialized_asset_orchard_private_primary_issue_action_with_policy(
-        action,
-        domain,
-        settlement_asset_id,
-        native_nav_asset_id,
-        AssetOrchardVkVerificationPolicy::ArchiveReplay,
-    )
-}
-
 fn verify_serialized_asset_orchard_private_primary_issue_action_with_policy(
     action: &AssetOrchardPrivatePrimaryIssueAction,
     domain: &OrchardAuthorizingDomain,
@@ -1230,7 +1257,8 @@ fn verify_serialized_asset_orchard_private_primary_issue_action_with_policy(
     native_nav_asset_id: &str,
     vk_policy: AssetOrchardVkVerificationPolicy,
 ) -> Result<VerifiedAssetOrchardPrivatePrimaryIssue, OrchardVerificationError> {
-    action.validate()?;
+    let sound_circuits_active = matches!(vk_policy, AssetOrchardVkVerificationPolicy::LiveCurrent);
+    action.validate_for_sound_circuits(sound_circuits_active)?;
     domain.validate()?;
     if domain.pool_id != ASSET_ORCHARD_POOL_ID_V1 || action.pool_id != domain.pool_id {
         return Err(OrchardVerificationError::new(
@@ -1272,12 +1300,13 @@ fn verify_serialized_asset_orchard_private_primary_issue_action_with_policy(
             "private-primary action binding does not match its governed route and output fields",
         ));
     }
-    action.verify_spend_authorization(
+    action.verify_spend_authorization_for_sound_circuits(
         &domain.chain_id,
         genesis_hash,
         domain.protocol_version,
         settlement_asset_id,
         native_nav_asset_id,
+        sound_circuits_active,
     )?;
     let expected_output_anchor =
         asset_orchard_single_commitment_anchor(action.output_commitment.as_hex())?;
@@ -1298,6 +1327,11 @@ fn verify_serialized_asset_orchard_private_primary_issue_action_with_policy(
             ASSET_ORCHARD_PRIVATE_PRIMARY_OUTPUT_VALIDITY_POLICY_V1,
         )
     };
+    let inner_vk_policy = if sound_circuits_active {
+        AssetOrchardVkVerificationPolicy::LiveCurrent
+    } else {
+        AssetOrchardVkVerificationPolicy::LivePreSoundCutover
+    };
     verify_serialized_asset_orchard_private_egress_action_with_policy(
         &action.output_validity_action,
         domain,
@@ -1305,16 +1339,16 @@ fn verify_serialized_asset_orchard_private_primary_issue_action_with_policy(
         output_asset_id,
         output_policy_id,
         &action.route_id,
-        vk_policy,
+        inner_vk_policy,
     )?;
-    let public_instance = action.public_instance()?;
+    let public_instance = action.public_instance_for_sound_circuits(sound_circuits_active)?;
     let proof = action.proof.to_bytes()?;
     let verifying_key = match vk_policy {
         AssetOrchardVkVerificationPolicy::LiveCurrent => {
             AssetOrchardPrivateEgressVerifyingKey::cached()?
         }
         AssetOrchardVkVerificationPolicy::LivePreSoundCutover
-        | AssetOrchardVkVerificationPolicy::ArchiveReplay => {
+        | AssetOrchardVkVerificationPolicy::ArchiveReplayPreSoundCutover => {
             AssetOrchardPrivateEgressVerifyingKey::cached_for_archive_replay(&action.circuit_id)?
         }
     };
@@ -1339,7 +1373,8 @@ fn verify_serialized_asset_orchard_private_primary_issue_action_with_policy(
     })
 }
 
-/// Verifies immutable archived private egress using the VK named by its circuit ID.
+/// Verifies immutable pre-cutover archived private egress (`v2` or `v1`) using the VK
+/// named by its circuit ID. Never admits `v3` before cutover.
 pub fn verify_serialized_asset_orchard_private_egress_action_for_archive_replay(
     action: &AssetOrchardPrivateEgressAction,
     domain: &OrchardAuthorizingDomain,
@@ -1355,7 +1390,7 @@ pub fn verify_serialized_asset_orchard_private_egress_action_for_archive_replay(
         asset_id,
         policy_id,
         disclosure_hash,
-        AssetOrchardVkVerificationPolicy::ArchiveReplay,
+        AssetOrchardVkVerificationPolicy::ArchiveReplayPreSoundCutover,
     )
 }
 
@@ -1398,7 +1433,8 @@ fn verify_serialized_asset_orchard_private_egress_action_with_policy(
     }
 
     let stage_start = std::time::Instant::now();
-    if let Err(error) = action.validate() {
+    let sound_circuits_active = matches!(vk_policy, AssetOrchardVkVerificationPolicy::LiveCurrent);
+    if let Err(error) = action.validate_for_sound_circuits(sound_circuits_active) {
         timing.metadata_pin_validation_ms += asset_orchard_timing_elapsed_ms(stage_start);
         finish_err!(error);
     }
@@ -1526,7 +1562,7 @@ fn verify_serialized_asset_orchard_private_egress_action_with_policy(
                 AssetOrchardPrivateEgressVerifyingKey::cached()
             }
             AssetOrchardVkVerificationPolicy::LivePreSoundCutover
-            | AssetOrchardVkVerificationPolicy::ArchiveReplay => {
+            | AssetOrchardVkVerificationPolicy::ArchiveReplayPreSoundCutover => {
                 AssetOrchardPrivateEgressVerifyingKey::cached_for_archive_replay(&action.circuit_id)
             }
         }
@@ -3354,7 +3390,8 @@ mod tests {
 
     #[test]
     fn legacy_vk_ids_are_archive_only_at_the_verifier_policy_boundary() {
-        // Post-cutover live policy: only v5 swap / v3 private-egress & primary are live;
+        // Post-cutover live policy (enforced identically on live, catch-up, and archive replay
+        // at/after H): only v5 swap / v3 private-egress & primary are accepted;
         // v4/v3 swap and v2/v1 private-egress/primary are refused as replay-only.
         validate_asset_orchard_swap_vk_policy(
             ASSET_ORCHARD_CIRCUIT_ID_V1,
@@ -3376,33 +3413,45 @@ mod tests {
             );
             validate_asset_orchard_swap_vk_policy(
                 legacy,
-                AssetOrchardVkVerificationPolicy::ArchiveReplay,
+                AssetOrchardVkVerificationPolicy::ArchiveReplayPreSoundCutover,
             )
-            .expect("legacy swap circuit is available to archive replay");
+            .expect("legacy swap circuit is available to pre-cutover archive replay");
         }
-        // Pre-cutover live policy: only v4 is accepted; v3 is replay-only; premature v5 is refused.
+        assert_eq!(
+            validate_asset_orchard_swap_vk_policy(
+                crate::ASSET_ORCHARD_CIRCUIT_ID_V5,
+                AssetOrchardVkVerificationPolicy::ArchiveReplayPreSoundCutover,
+            )
+            .expect_err("premature v5 swap must be refused even in pre-cutover archive replay")
+            .code(),
+            "unsupported_asset_orchard_circuit"
+        );
+        // Pre-cutover live policy: only v4 is accepted; v3 is replay-only with public/main message;
+        // premature v5 is refused with public/main message.
         validate_asset_orchard_swap_vk_policy(
             crate::ASSET_ORCHARD_CIRCUIT_ID_V4_REPLAY,
             AssetOrchardVkVerificationPolicy::LivePreSoundCutover,
         )
         .expect("v4 swap circuit stays live before activation height");
+        let v3_err = validate_asset_orchard_swap_vk_policy(
+            crate::ASSET_ORCHARD_CIRCUIT_ID_V3_REPLAY,
+            AssetOrchardVkVerificationPolicy::LivePreSoundCutover,
+        )
+        .expect_err("v3 swap circuit remains replay-only before activation");
+        assert_eq!(v3_err.code(), "asset_orchard_legacy_circuit_replay_only");
         assert_eq!(
-            validate_asset_orchard_swap_vk_policy(
-                crate::ASSET_ORCHARD_CIRCUIT_ID_V3_REPLAY,
-                AssetOrchardVkVerificationPolicy::LivePreSoundCutover,
-            )
-            .expect_err("v3 swap circuit remains replay-only before activation")
-            .code(),
-            "asset_orchard_legacy_circuit_replay_only"
+            v3_err.to_string(),
+            "asset_orchard_legacy_circuit_replay_only: asset-orchard circuit `asset_orchard.swap.pricing_bound.v3` is replay-only; live verification requires `asset_orchard.swap.pricing_bound.v4`"
         );
+        let v5_err = validate_asset_orchard_swap_vk_policy(
+            crate::ASSET_ORCHARD_CIRCUIT_ID_V5,
+            AssetOrchardVkVerificationPolicy::LivePreSoundCutover,
+        )
+        .expect_err("premature v5 swap circuit must be refused before activation");
+        assert_eq!(v5_err.code(), "unsupported_asset_orchard_circuit");
         assert_eq!(
-            validate_asset_orchard_swap_vk_policy(
-                crate::ASSET_ORCHARD_CIRCUIT_ID_V5,
-                AssetOrchardVkVerificationPolicy::LivePreSoundCutover,
-            )
-            .expect_err("premature v5 swap circuit must be refused before activation")
-            .code(),
-            "unsupported_asset_orchard_circuit"
+            v5_err.to_string(),
+            "unsupported_asset_orchard_circuit: unsupported asset-orchard circuit `asset_orchard.swap.pricing_bound.v5`"
         );
 
         validate_asset_orchard_private_egress_vk_policy(
@@ -3425,32 +3474,49 @@ mod tests {
             );
             validate_asset_orchard_private_egress_vk_policy(
                 legacy,
-                AssetOrchardVkVerificationPolicy::ArchiveReplay,
+                AssetOrchardVkVerificationPolicy::ArchiveReplayPreSoundCutover,
             )
-            .expect("legacy private-egress circuit is available to archive replay");
+            .expect("legacy private-egress circuit is available to pre-cutover archive replay");
         }
+        assert_eq!(
+            validate_asset_orchard_private_egress_vk_policy(
+                crate::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V3,
+                AssetOrchardVkVerificationPolicy::ArchiveReplayPreSoundCutover,
+            )
+            .expect_err("premature v3 egress must be refused even in pre-cutover archive replay")
+            .code(),
+            "unsupported_asset_orchard_private_egress_circuit"
+        );
         validate_asset_orchard_private_egress_vk_policy(
             crate::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2_REPLAY,
             AssetOrchardVkVerificationPolicy::LivePreSoundCutover,
         )
         .expect("v2 private-egress circuit stays live before activation height");
+        let v1_err = validate_asset_orchard_private_egress_vk_policy(
+            crate::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V1_REPLAY,
+            AssetOrchardVkVerificationPolicy::LivePreSoundCutover,
+        )
+        .expect_err("v1 private-egress circuit remains replay-only before activation");
         assert_eq!(
-            validate_asset_orchard_private_egress_vk_policy(
-                crate::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V1_REPLAY,
-                AssetOrchardVkVerificationPolicy::LivePreSoundCutover,
-            )
-            .expect_err("v1 private-egress circuit remains replay-only before activation")
-            .code(),
+            v1_err.code(),
             "asset_orchard_private_egress_legacy_circuit_replay_only"
         );
         assert_eq!(
-            validate_asset_orchard_private_egress_vk_policy(
-                crate::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V3,
-                AssetOrchardVkVerificationPolicy::LivePreSoundCutover,
-            )
-            .expect_err("premature v3 private-egress circuit must be refused before activation")
-            .code(),
+            v1_err.to_string(),
+            "asset_orchard_private_egress_legacy_circuit_replay_only: asset-orchard private egress circuit `asset_orchard.private_egress.v1` is replay-only; live verification requires `asset_orchard.private_egress.v2`"
+        );
+        let v3_egress_err = validate_asset_orchard_private_egress_vk_policy(
+            crate::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V3,
+            AssetOrchardVkVerificationPolicy::LivePreSoundCutover,
+        )
+        .expect_err("premature v3 private-egress circuit must be refused before activation");
+        assert_eq!(
+            v3_egress_err.code(),
             "unsupported_asset_orchard_private_egress_circuit"
+        );
+        assert_eq!(
+            v3_egress_err.to_string(),
+            "unsupported_asset_orchard_private_egress_circuit: unsupported asset-orchard private egress circuit `asset_orchard.private_egress.v3`"
         );
 
         validate_asset_orchard_private_primary_vk_policy(
@@ -3483,9 +3549,18 @@ mod tests {
         );
         validate_asset_orchard_private_primary_vk_policy(
             ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2_REPLAY,
-            AssetOrchardVkVerificationPolicy::ArchiveReplay,
+            AssetOrchardVkVerificationPolicy::ArchiveReplayPreSoundCutover,
         )
-        .expect("v2 private-primary circuit is available to archive replay");
+        .expect("v2 private-primary circuit is available before cutover");
+        assert_eq!(
+            validate_asset_orchard_private_primary_vk_policy(
+                ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V3,
+                AssetOrchardVkVerificationPolicy::ArchiveReplayPreSoundCutover,
+            )
+            .expect_err("premature v3 private-primary must be refused before cutover")
+            .code(),
+            "unsupported_asset_orchard_private_primary_issue_verifier"
+        );
     }
 
     #[test]

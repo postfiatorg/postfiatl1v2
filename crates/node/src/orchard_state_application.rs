@@ -1704,26 +1704,16 @@ fn apply_asset_orchard_private_egress_action_to_state(
         let stage_start = std::time::Instant::now();
         let sound_circuits_active =
             compatibility.asset_orchard_sound_circuits_v1_active(block_height);
-        let verified_result = if archive_replay {
-            verify_serialized_asset_orchard_private_egress_action_for_archive_replay(
-                &action,
-                &domain,
-                &payload.to,
-                &payload.asset_id,
-                &payload.policy_id,
-                &payload.disclosure_hash,
-            )
-        } else {
-            verify_serialized_asset_orchard_private_egress_action_with_cutover(
-                &action,
-                &domain,
-                &payload.to,
-                &payload.asset_id,
-                &payload.policy_id,
-                &payload.disclosure_hash,
-                sound_circuits_active,
-            )
-        };
+        let verified_result = verify_serialized_asset_orchard_private_egress_action_for_execution(
+            &action,
+            &domain,
+            &payload.to,
+            &payload.asset_id,
+            &payload.policy_id,
+            &payload.disclosure_hash,
+            sound_circuits_active,
+            archive_replay,
+        );
         let verified = match verified_result {
             Ok(verified) => {
                 timing.verifier_ms = node_timing_elapsed_ms(stage_start);
@@ -1733,8 +1723,7 @@ fn apply_asset_orchard_private_egress_action_to_state(
             Err(error) => {
                 timing.verifier_ms = node_timing_elapsed_ms(stage_start);
                 timing.verifier_breakdown = take_asset_orchard_private_egress_timings();
-                let (receipt_suffix, receipt_code) = if !archive_replay
-                    && sound_circuits_active
+                let (receipt_suffix, receipt_code) = if sound_circuits_active
                     && error.code() == "asset_orchard_private_egress_legacy_circuit_replay_only"
                 {
                     (
@@ -1891,7 +1880,6 @@ fn apply_asset_orchard_private_primary_issue_action_to_state(
     shielded: &mut ShieldedState,
     payload: &AssetOrchardPrivatePrimaryIssueActionPayload,
     block_height: u64,
-    archive_replay: bool,
     allow_legacy_non_nav_spread_supply_omission: bool,
     compatibility: AssetExecutionCompatibility,
 ) -> io::Result<Receipt> {
@@ -1902,7 +1890,6 @@ fn apply_asset_orchard_private_primary_issue_action_to_state(
         payload,
         block_height,
         false,
-        archive_replay,
         allow_legacy_non_nav_spread_supply_omission,
         compatibility,
     )
@@ -1914,7 +1901,6 @@ fn apply_asset_orchard_private_primary_redeem_action_to_state(
     shielded: &mut ShieldedState,
     payload: &AssetOrchardPrivatePrimaryRedeemActionPayload,
     block_height: u64,
-    archive_replay: bool,
     allow_legacy_non_nav_spread_supply_omission: bool,
     compatibility: AssetExecutionCompatibility,
 ) -> io::Result<Receipt> {
@@ -1925,7 +1911,6 @@ fn apply_asset_orchard_private_primary_redeem_action_to_state(
         payload,
         block_height,
         true,
-        archive_replay,
         allow_legacy_non_nav_spread_supply_omission,
         compatibility,
     )
@@ -1960,7 +1945,6 @@ fn apply_asset_orchard_private_primary_action_to_state(
     payload: &AssetOrchardPrivatePrimaryIssueActionPayload,
     block_height: u64,
     is_redeem: bool,
-    archive_replay: bool,
     allow_legacy_non_nav_spread_supply_omission: bool,
     compatibility: AssetExecutionCompatibility,
 ) -> io::Result<Receipt> {
@@ -2005,27 +1989,17 @@ fn apply_asset_orchard_private_primary_action_to_state(
     let domain = orchard_authorizing_domain(genesis, &payload.pool_id)?;
     let sound_circuits_active =
         compatibility.asset_orchard_sound_circuits_v1_active(block_height);
-    let verified_result = if archive_replay {
-        verify_serialized_asset_orchard_private_primary_issue_action_for_archive_replay(
-            &action,
-            &domain,
-            &settlement_asset_id,
-            &native_nav_asset_id,
-        )
-    } else {
-        verify_serialized_asset_orchard_private_primary_issue_action_with_cutover(
-            &action,
-            &domain,
-            &settlement_asset_id,
-            &native_nav_asset_id,
-            sound_circuits_active,
-        )
-    };
+    let verified_result = verify_serialized_asset_orchard_private_primary_issue_action_with_cutover(
+        &action,
+        &domain,
+        &settlement_asset_id,
+        &native_nav_asset_id,
+        sound_circuits_active,
+    );
     let verified = match verified_result {
         Ok(verified) => verified,
         Err(error) => {
-            let code = if !archive_replay
-                && sound_circuits_active
+            let code = if sound_circuits_active
                 && error.code() == "asset_orchard_private_egress_legacy_circuit_replay_only"
             {
                 "asset_orchard_private_egress_legacy_circuit_replay_only"

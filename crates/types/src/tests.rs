@@ -244,6 +244,8 @@ fn status_report_to_json_uses_strict_json_escaping() {
             fastpay_committee: None,
             orchard_ingress_binding_v1_activation_height: None,
             orchard_ingress_binding_v1_active: None,
+            asset_orchard_sound_circuits_v1_activation_height: None,
+            asset_orchard_sound_circuits_v1_active: None,
         };
     let json = report.to_json().expect("serialize status report");
     let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid status JSON");

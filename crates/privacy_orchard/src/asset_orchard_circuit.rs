@@ -81,11 +81,11 @@ use crate::asset_orchard::{
     AssetOrchardPrivatePrimaryIssueBindingPreimage, AssetOrchardProofBytes,
     AssetOrchardSecretValue, AssetOrchardSpendAuthSignature, AssetOrchardSwapAction,
     AssetOrchardSwapBindingHash, AssetOrchardWalletNote, AssetTag, RandomizedVerificationKeyFields,
-    ASSET_ORCHARD_ACTION_SCHEMA_V1, ASSET_ORCHARD_ACTION_VERSION_V1, ASSET_ORCHARD_CIRCUIT_ID_V1,
+    ASSET_ORCHARD_ACTION_SCHEMA_V1, ASSET_ORCHARD_ACTION_VERSION_V1,
     ASSET_ORCHARD_H_ACTION_POSEIDON_INPUT_COUNT, ASSET_ORCHARD_LEG_COUNT,
     ASSET_ORCHARD_NOTE_MESSAGE_PIECE_BITS, ASSET_ORCHARD_NOTE_MESSAGE_PIECE_COUNT,
     ASSET_ORCHARD_POOL_ID_V1, ASSET_ORCHARD_POSEIDON_RATE, ASSET_ORCHARD_POSEIDON_WIDTH,
-    ASSET_ORCHARD_PRIVATE_EGRESS_ACTION_SCHEMA_V1, ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V1,
+    ASSET_ORCHARD_PRIVATE_EGRESS_ACTION_SCHEMA_V1,
     ASSET_ORCHARD_PRIVATE_EGRESS_H_ACTION_POSEIDON_INPUT_COUNT,
     ASSET_ORCHARD_PRIVATE_EGRESS_PUBLIC_INSTANCE_LEN,
     ASSET_ORCHARD_PRIVATE_PRIMARY_ISSUE_ACTION_SCHEMA_V1,
@@ -335,6 +335,9 @@ static ASSET_ORCHARD_K15_PARAMS: OnceLock<Result<Params<vesta::Affine>, AssetOrc
 static ASSET_ORCHARD_SWAP_PROVING_KEY: OnceLock<
     Result<AssetOrchardSwapProvingKey, AssetOrchardError>,
 > = OnceLock::new();
+static ASSET_ORCHARD_SWAP_V4_PRE_CUTOVER_PROVING_KEY: OnceLock<
+    Result<AssetOrchardSwapProvingKey, AssetOrchardError>,
+> = OnceLock::new();
 static ASSET_ORCHARD_SWAP_VERIFYING_KEY: OnceLock<
     Result<AssetOrchardSwapVerifyingKey, AssetOrchardError>,
 > = OnceLock::new();
@@ -345,6 +348,9 @@ static ASSET_ORCHARD_SWAP_V3_REPLAY_VERIFYING_KEY: OnceLock<
     Result<AssetOrchardSwapVerifyingKey, AssetOrchardError>,
 > = OnceLock::new();
 static ASSET_ORCHARD_PRIVATE_EGRESS_PROVING_KEY: OnceLock<
+    Result<AssetOrchardPrivateEgressProvingKey, AssetOrchardError>,
+> = OnceLock::new();
+static ASSET_ORCHARD_PRIVATE_EGRESS_V2_PRE_CUTOVER_PROVING_KEY: OnceLock<
     Result<AssetOrchardPrivateEgressProvingKey, AssetOrchardError>,
 > = OnceLock::new();
 static ASSET_ORCHARD_PRIVATE_EGRESS_VERIFYING_KEY: OnceLock<
@@ -1522,11 +1528,8 @@ impl Circuit<pallas::Base> for AssetOrchardSwapConservationCircuit {
                     )?;
                     region.constrain_equal(copied.cell(), private_cell.cell())?;
                 }
-                let (remainder, slack) = pricing_rounding_witness(
-                    self.inputs[0],
-                    self.inputs[1],
-                    self.public_instance,
-                );
+                let (remainder, slack) =
+                    pricing_rounding_witness(self.inputs[0], self.inputs[1], self.public_instance);
                 let remainder_cell = region.assign_advice(
                     || "pricing rounding remainder",
                     config.advice[4],
@@ -2480,8 +2483,9 @@ fn synthesize_range_check(
             false,
         )?;
         config.range_check.copy_short_check(
-            layouter
-                .namespace(|| format!("asset-orchard {bit_len}-bit range check top {rem_bits} bits")),
+            layouter.namespace(|| {
+                format!("asset-orchard {bit_len}-bit range check top {rem_bits} bits")
+            }),
             zs[full_words].clone(),
             rem_bits,
         )
@@ -2916,6 +2920,7 @@ fn invert_or_zero(value: pallas::Base) -> pallas::Base {
 }
 
 include!("asset_orchard_legacy_circuits.rs");
+include!("asset_orchard_pre_cutover_prover.rs");
 include!("asset_orchard_action_builders.rs");
 /// Decodes fixed-size hex into an owner that wipes on drop: the value may be a spend key or `rivk`
 /// (issue #181). The intermediate buffer is wiped on every exit as well.

@@ -209,7 +209,8 @@ pub fn sinsemilla_piece_values_from_bits(bits: &[bool]) -> Vec<(pallas::Base, us
         .collect()
 }
 
-pub fn synthesize_asset_note_commitment_from_pieces(
+#[cfg(test)]
+fn synthesize_asset_note_commitment_from_pieces(
     layouter: &mut impl Layouter<pallas::Base>,
     sinsemilla_chip: AssetOrchardSinsemillaChip,
     ecc_chip: AssetOrchardEccChip,
@@ -967,6 +968,17 @@ mod tests {
         let prover = MockProver::run(4, &circuit, vec![]).expect("prover");
 
         assert!(prover.verify().is_err());
+    }
+
+    #[test]
+    fn assigned_subpiece_accumulator_rejects_empty_subpieces() {
+        let circuit = MessagePieceAccumulatorTestCircuit {
+            piece: pallas::Base::ZERO,
+            subpieces: vec![],
+        };
+        let err = MockProver::run(4, &circuit, vec![])
+            .expect_err("empty subpieces must return Error::Synthesis");
+        assert!(matches!(err, Error::Synthesis), "got {err:?}");
     }
 
     #[test]

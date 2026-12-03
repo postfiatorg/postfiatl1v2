@@ -830,6 +830,15 @@ pub struct StatusReport {
     /// activation height, `true` at/after activation). Omitted while unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orchard_ingress_binding_v1_active: Option<bool>,
+    /// Governed `asset_orchard_sound_circuits_v1_activation_height`. Absent while unset.
+    /// A local read, not part of any signed or hashed bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_orchard_sound_circuits_v1_activation_height: Option<u64>,
+    /// Whether `asset_orchard_sound_circuits_v1` is active at `block_height`
+    /// (`false` before the activation height, `true` at/after activation).
+    /// Omitted while unset. A local read, not part of any signed or hashed bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_orchard_sound_circuits_v1_active: Option<bool>,
 }
 
 impl StatusReport {
