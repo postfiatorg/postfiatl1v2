@@ -1086,7 +1086,7 @@ pub(super) fn transport_validator_serve_inner(
         while refused_streams
             .front()
             .is_some_and(|(refused_at, _)| refused_at.elapsed() >= linger)
-            || refused_streams.len() > TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS
+            || refused_streams.len() >= TRANSPORT_VALIDATOR_MAX_LINGERING_REFUSALS
         {
             refused_streams.pop_front();
         }

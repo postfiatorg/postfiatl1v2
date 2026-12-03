@@ -368,6 +368,9 @@ const TRANSPORT_VALIDATOR_IDLE_POLL_MS: u64 = 250;
 /// How long a refused connection stays half-open so its peer can read the
 /// rejection line before the socket closes.
 const TRANSPORT_VALIDATOR_REFUSAL_LINGER_MS: u64 = 1_000;
+/// Refused sockets kept half-open at once; past this the oldest is closed at
+/// once, so a burst of refusals cannot take the descriptors the cap saved.
+const TRANSPORT_VALIDATOR_MAX_LINGERING_REFUSALS: usize = 32;
 const TRANSPORT_VALIDATOR_MAX_REQUESTS_PER_CONNECTION: u64 = 4_096;
 const TRANSPORT_VALIDATOR_RETAINED_SUMMARY_LIMIT: usize = 1_024;
 const TRANSPORT_BATCH_SERVE_MAX_REJECTIONS: usize = 4_096;
