@@ -3074,6 +3074,20 @@ fn block_clock_chain_at_block_1(root: &Path) -> (PathBuf, String) {
     (data_dir, certificate.block_hash.expect("block id"))
 }
 
+fn early_vote_files(data_dir: &Path) -> Vec<String> {
+    let mut names =
+        std::fs::read_dir(data_dir.join(postfiat_node::block_clock::LATE_VOTE_EARLY_DIR))
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+    names.sort();
+    names
+}
+
 #[test]
 fn draining_the_early_vote_buffer_leaves_a_file_still_being_written() {
     let root = fresh_temp_dir("early-vote-temp-file");
@@ -3153,6 +3167,64 @@ fn a_relay_costs_its_sender_budget_even_when_nothing_is_kept() {
         refused.is_some(),
         "twenty relays of 64 out-of-range votes all passed"
     );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn the_early_vote_buffer_keeps_one_small_vote_per_committee_member_and_height() {
+    let root = fresh_temp_dir("early-vote-bounds");
+    let (data_dir, _) = block_clock_chain_at_block_1(&root);
+    let buffered = |height: u64, validator: &str| {
+        std::fs::read(
+            data_dir
+                .join(postfiat_node::block_clock::LATE_VOTE_EARLY_DIR)
+                .join(format!("h{height:020}-{validator}.json")),
+        )
+        .ok()
+        .map(|bytes| serde_json::from_slice::<LateBlockVote>(&bytes).expect("vote"))
+    };
+    let vote =
+        |height: u64, validator: &str, block_id: &str, signature_hex: String| LateBlockVote {
+            block_height: height,
+            block_id: block_id.to_string(),
+            validator: validator.to_string(),
+            algorithm_id: "ml-dsa-65".to_string(),
+            signature_hex,
+        };
+    let relay = |votes: &[LateBlockVote]| {
+        postfiat_node::block_clock::admit_late_votes_to_pool(
+            &data_dir,
+            Some(votes[0].validator.as_str()),
+            votes,
+        )
+        .expect("relay");
+    };
+    // Larger than a pool file may be (block 3).
+    relay(&[vote(
+        3,
+        "validator-3",
+        &"11".repeat(32),
+        "ab".repeat(40_000),
+    )]);
+    // Two votes for one (block 2, validator) in one relay.
+    let first = vote(2, "validator-3", &"22".repeat(32), "00".to_string());
+    relay(&[
+        first,
+        vote(2, "validator-3", &"33".repeat(32), "00".to_string()),
+    ]);
+    // A registered validator outside the active committee (block 2).
+    relay(&[vote(2, "validator-9", &"44".repeat(32), "00".to_string())]);
+    assert_eq!(
+        (
+            buffered(3, "validator-3").is_some(),
+            buffered(2, "validator-3").map(|vote| vote.block_id[..2].to_string()),
+            buffered(2, "validator-9").is_some(),
+        ),
+        (false, Some("22".to_string()), false),
+        "(oversized kept, which of two votes for one slot is kept, outsider kept): \
+         nothing oversized, the first, as in the pool, and only committee members"
+    );
+    assert_eq!(early_vote_files(&data_dir).len(), 1);
     let _ = std::fs::remove_dir_all(&root);
 }
 

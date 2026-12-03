@@ -39,7 +39,8 @@ pub const LATE_VOTE_POOL_DIR: &str = "late-vote-pool";
 pub const LATE_VOTE_EARLY_DIR: &str = "late-vote-early";
 /// A vote for a block at most this far above the tip waits for the block.
 pub const EARLY_LATE_VOTE_AHEAD_BLOCKS: u64 = 2;
-/// Most votes kept for blocks this node does not hold yet.
+/// Most votes kept for blocks this node does not hold yet (or two per active
+/// validator, when that is more).
 pub const MAX_EARLY_LATE_VOTES: usize = 64;
 /// A pending own attendance vote is sent again at most this often.
 const ATTENDANCE_RESEND_INTERVAL_MS: u64 = 2_000;
@@ -1141,7 +1142,9 @@ pub fn admit_late_votes_to_pool(
         .filter(|vote| vote.block_height <= tip)
         .collect::<Vec<_>>();
     // A vote for a block just above the tip (sent by a validator that applied
-    // it first) waits for the block; it is checked in full when admitted.
+    // it first) waits for the block; it is checked in full when admitted. One
+    // per (height, validator) in a relay: the first, as in the pool.
+    let mut seen = BTreeSet::new();
     let early = late_votes
         .iter()
         .filter(usable)
@@ -1150,6 +1153,7 @@ pub fn admit_late_votes_to_pool(
                 && vote.block_height - tip <= EARLY_LATE_VOTE_AHEAD_BLOCKS
                 && !early_slot(vote).exists()
         })
+        .filter(|vote| seen.insert((vote.block_height, vote.validator.as_str())))
         .collect::<Vec<_>>();
     // A relay costs its sender one, and one more for each vote that is not
     // already held here (new, out of range or refused): resending held votes
@@ -1170,16 +1174,17 @@ pub fn admit_late_votes_to_pool(
             )));
         }
     }
+    if wanted.is_empty() && early.is_empty() {
+        return Ok(0);
+    }
+    let next_height = tip
+        .checked_add(1)
+        .ok_or_else(|| invalid("block height overflow"))?;
+    let (governance, registry) = validator_set_state_for_block(&store, &genesis, next_height)?;
+    let mut committees = Committees::new(&governance, &registry);
     if !early.is_empty() {
-        let early_dir = data_dir.join(LATE_VOTE_EARLY_DIR);
-        std::fs::create_dir_all(&early_dir)?;
-        let room = MAX_EARLY_LATE_VOTES.saturating_sub(std::fs::read_dir(&early_dir)?.count());
-        for vote in early.into_iter().take(room) {
-            atomic_write(
-                early_slot(vote),
-                serde_json::to_vec(vote).map_err(invalid_data)?,
-            )?;
-        }
+        let active = &committees.at(next_height)?.validators;
+        buffer_early_late_votes(data_dir, active, &early)?;
     }
     if wanted.is_empty() {
         return Ok(0);
@@ -1192,21 +1197,16 @@ pub fn admit_late_votes_to_pool(
     {
         voted_blocks.extend(store.read_blocks_window(Some(height), 1)?);
     }
-    let next_height = tip
-        .checked_add(1)
-        .ok_or_else(|| invalid("block height overflow"))?;
-    let (governance, registry) = validator_set_state_for_block(&store, &genesis, next_height)?;
-    let mut committees = Committees::new(&governance, &registry);
     let domain = ChainDomain::of(&genesis);
     std::fs::create_dir_all(&dir)?;
     prune_height_files(&dir, tip.saturating_sub(POOL_KEEP_BLOCKS));
     let mut admitted = 0;
     for vote in wanted {
-        if check_attendance_vote(&domain, &mut committees, &voted_blocks, vote).is_err() {
-            continue;
-        }
+        // A copy of a vote kept earlier in this relay is not checked again.
         let path = slot(vote);
-        if path.exists() {
+        if path.exists()
+            || check_attendance_vote(&domain, &mut committees, &voted_blocks, vote).is_err()
+        {
             continue;
         }
         atomic_write(&path, serde_json::to_vec(vote).map_err(invalid_data)?)?;
@@ -1226,6 +1226,41 @@ fn early_late_vote_slot(data_dir: &Path, vote: &LateBlockVote) -> PathBuf {
         "h{:020}-{}.json",
         vote.block_height, vote.validator
     ))
+}
+
+/// Keeps votes for blocks just above the tip until the blocks arrive: only
+/// from members of the active committee (`active`), each no larger than a
+/// pool file, and in all at most `MAX_EARLY_LATE_VOTES` or two per active
+/// validator, whichever is more (one for each of the two heights).
+fn buffer_early_late_votes(
+    data_dir: &Path,
+    active: &[String],
+    early: &[&LateBlockVote],
+) -> io::Result<()> {
+    let early_dir = data_dir.join(LATE_VOTE_EARLY_DIR);
+    std::fs::create_dir_all(&early_dir)?;
+    let held = std::fs::read_dir(&early_dir)?
+        .flatten()
+        .filter(|entry| is_vote_file_name(&entry.file_name()))
+        .count();
+    let mut room = MAX_EARLY_LATE_VOTES
+        .max(active.len().saturating_mul(2))
+        .saturating_sub(held);
+    for vote in early {
+        if room == 0 {
+            break;
+        }
+        if !active.contains(&vote.validator) {
+            continue;
+        }
+        let bytes = serde_json::to_vec(vote).map_err(invalid_data)?;
+        if u64::try_from(bytes.len()).map_or(true, |len| len > MAX_POOL_FILE_BYTES) {
+            continue;
+        }
+        atomic_write(early_late_vote_slot(data_dir, vote), bytes)?;
+        room -= 1;
+    }
+    Ok(())
 }
 
 /// Admits the buffered votes whose blocks this node now holds (each checked
