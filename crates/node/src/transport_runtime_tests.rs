@@ -936,6 +936,60 @@ mod request_slot_tests {
     }
 
     #[test]
+    fn pass_end_cuts_a_request_still_arriving() {
+        // Two accepts end the pass: one idle connection and one that has sent
+        // half a request and then nothing. Before, the pass waited for the
+        // half request up to `--timeout-ms` (15 s here, 15 min on the units).
+        let mut validator = ServedValidator::start_with_budget("half-request", 2, 15_000);
+        let mut idle = TcpStream::connect(&validator.address).expect("connect idle peer");
+        validator
+            .exchange(&mut idle, Duration::from_secs(10))
+            .expect("request answered");
+        let mut half = TcpStream::connect(&validator.address).expect("connect half peer");
+        let request = validator.health_request();
+        half.write_all(&request.as_bytes()[..request.len() / 2])
+            .and_then(|_| half.flush())
+            .expect("write half a request");
+        let serve = validator.serve.take().expect("service thread");
+        let started = Instant::now();
+        while !serve.is_finished() && started.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            serve.is_finished(),
+            "the pass still waits for a half-received request after {:?}",
+            started.elapsed()
+        );
+        serve
+            .join()
+            .expect("service thread")
+            .expect("the pass ends without an error");
+    }
+
+    #[test]
+    fn one_deadline_bounds_the_whole_read_of_a_request() {
+        // A peer that sends one byte every 200 ms never lets one read call
+        // reach `--timeout-ms` (1.5 s here); the request still ends at it.
+        let validator = ServedValidator::start("trickle", 1_500);
+        let mut trickle = TcpStream::connect(&validator.address).expect("connect peer");
+        let started = Instant::now();
+        let mut cut_after = None;
+        while started.elapsed() < Duration::from_secs(6) {
+            if trickle.write_all(b"{").and_then(|_| trickle.flush()).is_err()
+                || pooled_transport_stream_closed(&trickle)
+            {
+                cut_after = Some(started.elapsed());
+                break;
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+        assert!(
+            cut_after.is_some_and(|after| after < Duration::from_millis(3_000)),
+            "a request arriving one byte at a time was not cut at its deadline: {cut_after:?}"
+        );
+    }
+
+    #[test]
     fn pass_end_answers_a_request_waiting_for_a_slot() {
         // The pass ends at the 17th accept, while 16 requests hold every slot
         // and the 17th request, fully read, waits for one.

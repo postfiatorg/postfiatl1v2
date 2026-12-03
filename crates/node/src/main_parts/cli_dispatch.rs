@@ -349,9 +349,10 @@ use postfiat_node::TRANSPORT_AUTH_CONTEXT;
 use postfiat_node::BLOCK_CERTIFICATE_FILE_SCHEMA;
 const MAX_RPC_SERVE_ACTIVE_CONNECTIONS: usize = 64;
 const TRANSPORT_BLOCK_VOTE_LISTEN_MAX_IN_FLIGHT: usize = 16;
-/// Requests one validator transport service answers at once. A slot is held
-/// from the arrival of a request until its answer is written; an open
-/// connection that waits for its next request holds none (N13).
+/// Requests one validator transport service answers at once. A slot is taken
+/// once the whole request has arrived and held until its answer is written;
+/// an open connection that waits for or receives its next request holds none
+/// (N13).
 const TRANSPORT_VALIDATOR_MAX_IN_FLIGHT: usize = 16;
 /// Connections one validator transport service keeps open at once. One more
 /// gets a `connection` rejection line and is closed, instead of waiting in
@@ -359,8 +360,9 @@ const TRANSPORT_VALIDATOR_MAX_IN_FLIGHT: usize = 16;
 /// stream and the clone kept to stop it), so 256 stays within the default
 /// soft limit of 1,024 with room for the validator's own outgoing streams.
 const TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS: usize = 256;
-/// An open connection with no request for this long is closed. `--timeout-ms`
-/// applies only inside a request, from its first byte to its answer.
+/// An open connection with no request for this long is closed. Inside a
+/// request, `--timeout-ms` bounds the whole read from its first byte, and
+/// each write call of its answer.
 const TRANSPORT_VALIDATOR_IDLE_CLOSE_MS: u64 = 10_000;
 /// How often a connection waiting for its next request checks whether the
 /// service is ending its pass.

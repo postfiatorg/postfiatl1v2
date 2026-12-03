@@ -655,7 +655,16 @@ pub(super) fn read_transport_line_detailed(
     stream: &TcpStream,
     context: &str,
 ) -> Result<String, TransportLineReadError> {
-    let mut reader = BufReader::new(stream);
+    read_transport_line_from(stream, context)
+}
+
+/// `read_transport_line_detailed` over any byte source, so a caller can bound
+/// the whole read rather than each read call.
+pub(super) fn read_transport_line_from<R: std::io::Read>(
+    source: R,
+    context: &str,
+) -> Result<String, TransportLineReadError> {
+    let mut reader = BufReader::new(source);
     let mut bytes = Vec::new();
     let limit = MAX_TRANSPORT_FRAME_BYTES + 1;
     let read = reader

@@ -1264,8 +1264,8 @@ struct TransportValidatorRequestSlots {
 }
 
 /// Waits for the first byte of the next request on an open connection, at
-/// most `idle_close_ms`, then sets the request timeout for reading and
-/// answering it. An idle or ending connection returns the error the read
+/// most `idle_close_ms`, then sets `--timeout-ms` per read or write call
+/// (`read_transport_validator_request` bounds the whole read). An idle or ending connection returns the error the read
 /// would have returned, so the caller closes it as before.
 fn wait_for_transport_validator_request(
     stream: &TcpStream,
@@ -1308,6 +1308,62 @@ fn wait_for_transport_validator_request(
         }
     }
     set_stream_timeout(stream, request_slots.request_timeout_ms)
+}
+
+/// Reads one request after its first byte has arrived. `--timeout-ms` bounds
+/// the whole read, not each read call, so a peer sending a byte now and then
+/// cannot hold the connection; once the pass ends, a request still arriving
+/// gets one idle poll more and is then cut. The slot is taken after this
+/// returns, when the whole request has arrived.
+fn read_transport_validator_request(
+    stream: &TcpStream,
+    request_slots: &TransportValidatorRequestSlots,
+) -> Result<String, String> {
+    let reader = TransportValidatorRequestReader {
+        stream,
+        deadline: Instant::now() + Duration::from_millis(request_slots.request_timeout_ms.max(1)),
+        pass_ending: &request_slots.pass_ending,
+    };
+    let line = read_transport_line_from(reader, "transport validator service read")
+        .map_err(TransportLineReadError::into_message);
+    set_stream_timeout(stream, request_slots.request_timeout_ms)?;
+    line
+}
+
+struct TransportValidatorRequestReader<'a> {
+    stream: &'a TcpStream,
+    deadline: Instant,
+    pass_ending: &'a std::sync::atomic::AtomicBool,
+}
+
+impl std::io::Read for TransportValidatorRequestReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let poll = Duration::from_millis(TRANSPORT_VALIDATOR_IDLE_POLL_MS);
+        loop {
+            if self.pass_ending.load(Ordering::Acquire) {
+                self.deadline = self.deadline.min(Instant::now() + poll);
+            }
+            let remaining = self.deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "the request was not complete at its deadline (timed out)",
+                ));
+            }
+            self.stream.set_read_timeout(Some(remaining.min(poll)))?;
+            let mut stream = self.stream;
+            match stream.read(buffer) {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::Interrupted
+                    ) => {}
+                other => return other,
+            }
+        }
+    }
 }
 
 /// Answers one connection over the open-connection cap with a `connection`
@@ -1436,7 +1492,7 @@ fn handle_transport_validator_connection(
         drop(request_slot.take());
         let read_start = Instant::now();
         let line_result = wait_for_transport_validator_request(&stream, request_slots)
-            .and_then(|()| read_transport_line(&stream, "transport validator service read"));
+            .and_then(|()| read_transport_validator_request(&stream, request_slots));
         let transport_read_ms = monotonic_elapsed_ms(read_start);
         if let Err(error) = &line_result {
             if handled_request_count > 0 && transport_connection_idle_or_closed(error) {
