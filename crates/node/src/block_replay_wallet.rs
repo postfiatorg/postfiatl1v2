@@ -1749,31 +1749,53 @@ pub(super) fn live_validator_registry_after_due_updates(
 }
 
 /// A recorded validator registry update refused at activation, with the
-/// active ids sharing a key before it and after it would apply.
+/// reason: it cannot apply there, or the active ids sharing a key before
+/// it and after it would apply.
 pub(super) struct RefusedRegistryActivation {
     pub(super) update_id: String,
-    before: HashSet<String>,
-    after: HashSet<String>,
+    reason: RefusalReason,
+}
+
+enum RefusalReason {
+    CannotApply(String),
+    SharesKey {
+        before: HashSet<String>,
+        after: HashSet<String>,
+    },
 }
 
 impl RefusedRegistryActivation {
     fn error(&self, label: &str) -> io::Error {
-        consensus_artifacts::verify_no_new_shared_active_key(label, &self.before, &self.after)
-            .err()
-            .unwrap_or_else(|| io::Error::other(format!("{label}: refused registry update")))
+        match &self.reason {
+            RefusalReason::CannotApply(error) => io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "governance_bft_quorum_v1: {label}: validator registry update `{}` cannot \
+                     apply at its activation: {error}",
+                    self.update_id
+                ),
+            ),
+            RefusalReason::SharesKey { before, after } => {
+                consensus_artifacts::verify_no_new_shared_active_key(label, before, after)
+                    .err()
+                    .unwrap_or_else(|| {
+                        io::Error::other(format!("{label}: refused registry update"))
+                    })
+            }
+        }
     }
 }
 
 /// Governance BFT quorum v1: the recorded registry updates that reach
 /// activation at `block_height` (as the live activation walks them) and
-/// would leave active ids sharing a public key they did not share before.
-/// Admission refuses such an update once the gate is active, but one
-/// admitted before the gate can activate after it. Refusing it at
-/// activation, instead of failing the commit, keeps the block committable;
-/// the commit records the refusal before its state root, so every node and
-/// block replay skip the update from then on. Below the gate nothing is
-/// refused. An update that cannot apply for another reason is left to
-/// activation, which fails closed on it as before.
+/// either cannot apply to the registry there (a previous root gone stale
+/// under an earlier update, a record that no longer fits) or would leave
+/// active ids sharing a public key they did not share before. Admission
+/// refuses such an update once the gate is active, but one admitted before
+/// the gate can activate after it. Refusing it at activation, instead of
+/// failing the commit, keeps the block committable; the commit records the
+/// refusal before its state root, so every node and block replay skip the
+/// update from then on. Below the gate nothing is refused.
 pub(super) fn validator_registry_updates_refused_at_activation(
     genesis: &Genesis,
     governance: &GovernanceState,
@@ -1797,16 +1819,18 @@ pub(super) fn validator_registry_updates_refused_at_activation(
             continue;
         }
         // The root checks activation applies: an update binding another
-        // registry cannot apply at all and is left to activation.
+        // registry cannot apply at all and is refused.
         let mut next_registry = projected_registry.clone();
-        if apply_verified_validator_registry_update_to_registry_inner(
+        if let Err(error) = apply_verified_validator_registry_update_to_registry_inner(
             &mut next_registry,
             update,
             block_height,
             "refusal at activation",
-        )
-        .is_err()
-        {
+        ) {
+            refused.push(RefusedRegistryActivation {
+                update_id: update.update_id.clone(),
+                reason: RefusalReason::CannotApply(error.to_string()),
+            });
             continue;
         }
         let mut next = projected.clone();
@@ -1822,8 +1846,7 @@ pub(super) fn validator_registry_updates_refused_at_activation(
         } else {
             refused.push(RefusedRegistryActivation {
                 update_id: update.update_id.clone(),
-                before,
-                after,
+                reason: RefusalReason::SharesKey { before, after },
             });
         }
     }

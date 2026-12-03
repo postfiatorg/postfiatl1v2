@@ -2921,11 +2921,10 @@ fn rotation_record(
 
 /// Review of 36e1a4c48, point 5: the refusal at activation projects with the
 /// registry root checks activation applies. A rotation binding a root that
-/// is no longer current cannot apply at all; it is left to activation (which
-/// fails closed on it, as before the refusal existed) and not recorded as
-/// refused merely because it would also share a key.
+/// is no longer current cannot apply at all; it is refused for that (second
+/// read of #403, point 2), whether or not it would also share a key.
 #[test]
-fn refusal_at_activation_leaves_an_update_with_a_stale_root_to_activation() {
+fn refusal_at_activation_refuses_an_update_with_a_stale_root() {
     let c = chain("refusal-stale-root", 6);
     schedule_gate(&c, 1);
     let genesis_registry =
@@ -2945,10 +2944,8 @@ fn refusal_at_activation_leaves_an_update_with_a_stale_root_to_activation() {
         2,
     )
     .unwrap();
-    assert!(
-        refused.iter().all(|refusal| refusal.update_id != stale.update_id),
-        "a stale-root update is not refused"
-    );
+    assert_eq!(refused.len(), 1, "the stale-root update is refused");
+    assert_eq!(refused[0].update_id, stale.update_id);
     // The same rotation over the root it binds is refused.
     governance.validator_registry_updates = vec![stale.clone()];
     let refused = crate::block_replay_wallet::validator_registry_updates_refused_at_activation(
@@ -3043,4 +3040,68 @@ fn governance_bft_refuses_a_validator_set_larger_than_the_registry_unbuilt() {
         "{error}"
     );
     assert!(built() - before <= 6, "built {} ids", built() - before);
+}
+
+/// Second read of #403, point 2: two rotations admitted before the gate,
+/// both bound to the genesis registry root; the first applies at the gate,
+/// so the second's root is stale at its activation after the gate. It is
+/// recorded as refused (the same in replay) and its activation height
+/// commits instead of failing for every node.
+#[test]
+fn governance_bft_refuses_a_pre_gate_update_with_a_stale_root_at_activation() {
+    let mut c = chain("pre-gate-stale-root", 6);
+    crate::storage_commit::ensure_validator_registry_genesis(&c.store).unwrap();
+    let (gate, _) = signed_amendment_batch(
+        &c,
+        postfiat_types::GOVERNANCE_KIND_GOVERNANCE_BFT_QUORUM_V1_ACTIVATION_HEIGHT,
+        4,
+        5,
+        &[0, 1, 2, 3, 4],
+        "schedule-gate",
+    )
+    .unwrap();
+    assert!(apply_file(&c, gate).unwrap().iter().all(|r| r.accepted));
+    let first_key = bytes_to_hex(&ml_dsa_65_keygen_from_seed(&[235; 32]).public_key);
+    let first =
+        signed_key_rotation_batch_activating(&c, 1, &first_key, "first", &[0, 1, 2, 3, 4], 2)
+            .unwrap();
+    assert!(apply_file(&c, first).unwrap().iter().all(|r| r.accepted));
+    let second_key = bytes_to_hex(&ml_dsa_65_keygen_from_seed(&[236; 32]).public_key);
+    let second =
+        signed_key_rotation_batch_activating(&c, 2, &second_key, "second", &[0, 1, 2, 3, 4], 2)
+            .unwrap();
+    assert!(apply_file(&c, second).unwrap().iter().all(|r| r.accepted));
+    assert_eq!(tip(&c), 3);
+    let governance = c.store.read_governance().unwrap();
+    let ids: Vec<String> = governance
+        .validator_registry_updates
+        .iter()
+        .map(|update| update.update_id.clone())
+        .collect();
+    assert_eq!(ids.len(), 2);
+    assert_eq!(
+        governance.validator_registry_updates[0].previous_registry_root,
+        governance.validator_registry_updates[1].previous_registry_root,
+        "both bound to one root"
+    );
+    let receipts = apply_file(&c, filler_batch(&c, "at-gate", 500, &[0, 1, 2, 3, 4])).unwrap();
+    assert!(receipts.iter().all(|r| r.accepted), "{receipts:?}");
+    assert_eq!(tip(&c), 4);
+    use_rotated_key(&mut c, 1, 235);
+    let receipts = apply_file(&c, filler_batch(&c, "at-second", 501, &[0, 1, 2, 3, 4]))
+        .unwrap_or_else(|error| panic!("the second's activation height commits: {error}"));
+    assert!(receipts.iter().all(|r| r.accepted), "{receipts:?}");
+    assert_eq!(tip(&c), 5);
+    let governance = c.store.read_governance().unwrap();
+    assert_eq!(governance.refused_validator_registry_update_ids, [ids[1].clone()]);
+    let registry = read_validator_registry_file(&c.dir.join(VALIDATOR_REGISTRY_FILE)).unwrap();
+    assert_eq!(registry.validators[1].public_key_hex, first_key);
+    assert_ne!(registry.validators[2].public_key_hex, second_key);
+    let receipts = apply_file(&c, filler_batch(&c, "after", 502, &[0, 1, 2, 3, 4])).unwrap();
+    assert!(receipts.iter().all(|r| r.accepted), "{receipts:?}");
+    let report = verify_blocks(NodeOptions {
+        data_dir: c.dir.clone(),
+    })
+    .unwrap();
+    assert!(report.verified, "{report:?}");
 }
