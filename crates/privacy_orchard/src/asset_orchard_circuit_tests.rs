@@ -2510,3 +2510,6 @@ fn write_asset_orchard_k15_params_release_artifact() {
     std::fs::write(&path, &bytes).expect("write K=15 params artifact");
     eprintln!("wrote_k15_params_artifact={path} bytes={}", bytes.len());
 }
+
+#[path = "asset_orchard_soundness_review_tests.rs"]
+mod soundness_review_tests;
