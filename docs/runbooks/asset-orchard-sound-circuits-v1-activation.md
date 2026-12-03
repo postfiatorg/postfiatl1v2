@@ -106,11 +106,14 @@ do not experience broken tooling across the upgrade window.
      `v4`/`v2` and refuse `v5`/`v3`.
    - `asset-orchard-local-service` fails closed if governance or chain-tip state
      is unreadable (`ready: false`, `sound_circuits.error` set, null circuit
-     fields). While the height is unset, it warms the active `v4`/`v2` proving
-     keys and both verifying-key generations; once a future activation height `H`
-     is scheduled, it proactively warms the `v5`/`v3` proving keys in the
-     background before `H` arrives so the first post-`H` request avoids cold
-     `keygen_pk` latency.
+     fields). Each proving-key generation (`v4`/`v2` vs `v5`/`v3`) has its own
+     independent cache slot and `prover_warm` record. While the height is unset,
+     only the active `v4`/`v2` proving keys (plus both verifying-key
+     generations) are loaded and reported by `prover_warm`. Once a future
+     activation height `H` is scheduled (`next_height < H`), `v4`/`v2` keep
+     serving undisturbed (with `prover_warm` still reporting `v4`/`v2`) while
+     `v5`/`v3` warm in the background (when prewarm is enabled) so the first
+     post-`H` request avoids cold `keygen_pk` latency.
    - `wallet-web` and `wallet-proxy` fail closed when chain status is missing,
      empty, malformed, or inconsistent, and `wallet-proxy` submit routes derive
      the expected circuit generation strictly from the proxy's authoritative
@@ -134,10 +137,17 @@ do not experience broken tooling across the upgrade window.
    - At finalized tip `H - 1` (`next_height == H`):
      - `private_readiness` flips `sound_circuits.active_at_next_height` from
        `false` to `true` and clears `asset_orchard_sound_circuits_activation_pending`.
-     - `/asset-orchard/readiness` on `asset-orchard-local-service` flips
-       `sound_circuits.active_at_next_height` to `true`, automatically drops the
-       pre-cutover `v4`/`v2` proving keys from memory, and refreshes
-       `prover_warm.circuits.*.vk_hash` to the active `v5`/`v3` keys.
+     - On `asset-orchard-local-service`, both the background cutover watcher and
+       the request path (`/asset-orchard/readiness` and proving requests, so
+       nothing depends on the watcher staying alive) observe
+       `sound_circuits.active_at_next_height == true`, permanently retire and
+       evict the pre-cutover `v4`/`v2` proving-key slots once (dropping the
+       evicted keys outside the write lock while letting in-flight proofs finish
+       safely and refusing any subsequent pre-cutover proving-key requests in
+       that process), and switch `prover_warm` (and `prewarm-ready.json` once
+       terminal) to the `v5`/`v3` slot (`ready: true` with `v5`/`v3` `vk_hash`
+       immediately if proactive warming finished before `H`, or `warming` until
+       `v5`/`v3` finish).
      - All upgraded builders, batch wrappers, `rpc_sdk`, `wallet-proxy`, and
        `wallet-web` automatically switch from `v4`/`v2` to `v5`/`v3` without
        requiring a binary swap.

@@ -2827,16 +2827,283 @@ fn pre_cutover_v4_swap_and_v2_egress_builders_prove_and_verify_against_pinned_pu
         "asset_orchard_private_egress_legacy_circuit_replay_only"
     );
 
-    // Confirm pre-cutover proving keys are cached after pre-cutover builds and are
-    // evicted when switching to sound circuits (`cached_for_cutover(true)` / `evict_pre_cutover`).
+    // Confirm independent generation slots: warming/loading v5/v3 never evicts or
+    // disturbs cached v4/v2; explicit eviction retires v4/v2 exactly once; and
+    // post-activation requests for v4/v2 are refused without re-running keygen.
     assert!(AssetOrchardSwapProvingKey::is_pre_cutover_cached());
     assert!(AssetOrchardPrivateEgressProvingKey::is_pre_cutover_cached());
+    assert!(!AssetOrchardSwapProvingKey::is_pre_cutover_retired());
+    assert!(!AssetOrchardPrivateEgressProvingKey::is_pre_cutover_retired());
+
+    let v5_swap_pk = AssetOrchardSwapProvingKey::cached_for_cutover(true).expect("warm v5 swap pk");
+    let v3_egress_pk =
+        AssetOrchardPrivateEgressProvingKey::cached_for_cutover(true).expect("warm v3 egress pk");
+    assert_eq!(
+        v5_swap_pk.metadata().circuit_id,
+        ASSET_ORCHARD_CIRCUIT_ID_V1
+    );
+    assert_eq!(
+        v3_egress_pk.metadata().circuit_id,
+        crate::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V1
+    );
+    assert!(AssetOrchardSwapProvingKey::is_sound_v1_cached());
+    assert!(AssetOrchardPrivateEgressProvingKey::is_sound_v1_cached());
+    assert!(
+        AssetOrchardSwapProvingKey::is_pre_cutover_cached(),
+        "loading v5 swap pk must not evict cached v4 swap pk"
+    );
+    assert!(
+        AssetOrchardPrivateEgressProvingKey::is_pre_cutover_cached(),
+        "loading v3 egress pk must not evict cached v2 egress pk"
+    );
+    let still_v4_pk = AssetOrchardSwapProvingKey::cached_for_pre_cutover()
+        .expect("v4 swap pk still cached and usable while v5 is warm");
+    let still_v2_pk = AssetOrchardPrivateEgressProvingKey::cached_for_pre_cutover()
+        .expect("v2 egress pk still cached and usable while v3 is warm");
+    assert_eq!(
+        still_v4_pk.metadata().circuit_id,
+        crate::ASSET_ORCHARD_CIRCUIT_ID_V4_REPLAY
+    );
+    assert_eq!(
+        still_v2_pk.metadata().circuit_id,
+        crate::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2_REPLAY
+    );
+    drop(still_v4_pk);
+    drop(still_v2_pk);
+
     assert!(AssetOrchardSwapProvingKey::evict_pre_cutover());
     assert!(AssetOrchardPrivateEgressProvingKey::evict_pre_cutover());
     assert!(!AssetOrchardSwapProvingKey::is_pre_cutover_cached());
     assert!(!AssetOrchardPrivateEgressProvingKey::is_pre_cutover_cached());
+    assert!(AssetOrchardSwapProvingKey::is_pre_cutover_retired());
+    assert!(AssetOrchardPrivateEgressProvingKey::is_pre_cutover_retired());
+    assert!(AssetOrchardSwapProvingKey::is_sound_v1_cached());
+    assert!(AssetOrchardPrivateEgressProvingKey::is_sound_v1_cached());
     assert!(!AssetOrchardSwapProvingKey::evict_pre_cutover());
     assert!(!AssetOrchardPrivateEgressProvingKey::evict_pre_cutover());
+
+    assert_eq!(
+        AssetOrchardSwapProvingKey::cached_for_cutover(false)
+            .expect_err("retired v4 swap pk must refuse post-activation requests")
+            .code(),
+        "asset_orchard_swap_v4_pre_cutover_retired"
+    );
+    assert_eq!(
+        AssetOrchardPrivateEgressProvingKey::cached_for_cutover(false)
+            .expect_err("retired v2 egress pk must refuse post-activation requests")
+            .code(),
+        "asset_orchard_private_egress_v2_pre_cutover_retired"
+    );
+    assert!(!AssetOrchardSwapProvingKey::is_pre_cutover_cached());
+    assert!(!AssetOrchardPrivateEgressProvingKey::is_pre_cutover_cached());
+}
+
+#[test]
+fn pre_cutover_proving_key_slot_warm_new_while_old_serves_evicts_once_and_never_repopulates() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct TrackedKey {
+        generation: &'static str,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for TrackedKey {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    let old_slot: PreCutoverProvingKeySlot<TrackedKey> = PreCutoverProvingKeySlot::new();
+    let new_slot: OnceLock<Arc<TrackedKey>> = OnceLock::new();
+    let old_builds = AtomicUsize::new(0);
+    let old_drops = Arc::new(AtomicUsize::new(0));
+    let new_drops = Arc::new(AtomicUsize::new(0));
+
+    // Unset: load old only.
+    let old_a = old_slot
+        .get_or_init(
+            || {
+                old_builds.fetch_add(1, Ordering::AcqRel);
+                Ok(TrackedKey {
+                    generation: "old",
+                    drops: Arc::clone(&old_drops),
+                })
+            },
+            "old_retired",
+            "old retired",
+        )
+        .expect("load old key");
+    assert_eq!(old_a.generation, "old");
+    assert_eq!(old_builds.load(Ordering::Acquire), 1);
+    assert!(old_slot.is_cached());
+    assert!(!old_slot.is_retired());
+    assert!(new_slot.get().is_none());
+
+    // Scheduled: warm new generation in its independent slot while old serves.
+    let new_key = new_slot.get_or_init(|| {
+        Arc::new(TrackedKey {
+            generation: "new",
+            drops: Arc::clone(&new_drops),
+        })
+    });
+    assert_eq!(new_key.generation, "new");
+    assert!(old_slot.is_cached());
+    assert!(!old_slot.is_retired());
+
+    // Hold an in-flight proof handle to the old key; cache hit does not rebuild.
+    let in_flight_old = old_slot
+        .get_or_init(
+            || {
+                old_builds.fetch_add(1, Ordering::AcqRel);
+                unreachable!("cached old key must be served without rebuilding")
+            },
+            "old_retired",
+            "old retired",
+        )
+        .expect("serve cached old key while new is warm");
+    assert!(Arc::ptr_eq(&old_a, &in_flight_old));
+    assert_eq!(old_builds.load(Ordering::Acquire), 1);
+    drop(old_a);
+
+    // Activation: evict/retire old slot once; in-flight handle stays valid until dropped.
+    assert!(old_slot.retire(), "first retire evicts cached key");
+    assert!(!old_slot.is_cached());
+    assert!(old_slot.is_retired());
+    assert_eq!(old_drops.load(Ordering::Acquire), 0);
+    assert_eq!(in_flight_old.generation, "old");
+    assert!(
+        !old_slot.retire(),
+        "second retire is a no-op and returns false"
+    );
+
+    // Post-activation request for old key is refused without re-running keygen.
+    let err = old_slot
+        .get_or_init(
+            || {
+                old_builds.fetch_add(1, Ordering::AcqRel);
+                Ok(TrackedKey {
+                    generation: "old-rebuilt",
+                    drops: Arc::clone(&old_drops),
+                })
+            },
+            "old_retired",
+            "old retired",
+        )
+        .expect_err("retired slot must refuse old generation");
+    assert_eq!(err.code(), "old_retired");
+    assert_eq!(old_builds.load(Ordering::Acquire), 1);
+    assert!(!old_slot.is_cached());
+    assert!(old_slot.is_retired());
+
+    // In-flight proof completes and drops its Arc -> old key is freed, new key untouched.
+    drop(in_flight_old);
+    assert_eq!(old_drops.load(Ordering::Acquire), 1);
+    assert_eq!(new_drops.load(Ordering::Acquire), 0);
+    assert!(new_slot.get().is_some());
+}
+
+#[test]
+fn pre_cutover_proving_key_slot_drops_evicted_key_outside_write_lock() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct DropLockProbe {
+        slot: Arc<PreCutoverProvingKeySlot<DropLockProbe>>,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for DropLockProbe {
+        fn drop(&mut self) {
+            // If `retire()` dropped the evicted key while holding `state.write()`,
+            // `try_read()` here would fail with `WouldBlock`.
+            assert!(
+                self.slot.state.try_read().is_ok(),
+                "evicted pre-cutover proving key must be dropped outside the RwLock write lock"
+            );
+            self.drops.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    let slot = Arc::new(PreCutoverProvingKeySlot::<DropLockProbe>::new());
+    let drops = Arc::new(AtomicUsize::new(0));
+    let key = slot
+        .get_or_init(
+            || {
+                Ok(DropLockProbe {
+                    slot: Arc::clone(&slot),
+                    drops: Arc::clone(&drops),
+                })
+            },
+            "retired",
+            "retired",
+        )
+        .expect("populate slot");
+    drop(key);
+    assert_eq!(drops.load(Ordering::Acquire), 0);
+
+    assert!(slot.retire());
+    assert_eq!(drops.load(Ordering::Acquire), 1);
+    assert!(slot.is_retired());
+    assert!(!slot.is_cached());
+}
+
+#[test]
+fn pre_cutover_proving_key_slot_refuses_concurrent_in_flight_build_after_retire() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    struct TrackedBuiltKey {
+        slot: Arc<PreCutoverProvingKeySlot<TrackedBuiltKey>>,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for TrackedBuiltKey {
+        fn drop(&mut self) {
+            assert!(
+                self.slot.state.try_read().is_ok(),
+                "discarded concurrently-built key must be dropped outside the write lock"
+            );
+            self.drops.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    let slot = Arc::new(PreCutoverProvingKeySlot::<TrackedBuiltKey>::new());
+    let drops = Arc::new(AtomicUsize::new(0));
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+
+    let builder_slot = Arc::clone(&slot);
+    let builder_drops = Arc::clone(&drops);
+    let handle = std::thread::spawn(move || {
+        builder_slot.get_or_init(
+            || {
+                entered_tx.send(()).expect("signal build start");
+                release_rx.recv().expect("wait for retire");
+                Ok(TrackedBuiltKey {
+                    slot: Arc::clone(&builder_slot),
+                    drops: builder_drops,
+                })
+            },
+            "old_retired",
+            "old retired",
+        )
+    });
+
+    entered_rx.recv().expect("builder entered keygen");
+    // Retire runs immediately without blocking on the in-flight keygen's build_lock.
+    assert!(!slot.retire(), "slot was Empty while keygen was in flight");
+    assert!(slot.is_retired());
+    release_tx.send(()).expect("release builder");
+
+    let build_err = handle
+        .join()
+        .expect("join builder")
+        .err()
+        .expect("in-flight pre-cutover build finishing after retire must be refused");
+    assert_eq!(build_err.code(), "old_retired");
+    assert!(slot.is_retired());
+    assert!(!slot.is_cached());
+    assert_eq!(drops.load(Ordering::Acquire), 1);
 }
 
 #[test]

@@ -346,6 +346,121 @@ impl AssetOrchardSwapVerifyingKey {
     }
 }
 
+enum PreCutoverProvingKeySlotState<T> {
+    Empty,
+    Loaded(Arc<T>),
+    Retired,
+}
+
+/// Independent cache slot for a pre-cutover proving key with a one-way
+/// retirement latch.
+///
+/// - Loading or warming the post-cutover proving key slot never touches this slot.
+/// - `retire()` transitions `Empty`/`Loaded` -> `Retired` once, dropping any
+///   evicted `Arc<T>` outside the write lock while allowing any in-flight proof
+///   holding its own `Arc<T>` to finish safely.
+/// - Once `Retired`, `get_or_init()` always refuses without running keygen.
+struct PreCutoverProvingKeySlot<T> {
+    state: RwLock<PreCutoverProvingKeySlotState<T>>,
+    build_lock: Mutex<()>,
+}
+
+impl<T> PreCutoverProvingKeySlot<T> {
+    const fn new() -> Self {
+        Self {
+            state: RwLock::new(PreCutoverProvingKeySlotState::Empty),
+            build_lock: Mutex::new(()),
+        }
+    }
+
+    fn get_or_init(
+        &self,
+        build: impl FnOnce() -> Result<T, AssetOrchardError>,
+        retired_code: &'static str,
+        retired_message: &'static str,
+    ) -> Result<Arc<T>, AssetOrchardError> {
+        {
+            let guard = self
+                .state
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match &*guard {
+                PreCutoverProvingKeySlotState::Loaded(key) => return Ok(Arc::clone(key)),
+                PreCutoverProvingKeySlotState::Retired => {
+                    return Err(AssetOrchardError::new(retired_code, retired_message));
+                }
+                PreCutoverProvingKeySlotState::Empty => {}
+            }
+        }
+        let _build_guard = self
+            .build_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        {
+            let guard = self
+                .state
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match &*guard {
+                PreCutoverProvingKeySlotState::Loaded(key) => return Ok(Arc::clone(key)),
+                PreCutoverProvingKeySlotState::Retired => {
+                    return Err(AssetOrchardError::new(retired_code, retired_message));
+                }
+                PreCutoverProvingKeySlotState::Empty => {}
+            }
+        }
+        let built = Arc::new(build()?);
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match &*guard {
+            PreCutoverProvingKeySlotState::Retired => {
+                drop(guard);
+                drop(built);
+                Err(AssetOrchardError::new(retired_code, retired_message))
+            }
+            PreCutoverProvingKeySlotState::Loaded(existing) => {
+                let existing = Arc::clone(existing);
+                drop(guard);
+                drop(built);
+                Ok(existing)
+            }
+            PreCutoverProvingKeySlotState::Empty => {
+                *guard = PreCutoverProvingKeySlotState::Loaded(Arc::clone(&built));
+                Ok(built)
+            }
+        }
+    }
+
+    fn retire(&self) -> bool {
+        let evicted = {
+            let mut guard = self
+                .state
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::replace(&mut *guard, PreCutoverProvingKeySlotState::Retired)
+        };
+        let was_cached = matches!(evicted, PreCutoverProvingKeySlotState::Loaded(_));
+        drop(evicted);
+        was_cached
+    }
+
+    fn is_cached(&self) -> bool {
+        self.state
+            .read()
+            .map(|guard| matches!(&*guard, PreCutoverProvingKeySlotState::Loaded(_)))
+            .unwrap_or(false)
+    }
+
+    fn is_retired(&self) -> bool {
+        self.state
+            .read()
+            .map(|guard| matches!(&*guard, PreCutoverProvingKeySlotState::Retired))
+            .unwrap_or(false)
+    }
+}
+
 #[derive(Debug)]
 pub struct AssetOrchardSwapProvingKey {
     params: Params<vesta::Affine>,
@@ -405,48 +520,34 @@ impl AssetOrchardSwapProvingKey {
     }
 
     pub fn cached_for_pre_cutover() -> Result<Arc<Self>, AssetOrchardError> {
-        if let Ok(guard) = ASSET_ORCHARD_SWAP_V4_PRE_CUTOVER_PROVING_KEY.read() {
-            if let Some(key) = guard.as_ref() {
-                return Ok(Arc::clone(key));
-            }
-        }
-        let _build_guard = ASSET_ORCHARD_SWAP_V4_PRE_CUTOVER_BUILD_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Ok(guard) = ASSET_ORCHARD_SWAP_V4_PRE_CUTOVER_PROVING_KEY.read() {
-            if let Some(key) = guard.as_ref() {
-                return Ok(Arc::clone(key));
-            }
-        }
-        let built = Arc::new(Self::build_pre_cutover_v4()?);
-        let mut guard = ASSET_ORCHARD_SWAP_V4_PRE_CUTOVER_PROVING_KEY
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = Some(Arc::clone(&built));
-        Ok(built)
+        ASSET_ORCHARD_SWAP_V4_PRE_CUTOVER_PROVING_KEY.get_or_init(
+            Self::build_pre_cutover_v4,
+            "asset_orchard_swap_v4_pre_cutover_retired",
+            "pre-cutover asset-orchard swap v4 proving key has been retired after sound-circuits activation",
+        )
     }
 
-    /// Drops the cached pre-cutover `v4` proving key so memory is reclaimed once
-    /// `asset_orchard_sound_circuits_v1` is active. Returns `true` if a key was evicted.
+    /// Permanently retires and evicts the cached pre-cutover `v4` proving key once
+    /// `asset_orchard_sound_circuits_v1` is active. Returns `true` if a cached key
+    /// was evicted; subsequent calls are no-ops and later pre-cutover requests are
+    /// refused without re-running keygen. The evicted key is dropped outside the
+    /// write lock and any in-flight proof holding an `Arc` finishes safely.
     pub fn evict_pre_cutover() -> bool {
-        let mut guard = ASSET_ORCHARD_SWAP_V4_PRE_CUTOVER_PROVING_KEY
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.take().is_some()
+        ASSET_ORCHARD_SWAP_V4_PRE_CUTOVER_PROVING_KEY.retire()
     }
 
     pub fn is_pre_cutover_cached() -> bool {
-        ASSET_ORCHARD_SWAP_V4_PRE_CUTOVER_PROVING_KEY
-            .read()
-            .map(|guard| guard.is_some())
-            .unwrap_or(false)
+        ASSET_ORCHARD_SWAP_V4_PRE_CUTOVER_PROVING_KEY.is_cached()
+    }
+
+    pub fn is_pre_cutover_retired() -> bool {
+        ASSET_ORCHARD_SWAP_V4_PRE_CUTOVER_PROVING_KEY.is_retired()
     }
 
     pub fn cached_for_cutover(
         sound_circuits_active: bool,
     ) -> Result<Arc<Self>, AssetOrchardError> {
         if sound_circuits_active {
-            Self::evict_pre_cutover();
             Self::cached_arc()
         } else {
             Self::cached_for_pre_cutover()
@@ -1000,48 +1101,34 @@ impl AssetOrchardPrivateEgressProvingKey {
     }
 
     pub fn cached_for_pre_cutover() -> Result<Arc<Self>, AssetOrchardError> {
-        if let Ok(guard) = ASSET_ORCHARD_PRIVATE_EGRESS_V2_PRE_CUTOVER_PROVING_KEY.read() {
-            if let Some(key) = guard.as_ref() {
-                return Ok(Arc::clone(key));
-            }
-        }
-        let _build_guard = ASSET_ORCHARD_PRIVATE_EGRESS_V2_PRE_CUTOVER_BUILD_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Ok(guard) = ASSET_ORCHARD_PRIVATE_EGRESS_V2_PRE_CUTOVER_PROVING_KEY.read() {
-            if let Some(key) = guard.as_ref() {
-                return Ok(Arc::clone(key));
-            }
-        }
-        let built = Arc::new(Self::build_pre_cutover_v2()?);
-        let mut guard = ASSET_ORCHARD_PRIVATE_EGRESS_V2_PRE_CUTOVER_PROVING_KEY
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = Some(Arc::clone(&built));
-        Ok(built)
+        ASSET_ORCHARD_PRIVATE_EGRESS_V2_PRE_CUTOVER_PROVING_KEY.get_or_init(
+            Self::build_pre_cutover_v2,
+            "asset_orchard_private_egress_v2_pre_cutover_retired",
+            "pre-cutover asset-orchard private-egress v2 proving key has been retired after sound-circuits activation",
+        )
     }
 
-    /// Drops the cached pre-cutover `v2` proving key so memory is reclaimed once
-    /// `asset_orchard_sound_circuits_v1` is active. Returns `true` if a key was evicted.
+    /// Permanently retires and evicts the cached pre-cutover `v2` proving key once
+    /// `asset_orchard_sound_circuits_v1` is active. Returns `true` if a cached key
+    /// was evicted; subsequent calls are no-ops and later pre-cutover requests are
+    /// refused without re-running keygen. The evicted key is dropped outside the
+    /// write lock and any in-flight proof holding an `Arc` finishes safely.
     pub fn evict_pre_cutover() -> bool {
-        let mut guard = ASSET_ORCHARD_PRIVATE_EGRESS_V2_PRE_CUTOVER_PROVING_KEY
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.take().is_some()
+        ASSET_ORCHARD_PRIVATE_EGRESS_V2_PRE_CUTOVER_PROVING_KEY.retire()
     }
 
     pub fn is_pre_cutover_cached() -> bool {
-        ASSET_ORCHARD_PRIVATE_EGRESS_V2_PRE_CUTOVER_PROVING_KEY
-            .read()
-            .map(|guard| guard.is_some())
-            .unwrap_or(false)
+        ASSET_ORCHARD_PRIVATE_EGRESS_V2_PRE_CUTOVER_PROVING_KEY.is_cached()
+    }
+
+    pub fn is_pre_cutover_retired() -> bool {
+        ASSET_ORCHARD_PRIVATE_EGRESS_V2_PRE_CUTOVER_PROVING_KEY.is_retired()
     }
 
     pub fn cached_for_cutover(
         sound_circuits_active: bool,
     ) -> Result<Arc<Self>, AssetOrchardError> {
         if sound_circuits_active {
-            Self::evict_pre_cutover();
             Self::cached_arc()
         } else {
             Self::cached_for_pre_cutover()

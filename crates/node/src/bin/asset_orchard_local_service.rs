@@ -95,10 +95,60 @@ struct PrewarmState {
     ingress_notes: PrewarmCircuitState,
 }
 
-static PROVER_WARM_STATE: OnceLock<Mutex<PrewarmState>> = OnceLock::new();
-static SOUND_V1_SWAP_PREWARM_STARTED: AtomicBool = AtomicBool::new(false);
-static SOUND_V1_PRIVATE_EGRESS_PREWARM_STARTED: AtomicBool = AtomicBool::new(false);
-static SOUND_V1_PREWARM_METADATA_REFRESHED: AtomicBool = AtomicBool::new(false);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProverGeneration {
+    PreCutover,
+    SoundV1,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum CutoverPhase {
+    Unset,
+    Scheduled,
+    Active,
+}
+
+impl CutoverPhase {
+    fn from_chain_state(effective_height: Option<u64>, active_at_next_height: bool) -> Self {
+        if active_at_next_height {
+            Self::Active
+        } else if effective_height.is_some() {
+            Self::Scheduled
+        } else {
+            Self::Unset
+        }
+    }
+
+    fn served_generation(self) -> ProverGeneration {
+        match self {
+            Self::Unset | Self::Scheduled => ProverGeneration::PreCutover,
+            Self::Active => ProverGeneration::SoundV1,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ReconcileActions {
+    evict_pre_cutover: bool,
+    spawn_pre_cutover_warm: bool,
+    spawn_sound_v1_warm: bool,
+    write_marker_if_terminal: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ProverWarmCoordinator {
+    enabled: bool,
+    swap_enabled: bool,
+    private_egress_enabled: bool,
+    phase: CutoverPhase,
+    pre_cutover_eviction_latched: bool,
+    pre_cutover_warm_started: bool,
+    sound_v1_warm_started: bool,
+    pre_cutover: PrewarmState,
+    sound_v1: PrewarmState,
+}
+
+static PROVER_WARM_STATE: OnceLock<Mutex<ProverWarmCoordinator>> = OnceLock::new();
 
 #[derive(Debug)]
 struct IngressNoteRequest {
@@ -454,15 +504,20 @@ fn start_prover_prewarm(config: &Config) -> io::Result<()> {
     let private_egress_enabled =
         prover_circuit_prewarm_enabled("ASSET_ORCHARD_LOCAL_SERVICE_PREWARM_PRIVATE_EGRESS");
     let started_at_unix_ms = unix_ms()?;
-    let state = PrewarmState::new_with_circuits(
+    let coordinator = ProverWarmCoordinator::new(
         enabled,
         swap_enabled,
         private_egress_enabled,
         started_at_unix_ms,
         config.prewarm_ready_file.clone(),
     );
-    let _ = PROVER_WARM_STATE.set(Mutex::new(state));
+    let _ = PROVER_WARM_STATE.set(Mutex::new(coordinator));
     if !enabled {
+        if let Ok((effective_height, _, sound_circuits_active)) =
+            sound_circuits_v1_state_for_next_block_in_data_dir(&config.data_dir)
+        {
+            reconcile_prover_cutover_keys(effective_height, sound_circuits_active);
+        }
         write_prewarm_marker_if_terminal();
         return Ok(());
     }
@@ -473,68 +528,23 @@ fn start_prover_prewarm(config: &Config) -> io::Result<()> {
             Err(error) => {
                 let message =
                     format!("sound-circuits governance/tip state unreadable for prewarm: {error}");
-                let start = Instant::now();
-                if swap_enabled {
-                    finish_prewarm_circuit("swap", start, Err(message.clone()));
-                }
-                if private_egress_enabled {
-                    finish_prewarm_circuit("private_egress", start, Err(message));
+                let completed_at_unix_ms = unix_ms().ok();
+                if let Some(lock) = PROVER_WARM_STATE.get() {
+                    if let Ok(mut coordinator) = lock.lock() {
+                        coordinator.record_startup_read_error(0.0, completed_at_unix_ms, message);
+                    }
                 }
                 write_prewarm_marker_if_terminal();
                 return Ok(());
             }
         };
 
-    if sound_circuits_active {
-        AssetOrchardSwapProvingKey::evict_pre_cutover();
-        AssetOrchardPrivateEgressProvingKey::evict_pre_cutover();
-        SOUND_V1_PREWARM_METADATA_REFRESHED.store(true, Ordering::Release);
-    }
+    reconcile_prover_cutover_keys(effective_height, sound_circuits_active);
 
-    let scheduled_before_cutover = effective_height.is_some() && !sound_circuits_active;
-
-    if swap_enabled {
-        if sound_circuits_active {
-            SOUND_V1_SWAP_PREWARM_STARTED.store(true, Ordering::Release);
-        }
-        thread::Builder::new()
-            .name("asset-orchard-prewarm-swap".to_string())
-            .spawn(move || {
-                let start = Instant::now();
-                let result =
-                    prewarm_swap_keys(sound_circuits_active).map_err(|error| error.to_string());
-                finish_prewarm_circuit("swap", start, result);
-                if scheduled_before_cutover
-                    && !SOUND_V1_SWAP_PREWARM_STARTED.swap(true, Ordering::AcqRel)
-                {
-                    let _ = AssetOrchardSwapProvingKey::cached();
-                }
-            })?;
-    }
-
-    if private_egress_enabled {
-        if sound_circuits_active {
-            SOUND_V1_PRIVATE_EGRESS_PREWARM_STARTED.store(true, Ordering::Release);
-        }
-        thread::Builder::new()
-            .name("asset-orchard-prewarm-private-egress".to_string())
-            .spawn(move || {
-                let start = Instant::now();
-                let result = prewarm_private_egress_keys(sound_circuits_active)
-                    .map_err(|error| error.to_string());
-                finish_prewarm_circuit("private_egress", start, result);
-                if scheduled_before_cutover
-                    && !SOUND_V1_PRIVATE_EGRESS_PREWARM_STARTED.swap(true, Ordering::AcqRel)
-                {
-                    let _ = AssetOrchardPrivateEgressProvingKey::cached();
-                }
-            })?;
-    }
-
-    // Watch governance + finalized tip in the background so that if an activation height
-    // is scheduled while the service is running we warm v5/v3 proving keys BEFORE the
-    // height arrives, and once active we immediately drop v4/v2 proving keys and refresh
-    // prover_warm metadata.
+    // Optional background helper: proactively watches governance + finalized tip so
+    // v5/v3 warming begins as soon as H is scheduled and v4/v2 eviction runs promptly
+    // at tip H - 1 even when idle. Nothing depends on this thread staying alive: every
+    // readiness and proving request runs the exact same reconciliation path directly.
     let watch_data_dir = config.data_dir.clone();
     thread::Builder::new()
         .name("asset-orchard-cutover-watch".to_string())
@@ -545,9 +555,9 @@ fn start_prover_prewarm(config: &Config) -> io::Result<()> {
             {
                 reconcile_prover_cutover_keys(eff, active);
                 if active
-                    && SOUND_V1_PREWARM_METADATA_REFRESHED.load(Ordering::Acquire)
-                    && !AssetOrchardSwapProvingKey::is_pre_cutover_cached()
-                    && !AssetOrchardPrivateEgressProvingKey::is_pre_cutover_cached()
+                    && AssetOrchardSwapProvingKey::is_pre_cutover_retired()
+                    && AssetOrchardPrivateEgressProvingKey::is_pre_cutover_retired()
+                    && sound_v1_prewarm_terminal_or_disabled()
                 {
                     break;
                 }
@@ -559,134 +569,134 @@ fn start_prover_prewarm(config: &Config) -> io::Result<()> {
     Ok(())
 }
 
-fn spawn_sound_v1_proactive_prewarm(update_readiness_on_finish: bool) {
-    let swap_enabled = prover_circuit_prewarm_enabled("ASSET_ORCHARD_LOCAL_SERVICE_PREWARM_SWAP");
-    let private_egress_enabled =
-        prover_circuit_prewarm_enabled("ASSET_ORCHARD_LOCAL_SERVICE_PREWARM_PRIVATE_EGRESS");
+fn sound_v1_prewarm_terminal_or_disabled() -> bool {
+    PROVER_WARM_STATE
+        .get()
+        .and_then(|lock| {
+            lock.lock()
+                .ok()
+                .map(|coordinator| coordinator.sound_v1_terminal_or_disabled())
+        })
+        .unwrap_or(true)
+}
 
-    if swap_enabled && !SOUND_V1_SWAP_PREWARM_STARTED.swap(true, Ordering::AcqRel) {
+fn spawn_generation_prewarm_threads(
+    generation: ProverGeneration,
+    swap_enabled: bool,
+    private_egress_enabled: bool,
+) {
+    let (swap_thread_name, egress_thread_name) = match generation {
+        ProverGeneration::PreCutover => (
+            "asset-orchard-prewarm-swap",
+            "asset-orchard-prewarm-private-egress",
+        ),
+        ProverGeneration::SoundV1 => (
+            "asset-orchard-prewarm-swap-v5",
+            "asset-orchard-prewarm-egress-v3",
+        ),
+    };
+    if swap_enabled {
         let _ = thread::Builder::new()
-            .name("asset-orchard-prewarm-swap-v5".to_string())
+            .name(swap_thread_name.to_string())
             .spawn(move || {
                 let start = Instant::now();
-                let result = prewarm_swap_keys(true).map_err(|error| error.to_string());
-                if update_readiness_on_finish
-                    || SOUND_V1_PREWARM_METADATA_REFRESHED.load(Ordering::Acquire)
-                {
-                    finish_prewarm_circuit("swap", start, result);
-                }
+                let result = prewarm_swap_keys(generation).map_err(|error| error.to_string());
+                finish_prewarm_circuit(generation, "swap", start, result);
             });
     }
-    if private_egress_enabled
-        && !SOUND_V1_PRIVATE_EGRESS_PREWARM_STARTED.swap(true, Ordering::AcqRel)
-    {
+    if private_egress_enabled {
         let _ = thread::Builder::new()
-            .name("asset-orchard-prewarm-egress-v3".to_string())
+            .name(egress_thread_name.to_string())
             .spawn(move || {
                 let start = Instant::now();
-                let result = prewarm_private_egress_keys(true).map_err(|error| error.to_string());
-                if update_readiness_on_finish
-                    || SOUND_V1_PREWARM_METADATA_REFRESHED.load(Ordering::Acquire)
-                {
-                    finish_prewarm_circuit("private_egress", start, result);
-                }
+                let result =
+                    prewarm_private_egress_keys(generation).map_err(|error| error.to_string());
+                finish_prewarm_circuit(generation, "private_egress", start, result);
             });
     }
 }
 
-fn refresh_prover_warm_metadata_for_sound_v1() {
-    let Some(lock) = PROVER_WARM_STATE.get() else {
-        return;
-    };
-    let completed_at_unix_ms = unix_ms().ok();
-    let mut updated = false;
-    if let Ok(mut state) = lock.lock() {
-        if !state.enabled {
-            return;
-        }
-        if AssetOrchardSwapProvingKey::is_sound_v1_cached() {
-            if let Ok(key) = AssetOrchardSwapProvingKey::cached() {
-                let meta = key.metadata();
-                let target = state.circuit_mut("swap");
-                if target.vk_hash.as_deref() != Some(meta.vk_hash.as_str()) {
-                    target.status = "ready";
-                    target.k = Some(meta.k);
-                    target.params_hash = Some(meta.params_hash.clone());
-                    target.vk_hash = Some(meta.vk_hash.clone());
-                    target.completed_at_unix_ms = completed_at_unix_ms;
-                    target.error = None;
-                    updated = true;
-                }
-            }
-        }
-        if AssetOrchardPrivateEgressProvingKey::is_sound_v1_cached() {
-            if let Ok(key) = AssetOrchardPrivateEgressProvingKey::cached() {
-                let meta = key.metadata();
-                let target = state.circuit_mut("private_egress");
-                if target.vk_hash.as_deref() != Some(meta.vk_hash.as_str()) {
-                    target.status = "ready";
-                    target.k = Some(meta.k);
-                    target.params_hash = Some(meta.params_hash.clone());
-                    target.vk_hash = Some(meta.vk_hash.clone());
-                    target.completed_at_unix_ms = completed_at_unix_ms;
-                    target.error = None;
-                    updated = true;
-                }
-            }
-        }
-        if updated {
-            state.recompute_status(completed_at_unix_ms);
-        }
+fn execute_reconcile_actions(
+    actions: ReconcileActions,
+    swap_enabled: bool,
+    private_egress_enabled: bool,
+) {
+    if actions.evict_pre_cutover {
+        AssetOrchardSwapProvingKey::evict_pre_cutover();
+        AssetOrchardPrivateEgressProvingKey::evict_pre_cutover();
     }
-    if updated {
+    if actions.spawn_pre_cutover_warm {
+        spawn_generation_prewarm_threads(
+            ProverGeneration::PreCutover,
+            swap_enabled,
+            private_egress_enabled,
+        );
+    }
+    if actions.spawn_sound_v1_warm {
+        spawn_generation_prewarm_threads(
+            ProverGeneration::SoundV1,
+            swap_enabled,
+            private_egress_enabled,
+        );
+    }
+    if actions.write_marker_if_terminal {
         write_prewarm_marker_if_terminal();
     }
 }
 
 /// Coordinates proving-key lifecycle across the sound-circuits cutover:
-/// - When `active_at_next_height` is true: immediately evicts pre-cutover `v4`/`v2`
-///   proving keys so memory returns to single-generation footprint, ensures `v5`/`v3`
-///   are warm if prewarm is enabled, and refreshes `prover_warm` metadata to `v5`/`v3`.
-/// - When `effective_height` is scheduled in the future (`Some(_)` and not yet active):
-///   if daemon prewarm is initialized and enabled, proactively warms `v5`/`v3` proving
-///   keys in the background before the height arrives.
+/// - `Unset`: serves and warms only pre-cutover `v4`/`v2`.
+/// - `Scheduled`: continues serving `v4`/`v2` (with `v4`/`v2` `prover_warm` metadata)
+///   while warming `v5`/`v3` in independent slots without disturbing `v4`/`v2`.
+/// - `Active`: one-way latch that retires and evicts `v4`/`v2` once, switches
+///   `prover_warm` metadata to `v5`/`v3`, and ensures `v5`/`v3` warming has started
+///   when prewarm is enabled.
 fn reconcile_prover_cutover_keys(effective_height: Option<u64>, active_at_next_height: bool) {
-    if active_at_next_height {
+    let phase = CutoverPhase::from_chain_state(effective_height, active_at_next_height);
+    if let Some(lock) = PROVER_WARM_STATE.get() {
+        let now_unix_ms = unix_ms().ok();
+        let outcome = lock.lock().ok().map(|mut coordinator| {
+            let actions = coordinator.reconcile(phase, now_unix_ms);
+            (
+                actions,
+                coordinator.swap_enabled,
+                coordinator.private_egress_enabled,
+            )
+        });
+        if let Some((actions, swap_enabled, private_egress_enabled)) = outcome {
+            execute_reconcile_actions(actions, swap_enabled, private_egress_enabled);
+        }
+        return;
+    }
+    if phase == CutoverPhase::Active {
         AssetOrchardSwapProvingKey::evict_pre_cutover();
         AssetOrchardPrivateEgressProvingKey::evict_pre_cutover();
-        let prewarm_running = PROVER_WARM_STATE
-            .get()
-            .and_then(|lock| lock.lock().ok().map(|state| state.enabled))
-            .unwrap_or(false);
-        if prewarm_running {
-            SOUND_V1_PREWARM_METADATA_REFRESHED.store(true, Ordering::Release);
-            refresh_prover_warm_metadata_for_sound_v1();
-            spawn_sound_v1_proactive_prewarm(true);
-        }
-    } else if effective_height.is_some() {
-        let prewarm_running = PROVER_WARM_STATE
-            .get()
-            .and_then(|lock| lock.lock().ok().map(|state| state.enabled))
-            .unwrap_or(false);
-        if prewarm_running {
-            spawn_sound_v1_proactive_prewarm(false);
-        }
     }
 }
 
 fn reconcile_prover_cutover_keys_from_data_dir(data_dir: &Path) -> io::Result<()> {
+    reconcile_prover_cutover_keys_from_data_dir_with_hook(data_dir, reconcile_prover_cutover_keys)
+}
+
+fn reconcile_prover_cutover_keys_from_data_dir_with_hook(
+    data_dir: &Path,
+    mut reconcile: impl FnMut(Option<u64>, bool),
+) -> io::Result<()> {
     let (effective_height, _, active_at_next_height) =
         sound_circuits_v1_state_for_next_block_in_data_dir(data_dir)?;
-    reconcile_prover_cutover_keys(effective_height, active_at_next_height);
+    reconcile(effective_height, active_at_next_height);
     Ok(())
 }
 
 fn prewarm_swap_keys(
-    sound_circuits_active: bool,
+    generation: ProverGeneration,
 ) -> Result<(u32, String, String), Box<dyn std::error::Error>> {
-    let proving_key = AssetOrchardSwapProvingKey::cached_for_cutover(sound_circuits_active)?;
+    let proving_key = match generation {
+        ProverGeneration::PreCutover => AssetOrchardSwapProvingKey::cached_for_pre_cutover()?,
+        ProverGeneration::SoundV1 => AssetOrchardSwapProvingKey::cached_arc()?,
+    };
     let _verifying_key = AssetOrchardSwapVerifyingKey::cached()?;
-    if !sound_circuits_active {
+    if generation == ProverGeneration::PreCutover {
         let _pre_cutover_vk = AssetOrchardSwapVerifyingKey::cached_for_pre_cutover()?;
     }
     let metadata = proving_key.metadata();
@@ -698,12 +708,16 @@ fn prewarm_swap_keys(
 }
 
 fn prewarm_private_egress_keys(
-    sound_circuits_active: bool,
+    generation: ProverGeneration,
 ) -> Result<(u32, String, String), Box<dyn std::error::Error>> {
-    let proving_key =
-        AssetOrchardPrivateEgressProvingKey::cached_for_cutover(sound_circuits_active)?;
+    let proving_key = match generation {
+        ProverGeneration::PreCutover => {
+            AssetOrchardPrivateEgressProvingKey::cached_for_pre_cutover()?
+        }
+        ProverGeneration::SoundV1 => AssetOrchardPrivateEgressProvingKey::cached_arc()?,
+    };
     let _verifying_key = AssetOrchardPrivateEgressVerifyingKey::cached()?;
-    if !sound_circuits_active {
+    if generation == ProverGeneration::PreCutover {
         let _pre_cutover_vk = AssetOrchardPrivateEgressVerifyingKey::cached_for_pre_cutover()?;
     }
     let metadata = proving_key.metadata();
@@ -715,57 +729,63 @@ fn prewarm_private_egress_keys(
 }
 
 fn finish_prewarm_circuit(
+    generation: ProverGeneration,
     circuit: &'static str,
     start: Instant,
     result: Result<(u32, String, String), String>,
 ) {
     let completed_at_unix_ms = unix_ms().ok();
-    if let Some(lock) = PROVER_WARM_STATE.get() {
-        if let Ok(mut state) = lock.lock() {
-            let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-            let target = state.circuit_mut(circuit);
-            target.completed_at_unix_ms = completed_at_unix_ms;
-            target.elapsed_ms = Some(elapsed_ms);
-            match result {
-                Ok((k, params_hash, vk_hash)) => {
-                    target.status = "ready";
-                    target.k = Some(k);
-                    target.params_hash = Some(params_hash);
-                    target.vk_hash = Some(vk_hash);
-                    target.error = None;
-                }
-                Err(error) => {
-                    target.status = "error";
-                    target.error = Some(error);
-                }
-            }
-            state.recompute_status(completed_at_unix_ms);
-        }
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let outcome = PROVER_WARM_STATE.get().and_then(|lock| {
+        lock.lock().ok().map(|mut coordinator| {
+            let actions = coordinator.record_circuit_result(
+                generation,
+                circuit,
+                elapsed_ms,
+                completed_at_unix_ms,
+                result,
+            );
+            (
+                actions,
+                coordinator.swap_enabled,
+                coordinator.private_egress_enabled,
+            )
+        })
+    });
+    if let Some((actions, swap_enabled, private_egress_enabled)) = outcome {
+        execute_reconcile_actions(actions, swap_enabled, private_egress_enabled);
     }
-    write_prewarm_marker_if_terminal();
+}
+
+#[cfg(test)]
+fn write_prewarm_marker_for_state(state: &PrewarmState) {
+    if state.is_terminal() {
+        let _ = atomic_write_private_json(&state.marker_file, &state.to_json());
+    }
 }
 
 fn write_prewarm_marker_if_terminal() {
     let Some(lock) = PROVER_WARM_STATE.get() else {
         return;
     };
-    let (terminal, marker_file, snapshot) = match lock.lock() {
-        Ok(state) => (
-            state.is_terminal(),
-            state.marker_file.clone(),
-            state.to_json(),
-        ),
+    let snapshot = match lock.lock() {
+        Ok(coordinator) => {
+            let served = coordinator.served_state();
+            served
+                .is_terminal()
+                .then(|| (served.marker_file.clone(), served.to_json()))
+        }
         Err(_) => return,
     };
-    if terminal {
-        let _ = atomic_write_private_json(&marker_file, &snapshot);
+    if let Some((marker_file, payload)) = snapshot {
+        let _ = atomic_write_private_json(&marker_file, &payload);
     }
 }
 
 fn prover_warm_snapshot(config: &Config) -> Value {
     if let Some(lock) = PROVER_WARM_STATE.get() {
-        if let Ok(state) = lock.lock() {
-            return state.to_json();
+        if let Ok(coordinator) = lock.lock() {
+            return coordinator.served_state().to_json();
         }
     }
     json!({
@@ -864,6 +884,195 @@ impl PrewarmCircuitState {
             "error": self.error,
             "note": self.note,
         })
+    }
+}
+
+impl ProverWarmCoordinator {
+    fn new(
+        enabled: bool,
+        swap_enabled: bool,
+        private_egress_enabled: bool,
+        started_at_unix_ms: u128,
+        marker_file: PathBuf,
+    ) -> Self {
+        Self {
+            enabled,
+            swap_enabled,
+            private_egress_enabled,
+            phase: CutoverPhase::Unset,
+            pre_cutover_eviction_latched: false,
+            pre_cutover_warm_started: false,
+            sound_v1_warm_started: false,
+            pre_cutover: PrewarmState::new_with_circuits(
+                enabled,
+                swap_enabled,
+                private_egress_enabled,
+                started_at_unix_ms,
+                marker_file.clone(),
+            ),
+            sound_v1: PrewarmState::new_with_circuits(
+                enabled,
+                swap_enabled,
+                private_egress_enabled,
+                started_at_unix_ms,
+                marker_file,
+            ),
+        }
+    }
+
+    fn served_generation(&self) -> ProverGeneration {
+        self.phase.served_generation()
+    }
+
+    fn served_state(&self) -> &PrewarmState {
+        match self.served_generation() {
+            ProverGeneration::PreCutover => &self.pre_cutover,
+            ProverGeneration::SoundV1 => &self.sound_v1,
+        }
+    }
+
+    fn sound_v1_terminal_or_disabled(&self) -> bool {
+        !self.enabled || self.sound_v1.is_terminal()
+    }
+
+    fn has_enabled_circuits(&self) -> bool {
+        self.enabled && (self.swap_enabled || self.private_egress_enabled)
+    }
+
+    fn stamp_warm_start(&mut self, generation: ProverGeneration, now_unix_ms: Option<u128>) {
+        let Some(now) = now_unix_ms else {
+            return;
+        };
+        let state = match generation {
+            ProverGeneration::PreCutover => &mut self.pre_cutover,
+            ProverGeneration::SoundV1 => &mut self.sound_v1,
+        };
+        state.started_at_unix_ms = now;
+        if self.swap_enabled {
+            state.swap.started_at_unix_ms = Some(now);
+        }
+        if self.private_egress_enabled {
+            state.private_egress.started_at_unix_ms = Some(now);
+        }
+    }
+
+    fn reconcile(&mut self, observed: CutoverPhase, now_unix_ms: Option<u128>) -> ReconcileActions {
+        let mut actions = ReconcileActions::default();
+        let prev_generation = self.served_generation();
+        if observed > self.phase {
+            self.phase = observed;
+        }
+        let has_enabled = self.has_enabled_circuits();
+        match self.phase {
+            CutoverPhase::Unset => {
+                if has_enabled && !self.pre_cutover_warm_started {
+                    self.pre_cutover_warm_started = true;
+                    actions.spawn_pre_cutover_warm = true;
+                }
+            }
+            CutoverPhase::Scheduled => {
+                if has_enabled && !self.pre_cutover_warm_started {
+                    self.pre_cutover_warm_started = true;
+                    actions.spawn_pre_cutover_warm = true;
+                }
+                if has_enabled && !self.sound_v1_warm_started && self.pre_cutover.status == "ready"
+                {
+                    self.sound_v1_warm_started = true;
+                    self.stamp_warm_start(ProverGeneration::SoundV1, now_unix_ms);
+                    actions.spawn_sound_v1_warm = true;
+                }
+            }
+            CutoverPhase::Active => {
+                if !self.pre_cutover_eviction_latched {
+                    self.pre_cutover_eviction_latched = true;
+                    actions.evict_pre_cutover = true;
+                }
+                if has_enabled && !self.sound_v1_warm_started {
+                    self.sound_v1_warm_started = true;
+                    self.stamp_warm_start(ProverGeneration::SoundV1, now_unix_ms);
+                    actions.spawn_sound_v1_warm = true;
+                }
+                if prev_generation != ProverGeneration::SoundV1 && self.sound_v1.is_terminal() {
+                    actions.write_marker_if_terminal = true;
+                }
+            }
+        }
+        actions
+    }
+
+    fn record_circuit_result(
+        &mut self,
+        generation: ProverGeneration,
+        circuit: &'static str,
+        elapsed_ms: f64,
+        completed_at_unix_ms: Option<u128>,
+        result: Result<(u32, String, String), String>,
+    ) -> ReconcileActions {
+        let state = match generation {
+            ProverGeneration::PreCutover => &mut self.pre_cutover,
+            ProverGeneration::SoundV1 => &mut self.sound_v1,
+        };
+        let target = state.circuit_mut(circuit);
+        target.completed_at_unix_ms = completed_at_unix_ms;
+        target.elapsed_ms = Some(elapsed_ms);
+        match result {
+            Ok((k, params_hash, vk_hash)) => {
+                target.status = "ready";
+                target.k = Some(k);
+                target.params_hash = Some(params_hash);
+                target.vk_hash = Some(vk_hash);
+                target.error = None;
+            }
+            Err(error) => {
+                target.status = "error";
+                target.error = Some(error);
+            }
+        }
+        state.recompute_status(completed_at_unix_ms);
+
+        let mut actions = ReconcileActions::default();
+        if generation == ProverGeneration::PreCutover
+            && self.phase == CutoverPhase::Scheduled
+            && self.has_enabled_circuits()
+            && !self.sound_v1_warm_started
+            && self.pre_cutover.status == "ready"
+        {
+            self.sound_v1_warm_started = true;
+            self.stamp_warm_start(ProverGeneration::SoundV1, completed_at_unix_ms);
+            actions.spawn_sound_v1_warm = true;
+        }
+        if generation == self.served_generation() && self.served_state().is_terminal() {
+            actions.write_marker_if_terminal = true;
+        }
+        actions
+    }
+
+    fn record_startup_read_error(
+        &mut self,
+        elapsed_ms: f64,
+        completed_at_unix_ms: Option<u128>,
+        message: String,
+    ) {
+        for generation in [ProverGeneration::PreCutover, ProverGeneration::SoundV1] {
+            if self.swap_enabled {
+                let _ = self.record_circuit_result(
+                    generation,
+                    "swap",
+                    elapsed_ms,
+                    completed_at_unix_ms,
+                    Err(message.clone()),
+                );
+            }
+            if self.private_egress_enabled {
+                let _ = self.record_circuit_result(
+                    generation,
+                    "private_egress",
+                    elapsed_ms,
+                    completed_at_unix_ms,
+                    Err(message.clone()),
+                );
+            }
+        }
     }
 }
 
@@ -3108,6 +3317,16 @@ fn list_public_notes(config: &Config) -> io::Result<Value> {
 }
 
 fn local_readiness(config: &Config) -> Value {
+    local_readiness_with_hooks(config, reconcile_prover_cutover_keys, || {
+        prover_warm_snapshot(config)
+    })
+}
+
+fn local_readiness_with_hooks(
+    config: &Config,
+    mut reconcile: impl FnMut(Option<u64>, bool),
+    mut prover_warm_fn: impl FnMut() -> Value,
+) -> Value {
     let mirror = match NodeStore::new(&config.data_dir).read_chain_tip() {
         Ok(tip) => json!({
             "height": tip.height,
@@ -3124,7 +3343,7 @@ fn local_readiness(config: &Config) -> Value {
     let (sound_circuits_ready, sound_circuits) =
         match sound_circuits_v1_state_for_next_block_in_data_dir(&config.data_dir) {
             Ok((effective_height, next_height, active_at_next_height)) => {
-                reconcile_prover_cutover_keys(effective_height, active_at_next_height);
+                reconcile(effective_height, active_at_next_height);
                 (
                     true,
                     json!({
@@ -3152,7 +3371,7 @@ fn local_readiness(config: &Config) -> Value {
                 }),
             ),
         };
-    let prover_warm = prover_warm_snapshot(config);
+    let prover_warm = prover_warm_fn();
     let prover_ready = prover_warm.get("ready").and_then(Value::as_bool) == Some(true)
         || prover_warm.get("enabled").and_then(Value::as_bool) == Some(false);
     let prover_active = PROVER_ACTIVE.load(Ordering::Acquire);
@@ -4856,5 +5075,525 @@ mod tests {
             reconcile_prover_cutover_keys_from_data_dir(&config.data_dir).is_err(),
             "corrupt governance must fail closed on proving reconciliation"
         );
+    }
+
+    #[test]
+    fn prover_lifecycle_warms_new_while_old_serves_without_disturbing_old() {
+        let marker = PathBuf::from("/tmp/postfiat-lifecycle-warm-new-while-old-serves.json");
+
+        // Case 1: Live rollout Unset -> Scheduled after v4/v2 are warm.
+        let mut coordinator = ProverWarmCoordinator::new(true, true, true, 100, marker.clone());
+        let unset_actions = coordinator.reconcile(CutoverPhase::Unset, Some(100));
+        assert_eq!(
+            unset_actions,
+            ReconcileActions {
+                evict_pre_cutover: false,
+                spawn_pre_cutover_warm: true,
+                spawn_sound_v1_warm: false,
+                write_marker_if_terminal: false,
+            }
+        );
+        assert_eq!(
+            coordinator.served_generation(),
+            ProverGeneration::PreCutover
+        );
+        assert_eq!(coordinator.served_state().to_json()["ready"], json!(false));
+
+        let swap_v4 = coordinator.record_circuit_result(
+            ProverGeneration::PreCutover,
+            "swap",
+            4100.0,
+            Some(200),
+            Ok((15, "params-k15".to_string(), "vk-swap-v4".to_string())),
+        );
+        assert!(!swap_v4.spawn_sound_v1_warm);
+        assert!(!swap_v4.write_marker_if_terminal);
+
+        let egress_v2 = coordinator.record_circuit_result(
+            ProverGeneration::PreCutover,
+            "private_egress",
+            4200.0,
+            Some(210),
+            Ok((15, "params-k15".to_string(), "vk-egress-v2".to_string())),
+        );
+        assert!(!egress_v2.spawn_sound_v1_warm);
+        assert!(egress_v2.write_marker_if_terminal);
+        let warm_unset = coordinator.served_state().to_json();
+        assert_eq!(warm_unset["ready"], json!(true));
+        assert_eq!(
+            warm_unset["circuits"]["swap"]["vk_hash"],
+            json!("vk-swap-v4")
+        );
+        assert_eq!(
+            warm_unset["circuits"]["private_egress"]["vk_hash"],
+            json!("vk-egress-v2")
+        );
+
+        // Governance schedules future height H (still not active at next block):
+        // warms v5/v3 in background WITHOUT evicting or disturbing v4/v2.
+        let scheduled_actions = coordinator.reconcile(CutoverPhase::Scheduled, Some(300));
+        assert_eq!(
+            scheduled_actions,
+            ReconcileActions {
+                evict_pre_cutover: false,
+                spawn_pre_cutover_warm: false,
+                spawn_sound_v1_warm: true,
+                write_marker_if_terminal: false,
+            }
+        );
+        assert_eq!(
+            coordinator.served_generation(),
+            ProverGeneration::PreCutover
+        );
+
+        // Even after v5/v3 finish warming in the background while still Scheduled,
+        // prover_warm metadata still describes the served v4/v2 generation and does
+        // not overwrite the marker file early.
+        let swap_v5 = coordinator.record_circuit_result(
+            ProverGeneration::SoundV1,
+            "swap",
+            4300.0,
+            Some(400),
+            Ok((15, "params-k15".to_string(), "vk-swap-v5".to_string())),
+        );
+        let egress_v3 = coordinator.record_circuit_result(
+            ProverGeneration::SoundV1,
+            "private_egress",
+            4400.0,
+            Some(410),
+            Ok((15, "params-k15".to_string(), "vk-egress-v3".to_string())),
+        );
+        assert!(!swap_v5.evict_pre_cutover && !swap_v5.write_marker_if_terminal);
+        assert!(!egress_v3.evict_pre_cutover && !egress_v3.write_marker_if_terminal);
+        let warm_scheduled = coordinator.served_state().to_json();
+        assert_eq!(warm_scheduled["ready"], json!(true));
+        assert_eq!(
+            warm_scheduled["circuits"]["swap"]["vk_hash"],
+            json!("vk-swap-v4")
+        );
+        assert_eq!(
+            warm_scheduled["circuits"]["private_egress"]["vk_hash"],
+            json!("vk-egress-v2")
+        );
+
+        // Repeated polls while Scheduled are no-ops.
+        assert_eq!(
+            coordinator.reconcile(CutoverPhase::Scheduled, Some(450)),
+            ReconcileActions::default()
+        );
+
+        // Case 2: Booting while already Scheduled warms v4/v2 first (avoiding a 4-key
+        // startup stampede) and triggers v5/v3 background warm as soon as v4/v2 are ready.
+        let mut boot_scheduled = ProverWarmCoordinator::new(true, true, true, 500, marker);
+        assert_eq!(
+            boot_scheduled.reconcile(CutoverPhase::Scheduled, Some(500)),
+            ReconcileActions {
+                evict_pre_cutover: false,
+                spawn_pre_cutover_warm: true,
+                spawn_sound_v1_warm: false,
+                write_marker_if_terminal: false,
+            }
+        );
+        // Watcher wake-up while v4/v2 are still building does not spawn v5/v3 prematurely.
+        assert_eq!(
+            boot_scheduled.reconcile(CutoverPhase::Scheduled, Some(550)),
+            ReconcileActions::default()
+        );
+        let _ = boot_scheduled.record_circuit_result(
+            ProverGeneration::PreCutover,
+            "swap",
+            1000.0,
+            Some(600),
+            Ok((15, "params-k15".to_string(), "vk-swap-v4".to_string())),
+        );
+        let after_v2 = boot_scheduled.record_circuit_result(
+            ProverGeneration::PreCutover,
+            "private_egress",
+            1000.0,
+            Some(610),
+            Ok((15, "params-k15".to_string(), "vk-egress-v2".to_string())),
+        );
+        assert_eq!(
+            after_v2,
+            ReconcileActions {
+                evict_pre_cutover: false,
+                spawn_pre_cutover_warm: false,
+                spawn_sound_v1_warm: true,
+                write_marker_if_terminal: true,
+            }
+        );
+    }
+
+    #[test]
+    fn prover_lifecycle_activation_evicts_once_is_one_way_and_matches_served_metadata() {
+        let marker = PathBuf::from("/tmp/postfiat-lifecycle-activation.json");
+
+        // Subcase A: v5/v3 finished warming before activation -> instant switch to v5/v3 ready.
+        let mut coordinator = ProverWarmCoordinator::new(true, true, true, 100, marker.clone());
+        let _ = coordinator.reconcile(CutoverPhase::Unset, Some(100));
+        let _ = coordinator.record_circuit_result(
+            ProverGeneration::PreCutover,
+            "swap",
+            100.0,
+            Some(110),
+            Ok((15, "params-k15".to_string(), "vk-swap-v4".to_string())),
+        );
+        let _ = coordinator.record_circuit_result(
+            ProverGeneration::PreCutover,
+            "private_egress",
+            100.0,
+            Some(120),
+            Ok((15, "params-k15".to_string(), "vk-egress-v2".to_string())),
+        );
+        let _ = coordinator.reconcile(CutoverPhase::Scheduled, Some(130));
+        let _ = coordinator.record_circuit_result(
+            ProverGeneration::SoundV1,
+            "swap",
+            100.0,
+            Some(140),
+            Ok((15, "params-k15".to_string(), "vk-swap-v5".to_string())),
+        );
+        let _ = coordinator.record_circuit_result(
+            ProverGeneration::SoundV1,
+            "private_egress",
+            100.0,
+            Some(150),
+            Ok((15, "params-k15".to_string(), "vk-egress-v3".to_string())),
+        );
+
+        let activate = coordinator.reconcile(CutoverPhase::Active, Some(200));
+        assert_eq!(
+            activate,
+            ReconcileActions {
+                evict_pre_cutover: true,
+                spawn_pre_cutover_warm: false,
+                spawn_sound_v1_warm: false,
+                write_marker_if_terminal: true,
+            }
+        );
+        assert_eq!(coordinator.served_generation(), ProverGeneration::SoundV1);
+        let active_warm = coordinator.served_state().to_json();
+        assert_eq!(active_warm["ready"], json!(true));
+        assert_eq!(
+            active_warm["circuits"]["swap"]["vk_hash"],
+            json!("vk-swap-v5")
+        );
+        assert_eq!(
+            active_warm["circuits"]["private_egress"]["vk_hash"],
+            json!("vk-egress-v3")
+        );
+
+        // Subsequent reconciles (including any stale non-active observation) never re-evict
+        // and never revert the one-way latch or metadata.
+        assert_eq!(
+            coordinator.reconcile(CutoverPhase::Active, Some(210)),
+            ReconcileActions::default()
+        );
+        assert_eq!(
+            coordinator.reconcile(CutoverPhase::Scheduled, Some(220)),
+            ReconcileActions::default()
+        );
+        assert_eq!(
+            coordinator.reconcile(CutoverPhase::Unset, Some(230)),
+            ReconcileActions::default()
+        );
+        assert_eq!(coordinator.served_generation(), ProverGeneration::SoundV1);
+
+        // A late pre-cutover warm completion after activation cannot clobber v5/v3 metadata.
+        let late_v4 = coordinator.record_circuit_result(
+            ProverGeneration::PreCutover,
+            "swap",
+            999.0,
+            Some(240),
+            Ok((15, "params-k15".to_string(), "vk-swap-v4".to_string())),
+        );
+        assert_eq!(late_v4, ReconcileActions::default());
+        assert_eq!(
+            coordinator.served_state().to_json()["circuits"]["swap"]["vk_hash"],
+            json!("vk-swap-v5")
+        );
+
+        // Subcase B: Activation arrives before v5/v3 finished warming -> prover_warm
+        // immediately reflects SoundV1 ("warming", not stale v4/v2 ready metadata).
+        let mut early_activate = ProverWarmCoordinator::new(true, true, true, 300, marker);
+        let _ = early_activate.reconcile(CutoverPhase::Unset, Some(300));
+        let _ = early_activate.record_circuit_result(
+            ProverGeneration::PreCutover,
+            "swap",
+            50.0,
+            Some(310),
+            Ok((15, "params-k15".to_string(), "vk-swap-v4".to_string())),
+        );
+        let _ = early_activate.record_circuit_result(
+            ProverGeneration::PreCutover,
+            "private_egress",
+            50.0,
+            Some(320),
+            Ok((15, "params-k15".to_string(), "vk-egress-v2".to_string())),
+        );
+        let act_actions = early_activate.reconcile(CutoverPhase::Active, Some(330));
+        assert_eq!(
+            act_actions,
+            ReconcileActions {
+                evict_pre_cutover: true,
+                spawn_pre_cutover_warm: false,
+                spawn_sound_v1_warm: true,
+                write_marker_if_terminal: false,
+            }
+        );
+        let warming_v5 = early_activate.served_state().to_json();
+        assert_eq!(warming_v5["ready"], json!(false));
+        assert_eq!(warming_v5["status"], json!("warming"));
+        assert_eq!(warming_v5["circuits"]["swap"]["vk_hash"], Value::Null);
+        assert_eq!(
+            warming_v5["circuits"]["private_egress"]["vk_hash"],
+            Value::Null
+        );
+        assert!(!early_activate.sound_v1_terminal_or_disabled());
+
+        let _ = early_activate.record_circuit_result(
+            ProverGeneration::SoundV1,
+            "swap",
+            50.0,
+            Some(340),
+            Ok((15, "params-k15".to_string(), "vk-swap-v5".to_string())),
+        );
+        let done = early_activate.record_circuit_result(
+            ProverGeneration::SoundV1,
+            "private_egress",
+            50.0,
+            Some(350),
+            Ok((15, "params-k15".to_string(), "vk-egress-v3".to_string())),
+        );
+        assert!(done.write_marker_if_terminal);
+        assert!(early_activate.sound_v1_terminal_or_disabled());
+        let ready_v5 = early_activate.served_state().to_json();
+        assert_eq!(ready_v5["ready"], json!(true));
+        assert_eq!(ready_v5["circuits"]["swap"]["vk_hash"], json!("vk-swap-v5"));
+        assert_eq!(
+            ready_v5["circuits"]["private_egress"]["vk_hash"],
+            json!("vk-egress-v3")
+        );
+    }
+
+    #[test]
+    fn prover_lifecycle_watcher_dead_request_path_reaches_active_eviction_and_metadata() {
+        let root = asset_orchard_local_service_test_dir("watcher_dead_request_path");
+        let config = asset_orchard_local_service_test_config(&root);
+        postfiat_node::init(postfiat_node::InitOptions {
+            data_dir: config.data_dir.clone(),
+            chain_id: "postfiat-local-watcher-dead-test".to_string(),
+            node_id: "validator-0".to_string(),
+            validator_count: 1,
+        })
+        .expect("init node");
+        let store = NodeStore::new(&config.data_dir);
+
+        // No watcher thread is ever spawned in this test: every state transition is
+        // driven solely by the request path (`local_readiness_with_hooks` and
+        // `reconcile_prover_cutover_keys_from_data_dir_with_hook`).
+        let coordinator = Mutex::new(ProverWarmCoordinator::new(
+            true,
+            true,
+            true,
+            1000,
+            config.prewarm_ready_file.clone(),
+        ));
+        let old_slot_cached = Mutex::new(false);
+        let old_slot_retired = Mutex::new(false);
+        let evict_count = Mutex::new(0usize);
+        let sound_v1_spawn_count = Mutex::new(0usize);
+
+        let drive_reconcile = |eff: Option<u64>, active: bool| {
+            let phase = CutoverPhase::from_chain_state(eff, active);
+            let actions = coordinator.lock().unwrap().reconcile(phase, Some(2000));
+            if actions.evict_pre_cutover {
+                let mut retired = old_slot_retired.lock().unwrap();
+                let mut cached = old_slot_cached.lock().unwrap();
+                if !*retired {
+                    *retired = true;
+                    if *cached {
+                        *cached = false;
+                        *evict_count.lock().unwrap() += 1;
+                    }
+                }
+            }
+            if actions.spawn_pre_cutover_warm {
+                *old_slot_cached.lock().unwrap() = true;
+                let mut guard = coordinator.lock().unwrap();
+                let _ = guard.record_circuit_result(
+                    ProverGeneration::PreCutover,
+                    "swap",
+                    10.0,
+                    Some(2010),
+                    Ok((15, "params-k15".to_string(), "vk-swap-v4".to_string())),
+                );
+                let after = guard.record_circuit_result(
+                    ProverGeneration::PreCutover,
+                    "private_egress",
+                    10.0,
+                    Some(2020),
+                    Ok((15, "params-k15".to_string(), "vk-egress-v2".to_string())),
+                );
+                if after.write_marker_if_terminal {
+                    write_prewarm_marker_for_state(guard.served_state());
+                }
+            }
+            if actions.spawn_sound_v1_warm {
+                *sound_v1_spawn_count.lock().unwrap() += 1;
+                let mut guard = coordinator.lock().unwrap();
+                let _ = guard.record_circuit_result(
+                    ProverGeneration::SoundV1,
+                    "swap",
+                    12.0,
+                    Some(2030),
+                    Ok((15, "params-k15".to_string(), "vk-swap-v5".to_string())),
+                );
+                let after = guard.record_circuit_result(
+                    ProverGeneration::SoundV1,
+                    "private_egress",
+                    12.0,
+                    Some(2040),
+                    Ok((15, "params-k15".to_string(), "vk-egress-v3".to_string())),
+                );
+                if after.write_marker_if_terminal {
+                    write_prewarm_marker_for_state(guard.served_state());
+                }
+            }
+            if actions.write_marker_if_terminal {
+                let guard = coordinator.lock().unwrap();
+                write_prewarm_marker_for_state(guard.served_state());
+            }
+        };
+
+        // 1. Unset: request path warms v4/v2 only.
+        let r_unset = local_readiness_with_hooks(&config, &drive_reconcile, || {
+            coordinator.lock().unwrap().served_state().to_json()
+        });
+        assert_eq!(r_unset["ready"], json!(true));
+        assert_eq!(
+            r_unset["sound_circuits"]["swap_circuit_id"],
+            json!("asset_orchard.swap.pricing_bound.v4")
+        );
+        assert_eq!(
+            r_unset["prover_warm"]["circuits"]["swap"]["vk_hash"],
+            json!("vk-swap-v4")
+        );
+        assert!(*old_slot_cached.lock().unwrap());
+        assert_eq!(*sound_v1_spawn_count.lock().unwrap(), 0);
+        assert_eq!(*evict_count.lock().unwrap(), 0);
+
+        // 2. Schedule H = 5 at tip 3 (next_height = 4 < 5): request path warms v5/v3
+        // in background without evicting v4/v2; prover_warm and marker stay on v4/v2.
+        let mut governance = store.read_governance().expect("read governance");
+        let genesis = store.read_genesis().expect("read genesis");
+        governance.apply(postfiat_types::GovernanceAmendment {
+            amendment_id: "sound-circuits-5".to_string(),
+            chain_id: genesis.chain_id.clone(),
+            genesis_hash: postfiat_execution::genesis_hash(&genesis),
+            protocol_version: genesis.protocol_version,
+            instance_id: "watcher-dead-test".to_string(),
+            proposal_id: "sound-circuits-5".to_string(),
+            certificate_id: "sound-circuits-5".to_string(),
+            proposer: "validator-0".to_string(),
+            validators: vec!["validator-0".to_string()],
+            quorum: 1,
+            kind: postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT
+                .to_string(),
+            value: 5,
+            activation_height: 0,
+            veto_until_height: 0,
+            paused: false,
+            support: vec!["validator-0".to_string()],
+            votes: Vec::new(),
+            signed_authorizations: Vec::new(),
+        });
+        store.write_governance(&governance).expect("write gov");
+        let mut tip = store.read_chain_tip().expect("read tip");
+        tip.height = 3;
+        store.write_chain_tip(&tip).expect("write tip 3");
+
+        reconcile_prover_cutover_keys_from_data_dir_with_hook(&config.data_dir, &drive_reconcile)
+            .expect("scheduled request-path reconcile");
+        assert_eq!(*sound_v1_spawn_count.lock().unwrap(), 1);
+        assert!(*old_slot_cached.lock().unwrap());
+        assert!(!*old_slot_retired.lock().unwrap());
+        assert_eq!(*evict_count.lock().unwrap(), 0);
+        let r_scheduled = local_readiness_with_hooks(&config, &drive_reconcile, || {
+            coordinator.lock().unwrap().served_state().to_json()
+        });
+        assert_eq!(r_scheduled["ready"], json!(true));
+        assert_eq!(
+            r_scheduled["sound_circuits"]["active_at_next_height"],
+            json!(false)
+        );
+        assert_eq!(
+            r_scheduled["prover_warm"]["circuits"]["swap"]["vk_hash"],
+            json!("vk-swap-v4")
+        );
+        let marker_before: Value =
+            serde_json::from_slice(&fs::read(&config.prewarm_ready_file).unwrap()).unwrap();
+        assert_eq!(
+            marker_before["circuits"]["swap"]["vk_hash"],
+            json!("vk-swap-v4")
+        );
+
+        // 3. Advance tip to 4 (next_height = 5 == H): with NO watcher running, the
+        // proving request path itself retires & evicts v4/v2 once and switches
+        // prover_warm + marker file to v5/v3.
+        tip.height = 4;
+        store.write_chain_tip(&tip).expect("write tip 4");
+        reconcile_prover_cutover_keys_from_data_dir_with_hook(&config.data_dir, &drive_reconcile)
+            .expect("active request-path reconcile");
+        assert_eq!(*evict_count.lock().unwrap(), 1);
+        assert!(!*old_slot_cached.lock().unwrap());
+        assert!(*old_slot_retired.lock().unwrap());
+
+        let r_active = local_readiness_with_hooks(&config, &drive_reconcile, || {
+            coordinator.lock().unwrap().served_state().to_json()
+        });
+        assert_eq!(r_active["ready"], json!(true));
+        assert_eq!(
+            r_active["sound_circuits"]["active_at_next_height"],
+            json!(true)
+        );
+        assert_eq!(
+            r_active["sound_circuits"]["swap_circuit_id"],
+            json!("asset_orchard.swap.pricing_bound.v5")
+        );
+        assert_eq!(
+            r_active["prover_warm"]["circuits"]["swap"]["vk_hash"],
+            json!("vk-swap-v5")
+        );
+        assert_eq!(
+            r_active["prover_warm"]["circuits"]["private_egress"]["vk_hash"],
+            json!("vk-egress-v3")
+        );
+        assert_eq!(*evict_count.lock().unwrap(), 1);
+        assert_eq!(*sound_v1_spawn_count.lock().unwrap(), 1);
+        let marker_after: Value =
+            serde_json::from_slice(&fs::read(&config.prewarm_ready_file).unwrap()).unwrap();
+        assert_eq!(
+            marker_after["circuits"]["swap"]["vk_hash"],
+            json!("vk-swap-v5")
+        );
+        assert_eq!(
+            marker_after["circuits"]["private_egress"]["vk_hash"],
+            json!("vk-egress-v3")
+        );
+
+        // 4. Corrupt governance fails closed on the request path without panicking or mutating.
+        fs::write(config.data_dir.join("governance.json"), b"{corrupt").unwrap();
+        assert!(reconcile_prover_cutover_keys_from_data_dir_with_hook(
+            &config.data_dir,
+            &drive_reconcile
+        )
+        .is_err());
+        let r_corrupt = local_readiness_with_hooks(&config, &drive_reconcile, || {
+            coordinator.lock().unwrap().served_state().to_json()
+        });
+        assert_eq!(r_corrupt["ready"], json!(false));
+        assert_eq!(r_corrupt["ok"], json!(false));
+        assert_eq!(*evict_count.lock().unwrap(), 1);
     }
 }

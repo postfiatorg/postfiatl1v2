@@ -335,10 +335,9 @@ static ASSET_ORCHARD_K15_PARAMS: OnceLock<Result<Params<vesta::Affine>, AssetOrc
 static ASSET_ORCHARD_SWAP_PROVING_KEY: OnceLock<
     Result<Arc<AssetOrchardSwapProvingKey>, AssetOrchardError>,
 > = OnceLock::new();
-static ASSET_ORCHARD_SWAP_V4_PRE_CUTOVER_PROVING_KEY: RwLock<
-    Option<Arc<AssetOrchardSwapProvingKey>>,
-> = RwLock::new(None);
-static ASSET_ORCHARD_SWAP_V4_PRE_CUTOVER_BUILD_LOCK: Mutex<()> = Mutex::new(());
+static ASSET_ORCHARD_SWAP_V4_PRE_CUTOVER_PROVING_KEY: PreCutoverProvingKeySlot<
+    AssetOrchardSwapProvingKey,
+> = PreCutoverProvingKeySlot::new();
 static ASSET_ORCHARD_SWAP_VERIFYING_KEY: OnceLock<
     Result<AssetOrchardSwapVerifyingKey, AssetOrchardError>,
 > = OnceLock::new();
@@ -351,10 +350,9 @@ static ASSET_ORCHARD_SWAP_V3_REPLAY_VERIFYING_KEY: OnceLock<
 static ASSET_ORCHARD_PRIVATE_EGRESS_PROVING_KEY: OnceLock<
     Result<Arc<AssetOrchardPrivateEgressProvingKey>, AssetOrchardError>,
 > = OnceLock::new();
-static ASSET_ORCHARD_PRIVATE_EGRESS_V2_PRE_CUTOVER_PROVING_KEY: RwLock<
-    Option<Arc<AssetOrchardPrivateEgressProvingKey>>,
-> = RwLock::new(None);
-static ASSET_ORCHARD_PRIVATE_EGRESS_V2_PRE_CUTOVER_BUILD_LOCK: Mutex<()> = Mutex::new(());
+static ASSET_ORCHARD_PRIVATE_EGRESS_V2_PRE_CUTOVER_PROVING_KEY: PreCutoverProvingKeySlot<
+    AssetOrchardPrivateEgressProvingKey,
+> = PreCutoverProvingKeySlot::new();
 static ASSET_ORCHARD_PRIVATE_EGRESS_VERIFYING_KEY: OnceLock<
     Result<AssetOrchardPrivateEgressVerifyingKey, AssetOrchardError>,
 > = OnceLock::new();

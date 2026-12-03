@@ -4,7 +4,7 @@
   "baseline_commit": "bfe0ded03033085ab1db9df274f93cc41d0d2690",
   "source_hashes": {
     "crates/privacy_orchard/src/asset_orchard.rs": "00400991596de687b302ac6efe2151436569d392d76206ab109aedaf67a38b4f",
-    "crates/privacy_orchard/src/asset_orchard_circuit.rs": "b552371c8d7bf27fa92fe2d7b1529aad1aa7bf83a525d5e58723ec525e7a7828",
+    "crates/privacy_orchard/src/asset_orchard_circuit.rs": "7b0072b44793e83ec72e9c4c3bf15093aef92c5c22f5018a7d610c932d04ca4f",
     "crates/privacy_orchard/src/verify.rs": "0d364c5c749466b77bbf8dcb17dbc796603a0ad8849d8bffeac5de45a6f07549",
     "crates/execution/src/nav_sp1_verifier.rs": "04ba754797c122c326e71fe2ed99452f559f387367b4128c0979eb6574d4ff54",
     "crates/nav_reserve_protocol/src/lib.rs": "8de1f518993479564da9bd6c400826490cd4875abf8fd18ecc0008216b8ce228",
