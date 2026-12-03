@@ -1992,12 +1992,6 @@ pub(super) fn activate_due_validator_registry_updates_for_commit(
     governance: &mut GovernanceState,
     block_height: u64,
 ) -> io::Result<DueValidatorRegistryActivations> {
-    crate::solana_exit_governance::verify_checker_activation(
-        genesis,
-        governance,
-        || store.read_ledger(),
-        block_height,
-    )?;
     let mut registry =
         read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
     let updates: Vec<ValidatorRegistryUpdateRecord> = governance
@@ -2041,6 +2035,14 @@ pub(super) fn activate_due_validator_registry_updates_for_commit(
             .push(refusal.update_id);
         governance_changed = true;
     }
+    // After this height's refusals are recorded, as replay checks it
+    // (`replay_archived_payload`): a refused update changes no committee.
+    crate::solana_exit_governance::verify_checker_activation(
+        genesis,
+        governance,
+        || store.read_ledger(),
+        block_height,
+    )?;
     Ok(DueValidatorRegistryActivations {
         registry: registry_changed.then_some(registry),
         governance_changed,
