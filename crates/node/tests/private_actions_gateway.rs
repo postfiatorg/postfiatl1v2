@@ -771,7 +771,7 @@ fn gateway_admits_a_user_proven_ingress_through_the_real_node() {
         asset_id: asset_id.clone(),
         amount: 9,
         fee: 0,
-        note_seed_hex: bytes_to_hex(&note_seed),
+        note_seed_hex: Some(bytes_to_hex(&note_seed)),
         encrypted_output_hex: None,
         ingress_file: ingress_file.clone(),
         note_file: harness.root.join("note.json"),
@@ -881,7 +881,7 @@ fn gateway_admits_a_user_proven_ingress_through_the_real_node() {
         asset_id: asset_id.clone(),
         amount: 7,
         fee: 0,
-        note_seed_hex: bytes_to_hex(&tampered_seed),
+        note_seed_hex: Some(bytes_to_hex(&tampered_seed)),
         encrypted_output_hex: None,
         ingress_file: tampered_file.clone(),
         note_file: harness.root.join("tampered-note.json"),
@@ -1033,6 +1033,18 @@ fn gateway_admits_a_user_proven_ingress_through_the_real_node() {
                 .to_string();
             secrets.push(("note opening field", hex_forms(&value)));
         }
+        for field in ["nk", "rivk", "spend_auth_signing_key", "rseed"] {
+            let value = opening[field]
+                .as_str()
+                .expect("wallet note secret field")
+                .to_string();
+            secrets.push(("wallet note secret field", hex_forms(&value)));
+        }
+        let diversifier = opening["note"]["diversifier"]
+            .as_str()
+            .expect("diversifier")
+            .to_string();
+        secrets.push(("note diversifier", hex_forms(&diversifier)));
     }
     for dir in &validator_dirs {
         for key in validator_private_keys(dir) {
@@ -1136,7 +1148,7 @@ fn gateway_admits_a_user_proven_ingress_through_the_real_node() {
         asset_id: asset_id.clone(),
         amount: 5,
         fee: 0,
-        note_seed_hex: bytes_to_hex(&restart_seed),
+        note_seed_hex: Some(bytes_to_hex(&restart_seed)),
         encrypted_output_hex: None,
         ingress_file: restart_file.clone(),
         note_file: harness.root.join("restart-note.json"),

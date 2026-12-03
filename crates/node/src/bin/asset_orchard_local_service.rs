@@ -1290,22 +1290,74 @@ fn build_and_store_private_primary_redeem_action(
     Ok(response)
 }
 
+fn check_vault_recipient_fresh(vault_dir: &Path, new_g_d: &str, new_pk_d: &str) -> io::Result<()> {
+    let entries = fs::read_dir(vault_dir)?;
+    for entry in entries {
+        let entry = entry?;
+        let entry_path = entry.path();
+        if entry_path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let is_note_file = entry_path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .is_some_and(|stem| {
+                stem.len() == 64 && stem.bytes().all(|byte| byte.is_ascii_hexdigit())
+            });
+        if !is_note_file {
+            continue;
+        }
+        let bytes = fs::read(&entry_path)?;
+        let existing: Value = serde_json::from_slice(&bytes).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "corrupt local vault note file `{}`: {error}",
+                    entry_path.display()
+                ),
+            )
+        })?;
+        let existing_note = existing.get("wallet_note").and_then(|w| w.get("note"));
+        let existing_g_d = existing_note
+            .and_then(|n| n.get("g_d"))
+            .and_then(Value::as_str);
+        let existing_pk_d = existing_note
+            .and_then(|n| n.get("pk_d"))
+            .and_then(Value::as_str);
+        if existing_g_d == Some(new_g_d) && existing_pk_d == Some(new_pk_d) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "asset_orchard_ingress_reused_note_seed: generated note collides with an existing local vault recipient (g_d, pk_d); retry with a fresh note seed",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn build_and_store_note(
     config: &Config,
     request: &IngressNoteRequest,
+) -> io::Result<(Value, String, VaultRecordPublic)> {
+    let seed_hex = bytes_to_hex(&random_seed()?);
+    build_and_store_note_with_seed(config, request, &seed_hex)
+}
+
+fn build_and_store_note_with_seed(
+    config: &Config,
+    request: &IngressNoteRequest,
+    seed_hex: &str,
 ) -> io::Result<(Value, String, VaultRecordPublic)> {
     let genesis = NodeStore::new(&config.data_dir).read_genesis()?;
     let genesis_hash_hex = genesis_hash(&genesis);
     let genesis_hash_32 = asset_orchard_domain_genesis_hash(&genesis_hash_hex)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
-    let seed_hex = bytes_to_hex(&random_seed()?);
     let wallet_note = build_asset_orchard_wallet_note(
         &genesis.chain_id,
         genesis_hash_32,
         genesis.protocol_version,
         &request.asset_id,
         request.amount_atoms,
-        &seed_hex,
+        seed_hex,
     )
     .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
     let encrypted_output = bytes_to_hex(
@@ -1332,6 +1384,11 @@ fn build_and_store_note(
         })?
         .to_string();
     let record_id = output_commitment.clone();
+    check_vault_recipient_fresh(
+        &config.vault_dir,
+        wallet_note.note.g_d.as_hex(),
+        wallet_note.note.pk_d.as_hex(),
+    )?;
     let record = json!({
         "schema": NOTE_VAULT_SCHEMA,
         "created_at_unix_ms": unix_ms()?,
@@ -3578,6 +3635,83 @@ mod tests {
             .is_file());
 
         fs::remove_dir_all(root).expect("cleanup ingress ciphertext test");
+    }
+
+    #[test]
+    fn asset_orchard_local_service_refuses_duplicate_vault_recipient_and_fails_closed_on_corrupt_note(
+    ) {
+        let root = asset_orchard_local_service_test_dir("ingress_recipient_collision");
+        let config = asset_orchard_local_service_test_config(&root);
+        postfiat_node::init(postfiat_node::InitOptions {
+            data_dir: config.data_dir.clone(),
+            chain_id: "postfiat-local".to_string(),
+            node_id: "validator-0".to_string(),
+            validator_count: 1,
+        })
+        .expect("initialize local ingress service state");
+        // Non-note metadata files in vault_dir (such as prewarm-ready.json) must not block fresh notes.
+        fs::write(
+            config.vault_dir.join("prewarm-ready.json"),
+            r#"{"ready":true}"#,
+        )
+        .expect("write prewarm metadata");
+        let fixed_seed = bytes_to_hex(&[0x42u8; 32]);
+        let first_request = IngressNoteRequest {
+            wallet_address: "pfwallet".to_string(),
+            asset_id: "ab".repeat(48),
+            amount_atoms: 7,
+        };
+        let (_first_note, _first_ct, first_record) =
+            build_and_store_note_with_seed(&config, &first_request, &fixed_seed)
+                .expect("first note with seed succeeds");
+        assert!(config
+            .vault_dir
+            .join(format!("{}.json", first_record.id))
+            .is_file());
+
+        // Reusing the same seed with a different asset and amount produces a different cmx,
+        // but collides on (g_d, pk_d) and must be refused without storing a second vault file.
+        let second_request = IngressNoteRequest {
+            wallet_address: "pfwallet".to_string(),
+            asset_id: "cd".repeat(48),
+            amount_atoms: 99,
+        };
+        let collision_err = build_and_store_note_with_seed(&config, &second_request, &fixed_seed)
+            .expect_err("duplicate (g_d, pk_d) in vault must be refused");
+        assert_eq!(collision_err.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            collision_err
+                .to_string()
+                .contains("asset_orchard_ingress_reused_note_seed"),
+            "{collision_err}"
+        );
+        let stored_note_count = fs::read_dir(&config.vault_dir)
+            .expect("read vault dir")
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .path()
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.len() == 64)
+            })
+            .count();
+        assert_eq!(stored_note_count, 1);
+
+        // Corrupt 64-hex vault note file fails closed instead of silently skipping.
+        let corrupt_path = config.vault_dir.join(format!("{}.json", "ee".repeat(32)));
+        fs::write(&corrupt_path, b"{not-valid-json").expect("write corrupt vault note");
+        let corrupt_err = build_and_store_note(&config, &second_request)
+            .expect_err("corrupt vault note must fail closed");
+        assert_eq!(corrupt_err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            corrupt_err
+                .to_string()
+                .contains("corrupt local vault note file"),
+            "{corrupt_err}"
+        );
+
+        fs::remove_dir_all(root).expect("cleanup collision test");
     }
 
     #[test]

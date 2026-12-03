@@ -70,12 +70,17 @@ const SIGNED_BURN = [
     ['unsigned', UNSIGNED_BURN], ['algorithm_id', 'string'],
     ['public_key_hex', 'string'], ['signature_hex', 'string'],
 ];
+const COMMITMENT_OPENING = [
+    ['g_d', 'string'], ['pk_d', 'string'], ['rho', 'string'],
+    ['psi', 'string'], ['rcm', 'string'],
+];
 const KIND_SPECS = {
     pq_payment_v1: [['kind', 'const:pq_payment_v1'], ['body', 'string']],
     asset_orchard_ingress_v2: [
         ['kind', 'const:asset_orchard_ingress_v2'], ['burn_transaction', SIGNED_BURN],
         ['pool_id', 'string'], ['asset_id', 'string'], ['amount', 'u64'],
         ['output_commitment', 'string'], ['encrypted_output', 'string'],
+        ['commitment_opening', COMMITMENT_OPENING, true],
     ],
     shielded_swap_v1: [['kind', 'const:shielded_swap_v1'], ['swap_json', 'string']],
     asset_orchard_private_egress_v1: [
@@ -145,10 +150,11 @@ function serializeObject(value, spec, at) {
     if (Object.keys(value).some((key) => !names.includes(key))) {
         throw refusal(400, 'private_action_unknown_fields', `${at} has a field the action does not define`);
     }
-    if (names.some((name) => !Object.prototype.hasOwnProperty.call(value, name))) {
+    if (spec.some(([name, , optional]) => !optional && !Object.prototype.hasOwnProperty.call(value, name))) {
         throw refusal(400, 'private_action_malformed', `${at} is missing a field`);
     }
-    return `{${spec.map(([name, type]) => `${JSON.stringify(name)}:${serializeField(value[name], type, `${at}.${name}`)}`).join(',')}}`;
+    const present = spec.filter(([name]) => Object.prototype.hasOwnProperty.call(value, name));
+    return `{${present.map(([name, type]) => `${JSON.stringify(name)}:${serializeField(value[name], type, `${at}.${name}`)}`).join(',')}}`;
 }
 
 function exactKeys(value, fields) {

@@ -3867,6 +3867,8 @@ mod rpc_cli_tests {
             mempool_pending: 0,
             storage: None,
             fastpay_committee: None,
+            orchard_ingress_binding_v1_activation_height: None,
+            orchard_ingress_binding_v1_active: None,
         };
         let result = rpc_server_info_response(
             &status_report,

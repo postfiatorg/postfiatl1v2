@@ -488,7 +488,7 @@ passed; and the separate parameter writer reproduced the committed
 
 ### P0-PRIVACY-02 — live Asset-Orchard ingress archives the recipient note opening
 
-**Status:** fixed candidate; live v2 encrypted boundary, v1 historical replay only.
+**Status:** fixed candidate with 2026-12-02 `orchard_ingress_binding_v1` addendum; live v2 mandatory `PFAOENC1` ciphertext, v1 historical replay only, and commitment-opening binding (`g_d`, `pk_d`, `rho`, `psi`, `rcm`) restored once `orchard_ingress_binding_v1_activation_height` is scheduled.
 **Invariant:** a shielded ingress may expose the public burn, asset/amount,
 commitment and authenticated ciphertext, but must not publish the recipient note
 opening or its randomness to validators, RPC relays, or block history.
@@ -569,6 +569,27 @@ packet, off-band and replay negative controls. Evidence:
 `reports/open-source-p0-privacy-two-wallet-20260717T052157Z/ACCEPTANCE.json`
 (SHA-256
 `ffcd818b23f60cc81eaa660d2b0f01bb0fddc9e6a593e9758bce842fa2686978`).
+
+**Addendum (2026-12-02 — `orchard_ingress_binding_v1`):** The July remediation
+removed note-opening fields from `AssetOrchardIngressV2` without adding a
+consensus check binding `output_commitment` to the burned `asset_id`, `amount`,
+and chain `pool_domain`. Under `orchard_ingress_binding_v1` (governed activation
+height `orchard_ingress_binding_v1_activation_height`), `AssetOrchardIngressV2`
+restores an optional `commitment_opening` object carrying five fields (`g_d`,
+`pk_d`, `rho`, `psi`, `rcm`) so consensus recomputes and verifies the Sinsemilla
+note commitment against the burned asset, burned amount, and `pool_domain`
+(refusing missing, malformed, or mismatched openings from the activation height
+on, and refusing `commitment_opening` while the activation height is unset).
+This partially reverses the July note-opening omission on ingress payloads while
+preserving mandatory `PFAOENC1` ciphertext, fail-closed JSON inspection,
+swap-output confidentiality, and non-disclosure of `nk`, `rivk`,
+`spend_auth_signing_key`, `rseed`, and `diversifier`. Every deposit must use a
+fresh 32-byte `note_seed_hex`; reusing a seed publishes identical `(g_d, pk_d)`
+values and is refused by the ingress builders
+(`asset_orchard_ingress_reused_note_seed`). Replacing plaintext
+`commitment_opening` with a zero-knowledge commitment-opening proof is deferred
+to a future ingress version. See
+`docs/runbooks/orchard-ingress-binding-v1-activation.md`.
 
 ### P0-WALLET-02 — publicly bound vulnerable Vite server proxies wallet mutations
 

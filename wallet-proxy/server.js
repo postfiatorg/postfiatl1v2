@@ -1958,6 +1958,8 @@ module.exports = {
     shieldedNavswapEgressConfig,
     shieldedNavswapIngressConfig,
     shieldedNavswapSwapConfig,
+    assertNoShieldedPrivateMaterial,
+    validateShieldedIngressPayload,
     shieldedCertifiedRoundEnv,
     certifyShieldedBatchViaWarmLoop,
     startShieldedCertifierLoop,

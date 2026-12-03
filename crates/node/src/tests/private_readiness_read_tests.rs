@@ -63,6 +63,10 @@
                 GOVERNANCE_KIND_ASSET_ORCHARD_PRICING_MAX_NAV_AGE_BLOCKS,
                 160,
             ));
+            governance.apply(pricing_enforcement_amendment(
+                postfiat_types::GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT,
+                650,
+            ));
             if let Some(height) = atomic_height {
                 governance.apply(pricing_enforcement_amendment(
                     GOVERNANCE_KIND_SHIELDED_ATOMIC_BATCH_ACTIVATION_HEIGHT,
@@ -184,8 +188,94 @@
             );
             assert_eq!(report.pricing_enforcement.effective_height, Some(650));
             assert!(report.pricing_enforcement.active_at_next_height);
+            assert_eq!(report.orchard_ingress_binding.effective_height, Some(650));
+            assert!(report.orchard_ingress_binding.active_at_next_height);
             assert_eq!(report.pricing_max_nav_age_blocks, Some(160));
             assert_eq!(report.admission_switch.state, "unknown");
+            fs::remove_dir_all(&fixture.data_dir).expect("cleanup");
+        }
+    }
+
+    #[test]
+    fn private_readiness_and_status_report_orchard_ingress_binding_activation() {
+        for (binding_height, ready, expected_reason, expected_status_active) in [
+            (
+                None,
+                false,
+                Some("orchard_ingress_binding_v1_activation_absent"),
+                None,
+            ),
+            (
+                Some(800),
+                false,
+                Some("orchard_ingress_binding_v1_activation_pending"),
+                Some(false),
+            ),
+            (Some(701), true, None, Some(false)),
+            (Some(700), true, None, Some(true)),
+        ] {
+            let fixture = pricing_read_fixture(700, move |ledger, governance| {
+                let base = ledger.nav_assets[0].asset_id.clone();
+                let quote = ledger
+                    .asset_definitions
+                    .iter()
+                    .find(|asset| asset.code == "PFUSDC")
+                    .expect("quote")
+                    .asset_id
+                    .clone();
+                ledger
+                    .pftl_uniswap_routes
+                    .push(governed_pricing_route(&base, &quote));
+                governance.apply(pricing_enforcement_amendment(
+                    GOVERNANCE_KIND_ASSET_ORCHARD_PRICING_ENFORCEMENT_ACTIVATION_HEIGHT,
+                    650,
+                ));
+                governance.apply(pricing_enforcement_amendment(
+                    GOVERNANCE_KIND_ASSET_ORCHARD_PRICING_MAX_NAV_AGE_BLOCKS,
+                    160,
+                ));
+                governance.apply(pricing_enforcement_amendment(
+                    GOVERNANCE_KIND_SHIELDED_ATOMIC_BATCH_ACTIVATION_HEIGHT,
+                    650,
+                ));
+                if let Some(height) = binding_height {
+                    governance.apply(pricing_enforcement_amendment(
+                        postfiat_types::GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT,
+                        height,
+                    ));
+                }
+            });
+            let report = readiness_for(&fixture, &ReadinessTestVerifiers::pinned());
+            assert_eq!(
+                report.orchard_ingress_binding.governance_kind,
+                postfiat_types::GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT
+            );
+            assert_eq!(
+                report.orchard_ingress_binding.effective_height,
+                binding_height.map(u64::from)
+            );
+            assert_eq!(
+                report.orchard_ingress_binding.active_at_next_height,
+                binding_height.is_some_and(|height| 701 >= u64::from(height))
+            );
+            assert_eq!(report.ready, ready, "{report:?}");
+            match expected_reason {
+                Some(reason) => assert!(report.reasons.iter().any(|r| r == reason), "{report:?}"),
+                None => assert!(report.reasons.is_empty(), "{report:?}"),
+            }
+
+            let status_report = status(NodeOptions {
+                data_dir: fixture.data_dir.clone(),
+            })
+            .expect("status");
+            assert_eq!(
+                status_report.orchard_ingress_binding_v1_activation_height,
+                binding_height.map(u64::from)
+            );
+            assert_eq!(
+                status_report.orchard_ingress_binding_v1_active,
+                expected_status_active
+            );
             fs::remove_dir_all(&fixture.data_dir).expect("cleanup");
         }
     }
