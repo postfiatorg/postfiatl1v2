@@ -25,7 +25,7 @@ const BETA = 'beta-private-actions-token-32-bytes-0002';
 const ORIGIN = 'https://wallet.example.test';
 const A666 = assets.A666.asset_id.value;
 const PFUSDC = assets.pfUSDC.asset_id.value;
-const positive = Object.fromEntries(vectors.positive.map((vector) => [vector.kind, vector]));
+const positive = Object.fromEntries(vectors.positive.map((vector) => [vector.name, vector]));
 const negative = Object.fromEntries(vectors.negative.map((vector) => [vector.name, vector]));
 const h96 = (byte) => byte.repeat(48);
 
@@ -388,13 +388,22 @@ async function main() {
         const reformatted = negative.reformatted_text_same_action;
         await refused({ address: WALLET, intent_id: reformatted.recomputed_intent_id, action_json: reformatted.action_json }, 409, 'private_action_duplicate');
         // Legacy kinds and unknown fields at either level.
-        for (const name of ['legacy_asset_orchard_ingress_v1', 'legacy_asset_orchard_egress_v1', 'swap_json_unknown_field', 'action_unknown_field']) {
+        for (const name of [
+            'legacy_asset_orchard_ingress_v1',
+            'legacy_asset_orchard_egress_v1',
+            'swap_json_unknown_field',
+            'action_unknown_field',
+            'ingress_v2_null_commitment_opening',
+            'ingress_v2_commitment_opening_unknown_field',
+        ]) {
             const statusCode = 400;
             await refused(withIntent(negative[name].action_json), statusCode, {
                 legacy_asset_orchard_ingress_v1: 'private_action_legacy_refused',
                 legacy_asset_orchard_egress_v1: 'private_action_legacy_refused',
                 swap_json_unknown_field: 'private_swap_json_fields_refused',
                 action_unknown_field: 'private_action_unknown_fields',
+                ingress_v2_null_commitment_opening: 'private_action_malformed',
+                ingress_v2_commitment_opening_unknown_field: 'private_action_unknown_fields',
             }[name]);
         }
         // Oversized: the request and the action text.
