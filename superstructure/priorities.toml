@@ -45,7 +45,7 @@ id = "nft-system"
 title = "The NFT system"
 document = "big_milestone/pillars/04-nft-system.md"
 owner = ""
-components = []
+components = ["nft"]
 tasks = []
 terms = ["nft", "pillar 4"]
 

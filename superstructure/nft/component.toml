@@ -1,0 +1,26 @@
+id = "nft"
+title = "NFTs (assets, escrow and offers)"
+kind = "feature"
+core = false
+visibility = "community"
+owner = ""            # Task Node handle or pf address of the person responsible
+summary = "NFT assets on the chain: escrow and offer execution, wallet signing and the metadata format. The profile NFT service itself lives in the Task Node repository."
+depends_on = ["execution-and-state", "wallet"]
+tasks = []
+
+# No spec is declared: none exists in this repository yet. The plan is big_milestone/pillars/04-nft-system.md.
+
+[code]
+# These files sit inside crates other components claim as a whole. They are claimed here, file by file. The most specific claim wins.
+paths = [
+    "crates/execution/src/nft_escrow_asset_execution.rs",
+    "crates/execution/src/nft_escrow_asset_state.rs",
+    "crates/node/src/tests/asset_nft_offer_tests.rs",
+    "crates/wallet_wasm/src/nft_signing.rs",
+    "proto/postfiat/nft",
+    "python/postfiat_rpc/proto/postfiat/nft",
+]
+keywords = ["nft"]   # source files that name one of these belong to this component
+
+[[docs]]
+path = "big_milestone/pillars/04-nft-system.md"
