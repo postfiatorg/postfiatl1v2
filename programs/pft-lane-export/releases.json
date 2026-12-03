@@ -219,6 +219,38 @@
       "program_vkey": "0x00088c2323b448508d57ea37435e4dd95f35f537ec78cdbd2be882fc28b1137f",
       "cargo_lock_sha256": "09f4fcd95bf6183b89af51a3b1613d38e318562678538848e6cf4c9135a33a54",
       "expected": "programs/pft-lane-export/program-info.json"
+    },
+    {
+      "id": "pft-lane-export-v1-20261203",
+      "build_mode": "docker",
+      "build_command": "cargo prove build --docker --tag v6.3.1 --locked --workspace-directory <checkout> --output-directory elf",
+      "source_commit": "3ce49ad0a567c7cdf547d3e6e7c0db135941877d",
+      "workflow": ".github/workflows/pft-lane-export-identity.yml",
+      "reason": "Refresh pft-lane-export guest identity after #482 orchard deposit commitment check",
+      "runs": [
+        {
+          "run_id": 47052837201,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "3ce49ad0a567c7cdf547d3e6e7c0db135941877d",
+          "artifact_id": 15693974936,
+          "artifact_digest": "sha256:9be0dde97ce10c8be4f0a6121e38d786ac891057c2cc9454814b851d69fe49bc"
+        },
+        {
+          "run_id": 47055203248,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "3ce49ad0a567c7cdf547d3e6e7c0db135941877d",
+          "artifact_id": 15695093740,
+          "artifact_digest": "sha256:76f2f57579df975152a0976315d0ebdd22ac1ed06e78381c13e222235f64819d"
+        }
+      ],
+      "elf_sha256": "2337d76ca0014a9d187588d092acc58a92f7323194d7ed4c69136ee8ec48b995",
+      "program_vkey": "0x00801ddc04cb6ebe5f3daa7991ac41475742f4f8db32364da7c5cadcb8f46cce",
+      "cargo_lock_sha256": "09f4fcd95bf6183b89af51a3b1613d38e318562678538848e6cf4c9135a33a54",
+      "expected": "programs/pft-lane-export/program-info.json"
     }
   ]
 }
