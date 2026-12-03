@@ -256,6 +256,7 @@ pub struct PrivateReadinessReport {
     pub private_egress_verifier: PrivateVerifierReadiness,
     pub atomic_shielded_batches: PrivateActivationReadiness,
     pub pricing_enforcement: PrivateActivationReadiness,
+    pub orchard_ingress_binding: PrivateActivationReadiness,
     pub pricing_max_nav_age_blocks: Option<u64>,
     pub governed_routes: Vec<PrivateGovernedRoute>,
     /// The pair the route is matched by.
@@ -593,6 +594,11 @@ fn readiness_report(
         governance.asset_orchard_pricing_enforcement_activation_height(),
         next_height,
     );
+    let orchard_ingress_binding = activation(
+        postfiat_types::GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT,
+        postfiat_types::orchard_ingress_binding_v1_activation_height(&snapshot.genesis, governance),
+        next_height,
+    );
     let mut routes = governed_routes(&snapshot.ledger);
     let (a666_pfusdc_route, a666_pfusdc_route_matches) = a666_pfusdc_route(&routes, &pair);
     routes.truncate(PRIVATE_READINESS_MAX_ROUTES);
@@ -634,6 +640,7 @@ fn readiness_report(
     for (label, state) in [
         ("shielded_atomic_batch", &atomic_shielded_batches),
         ("asset_orchard_pricing_enforcement", &pricing_enforcement),
+        ("orchard_ingress_binding_v1", &orchard_ingress_binding),
     ] {
         match state.effective_height {
             None => reasons.push(format!("{label}_activation_absent")),
@@ -673,6 +680,7 @@ fn readiness_report(
         private_egress_verifier,
         atomic_shielded_batches,
         pricing_enforcement,
+        orchard_ingress_binding,
         pricing_max_nav_age_blocks: governance.asset_orchard_pricing_max_nav_age_blocks(),
         governed_routes: routes,
         a666_pfusdc_pair: pair,

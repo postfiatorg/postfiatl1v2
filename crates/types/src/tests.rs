@@ -242,12 +242,16 @@ fn status_report_to_json_uses_strict_json_escaping() {
             mempool_pending: 0,
             storage: None,
             fastpay_committee: None,
+            orchard_ingress_binding_v1_activation_height: None,
+            orchard_ingress_binding_v1_active: None,
         };
     let json = report.to_json().expect("serialize status report");
     let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid status JSON");
 
     assert_eq!(parsed["node_id"], "validator-\u{0008}-0");
     assert_eq!(parsed["status"], "running\u{000c}ready");
+    assert!(parsed.get("orchard_ingress_binding_v1_activation_height").is_none());
+    assert!(parsed.get("orchard_ingress_binding_v1_active").is_none());
 }
 
 #[test]
@@ -4306,6 +4310,82 @@ fn train_a_activation_heights_are_one_way() {
         governance.apply(amendment(kind, 0));
         assert_eq!(read(&governance), Some(500), "{kind} unset after activation");
     }
+}
+
+#[test]
+fn orchard_ingress_binding_v1_activation_height_sources() {
+    let genesis = Genesis::new("postfiat-local");
+    let json = genesis.to_json().expect("serialize genesis");
+    assert!(!json.contains("orchard_ingress_binding_v1_activation_height"));
+    let mut zero = genesis.clone();
+    zero.orchard_ingress_binding_v1_activation_height = Some(0);
+    assert!(zero.validate().is_err());
+
+    let mut set = genesis.clone();
+    set.orchard_ingress_binding_v1_activation_height = Some(100);
+    set.validate().expect("positive genesis height validates");
+
+    let mut governance = GovernanceState::new(1);
+    assert_eq!(
+        orchard_ingress_binding_v1_activation_height(&genesis, &governance),
+        None
+    );
+    assert_eq!(
+        orchard_ingress_binding_v1_activation_height(&set, &governance),
+        Some(100)
+    );
+    governance.apply(GovernanceAmendment {
+        amendment_id: "amend-200".to_string(),
+        chain_id: "postfiat-local".to_string(),
+        genesis_hash: "00".repeat(48),
+        protocol_version: PROTOCOL_VERSION,
+        instance_id: "i".to_string(),
+        proposal_id: "p-200".to_string(),
+        certificate_id: "c-200".to_string(),
+        proposer: "validator-0".to_string(),
+        validators: vec!["validator-0".to_string()],
+        quorum: 1,
+        kind: GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT.to_string(),
+        value: 200,
+        activation_height: 0,
+        veto_until_height: 0,
+        paused: false,
+        support: vec!["validator-0".to_string()],
+        votes: Vec::new(),
+        signed_authorizations: Vec::new(),
+    });
+    assert_eq!(
+        orchard_ingress_binding_v1_activation_height(&genesis, &governance),
+        Some(200)
+    );
+    assert_eq!(
+        orchard_ingress_binding_v1_activation_height(&set, &governance),
+        Some(100)
+    );
+    governance.apply(GovernanceAmendment {
+        amendment_id: "amend-50".to_string(),
+        chain_id: "postfiat-local".to_string(),
+        genesis_hash: "00".repeat(48),
+        protocol_version: PROTOCOL_VERSION,
+        instance_id: "i".to_string(),
+        proposal_id: "p-50".to_string(),
+        certificate_id: "c-50".to_string(),
+        proposer: "validator-0".to_string(),
+        validators: vec!["validator-0".to_string()],
+        quorum: 1,
+        kind: GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT.to_string(),
+        value: 50,
+        activation_height: 0,
+        veto_until_height: 0,
+        paused: false,
+        support: vec!["validator-0".to_string()],
+        votes: Vec::new(),
+        signed_authorizations: Vec::new(),
+    });
+    assert_eq!(
+        orchard_ingress_binding_v1_activation_height(&set, &governance),
+        Some(50)
+    );
 }
 
 /// The timeout-QC merge activation: absent from existing genesis files (so

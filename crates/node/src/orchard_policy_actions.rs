@@ -880,6 +880,93 @@ fn build_orchard_deposit_action_file(
     Ok(BuiltOrchardDepositAction { file, report })
 }
 
+pub const ASSET_ORCHARD_INGRESS_REUSED_NOTE_SEED: &str = "asset_orchard_ingress_reused_note_seed";
+
+fn used_asset_orchard_ingress_seed_digests(
+) -> &'static std::sync::Mutex<std::collections::HashSet<(PathBuf, String)>> {
+    static USED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<(PathBuf, String)>>,
+    > = std::sync::OnceLock::new();
+    USED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+fn asset_orchard_ingress_seed_guard_key(data_dir: &Path, note_seed_hex: &str) -> (PathBuf, String) {
+    let dir_key = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    let digest = bytes_to_hex(&hash_bytes(
+        "postfiat.asset_orchard.note_seed_reuse_guard.v1",
+        note_seed_hex.trim().to_ascii_lowercase().as_bytes(),
+    ));
+    (dir_key, digest)
+}
+
+fn ensure_asset_orchard_ingress_note_seed_fresh(
+    store: &NodeStore,
+    data_dir: &Path,
+    note_seed_hex: &str,
+    wallet_note: &AssetOrchardWalletNote,
+    overwrite: bool,
+) -> io::Result<(PathBuf, String)> {
+    let guard_key = asset_orchard_ingress_seed_guard_key(data_dir, note_seed_hex);
+    if !overwrite {
+        let used = used_asset_orchard_ingress_seed_digests()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if used.contains(&guard_key) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{ASSET_ORCHARD_INGRESS_REUSED_NOTE_SEED}: AssetOrchard ingress note seed was already used in this process; generate a fresh 32-byte note seed for every deposit"
+                ),
+            ));
+        }
+    }
+    let shielded = store.read_shielded()?;
+    let cmx = wallet_note.output_commitment.as_hex();
+    if shielded
+        .orchard
+        .as_ref()
+        .is_some_and(|pool| pool.output_commitments.iter().any(|existing| existing == cmx))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{ASSET_ORCHARD_INGRESS_REUSED_NOTE_SEED}: AssetOrchard ingress note seed produces an output commitment already present in the shielded pool; generate a fresh 32-byte note seed for every deposit"
+            ),
+        ));
+    }
+    let g_d = wallet_note.note.g_d.as_hex();
+    let pk_d = wallet_note.note.pk_d.as_hex();
+    if let Ok(archive) = store.read_batch_archive() {
+        for entry in &archive.batches {
+            if entry.batch_kind != BATCH_KIND_SHIELDED {
+                continue;
+            }
+            let Ok(batch) = serde_json::from_str::<ShieldedActionBatch>(&entry.payload_json) else {
+                continue;
+            };
+            let reused = batch.actions.iter().any(|action| match action {
+                ShieldedAction::AssetOrchardIngressV2(payload) => payload
+                    .commitment_opening
+                    .as_ref()
+                    .is_some_and(|opening| opening.g_d == g_d && opening.pk_d == pk_d),
+                ShieldedAction::AssetOrchardIngressV1(payload) => {
+                    payload.note.g_d == g_d && payload.note.pk_d == pk_d
+                }
+                _ => false,
+            });
+            if reused {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "{ASSET_ORCHARD_INGRESS_REUSED_NOTE_SEED}: AssetOrchard ingress note seed reuses a recipient (g_d, pk_d) already committed on chain; generate a fresh 32-byte note seed for every deposit"
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(guard_key)
+}
+
 pub fn create_asset_orchard_ingress(
     options: AssetOrchardIngressCreateOptions,
 ) -> io::Result<AssetOrchardIngressReport> {
@@ -987,6 +1074,13 @@ pub fn create_asset_orchard_ingress(
         &options.note_seed_hex,
     )
     .map_err(invalid_data)?;
+    let seed_guard_key = ensure_asset_orchard_ingress_note_seed_fresh(
+        &store,
+        &options.data_dir,
+        &options.note_seed_hex,
+        &wallet_note,
+        options.overwrite,
+    )?;
     let encrypted_output = bytes_to_hex(
         &encrypt_asset_orchard_wallet_note(
             &genesis.chain_id,
@@ -998,6 +1092,9 @@ pub fn create_asset_orchard_ingress(
         .to_bytes()
         .map_err(invalid_data)?,
     );
+    let attach_commitment_opening = asset_execution_compatibility
+        .orchard_ingress_binding_v1_activation_height
+        .is_some();
     let payload = AssetOrchardIngressV2ActionPayload {
         burn_transaction,
         pool_id: ASSET_ORCHARD_POOL_ID_V1.to_string(),
@@ -1005,14 +1102,18 @@ pub fn create_asset_orchard_ingress(
         amount: options.amount,
         output_commitment: wallet_note.output_commitment.as_hex().to_string(),
         encrypted_output,
-        commitment_opening: Some(asset_orchard_ingress_commitment_opening_from_public(
-            &wallet_note.note,
-        )),
+        commitment_opening: attach_commitment_opening.then(|| {
+            asset_orchard_ingress_commitment_opening_from_public(&wallet_note.note)
+        }),
     };
     validate_asset_orchard_ingress_v2_payload(&payload)?;
-    validate_asset_orchard_ingress_v2_commitment_binding(&genesis, &payload).map_err(
-        |(code, message)| io::Error::new(io::ErrorKind::InvalidInput, format!("{code}: {message}")),
-    )?;
+    if attach_commitment_opening {
+        validate_asset_orchard_ingress_v2_commitment_binding(&genesis, &payload).map_err(
+            |(code, message)| {
+                io::Error::new(io::ErrorKind::InvalidInput, format!("{code}: {message}"))
+            },
+        )?;
+    }
     let ingress_file = AssetOrchardIngressFile {
         schema: ASSET_ORCHARD_INGRESS_FILE_SCHEMA.to_string(),
         payload,
@@ -1020,6 +1121,10 @@ pub fn create_asset_orchard_ingress(
     let ingress_json = serde_json::to_string_pretty(&ingress_file).map_err(invalid_data)?;
     atomic_write(&options.ingress_file, format!("{ingress_json}\n"))?;
     write_asset_orchard_wallet_note_file(&options.note_file, &wallet_note)?;
+    used_asset_orchard_ingress_seed_digests()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(seed_guard_key);
     Ok(AssetOrchardIngressReport {
         schema: ASSET_ORCHARD_INGRESS_REPORT_SCHEMA.to_string(),
         ingress_file: options.ingress_file.display().to_string(),
@@ -1045,9 +1150,20 @@ pub fn create_asset_orchard_ingress_batch(
 ) -> io::Result<ShieldedActionBatch> {
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
+    let governance = store.read_governance()?;
     let file = read_asset_orchard_ingress_file(&options.ingress_file)?;
     validate_asset_orchard_ingress_v2_payload(&file.payload)?;
     if file.payload.commitment_opening.is_some() {
+        if postfiat_types::orchard_ingress_binding_v1_activation_height(&genesis, &governance)
+            .is_none()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{ASSET_ORCHARD_INGRESS_V2_COMMITMENT_OPENING_NOT_ACTIVE}: AssetOrchard ingress v2 commitment_opening is refused while orchard_ingress_binding_v1_activation_height is unset"
+                ),
+            ));
+        }
         validate_asset_orchard_ingress_v2_commitment_binding(&genesis, &file.payload).map_err(
             |(code, message)| {
                 io::Error::new(io::ErrorKind::InvalidInput, format!("{code}: {message}"))

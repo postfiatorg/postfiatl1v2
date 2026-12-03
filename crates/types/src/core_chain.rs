@@ -376,6 +376,13 @@ pub struct Genesis {
     /// sets `Some(1)`. Absent, so existing genesis files and hashes are unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fastpay_recovery_v2_activation_height: Option<u64>,
+    /// Height from which Asset-Orchard ingress v2 requires a valid
+    /// `commitment_opening` and disclosed egress runs governed egress-policy
+    /// checks (`GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT`).
+    /// `Some(1)` turns the rule on from the first block on a new chain. Absent,
+    /// so existing genesis files and hashes are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchard_ingress_binding_v1_activation_height: Option<u64>,
     /// Height from which a transparent batch may be an empty heartbeat batch
     /// (`TransactionBatch::heartbeat_height`), so an idle chain still makes a
     /// block. Needs consensus v2 at that height. Absent on every existing
@@ -428,6 +435,21 @@ pub fn fastpay_recovery_v2_activation_height(
         .or_else(|| governance.fastpay_recovery_v2_activation_height())
 }
 
+/// The earliest of the genesis option and the governed height for
+/// `orchard_ingress_binding_v1`; one-way.
+pub fn orchard_ingress_binding_v1_activation_height(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+) -> Option<u64> {
+    match (
+        genesis.orchard_ingress_binding_v1_activation_height,
+        governance.orchard_ingress_binding_v1_activation_height(),
+    ) {
+        (Some(left), Some(right)) => Some(left.min(right)),
+        (left, right) => left.or(right),
+    }
+}
+
 impl Genesis {
     pub fn new(chain_id: impl Into<String>) -> Self {
         Self {
@@ -447,6 +469,7 @@ impl Genesis {
             consensus_v2_timeout_qc_merge_activation_height: None,
             governance_bft_quorum_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
+            orchard_ingress_binding_v1_activation_height: None,
             heartbeat_block_activation_height: None,
             block_clock_activation_height: None,
             late_vote_window_ms: None,
@@ -471,6 +494,7 @@ impl Genesis {
             consensus_v2_timeout_qc_merge_activation_height: None,
             governance_bft_quorum_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
+            orchard_ingress_binding_v1_activation_height: None,
             heartbeat_block_activation_height: None,
             block_clock_activation_height: None,
             late_vote_window_ms: None,
@@ -527,6 +551,11 @@ impl Genesis {
         }
         if self.fastpay_recovery_v2_activation_height == Some(0) {
             return Err("genesis fastpay_recovery_v2_activation_height must be positive".to_string());
+        }
+        if self.orchard_ingress_binding_v1_activation_height == Some(0) {
+            return Err(
+                "genesis orchard_ingress_binding_v1_activation_height must be positive".to_string(),
+            );
         }
         if let Some(activation) = self.block_clock_activation_height {
             if activation == 0 {
@@ -773,6 +802,16 @@ pub struct StatusReport {
     /// is bootstrapped. A local read, not part of any signed or hashed bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fastpay_committee: Option<FastPayCommitteeHealthV1>,
+    /// Effective `orchard_ingress_binding_v1_activation_height` (earliest of
+    /// genesis and governance). Absent while unset; builders attach
+    /// `commitment_opening` only once this height is reported set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchard_ingress_binding_v1_activation_height: Option<u64>,
+    /// Whether `orchard_ingress_binding_v1` is active at `block_height`
+    /// (`false` during the pre-activation window between ratification and the
+    /// activation height, `true` at/after activation). Omitted while unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchard_ingress_binding_v1_active: Option<bool>,
 }
 
 impl StatusReport {

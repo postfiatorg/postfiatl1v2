@@ -1332,6 +1332,36 @@ fn build_and_store_note(
         })?
         .to_string();
     let record_id = output_commitment.clone();
+    let new_g_d = wallet_note.note.g_d.as_hex();
+    let new_pk_d = wallet_note.note.pk_d.as_hex();
+    if let Ok(entries) = fs::read_dir(&config.vault_dir) {
+        for entry in entries.flatten() {
+            let entry_path = entry.path();
+            if entry_path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(existing) = fs::read(&entry_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .ok_or(())
+            else {
+                continue;
+            };
+            let existing_note = existing.get("wallet_note").and_then(|w| w.get("note"));
+            let existing_g_d = existing_note
+                .and_then(|n| n.get("g_d"))
+                .and_then(Value::as_str);
+            let existing_pk_d = existing_note
+                .and_then(|n| n.get("pk_d"))
+                .and_then(Value::as_str);
+            if existing_g_d == Some(new_g_d) && existing_pk_d == Some(new_pk_d) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "asset_orchard_ingress_reused_note_seed: generated note collides with an existing local vault recipient (g_d, pk_d); retry with a fresh note seed",
+                ));
+            }
+        }
+    }
     let record = json!({
         "schema": NOTE_VAULT_SCHEMA,
         "created_at_unix_ms": unix_ms()?,
