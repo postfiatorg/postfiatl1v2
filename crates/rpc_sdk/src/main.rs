@@ -44,12 +44,14 @@ use postfiat_rpc_sdk::{
     shield_batch_migrate_request, shield_batch_mint_request,
     shield_batch_orchard_deposit_json_request, shield_batch_orchard_deposit_request,
     shield_batch_orchard_request, shield_batch_orchard_withdraw_request,
-    shield_batch_spend_request, shield_batch_swap_json_request, shield_batch_swap_request,
+    shield_batch_spend_request, shield_batch_swap_json_request,
+    shield_batch_swap_json_request_for_height, shield_batch_swap_request,
     shield_disclose_request, shield_scan_request, shield_turnstile_request, status_request,
     transfer_fee_quote_request, tx_request_with_audit, validate_local_keys_request,
     validate_market_ops_status_response_for_request, validate_owned_certificate_response,
     validate_owned_objects_response, validate_owned_recovery_status_response,
     validate_request_file, validate_response_file, validate_response_kind_with_context,
+    validate_shield_batch_swap_response_for_height,
     validators_request, vault_bridge_route_request, vault_bridge_status_request,
     verify_blocks_request, verify_bridge_request, verify_mempool_request, verify_shielded_request,
     verify_state_request, wallet_backup_from_master_seed, wallet_dual_sign_fastswap_intent,
@@ -642,7 +644,8 @@ fn write_request(flags: &[String]) -> Result<(), String> {
                     shield_batch_swap_request(id, swap_file, batch_file)
                 }
                 (None, Some(swap_json), None) => {
-                    let mut request = shield_batch_swap_json_request(id, swap_json);
+                    let mut request =
+                        build_cli_shield_batch_swap_json_request(id, swap_json, flags)?;
                     if let Some(batch_file) = batch_file {
                         request = request
                             .with_param("batch_file", batch_file)
@@ -654,7 +657,8 @@ fn write_request(flags: &[String]) -> Result<(), String> {
                     let swap_json = fs::read_to_string(swap_json_file).map_err(|error| {
                         format!("swap JSON read failed at {swap_json_file}: {error}")
                     })?;
-                    let mut request = shield_batch_swap_json_request(id, swap_json);
+                    let mut request =
+                        build_cli_shield_batch_swap_json_request(id, &swap_json, flags)?;
                     if let Some(batch_file) = batch_file {
                         request = request
                             .with_param("batch_file", batch_file)
@@ -1227,6 +1231,22 @@ fn validate_response(flags: &[String]) -> Result<(), String> {
             )?;
             validate_owned_certificate_response(&response, request)
                 .map_err(|error| format!("response validation failed at {input}: {error}"))?;
+        } else if expected_kind == RpcResponseKind::ShieldBatchSwap {
+            if let Some((block_height, activation_height)) = sound_circuits_height_flags(flags)? {
+                validate_shield_batch_swap_response_for_height(
+                    &response,
+                    block_height,
+                    activation_height,
+                )
+                .map_err(|error| format!("response validation failed at {input}: {error}"))?;
+            } else {
+                validate_response_kind_with_context(
+                    &response,
+                    expected_kind,
+                    archive_context.as_ref(),
+                )
+                .map_err(|error| format!("response validation failed at {input}: {error}"))?;
+            }
         } else {
             validate_response_kind_with_context(&response, expected_kind, archive_context.as_ref())
                 .map_err(|error| format!("response validation failed at {input}: {error}"))?;
@@ -1234,6 +1254,48 @@ fn validate_response(flags: &[String]) -> Result<(), String> {
     }
     println!("rpc_response=ok id={} ok={}", response.id, response.ok);
     Ok(())
+}
+
+fn sound_circuits_height_flags(flags: &[String]) -> Result<Option<(u64, Option<u64>)>, String> {
+    let block_height = optional_u64_flag(flags, "--block-height")?;
+    let activation_height = optional_u64_flag(flags, "--sound-circuits-activation-height")?;
+    if activation_height == Some(0) {
+        return Err("--sound-circuits-activation-height must be positive".to_string());
+    }
+    match (block_height, activation_height) {
+        (Some(height), activation) => Ok(Some((height, activation))),
+        (None, Some(_)) => {
+            Err("--sound-circuits-activation-height requires --block-height".to_string())
+        }
+        (None, None) => Ok(None),
+    }
+}
+
+fn build_cli_shield_batch_swap_json_request(
+    id: &str,
+    swap_json: &str,
+    flags: &[String],
+) -> Result<postfiat_rpc_sdk::RpcRequest, String> {
+    if let Some((block_height, activation_height)) = sound_circuits_height_flags(flags)? {
+        return shield_batch_swap_json_request_for_height(
+            id,
+            swap_json,
+            block_height,
+            activation_height,
+        )
+        .map_err(|error| format!("shield_batch_swap height validation failed: {error}"));
+    }
+    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(swap_json) {
+        if parsed.as_object().is_some_and(|obj| {
+            obj.contains_key("pool_domain") || obj.contains_key("randomized_verification_keys")
+        }) {
+            return Err(
+                "Asset-Orchard shield_batch_swap requires --block-height (and --sound-circuits-activation-height when scheduled)"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(shield_batch_swap_json_request(id, swap_json))
 }
 
 fn write_wallet_backup(flags: &[String]) -> Result<(), String> {
@@ -4152,6 +4214,123 @@ mod atomic_swap_cli_tests {
         wrong_quorum_committee.quorum = 4;
         write_json_output(committee_path.to_str().unwrap(), &wrong_quorum_committee).unwrap();
         assert!(write_verified_fastpay_apply_v3(&both_flags).is_err());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cli_shield_batch_swap_json_requires_and_enforces_sound_circuits_height() {
+        let root = std::env::temp_dir().join(format!(
+            "postfiat-rpc-sdk-cli-swap-height-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let v5_swap = serde_json::json!({
+            "version": 1,
+            "schema": "postfiat-asset-orchard-swap-action-v1",
+            "pool_id": "asset-orchard-v1",
+            "proof_system_id": "postfiat.privacy.asset-orchard-halo2.v1",
+            "circuit_id": postfiat_rpc_sdk::ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1,
+            "pool_domain": "00".repeat(32),
+            "anchor": "01".repeat(32),
+            "nullifiers": ["02".repeat(32), "03".repeat(32)],
+            "randomized_verification_keys": ["04".repeat(32), "05".repeat(32)],
+            "output_commitments": ["06".repeat(32), "07".repeat(32)],
+            "encrypted_outputs": ["08".repeat(64), "09".repeat(64)],
+            "pricing_claim": {
+                "nav_epoch": 59,
+                "reserve_packet_hash": "0e".repeat(48),
+                "ratio_numerator": 9,
+                "ratio_denominator": 5,
+                "mode": "at_nav_with_band",
+                "band_bps": 0,
+                "base_asset_tag_lo": "0f".repeat(16),
+                "base_asset_tag_hi": "10".repeat(16),
+                "quote_asset_tag_lo": "11".repeat(16),
+                "quote_asset_tag_hi": "12".repeat(16)
+            },
+            "swap_binding_hash": "0a".repeat(64),
+            "fee": 0,
+            "proof": "0b".repeat(128),
+            "spend_authorization_signatures": ["0c".repeat(64), "0d".repeat(64)]
+        })
+        .to_string();
+        let v4_swap = v5_swap.replace(
+            postfiat_rpc_sdk::ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1,
+            postfiat_rpc_sdk::ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER,
+        );
+        let out_path = root.join("req.json");
+        let out_str = out_path.to_str().unwrap().to_string();
+
+        // Missing --block-height fails closed for Asset-Orchard swaps.
+        let missing_flags = vec![
+            "--method".to_string(),
+            METHOD_SHIELD_BATCH_SWAP.to_string(),
+            "--output".to_string(),
+            out_str.clone(),
+            "--swap-json".to_string(),
+            v4_swap.clone(),
+        ];
+        assert!(write_request(&missing_flags).is_err());
+
+        // Pre-cutover (tip=10, H=12): v4 succeeds, v5 fails.
+        let pre_v4_flags = vec![
+            "--method".to_string(),
+            METHOD_SHIELD_BATCH_SWAP.to_string(),
+            "--output".to_string(),
+            out_str.clone(),
+            "--swap-json".to_string(),
+            v4_swap.clone(),
+            "--block-height".to_string(),
+            "10".to_string(),
+            "--sound-circuits-activation-height".to_string(),
+            "12".to_string(),
+        ];
+        write_request(&pre_v4_flags).expect("pre-cutover v4 swap request");
+
+        let pre_v5_flags = vec![
+            "--method".to_string(),
+            METHOD_SHIELD_BATCH_SWAP.to_string(),
+            "--output".to_string(),
+            out_str.clone(),
+            "--swap-json".to_string(),
+            v5_swap.clone(),
+            "--block-height".to_string(),
+            "10".to_string(),
+            "--sound-circuits-activation-height".to_string(),
+            "12".to_string(),
+        ];
+        assert!(write_request(&pre_v5_flags).is_err());
+
+        // At cutover (tip=11, H=12 -> next=12): v5 succeeds, v4 fails.
+        let at_v5_flags = vec![
+            "--method".to_string(),
+            METHOD_SHIELD_BATCH_SWAP.to_string(),
+            "--output".to_string(),
+            out_str.clone(),
+            "--swap-json".to_string(),
+            v5_swap,
+            "--block-height".to_string(),
+            "11".to_string(),
+            "--sound-circuits-activation-height".to_string(),
+            "12".to_string(),
+        ];
+        write_request(&at_v5_flags).expect("at-cutover v5 swap request");
+
+        let at_v4_flags = vec![
+            "--method".to_string(),
+            METHOD_SHIELD_BATCH_SWAP.to_string(),
+            "--output".to_string(),
+            out_str,
+            "--swap-json".to_string(),
+            v4_swap,
+            "--block-height".to_string(),
+            "11".to_string(),
+            "--sound-circuits-activation-height".to_string(),
+            "12".to_string(),
+        ];
+        assert!(write_request(&at_v4_flags).is_err());
 
         let _ = fs::remove_dir_all(root);
     }

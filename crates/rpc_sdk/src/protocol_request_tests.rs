@@ -683,7 +683,7 @@
             "schema": ASSET_ORCHARD_SWAP_ACTION_SCHEMA_V1,
             "pool_id": ASSET_ORCHARD_POOL_ID_V1,
             "proof_system_id": ASSET_ORCHARD_PROOF_SYSTEM_ID_V1,
-            "circuit_id": ASSET_ORCHARD_CIRCUIT_ID_V1,
+            "circuit_id": ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1,
             "pool_domain": "00".repeat(32),
             "anchor": "01".repeat(32),
             "nullifiers": ["02".repeat(32), "03".repeat(32)],
@@ -5171,13 +5171,60 @@
         validate_response_kind(&pending_resp, RpcResponseKind::Status)
             .expect("status with pending sound-circuits fields passes");
 
+        // Finalized tip H - 1 (block_height = 11, H = 12): active at block_height is false.
+        let mut pre_tip = base_status.clone();
+        pre_tip["block_height"] = json!(11);
+        pre_tip["asset_orchard_sound_circuits_v1_activation_height"] = json!(12);
+        pre_tip["asset_orchard_sound_circuits_v1_active"] = json!(false);
+        let pre_tip_resp = success_response("status-pre-tip", &pre_tip, vec![]).expect("pre tip");
+        validate_response_kind(&pre_tip_resp, RpcResponseKind::Status)
+            .expect("status at finalized tip H - 1 with active=false passes");
+
+        // Finalized tip H (block_height = 12, H = 12): active at block_height is true.
         let mut active = base_status.clone();
-        active["block_height"] = json!(11);
+        active["block_height"] = json!(12);
         active["asset_orchard_sound_circuits_v1_activation_height"] = json!(12);
         active["asset_orchard_sound_circuits_v1_active"] = json!(true);
         let active_resp = success_response("status-active", &active, vec![]).expect("active");
         validate_response_kind(&active_resp, RpcResponseKind::Status)
-            .expect("status with active sound-circuits fields passes");
+            .expect("status with active sound-circuits fields at finalized tip H passes");
+
+        // Cross-field consistency refusals:
+        let mut active_without_height = base_status.clone();
+        active_without_height["asset_orchard_sound_circuits_v1_active"] = json!(true);
+        let resp =
+            success_response("status-active-no-height", &active_without_height, vec![]).unwrap();
+        assert!(validate_response_kind(&resp, RpcResponseKind::Status).is_err());
+
+        let mut active_with_null_height = base_status.clone();
+        active_with_null_height["asset_orchard_sound_circuits_v1_activation_height"] = json!(null);
+        active_with_null_height["asset_orchard_sound_circuits_v1_active"] = json!(true);
+        let resp =
+            success_response("status-active-null-height", &active_with_null_height, vec![])
+                .unwrap();
+        assert!(validate_response_kind(&resp, RpcResponseKind::Status).is_err());
+
+        let mut premature_active = base_status.clone();
+        premature_active["block_height"] = json!(11);
+        premature_active["asset_orchard_sound_circuits_v1_activation_height"] = json!(12);
+        premature_active["asset_orchard_sound_circuits_v1_active"] = json!(true);
+        let resp = success_response("status-premature-active", &premature_active, vec![]).unwrap();
+        assert!(validate_response_kind(&resp, RpcResponseKind::Status).is_err());
+
+        let mut stale_inactive = base_status.clone();
+        stale_inactive["block_height"] = json!(12);
+        stale_inactive["asset_orchard_sound_circuits_v1_activation_height"] = json!(12);
+        stale_inactive["asset_orchard_sound_circuits_v1_active"] = json!(false);
+        let resp = success_response("status-stale-inactive", &stale_inactive, vec![]).unwrap();
+        assert!(validate_response_kind(&resp, RpcResponseKind::Status).is_err());
+
+        // Matching cross-field checks for orchard_ingress_binding_v1_* fields:
+        let mut bad_ingress = base_status.clone();
+        bad_ingress["block_height"] = json!(11);
+        bad_ingress["orchard_ingress_binding_v1_activation_height"] = json!(12);
+        bad_ingress["orchard_ingress_binding_v1_active"] = json!(true);
+        let resp = success_response("status-bad-ingress", &bad_ingress, vec![]).unwrap();
+        assert!(validate_response_kind(&resp, RpcResponseKind::Status).is_err());
 
         let mut bad_height = base_status.clone();
         bad_height["asset_orchard_sound_circuits_v1_activation_height"] = json!(0);
@@ -5190,4 +5237,88 @@
         let bad_active_resp =
             success_response("status-bad-active", &bad_active, vec![]).expect("bad active");
         assert!(validate_response_kind(&bad_active_resp, RpcResponseKind::Status).is_err());
+    }
+
+    #[test]
+    fn shield_batch_swap_and_archive_response_validation_enforces_circuit_generations() {
+        let hex96 = "aa".repeat(48);
+        let v5_swap = valid_asset_orchard_swap_json();
+        let v4_swap = v5_swap.replace(
+            ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1,
+            ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER,
+        );
+        let v3_swap = v5_swap.replace(
+            ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1,
+            ASSET_ORCHARD_SWAP_CIRCUIT_ID_HISTORICAL_V3,
+        );
+        let bogus_swap = v5_swap.replace(
+            ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1,
+            "asset_orchard.swap.pricing_bound.v99",
+        );
+
+        let batch_resp = |id: &str, swap_json: &str| {
+            success_response(
+                id,
+                &json!({
+                    "batch_id": hex96,
+                    "actions": [{
+                        "kind": "shielded_swap_v1",
+                        "swap_json": swap_json,
+                    }]
+                }),
+                vec![],
+            )
+            .expect("batch response")
+        };
+
+        // Generic live batch response accepts v4 and v5, refuses historical v3 and unknown v99.
+        let v4_resp = batch_resp("swap-v4", &v4_swap);
+        let v5_resp = batch_resp("swap-v5", &v5_swap);
+        let v3_resp = batch_resp("swap-v3", &v3_swap);
+        let bogus_resp = batch_resp("swap-v99", &bogus_swap);
+        validate_response_kind(&v4_resp, RpcResponseKind::ShieldBatchSwap)
+            .expect("v4 live batch response accepted");
+        validate_response_kind(&v5_resp, RpcResponseKind::ShieldBatchSwap)
+            .expect("v5 live batch response accepted");
+        assert!(validate_response_kind(&v3_resp, RpcResponseKind::ShieldBatchSwap).is_err());
+        assert!(validate_response_kind(&bogus_resp, RpcResponseKind::ShieldBatchSwap).is_err());
+
+        // Height-bound live batch response validation accepts ONLY the active generation:
+        // Unset (None): v4 only.
+        validate_shield_batch_swap_response_for_height(&v4_resp, 10, None)
+            .expect("unset accepts v4");
+        assert!(validate_shield_batch_swap_response_for_height(&v5_resp, 10, None).is_err());
+        assert!(validate_shield_batch_swap_response_for_height(&v3_resp, 10, None).is_err());
+        // Before H=12 (tip=10 -> next=11): v4 only.
+        validate_shield_batch_swap_response_for_height(&v4_resp, 10, Some(12))
+            .expect("before H accepts v4");
+        assert!(validate_shield_batch_swap_response_for_height(&v5_resp, 10, Some(12)).is_err());
+        // At H=12 (tip=11 -> next=12): v5 only.
+        validate_shield_batch_swap_response_for_height(&v5_resp, 11, Some(12))
+            .expect("at H accepts v5");
+        assert!(validate_shield_batch_swap_response_for_height(&v4_resp, 11, Some(12)).is_err());
+        // After H=12 (tip=15 -> next=16): v5 only.
+        validate_shield_batch_swap_response_for_height(&v5_resp, 15, Some(12))
+            .expect("after H accepts v5");
+        assert!(validate_shield_batch_swap_response_for_height(&v4_resp, 15, Some(12)).is_err());
+
+        // Archive shielded payload accepts every pinned historical and current swap circuit ID (v3, v4, v5)
+        // and rejects unknown IDs.
+        for (label, swap_json) in [("v3", &v3_swap), ("v4", &v4_swap), ("v5", &v5_swap)] {
+            let archive_payload = json!({
+                "actions": [{
+                    "kind": "shielded_swap_v1",
+                    "swap_json": swap_json,
+                }]
+            });
+            validate_shielded_archive_payload(&archive_payload)
+                .unwrap_or_else(|err| panic!("archive payload {label} must pass: {err}"));
+        }
+        let bogus_archive_payload = json!({
+            "actions": [{
+                "kind": "shielded_swap_v1",
+                "swap_json": bogus_swap,
+            }]
+        });
+        assert!(validate_shielded_archive_payload(&bogus_archive_payload).is_err());
     }

@@ -270,6 +270,8 @@ pub const ORCHARD_WITHDRAW_POLICY_ID: &str = "postfiat.orchard.withdraw.v1";
 const ASSET_ORCHARD_SWAP_ACTION_SCHEMA_V1: &str = "postfiat-asset-orchard-swap-action-v1";
 const ASSET_ORCHARD_POOL_ID_V1: &str = "asset-orchard-v1";
 const ASSET_ORCHARD_PROOF_SYSTEM_ID_V1: &str = "postfiat.privacy.asset-orchard-halo2.v1";
+pub const ASSET_ORCHARD_SWAP_CIRCUIT_ID_HISTORICAL_V3: &str =
+    "asset_orchard.swap.pricing_bound.v3";
 pub const ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER: &str =
     "asset_orchard.swap.pricing_bound.v4";
 pub const ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1: &str = "asset_orchard.swap.pricing_bound.v5";
@@ -277,8 +279,6 @@ pub const ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER: &str =
     "asset_orchard.private_egress.v2";
 pub const ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1: &str =
     "asset_orchard.private_egress.v3";
-#[cfg(test)]
-const ASSET_ORCHARD_CIRCUIT_ID_V1: &str = ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1;
 
 /// Returns whether the sound Asset-Orchard circuits (`v5` swap, `v3` private egress/primary)
 /// are active for the next block after `block_height` (`block_height + 1 >= activation_height`).
