@@ -185,14 +185,22 @@ impl Circuit<pallas::Base> for QRangeAdversarialCircuit {
 #[test]
 fn claim_a_range_check_rejects_out_of_range_and_accepts_honest_under_production_cs() {
     let honest_cases = [
-        ("64-bit max (2^64 - 1)", 64usize, pallas::Base::from(u64::MAX)),
+        (
+            "64-bit max (2^64 - 1)",
+            64usize,
+            pallas::Base::from(u64::MAX),
+        ),
         ("64-bit zero", 64, pallas::Base::ZERO),
         (
             "128-bit max (2^128 - 1)",
             128,
             pallas::Base::from_u128(u128::MAX),
         ),
-        ("32-bit max (2^32 - 1)", 32, pallas::Base::from(u32::MAX as u64)),
+        (
+            "32-bit max (2^32 - 1)",
+            32,
+            pallas::Base::from(u32::MAX as u64),
+        ),
         ("1-bit max (1)", 1, pallas::Base::ONE),
     ];
     for (name, bit_len, target) in honest_cases {
@@ -373,12 +381,8 @@ impl Circuit<pallas::Base> for DecompAndPackCircuit {
                     for (bit_index, bit) in bits.iter().enumerate() {
                         config.q_range.enable(&mut region, bit_index)?;
                         let weight = two_pow(bit_index);
-                        let bit_cell = bit.copy_advice(
-                            || "bit",
-                            &mut region,
-                            config.advice[0],
-                            bit_index,
-                        )?;
+                        let bit_cell =
+                            bit.copy_advice(|| "bit", &mut region, config.advice[0], bit_index)?;
                         region.assign_fixed(
                             || "weight",
                             config.fixed[0],
@@ -471,10 +475,14 @@ fn claim_a_decomposition_and_packed_subpiece_reject_forged_and_accept_honest() {
             y_odd_value: y_odd,
             tamper,
         };
-        let err = MockProver::run(11, &circuit, vec![vec![target, expected_packed, expected_lsb]])
-            .expect("mock prover")
-            .verify()
-            .expect_err(&format!("fixed decomposition/packing must refuse {label}"));
+        let err = MockProver::run(
+            11,
+            &circuit,
+            vec![vec![target, expected_packed, expected_lsb]],
+        )
+        .expect("mock prover")
+        .verify()
+        .expect_err(&format!("fixed decomposition/packing must refuse {label}"));
         println!("CLAIM A decomp+pack refused [{label}]: {err:?}");
     }
 }
@@ -729,26 +737,30 @@ fn assign_message_piece_binding_with_tamper(
             for (row, (subpiece_cell_in, num_bits)) in subpieces.iter().enumerate() {
                 q_accumulate.enable(&mut region, row)?;
                 let weight = two_pow(bit_offset);
-                let subpiece_cell = if matches!(tamper, QAccumulateTamper::TamperSubpiece0)
-                    && row == 0
-                {
-                    let tampered = region.assign_advice(
-                        || "tampered subpiece",
-                        subpiece_col,
-                        row,
-                        || subpiece_cell_in.value().copied().map(|v| v + pallas::Base::ONE),
-                    )?;
-                    // Deliberately keep copy constraint to verify copy/gate rejects mismatch.
-                    region.constrain_equal(tampered.cell(), subpiece_cell_in.cell())?;
-                    tampered
-                } else {
-                    subpiece_cell_in.copy_advice(
-                        || "message subpiece",
-                        &mut region,
-                        subpiece_col,
-                        row,
-                    )?
-                };
+                let subpiece_cell =
+                    if matches!(tamper, QAccumulateTamper::TamperSubpiece0) && row == 0 {
+                        let tampered = region.assign_advice(
+                            || "tampered subpiece",
+                            subpiece_col,
+                            row,
+                            || {
+                                subpiece_cell_in
+                                    .value()
+                                    .copied()
+                                    .map(|v| v + pallas::Base::ONE)
+                            },
+                        )?;
+                        // Deliberately keep copy constraint to verify copy/gate rejects mismatch.
+                        region.constrain_equal(tampered.cell(), subpiece_cell_in.cell())?;
+                        tampered
+                    } else {
+                        subpiece_cell_in.copy_advice(
+                            || "message subpiece",
+                            &mut region,
+                            subpiece_col,
+                            row,
+                        )?
+                    };
                 region.assign_fixed(
                     || "message subpiece weight",
                     weight_col,
@@ -1309,7 +1321,10 @@ fn pallas_255bit_canonicity_accepts_canonical_and_rejects_non_canonical_and_tamp
     // Non-canonical 255-bit decompositions v + p (which equal v mod p with FLIPPED LSB!) refused.
     for (label, v) in [
         ("0 represented as p (LSB flipped 0->1)", pallas::Base::ZERO),
-        ("7 represented as 7 + p (LSB flipped 1->0)", pallas::Base::from(7u64)),
+        (
+            "7 represented as 7 + p (LSB flipped 1->0)",
+            pallas::Base::from(7u64),
+        ),
         (
             "2^126 represented as 2^126 + p (high bit 126 set with msb=1)",
             pallas::Base::from_u128(1u128 << 126),
@@ -1323,7 +1338,9 @@ fn pallas_255bit_canonicity_accepts_canonical_and_rejects_non_canonical_and_tamp
         let err = MockProver::run(11, &circuit, vec![vec![v]])
             .expect("mock prover")
             .verify()
-            .expect_err(&format!("non-canonical 255-bit witness must be refused: {label}"));
+            .expect_err(&format!(
+                "non-canonical 255-bit witness must be refused: {label}"
+            ));
         println!("CANONICITY non-canonical refused [{label}]: {err:?}");
     }
 
@@ -1355,13 +1372,8 @@ fn fee_rows_and_note_padding_are_constant_constrained_to_zero() {
     let in0 = leg("a651", 5);
     let in1 = leg("pfUSDC", 9);
     let fields = public_fields();
-    let circuit = AssetOrchardSwapConservationCircuit::new(
-        [in0, in1],
-        [in1, in0],
-        true,
-        &fields,
-    )
-    .expect("swap circuit");
+    let circuit = AssetOrchardSwapConservationCircuit::new([in0, in1], [in1, in0], true, &fields)
+        .expect("swap circuit");
     let honest_instance = circuit.public_instance().expect("public instance");
     assert_eq!(honest_instance[16], pallas::Base::ZERO);
     MockProver::run(
@@ -1372,21 +1384,43 @@ fn fee_rows_and_note_padding_are_constant_constrained_to_zero() {
     .expect("mock prover")
     .assert_satisfied();
 
-    // Tamper fee instance row to 1 (constant constraint on row 16 fails even independently of h_action).
+    // Tamper fee instance row to 1 AND recompute h_action (rows 26..=27) so that
+    // ONLY the constant-0 constraint on public_instance[16] (not h_action) rejects.
     let mut nonzero_fee_instance = honest_instance;
     nonzero_fee_instance[16] = pallas::Base::ONE;
+    let swap_h_inputs = h_action_poseidon_inputs_from_public_instance(&nonzero_fee_instance)
+        .expect("swap h_action inputs");
+    let swap_h_out = crate::asset_orchard::poseidon_hash2(
+        "postfiat.asset_orchard.h_action.v1",
+        &swap_h_inputs[2..],
+    )
+    .expect("swap h_action hash");
+    nonzero_fee_instance[26] = swap_h_out[0];
+    nonzero_fee_instance[27] = swap_h_out[1];
+    let mut nonzero_fee_circuit = circuit.clone();
+    nonzero_fee_circuit.public_instance = Some(nonzero_fee_instance);
     let err = MockProver::run(
         ASSET_ORCHARD_CONSERVATION_CORE_K,
-        &circuit,
+        &nonzero_fee_circuit,
         vec![nonzero_fee_instance.to_vec()],
     )
     .expect("mock prover")
     .verify()
-    .expect_err("swap circuit must refuse nonzero public_instance[16] fee");
-    println!("CONSTANT CHECK swap fee=1 refused: {err:?}");
+    .expect_err(
+        "swap circuit must refuse nonzero public_instance[16] fee even with valid h_action",
+    );
+    assert!(
+        !err.is_empty()
+            && err
+                .iter()
+                .all(|failure| matches!(failure, halo2_proofs::dev::VerifyFailure::Permutation { .. })),
+        "swap fee=1 with recomputed h_action must fail solely on row-16 constant/permutation constraint, got: {err:?}"
+    );
+    println!("CONSTANT CHECK swap fee=1 isolated (recomputed h_action) refused: {err:?}");
 
     // 2. Private egress public_instance[8] (fee_field) must be 0.
-    let mut egress_instance = [pallas::Base::ZERO; ASSET_ORCHARD_PRIVATE_EGRESS_PUBLIC_INSTANCE_LEN];
+    let mut egress_instance =
+        [pallas::Base::ZERO; ASSET_ORCHARD_PRIVATE_EGRESS_PUBLIC_INSTANCE_LEN];
     egress_instance[0] = pallas::Base::from(1u64);
     egress_instance[5] = pallas::Base::from(2u64);
     egress_instance[7] = pallas::Base::from(10u64);
@@ -1430,16 +1464,23 @@ fn fee_rows_and_note_padding_are_constant_constrained_to_zero() {
         .expect_err("private egress circuit must refuse nonzero public_instance[8] fee even with valid h_action");
     println!("CONSTANT CHECK private egress fee=1 refused: {err:?}");
 
-    // 3. Note 3-bit zero padding bits are constant-constrained to 0.
+    // 3. Production `synthesize_note_source_bits` constrains all 3 note padding bits
+    // to VK-committed constant 0 (`assign_advice_from_constant(..., ZERO)`).
     #[derive(Clone, Debug)]
-    struct PaddingConstantCircuit {
-        tamper_bit: Option<usize>,
+    struct ProductionNotePaddingCircuit {
+        pool_domain: pallas::Base,
+        note: AssetOrchardSwapNoteWitness,
+        constrain_bit_to_one: Option<usize>,
     }
-    impl Circuit<pallas::Base> for PaddingConstantCircuit {
+    impl Circuit<pallas::Base> for ProductionNotePaddingCircuit {
         type Config = AssetOrchardSwapConservationConfig;
         type FloorPlanner = SimpleFloorPlanner;
         fn without_witnesses(&self) -> Self {
-            Self { tamper_bit: None }
+            Self {
+                pool_domain: pallas::Base::ZERO,
+                note: AssetOrchardSwapNoteWitness::dummy_for_shape(),
+                constrain_bit_to_one: self.constrain_bit_to_one,
+            }
         }
         fn configure(meta: &mut ConstraintSystem<pallas::Base>) -> Self::Config {
             AssetOrchardSwapConservationCircuit::configure(meta)
@@ -1450,53 +1491,107 @@ fn fee_rows_and_note_padding_are_constant_constrained_to_zero() {
             mut layouter: impl Layouter<pallas::Base>,
         ) -> Result<(), Error> {
             AssetOrchardSinsemillaChip::load(config.sinsemilla.clone(), &mut layouter)?;
-            let padding = layouter.assign_region(
-                || "note zero padding bits",
+            let (pool_domain_cell, leg_cells) = layouter.assign_region(
+                || "note padding test inputs",
                 |mut region| {
-                    (0..3usize)
-                        .map(|row| {
-                            let val = if self.tamper_bit == Some(row) {
-                                pallas::Base::ONE
-                            } else {
-                                pallas::Base::ZERO
-                            };
-                            let cell = region.assign_advice(
-                                || "zero padding bit",
-                                config.advice[6],
-                                row,
-                                || Value::known(val),
-                            )?;
-                            region.constrain_constant(cell.cell(), pallas::Base::ZERO)?;
-                            Ok(cell)
-                        })
-                        .collect::<Result<Vec<_>, Error>>()
+                    let pool = region.assign_advice(
+                        || "pool_domain",
+                        config.advice[0],
+                        0,
+                        || Value::known(self.pool_domain),
+                    )?;
+                    let lo = region.assign_advice(
+                        || "asset_tag_lo",
+                        config.advice[1],
+                        0,
+                        || Value::known(pallas::Base::from_u128(self.note.note.asset_tag.lo)),
+                    )?;
+                    let hi = region.assign_advice(
+                        || "asset_tag_hi",
+                        config.advice[2],
+                        0,
+                        || Value::known(pallas::Base::from_u128(self.note.note.asset_tag.hi)),
+                    )?;
+                    let value = region.assign_advice(
+                        || "value",
+                        config.advice[3],
+                        0,
+                        || Value::known(pallas::Base::from(self.note.note.value)),
+                    )?;
+                    Ok((pool, vec![lo, hi, value]))
                 },
             )?;
-            let packed = synthesize_packed_bit_subpiece(&mut layouter, &config, "padding", &padding)?;
-            layouter.constrain_instance(packed.inner().cell(), config.instance, 0)?;
+            let source_bits = synthesize_note_source_bits(
+                &mut layouter,
+                &config,
+                "production padding check",
+                &self.note,
+                pool_domain_cell,
+                self.pool_domain,
+                &leg_cells,
+                false,
+            )?;
+            assert_eq!(source_bits.padding.len(), 3);
+            if let Some(bit_idx) = self.constrain_bit_to_one {
+                layouter.assign_region(
+                    || "assert padding bit bound to constant zero",
+                    |mut region| {
+                        let one = region.assign_advice_from_constant(
+                            || "constant one",
+                            config.advice[0],
+                            0,
+                            pallas::Base::ONE,
+                        )?;
+                        let pad = source_bits.padding[bit_idx].copy_advice(
+                            || "copied padding bit",
+                            &mut region,
+                            config.advice[1],
+                            0,
+                        )?;
+                        region.constrain_equal(pad.cell(), one.cell())?;
+                        Ok(())
+                    },
+                )?;
+            }
             Ok(())
         }
     }
 
+    let pad_pool_domain = public_fields().pool_domain;
+    let pad_note = note_witness(pad_pool_domain, "a651", 5, 71);
     MockProver::run(
-        11,
-        &PaddingConstantCircuit { tamper_bit: None },
-        vec![vec![pallas::Base::ZERO]],
+        13,
+        &ProductionNotePaddingCircuit {
+            pool_domain: pad_pool_domain,
+            note: pad_note.clone(),
+            constrain_bit_to_one: None,
+        },
+        vec![vec![]],
     )
     .expect("mock prover")
     .assert_satisfied();
     for bit_idx in 0..3 {
         let err = MockProver::run(
-            11,
-            &PaddingConstantCircuit {
-                tamper_bit: Some(bit_idx),
+            13,
+            &ProductionNotePaddingCircuit {
+                pool_domain: pad_pool_domain,
+                note: pad_note.clone(),
+                constrain_bit_to_one: Some(bit_idx),
             },
-            vec![vec![two_pow(bit_idx)]],
+            vec![vec![]],
         )
         .expect("mock prover")
         .verify()
-        .expect_err("non-zero padding bit must fail constant constraint");
-        println!("CONSTANT CHECK padding bit {bit_idx}=1 refused: {err:?}");
+        .expect_err("production synthesize_note_source_bits padding bit must reject constant 1");
+        assert!(
+            !err.is_empty()
+                && err.iter().all(|failure| matches!(
+                    failure,
+                    halo2_proofs::dev::VerifyFailure::Permutation { .. }
+                )),
+            "production padding bit {bit_idx} constrained to 1 must fail permutation/constant check: {err:?}"
+        );
+        println!("CONSTANT CHECK production synthesize_note_source_bits padding bit {bit_idx}=1 refused: {err:?}");
     }
 }
 
@@ -1865,7 +1960,12 @@ impl Circuit<pallas::Base> for QPublicDistinctCircuit {
             |mut region| {
                 config.q_public_distinct.enable(&mut region, 0)?;
                 region.assign_advice(|| "left", config.advice[0], 0, || Value::known(self.left))?;
-                region.assign_advice(|| "right", config.advice[0], 1, || Value::known(self.right))?;
+                region.assign_advice(
+                    || "right",
+                    config.advice[0],
+                    1,
+                    || Value::known(self.right),
+                )?;
                 region.assign_advice(
                     || "inverse",
                     config.advice[1],
@@ -1935,5 +2035,796 @@ fn gate_test_q_public_distinct_refuses_equal_values_and_single_cell_tampers() {
             .verify()
             .expect_err(&format!("q_public_distinct must refuse {label}"));
         println!("GATE TEST q_public_distinct tamper refused [{label}]: {err:?}");
+    }
+}
+
+// ============================================================================
+// Finding 4: Production helper negative tests (canonicity msb=0/prod helper,
+// rem_bits==0 range check, encoded note point, 1-bit decomposition, output rho,
+// full-witness Private Egress negative cases, and invalid-length error guards)
+// ============================================================================
+
+#[test]
+fn production_helper_range_check_rem_bits_zero_and_one_bit_decomposition_and_canonicity_branches() {
+    // 1. `synthesize_range_check` `rem_bits == 0` branch: 10-bit (1 word) and 130-bit (13 words).
+    for (bit_len, max_valid, first_invalid) in [
+        (10usize, two_pow(10) - pallas::Base::ONE, two_pow(10)),
+        (130usize, two_pow(130) - pallas::Base::ONE, two_pow(130)),
+    ] {
+        for valid in [pallas::Base::ZERO, pallas::Base::ONE, max_valid] {
+            let circuit = RangeCheckProductionCsCircuit {
+                target: valid,
+                bit_len,
+            };
+            MockProver::run(11, &circuit, vec![vec![valid]])
+                .expect("mock prover")
+                .assert_satisfied();
+        }
+        for invalid in [first_invalid, -pallas::Base::ONE] {
+            let circuit = RangeCheckProductionCsCircuit {
+                target: invalid,
+                bit_len,
+            };
+            let err = MockProver::run(11, &circuit, vec![vec![invalid]])
+                .expect("mock prover")
+                .verify()
+                .expect_err(&format!(
+                    "rem_bits==0 synthesize_range_check({bit_len}) must reject out-of-range value"
+                ));
+            println!("RANGE rem_bits==0 bit_len={bit_len} rejected: {err:?}");
+        }
+    }
+
+    // 2. Production 1-bit `synthesize_range_decomposition` (`gd_y_sign` / `pkd_y_sign`) rejects 2 and p-1.
+    #[derive(Clone, Debug)]
+    struct ProductionRangeDecompCircuit {
+        target: pallas::Base,
+        bit_len: usize,
+    }
+    impl Circuit<pallas::Base> for ProductionRangeDecompCircuit {
+        type Config = AssetOrchardSwapConservationConfig;
+        type FloorPlanner = SimpleFloorPlanner;
+        fn without_witnesses(&self) -> Self {
+            Self {
+                target: pallas::Base::ZERO,
+                bit_len: self.bit_len,
+            }
+        }
+        fn configure(meta: &mut ConstraintSystem<pallas::Base>) -> Self::Config {
+            AssetOrchardSwapConservationCircuit::configure(meta)
+        }
+        fn synthesize(
+            &self,
+            config: Self::Config,
+            mut layouter: impl Layouter<pallas::Base>,
+        ) -> Result<(), Error> {
+            AssetOrchardSinsemillaChip::load(config.sinsemilla.clone(), &mut layouter)?;
+            let target_cell = layouter.assign_region(
+                || "range decomp target",
+                |mut region| {
+                    region.assign_advice(
+                        || "target",
+                        config.advice[0],
+                        0,
+                        || Value::known(self.target),
+                    )
+                },
+            )?;
+            layouter.constrain_instance(target_cell.cell(), config.instance, 0)?;
+            let _bits = synthesize_range_decomposition(
+                &mut layouter,
+                &config,
+                "prod range decomp".to_string(),
+                target_cell,
+                Value::known(self.target),
+                self.bit_len,
+            )?;
+            Ok(())
+        }
+    }
+
+    for valid in [pallas::Base::ZERO, pallas::Base::ONE] {
+        MockProver::run(
+            11,
+            &ProductionRangeDecompCircuit {
+                target: valid,
+                bit_len: 1,
+            },
+            vec![vec![valid]],
+        )
+        .expect("mock prover")
+        .assert_satisfied();
+    }
+    for invalid in [pallas::Base::from(2u64), -pallas::Base::ONE] {
+        let err = MockProver::run(
+            11,
+            &ProductionRangeDecompCircuit {
+                target: invalid,
+                bit_len: 1,
+            },
+            vec![vec![invalid]],
+        )
+        .expect("mock prover")
+        .verify()
+        .expect_err("1-bit synthesize_range_decomposition must reject non-bit value");
+        println!("RANGE 1-bit decomposition rejected: {err:?}");
+    }
+
+    // 3. Production 255-bit `synthesize_range_decomposition` -> `synthesize_pallas_canonicity_check`
+    // accepts canonical boundaries up to p - 1, and `q_pallas_canonical` rejects msb=0 with a_prime=1,
+    // plus production `synthesize_pallas_canonicity_check` rejects msb=1 with acc_126=t_P or t_P+1 or acc_254!=acc_126.
+    for canonical in [
+        pallas::Base::ZERO,
+        pallas::Base::ONE,
+        two_pow(254) - pallas::Base::ONE,
+        two_pow(254),
+        -pallas::Base::ONE,
+    ] {
+        MockProver::run(
+            11,
+            &ProductionRangeDecompCircuit {
+                target: canonical,
+                bit_len: 255,
+            },
+            vec![vec![canonical]],
+        )
+        .expect("mock prover")
+        .assert_satisfied();
+    }
+
+    #[derive(Clone, Debug)]
+    struct DirectPallasCanonicityInjectCircuit {
+        msb: pallas::Base,
+        acc_126: pallas::Base,
+        acc_254: pallas::Base,
+        raw_gate_a_prime: Option<pallas::Base>,
+    }
+    impl Circuit<pallas::Base> for DirectPallasCanonicityInjectCircuit {
+        type Config = AssetOrchardSwapConservationConfig;
+        type FloorPlanner = SimpleFloorPlanner;
+        fn without_witnesses(&self) -> Self {
+            Self {
+                msb: pallas::Base::ZERO,
+                acc_126: pallas::Base::ZERO,
+                acc_254: pallas::Base::ZERO,
+                raw_gate_a_prime: self.raw_gate_a_prime,
+            }
+        }
+        fn configure(meta: &mut ConstraintSystem<pallas::Base>) -> Self::Config {
+            AssetOrchardSwapConservationCircuit::configure(meta)
+        }
+        fn synthesize(
+            &self,
+            config: Self::Config,
+            mut layouter: impl Layouter<pallas::Base>,
+        ) -> Result<(), Error> {
+            AssetOrchardSinsemillaChip::load(config.sinsemilla.clone(), &mut layouter)?;
+            if let Some(a_prime) = self.raw_gate_a_prime {
+                layouter.assign_region(
+                    || "raw q_pallas_canonical msb=0 tamper",
+                    |mut region| {
+                        config.q_pallas_canonical.enable(&mut region, 0)?;
+                        region.assign_advice(
+                            || "msb",
+                            config.advice[0],
+                            0,
+                            || Value::known(self.msb),
+                        )?;
+                        region.assign_advice(
+                            || "acc_126",
+                            config.advice[1],
+                            0,
+                            || Value::known(self.acc_126),
+                        )?;
+                        region.assign_advice(
+                            || "acc_254",
+                            config.advice[2],
+                            0,
+                            || Value::known(self.acc_254),
+                        )?;
+                        region.assign_advice(
+                            || "a_prime",
+                            config.advice[3],
+                            0,
+                            || Value::known(a_prime),
+                        )?;
+                        Ok(())
+                    },
+                )?;
+                return Ok(());
+            }
+            let (msb_cell, acc_126_cell, acc_254_cell) = layouter.assign_region(
+                || "injected canonicity cells",
+                |mut region| {
+                    let msb = region.assign_advice(
+                        || "msb",
+                        config.advice[0],
+                        0,
+                        || Value::known(self.msb),
+                    )?;
+                    let a126 = region.assign_advice(
+                        || "acc_126",
+                        config.advice[1],
+                        0,
+                        || Value::known(self.acc_126),
+                    )?;
+                    let a254 = region.assign_advice(
+                        || "acc_254",
+                        config.advice[2],
+                        0,
+                        || Value::known(self.acc_254),
+                    )?;
+                    Ok((msb, a126, a254))
+                },
+            )?;
+            synthesize_pallas_canonicity_check(
+                &mut layouter,
+                &config,
+                "injected canonicity",
+                msb_cell,
+                acc_126_cell,
+                acc_254_cell,
+            )
+        }
+    }
+
+    // q_pallas_canonical with msb=0 and a_prime=1 must fail.
+    let err = MockProver::run(
+        11,
+        &DirectPallasCanonicityInjectCircuit {
+            msb: pallas::Base::ZERO,
+            acc_126: pallas::Base::ZERO,
+            acc_254: pallas::Base::ZERO,
+            raw_gate_a_prime: Some(pallas::Base::ONE),
+        },
+        vec![vec![]],
+    )
+    .expect("mock prover")
+    .verify()
+    .expect_err("q_pallas_canonical must reject msb=0 with a_prime=1");
+    println!("CANONICITY msb=0 a_prime=1 refused: {err:?}");
+
+    // Production `synthesize_pallas_canonicity_check` rejects x = p (msb=1, acc_126=t_P),
+    // x = p + 1 (msb=1, acc_126=t_P+1), and high-bit mismatch (msb=1, acc_254 != acc_126).
+    let t_p = pallas::Base::from_u128(PALLAS_T_P);
+    for (label, acc_126, acc_254) in [
+        ("x = p (acc_126 = t_P)", t_p, t_p),
+        (
+            "x = p + 1 (acc_126 = t_P + 1)",
+            t_p + pallas::Base::ONE,
+            t_p + pallas::Base::ONE,
+        ),
+        (
+            "high bit set with msb=1 (acc_254 = acc_126 + 2^126)",
+            pallas::Base::ZERO,
+            two_pow(126),
+        ),
+    ] {
+        let err = MockProver::run(
+            11,
+            &DirectPallasCanonicityInjectCircuit {
+                msb: pallas::Base::ONE,
+                acc_126,
+                acc_254,
+                raw_gate_a_prime: None,
+            },
+            vec![vec![]],
+        )
+        .expect("mock prover")
+        .verify()
+        .expect_err(&format!(
+            "synthesize_pallas_canonicity_check must reject {label}"
+        ));
+        println!("CANONICITY prod helper refused [{label}]: {err:?}");
+    }
+}
+
+#[test]
+fn production_helpers_encoded_note_point_and_output_rho_reject_tampered_witnesses() {
+    // 1. `synthesize_encoded_note_point` rejects flipped y_sign and wrong x on a real NonIdentityPoint.
+    #[derive(Clone, Debug)]
+    struct EncodedNotePointTestCircuit {
+        point: pallas::Affine,
+        x_override: pallas::Base,
+        y_sign_override: pallas::Base,
+    }
+    impl Circuit<pallas::Base> for EncodedNotePointTestCircuit {
+        type Config = AssetOrchardSwapConservationConfig;
+        type FloorPlanner = SimpleFloorPlanner;
+        fn without_witnesses(&self) -> Self {
+            Self {
+                point: self.point,
+                x_override: pallas::Base::ZERO,
+                y_sign_override: pallas::Base::ZERO,
+            }
+        }
+        fn configure(meta: &mut ConstraintSystem<pallas::Base>) -> Self::Config {
+            AssetOrchardSwapConservationCircuit::configure(meta)
+        }
+        fn synthesize(
+            &self,
+            config: Self::Config,
+            mut layouter: impl Layouter<pallas::Base>,
+        ) -> Result<(), Error> {
+            AssetOrchardSinsemillaChip::load(config.sinsemilla.clone(), &mut layouter)?;
+            let ecc_chip =
+                AssetOrchardEccChip::construct(config.ecc.clone(), CircuitVersion::AnchoredBase);
+            let (x_cell, y_sign_cell) = layouter.assign_region(
+                || "encoded note point test inputs",
+                |mut region| {
+                    let x = region.assign_advice(
+                        || "x",
+                        config.advice[0],
+                        0,
+                        || Value::known(self.x_override),
+                    )?;
+                    let y_sign = region.assign_advice(
+                        || "y_sign",
+                        config.advice[1],
+                        0,
+                        || Value::known(self.y_sign_override),
+                    )?;
+                    Ok((x, y_sign))
+                },
+            )?;
+            let _ = synthesize_encoded_note_point(
+                &mut layouter,
+                &config,
+                ecc_chip,
+                "encoded point test",
+                self.point,
+                x_cell,
+                y_sign_cell,
+            )?;
+            Ok(())
+        }
+    }
+
+    let pool_domain = public_fields().pool_domain;
+    let witness = note_witness(pool_domain, "a651", 5, 73);
+    let point = *witness.note.pk_d;
+    let (honest_x, honest_y_sign) = point_encoding_fields(point).expect("point encoding");
+    MockProver::run(
+        12,
+        &EncodedNotePointTestCircuit {
+            point,
+            x_override: honest_x,
+            y_sign_override: honest_y_sign,
+        },
+        vec![vec![]],
+    )
+    .expect("mock prover")
+    .assert_satisfied();
+
+    let flipped_y_sign = pallas::Base::ONE - honest_y_sign;
+    let err_y = MockProver::run(
+        12,
+        &EncodedNotePointTestCircuit {
+            point,
+            x_override: honest_x,
+            y_sign_override: flipped_y_sign,
+        },
+        vec![vec![]],
+    )
+    .expect("mock prover")
+    .verify()
+    .expect_err("synthesize_encoded_note_point must reject flipped y_sign");
+    println!("ENCODED POINT flipped y_sign refused: {err_y:?}");
+
+    let err_x = MockProver::run(
+        12,
+        &EncodedNotePointTestCircuit {
+            point,
+            x_override: honest_x + pallas::Base::ONE,
+            y_sign_override: honest_y_sign,
+        },
+        vec![vec![]],
+    )
+    .expect("mock prover")
+    .verify()
+    .expect_err("synthesize_encoded_note_point must reject wrong x");
+    println!("ENCODED POINT wrong x refused: {err_x:?}");
+
+    // 2. `synthesize_asset_output_rho` rejects wrong output rho even if cmx_new is otherwise consistent.
+    #[derive(Clone, Debug)]
+    struct OutputRhoTestCircuit {
+        public_values: [pallas::Base; ASSET_ORCHARD_PUBLIC_INSTANCE_LEN],
+        output_index: usize,
+        rho: pallas::Base,
+    }
+    impl Circuit<pallas::Base> for OutputRhoTestCircuit {
+        type Config = AssetOrchardSwapConservationConfig;
+        type FloorPlanner = SimpleFloorPlanner;
+        fn without_witnesses(&self) -> Self {
+            Self {
+                public_values: [pallas::Base::ZERO; ASSET_ORCHARD_PUBLIC_INSTANCE_LEN],
+                output_index: self.output_index,
+                rho: pallas::Base::ZERO,
+            }
+        }
+        fn configure(meta: &mut ConstraintSystem<pallas::Base>) -> Self::Config {
+            AssetOrchardSwapConservationCircuit::configure(meta)
+        }
+        fn synthesize(
+            &self,
+            config: Self::Config,
+            mut layouter: impl Layouter<pallas::Base>,
+        ) -> Result<(), Error> {
+            AssetOrchardSinsemillaChip::load(config.sinsemilla.clone(), &mut layouter)?;
+            let (public_cells, rho_cell) = layouter.assign_region(
+                || "output rho test inputs",
+                |mut region| {
+                    let mut cells = Vec::with_capacity(self.public_values.len());
+                    for (row, value) in self.public_values.iter().copied().enumerate() {
+                        cells.push(region.assign_advice(
+                            || "public",
+                            config.advice[0],
+                            row,
+                            || Value::known(value),
+                        )?);
+                    }
+                    let rho = region.assign_advice(
+                        || "rho",
+                        config.advice[1],
+                        0,
+                        || Value::known(self.rho),
+                    )?;
+                    Ok((cells, rho))
+                },
+            )?;
+            for (row, cell) in public_cells.iter().enumerate() {
+                layouter.constrain_instance(cell.cell(), config.instance, row)?;
+            }
+            synthesize_asset_output_rho(
+                &mut layouter,
+                &config,
+                "output rho check",
+                &public_cells,
+                self.public_values,
+                self.output_index,
+                rho_cell,
+            )
+        }
+    }
+
+    let fields = public_fields();
+    let instance = fields.public_instance().expect("instance");
+    let honest_rho = crate::asset_orchard::asset_output_rho(
+        fields.pool_domain,
+        fields.anchor,
+        fields.nullifiers,
+        fields.randomized_verification_keys,
+        0,
+    )
+    .expect("honest output rho");
+    MockProver::run(
+        11,
+        &OutputRhoTestCircuit {
+            public_values: instance,
+            output_index: 0,
+            rho: honest_rho,
+        },
+        vec![instance.to_vec()],
+    )
+    .expect("mock prover")
+    .assert_satisfied();
+
+    let err_rho = MockProver::run(
+        11,
+        &OutputRhoTestCircuit {
+            public_values: instance,
+            output_index: 0,
+            rho: honest_rho + pallas::Base::ONE,
+        },
+        vec![instance.to_vec()],
+    )
+    .expect("mock prover")
+    .verify()
+    .expect_err("synthesize_asset_output_rho must reject wrong output rho");
+    println!("OUTPUT RHO wrong rho refused: {err_rho:?}");
+}
+
+#[test]
+fn production_private_egress_full_witness_negative_mock_prover_cases() {
+    let domain = asset_swap_test_domain();
+    let pool_domain = asset_orchard_pool_domain_for_domain(&domain);
+    let input = note_witness(pool_domain, "a651", 5, 91);
+    let dummy = note_witness(pool_domain, "dummy", 7, 92);
+    let (anchor, witnesses) = asset_merkle_witnesses([input.cmx, dummy.cmx]);
+    let input = input.with_merkle_witness(witnesses[0].clone());
+    let nullifier = asset_derive_nullifier(
+        pool_domain,
+        *input.nk,
+        *input.note.rho,
+        *input.note.psi,
+        input.cmx,
+    )
+    .expect("nullifier");
+    let authority = input.spend_authority.as_ref().expect("spend authority");
+    let rk_point =
+        (pallas::Point::from(*authority.ak) + asset_spend_auth_g() * *authority.alpha).to_affine();
+    let exit_binding_hash = asset_orchard_private_egress_exit_binding_hash(
+        &AssetOrchardPrivateEgressExitBindingPreimage {
+            chain_id: &domain.chain_id,
+            genesis_hash: crate::asset_orchard_domain_genesis_hash(&domain.genesis_hash)
+                .expect("genesis32"),
+            protocol_version: domain.protocol_version,
+            pool_id: ASSET_ORCHARD_POOL_ID_V1,
+            circuit_id: crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V3,
+            pool_domain,
+            to: "alice",
+            asset_id: "a651",
+            amount: 5,
+            fee: 0,
+            policy_id: "postfiat.asset_orchard.private_egress.test",
+            disclosure_hash: "test-disclosure",
+        },
+    )
+    .expect("exit binding");
+    let fields = AssetOrchardPrivateEgressPublicFields {
+        pool_domain,
+        anchor,
+        nullifier,
+        randomized_verification_key: RandomizedVerificationKeyFields::from_affine(rk_point)
+            .expect("rk"),
+        asset_tag: AssetTag::derive("a651").expect("asset tag"),
+        amount: 5,
+        fee: 0,
+        exit_binding_hash,
+    };
+    let honest_circuit =
+        AssetOrchardPrivateEgressCircuit::new_with_note_witness(input.clone(), &fields)
+            .expect("honest private egress circuit");
+    let honest_instance = honest_circuit.public_instance().expect("public instance");
+    MockProver::run(
+        ASSET_ORCHARD_NOTE_COMMITMENT_TEST_K,
+        &honest_circuit,
+        vec![honest_instance.to_vec()],
+    )
+    .expect("mock prover")
+    .assert_satisfied();
+
+    let recompute_egress_h_action =
+        |inst: &mut [pallas::Base; ASSET_ORCHARD_PRIVATE_EGRESS_PUBLIC_INSTANCE_LEN]| {
+            let h_inputs = private_egress_h_action_poseidon_inputs_from_public_instance(inst)
+                .expect("egress h_action inputs");
+            let h_out = crate::asset_orchard::poseidon_hash2(
+                "postfiat.asset_orchard.private_egress.h_action.v1",
+                &h_inputs[2..],
+            )
+            .expect("egress h_action hash");
+            inst[11] = h_out[0];
+            inst[12] = h_out[1];
+        };
+
+    // Public-instance tampers (with recomputed h_action so each tests the underlying note/circuit constraint).
+    for (label, row, delta) in [
+        ("tampered anchor", 1usize, pallas::Base::ONE),
+        ("tampered nullifier", 2, pallas::Base::ONE),
+        ("tampered rk.x", 3, pallas::Base::ONE),
+        ("tampered asset_tag_lo", 5, pallas::Base::ONE),
+        ("tampered amount", 7, pallas::Base::ONE),
+        ("tampered fee=1", 8, pallas::Base::ONE),
+    ] {
+        let mut bad_instance = honest_instance;
+        bad_instance[row] += delta;
+        recompute_egress_h_action(&mut bad_instance);
+        let bad_circuit = AssetOrchardPrivateEgressCircuit {
+            note: Some(input.clone()),
+            public_instance: Some(bad_instance),
+        };
+        let err = MockProver::run(
+            ASSET_ORCHARD_NOTE_COMMITMENT_TEST_K,
+            &bad_circuit,
+            vec![bad_instance.to_vec()],
+        )
+        .expect("mock prover")
+        .verify()
+        .expect_err(&format!("full-witness private egress must reject {label}"));
+        println!(
+            "PRIVATE EGRESS FULL NEGATIVE [{label}] refused: {} failure(s)",
+            err.len()
+        );
+    }
+
+    // Witness-only tampers (Merkle path sibling + spend-authority alpha) with untouched public instance.
+    let mut bad_merkle_input = input.clone();
+    bad_merkle_input
+        .merkle_witness
+        .as_mut()
+        .expect("merkle witness")
+        .auth_path[0] += pallas::Base::ONE;
+    let bad_merkle_circuit = AssetOrchardPrivateEgressCircuit {
+        note: Some(bad_merkle_input),
+        public_instance: Some(honest_instance),
+    };
+    let err_merkle = MockProver::run(
+        ASSET_ORCHARD_NOTE_COMMITMENT_TEST_K,
+        &bad_merkle_circuit,
+        vec![honest_instance.to_vec()],
+    )
+    .expect("mock prover")
+    .verify()
+    .expect_err("full-witness private egress must reject tampered Merkle sibling");
+    println!(
+        "PRIVATE EGRESS FULL NEGATIVE [tampered merkle sibling] refused: {} failure(s)",
+        err_merkle.len()
+    );
+
+    let mut bad_auth_input = input;
+    let bad_alpha = *bad_auth_input
+        .spend_authority
+        .as_ref()
+        .expect("spend authority")
+        .alpha
+        + pallas::Scalar::ONE;
+    bad_auth_input
+        .spend_authority
+        .as_mut()
+        .expect("spend authority")
+        .alpha = crate::asset_orchard::AssetOrchardSecretValue::new(bad_alpha);
+    let bad_auth_circuit = AssetOrchardPrivateEgressCircuit {
+        note: Some(bad_auth_input),
+        public_instance: Some(honest_instance),
+    };
+    let err_auth = MockProver::run(
+        ASSET_ORCHARD_NOTE_COMMITMENT_TEST_K,
+        &bad_auth_circuit,
+        vec![honest_instance.to_vec()],
+    )
+    .expect("mock prover")
+    .verify()
+    .expect_err("full-witness private egress must reject tampered spend-authority alpha");
+    println!(
+        "PRIVATE EGRESS FULL NEGATIVE [tampered spend authority] refused: {} failure(s)",
+        err_auth.len()
+    );
+}
+
+#[test]
+fn production_helper_length_guards_return_synthesis_errors() {
+    #[derive(Clone, Copy, Debug)]
+    enum GuardCase {
+        PackedBitsEmpty,
+        PackedBits255,
+        RangeDecompZero,
+        RangeDecomp256,
+        SinsemillaEmptySubpieces,
+        SinsemillaTotalBitsOver254,
+        SinsemillaTotalBitsNotMult10,
+        SinsemillaSubpieceBitLen64,
+    }
+
+    #[derive(Clone, Debug)]
+    struct LengthGuardCircuit {
+        case: GuardCase,
+    }
+    impl Circuit<pallas::Base> for LengthGuardCircuit {
+        type Config = AssetOrchardSwapConservationConfig;
+        type FloorPlanner = SimpleFloorPlanner;
+        fn without_witnesses(&self) -> Self {
+            self.clone()
+        }
+        fn configure(meta: &mut ConstraintSystem<pallas::Base>) -> Self::Config {
+            AssetOrchardSwapConservationCircuit::configure(meta)
+        }
+        fn synthesize(
+            &self,
+            config: Self::Config,
+            mut layouter: impl Layouter<pallas::Base>,
+        ) -> Result<(), Error> {
+            AssetOrchardSinsemillaChip::load(config.sinsemilla.clone(), &mut layouter)?;
+            let zero_cell = layouter.assign_region(
+                || "zero seed",
+                |mut region| {
+                    region.assign_advice(
+                        || "zero",
+                        config.advice[0],
+                        0,
+                        || Value::known(pallas::Base::ZERO),
+                    )
+                },
+            )?;
+            let sinsemilla_chip = AssetOrchardSinsemillaChip::construct(config.sinsemilla.clone());
+            let ecc_chip =
+                AssetOrchardEccChip::construct(config.ecc.clone(), CircuitVersion::AnchoredBase);
+            match self.case {
+                GuardCase::PackedBitsEmpty => {
+                    synthesize_packed_bit_subpiece(&mut layouter, &config, "empty", &[])?;
+                }
+                GuardCase::PackedBits255 => {
+                    let bits = vec![zero_cell; 255];
+                    synthesize_packed_bit_subpiece(&mut layouter, &config, "too_many", &bits)?;
+                }
+                GuardCase::RangeDecompZero => {
+                    synthesize_range_decomposition(
+                        &mut layouter,
+                        &config,
+                        "zero_bits".to_string(),
+                        zero_cell,
+                        Value::known(pallas::Base::ZERO),
+                        0,
+                    )?;
+                }
+                GuardCase::RangeDecomp256 => {
+                    synthesize_range_decomposition(
+                        &mut layouter,
+                        &config,
+                        "bits_256".to_string(),
+                        zero_cell,
+                        Value::known(pallas::Base::ZERO),
+                        256,
+                    )?;
+                }
+                GuardCase::SinsemillaEmptySubpieces => {
+                    synthesize_asset_note_commitment_from_assigned_subpieces(
+                        &mut layouter,
+                        &config.message_piece,
+                        sinsemilla_chip,
+                        ecc_chip,
+                        &[vec![]],
+                        Value::known(pallas::Scalar::ONE),
+                    )?;
+                }
+                GuardCase::SinsemillaTotalBitsOver254 => {
+                    let subpieces = vec![AssetOrchardAssignedSubpiece::unsound_unchecked(
+                        zero_cell, 260,
+                    )];
+                    synthesize_asset_note_commitment_from_assigned_subpieces(
+                        &mut layouter,
+                        &config.message_piece,
+                        sinsemilla_chip,
+                        ecc_chip,
+                        &[subpieces],
+                        Value::known(pallas::Scalar::ONE),
+                    )?;
+                }
+                GuardCase::SinsemillaTotalBitsNotMult10 => {
+                    let subpieces = vec![AssetOrchardAssignedSubpiece::unsound_unchecked(
+                        zero_cell, 11,
+                    )];
+                    synthesize_asset_note_commitment_from_assigned_subpieces(
+                        &mut layouter,
+                        &config.message_piece,
+                        sinsemilla_chip,
+                        ecc_chip,
+                        &[subpieces],
+                        Value::known(pallas::Scalar::ONE),
+                    )?;
+                }
+                GuardCase::SinsemillaSubpieceBitLen64 => {
+                    let subpieces = vec![
+                        AssetOrchardAssignedSubpiece::unsound_unchecked(zero_cell.clone(), 64),
+                        AssetOrchardAssignedSubpiece::unsound_unchecked(zero_cell, 6),
+                    ];
+                    synthesize_asset_note_commitment_from_assigned_subpieces(
+                        &mut layouter,
+                        &config.message_piece,
+                        sinsemilla_chip,
+                        ecc_chip,
+                        &[subpieces],
+                        Value::known(pallas::Scalar::ONE),
+                    )?;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    for case in [
+        GuardCase::PackedBitsEmpty,
+        GuardCase::PackedBits255,
+        GuardCase::RangeDecompZero,
+        GuardCase::RangeDecomp256,
+        GuardCase::SinsemillaEmptySubpieces,
+        GuardCase::SinsemillaTotalBitsOver254,
+        GuardCase::SinsemillaTotalBitsNotMult10,
+        GuardCase::SinsemillaSubpieceBitLen64,
+    ] {
+        let err = MockProver::run(11, &LengthGuardCircuit { case }, vec![vec![]]).expect_err(
+            &format!("invalid length guard {case:?} must return Error::Synthesis"),
+        );
+        assert!(matches!(err, Error::Synthesis), "{case:?}: got {err:?}");
+        println!("LENGTH GUARD [{case:?}] returned Error::Synthesis");
     }
 }
