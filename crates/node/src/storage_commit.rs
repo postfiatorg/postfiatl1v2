@@ -2765,8 +2765,10 @@ fn apply_transactional_ordered_commit_delta(
         .into_iter()
         .collect::<Vec<_>>();
     // No read summary while the tip moves: readers fall back to the store
-    // until this commit's summary and tip sidecar are both written.
-    crate::rpc_read_summary::remove_rpc_read_summary(store.data_dir());
+    // until this commit's summary and tip sidecar are both written. A summary
+    // that cannot be removed would stay matched with the old tip sidecar and
+    // be answered for the old tip, so the commit does not start.
+    crate::rpc_read_summary::remove_rpc_read_summary(store.data_dir())?;
     let outcome = transactional
         .commit_finalized_block(postfiat_storage::CommitFinalizedBlock {
             expected_tip: &expected_tip,

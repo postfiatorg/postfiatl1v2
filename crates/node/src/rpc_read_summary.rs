@@ -90,10 +90,11 @@ pub(super) fn write_rpc_read_summary(
     }
 }
 
-/// Removes the summary; readers fall back to the store until the next commit
-/// writes one.
-pub(super) fn remove_rpc_read_summary(data_dir: &Path) {
-    let _ = std::fs::remove_file(data_dir.join(RPC_READ_SUMMARY_FILE));
+/// Removes the summary and flushes the removal; readers fall back to the
+/// store until the next commit writes one. A missing summary is not an error;
+/// any other failure is, so a committer that cannot remove it does not commit.
+pub(super) fn remove_rpc_read_summary(data_dir: &Path) -> io::Result<()> {
+    postfiat_storage::transactional::remove_rpc_read_summary(data_dir)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -345,7 +346,7 @@ mod tests {
             "fastpay_recovery_committee answers compared: {}",
             answers.len()
         );
-        remove_rpc_read_summary(&data_dir);
+        remove_rpc_read_summary(&data_dir).expect("remove summary");
         assert!(current_rpc_read_summary(&store).is_none());
         let from_store_answers = epochs
             .iter()
