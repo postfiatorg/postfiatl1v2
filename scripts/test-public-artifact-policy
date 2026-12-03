@@ -78,8 +78,8 @@ EXPECTED = {
     "wallet-extension/icons/icon128.png": "4e05b9a7cc8d83b110b6d0ce7dc98702a705f8c8427d98e8a6284cc6cbfd0c39",
     "wallet-extension/icons/icon16.png": "3caf5822b89ea2d234e250e4445dc63b854be6ed4b20681e27ed84196d847e8b",
     "wallet-extension/icons/icon48.png": "b2a4f3d0e8204e866c5e05d157ae734b3e84467087620b5920e1ffe32ea886a2",
-    "wallet-extension/wasm/postfiat_wallet_wasm_bg.wasm": "844ebfb1ac04324baf412f62dcd8c3d9ef3dcd1ffdbd107e1f7f6ce9199aa3cc",
-    "wallet-web/src/wasm/postfiat_wallet_wasm_bg.wasm": "844ebfb1ac04324baf412f62dcd8c3d9ef3dcd1ffdbd107e1f7f6ce9199aa3cc",
+    "wallet-extension/wasm/postfiat_wallet_wasm_bg.wasm": "e66bb1ccf91c01b6c8db02e03e7f6b2da928f44f81980eb73a45d445bd75fe63",
+    "wallet-web/src/wasm/postfiat_wallet_wasm_bg.wasm": "e66bb1ccf91c01b6c8db02e03e7f6b2da928f44f81980eb73a45d445bd75fe63",
     # Hash-pinned new-NAVCoin proof fixtures and receipt-qualification evidence.
     "ops/new-navcoin/evidence/gpu-fixture/fixture-proof/proof-calldata.bin": "b3d950c859846746ed0a5ed4d88215acf7bc579bf57ae53c028058c617f2066a",
     "ops/new-navcoin/evidence/gpu-fixture/fixture-proof/proof.bin": "5951668359ed1ff16fb22b30938fd841cfead2855b338193586fe05c828634b9",

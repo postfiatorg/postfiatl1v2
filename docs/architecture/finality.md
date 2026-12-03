@@ -76,6 +76,24 @@ prefix followed by v2 blocks.
 The [signing-round contract](consensus-signing-rounds.md) gives the fixed-height
 safety argument, implementation boundary, and focused regression coverage.
 
+## Who starts a round
+
+On the live devnet's release, a certified round starts when an RPC finality
+submit reaches a validator, by hand or through the wallet proxy. On `main`
+since #374, `transport-validator-node` adds a block loop to each validator:
+transactions are shared with every peer, the proposer for `(height, view)`
+puts many of them in one block, and a validator that sees no block within its
+view timer (default 30 s, doubling up to 300 s) signs a timeout vote, so a
+timeout certificate moves the height to the next view without a coordinator.
+The timer decides only when the existing vote and certificate functions are
+called; the durable round floor above still bounds what a validator signs.
+Two further rules apply only to a chain whose genesis sets them:
+`heartbeat_block_activation_height` (an empty block after `--heartbeat-ms`,
+default five minutes, without one, #374) and `block_clock_activation_height` (a proposer time in
+each block and signed late attendance votes, #371; see the
+[uptime feed spec](../specs/validator-uptime-feed-v1.md)). A genesis without
+them hashes, signs and replays exactly as before.
+
 ## Certificate lanes are not block consensus
 
 FastPay and FastSwap use quorum certificates over prefunded owned objects. They

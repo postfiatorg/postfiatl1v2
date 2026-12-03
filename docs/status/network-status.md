@@ -2,7 +2,7 @@
 
 **Rehearsal archive compatibility.** Rehearsal archives containing public-payer issued Internal or Exit actions require their original decoder. This includes rejected and mixed batches, historical commits and snapshot replay. Bare-schedule native payments and issued deposits retain base validation. The integration specification lists the affected relay and wallet records.
 
-**Guidance reviewed 2026-12-01; latest fleet observation 2026-11-30.**
+**Guidance reviewed 2026-12-02; latest fleet observation 2026-11-30.**
 This page summarizes recorded observations and separately labels newer source
 work. It is not a live query. The full, dated operating log is
 [Current State](chain-state-current.md); when the two disagree, the log wins.
@@ -81,13 +81,19 @@ reported in the owner's handoff, not re-established by this read.
 A merge is not deployment evidence. The latest lane-export identity result
 retained in the observation table is the failed 27 November run at
 `99e05d1dc`, not a claim about every later build. It was not re-run or
-re-qualified by this docs pass. Since #380, `main` records its identity (at
-`9119f856e`), and the check fails on `main` and in the release build when the
-identity moves.
+re-qualified by this docs pass. Since #380, `main` records its identity, and
+the check fails on `main` and in the release build when the identity moves.
+#433 recorded the identity of `main` at `c3cf4670b`; the hosted check passed
+on `main` at `a97859759`, `371d45949` and `8348b9a39` (read 2 December).
 
 The chain makes blocks only when there are transactions to order, so height
 does not advance with wall-clock time. A height that has not moved for days is
-normal on this devnet.
+normal on this devnet. On `main` since #374, validators running
+`transport-validator-node` make blocks themselves and, on a chain whose
+genesis sets `heartbeat_block_activation_height`, an empty heartbeat block
+after five minutes (by default) without one. Neither applies to this devnet:
+its genesis has no heartbeat height and `v0.5.0-devnet2` predates the block
+loop.
 
 ## USDC bridges
 
@@ -150,6 +156,23 @@ the [23 November handoff](https://github.com/postfiatorg/postfiatl1v2/blob/main/
 [Master State](master-state.md) and the [Bridge Audit Map](bridge-audit-map.md).
 
 ## This week's source and application changes
+
+**Merges of 1 to 2 December, reviewed 2026-12-02 against `main` at
+`86ce9f3ed`.** At this review no release had been cut from them, and the
+30 November fleet read above predates them. Validators can now make blocks
+themselves: `transport-validator-node` runs a block loop that shares
+transactions with every peer, puts many in one block and changes view on its
+own timer (#374, with follow-ups #419, #421, #424, #425, #428 and #434). The
+wallet proxy only forwards and no longer chooses a proposer or skips rounds
+(#415); its pull request says not to deploy it for this devnet's validators
+before they run the loop. The proxy, the Rust SDK and the Python wallet SDK
+take FastPay quorum from the governed committee (#441, #459). Release builds
+need an explicit key file outside the data directory for transfers, and
+`init` needs a faucet target (#418). Behind a genesis field: heartbeat blocks
+(#374) and block time with late votes (#371). Behind the governance BFT
+height: one pending validator registry update at a time (#401). Each item is
+listed in
+[Master State](master-state.md#source-changes-after-the-observed-release-2026-12-02).
 
 **Merges of 30 November to 1 December, reviewed 2026-12-01 against `main` at
 `6814cbc97`.** At this review no release had been cut from them, and the

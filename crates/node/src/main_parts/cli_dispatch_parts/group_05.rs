@@ -1408,9 +1408,7 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
                 .unwrap_or("0")
                 .parse::<u64>()
                 .map_err(|_| "--fee must be a u64".to_string())?;
-            let note_seed_hex = flag_value(flags, "--note-seed-hex")
-                .ok_or("missing --note-seed-hex")?
-                .to_string();
+            let note_seed_hex = flag_value(flags, "--note-seed-hex").map(str::to_string);
             let encrypted_output_hex =
                 flag_value(flags, "--encrypted-output-hex").map(str::to_string);
             let ingress_file =

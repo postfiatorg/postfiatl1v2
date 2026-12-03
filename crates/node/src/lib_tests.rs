@@ -9,6 +9,7 @@ mod tests {
     include!("tests/private_pool_read_tests.rs");
     include!("tests/private_readiness_read_tests.rs");
     include!("tests/asset_orchard_egress_policy_tests.rs");
+    include!("tests/asset_orchard_ingress_binding_tests.rs");
     include!("tests/private_pool_receipt_market_tests.rs");
     include!("tests/yolo_target_receipt_tests.rs");
     include!("tests/nav_reserve_proof_status_tests.rs");
@@ -29,6 +30,7 @@ mod tests {
     mod owned_objects_inventory_revision_tests;
     mod fastpay_non_signer_anchor;
     mod signer_committee_rotation_dry_run;
+    mod governance_amendment_replay_tests;
     mod governance_bft_quorum;
     mod live_committee_derivation;
     mod fastpay_committee_any_size;

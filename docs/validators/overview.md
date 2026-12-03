@@ -85,9 +85,18 @@ default, with the key outside the node's data directory; `--signer-shape
 key-file` keeps key-file units for local test networks
 ([move guide](../runbooks/validator-signer-move.md)). Its deployment under two
 users remains open. This does not establish deployment on the recorded fleet.
+Since #423 and #432, `safe_rollout` installs a staged signer unit, starts it
+before transport and RPC, and checks the roster of a two-user host from the
+signer's own directory ([Safe Validator Rollout](../runbooks/safe-validator-rollout.md)).
 Since #390, chain creation writes no spendable faucet key into a validator
-data directory, and release builds have no `faucet` command or RPC method
-([faucet runbook](../runbooks/faucet-testnet-transactions.md)). Use the
+data directory, and release builds have no `faucet` command or RPC method;
+since #418, `init` needs an explicit faucet target and release transfers an
+explicit key file outside the data directory
+([faucet runbook](../runbooks/faucet-testnet-transactions.md)). Since #374,
+`postfiat-node transport-validator-node` runs the transport service with a
+block loop, so validators propose blocks and change view on their own timers
+([Public Operator Runbook](../runbooks/public-operator-runbook.md)); the
+recorded fleet's release predates it. Use the
 [signer policy](../runbooks/public-rpc-operator-policy.md#validator-signer-process)
 and [readiness milestone](../plans/active/user-proven-shielded-actions-milestone.md)
 for the remaining checks.

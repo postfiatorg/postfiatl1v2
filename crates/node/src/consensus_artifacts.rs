@@ -2127,6 +2127,34 @@ pub fn verify_shielded_action_batch_id(
     Ok(())
 }
 
+pub(super) const ASSET_ORCHARD_INGRESS_V2_COMMITMENT_OPENING_NOT_ACTIVE: &str =
+    "asset_orchard_ingress_v2_commitment_opening_not_active";
+
+pub(super) fn reject_unset_orchard_ingress_binding_openings(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+    batch: &ShieldedActionBatch,
+) -> io::Result<()> {
+    if postfiat_types::orchard_ingress_binding_v1_activation_height(genesis, governance).is_some() {
+        return Ok(());
+    }
+    if batch.actions.iter().any(|action| {
+        matches!(
+            action,
+            ShieldedAction::AssetOrchardIngressV2(payload)
+                if payload.commitment_opening.is_some()
+        )
+    }) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{ASSET_ORCHARD_INGRESS_V2_COMMITMENT_OPENING_NOT_ACTIVE}: AssetOrchard ingress v2 commitment_opening is refused while orchard_ingress_binding_v1_activation_height is unset"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn reject_live_legacy_cleartext_shielded_actions(
     batch: &ShieldedActionBatch,
 ) -> io::Result<()> {

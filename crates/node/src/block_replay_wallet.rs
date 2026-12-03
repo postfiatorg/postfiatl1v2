@@ -435,15 +435,24 @@ pub(super) fn verify_blocks_from_store(
                 format!("block {} hash mismatch", block.header.height),
             ));
         }
-        if BatchArchiveEntry::may_contain_pq(&block.header.batch_kind, &archive_entry.payload_json)
-        {
+        if block.header.batch_kind == "shielded" {
             let batch: ShieldedActionBatch = parse_archived_payload(block, archive_entry)?;
-            consensus_artifacts::check_pq_block(
+            reject_unset_orchard_ingress_binding_openings(
                 &genesis,
                 &certificate_governance,
-                block.header.height,
-                [&batch],
+                &batch,
             )?;
+            if BatchArchiveEntry::may_contain_pq(
+                &block.header.batch_kind,
+                &archive_entry.payload_json,
+            ) {
+                consensus_artifacts::check_pq_block(
+                    &genesis,
+                    &certificate_governance,
+                    block.header.height,
+                    [&batch],
+                )?;
+            }
         }
         verify_archived_payload(&genesis, block, archive_entry)?;
         update_governance_for_certificate_replay(
@@ -3694,6 +3703,7 @@ pub(super) fn replay_archived_payload(
         }
         "shielded" => {
             let batch: ShieldedActionBatch = parse_archived_payload(block, archive_entry)?;
+            reject_unset_orchard_ingress_binding_openings(genesis, state.governance, &batch)?;
             consensus_artifacts::check_pq_block(
                 genesis,
                 state.governance,

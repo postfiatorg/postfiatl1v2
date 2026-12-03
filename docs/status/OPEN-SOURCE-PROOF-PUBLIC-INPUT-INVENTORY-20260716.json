@@ -119,7 +119,7 @@
     "crates/types/src/market_nav_asset_types.rs": "c7ad8d745bce6a2ed67a10162f4675cbaf0543304ddea5cb2602892a24cf59fc",
     "crates/ethereum-contracts/src/ERC20BridgeVaultL1.sol": "0ccced8deed6a10d1ec631c7b78cfa14dcf5b5490cf50a9ca4bfcd1cdc6aa08a",
     "crates/execution/src/vault_bridge_profile_resolution.rs": "8ffdb016183c6afce588c08625b00071bab0c231506d1065787a963c9962ae16",
-    "crates/node/src/execution_actions.rs": "2b7e40cb9b0e4ef845074c386d1a2ff605f232242ca426f513ea54da804fbf28"
+    "crates/node/src/execution_actions.rs": "d252cd7c5a9c421a5fadfa2a328f1fe55c7d7005f7f65aabcb3b03c8646c9adc"
   },
   "systems": [
     {
@@ -1305,8 +1305,8 @@
       "name": "PFT lane export egress",
       "status": "guest identity committed from two matching reproducible builds; no proof generated and no verifier constructed with this key yet",
       "proof_system_id": "sp1-pft-lane-export-v1",
-      "program_vkey": "0x00c5d3bafd82eed27e53ddae348da09a0e3fa92de0be87c25688a1c2abda304d",
-      "elf_sha256": "a24fe858b7cdaafa46f5640fb0df538af6716c6367bd0fa266d016813b3367f4",
+      "program_vkey": "0x00801ddc04cb6ebe5f3daa7991ac41475742f4f8db32364da7c5cadcb8f46cce",
+      "elf_sha256": "2337d76ca0014a9d187588d092acc58a92f7323194d7ed4c69136ee8ec48b995",
       "program": "programs/pft-lane-export",
       "withdrawal_public_values_schema": "postfiat.pfusdc.egress_public_values.v1",
       "checkpoint_public_values_schema": "postfiat.pfusdc.checkpoint_public_values.v1",
@@ -1675,6 +1675,22 @@
     "scope": "Re-pin of execution_actions.rs for the governance BFT quorum v1 registry update rules (PR #401). No proof statement, public-value layout, route policy or ELF changed.",
     "sources": {
       "crates/node/src/execution_actions.rs": "Re-pinned. Under governance BFT quorum v1 a validator registry update is refused while another is pending, beyond a 100,000-block activation horizon, or when its projection onto the current registry fails the activation checks. The governance batch executor takes the current registry for that projection. The ingress route policy selection is unchanged."
+    }
+  },
+  "orchard_ingress_binding_v1_source_refresh": {
+    "date": "2026-12-03",
+    "branch": "fix/orchard-ingress-binding",
+    "scope": "Re-pin of execution_actions.rs for the orchard_ingress_binding_v1 activation height. No SP1 proof statement, public-value layout, route policy or ELF changed.",
+    "sources": {
+      "crates/node/src/execution_actions.rs": "Re-pinned. Adds orchard_ingress_binding_v1_activation_height to governance scheduling, materialized current-value read, earliest-wins not-earlier refusal, supersession/rollback replay verification, and execution compatibility; refuses commitment_opening while activation height is unset, accepts valid commitment_opening in the pre-activation scheduled window, and requires valid commitment_opening and disclosed-egress governed policy enforcement from activation onward. The Ethereum ingress route policy selection is unchanged."
+    }
+  },
+  "governance_amendment_replay_source_refresh": {
+    "date": "2026-12-03",
+    "branch": "fix/governance-amendment-replay",
+    "scope": "Re-pin of execution_actions.rs for generalized governance supersession and rollback replay verification. No proof statement, public-value layout, route policy, execution rule, or ELF changed.",
+    "sources": {
+      "crates/node/src/execution_actions.rs": "Re-pinned. Removes governance_amendment_has_materialized_current_value and recorded_superseded_current_value so expected_governance_amendment_supersessions_with_previous and expected_governance_amendment_rollbacks_with_previous always compute expected previous_value by replaying GovernanceState through governance_amendment_current_value. Execution, state roots, and ingress route policy selection are unchanged."
     }
   }
 }
