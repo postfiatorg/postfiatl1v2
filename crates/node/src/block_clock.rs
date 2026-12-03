@@ -1053,11 +1053,8 @@ pub fn own_attendance_votes_to_send(
                         height,
                         &block_id,
                     )?;
-                    admit_late_votes_to_pool(
-                        data_dir,
-                        Some(validator_id),
-                        std::slice::from_ref(&vote),
-                    )?;
+                    // Its own vote: no relay, so no relay budget spent.
+                    admit_late_votes_to_pool(data_dir, None, std::slice::from_ref(&vote))?;
                     vote
                 }
             };
@@ -1099,12 +1096,14 @@ fn take_relay_budget(sender: &str, votes: usize) -> bool {
 }
 
 /// Keeps attendance votes in this validator's pool. When `sender` is given
-/// (a relay), each vote must be the sender's own. Every vote is checked in
-/// full before it is kept: the voted block is one this node holds (so no
-/// height above the tip), the block id is that block's, the signer was a
-/// member then, and the signature is good with its key then. A vote that
-/// fails is dropped; it cannot take the place of a real one. Returns how
-/// many were new.
+/// (a relay), each vote must be the sender's own and the relay is charged to
+/// the sender's budget. A vote for a block this node holds is checked in full
+/// before it is kept: the block id is that block's, the signer was a member
+/// then, and the signature is good with its key then. A vote for a block at
+/// most `EARLY_LATE_VOTE_AHEAD_BLOCKS` above the tip waits in a buffer and is
+/// checked in full the same way when `admit_buffered_late_votes` admits it
+/// after the block arrives. A vote that fails is dropped; it cannot take the
+/// place of a real one. Returns how many entered the pool now.
 pub fn admit_late_votes_to_pool(
     data_dir: &Path,
     sender: Option<&str>,
@@ -1295,18 +1294,24 @@ pub fn admit_buffered_late_votes(data_dir: &Path) -> io::Result<usize> {
                 }
                 let _ = std::fs::remove_file(&path);
             }
-            Some(vote) => {
-                let _ = std::fs::remove_file(&path);
-                ready.push(vote);
-            }
+            Some(vote) => ready.push((vote, path)),
             None => {
                 let _ = std::fs::remove_file(&path);
             }
         }
     }
+    // A buffered vote is removed once the pool has taken (or refused) it; on
+    // an error it stays for the next apply.
     let mut admitted = 0;
     for chunk in ready.chunks(MAX_LATE_VOTES_PER_RELAY) {
-        admitted += admit_late_votes_to_pool(data_dir, None, chunk)?;
+        let votes = chunk
+            .iter()
+            .map(|(vote, _)| vote.clone())
+            .collect::<Vec<_>>();
+        admitted += admit_late_votes_to_pool(data_dir, None, &votes)?;
+        for (_, path) in chunk {
+            let _ = std::fs::remove_file(path);
+        }
     }
     Ok(admitted)
 }

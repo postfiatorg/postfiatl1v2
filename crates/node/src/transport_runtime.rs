@@ -5563,6 +5563,14 @@ pub(super) fn transport_peer_certified_batch_round(
         .ok_or_else(|| "peer certified batch round did not apply locally".to_string())?;
     let local_state =
         local_state.ok_or_else(|| "peer certified batch round missing local state".to_string())?;
+    // As after a pushed or pulled block: the votes that waited for this
+    // block, and this validator's own pending attendance votes.
+    broadcast_own_attendance_after_apply(
+        &options.data_dir,
+        &options.key_file,
+        &topology,
+        &local_status,
+    );
 
     // Deferred certified-send maintenance: migration, reconciliation,
     // compaction, and pruning run after client-visible finality so retention
