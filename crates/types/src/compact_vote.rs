@@ -2,9 +2,10 @@
 //! Section 4.
 //!
 //! One vote shape for every vote set of a block: the signer's position in the
-//! certificate's committee list, a one-byte scheme tag and the signature as
-//! bytes. No public key travels; a verifier looks it up in the registry. The
-//! fields every vote of a certificate shares stay in the certificate.
+//! verifier's committee list for the certificate's height, a one-byte scheme
+//! tag and the signature as bytes. No public key travels; a verifier looks the
+//! key and the scheme up in the signer's committee record. The fields every
+//! vote of a certificate shares stay in the certificate.
 //!
 //! Types, the canonical encoder and the decoder only. Nothing in a validator
 //! writes, sends or checks a vote set yet.
@@ -56,8 +57,8 @@ impl CompactVoteSetKind {
 }
 
 /// The scheme tag of Section 4.1. The two SLH-DSA tags are reserved: they
-/// decode, and the vote check refuses them while no registry record names an
-/// SLH-DSA scheme (rule B12).
+/// decode, and the vote check, not written yet, must refuse them while no
+/// committee record names an SLH-DSA scheme (rules B4 and B12).
 pub const fn compact_scheme_tag(scheme: SignatureScheme) -> u8 {
     match scheme {
         SignatureScheme::MlDsa65 => 0x01,
@@ -85,7 +86,8 @@ pub const fn compact_vote_set_len(votes: usize, signature_len: usize) -> usize {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompactVote {
-    /// Index into the certificate's committee list.
+    /// Index into the verifier's committee list for the certificate's height
+    /// (rule B2).
     pub signer_position: u16,
     pub scheme: SignatureScheme,
     pub signature: Vec<u8>,
@@ -346,6 +348,9 @@ impl CompactVoteSet {
         Ok(STANDARD.encode(self.encode()?))
     }
 
+    /// Reads the JSON field of rule B8. Refuses any text that is not exactly
+    /// the standard padded base64 of its bytes: missing padding, nonzero
+    /// unused bits, whitespace or another alphabet.
     pub fn from_base64(text: &str) -> Result<Self, CompactVoteSetError> {
         let bytes = STANDARD
             .decode(text)

@@ -14,6 +14,12 @@ fn signature(scheme: SignatureScheme, seed: u8) -> Vec<u8> {
         .collect()
 }
 
+/// The bytes 0x00 to 0x2f in order, so a root written in another byte order
+/// shows in the golden vector.
+fn committee_root() -> [u8; COMPACT_VOTE_COMMITTEE_ROOT_BYTES] {
+    std::array::from_fn(|index| index as u8)
+}
+
 fn vote_set(
     kind: CompactVoteSetKind,
     n: u16,
@@ -22,7 +28,7 @@ fn vote_set(
 ) -> CompactVoteSet {
     CompactVoteSet {
         kind,
-        committee_root: [0x11; COMPACT_VOTE_COMMITTEE_ROOT_BYTES],
+        committee_root: committee_root(),
         committee_size: n,
         votes: positions
             .iter()
@@ -109,15 +115,21 @@ fn scheme_and_kind_tags_are_the_spec_table() {
     assert_eq!(CompactVoteSetKind::from_tag(0x06), None);
 }
 
-/// Fixes the bytes: a change to the layout changes this digest.
+/// Fixes the bytes: a change to the layout changes this digest. The spec's
+/// Section 4.5 writes the same vector out.
 #[test]
 fn golden_vote_set_bytes() {
     let set = vote_set(CompactVoteSetKind::Prepare, 4, &[0, 1, 3], ML_DSA_65);
     let bytes = set.encode().unwrap();
-    let header = format!("01{}{}", "02", "11".repeat(48)) + "0004" + "0003";
+    let header = format!("0102{}00040003", hex(&committee_root()));
     assert_eq!(hex(&bytes[..COMPACT_VOTE_SET_HEADER_BYTES]), header);
+    // The root's first and last bytes, in order.
+    assert_eq!(hex(&bytes[2..6]), "00010203");
+    assert_eq!(hex(&bytes[46..50]), "2c2d2e2f");
     // First record: position 0, tag ML-DSA-65, length 3,309 (0x0ced).
     assert_eq!(hex(&bytes[54..59]), "0000010ced");
+    let second = 54 + 5 + 3309;
+    assert_eq!(hex(&bytes[second..second + 5]), "0001010ced");
     // Third record starts after two records of 5 + 3,309 bytes.
     let third = 54 + 2 * (5 + 3309);
     assert_eq!(hex(&bytes[third..third + 5]), "0003010ced");
@@ -125,7 +137,7 @@ fn golden_vote_set_bytes() {
     assert_eq!(bytes.len(), 9_996);
     assert_eq!(
         hex(&Sha256::digest(&bytes)),
-        "6bedc3097f24d74989d1f10c8d8f9422954c6c6de1ebaf5b68a1aacdfea1c26d"
+        "33413232b7051de363f088cc13035948d2b6216413fa822578914d0d6327d1ef"
     );
 }
 
@@ -276,9 +288,157 @@ fn duplicate_and_unordered_signers_are_refused() {
     );
 }
 
-/// The sizes of the spec's Sections 2, 4.4 and 5: today's JSON votes of a
-/// prepare certificate, as stored by the 6-, 16- and 25-validator chains it
-/// measured, and the vote set that replaces them.
+/// The refusals of Section 4.3 that `encode` and `validate` apply to a value,
+/// read here from bytes.
+#[test]
+fn refusals_checked_on_values_also_hold_on_bytes() {
+    let mut no_votes = all(6, ML_DSA_65).encode().unwrap();
+    no_votes[52..54].copy_from_slice(&0u16.to_be_bytes());
+    let refusal = CompactVoteSetError::VoteCount {
+        count: 0,
+        committee_size: 6,
+    };
+    assert_eq!(CompactVoteSet::decode(&no_votes), Err(refusal.clone()));
+    assert_eq!(
+        CompactVoteSet::decode(&no_votes[..COMPACT_VOTE_SET_HEADER_BYTES]),
+        Err(refusal)
+    );
+    let mut proposal = vote_set(CompactVoteSetKind::Prepare, 6, &[1, 2], ML_DSA_65)
+        .encode()
+        .unwrap();
+    proposal[1] = CompactVoteSetKind::ProposalSignature.tag();
+    assert_eq!(
+        CompactVoteSet::decode(&proposal),
+        Err(CompactVoteSetError::ProposalVoteCount(2))
+    );
+    let mut bytes = all(6, ML_DSA_65).encode().unwrap();
+    let third = 54 + 2 * (5 + 3309);
+    bytes[third..third + 2].copy_from_slice(&0u16.to_be_bytes());
+    assert_eq!(
+        CompactVoteSet::decode(&bytes),
+        Err(CompactVoteSetError::SignerNotAscending {
+            position: 0,
+            previous: 1
+        })
+    );
+}
+
+/// The two SLH-DSA tags decode with their 29,792-byte length (rule B12). The
+/// bytes alone do not tell the two apart; only rule B4 binds the tag.
+#[test]
+fn slh_dsa_tags_decode_with_their_length() {
+    for (scheme, head) in [
+        (SignatureScheme::SlhDsaSha2_256s, "0000037460"),
+        (SignatureScheme::SlhDsaShake256s, "0000047460"),
+    ] {
+        assert_eq!(scheme.signature_len(), 29_792);
+        let set = vote_set(CompactVoteSetKind::BlockCertificate, 4, &[0, 3], scheme);
+        let bytes = set.encode().unwrap();
+        assert_eq!(bytes.len(), 59_648);
+        assert_eq!(hex(&bytes[54..59]), head);
+        assert_eq!(CompactVoteSet::decode(&bytes).unwrap(), set);
+        assert_eq!(
+            CompactVoteSet::decode(&bytes).unwrap().encode().unwrap(),
+            bytes
+        );
+    }
+    let slh_sha2 = SignatureScheme::SlhDsaSha2_256s;
+    let mut bytes = vote_set(CompactVoteSetKind::BlockCertificate, 4, &[0], slh_sha2)
+        .encode()
+        .unwrap();
+    bytes[56] = compact_scheme_tag(SignatureScheme::SlhDsaShake256s);
+    let swapped = CompactVoteSet::decode(&bytes).unwrap();
+    assert_eq!(swapped.votes[0].scheme, SignatureScheme::SlhDsaShake256s);
+}
+
+/// A set may mix tags; rule B4 binds each to its signer's record.
+#[test]
+fn a_set_with_mixed_tags_round_trips() {
+    let schemes = [ML_DSA_65, ML_DSA_87, SignatureScheme::SlhDsaShake256s];
+    let set = CompactVoteSet {
+        kind: CompactVoteSetKind::Precommit,
+        committee_root: committee_root(),
+        committee_size: 6,
+        votes: schemes
+            .into_iter()
+            .zip(0u16..)
+            .map(|(scheme, position)| CompactVote {
+                signer_position: position,
+                scheme,
+                signature: signature(scheme, position as u8),
+            })
+            .collect(),
+    };
+    let bytes = set.encode().unwrap();
+    assert_eq!(bytes.len(), 37_797);
+    let second = 54 + 5 + 3309;
+    let third = second + 5 + 4627;
+    assert_eq!(hex(&bytes[54..59]), "0000010ced");
+    assert_eq!(hex(&bytes[second..second + 5]), "0001021213");
+    assert_eq!(hex(&bytes[third..third + 5]), "0002047460");
+    assert_eq!(CompactVoteSet::decode(&bytes).unwrap(), set);
+}
+
+/// The largest committee the decoder accepts, every member voting.
+#[test]
+fn the_largest_committee_decodes() {
+    let n = COMPACT_VOTE_SET_MAX_COMMITTEE;
+    let set = all(n, ML_DSA_65);
+    let bytes = set.encode().unwrap();
+    assert_eq!(bytes.len(), 3_393_590);
+    assert_eq!(CompactVoteSet::decode(&bytes).unwrap(), set);
+    let last = bytes.len() - (5 + 3309);
+    assert_eq!(hex(&bytes[last..last + 5]), "03ff010ced");
+    let mut outside = bytes;
+    outside[last..last + 2].copy_from_slice(&n.to_be_bytes());
+    assert_eq!(
+        CompactVoteSet::decode(&outside),
+        Err(CompactVoteSetError::SignerOutsideCommittee {
+            position: n,
+            committee_size: n
+        })
+    );
+}
+
+/// Rule B8: the only text accepted is the one standard padded base64 gives
+/// for the bytes.
+#[test]
+fn non_canonical_base64_is_refused() {
+    let set = all(1, ML_DSA_65);
+    let text = set.to_base64().unwrap();
+    assert_eq!(CompactVoteSet::from_base64(&text), Ok(set));
+    // 3,368 bytes leave two in the last group: one padding character, and two
+    // unused bits in the character before it.
+    assert!(text.ends_with('=') && !text.ends_with("=="));
+    assert!(text.contains('+') || text.contains('/'));
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut trailing_bits = text.clone().into_bytes();
+    let last = trailing_bits.len() - 2;
+    let value = alphabet
+        .iter()
+        .position(|&character| character == trailing_bits[last])
+        .unwrap();
+    trailing_bits[last] = alphabet[value ^ 1];
+    let trailing_bits = String::from_utf8(trailing_bits).unwrap();
+    let mut wrapped = text.clone();
+    wrapped.insert(76, '\n');
+    for variant in [
+        text.trim_end_matches('=').to_string(),
+        trailing_bits,
+        format!("{text}\n"),
+        wrapped,
+        text.replace('+', "-").replace('/', "_"),
+    ] {
+        assert_eq!(
+            CompactVoteSet::from_base64(&variant),
+            Err(CompactVoteSetError::Base64)
+        );
+    }
+}
+
+/// The prepare row of the spec's Section 2 and the sizes of its Section 4.4:
+/// today's JSON votes of a prepare certificate, as stored by the 6-, 16- and
+/// 25-validator chains it measured, and the vote set that replaces them.
 #[test]
 fn certificate_sizes_match_the_spec() {
     // (validators, prepare votes member as measured, vote set bytes on

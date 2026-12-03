@@ -1,7 +1,7 @@
 # Consensus Compact Vote Format v1
 
 **Status:** Part A (rules A1 to A12) describes code that exists at the commit below. Part B (rules B1 to B18) is **proposed, not implemented**: no line of it runs in a validator. The vote set of Section 4 exists as types with its encoder and decoder only (`CompactVoteSet` in `crates/types/src/compact_vote.rs`; tests `golden_vote_set_bytes` and `certificate_sizes_match_the_spec` fix its bytes, the sizes of Section 4.4 and the prepare row of Section 2; they run in the repository's GitHub checks).
-**Locked** on 3 December 2026 at the Text Improvement Harness full gate, scored without this paragraph: 88.83/100 (GPT-6 Astra Pro 86.80, Claude Fable 5.1 89.20, GLM 5.3 90.50 over four stored runs, its third run having failed three attempts with empty answers; run group `consensus-compact-vote-v1-r1`; scored content SHA-256 `bc8d029a6b3df9ce…`; Task Node task `task_d30c2707a24a6de556dde08c4e71bb5d`). The score checks the writing, not the design. The judges' common point, that the certificate id preimage of B9 and a test vector of Section 4 were not written out byte by byte, is answered by Section 4.6. A fact-check and two code reads of 3 December led to the corrections listed in Section 12 (Changes after review); the corrected text was not scored again.
+**Locked** on 3 December 2026 at the Text Improvement Harness full gate, scored without this paragraph: 88.83/100 (GPT-6 Astra Pro 86.80, Claude Fable 5.1 89.20, GLM 5.3 90.50 over four stored runs, its third run having failed three attempts with empty answers; run group `consensus-compact-vote-v1-r1`; scored content SHA-256 `bc8d029a6b3df9ce…`; Task Node task `task_d30c2707a24a6de556dde08c4e71bb5d`). The score checks the writing, not the design. The judges' common point, that the certificate id preimage of B9 and a test vector of Section 4 were not written out byte by byte, is answered by Sections 4.5 and 4.6. A fact-check and two code reads of 3 December led to the corrections listed in Section 12 (Changes after review); the corrected text was not scored again.
 **Version scope:** `postfiatl1v2` `main` at `8564eb18d`. Every cited file, line, function, type and test is read at that commit.
 **Component:** consensus; networking for the frame that carries a block.
 **Answers:** open items O7 and O14 of the [signatures spec](https://github.com/postfiatorg/postfiatl1v2/blob/superstructure/manifests/docs/specs/signatures-multischeme-v1.md) (branch `superstructure/manifests`), and four of the "Bloat" checklist items of section 3 of the [Network P0s page](https://github.com/postfiatorg/postfiatl1v2/blob/superstructure/manifests/big_milestone/pillars/12-network-p0s.md). Rules named R7, R10, R15, R16, R18 and R22 are that spec's rules. This spec does not change that spec.
@@ -112,6 +112,7 @@ The live block is from the signed archive snapshot at height 2255 that `scripts/
 | A4, A5, A6 | `verify_consensus_v2_qc`, `verify_signature` | A4: no test (O9 of the signatures spec). A5: `canonical_v2_artifacts_bind_domain_committee_round_block_phase_and_signer` (`crates/ordering_fast/src/consensus_v2/tests.rs:338`), a wrong domain and a wrong phase. A6: `durable_lock_rejects_conflict_and_precommit_qc_is_the_only_commit_boundary` (`:481`) refuses fewer than `q` votes and a duplicate at certification (`:779-803`); no test of an out-of-order carried certificate | `verifyQC` (`formal/lean/consensus-v2/ConsensusV2/StateMachine.lean:80-89`); signatures not modelled |
 | A8, A9 | `consensus_v2_qc_id`, `block_certificate_id`, `block_hash` | `a_chain_without_the_block_clock_makes_the_bytes_it_made_before` fixes QC and TC ids, certificate votes and ids | certificate ids are free numbers in the model |
 | A12 | `write_json_line`, `read_transport_line_detailed` | none for a block near the cap | not modelled |
+| Section 4 | `CompactVoteSet::encode`, `decode`, `from_base64` | `golden_vote_set_bytes`, `certificate_sizes_match_the_spec`, `refusals_checked_on_values_also_hold_on_bytes`, `slh_dsa_tags_decode_with_their_length`, `a_set_with_mixed_tags_round_trips`, `the_largest_committee_decodes`, `non_canonical_base64_is_refused` and the refusal tests before them (`crates/types/src/compact_vote/tests.rs`) | not modelled |
 | B1 to B18 | proposed | proposed | Section 9 |
 
 ### 3.4 What Part B changes, type by type (B13)
@@ -183,6 +184,21 @@ A decoder refuses, before any signature check: fewer than 54 bytes; a version ot
 
 **1,024 is a decoding bound, not a committee size the frame can carry.** A full set at `n = k = 1,024` is 3,393,590 bytes on ML-DSA-65 (4,524,788 in base64, 1.08 times the 4,194,304-byte frame), 4,743,222 on ML-DSA-87 (6,324,296, 1.51 times) and 30,512,182 on SLH-DSA (40,682,912, 9.70 times). The largest set whose base64 alone fits the frame has 949, 679 and 105 votes, before any batch or other certificate. The committee size a block can carry is the smaller figure of Section 8.4.
 
+### 4.5 A worked vote set
+
+The vote set that `golden_vote_set_bytes` (`crates/types/src/compact_vote/tests.rs`) fixes: kind `0x02`, the committee root the 48 bytes `0x00` to `0x2f` in order, `n = 4`, votes at positions 0, 1 and 3, each ML-DSA-65 (tag `0x01`) with a 3,309-byte signature whose byte `i` is `(position + i) mod 256`.
+
+| Part | Offset | Bytes, hexadecimal |
+| --- | ---: | --- |
+| Version, kind | 0 | `0102` |
+| Committee root | 2 | `000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f` |
+| `n`, `k` | 50 | `0004` `0003` |
+| First record's head | 54 | `0000010ced` |
+| Second record's head | 3,368 | `0001010ced` |
+| Third record's head | 6,682 | `0003010ced` |
+
+The vote set is 9,996 bytes, with SHA-256 `33413232b7051de363f088cc13035948d2b6216413fa822578914d0d6327d1ef`. An encoder written from Sections 4.1 to 4.3 alone gives the same bytes.
+
 ### 4.6 Certificate ids (rule B9)
 
 Each id is `hash_hex(domain, preimage)`: SHA3-384 over the domain string's bytes, one zero byte and the preimage, written as 96 lowercase hexadecimal characters (`crates/crypto_provider/src/lib.rs:234-244`). Every certificate id uses this hash today. The new domain strings are ASCII:
@@ -215,7 +231,7 @@ Steps 1 to 6 are today's `consensus_v2_qc_id` (`consensus_v2.rs:1335-1344`). Ste
 
 **Block certificate id.** The preimage is the bytes `serde_json::to_vec` writes for the nested tuple `((chain_id, genesis_hash, protocol_version, registry_root), (height, view, parent_hash, proposer, batch_kind, batch_id, state_root, receipt_ids, fastpay_pre_state_effects), (validators, quorum))`, immediately followed by the vote set field. Each field keeps the encoding today's `block_certificate_id` gives it (`consensus_artifacts.rs:1667-1691`): compact JSON arrays, strings as JSON strings, numbers in decimal, and `fastpay_pre_state_effects` as the JSON of its `Vec<FastPayVersionFenceV1>`, `[]` when empty. Against today's version 4 tuple, the leading version string and `votes` are left out and the effects are always present. `genesis_hash` is `genesis_hash(genesis)` (`crates/execution/src/tx_hashing.rs:55-58`); the other fields are the block's, as `BlockEvidence` holds them (`crates/node/src/storage_commit.rs:3458-3474`).
 
-**Worked vectors.** Each vector's vote set is version `0x01`, the kind of its slot, the committee root the 48 bytes `0x00` to `0x2f` in order, `n = 4`, votes at positions 0, 1 and 3, each tag `0x01` with a 3,309-byte signature whose byte `i` is `(position + i) mod 256`: 9,996 bytes. The other inputs:
+**Worked vectors.** Each vector's vote set is the one of Section 4.5 with byte 1 set to the kind of its slot: the committee root the 48 bytes `0x00` to `0x2f` in order, `n = 4`, votes at positions 0, 1 and 3, each tag `0x01` with a 3,309-byte signature whose byte `i` is `(position + i) mod 256`, 9,996 bytes in all. The other inputs:
 
 - domain: schema `postfiat-consensus-domain-v2`, chain id `postfiat-compact-vote-vector`, genesis hash 96 × `a`, protocol version 1, committee epoch 1, committee root `000102…2f` (the same 48 bytes as hexadecimal);
 - validators `validator-0` to `validator-3`, quorum 3; round: height 3, view 0;
@@ -233,7 +249,7 @@ timeout certificate a8b3d8df05d38bb48d335c0d757ad50dc2572747c9391df79ed18939e495
 block certificate   7bea885d5cd99fc171c204663e317d10f7d3fa2a36be4cf087a2f9d32f26ca9720b7b4b5c61ece7908c70ce7999678fa
 ```
 
-The quorum certificate's preimage before the vote set's bytes is these 1,076 bytes, each line ending in a newline; the 9,996 bytes and one newline follow:
+The quorum certificate's preimage before the vote set's bytes is these 1,076 bytes. Every line but the last ends in a newline; the 9,996 bytes of the vote set follow `vote_set=9996:` directly, then one newline:
 
 ```text
 domain.schema=28:postfiat-consensus-domain-v2
@@ -260,7 +276,7 @@ quorum=3
 vote_set=9996:
 ```
 
-The timeout certificate's preimage has the same lines up to `round.view=0`, then `phase=9:precommit`, the `high_qc` reference (`qc.present=1`, `qc.certificate_id=96:` and the quorum certificate id above, `round.height=3`, `round.view=0`, `phase=7:prepare` and the five block lines without `block.present`), the four `validator` lines and `quorum=3`, then `vote_high_qc_count=3`, the reference again, `qc.present=0`, the reference a third time, and `vote_set=9996:` with the bytes. The block certificate's preimage starts with the JSON `[["postfiat-compact-vote-vector","aaa…",1,"000102…2f"],[3,0,"ddd…","validator-3","transparent","444…","fff…",["666…"],[]],[["validator-0","validator-1","validator-2","validator-3"],3]]`, every elided hash 96 characters, then `vote_set=9996:` with the bytes.
+The timeout certificate's preimage has the same lines up to `round.view=0`, then `phase=9:precommit`, the `high_qc` reference (`qc.present=1`, `qc.certificate_id=96:` and the quorum certificate id above, `round.height=3`, `round.view=0`, `phase=7:prepare` and the five block lines without `block.present`), `validator_count=4`, the four `validator` lines and `quorum=3`, then `vote_high_qc_count=3`, the reference again, `qc.present=0`, the reference a third time, and `vote_set=9996:` with the bytes. The block certificate's preimage starts with the JSON `[["postfiat-compact-vote-vector","aaa…",1,"000102…2f"],[3,0,"ddd…","validator-3","transparent","444…","fff…",["666…"],[]],[["validator-0","validator-1","validator-2","validator-3"],3]]`, every elided hash 96 characters, then `vote_set=9996:` with the bytes.
 
 The same computation reproduces today's ids of stored certificates: the two v2 certificates of `benchmarks/cobalt-adversarial-verification/e5/h924-block-certificate.json`, and the block certificate and both v2 certificates of the 12 blocks in `deployments/a666-mainnet-20260727/*/finality.responses.json`. The Rust id functions arrive with the wiring and must reproduce the three vectors.
 
@@ -453,3 +469,4 @@ cargo test -p postfiat-node --lib a_chain_without_the_block_clock_makes_the_byte
 | The per-validator average of Section 2 adds up; "measured" and "computed" told apart | 2, header |
 | The frame counts redone with the certificate file as the code writes it, pretty-printed; the counts fall by up to 10 validators | 8.4 |
 | Format (c) records are 4 bytes larger: the proposal's vote set is under the key `signature_set` that B8 names | 5, 8.3 |
+| A worked vote set whose root is the bytes `0x00` to `0x2f`, so the root's byte order shows; decode tests on bytes for the refusals tested only on values, the SLH-DSA tags, mixed tags, `n = 1,024` and non-canonical base64 | 4.5, 3.3 |
