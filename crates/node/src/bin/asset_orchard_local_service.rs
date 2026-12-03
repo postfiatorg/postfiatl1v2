@@ -96,6 +96,9 @@ struct PrewarmState {
 }
 
 static PROVER_WARM_STATE: OnceLock<Mutex<PrewarmState>> = OnceLock::new();
+static SOUND_V1_SWAP_PREWARM_STARTED: AtomicBool = AtomicBool::new(false);
+static SOUND_V1_PRIVATE_EGRESS_PREWARM_STARTED: AtomicBool = AtomicBool::new(false);
+static SOUND_V1_PREWARM_METADATA_REFRESHED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug)]
 struct IngressNoteRequest {
@@ -464,12 +467,37 @@ fn start_prover_prewarm(config: &Config) -> io::Result<()> {
         return Ok(());
     }
 
-    let sound_circuits_active =
-        sound_circuits_v1_state_for_next_block_in_data_dir(&config.data_dir)
-            .map(|(_, _, active)| active)
-            .unwrap_or(false);
+    let (effective_height, _, sound_circuits_active) =
+        match sound_circuits_v1_state_for_next_block_in_data_dir(&config.data_dir) {
+            Ok(state) => state,
+            Err(error) => {
+                let message = format!(
+                    "sound-circuits governance/tip state unreadable for prewarm: {error}"
+                );
+                let start = Instant::now();
+                if swap_enabled {
+                    finish_prewarm_circuit("swap", start, Err(message.clone()));
+                }
+                if private_egress_enabled {
+                    finish_prewarm_circuit("private_egress", start, Err(message));
+                }
+                write_prewarm_marker_if_terminal();
+                return Ok(());
+            }
+        };
+
+    if sound_circuits_active {
+        AssetOrchardSwapProvingKey::evict_pre_cutover();
+        AssetOrchardPrivateEgressProvingKey::evict_pre_cutover();
+        SOUND_V1_PREWARM_METADATA_REFRESHED.store(true, Ordering::Release);
+    }
+
+    let scheduled_before_cutover = effective_height.is_some() && !sound_circuits_active;
 
     if swap_enabled {
+        if sound_circuits_active {
+            SOUND_V1_SWAP_PREWARM_STARTED.store(true, Ordering::Release);
+        }
         thread::Builder::new()
             .name("asset-orchard-prewarm-swap".to_string())
             .spawn(move || {
@@ -477,10 +505,18 @@ fn start_prover_prewarm(config: &Config) -> io::Result<()> {
                 let result =
                     prewarm_swap_keys(sound_circuits_active).map_err(|error| error.to_string());
                 finish_prewarm_circuit("swap", start, result);
+                if scheduled_before_cutover
+                    && !SOUND_V1_SWAP_PREWARM_STARTED.swap(true, Ordering::AcqRel)
+                {
+                    let _ = AssetOrchardSwapProvingKey::cached();
+                }
             })?;
     }
 
     if private_egress_enabled {
+        if sound_circuits_active {
+            SOUND_V1_PRIVATE_EGRESS_PREWARM_STARTED.store(true, Ordering::Release);
+        }
         thread::Builder::new()
             .name("asset-orchard-prewarm-private-egress".to_string())
             .spawn(move || {
@@ -488,10 +524,161 @@ fn start_prover_prewarm(config: &Config) -> io::Result<()> {
                 let result = prewarm_private_egress_keys(sound_circuits_active)
                     .map_err(|error| error.to_string());
                 finish_prewarm_circuit("private_egress", start, result);
+                if scheduled_before_cutover
+                    && !SOUND_V1_PRIVATE_EGRESS_PREWARM_STARTED.swap(true, Ordering::AcqRel)
+                {
+                    let _ = AssetOrchardPrivateEgressProvingKey::cached();
+                }
             })?;
     }
+
+    // Watch governance + finalized tip in the background so that if an activation height
+    // is scheduled while the service is running we warm v5/v3 proving keys BEFORE the
+    // height arrives, and once active we immediately drop v4/v2 proving keys and refresh
+    // prover_warm metadata.
+    let watch_data_dir = config.data_dir.clone();
+    thread::Builder::new()
+        .name("asset-orchard-cutover-watch".to_string())
+        .spawn(move || loop {
+            thread::sleep(Duration::from_secs(2));
+            if let Ok((eff, _, active)) =
+                sound_circuits_v1_state_for_next_block_in_data_dir(&watch_data_dir)
+            {
+                reconcile_prover_cutover_keys(eff, active);
+                if active
+                    && SOUND_V1_PREWARM_METADATA_REFRESHED.load(Ordering::Acquire)
+                    && !AssetOrchardSwapProvingKey::is_pre_cutover_cached()
+                    && !AssetOrchardPrivateEgressProvingKey::is_pre_cutover_cached()
+                {
+                    break;
+                }
+            }
+        })?;
+
     write_prewarm_marker_if_terminal();
 
+    Ok(())
+}
+
+fn spawn_sound_v1_proactive_prewarm(update_readiness_on_finish: bool) {
+    let swap_enabled = prover_circuit_prewarm_enabled("ASSET_ORCHARD_LOCAL_SERVICE_PREWARM_SWAP");
+    let private_egress_enabled =
+        prover_circuit_prewarm_enabled("ASSET_ORCHARD_LOCAL_SERVICE_PREWARM_PRIVATE_EGRESS");
+
+    if swap_enabled && !SOUND_V1_SWAP_PREWARM_STARTED.swap(true, Ordering::AcqRel) {
+        let _ = thread::Builder::new()
+            .name("asset-orchard-prewarm-swap-v5".to_string())
+            .spawn(move || {
+                let start = Instant::now();
+                let result = prewarm_swap_keys(true).map_err(|error| error.to_string());
+                if update_readiness_on_finish
+                    || SOUND_V1_PREWARM_METADATA_REFRESHED.load(Ordering::Acquire)
+                {
+                    finish_prewarm_circuit("swap", start, result);
+                }
+            });
+    }
+    if private_egress_enabled
+        && !SOUND_V1_PRIVATE_EGRESS_PREWARM_STARTED.swap(true, Ordering::AcqRel)
+    {
+        let _ = thread::Builder::new()
+            .name("asset-orchard-prewarm-egress-v3".to_string())
+            .spawn(move || {
+                let start = Instant::now();
+                let result = prewarm_private_egress_keys(true).map_err(|error| error.to_string());
+                if update_readiness_on_finish
+                    || SOUND_V1_PREWARM_METADATA_REFRESHED.load(Ordering::Acquire)
+                {
+                    finish_prewarm_circuit("private_egress", start, result);
+                }
+            });
+    }
+}
+
+fn refresh_prover_warm_metadata_for_sound_v1() {
+    let Some(lock) = PROVER_WARM_STATE.get() else {
+        return;
+    };
+    let completed_at_unix_ms = unix_ms().ok();
+    let mut updated = false;
+    if let Ok(mut state) = lock.lock() {
+        if !state.enabled {
+            return;
+        }
+        if AssetOrchardSwapProvingKey::is_sound_v1_cached() {
+            if let Ok(key) = AssetOrchardSwapProvingKey::cached() {
+                let meta = key.metadata();
+                let target = state.circuit_mut("swap");
+                if target.vk_hash.as_deref() != Some(meta.vk_hash.as_str()) {
+                    target.status = "ready";
+                    target.k = Some(meta.k);
+                    target.params_hash = Some(meta.params_hash.clone());
+                    target.vk_hash = Some(meta.vk_hash.clone());
+                    target.completed_at_unix_ms = completed_at_unix_ms;
+                    target.error = None;
+                    updated = true;
+                }
+            }
+        }
+        if AssetOrchardPrivateEgressProvingKey::is_sound_v1_cached() {
+            if let Ok(key) = AssetOrchardPrivateEgressProvingKey::cached() {
+                let meta = key.metadata();
+                let target = state.circuit_mut("private_egress");
+                if target.vk_hash.as_deref() != Some(meta.vk_hash.as_str()) {
+                    target.status = "ready";
+                    target.k = Some(meta.k);
+                    target.params_hash = Some(meta.params_hash.clone());
+                    target.vk_hash = Some(meta.vk_hash.clone());
+                    target.completed_at_unix_ms = completed_at_unix_ms;
+                    target.error = None;
+                    updated = true;
+                }
+            }
+        }
+        if updated {
+            state.recompute_status(completed_at_unix_ms);
+        }
+    }
+    if updated {
+        write_prewarm_marker_if_terminal();
+    }
+}
+
+/// Coordinates proving-key lifecycle across the sound-circuits cutover:
+/// - When `active_at_next_height` is true: immediately evicts pre-cutover `v4`/`v2`
+///   proving keys so memory returns to single-generation footprint, ensures `v5`/`v3`
+///   are warm if prewarm is enabled, and refreshes `prover_warm` metadata to `v5`/`v3`.
+/// - When `effective_height` is scheduled in the future (`Some(_)` and not yet active):
+///   if daemon prewarm is initialized and enabled, proactively warms `v5`/`v3` proving
+///   keys in the background before the height arrives.
+fn reconcile_prover_cutover_keys(effective_height: Option<u64>, active_at_next_height: bool) {
+    if active_at_next_height {
+        AssetOrchardSwapProvingKey::evict_pre_cutover();
+        AssetOrchardPrivateEgressProvingKey::evict_pre_cutover();
+        let prewarm_running = PROVER_WARM_STATE
+            .get()
+            .and_then(|lock| lock.lock().ok().map(|state| state.enabled))
+            .unwrap_or(false);
+        if prewarm_running {
+            SOUND_V1_PREWARM_METADATA_REFRESHED.store(true, Ordering::Release);
+            refresh_prover_warm_metadata_for_sound_v1();
+            spawn_sound_v1_proactive_prewarm(true);
+        }
+    } else if effective_height.is_some() {
+        let prewarm_running = PROVER_WARM_STATE
+            .get()
+            .and_then(|lock| lock.lock().ok().map(|state| state.enabled))
+            .unwrap_or(false);
+        if prewarm_running {
+            spawn_sound_v1_proactive_prewarm(false);
+        }
+    }
+}
+
+fn reconcile_prover_cutover_keys_from_data_dir(data_dir: &Path) -> io::Result<()> {
+    let (effective_height, _, active_at_next_height) =
+        sound_circuits_v1_state_for_next_block_in_data_dir(data_dir)?;
+    reconcile_prover_cutover_keys(effective_height, active_at_next_height);
     Ok(())
 }
 
@@ -1186,6 +1373,7 @@ fn build_and_store_private_primary_issue_action(
     let output_seed_hex = bytes_to_hex(&random_seed()?);
 
     let total_start = Instant::now();
+    reconcile_prover_cutover_keys_from_data_dir(&config.data_dir)?;
     reset_asset_orchard_private_egress_timings();
     let input_note_path = resolve_client_note_path(config, &request.input_note_path)?;
     let report = match create_asset_orchard_private_primary_issue(
@@ -1256,6 +1444,7 @@ fn build_and_store_private_primary_redeem_action(
     let redemption_nonce = bytes_to_hex(&random_seed()?);
 
     let total_start = Instant::now();
+    reconcile_prover_cutover_keys_from_data_dir(&config.data_dir)?;
     reset_asset_orchard_private_egress_timings();
     let input_note_path = resolve_client_note_path(config, &request.input_note_path)?;
     let report = match create_asset_orchard_private_primary_redeem(
@@ -1553,6 +1742,7 @@ fn build_and_store_swap_action(config: &Config, request: &SwapActionRequest) -> 
         ),
     };
 
+    reconcile_prover_cutover_keys_from_data_dir(&config.data_dir)?;
     reset_asset_orchard_private_egress_timings();
     let report = match create_asset_orchard_swap_action(AssetOrchardSwapCreateOptions {
         data_dir: config.data_dir.clone(),
@@ -2146,6 +2336,7 @@ fn build_and_store_private_egress_action(
     };
     let egress_file = work_dir.join("private-egress.json");
 
+    reconcile_prover_cutover_keys_from_data_dir(&config.data_dir)?;
     reset_asset_orchard_private_egress_timings();
     let report = match create_asset_orchard_private_egress(AssetOrchardPrivateEgressCreateOptions {
         data_dir: config.data_dir.clone(),
@@ -2931,32 +3122,42 @@ fn local_readiness(config: &Config) -> Value {
     };
     let mirror_ready = mirror.get("height").and_then(Value::as_u64).is_some()
         && mirror.get("state_root").and_then(Value::as_str).is_some();
-    let sound_circuits = match sound_circuits_v1_state_for_next_block_in_data_dir(&config.data_dir)
-    {
-        Ok((effective_height, next_height, active_at_next_height)) => json!({
-            "governance_kind": postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
-            "effective_height": effective_height,
-            "next_height": next_height,
-            "active_at_next_height": active_at_next_height,
-            "swap_circuit_id": active_asset_orchard_swap_circuit_id(active_at_next_height),
-            "private_egress_circuit_id": active_asset_orchard_private_egress_circuit_id(active_at_next_height),
-            "private_primary_circuit_id": active_asset_orchard_private_egress_circuit_id(active_at_next_height),
-        }),
-        Err(_) => json!({
-            "governance_kind": postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
-            "effective_height": null,
-            "next_height": null,
-            "active_at_next_height": false,
-            "swap_circuit_id": active_asset_orchard_swap_circuit_id(false),
-            "private_egress_circuit_id": active_asset_orchard_private_egress_circuit_id(false),
-            "private_primary_circuit_id": active_asset_orchard_private_egress_circuit_id(false),
-        }),
-    };
+    let (sound_circuits_ready, sound_circuits) =
+        match sound_circuits_v1_state_for_next_block_in_data_dir(&config.data_dir) {
+            Ok((effective_height, next_height, active_at_next_height)) => {
+                reconcile_prover_cutover_keys(effective_height, active_at_next_height);
+                (
+                    true,
+                    json!({
+                        "governance_kind": postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
+                        "effective_height": effective_height,
+                        "next_height": next_height,
+                        "active_at_next_height": active_at_next_height,
+                        "swap_circuit_id": active_asset_orchard_swap_circuit_id(active_at_next_height),
+                        "private_egress_circuit_id": active_asset_orchard_private_egress_circuit_id(active_at_next_height),
+                        "private_primary_circuit_id": active_asset_orchard_private_egress_circuit_id(active_at_next_height),
+                    }),
+                )
+            }
+            Err(error) => (
+                false,
+                json!({
+                    "governance_kind": postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
+                    "effective_height": null,
+                    "next_height": null,
+                    "active_at_next_height": null,
+                    "swap_circuit_id": null,
+                    "private_egress_circuit_id": null,
+                    "private_primary_circuit_id": null,
+                    "error": error.kind().to_string(),
+                }),
+            ),
+        };
     let prover_warm = prover_warm_snapshot(config);
     let prover_ready = prover_warm.get("ready").and_then(Value::as_bool) == Some(true)
         || prover_warm.get("enabled").and_then(Value::as_bool) == Some(false);
     let prover_active = PROVER_ACTIVE.load(Ordering::Acquire);
-    let ready = mirror_ready && prover_ready;
+    let ready = mirror_ready && sound_circuits_ready && prover_ready;
     json!({
         "ok": ready,
         "ready": ready,
@@ -4623,6 +4824,38 @@ mod tests {
         assert_eq!(
             after["sound_circuits"]["private_egress_circuit_id"],
             json!("asset_orchard.private_egress.v3")
+        );
+
+        // Corrupt governance.json while chain_tip.json remains readable: local_readiness
+        // must fail closed (`ready: false`, `ok: false`, null active/circuit fields, typed error).
+        fs::write(config.data_dir.join("governance.json"), b"{corrupt-json").unwrap();
+        let corrupt = local_readiness(&config);
+        assert_eq!(corrupt["ok"], json!(false));
+        assert_eq!(corrupt["ready"], json!(false));
+        assert_eq!(corrupt["sound_circuits"]["effective_height"], Value::Null);
+        assert_eq!(corrupt["sound_circuits"]["next_height"], Value::Null);
+        assert_eq!(
+            corrupt["sound_circuits"]["active_at_next_height"],
+            Value::Null
+        );
+        assert_eq!(corrupt["sound_circuits"]["swap_circuit_id"], Value::Null);
+        assert_eq!(
+            corrupt["sound_circuits"]["private_egress_circuit_id"],
+            Value::Null
+        );
+        assert_eq!(
+            corrupt["sound_circuits"]["private_primary_circuit_id"],
+            Value::Null
+        );
+        assert!(
+            corrupt["sound_circuits"]["error"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "{corrupt:?}"
+        );
+        assert!(
+            reconcile_prover_cutover_keys_from_data_dir(&config.data_dir).is_err(),
+            "corrupt governance must fail closed on proving reconciliation"
         );
     }
 }

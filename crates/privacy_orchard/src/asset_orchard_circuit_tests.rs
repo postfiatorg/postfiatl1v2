@@ -2826,6 +2826,17 @@ fn pre_cutover_v4_swap_and_v2_egress_builders_prove_and_verify_against_pinned_pu
         .code(),
         "asset_orchard_private_egress_legacy_circuit_replay_only"
     );
+
+    // Confirm pre-cutover proving keys are cached after pre-cutover builds and are
+    // evicted when switching to sound circuits (`cached_for_cutover(true)` / `evict_pre_cutover`).
+    assert!(AssetOrchardSwapProvingKey::is_pre_cutover_cached());
+    assert!(AssetOrchardPrivateEgressProvingKey::is_pre_cutover_cached());
+    assert!(AssetOrchardSwapProvingKey::evict_pre_cutover());
+    assert!(AssetOrchardPrivateEgressProvingKey::evict_pre_cutover());
+    assert!(!AssetOrchardSwapProvingKey::is_pre_cutover_cached());
+    assert!(!AssetOrchardPrivateEgressProvingKey::is_pre_cutover_cached());
+    assert!(!AssetOrchardSwapProvingKey::evict_pre_cutover());
+    assert!(!AssetOrchardPrivateEgressProvingKey::evict_pre_cutover());
 }
 
 #[path = "asset_orchard_soundness_review_tests.rs"]

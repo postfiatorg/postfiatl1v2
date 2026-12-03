@@ -50,7 +50,7 @@ use std::{
     fs,
     io::Cursor,
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::{Arc, Mutex, OnceLock, RwLock},
 };
 use zeroize::Zeroizing;
 
@@ -333,11 +333,12 @@ static ASSET_ORCHARD_MERKLE_Q: OnceLock<pallas::Affine> = OnceLock::new();
 static ASSET_ORCHARD_K15_PARAMS: OnceLock<Result<Params<vesta::Affine>, AssetOrchardError>> =
     OnceLock::new();
 static ASSET_ORCHARD_SWAP_PROVING_KEY: OnceLock<
-    Result<AssetOrchardSwapProvingKey, AssetOrchardError>,
+    Result<Arc<AssetOrchardSwapProvingKey>, AssetOrchardError>,
 > = OnceLock::new();
-static ASSET_ORCHARD_SWAP_V4_PRE_CUTOVER_PROVING_KEY: OnceLock<
-    Result<AssetOrchardSwapProvingKey, AssetOrchardError>,
-> = OnceLock::new();
+static ASSET_ORCHARD_SWAP_V4_PRE_CUTOVER_PROVING_KEY: RwLock<
+    Option<Arc<AssetOrchardSwapProvingKey>>,
+> = RwLock::new(None);
+static ASSET_ORCHARD_SWAP_V4_PRE_CUTOVER_BUILD_LOCK: Mutex<()> = Mutex::new(());
 static ASSET_ORCHARD_SWAP_VERIFYING_KEY: OnceLock<
     Result<AssetOrchardSwapVerifyingKey, AssetOrchardError>,
 > = OnceLock::new();
@@ -348,11 +349,12 @@ static ASSET_ORCHARD_SWAP_V3_REPLAY_VERIFYING_KEY: OnceLock<
     Result<AssetOrchardSwapVerifyingKey, AssetOrchardError>,
 > = OnceLock::new();
 static ASSET_ORCHARD_PRIVATE_EGRESS_PROVING_KEY: OnceLock<
-    Result<AssetOrchardPrivateEgressProvingKey, AssetOrchardError>,
+    Result<Arc<AssetOrchardPrivateEgressProvingKey>, AssetOrchardError>,
 > = OnceLock::new();
-static ASSET_ORCHARD_PRIVATE_EGRESS_V2_PRE_CUTOVER_PROVING_KEY: OnceLock<
-    Result<AssetOrchardPrivateEgressProvingKey, AssetOrchardError>,
-> = OnceLock::new();
+static ASSET_ORCHARD_PRIVATE_EGRESS_V2_PRE_CUTOVER_PROVING_KEY: RwLock<
+    Option<Arc<AssetOrchardPrivateEgressProvingKey>>,
+> = RwLock::new(None);
+static ASSET_ORCHARD_PRIVATE_EGRESS_V2_PRE_CUTOVER_BUILD_LOCK: Mutex<()> = Mutex::new(());
 static ASSET_ORCHARD_PRIVATE_EGRESS_VERIFYING_KEY: OnceLock<
     Result<AssetOrchardPrivateEgressVerifyingKey, AssetOrchardError>,
 > = OnceLock::new();

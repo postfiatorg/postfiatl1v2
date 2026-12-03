@@ -371,10 +371,21 @@ impl AssetOrchardSwapProvingKey {
     }
 
     pub fn cached() -> Result<&'static Self, AssetOrchardError> {
-        match ASSET_ORCHARD_SWAP_PROVING_KEY.get_or_init(Self::build) {
-            Ok(key) => Ok(key),
+        match ASSET_ORCHARD_SWAP_PROVING_KEY.get_or_init(|| Self::build().map(Arc::new)) {
+            Ok(key) => Ok(key.as_ref()),
             Err(error) => Err(error.clone()),
         }
+    }
+
+    pub fn cached_arc() -> Result<Arc<Self>, AssetOrchardError> {
+        match ASSET_ORCHARD_SWAP_PROVING_KEY.get_or_init(|| Self::build().map(Arc::new)) {
+            Ok(key) => Ok(Arc::clone(key)),
+            Err(error) => Err(error.clone()),
+        }
+    }
+
+    pub fn is_sound_v1_cached() -> bool {
+        matches!(ASSET_ORCHARD_SWAP_PROVING_KEY.get(), Some(Ok(_)))
     }
 
     fn build_pre_cutover_v4() -> Result<Self, AssetOrchardError> {
@@ -393,19 +404,50 @@ impl AssetOrchardSwapProvingKey {
         })
     }
 
-    pub fn cached_for_pre_cutover() -> Result<&'static Self, AssetOrchardError> {
-        match ASSET_ORCHARD_SWAP_V4_PRE_CUTOVER_PROVING_KEY.get_or_init(Self::build_pre_cutover_v4)
-        {
-            Ok(key) => Ok(key),
-            Err(error) => Err(error.clone()),
+    pub fn cached_for_pre_cutover() -> Result<Arc<Self>, AssetOrchardError> {
+        if let Ok(guard) = ASSET_ORCHARD_SWAP_V4_PRE_CUTOVER_PROVING_KEY.read() {
+            if let Some(key) = guard.as_ref() {
+                return Ok(Arc::clone(key));
+            }
         }
+        let _build_guard = ASSET_ORCHARD_SWAP_V4_PRE_CUTOVER_BUILD_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Ok(guard) = ASSET_ORCHARD_SWAP_V4_PRE_CUTOVER_PROVING_KEY.read() {
+            if let Some(key) = guard.as_ref() {
+                return Ok(Arc::clone(key));
+            }
+        }
+        let built = Arc::new(Self::build_pre_cutover_v4()?);
+        let mut guard = ASSET_ORCHARD_SWAP_V4_PRE_CUTOVER_PROVING_KEY
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(Arc::clone(&built));
+        Ok(built)
+    }
+
+    /// Drops the cached pre-cutover `v4` proving key so memory is reclaimed once
+    /// `asset_orchard_sound_circuits_v1` is active. Returns `true` if a key was evicted.
+    pub fn evict_pre_cutover() -> bool {
+        let mut guard = ASSET_ORCHARD_SWAP_V4_PRE_CUTOVER_PROVING_KEY
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.take().is_some()
+    }
+
+    pub fn is_pre_cutover_cached() -> bool {
+        ASSET_ORCHARD_SWAP_V4_PRE_CUTOVER_PROVING_KEY
+            .read()
+            .map(|guard| guard.is_some())
+            .unwrap_or(false)
     }
 
     pub fn cached_for_cutover(
         sound_circuits_active: bool,
-    ) -> Result<&'static Self, AssetOrchardError> {
+    ) -> Result<Arc<Self>, AssetOrchardError> {
         if sound_circuits_active {
-            Self::cached()
+            Self::evict_pre_cutover();
+            Self::cached_arc()
         } else {
             Self::cached_for_pre_cutover()
         }
@@ -921,10 +963,21 @@ impl AssetOrchardPrivateEgressProvingKey {
     }
 
     pub fn cached() -> Result<&'static Self, AssetOrchardError> {
-        match ASSET_ORCHARD_PRIVATE_EGRESS_PROVING_KEY.get_or_init(Self::build) {
-            Ok(key) => Ok(key),
+        match ASSET_ORCHARD_PRIVATE_EGRESS_PROVING_KEY.get_or_init(|| Self::build().map(Arc::new)) {
+            Ok(key) => Ok(key.as_ref()),
             Err(error) => Err(error.clone()),
         }
+    }
+
+    pub fn cached_arc() -> Result<Arc<Self>, AssetOrchardError> {
+        match ASSET_ORCHARD_PRIVATE_EGRESS_PROVING_KEY.get_or_init(|| Self::build().map(Arc::new)) {
+            Ok(key) => Ok(Arc::clone(key)),
+            Err(error) => Err(error.clone()),
+        }
+    }
+
+    pub fn is_sound_v1_cached() -> bool {
+        matches!(ASSET_ORCHARD_PRIVATE_EGRESS_PROVING_KEY.get(), Some(Ok(_)))
     }
 
     fn build_pre_cutover_v2() -> Result<Self, AssetOrchardError> {
@@ -946,20 +999,50 @@ impl AssetOrchardPrivateEgressProvingKey {
         })
     }
 
-    pub fn cached_for_pre_cutover() -> Result<&'static Self, AssetOrchardError> {
-        match ASSET_ORCHARD_PRIVATE_EGRESS_V2_PRE_CUTOVER_PROVING_KEY
-            .get_or_init(Self::build_pre_cutover_v2)
-        {
-            Ok(key) => Ok(key),
-            Err(error) => Err(error.clone()),
+    pub fn cached_for_pre_cutover() -> Result<Arc<Self>, AssetOrchardError> {
+        if let Ok(guard) = ASSET_ORCHARD_PRIVATE_EGRESS_V2_PRE_CUTOVER_PROVING_KEY.read() {
+            if let Some(key) = guard.as_ref() {
+                return Ok(Arc::clone(key));
+            }
         }
+        let _build_guard = ASSET_ORCHARD_PRIVATE_EGRESS_V2_PRE_CUTOVER_BUILD_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Ok(guard) = ASSET_ORCHARD_PRIVATE_EGRESS_V2_PRE_CUTOVER_PROVING_KEY.read() {
+            if let Some(key) = guard.as_ref() {
+                return Ok(Arc::clone(key));
+            }
+        }
+        let built = Arc::new(Self::build_pre_cutover_v2()?);
+        let mut guard = ASSET_ORCHARD_PRIVATE_EGRESS_V2_PRE_CUTOVER_PROVING_KEY
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(Arc::clone(&built));
+        Ok(built)
+    }
+
+    /// Drops the cached pre-cutover `v2` proving key so memory is reclaimed once
+    /// `asset_orchard_sound_circuits_v1` is active. Returns `true` if a key was evicted.
+    pub fn evict_pre_cutover() -> bool {
+        let mut guard = ASSET_ORCHARD_PRIVATE_EGRESS_V2_PRE_CUTOVER_PROVING_KEY
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.take().is_some()
+    }
+
+    pub fn is_pre_cutover_cached() -> bool {
+        ASSET_ORCHARD_PRIVATE_EGRESS_V2_PRE_CUTOVER_PROVING_KEY
+            .read()
+            .map(|guard| guard.is_some())
+            .unwrap_or(false)
     }
 
     pub fn cached_for_cutover(
         sound_circuits_active: bool,
-    ) -> Result<&'static Self, AssetOrchardError> {
+    ) -> Result<Arc<Self>, AssetOrchardError> {
         if sound_circuits_active {
-            Self::cached()
+            Self::evict_pre_cutover();
+            Self::cached_arc()
         } else {
             Self::cached_for_pre_cutover()
         }
