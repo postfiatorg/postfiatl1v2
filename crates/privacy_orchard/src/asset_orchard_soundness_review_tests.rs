@@ -1466,20 +1466,151 @@ fn fee_rows_and_note_padding_are_constant_constrained_to_zero() {
 
     // 3. Production `synthesize_note_source_bits` constrains all 3 note padding bits
     // to VK-committed constant 0 (`assign_advice_from_constant(..., ZERO)`).
+    // Verify by running ONLY `synthesize_note_source_bits` (with zero extra constraints)
+    // under a test FloorPlanner that overwrites the witness value of one `"zero padding bit"`
+    // advice cell from 0 to 1 while leaving all fixed/permutation constraints untouched.
+    // If `assign_advice_from_constant(..., ZERO)` were replaced with an unconstrained
+    // `assign_advice(..., ZERO)`, MockProver would accept padding=1 and this test would fail.
+    std::thread_local! {
+        static TAMPER_PADDING_BIT_INDEX: std::cell::Cell<Option<usize>> =
+            const { std::cell::Cell::new(None) };
+        static SEEN_PADDING_BIT_CELLS: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+    }
+    struct PaddingTamperAssignment<'a, CS> {
+        inner: &'a mut CS,
+        tamper_index: Option<usize>,
+        seen_padding_cells: usize,
+    }
+    impl<'a, F: Field, CS: halo2_proofs::plonk::Assignment<F>> halo2_proofs::plonk::Assignment<F>
+        for PaddingTamperAssignment<'a, CS>
+    {
+        fn enter_region<NR, N>(&mut self, name_fn: N)
+        where
+            NR: Into<String>,
+            N: FnOnce() -> NR,
+        {
+            self.inner.enter_region(name_fn);
+        }
+        fn exit_region(&mut self) {
+            self.inner.exit_region();
+        }
+        fn enable_selector<A, AR>(
+            &mut self,
+            annotation: A,
+            selector: &Selector,
+            row: usize,
+        ) -> Result<(), Error>
+        where
+            A: FnOnce() -> AR,
+            AR: Into<String>,
+        {
+            self.inner.enable_selector(annotation, selector, row)
+        }
+        fn query_instance(&self, column: Column<Instance>, row: usize) -> Result<Value<F>, Error> {
+            self.inner.query_instance(column, row)
+        }
+        fn assign_advice<V, VR, A, AR>(
+            &mut self,
+            annotation: A,
+            column: Column<Advice>,
+            row: usize,
+            to: V,
+        ) -> Result<(), Error>
+        where
+            V: FnOnce() -> Value<VR>,
+            VR: Into<halo2_proofs::plonk::Assigned<F>>,
+            A: FnOnce() -> AR,
+            AR: Into<String>,
+        {
+            let name: String = annotation().into();
+            if name == "zero padding bit" {
+                let idx = self.seen_padding_cells;
+                self.seen_padding_cells += 1;
+                if self.tamper_index == Some(idx) {
+                    let _ = to();
+                    return self
+                        .inner
+                        .assign_advice(|| name, column, row, || Value::known(F::ONE));
+                }
+            }
+            self.inner.assign_advice(|| name, column, row, to)
+        }
+        fn assign_fixed<V, VR, A, AR>(
+            &mut self,
+            annotation: A,
+            column: Column<Fixed>,
+            row: usize,
+            to: V,
+        ) -> Result<(), Error>
+        where
+            V: FnOnce() -> Value<VR>,
+            VR: Into<halo2_proofs::plonk::Assigned<F>>,
+            A: FnOnce() -> AR,
+            AR: Into<String>,
+        {
+            self.inner.assign_fixed(annotation, column, row, to)
+        }
+        fn copy(
+            &mut self,
+            left_column: halo2_proofs::plonk::Column<halo2_proofs::plonk::Any>,
+            left_row: usize,
+            right_column: halo2_proofs::plonk::Column<halo2_proofs::plonk::Any>,
+            right_row: usize,
+        ) -> Result<(), Error> {
+            self.inner
+                .copy(left_column, left_row, right_column, right_row)
+        }
+        fn fill_from_row(
+            &mut self,
+            column: Column<Fixed>,
+            row: usize,
+            to: Value<halo2_proofs::plonk::Assigned<F>>,
+        ) -> Result<(), Error> {
+            self.inner.fill_from_row(column, row, to)
+        }
+        fn push_namespace<NR, N>(&mut self, name_fn: N)
+        where
+            NR: Into<String>,
+            N: FnOnce() -> NR,
+        {
+            self.inner.push_namespace(name_fn);
+        }
+        fn pop_namespace(&mut self, gadget_name: Option<String>) {
+            self.inner.pop_namespace(gadget_name);
+        }
+    }
+    struct PaddingTamperFloorPlanner;
+    impl halo2_proofs::plonk::FloorPlanner for PaddingTamperFloorPlanner {
+        fn synthesize<F: Field, CS: halo2_proofs::plonk::Assignment<F>, C: Circuit<F>>(
+            cs: &mut CS,
+            circuit: &C,
+            config: C::Config,
+            constants: Vec<Column<Fixed>>,
+        ) -> Result<(), Error> {
+            let tamper_index = TAMPER_PADDING_BIT_INDEX.with(|cell| cell.get());
+            let mut wrapper = PaddingTamperAssignment {
+                inner: cs,
+                tamper_index,
+                seen_padding_cells: 0,
+            };
+            SimpleFloorPlanner::synthesize(&mut wrapper, circuit, config, constants)?;
+            SEEN_PADDING_BIT_CELLS.with(|cell| cell.set(wrapper.seen_padding_cells));
+            Ok(())
+        }
+    }
     #[derive(Clone, Debug)]
     struct ProductionNotePaddingCircuit {
         pool_domain: pallas::Base,
         note: AssetOrchardSwapNoteWitness,
-        constrain_bit_to_one: Option<usize>,
     }
     impl Circuit<pallas::Base> for ProductionNotePaddingCircuit {
         type Config = AssetOrchardSwapConservationConfig;
-        type FloorPlanner = SimpleFloorPlanner;
+        type FloorPlanner = PaddingTamperFloorPlanner;
         fn without_witnesses(&self) -> Self {
             Self {
                 pool_domain: pallas::Base::ZERO,
                 note: AssetOrchardSwapNoteWitness::dummy_for_shape(),
-                constrain_bit_to_one: self.constrain_bit_to_one,
             }
         }
         fn configure(meta: &mut ConstraintSystem<pallas::Base>) -> Self::Config {
@@ -1532,67 +1663,54 @@ fn fee_rows_and_note_padding_are_constant_constrained_to_zero() {
                 false,
             )?;
             assert_eq!(source_bits.padding.len(), 3);
-            if let Some(bit_idx) = self.constrain_bit_to_one {
-                layouter.assign_region(
-                    || "assert padding bit bound to constant zero",
-                    |mut region| {
-                        let one = region.assign_advice_from_constant(
-                            || "constant one",
-                            config.advice[0],
-                            0,
-                            pallas::Base::ONE,
-                        )?;
-                        let pad = source_bits.padding[bit_idx].copy_advice(
-                            || "copied padding bit",
-                            &mut region,
-                            config.advice[1],
-                            0,
-                        )?;
-                        region.constrain_equal(pad.cell(), one.cell())?;
-                        Ok(())
-                    },
-                )?;
-            }
             Ok(())
         }
     }
 
     let pad_pool_domain = public_fields().pool_domain;
     let pad_note = note_witness(pad_pool_domain, "a651", 5, 71);
+    TAMPER_PADDING_BIT_INDEX.with(|cell| cell.set(None));
+    SEEN_PADDING_BIT_CELLS.with(|cell| cell.set(0));
     MockProver::run(
         13,
         &ProductionNotePaddingCircuit {
             pool_domain: pad_pool_domain,
             note: pad_note.clone(),
-            constrain_bit_to_one: None,
         },
         vec![vec![]],
     )
     .expect("mock prover")
     .assert_satisfied();
+    assert_eq!(SEEN_PADDING_BIT_CELLS.with(|cell| cell.get()), 3);
+
     for bit_idx in 0..3 {
+        TAMPER_PADDING_BIT_INDEX.with(|cell| cell.set(Some(bit_idx)));
+        SEEN_PADDING_BIT_CELLS.with(|cell| cell.set(0));
         let err = MockProver::run(
             13,
             &ProductionNotePaddingCircuit {
                 pool_domain: pad_pool_domain,
                 note: pad_note.clone(),
-                constrain_bit_to_one: Some(bit_idx),
             },
             vec![vec![]],
         )
         .expect("mock prover")
         .verify()
-        .expect_err("production synthesize_note_source_bits padding bit must reject constant 1");
+        .expect_err(
+            "production synthesize_note_source_bits padding bit must reject witness value 1",
+        );
+        assert_eq!(SEEN_PADDING_BIT_CELLS.with(|cell| cell.get()), 3);
         assert!(
             !err.is_empty()
                 && err.iter().all(|failure| matches!(
                     failure,
                     halo2_proofs::dev::VerifyFailure::Permutation { .. }
                 )),
-            "production padding bit {bit_idx} constrained to 1 must fail permutation/constant check: {err:?}"
+            "production padding bit {bit_idx} witness=1 must fail synthesize_note_source_bits constant-zero permutation check: {err:?}"
         );
         println!("CONSTANT CHECK production synthesize_note_source_bits padding bit {bit_idx}=1 refused: {err:?}");
     }
+    TAMPER_PADDING_BIT_INDEX.with(|cell| cell.set(None));
 }
 
 // ============================================================================
@@ -2170,6 +2288,242 @@ fn production_helper_range_check_rem_bits_zero_and_one_bit_decomposition_and_can
         )
         .expect("mock prover")
         .assert_satisfied();
+    }
+
+    // Also prove that production 255-bit `synthesize_range_decomposition` itself dispatches
+    // to `synthesize_pallas_canonicity_check` by injecting the non-canonical 255-bit
+    // decomposition of `p` (which equals `0 mod p` so every bit and range-accumulator gate
+    // passes, and ONLY `synthesize_pallas_canonicity_check` rejects it).
+    {
+        // Pallas modulus p = 0x40000000000000000000000000000000224698fc094cf91b992d30ed00000001
+        // (little-endian 64-bit limbs):
+        const PALLAS_MODULUS_LIMBS: [u64; 4] = [
+            0x992d_30ed_0000_0001,
+            0x2246_98fc_094c_f91b,
+            0x0000_0000_0000_0000,
+            0x4000_0000_0000_0000,
+        ];
+        let mut p_bits = [false; 255];
+        for (bit_idx, slot) in p_bits.iter_mut().enumerate() {
+            let limb = PALLAS_MODULUS_LIMBS[bit_idx / 64];
+            *slot = ((limb >> (bit_idx % 64)) & 1) == 1;
+        }
+        let mut p_accs = Vec::with_capacity(255);
+        let mut acc = pallas::Base::ZERO;
+        for (bit_idx, &bit) in p_bits.iter().enumerate() {
+            if bit {
+                acc += two_pow(bit_idx);
+            }
+            p_accs.push(acc);
+        }
+        assert_eq!(
+            p_accs[254],
+            pallas::Base::ZERO,
+            "non-canonical 255-bit representation of p must sum to 0 mod p"
+        );
+
+        std::thread_local! {
+            static NON_CANON_P_BITS: std::cell::Cell<[bool; 255]> =
+                const { std::cell::Cell::new([false; 255]) };
+        }
+        NON_CANON_P_BITS.with(|cell| cell.set(p_bits));
+        struct GenericNonCanonical255Assignment<'a, F: Field, CS> {
+            inner: &'a mut CS,
+            bits: [bool; 255],
+            bit_cursor: usize,
+            acc_cursor: usize,
+            running_acc: F,
+            power_of_two: F,
+            seen_bit_rows: usize,
+        }
+        impl<'a, F: Field, CS: halo2_proofs::plonk::Assignment<F>>
+            halo2_proofs::plonk::Assignment<F> for GenericNonCanonical255Assignment<'a, F, CS>
+        {
+            fn enter_region<NR, N>(&mut self, name_fn: N)
+            where
+                NR: Into<String>,
+                N: FnOnce() -> NR,
+            {
+                self.inner.enter_region(name_fn);
+            }
+            fn exit_region(&mut self) {
+                self.inner.exit_region();
+            }
+            fn enable_selector<A, AR>(
+                &mut self,
+                annotation: A,
+                selector: &Selector,
+                row: usize,
+            ) -> Result<(), Error>
+            where
+                A: FnOnce() -> AR,
+                AR: Into<String>,
+            {
+                self.inner.enable_selector(annotation, selector, row)
+            }
+            fn query_instance(
+                &self,
+                column: Column<Instance>,
+                row: usize,
+            ) -> Result<Value<F>, Error> {
+                self.inner.query_instance(column, row)
+            }
+            fn assign_advice<V, VR, A, AR>(
+                &mut self,
+                annotation: A,
+                column: Column<Advice>,
+                row: usize,
+                to: V,
+            ) -> Result<(), Error>
+            where
+                V: FnOnce() -> Value<VR>,
+                VR: Into<halo2_proofs::plonk::Assigned<F>>,
+                A: FnOnce() -> AR,
+                AR: Into<String>,
+            {
+                let name: String = annotation().into();
+                if name == "range bit" && self.bit_cursor < 255 {
+                    let _ = to();
+                    let is_one = self.bits[self.bit_cursor];
+                    let b = if is_one { F::ONE } else { F::ZERO };
+                    if is_one {
+                        self.running_acc += self.power_of_two;
+                    }
+                    self.power_of_two = self.power_of_two.double();
+                    self.bit_cursor += 1;
+                    self.seen_bit_rows += 1;
+                    return self
+                        .inner
+                        .assign_advice(|| name, column, row, || Value::known(b));
+                }
+                if name == "range next accumulator" && self.acc_cursor < 255 {
+                    let _ = to();
+                    let a = self.running_acc;
+                    self.acc_cursor += 1;
+                    return self
+                        .inner
+                        .assign_advice(|| name, column, row, || Value::known(a));
+                }
+                self.inner.assign_advice(|| name, column, row, to)
+            }
+            fn assign_fixed<V, VR, A, AR>(
+                &mut self,
+                annotation: A,
+                column: Column<Fixed>,
+                row: usize,
+                to: V,
+            ) -> Result<(), Error>
+            where
+                V: FnOnce() -> Value<VR>,
+                VR: Into<halo2_proofs::plonk::Assigned<F>>,
+                A: FnOnce() -> AR,
+                AR: Into<String>,
+            {
+                self.inner.assign_fixed(annotation, column, row, to)
+            }
+            fn copy(
+                &mut self,
+                left_column: halo2_proofs::plonk::Column<halo2_proofs::plonk::Any>,
+                left_row: usize,
+                right_column: halo2_proofs::plonk::Column<halo2_proofs::plonk::Any>,
+                right_row: usize,
+            ) -> Result<(), Error> {
+                self.inner
+                    .copy(left_column, left_row, right_column, right_row)
+            }
+            fn fill_from_row(
+                &mut self,
+                column: Column<Fixed>,
+                row: usize,
+                to: Value<halo2_proofs::plonk::Assigned<F>>,
+            ) -> Result<(), Error> {
+                self.inner.fill_from_row(column, row, to)
+            }
+            fn push_namespace<NR, N>(&mut self, name_fn: N)
+            where
+                NR: Into<String>,
+                N: FnOnce() -> NR,
+            {
+                self.inner.push_namespace(name_fn);
+            }
+            fn pop_namespace(&mut self, gadget_name: Option<String>) {
+                self.inner.pop_namespace(gadget_name);
+            }
+        }
+        struct RangeDecompNonCanonicalFloorPlanner;
+        impl halo2_proofs::plonk::FloorPlanner for RangeDecompNonCanonicalFloorPlanner {
+            fn synthesize<F: Field, CS: halo2_proofs::plonk::Assignment<F>, C: Circuit<F>>(
+                cs: &mut CS,
+                circuit: &C,
+                config: C::Config,
+                constants: Vec<Column<Fixed>>,
+            ) -> Result<(), Error> {
+                let bits = NON_CANON_P_BITS.with(|cell| cell.get());
+                let mut wrapper = GenericNonCanonical255Assignment {
+                    inner: cs,
+                    bits,
+                    bit_cursor: 0,
+                    acc_cursor: 0,
+                    running_acc: F::ZERO,
+                    power_of_two: F::ONE,
+                    seen_bit_rows: 0,
+                };
+                SimpleFloorPlanner::synthesize(&mut wrapper, circuit, config, constants)?;
+                assert_eq!(wrapper.seen_bit_rows, 255);
+                Ok(())
+            }
+        }
+        #[derive(Clone, Debug)]
+        struct ProductionRangeDecomp255NonCanonicalCircuit;
+        impl Circuit<pallas::Base> for ProductionRangeDecomp255NonCanonicalCircuit {
+            type Config = AssetOrchardSwapConservationConfig;
+            type FloorPlanner = RangeDecompNonCanonicalFloorPlanner;
+            fn without_witnesses(&self) -> Self {
+                Self
+            }
+            fn configure(meta: &mut ConstraintSystem<pallas::Base>) -> Self::Config {
+                AssetOrchardSwapConservationCircuit::configure(meta)
+            }
+            fn synthesize(
+                &self,
+                config: Self::Config,
+                mut layouter: impl Layouter<pallas::Base>,
+            ) -> Result<(), Error> {
+                AssetOrchardSinsemillaChip::load(config.sinsemilla.clone(), &mut layouter)?;
+                let target_cell = layouter.assign_region(
+                    || "range decomp 255 non-canonical target",
+                    |mut region| {
+                        region.assign_advice(
+                            || "target",
+                            config.advice[0],
+                            0,
+                            || Value::known(pallas::Base::ZERO),
+                        )
+                    },
+                )?;
+                layouter.constrain_instance(target_cell.cell(), config.instance, 0)?;
+                synthesize_range_decomposition(
+                    &mut layouter,
+                    &config,
+                    "range_decomp_255_non_canonical".to_string(),
+                    target_cell,
+                    Value::known(pallas::Base::ZERO),
+                    255,
+                )?;
+                Ok(())
+            }
+        }
+        let err = MockProver::run(
+            11,
+            &ProductionRangeDecomp255NonCanonicalCircuit,
+            vec![vec![pallas::Base::ZERO]],
+        )
+        .expect("mock prover")
+        .verify()
+        .expect_err(
+            "255-bit synthesize_range_decomposition must dispatch to synthesize_pallas_canonicity_check and reject non-canonical p == 0 mod p",
+        );
+        println!("RANGE 255-bit non-canonical p rejected through synthesize_range_decomposition: {err:?}");
     }
 
     #[derive(Clone, Debug)]
@@ -2767,9 +3121,13 @@ fn production_helper_length_guards_return_synthesis_errors() {
                     )?;
                 }
                 GuardCase::SinsemillaTotalBitsOver254 => {
-                    let subpieces = vec![AssetOrchardAssignedSubpiece::unsound_unchecked(
-                        zero_cell, 260,
-                    )];
+                    // Use two subpieces (60 + 200 = 260 bits): each individually fits in <= 254 bits,
+                    // the prefix before the second subpiece is 60 < 64, and 260 is a multiple of 10,
+                    // isolating the `total_bits > pallas::Base::CAPACITY` guard directly.
+                    let subpieces = vec![
+                        AssetOrchardAssignedSubpiece::unsound_unchecked(zero_cell.clone(), 60),
+                        AssetOrchardAssignedSubpiece::unsound_unchecked(zero_cell, 200),
+                    ];
                     synthesize_asset_note_commitment_from_assigned_subpieces(
                         &mut layouter,
                         &config.message_piece,

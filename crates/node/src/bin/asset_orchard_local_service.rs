@@ -471,9 +471,8 @@ fn start_prover_prewarm(config: &Config) -> io::Result<()> {
         match sound_circuits_v1_state_for_next_block_in_data_dir(&config.data_dir) {
             Ok(state) => state,
             Err(error) => {
-                let message = format!(
-                    "sound-circuits governance/tip state unreadable for prewarm: {error}"
-                );
+                let message =
+                    format!("sound-circuits governance/tip state unreadable for prewarm: {error}");
                 let start = Instant::now();
                 if swap_enabled {
                     finish_prewarm_circuit("swap", start, Err(message.clone()));

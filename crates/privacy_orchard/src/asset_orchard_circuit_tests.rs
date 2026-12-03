@@ -1965,8 +1965,8 @@ fn swap_consensus_verifier_accepts_real_proof_and_rejects_forged_nonconservation
                 &domain,
                 true,
             )
-                .expect_err("non-conserving swap proof must be rejected")
-                .code(),
+            .expect_err("non-conserving swap proof must be rejected")
+            .code(),
             "asset_orchard_swap_proof_verification_failed"
         );
     }
@@ -2837,6 +2837,63 @@ fn pre_cutover_v4_swap_and_v2_egress_builders_prove_and_verify_against_pinned_pu
     assert!(!AssetOrchardPrivateEgressProvingKey::is_pre_cutover_cached());
     assert!(!AssetOrchardSwapProvingKey::evict_pre_cutover());
     assert!(!AssetOrchardPrivateEgressProvingKey::evict_pre_cutover());
+}
+
+#[test]
+#[ignore = "benchmark-scale measurement of proving-key keygen time and RSS across cutover"]
+fn proving_key_cutover_memory_and_latency_measurement() {
+    fn current_vm_rss_kib() -> Option<u64> {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                return rest.split_whitespace().next()?.parse::<u64>().ok();
+            }
+        }
+        None
+    }
+
+    let rss_baseline = current_vm_rss_kib();
+
+    let t_v4 = std::time::Instant::now();
+    let _v4_pk = AssetOrchardSwapProvingKey::cached_for_pre_cutover().expect("v4 swap pk");
+    let v4_ms = t_v4.elapsed().as_secs_f64() * 1000.0;
+    let rss_after_v4 = current_vm_rss_kib();
+
+    let t_v2 = std::time::Instant::now();
+    let _v2_pk =
+        AssetOrchardPrivateEgressProvingKey::cached_for_pre_cutover().expect("v2 egress pk");
+    let v2_ms = t_v2.elapsed().as_secs_f64() * 1000.0;
+    let rss_after_pre_cutover = current_vm_rss_kib();
+
+    // Drop local Arc handles so the static cache is the sole owner before measuring eviction.
+    drop(_v4_pk);
+    drop(_v2_pk);
+
+    let t_v5 = std::time::Instant::now();
+    let _v5_pk = AssetOrchardSwapProvingKey::cached().expect("v5 swap pk");
+    let v5_ms = t_v5.elapsed().as_secs_f64() * 1000.0;
+    let rss_after_v5 = current_vm_rss_kib();
+
+    let t_v3 = std::time::Instant::now();
+    let _v3_pk = AssetOrchardPrivateEgressProvingKey::cached().expect("v3 egress pk");
+    let v3_ms = t_v3.elapsed().as_secs_f64() * 1000.0;
+    let rss_after_dual_gen = current_vm_rss_kib();
+
+    let t_cutover = std::time::Instant::now();
+    let evicted_swap = AssetOrchardSwapProvingKey::evict_pre_cutover();
+    let evicted_egress = AssetOrchardPrivateEgressProvingKey::evict_pre_cutover();
+    let _warm_v5 = AssetOrchardSwapProvingKey::cached_for_cutover(true).expect("warm v5");
+    let _warm_v3 = AssetOrchardPrivateEgressProvingKey::cached_for_cutover(true).expect("warm v3");
+    let cutover_warm_access_ms = t_cutover.elapsed().as_secs_f64() * 1000.0;
+    let rss_after_evict = current_vm_rss_kib();
+
+    assert!(evicted_swap);
+    assert!(evicted_egress);
+    assert!(!AssetOrchardSwapProvingKey::is_pre_cutover_cached());
+    assert!(!AssetOrchardPrivateEgressProvingKey::is_pre_cutover_cached());
+    println!(
+        "PK_BENCH baseline_rss_kib={rss_baseline:?} v4_keygen_ms={v4_ms:.1} rss_after_v4_kib={rss_after_v4:?} v2_keygen_ms={v2_ms:.1} rss_after_pre_cutover_kib={rss_after_pre_cutover:?} v5_keygen_ms={v5_ms:.1} rss_after_v5_kib={rss_after_v5:?} v3_keygen_ms={v3_ms:.1} rss_after_dual_gen_kib={rss_after_dual_gen:?} cutover_warm_access_ms={cutover_warm_access_ms:.3} rss_after_evict_kib={rss_after_evict:?}"
+    );
 }
 
 #[path = "asset_orchard_soundness_review_tests.rs"]

@@ -1519,7 +1519,7 @@ fn status_read_only_fields_and_verifier_prewarm_follow_sound_circuits_cutover() 
     assert!(
         sound_circuits_v1_state_for_next_block_in_data_dir(&fixture.data_dir)
             .expect("sound circuits next-block state")
-            .active_at_next_height
+            .2
     );
     assert!(!should_prewarm_pre_cutover_asset_orchard_verifying_keys(
         &fixture.data_dir
