@@ -229,9 +229,10 @@ postfiat-node account-tx-index-build --data-dir <validator-data>
 The build extends a current index from its tip, or rebuilds it from every
 retained block when it cannot be extended.
 
-Schema `postfiat-account-tx-index-v5` adds public PQ payment rows. It retains the
-v3 chunk layout and the v4 attribution of `escrow_finish` to the recipient who
-signed it. After upgrading from v1–v4, run `account-tx-index-build` once to
+Schema `postfiat-account-tx-index-v6` adds rows for confirmed FastPay v3
+effects. It retains the v3 chunk layout, the v4 attribution of `escrow_finish`
+to the recipient who signed it and the v5 public PQ payment rows. After
+upgrading from v1–v5, run `account-tx-index-build` once to
 rebuild from retained blocks. Until then,
 `account_tx_index_status` reports the index unusable with
 `unsupported account_tx index schema`, and `account_tx` answers from the
