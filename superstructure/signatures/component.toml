@@ -11,6 +11,9 @@ tasks = ["task_2b74dfa5e9c432c652a39a170bd752c3", "task_1e81b3a8a37006b487ffe4d6
 [spec]
 path = "docs/specs/signatures-multischeme-v1.md"
 
+[assurance]
+required = ["spec-fact-check", "code-review"]
+
 [[docs]]
 path = "docs/specs/mldsa-ntt-precompile-spec.md"
 

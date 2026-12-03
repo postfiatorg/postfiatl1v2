@@ -7,8 +7,11 @@ Each component of this repository declares itself here, in one small file. Super
 ```
 superstructure/
   product.toml              this repository as a product
+  priorities.toml           ordered priority list for this repository
   <component-id>/
     component.toml          one component
+    audits/
+      <YYYY-MM-DD>-<method>-<slug>.toml   one review record per file
 ```
 
 The folder name is the component's id.
@@ -23,6 +26,7 @@ The folder name is the component's id.
 | `visibility` | `community`, `team` or `restricted`. |
 | `depends_on` | Other components it cannot work without, where the code does not already show it. |
 | `[spec] path` | **The one spec document.** This is the document the Text Improvement Harness scores. |
+| `[assurance] required` | List of assurance methods this component must hold (`spec-fact-check`, `code-review`, `model-proof`, `constraint-soundness`, `dishonest-input-test`, `replay`, `external-audit`). See `docs/specs/adversarial-review-process-v1.md`. |
 | `[[docs]] path` | Other documents: repair notes, designs, runbooks. |
 | `[code] paths` | Folders that are this component's code. |
 | `[code] keywords` | For a feature spread across folders: source files that name a keyword belong to it. |
@@ -39,14 +43,67 @@ These are read from the tools and must never be typed in:
 - its status, last change, open pull requests and test results;
 - the harness score of its spec;
 - whether its Lean package passes the checker;
+- whether an audit record is stale (derived from git diff against `HEAD`);
 - whether its services are running.
+
+## Assurance requirements and audit records
+
+Full rules are specified in `docs/specs/adversarial-review-process-v1.md`.
+
+### `[assurance] required`
+
+Every component declares which review methods it must pass:
+
+```toml
+[assurance]
+required = ["spec-fact-check", "code-review", "constraint-soundness"]
+```
+
+Default policy:
+
+- Every `core = true` component requires `spec-fact-check` (enforced as an `ERROR` if omitted from a declared `[assurance]` table).
+- Every component that owns a Halo2 proof circuit (any non-test `.rs` file under `[code].paths` calling `create_gate("...")`) requires `constraint-soundness` (enforced as an `ERROR` if omitted, and every discovered gate name must appear in `[scope].gates`). A `model-proof` never substitutes for `constraint-soundness`.
+- Every component with consensus or funds logic requires `code-review` on each change.
+
+When `[assurance]` is omitted, `scripts/check-superstructure` falls back to `["spec-fact-check"]` for `core = true` components plus `["constraint-soundness"]` if Halo2 `create_gate(...)` calls exist in `[code].paths`, and emits a warning (plus a `GAP` on every undeclared component).
+
+### `audits/<YYYY-MM-DD>-<method>-<slug>.toml`
+
+Each review gets one TOML file under `superstructure/<component>/audits/`:
+
+| Field | Format and rules |
+| --- | --- |
+| `component` | Must equal the component folder name. |
+| `method` | One of `spec-fact-check`, `code-review`, `model-proof`, `constraint-soundness`, `dishonest-input-test`, `replay`, `external-audit`. Must match the filename. |
+| `date` | `YYYY-MM-DD` calendar date. Must match the filename prefix. |
+| `title` | Non-empty short description. |
+| `[scope] paths` | Non-empty list of repository paths covered by the review. For component-level assurance, `spec-fact-check` must cover `[spec].path`, `code-review` must cover `[code].paths`, and `constraint-soundness` must cover every file defining a Halo2 `create_gate`. |
+| `[scope] gates` | Required non-empty list of gate names for `constraint-soundness`. When two files share a gate name, each definition must be qualified as `<rel_path>::<gate_name>`. |
+| `[scope] functions` | Required non-empty list of implementation function names for `model-proof`. |
+| `reviewed_commit` | 7–40 lowercase hex characters. |
+| `reviewer` | Person handle, exact model identifier, or `"not recorded"`. |
+| `reviewer_kind` | `"person"` or `"model"` (`"not recorded"` only when `reviewer = "not recorded"`). |
+| `independent` | Boolean; `true` only if the reviewer did not author the reviewed artifact (must be `false` when `reviewer = "not recorded"`). Optional `independence_note` explains why when `false`. |
+| `brief_sha256` | 64-character lowercase hex SHA-256 of the reviewer brief, or `"not recorded"`. |
+| `started`, `finished` | UTC timestamp `YYYY-MM-DDTHH:MM:SSZ`, or `"not recorded"`. |
+| `result` | `"passed"` (zero open `blocker` and zero open `should-fix`), `"open"` (at least one open finding), or `"failed"` (withdrawn or rejected). |
+| `[findings.open]`, `[findings.closed]` | Non-negative integers for exact keys `blocker`, `should-fix`, and `nit`. |
+| `closed_by` | List of 7–40 lowercase hex commit ids; must be non-empty whenever closed findings > 0. When a review closes as `passed`, the reviewer updates `reviewed_commit` to the closing commit they re-read; leaving `reviewed_commit` at the pre-fix commit warns and fails closed as stale. |
+| `report` | Optional repository path or `http(s)://` URL. Required on passed `constraint-soundness`, `dishonest-input-test`, and `external-audit` records. Forbidden when `detail = "withheld"`. |
+| `detail` | Optional `"public"` (default) or `"withheld"`. A withheld record cannot have `result = "passed"`, carries counts only, and must omit `report` and `notes`. |
+| `model_boundary` | Required for `model-proof`: states that implementation code and proof circuits are outside the model. |
+| `lean_package` | Required for `model-proof`: path to a Lean package directory containing `lean-check.toml`. |
+| `evidence_kind` | Required for `constraint-soundness`: non-empty list from `dishonest-witness-test`, `under-constraint-analyzer`, `extracted-constraint-proof`. |
+| `[replay]` | Required for `replay`: `chain`, `from_height = 1`, `blocks` (positive integer), `snapshot_exported` (UTC timestamp), and `tool`. |
+
+Public audit records must never describe how to use an unfixed weakness to take or create value or break privacy. Staleness is never written by hand; it is derived fail-closed from `reviewed_commit` against `HEAD` per method (`spec-fact-check` diffs `[scope].paths` plus `[code].paths`; `constraint-soundness` diffs `[scope].paths` plus circuit directories; `model-proof` diffs `[scope].paths` plus `lean_package`; other methods diff `[scope].paths`). For `code-review`, component assurance requires one full-scope baseline covering `[code].paths` plus a fresh independent `code-review` covering every file changed since that baseline. An open record for a method always blocks that method from passing; a newer `failed` record whose `reviewed_commit` is an ancestor of `HEAD` also blocks assurance, while an unmerged `failed` record emits a warning (confirm not squash-merged); `spec-fact-check`, `code-review`, `constraint-soundness`, and `external-audit` require `independent = true` and a recorded reviewer. Every component without an explicit `[assurance]` table emits a `GAP`. Run `scripts/check-superstructure --strict --component <id>` to enforce zero `GAP`s on specific components incrementally.
 
 ## Rules
 
 1. A pull request that adds a component adds its folder here.
 2. A pull request that adds or replaces a spec updates `[spec] path`.
 3. Every folder under `crates/` is claimed by one component.
-4. Run `scripts/check-superstructure` before pushing. It fails on a manifest that is malformed or points at something that does not exist. It reports core components with no spec, or with neither `[[proofs]]` nor `proof_not_applicable`, as gaps.
+4. Run `scripts/check-superstructure` before pushing. It fails with an `ERROR` on a malformed manifest, malformed audit record, or missing declared path. It reports core components with no spec, core components with neither `[[proofs]]` nor `proof_not_applicable`, and required assurance methods without a current passed record as `GAP`s (failing only with `--strict`).
 
 ## Posts
 

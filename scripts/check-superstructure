@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
-"""Checks the component manifests under superstructure/.
+"""Checks the component manifests and audit records under superstructure/.
 
 Every component of this repository declares itself in superstructure/<id>/component.toml:
-its spec, its code, its proofs, its adversarial evidence, what runs it, and its posts.
-This script fails if a manifest is malformed or points at something that does not exist.
-It also reports source folders that no component claims.
+its spec, its code, its proofs, its assurance requirements, its adversarial evidence,
+what runs it, and its posts. Audit records live under superstructure/<id>/audits/*.toml.
 
-Usage: scripts/check-superstructure [--json] [--strict] [--check-urls]
+This script fails if a manifest or audit record is malformed or points at something that
+does not exist. It also reports source folders that no component claims and prints a
+per-component assurance summary line.
 
-A broken manifest is an error. A core component with no spec, or with neither [[proofs]] nor proof_not_applicable, is a gap: it is reported, and it fails only with --strict.
+Usage: scripts/check-superstructure [--json] [--strict] [--component <id>...] [--check-urls]
+
+A broken manifest or malformed audit record is an error. A core component with no spec,
+with neither [[proofs]] nor proof_not_applicable, or with a required assurance method
+that has no current independent passed record is a gap: it is reported, and it fails
+only with --strict.
 --check-urls fetches every declared post address and reports any that does not answer 200 as an error.
 """
-import json, os, sys, glob
+import datetime, glob, json, os, re, subprocess, sys
 try:
     import tomllib
 except ImportError:  # Python < 3.11
@@ -22,35 +28,854 @@ SS = os.path.join(ROOT, "superstructure")
 KINDS = {"feature", "module", "service", "library", "tooling"}
 VIS = {"community", "team", "restricted"}
 
-def exists(p):
-    return bool(glob.glob(os.path.join(ROOT, p)))
+ASSURANCE_METHODS = (
+    "spec-fact-check",
+    "code-review",
+    "model-proof",
+    "constraint-soundness",
+    "dishonest-input-test",
+    "replay",
+    "external-audit",
+)
+ASSURANCE_METHOD_SET = set(ASSURANCE_METHODS)
+INDEPENDENT_REQUIRED_METHODS = {
+    "spec-fact-check",
+    "code-review",
+    "constraint-soundness",
+    "external-audit",
+}
+ASSURANCE_RESULTS = {"passed", "open", "failed"}
+SEVERITIES = ("blocker", "should-fix", "nit")
+CONSTRAINT_EVIDENCE_KINDS = {
+    "dishonest-witness-test",
+    "under-constraint-analyzer",
+    "extracted-constraint-proof",
+}
+HEX_COMMIT_RE = re.compile(r"^[0-9a-f]{7,40}$")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+UTC_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+CREATE_GATE_RE = re.compile(r'\bcreate_gate\s*\(\s*"([^"]+)"', re.S)
+AUDIT_FILE_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2})-("
+    + "|".join(re.escape(x) for x in ASSURANCE_METHODS)
+    + r")-([a-z0-9][a-z0-9-]*)\.toml$"
+)
 
-def main():
-    errors, warnings, gaps, comps = [], [], [], {}
-    prod_path = os.path.join(SS, "product.toml")
+
+def exists(p, root=ROOT):
+    return bool(glob.glob(os.path.join(root, p)))
+
+
+def is_valid_date(s):
+    if not isinstance(s, str) or not DATE_RE.fullmatch(s):
+        return False
+    try:
+        datetime.date.fromisoformat(s)
+        return True
+    except ValueError:
+        return False
+
+
+def is_valid_utc_ts(s):
+    if not isinstance(s, str) or not UTC_TS_RE.fullmatch(s):
+        return False
+    try:
+        datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return True
+    except ValueError:
+        return False
+
+
+def is_nonneg_int(v):
+    return type(v) is int and v >= 0
+
+
+def discover_circuit_gates(code_paths, root=ROOT):
+    gates = []
+    seen = set()
+    for p in code_paths or []:
+        full = os.path.join(root, p)
+        if not os.path.isdir(full):
+            continue
+        for dirpath, dirs, files in os.walk(full):
+            dirs[:] = sorted(x for x in dirs if x not in ("tests", "target", ".git"))
+            for fn in sorted(files):
+                if not fn.endswith(".rs") or fn.endswith("_tests.rs") or fn.startswith("test_"):
+                    continue
+                abs_f = os.path.join(dirpath, fn)
+                rel_f = os.path.relpath(abs_f, root).replace(os.sep, "/")
+                try:
+                    with open(abs_f, errors="ignore") as fh:
+                        txt = fh.read()
+                except OSError:
+                    continue
+                for g in CREATE_GATE_RE.findall(txt):
+                    key = (rel_f, g)
+                    if key not in seen:
+                        seen.add(key)
+                        gates.append(key)
+    return gates
+
+
+def scope_covers_path(scope_paths, target):
+    t = target.rstrip("/")
+    for sp in scope_paths or []:
+        s = sp.rstrip("/")
+        if t == s or t.startswith(s + "/"):
+            return True
+    return False
+
+
+def missing_circuit_gates(circuit_gates, scope_gates):
+    name_counts = {}
+    for _rel, g in circuit_gates:
+        name_counts[g] = name_counts.get(g, 0) + 1
+    sg = set(scope_gates or [])
+    missing = []
+    for rel, g in circuit_gates:
+        qual = f"{rel}::{g}"
+        if name_counts[g] > 1:
+            if qual not in sg:
+                missing.append(qual)
+        else:
+            if qual not in sg and g not in sg:
+                missing.append(g)
+    return missing
+
+
+def default_required_methods(manifest, circuit_gates=()):
+    req = []
+    if manifest.get("core"):
+        req.append("spec-fact-check")
+    if circuit_gates:
+        req.append("constraint-soundness")
+    return req
+
+
+def validate_assurance_table(cid, manifest, errors, warnings, circuit_gates=()):
+    where = f"{cid}/component.toml"
+    if "assurance" not in manifest:
+        req = default_required_methods(manifest, circuit_gates=circuit_gates)
+        warnings.append(
+            f"{where}: no [assurance] table; using default rule {req}"
+        )
+        return req, False
+    ass = manifest["assurance"]
+    if not isinstance(ass, dict):
+        errors.append(f"{where}: [assurance] must be a table")
+        return default_required_methods(manifest, circuit_gates=circuit_gates), False
+    unknown = set(ass.keys()) - {"required"}
+    if unknown:
+        errors.append(f"{where}: [assurance] has unknown keys: {sorted(unknown)}")
+    if "required" not in ass or not isinstance(ass["required"], list):
+        errors.append(f"{where}: [assurance].required must be a list of method names")
+        return default_required_methods(manifest, circuit_gates=circuit_gates), False
+    req = []
+    seen = set()
+    for item in ass["required"]:
+        if not isinstance(item, str) or item not in ASSURANCE_METHOD_SET:
+            errors.append(
+                f"{where}: [assurance].required names unknown method {item!r} "
+                f"(allowed: {list(ASSURANCE_METHODS)})"
+            )
+            continue
+        if item in seen:
+            errors.append(f"{where}: [assurance].required lists duplicate method '{item}'")
+            continue
+        seen.add(item)
+        req.append(item)
+    if manifest.get("core") and "spec-fact-check" not in seen:
+        errors.append(
+            f"{where}: core component must include 'spec-fact-check' in [assurance].required"
+        )
+    if circuit_gates and "constraint-soundness" not in seen:
+        errors.append(
+            f"{where}: component code defines Halo2 create_gate(...) "
+            f"({len(circuit_gates)} gate definitions) so [assurance].required must include 'constraint-soundness'"
+        )
+    return req, True
+
+
+def validate_audit_record(cid, fn, full_path, errors, warnings, root=ROOT):
+    where = f"{cid}/audits/{fn}"
+    m_fn = AUDIT_FILE_RE.fullmatch(fn)
+    file_date, file_method = None, None
+    if not m_fn:
+        errors.append(
+            f"{where}: filename must match <YYYY-MM-DD>-<method>-<slug>.toml "
+            f"with a known method"
+        )
+    else:
+        file_date, file_method, _slug = m_fn.groups()
+        if not is_valid_date(file_date):
+            errors.append(f"{where}: filename date '{file_date}' is not a valid calendar date")
+    if not fn.endswith(".toml"):
+        return None
+    try:
+        with open(full_path, "rb") as fh:
+            rec = tomllib.load(fh)
+    except Exception as e:
+        errors.append(f"{where}: does not parse: {e}")
+        return None
+
+    err_before = len(errors)
+
+    if rec.get("component") != cid:
+        errors.append(f"{where}: component must equal folder name '{cid}'")
+
+    method = rec.get("method")
+    if not isinstance(method, str) or method not in ASSURANCE_METHOD_SET:
+        errors.append(
+            f"{where}: method must be one of {list(ASSURANCE_METHODS)}, got {method!r}"
+        )
+    elif file_method and method != file_method:
+        errors.append(
+            f"{where}: method '{method}' does not match filename method '{file_method}'"
+        )
+
+    rdate = rec.get("date")
+    if not is_valid_date(rdate):
+        errors.append(f"{where}: date must be a valid YYYY-MM-DD string")
+    elif file_date and rdate != file_date:
+        errors.append(
+            f"{where}: date '{rdate}' does not match filename date '{file_date}'"
+        )
+
+    title = rec.get("title")
+    if not isinstance(title, str) or not title.strip():
+        errors.append(f"{where}: 'title' must be a non-empty string")
+
+    scope = rec.get("scope")
+    if not isinstance(scope, dict):
+        errors.append(f"{where}: [scope] table is required")
+        scope_paths = []
+    else:
+        raw_paths = scope.get("paths")
+        if (
+            not isinstance(raw_paths, list)
+            or not raw_paths
+            or not all(isinstance(p, str) and p.strip() for p in raw_paths)
+        ):
+            errors.append(f"{where}: [scope].paths must be a non-empty list of path strings")
+            scope_paths = []
+        else:
+            scope_paths = list(raw_paths)
+
+    rcommit = rec.get("reviewed_commit")
+    if not isinstance(rcommit, str) or not HEX_COMMIT_RE.fullmatch(rcommit):
+        errors.append(
+            f"{where}: reviewed_commit must be a 7-40 character lowercase hex commit id"
+        )
+
+    reviewer = rec.get("reviewer")
+    if not isinstance(reviewer, str) or not reviewer.strip():
+        errors.append(f"{where}: 'reviewer' must be a non-empty string")
+
+    rkind = rec.get("reviewer_kind")
+    if reviewer == "not recorded":
+        if rkind != "not recorded":
+            errors.append(
+                f"{where}: reviewer_kind must be 'not recorded' when reviewer is 'not recorded'"
+            )
+    elif rkind not in ("person", "model"):
+        errors.append(f"{where}: reviewer_kind must be 'person' or 'model'")
+
+    independent = rec.get("independent")
+    if type(independent) is not bool:
+        errors.append(f"{where}: 'independent' must be a boolean")
+    elif reviewer == "not recorded" and independent:
+        errors.append(
+            f"{where}: independent cannot be true when reviewer is 'not recorded'"
+        )
+    elif method in INDEPENDENT_REQUIRED_METHODS and independent is False:
+        warnings.append(
+            f"{where}: {method} record has independent = false"
+        )
+
+    if "independence_note" in rec:
+        if not isinstance(rec["independence_note"], str) or not rec["independence_note"].strip():
+            errors.append(f"{where}: independence_note must be a non-empty string when present")
+
+    bsha = rec.get("brief_sha256")
+    if bsha != "not recorded" and (not isinstance(bsha, str) or not SHA256_RE.fullmatch(bsha)):
+        errors.append(
+            f"{where}: brief_sha256 must be a 64-char lowercase hex sha256 or 'not recorded'"
+        )
+
+    started = rec.get("started")
+    finished = rec.get("finished")
+    if started != "not recorded" and not is_valid_utc_ts(started):
+        errors.append(
+            f"{where}: started must be an ISO-8601 UTC timestamp (YYYY-MM-DDTHH:MM:SSZ) or 'not recorded'"
+        )
+    if finished != "not recorded" and not is_valid_utc_ts(finished):
+        errors.append(
+            f"{where}: finished must be an ISO-8601 UTC timestamp (YYYY-MM-DDTHH:MM:SSZ) or 'not recorded'"
+        )
+    if is_valid_utc_ts(started) and is_valid_utc_ts(finished) and finished < started:
+        errors.append(f"{where}: finished ({finished}) precedes started ({started})")
+
+    result = rec.get("result")
+    if result not in ASSURANCE_RESULTS:
+        errors.append(
+            f"{where}: result must be one of {sorted(ASSURANCE_RESULTS)}, got {result!r}"
+        )
+
+    findings = rec.get("findings")
+    open_counts, closed_counts = None, None
+    if not isinstance(findings, dict):
+        errors.append(f"{where}: [findings] table with 'open' and 'closed' sub-tables is required")
+    else:
+        for bucket in ("open", "closed"):
+            sub = findings.get(bucket)
+            if not isinstance(sub, dict):
+                errors.append(f"{where}: [findings.{bucket}] table is required")
+                continue
+            extra = set(sub.keys()) - set(SEVERITIES)
+            missing = set(SEVERITIES) - set(sub.keys())
+            if extra:
+                errors.append(f"{where}: [findings.{bucket}] has unknown severities: {sorted(extra)}")
+            if missing:
+                errors.append(f"{where}: [findings.{bucket}] is missing severities: {sorted(missing)}")
+            bad = [k for k in SEVERITIES if k in sub and not is_nonneg_int(sub[k])]
+            if bad:
+                errors.append(
+                    f"{where}: [findings.{bucket}] counts must be non-negative integers (bad: {bad})"
+                )
+            if not extra and not missing and not bad:
+                if bucket == "open":
+                    open_counts = {k: sub[k] for k in SEVERITIES}
+                else:
+                    closed_counts = {k: sub[k] for k in SEVERITIES}
+
+    if result in ASSURANCE_RESULTS and open_counts is not None:
+        if result == "passed" and (open_counts["blocker"] > 0 or open_counts["should-fix"] > 0):
+            errors.append(
+                f"{where}: result 'passed' requires zero open blocker and zero open should-fix findings"
+            )
+        if result == "open" and sum(open_counts.values()) == 0:
+            errors.append(
+                f"{where}: result 'open' requires at least one open finding"
+            )
+
+    closed_by = rec.get("closed_by")
+    if not isinstance(closed_by, list) or not all(
+        isinstance(c, str) and HEX_COMMIT_RE.fullmatch(c) for c in closed_by
+    ):
+        errors.append(
+            f"{where}: closed_by must be a list of 7-40 character lowercase hex commit ids"
+        )
+        closed_by_list = []
+    else:
+        closed_by_list = list(closed_by)
+        if closed_counts is not None and sum(closed_counts.values()) > 0 and not closed_by_list:
+            errors.append(
+                f"{where}: closed_by must name at least one closing commit when closed findings > 0"
+            )
+
+    if result == "passed" and closed_by_list and rcommit not in closed_by_list:
+        warnings.append(
+            f"{where}: reviewed_commit ({rcommit}) is not in closed_by {closed_by_list}; "
+            f"staleness checks from reviewed_commit until the closing commit is re-read"
+        )
+
+    detail = rec.get("detail", "public")
+    if detail not in ("public", "withheld"):
+        errors.append(f"{where}: detail must be 'public' or 'withheld'")
+
+    report = rec.get("report")
+    if detail == "withheld":
+        if result == "passed":
+            errors.append(f"{where}: detail = 'withheld' cannot have result 'passed'")
+        if "report" in rec and rec["report"]:
+            errors.append(f"{where}: detail = 'withheld' record must carry counts only (omit report)")
+        if "notes" in rec and rec["notes"]:
+            errors.append(f"{where}: detail = 'withheld' record must carry counts only (omit notes)")
+    elif report is not None:
+        if not isinstance(report, str) or not report.strip():
+            errors.append(f"{where}: report must be a non-empty repository path or URL when present")
+        elif not report.startswith(("http://", "https://")) and not exists(report, root=root):
+            errors.append(f"{where}: report path does not exist: {report}")
+
+    if method == "model-proof":
+        funcs = scope.get("functions") if isinstance(scope, dict) else None
+        if not isinstance(funcs, list) or not funcs or not all(isinstance(x, str) and x.strip() for x in funcs):
+            errors.append(
+                f"{where}: model-proof record requires non-empty [scope].functions naming modelled functions"
+            )
+        mb = rec.get("model_boundary")
+        if not isinstance(mb, str) or not mb.strip():
+            errors.append(
+                f"{where}: model-proof record requires non-empty 'model_boundary' stating code and circuits are outside the model"
+            )
+        lp = rec.get("lean_package")
+        if not isinstance(lp, str) or not lp.strip() or not os.path.isfile(os.path.join(root, lp, "lean-check.toml")):
+            errors.append(
+                f"{where}: model-proof record requires 'lean_package' naming a Lean package with lean-check.toml"
+            )
+
+    if method == "constraint-soundness":
+        gates = scope.get("gates") if isinstance(scope, dict) else None
+        if not isinstance(gates, list) or not gates or not all(isinstance(x, str) and x.strip() for x in gates):
+            errors.append(
+                f"{where}: constraint-soundness record requires non-empty [scope].gates naming every gate"
+            )
+        ek = rec.get("evidence_kind")
+        if (
+            not isinstance(ek, list)
+            or not ek
+            or not all(isinstance(x, str) and x in CONSTRAINT_EVIDENCE_KINDS for x in ek)
+            or len(ek) != len(set(ek))
+        ):
+            errors.append(
+                f"{where}: constraint-soundness record requires non-empty unique evidence_kind "
+                f"from {sorted(CONSTRAINT_EVIDENCE_KINDS)}"
+            )
+        if result == "passed" and (not isinstance(report, str) or not report.strip()):
+            errors.append(
+                f"{where}: passed constraint-soundness record requires 'report' pointing to the per-gate cell account"
+            )
+
+    if method == "replay":
+        rp = rec.get("replay")
+        if not isinstance(rp, dict):
+            errors.append(
+                f"{where}: replay record requires [replay] table (chain, from_height, blocks, snapshot_exported, tool)"
+            )
+        else:
+            if not isinstance(rp.get("chain"), str) or not rp["chain"].strip():
+                errors.append(f"{where}: [replay].chain must be a non-empty string")
+            if type(rp.get("from_height")) is not int or rp["from_height"] != 1:
+                errors.append(f"{where}: [replay].from_height must be 1")
+            if type(rp.get("blocks")) is not int or rp["blocks"] <= 0:
+                errors.append(f"{where}: [replay].blocks must be a positive integer")
+            if not is_valid_utc_ts(rp.get("snapshot_exported")):
+                errors.append(f"{where}: [replay].snapshot_exported must be an ISO-8601 UTC timestamp")
+            if not isinstance(rp.get("tool"), str) or not rp["tool"].strip():
+                errors.append(f"{where}: [replay].tool must be a non-empty string")
+
+    if method in ("dishonest-input-test", "external-audit") and result == "passed":
+        if not isinstance(report, str) or not report.strip():
+            errors.append(
+                f"{where}: passed {method} record requires 'report'"
+            )
+    if method == "external-audit" and rkind != "person":
+        errors.append(f"{where}: external-audit record requires reviewer_kind = 'person'")
+
+    if len(errors) > err_before:
+        return None
+
+    return {
+        "_file": fn,
+        "component": cid,
+        "method": method,
+        "date": rdate,
+        "finished": finished,
+        "title": title,
+        "scope_paths": scope_paths,
+        "scope_gates": list((scope.get("gates") or [])) if isinstance(scope, dict) else [],
+        "evidence_kind": list(rec.get("evidence_kind") or []) if method == "constraint-soundness" else [],
+        "lean_package": rec.get("lean_package", "") if method == "model-proof" else "",
+        "reviewed_commit": rcommit,
+        "closed_by": closed_by_list,
+        "reviewer": reviewer,
+        "reviewer_kind": rkind,
+        "independent": independent,
+        "result": result,
+        "findings": {"open": open_counts, "closed": closed_counts},
+        "report": report or "",
+        "detail": detail,
+        "stale": False,
+    }
+
+
+def check_record_stale(record, extra_paths=(), root=ROOT):
+    if record["result"] != "passed":
+        return False
+    commit = record["reviewed_commit"]
+    paths = list(dict.fromkeys(list(record["scope_paths"]) + [p for p in extra_paths if p]))
+    if not commit or not paths:
+        return False
+    try:
+        pr = subprocess.run(
+            ["git", "diff", "--quiet", commit, "HEAD", "--"] + paths,
+            cwd=root,
+            capture_output=True,
+        )
+    except Exception:
+        return None
+    if pr.returncode == 0:
+        return False
+    if pr.returncode == 1:
+        return True
+    return None
+
+
+def record_sort_key(r):
+    fin = r.get("finished") or ""
+    has_fin = bool(fin and fin != "not recorded")
+    eff_date = fin[:10] if has_fin else r["date"]
+    return (eff_date, fin if has_fin else "", r["date"], r["_file"])
+
+
+def is_commit_in_head(commit, root=ROOT):
+    if not commit:
+        return None
+    try:
+        pr = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", commit, "HEAD"],
+            cwd=root,
+            capture_output=True,
+        )
+    except Exception:
+        return None
+    if pr.returncode == 0:
+        return True
+    if pr.returncode == 1:
+        return False
+    return None
+
+
+def git_changed_files(commit, paths, root=ROOT):
+    if not commit or not paths:
+        return []
+    try:
+        pr = subprocess.run(
+            ["git", "diff", "--name-only", commit, "HEAD", "--"] + list(paths),
+            cwd=root,
+            capture_output=True,
+            text=True,
+        )
+    except Exception:
+        return None
+    if pr.returncode != 0:
+        return None
+    return [ln.strip() for ln in pr.stdout.splitlines() if ln.strip()]
+
+
+def git_path_unchanged(commit, path, root=ROOT):
+    if not commit or not path:
+        return False
+    try:
+        pr = subprocess.run(
+            ["git", "diff", "--quiet", commit, "HEAD", "--", path],
+            cwd=root,
+            capture_output=True,
+        )
+    except Exception:
+        return False
+    return pr.returncode == 0
+
+
+def evaluate_component_assurance(cid, manifest, required, declared, records, gaps, warnings, circuit_gates=(), root=ROOT):
+    comp_code_paths = list(((manifest.get("code") or {}).get("paths") or []))
+    spec_path = ((manifest.get("spec") or {}).get("path") or "").strip()
+    circuit_dirs = sorted({os.path.dirname(rel) for rel, _g in circuit_gates if os.path.dirname(rel)})
+
+    for rec in records:
+        meth = rec["method"]
+        if meth == "spec-fact-check":
+            extra = list(comp_code_paths)
+        elif meth == "constraint-soundness":
+            extra = list(circuit_dirs) if circuit_dirs else list(comp_code_paths)
+        elif meth == "model-proof":
+            extra = [rec["lean_package"]] if rec.get("lean_package") else []
+        else:
+            extra = []
+        rec["stale"] = check_record_stale(rec, extra_paths=extra, root=root)
+        rec["in_head"] = is_commit_in_head(rec["reviewed_commit"], root=root) if rec["result"] == "failed" else None
+        if rec["result"] == "failed" and rec["in_head"] is False:
+            warnings.append(
+                f"{cid}/audits/{rec['_file']}: failed commit {rec['reviewed_commit']} is not an ancestor of HEAD; "
+                f"confirm the PR was withdrawn and not squash-merged"
+            )
+
+    methods_status = {}
+    passed_req = 0
+    parts = []
+    suffix = " [default]" if not declared else ""
+
+    if not declared and not required:
+        gaps.append(
+            f"{cid}/component.toml: no [assurance] table declared "
+            f"(explicit [assurance] required = [...] is needed even when empty)"
+        )
+
+    for meth in required:
+        matching = sorted(
+            [r for r in records if r["method"] == meth],
+            key=record_sort_key,
+            reverse=True,
+        )
+        open_recs = [r for r in matching if r["result"] == "open"]
+        if not matching:
+            state = "never reviewed"
+            detail = "never reviewed"
+            gaps.append(
+                f"{cid}/component.toml: assurance requires '{meth}' (never reviewed){suffix}"
+            )
+        elif open_recs:
+            n_open = sum(sum(r["findings"]["open"].values()) for r in open_recs)
+            state = "open"
+            detail = f"open: {n_open} finding{'s' if n_open != 1 else ''}"
+            gaps.append(
+                f"{cid}/component.toml: assurance requires '{meth}' ({detail}){suffix}"
+            )
+        else:
+            passed_recs = [r for r in matching if r["result"] == "passed"]
+            # A failed record whose reviewed_commit is an ancestor of HEAD (or unverifiable)
+            # blocks assurance unless superseded by a newer passing record.
+            # An unmerged/abandoned PR (in_head is False) does not revoke an earlier fresh pass.
+            blocking_failed = [
+                r for r in matching
+                if r["result"] == "failed" and r["in_head"] is not False
+            ]
+            if not passed_recs:
+                latest = matching[0]
+                state = "failed"
+                detail = f"failed@{latest['reviewed_commit']}"
+                gaps.append(
+                    f"{cid}/component.toml: assurance requires '{meth}' ({detail}){suffix}"
+                )
+            elif blocking_failed and record_sort_key(blocking_failed[0]) > record_sort_key(passed_recs[0]):
+                bf = blocking_failed[0]
+                why = "commit in HEAD" if bf["in_head"] is True else "commit history unverified"
+                state = "failed"
+                detail = f"failed@{bf['reviewed_commit']} ({why})"
+                gaps.append(
+                    f"{cid}/component.toml: assurance requires '{meth}' ({detail}){suffix}"
+                )
+            elif meth == "code-review":
+                valid_passed = [
+                    r for r in passed_recs
+                    if r["independent"] and r["reviewer"] != "not recorded"
+                    and (not blocking_failed or record_sort_key(r) > record_sort_key(blocking_failed[0]))
+                ]
+                latest = passed_recs[0]
+                if not valid_passed:
+                    rc = latest["reviewed_commit"]
+                    state = "not independent"
+                    detail = f"not independent@{rc}"
+                    gaps.append(
+                        f"{cid}/component.toml: assurance requires 'code-review' "
+                        f"(not independent at {rc}){suffix}"
+                    )
+                else:
+                    baselines = [
+                        r for r in valid_passed
+                        if all(scope_covers_path(r["scope_paths"], cp) for cp in comp_code_paths)
+                    ]
+                    if comp_code_paths and not baselines:
+                        missing_cp = [
+                            cp for cp in comp_code_paths
+                            if not scope_covers_path(valid_passed[0]["scope_paths"], cp)
+                        ]
+                        state = "scope mismatch"
+                        detail = f"scope omits {len(missing_cp)} code path(s)"
+                        gaps.append(
+                            f"{cid}/component.toml: assurance requires 'code-review' "
+                            f"(no full-scope baseline covers component code path(s): {missing_cp}){suffix}"
+                        )
+                    else:
+                        base = baselines[0] if baselines else valid_passed[0]
+                        brc = base["reviewed_commit"]
+                        changed = git_changed_files(brc, comp_code_paths or base["scope_paths"], root=root)
+                        if changed is None:
+                            state = "unverified"
+                            detail = f"staleness unverified ({brc})"
+                            gaps.append(
+                                f"{cid}/component.toml: assurance requires 'code-review' "
+                                f"(staleness unverified: commit {brc} absent from local git){suffix}"
+                            )
+                        elif not changed:
+                            state = "passed"
+                            detail = f"passed@{brc}"
+                            passed_req += 1
+                        else:
+                            uncovered = [
+                                f for f in changed
+                                if not any(
+                                    scope_covers_path(r["scope_paths"], f)
+                                    and git_path_unchanged(r["reviewed_commit"], f, root=root)
+                                    for r in valid_passed
+                                )
+                            ]
+                            if uncovered:
+                                state = "stale"
+                                detail = f"stale since {brc} ({len(uncovered)} unreviewed file{'s' if len(uncovered) != 1 else ''})"
+                                gaps.append(
+                                    f"{cid}/component.toml: assurance requires 'code-review' "
+                                    f"({detail}: {uncovered[:5]}){suffix}"
+                                )
+                            else:
+                                top_rc = valid_passed[0]["reviewed_commit"]
+                                state = "passed"
+                                detail = f"passed@{top_rc}" if top_rc == brc else f"passed@{top_rc} (baseline {brc})"
+                                passed_req += 1
+            else:
+                latest = passed_recs[0]
+                rc = latest["reviewed_commit"]
+                if meth in INDEPENDENT_REQUIRED_METHODS and (
+                    not latest["independent"] or latest["reviewer"] == "not recorded"
+                ):
+                    state = "not independent"
+                    detail = f"not independent@{rc}"
+                    gaps.append(
+                        f"{cid}/component.toml: assurance requires '{meth}' "
+                        f"(not independent at {rc}){suffix}"
+                    )
+                elif meth == "spec-fact-check" and spec_path and not scope_covers_path(latest["scope_paths"], spec_path):
+                    state = "scope mismatch"
+                    detail = f"scope omits {spec_path}"
+                    gaps.append(
+                        f"{cid}/component.toml: assurance requires 'spec-fact-check' "
+                        f"(scope omits declared spec '{spec_path}'){suffix}"
+                    )
+                elif meth == "constraint-soundness" and circuit_gates and (
+                    missing_circuit_gates(circuit_gates, latest["scope_gates"])
+                    or any(not scope_covers_path(latest["scope_paths"], rel) for rel, _g in circuit_gates)
+                ):
+                    missing_g = missing_circuit_gates(circuit_gates, latest["scope_gates"])
+                    missing_f = sorted({rel for rel, _g in circuit_gates if not scope_covers_path(latest["scope_paths"], rel)})
+                    state = "scope mismatch"
+                    if missing_g:
+                        detail = f"scope.gates omits {len(missing_g)} discovered gate(s)"
+                        gaps.append(
+                            f"{cid}/component.toml: assurance requires 'constraint-soundness' "
+                            f"(scope.gates omits discovered create_gate definition(s): {missing_g}){suffix}"
+                        )
+                    else:
+                        detail = f"scope.paths omits {len(missing_f)} circuit file(s)"
+                        gaps.append(
+                            f"{cid}/component.toml: assurance requires 'constraint-soundness' "
+                            f"(scope.paths omits circuit file(s): {missing_f}){suffix}"
+                        )
+                elif latest["stale"] is True:
+                    state = "stale"
+                    detail = f"stale since {rc}"
+                    gaps.append(
+                        f"{cid}/component.toml: assurance requires '{meth}' "
+                        f"(stale since {rc}){suffix}"
+                    )
+                elif latest["stale"] is None:
+                    state = "unverified"
+                    detail = f"staleness unverified ({rc})"
+                    gaps.append(
+                        f"{cid}/component.toml: assurance requires '{meth}' "
+                        f"(staleness unverified: commit {rc} absent from local git){suffix}"
+                    )
+                else:
+                    state = "passed"
+                    if meth == "constraint-soundness" and latest.get("evidence_kind"):
+                        tiers = "+".join(latest["evidence_kind"])
+                        detail = f"passed@{rc} [{tiers}]"
+                    else:
+                        detail = f"passed@{rc}"
+                    passed_req += 1
+        entry = {"state": state, "detail": detail}
+        if meth == "constraint-soundness" and state == "passed" and latest.get("evidence_kind"):
+            entry["evidence_kind"] = list(latest["evidence_kind"])
+        methods_status[meth] = entry
+        parts.append(f"{meth}={detail}")
+
+    total_open = sum(sum(r["findings"]["open"].values()) for r in records)
+    total_closed = sum(sum(r["findings"]["closed"].values()) for r in records)
+    assured = bool(required) and passed_req == len(required)
+
+    if required:
+        summary_line = (
+            f"assurance  {cid}: {passed_req}/{len(required)} required passed{suffix} "
+            f"({', '.join(parts)}); records={len(records)} open={total_open} closed={total_closed}"
+        )
+    else:
+        summary_line = (
+            f"assurance  {cid}: no required methods{suffix}; "
+            f"records={len(records)} open={total_open} closed={total_closed}"
+        )
+
+    return {
+        "declared": declared,
+        "required": required,
+        "passed_required": passed_req,
+        "assured": assured,
+        "methods": methods_status,
+        "records": len(records),
+        "findings_open": total_open,
+        "findings_closed": total_closed,
+        "summary_line": summary_line,
+    }
+
+
+def parse_component_filters(argv, errors):
+    selected = []
+    i = 1
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--component":
+            if i + 1 >= len(argv) or argv[i + 1].startswith("-"):
+                errors.append("--component requires a component id")
+                i += 1
+                continue
+            selected.append(argv[i + 1])
+            i += 2
+        elif tok.startswith("--component="):
+            val = tok.split("=", 1)[1].strip()
+            if not val:
+                errors.append("--component requires a component id")
+            else:
+                selected.append(val)
+            i += 1
+        else:
+            i += 1
+    return list(dict.fromkeys(selected))
+
+
+def main(root=ROOT, argv=None):
+    if argv is None:
+        argv = sys.argv
+    ss_dir = os.path.join(root, "superstructure")
+    errors, warnings, gaps, comps, assurance = [], [], [], {}, {}
+    strict_components = parse_component_filters(argv, errors)
+    prod_path = os.path.join(ss_dir, "product.toml")
     if not os.path.isfile(prod_path):
-        print("superstructure/product.toml is missing"); return 1
-    prod = tomllib.load(open(prod_path, "rb"))
+        print("superstructure/product.toml is missing")
+        return 1
+    with open(prod_path, "rb") as fh:
+        prod = tomllib.load(fh)
     for k in ("id", "title", "visibility", "vertical"):
-        if not prod.get(k): errors.append(f"product.toml: '{k}' is required")
-    for d in sorted(os.listdir(SS)):
-        mp = os.path.join(SS, d, "component.toml")
-        if not os.path.isdir(os.path.join(SS, d)): continue
+        if not prod.get(k):
+            errors.append(f"product.toml: '{k}' is required")
+    for d in sorted(os.listdir(ss_dir)):
+        comp_dir = os.path.join(ss_dir, d)
+        mp = os.path.join(comp_dir, "component.toml")
+        if not os.path.isdir(comp_dir):
+            continue
         if not os.path.isfile(mp):
-            errors.append(f"{d}/: no component.toml"); continue
+            errors.append(f"{d}/: no component.toml")
+            continue
         try:
-            m = tomllib.load(open(mp, "rb"))
+            with open(mp, "rb") as fh:
+                m = tomllib.load(fh)
         except Exception as e:
-            errors.append(f"{d}/component.toml: does not parse: {e}"); continue
+            errors.append(f"{d}/component.toml: does not parse: {e}")
+            continue
         where = f"{d}/component.toml"
-        if m.get("id") != d: errors.append(f"{where}: id must equal its folder name '{d}'")
-        if not m.get("title"): errors.append(f"{where}: 'title' is required")
-        if m.get("kind") not in KINDS: errors.append(f"{where}: 'kind' must be one of {sorted(KINDS)}")
-        if m.get("visibility", "community") not in VIS: errors.append(f"{where}: 'visibility' must be one of {sorted(VIS)}")
+        if m.get("id") != d:
+            errors.append(f"{where}: id must equal its folder name '{d}'")
+        if not m.get("title"):
+            errors.append(f"{where}: 'title' is required")
+        if m.get("kind") not in KINDS:
+            errors.append(f"{where}: 'kind' must be one of {sorted(KINDS)}")
+        if m.get("visibility", "community") not in VIS:
+            errors.append(f"{where}: 'visibility' must be one of {sorted(VIS)}")
         spec = (m.get("spec") or {}).get("path", "")
-        if spec and not exists(spec): errors.append(f"{where}: spec.path does not exist: {spec}")
+        if spec and not exists(spec, root=root):
+            errors.append(f"{where}: spec.path does not exist: {spec}")
         if not spec:
-            (gaps if m.get("core") else warnings).append(f"{where}: no spec" + (" (a core component must have one)" if m.get("core") else ""))
+            (gaps if m.get("core") else warnings).append(
+                f"{where}: no spec" + (" (a core component must have one)" if m.get("core") else "")
+            )
         pna = m.get("proof_not_applicable")
         if pna is not None:
             if not isinstance(pna, str) or not pna.strip():
@@ -58,23 +883,32 @@ def main():
             elif m.get("proofs"):
                 errors.append(f"{where}: cannot declare both [[proofs]] and proof_not_applicable")
         has_valid_proof = any(
-            isinstance(item.get("package"), str) and item["package"].strip()
-            and isinstance(item.get("covers"), str) and item["covers"].strip()
+            isinstance(item.get("package"), str)
+            and item["package"].strip()
+            and isinstance(item.get("covers"), str)
+            and item["covers"].strip()
             for item in (m.get("proofs") or [])
         )
         if m.get("core") and not has_valid_proof and not (isinstance(pna, str) and pna.strip()):
-            gaps.append(f"{where}: no proofs (with non-empty package and covers) or proof_not_applicable (a core component must declare one)")
+            gaps.append(
+                f"{where}: no proofs (with non-empty package and covers) or proof_not_applicable "
+                f"(a core component must declare one)"
+            )
         for sect, key in (("docs", "path"), ("proofs", "package"), ("verification", "path"), ("live", "path")):
             for item in m.get(sect, []):
                 p = item.get(key, "")
-                if p and not exists(p): errors.append(f"{where}: {sect}.{key} does not exist: {p}")
+                if p and not exists(p, root=root):
+                    errors.append(f"{where}: {sect}.{key} does not exist: {p}")
                 if sect == "live" and not (p or item.get("unit") or item.get("address")):
                     errors.append(f"{where}: a live entry needs a path, a unit or an address")
         # What the proofs mean in plain words. Every theorem named must be pinned in the package's lean-check.toml.
         for item in m.get("proofs") or []:
             pkg = item.get("package", "")
-            try: pinned = set((tomllib.load(open(os.path.join(ROOT, pkg, "lean-check.toml"), "rb")).get("theorems") or {}).keys())
-            except Exception: pinned = set()
+            try:
+                with open(os.path.join(root, pkg, "lean-check.toml"), "rb") as fh:
+                    pinned = set((tomllib.load(fh).get("theorems") or {}).keys())
+            except Exception:
+                pinned = set()
             for sect in ("rules_out", "found", "not_covered"):
                 for claim in item.get(sect) or []:
                     if not isinstance(claim.get("says"), str) or not claim["says"].strip():
@@ -84,24 +918,57 @@ def main():
                             errors.append(f"{where}: proofs.not_covered.checked_by must be 'tests' or 'nobody'")
                         continue
                     ths = claim.get("theorems") or []
-                    if not ths: errors.append(f"{where}: a proofs.{sect} entry must name at least one theorem")
+                    if not ths:
+                        errors.append(f"{where}: a proofs.{sect} entry must name at least one theorem")
                     for th in ths:
                         if th not in pinned:
-                            errors.append(f"{where}: proofs.{sect} names a theorem that {pkg}/lean-check.toml does not pin: {th}")
+                            errors.append(
+                                f"{where}: proofs.{sect} names a theorem that {pkg}/lean-check.toml does not pin: {th}"
+                            )
         code = m.get("code") or {}
         for p in code.get("paths", []):
-            if not exists(p): errors.append(f"{where}: code.paths does not exist: {p}")
+            if not exists(p, root=root):
+                errors.append(f"{where}: code.paths does not exist: {p}")
         if not code.get("paths") and not code.get("keywords"):
             warnings.append(f"{where}: declares no code")
         for p in m.get("posts", []):
-            if not str(p.get("url", "")).startswith("http"): errors.append(f"{where}: posts.url must be a full address")
-            elif "--check-urls" in sys.argv:
+            if not str(p.get("url", "")).startswith("http"):
+                errors.append(f"{where}: posts.url must be a full address")
+            elif "--check-urls" in argv:
                 import urllib.request, urllib.error
-                try: code = urllib.request.urlopen(urllib.request.Request(p["url"], headers={"User-Agent": "check-superstructure"}), timeout=20).status
-                except urllib.error.HTTPError as e: code = e.code
-                except Exception as e: code = type(e).__name__
-                if code != 200: errors.append(f"{where}: post {p['url']} answered {code}")
+                try:
+                    status = urllib.request.urlopen(
+                        urllib.request.Request(p["url"], headers={"User-Agent": "check-superstructure"}),
+                        timeout=20,
+                    ).status
+                except urllib.error.HTTPError as e:
+                    status = e.code
+                except Exception as e:
+                    status = type(e).__name__
+                if status != 200:
+                    errors.append(f"{where}: post {p['url']} answered {status}")
+
+        circuit_gates = discover_circuit_gates(code.get("paths", []), root=root)
+        req_methods, ass_declared = validate_assurance_table(
+            d, m, errors, warnings, circuit_gates=circuit_gates
+        )
+        audits_dir = os.path.join(comp_dir, "audits")
+        comp_records = []
+        if os.path.isdir(audits_dir):
+            for fn in sorted(os.listdir(audits_dir)):
+                full = os.path.join(audits_dir, fn)
+                if os.path.isdir(full):
+                    errors.append(f"{d}/audits/{fn}: unexpected subdirectory inside audits/")
+                    continue
+                rec = validate_audit_record(d, fn, full, errors, warnings, root=root)
+                if rec is not None:
+                    comp_records.append(rec)
+        assurance[d] = evaluate_component_assurance(
+            d, m, req_methods, ass_declared, comp_records, gaps, warnings,
+            circuit_gates=circuit_gates, root=root
+        )
         comps[d] = m
+
     for cid, m in comps.items():
         for dep in m.get("depends_on", []):
             if ":" not in dep and dep not in comps:
@@ -110,9 +977,11 @@ def main():
     claimed |= {v.get("path", "").rstrip("/") for m in comps.values() for v in m.get("verification", [])}
     unclaimed = []
     for base in prod.get("source_roots", []):
-        for full in sorted(glob.glob(os.path.join(ROOT, base, "*"))):
-            rel = os.path.relpath(full, ROOT)
-            if os.path.isdir(full) and not any(rel == c or rel.startswith(c + "/") or c.startswith(rel + "/") for c in claimed):
+        for full in sorted(glob.glob(os.path.join(root, base, "*"))):
+            rel = os.path.relpath(full, root)
+            if os.path.isdir(full) and not any(
+                rel == c or rel.startswith(c + "/") or c.startswith(rel + "/") for c in claimed
+            ):
                 unclaimed.append(rel)
     pna_map = {
         cid: m["proof_not_applicable"]
@@ -122,42 +991,80 @@ def main():
     report = {
         "components": len(comps),
         "with_spec": sum(1 for m in comps.values() if (m.get("spec") or {}).get("path")),
-        "with_proof": sum(1 for m in comps.values() if any(
-            isinstance(item.get("package"), str) and item["package"].strip()
-            and isinstance(item.get("covers"), str) and item["covers"].strip()
-            for item in (m.get("proofs") or [])
-        )),
+        "with_proof": sum(
+            1
+            for m in comps.values()
+            if any(
+                isinstance(item.get("package"), str)
+                and item["package"].strip()
+                and isinstance(item.get("covers"), str)
+                and item["covers"].strip()
+                for item in (m.get("proofs") or [])
+            )
+        ),
+        "assured": sum(1 for a in assurance.values() if a["assured"]),
         "proof_not_applicable": pna_map,
-        "errors": errors, "gaps": gaps, "warnings": warnings, "unclaimed_source_folders": unclaimed,
+        "assurance": {
+            cid: {k: v for k, v in a.items() if k != "summary_line"}
+            for cid, a in assurance.items()
+        },
+        "errors": errors,
+        "gaps": gaps,
+        "warnings": warnings,
+        "unclaimed_source_folders": unclaimed,
     }
     # the priority list: every entry points at a real document, real components and well-formed task ids
-    pr_path = os.path.join(SS, "priorities.toml"); n_pri = 0
+    pr_path = os.path.join(ss_dir, "priorities.toml")
     if os.path.isfile(pr_path):
-        import re
         seen = set()
-        for i, p in enumerate(tomllib.load(open(pr_path, "rb")).get("priority", []), 1):
-            where = f"priorities.toml #{i}"; n_pri += 1
+        with open(pr_path, "rb") as fh:
+            pri_list = tomllib.load(fh).get("priority", [])
+        for i, p in enumerate(pri_list, 1):
+            where = f"priorities.toml #{i}"
             for k in ("id", "title", "document"):
-                if not p.get(k): errors.append(f"{where}: '{k}' is required")
-            if p.get("id") in seen: errors.append(f"{where}: duplicate id {p.get('id')}")
+                if not p.get(k):
+                    errors.append(f"{where}: '{k}' is required")
+            if p.get("id") in seen:
+                errors.append(f"{where}: duplicate id {p.get('id')}")
             seen.add(p.get("id"))
-            if p.get("document") and not exists(p["document"]): errors.append(f"{where}: document {p['document']} does not exist")
+            if p.get("document") and not exists(p["document"], root=root):
+                errors.append(f"{where}: document {p['document']} does not exist")
             for cid in p.get("components", []):
-                if cid not in comps: errors.append(f"{where}: unknown component '{cid}'")
+                if cid not in comps:
+                    errors.append(f"{where}: unknown component '{cid}'")
             for t in p.get("tasks", []):
-                if not re.fullmatch(r"task_[0-9a-f]{32}", t): errors.append(f"{where}: '{t}' is not a Task Node task id")
-            if not p.get("owner"): warnings.append(f"{where}: no owner")
+                if not re.fullmatch(r"task_[0-9a-f]{32}", t):
+                    errors.append(f"{where}: '{t}' is not a Task Node task id")
+            if not p.get("owner"):
+                warnings.append(f"{where}: no owner")
     else:
         warnings.append("no priorities.toml: this repository has no declared priority list")
-    if "--json" in sys.argv:
+    for cid in strict_components:
+        if cid not in comps:
+            errors.append(f"--component names unknown component: {cid}")
+    if strict_components:
+        strict_gaps = [g for g in gaps if any(g.startswith(f"{cid}/") for cid in strict_components)]
+    else:
+        strict_gaps = gaps
+    if "--json" in argv:
         print(json.dumps(report, indent=1))
     else:
-        print(f"{report['components']} components, {report['with_spec']} with a spec, {report['with_proof']} with a proof")
-        for e in errors: print("ERROR  ", e)
-        for g in gaps: print("GAP    ", g)
-        for w in warnings: print("warning", w)
-        if unclaimed: print("source folders no component claims:", ", ".join(unclaimed))
-    return 1 if errors or (gaps and "--strict" in sys.argv) else 0
+        print(
+            f"{report['components']} components, {report['with_spec']} with a spec, "
+            f"{report['with_proof']} with a proof, {report['assured']} assured"
+        )
+        for cid in sorted(assurance):
+            print(assurance[cid]["summary_line"])
+        for e in errors:
+            print("ERROR  ", e)
+        for g in gaps:
+            print("GAP    ", g)
+        for w in warnings:
+            print("warning", w)
+        if unclaimed:
+            print("source folders no component claims:", ", ".join(unclaimed))
+    return 1 if errors or (strict_gaps and "--strict" in argv) else 0
+
 
 if __name__ == "__main__":
     sys.exit(main())

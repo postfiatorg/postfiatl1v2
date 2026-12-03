@@ -1,0 +1,27 @@
+component = "orchard"
+method = "spec-fact-check"
+date = "2026-12-02"
+title = "Fact-check of docs/specs/orchard-private-payments-v1.md (PR #483)"
+reviewed_commit = "26a358ce9"
+reviewer = "gemini-4-neon (xhigh)"
+reviewer_kind = "model"
+independent = true
+brief_sha256 = "not recorded"
+started = "not recorded"
+finished = "not recorded"
+result = "open"
+closed_by = []
+detail = "withheld"
+
+[scope]
+paths = ["docs/specs/orchard-private-payments-v1.md"]
+
+[findings.open]
+blocker = 5
+should-fix = 5
+nit = 8
+
+[findings.closed]
+blocker = 0
+should-fix = 0
+nit = 0

@@ -1,0 +1,51 @@
+component = "orchard"
+method = "code-review"
+date = "2026-12-02"
+title = "Adversarial code review of PR #482 at ab9092b53"
+reviewed_commit = "ab9092b53"
+reviewer = "gemini-4-neon (xhigh)"
+reviewer_kind = "model"
+independent = false
+independence_note = "Not independent: the same model wrote the reviewed change in a separate session."
+brief_sha256 = "not recorded"
+started = "not recorded"
+finished = "not recorded"
+result = "open"
+closed_by = []
+
+[scope]
+paths = [
+  "crates/consensus_cobalt/src/internal_validation.rs",
+  "crates/consensus_cobalt/src/tests.rs",
+  "crates/execution/src/nft_escrow_asset_execution.rs",
+  "crates/node/src/execution_actions.rs",
+  "crates/node/src/lib.rs",
+  "crates/node/src/lib_tests.rs",
+  "crates/node/src/main_parts/cli_dispatch.rs",
+  "crates/node/src/main_parts/cli_dispatch_parts/group_03.rs",
+  "crates/node/src/main_parts/runtime_helpers.rs",
+  "crates/node/src/orchard_policy_actions.rs",
+  "crates/node/src/tests/asset_orchard_ingress_binding_tests.rs",
+  "crates/node/src/tests/asset_orchard_issued_tests.rs",
+  "crates/node/tests/private_actions_contract.rs",
+  "crates/node/tests/private_actions_gateway.rs",
+  "crates/types/src/shielded_bridge_governance.rs",
+  "crates/types/src/tests.rs",
+  "docs/status/OPEN-SOURCE-PROOF-PUBLIC-INPUT-INVENTORY-20260716.json",
+  "wallet-proxy/navswap-config-bridge.js",
+  "wallet-proxy/navswap-shielded.js",
+  "wallet-proxy/private-actions.js",
+  "wallet-proxy/test_private_actions.js",
+  "wallet-web/src/lib/shielded-navswap.js",
+  "wallet-web/src/lib/shielded-navswap.test.js",
+]
+
+[findings.open]
+blocker = 2
+should-fix = 4
+nit = 1
+
+[findings.closed]
+blocker = 0
+should-fix = 0
+nit = 0

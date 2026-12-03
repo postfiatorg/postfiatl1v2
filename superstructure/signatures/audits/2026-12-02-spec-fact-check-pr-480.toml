@@ -1,0 +1,27 @@
+component = "signatures"
+method = "spec-fact-check"
+date = "2026-12-02"
+title = "Fact-check of docs/specs/signatures-multischeme-v1.md (PR #480)"
+reviewed_commit = "333360464"
+reviewer = "claude-fable-5-2"
+reviewer_kind = "model"
+independent = true
+brief_sha256 = "not recorded"
+started = "not recorded"
+finished = "not recorded"
+result = "passed"
+closed_by = ["1d955f995"]
+report = "https://github.com/postfiatorg/postfiatl1v2/pull/480"
+
+[scope]
+paths = ["docs/specs/signatures-multischeme-v1.md"]
+
+[findings.open]
+blocker = 0
+should-fix = 0
+nit = 0
+
+[findings.closed]
+blocker = 4
+should-fix = 10
+nit = 8

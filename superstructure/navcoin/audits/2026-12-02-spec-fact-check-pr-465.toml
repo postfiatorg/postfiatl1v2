@@ -1,0 +1,28 @@
+component = "navcoin"
+method = "spec-fact-check"
+date = "2026-12-02"
+title = "Fact-check of docs/specs/navcoin-vault-v1.md (PR #465)"
+reviewed_commit = "ebcb8e88d"
+reviewer = "claude-fable-5-2"
+reviewer_kind = "model"
+independent = true
+brief_sha256 = "not recorded"
+started = "not recorded"
+finished = "not recorded"
+result = "passed"
+closed_by = ["8d0a9e304"]
+report = "https://github.com/postfiatorg/postfiatl1v2/pull/465"
+notes = "All findings closed by 8d0a9e304 before merge of pull request #465. Two follow-up commits (4766076e8, d022ed67b) later edited the spec before merge."
+
+[scope]
+paths = ["docs/specs/navcoin-vault-v1.md"]
+
+[findings.open]
+blocker = 0
+should-fix = 0
+nit = 0
+
+[findings.closed]
+blocker = 1
+should-fix = 8
+nit = 0
