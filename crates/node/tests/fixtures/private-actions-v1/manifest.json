@@ -13,7 +13,7 @@
     "source_commit": "ae70d66d",
     "executable_sha256": "87cfe797af8c8c1c98e08b4794473bd25acb58ce0b7f57f0ea1b1f0fe98023c7",
     "source": "live read: private_readiness (pool asset-orchard-v1) on all six validators, 2026-10-30 11:31Z, identical answers at finalized height 1168, block a20e406e\u2026, state root 39771b74\u2026: build_git_revision ae70d66d, build_profile release; executable and signed manifest ee1df5b3c716\u2026 from docs/status/chain-state-current.md and deployments/vote-records-20261030/RELEASE-ID.txt on branch release/vote-records-20261030",
-    "note": "The deployed release carries the pricing-claim reads (93454729), their consensus enforcement (ed89c916) and the private-action admission service, with rpc-serve run without --allow-private-action-admission (admission_switch off)."
+    "note": "Baseline live devnet snapshot from release vote-records-20261030 (ae70d66d, pricing-claim reads 93454729, consensus enforcement ed89c916, admission_switch off). The verifiers block below pins the post-cutover sound Asset-Orchard v5/v3 verifying keys activated at asset_orchard_sound_circuits_v1_activation_height; pre-cutover v4/v2 keys remain live while that height is unset or pending."
   },
   "verifiers": {
     "shielded_swap_v1": {
@@ -26,7 +26,7 @@
       "vk_hash": "2fe02278a0688ac3f3a4c6f06b6e6d46e64830b599cd064e0829e0d99da58e88920432e3af7f3c0a7466ec8186012eca",
       "runtime_pinned_vk_fingerprint": "bb7b76d052d63ddf3ad1ca7ca08a2a81959e65a99460c4eef01101e7781db0494c7d3c8d9c1ae8bebd434ad9115972f2",
       "public_instance_layout_hash": "4a97e6254fe6ce1416723ebc0908f6a2a617a8d223f902905a91d7f006a8d1e8cee4cb2ccd81decd29c85b4a2c0f7ed1",
-      "source": "Regenerated from the sound AssetOrchard swap v5 circuit (asset_orchard.swap.pricing_bound.v5); prior v4 key retained as replay-only until asset_orchard_sound_circuits_v1_activation_height; code constants ASSET_ORCHARD_SWAP_V1_* in crates/privacy_orchard/src/asset_orchard_circuit.rs"
+      "source": "Regenerated from the sound AssetOrchard swap v5 circuit (asset_orchard.swap.pricing_bound.v5); prior v4 key remains live until asset_orchard_sound_circuits_v1_activation_height and replay-only for pre-cutover blocks thereafter; code constants ASSET_ORCHARD_SWAP_V1_* in crates/privacy_orchard/src/asset_orchard_circuit.rs"
     },
     "asset_orchard_private_egress_v1": {
       "proof_system_id": "postfiat.privacy.asset-orchard-halo2.v1",
@@ -38,7 +38,7 @@
       "vk_hash": "7714628936ba25d3220644444d776559b5b746ba91b23b0b6cea99e29a0e194c3e5e8e3d16a5f60e09ee04ca1af1b04f",
       "runtime_pinned_vk_fingerprint": "486b9a03e593c96670849d47519a6b65fb8ff5cf65070ea2a1f97c836f0489f6ed79e265e35406a8cbaa1db4ebfdab70",
       "public_instance_layout_hash": "21e4ba88556d23e3d1c53d3f309ee90bc6321a9f6f8e7b1662083e2d712c9d576020248dd1727b2ca154e8203d09dc44",
-      "source": "Regenerated from the sound AssetOrchard private-egress v3 circuit (asset_orchard.private_egress.v3); prior v2 key retained as replay-only until asset_orchard_sound_circuits_v1_activation_height; code constants ASSET_ORCHARD_PRIVATE_EGRESS_V1_* in crates/privacy_orchard/src/asset_orchard_circuit.rs"
+      "source": "Regenerated from the sound AssetOrchard private-egress v3 circuit (asset_orchard.private_egress.v3); prior v2 key remains live until asset_orchard_sound_circuits_v1_activation_height and replay-only for pre-cutover blocks thereafter; code constants ASSET_ORCHARD_PRIVATE_EGRESS_V1_* in crates/privacy_orchard/src/asset_orchard_circuit.rs"
     },
     "asset_orchard_ingress_v2": {
       "proof_system_id": null,

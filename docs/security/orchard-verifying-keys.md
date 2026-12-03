@@ -108,7 +108,7 @@ cargo test --locked --release -p postfiat-privacy-orchard --lib \
   (`asset_orchard_circuit.rs:1930`). An unfixed circuit would therefore have
   produced a different key, and the comparison would have failed.
 - **Native Orchard actions use the fixed key.** They are verified with
-  `orchard::circuit::VerifyingKey::build()` (`verify.rs:1883`). In
+  `orchard::circuit::VerifyingKey::build()` (`verify.rs:2145`). In
   `orchard 0.14.0`, that builds the fixed `FixedPostNu6_2` key. PostFiat pins
   no separate fingerprint for it. No code requests `InsecurePreNu6_2`.
 
@@ -120,13 +120,18 @@ cargo test --locked --release -p postfiat-privacy-orchard --lib \
   pins. Nothing earlier is public. This repository therefore cannot show
   whether any devnet proof created before 2026-07-17 came from a pre-fix
   gadget version or circuit.
-- **Where the two replay keys came from.** Their circuit types
-  (`asset_orchard_legacy_circuits.rs`) carry only the historical constraint
-  system and refuse synthesis, so keygen cannot regenerate them.
-  Reconstruction checks their fingerprints against their pins. But the fixed
-  and unfixed circuits share one constraint system, so reconstruction cannot
-  show which version produced the replay assemblies. The commit they were cut
-  from, `3218ec53`, is not in public history.
+- **Where the two pre-Pow5 replay keys came from.** There are four historical
+  Asset-Orchard replay keys: the Pow5 `v4` swap and `v2` private-egress keys
+  preserved verbatim from `public/main` (which remain live until
+  `asset_orchard_sound_circuits_v1_activation_height` and are replay-only
+  below that height afterward), and the two earlier pre-Pow5 `v3` swap and
+  `v1` private-egress replay keys cut from commit `3218ec53`. For the two
+  pre-Pow5 keys, their legacy circuit types (`asset_orchard_legacy_circuits.rs`)
+  carry only the historical constraint system and refuse synthesis, so keygen
+  cannot regenerate them. Reconstruction checks their fingerprints against their
+  pins, but the fixed and unfixed circuits share one constraint system, so
+  reconstruction cannot show which version produced the pre-Pow5 replay
+  assemblies, and `3218ec53` is not in public history.
 - **Native Orchard proofs from older versions.** An Orchard action proof made
   with `orchard` below 0.14.0 would not verify under the fixed key. Public
   history cannot show whether any such proof exists in the pre-publication
