@@ -3,17 +3,17 @@ method = "code-review"
 date = "2026-12-03"
 title = "Adversarial code review of PR #489 at 8afc70903"
 reviewed_commit = "8afc70903"
-reviewer = "not recorded"
-reviewer_kind = "not recorded"
+reviewer = "gemini-4-neon (xhigh)"
+reviewer_kind = "model"
 independent = false
-independence_note = "Public PR comment reports an independent review with no blocker, no should-fix, and 3 notes, but does not name the reviewer; per R6/R7, reviewer = 'not recorded' requires independent = false."
+independence_note = "Not independent: PR #489 was authored by gemini-4-neon (xhigh) and reviewed in a separate session of the same model (https://github.com/postfiatorg/postfiatl1v2/pull/489#issuecomment-7378160261)."
 brief_sha256 = "not recorded"
 started = "not recorded"
 finished = "not recorded"
 result = "passed"
 closed_by = []
 report = "https://github.com/postfiatorg/postfiatl1v2/pull/489#issuecomment-7374418579"
-notes = "Merged to main as squash commit 39fcd3794. Filed under validator-service because crates/node (including governance verification in crates/node/src/execution_actions.rs) is claimed by validator-service. Scope lists all 6 files changed by PR #489."
+notes = "Filed under validator-service because crates/node is claimed by validator-service; scope lists all 6 files changed by PR #489 and reviewer attribution is at https://github.com/postfiatorg/postfiatl1v2/pull/489#issuecomment-7378160261. PR #489 squash-merged to main as 39fcd3794 whose tree differs from pre-squash head 8afc70903 (5 files differ, including 1 in scope: docs/status/OPEN-SOURCE-PROOF-PUBLIC-INPUT-INVENTORY-20260716.json changed by PR #488, 8564eb18d), so reviewed_commit remains 8afc70903 and this record is stale against main (and unverified if the PR branch is absent)."
 
 [scope]
 paths = [

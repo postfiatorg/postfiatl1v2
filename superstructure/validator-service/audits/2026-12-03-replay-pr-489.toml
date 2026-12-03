@@ -12,7 +12,7 @@ finished = "not recorded"
 result = "passed"
 closed_by = []
 report = "https://github.com/postfiatorg/postfiatl1v2/pull/489#issuecomment-7374418579"
-notes = "Release node built from 8afc70903 replayed postfiat-wan-devnet-2 from height 1 for 2,259 blocks and matched every state root and receipt id list (tool scripts/release-replay-check stated in PR #489 body; snapshot export timestamp not printed in PR #489). Merged to main as squash commit 39fcd3794."
+notes = "Release node built from pre-squash PR head 8afc70903 replayed postfiat-wan-devnet-2 from height 1 for 2,259 blocks and matched every state root and receipt id list (tool scripts/release-replay-check stated in PR #489 body; snapshot export timestamp not printed in PR #489). PR #489 squash-merged to main as 39fcd3794 whose tree differs from 8afc70903 (5 files differ, including 1 in scope: docs/status/OPEN-SOURCE-PROOF-PUBLIC-INPUT-INVENTORY-20260716.json changed by PR #488, 8564eb18d), so reviewed_commit remains 8afc70903 and this record is stale against main (and unverified if the PR branch is absent)."
 
 [replay]
 chain = "postfiat-wan-devnet-2"

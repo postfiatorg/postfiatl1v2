@@ -5,14 +5,15 @@ title = "Adversarial code review of PR #482 at e4acbce5c (round 4)"
 reviewed_commit = "e4acbce5c"
 reviewer = "gemini-4-neon (xhigh)"
 reviewer_kind = "model"
-independent = true
+independent = false
+independence_note = "Not independent: PR #482 was authored by gemini-4-neon (xhigh) and reviewed in separate sessions of the same model (https://github.com/postfiatorg/postfiatl1v2/pull/482#issuecomment-7378159441)."
 brief_sha256 = "not recorded"
 started = "not recorded"
 finished = "not recorded"
 result = "passed"
-closed_by = ["e4acbce5c", "3ce49ad0a"]
+closed_by = []
 report = "https://github.com/postfiatorg/postfiatl1v2/pull/482#issuecomment-7370247600"
-notes = "Merged to main as squash commit 3ce49ad0a after four review rounds (round 2 results at https://github.com/postfiatorg/postfiatl1v2/pull/482#issuecomment-7365417887). Round 4 at e4acbce5c reported no blocker, no should-fix, and 2 remaining notes (closed in PR #489, 39fcd3794). Cumulative closed counts across all four rounds are not stated in a public source. Scope lists all 61 files changed by PR #482."
+notes = "Round 4 review at pre-squash PR head e4acbce5c reported no blocker, no should-fix, and 2 remaining notes (closed in PR #489, 39fcd3794); round 2 results are at https://github.com/postfiatorg/postfiatl1v2/pull/482#issuecomment-7365417887 and reviewer attribution is at https://github.com/postfiatorg/postfiatl1v2/pull/482#issuecomment-7378159441. Cumulative closed counts across all four rounds are not stated in a public source. PR #482 squash-merged to main as 3ce49ad0a whose tree differs from e4acbce5c (17 files differ, 3 in scope, due to PRs #481 and #485), so reviewed_commit remains e4acbce5c; 7 of 61 scope files have since changed on main, making this record stale against main (and unverified if the PR branch is absent)."
 
 [scope]
 paths = [

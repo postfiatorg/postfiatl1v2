@@ -1,7 +1,7 @@
 component = "orchard"
 method = "replay"
 date = "2026-12-03"
-title = "Live chain replay of PR #482 at e4acbce5c (postfiat-wan-devnet-2, 2,259 blocks)"
+title = "Live chain replay of PR #482 at e4acbce5c (devnet-2, 2,259 blocks)"
 reviewed_commit = "e4acbce5c"
 reviewer = "not recorded"
 reviewer_kind = "not recorded"
@@ -12,14 +12,14 @@ finished = "not recorded"
 result = "passed"
 closed_by = []
 report = "https://github.com/postfiatorg/postfiatl1v2/pull/482#issuecomment-7370247600"
-notes = "Release node built from e4acbce5c replayed postfiat-wan-devnet-2 from height 1 for 2,259 blocks and matched every state root and receipt id list (state root 14c5088ac2ae9861..., snapshot exported 2026-12-02T20:20:33Z and tool scripts/release-replay-check cited in issuecomment-7365417887). Merged to main as squash commit 3ce49ad0a."
+notes = "Round-4 comment reports a release node built from pre-squash PR head e4acbce5c replayed devnet-2 from height 1 for 2,259 blocks and matched every state root and receipt id list (state root 14c5088ac2ae9861...); snapshot_exported and tool are not printed in that comment. PR #482 squash-merged to main as 3ce49ad0a whose tree differs from e4acbce5c (17 files differ, 3 in scope, due to PRs #481 and #485), so reviewed_commit remains e4acbce5c; 7 of 61 scope files have since changed on main, making this record stale against main (and unverified if the PR branch is absent)."
 
 [replay]
-chain = "postfiat-wan-devnet-2"
+chain = "devnet-2"
 from_height = 1
 blocks = 2259
-snapshot_exported = "2026-12-02T20:20:33Z"
-tool = "scripts/release-replay-check"
+snapshot_exported = "not recorded"
+tool = "not recorded"
 
 [scope]
 paths = [

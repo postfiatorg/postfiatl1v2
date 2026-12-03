@@ -5,9 +5,11 @@ Every component of this repository declares itself in superstructure/<id>/compon
 its spec, its code, its proofs, its assurance requirements, its adversarial evidence,
 what runs it, and its posts. Audit records live under superstructure/<id>/audits/*.toml.
 
-This script fails if a manifest or audit record is malformed or points at something that
-does not exist. It also reports source folders that no component claims and prints a
-per-component assurance summary line.
+This script fails if a manifest or audit record is malformed or points at a missing path
+(when reviewed_commit is absent from local git or outside a git repo, [scope].paths
+existence degrades to a warning in plain mode and becomes an error under --strict).
+It also reports source folders that no component claims and prints a per-component
+assurance summary line.
 
 Usage: scripts/check-superstructure [--json] [--strict] [--component <id>...] [--check-urls]
 
@@ -324,9 +326,19 @@ def validate_assurance_table(cid, manifest, errors, warnings, circuit_gates=()):
 
 
 def validate_audit_record(
-    cid, fn, full_path, errors, warnings, root=ROOT, now=None, git_repo=None, git_shallow=None
+    cid,
+    fn,
+    full_path,
+    errors,
+    warnings,
+    root=ROOT,
+    now=None,
+    git_repo=None,
+    git_shallow=None,
+    strict_scope=False,
 ):
     where = f"{cid}/audits/{fn}"
+    strict_errors = []
     now_utc = now if now is not None else datetime.datetime.now(datetime.timezone.utc)
     max_date = (now_utc + datetime.timedelta(days=1)).date()
     max_ts = now_utc + datetime.timedelta(minutes=5)
@@ -441,18 +453,32 @@ def validate_audit_record(
                     )
                     continue
                 scope_paths.append(norm_p)
-            if scope_paths and isinstance(rcommit, str) and HEX_COMMIT_RE.fullmatch(rcommit) and git_repo:
-                if resolved_rcommit is not None:
-                    for p in scope_paths:
-                        if not git_path_exists_at_commit(resolved_rcommit, p, root=root):
-                            errors.append(
-                                f"{where}: [scope].paths entry '{p}' does not exist at reviewed_commit {rcommit}"
-                            )
+            if scope_paths and isinstance(rcommit, str) and HEX_COMMIT_RE.fullmatch(rcommit):
+                if git_repo:
+                    if resolved_rcommit is not None:
+                        for p in scope_paths:
+                            if not git_path_exists_at_commit(resolved_rcommit, p, root=root):
+                                errors.append(
+                                    f"{where}: [scope].paths entry '{p}' does not exist at reviewed_commit {rcommit}"
+                                )
+                    else:
+                        msg = (
+                            f"{where}: reviewed_commit {rcommit} is absent from local git; "
+                            f"[scope].paths existence at reviewed_commit could not be verified"
+                        )
+                        if strict_scope:
+                            strict_errors.append(f"{msg} (--strict)")
+                        else:
+                            warnings.append(msg)
                 else:
-                    warnings.append(
-                        f"{where}: reviewed_commit {rcommit} is absent from local git; "
-                        f"[scope].paths existence at reviewed_commit could not be verified"
+                    msg = (
+                        f"{where}: not inside a git repository; "
+                        f"[scope].paths existence at reviewed_commit {rcommit} could not be verified"
                     )
+                    if strict_scope:
+                        strict_errors.append(f"{msg} (--strict)")
+                    else:
+                        warnings.append(msg)
 
     reviewer = rec.get("reviewer")
     reviewer_norm = ""
@@ -605,7 +631,31 @@ def validate_audit_record(
                             f"{where}: closed_by commit '{c}' not found in local git"
                         )
                 else:
-                    resolved_closed_by.add(rc_full)
+                    in_head = is_commit_in_head(rc_full, root=root)
+                    if in_head is False:
+                        errors.append(
+                            f"{where}: closed_by commit '{c}' is not an ancestor of HEAD"
+                        )
+                    elif in_head is None:
+                        if git_shallow:
+                            warnings.append(
+                                f"{where}: closed_by commit '{c}' ancestry could not be verified in shallow clone"
+                            )
+                        else:
+                            errors.append(
+                                f"{where}: closed_by commit '{c}' ancestry could not be verified"
+                            )
+                    else:
+                        resolved_closed_by.add(rc_full)
+        elif closed_by_list:
+            msg = (
+                f"{where}: not inside a git repository; "
+                f"closed_by commit reachability could not be verified"
+            )
+            if strict_scope:
+                strict_errors.append(f"{msg} (--strict)")
+            else:
+                warnings.append(msg)
 
     if result == "passed" and closed_by_list:
         if resolved_rcommit and resolved_closed_by:
@@ -720,7 +770,9 @@ def validate_audit_record(
     if method == "external-audit" and rkind_norm != "person":
         errors.append(f"{where}: external-audit record requires reviewer_kind = 'person'")
 
-    if len(errors) > err_before:
+    has_schema_errors = len(errors) > err_before
+    errors.extend(strict_errors)
+    if has_schema_errors:
         return None
 
     return {
@@ -898,6 +950,11 @@ def evaluate_component_assurance(cid, manifest, required, declared, records, gap
                 r for r in matching
                 if r["result"] == "failed" and r["in_head"] is not False
             ]
+            req_indep = meth in INDEPENDENT_REQUIRED_METHODS
+            eligible_passed = [
+                r for r in passed_recs
+                if not req_indep or (r["independent"] and r["reviewer"] != "not recorded")
+            ]
             if not passed_recs:
                 latest = matching[0]
                 rec_commit = latest["reviewed_commit"]
@@ -906,7 +963,10 @@ def evaluate_component_assurance(cid, manifest, required, declared, records, gap
                 gaps.append(
                     f"{cid}/component.toml: assurance requires '{meth}' ({detail}){suffix}"
                 )
-            elif blocking_failed and record_sort_key(blocking_failed[0]) > record_sort_key(passed_recs[0]):
+            elif blocking_failed and (
+                not eligible_passed
+                or record_sort_key(blocking_failed[0]) > record_sort_key(eligible_passed[0])
+            ):
                 bf = blocking_failed[0]
                 rec_commit = bf["reviewed_commit"]
                 why = "commit in HEAD" if bf["in_head"] is True else "commit history unverified"
@@ -915,23 +975,22 @@ def evaluate_component_assurance(cid, manifest, required, declared, records, gap
                 gaps.append(
                     f"{cid}/component.toml: assurance requires '{meth}' ({detail}){suffix}"
                 )
+            elif not eligible_passed:
+                latest = passed_recs[0]
+                rec_commit = latest["reviewed_commit"]
+                state = "not independent"
+                detail = f"not independent@{rec_commit}"
+                gaps.append(
+                    f"{cid}/component.toml: assurance requires '{meth}' "
+                    f"(not independent at {rec_commit}){suffix}"
+                )
             elif meth == "code-review":
                 valid_passed = [
-                    r for r in passed_recs
-                    if r["independent"] and r["reviewer"] != "not recorded"
-                    and (not blocking_failed or record_sort_key(r) > record_sort_key(blocking_failed[0]))
+                    r for r in eligible_passed
+                    if not blocking_failed or record_sort_key(r) > record_sort_key(blocking_failed[0])
                 ]
-                latest = passed_recs[0]
-                if not valid_passed:
-                    rec_commit = latest["reviewed_commit"]
-                    state = "not independent"
-                    detail = f"not independent@{rec_commit}"
-                    gaps.append(
-                        f"{cid}/component.toml: assurance requires 'code-review' "
-                        f"(not independent at {rec_commit}){suffix}"
-                    )
-                elif not comp_code_paths:
-                    latest = valid_passed[0]
+                latest = valid_passed[0]
+                if not comp_code_paths:
                     rec_commit = latest["reviewed_commit"]
                     state = "scope mismatch"
                     detail = f"no [code].paths@{rec_commit}"
@@ -946,7 +1005,6 @@ def evaluate_component_assurance(cid, manifest, required, declared, records, gap
                         if all(scope_covers_path(r["scope_paths"], cp) for cp in comp_code_paths)
                     ]
                     if not baselines:
-                        latest = valid_passed[0]
                         rec_commit = latest["reviewed_commit"]
                         missing_cp = [
                             cp for cp in comp_code_paths
@@ -978,17 +1036,20 @@ def evaluate_component_assurance(cid, manifest, required, declared, records, gap
                         else:
                             uncovered = []
                             unverified_commits = []
+                            covering_recs = []
                             for f in changed:
                                 matching_pr = [
                                     r for r in valid_passed if scope_covers_path(r["scope_paths"], f)
                                 ]
                                 statuses = [
-                                    (r["reviewed_commit"], git_path_unchanged(r["reviewed_commit"], f, root=root))
+                                    (r, git_path_unchanged(r["reviewed_commit"], f, root=root))
                                     for r in matching_pr
                                 ]
-                                if any(st is True for _c, st in statuses):
+                                fresh = [r for r, st in statuses if st is True]
+                                if fresh:
+                                    covering_recs.append(fresh[0])
                                     continue
-                                unver = [c for c, st in statuses if st is None]
+                                unver = [r["reviewed_commit"] for r, st in statuses if st is None]
                                 if unver:
                                     unverified_commits.append(unver[0])
                                 else:
@@ -1013,79 +1074,68 @@ def evaluate_component_assurance(cid, manifest, required, declared, records, gap
                                     f"(staleness unverified: commit {rec_commit} absent from local git){suffix}"
                                 )
                             else:
-                                top_rc = valid_passed[0]["reviewed_commit"]
+                                top_rec = max(covering_recs, key=record_sort_key)
+                                top_rc = top_rec["reviewed_commit"]
                                 rec_commit = top_rc
                                 state = "passed"
                                 detail = f"passed@{top_rc}" if top_rc == brc else f"passed@{top_rc} (baseline {brc})"
                                 passed_req += 1
             else:
-                req_indep = meth in INDEPENDENT_REQUIRED_METHODS
                 valid_passed = [
-                    r for r in passed_recs
-                    if (not req_indep or (r["independent"] and r["reviewer"] != "not recorded"))
-                    and (not blocking_failed or record_sort_key(r) > record_sort_key(blocking_failed[0]))
+                    r for r in eligible_passed
+                    if not blocking_failed or record_sort_key(r) > record_sort_key(blocking_failed[0])
                 ]
-                if not valid_passed:
-                    latest = passed_recs[0]
-                    rec_commit = latest["reviewed_commit"]
-                    state = "not independent"
-                    detail = f"not independent@{rec_commit}"
+                latest = valid_passed[0]
+                rc = latest["reviewed_commit"]
+                rec_commit = rc
+                if meth == "spec-fact-check" and spec_path and not scope_covers_path(latest["scope_paths"], spec_path):
+                    state = "scope mismatch"
+                    detail = f"scope omits {spec_path}@{rc}"
                     gaps.append(
-                        f"{cid}/component.toml: assurance requires '{meth}' "
-                        f"(not independent at {rec_commit}){suffix}"
+                        f"{cid}/component.toml: assurance requires 'spec-fact-check' "
+                        f"(scope omits declared spec '{spec_path}' at {rc}){suffix}"
                     )
-                else:
-                    latest = valid_passed[0]
-                    rc = latest["reviewed_commit"]
-                    rec_commit = rc
-                    if meth == "spec-fact-check" and spec_path and not scope_covers_path(latest["scope_paths"], spec_path):
-                        state = "scope mismatch"
-                        detail = f"scope omits {spec_path}@{rc}"
+                elif meth == "constraint-soundness" and circuit_gates and (
+                    missing_circuit_gates(circuit_gates, latest["scope_gates"])
+                    or any(not scope_covers_path(latest["scope_paths"], rel) for rel, _g in circuit_gates)
+                ):
+                    missing_g = missing_circuit_gates(circuit_gates, latest["scope_gates"])
+                    missing_f = sorted({rel for rel, _g in circuit_gates if not scope_covers_path(latest["scope_paths"], rel)})
+                    state = "scope mismatch"
+                    if missing_g:
+                        detail = f"scope.gates omits {len(missing_g)} discovered gate(s)@{rc}"
                         gaps.append(
-                            f"{cid}/component.toml: assurance requires 'spec-fact-check' "
-                            f"(scope omits declared spec '{spec_path}' at {rc}){suffix}"
-                        )
-                    elif meth == "constraint-soundness" and circuit_gates and (
-                        missing_circuit_gates(circuit_gates, latest["scope_gates"])
-                        or any(not scope_covers_path(latest["scope_paths"], rel) for rel, _g in circuit_gates)
-                    ):
-                        missing_g = missing_circuit_gates(circuit_gates, latest["scope_gates"])
-                        missing_f = sorted({rel for rel, _g in circuit_gates if not scope_covers_path(latest["scope_paths"], rel)})
-                        state = "scope mismatch"
-                        if missing_g:
-                            detail = f"scope.gates omits {len(missing_g)} discovered gate(s)@{rc}"
-                            gaps.append(
-                                f"{cid}/component.toml: assurance requires 'constraint-soundness' "
-                                f"(scope.gates omits discovered create_gate definition(s) at {rc}: {missing_g}){suffix}"
-                            )
-                        else:
-                            detail = f"scope.paths omits {len(missing_f)} circuit file(s)@{rc}"
-                            gaps.append(
-                                f"{cid}/component.toml: assurance requires 'constraint-soundness' "
-                                f"(scope.paths omits circuit file(s) at {rc}: {missing_f}){suffix}"
-                            )
-                    elif latest["stale"] is True:
-                        state = "stale"
-                        detail = f"stale since {rc}"
-                        gaps.append(
-                            f"{cid}/component.toml: assurance requires '{meth}' "
-                            f"(stale since {rc}){suffix}"
-                        )
-                    elif latest["stale"] is None:
-                        state = "unverified"
-                        detail = f"staleness unverified ({rc})"
-                        gaps.append(
-                            f"{cid}/component.toml: assurance requires '{meth}' "
-                            f"(staleness unverified: commit {rc} absent from local git){suffix}"
+                            f"{cid}/component.toml: assurance requires 'constraint-soundness' "
+                            f"(scope.gates omits discovered create_gate definition(s) at {rc}: {missing_g}){suffix}"
                         )
                     else:
-                        state = "passed"
-                        if meth == "constraint-soundness" and latest.get("evidence_kind"):
-                            tiers = "+".join(latest["evidence_kind"])
-                            detail = f"passed@{rc} [{tiers}]"
-                        else:
-                            detail = f"passed@{rc}"
-                        passed_req += 1
+                        detail = f"scope.paths omits {len(missing_f)} circuit file(s)@{rc}"
+                        gaps.append(
+                            f"{cid}/component.toml: assurance requires 'constraint-soundness' "
+                            f"(scope.paths omits circuit file(s) at {rc}: {missing_f}){suffix}"
+                        )
+                elif latest["stale"] is True:
+                    state = "stale"
+                    detail = f"stale since {rc}"
+                    gaps.append(
+                        f"{cid}/component.toml: assurance requires '{meth}' "
+                        f"(stale since {rc}){suffix}"
+                    )
+                elif latest["stale"] is None:
+                    state = "unverified"
+                    detail = f"staleness unverified ({rc})"
+                    gaps.append(
+                        f"{cid}/component.toml: assurance requires '{meth}' "
+                        f"(staleness unverified: commit {rc} absent from local git){suffix}"
+                    )
+                else:
+                    state = "passed"
+                    if meth == "constraint-soundness" and latest.get("evidence_kind"):
+                        tiers = "+".join(latest["evidence_kind"])
+                        detail = f"passed@{rc} [{tiers}]"
+                    else:
+                        detail = f"passed@{rc}"
+                    passed_req += 1
         entry = {"state": state, "detail": detail}
         if rec_commit:
             entry["reviewed_commit"] = rec_commit
@@ -1117,8 +1167,10 @@ def evaluate_component_assurance(cid, manifest, required, declared, records, gap
     )
     if has_unrecorded_closed:
         closed_str = f"{total_closed}+unrecorded" if total_closed > 0 else "not recorded"
+        findings_closed_json = closed_str
     else:
         closed_str = str(total_closed)
+        findings_closed_json = total_closed
     assured = declared and bool(required) and passed_req == len(required) and not non_req_open_blocking
 
     if required:
@@ -1140,7 +1192,8 @@ def evaluate_component_assurance(cid, manifest, required, declared, records, gap
         "methods": methods_status,
         "records": len(records),
         "findings_open": total_open,
-        "findings_closed": total_closed,
+        "findings_closed": findings_closed_json,
+        "findings_closed_unrecorded": has_unrecorded_closed,
         "summary_line": summary_line,
     }
 
@@ -1180,6 +1233,7 @@ def main(root=ROOT, argv=None, now=None):
     ss_dir = os.path.join(root, "superstructure")
     errors, warnings, gaps, comps, assurance = [], [], [], {}, {}
     strict_components, flags = parse_cli_args(argv, errors)
+    strict_mode = "--strict" in flags
     git_repo = is_git_repo(root=root)
     git_shallow = is_shallow_git_repo(root=root) if git_repo else False
     prod_path = os.path.join(ss_dir, "product.toml")
@@ -1300,6 +1354,7 @@ def main(root=ROOT, argv=None, now=None):
         audits_dir = os.path.join(comp_dir, "audits")
         comp_records = []
         seen_records = {}
+        comp_strict = strict_mode and (not strict_components or d in strict_components)
         if os.path.isdir(audits_dir):
             for fn in sorted(os.listdir(audits_dir)):
                 full = os.path.join(audits_dir, fn)
@@ -1309,6 +1364,7 @@ def main(root=ROOT, argv=None, now=None):
                 rec = validate_audit_record(
                     d, fn, full, errors, warnings, root=root,
                     now=now, git_repo=git_repo, git_shallow=git_shallow,
+                    strict_scope=comp_strict,
                 )
                 if rec is not None:
                     dup_key = (
