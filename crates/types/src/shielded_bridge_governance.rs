@@ -1596,6 +1596,21 @@ impl GovernanceState {
         }
     }
 
+    /// The recorded validator registry updates that apply, in record order:
+    /// every one except those refused at activation. Readers that derive a
+    /// committee, a registry or a pending update use this; readers of the
+    /// recorded history itself (ids, signatures, counts, the state root) use
+    /// `validator_registry_updates`.
+    pub fn applying_validator_registry_updates(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = &ValidatorRegistryUpdateRecord> + Clone + '_ {
+        self.validator_registry_updates.iter().filter(move |update| {
+            !self
+                .refused_validator_registry_update_ids
+                .contains(&update.update_id)
+        })
+    }
+
     pub fn apply(&mut self, amendment: GovernanceAmendment) {
         match amendment.kind.as_str() {
             GOVERNANCE_KIND_VALIDATOR_SET => {

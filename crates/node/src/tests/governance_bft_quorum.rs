@@ -2443,3 +2443,100 @@ fn governance_bft_admits_an_unrelated_batch_beside_a_pending_pre_gate_share() {
     assert!(receipts.iter().all(|r| r.accepted), "{receipts:?}");
     assert_eq!(tip(&c), 2);
 }
+
+/// A fee amendment batch signed by five distinct keys (`signers`).
+fn filler_batch(c: &C, tag: &str, height: u32, signers: &[usize]) -> PathBuf {
+    signed_amendment_batch(
+        c,
+        postfiat_types::GOVERNANCE_KIND_FASTPAY_FEE_V1_ACTIVATION_HEIGHT,
+        height,
+        5,
+        signers,
+        tag,
+    )
+    .unwrap()
+    .0
+}
+
+/// A chain of six with the gate at block 3 and a rotation of validator-0
+/// onto validator-5's key admitted before it (block 2), due at block 4.
+/// Returns at tip 3.
+fn chain_with_pre_gate_share_due_at_4(label: &str) -> C {
+    let c = chain(label, 6);
+    crate::storage_commit::ensure_validator_registry_genesis(&c.store).unwrap();
+    let (gate, _) = signed_amendment_batch(
+        &c,
+        postfiat_types::GOVERNANCE_KIND_GOVERNANCE_BFT_QUORUM_V1_ACTIVATION_HEIGHT,
+        3,
+        5,
+        &[0, 1, 2, 3, 4],
+        "schedule-gate",
+    )
+    .unwrap();
+    assert!(apply_file(&c, gate).unwrap().iter().all(|r| r.accepted));
+    let taken = c.keys.validators[5].public_key_hex.clone();
+    let rotation =
+        signed_key_rotation_batch_activating(&c, 0, &taken, "pre-gate-share", &[0, 1, 2, 3, 4], 2)
+            .unwrap();
+    assert!(apply_file(&c, rotation).unwrap().iter().all(|r| r.accepted));
+    let receipts = apply_file(&c, filler_batch(&c, "at-gate", 500, &[0, 1, 2, 3, 4])).unwrap();
+    assert!(receipts.iter().all(|r| r.accepted), "{receipts:?}");
+    assert_eq!(tip(&c), 3);
+    c
+}
+
+/// Points validator-`index`'s local key at the key generated from `seed`.
+fn use_rotated_key(c: &mut C, index: usize, seed: u8) {
+    let key = ml_dsa_65_keygen_from_seed(&[seed; 32]);
+    c.keys.validators[index].public_key_hex = bytes_to_hex(&key.public_key);
+    c.keys.validators[index].private_key_hex = bytes_to_hex(&key.private_key);
+    write_validator_key_file(&c.dir.join(VALIDATOR_KEYS_FILE), &c.keys).unwrap();
+}
+
+/// As `chain_with_pre_gate_share_due_at_4`, with the rotation refused at
+/// block 4 and a corrective rotation of validator-0 to a fresh key, built on
+/// the root before the refusal, applied at block 5. Block 6 is a filler.
+/// Returns the chain and the fresh key.
+fn chain_with_refused_rotation_and_correction(label: &str) -> (C, String) {
+    let mut c = chain_with_pre_gate_share_due_at_4(label);
+    let receipts =
+        apply_file(&c, filler_batch(&c, "at-activation", 501, &[0, 1, 2, 3, 4])).unwrap();
+    assert!(receipts.iter().all(|r| r.accepted), "{receipts:?}");
+    assert_eq!(tip(&c), 4);
+    let governance = c.store.read_governance().unwrap();
+    assert_eq!(governance.refused_validator_registry_update_ids.len(), 1);
+    let fresh = bytes_to_hex(&ml_dsa_65_keygen_from_seed(&[232; 32]).public_key);
+    let correction = signed_key_rotation_batch(&c, 0, &fresh, "corrective").unwrap();
+    assert!(apply_file(&c, correction).unwrap().iter().all(|r| r.accepted));
+    use_rotated_key(&mut c, 0, 232);
+    let receipts =
+        apply_file(&c, filler_batch(&c, "after-correction", 502, &[0, 1, 2, 3, 4])).unwrap();
+    assert!(receipts.iter().all(|r| r.accepted), "{receipts:?}");
+    assert_eq!(tip(&c), 6);
+    (c, fresh)
+}
+
+/// Review of 36e1a4c48, point 1: the pfUSDC Tier-4 committee replays only the
+/// registry updates that applied. A refused rotation is skipped, so the
+/// corrective rotation built on the root before the refusal applies.
+#[test]
+fn pfusdc_tier4_committee_skips_a_refused_registry_update() {
+    let (c, fresh) = chain_with_refused_rotation_and_correction("pfusdc-refused");
+    let governance = c.store.read_governance().unwrap();
+    let original =
+        read_validator_registry_file(&c.dir.join(VALIDATOR_REGISTRY_GENESIS_FILE)).unwrap()
+            .validators[0]
+            .public_key_hex
+            .clone();
+    for (height, key) in [(4, &original), (5, &original), (6, &fresh), (7, &fresh)] {
+        let (_, committee) =
+            crate::pfusdc_tier4::pfusdc_committee_at_height(&c.store, &c.genesis, &governance, height)
+                .unwrap_or_else(|error| panic!("committee at {height}: {error}"));
+        let record = committee
+            .iter()
+            .find(|record| record.node_id == "validator-0")
+            .expect("validator-0 in the committee");
+        assert_eq!(&record.public_key_hex, key, "validator-0 key at {height}");
+        assert_eq!(committee.len(), 6, "committee size at {height}");
+    }
+}

@@ -538,7 +538,7 @@ pub(super) fn pfusdc_export_finality_segment(
     })
 }
 
-fn pfusdc_committee_at_height(
+pub(crate) fn pfusdc_committee_at_height(
     store: &NodeStore,
     genesis: &Genesis,
     governance: &GovernanceState,
@@ -550,8 +550,7 @@ fn pfusdc_committee_at_height(
     let mut registry = read_validator_registry_replay_base(store)?;
     let mut validator_ids = local_validator_ids(genesis.validator_count)?;
     let mut updates = governance
-        .validator_registry_updates
-        .iter()
+        .applying_validator_registry_updates()
         .filter(|update| update.activation_height < height)
         .collect::<Vec<_>>();
     // Governance history order is consensus-significant when multiple
