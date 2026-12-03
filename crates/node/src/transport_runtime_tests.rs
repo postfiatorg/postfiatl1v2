@@ -555,7 +555,10 @@ mod request_slot_tests {
                     data_dir: data_dir.clone(),
                     chain_id: "postfiat-transport-slots".to_string(),
                     node_id: "validator-0".to_string(),
-                    validator_count: 1,
+                    // validator-1 (keys in this data directory, no service)
+                    // signs the catch-up reads, which a node never sends to
+                    // itself.
+                    validator_count: 2,
                     activation_height: 1,
                     storage_activation_height: None,
                 },
@@ -573,13 +576,22 @@ mod request_slot_tests {
                 chain_id: local_status.chain_id.clone(),
                 genesis_hash: local_status.genesis_hash.clone(),
                 protocol_version: local_status.protocol_version,
-                peers: vec![postfiat_network::PeerInfo {
-                    node_id: local_status.node_id.clone(),
-                    host: "127.0.0.1".to_string(),
-                    p2p_port: port,
-                    rpc_port: port.saturating_add(1),
-                    p2p_address: format!("127.0.0.1:{port}"),
-                }],
+                peers: vec![
+                    postfiat_network::PeerInfo {
+                        node_id: local_status.node_id.clone(),
+                        host: "127.0.0.1".to_string(),
+                        p2p_port: port,
+                        rpc_port: port.saturating_add(1),
+                        p2p_address: format!("127.0.0.1:{port}"),
+                    },
+                    postfiat_network::PeerInfo {
+                        node_id: "validator-1".to_string(),
+                        host: "127.0.0.1".to_string(),
+                        p2p_port: 9,
+                        rpc_port: 9,
+                        p2p_address: "127.0.0.1:9".to_string(),
+                    },
+                ],
             };
             let topology_file = root.join("topology.json");
             std::fs::write(
@@ -727,9 +739,10 @@ mod request_slot_tests {
 
     #[test]
     fn idle_connection_closes_and_pooled_stream_redials_without_error() {
-        // `--timeout-ms` below the idle close bounds it, so the idle close
-        // happens after 1.5 s here instead of after 10 s.
-        let validator = ServedValidator::start("idle-close", 1_500);
+        // `--timeout-ms` above the idle close, as on the units: the server
+        // before N13 kept this connection open until 15 s, so the checks
+        // below at 11 s fail against it.
+        let validator = ServedValidator::start("idle-close", 15_000);
         let mut idle = TcpStream::connect(&validator.address).expect("connect idle peer");
         validator
             .exchange(&mut idle, Duration::from_secs(10))
@@ -738,24 +751,30 @@ mod request_slot_tests {
             !pooled_transport_stream_closed(&idle),
             "a connection that just got its answer is open"
         );
-        thread::sleep(Duration::from_millis(2_500));
+        thread::sleep(Duration::from_millis(TRANSPORT_VALIDATOR_IDLE_CLOSE_MS + 1_000));
         assert!(
             pooled_transport_stream_closed(&idle),
             "the service closes a connection with no request for its idle time"
         );
-        // A validator without this change writes on the closed stream with
-        // no check first; the exchange it shares with this one reports a
-        // stale stream, after which it dials again (as before this change).
+        // An old client (a validator without this change) writes on its
+        // pooled stream with no check first: the exchange reports a stale
+        // stream, it dials again and gets its answer, without a round error.
         let mut written_blind = idle.try_clone().expect("clone closed stream");
-        assert!(matches!(
-            transport_vote_exchange_on_stream(
-                &mut written_blind,
-                &validator.health_request(),
-                2_000,
-                None
-            ),
-            Err(TransportVoteExchangeError::StaleStream(_))
-        ));
+        let blind = transport_vote_exchange_on_stream(
+            &mut written_blind,
+            &validator.health_request(),
+            2_000,
+            None,
+        );
+        assert!(
+            matches!(blind, Err(TransportVoteExchangeError::StaleStream(_))),
+            "an old client writing on a stream closed while idle got {:?}",
+            blind.map_err(TransportVoteExchangeError::into_message)
+        );
+        let mut redialed = TcpStream::connect(&validator.address).expect("old client redials");
+        validator
+            .exchange(&mut redialed, Duration::from_secs(5))
+            .expect("the old client's request is answered on the new connection");
 
         // The pool holds the closed stream, as after a validator's last turn
         // as leader; the next exchange dials again and gets its answer.
@@ -966,6 +985,138 @@ mod request_slot_tests {
         assert!(
             !validator.serve.as_ref().expect("service thread").is_finished(),
             "the service stopped when a connection thread could not start"
+        );
+    }
+
+    /// The cap test holds 512 descriptors in the service and 257 in its
+    /// peers, beside the other tests of this process.
+    fn raise_open_file_limit() {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: getrlimit and setrlimit only read and write `limit`.
+        unsafe {
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 && limit.rlim_cur < 8_192 {
+                limit.rlim_cur = limit.rlim_max.min(8_192);
+                libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+            }
+        }
+    }
+
+    #[test]
+    fn connection_past_the_open_cap_is_refused_by_the_accept_loop() {
+        raise_open_file_limit();
+        let validator = ServedValidator::start("accept-cap", 15_000);
+        let requests: Vec<String> = (0..TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS)
+            .map(|_| validator.health_request())
+            .collect();
+        let mut open = Vec::with_capacity(TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS);
+        for _ in 0..TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS {
+            open.push(TcpStream::connect(&validator.address).expect("connect peer"));
+        }
+        // The accept loop counts a connection once its thread runs.
+        let mut refused = None;
+        let started = Instant::now();
+        while refused.is_none() && started.elapsed() < Duration::from_secs(5) {
+            let extra = TcpStream::connect(&validator.address).expect("connect one more");
+            extra
+                .set_read_timeout(Some(Duration::from_millis(500)))
+                .expect("read timeout");
+            match read_transport_line(&extra, "refusal") {
+                Ok(line) => refused = Some(line),
+                Err(_) => open.push(extra),
+            }
+        }
+        let refused = refused.expect("a connection past the cap got a rejection line");
+        let rejection: serde_json::Value = serde_json::from_str(&refused).expect("rejection json");
+        assert_eq!(rejection["kind"], "connection", "{refused}");
+        assert!(
+            open.len() >= TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS,
+            "refused with {} connections open",
+            open.len()
+        );
+        // The first 256 connections are still served: all requests are sent
+        // before any answer is read, inside the 10 s idle close.
+        for (stream, request) in open.iter_mut().zip(&requests) {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(20)))
+                .expect("read timeout");
+            write_request(stream, request);
+        }
+        for (index, stream) in open.iter().take(requests.len()).enumerate() {
+            let line = read_transport_line(stream, "answer").unwrap_or_else(|error| {
+                panic!("open connection {index} was not served after the refusal: {error}")
+            });
+            assert_eq!(
+                transport_envelope_schema(&line).as_deref(),
+                Ok(TRANSPORT_HEALTH_RESPONSE_SCHEMA)
+            );
+        }
+    }
+
+    #[test]
+    fn more_requests_at_once_than_slots_are_all_answered() {
+        const PEERS: usize = 3 * HELD_CONNECTIONS;
+        let validator = ServedValidator::start("burst", 15_000);
+        let requests: Vec<String> = (0..PEERS).map(|_| validator.health_request()).collect();
+        let start = Arc::new(std::sync::Barrier::new(PEERS));
+        let peers: Vec<_> = requests
+            .into_iter()
+            .map(|request| {
+                let address = validator.address.clone();
+                let start = Arc::clone(&start);
+                thread::spawn(move || -> Result<String, String> {
+                    let mut stream =
+                        TcpStream::connect(&address).map_err(|error| error.to_string())?;
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(20)))
+                        .map_err(|error| error.to_string())?;
+                    start.wait();
+                    write_request(&mut stream, &request);
+                    read_transport_line(&stream, "burst answer")
+                })
+            })
+            .collect();
+        for (peer, handle) in peers.into_iter().enumerate() {
+            let line = handle
+                .join()
+                .expect("peer thread")
+                .unwrap_or_else(|error| panic!("peer {peer} of {PEERS} was not answered: {error}"));
+            assert_eq!(
+                transport_envelope_schema(&line).as_deref(),
+                Ok(TRANSPORT_HEALTH_RESPONSE_SCHEMA)
+            );
+        }
+    }
+
+    #[test]
+    fn catch_up_session_reads_on_after_the_idle_close() {
+        let validator = ServedValidator::start("catch-up-idle", 15_000);
+        let session = crate::validator_catch_up::TransportCatchUpSession::new(
+            validator.topology.clone(),
+            "validator-1".to_string(),
+            validator.local_status.node_id.clone(),
+            validator.local_status.clone(),
+        );
+        let read = || {
+            crate::validator_catch_up::transport_catch_up_call(
+                &validator.data_dir,
+                &session,
+                "status",
+                serde_json::json!({}),
+                5_000,
+            )
+        };
+        read().expect("first catch-up read");
+        read().expect("second catch-up read on the same connection");
+        assert_eq!(session.connections_opened.load(Ordering::Relaxed), 1);
+        thread::sleep(Duration::from_millis(TRANSPORT_VALIDATOR_IDLE_CLOSE_MS + 1_000));
+        read().expect("a catch-up read after the source closed the idle connection");
+        assert_eq!(
+            session.connections_opened.load(Ordering::Relaxed),
+            2,
+            "the session dials again once, after the idle close"
         );
     }
 
