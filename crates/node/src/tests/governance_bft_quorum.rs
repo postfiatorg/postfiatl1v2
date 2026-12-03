@@ -2540,3 +2540,33 @@ fn pfusdc_tier4_committee_skips_a_refused_registry_update() {
         assert_eq!(committee.len(), 6, "committee size at {height}");
     }
 }
+
+/// Review of 36e1a4c48, point 2: at the refused update's own activation
+/// height the commit has already recorded the refusal, so it is not pending
+/// there: a corrective rotation proposed for that very block is admitted.
+#[test]
+fn governance_bft_admits_a_correction_at_the_refused_updates_activation() {
+    let mut c = chain_with_pre_gate_share_due_at_4("correction-at-refusal");
+    let fresh = bytes_to_hex(&ml_dsa_65_keygen_from_seed(&[233; 32]).public_key);
+    let correction = signed_key_rotation_batch(&c, 0, &fresh, "corrective-at-4").unwrap();
+    let receipts = apply_file(&c, correction).unwrap();
+    assert!(receipts.iter().all(|r| r.accepted), "{receipts:?}");
+    assert_eq!(tip(&c), 4);
+    let governance = c.store.read_governance().unwrap();
+    assert_eq!(
+        governance.refused_validator_registry_update_ids,
+        [governance.validator_registry_updates[0].update_id.clone()]
+    );
+    assert_eq!(governance.validator_registry_updates.len(), 2);
+    use_rotated_key(&mut c, 0, 233);
+    let receipts =
+        apply_file(&c, filler_batch(&c, "after-correction", 502, &[0, 1, 2, 3, 4])).unwrap();
+    assert!(receipts.iter().all(|r| r.accepted), "{receipts:?}");
+    let registry = read_validator_registry_file(&c.dir.join(VALIDATOR_REGISTRY_FILE)).unwrap();
+    assert_eq!(registry.validators[0].public_key_hex, fresh);
+    let report = verify_blocks(NodeOptions {
+        data_dir: c.dir.clone(),
+    })
+    .unwrap();
+    assert!(report.verified, "{report:?}");
+}

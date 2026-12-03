@@ -1691,12 +1691,12 @@ pub(super) fn backfill_legacy_validator_registry_records(
 /// from the latest matching update instead. Updates after the prefix remain
 /// subject to the fail-closed previous-root and new-root checks when they
 /// are applied.
-pub(super) fn applied_validator_registry_update_prefix_len(
+pub(super) fn applied_validator_registry_update_prefix_len<'a>(
     registry: &ValidatorRegistry,
-    updates: &[ValidatorRegistryUpdateRecord],
+    updates: impl IntoIterator<Item = &'a ValidatorRegistryUpdateRecord>,
 ) -> usize {
     let mut applied_prefix_len = 0;
-    for (index, update) in updates.iter().enumerate() {
+    for (index, update) in updates.into_iter().enumerate() {
         let new_validators = validator_registry_update_new_validators(update);
         let reflects_registry = validator_registry_root(registry, &new_validators)
             .map(|current_new_root| current_new_root == update.new_registry_root)

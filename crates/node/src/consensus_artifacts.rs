@@ -3582,14 +3582,13 @@ fn verify_projected_active_keys(
     proposal_slot: u64,
 ) -> io::Result<()> {
     // Recorded updates not yet in `registry`; earlier ones that never
-    // applied live stay out, as at activation.
-    let applied = applied_validator_registry_update_prefix_len(
-        registry,
-        &governance.validator_registry_updates,
-    );
-    let pending: Vec<&ValidatorRegistryUpdateRecord> = governance.validator_registry_updates
-        [applied..]
+    // applied live stay out, as at activation, and so do refused ones.
+    let updates: Vec<&ValidatorRegistryUpdateRecord> =
+        governance.applying_validator_registry_updates().collect();
+    let applied = applied_validator_registry_update_prefix_len(registry, updates.iter().copied());
+    let pending: Vec<&ValidatorRegistryUpdateRecord> = updates[applied..]
         .iter()
+        .copied()
         .filter(|update| update.activation_height >= proposal_slot)
         .collect();
     let mut projected = governance.clone();
