@@ -727,12 +727,12 @@ fn retain_transport_validator_summary<T>(
     *retained_summary_count = (*retained_summary_count).saturating_add(1);
 }
 
-fn prewarm_shielded_verifier_cache_for_data_dir(
+fn prewarm_shielded_verifier_cache_for_status(
     context: &str,
-    data_dir: &Path,
+    status: &StatusReport,
 ) -> Result<TransportShieldedVerifierPrewarmReport, String> {
     let include_pre_cutover =
-        postfiat_node::should_prewarm_pre_cutover_asset_orchard_verifying_keys(data_dir);
+        postfiat_node::should_prewarm_pre_cutover_asset_orchard_verifying_keys_for_status(status);
     prewarm_shielded_verifier_cache_with_pre_cutover(context, include_pre_cutover)
 }
 

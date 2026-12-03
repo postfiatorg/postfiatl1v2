@@ -1444,6 +1444,7 @@ fn status_read_only_fields_and_verifier_prewarm_follow_sound_circuits_cutover() 
     assert!(should_prewarm_pre_cutover_asset_orchard_verifying_keys(
         &fixture.data_dir
     ));
+    assert!(should_prewarm_pre_cutover_asset_orchard_verifying_keys_for_status(&unset_status));
     prewarm_asset_orchard_verifying_keys(
         should_prewarm_pre_cutover_asset_orchard_verifying_keys(&fixture.data_dir),
         true,
@@ -1480,6 +1481,7 @@ fn status_read_only_fields_and_verifier_prewarm_follow_sound_circuits_cutover() 
     assert!(should_prewarm_pre_cutover_asset_orchard_verifying_keys(
         &fixture.data_dir
     ));
+    assert!(should_prewarm_pre_cutover_asset_orchard_verifying_keys_for_status(&before_status));
     prewarm_asset_orchard_verifying_keys(
         should_prewarm_pre_cutover_asset_orchard_verifying_keys(&fixture.data_dir),
         true,
@@ -1524,6 +1526,7 @@ fn status_read_only_fields_and_verifier_prewarm_follow_sound_circuits_cutover() 
     assert!(!should_prewarm_pre_cutover_asset_orchard_verifying_keys(
         &fixture.data_dir
     ));
+    assert!(!should_prewarm_pre_cutover_asset_orchard_verifying_keys_for_status(&pre_tip_status));
 
     // 4. At tip = H (tip=12, H=12): both StatusReport *_active flags flip to Some(true).
     set_governed_sound_circuits_height_for_test(&store, Some(12), 12);
@@ -1552,6 +1555,7 @@ fn status_read_only_fields_and_verifier_prewarm_follow_sound_circuits_cutover() 
     assert!(!should_prewarm_pre_cutover_asset_orchard_verifying_keys(
         &fixture.data_dir
     ));
+    assert!(!should_prewarm_pre_cutover_asset_orchard_verifying_keys_for_status(&at_status));
 
     // 5. After H=12 (tip=15): active=Some(true), and status read never mutates state.
     set_governed_sound_circuits_height_for_test(&store, Some(12), 15);
@@ -1563,6 +1567,7 @@ fn status_read_only_fields_and_verifier_prewarm_follow_sound_circuits_cutover() 
         data_dir: fixture.data_dir.clone(),
     })
     .expect("status after H");
+    assert!(!should_prewarm_pre_cutover_asset_orchard_verifying_keys_for_status(&after_status));
     assert_eq!(
         after_status.asset_orchard_sound_circuits_v1_activation_height,
         Some(12)
@@ -3202,6 +3207,112 @@ fn asset_orchard_sound_circuits_v1_governance_ratifies_strictly_future_and_one_w
             .to_string()
             .contains("governance amendment rollback record previous value mismatch"),
         "unexpected tampered rollback error: {tampered_rollback_err}"
+    );
+
+    fs::remove_dir_all(&data_dir).expect("cleanup");
+}
+
+#[test]
+fn asset_orchard_sound_circuits_v1_prewarm_and_next_block_reads_bound_db_opens() {
+    let data_dir = unique_test_dir("sound-circuits-sto07-opens");
+    init_consensus_v2(InitConsensusV2Options {
+        data_dir: data_dir.clone(),
+        chain_id: "sound-circuits-sto07-opens".to_string(),
+        node_id: "validator-0".to_string(),
+        validator_count: 1,
+        activation_height: 1000,
+        storage_activation_height: Some(1),
+    })
+    .expect("init transactional node");
+    let batch_file = data_dir.join("height-1.batch.json");
+    create_transfer_batch(BatchTransferOptions {
+        data_dir: data_dir.clone(),
+        key_file: None,
+        to: format!("pf{}", "d".repeat(40)),
+        amount: ACCOUNT_RESERVE,
+        batch_file: batch_file.clone(),
+    })
+    .expect("create height-1 transfer batch");
+    let receipts = apply_batch(ApplyBatchOptions {
+        data_dir: data_dir.clone(),
+        batch_file,
+        certificate_file: None,
+    })
+    .expect("apply height-1 transfer batch");
+    assert!(receipts.iter().all(|receipt| receipt.accepted), "{receipts:?}");
+
+    let report = status(NodeOptions {
+        data_dir: data_dir.clone(),
+    })
+    .expect("status");
+    assert!(
+        report
+            .storage
+            .as_ref()
+            .is_some_and(|storage| storage.transactional_active),
+        "transactional storage must be active: {:?}",
+        report.storage
+    );
+    let store = NodeStore::new(&data_dir);
+    let db_dir = store
+        .transactional_generation_pointer()
+        .expect("generation pointer")
+        .map(|pointer| pointer.database_directory)
+        .unwrap_or_else(|| data_dir.clone());
+
+    // 1. Deriving prewarm from an already-read StatusReport adds zero DB opens.
+    let before = postfiat_storage::transactional::transactional_open_counts_for(&db_dir);
+    assert!(should_prewarm_pre_cutover_asset_orchard_verifying_keys_for_status(&report));
+    let mut zero_activation = report.clone();
+    zero_activation.asset_orchard_sound_circuits_v1_activation_height = Some(0);
+    assert!(should_prewarm_pre_cutover_asset_orchard_verifying_keys_for_status(&zero_activation));
+    let mut max_height = report.clone();
+    max_height.block_height = u64::MAX;
+    max_height.asset_orchard_sound_circuits_v1_activation_height = Some(2);
+    assert!(should_prewarm_pre_cutover_asset_orchard_verifying_keys_for_status(&max_height));
+    let mut active_next = report.clone();
+    active_next.asset_orchard_sound_circuits_v1_activation_height = Some(report.block_height + 1);
+    assert!(!should_prewarm_pre_cutover_asset_orchard_verifying_keys_for_status(&active_next));
+    let after_status_helper =
+        postfiat_storage::transactional::transactional_open_counts_for(&db_dir);
+    assert_eq!(
+        after_status_helper.saturating_delta(before).database_opens,
+        0,
+        "status-based prewarm decision must not open the database"
+    );
+
+    // 2. Unleased next-block sound-circuits lookup uses one lease (1 open, not 6).
+    let before = postfiat_storage::transactional::transactional_open_counts_for(&db_dir);
+    let (activation_height, next_height, active) =
+        sound_circuits_v1_state_for_next_block_in_data_dir(&data_dir)
+            .expect("sound circuits state");
+    let after_unleased = postfiat_storage::transactional::transactional_open_counts_for(&db_dir);
+    assert_eq!(activation_height, None);
+    assert_eq!(next_height, 2);
+    assert!(!active);
+    assert_eq!(
+        after_unleased.saturating_delta(before).database_opens,
+        1,
+        "unleased sound_circuits_v1_state_for_next_block_in_data_dir must open the DB once"
+    );
+
+    // 3. Under an existing store lease, both helpers add zero extra DB opens.
+    let lease = store
+        .transactional_store_lease()
+        .expect("acquire store lease");
+    assert!(lease.is_some());
+    let before = postfiat_storage::transactional::transactional_open_counts_for(&db_dir);
+    let _ = sound_circuits_v1_state_for_next_block_in_data_dir(&data_dir)
+        .expect("leased sound circuits state");
+    assert!(should_prewarm_pre_cutover_asset_orchard_verifying_keys(
+        &data_dir
+    ));
+    let after_leased = postfiat_storage::transactional::transactional_open_counts_for(&db_dir);
+    drop(lease);
+    assert_eq!(
+        after_leased.saturating_delta(before).database_opens,
+        0,
+        "sound-circuits helpers must reuse an active store lease"
     );
 
     fs::remove_dir_all(&data_dir).expect("cleanup");

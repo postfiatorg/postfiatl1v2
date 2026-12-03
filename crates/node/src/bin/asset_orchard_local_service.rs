@@ -3327,50 +3327,56 @@ fn local_readiness_with_hooks(
     mut reconcile: impl FnMut(Option<u64>, bool),
     mut prover_warm_fn: impl FnMut() -> Value,
 ) -> Value {
-    let mirror = match NodeStore::new(&config.data_dir).read_chain_tip() {
-        Ok(tip) => json!({
-            "height": tip.height,
-            "state_root": tip.state_root,
-        }),
-        Err(error) => json!({
-            "height": null,
-            "state_root": null,
-            "error": error.kind().to_string(),
-        }),
+    let (mirror, sound_circuits_state) = {
+        let store = NodeStore::new(&config.data_dir);
+        let _store_lease = store.transactional_store_lease().ok().flatten();
+        let mirror = match store.read_chain_tip() {
+            Ok(tip) => json!({
+                "height": tip.height,
+                "state_root": tip.state_root,
+            }),
+            Err(error) => json!({
+                "height": null,
+                "state_root": null,
+                "error": error.kind().to_string(),
+            }),
+        };
+        let sound_circuits_state =
+            sound_circuits_v1_state_for_next_block_in_data_dir(&config.data_dir);
+        (mirror, sound_circuits_state)
     };
     let mirror_ready = mirror.get("height").and_then(Value::as_u64).is_some()
         && mirror.get("state_root").and_then(Value::as_str).is_some();
-    let (sound_circuits_ready, sound_circuits) =
-        match sound_circuits_v1_state_for_next_block_in_data_dir(&config.data_dir) {
-            Ok((effective_height, next_height, active_at_next_height)) => {
-                reconcile(effective_height, active_at_next_height);
-                (
-                    true,
-                    json!({
-                        "governance_kind": postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
-                        "effective_height": effective_height,
-                        "next_height": next_height,
-                        "active_at_next_height": active_at_next_height,
-                        "swap_circuit_id": active_asset_orchard_swap_circuit_id(active_at_next_height),
-                        "private_egress_circuit_id": active_asset_orchard_private_egress_circuit_id(active_at_next_height),
-                        "private_primary_circuit_id": active_asset_orchard_private_egress_circuit_id(active_at_next_height),
-                    }),
-                )
-            }
-            Err(error) => (
-                false,
+    let (sound_circuits_ready, sound_circuits) = match sound_circuits_state {
+        Ok((effective_height, next_height, active_at_next_height)) => {
+            reconcile(effective_height, active_at_next_height);
+            (
+                true,
                 json!({
                     "governance_kind": postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
-                    "effective_height": null,
-                    "next_height": null,
-                    "active_at_next_height": null,
-                    "swap_circuit_id": null,
-                    "private_egress_circuit_id": null,
-                    "private_primary_circuit_id": null,
-                    "error": error.kind().to_string(),
+                    "effective_height": effective_height,
+                    "next_height": next_height,
+                    "active_at_next_height": active_at_next_height,
+                    "swap_circuit_id": active_asset_orchard_swap_circuit_id(active_at_next_height),
+                    "private_egress_circuit_id": active_asset_orchard_private_egress_circuit_id(active_at_next_height),
+                    "private_primary_circuit_id": active_asset_orchard_private_egress_circuit_id(active_at_next_height),
                 }),
-            ),
-        };
+            )
+        }
+        Err(error) => (
+            false,
+            json!({
+                "governance_kind": postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
+                "effective_height": null,
+                "next_height": null,
+                "active_at_next_height": null,
+                "swap_circuit_id": null,
+                "private_egress_circuit_id": null,
+                "private_primary_circuit_id": null,
+                "error": error.kind().to_string(),
+            }),
+        ),
+    };
     let prover_warm = prover_warm_fn();
     let prover_ready = prover_warm.get("ready").and_then(Value::as_bool) == Some(true)
         || prover_warm.get("enabled").and_then(Value::as_bool) == Some(false);

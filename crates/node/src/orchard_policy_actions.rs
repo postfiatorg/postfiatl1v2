@@ -1321,6 +1321,9 @@ pub(crate) fn sound_circuits_v1_state_for_next_block(
     store: &NodeStore,
     genesis: &Genesis,
 ) -> io::Result<(Option<u64>, u64, bool)> {
+    // Hold one scoped lease so governance, chain tip, and history checkpoint
+    // share a single transactional store open (or reuse a caller's lease).
+    let _store_lease = store.transactional_store_lease()?;
     let governance = store.read_governance()?;
     let chain_tip = read_chain_tip_or_reconstruct_for_genesis_read_only(store, genesis)?;
     let next_height = chain_tip
@@ -1344,6 +1347,21 @@ pub fn should_prewarm_pre_cutover_asset_orchard_verifying_keys(data_dir: &Path) 
     !sound_circuits_v1_state_for_next_block_in_data_dir(data_dir)
         .map(|(_, _, active)| active)
         .unwrap_or(false)
+}
+
+/// Derive the pre-cutover verifier prewarm decision from an already-read
+/// [`StatusReport`] without reopening the store.
+pub fn should_prewarm_pre_cutover_asset_orchard_verifying_keys_for_status(
+    status: &StatusReport,
+) -> bool {
+    let Some(next_height) = status.block_height.checked_add(1) else {
+        return true;
+    };
+    !AssetExecutionCompatibility::strict()
+        .with_asset_orchard_sound_circuits_v1_activation_height(
+            status.asset_orchard_sound_circuits_v1_activation_height,
+        )
+        .asset_orchard_sound_circuits_v1_active(next_height)
 }
 
 pub fn prewarm_asset_orchard_verifying_keys(
@@ -1410,19 +1428,23 @@ pub fn create_asset_orchard_private_egress(
     )?;
 
     let stage_start = std::time::Instant::now();
-    let store = NodeStore::new(&options.data_dir);
-    let genesis = store.read_genesis()?;
-    let shielded = store.read_shielded()?;
-    let pool = shielded
-        .orchard
-        .as_ref()
-        .filter(|pool| pool.pool_id == ASSET_ORCHARD_POOL_ID_V1)
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "AssetOrchard pool is empty; ingress asset-typed notes before private egress",
-            )
-        })?;
+    let (genesis, pool, sound_circuits_active) = {
+        let store = NodeStore::new(&options.data_dir);
+        let _store_lease = store.transactional_store_lease()?;
+        let genesis = store.read_genesis()?;
+        let shielded = store.read_shielded()?;
+        let pool = shielded
+            .orchard
+            .filter(|pool| pool.pool_id == ASSET_ORCHARD_POOL_ID_V1)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "AssetOrchard pool is empty; ingress asset-typed notes before private egress",
+                )
+            })?;
+        let sound_circuits_active = sound_circuits_v1_active_for_next_block(&store, &genesis)?;
+        (genesis, pool, sound_circuits_active)
+    };
     timing.store_state_load_ms = node_timing_elapsed_ms(stage_start);
 
     let stage_start = std::time::Instant::now();
@@ -1440,7 +1462,6 @@ pub fn create_asset_orchard_private_egress(
         &pool.output_commitments,
         &options.pending_output_commitments,
     )?;
-    let sound_circuits_active = sound_circuits_v1_active_for_next_block(&store, &genesis)?;
     let built = build_asset_orchard_private_egress_action_with_cutover(
         &genesis.chain_id,
         genesis_hash_32,
@@ -1582,20 +1603,24 @@ pub fn create_asset_orchard_private_primary_issue(
         options.overwrite,
         "AssetOrchard private-primary output note file",
     )?;
-    let store = NodeStore::new(&options.data_dir);
-    let genesis = store.read_genesis()?;
-    let ledger = store.read_ledger()?;
-    let shielded = store.read_shielded()?;
-    let pool = shielded
-        .orchard
-        .as_ref()
-        .filter(|pool| pool.pool_id == ASSET_ORCHARD_POOL_ID_V1)
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "AssetOrchard pool is empty; ingress private settlement before private-primary issue",
-            )
-        })?;
+    let (genesis, ledger, pool, sound_circuits_active) = {
+        let store = NodeStore::new(&options.data_dir);
+        let _store_lease = store.transactional_store_lease()?;
+        let genesis = store.read_genesis()?;
+        let ledger = store.read_ledger()?;
+        let shielded = store.read_shielded()?;
+        let pool = shielded
+            .orchard
+            .filter(|pool| pool.pool_id == ASSET_ORCHARD_POOL_ID_V1)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "AssetOrchard pool is empty; ingress private settlement before private-primary issue",
+                )
+            })?;
+        let sound_circuits_active = sound_circuits_v1_active_for_next_block(&store, &genesis)?;
+        (genesis, ledger, pool, sound_circuits_active)
+    };
     let route = ledger
         .pftl_uniswap_routes
         .iter()
@@ -1621,7 +1646,6 @@ pub fn create_asset_orchard_private_primary_issue(
         &pool.output_commitments,
         &options.pending_output_commitments,
     )?;
-    let sound_circuits_active = sound_circuits_v1_active_for_next_block(&store, &genesis)?;
     let built = build_asset_orchard_private_primary_issue_action_with_cutover(
         &genesis.chain_id,
         genesis_hash_32,
@@ -1747,20 +1771,24 @@ pub fn create_asset_orchard_private_primary_redeem(
         options.overwrite,
         "AssetOrchard private-primary redeem output note file",
     )?;
-    let store = NodeStore::new(&options.data_dir);
-    let genesis = store.read_genesis()?;
-    let ledger = store.read_ledger()?;
-    let shielded = store.read_shielded()?;
-    let pool = shielded
-        .orchard
-        .as_ref()
-        .filter(|pool| pool.pool_id == ASSET_ORCHARD_POOL_ID_V1)
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "AssetOrchard pool is empty; ingress private NAV before private-primary redemption",
-            )
-        })?;
+    let (genesis, ledger, pool, sound_circuits_active) = {
+        let store = NodeStore::new(&options.data_dir);
+        let _store_lease = store.transactional_store_lease()?;
+        let genesis = store.read_genesis()?;
+        let ledger = store.read_ledger()?;
+        let shielded = store.read_shielded()?;
+        let pool = shielded
+            .orchard
+            .filter(|pool| pool.pool_id == ASSET_ORCHARD_POOL_ID_V1)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "AssetOrchard pool is empty; ingress private NAV before private-primary redemption",
+                )
+            })?;
+        let sound_circuits_active = sound_circuits_v1_active_for_next_block(&store, &genesis)?;
+        (genesis, ledger, pool, sound_circuits_active)
+    };
     let route = ledger
         .pftl_uniswap_routes
         .iter()
@@ -1786,7 +1814,6 @@ pub fn create_asset_orchard_private_primary_redeem(
         &pool.output_commitments,
         &options.pending_output_commitments,
     )?;
-    let sound_circuits_active = sound_circuits_v1_active_for_next_block(&store, &genesis)?;
     let built = build_asset_orchard_private_primary_redeem_action_with_cutover(
         &genesis.chain_id,
         genesis_hash_32,
@@ -2045,19 +2072,23 @@ pub fn create_asset_orchard_swap_action_verified(
         )?;
     }
 
-    let store = NodeStore::new(&options.data_dir);
-    let genesis = store.read_genesis()?;
-    let shielded = store.read_shielded()?;
-    let pool = shielded
-        .orchard
-        .as_ref()
-        .filter(|pool| pool.pool_id == ASSET_ORCHARD_POOL_ID_V1)
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "AssetOrchard pool is empty; ingress asset-typed notes before swapping",
-            )
-        })?;
+    let (genesis, pool, sound_circuits_active) = {
+        let store = NodeStore::new(&options.data_dir);
+        let _store_lease = store.transactional_store_lease()?;
+        let genesis = store.read_genesis()?;
+        let shielded = store.read_shielded()?;
+        let pool = shielded
+            .orchard
+            .filter(|pool| pool.pool_id == ASSET_ORCHARD_POOL_ID_V1)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "AssetOrchard pool is empty; ingress asset-typed notes before swapping",
+                )
+            })?;
+        let sound_circuits_active = sound_circuits_v1_active_for_next_block(&store, &genesis)?;
+        (genesis, pool, sound_circuits_active)
+    };
     let input_notes = [
         read_json_file::<AssetOrchardWalletNote>(
             &options.input_note_files[0],
@@ -2070,7 +2101,6 @@ pub fn create_asset_orchard_swap_action_verified(
     ];
     let genesis_hash_32 = asset_orchard_domain_genesis_hash(&genesis_hash(&genesis))
         .map_err(invalid_data)?;
-    let sound_circuits_active = sound_circuits_v1_active_for_next_block(&store, &genesis)?;
     let built = build_asset_orchard_swap_action_with_cutover(
         &genesis.chain_id,
         genesis_hash_32,
