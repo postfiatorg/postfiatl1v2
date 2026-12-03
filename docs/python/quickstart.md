@@ -66,3 +66,39 @@ The smoke reports (`testnet-live-python-rpc-client-smoke`,
 `testnet-python-wallet-functions-smoke`) were archived outside the repository
 with the other generated reports (`reports/README.md`). The client's tests are
 in `python/tests/`.
+
+## Resume a ledger-history sync
+
+Use `postfiat-node rpc-catch-up --checkpoint-history` with the usual local
+data directory and source flags. This opt-in full-audit mode uses the existing
+certified apply path. It writes `ledger-history-checkpoint.json` in the node
+data directory after each applied block passes the height, hash and state-root
+checks. The file is atomically replaced and synced. An empty chain has no
+completed block and needs no file.
+
+The JSON contract is `schema: postfiat-ledger-history-checkpoint-v1`,
+`chain_id`, `genesis_hash`, `protocol_version`, `height` (last completed block,
+starting at 1), `block_hash` and `state_root`. Resume starts from the durable
+node tip. If a crash advanced the ledger before the cursor was saved, restart
+checks the old cursor against retained local history and catches it up. A
+cursor ahead of the ledger, from another domain, or with a different hash or
+root is rejected. Keep separate directories for independent node writers.
+The cursor records progress; the existing final audit still runs.
+
+A Python reader can start from its own saved cursor or one exported by the
+node. Pass a trusted RPC endpoint. The SDK checks history continuity and the
+advertised tip; consensus certificate verification remains in the node.
+
+```python
+from postfiat_rpc.history_sync import LedgerCheckpoint, iter_ledger_history
+
+cursor = LedgerCheckpoint.load("reader-progress.json")  # None on first use
+for block, cursor in iter_ledger_history(client, cursor):
+    index_block_idempotently(block)
+    cursor.save("reader-progress.json")
+```
+
+Use a separate cursor per reader. Save after committing application work;
+a crash between those operations can redeliver the last block. A reader that
+requires atomic application effects can store the cursor and its updates in
+the same transaction.
