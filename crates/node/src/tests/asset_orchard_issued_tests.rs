@@ -749,6 +749,14 @@
 
         let store = NodeStore::new(&data_dir);
         let genesis = store.read_genesis().expect("genesis");
+        // Activate the sound v5/v3 AssetOrchard circuits from height 1 so this live
+        // round-trip exercises the newly proven v5 swap and v3 private-egress circuits.
+        let mut governance = store.read_governance().expect("governance");
+        governance.apply(pricing_enforcement_amendment(
+            GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
+            1,
+        ));
+        store.write_governance(&governance).expect("write governance");
         let faucet_key = read_transfer_key_file(&data_dir, None).expect("faucet key");
         let holder_a_key_file = data_dir.join("asset-holder-a.key.json");
         let holder_a_key = write_test_master_key(&holder_a_key_file, [41u8; 32]);

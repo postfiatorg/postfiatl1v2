@@ -4334,6 +4334,7 @@ fn train_a_activation_heights_are_one_way() {
         GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT,
         GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT,
         GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT,
+        GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
     ] {
         let read = |governance: &GovernanceState| match kind {
             GOVERNANCE_KIND_FASTPAY_FEE_V1_ACTIVATION_HEIGHT => {
@@ -4347,6 +4348,9 @@ fn train_a_activation_heights_are_one_way() {
             }
             GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT => {
                 governance.orchard_ingress_binding_v1_activation_height()
+            }
+            GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT => {
+                governance.asset_orchard_sound_circuits_v1_activation_height()
             }
             _ => governance.asset_gate_v1_activation_height(),
         };

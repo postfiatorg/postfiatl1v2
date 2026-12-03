@@ -67,6 +67,10 @@
                 postfiat_types::GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT,
                 650,
             ));
+            governance.apply(pricing_enforcement_amendment(
+                GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
+                650,
+            ));
             if let Some(height) = atomic_height {
                 governance.apply(pricing_enforcement_amendment(
                     GOVERNANCE_KIND_SHIELDED_ATOMIC_BATCH_ACTIVATION_HEIGHT,
@@ -238,6 +242,10 @@
                     GOVERNANCE_KIND_SHIELDED_ATOMIC_BATCH_ACTIVATION_HEIGHT,
                     650,
                 ));
+                governance.apply(pricing_enforcement_amendment(
+                    GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
+                    650,
+                ));
                 if let Some(height) = binding_height {
                     governance.apply(pricing_enforcement_amendment(
                         postfiat_types::GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT,
@@ -306,9 +314,88 @@
         assert_eq!(report.reasons, ["private_egress_verifier_identity_mismatch"]);
         assert_eq!(
             report.swap_verifier.pinned.circuit_id,
-            "asset_orchard.swap.pricing_bound.v4"
+            "asset_orchard.swap.pricing_bound.v5"
+        );
+        assert_eq!(
+            report.private_egress_verifier.pinned.circuit_id,
+            "asset_orchard.private_egress.v3"
         );
         fs::remove_dir_all(&fixture.data_dir).expect("cleanup");
+    }
+
+    #[test]
+    fn private_readiness_follows_the_governed_sound_circuits_activation() {
+        for (sound_height, ready, reason) in [
+            (
+                None,
+                false,
+                Some("asset_orchard_sound_circuits_activation_absent"),
+            ),
+            (
+                Some(800),
+                false,
+                Some("asset_orchard_sound_circuits_activation_pending"),
+            ),
+            (Some(701), true, None),
+        ] {
+            let fixture = pricing_read_fixture(700, move |ledger, governance| {
+                let base = ledger.nav_assets[0].asset_id.clone();
+                let quote = ledger
+                    .asset_definitions
+                    .iter()
+                    .find(|asset| asset.code == "PFUSDC")
+                    .expect("quote")
+                    .asset_id
+                    .clone();
+                ledger
+                    .pftl_uniswap_routes
+                    .push(governed_pricing_route(&base, &quote));
+                governance.apply(pricing_enforcement_amendment(
+                    GOVERNANCE_KIND_ASSET_ORCHARD_PRICING_ENFORCEMENT_ACTIVATION_HEIGHT,
+                    650,
+                ));
+                governance.apply(pricing_enforcement_amendment(
+                    GOVERNANCE_KIND_ASSET_ORCHARD_PRICING_MAX_NAV_AGE_BLOCKS,
+                    160,
+                ));
+                governance.apply(pricing_enforcement_amendment(
+                    GOVERNANCE_KIND_SHIELDED_ATOMIC_BATCH_ACTIVATION_HEIGHT,
+                    701,
+                ));
+                governance.apply(pricing_enforcement_amendment(
+                    postfiat_types::GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT,
+                    650,
+                ));
+                if let Some(height) = sound_height {
+                    governance.apply(pricing_enforcement_amendment(
+                        GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
+                        height,
+                    ));
+                }
+            });
+            let report = readiness_for(&fixture, &ReadinessTestVerifiers::pinned());
+            let store = NodeStore::new(&fixture.data_dir);
+            let governance = store.read_governance().expect("governance");
+            let tip = store.read_chain_tip().expect("tip");
+            let consensus_height = governance.asset_orchard_sound_circuits_v1_activation_height();
+            assert_eq!(
+                report.sound_circuits.governance_kind,
+                GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT
+            );
+            assert_eq!(report.sound_circuits.effective_height, consensus_height);
+            assert_eq!(
+                report.sound_circuits.active_at_next_height,
+                consensus_height.is_some_and(|height| tip.height + 1 >= height)
+            );
+            assert_eq!(report.ready, ready, "{report:?}");
+            match reason {
+                Some(reason) => {
+                    assert!(report.reasons.iter().any(|r| r == reason), "{report:?}")
+                }
+                None => assert!(report.reasons.is_empty(), "{report:?}"),
+            }
+            fs::remove_dir_all(&fixture.data_dir).expect("cleanup");
+        }
     }
 
     #[test]
