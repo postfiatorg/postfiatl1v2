@@ -357,8 +357,9 @@ const TRANSPORT_VALIDATOR_MAX_IN_FLIGHT: usize = 16;
 /// Connections one validator transport service keeps open at once. One more
 /// gets a `connection` rejection line and is closed, instead of waiting in
 /// the listener's queue. Each open connection takes two descriptors (the
-/// stream and the clone kept to stop it), so 256 stays within the default
-/// soft limit of 1,024 with room for the validator's own outgoing streams.
+/// stream and the clone kept to stop it) and up to 32 refused sockets linger,
+/// so 2 x 256 + 32 = 544 stays within the default soft limit of 1,024 with
+/// room for the validator's own outgoing streams.
 const TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS: usize = 256;
 /// An open connection with no request for this long is closed. Inside a
 /// request, `--timeout-ms` bounds the whole read from its first byte, and

@@ -231,7 +231,10 @@ after 250 ms, and requests already read are answered before the next pass
 binds the port again. Before this change (N13 of
 3 December 2026) an open connection held its slot until its idle timeout, so
 at 16 validators and more the pooled vote streams alone took every slot and the
-chain stopped.
+chain stopped. A rolling upgrade of 16 or more validators still meets that fault
+on the validators not yet upgraded: upgrade all at once, or set
+`POSTFIAT_TRANSPORT_PERSISTENT_VOTE_STREAMS=0` on every validator for the
+rollout.
 
 **First sync.** A joining node catches up from an existing RPC endpoint:
 

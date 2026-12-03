@@ -1114,6 +1114,11 @@ pub(super) fn transport_validator_serve_inner(
             }
             continue;
         }
+        // Where an accepted socket inherits the listener's non-blocking mode
+        // (macOS, the BSDs), the idle wait would spin: set blocking mode.
+        stream.set_nonblocking(false).map_err(|error| {
+            format!("transport validator blocking stream mode failed: {error}")
+        })?;
         set_stream_timeout(&stream, timeout_ms)?;
         let shutdown_stream = stream.try_clone().map_err(|error| {
             format!("transport validator shutdown stream clone failed: {error}")
@@ -1547,7 +1552,9 @@ fn handle_transport_validator_connection(
         }
         // A request that has arrived waits for a slot also after the pass has
         // ended (the requests holding the slots finish); only a shutdown stops
-        // the wait, and the peer then gets a `connection` rejection.
+        // the wait, and the peer then gets a `connection` rejection. Waiting
+        // requests have no order: a freed slot goes to whichever waiter wakes
+        // first, not to the oldest.
         let Some(slot) = acquire_transport_validator_in_flight_permit(
             &request_slots.slots,
             &request_slots.shutting_down,
