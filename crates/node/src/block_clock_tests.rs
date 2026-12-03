@@ -848,3 +848,53 @@ fn a_replayed_committee_is_the_one_each_block_was_verified_with() {
         "{error}"
     );
 }
+
+/// Review of 36e1a4c48, point 3: an update refused at activation never
+/// applied, so a look-back across its activation height ignores it. Here the
+/// refused rotation of validator-0 was signed before validator-4 left at 8
+/// and still names it with a key validator-0 never had.
+#[test]
+fn committee_at_skips_a_refused_registry_update() {
+    let mut governance = GovernanceState::new(5);
+    let mut registry = ValidatorRegistry {
+        validators: (0..5)
+            .map(|index| record(&format!("validator-{index}"), seed_of(index)))
+            .collect(),
+    };
+    governance.validator_registry_updates.push(registry_update(
+        "validator-4",
+        8,
+        &[0, 1, 2, 3, 4],
+        &[0, 1, 2, 3],
+        Some(seed_of(4)),
+        None,
+    ));
+    registry.validators.truncate(4);
+    crate::consensus_artifacts::set_active_validator_ids(&mut governance, ids(&[0, 1, 2, 3]))
+        .expect("active set");
+    let refused = registry_update(
+        "validator-0",
+        10,
+        &[0, 1, 2, 3, 4],
+        &[0, 1, 2, 3, 4],
+        Some(77),
+        Some(78),
+    );
+    governance
+        .refused_validator_registry_update_ids
+        .push(refused.update_id.clone());
+    governance.validator_registry_updates.push(refused);
+    for height in [9, 10, 11] {
+        let committee = committee_at(&governance, &registry, height).expect("committee");
+        assert_eq!(
+            committee.validators,
+            ids(&[0, 1, 2, 3]),
+            "members at {height}"
+        );
+        assert_eq!(
+            key_of(&committee, "validator-0"),
+            Some(record("validator-0", seed_of(0)).public_key_hex),
+            "validator-0 key at {height}"
+        );
+    }
+}
