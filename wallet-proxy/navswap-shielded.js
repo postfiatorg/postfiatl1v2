@@ -814,7 +814,7 @@ wss } = runtime;
         };
     }
 
-    async function executeShieldedNavswapIngressPreflight(body = {}) {
+    async function executeShieldedNavswapIngressPreflight(body = {}, rpcRequest = rpcTcpRequest) {
         assertNoShieldedPrivateMaterial(body);
         const config = shieldedNavswapIngressConfig();
         const walletAddress = parseNavswapWalletAddress(body.wallet_address || body.owner || body.source);
@@ -846,7 +846,7 @@ wss } = runtime;
         }
         let assetInfo = null;
         try {
-            assetInfo = await navswapRpcRead('asset_info', { asset_id: assetId });
+            assetInfo = await navswapRpcRead('asset_info', { asset_id: assetId }, rpcRequest);
         } catch (error) {
             return {
                 ok: false,
@@ -870,16 +870,43 @@ wss } = runtime;
         }
         let chainStatus = null;
         try {
-            chainStatus = await navswapRpcRead('status', {});
-        } catch (_) {
-            chainStatus = null;
+            chainStatus = await navswapRpcRead('status', {}, rpcRequest);
+        } catch (error) {
+            return {
+                ok: false,
+                schema: SHIELDED_NAVSWAP_PREFLIGHT_SCHEMA,
+                route: 'shielded_navswap',
+                code: 'shielded_ingress_status_unavailable',
+                ...(error?.code ? { rpc_error_code: error.code } : {}),
+                message: error?.message || 'Could not read chain status for shielded ingress.',
+            };
         }
-        const bindingHeight = Number.isSafeInteger(chainStatus?.orchard_ingress_binding_v1_activation_height)
-            && chainStatus.orchard_ingress_binding_v1_activation_height > 0
-            ? chainStatus.orchard_ingress_binding_v1_activation_height
-            : null;
+        if (!chainStatus || typeof chainStatus !== 'object' || Array.isArray(chainStatus)) {
+            return {
+                ok: false,
+                schema: SHIELDED_NAVSWAP_PREFLIGHT_SCHEMA,
+                route: 'shielded_navswap',
+                code: 'shielded_ingress_status_unavailable',
+                message: 'Chain status response was missing or malformed for shielded ingress.',
+            };
+        }
+        const rawBindingHeight = chainStatus.orchard_ingress_binding_v1_activation_height;
+        if (
+            rawBindingHeight !== undefined
+            && rawBindingHeight !== null
+            && (!Number.isSafeInteger(rawBindingHeight) || rawBindingHeight <= 0)
+        ) {
+            return {
+                ok: false,
+                schema: SHIELDED_NAVSWAP_PREFLIGHT_SCHEMA,
+                route: 'shielded_navswap',
+                code: 'shielded_ingress_status_unavailable',
+                message: 'Chain status reported an invalid orchard_ingress_binding_v1_activation_height.',
+            };
+        }
+        const bindingHeight = rawBindingHeight ?? null;
         const bindingActive = bindingHeight !== null
-            ? Boolean(chainStatus?.orchard_ingress_binding_v1_active)
+            ? Boolean(chainStatus.orchard_ingress_binding_v1_active)
             : null;
         const publicDisclosure = ['wallet_address', 'asset_id', 'amount_atoms', 'burn_transaction', 'output_commitment'];
         if (bindingHeight !== null) {

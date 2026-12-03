@@ -726,7 +726,25 @@ async function main() {
             }
         }
         console.log('8 shared PQ payment vectors: WASM, gateway and Python agree');
-        // Bound ingress v2 with commitment_opening parses and rejects malformed/extra subfields.
+        // Bound ingress v2 with commitment_opening: verify gateway submit + receipt routing,
+        // distinct batch_id/action_hash from unbound ingress, upstream pre-activation refusal,
+        // and strict parse rejection of null/extra subfields.
+        const boundVector = positive.asset_orchard_ingress_v2_bound;
+        assert.ok(boundVector, 'vectors.json must define asset_orchard_ingress_v2_bound');
+        assert.notStrictEqual(boundVector.batch_id, ingress.batch_id);
+        assert.notStrictEqual(boundVector.action_hash, ingress.action_hash);
+        for (const s of [a, b]) {
+            const sentBound = submitsFor(s, boundVector.intent_id);
+            assert.strictEqual(sentBound.length, 1);
+            assert.strictEqual(sentBound[0].action_json, boundVector.action_json);
+            assert.ok(JSON.parse(sentBound[0].action_json).commitment_opening);
+        }
+        const boundReceipt = await post(port, 'receipt', body(boundVector));
+        assert.strictEqual(boundReceipt.statusCode, 200, JSON.stringify(boundReceipt.body));
+        assert.strictEqual(boundReceipt.body.intent_id, boundVector.intent_id);
+        assert.strictEqual(boundReceipt.body.batch_id, boundVector.batch_id);
+        assert.strictEqual(boundReceipt.body.state, 'queued');
+
         const boundIngressObj = {
             ...JSON.parse(ingress.action_json),
             commitment_opening: {
@@ -740,6 +758,41 @@ async function main() {
         const parsedBound = parsePublicAction(JSON.stringify(boundIngressObj));
         assert.strictEqual(parsedBound.kind, 'asset_orchard_ingress_v2');
         assert.strictEqual(parsedBound.canonical, JSON.stringify(boundIngressObj));
+        const boundSubmit = await post(port, 'submit', withIntent(parsedBound.canonical));
+        assert.strictEqual(boundSubmit.statusCode, 202, JSON.stringify(boundSubmit.body));
+        assert.strictEqual(boundSubmit.body.state, 'queued');
+        for (const s of [a, b]) {
+            const sent = submitsFor(s, boundSubmit.body.intent_id);
+            assert.strictEqual(sent.length, 1);
+            assert.strictEqual(sent[0].action_json, parsedBound.canonical);
+        }
+        // Non-final activation refusal (e.g. before ratification) keeps the record queued without
+        // reserving on validators; final upstream rejection marks the bound ingress rejected.
+        const boundNotActiveObj = {
+            ...boundIngressObj,
+            commitment_opening: { ...boundIngressObj.commitment_opening, rcm: '19' + '00'.repeat(31) },
+        };
+        const boundNotActiveReq = withIntent(parsePublicAction(JSON.stringify(boundNotActiveObj)).canonical);
+        a.state.submitError = 'asset_orchard_ingress_v2_commitment_opening_not_active';
+        b.state.submitError = 'asset_orchard_ingress_v2_commitment_opening_not_active';
+        const boundNotActiveResp = await post(port, 'submit', boundNotActiveReq);
+        assert.strictEqual(boundNotActiveResp.statusCode, 202, JSON.stringify(boundNotActiveResp.body));
+        assert.strictEqual(boundNotActiveResp.body.state, 'queued');
+        assert.strictEqual(a.state.records.has(boundNotActiveReq.intent_id), false);
+        assert.strictEqual(b.state.records.has(boundNotActiveReq.intent_id), false);
+
+        const boundRejectedObj = {
+            ...boundIngressObj,
+            commitment_opening: { ...boundIngressObj.commitment_opening, rcm: '1a' + '00'.repeat(31) },
+        };
+        const boundRejectedReq = withIntent(parsePublicAction(JSON.stringify(boundRejectedObj)).canonical);
+        a.state.submitError = 'private_action_rejected';
+        b.state.submitError = 'private_action_rejected';
+        const boundRejectedResp = await post(port, 'submit', boundRejectedReq);
+        a.state.submitError = null;
+        b.state.submitError = null;
+        assert.strictEqual(boundRejectedResp.statusCode, 202, JSON.stringify(boundRejectedResp.body));
+        assert.strictEqual(boundRejectedResp.body.state, 'rejected');
         assert.throws(
             () => parsePublicAction(JSON.stringify({ ...boundIngressObj, commitment_opening: null })),
             (err) => err.code === 'private_action_malformed',
