@@ -938,37 +938,42 @@ pub fn own_attendance_votes_to_send(
     key_file: &Path,
     validator_id: &str,
 ) -> io::Result<Vec<LateBlockVote>> {
-    let store = NodeStore::new(data_dir);
-    let genesis = store.read_genesis()?;
-    let tip = store.read_chain_tip()?.height;
+    // The notes first: with none (the block clock off, or every vote
+    // settled) no store is opened.
     let dir = data_dir.join(ATTENDANCE_VOTED_DIR);
     let entries = match std::fs::read_dir(&dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error),
     };
+    let notes = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let (digits, block_id) = name.to_str()?.strip_prefix('h')?.split_once('-')?;
+            Some((
+                digits.parse::<u64>().ok()?,
+                block_id.to_string(),
+                entry.path(),
+            ))
+        })
+        .collect::<Vec<_>>();
+    if notes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let store = NodeStore::new(data_dir);
+    let genesis = store.read_genesis()?;
+    let tip = store.read_chain_tip()?.height;
     let oldest = tip
         .saturating_add(1)
         .saturating_sub(LATE_VOTE_MAX_SPAN_BLOCKS)
         .max(1);
     let mut noted = BTreeMap::<u64, Vec<(String, PathBuf)>>::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some((height, block_id)) = name
-            .to_str()
-            .and_then(|name| name.strip_prefix('h'))
-            .and_then(|rest| rest.split_once('-'))
-            .and_then(|(digits, id)| Some((digits.parse::<u64>().ok()?, id.to_string())))
-        else {
-            continue;
-        };
+    for (height, block_id, path) in notes {
         if height < oldest {
-            let _ = std::fs::remove_file(entry.path());
+            let _ = std::fs::remove_file(&path);
         } else if height <= tip {
-            noted
-                .entry(height)
-                .or_default()
-                .push((block_id, entry.path()));
+            noted.entry(height).or_default().push((block_id, path));
         }
     }
     let Some(first) = noted.keys().next().copied() else {

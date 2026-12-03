@@ -3094,6 +3094,27 @@ fn draining_the_early_vote_buffer_leaves_a_file_still_being_written() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[test]
+fn with_no_noted_vote_own_attendance_votes_read_no_store() {
+    let root = fresh_temp_dir("own-attendance-no-store");
+    // No genesis, no chain: only the note directory is looked at.
+    let data_dir = root.join("no-store");
+    std::fs::create_dir_all(&data_dir).expect("data dir");
+    let key_file = data_dir.join(VALIDATOR_KEYS_FILE);
+    let own_votes = || {
+        postfiat_node::block_clock::own_attendance_votes_to_send(
+            &data_dir,
+            &key_file,
+            "validator-3",
+        )
+    };
+    assert!(own_votes().expect("no note directory").is_empty());
+    std::fs::create_dir_all(data_dir.join(postfiat_node::block_clock::ATTENDANCE_VOTED_DIR))
+        .expect("notes");
+    assert!(own_votes().expect("an empty note directory").is_empty());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 fn init_single_validator_redb_chain(root: &Path) -> PathBuf {
     let data_dir = root.join("validator-0");
     postfiat_node::init_consensus_v2_with_heartbeat_activation(
