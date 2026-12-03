@@ -881,12 +881,6 @@ fn build_orchard_deposit_action_file(
 }
 
 pub const ASSET_ORCHARD_INGRESS_REUSED_NOTE_SEED: &str = "asset_orchard_ingress_reused_note_seed";
-pub const ASSET_ORCHARD_INGRESS_SEED_INDEX_FILE: &str =
-    "asset-orchard-ingress-seed-index.v1.json";
-const ASSET_ORCHARD_INGRESS_SEED_INDEX_LOCK_FILE: &str =
-    "asset-orchard-ingress-seed-index.v1.lock";
-const ASSET_ORCHARD_INGRESS_SEED_INDEX_SCHEMA: &str =
-    "postfiat.asset_orchard.ingress_seed_index.v1";
 
 pub fn generate_random_asset_orchard_note_seed_hex() -> io::Result<String> {
     use std::io::Read;
@@ -895,186 +889,21 @@ pub fn generate_random_asset_orchard_note_seed_hex() -> io::Result<String> {
     Ok(bytes_to_hex(&bytes))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-struct AssetOrchardIngressSeedIndex {
-    schema: String,
-    seed_digests: std::collections::BTreeSet<String>,
-    recipient_digests: std::collections::BTreeSet<String>,
+fn used_asset_orchard_ingress_seed_digests(
+) -> &'static std::sync::Mutex<std::collections::HashSet<(PathBuf, String)>> {
+    static USED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<(PathBuf, String)>>,
+    > = std::sync::OnceLock::new();
+    USED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
 }
 
-impl Default for AssetOrchardIngressSeedIndex {
-    fn default() -> Self {
-        Self {
-            schema: ASSET_ORCHARD_INGRESS_SEED_INDEX_SCHEMA.to_string(),
-            seed_digests: std::collections::BTreeSet::new(),
-            recipient_digests: std::collections::BTreeSet::new(),
-        }
-    }
-}
-
-struct AssetOrchardIngressSeedIndexLock {
-    _file: std::fs::File,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct AssetOrchardIngressSeedGuardKeys {
-    seed_digest: String,
-    recipient_digest: String,
-}
-
-struct AssetOrchardIngressSeedIndexReservation {
-    _lock: AssetOrchardIngressSeedIndexLock,
-    index_path: PathBuf,
-    index: AssetOrchardIngressSeedIndex,
-    keys: AssetOrchardIngressSeedGuardKeys,
-}
-
-impl AssetOrchardIngressSeedIndexReservation {
-    fn commit(&mut self) -> io::Result<()> {
-        self.index
-            .seed_digests
-            .insert(self.keys.seed_digest.clone());
-        self.index
-            .recipient_digests
-            .insert(self.keys.recipient_digest.clone());
-        write_asset_orchard_ingress_seed_index(&self.index_path, &self.index)
-    }
-}
-
-fn asset_orchard_ingress_seed_guard_keys(
-    note_seed_hex: &str,
-    wallet_note: &AssetOrchardWalletNote,
-) -> AssetOrchardIngressSeedGuardKeys {
-    let seed_digest = bytes_to_hex(&hash_bytes(
-        "postfiat.asset_orchard.note_seed_reuse_guard.seed.v1",
+fn asset_orchard_ingress_seed_guard_key(data_dir: &Path, note_seed_hex: &str) -> (PathBuf, String) {
+    let dir_key = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    let digest = bytes_to_hex(&hash_bytes(
+        "postfiat.asset_orchard.note_seed_reuse_guard.v1",
         note_seed_hex.trim().to_ascii_lowercase().as_bytes(),
     ));
-    let recipient_preimage = format!(
-        "{}:{}",
-        wallet_note.note.g_d.as_hex(),
-        wallet_note.note.pk_d.as_hex()
-    );
-    let recipient_digest = bytes_to_hex(&hash_bytes(
-        "postfiat.asset_orchard.note_seed_reuse_guard.recipient.v1",
-        recipient_preimage.as_bytes(),
-    ));
-    AssetOrchardIngressSeedGuardKeys {
-        seed_digest,
-        recipient_digest,
-    }
-}
-
-fn acquire_asset_orchard_ingress_seed_index_lock(
-    data_dir: &Path,
-) -> io::Result<AssetOrchardIngressSeedIndexLock> {
-    let lock_path = data_dir.join(ASSET_ORCHARD_INGRESS_SEED_INDEX_LOCK_FILE);
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&lock_path)?;
-    set_private_file_permissions(&lock_path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        loop {
-            // SAFETY: `file` remains open for the lifetime of the returned guard
-            // and `flock` operates on its valid descriptor.
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
-                break;
-            }
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted {
-                return Err(io::Error::new(
-                    error.kind(),
-                    format!(
-                        "failed to lock AssetOrchard ingress seed index `{}`: {error}",
-                        lock_path.display()
-                    ),
-                ));
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = file;
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "AssetOrchard ingress seed index locking requires Unix flock",
-        ));
-    }
-    Ok(AssetOrchardIngressSeedIndexLock { _file: file })
-}
-
-fn is_valid_seed_index_digest(value: &str) -> bool {
-    value.len() == 96
-        && value
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-fn read_asset_orchard_ingress_seed_index(
-    index_path: &Path,
-) -> io::Result<AssetOrchardIngressSeedIndex> {
-    let bytes = match std::fs::read(index_path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Ok(AssetOrchardIngressSeedIndex::default());
-        }
-        Err(error) => {
-            return Err(io::Error::new(
-                error.kind(),
-                format!(
-                    "failed to read AssetOrchard ingress seed index `{}`: {error}",
-                    index_path.display()
-                ),
-            ));
-        }
-    };
-    let index: AssetOrchardIngressSeedIndex = serde_json::from_slice(&bytes).map_err(|error| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "corrupt AssetOrchard ingress seed index `{}`: {error}",
-                index_path.display()
-            ),
-        )
-    })?;
-    if index.schema != ASSET_ORCHARD_INGRESS_SEED_INDEX_SCHEMA {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "AssetOrchard ingress seed index `{}` schema mismatch",
-                index_path.display()
-            ),
-        ));
-    }
-    if index
-        .seed_digests
-        .iter()
-        .chain(index.recipient_digests.iter())
-        .any(|digest| !is_valid_seed_index_digest(digest))
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "AssetOrchard ingress seed index `{}` contains a malformed digest",
-                index_path.display()
-            ),
-        ));
-    }
-    Ok(index)
-}
-
-fn write_asset_orchard_ingress_seed_index(
-    index_path: &Path,
-    index: &AssetOrchardIngressSeedIndex,
-) -> io::Result<()> {
-    let json = serde_json::to_string_pretty(index).map_err(invalid_data)?;
-    atomic_write(index_path, format!("{json}\n"))?;
-    set_private_file_permissions(index_path)
+    (dir_key, digest)
 }
 
 fn ensure_asset_orchard_ingress_note_seed_fresh(
@@ -1082,28 +911,20 @@ fn ensure_asset_orchard_ingress_note_seed_fresh(
     data_dir: &Path,
     note_seed_hex: &str,
     wallet_note: &AssetOrchardWalletNote,
-) -> io::Result<AssetOrchardIngressSeedIndexReservation> {
-    let lock = acquire_asset_orchard_ingress_seed_index_lock(data_dir)?;
-    let index_path = data_dir.join(ASSET_ORCHARD_INGRESS_SEED_INDEX_FILE);
-    let index = read_asset_orchard_ingress_seed_index(&index_path)?;
-    let keys = asset_orchard_ingress_seed_guard_keys(note_seed_hex, wallet_note);
-    if index.seed_digests.contains(&keys.seed_digest) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "{ASSET_ORCHARD_INGRESS_REUSED_NOTE_SEED}: AssetOrchard ingress note seed was already used in local index `{}`; generate a fresh 32-byte note seed for every deposit",
-                index_path.display()
-            ),
-        ));
-    }
-    if index.recipient_digests.contains(&keys.recipient_digest) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "{ASSET_ORCHARD_INGRESS_REUSED_NOTE_SEED}: AssetOrchard ingress recipient (g_d, pk_d) was already used in local index `{}`; generate a fresh 32-byte note seed for every deposit",
-                index_path.display()
-            ),
-        ));
+) -> io::Result<(PathBuf, String)> {
+    let guard_key = asset_orchard_ingress_seed_guard_key(data_dir, note_seed_hex);
+    {
+        let used = used_asset_orchard_ingress_seed_digests()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if used.contains(&guard_key) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{ASSET_ORCHARD_INGRESS_REUSED_NOTE_SEED}: AssetOrchard ingress note seed was already used in this process; generate a fresh 32-byte note seed for every deposit"
+                ),
+            ));
+        }
     }
     let shielded = store.read_shielded()?;
     let cmx = wallet_note.output_commitment.as_hex();
@@ -1119,12 +940,7 @@ fn ensure_asset_orchard_ingress_note_seed_fresh(
             ),
         ));
     }
-    Ok(AssetOrchardIngressSeedIndexReservation {
-        _lock: lock,
-        index_path,
-        index,
-        keys,
-    })
+    Ok(guard_key)
 }
 
 pub fn create_asset_orchard_ingress(
@@ -1225,19 +1041,28 @@ pub fn create_asset_orchard_ingress(
     let burn_transaction_id = asset_transaction_tx_id(&burn_transaction);
     let genesis_hash_32 = asset_orchard_domain_genesis_hash(&genesis_hash(&genesis))
         .map_err(invalid_data)?;
+    let note_seed_hex = match options.note_seed_hex {
+        Some(explicit) => {
+            eprintln!(
+                "warning: explicit note_seed_hex supplied; a note seed must never be reused across deposits"
+            );
+            explicit
+        }
+        None => generate_random_asset_orchard_note_seed_hex()?,
+    };
     let wallet_note = build_asset_orchard_wallet_note(
         &genesis.chain_id,
         genesis_hash_32,
         genesis.protocol_version,
         &options.asset_id,
         options.amount,
-        &options.note_seed_hex,
+        &note_seed_hex,
     )
     .map_err(invalid_data)?;
-    let mut seed_index_reservation = ensure_asset_orchard_ingress_note_seed_fresh(
+    let seed_guard_key = ensure_asset_orchard_ingress_note_seed_fresh(
         &store,
         &options.data_dir,
-        &options.note_seed_hex,
+        &note_seed_hex,
         &wallet_note,
     )?;
     let encrypted_output = bytes_to_hex(
@@ -1278,9 +1103,12 @@ pub fn create_asset_orchard_ingress(
         payload,
     };
     let ingress_json = serde_json::to_string_pretty(&ingress_file).map_err(invalid_data)?;
-    seed_index_reservation.commit()?;
     atomic_write(&options.ingress_file, format!("{ingress_json}\n"))?;
     write_asset_orchard_wallet_note_file(&options.note_file, &wallet_note)?;
+    used_asset_orchard_ingress_seed_digests()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(seed_guard_key);
     Ok(AssetOrchardIngressReport {
         schema: ASSET_ORCHARD_INGRESS_REPORT_SCHEMA.to_string(),
         ingress_file: options.ingress_file.display().to_string(),

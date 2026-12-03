@@ -134,38 +134,34 @@ to a future ingress version.
 **Fresh note seed required for every deposit:** `g_d`, `pk_d`, `rho`, `psi`, and
 `rcm` are derived deterministically from `note_seed_hex` with no per-note
 diversifier rotation. Reusing a `note_seed_hex` across two deposits publishes
-identical `(g_d, pk_d)` values on chain and links those deposits to the same
-recipient. Every deposit must use a fresh 32-byte CSPRNG `note_seed_hex`.
-`postfiat-node asset-orchard-ingress-create` generates a fresh random seed by
-default when `--note-seed-hex` is omitted (while keeping `--note-seed-hex` as an
-explicit flag), and `asset-orchard-local-service` always derives each note from
-OS CSPRNG entropy.
+identical `(g_d, pk_d)` recipient values in `commitment_opening` on chain, which
+reveals that those deposits share the same recipient key material and links them
+together in public chain history (and if asset and amount are also identical,
+produces a duplicate `output_commitment`).
 
-The node/CLI builder (`create_asset_orchard_ingress`) maintains a local-only
-index (`asset-orchard-ingress-seed-index.v1.json`) under `--data-dir` keyed by
-SHA3-384 digests of `note_seed_hex` and `(g_d, pk_d)`, failing closed on I/O or
-index corruption errors and never bypassed by `--overwrite`. Together with the
-local prover vault check (`asset-orchard-local-service`) and the `wallet-web`
-builder (`buildAssetOrchardIngressPayload` / `LocalAssetOrchardProverClient`),
-duplicate seeds or recipient `(g_d, pk_d)` openings are refused with
-`asset_orchard_ingress_reused_note_seed`.
+Seed reuse is prevented by generating a fresh 32-byte OS CSPRNG seed by default
+in every builder:
 
-- **What this refusal protects against:** accidental reuse of a note seed or
-  derived recipient `(g_d, pk_d)` across deposits built against the same
-  `--data-dir` (across separate processes and even with `--overwrite`),
-  duplicate `output_commitment` already present in the local shielded pool,
-  duplicate `(g_d, pk_d)` across notes stored in the same
-  `asset-orchard-local-service` vault directory, and duplicate `(g_d, pk_d)`
-  within a `LocalAssetOrchardProverClient` instance or caller-provided
-  `seenNoteSeeds`/`existingNotes` collection in `wallet-web`.
-- **What this refusal does not protect against:** the index is strictly local
-  and never enters consensus, snapshots, or state roots. It does not prevent
-  reusing a seed across different hosts or different `--data-dir` / vault
-  directories, after deleting or resetting the local index file, across browser
-  reloads when the caller does not pass persisted note history, or when a
-  caller constructs and submits raw ingress payloads outside these builders.
-  Consensus enforces `output_commitment` uniqueness and note-commitment
-  binding, not global `(g_d, pk_d)` uniqueness.
+- `postfiat-node asset-orchard-ingress-create` and
+  `create_asset_orchard_ingress` generate a fresh random seed by default when
+  `--note-seed-hex` / `note_seed_hex` is omitted. Passing an explicit seed still
+  works and prints one warning line to stderr stating that a note seed must
+  never be reused.
+- `pftl_swapd` uses default random seeds and writes no new on-disk seed state.
+- `asset-orchard-local-service` always derives every note from OS CSPRNG
+  entropy and checks its existing vault files for `(g_d, pk_d)` collisions.
+- `create_asset_orchard_ingress` keeps a cheap in-process refusal (no file I/O)
+  when the same seed is repeated within one process and refuses an
+  `output_commitment` already present in the local shielded pool; `wallet-web`
+  (`LocalAssetOrchardProverClient` / `buildAssetOrchardIngressPayload`) keeps an
+  in-process refusal within the session or caller-provided
+  `seenNoteSeeds`/`existingNotes` collection.
+
+Seed reuse is **not** detected across separate processes, across restarts,
+across hosts, or when raw ingress payloads are constructed outside these
+builders. No durable local seed-index file is maintained on disk. Consensus
+enforces `output_commitment` uniqueness and note-commitment binding, not global
+`(g_d, pk_d)` uniqueness.
 
 ## Check it
 

@@ -290,7 +290,7 @@
             asset_id: asset_a.clone(),
             amount: 10,
             fee: 0,
-            note_seed_hex: bytes_to_hex(&[80u8; 32]),
+            note_seed_hex: Some(bytes_to_hex(&[80u8; 32])),
             encrypted_output_hex: None,
             ingress_file: unset_ingress_file.clone(),
             note_file: unset_note_file,
@@ -323,7 +323,7 @@
             asset_id: asset_a.clone(),
             amount: 10,
             fee: 0,
-            note_seed_hex: bytes_to_hex(&[81u8; 32]),
+            note_seed_hex: Some(bytes_to_hex(&[81u8; 32])),
             encrypted_output_hex: None,
             ingress_file: ingress_file.clone(),
             note_file: note_file.clone(),
@@ -802,7 +802,7 @@
             asset_id: asset_a.clone(),
             amount: 25,
             fee: 0,
-            note_seed_hex: bytes_to_hex(&[91u8; 32]),
+            note_seed_hex: Some(bytes_to_hex(&[91u8; 32])),
             encrypted_output_hex: None,
             ingress_file: ingress_a_file.clone(),
             note_file: note_a_file.clone(),
@@ -832,7 +832,7 @@
             asset_id: asset_b.clone(),
             amount: 30,
             fee: 0,
-            note_seed_hex: bytes_to_hex(&[92u8; 32]),
+            note_seed_hex: Some(bytes_to_hex(&[92u8; 32])),
             encrypted_output_hex: None,
             ingress_file: ingress_b_file.clone(),
             note_file: note_b_file.clone(),
@@ -1436,6 +1436,14 @@
         );
         let mut tampered_supersession_bundle = supersession_bundle;
         tampered_supersession_bundle.ordered_supersession_records[1].previous_value = 500;
+        let tampered_supersession_id = governance_amendment_supersession_record_id(
+            &tampered_supersession_bundle.ordered_supersession_records[1],
+        );
+        tampered_supersession_bundle.ordered_supersession_records[1].supersession_record_id =
+            tampered_supersession_id.clone();
+        tampered_supersession_bundle
+            .final_governance
+            .latest_amendment_supersession_record_id = tampered_supersession_id;
         let tampered_supersession_file =
             data_dir.join("orchard-tampered-supersession-replay-bundle.json");
         atomic_write(
@@ -1444,12 +1452,18 @@
                 .expect("serialize tampered bundle"),
         )
         .expect("write tampered supersession bundle");
-        assert!(
+        let tampered_supersession_err =
             verify_governance_amendment_replay_bundle(GovernanceAmendmentReplayVerifyOptions {
                 bundle_file: tampered_supersession_file,
             })
-            .is_err(),
-            "replay bundle verification must reject mismatched supersession previous_value"
+            .expect_err(
+                "replay bundle verification must reject mismatched supersession previous_value",
+            );
+        assert!(
+            tampered_supersession_err
+                .to_string()
+                .contains("governance amendment supersession record previous value mismatch"),
+            "unexpected tampered supersession error: {tampered_supersession_err}"
         );
 
         let compat =
@@ -1594,6 +1608,14 @@
         );
         let mut tampered_rollback_bundle = rollback_bundle;
         tampered_rollback_bundle.ordered_rollback_records[0].previous_value = 500;
+        let tampered_rollback_id = governance_amendment_rollback_record_id(
+            &tampered_rollback_bundle.ordered_rollback_records[0],
+        );
+        tampered_rollback_bundle.ordered_rollback_records[0].rollback_record_id =
+            tampered_rollback_id.clone();
+        tampered_rollback_bundle
+            .final_governance
+            .latest_amendment_rollback_record_id = tampered_rollback_id;
         let tampered_rollback_file = data_dir.join("orchard-tampered-rollback-replay-bundle.json");
         atomic_write(
             &tampered_rollback_file,
@@ -1601,12 +1623,18 @@
                 .expect("serialize tampered rollback bundle"),
         )
         .expect("write tampered rollback bundle");
-        assert!(
+        let tampered_rollback_err =
             verify_governance_amendment_replay_bundle(GovernanceAmendmentReplayVerifyOptions {
                 bundle_file: tampered_rollback_file,
             })
-            .is_err(),
-            "replay bundle verification must reject mismatched rollback previous_value"
+            .expect_err(
+                "replay bundle verification must reject mismatched rollback previous_value",
+            );
+        assert!(
+            tampered_rollback_err
+                .to_string()
+                .contains("governance amendment rollback record previous value mismatch"),
+            "unexpected tampered rollback error: {tampered_rollback_err}"
         );
 
         fs::remove_dir_all(&data_dir).expect("cleanup");
@@ -1717,7 +1745,7 @@
             asset_id: live_asset.clone(),
             amount: 1,
             fee: 0,
-            note_seed_hex: bytes_to_hex(&[95u8; 32]),
+            note_seed_hex: Some(bytes_to_hex(&[95u8; 32])),
             encrypted_output_hex: None,
             ingress_file: ingress_file.clone(),
             note_file: note_file.clone(),
@@ -1970,14 +1998,14 @@
         // (a) Upgraded builder omits commitment_opening while height is unset.
         let unset_ingress_file = data_dir.join("rollout-unset-ingress.json");
         let unset_note_file = data_dir.join("rollout-unset-note.json");
-        let unset_seed = bytes_to_hex(&[101u8; 32]);
+        let unset_seed = bytes_to_hex(&[0xabu8; 32]);
         create_asset_orchard_ingress(AssetOrchardIngressCreateOptions {
             data_dir: data_dir.clone(),
             key_file: holder_key_file.clone(),
             asset_id: asset_a.clone(),
             amount: 10,
             fee: 0,
-            note_seed_hex: unset_seed.clone(),
+            note_seed_hex: Some(unset_seed.clone()),
             encrypted_output_hex: None,
             ingress_file: unset_ingress_file.clone(),
             note_file: unset_note_file.clone(),
@@ -1990,30 +2018,25 @@
                 .payload;
         assert!(unset_ingress_payload.commitment_opening.is_none());
 
-        // Durable local seed/recipient index checks (Finding 3):
-        // - Index is written under data_dir with SHA3-384 digests only (no raw seed or g_d/pk_d).
-        // - Reuse is refused even with overwrite: true, different asset/amount, or uppercase hex.
-        // - Corrupt index fails closed without writing ingress/note output files.
-        let seed_index_path = data_dir.join(ASSET_ORCHARD_INGRESS_SEED_INDEX_FILE);
+        // No durable local seed index or lock file is written under data_dir.
         assert!(
-            seed_index_path.is_file(),
-            "durable local seed index must be created under data_dir"
+            !data_dir
+                .join("asset-orchard-ingress-seed-index.v1.json")
+                .exists(),
+            "no durable seed index file may be created under data_dir"
         );
-        let seed_index_raw = fs::read_to_string(&seed_index_path).expect("read seed index");
-        let unset_note_for_index: AssetOrchardWalletNote =
-            read_json_file(&unset_note_file, "unset note for index").expect("read unset note");
-        assert!(!seed_index_raw.contains(&unset_seed));
-        assert!(!seed_index_raw.contains(unset_note_for_index.note.g_d.as_hex()));
-        assert!(!seed_index_raw.contains(unset_note_for_index.note.pk_d.as_hex()));
+        assert!(
+            !data_dir
+                .join("asset-orchard-ingress-seed-index.v1.lock")
+                .exists(),
+            "no durable seed index lock file may be created under data_dir"
+        );
 
-        for (tag, candidate_seed, overwrite) in [
-            ("same-seed-no-overwrite", unset_seed.clone(), false),
-            ("same-seed-overwrite-true", unset_seed.clone(), true),
-            (
-                "same-seed-uppercase",
-                unset_seed.to_ascii_uppercase(),
-                true,
-            ),
+        // In-process reuse refusal (no file I/O): repeating the same seed within one process
+        // is refused even when overwrite=true or asset/amount differ.
+        for (tag, overwrite) in [
+            ("same-seed-no-overwrite", false),
+            ("same-seed-overwrite-true", true),
         ] {
             let reuse_err = create_asset_orchard_ingress(AssetOrchardIngressCreateOptions {
                 data_dir: data_dir.clone(),
@@ -2021,13 +2044,13 @@
                 asset_id: asset_b.clone(),
                 amount: 12,
                 fee: 0,
-                note_seed_hex: candidate_seed,
+                note_seed_hex: Some(unset_seed.clone()),
                 encrypted_output_hex: None,
                 ingress_file: data_dir.join(format!("rollout-{tag}-ingress.json")),
                 note_file: data_dir.join(format!("rollout-{tag}-note.json")),
                 overwrite,
             })
-            .expect_err("reused seed must be refused even with overwrite=true");
+            .expect_err("reused seed must be refused in-process even with overwrite=true");
             assert!(
                 reuse_err
                     .to_string()
@@ -2036,29 +2059,122 @@
             );
         }
 
-        // Corrupt local seed index fails closed on I/O/parse error and writes no output files.
-        let corrupt_ingress_out = data_dir.join("rollout-corrupt-index-ingress.json");
-        let corrupt_note_out = data_dir.join("rollout-corrupt-index-note.json");
-        fs::write(&seed_index_path, b"{not-valid-json").expect("corrupt seed index");
-        let corrupt_index_err = create_asset_orchard_ingress(AssetOrchardIngressCreateOptions {
+        // Uppercase hex note seed containing A-F is rejected by canonical lowercase hex parsing
+        // inside build_asset_orchard_wallet_note (crates/privacy_orchard/src/asset_orchard.rs).
+        let uppercase_seed = unset_seed.to_ascii_uppercase();
+        assert_ne!(
+            uppercase_seed, unset_seed,
+            "uppercase seed case must exercise actual ASCII A-F letters"
+        );
+        let uppercase_err = create_asset_orchard_ingress(AssetOrchardIngressCreateOptions {
             data_dir: data_dir.clone(),
             key_file: holder_key_file.clone(),
             asset_id: asset_b.clone(),
             amount: 12,
             fee: 0,
-            note_seed_hex: bytes_to_hex(&[109u8; 32]),
+            note_seed_hex: Some(uppercase_seed),
             encrypted_output_hex: None,
-            ingress_file: corrupt_ingress_out.clone(),
-            note_file: corrupt_note_out.clone(),
-            overwrite: false,
+            ingress_file: data_dir.join("rollout-uppercase-seed-ingress.json"),
+            note_file: data_dir.join("rollout-uppercase-seed-note.json"),
+            overwrite: true,
         })
-        .expect_err("corrupt local seed index must fail closed");
-        assert_eq!(corrupt_index_err.kind(), io::ErrorKind::InvalidData);
-        assert!(!corrupt_ingress_out.exists());
-        assert!(!corrupt_note_out.exists());
-        fs::write(&seed_index_path, &seed_index_raw).expect("restore valid seed index");
+        .expect_err("uppercase hex note seed must be rejected as noncanonical_hex");
+        let uppercase_err_text = uppercase_err.to_string();
+        assert!(
+            uppercase_err_text.contains("noncanonical_hex")
+                && uppercase_err_text.contains("must be lowercase"),
+            "unexpected uppercase seed error: {uppercase_err_text}"
+        );
 
-        // Fresh CSPRNG note-seed helper used as CLI default generates distinct 32-byte lowercase hex.
+        // Default random seed generation (note_seed_hex: None) succeeds against a read-only
+        // data_dir (matching pftl_swapd's ProtectSystem=strict sandbox), produces distinct notes,
+        // and creates zero files inside data_dir.
+        let readonly_out_dir = unique_test_dir("asset_orchard_ingress_readonly_data_dir_out");
+        fs::create_dir_all(&readonly_out_dir).expect("create readonly out dir");
+        let mut data_dir_entries_before: Vec<String> = fs::read_dir(&data_dir)
+            .expect("list data_dir before")
+            .map(|entry| {
+                entry
+                    .expect("dir entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        data_dir_entries_before.sort();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o555))
+                .expect("set data_dir read-only");
+        }
+        let rand_ingress_a_file = readonly_out_dir.join("random-default-a-ingress.json");
+        let rand_note_a_file = readonly_out_dir.join("random-default-a-note.json");
+        let rand_ingress_b_file = readonly_out_dir.join("random-default-b-ingress.json");
+        let rand_note_b_file = readonly_out_dir.join("random-default-b-note.json");
+        let rand_a_result = create_asset_orchard_ingress(AssetOrchardIngressCreateOptions {
+            data_dir: data_dir.clone(),
+            key_file: holder_key_file.clone(),
+            asset_id: asset_a.clone(),
+            amount: 10,
+            fee: 0,
+            note_seed_hex: None,
+            encrypted_output_hex: None,
+            ingress_file: rand_ingress_a_file,
+            note_file: rand_note_a_file.clone(),
+            overwrite: false,
+        });
+        let rand_b_result = create_asset_orchard_ingress(AssetOrchardIngressCreateOptions {
+            data_dir: data_dir.clone(),
+            key_file: holder_key_file.clone(),
+            asset_id: asset_a.clone(),
+            amount: 10,
+            fee: 0,
+            note_seed_hex: None,
+            encrypted_output_hex: None,
+            ingress_file: rand_ingress_b_file,
+            note_file: rand_note_b_file.clone(),
+            overwrite: false,
+        });
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o755))
+                .expect("restore data_dir writable");
+        }
+        let rand_a_report = rand_a_result.expect("default random ingress a on read-only data_dir");
+        let rand_b_report = rand_b_result.expect("default random ingress b on read-only data_dir");
+        assert_ne!(
+            rand_a_report.output_commitment,
+            rand_b_report.output_commitment
+        );
+        let rand_note_a: AssetOrchardWalletNote =
+            read_json_file(&rand_note_a_file, "rand note a").expect("read rand note a");
+        let rand_note_b: AssetOrchardWalletNote =
+            read_json_file(&rand_note_b_file, "rand note b").expect("read rand note b");
+        assert_ne!(rand_note_a.note.g_d.as_hex(), rand_note_b.note.g_d.as_hex());
+        assert_ne!(
+            rand_note_a.note.pk_d.as_hex(),
+            rand_note_b.note.pk_d.as_hex()
+        );
+        let mut data_dir_entries_after: Vec<String> = fs::read_dir(&data_dir)
+            .expect("list data_dir after")
+            .map(|entry| {
+                entry
+                    .expect("dir entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        data_dir_entries_after.sort();
+        assert_eq!(
+            data_dir_entries_before, data_dir_entries_after,
+            "create_asset_orchard_ingress must write nothing inside data_dir"
+        );
+        fs::remove_dir_all(&readonly_out_dir).expect("cleanup readonly out dir");
+
+        // Fresh CSPRNG note-seed helper used as default generates distinct 32-byte lowercase hex.
         let random_seed_a =
             generate_random_asset_orchard_note_seed_hex().expect("random note seed a");
         let random_seed_b =
@@ -2482,7 +2598,7 @@
             asset_id: asset_a.clone(),
             amount: 15,
             fee: 0,
-            note_seed_hex: window_bound_seed.clone(),
+            note_seed_hex: Some(window_bound_seed),
             encrypted_output_hex: None,
             ingress_file: window_bound_file.clone(),
             note_file: window_bound_note_file,
@@ -2536,42 +2652,6 @@
         .expect("apply window bound batch at block 6");
         assert!(window_bound_receipts[0].accepted, "{window_bound_receipts:?}");
 
-        // Durable local recipient-digest check: even if seed_digests is cleared from the
-        // on-disk index, keeping recipient_digests still refuses reusing window_bound_seed
-        // with a different asset/amount (matching on SHA3-384(g_d:pk_d), without scanning
-        // the batch archive).
-        let index_before_recipient_check =
-            fs::read_to_string(&seed_index_path).expect("read seed index before recipient check");
-        let mut index_value: serde_json::Value =
-            serde_json::from_str(&index_before_recipient_check).expect("parse seed index");
-        index_value["seed_digests"] = serde_json::json!([]);
-        fs::write(
-            &seed_index_path,
-            serde_json::to_string_pretty(&index_value).expect("serialize recipient-only index"),
-        )
-        .expect("write recipient-only index");
-        let recipient_reuse_err = create_asset_orchard_ingress(AssetOrchardIngressCreateOptions {
-            data_dir: data_dir.clone(),
-            key_file: holder_key_file.clone(),
-            asset_id: asset_b.clone(),
-            amount: 99,
-            fee: 0,
-            note_seed_hex: window_bound_seed,
-            encrypted_output_hex: None,
-            ingress_file: data_dir.join("rollout-recipient-reuse.json"),
-            note_file: data_dir.join("rollout-recipient-reuse-note.json"),
-            overwrite: true,
-        })
-        .expect_err("reused (g_d, pk_d) in local index must be refused even with overwrite=true");
-        assert!(
-            recipient_reuse_err
-                .to_string()
-                .contains(ASSET_ORCHARD_INGRESS_REUSED_NOTE_SEED),
-            "{recipient_reuse_err}"
-        );
-        fs::write(&seed_index_path, index_before_recipient_check)
-            .expect("restore seed index after recipient check");
-
         // In-flight legacy deposit without commitment_opening commits at block 7 (< 8).
         let window_legacy_src = data_dir.join("rollout-window-legacy-src.json");
         create_asset_orchard_ingress(AssetOrchardIngressCreateOptions {
@@ -2580,7 +2660,7 @@
             asset_id: asset_b.clone(),
             amount: 20,
             fee: 0,
-            note_seed_hex: bytes_to_hex(&[103u8; 32]),
+            note_seed_hex: Some(bytes_to_hex(&[103u8; 32])),
             encrypted_output_hex: None,
             ingress_file: window_legacy_src.clone(),
             note_file: data_dir.join("rollout-window-legacy-note.json"),
@@ -2625,7 +2705,7 @@
             asset_id: asset_a.clone(),
             amount: 25,
             fee: 0,
-            note_seed_hex: bytes_to_hex(&[104u8; 32]),
+            note_seed_hex: Some(bytes_to_hex(&[104u8; 32])),
             encrypted_output_hex: None,
             ingress_file: post_ingress_file.clone(),
             note_file: post_note_file,
@@ -2952,7 +3032,7 @@
             asset_id: gen_asset_a,
             amount: 33,
             fee: 0,
-            note_seed_hex: bytes_to_hex(&[107u8; 32]),
+            note_seed_hex: Some(bytes_to_hex(&[107u8; 32])),
             encrypted_output_hex: None,
             ingress_file: gen_ingress_file.clone(),
             note_file: gen_note_file,

@@ -599,7 +599,13 @@ export function orchardIngressBindingActivationHeightFromStatus(source) {
   if (!isPlainObject(source)) {
     throw new Error('orchard_ingress_binding_v1_activation_height source must be an object, positive safe integer, or null');
   }
+  if (source.ok === false) {
+    throw new Error('orchard_ingress_binding_v1_activation_height status source reported ok=false');
+  }
   const root = isPlainObject(source.result) ? source.result : source;
+  if (root.ok === false) {
+    throw new Error('orchard_ingress_binding_v1_activation_height status source reported ok=false');
+  }
   const raw = root.orchard_ingress_binding_v1_activation_height !== undefined
     ? root.orchard_ingress_binding_v1_activation_height
     : root.orchard_ingress_binding?.effective_height !== undefined

@@ -4431,6 +4431,28 @@ async function testShieldedNavswapIngressPreflightStatusPropagationAndFailClosed
       assert.strictEqual(transportFailure.rpc_error_code, 'ECONNREFUSED');
       assert.notStrictEqual(transportFailure.status, 'ready');
 
+      const malformedNullStatus = await executeShieldedNavswapIngressPreflight(
+        baseBody,
+        makeRpcStub(() => ({
+          ok: true,
+          result: null,
+        })),
+      );
+      assert.strictEqual(malformedNullStatus.ok, false);
+      assert.strictEqual(malformedNullStatus.code, 'shielded_ingress_status_unavailable');
+      assert.notStrictEqual(malformedNullStatus.status, 'ready');
+
+      const malformedArrayStatus = await executeShieldedNavswapIngressPreflight(
+        baseBody,
+        makeRpcStub(() => ({
+          ok: true,
+          result: [],
+        })),
+      );
+      assert.strictEqual(malformedArrayStatus.ok, false);
+      assert.strictEqual(malformedArrayStatus.code, 'shielded_ingress_status_unavailable');
+      assert.notStrictEqual(malformedArrayStatus.status, 'ready');
+
       const invalidHeight = await executeShieldedNavswapIngressPreflight(
         baseBody,
         makeRpcStub(() => ({

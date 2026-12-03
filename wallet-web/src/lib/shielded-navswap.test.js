@@ -633,6 +633,40 @@ test('Asset-Orchard ingress helpers gate commitment_opening on chain status and 
     () => orchardIngressBindingActivationHeightFromStatus({ orchard_ingress_binding_v1_activation_height: 0 }),
     /positive safe integer/i,
   );
+  // Error envelopes ({ ok: false, ... }) from rpc.status() or failed preflight must fail closed, never read as unset.
+  for (const failedEnvelope of [
+    { ok: false, error: { code: 'status_unavailable', message: 'validator status RPC unavailable' } },
+    { ok: false, code: 'shielded_ingress_status_unavailable', message: 'Could not read chain status' },
+    { ok: false, orchard_ingress_binding_v1_activation_height: 500 },
+    { result: { ok: false, code: 'status_unavailable' } },
+  ]) {
+    assert.throws(
+      () => orchardIngressBindingActivationHeightFromStatus(failedEnvelope),
+      /ok=false/i,
+    );
+    assert.throws(
+      () => buildAssetOrchardIngressPayload({
+        signedBurnTransaction: signedBurn,
+        assetId: 'aa'.repeat(48),
+        amountAtoms: '7',
+        walletNote,
+        encryptedOutput: ciphertext,
+        chainStatus: failedEnvelope,
+      }),
+      /ok=false/i,
+    );
+    assert.throws(
+      () => buildAssetOrchardIngressPayload({
+        signedBurnTransaction: signedBurn,
+        assetId: 'aa'.repeat(48),
+        amountAtoms: '7',
+        walletNote,
+        encryptedOutput: ciphertext,
+        privateReadiness: failedEnvelope,
+      }),
+      /ok=false/i,
+    );
+  }
 
   const payload = buildAssetOrchardIngressPayload({
     signedBurnTransaction: signedBurn,

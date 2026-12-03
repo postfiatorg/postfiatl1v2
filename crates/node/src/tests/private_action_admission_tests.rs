@@ -159,7 +159,7 @@
             asset_id: fixture.asset_id.clone(),
             amount,
             fee: 0,
-            note_seed_hex: bytes_to_hex(&[tag; 32]),
+            note_seed_hex: Some(bytes_to_hex(&[tag; 32])),
             encrypted_output_hex: None,
             ingress_file: ingress_file.clone(),
             note_file: fixture.data_dir.join(format!("private-note-{tag}.json")),
