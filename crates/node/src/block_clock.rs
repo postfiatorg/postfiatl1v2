@@ -49,7 +49,8 @@ pub const BLOCK_CLOCK_FIELDS_DIR: &str = "block-clock-fields";
 const POOL_KEEP_BLOCKS: u64 = LATE_VOTE_MAX_SPAN_BLOCKS * 2;
 /// Most votes one relay message may carry.
 pub const MAX_LATE_VOTES_PER_RELAY: usize = 64;
-/// Most votes one sender may relay to this validator per minute.
+/// Most relay budget one sender may spend at this validator per minute: one
+/// per relay message plus one per vote not already held here.
 const MAX_RELAYED_VOTES_PER_SENDER_PER_MINUTE: u32 = 600;
 /// Most pool entries a proposer examines for one block.
 const MAX_POOL_CANDIDATES: usize = 4_096;
@@ -1150,11 +1151,22 @@ pub fn admit_late_votes_to_pool(
                 && !early_slot(vote).exists()
         })
         .collect::<Vec<_>>();
-    // Votes this node already holds cost the sender nothing.
+    // A relay costs its sender one, and one more for each vote that is not
+    // already held here (new, out of range or refused): resending held votes
+    // stays cheap, a stream of useless relays does not.
     if let Some(sender) = sender {
-        if !take_relay_budget(sender, wanted.len() + early.len()) {
+        let held = late_votes
+            .iter()
+            .filter(|vote| {
+                vote.block_height.saturating_add(LATE_VOTE_MAX_SPAN_BLOCKS) > tip
+                    && vote.block_height <= tip.saturating_add(EARLY_LATE_VOTE_AHEAD_BLOCKS)
+                    && is_plain_validator_id(&vote.validator)
+                    && (slot(vote).exists() || early_slot(vote).exists())
+            })
+            .count();
+        if !take_relay_budget(sender, 1 + late_votes.len() - held) {
             return Err(invalid(format!(
-                "`{sender}` relayed more than {MAX_RELAYED_VOTES_PER_SENDER_PER_MINUTE} votes this minute"
+                "`{sender}` spent its relay budget of {MAX_RELAYED_VOTES_PER_SENDER_PER_MINUTE} this minute"
             )));
         }
     }

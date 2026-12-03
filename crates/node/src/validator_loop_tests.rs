@@ -3115,6 +3115,47 @@ fn with_no_noted_vote_own_attendance_votes_read_no_store() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[test]
+fn a_relay_costs_its_sender_budget_even_when_nothing_is_kept() {
+    let root = fresh_temp_dir("relay-budget");
+    let (data_dir, block_1) = block_clock_chain_at_block_1(&root);
+    let relay = |sender: &str, votes: &[LateBlockVote]| {
+        postfiat_node::block_clock::admit_late_votes_to_pool(&data_dir, Some(sender), votes)
+    };
+    // A vote already held costs nothing per copy: one relay of 64 copies,
+    // repeated, stays well inside the budget.
+    let held = validator_3_attendance_vote(&data_dir, 1, &block_1);
+    assert_eq!(
+        relay("validator-3", std::slice::from_ref(&held)).expect("new"),
+        1
+    );
+    let copies = vec![held; 64];
+    for _ in 0..20 {
+        assert_eq!(relay("validator-3", &copies).expect("held copies"), 0);
+    }
+    // Votes for heights this node can never keep are charged like new ones.
+    let sender = "validator-relay-budget-test";
+    let out_of_range = (0..64)
+        .map(|offset| LateBlockVote {
+            block_height: 1_000 + offset,
+            block_id: "00".repeat(32),
+            validator: sender.to_string(),
+            algorithm_id: "ml-dsa-65".to_string(),
+            signature_hex: "00".to_string(),
+        })
+        .collect::<Vec<_>>();
+    let refused = (0..20)
+        .map(|_| relay(sender, &out_of_range))
+        .position(|result| result.is_err());
+    // 65 a relay (one for the relay, one per vote): the tenth passes 600 a
+    // minute, or a later one if the minute turned meanwhile.
+    assert!(
+        refused.is_some(),
+        "twenty relays of 64 out-of-range votes all passed"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 fn init_single_validator_redb_chain(root: &Path) -> PathBuf {
     let data_dir = root.join("validator-0");
     postfiat_node::init_consensus_v2_with_heartbeat_activation(
