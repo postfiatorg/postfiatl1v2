@@ -69,15 +69,15 @@ fn fastpay_wal_shadow_verify_enabled() -> bool {
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ChainTipGenerationSidecarV1 {
+pub(super) struct ChainTipGenerationSidecarV1 {
     schema: String,
-    generation: String,
-    finalized_height: u64,
-    finalized_block_hash: String,
-    finalized_state_root: String,
-    ordered_history_accumulator: String,
+    pub(super) generation: String,
+    pub(super) finalized_height: u64,
+    pub(super) finalized_block_hash: String,
+    pub(super) finalized_state_root: String,
+    pub(super) ordered_history_accumulator: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    scheduled_activation_height: Option<u64>,
+    pub(super) scheduled_activation_height: Option<u64>,
     db_path: PathBuf,
     db_len: u64,
     #[cfg(unix)]
@@ -140,6 +140,16 @@ fn expected_transactional_db_path(store: &NodeStore) -> Option<PathBuf> {
 /// when transactional storage is active and the on-disk database file path and
 /// inode still match the sidecar; fails open to `None` otherwise.
 pub fn read_transactional_tip_sidecar(data_dir: &std::path::Path) -> Option<(u64, String)> {
+    validated_chain_tip_generation_sidecar(data_dir)
+        .map(|sidecar| (sidecar.finalized_height, sidecar.finalized_block_hash))
+}
+
+/// The `chain_tip_generation.v1` sidecar when transactional storage is active
+/// and the database file it names (path and inode) is the live one; `None`
+/// otherwise. Reads no database.
+pub(super) fn validated_chain_tip_generation_sidecar(
+    data_dir: &std::path::Path,
+) -> Option<ChainTipGenerationSidecarV1> {
     let store = NodeStore::new(data_dir);
     let expected_db_path = expected_transactional_db_path(&store)?;
     let expected_canonical = canonical_fastpay_cache_dir(&expected_db_path);
@@ -165,7 +175,7 @@ pub fn read_transactional_tip_sidecar(data_dir: &std::path::Path) -> Option<(u64
     if !db_matches {
         return None;
     }
-    Some((sidecar.finalized_height, sidecar.finalized_block_hash))
+    Some(sidecar)
 }
 
 /// Lock-free check for whether `data_dir` currently has an on-disk

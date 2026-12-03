@@ -1839,6 +1839,9 @@ mod rpc_serve_request_tests {
             None
         }
         let (before_commit, _) = rpc_serve_cached_status(&root, &cache).expect("report before commit");
+        // The committing process removes the read summary before its database
+        // commit, so a read during the commit goes to the store.
+        fs::remove_file(root.join("rpc_read_summary.v1")).expect("remove the read summary");
         postfiat_storage::transactional::release_inactive_shared_transactional_stores()
             .expect("close this process's idle handle");
         let held = fs::OpenOptions::new()

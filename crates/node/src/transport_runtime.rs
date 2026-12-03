@@ -3217,7 +3217,8 @@ pub(super) fn certified_delivery_witness(
     let job = read_durable_certified_send_job(job_file)?;
     validate_durable_certified_send_payloads(job_file, &job)?;
     let topology = read_topology_file(topology_file)?;
-    let local = status(NodeOptions {
+    // Identity and tip only: the read summary, not the store.
+    let local = postfiat_node::read_status(NodeOptions {
         data_dir: data_dir.to_owned(),
     })
     .map_err(|e| e.to_string())?;
@@ -4515,7 +4516,8 @@ pub(super) fn transport_peer_certified_batch_round(
     })?;
 
     let topology = read_topology_file(&options.topology_file)?;
-    let local_status = status(NodeOptions {
+    // Identity and tip only: the read summary, not the store.
+    let local_status = postfiat_node::read_status(NodeOptions {
         data_dir: options.data_dir.clone(),
     })
     .map_err(|error| format!("peer certified batch round status failed: {error}"))?;
@@ -5307,7 +5309,8 @@ pub(super) fn transport_peer_certified_batch_round(
         local_apply_breakdown = apply_result.local_apply_breakdown;
 
         let post_apply_status_start = Instant::now();
-        let local_state_status = status(NodeOptions {
+        // Identity and tip only: the read summary this apply just wrote.
+        let local_state_status = postfiat_node::read_status(NodeOptions {
             data_dir: options.data_dir.clone(),
         })
         .map_err(|error| format!("peer certified batch round post-apply status failed: {error}"))?;
@@ -5536,7 +5539,8 @@ pub(super) fn transport_peer_certified_batch_round(
         local_apply_breakdown = apply_result.local_apply_breakdown;
 
         let post_apply_status_start = Instant::now();
-        let local_state_status = status(NodeOptions {
+        // Identity and tip only: the read summary this apply just wrote.
+        let local_state_status = postfiat_node::read_status(NodeOptions {
             data_dir: options.data_dir.clone(),
         })
         .map_err(|error| format!("peer certified batch round post-apply status failed: {error}"))?;

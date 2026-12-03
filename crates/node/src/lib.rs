@@ -289,6 +289,8 @@ mod yolo_target_queries;
 pub use yolo_target_queries::*;
 mod lifecycle_queries;
 pub use lifecycle_queries::*;
+mod rpc_read_summary;
+pub use rpc_read_summary::{read_status, status_from_rpc_read_summary};
 mod asset_orchard_pricing_reads;
 pub use asset_orchard_pricing_reads::*;
 mod private_pool_reads;
