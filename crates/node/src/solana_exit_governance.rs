@@ -529,8 +529,7 @@ pub(super) fn verify_checker_activation<L: Borrow<LedgerState>>(
         .map(|format| format.amendment)
         .or_else(|| {
             governance
-                .validator_registry_updates
-                .iter()
+                .applying_validator_registry_updates()
                 .any(|update| {
                     update.activation_height >= solana_exit::TRUSTED_CHECKPOINT_HEIGHT
                         && update.activation_height <= height

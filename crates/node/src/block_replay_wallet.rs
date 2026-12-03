@@ -1798,23 +1798,29 @@ pub(super) fn validator_registry_updates_refused_at_activation(
     if !postfiat_types::governance_bft_quorum_v1_active(genesis, governance, block_height) {
         return Ok(refused);
     }
-    let applied_prefix_len = applied_validator_registry_update_prefix_len(
-        registry,
-        &governance.validator_registry_updates,
-    );
+    let updates: Vec<&ValidatorRegistryUpdateRecord> =
+        governance.applying_validator_registry_updates().collect();
+    let applied_prefix_len =
+        applied_validator_registry_update_prefix_len(registry, updates.iter().copied());
     let mut projected_registry = registry.clone();
     let mut projected = governance.clone();
-    for update in &governance.validator_registry_updates[applied_prefix_len..] {
+    for update in updates[applied_prefix_len..].iter().copied() {
         if update.activation_height > block_height
-            || governance
-                .refused_validator_registry_update_ids
-                .contains(&update.update_id)
             || !validator_registry_update_can_live_apply(update, governance)?
         {
             continue;
         }
+        // The root checks activation applies: an update binding another
+        // registry cannot apply at all and is left to activation.
         let mut next_registry = projected_registry.clone();
-        if apply_validator_registry_update_to_registry(&mut next_registry, update).is_err() {
+        if apply_verified_validator_registry_update_to_registry_inner(
+            &mut next_registry,
+            update,
+            block_height,
+            "refusal at activation",
+        )
+        .is_err()
+        {
             continue;
         }
         let mut next = projected.clone();

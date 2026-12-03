@@ -2625,3 +2625,368 @@ fn governance_bft_repairs_several_shared_keys_one_update_at_a_time() {
         assert!(receipts.iter().all(|r| r.accepted), "{label}: {receipts:?}");
     }
 }
+
+/// A batch carrying `request`, certified and signed by `signers` at the next
+/// proposal slot.
+fn signed_registry_request_batch(
+    c: &C,
+    request: ValidatorRegistryUpdateRequest,
+    signers: &[usize],
+    tag: &str,
+) -> PathBuf {
+    let update = certify_validator_registry_update(
+        &cobalt_domain(&c.genesis),
+        &EssentialSubsetConfig {
+            validators: c.validators.clone(),
+            quorum: signers.len(),
+        },
+        request,
+        signers.iter().map(|&i| c.validators[i].clone()).collect(),
+    )
+    .unwrap();
+    let update_file = c.root.join(format!("{tag}.json"));
+    write_validator_registry_update_file(&update_file, &update).unwrap();
+    let key_files = write_split_validator_key_files(&c.root, &c.keys);
+    let slot = tip(c) + 1;
+    let mut auths = Vec::new();
+    for &i in signers {
+        let auth = c.root.join(format!("{tag}-{i}.auth.json"));
+        sign_validator_registry_update_authorization(ValidatorRegistryAuthorizationSignOptions {
+            data_dir: c.dir.clone(),
+            update_file: update_file.clone(),
+            validator: key_files[i].0.clone(),
+            validator_key_file: key_files[i].1.clone(),
+            proposal_slot: slot,
+            expires_at_height: slot + 5,
+            authorization_file: auth.clone(),
+        })
+        .unwrap();
+        auths.push(auth);
+    }
+    let signed = c.root.join(format!("{tag}.signed.json"));
+    assemble_signed_validator_registry_update(ValidatorRegistryUpdateAssembleOptions {
+        data_dir: c.dir.clone(),
+        update_file,
+        authorization_files: auths,
+        proposal_slot: slot,
+        output_file: signed.clone(),
+    })
+    .unwrap();
+    let batch_file = c.root.join(format!("{tag}.batch.json"));
+    create_governance_batch(GovernanceBatchOptions {
+        data_dir: c.dir.clone(),
+        amendment_file: None,
+        registry_update_file: Some(signed),
+        batch_file: batch_file.clone(),
+    })
+    .unwrap();
+    batch_file
+}
+
+/// An admission (or, with `reactivate`, a reactivation) of `subject` with
+/// `public_key_hex`, binding the current registry and active set and
+/// activating at `activation_height`.
+fn joining_request(
+    c: &C,
+    subject: &str,
+    public_key_hex: &str,
+    reactivate: bool,
+    activation_height: u64,
+) -> ValidatorRegistryUpdateRequest {
+    let registry = read_validator_registry_file(&c.dir.join(VALIDATOR_REGISTRY_FILE)).unwrap();
+    let entry = |active: bool| ValidatorRegistryEntry {
+        node_id: subject.to_string(),
+        algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        public_key_hex: public_key_hex.to_string(),
+        active,
+    };
+    let mut joined = registry.clone();
+    joined
+        .validators
+        .push(validator_registry_record_from_entry(&entry(true)));
+    sort_validator_registry_records(&mut joined.validators);
+    let mut new_validators = c.validators.clone();
+    new_validators.push(subject.to_string());
+    new_validators.sort();
+    ValidatorRegistryUpdateRequest {
+        activation_height,
+        previous_registry_root: validator_registry_root(&registry, &c.validators).unwrap(),
+        new_registry_root: validator_registry_root(&joined, &new_validators).unwrap(),
+        previous_trust_graph_root: None,
+        new_trust_graph_root: None,
+        trust_graph_transition_id: None,
+        previous_validators: c.validators.clone(),
+        new_validators,
+        operation: if reactivate {
+            VALIDATOR_REGISTRY_OP_REACTIVATE
+        } else {
+            VALIDATOR_REGISTRY_OP_ADMIT
+        }
+        .to_string(),
+        subject_node_id: subject.to_string(),
+        previous_record: reactivate.then(|| entry(false)),
+        new_record: Some(entry(true)),
+    }
+}
+
+/// Review of 36e1a4c48, point 5: an admission onto an active validator's key,
+/// admitted before the gate, is refused at its activation; so is a rotation
+/// whose activation height is the gate itself;
+/// and the refusal is recorded at an activation block that carries no
+/// governance batch. Every case commits and block replay verifies.
+#[test]
+fn governance_bft_refuses_pre_gate_admit_and_at_gate_shares() {
+    struct Case {
+        label: &'static str,
+        gate: u64,
+        activation: u64,
+    }
+    for case in [
+        Case { label: "admit", gate: 3, activation: 4 },
+        Case { label: "rotate-at-gate", gate: 3, activation: 3 },
+        Case { label: "no-governance-block", gate: 3, activation: 4 },
+    ] {
+        let c = chain(&format!("pre-gate-{}", case.label), 6);
+        let taken = c.keys.validators[0].public_key_hex.clone();
+        let signers = [0, 1, 2, 3, 4];
+        let (gate, _) = signed_amendment_batch(
+            &c,
+            postfiat_types::GOVERNANCE_KIND_GOVERNANCE_BFT_QUORUM_V1_ACTIVATION_HEIGHT,
+            case.gate as u32,
+            5,
+            &signers,
+            "schedule-gate",
+        )
+        .unwrap();
+        assert!(apply_file(&c, gate).unwrap().iter().all(|r| r.accepted));
+        let update = match case.label {
+            "admit" => signed_registry_request_batch(
+                &c,
+                joining_request(&c, "validator-6", &taken, false, case.activation),
+                &signers,
+                "pre-gate-admit",
+            ),
+            _ => signed_key_rotation_batch_activating(
+                &c,
+                1,
+                &taken,
+                "pre-gate-rotate",
+                &signers,
+                case.activation - 2,
+            )
+            .unwrap(),
+        };
+        let receipts = apply_file(&c, update).unwrap();
+        assert!(receipts.iter().all(|r| r.accepted), "{}: {receipts:?}", case.label);
+        assert_eq!(tip(&c), 2);
+        let registry_before =
+            read_validator_registry_file(&c.dir.join(VALIDATOR_REGISTRY_FILE)).unwrap();
+        let active_before = active_validator_ids(&c.store.read_governance().unwrap()).unwrap();
+        let mut height = 2;
+        while height < case.activation {
+            height += 1;
+            if case.label == "no-governance-block" && height == case.activation {
+                commit_non_governance_block(&c);
+            } else {
+                let receipts = apply_file(
+                    &c,
+                    filler_batch(&c, &format!("filler-{height}"), 500 + height as u32, &signers),
+                )
+                .unwrap();
+                assert!(receipts.iter().all(|r| r.accepted), "{}: {receipts:?}", case.label);
+            }
+            assert_eq!(tip(&c), height, "{}", case.label);
+        }
+        let governance = c.store.read_governance().unwrap();
+        assert_eq!(
+            governance.refused_validator_registry_update_ids,
+            [governance.validator_registry_updates[0].update_id.clone()],
+            "{}: the refusal is recorded at block {}",
+            case.label,
+            case.activation
+        );
+        let receipts = apply_file(&c, filler_batch(&c, "after", 600, &signers)).unwrap();
+        assert!(receipts.iter().all(|r| r.accepted), "{}: {receipts:?}", case.label);
+        let registry = read_validator_registry_file(&c.dir.join(VALIDATOR_REGISTRY_FILE)).unwrap();
+        assert_eq!(registry, registry_before, "{}: the registry is unchanged", case.label);
+        assert_eq!(
+            active_validator_ids(&c.store.read_governance().unwrap()).unwrap(),
+            active_before,
+            "{}: the active set is unchanged",
+            case.label
+        );
+        let report = verify_blocks(NodeOptions {
+            data_dir: c.dir.clone(),
+        })
+        .unwrap();
+        assert!(report.verified, "{}: {report:?}", case.label);
+    }
+}
+
+/// Commits one transfer block (no governance batch).
+fn commit_non_governance_block(c: &C) {
+    let batch_file = c.root.join(format!("transfer-{}.batch.json", tip(c) + 1));
+    create_transfer_batch(BatchTransferOptions {
+        data_dir: c.dir.clone(),
+        key_file: None,
+        to: "pf00000000000000000000000000000000000000a1".to_string(),
+        amount: ACCOUNT_RESERVE,
+        batch_file: batch_file.clone(),
+    })
+    .unwrap();
+    let receipts = apply_batch(ApplyBatchOptions {
+        data_dir: c.dir.clone(),
+        batch_file,
+        certificate_file: None,
+    })
+    .unwrap();
+    assert!(receipts.iter().all(|r| r.accepted), "{receipts:?}");
+}
+
+/// Review of 36e1a4c48, point 5: the block clock's committee look-back after a
+/// refused rotation and its correction.
+#[test]
+fn block_clock_committee_after_a_refused_rotation_and_correction() {
+    let (c, fresh) = chain_with_refused_rotation_and_correction("clock-refused");
+    let governance = c.store.read_governance().unwrap();
+    let registry = read_validator_registry_file(&c.dir.join(VALIDATOR_REGISTRY_FILE)).unwrap();
+    let original =
+        read_validator_registry_file(&c.dir.join(VALIDATOR_REGISTRY_GENESIS_FILE)).unwrap()
+            .validators[0]
+            .public_key_hex
+            .clone();
+    for (height, key) in [(3, &original), (4, &original), (5, &original), (6, &fresh)] {
+        let committee = crate::block_clock::committee_at(&governance, &registry, height).unwrap();
+        assert_eq!(committee.validators, c.validators, "members at {height}");
+        assert_eq!(
+            committee.key("validator-0").map(|(_, key)| key),
+            Some(key),
+            "validator-0 key at {height}"
+        );
+    }
+}
+
+/// A certified key rotation record of `validator_index` to
+/// `new_public_key_hex` over `registry`, activating at `activation_height`.
+fn rotation_record(
+    c: &C,
+    registry: &ValidatorRegistry,
+    validator_index: usize,
+    new_public_key_hex: &str,
+    activation_height: u64,
+) -> ValidatorRegistryUpdateRecord {
+    let mut rotated = registry.clone();
+    let record = &mut rotated.validators[validator_index];
+    let previous = ValidatorRegistryEntry {
+        node_id: record.node_id.clone(),
+        algorithm_id: record.algorithm_id.clone(),
+        public_key_hex: record.public_key_hex.clone(),
+        active: true,
+    };
+    record.public_key_hex = new_public_key_hex.to_string();
+    certify_validator_registry_update(
+        &cobalt_domain(&c.genesis),
+        &EssentialSubsetConfig {
+            validators: c.validators.clone(),
+            quorum: 5,
+        },
+        ValidatorRegistryUpdateRequest {
+            activation_height,
+            previous_registry_root: validator_registry_root(registry, &c.validators).unwrap(),
+            new_registry_root: validator_registry_root(&rotated, &c.validators).unwrap(),
+            previous_trust_graph_root: None,
+            new_trust_graph_root: None,
+            trust_graph_transition_id: None,
+            previous_validators: c.validators.clone(),
+            new_validators: c.validators.clone(),
+            operation: VALIDATOR_REGISTRY_OP_ROTATE_KEY.to_string(),
+            subject_node_id: previous.node_id.clone(),
+            previous_record: Some(previous.clone()),
+            new_record: Some(ValidatorRegistryEntry {
+                public_key_hex: new_public_key_hex.to_string(),
+                ..previous
+            }),
+        },
+        c.validators[..5].to_vec(),
+    )
+    .unwrap()
+}
+
+/// Review of 36e1a4c48, point 5: the refusal at activation projects with the
+/// registry root checks activation applies. A rotation binding a root that
+/// is no longer current cannot apply at all; it is left to activation (which
+/// fails closed on it, as before the refusal existed) and not recorded as
+/// refused merely because it would also share a key.
+#[test]
+fn refusal_at_activation_leaves_an_update_with_a_stale_root_to_activation() {
+    let c = chain("refusal-stale-root", 6);
+    schedule_gate(&c, 1);
+    let genesis_registry =
+        read_validator_registry_file(&c.dir.join(VALIDATOR_REGISTRY_FILE)).unwrap();
+    let fresh = bytes_to_hex(&ml_dsa_65_keygen_from_seed(&[234; 32]).public_key);
+    let applied = rotation_record(&c, &genesis_registry, 1, &fresh, 1);
+    let taken = genesis_registry.validators[5].public_key_hex.clone();
+    let stale = rotation_record(&c, &genesis_registry, 0, &taken, 2);
+    let mut registry = genesis_registry.clone();
+    registry.validators[1].public_key_hex = fresh;
+    let mut governance = c.store.read_governance().unwrap();
+    governance.validator_registry_updates = vec![applied, stale.clone()];
+    let refused = crate::block_replay_wallet::validator_registry_updates_refused_at_activation(
+        &c.genesis,
+        &governance,
+        &registry,
+        2,
+    )
+    .unwrap();
+    assert!(
+        refused.iter().all(|refusal| refusal.update_id != stale.update_id),
+        "a stale-root update is not refused"
+    );
+    // The same rotation over the root it binds is refused.
+    governance.validator_registry_updates = vec![stale.clone()];
+    let refused = crate::block_replay_wallet::validator_registry_updates_refused_at_activation(
+        &c.genesis,
+        &governance,
+        &genesis_registry,
+        2,
+    )
+    .unwrap();
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0].update_id, stale.update_id);
+}
+
+/// Review of 36e1a4c48, point 5: a reactivation admitted before the gate whose
+/// (unchanged) key is now an active validator's is refused at activation.
+#[test]
+fn refusal_at_activation_covers_a_pre_gate_reactivation() {
+    let mut c = chain("refusal-reactivate", 6);
+    schedule_gate(&c, 1);
+    let mut registry = read_validator_registry_file(&c.dir.join(VALIDATOR_REGISTRY_FILE)).unwrap();
+    let reused = registry.validators[5].public_key_hex.clone();
+    registry.validators.truncate(5);
+    registry.validators[0].public_key_hex = reused.clone();
+    write_validator_registry_file(&c.dir.join(VALIDATOR_REGISTRY_FILE), &registry).unwrap();
+    c.validators.truncate(5);
+    let update = certify_validator_registry_update(
+        &cobalt_domain(&c.genesis),
+        &EssentialSubsetConfig {
+            validators: c.validators.clone(),
+            quorum: 4,
+        },
+        joining_request(&c, "validator-5", &reused, true, 2),
+        c.validators[..4].to_vec(),
+    )
+    .unwrap();
+    let mut governance = c.store.read_governance().unwrap();
+    set_active_validator_ids(&mut governance, c.validators.clone()).unwrap();
+    governance.validator_registry_updates = vec![update.clone()];
+    let refused = crate::block_replay_wallet::validator_registry_updates_refused_at_activation(
+        &c.genesis,
+        &governance,
+        &registry,
+        2,
+    )
+    .unwrap();
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0].update_id, update.update_id);
+}

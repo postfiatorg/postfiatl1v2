@@ -126,7 +126,7 @@ impl Committee {
             })
     }
 
-    fn key(&self, validator: &str) -> Option<&(String, String)> {
+    pub(crate) fn key(&self, validator: &str) -> Option<&(String, String)> {
         self.keys.get(validator)
     }
 }
