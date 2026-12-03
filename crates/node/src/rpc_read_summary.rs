@@ -60,7 +60,8 @@ impl RpcReadSummaryV1 {
 
 /// Writes the summary of the commit that produced `meta`. Called by the
 /// committer, after the database commit and before the tip sidecar. A summary
-/// that cannot be built is removed, so readers fall back to the store.
+/// that cannot be built or is over the read limit is not written (the commit
+/// removed the previous one), so readers fall back to the store.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn write_rpc_read_summary(
     store: &NodeStore,
@@ -84,7 +85,17 @@ pub(super) fn write_rpc_read_summary(
         committed_registry,
     )
     .and_then(|summary| serde_json::to_vec(&summary).map_err(invalid_data))
-    .and_then(|bytes| postfiat_storage::atomic_write(&path, bytes));
+    .and_then(|bytes| {
+        // A summary the reader would refuse is not written: readers fall
+        // back to the store, and the commit saves the write.
+        if bytes.len() as u64 > RPC_READ_SUMMARY_MAX_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "read summary over the size limit",
+            ));
+        }
+        postfiat_storage::atomic_write(&path, bytes)
+    });
     if written.is_err() {
         let _ = std::fs::remove_file(&path);
     }
@@ -323,15 +334,26 @@ mod tests {
                 .first()
                 .and_then(|block| block.header.block_time_ms);
             let transactional = store.transactional_store().expect("store");
+            let ledger = store.read_ledger().expect("ledger");
+            let governance = store.read_governance().expect("governance");
+            // What a commit adds: the removal before it and the write after it.
+            let started = std::time::Instant::now();
+            remove_rpc_read_summary(&data_dir).expect("remove summary");
+            let removed = started.elapsed();
             write_rpc_read_summary(
                 &store,
                 &genesis,
                 &meta,
                 transactional.database_path(),
                 tip_time,
-                &store.read_ledger().expect("ledger"),
-                &store.read_governance().expect("governance"),
+                &ledger,
+                &governance,
                 None,
+            );
+            println!(
+                "summary removal {:.3} ms, write {:.3} ms",
+                removed.as_secs_f64() * 1000.0,
+                (started.elapsed() - removed).as_secs_f64() * 1000.0
             );
         }
         let bytes = std::fs::metadata(data_dir.join(RPC_READ_SUMMARY_FILE))
