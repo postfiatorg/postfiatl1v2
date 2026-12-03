@@ -3870,14 +3870,9 @@ fn transport_block_vote_request_with_retries(
                 // until its deadline, outside the retry budget, unless the
                 // refusal is permanent; an all-votes round, which has no
                 // phase deadline, takes a refusal as final.
-                let refusal = error.starts_with(TRANSPORT_BLOCK_VOTE_REFUSAL_PREFIX);
-                let final_refusal = refusal
-                    && (phase.is_none()
-                        || PERMANENT_VOTE_REFUSALS
-                            .iter()
-                            .any(|permanent| error.contains(permanent)));
-                let retry_until_deadline = refusal && !final_refusal;
-                if !retry_until_deadline {
+                let retry = vote_attempt_retry(&error, phase.is_some());
+                let final_refusal = retry.final_refusal;
+                if retry.budgeted {
                     budgeted_attempts += 1;
                 }
                 let entry = format!("attempt {attempt}: {error}");
@@ -3893,12 +3888,7 @@ fn transport_block_vote_request_with_retries(
                         retry_errors.join("; ")
                     ));
                 }
-                let backoff_ms = if retry_until_deadline {
-                    retry_backoff_ms.max(MIN_REFUSAL_RETRY_BACKOFF_MS)
-                } else {
-                    retry_backoff_ms
-                };
-                let backoff = Duration::from_millis(backoff_ms)
+                let backoff = Duration::from_millis(retry_backoff_ms.max(retry.min_backoff_ms))
                     .min(phase.map_or(Duration::MAX, PeerVotePhase::remaining));
                 if !backoff.is_zero() {
                     let sleep_start = Instant::now();
@@ -3910,6 +3900,46 @@ fn transport_block_vote_request_with_retries(
     }
 }
 
+/// What the retry loop of one vote request does after a failed attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VoteAttemptRetry {
+    /// The answer is final for this request: no further attempt.
+    final_refusal: bool,
+    /// The attempt uses the retry budget (`--send-retries`).
+    budgeted: bool,
+    /// Lowest pause before the next attempt.
+    min_backoff_ms: u64,
+}
+
+fn vote_attempt_retry(error: &str, in_phase: bool) -> VoteAttemptRetry {
+    // The peer's service did not take the connection: never an answer to
+    // the vote. An early-quorum phase asks again until its deadline; an
+    // all-votes round counts it as a failed attempt, as a connect error.
+    if error.starts_with(TRANSPORT_CONNECTION_REFUSAL_PREFIX) {
+        return VoteAttemptRetry {
+            final_refusal: false,
+            budgeted: !in_phase,
+            min_backoff_ms: MIN_CONNECTION_REFUSAL_RETRY_BACKOFF_MS,
+        };
+    }
+    let refusal = error.starts_with(TRANSPORT_BLOCK_VOTE_REFUSAL_PREFIX);
+    let final_refusal = refusal
+        && (!in_phase
+            || PERMANENT_VOTE_REFUSALS
+                .iter()
+                .any(|permanent| error.contains(permanent)));
+    let retry_until_deadline = refusal && !final_refusal;
+    VoteAttemptRetry {
+        final_refusal,
+        budgeted: !retry_until_deadline,
+        min_backoff_ms: if retry_until_deadline {
+            MIN_REFUSAL_RETRY_BACKOFF_MS
+        } else {
+            0
+        },
+    }
+}
+
 /// Refusals that cannot clear for this proposal; every other refusal (most
 /// often a peer that has not applied the parent block yet) is retried until
 /// the phase deadline.
@@ -3918,6 +3948,11 @@ const PERMANENT_VOTE_REFUSALS: &[&str] = &["conflicting block proposal vote alre
 /// Lowest pause between refusals retried until the phase deadline, so a
 /// zero `--retry-backoff-ms` does not turn them into a busy loop.
 const MIN_REFUSAL_RETRY_BACKOFF_MS: u64 = 50;
+
+/// Lowest pause after a `connection` rejection, so a peer at its
+/// open-connection cap is not dialed again at once and each new attempt does
+/// not sign its request again within milliseconds.
+const MIN_CONNECTION_REFUSAL_RETRY_BACKOFF_MS: u64 = 1_000;
 
 /// Default overall deadline of one vote phase (prepare or precommit) in an
 /// early-quorum round (`rpc-serve --finality-vote-phase-deadline-ms`), which is also the total time any one vote request in
@@ -4511,11 +4546,16 @@ fn observe_block_vote_request(
             Some(report.response.vote.vote.vote_id.clone()),
             None,
         ),
-        Err(error) if error.contains("transport block vote rejected by") => (
-            BlockVoteOutcome::Refused,
-            None,
-            Some(vote_refusal_class(error)),
-        ),
+        Err(error)
+            if error.contains("transport block vote rejected by")
+                || error.contains(TRANSPORT_CONNECTION_REFUSAL_PREFIX) =>
+        {
+            (
+                BlockVoteOutcome::Refused,
+                None,
+                Some(vote_refusal_class(error)),
+            )
+        }
         // The validator answered, with a vote the certificates would not
         // accept: checked by the transport (signature, target) or by the
         // early-quorum count (REJECTED_VOTE_REPLY_PREFIX).

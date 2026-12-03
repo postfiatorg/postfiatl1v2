@@ -974,3 +974,80 @@ mod request_slot_tests {
         drain.join().expect("drain thread");
     }
 }
+
+/// A `connection` rejection (the peer's service is at its open-connection cap
+/// or shutting down) says nothing about the vote: the request is tried again
+/// after a pause, and its record class does not carry the connection count.
+#[cfg(test)]
+mod connection_refusal_vote_tests {
+    use super::*;
+
+    fn connection_rejection_line(open_connections: usize) -> String {
+        serde_json::json!({
+            "schema": "postfiat-transport-validator-serve-rejection-v1",
+            "node_id": "validator-3",
+            "topology_id": "topology-1",
+            "connection_index": 900,
+            "kind": "connection",
+            "error": format!(
+                "transport validator service refused the connection: {open_connections} \
+                 connections open, the limit is 256; connect again later"
+            ),
+            "state": {
+                "schema": TRANSPORT_HELLO_SCHEMA,
+                "node_id": "validator-3",
+                "topology_id": "topology-1",
+                "chain_id": "postfiat-local",
+                "genesis_hash": "a",
+                "protocol_version": 1,
+                "state_root": "state",
+                "block_height": 6,
+                "block_tip_hash": "tip"
+            }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn connection_refusal_is_retried_after_a_pause_and_has_a_stable_class() {
+        let first = parse_transport_block_vote_response(&connection_rejection_line(256))
+            .expect_err("a connection rejection is no vote");
+        let second = parse_transport_block_vote_response(&connection_rejection_line(300))
+            .expect_err("a connection rejection is no vote");
+        for in_phase in [true, false] {
+            let retry = vote_attempt_retry(&first, in_phase);
+            assert!(
+                !retry.final_refusal,
+                "a connection refusal ended the vote request (early-quorum phase: {in_phase}): \
+                 {retry:?}"
+            );
+            assert!(
+                retry.min_backoff_ms >= 1_000,
+                "a connection refusal is retried after {} ms (early-quorum phase: {in_phase})",
+                retry.min_backoff_ms
+            );
+        }
+        let class = |error: &str| {
+            observe_block_vote_request(
+                "validator-3",
+                &Err(format!(
+                    "transport block vote request to `validator-3` failed after 3 attempts: \
+                     attempt 3: {error}"
+                )),
+                1.0,
+            )
+            .refusal_class
+        };
+        assert_eq!(
+            class(&first),
+            class(&second),
+            "the record class changes with the connection count"
+        );
+        assert!(class(&first).is_some());
+        // A vote refusal is still final in an all-votes round.
+        let refused = "transport block vote rejected by `validator-3` for `block_vote_request`: \
+                       no";
+        assert!(vote_attempt_retry(refused, false).final_refusal);
+        assert!(!vote_attempt_retry(refused, true).final_refusal);
+    }
+}

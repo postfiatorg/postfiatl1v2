@@ -961,6 +961,13 @@ pub(super) fn parse_transport_block_proposal_response(
 /// rejection, as opposed to a transport failure.
 pub(super) const TRANSPORT_BLOCK_VOTE_REFUSAL_PREFIX: &str = "transport block vote rejected by";
 
+/// Prefix of the error for a vote request whose connection the peer's service
+/// did not take (rejection kind `connection`: at its open-connection cap or
+/// shutting down). It says nothing about the vote: the request is tried
+/// again. The changing detail stays in backquotes, out of the record class.
+pub(super) const TRANSPORT_CONNECTION_REFUSAL_PREFIX: &str =
+    "transport vote request connection refused by";
+
 pub(super) fn parse_transport_block_vote_response(
     line: &str,
 ) -> Result<TransportBlockVoteResponse, String> {
@@ -971,6 +978,13 @@ pub(super) fn parse_transport_block_vote_response(
     if schema == "postfiat-transport-validator-serve-rejection-v1" {
         let rejection: TransportValidatorServeRejection = serde_json::from_str(line)
             .map_err(|error| format!("transport validator rejection parse failed: {error}"))?;
+        if rejection.kind == "connection" {
+            return Err(format!(
+                "{TRANSPORT_CONNECTION_REFUSAL_PREFIX} `{}` (`{}`): connection refused, connect \
+                 again later",
+                rejection.node_id, rejection.error
+            ));
+        }
         return Err(format!(
             "{TRANSPORT_BLOCK_VOTE_REFUSAL_PREFIX} `{}` for `{}`: {}",
             rejection.node_id, rejection.kind, rejection.error
