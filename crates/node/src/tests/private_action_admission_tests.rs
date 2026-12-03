@@ -159,7 +159,7 @@
             asset_id: fixture.asset_id.clone(),
             amount,
             fee: 0,
-            note_seed_hex: bytes_to_hex(&[tag; 32]),
+            note_seed_hex: Some(bytes_to_hex(&[tag; 32])),
             encrypted_output_hex: None,
             ingress_file: ingress_file.clone(),
             note_file: fixture.data_dir.join(format!("private-note-{tag}.json")),
@@ -245,7 +245,7 @@
         let domain: postfiat_types::PrivateActionDomain =
             serde_json::from_value(vectors["domain"].clone()).expect("vector domain");
         let positive = vectors["positive"].as_array().expect("positive vectors");
-        assert_eq!(positive.len(), 3);
+        assert_eq!(positive.len(), 4);
         for vector in positive {
             let action_json = vector["action_json"].as_str().unwrap();
             let action = decode_private_action(action_json).expect("vector decodes");

@@ -881,6 +881,9 @@ pub struct AssetExecutionCompatibility {
     /// Governance `navcoin_vault_safety_v1_activation_height`. `None` keeps
     /// the historical rounding and B23 mint rules for replay.
     pub navcoin_vault_safety_v1_activation_height: Option<u64>,
+    /// Governance `orchard_ingress_binding_v1_activation_height`. `None` keeps
+    /// historical ingress v2 and disclosed-egress rules for replay.
+    pub orchard_ingress_binding_v1_activation_height: Option<u64>,
     /// Refuse owned deposits when no FastPay committee admits orders now or later.
     pub fastpay_committee_rules_v1_activation_height: Option<u64>,
     /// FastPay recovery v2 (`fastpay_recovery_v2_activation_height`, genesis
@@ -967,6 +970,7 @@ impl AssetExecutionCompatibility {
             nft_scaling_v1_activation_height: None,
             asset_gate_v1_activation_height: None,
             navcoin_vault_safety_v1_activation_height: None,
+            orchard_ingress_binding_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
         }
@@ -1005,6 +1009,7 @@ impl AssetExecutionCompatibility {
             nft_scaling_v1_activation_height: None,
             asset_gate_v1_activation_height: None,
             navcoin_vault_safety_v1_activation_height: None,
+            orchard_ingress_binding_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
         }
@@ -1043,6 +1048,7 @@ impl AssetExecutionCompatibility {
             nft_scaling_v1_activation_height: None,
             asset_gate_v1_activation_height: None,
             navcoin_vault_safety_v1_activation_height: None,
+            orchard_ingress_binding_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
         }
@@ -1081,6 +1087,7 @@ impl AssetExecutionCompatibility {
             nft_scaling_v1_activation_height: None,
             asset_gate_v1_activation_height: None,
             navcoin_vault_safety_v1_activation_height: None,
+            orchard_ingress_binding_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
         }
@@ -1119,6 +1126,7 @@ impl AssetExecutionCompatibility {
             nft_scaling_v1_activation_height: None,
             asset_gate_v1_activation_height: None,
             navcoin_vault_safety_v1_activation_height: None,
+            orchard_ingress_binding_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
         }
@@ -1340,6 +1348,24 @@ impl AssetExecutionCompatibility {
     /// historical rules apply so archived blocks replay unchanged.
     pub fn navcoin_vault_safety_v1_active(&self, block_height: u64) -> bool {
         self.navcoin_vault_safety_v1_activation_height
+            .is_some_and(|a| a > 0 && block_height >= a)
+    }
+
+    pub const fn with_orchard_ingress_binding_v1_activation_height(
+        mut self,
+        activation_height: Option<u64>,
+    ) -> Self {
+        self.orchard_ingress_binding_v1_activation_height = activation_height;
+        self
+    }
+
+    /// From this height `asset_orchard_ingress_v2` must carry a valid
+    /// commitment opening matching the burned asset and amount under the
+    /// chain's pool domain, and `asset_orchard_egress_v1` enforces the
+    /// governed egress policy registry. Before it, or when unset, historical
+    /// behavior applies so archived chains replay byte-identically.
+    pub fn orchard_ingress_binding_v1_active(&self, block_height: u64) -> bool {
+        self.orchard_ingress_binding_v1_activation_height
             .is_some_and(|a| a > 0 && block_height >= a)
     }
 

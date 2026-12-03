@@ -1286,7 +1286,7 @@ fn prepare_issue_swap(
             asset_id: quote.input_asset_id.clone(),
             amount: quote.input_amount_atoms,
             fee: 0,
-            note_seed_hex: random_hex(32)?,
+            note_seed_hex: None,
             encrypted_output_hex: None,
             ingress_file: ingress_file.clone(),
             note_file: ingress_note_file.clone(),

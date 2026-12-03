@@ -4426,6 +4426,7 @@ fn build_governance_batch_proposal(
 
     verify_storage_commitment_action_readiness(store, &genesis, &batch, &chain_tip)?;
     ensure_governance_batch_lifecycle_ready(&genesis, &batch, block_height)?;
+    ensure_orchard_ingress_binding_v1_activation_earlier(&genesis, &governance, &batch)?;
     let receipts = crate::execution_actions::execute_governance_batch_with_replay(
         &mut governance,
         Some(&mut ledger),
@@ -4539,6 +4540,7 @@ fn build_shielded_batch_proposal_with_timings(
     timings.activation_ms = node_timing_elapsed_ms(stage_start);
 
     consensus_artifacts::check_pq_block(&genesis, &governance, block_height, [&batch])?;
+    reject_unset_orchard_ingress_binding_openings(&genesis, &governance, &batch)?;
     pq_pool_state::precheck_batch(shielded.pq_pool_v1.as_ref(), &batch, block_height)
         .map_err(|code| io::Error::new(io::ErrorKind::InvalidData, code))?;
     verify_shielded_action_batch_id(&genesis, &batch)?;

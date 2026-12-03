@@ -8,6 +8,7 @@ const os = require('os');
 const path = require('path');
 
 const {
+  assertNoShieldedPrivateMaterial,
   buildNavswapQuoteResponse,
   buildNavswapRunResponse,
   buildShieldedCertifiedRoundArgs,
@@ -22,6 +23,7 @@ const {
   executeNavswapIdempotentRequest,
   executeNavswapRun,
   executeShieldedNavswapEgress,
+  executeShieldedNavswapIngressPreflight,
   executeShieldedNavswapProverReadiness,
   executeShieldedNavswapQuote,
   executeShieldedNavswapSwap,
@@ -43,6 +45,7 @@ const {
   prepareNavswapWalletActionBatch,
   server: navswapHttpServer,
   runShieldedLaggardCatchUp,
+  validateShieldedIngressPayload,
   shieldedPrivateEgressDisclosureFields,
   shieldedPrivateEgressDisclosureHash,
   verifyAtomicTemplateResult,
@@ -555,6 +558,94 @@ async function testShieldedNavswapSwapGateRequiresFreshOpaqueAction() {
         privateField,
       );
     }
+
+    // Narrowed commitment_opening guard: swap payloads must NEVER allow commitment_opening,
+    // and non-ingress / malformed openings must fail closed.
+    const swapWithCommitmentOpening = await executeShieldedNavswapSwap({
+      route: 'shielded_navswap',
+      wallet_address: quote.wallet_address,
+      quote,
+      quote_binding_hash: quote.quote_binding_hash,
+      commitment_opening: {
+        g_d: '22'.repeat(32),
+        pk_d: '33'.repeat(32),
+        rho: '44'.repeat(32),
+        psi: '55'.repeat(32),
+        rcm: '66'.repeat(32),
+      },
+      swap_action_json: JSON.stringify(opaqueAction),
+    });
+    assert.strictEqual(swapWithCommitmentOpening.ok, false);
+    assert.strictEqual(
+      swapWithCommitmentOpening.code,
+      'shielded_navswap_private_material_rejected',
+      'swap request must reject commitment_opening',
+    );
+
+    const sampleIngressBody = {
+      wallet_address: 'pf0123456789abcdef0123456789abcdef01234567',
+      ingress_payload: {
+        pool_id: 'asset-orchard-v1',
+        asset_id: 'aa'.repeat(48),
+        amount: 7,
+        output_commitment: 'bb'.repeat(32),
+        encrypted_output: `5046414f454e4331${'00'.repeat(64)}`,
+        burn_transaction: {
+          unsigned: {
+            source: 'pf0123456789abcdef0123456789abcdef01234567',
+            transaction_kind: 'asset_burn',
+            asset_burn: {
+              owner: 'pf0123456789abcdef0123456789abcdef01234567',
+              issuer: 'pf1111111111111111111111111111111111111111',
+              asset_id: 'aa'.repeat(48),
+              amount: 7,
+            },
+          },
+          signature_hex: '77',
+        },
+        commitment_opening: {
+          g_d: '22'.repeat(32),
+          pk_d: '33'.repeat(32),
+          rho: '44'.repeat(32),
+          psi: '55'.repeat(32),
+          rcm: '66'.repeat(32),
+        },
+      },
+    };
+    const sampleIngressConfig = {
+      max_amount_atoms: '1000',
+      supported_assets: [{ asset_id: 'aa'.repeat(48), symbol: 'a651' }],
+    };
+    // Default call (non-ingress) rejects commitment_opening; explicit ingress option accepts exact 5-field hex.
+    assert.throws(
+      () => assertNoShieldedPrivateMaterial(sampleIngressBody),
+      (err) => err.code === 'shielded_navswap_private_material_rejected',
+    );
+    assert.doesNotThrow(
+      () => assertNoShieldedPrivateMaterial(sampleIngressBody, { allowIngressCommitmentOpening: true }),
+    );
+    // Non-string array value must fail both the private-material guard and validateShieldedIngressPayload.
+    const arrayOpeningBody = {
+      ...sampleIngressBody,
+      ingress_payload: {
+        ...sampleIngressBody.ingress_payload,
+        commitment_opening: {
+          ...sampleIngressBody.ingress_payload.commitment_opening,
+          g_d: ['22'.repeat(32)],
+        },
+      },
+    };
+    assert.throws(
+      () => assertNoShieldedPrivateMaterial(arrayOpeningBody, { allowIngressCommitmentOpening: true }),
+      (err) => err.code === 'shielded_navswap_private_material_rejected',
+    );
+    assert.throws(
+      () => validateShieldedIngressPayload(arrayOpeningBody, sampleIngressConfig),
+      (err) => err.code === 'shielded_ingress_commitment_opening_invalid',
+    );
+    assert.doesNotThrow(
+      () => validateShieldedIngressPayload(sampleIngressBody, sampleIngressConfig),
+    );
 
     const mismatchedBinding = await executeShieldedNavswapSwap({
       route: 'shielded_navswap',
@@ -4219,9 +4310,171 @@ async function testAtomicTemplateEndpointExecutesRpcAndVerifies() {
   assert.deepStrictEqual(response.events, [{ type: 'stubbed_rpc' }]);
 }
 
+async function testShieldedNavswapIngressPreflightStatusPropagationAndFailClosed() {
+  const wallet = 'pf0123456789abcdef0123456789abcdef01234567';
+  const a652AssetId = 'a'.repeat(96);
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'postfiat-preflight-test-'));
+  const fakeNodeBin = path.join(tmpDir, 'fake-postfiat-node');
+  const fakeKeyFile = path.join(tmpDir, 'fake-key.json');
+  fs.writeFileSync(fakeNodeBin, '#!/bin/sh\nexit 0\n');
+  fs.writeFileSync(fakeKeyFile, '{}\n');
+  const env = {
+    A652_ASSET_ID: a652AssetId,
+    NAVSWAP_SHIELDED_INGRESS_MAX_AMOUNT_ATOMS: '1000',
+    NAVSWAP_ENABLE_SHIELDED_INGRESS: 'true',
+    NAVSWAP_SHIELDED_INGRESS_NODE_BIN: fakeNodeBin,
+    NAVSWAP_SHIELDED_INGRESS_DATA_DIR: tmpDir,
+    NAVSWAP_SHIELDED_INGRESS_TOPOLOGY: path.join(tmpDir, 'topology.json'),
+    NAVSWAP_SHIELDED_INGRESS_KEY_FILE: fakeKeyFile,
+  };
+  const baseBody = {
+    wallet_address: wallet,
+    asset_id: a652AssetId,
+    amount_atoms: '25',
+  };
+  const makeRpcStub = (statusHandler) => async (_host, _port, request) => {
+    if (request.method === 'asset_info') {
+      return {
+        ok: true,
+        result: {
+          asset: {
+            asset_id: request.params.asset_id,
+            issuer: 'pf1111111111111111111111111111111111111111',
+            precision: 6,
+          },
+        },
+      };
+    }
+    if (request.method === 'status') {
+      return statusHandler();
+    }
+    throw new Error(`unexpected RPC method ${request.method}`);
+  };
+
+  try {
+    await withEnvAsync(env, async () => {
+      // 1. Unset (field absent and explicit null): ok=true, activation height null, no commitment_opening disclosure.
+      for (const statusResult of [
+        { height: 10 },
+        { height: 10, orchard_ingress_binding_v1_activation_height: null, orchard_ingress_binding_v1_active: null },
+      ]) {
+        const preflight = await executeShieldedNavswapIngressPreflight(
+          baseBody,
+          makeRpcStub(() => ({ ok: true, result: statusResult })),
+        );
+        assert.strictEqual(preflight.ok, true);
+        assert.strictEqual(preflight.status, 'ready');
+        assert.strictEqual(preflight.orchard_ingress_binding_v1_activation_height, null);
+        assert.strictEqual(preflight.orchard_ingress_binding_v1_active, null);
+        assert.strictEqual(preflight.public_disclosure.includes('commitment_opening'), false);
+      }
+
+      // 2. Scheduled (height set, active=false): exposes height, active=false, discloses commitment_opening.
+      const scheduled = await executeShieldedNavswapIngressPreflight(
+        baseBody,
+        makeRpcStub(() => ({
+          ok: true,
+          result: {
+            height: 10,
+            orchard_ingress_binding_v1_activation_height: 500,
+            orchard_ingress_binding_v1_active: false,
+          },
+        })),
+      );
+      assert.strictEqual(scheduled.ok, true);
+      assert.strictEqual(scheduled.status, 'ready');
+      assert.strictEqual(scheduled.orchard_ingress_binding_v1_activation_height, 500);
+      assert.strictEqual(scheduled.orchard_ingress_binding_v1_active, false);
+      assert.strictEqual(scheduled.public_disclosure.includes('commitment_opening'), true);
+
+      // 3. Active (height set, active=true): exposes height, active=true, discloses commitment_opening.
+      const active = await executeShieldedNavswapIngressPreflight(
+        baseBody,
+        makeRpcStub(() => ({
+          ok: true,
+          result: {
+            height: 500,
+            orchard_ingress_binding_v1_activation_height: 500,
+            orchard_ingress_binding_v1_active: true,
+          },
+        })),
+      );
+      assert.strictEqual(active.ok, true);
+      assert.strictEqual(active.status, 'ready');
+      assert.strictEqual(active.orchard_ingress_binding_v1_activation_height, 500);
+      assert.strictEqual(active.orchard_ingress_binding_v1_active, true);
+      assert.strictEqual(active.public_disclosure.includes('commitment_opening'), true);
+
+      // 4. Status RPC error, transport throw, malformed status object, and invalid height all fail closed.
+      const rpcFailure = await executeShieldedNavswapIngressPreflight(
+        baseBody,
+        makeRpcStub(() => ({
+          ok: false,
+          error: { code: 'status_unavailable', message: 'validator status RPC unavailable' },
+        })),
+      );
+      assert.strictEqual(rpcFailure.ok, false);
+      assert.strictEqual(rpcFailure.code, 'shielded_ingress_status_unavailable');
+      assert.strictEqual(rpcFailure.rpc_error_code, 'status_unavailable');
+      assert.notStrictEqual(rpcFailure.status, 'ready');
+
+      const transportFailure = await executeShieldedNavswapIngressPreflight(
+        baseBody,
+        makeRpcStub(() => {
+          const err = new Error('connect ECONNREFUSED 127.0.0.1:27650');
+          err.code = 'ECONNREFUSED';
+          throw err;
+        }),
+      );
+      assert.strictEqual(transportFailure.ok, false);
+      assert.strictEqual(transportFailure.code, 'shielded_ingress_status_unavailable');
+      assert.strictEqual(transportFailure.rpc_error_code, 'ECONNREFUSED');
+      assert.notStrictEqual(transportFailure.status, 'ready');
+
+      const malformedNullStatus = await executeShieldedNavswapIngressPreflight(
+        baseBody,
+        makeRpcStub(() => ({
+          ok: true,
+          result: null,
+        })),
+      );
+      assert.strictEqual(malformedNullStatus.ok, false);
+      assert.strictEqual(malformedNullStatus.code, 'shielded_ingress_status_unavailable');
+      assert.notStrictEqual(malformedNullStatus.status, 'ready');
+
+      const malformedArrayStatus = await executeShieldedNavswapIngressPreflight(
+        baseBody,
+        makeRpcStub(() => ({
+          ok: true,
+          result: [],
+        })),
+      );
+      assert.strictEqual(malformedArrayStatus.ok, false);
+      assert.strictEqual(malformedArrayStatus.code, 'shielded_ingress_status_unavailable');
+      assert.notStrictEqual(malformedArrayStatus.status, 'ready');
+
+      const invalidHeight = await executeShieldedNavswapIngressPreflight(
+        baseBody,
+        makeRpcStub(() => ({
+          ok: true,
+          result: {
+            height: 10,
+            orchard_ingress_binding_v1_activation_height: 0,
+          },
+        })),
+      );
+      assert.strictEqual(invalidHeight.ok, false);
+      assert.strictEqual(invalidHeight.code, 'shielded_ingress_status_unavailable');
+    });
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   testCapabilitiesGateUniswapHandoff();
   testShieldedNavswapCapabilitiesExposeQuotePreflight();
+  await testShieldedNavswapIngressPreflightStatusPropagationAndFailClosed();
   await testShieldedNavswapQuoteBindsLiquidityAndExpiry();
   await testShieldedNavswapSwapGateRequiresFreshOpaqueAction();
   await testShieldedNavswapSwapSubmitUsesWarmServiceForBatchOnly();

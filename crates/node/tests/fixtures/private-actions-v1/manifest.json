@@ -43,7 +43,7 @@
     "asset_orchard_ingress_v2": {
       "proof_system_id": null,
       "circuit_id": null,
-      "source": "Ingress v2 carries no zero-knowledge proof: a signed asset burn plus the output commitment and encrypted output (crates/types/src/shielded_bridge_governance.rs, AssetOrchardIngressV2ActionPayload)."
+      "source": "Ingress v2 carries no zero-knowledge proof: a signed asset burn plus the output commitment, PFAOENC1 encrypted output, and optional commitment_opening (g_d, pk_d, rho, psi, rcm) refused while orchard_ingress_binding_v1_activation_height is unset, accepted once scheduled, and required from the activation height on (crates/types/src/shielded_bridge_governance.rs, AssetOrchardIngressV2ActionPayload)."
     }
   },
   "atomic_shielded_batches": {

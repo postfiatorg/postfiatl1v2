@@ -706,7 +706,7 @@ mod private_action_six_validator_tests {
                 asset_id: asset_id.to_string(),
                 amount,
                 fee: 0,
-                note_seed_hex: postfiat_crypto_provider::bytes_to_hex(&[seed; 32]),
+                note_seed_hex: Some(postfiat_crypto_provider::bytes_to_hex(&[seed; 32])),
                 encrypted_output_hex: None,
                 ingress_file: ingress_file.clone(),
                 note_file: self.root.join(format!("note-{seed}.json")),
