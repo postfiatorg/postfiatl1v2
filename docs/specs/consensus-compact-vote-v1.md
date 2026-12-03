@@ -1,6 +1,6 @@
 # Consensus Compact Vote Format v1
 
-**Status:** Part A (rules A1 to A12) describes code that exists at the commit below. Part B (rules B1 to B12) is **proposed, not implemented**: no line of it runs in a validator.
+**Status:** Part A (rules A1 to A12) describes code that exists at the commit below. Part B (rules B1 to B12) is **proposed, not implemented**: no line of it runs in a validator. The vote set of Section 4 exists as types with its encoder and decoder only (`CompactVoteSet` in `crates/types/src/compact_vote.rs`; tests `golden_vote_set_bytes` and `certificate_sizes_match_the_spec` fix its bytes and the sizes of Sections 2 and 4.4).
 **Locked** on 3 December 2026 at the Text Improvement Harness full gate, scored without this paragraph: 88.83/100 (GPT-6 Astra Pro 86.80, Claude Fable 5.1 89.20, GLM 5.3 90.50 over four stored runs, its third run having failed three attempts with empty answers; run group `consensus-compact-vote-v1-r1`; scored content SHA-256 `bc8d029a6b3df9ce…`; Task Node task `task_d30c2707a24a6de556dde08c4e71bb5d`). The score checks the writing, not the design. The judges' common point is open: the certificate id preimage of B9 and a test vector of Section 4 are not written out byte by byte.
 **Version scope:** `postfiatl1v2` `main` at `8564eb18d`. Every cited file, line, function, type and test is read at that commit.
 **Component:** consensus; networking for the frame that carries a block.
