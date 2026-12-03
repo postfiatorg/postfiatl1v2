@@ -3545,13 +3545,37 @@ nit = 0
                 self.assertEqual(rc_ng_plain, 0, rep_ng_plain)
                 self.assertEqual(rep_ng_plain["errors"], [])
                 self.assertTrue(
-                    any("not inside a git repository" in w for w in rep_ng_plain["warnings"]),
+                    any(
+                        "not inside a git repository" in w and "[scope].paths existence" in w
+                        for w in rep_ng_plain["warnings"]
+                    ),
+                    rep_ng_plain["warnings"],
+                )
+                self.assertTrue(
+                    any(
+                        "not inside a git repository" in w and "closed_by commit reachability" in w
+                        for w in rep_ng_plain["warnings"]
+                    ),
                     rep_ng_plain["warnings"],
                 )
                 rc_ng_strict, rep_ng_strict = run_checker(dst, "--strict")
                 self.assertEqual(rc_ng_strict, 1)
                 self.assertTrue(
-                    any("not inside a git repository" in e and "--strict" in e for e in rep_ng_strict["errors"]),
+                    any(
+                        "not inside a git repository" in e
+                        and "[scope].paths existence" in e
+                        and "--strict" in e
+                        for e in rep_ng_strict["errors"]
+                    ),
+                    rep_ng_strict["errors"],
+                )
+                self.assertTrue(
+                    any(
+                        "not inside a git repository" in e
+                        and "closed_by commit reachability" in e
+                        and "--strict" in e
+                        for e in rep_ng_strict["errors"]
+                    ),
                     rep_ng_strict["errors"],
                 )
 
@@ -3837,6 +3861,129 @@ nit = 0
             self.assertEqual(cr_m["state"], "passed")
             self.assertEqual(cr_m["reviewed_commit"], c2)
             self.assertEqual(cr_m["detail"], f"passed@{c2} (baseline {c1})")
+
+    def test_manifest_paths_reject_dirty_paths_and_traversal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            init_repo(tmp)
+            abs_existing = os.path.join(tmp, "docs", "specs", "demo.md")
+            with open(os.path.join(tmp, "superstructure", "demo", "component.toml"), "w") as fh:
+                fh.write(
+                    'id = "demo"\ntitle = "Demo"\nkind = "feature"\ncore = true\n'
+                    'visibility = "community"\nproof_not_applicable = "Fixture."\n\n'
+                    '[spec]\npath = "./docs/specs/demo.md"\n\n'
+                    '[[docs]]\npath = "docs/../docs/specs/demo.md"\n\n'
+                    '[[docs]]\npath = "docs//specs/demo.md"\n\n'
+                    f'[[docs]]\npath = "{abs_existing}"\n\n'
+                    '[[docs]]\npath = "docs\\\\specs\\\\demo.md"\n\n'
+                    '[assurance]\nrequired = ["spec-fact-check"]\n\n'
+                    '[code]\npaths = ["crates/demo//", " crates/demo", "crates/*"]\n'
+                )
+            with open(os.path.join(tmp, "superstructure", "priorities.toml"), "w") as fh:
+                fh.write(
+                    '[[priority]]\n'
+                    'id = "p1"\n'
+                    'title = "Dirty doc path"\n'
+                    f'document = "{abs_existing}"\n'
+                    'components = ["demo"]\n'
+                    'owner = "alice"\n'
+                )
+            rc, rep = run_checker(tmp)
+            self.assertEqual(rc, 1)
+            joined = "\n".join(rep["errors"])
+            self.assertIn("spec.path does not exist: ./docs/specs/demo.md", joined)
+            self.assertIn("docs.path does not exist: docs/../docs/specs/demo.md", joined)
+            self.assertIn("docs.path does not exist: docs//specs/demo.md", joined)
+            self.assertIn(f"docs.path does not exist: {abs_existing}", joined)
+            self.assertIn("docs.path does not exist: docs\\specs\\demo.md", joined)
+            self.assertIn("code.paths does not exist: crates/demo//", joined)
+            self.assertIn("code.paths does not exist:  crates/demo", joined)
+            self.assertIn("code.paths does not exist: crates/*", joined)
+            self.assertIn(f"priorities.toml #1: document {abs_existing} does not exist", joined)
+
+    def test_closed_by_shallow_clone_warns_for_absent_and_grafted_commits(self):
+        with tempfile.TemporaryDirectory() as outer:
+            src = os.path.join(outer, "src")
+            os.makedirs(src)
+            c1 = init_repo(src)
+            git(src, "tag", "old-c1")
+            with open(os.path.join(src, "docs", "specs", "demo.md"), "a") as fh:
+                fh.write("v2\n")
+            git(src, "add", "docs/specs/demo.md")
+            git(src, "commit", "-q", "-m", "second commit")
+            with open(os.path.join(src, "docs", "specs", "demo.md"), "a") as fh:
+                fh.write("v3\n")
+            git(src, "add", "docs/specs/demo.md")
+            git(src, "commit", "-q", "-m", "third commit")
+            c3 = subprocess.run(
+                ["git", "rev-parse", "--short=9", "HEAD"], cwd=src, check=True, capture_output=True, text=True
+            ).stdout.strip()
+            write_audit(
+                src,
+                "2026-12-02-spec-fact-check-ok.toml",
+                f'''component = "demo"
+method = "spec-fact-check"
+date = "2026-12-02"
+title = "Closed in c1 and c3"
+reviewed_commit = "{c3}"
+reviewer = "alice"
+reviewer_kind = "person"
+independent = true
+brief_sha256 = "not recorded"
+started = "not recorded"
+finished = "not recorded"
+result = "passed"
+closed_by = ["{c1}", "{c3}"]
+
+[scope]
+paths = ["docs/specs/demo.md"]
+
+[findings.open]
+blocker = 0
+should-fix = 0
+nit = 0
+
+[findings.closed]
+blocker = 1
+should-fix = 0
+nit = 0
+''',
+            )
+            git(src, "add", ".")
+            git(src, "commit", "-q", "-m", "add audit record")
+
+            shallow = os.path.join(outer, "shallow")
+            subprocess.run(
+                ["git", "clone", "-q", "--depth=2", f"file://{src}", shallow],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            # Case 1: c1 is absent past the shallow boundary (while c3 is within depth=2) -> warning, no ERROR.
+            rc1, rep1 = run_checker(shallow, "--strict")
+            self.assertEqual(rc1, 0, rep1)
+            self.assertEqual(rep1["errors"], [])
+            self.assertEqual(rep1["assured"], 1)
+            self.assertTrue(
+                any(f"closed_by commit '{c1}' not found in shallow clone" in w for w in rep1["warnings"]),
+                rep1["warnings"],
+            )
+
+            # Case 2: c1 is present in the object store past the shallow graft via fetched tag
+            # (git merge-base --is-ancestor exits 1) -> warning (no ERROR), not false ancestor error.
+            git(shallow, "fetch", "-q", "--depth=1", "origin", "tag", "old-c1")
+            self.assertIsNotNone(CS.resolve_commit(c1, root=shallow))
+            self.assertIs(CS.is_commit_in_head(c1, root=shallow), False)
+            rc2, rep2 = run_checker(shallow, "--strict")
+            self.assertEqual(rc2, 0, rep2)
+            self.assertEqual(rep2["errors"], [])
+            self.assertEqual(rep2["assured"], 1)
+            self.assertTrue(
+                any(
+                    f"closed_by commit '{c1}' ancestry could not be verified in shallow clone" in w
+                    for w in rep2["warnings"]
+                ),
+                rep2["warnings"],
+            )
 
 
 if __name__ == "__main__":

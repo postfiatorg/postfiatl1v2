@@ -15,7 +15,7 @@ Usage: scripts/check-superstructure [--json] [--strict] [--component <id>...] [-
 
 A broken manifest or malformed audit record is an error. A core component with no spec,
 with neither [[proofs]] nor proof_not_applicable, or with a required assurance method
-that has no current independent passed record is a gap: it is reported, and it fails
+that has no current valid passed record is a gap: it is reported, and it fails
 only with --strict.
 --check-urls fetches every declared post address and reports any that does not answer 200 as an error.
 """
@@ -101,15 +101,16 @@ AUDIT_FILE_RE = re.compile(
 
 
 def exists(p, root=ROOT):
-    if not isinstance(p, str) or not p.strip() or any(ch in GLOB_CHARS for ch in p):
+    norm = normalize_repo_path(p)
+    if norm is None:
         return False
-    return os.path.exists(os.path.join(root, p))
+    return os.path.exists(os.path.join(root, norm))
 
 
 def normalize_repo_path(p):
     if not isinstance(p, str) or not p or p != p.strip():
         return None
-    if p.startswith("/") or "\\" in p or any(ch in GLOB_CHARS for ch in p):
+    if p.startswith("/") or "\\" in p or "//" in p or any(ch in GLOB_CHARS for ch in p):
         return None
     norm = p.rstrip("/")
     if not norm:
@@ -633,9 +634,14 @@ def validate_audit_record(
                 else:
                     in_head = is_commit_in_head(rc_full, root=root)
                     if in_head is False:
-                        errors.append(
-                            f"{where}: closed_by commit '{c}' is not an ancestor of HEAD"
-                        )
+                        if git_shallow:
+                            warnings.append(
+                                f"{where}: closed_by commit '{c}' ancestry could not be verified in shallow clone"
+                            )
+                        else:
+                            errors.append(
+                                f"{where}: closed_by commit '{c}' is not an ancestor of HEAD"
+                            )
                     elif in_head is None:
                         if git_shallow:
                             warnings.append(
