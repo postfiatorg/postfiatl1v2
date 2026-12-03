@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+"""Block sizes under the vote formats of docs/specs/consensus-compact-vote-v1.md.
+
+  scripts/compact-vote-size-model STORE [STORE ...] [--json]
+
+Each STORE is a store or block file whose last block was made with every
+vote (scripts/block-byte-account-local). A block is rebuilt for each
+validator count, vote count, scheme and format from the STORE with that
+validator count, or from the last STORE, and its record is counted as
+serde_json writes it. Nothing is signed: signatures and keys are filler of
+the scheme's exact length, so the counts are exact and the content is not.
+
+Formats:
+  today   as stored now: hex signature and hex public key in every v2 vote
+  b       JSON as today, public key dropped, signature in base64
+  c       each certificate's votes replaced by one base64 field holding the
+          binary vote set of the spec (Section 6), the proposal's signature too
+
+The first table starts with each STORE's measured size beside the model's
+"today, ML-DSA-65, all votes" size; the two are equal when the model is right.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import copy
+import importlib.machinery
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+SCHEMES = {"ML-DSA-65": (1952, 3309), "ML-DSA-87": (2592, 4627)}
+FRAME_CAP = 4_194_304
+# Vote set (spec Section 6): version, kind, committee root (48), committee
+# size (u16), vote count (u16); each vote: position (u16), scheme tag (u8),
+# signature length (u16), signature.
+SET_HEADER = 1 + 1 + 48 + 2 + 2
+VOTE_OVERHEAD = 2 + 1 + 2
+
+
+def load_account():
+    loader = importlib.machinery.SourceFileLoader("block_byte_account", str(HERE / "block-byte-account"))
+    spec = importlib.util.spec_from_loader("block_byte_account", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def size(value) -> int:
+    return len(json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode())
+
+
+def b64_len(n: int) -> int:
+    return 4 * ((n + 2) // 3)
+
+
+def vote_set_len(votes: int, signature: int) -> int:
+    return SET_HEADER + votes * (VOTE_OVERHEAD + signature)
+
+
+def quorum(n: int) -> int:
+    return (2 * n) // 3 + 1
+
+
+def build(template: dict, n: int, v: int, scheme: str, fmt: str, sets=("block", "prepare", "precommit")) -> dict:
+    """The template block with n validators, v votes per set, in one format."""
+    pk, sig = SCHEMES[scheme]
+    block = copy.deepcopy(template)
+    header = block["header"]
+    names = sorted(f"validator-{i}" for i in range(n))
+    voters = names[:v]
+
+    certificate = header["certificate"]
+    cert_vote = certificate["votes"][0]
+    certificate["validators"] = names
+    certificate["votes"] = [dict(cert_vote, validator=name, algorithm_id=scheme, signature_hex="ab" * sig)
+                            for name in voters]
+    commit = header["consensus_v2_commit"]
+    for name in ("prepare_qc", "precommit_qc"):
+        qc = commit[name]
+        vote = qc["votes"][0]
+        qc["validators"] = names
+        qc["votes"] = []
+        for voter in voters:
+            entry = copy.deepcopy(vote)
+            entry["validator"] = voter
+            entry["signature"] = {"algorithm_id": scheme, "signer": voter,
+                                  "public_key_hex": "cd" * pk, "signature_hex": "ef" * sig}
+            qc["votes"].append(entry)
+    proposal = commit["proposal"]
+    proposal["signature"] = dict(proposal["signature"], algorithm_id=scheme,
+                                 public_key_hex="cd" * pk, signature_hex="ef" * sig)
+
+    if fmt == "b":
+        for vote in certificate["votes"]:
+            vote.pop("signature_hex")
+            vote["signature_b64"] = "A" * b64_len(sig)
+        for name in ("prepare_qc", "precommit_qc"):
+            for vote in commit[name]["votes"]:
+                vote["signature"].pop("public_key_hex")
+                vote["signature"].pop("signature_hex")
+                vote["signature"]["signature_b64"] = "A" * b64_len(sig)
+        proposal["signature"].pop("public_key_hex")
+        proposal["signature"].pop("signature_hex")
+        proposal["signature"]["signature_b64"] = "A" * b64_len(sig)
+    elif fmt == "c":
+        certificate.pop("votes")
+        certificate["vote_set"] = "A" * b64_len(vote_set_len(v, sig))
+        for name in ("prepare_qc", "precommit_qc"):
+            commit[name].pop("votes")
+            commit[name]["vote_set"] = "A" * b64_len(vote_set_len(v, sig))
+        proposal["signature"] = "A" * b64_len(vote_set_len(1, sig))
+    elif fmt != "today":
+        raise ValueError(fmt)
+
+    if "block" not in sets:
+        header.pop("certificate")
+        header.pop("certificate_id")
+    if "prepare" not in sets:
+        commit.pop("prepare_qc")
+    return block
+
+
+def certificate_part(block: dict) -> int:
+    """The certificate file part as escaped in a transport frame (see block-byte-account)."""
+    header = block["header"]
+    carried = {k: header[k] for k in ("certificate_id", "certificate", "consensus_v2_commit") if k in header}
+    text = json.dumps(carried, separators=(",", ":"), ensure_ascii=False)
+    return len(json.dumps(text, ensure_ascii=False).encode()) - 2
+
+
+def first_n_over(template, fmt, scheme, batch_bytes, envelope=16_384, all_votes=True, top=400):
+    for n in range(4, top + 1):
+        v = n if all_votes else quorum(n)
+        if certificate_part(build(template, n, v, scheme, fmt)) + batch_bytes + envelope > FRAME_CAP:
+            return n
+    return None
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("stores", type=Path, nargs="+")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    account = load_account()
+    templates = {}
+    for store in args.stores:
+        block = account.load_blocks(store)[-1]
+        templates[len(block["header"]["certificate"]["validators"])] = block
+    last = account.load_blocks(args.stores[-1])[-1]
+    out = {"checks": [], "options": [], "decisions": [], "frame": []}
+
+    def template_for(n):
+        return templates.get(n, last)
+
+    for n, block in sorted(templates.items()):
+        out["checks"].append({"validators": n, "measured": size(block),
+                              "model": size(build(block, n, n, "ML-DSA-65", "today"))})
+
+    for scheme in SCHEMES:
+        for n in (6, 16, 25):
+            row = {"scheme": scheme, "validators": n}
+            for fmt in ("today", "b", "c"):
+                row[fmt] = size(build(template_for(n), n, n, scheme, fmt))
+            row["c_vote_set_binary"] = vote_set_len(n, SCHEMES[scheme][1])
+            out["options"].append(row)
+
+    for scheme in SCHEMES:
+        for n in (6, 16, 25):
+            q = quorum(n)
+            template = template_for(n)
+            base = size(build(template, n, n, scheme, "c"))
+            out["decisions"].append({
+                "scheme": scheme, "validators": n, "quorum": q, "format_c_all_votes": base,
+                "quorum_only": size(build(template, n, q, scheme, "c")),
+                "no_block_certificate": size(build(template, n, n, scheme, "c", ("prepare", "precommit"))),
+                "precommit_only": size(build(template, n, n, scheme, "c", ("precommit",))),
+                "quorum_only_precommit_only": size(build(template, n, q, scheme, "c", ("precommit",))),
+            })
+
+    for scheme in SCHEMES:
+        for fmt in ("today", "b", "c"):
+            for batch in (2_000_000, 3_000_000):
+                out["frame"].append({
+                    "scheme": scheme, "format": fmt, "batch_bytes": batch,
+                    "first_n_over_cap_all_votes": first_n_over(last, fmt, scheme, batch),
+                    "first_n_over_cap_quorum_votes": first_n_over(last, fmt, scheme, batch, all_votes=False),
+                })
+
+    if args.json:
+        json.dump(out, sys.stdout, indent=2)
+        print()
+        return 0
+    for check in out["checks"]:
+        print(f"check n={check['validators']}: measured {check['measured']:,}, model {check['model']:,}")
+    print("\n| Scheme | n | today | (b) | (c) | (c) vote set, binary |\n| --- | ---: | ---: | ---: | ---: | ---: |")
+    for r in out["options"]:
+        print(f"| {r['scheme']} | {r['validators']} | {r['today']:,} | {r['b']:,} | {r['c']:,} | {r['c_vote_set_binary']:,} |")
+    print("\n| Scheme | n | q | (c) all votes | quorum only | no block certificate | precommit only | quorum, precommit only |")
+    print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    for r in out["decisions"]:
+        print(f"| {r['scheme']} | {r['validators']} | {r['quorum']} | {r['format_c_all_votes']:,} | {r['quorum_only']:,} | "
+              f"{r['no_block_certificate']:,} | {r['precommit_only']:,} | {r['quorum_only_precommit_only']:,} |")
+    print("\nFirst validator count whose certificate part + batch + 16 KiB envelope passes 4,194,304 bytes:")
+    print("| Scheme | Format | Batch | All votes | Quorum votes |\n| --- | --- | ---: | ---: | ---: |")
+    for r in out["frame"]:
+        print(f"| {r['scheme']} | {r['format']} | {r['batch_bytes']:,} | {r['first_n_over_cap_all_votes'] or '> 400'} | "
+              f"{r['first_n_over_cap_quorum_votes'] or '> 400'} |")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
