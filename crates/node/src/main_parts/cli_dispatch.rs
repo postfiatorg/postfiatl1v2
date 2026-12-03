@@ -62,6 +62,7 @@ use postfiat_node::{
     conformance_shielded_batch, consensus_v2_active_at, create_asset_orchard_egress,
     create_asset_orchard_egress_batch, create_asset_orchard_ingress,
     create_asset_orchard_ingress_batch, create_asset_orchard_private_egress,
+    generate_random_asset_orchard_note_seed_hex,
     create_asset_orchard_private_egress_batch, create_asset_orchard_private_primary_issue,
     create_asset_orchard_private_primary_issue_batch, create_asset_orchard_private_primary_redeem,
     create_asset_orchard_private_primary_redeem_batch, create_asset_orchard_swap_action,
