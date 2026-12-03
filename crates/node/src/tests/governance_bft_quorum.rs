@@ -3105,3 +3105,52 @@ fn governance_bft_refuses_a_pre_gate_update_with_a_stale_root_at_activation() {
     .unwrap();
     assert!(report.verified, "{report:?}");
 }
+
+/// Second read of #403, point 3: the refusal at activation compared sets of
+/// sharing ids. Over two pairs (5 on 0's key, 6 on 1's key), a rotation of
+/// validator-5 onto validator-1's key admitted before the gate leaves the
+/// sharing ids a subset (0 drops out) yet pairs 5 with 1 and 6, so one key
+/// ends on three ids. Activation now uses admission's pair rule and refuses it.
+#[test]
+fn governance_bft_refuses_at_activation_a_pre_gate_move_onto_another_pairs_key() {
+    let mut c = chain("pre-gate-move-pairs", 7);
+    let mut registry = read_validator_registry_file(&c.dir.join(VALIDATOR_REGISTRY_FILE)).unwrap();
+    for (id, owner) in [(5, 0), (6, 1)] {
+        registry.validators[id].public_key_hex = registry.validators[owner].public_key_hex.clone();
+        c.keys.validators[id] = ValidatorKeyRecord {
+            node_id: c.keys.validators[id].node_id.clone(),
+            ..c.keys.validators[owner].clone()
+        };
+    }
+    write_validator_registry_file(&c.dir.join(VALIDATOR_REGISTRY_FILE), &registry).unwrap();
+    write_validator_key_file(&c.dir.join(VALIDATOR_KEYS_FILE), &c.keys).unwrap();
+    let (gate, _) = signed_amendment_batch(
+        &c,
+        postfiat_types::GOVERNANCE_KIND_GOVERNANCE_BFT_QUORUM_V1_ACTIVATION_HEIGHT,
+        3,
+        5,
+        &[0, 1, 2, 3, 4],
+        "schedule-gate",
+    )
+    .unwrap();
+    assert!(apply_file(&c, gate).unwrap().iter().all(|r| r.accepted));
+    let onto_pair = registry.validators[1].public_key_hex.clone();
+    let rotation =
+        signed_key_rotation_batch_activating(&c, 5, &onto_pair, "move", &[0, 1, 2, 3, 4], 2)
+            .unwrap();
+    assert!(apply_file(&c, rotation).unwrap().iter().all(|r| r.accepted));
+    commit_non_governance_block(&c);
+    commit_non_governance_block(&c);
+    assert_eq!(tip(&c), 4, "the activation height commits");
+    let governance = c.store.read_governance().unwrap();
+    assert_eq!(
+        governance.refused_validator_registry_update_ids,
+        [governance.validator_registry_updates[0].update_id.clone()],
+        "the move onto another pair's key is refused at activation"
+    );
+    let registry = read_validator_registry_file(&c.dir.join(VALIDATOR_REGISTRY_FILE)).unwrap();
+    assert_eq!(
+        registry.validators[5].public_key_hex,
+        registry.validators[0].public_key_hex
+    );
+}

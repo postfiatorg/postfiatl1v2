@@ -3780,6 +3780,34 @@ fn key_partners(
     Ok(partners)
 }
 
+/// `key_partners` of the active ids of `governance` that have a record in
+/// `registry` (an id without one has no key to share).
+pub(super) fn active_key_partners(
+    governance: &GovernanceState,
+    registry: &ValidatorRegistry,
+) -> io::Result<BTreeMap<String, BTreeSet<String>>> {
+    let registered: Vec<String> = active_validator_ids(governance)?
+        .into_iter()
+        .filter(|id| validator_registry_record(registry, id).is_ok())
+        .collect();
+    key_partners(registry, &registered)
+}
+
+/// The pair rule shared by admission's repair and the refusal at
+/// activation: the first id in `after` paired with an id it did not share
+/// a key with in `before`.
+pub(super) fn new_key_pair<'a>(
+    before: &BTreeMap<String, BTreeSet<String>>,
+    after: &'a BTreeMap<String, BTreeSet<String>>,
+) -> Option<(&'a String, &'a String)> {
+    after.iter().find_map(|(id, partners)| {
+        partners
+            .iter()
+            .find(|other| !before.get(id).is_some_and(|known| known.contains(*other)))
+            .map(|other| (id, other))
+    })
+}
+
 /// Governance BFT quorum v1, repair of key sharing from before the gate:
 /// `after` (registry, active ids) pairs no id with an id it did not share a
 /// key with in `before`, and has strictly fewer sharing pairs.
@@ -3790,19 +3818,14 @@ fn verify_key_sharing_reduced(
 ) -> io::Result<()> {
     let before = key_partners(before.0, before.1)?;
     let after = key_partners(after.0, after.1)?;
-    for (id, partners) in &after {
-        if let Some(other) = partners
-            .iter()
-            .find(|other| !before.get(id).is_some_and(|known| known.contains(*other)))
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "governance_bft_quorum_v1: {label}: validators `{id}` and `{other}` share \
-                     one public key"
-                ),
-            ));
-        }
+    if let Some((id, other)) = new_key_pair(&before, &after) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "governance_bft_quorum_v1: {label}: validators `{id}` and `{other}` share one \
+                 public key"
+            ),
+        ));
     }
     let pairs = |partners: &BTreeMap<String, BTreeSet<String>>| {
         partners.values().map(BTreeSet::len).sum::<usize>()

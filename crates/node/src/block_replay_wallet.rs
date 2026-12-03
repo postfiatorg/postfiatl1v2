@@ -1749,8 +1749,8 @@ pub(super) fn live_validator_registry_after_due_updates(
 }
 
 /// A recorded validator registry update refused at activation, with the
-/// reason: it cannot apply there, or the active ids sharing a key before
-/// it and after it would apply.
+/// reason: it cannot apply there, or it would pair two active ids on one
+/// key that did not share it before.
 pub(super) struct RefusedRegistryActivation {
     pub(super) update_id: String,
     reason: RefusalReason,
@@ -1758,10 +1758,7 @@ pub(super) struct RefusedRegistryActivation {
 
 enum RefusalReason {
     CannotApply(String),
-    SharesKey {
-        before: HashSet<String>,
-        after: HashSet<String>,
-    },
+    SharesKey { id: String, other: String },
 }
 
 impl RefusedRegistryActivation {
@@ -1775,13 +1772,13 @@ impl RefusedRegistryActivation {
                     self.update_id
                 ),
             ),
-            RefusalReason::SharesKey { before, after } => {
-                consensus_artifacts::verify_no_new_shared_active_key(label, before, after)
-                    .err()
-                    .unwrap_or_else(|| {
-                        io::Error::other(format!("{label}: refused registry update"))
-                    })
-            }
+            RefusalReason::SharesKey { id, other } => io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "governance_bft_quorum_v1: {label}: validators `{id}` and `{other}` share \
+                     one public key"
+                ),
+            ),
         }
     }
 }
@@ -1789,8 +1786,9 @@ impl RefusedRegistryActivation {
 /// Governance BFT quorum v1: the recorded registry updates that reach
 /// activation at `block_height` (as the live activation walks them) and
 /// either cannot apply to the registry there (a previous root gone stale
-/// under an earlier update, a record that no longer fits) or would leave
-/// active ids sharing a public key they did not share before. Admission
+/// under an earlier update, a record that no longer fits) or would pair an
+/// active id with an id it did not share a public key with before (the
+/// pair rule of admission's repair, so the two cannot disagree). Admission
 /// refuses such an update once the gate is active, but one admitted before
 /// the gate can activate after it. Refusing it at activation, instead of
 /// failing the commit, keeps the block committable; the commit records the
@@ -1837,17 +1835,21 @@ pub(super) fn validator_registry_updates_refused_at_activation(
         if update.operation != VALIDATOR_REGISTRY_OP_ROTATE_KEY {
             set_active_validator_ids(&mut next, validator_registry_update_new_validators(update))?;
         }
-        let before =
-            consensus_artifacts::active_ids_sharing_a_key(&projected, &projected_registry)?;
-        let after = consensus_artifacts::active_ids_sharing_a_key(&next, &next_registry)?;
-        if after.is_subset(&before) {
-            projected_registry = next_registry;
-            projected = next;
-        } else {
+        // Admission's pair rule: refused when it pairs an id with an id it
+        // did not share a key with before.
+        let before = consensus_artifacts::active_key_partners(&projected, &projected_registry)?;
+        let after = consensus_artifacts::active_key_partners(&next, &next_registry)?;
+        if let Some((id, other)) = consensus_artifacts::new_key_pair(&before, &after) {
             refused.push(RefusedRegistryActivation {
                 update_id: update.update_id.clone(),
-                reason: RefusalReason::SharesKey { before, after },
+                reason: RefusalReason::SharesKey {
+                    id: id.clone(),
+                    other: other.clone(),
+                },
             });
+        } else {
+            projected_registry = next_registry;
+            projected = next;
         }
     }
     Ok(refused)
