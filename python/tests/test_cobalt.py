@@ -488,9 +488,51 @@ class CobaltCliTests(unittest.TestCase):
     def test_live_status_reports_terminal_activation_without_block_authority(
         self, run_json: mock.Mock
     ) -> None:
+        result = self.live_status(run_json, refused_last=False)
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["status"], "ACTIVATED")
+        self.assertEqual(result["terminal_decision"], "ACTIVATE")
+        self.assertTrue(result["authority"]["writes_validator_registry"])
+        self.assertFalse(result["authority"]["controls_block_consensus"])
+        self.assertIn("Terminal decision: ACTIVATE", cobalt.render_human(result))
+
+    @mock.patch("postfiat_rpc.cobalt.run_bounded_json_command")
+    def test_live_status_after_a_refused_last_registry_update(
+        self, run_json: mock.Mock
+    ) -> None:
+        # The roots are the last applied update's; the verifier reports the
+        # last recorded id, which is the refused one, and the check compares
+        # the last recorded id on both sides.
+        result = self.live_status(run_json, refused_last=True)
+
+        checks = {row["key"]: row["ok"] for row in result["checks"]}
+        self.assertTrue(checks["registry_update_live"], result["checks"])
+        self.assertTrue(result["ok"])
+
+    def live_status(self, run_json: mock.Mock, *, refused_last: bool) -> dict:
         registry_root = "aa" * 48
         trust_root = "bb" * 48
         update_id = "cc" * 48
+        refused_id = "ab" * 48
+        updates = [
+            {
+                "update_id": update_id,
+                "activation_height": 917,
+                "new_registry_root": registry_root,
+                "new_trust_graph_root": trust_root,
+            }
+        ]
+        if refused_last:
+            updates.append(
+                {
+                    "update_id": refused_id,
+                    "activation_height": 918,
+                    "new_registry_root": "ac" * 48,
+                    "new_trust_graph_root": "ad" * 48,
+                }
+            )
+        latest_recorded = updates[-1]["update_id"]
         with tempfile.TemporaryDirectory() as directory:
             data_dir = Path(directory)
             (data_dir / "governance.json").write_text(
@@ -504,14 +546,10 @@ class CobaltCliTests(unittest.TestCase):
                                 "activation_height": 916,
                             }
                         ],
-                        "validator_registry_updates": [
-                            {
-                                "update_id": update_id,
-                                "activation_height": 917,
-                                "new_registry_root": registry_root,
-                                "new_trust_graph_root": trust_root,
-                            }
-                        ],
+                        "validator_registry_updates": updates,
+                        "refused_validator_registry_update_ids": (
+                            [refused_id] if refused_last else []
+                        ),
                     }
                 ),
                 encoding="utf-8",
@@ -541,7 +579,7 @@ class CobaltCliTests(unittest.TestCase):
                         "cobalt_mode": "non_uniform",
                         "trust_graph_root": trust_root,
                         "active_validator_count": 6,
-                        "latest_validator_registry_update_id": update_id,
+                        "latest_validator_registry_update_id": latest_recorded,
                     }
                 return {
                     "transport_healthy": True,
@@ -559,13 +597,7 @@ class CobaltCliTests(unittest.TestCase):
                 shadow_data_dirs=[Path("/var/lib/postfiat-cobalt-shadow")],
                 timeout_seconds=5,
             )
-
-        self.assertTrue(result["ok"])
-        self.assertEqual(result["status"], "ACTIVATED")
-        self.assertEqual(result["terminal_decision"], "ACTIVATE")
-        self.assertTrue(result["authority"]["writes_validator_registry"])
-        self.assertFalse(result["authority"]["controls_block_consensus"])
-        self.assertIn("Terminal decision: ACTIVATE", cobalt.render_human(result))
+        return result
 
     def test_packet_authentication_rejects_tampering(self) -> None:
         root = cobalt.repository_root(Path(__file__))

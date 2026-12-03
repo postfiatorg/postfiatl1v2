@@ -356,6 +356,8 @@ def live_status_result(
         raise CobaltCliError("governance transition history is malformed")
     if not isinstance(refused, list):
         raise CobaltCliError("governance refused update ids are malformed")
+    # The verifier reports the last recorded update id, refused or not.
+    latest_recorded = updates[-1] if updates and isinstance(updates[-1], dict) else {}
     # An update refused at activation never applied: the live roots are the
     # last applied update's.
     updates = [
@@ -443,7 +445,7 @@ def live_status_result(
             "ok": isinstance(height, int)
             and isinstance(update_height, int)
             and update_height <= height
-            and latest_update.get("update_id")
+            and latest_recorded.get("update_id")
             == verifier.get("latest_validator_registry_update_id"),
         },
         {
