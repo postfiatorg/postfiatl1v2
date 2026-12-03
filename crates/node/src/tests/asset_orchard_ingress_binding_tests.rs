@@ -1544,7 +1544,7 @@
                 &rollback_state.amendments,
             );
         assert_eq!(expected_rollbacks.len(), 1);
-        assert_eq!(expected_rollbacks[0].3, Some(300));
+        assert_eq!(expected_rollbacks[0].3, 300);
         assert_eq!(rollback_state.amendment_rollback_records.len(), 1);
         assert_eq!(rollback_state.amendment_rollback_records[0].previous_value, 300);
         assert_eq!(rollback_state.amendment_rollback_records[0].restored_value, 500);

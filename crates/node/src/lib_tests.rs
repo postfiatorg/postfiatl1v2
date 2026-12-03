@@ -30,6 +30,7 @@ mod tests {
     mod owned_objects_inventory_revision_tests;
     mod fastpay_non_signer_anchor;
     mod signer_committee_rotation_dry_run;
+    mod governance_amendment_replay_tests;
     mod governance_bft_quorum;
     mod live_committee_derivation;
     mod fastpay_committee_any_size;
