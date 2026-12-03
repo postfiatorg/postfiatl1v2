@@ -3511,7 +3511,9 @@ fn validator_public_key_bytes(
 /// `validator_set` amendment) has one public key per id. If the current set
 /// already shares a key (state from before the gate) the only batch admitted
 /// is registry updates rotating or removing one of the sharing ids; each
-/// leaves the set unique and its quorum then counts distinct keys.
+/// strictly reduces the sharing and pairs no id with a key it did not share
+/// before (one update per batch, so several shared keys are repaired one
+/// step at a time), and its quorum counts distinct keys.
 fn verify_governance_bft_distinct_active_keys(
     governance: &GovernanceState,
     registry: &ValidatorRegistry,
@@ -3519,11 +3521,12 @@ fn verify_governance_bft_distinct_active_keys(
     proposal_slot: u64,
 ) -> io::Result<()> {
     let validators = active_validator_ids(governance)?;
+    let mut repair = false;
     if let Err(error) =
         verify_distinct_validator_public_keys("active validator set", registry, &validators)
     {
         let shared = validators_sharing_a_key(registry, &validators)?;
-        let repair = !batch.validator_registry_updates.is_empty()
+        repair = !batch.validator_registry_updates.is_empty()
             && crate::cobalt_handoff::governance_batch_action_count(batch)
                 == batch.validator_registry_updates.len()
             && batch.validator_registry_updates.iter().all(|update| {
@@ -3539,11 +3542,20 @@ fn verify_governance_bft_distinct_active_keys(
     for update in &batch.validator_registry_updates {
         let mut projected = registry.clone();
         apply_validator_registry_update_to_registry(&mut projected, update)?;
-        verify_distinct_validator_public_keys(
-            "validator registry update",
-            &projected,
-            &validator_registry_update_new_validators(update),
-        )?;
+        let new_validators = validator_registry_update_new_validators(update);
+        if repair {
+            verify_key_sharing_reduced(
+                "validator registry update",
+                (registry, &validators),
+                (&projected, &new_validators),
+            )?;
+        } else {
+            verify_distinct_validator_public_keys(
+                "validator registry update",
+                &projected,
+                &new_validators,
+            )?;
+        }
     }
     for amendment in &batch.amendments {
         if amendment.kind == GOVERNANCE_KIND_VALIDATOR_SET {
@@ -3705,6 +3717,70 @@ fn validators_sharing_a_key(
         .flatten()
         .cloned()
         .collect())
+}
+
+/// For each id in `validators` that shares its decoded public key, the other
+/// ids with that key.
+fn key_partners(
+    registry: &ValidatorRegistry,
+    validators: &[String],
+) -> io::Result<BTreeMap<String, BTreeSet<String>>> {
+    let mut by_key: HashMap<Vec<u8>, BTreeSet<String>> = HashMap::new();
+    for validator in validators {
+        let record = validator_registry_record(registry, validator)?;
+        by_key
+            .entry(validator_public_key_bytes("active validator set", record)?)
+            .or_default()
+            .insert(validator.clone());
+    }
+    let mut partners = BTreeMap::new();
+    for ids in by_key.into_values().filter(|ids| ids.len() > 1) {
+        for id in &ids {
+            let mut others = ids.clone();
+            others.remove(id);
+            partners.insert(id.clone(), others);
+        }
+    }
+    Ok(partners)
+}
+
+/// Governance BFT quorum v1, repair of key sharing from before the gate:
+/// `after` (registry, active ids) pairs no id with an id it did not share a
+/// key with in `before`, and has strictly fewer sharing pairs.
+fn verify_key_sharing_reduced(
+    label: &str,
+    before: (&ValidatorRegistry, &[String]),
+    after: (&ValidatorRegistry, &[String]),
+) -> io::Result<()> {
+    let before = key_partners(before.0, before.1)?;
+    let after = key_partners(after.0, after.1)?;
+    for (id, partners) in &after {
+        if let Some(other) = partners
+            .iter()
+            .find(|other| !before.get(id).is_some_and(|known| known.contains(*other)))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "governance_bft_quorum_v1: {label}: validators `{id}` and `{other}` share \
+                     one public key"
+                ),
+            ));
+        }
+    }
+    let pairs = |partners: &BTreeMap<String, BTreeSet<String>>| {
+        partners.values().map(BTreeSet::len).sum::<usize>()
+    };
+    if pairs(&after) >= pairs(&before) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "governance_bft_quorum_v1: {label} does not reduce the key sharing that \
+                 predates the gate"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Governance BFT quorum v1 refuses a validator set in which two ids share

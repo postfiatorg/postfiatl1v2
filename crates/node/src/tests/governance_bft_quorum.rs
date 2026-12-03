@@ -2570,3 +2570,58 @@ fn governance_bft_admits_a_correction_at_the_refused_updates_activation() {
     .unwrap();
     assert!(report.verified, "{report:?}");
 }
+
+/// Review of 36e1a4c48, point 4: with one registry update per batch, a
+/// shared key from before the gate is repaired one update at a time. Each
+/// step must strictly reduce the sharing and pair no id with a key it did
+/// not share before; three ids on one key and two separate pairs both
+/// reach a unique set in two steps.
+#[test]
+fn governance_bft_repairs_several_shared_keys_one_update_at_a_time() {
+    for (label, shares) in [("one-key", [(5, 0), (6, 0)]), ("two-pairs", [(5, 0), (6, 1)])] {
+        let mut c = chain(&format!("repair-stepwise-{label}"), 7);
+        let mut registry =
+            read_validator_registry_file(&c.dir.join(VALIDATOR_REGISTRY_FILE)).unwrap();
+        for (id, owner) in shares {
+            registry.validators[id].public_key_hex =
+                registry.validators[owner].public_key_hex.clone();
+            c.keys.validators[id] = ValidatorKeyRecord {
+                node_id: c.keys.validators[id].node_id.clone(),
+                ..c.keys.validators[owner].clone()
+            };
+        }
+        write_validator_registry_file(&c.dir.join(VALIDATOR_REGISTRY_FILE), &registry).unwrap();
+        write_validator_key_file(&c.dir.join(VALIDATOR_KEYS_FILE), &c.keys).unwrap();
+        schedule_gate(&c, 1);
+        let other = registry.validators[2].public_key_hex.clone();
+        // Refused at assembly (admission runs there) or else when applied.
+        let error = match signed_key_rotation_batch(&c, 5, &other, "onto-other") {
+            Ok(onto_other) => apply_file(&c, onto_other).unwrap_err().to_string(),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("share one public key"), "{label}: {error}");
+        assert_eq!(tip(&c), 0);
+        for (step, (id, seed)) in [(5, 240u8), (6, 241u8)].into_iter().enumerate() {
+            let fresh = bytes_to_hex(&ml_dsa_65_keygen_from_seed(&[seed; 32]).public_key);
+            let repair =
+                signed_key_rotation_batch(&c, id, &fresh, &format!("repair-{id}")).unwrap();
+            let receipts = apply_file(&c, repair)
+                .unwrap_or_else(|error| panic!("{label} step {step}: {error}"));
+            assert!(receipts.iter().all(|r| r.accepted), "{label}: {receipts:?}");
+            assert_eq!(tip(&c), step as u64 + 1);
+            use_rotated_key(&mut c, id, seed);
+        }
+        let registry = read_validator_registry_file(&c.dir.join(VALIDATOR_REGISTRY_FILE)).unwrap();
+        let active = active_validator_ids(&c.store.read_governance().unwrap()).unwrap();
+        let distinct = crate::consensus_artifacts::distinct_validator_key_count(
+            label,
+            &registry,
+            active.iter().map(String::as_str),
+        )
+        .unwrap();
+        assert_eq!(distinct, 7, "{label}");
+        let receipts = apply_file(&c, filler_batch(&c, "after-repair", 500, &[0, 1, 2, 3, 4]))
+            .unwrap();
+        assert!(receipts.iter().all(|r| r.accepted), "{label}: {receipts:?}");
+    }
+}
