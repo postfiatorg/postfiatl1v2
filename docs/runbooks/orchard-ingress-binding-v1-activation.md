@@ -82,6 +82,12 @@ unknown `commitment_opening` field on deserialization and computes a different
      `effective_height`, `active_at_next_height`) and includes
      `orchard_ingress_binding_v1_activation_absent` while unset or
      `orchard_ingress_binding_v1_activation_pending` while `next_height < H`.
+     Because either reason sets top-level `private_readiness.ready` to `false`
+     throughout Rollout Steps 1–4 until `tip.height + 1 >= H`, external wallets
+     and operator health gates must inspect
+     `orchard_ingress_binding.effective_height` (or
+     `status.orchard_ingress_binding_v1_activation_height`) rather than blocking
+     pre-activation deposits on top-level `private_readiness.ready`.
    - **Window between ratification and `H`:** every validator is already upgraded
      before step 3. Once the height is set, clients attach `commitment_opening`
      immediately. During blocks before `H`, validators accept bound deposits
@@ -129,11 +135,37 @@ to a future ingress version.
 `rcm` are derived deterministically from `note_seed_hex` with no per-note
 diversifier rotation. Reusing a `note_seed_hex` across two deposits publishes
 identical `(g_d, pk_d)` values on chain and links those deposits to the same
-recipient. Every deposit must generate a fresh 32-byte CSPRNG `note_seed_hex`.
-The node/CLI builder (`create_asset_orchard_ingress`), local prover vault, and
-web-wallet builder (`buildAssetOrchardIngressPayload` /
-`LocalAssetOrchardProverClient`) refuse reused seeds or duplicate recipient
-`(g_d, pk_d)` openings with `asset_orchard_ingress_reused_note_seed`.
+recipient. Every deposit must use a fresh 32-byte CSPRNG `note_seed_hex`.
+`postfiat-node asset-orchard-ingress-create` generates a fresh random seed by
+default when `--note-seed-hex` is omitted (while keeping `--note-seed-hex` as an
+explicit flag), and `asset-orchard-local-service` always derives each note from
+OS CSPRNG entropy.
+
+The node/CLI builder (`create_asset_orchard_ingress`) maintains a local-only
+index (`asset-orchard-ingress-seed-index.v1.json`) under `--data-dir` keyed by
+SHA3-384 digests of `note_seed_hex` and `(g_d, pk_d)`, failing closed on I/O or
+index corruption errors and never bypassed by `--overwrite`. Together with the
+local prover vault check (`asset-orchard-local-service`) and the `wallet-web`
+builder (`buildAssetOrchardIngressPayload` / `LocalAssetOrchardProverClient`),
+duplicate seeds or recipient `(g_d, pk_d)` openings are refused with
+`asset_orchard_ingress_reused_note_seed`.
+
+- **What this refusal protects against:** accidental reuse of a note seed or
+  derived recipient `(g_d, pk_d)` across deposits built against the same
+  `--data-dir` (across separate processes and even with `--overwrite`),
+  duplicate `output_commitment` already present in the local shielded pool,
+  duplicate `(g_d, pk_d)` across notes stored in the same
+  `asset-orchard-local-service` vault directory, and duplicate `(g_d, pk_d)`
+  within a `LocalAssetOrchardProverClient` instance or caller-provided
+  `seenNoteSeeds`/`existingNotes` collection in `wallet-web`.
+- **What this refusal does not protect against:** the index is strictly local
+  and never enters consensus, snapshots, or state roots. It does not prevent
+  reusing a seed across different hosts or different `--data-dir` / vault
+  directories, after deleting or resetting the local index file, across browser
+  reloads when the caller does not pass persisted note history, or when a
+  caller constructs and submits raw ingress payloads outside these builders.
+  Consensus enforces `output_commitment` uniqueness and note-commitment
+  binding, not global `(g_d, pk_d)` uniqueness.
 
 ## Check it
 

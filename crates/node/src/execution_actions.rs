@@ -1765,29 +1765,6 @@ pub(super) fn execute_governance_batch_with_replay(
                 code,
                 message,
             ));
-        } else if amendment.kind
-            == postfiat_types::GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT
-            && genesis
-                .map(|g| {
-                    postfiat_types::orchard_ingress_binding_v1_activation_height(g, governance)
-                })
-                .unwrap_or_else(|| governance.orchard_ingress_binding_v1_activation_height())
-                .is_some_and(|existing| u64::from(amendment.value) >= existing)
-        {
-            let existing = genesis
-                .map(|g| {
-                    postfiat_types::orchard_ingress_binding_v1_activation_height(g, governance)
-                })
-                .unwrap_or_else(|| governance.orchard_ingress_binding_v1_activation_height())
-                .unwrap_or(0);
-            receipts.push(Receipt::rejected(
-                amendment.amendment_id.clone(),
-                "orchard_ingress_binding_v1_activation_not_earlier",
-                format!(
-                    "orchard-ingress-binding-v1 activation height {} does not move existing height {existing} earlier",
-                    amendment.value
-                ),
-            ));
         } else if governance
             .amendments
             .iter()

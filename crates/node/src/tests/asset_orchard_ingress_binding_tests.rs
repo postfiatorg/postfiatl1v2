@@ -8,14 +8,40 @@
         String,
         String,
     ) {
+        setup_two_asset_ingress_fixture_with_genesis(prefix, None)
+    }
+
+    fn setup_two_asset_ingress_fixture_with_genesis(
+        prefix: &str,
+        orchard_ingress_binding_v1_activation_height: Option<u64>,
+    ) -> (
+        PathBuf,
+        Genesis,
+        PathBuf,
+        DevKeyFile,
+        String,
+        String,
+    ) {
         let data_dir = unique_test_dir(prefix);
-        init(InitOptions {
-            data_dir: data_dir.clone(),
-            chain_id: "postfiat-local".to_string(),
-            node_id: "validator-0".to_string(),
-            validator_count: 1,
-        })
-        .expect("init node");
+        if let Some(height) = orchard_ingress_binding_v1_activation_height {
+            let mut custom_genesis =
+                Genesis::try_new_with_validator_count("postfiat-local", 1).expect("genesis");
+            custom_genesis.orchard_ingress_binding_v1_activation_height = Some(height);
+            lifecycle_queries::init_with_genesis(
+                data_dir.clone(),
+                "validator-0".to_string(),
+                custom_genesis,
+            )
+            .expect("init node with custom genesis");
+        } else {
+            init(InitOptions {
+                data_dir: data_dir.clone(),
+                chain_id: "postfiat-local".to_string(),
+                node_id: "validator-0".to_string(),
+                validator_count: 1,
+            })
+            .expect("init node");
+        }
 
         let store = NodeStore::new(&data_dir);
         let genesis = store.read_genesis().expect("genesis");
@@ -1006,45 +1032,53 @@
             read_validator_key_file(&data_dir.join(VALIDATOR_KEYS_FILE)).expect("validator keys");
         let split_key_files = write_split_validator_key_files(&data_dir, &validator_keys);
 
-        let build_signed_batch = |name: &str, height: u32, paused: bool| -> io::Result<PathBuf> {
-            let amendment_file = data_dir.join(format!("{name}.amendment.json"));
-            ratify_governance(RatifyGovernanceOptions {
-                data_dir: data_dir.clone(),
-                validators: validators.clone(),
-                support: validators.clone(),
-                kind: postfiat_types::GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT
-                    .to_string(),
-                value: height,
-                activation_height: if paused { 10 } else { 0 },
-                veto_until_height: 0,
-                paused,
-                amendment_file: amendment_file.clone(),
-            })?;
-            let slot = read_chain_tip_or_reconstruct_for_genesis(&store, &genesis)?
-                .height
-                .saturating_add(1);
-            let mut auth_files = Vec::new();
-            for (validator, key_file) in &split_key_files {
-                let auth_file = data_dir.join(format!("{name}-{validator}.auth.json"));
-                sign_governance_amendment_authorization(GovernanceAuthorizationSignOptions {
+        let build_signed_amendment =
+            |name: &str, height: u32, paused: bool| -> io::Result<(PathBuf, GovernanceAmendment)> {
+                let amendment_file = data_dir.join(format!("{name}.amendment.json"));
+                ratify_governance(RatifyGovernanceOptions {
                     data_dir: data_dir.clone(),
+                    validators: validators.clone(),
+                    support: validators.clone(),
+                    kind: postfiat_types::GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT
+                        .to_string(),
+                    value: height,
+                    activation_height: if paused { 10 } else { 0 },
+                    veto_until_height: 0,
+                    paused,
                     amendment_file: amendment_file.clone(),
-                    validator: validator.clone(),
-                    validator_key_file: key_file.clone(),
-                    proposal_slot: slot,
-                    expires_at_height: slot + 5,
-                    authorization_file: auth_file.clone(),
                 })?;
-                auth_files.push(auth_file);
-            }
-            let signed_file = data_dir.join(format!("{name}.signed.json"));
-            assemble_signed_governance_amendment(GovernanceAmendmentAssembleOptions {
-                data_dir: data_dir.clone(),
-                amendment_file,
-                authorization_files: auth_files,
-                proposal_slot: slot,
-                output_file: signed_file.clone(),
-            })?;
+                let slot = read_chain_tip_or_reconstruct_for_genesis(&store, &genesis)?
+                    .height
+                    .saturating_add(1);
+                let mut auth_files = Vec::new();
+                for (validator, key_file) in &split_key_files {
+                    let auth_file = data_dir.join(format!("{name}-{validator}.auth.json"));
+                    sign_governance_amendment_authorization(GovernanceAuthorizationSignOptions {
+                        data_dir: data_dir.clone(),
+                        amendment_file: amendment_file.clone(),
+                        validator: validator.clone(),
+                        validator_key_file: key_file.clone(),
+                        proposal_slot: slot,
+                        expires_at_height: slot + 5,
+                        authorization_file: auth_file.clone(),
+                    })?;
+                    auth_files.push(auth_file);
+                }
+                let signed_file = data_dir.join(format!("{name}.signed.json"));
+                let signed_amendment = assemble_signed_governance_amendment(
+                    GovernanceAmendmentAssembleOptions {
+                        data_dir: data_dir.clone(),
+                        amendment_file,
+                        authorization_files: auth_files,
+                        proposal_slot: slot,
+                        output_file: signed_file.clone(),
+                    },
+                )?;
+                Ok((signed_file, signed_amendment))
+            };
+
+        let build_signed_batch = |name: &str, height: u32, paused: bool| -> io::Result<PathBuf> {
+            let (signed_file, _) = build_signed_amendment(name, height, paused)?;
             let batch_file = data_dir.join(format!("{name}.batch.json"));
             create_governance_batch(GovernanceBatchOptions {
                 data_dir: data_dir.clone(),
@@ -1199,6 +1233,99 @@
             .verified
         );
 
+        // Intra-batch two-amendment checks in ensure_orchard_ingress_binding_v1_activation_earlier
+        // (while current committed height is 500):
+        // - [400, 400] and [400, 450] move earlier on the first amendment but fail the second.
+        // - [400, 350] moves strictly earlier on both amendments and executes cleanly.
+        let (_, signed_400) = build_signed_amendment("intra-400", 400, false).expect("signed 400");
+        let (_, signed_400_dup) =
+            build_signed_amendment("intra-400-dup", 400, false).expect("signed 400 dup");
+        let (_, signed_450) = build_signed_amendment("intra-450", 450, false).expect("signed 450");
+        let (_, signed_350) = build_signed_amendment("intra-350", 350, false).expect("signed 350");
+        let gov_at_500 = store.read_governance().expect("governance at 500");
+        for (tag, second_amendment) in [
+            ("intra-same-400-400", signed_400_dup),
+            ("intra-later-400-450", signed_450),
+        ] {
+            let two_bad_batch = build_governance_action_batch(
+                &genesis,
+                vec![signed_400.clone(), second_amendment],
+                Vec::new(),
+            )
+            .expect("build two-amendment bad batch");
+            let guard_err =
+                crate::execution_actions::ensure_orchard_ingress_binding_v1_activation_earlier(
+                    &genesis,
+                    &gov_at_500,
+                    &two_bad_batch,
+                )
+                .expect_err("intra-batch non-earlier pair must be refused");
+            assert!(
+                guard_err
+                    .to_string()
+                    .contains("orchard_ingress_binding_v1_activation_not_earlier"),
+                "{tag}: {guard_err}"
+            );
+            let two_bad_file = data_dir.join(format!("{tag}.batch.json"));
+            write_governance_action_batch_file(&two_bad_file, &two_bad_batch)
+                .expect("write two-amendment bad batch");
+            let prop_err = crate::mempool_proposals::build_ordered_batch_proposal_with_timings(
+                &store,
+                BATCH_KIND_GOVERNANCE,
+                &two_bad_file,
+                None,
+                None,
+            )
+            .expect_err("proposal must refuse intra-batch non-earlier pair");
+            assert!(
+                prop_err
+                    .to_string()
+                    .contains("orchard_ingress_binding_v1_activation_not_earlier"),
+                "{tag}: {prop_err}"
+            );
+            let commit_err = apply_governance_batch(ApplyBatchOptions {
+                data_dir: data_dir.clone(),
+                batch_file: two_bad_file,
+                certificate_file: None,
+            })
+            .expect_err("commit must refuse intra-batch non-earlier pair");
+            assert!(
+                commit_err
+                    .to_string()
+                    .contains("orchard_ingress_binding_v1_activation_not_earlier"),
+                "{tag}: {commit_err}"
+            );
+        }
+        let two_good_batch = build_governance_action_batch(
+            &genesis,
+            vec![signed_400, signed_350],
+            Vec::new(),
+        )
+        .expect("build two-amendment earlier pair");
+        crate::execution_actions::ensure_orchard_ingress_binding_v1_activation_earlier(
+            &genesis,
+            &gov_at_500,
+            &two_good_batch,
+        )
+        .expect("strictly earlier intra-batch pair [400, 350] must pass");
+        let mut trial_two_good = gov_at_500;
+        let two_good_receipts = crate::execution_actions::execute_governance_batch_with_replay(
+            &mut trial_two_good,
+            None,
+            Some(&genesis),
+            &two_good_batch,
+            2,
+            false,
+            &[],
+            None,
+        );
+        assert_eq!(two_good_receipts.len(), 2);
+        assert!(two_good_receipts.iter().all(|r| r.accepted), "{two_good_receipts:?}");
+        assert_eq!(
+            trial_two_good.orchard_ingress_binding_v1_activation_height(),
+            Some(350)
+        );
+
         // At block_height > 1 (next block is height 2), past (1) and current (2) heights are refused.
         for bad_past in [1u32, 2u32] {
             let past_err = apply_signed_height(&format!("past-{bad_past}"), bad_past, false)
@@ -1251,19 +1378,78 @@
         assert_eq!(governance.amendment_supersession_records[0].new_value, 300);
         assert_eq!(governance.amendment_supersession_records[1].previous_value, 300);
         assert_eq!(governance.amendment_supersession_records[1].new_value, 100);
-        assert!(
-            verify_governance(NodeOptions {
-                data_dir: data_dir.clone(),
-            })
-            .expect("verify_governance after 3rd amendment")
-            .verified
-        );
+        let gov_report = verify_governance(NodeOptions {
+            data_dir: data_dir.clone(),
+        })
+        .expect("verify_governance after 3rd amendment");
+        assert!(gov_report.verified);
         assert!(
             verify_blocks(NodeOptions {
                 data_dir: data_dir.clone(),
             })
             .expect("verify_blocks after 3rd amendment")
             .verified
+        );
+
+        // Replay-bundle supersession verification (500 -> 300 -> 100) passes cleanly and
+        // rejects a tampered previous_value.
+        let supersession_bundle = GovernanceAmendmentReplayBundle {
+            schema: "postfiat-cobalt-amendment-replay-bundle-v0".to_string(),
+            ordered_amendment_count: governance.amendments.len(),
+            ordered_activation_record_count: governance.amendment_activation_records.len(),
+            ordered_supersession_record_count: governance.amendment_supersession_records.len(),
+            ordered_rollback_record_count: governance.amendment_rollback_records.len(),
+            ordered_amendments: governance.amendments.clone(),
+            ordered_activation_records: governance.amendment_activation_records.clone(),
+            ordered_supersession_records: governance.amendment_supersession_records.clone(),
+            ordered_rollback_records: governance.amendment_rollback_records.clone(),
+            final_governance: GovernanceAmendmentReplayFinalGovernance {
+                active_validator_count: gov_report.active_validator_count,
+                crypto_policy_version: gov_report.crypto_policy_version,
+                bridge_witness_epoch: gov_report.bridge_witness_epoch,
+                authority_mode: gov_report.authority_mode,
+                amendment_count: gov_report.amendment_count,
+                latest_amendment_id: gov_report.latest_amendment_id,
+                amendment_activation_record_count: gov_report.amendment_activation_record_count,
+                latest_amendment_activation_record_id: gov_report
+                    .latest_amendment_activation_record_id,
+                amendment_supersession_record_count: gov_report.amendment_supersession_record_count,
+                latest_amendment_supersession_record_id: gov_report
+                    .latest_amendment_supersession_record_id,
+                amendment_rollback_record_count: gov_report.amendment_rollback_record_count,
+                latest_amendment_rollback_record_id: gov_report
+                    .latest_amendment_rollback_record_id,
+            },
+        };
+        let supersession_bundle_file = data_dir.join("orchard-supersession-replay-bundle.json");
+        atomic_write(
+            &supersession_bundle_file,
+            serde_json::to_string_pretty(&supersession_bundle).expect("serialize bundle"),
+        )
+        .expect("write supersession replay bundle");
+        assert!(
+            verify_governance_amendment_replay_bundle(GovernanceAmendmentReplayVerifyOptions {
+                bundle_file: supersession_bundle_file,
+            })
+            .expect("verify supersession replay bundle")
+            .verified
+        );
+        let mut tampered_supersession_bundle = supersession_bundle;
+        tampered_supersession_bundle.ordered_supersession_records[1].previous_value = 500;
+        let tampered_supersession_file =
+            data_dir.join("orchard-tampered-supersession-replay-bundle.json");
+        atomic_write(
+            &tampered_supersession_file,
+            serde_json::to_string_pretty(&tampered_supersession_bundle)
+                .expect("serialize tampered bundle"),
+        )
+        .expect("write tampered supersession bundle");
+        assert!(
+            verify_governance_amendment_replay_bundle(GovernanceAmendmentReplayVerifyOptions {
+                bundle_file: tampered_supersession_file,
+            })
+            .is_err(),
+            "replay bundle verification must reject mismatched supersession previous_value"
         );
 
         let compat =
@@ -1300,6 +1486,128 @@
         assert_eq!(synthetic.amendment_supersession_records[1].previous_value, 200);
         verify_governance_amendment_supersession_records(&genesis, &synthetic)
             .expect("supersession verification must track replayed earliest-wins value across 3 amendments");
+
+        // Rollback-record and replay-bundle rollback verification (500 -> 300 -> 500):
+        // live consensus blocks non-earlier heights, but replay-bundle rollback helpers
+        // must still compute the exact replayed previous_value (300) and fail on tampering.
+        let mut rollback_state = GovernanceState::new(genesis.validator_count);
+        let rollback_specs = [
+            (1u64, 500u32, postfiat_consensus_cobalt::GovernanceAmendmentLifecycle::immediate()),
+            (2u64, 300u32, postfiat_consensus_cobalt::GovernanceAmendmentLifecycle::immediate()),
+            (
+                3u64,
+                500u32,
+                postfiat_consensus_cobalt::GovernanceAmendmentLifecycle {
+                    activation_height: 1,
+                    veto_until_height: 0,
+                    paused: false,
+                },
+            ),
+        ];
+        for (idx, value, lifecycle) in rollback_specs {
+            let amendment = postfiat_consensus_cobalt::ratify_governance_amendment_with_lifecycle(
+                &cobalt_domain(&genesis),
+                &EssentialSubsetConfig {
+                    validators: validators.clone(),
+                    quorum: validators.len(),
+                },
+                postfiat_types::GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT,
+                value,
+                validators.clone(),
+                lifecycle,
+            )
+            .expect("ratify synthetic rollback amendment");
+            apply_governance_amendment_with_lifecycle_records(
+                &mut rollback_state,
+                amendment,
+                &format!("rollback-batch-{idx}"),
+                idx,
+            );
+        }
+        let expected_rollbacks =
+            crate::execution_actions::expected_governance_amendment_rollbacks_with_previous(
+                genesis.validator_count,
+                &rollback_state.amendments,
+            );
+        assert_eq!(expected_rollbacks.len(), 1);
+        assert_eq!(expected_rollbacks[0].3, Some(300));
+        assert_eq!(rollback_state.amendment_rollback_records.len(), 1);
+        assert_eq!(rollback_state.amendment_rollback_records[0].previous_value, 300);
+        assert_eq!(rollback_state.amendment_rollback_records[0].restored_value, 500);
+        let rollback_bundle = GovernanceAmendmentReplayBundle {
+            schema: "postfiat-cobalt-amendment-replay-bundle-v0".to_string(),
+            ordered_amendment_count: rollback_state.amendments.len(),
+            ordered_activation_record_count: rollback_state.amendment_activation_records.len(),
+            ordered_supersession_record_count: rollback_state.amendment_supersession_records.len(),
+            ordered_rollback_record_count: rollback_state.amendment_rollback_records.len(),
+            ordered_amendments: rollback_state.amendments.clone(),
+            ordered_activation_records: rollback_state.amendment_activation_records.clone(),
+            ordered_supersession_records: rollback_state.amendment_supersession_records.clone(),
+            ordered_rollback_records: rollback_state.amendment_rollback_records.clone(),
+            final_governance: GovernanceAmendmentReplayFinalGovernance {
+                active_validator_count: rollback_state.active_validator_count,
+                crypto_policy_version: rollback_state.crypto_policy_version,
+                bridge_witness_epoch: rollback_state.bridge_witness_epoch,
+                authority_mode: rollback_state.authority_mode,
+                amendment_count: rollback_state.amendments.len(),
+                latest_amendment_id: rollback_state
+                    .amendments
+                    .last()
+                    .map(|a| a.amendment_id.clone())
+                    .unwrap_or_default(),
+                amendment_activation_record_count: rollback_state
+                    .amendment_activation_records
+                    .len(),
+                latest_amendment_activation_record_id: rollback_state
+                    .amendment_activation_records
+                    .last()
+                    .map(|r| r.activation_record_id.clone())
+                    .unwrap_or_default(),
+                amendment_supersession_record_count: rollback_state
+                    .amendment_supersession_records
+                    .len(),
+                latest_amendment_supersession_record_id: rollback_state
+                    .amendment_supersession_records
+                    .last()
+                    .map(|r| r.supersession_record_id.clone())
+                    .unwrap_or_default(),
+                amendment_rollback_record_count: rollback_state.amendment_rollback_records.len(),
+                latest_amendment_rollback_record_id: rollback_state
+                    .amendment_rollback_records
+                    .last()
+                    .map(|r| r.rollback_record_id.clone())
+                    .unwrap_or_default(),
+            },
+        };
+        let rollback_bundle_file = data_dir.join("orchard-rollback-replay-bundle.json");
+        atomic_write(
+            &rollback_bundle_file,
+            serde_json::to_string_pretty(&rollback_bundle).expect("serialize rollback bundle"),
+        )
+        .expect("write rollback replay bundle");
+        assert!(
+            verify_governance_amendment_replay_bundle(GovernanceAmendmentReplayVerifyOptions {
+                bundle_file: rollback_bundle_file,
+            })
+            .expect("verify rollback replay bundle")
+            .verified
+        );
+        let mut tampered_rollback_bundle = rollback_bundle;
+        tampered_rollback_bundle.ordered_rollback_records[0].previous_value = 500;
+        let tampered_rollback_file = data_dir.join("orchard-tampered-rollback-replay-bundle.json");
+        atomic_write(
+            &tampered_rollback_file,
+            serde_json::to_string_pretty(&tampered_rollback_bundle)
+                .expect("serialize tampered rollback bundle"),
+        )
+        .expect("write tampered rollback bundle");
+        assert!(
+            verify_governance_amendment_replay_bundle(GovernanceAmendmentReplayVerifyOptions {
+                bundle_file: tampered_rollback_file,
+            })
+            .is_err(),
+            "replay bundle verification must reject mismatched rollback previous_value"
+        );
 
         fs::remove_dir_all(&data_dir).expect("cleanup");
     }
@@ -1682,26 +1990,85 @@
                 .payload;
         assert!(unset_ingress_payload.commitment_opening.is_none());
 
-        // Same-process seed reuse is refused with asset_orchard_ingress_reused_note_seed.
-        let reuse_err = create_asset_orchard_ingress(AssetOrchardIngressCreateOptions {
+        // Durable local seed/recipient index checks (Finding 3):
+        // - Index is written under data_dir with SHA3-384 digests only (no raw seed or g_d/pk_d).
+        // - Reuse is refused even with overwrite: true, different asset/amount, or uppercase hex.
+        // - Corrupt index fails closed without writing ingress/note output files.
+        let seed_index_path = data_dir.join(ASSET_ORCHARD_INGRESS_SEED_INDEX_FILE);
+        assert!(
+            seed_index_path.is_file(),
+            "durable local seed index must be created under data_dir"
+        );
+        let seed_index_raw = fs::read_to_string(&seed_index_path).expect("read seed index");
+        let unset_note_for_index: AssetOrchardWalletNote =
+            read_json_file(&unset_note_file, "unset note for index").expect("read unset note");
+        assert!(!seed_index_raw.contains(&unset_seed));
+        assert!(!seed_index_raw.contains(unset_note_for_index.note.g_d.as_hex()));
+        assert!(!seed_index_raw.contains(unset_note_for_index.note.pk_d.as_hex()));
+
+        for (tag, candidate_seed, overwrite) in [
+            ("same-seed-no-overwrite", unset_seed.clone(), false),
+            ("same-seed-overwrite-true", unset_seed.clone(), true),
+            (
+                "same-seed-uppercase",
+                unset_seed.to_ascii_uppercase(),
+                true,
+            ),
+        ] {
+            let reuse_err = create_asset_orchard_ingress(AssetOrchardIngressCreateOptions {
+                data_dir: data_dir.clone(),
+                key_file: holder_key_file.clone(),
+                asset_id: asset_b.clone(),
+                amount: 12,
+                fee: 0,
+                note_seed_hex: candidate_seed,
+                encrypted_output_hex: None,
+                ingress_file: data_dir.join(format!("rollout-{tag}-ingress.json")),
+                note_file: data_dir.join(format!("rollout-{tag}-note.json")),
+                overwrite,
+            })
+            .expect_err("reused seed must be refused even with overwrite=true");
+            assert!(
+                reuse_err
+                    .to_string()
+                    .contains(ASSET_ORCHARD_INGRESS_REUSED_NOTE_SEED),
+                "{tag}: {reuse_err}"
+            );
+        }
+
+        // Corrupt local seed index fails closed on I/O/parse error and writes no output files.
+        let corrupt_ingress_out = data_dir.join("rollout-corrupt-index-ingress.json");
+        let corrupt_note_out = data_dir.join("rollout-corrupt-index-note.json");
+        fs::write(&seed_index_path, b"{not-valid-json").expect("corrupt seed index");
+        let corrupt_index_err = create_asset_orchard_ingress(AssetOrchardIngressCreateOptions {
             data_dir: data_dir.clone(),
             key_file: holder_key_file.clone(),
             asset_id: asset_b.clone(),
             amount: 12,
             fee: 0,
-            note_seed_hex: unset_seed,
+            note_seed_hex: bytes_to_hex(&[109u8; 32]),
             encrypted_output_hex: None,
-            ingress_file: data_dir.join("rollout-reused-ingress.json"),
-            note_file: data_dir.join("rollout-reused-note.json"),
+            ingress_file: corrupt_ingress_out.clone(),
+            note_file: corrupt_note_out.clone(),
             overwrite: false,
         })
-        .expect_err("reused seed must be refused");
-        assert!(
-            reuse_err
-                .to_string()
-                .contains(ASSET_ORCHARD_INGRESS_REUSED_NOTE_SEED),
-            "{reuse_err}"
-        );
+        .expect_err("corrupt local seed index must fail closed");
+        assert_eq!(corrupt_index_err.kind(), io::ErrorKind::InvalidData);
+        assert!(!corrupt_ingress_out.exists());
+        assert!(!corrupt_note_out.exists());
+        fs::write(&seed_index_path, &seed_index_raw).expect("restore valid seed index");
+
+        // Fresh CSPRNG note-seed helper used as CLI default generates distinct 32-byte lowercase hex.
+        let random_seed_a =
+            generate_random_asset_orchard_note_seed_hex().expect("random note seed a");
+        let random_seed_b =
+            generate_random_asset_orchard_note_seed_hex().expect("random note seed b");
+        assert_eq!(random_seed_a.len(), 64);
+        assert_eq!(random_seed_b.len(), 64);
+        assert!(random_seed_a
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')));
+        assert_ne!(random_seed_a, random_seed_b);
 
         // Mixed-binary check: simulate an unupgraded binary that drops any unknown
         // commitment_opening field before hashing batch_id. For the unset builder output,
@@ -1800,9 +2167,40 @@
                 .contains(ASSET_ORCHARD_INGRESS_V2_COMMITMENT_OPENING_NOT_ACTIVE),
             "{propose_err}"
         );
+        let unset_proposal_file = data_dir.join("rollout-unset.block_proposal.json");
+        let unset_proposal = propose_batch(BatchProposalOptions {
+            data_dir: data_dir.clone(),
+            verify_block_log: true,
+            batch_kind: Some(BATCH_KIND_SHIELDED.to_string()),
+            batch_file: unset_batch_file.clone(),
+            proposal_file: unset_proposal_file.clone(),
+            view: None,
+            timeout_certificate_file: None,
+            key_file: Some(data_dir.join(VALIDATOR_KEYS_FILE)),
+            validator_id: Some("validator-0".to_string()),
+        })
+        .expect("propose unset shielded batch");
+        let vote_err = create_block_vote_with_timings(BlockVoteOptions {
+            data_dir: data_dir.clone(),
+            verify_block_log: true,
+            key_file: data_dir.join(VALIDATOR_KEYS_FILE),
+            validator_id: Some("validator-0".to_string()),
+            batch_file: Some(injected_batch_file.clone()),
+            proposal_file: Some(unset_proposal_file),
+            timeout_certificate_file: None,
+            block_height: Some(unset_proposal.block_height),
+            vote_file: data_dir.join("rollout-injected-vote.json"),
+        })
+        .expect_err("peer block vote must refuse commitment_opening while height is unset");
+        assert!(
+            vote_err
+                .to_string()
+                .contains(ASSET_ORCHARD_INGRESS_V2_COMMITMENT_OPENING_NOT_ACTIVE),
+            "{vote_err}"
+        );
         let apply_err = apply_shielded_batch(ApplyBatchOptions {
             data_dir: data_dir.clone(),
-            batch_file: injected_batch_file,
+            batch_file: injected_batch_file.clone(),
             certificate_file: None,
         })
         .expect_err("commit must refuse commitment_opening while height is unset");
@@ -1812,6 +2210,232 @@
                 .contains(ASSET_ORCHARD_INGRESS_V2_COMMITMENT_OPENING_NOT_ACTIVE),
             "{apply_err}"
         );
+
+        // Atomic shielded batch build and conformance (both prefix and target atomic batch)
+        // refuse commitment_opening while height is unset.
+        let atomic_create_err = create_shielded_atomic_batch(ShieldedAtomicBatchOptions {
+            data_dir: data_dir.clone(),
+            source_batch_files: vec![injected_batch_file.clone()],
+            batch_file: data_dir.join("rollout-injected-atomic-create.batch.json"),
+        })
+        .expect_err("create_shielded_atomic_batch must refuse commitment_opening while unset");
+        assert!(
+            atomic_create_err
+                .to_string()
+                .contains(ASSET_ORCHARD_INGRESS_V2_COMMITMENT_OPENING_NOT_ACTIVE),
+            "{atomic_create_err}"
+        );
+        let unset_atomic_batch = build_atomic_shielded_action_batch(
+            &genesis,
+            vec![ShieldedAction::AssetOrchardIngressV2(
+                unset_ingress_payload.clone(),
+            )],
+        )
+        .expect("build unset atomic batch");
+        let unset_atomic_file = data_dir.join("rollout-unset-atomic.batch.json");
+        write_shielded_action_batch_file(&unset_atomic_file, &unset_atomic_batch)
+            .expect("write unset atomic batch");
+        let injected_atomic_batch = build_atomic_shielded_action_batch(
+            &genesis,
+            vec![ShieldedAction::AssetOrchardIngressV2(injected_bound)],
+        )
+        .expect("build injected atomic batch");
+        let injected_atomic_file = data_dir.join("rollout-injected-atomic.batch.json");
+        write_shielded_action_batch_file(&injected_atomic_file, &injected_atomic_batch)
+            .expect("write injected atomic batch");
+        let conf_prefix_err = conformance_shielded_batch(ShieldedBatchConformanceOptions {
+            data_dir: data_dir.clone(),
+            prefix_batch_files: vec![injected_batch_file],
+            batch_file: unset_atomic_file,
+        })
+        .expect_err("conformance prefix batch must refuse commitment_opening while unset");
+        assert!(
+            conf_prefix_err
+                .to_string()
+                .contains(ASSET_ORCHARD_INGRESS_V2_COMMITMENT_OPENING_NOT_ACTIVE),
+            "{conf_prefix_err}"
+        );
+        let conf_target_err = conformance_shielded_batch(ShieldedBatchConformanceOptions {
+            data_dir: data_dir.clone(),
+            prefix_batch_files: Vec::new(),
+            batch_file: injected_atomic_file,
+        })
+        .expect_err("conformance target atomic batch must refuse commitment_opening while unset");
+        assert!(
+            conf_target_err
+                .to_string()
+                .contains(ASSET_ORCHARD_INGRESS_V2_COMMITMENT_OPENING_NOT_ACTIVE),
+            "{conf_target_err}"
+        );
+
+        // Negative archive-replay test (block_replay_wallet.rs:440 & 3562):
+        // Construct a syntactically valid archived shielded block carrying commitment_opening
+        // while orchard_ingress_binding_v1_activation_height is still unset, with authentic
+        // parent_hash, block_hash, certificate_id, state_root, receipts_root, and archive entry.
+        // Both verify_blocks and replay_archived_payload must fail closed with
+        // asset_orchard_ingress_v2_commitment_opening_not_active.
+        {
+            fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
+                fs::create_dir_all(dst)?;
+                for entry in fs::read_dir(src)? {
+                    let entry = entry?;
+                    let src_path = entry.path();
+                    let dst_path = dst.join(entry.file_name());
+                    if entry.file_type()?.is_dir() {
+                        copy_dir_recursive(&src_path, &dst_path)?;
+                    } else {
+                        fs::copy(&src_path, &dst_path)?;
+                    }
+                }
+                Ok(())
+            }
+            let rogue_dir = unique_test_dir("postfiat-orchard-negative-replay-unset");
+            copy_dir_recursive(&data_dir, &rogue_dir).expect("clone unset data_dir");
+            let rogue_store = NodeStore::new(&rogue_dir);
+            let rogue_lock = rogue_store
+                .lock_ordered_commit()
+                .expect("acquire rogue commit lock");
+            let rogue_genesis = rogue_store.read_genesis().expect("rogue genesis");
+            let rogue_governance = rogue_store.read_governance().expect("rogue governance");
+            let mut rogue_ledger = rogue_store.read_ledger().expect("rogue ledger");
+            let mut rogue_shielded = rogue_store.read_shielded().expect("rogue shielded");
+            let rogue_bridge = rogue_store.read_bridge().expect("rogue bridge");
+            let rogue_tip = read_chain_tip_or_reconstruct_for_genesis(&rogue_store, &rogue_genesis)
+                .expect("rogue tip");
+            let rogue_height = rogue_tip.height + 1;
+            let (proposed_ordered_batches, ordered_history) = proposed_ordered_state(
+                &rogue_store,
+                &rogue_genesis,
+                &injected_batch.batch_id,
+                rogue_height,
+            )
+            .expect("rogue ordered state");
+            let mut rogue_ordered_batches = proposed_ordered_batches;
+            if ordered_history.is_none() {
+                rogue_ordered_batches.pop();
+            } else {
+                rogue_ordered_batches.clear();
+            }
+            let rogue_validators =
+                active_validator_ids(&rogue_governance).expect("rogue validators");
+            let rogue_cert_material =
+                read_commit_certificate_material(&rogue_store, &rogue_validators, None, None)
+                    .expect("rogue cert material");
+            let rogue_fastpay_effects =
+                fastpay_pre_state_effects_for_next_block(&rogue_store, &rogue_ledger)
+                    .expect("rogue fastpay effects");
+            let rogue_receipts = execute_shielded_batch(
+                &rogue_genesis,
+                &mut rogue_ledger,
+                &mut rogue_shielded,
+                &injected_batch,
+                rogue_height,
+                asset_execution_compatibility_for_genesis_and_governance(
+                    &rogue_genesis,
+                    &rogue_governance,
+                ),
+                rogue_governance.orchard_pool_paused,
+                rogue_governance.shielded_atomic_batch_activation_height(),
+                &rogue_governance,
+                false,
+            );
+            assert_eq!(
+                rogue_receipts[0].code,
+                ASSET_ORCHARD_INGRESS_V2_COMMITMENT_OPENING_NOT_ACTIVE
+            );
+            let rogue_commit = prepare_ordered_commit(OrderedCommitPlan {
+                genesis: &rogue_genesis,
+                governance: &rogue_governance,
+                ledger: &rogue_ledger,
+                ordered_batches: &rogue_ordered_batches,
+                ordered_history: ordered_history.as_ref(),
+                shielded: &rogue_shielded,
+                bridge: &rogue_bridge,
+                block_height: rogue_height,
+                parent_hash: rogue_tip.block_hash,
+                batch_kind: "shielded",
+                batch_id: &injected_batch.batch_id,
+                payload: &injected_batch,
+                batch_receipts: &rogue_receipts,
+                archived_payload_json: None,
+                validator_keys: rogue_cert_material.validator_keys.as_ref(),
+                external_certificate: None,
+                external_validator_registry: None,
+                external_certificate_preverified: false,
+                historical_replay: None,
+                certificate_validators: &rogue_validators,
+                fastpay_pre_state_effects: &rogue_fastpay_effects,
+            })
+            .expect("prepare rogue archived block");
+            write_ordered_commit_with_journal_locked(
+                &rogue_store,
+                &rogue_lock,
+                OrderedCommitWrite {
+                    ledger: Some(rogue_ledger.clone()),
+                    governance: None,
+                    shielded: Some(rogue_shielded.clone()),
+                    bridge: None,
+                    commit: rogue_commit,
+                    validator_registry: None,
+                },
+            )
+            .expect("write rogue archived block");
+            drop(rogue_lock);
+
+            // 1) verify_blocks rejects the archived block at block_replay_wallet.rs:440.
+            let verify_err = verify_blocks(NodeOptions {
+                data_dir: rogue_dir.clone(),
+            })
+            .expect_err("verify_blocks must fail closed on archived unset commitment_opening");
+            assert!(
+                verify_err
+                    .to_string()
+                    .contains(ASSET_ORCHARD_INGRESS_V2_COMMITMENT_OPENING_NOT_ACTIVE),
+                "{verify_err}"
+            );
+
+            // 2) replay_archived_payload directly rejects it at block_replay_wallet.rs:3562.
+            let rogue_blocks = rogue_store.read_blocks().expect("rogue blocks");
+            let rogue_block = rogue_blocks.blocks.last().expect("rogue last block");
+            let rogue_archive = rogue_store.read_batch_archive().expect("rogue archive");
+            let rogue_entry = rogue_archive
+                .batches
+                .iter()
+                .find(|entry| {
+                    entry.batch_kind == "shielded"
+                        && entry.batch_id == rogue_block.header.batch_id
+                })
+                .expect("rogue archive entry");
+            let mut replay_gov = rogue_governance;
+            let mut replay_ledger = rogue_ledger;
+            let mut replay_shielded = rogue_shielded;
+            let mut replay_bridge = rogue_bridge;
+            let rogue_registry =
+                read_validator_registry_replay_base(&rogue_store).expect("rogue registry");
+            let replay_err = crate::block_replay_wallet::replay_archived_payload(
+                &rogue_genesis,
+                rogue_block,
+                rogue_entry,
+                crate::block_replay_wallet::RegistryReplayPolicy::Historical,
+                crate::block_replay_wallet::ArchivedReplayState {
+                    parent_numbered_count: None,
+                    governance: &mut replay_gov,
+                    ledger: &mut replay_ledger,
+                    shielded: &mut replay_shielded,
+                    bridge: &mut replay_bridge,
+                    validator_registry: &rogue_registry,
+                },
+            )
+            .expect_err("replay_archived_payload must reject archived unset commitment_opening");
+            assert!(
+                replay_err
+                    .to_string()
+                    .contains(ASSET_ORCHARD_INGRESS_V2_COMMITMENT_OPENING_NOT_ACTIVE),
+                "{replay_err}"
+            );
+
+            fs::remove_dir_all(&rogue_dir).expect("cleanup rogue replay dir");
+        }
 
         // Meanwhile, the unset deposit without commitment_opening admits and commits cleanly.
         let admitted_unset =
@@ -1912,17 +2536,21 @@
         .expect("apply window bound batch at block 6");
         assert!(window_bound_receipts[0].accepted, "{window_bound_receipts:?}");
 
-        // Archive-based cross-process seed reuse check: even if process-local guard is cleared
-        // (or a fresh CLI process runs), reusing window_bound_seed with a different asset/amount
-        // is refused because its (g_d, pk_d) is already committed in the batch archive.
-        used_asset_orchard_ingress_seed_digests()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&asset_orchard_ingress_seed_guard_key(
-                &data_dir,
-                &window_bound_seed,
-            ));
-        let archive_reuse_err = create_asset_orchard_ingress(AssetOrchardIngressCreateOptions {
+        // Durable local recipient-digest check: even if seed_digests is cleared from the
+        // on-disk index, keeping recipient_digests still refuses reusing window_bound_seed
+        // with a different asset/amount (matching on SHA3-384(g_d:pk_d), without scanning
+        // the batch archive).
+        let index_before_recipient_check =
+            fs::read_to_string(&seed_index_path).expect("read seed index before recipient check");
+        let mut index_value: serde_json::Value =
+            serde_json::from_str(&index_before_recipient_check).expect("parse seed index");
+        index_value["seed_digests"] = serde_json::json!([]);
+        fs::write(
+            &seed_index_path,
+            serde_json::to_string_pretty(&index_value).expect("serialize recipient-only index"),
+        )
+        .expect("write recipient-only index");
+        let recipient_reuse_err = create_asset_orchard_ingress(AssetOrchardIngressCreateOptions {
             data_dir: data_dir.clone(),
             key_file: holder_key_file.clone(),
             asset_id: asset_b.clone(),
@@ -1930,17 +2558,19 @@
             fee: 0,
             note_seed_hex: window_bound_seed,
             encrypted_output_hex: None,
-            ingress_file: data_dir.join("rollout-archive-reuse.json"),
-            note_file: data_dir.join("rollout-archive-reuse-note.json"),
-            overwrite: false,
+            ingress_file: data_dir.join("rollout-recipient-reuse.json"),
+            note_file: data_dir.join("rollout-recipient-reuse-note.json"),
+            overwrite: true,
         })
-        .expect_err("reused seed already in committed batch archive must be refused");
+        .expect_err("reused (g_d, pk_d) in local index must be refused even with overwrite=true");
         assert!(
-            archive_reuse_err
+            recipient_reuse_err
                 .to_string()
                 .contains(ASSET_ORCHARD_INGRESS_REUSED_NOTE_SEED),
-            "{archive_reuse_err}"
+            "{recipient_reuse_err}"
         );
+        fs::write(&seed_index_path, index_before_recipient_check)
+            .expect("restore seed index after recipient check");
 
         // In-flight legacy deposit without commitment_opening commits at block 7 (< 8).
         let window_legacy_src = data_dir.join("rollout-window-legacy-src.json");
@@ -2154,9 +2784,13 @@
             .verified
         );
 
-        // Genesis activation height (Finding 6): a fresh chain with
-        // genesis.orchard_ingress_binding_v1_activation_height = Some(1) reports it in status,
-        // emits commitment_opening immediately, and refuses unbound deposits at height 1.
+        // Genesis activation height (`Some(1)`): a fresh chain with
+        // `genesis.orchard_ingress_binding_v1_activation_height = Some(1)` reports it in
+        // status and private_readiness, immediately attaches commitment_opening in
+        // create_asset_orchard_ingress, refuses unbound deposits at height 1 in both
+        // private_action_submit and execute_shielded_batch, executes/commits bound deposits
+        // with clean verify_blocks, and refuses any later governance activation amendment
+        // with orchard_ingress_binding_v1_activation_not_earlier.
         let genesis_dir = unique_test_dir("postfiat-orchard-genesis-binding");
         let mut protected_genesis =
             Genesis::try_new_with_validator_count("postfiat-orchard-genesis-binding", 1)
@@ -2173,6 +2807,23 @@
             Some(1)
         );
         assert_eq!(init_status.orchard_ingress_binding_v1_active, Some(false));
+        let genesis_readiness = crate::private_readiness_read::private_readiness_with_probe(
+            PrivateReadinessOptions {
+                data_dir: genesis_dir.clone(),
+                pool_id: None,
+                admission_switch: None,
+                service: None,
+            },
+            &ReadinessTestVerifiers::pinned(),
+        )
+        .expect("genesis private_readiness");
+        assert_eq!(
+            genesis_readiness.orchard_ingress_binding.effective_height,
+            Some(1)
+        );
+        assert!(genesis_readiness
+            .orchard_ingress_binding
+            .active_at_next_height);
         let protected_store = NodeStore::new(&genesis_dir);
         let protected_compat =
             asset_execution_compatibility_from_store(&protected_store).expect("compat");
@@ -2181,14 +2832,261 @@
             Some(1)
         );
         assert!(protected_compat.orchard_ingress_binding_v1_active(1));
-
-        // Verify genesis hash_32 domain helper isn't unused and matches protected genesis.
         assert_ne!(
             asset_orchard_domain_genesis_hash(&genesis_hash(&protected_genesis))
                 .expect("protected genesis hash 32"),
             genesis_hash_32
         );
-
         fs::remove_dir_all(&genesis_dir).expect("cleanup genesis dir");
+
+        // End-to-end execution, admission, and governance refusal on a genesis `Some(1)` chain.
+        let (gen_exec_dir, gen_exec_genesis, gen_holder_key_file, _, gen_asset_a, _) =
+            setup_two_asset_ingress_fixture_with_genesis(
+                "postfiat-orchard-genesis-binding-exec",
+                Some(1),
+            );
+        let gen_exec_store = NodeStore::new(&gen_exec_dir);
+        let gen_validators = local_validator_ids(1).expect("gen validators");
+        let gen_validator_keys =
+            read_validator_key_file(&gen_exec_dir.join(VALIDATOR_KEYS_FILE)).expect("gen keys");
+        let gen_split_keys = write_split_validator_key_files(&gen_exec_dir, &gen_validator_keys);
+        let gen_submit_domain = PrivateActionSubmitDomain {
+            chain_id: gen_exec_genesis.chain_id.clone(),
+            genesis_hash: genesis_hash(&gen_exec_genesis),
+            protocol_version: gen_exec_genesis.protocol_version,
+            pool_id: ASSET_ORCHARD_POOL_ID_V1.to_string(),
+            session_scope: "genesis-some-1-test".to_string(),
+        };
+        let gen_submit_request = |payload: &AssetOrchardIngressV2ActionPayload| {
+            let action = ShieldedAction::AssetOrchardIngressV2(payload.clone());
+            let action_json = serde_json::to_string(&action).expect("gen action json");
+            let intent_id =
+                private_action_intent_id(&gen_submit_domain.intent_domain(), &action_json)
+                    .expect("gen intent id");
+            let action_hash =
+                private_action_hash_for_json(&action_json).expect("gen action hash");
+            PrivateActionSubmitRequest {
+                domain: gen_submit_domain.clone(),
+                intent_id,
+                action_json,
+                action_hash,
+            }
+        };
+        let build_gen_gov_batch = |name: &str, kind: &str, value: u32| -> PathBuf {
+            let amendment_file = gen_exec_dir.join(format!("{name}.amendment.json"));
+            ratify_governance(RatifyGovernanceOptions {
+                data_dir: gen_exec_dir.clone(),
+                validators: gen_validators.clone(),
+                support: gen_validators.clone(),
+                kind: kind.to_string(),
+                value,
+                activation_height: 0,
+                veto_until_height: 0,
+                paused: false,
+                amendment_file: amendment_file.clone(),
+            })
+            .expect("ratify gen amendment");
+            let slot = read_chain_tip_or_reconstruct_for_genesis(&gen_exec_store, &gen_exec_genesis)
+                .expect("gen tip")
+                .height
+                .saturating_add(1);
+            let mut auths = Vec::new();
+            for (validator, key_file) in &gen_split_keys {
+                let auth_file = gen_exec_dir.join(format!("{name}-{validator}.auth.json"));
+                sign_governance_amendment_authorization(GovernanceAuthorizationSignOptions {
+                    data_dir: gen_exec_dir.clone(),
+                    amendment_file: amendment_file.clone(),
+                    validator: validator.clone(),
+                    validator_key_file: key_file.clone(),
+                    proposal_slot: slot,
+                    expires_at_height: slot + 5,
+                    authorization_file: auth_file.clone(),
+                })
+                .expect("sign gen amendment");
+                auths.push(auth_file);
+            }
+            let signed_file = gen_exec_dir.join(format!("{name}.signed.json"));
+            assemble_signed_governance_amendment(GovernanceAmendmentAssembleOptions {
+                data_dir: gen_exec_dir.clone(),
+                amendment_file,
+                authorization_files: auths,
+                proposal_slot: slot,
+                output_file: signed_file.clone(),
+            })
+            .expect("assemble gen amendment");
+            let batch_file = gen_exec_dir.join(format!("{name}.batch.json"));
+            create_governance_batch(GovernanceBatchOptions {
+                data_dir: gen_exec_dir.clone(),
+                amendment_file: Some(signed_file),
+                registry_update_file: None,
+                batch_file: batch_file.clone(),
+            })
+            .expect("create gen gov batch");
+            batch_file
+        };
+        // Enable atomic shielded batches so private_action_submit can run.
+        let gen_atomic_height =
+            read_chain_tip_or_reconstruct_for_genesis(&gen_exec_store, &gen_exec_genesis)
+                .expect("gen tip before atomic")
+                .height
+                + 2;
+        let gen_atomic_batch = build_gen_gov_batch(
+            "gen-enable-atomic",
+            GOVERNANCE_KIND_SHIELDED_ATOMIC_BATCH_ACTIVATION_HEIGHT,
+            gen_atomic_height as u32,
+        );
+        let gen_atomic_receipts = apply_governance_batch(ApplyBatchOptions {
+            data_dir: gen_exec_dir.clone(),
+            batch_file: gen_atomic_batch,
+            certificate_file: None,
+        })
+        .expect("apply gen atomic batch");
+        assert!(gen_atomic_receipts[0].accepted);
+
+        // 1) Builder immediately emits commitment_opening with zero governance ratification.
+        let gen_ingress_file = gen_exec_dir.join("gen-bound-ingress.json");
+        let gen_note_file = gen_exec_dir.join("gen-bound-note.json");
+        create_asset_orchard_ingress(AssetOrchardIngressCreateOptions {
+            data_dir: gen_exec_dir.clone(),
+            key_file: gen_holder_key_file,
+            asset_id: gen_asset_a,
+            amount: 33,
+            fee: 0,
+            note_seed_hex: bytes_to_hex(&[107u8; 32]),
+            encrypted_output_hex: None,
+            ingress_file: gen_ingress_file.clone(),
+            note_file: gen_note_file,
+            overwrite: false,
+        })
+        .expect("create genesis-protected ingress");
+        let gen_bound_payload =
+            read_json_file::<AssetOrchardIngressFile>(&gen_ingress_file, "gen bound ingress")
+                .expect("read gen bound ingress")
+                .payload;
+        assert!(
+            gen_bound_payload.commitment_opening.is_some(),
+            "genesis Some(1) chain must emit commitment_opening immediately"
+        );
+
+        // 2) Unbound deposit is refused at height 1 in execute_shielded_batch AND at admission.
+        let mut gen_unbound_payload = gen_bound_payload.clone();
+        gen_unbound_payload.commitment_opening = None;
+        let gen_unbound_admit_err =
+            private_action_submit(&gen_exec_dir, &gen_submit_request(&gen_unbound_payload))
+                .expect_err("unbound deposit on genesis Some(1) chain must be refused at admission");
+        assert!(
+            gen_unbound_admit_err
+                .to_string()
+                .starts_with("asset_orchard_ingress_v2_missing_commitment_opening: "),
+            "{gen_unbound_admit_err}"
+        );
+        let gen_unbound_batch = build_shielded_action_batch(
+            &gen_exec_genesis,
+            vec![ShieldedAction::AssetOrchardIngressV2(gen_unbound_payload)],
+        )
+        .expect("build gen unbound batch");
+        let gen_ledger_before = gen_exec_store.read_ledger().expect("gen ledger");
+        let gen_shielded_before = gen_exec_store.read_shielded().expect("gen shielded");
+        let gen_gov_now = gen_exec_store.read_governance().expect("gen gov");
+        let mut trial_gen_ledger = gen_ledger_before.clone();
+        let mut trial_gen_shielded = gen_shielded_before.clone();
+        let height_one_receipts = execute_shielded_batch(
+            &gen_exec_genesis,
+            &mut trial_gen_ledger,
+            &mut trial_gen_shielded,
+            &gen_unbound_batch,
+            1,
+            asset_execution_compatibility_for_genesis_and_governance(
+                &gen_exec_genesis,
+                &gen_gov_now,
+            ),
+            false,
+            gen_gov_now.shielded_atomic_batch_activation_height(),
+            &gen_gov_now,
+            false,
+        );
+        assert!(!height_one_receipts[0].accepted);
+        assert_eq!(
+            height_one_receipts[0].code,
+            "asset_orchard_ingress_v2_missing_commitment_opening"
+        );
+        assert_eq!(trial_gen_ledger, gen_ledger_before);
+        assert_eq!(trial_gen_shielded, gen_shielded_before);
+
+        // 3) Valid bound deposit admits, executes, commits, and verifies cleanly.
+        let gen_admitted =
+            private_action_submit(&gen_exec_dir, &gen_submit_request(&gen_bound_payload))
+                .expect("bound deposit on genesis Some(1) chain must admit");
+        assert_eq!(gen_admitted.record.state, PrivateActionState::Queued);
+        let gen_batch_file = gen_exec_dir.join("gen-bound.batch.json");
+        create_asset_orchard_ingress_batch(AssetOrchardIngressBatchOptions {
+            data_dir: gen_exec_dir.clone(),
+            ingress_file: gen_ingress_file,
+            batch_file: gen_batch_file.clone(),
+        })
+        .expect("create gen bound batch");
+        let gen_commit_receipts = apply_shielded_batch(ApplyBatchOptions {
+            data_dir: gen_exec_dir.clone(),
+            batch_file: gen_batch_file,
+            certificate_file: None,
+        })
+        .expect("apply gen bound batch");
+        assert!(gen_commit_receipts[0].accepted, "{gen_commit_receipts:?}");
+        let gen_status_after = status(NodeOptions {
+            data_dir: gen_exec_dir.clone(),
+        })
+        .expect("gen status after commit");
+        assert_eq!(
+            gen_status_after.orchard_ingress_binding_v1_activation_height,
+            Some(1)
+        );
+        assert_eq!(
+            gen_status_after.orchard_ingress_binding_v1_active,
+            Some(true)
+        );
+        assert!(
+            verify_blocks(NodeOptions {
+                data_dir: gen_exec_dir.clone(),
+            })
+            .expect("verify_blocks on genesis Some(1) chain")
+            .verified
+        );
+
+        // 4) Governance ratification of any later height against genesis Some(1) is refused
+        // at proposal and commit with orchard_ingress_binding_v1_activation_not_earlier.
+        let gen_later_gov_batch = build_gen_gov_batch(
+            "gen-later-50",
+            postfiat_types::GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT,
+            50,
+        );
+        let gen_gov_propose_err =
+            crate::mempool_proposals::build_ordered_batch_proposal_with_timings(
+                &gen_exec_store,
+                BATCH_KIND_GOVERNANCE,
+                &gen_later_gov_batch,
+                None,
+                None,
+            )
+            .expect_err("proposal must refuse later height on genesis Some(1) chain");
+        assert!(
+            gen_gov_propose_err
+                .to_string()
+                .contains("orchard_ingress_binding_v1_activation_not_earlier"),
+            "{gen_gov_propose_err}"
+        );
+        let gen_gov_apply_err = apply_governance_batch(ApplyBatchOptions {
+            data_dir: gen_exec_dir.clone(),
+            batch_file: gen_later_gov_batch,
+            certificate_file: None,
+        })
+        .expect_err("commit must refuse later height on genesis Some(1) chain");
+        assert!(
+            gen_gov_apply_err
+                .to_string()
+                .contains("orchard_ingress_binding_v1_activation_not_earlier"),
+            "{gen_gov_apply_err}"
+        );
+
+        fs::remove_dir_all(&gen_exec_dir).expect("cleanup genesis exec dir");
         fs::remove_dir_all(&data_dir).expect("cleanup");
     }
