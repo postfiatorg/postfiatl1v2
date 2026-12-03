@@ -232,7 +232,14 @@ fn governance_bft_every_plain_kind_needs_the_bft_quorum() {
     for kind in plain_kinds() {
         let tag = kind.replace([':', '/'], "-");
         let mut built = None;
-        for value in [1_000u32, 1, 2, 0, 3] {
+        // A `validator_set` value above the registry's six records is
+        // refused before its signatures are read.
+        let values: &[u32] = if kind == postfiat_types::GOVERNANCE_KIND_VALIDATOR_SET {
+            &[6]
+        } else {
+            &[1_000, 1, 2, 0, 3]
+        };
+        for &value in values {
             if let Ok(four) = signed_amendment_batch(
                 &c,
                 kind,
@@ -3008,4 +3015,32 @@ fn governance_bft_committee_epoch_skips_a_refused_registry_update() {
     assert_eq!(epochs, [1; 5], "only the corrective rotation counts");
     let receipts = apply_file(&c, batch_file).unwrap();
     assert!(receipts.iter().all(|r| r.accepted), "{receipts:?}");
+}
+
+/// Review of #403: a `validator_set` amendment's value is read before its
+/// signatures are checked; a value of `u32::MAX` made every voter build that
+/// many ids. A set larger than the registry is refused before any list of
+/// its size is built (only the committed set's six ids are).
+#[test]
+fn governance_bft_refuses_a_validator_set_larger_than_the_registry_unbuilt() {
+    let c = chain("validator-set-bound", 6);
+    let (batch_file, slot) = signed_amendment_batch(
+        &c,
+        postfiat_types::GOVERNANCE_KIND_VALIDATOR_SET,
+        6,
+        5,
+        &[0, 1, 2, 3, 4],
+        "validator-set-bound",
+    )
+    .unwrap();
+    let mut batch = read_governance_action_batch_file(&batch_file).unwrap();
+    batch.amendments[0].value = u32::MAX;
+    let built = || crate::consensus_artifacts::LOCAL_VALIDATOR_IDS_BUILT.with(|b| b.get());
+    let before = built();
+    let error = verify(&c, &batch, slot, true).unwrap_err().to_string();
+    assert!(
+        error.contains("validator_set amendment value 4294967295 exceeds the 6 validator registry records"),
+        "{error}"
+    );
+    assert!(built() - before <= 6, "built {} ids", built() - before);
 }

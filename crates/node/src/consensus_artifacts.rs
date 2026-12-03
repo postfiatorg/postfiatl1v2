@@ -1089,11 +1089,20 @@ pub(super) fn local_validator_ids(validator_count: u32) -> io::Result<Vec<String
             "block certificate validator count must be positive",
         ));
     }
+    #[cfg(test)]
+    LOCAL_VALIDATOR_IDS_BUILT.with(|built| built.set(built.get() + u64::from(validator_count)));
     let mut validators = (0..validator_count)
         .map(|index| format!("validator-{index}"))
         .collect::<Vec<_>>();
     validators.sort();
     Ok(validators)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Ids `local_validator_ids` was asked to build on this thread.
+    pub(crate) static LOCAL_VALIDATOR_IDS_BUILT: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
 }
 
 pub fn active_validator_ids_for_node(options: NodeOptions) -> io::Result<Vec<String>> {
@@ -3520,6 +3529,7 @@ fn verify_governance_bft_distinct_active_keys(
     batch: &GovernanceActionBatch,
     proposal_slot: u64,
 ) -> io::Result<()> {
+    verify_validator_set_within_registry(registry, batch)?;
     let validators = active_validator_ids(governance)?;
     let mut repair = false;
     if let Err(error) =
@@ -3575,6 +3585,32 @@ fn verify_governance_bft_distinct_active_keys(
         }
     }
     verify_projected_active_keys(governance, registry, batch, proposal_slot)
+}
+
+/// Governance BFT quorum v1: a `validator_set` amendment's value is read
+/// here before its signatures are checked. A set larger than the registry
+/// cannot be registered (each id needs a record), so it is refused before
+/// any list of that many ids is built.
+fn verify_validator_set_within_registry(
+    registry: &ValidatorRegistry,
+    batch: &GovernanceActionBatch,
+) -> io::Result<()> {
+    let records = registry.validators.len();
+    for amendment in &batch.amendments {
+        if amendment.kind == GOVERNANCE_KIND_VALIDATOR_SET
+            && usize::try_from(amendment.value).map_or(true, |value| value > records)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "governance_bft_quorum_v1: validator_set amendment value {} exceeds the \
+                     {records} validator registry records",
+                    amendment.value
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Governance BFT quorum v1: the checks above look at each action alone. The
