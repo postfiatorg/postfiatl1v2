@@ -1,0 +1,42 @@
+component = "validator-service"
+method = "replay"
+date = "2026-12-03"
+title = "Live chain replay of PR #489 at 8afc70903 (postfiat-wan-devnet-2, 2,259 blocks)"
+reviewed_commit = "8afc70903"
+reviewer = "not recorded"
+reviewer_kind = "not recorded"
+independent = false
+brief_sha256 = "not recorded"
+started = "not recorded"
+finished = "not recorded"
+result = "passed"
+closed_by = []
+report = "https://github.com/postfiatorg/postfiatl1v2/pull/489#issuecomment-7374418579"
+notes = "Release node built from 8afc70903 replayed postfiat-wan-devnet-2 from height 1 for 2,259 blocks and matched every state root and receipt id list (tool scripts/release-replay-check stated in PR #489 body; snapshot export timestamp not printed in PR #489). Merged to main as squash commit 39fcd3794."
+
+[replay]
+chain = "postfiat-wan-devnet-2"
+from_height = 1
+blocks = 2259
+snapshot_exported = "not recorded"
+tool = "scripts/release-replay-check"
+
+[scope]
+paths = [
+  "crates/node/src/execution_actions.rs",
+  "crates/node/src/lib_tests.rs",
+  "crates/node/src/tests/asset_orchard_ingress_binding_tests.rs",
+  "crates/node/src/tests/governance_amendment_replay_tests.rs",
+  "docs/status/OPEN-SOURCE-PROOF-PUBLIC-INPUT-INVENTORY-20260716.json",
+  "wallet-web/src/lib/shielded-navswap.test.js",
+]
+
+[findings.open]
+blocker = 0
+should-fix = 0
+nit = 0
+
+[findings.closed]
+blocker = 0
+should-fix = 0
+nit = 0

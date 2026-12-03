@@ -2,19 +2,8 @@ name: superstructure
 
 on:
   pull_request:
-    paths:
-      - "superstructure/**"
-      - "docs/specs/**"
-      - "crates/**/Cargo.toml"
-      - "scripts/check-superstructure"
-      - "scripts/test-check-superstructure.py"
-      - ".github/workflows/superstructure.yml"
   push:
     branches: [main]
-    paths:
-      - "superstructure/**"
-      - "scripts/check-superstructure"
-      - "scripts/test-check-superstructure.py"
 
 permissions:
   contents: read

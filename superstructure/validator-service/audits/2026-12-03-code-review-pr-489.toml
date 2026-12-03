@@ -1,0 +1,36 @@
+component = "validator-service"
+method = "code-review"
+date = "2026-12-03"
+title = "Adversarial code review of PR #489 at 8afc70903"
+reviewed_commit = "8afc70903"
+reviewer = "not recorded"
+reviewer_kind = "not recorded"
+independent = false
+independence_note = "Public PR comment reports an independent review with no blocker, no should-fix, and 3 notes, but does not name the reviewer; per R6/R7, reviewer = 'not recorded' requires independent = false."
+brief_sha256 = "not recorded"
+started = "not recorded"
+finished = "not recorded"
+result = "passed"
+closed_by = []
+report = "https://github.com/postfiatorg/postfiatl1v2/pull/489#issuecomment-7374418579"
+notes = "Merged to main as squash commit 39fcd3794. Filed under validator-service because crates/node (including governance verification in crates/node/src/execution_actions.rs) is claimed by validator-service. Scope lists all 6 files changed by PR #489."
+
+[scope]
+paths = [
+  "crates/node/src/execution_actions.rs",
+  "crates/node/src/lib_tests.rs",
+  "crates/node/src/tests/asset_orchard_ingress_binding_tests.rs",
+  "crates/node/src/tests/governance_amendment_replay_tests.rs",
+  "docs/status/OPEN-SOURCE-PROOF-PUBLIC-INPUT-INVENTORY-20260716.json",
+  "wallet-web/src/lib/shielded-navswap.test.js",
+]
+
+[findings.open]
+blocker = 0
+should-fix = 0
+nit = 3
+
+[findings.closed]
+blocker = 0
+should-fix = 0
+nit = 0

@@ -75,28 +75,28 @@ Each review gets one TOML file under `superstructure/<component>/audits/`:
 | --- | --- |
 | `component` | Must equal the component folder name. |
 | `method` | One of `spec-fact-check`, `code-review`, `model-proof`, `constraint-soundness`, `dishonest-input-test`, `replay`, `external-audit`. Must match the filename. |
-| `date` | `YYYY-MM-DD` calendar date. Must match the filename prefix. |
+| `date` | `YYYY-MM-DD` calendar date (not in the future). Must match the filename prefix. |
 | `title` | Non-empty short description. |
-| `[scope] paths` | Non-empty list of repository paths covered by the review. For component-level assurance, `spec-fact-check` must cover `[spec].path`, `code-review` must cover `[code].paths`, and `constraint-soundness` must cover every file defining a Halo2 `create_gate`. |
+| `[scope] paths` | Non-empty list of clean repo-relative paths (no globs or `..`), each existing at `reviewed_commit` in git. For component-level assurance, `spec-fact-check` must cover `[spec].path`, `code-review` requires non-empty `[code].paths` and a full baseline covering `[code].paths`, and `constraint-soundness` must cover every file defining a Halo2 `create_gate`. |
 | `[scope] gates` | Required non-empty list of gate names for `constraint-soundness`. When two files share a gate name, each definition must be qualified as `<rel_path>::<gate_name>`. |
 | `[scope] functions` | Required non-empty list of implementation function names for `model-proof`. |
 | `reviewed_commit` | 7–40 lowercase hex characters. |
-| `reviewer` | Person handle, exact model identifier, or `"not recorded"`. |
+| `reviewer` | Person handle, exact model identifier, or `"not recorded"` (no leading/trailing whitespace). |
 | `reviewer_kind` | `"person"` or `"model"` (`"not recorded"` only when `reviewer = "not recorded"`). |
-| `independent` | Boolean; `true` only if the reviewer did not author the reviewed artifact (must be `false` when `reviewer = "not recorded"`). Optional `independence_note` explains why when `false`. |
+| `independent` | Boolean; `true` only if the reviewer did not author or co-author the reviewed artifact (same model family in another session is `false`; must be `false` when `reviewer = "not recorded"`). Optional `independence_note` (non-empty string) explains why when `false`. |
 | `brief_sha256` | 64-character lowercase hex SHA-256 of the reviewer brief, or `"not recorded"`. |
-| `started`, `finished` | UTC timestamp `YYYY-MM-DDTHH:MM:SSZ`, or `"not recorded"`. |
+| `started`, `finished` | UTC timestamp `YYYY-MM-DDTHH:MM:SSZ` (not in the future), or `"not recorded"`. |
 | `result` | `"passed"` (zero open `blocker` and zero open `should-fix`), `"open"` (at least one open finding), or `"failed"` (withdrawn or rejected). |
-| `[findings.open]`, `[findings.closed]` | Non-negative integers for exact keys `blocker`, `should-fix`, and `nit`. |
-| `closed_by` | List of 7–40 lowercase hex commit ids; must be non-empty whenever closed findings > 0. When a review closes as `passed`, the reviewer updates `reviewed_commit` to the closing commit they re-read; leaving `reviewed_commit` at the pre-fix commit warns and fails closed as stale. |
-| `report` | Optional repository path or `http(s)://` URL. Required on passed `constraint-soundness`, `dishonest-input-test`, and `external-audit` records. Forbidden when `detail = "withheld"`. |
-| `detail` | Optional `"public"` (default) or `"withheld"`. A withheld record cannot have `result = "passed"`, carries counts only, and must omit `report` and `notes`. |
+| `[findings.open]`, `[findings.closed]` | Exact keys `blocker`, `should-fix`, and `nit`: non-negative integers in `[findings.open]`; non-negative integers or `"not recorded"` in `[findings.closed]`. |
+| `closed_by` | List of 7–40 lowercase hex commit ids existing in local git; must be non-empty whenever numeric closed findings > 0. When a review closes as `passed`, the reviewer updates `reviewed_commit` to the closing commit they re-read; leaving `reviewed_commit` at the pre-fix commit warns and fails closed as stale. |
+| `report` | Optional repository path (no globs) or valid `http(s)://` URL. Required on passed `constraint-soundness`, `dishonest-input-test`, and `external-audit` records. Forbidden (even `""`) when `detail = "withheld"`. |
+| `detail` | Optional `"public"` (default) or `"withheld"`. A withheld record cannot have `result = "passed"`, carries counts only, and must omit `report` and `notes` (even empty strings). |
 | `model_boundary` | Required for `model-proof`: states that implementation code and proof circuits are outside the model. |
-| `lean_package` | Required for `model-proof`: path to a Lean package directory containing `lean-check.toml`. |
+| `lean_package` | Required for `model-proof`: clean path to a Lean package directory containing `lean-check.toml`. |
 | `evidence_kind` | Required for `constraint-soundness`: non-empty list from `dishonest-witness-test`, `under-constraint-analyzer`, `extracted-constraint-proof`. |
-| `[replay]` | Required for `replay`: `chain`, `from_height = 1`, `blocks` (positive integer), `snapshot_exported` (UTC timestamp), and `tool`. |
+| `[replay]` | Required for `replay`: `chain`, `from_height = 1`, `blocks` (positive integer), `snapshot_exported` (UTC timestamp not in the future, or `"not recorded"`), and `tool`. |
 
-Public audit records must never describe how to use an unfixed weakness to take or create value or break privacy. Staleness is never written by hand; it is derived fail-closed from `reviewed_commit` against `HEAD` per method (`spec-fact-check` diffs `[scope].paths` plus `[code].paths`; `constraint-soundness` diffs `[scope].paths` plus circuit directories; `model-proof` diffs `[scope].paths` plus `lean_package`; other methods diff `[scope].paths`). For `code-review`, component assurance requires one full-scope baseline covering `[code].paths` plus a fresh independent `code-review` covering every file changed since that baseline. An open record for a method always blocks that method from passing; a newer `failed` record whose `reviewed_commit` is an ancestor of `HEAD` also blocks assurance, while an unmerged `failed` record emits a warning (confirm not squash-merged); `spec-fact-check`, `code-review`, `constraint-soundness`, and `external-audit` require `independent = true` and a recorded reviewer. Every component without an explicit `[assurance]` table emits a `GAP`. Run `scripts/check-superstructure --strict --component <id>` to enforce zero `GAP`s on specific components incrementally.
+Public audit records must never describe how to use an unfixed weakness to take or create value or break privacy. Unknown keys and hand-written `stale` fields are rejected as `ERROR`s. Staleness is derived fail-closed from `reviewed_commit` against `HEAD` per method (`spec-fact-check` diffs `[scope].paths` plus `[code].paths`; `constraint-soundness` diffs `[scope].paths` plus circuit directories; `model-proof` diffs `[scope].paths` plus `lean_package`; other methods diff `[scope].paths`). For `code-review`, component assurance requires non-empty `[code].paths`, one full-scope baseline covering `[code].paths`, and a fresh independent `code-review` covering every file changed since that baseline. An open record on a required method always blocks that method from passing, and any open record on a non-required method with `blocker > 0` or `should-fix > 0` blocks `assured`; a newer `failed` record whose `reviewed_commit` is an ancestor of `HEAD` also blocks assurance, while an unmerged `failed` record emits a warning (confirm not squash-merged); `spec-fact-check`, `code-review`, `constraint-soundness`, and `external-audit` require `independent = true` and a recorded reviewer. Every component without an explicit `[assurance]` table emits a `GAP` and cannot be `assured`. Run `scripts/check-superstructure --strict --component <id>` to enforce zero `GAP`s on specific components incrementally.
 
 ## Rules
 

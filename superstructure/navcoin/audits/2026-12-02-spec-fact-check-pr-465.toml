@@ -5,14 +5,15 @@ title = "Fact-check of docs/specs/navcoin-vault-v1.md (PR #465)"
 reviewed_commit = "ebcb8e88d"
 reviewer = "claude-fable-5-2"
 reviewer_kind = "model"
-independent = true
+independent = false
+independence_note = "Not independent: the same model family co-authored the reviewed spec in another session."
 brief_sha256 = "not recorded"
 started = "not recorded"
 finished = "not recorded"
 result = "passed"
 closed_by = ["8d0a9e304"]
 report = "https://github.com/postfiatorg/postfiatl1v2/pull/465"
-notes = "All findings closed by 8d0a9e304 before merge of pull request #465. Two follow-up commits (4766076e8, d022ed67b) later edited the spec before merge."
+notes = "Review fixes landed in 8d0a9e304 before merge of pull request #465 (c18af5593); finding counts by severity are not stated in any public source. Two follow-up commits (4766076e8, d022ed67b) edited the spec and two later commits (33c552d24, 4585ca45c) updated the manifest and proof descriptions before merge."
 
 [scope]
 paths = ["docs/specs/navcoin-vault-v1.md"]
@@ -23,6 +24,6 @@ should-fix = 0
 nit = 0
 
 [findings.closed]
-blocker = 1
-should-fix = 8
-nit = 0
+blocker = "not recorded"
+should-fix = "not recorded"
+nit = "not recorded"

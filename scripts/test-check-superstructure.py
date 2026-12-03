@@ -252,6 +252,47 @@ nit = 0
             self.assertIn("omit report", joined)
             self.assertIn("omit notes", joined)
 
+            # Empty-string report/notes on a withheld record must also be refused.
+            write_audit(
+                tmp,
+                "2026-12-02-spec-fact-check-withheld-empty.toml",
+                f'''component = "demo"
+method = "spec-fact-check"
+date = "2026-12-02"
+title = "Withheld empty strings"
+reviewed_commit = "{c1}"
+reviewer = "alice"
+reviewer_kind = "person"
+independent = true
+brief_sha256 = "not recorded"
+started = "not recorded"
+finished = "not recorded"
+result = "open"
+closed_by = []
+detail = "withheld"
+report = ""
+notes = ""
+
+[scope]
+paths = ["docs/specs/demo.md"]
+
+[findings.open]
+blocker = 1
+should-fix = 0
+nit = 0
+
+[findings.closed]
+blocker = 0
+should-fix = 0
+nit = 0
+''',
+            )
+            rc2, rep2 = run_checker(tmp)
+            self.assertEqual(rc2, 1)
+            empty_errs = [e for e in rep2["errors"] if "withheld-empty.toml" in e]
+            self.assertTrue(any("omit report" in e for e in empty_errs), empty_errs)
+            self.assertTrue(any("omit notes" in e for e in empty_errs), empty_errs)
+
     def test_constraint_soundness_and_model_proof_extra_fields(self):
         with tempfile.TemporaryDirectory() as tmp:
             c1 = init_repo(tmp)
@@ -325,6 +366,7 @@ nit = 0
             self.assertIn("pointing to the per-gate cell account", joined)
             self.assertIn("[scope].functions", joined)
             self.assertIn("model_boundary", joined)
+            self.assertIn("lean_package", joined)
 
     def test_missing_assurance_table_uses_default_rule_and_warns(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1049,8 +1091,8 @@ nit = 0
         )
         self.assertEqual(plain.returncode, 0, plain.stdout + plain.stderr)
         self.assertNotIn("ERROR  ", plain.stdout)
-        self.assertIn("assurance  orchard:", plain.stdout)
-        self.assertIn("constraint-soundness=never reviewed", plain.stdout)
+        self.assertIn("assurance  signatures:", plain.stdout)
+        self.assertIn("assurance  navcoin:", plain.stdout)
 
         strict = subprocess.run(
             ["python3", CHECKER_PATH, "--strict"], cwd=ROOT, capture_output=True, text=True
@@ -1063,7 +1105,18 @@ nit = 0
         )
         self.assertEqual(js.returncode, 0)
         data = json.loads(js.stdout)
-        for key in ("components", "with_spec", "with_proof", "assured", "assurance", "errors", "gaps", "warnings"):
+        for key in (
+            "components",
+            "with_spec",
+            "with_proof",
+            "assured",
+            "proof_not_applicable",
+            "assurance",
+            "errors",
+            "gaps",
+            "warnings",
+            "unclaimed_source_folders",
+        ):
             self.assertIn(key, data)
         self.assertEqual(data["errors"], [])
 
@@ -1473,21 +1526,21 @@ nit = 0
             c2 = subprocess.run(
                 ["git", "rev-parse", "--short=9", "HEAD"], cwd=tmp, check=True, capture_output=True, text=True
             ).stdout.strip()
-            # Record opened Dec 2 at old commit c1 (stale) and finished Dec 2.
+            # Record opened Nov 29 at old commit c1 (stale) and finished Nov 29.
             write_audit(
                 tmp,
-                "2026-12-02-spec-fact-check-older-finish.toml",
+                "2026-11-29-spec-fact-check-older-finish.toml",
                 f'''component = "demo"
 method = "spec-fact-check"
-date = "2026-12-02"
-title = "Finished Dec 2 at c1"
+date = "2026-11-29"
+title = "Finished Nov 29 at c1"
 reviewed_commit = "{c1}"
 reviewer = "alice"
 reviewer_kind = "person"
 independent = true
 brief_sha256 = "not recorded"
-started = "2026-12-02T10:00:00Z"
-finished = "2026-12-02T11:00:00Z"
+started = "2026-11-29T10:00:00Z"
+finished = "2026-11-29T11:00:00Z"
 result = "passed"
 closed_by = []
 
@@ -1505,21 +1558,21 @@ should-fix = 0
 nit = 0
 ''',
             )
-            # Record opened Dec 1, closed and re-read at c2 on Dec 5 (fresh).
+            # Record opened Nov 28, closed and re-read at c2 on Dec 1 (fresh).
             write_audit(
                 tmp,
-                "2026-12-01-spec-fact-check-closed-later.toml",
+                "2026-11-28-spec-fact-check-closed-later.toml",
                 f'''component = "demo"
 method = "spec-fact-check"
-date = "2026-12-01"
-title = "Opened Dec 1, finished Dec 5 at c2"
+date = "2026-11-28"
+title = "Opened Nov 28, finished Dec 1 at c2"
 reviewed_commit = "{c2}"
 reviewer = "bob"
 reviewer_kind = "person"
 independent = true
 brief_sha256 = "not recorded"
-started = "2026-12-01T10:00:00Z"
-finished = "2026-12-05T09:00:00Z"
+started = "2026-11-28T10:00:00Z"
+finished = "2026-12-01T09:00:00Z"
 result = "passed"
 closed_by = ["{c2}"]
 
@@ -1936,6 +1989,1366 @@ nit = 0
             rc2, rep2 = run_checker(tmp, "--strict")
             self.assertEqual(rc2, 1)
             self.assertEqual(rep2["assurance"]["demo"]["methods"]["constraint-soundness"]["state"], "stale")
+
+    def test_scope_paths_must_exist_at_reviewed_commit_and_reject_globs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            c1 = init_repo(tmp)
+            # 1. Nonexistent path at reviewed_commit is refused with ERROR.
+            write_audit(
+                tmp,
+                "2026-12-02-spec-fact-check-phantom.toml",
+                f'''component = "demo"
+method = "spec-fact-check"
+date = "2026-12-02"
+title = "Phantom path"
+reviewed_commit = "{c1}"
+reviewer = "alice"
+reviewer_kind = "person"
+independent = true
+brief_sha256 = "not recorded"
+started = "not recorded"
+finished = "not recorded"
+result = "passed"
+closed_by = []
+
+[scope]
+paths = ["docs/specs/demo.md", "does/not/exist.rs"]
+
+[findings.open]
+blocker = 0
+should-fix = 0
+nit = 0
+
+[findings.closed]
+blocker = 0
+should-fix = 0
+nit = 0
+''',
+            )
+            write_audit(
+                tmp,
+                "2026-12-02-dishonest-input-test-glob.toml",
+                f'''component = "demo"
+method = "dishonest-input-test"
+date = "2026-12-02"
+title = "Glob path"
+reviewed_commit = "{c1}"
+reviewer = "alice"
+reviewer_kind = "person"
+independent = true
+brief_sha256 = "not recorded"
+started = "not recorded"
+finished = "not recorded"
+result = "passed"
+closed_by = []
+report = "docs/specs/demo.md"
+
+[scope]
+paths = ["docs/*", "../escape.rs"]
+
+[findings.open]
+blocker = 0
+should-fix = 0
+nit = 0
+
+[findings.closed]
+blocker = 0
+should-fix = 0
+nit = 0
+''',
+            )
+            rc, rep = run_checker(tmp)
+            self.assertEqual(rc, 1)
+            joined = "\n".join(rep["errors"])
+            self.assertIn("does not exist at reviewed_commit", joined)
+            self.assertIn("without globs", joined)
+
+            # 2. A file that existed at c1 and was deleted at c2 passes git-at-commit validation
+            #    (checked via git, not working tree) and fails closed as stale against HEAD.
+            os.unlink(os.path.join(tmp, "superstructure", "demo", "audits", "2026-12-02-spec-fact-check-phantom.toml"))
+            os.unlink(os.path.join(tmp, "superstructure", "demo", "audits", "2026-12-02-dishonest-input-test-glob.toml"))
+            with open(os.path.join(tmp, "crates", "demo", "old.rs"), "w") as fh:
+                fh.write("pub fn old() {}\n")
+            git(tmp, "add", "crates/demo/old.rs")
+            git(tmp, "commit", "-q", "-m", "add old.rs")
+            c_old = subprocess.run(
+                ["git", "rev-parse", "--short=9", "HEAD"], cwd=tmp, check=True, capture_output=True, text=True
+            ).stdout.strip()
+            os.unlink(os.path.join(tmp, "crates", "demo", "old.rs"))
+            git(tmp, "add", "-u")
+            git(tmp, "commit", "-q", "-m", "remove old.rs")
+            write_audit(
+                tmp,
+                "2026-12-02-spec-fact-check-old-file.toml",
+                f'''component = "demo"
+method = "spec-fact-check"
+date = "2026-12-02"
+title = "File existed at c_old"
+reviewed_commit = "{c_old}"
+reviewer = "alice"
+reviewer_kind = "person"
+independent = true
+brief_sha256 = "not recorded"
+started = "not recorded"
+finished = "not recorded"
+result = "passed"
+closed_by = []
+
+[scope]
+paths = ["docs/specs/demo.md", "crates/demo/old.rs"]
+
+[findings.open]
+blocker = 0
+should-fix = 0
+nit = 0
+
+[findings.closed]
+blocker = 0
+should-fix = 0
+nit = 0
+''',
+            )
+            rc_plain, rep_old = run_checker(tmp)
+            self.assertEqual(rc_plain, 0, rep_old)
+            self.assertEqual(rep_old["errors"], [])
+            self.assertEqual(rep_old["assurance"]["demo"]["methods"]["spec-fact-check"]["state"], "stale")
+
+    def test_rejects_stored_stale_and_unknown_keys(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            c1 = init_repo(tmp)
+            with open(os.path.join(tmp, "superstructure", "demo", "component.toml"), "w") as fh:
+                fh.write(
+                    'id = "demo"\ntitle = "Demo"\nkind = "feature"\ncore = true\n'
+                    'visibility = "community"\nproof_not_applicable = "Test fixture."\n\n'
+                    '[spec]\npath = "docs/specs/demo.md"\n\n'
+                    '[assurance]\nrequired = ["spec-fact-check"]\nextra = true\n\n'
+                    '[code]\npaths = ["crates/demo"]\n'
+                )
+            write_audit(
+                tmp,
+                "2026-12-02-spec-fact-check-unknown.toml",
+                f'''component = "demo"
+method = "spec-fact-check"
+date = "2026-12-02"
+title = "Stored stale and unknown keys"
+reviewed_commit = "{c1}"
+reviewer = "alice"
+reviewer_kind = "person"
+independent = true
+brief_sha256 = "not recorded"
+started = "not recorded"
+finished = "not recorded"
+result = "passed"
+closed_by = []
+stale = false
+made_up_key = "anything"
+lean_package = "formal/lean/nope"
+
+[scope]
+paths = ["docs/specs/demo.md"]
+bogus_scope = 1
+
+[findings]
+extra_bucket = {{}}
+
+[findings.open]
+blocker = 0
+should-fix = 0
+nit = 0
+
+[findings.closed]
+blocker = 0
+should-fix = 0
+nit = 0
+''',
+            )
+            write_audit(
+                tmp,
+                "2026-12-02-replay-unknown-replay-key.toml",
+                f'''component = "demo"
+method = "replay"
+date = "2026-12-02"
+title = "Unknown replay key"
+reviewed_commit = "{c1}"
+reviewer = "not recorded"
+reviewer_kind = "not recorded"
+independent = false
+brief_sha256 = "not recorded"
+started = "not recorded"
+finished = "not recorded"
+result = "passed"
+closed_by = []
+
+[replay]
+chain = "postfiat-wan-devnet-2"
+from_height = 1
+blocks = 10
+snapshot_exported = "2026-12-02T20:20:33Z"
+tool = "scripts/release-replay-check"
+bogus = "x"
+
+[scope]
+paths = ["crates/demo"]
+
+[findings.open]
+blocker = 0
+should-fix = 0
+nit = 0
+
+[findings.closed]
+blocker = 0
+should-fix = 0
+nit = 0
+''',
+            )
+            rc, rep = run_checker(tmp)
+            self.assertEqual(rc, 1)
+            joined = "\n".join(rep["errors"])
+            self.assertIn("[assurance] has unknown keys", joined)
+            self.assertIn("'stale' must never be stored", joined)
+            self.assertIn("unknown key(s) in audit record", joined)
+            self.assertIn("[scope] has unknown key(s)", joined)
+            self.assertIn("[findings] has unknown key(s)", joined)
+            self.assertIn("[replay] has unknown key(s)", joined)
+
+    def test_core_missing_assurance_table_emits_gap_even_with_passing_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            c1 = init_repo(tmp)
+            with open(os.path.join(tmp, "superstructure", "demo", "component.toml"), "w") as fh:
+                fh.write(
+                    'id = "demo"\ntitle = "Demo"\nkind = "feature"\ncore = true\n'
+                    'visibility = "community"\nproof_not_applicable = "Test fixture."\n\n'
+                    '[spec]\npath = "docs/specs/demo.md"\n\n'
+                    '[code]\npaths = ["crates/demo"]\n'
+                )
+            write_audit(
+                tmp,
+                "2026-12-02-spec-fact-check-ok.toml",
+                f'''component = "demo"
+method = "spec-fact-check"
+date = "2026-12-02"
+title = "Fresh independent pass"
+reviewed_commit = "{c1}"
+reviewer = "alice"
+reviewer_kind = "person"
+independent = true
+brief_sha256 = "not recorded"
+started = "not recorded"
+finished = "not recorded"
+result = "passed"
+closed_by = []
+
+[scope]
+paths = ["docs/specs/demo.md"]
+
+[findings.open]
+blocker = 0
+should-fix = 0
+nit = 0
+
+[findings.closed]
+blocker = 0
+should-fix = 0
+nit = 0
+''',
+            )
+            rc_plain, rep = run_checker(tmp)
+            self.assertEqual(rc_plain, 0)
+            self.assertEqual(rep["errors"], [])
+            self.assertFalse(rep["assurance"]["demo"]["assured"])
+            self.assertEqual(rep["assured"], 0)
+            self.assertTrue(any("no [assurance] table declared" in g for g in rep["gaps"]), rep["gaps"])
+            rc_strict, _ = run_checker(tmp, "--strict")
+            self.assertEqual(rc_strict, 1)
+
+    def test_future_dates_and_timestamps_rejected_and_cannot_mask_failed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            c1 = init_repo(tmp)
+            write_audit(
+                tmp,
+                "2026-12-02-spec-fact-check-failed.toml",
+                f'''component = "demo"
+method = "spec-fact-check"
+date = "2026-12-02"
+title = "Real failure on HEAD"
+reviewed_commit = "{c1}"
+reviewer = "alice"
+reviewer_kind = "person"
+independent = true
+brief_sha256 = "not recorded"
+started = "not recorded"
+finished = "not recorded"
+result = "failed"
+closed_by = []
+
+[scope]
+paths = ["docs/specs/demo.md"]
+
+[findings.open]
+blocker = 1
+should-fix = 0
+nit = 0
+
+[findings.closed]
+blocker = 0
+should-fix = 0
+nit = 0
+''',
+            )
+            write_audit(
+                tmp,
+                "2099-01-01-spec-fact-check-future.toml",
+                f'''component = "demo"
+method = "spec-fact-check"
+date = "2099-01-01"
+title = "Future pass attempt"
+reviewed_commit = "{c1}"
+reviewer = "bob"
+reviewer_kind = "person"
+independent = true
+brief_sha256 = "not recorded"
+started = "2099-01-01T10:00:00Z"
+finished = "2099-01-01T11:00:00Z"
+result = "passed"
+closed_by = []
+
+[scope]
+paths = ["docs/specs/demo.md"]
+
+[findings.open]
+blocker = 0
+should-fix = 0
+nit = 0
+
+[findings.closed]
+blocker = 0
+should-fix = 0
+nit = 0
+''',
+            )
+            write_audit(
+                tmp,
+                "2026-12-02-replay-future-snap.toml",
+                f'''component = "demo"
+method = "replay"
+date = "2026-12-02"
+title = "Future snapshot"
+reviewed_commit = "{c1}"
+reviewer = "not recorded"
+reviewer_kind = "not recorded"
+independent = false
+brief_sha256 = "not recorded"
+started = "not recorded"
+finished = "not recorded"
+result = "passed"
+closed_by = []
+
+[replay]
+chain = "postfiat-wan-devnet-2"
+from_height = 1
+blocks = 10
+snapshot_exported = "2099-01-01T00:00:00Z"
+tool = "scripts/release-replay-check"
+
+[scope]
+paths = ["crates/demo"]
+
+[findings.open]
+blocker = 0
+should-fix = 0
+nit = 0
+
+[findings.closed]
+blocker = 0
+should-fix = 0
+nit = 0
+''',
+            )
+            rc, rep = run_checker(tmp, "--strict")
+            self.assertEqual(rc, 1)
+            self.assertFalse(rep["assurance"]["demo"]["assured"])
+            joined = "\n".join(rep["errors"])
+            self.assertIn("date '2099-01-01' is in the future", joined)
+            self.assertIn("started (2099-01-01T10:00:00Z) is in the future", joined)
+            self.assertIn("finished (2099-01-01T11:00:00Z) is in the future", joined)
+            self.assertIn("[replay].snapshot_exported (2099-01-01T00:00:00Z) is in the future", joined)
+
+    def test_empty_code_paths_cannot_be_assured_by_code_review(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            c1 = init_repo(tmp)
+            with open(os.path.join(tmp, "superstructure", "demo", "component.toml"), "w") as fh:
+                fh.write(
+                    'id = "demo"\ntitle = "Demo"\nkind = "feature"\ncore = false\n'
+                    'visibility = "community"\n\n'
+                    '[spec]\npath = "docs/specs/demo.md"\n\n'
+                    '[assurance]\nrequired = ["code-review"]\n\n'
+                    '[code]\npaths = []\nkeywords = ["demo"]\n'
+                )
+            write_audit(
+                tmp,
+                "2026-12-02-code-review-unrelated.toml",
+                f'''component = "demo"
+method = "code-review"
+date = "2026-12-02"
+title = "Reviewed unrelated doc"
+reviewed_commit = "{c1}"
+reviewer = "alice"
+reviewer_kind = "person"
+independent = true
+brief_sha256 = "not recorded"
+started = "not recorded"
+finished = "not recorded"
+result = "passed"
+closed_by = []
+
+[scope]
+paths = ["docs/specs/demo.md"]
+
+[findings.open]
+blocker = 0
+should-fix = 0
+nit = 0
+
+[findings.closed]
+blocker = 0
+should-fix = 0
+nit = 0
+''',
+            )
+            rc_plain, rep = run_checker(tmp)
+            self.assertEqual(rc_plain, 0)
+            self.assertEqual(rep["errors"], [])
+            self.assertFalse(rep["assurance"]["demo"]["assured"])
+            m = rep["assurance"]["demo"]["methods"]["code-review"]
+            self.assertEqual(m["state"], "scope mismatch")
+            self.assertEqual(m["reviewed_commit"], c1)
+            self.assertIn(c1, m["detail"])
+            self.assertTrue(any("declares no [code].paths" in g for g in rep["gaps"]), rep["gaps"])
+            rc_strict, _ = run_checker(tmp, "--strict")
+            self.assertEqual(rc_strict, 1)
+
+    def test_reviewed_commit_reported_for_open_and_scope_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            c1 = init_repo(tmp)
+            with open(os.path.join(tmp, "superstructure", "demo", "component.toml"), "w") as fh:
+                fh.write(
+                    'id = "demo"\ntitle = "Demo"\nkind = "feature"\ncore = true\n'
+                    'visibility = "community"\nproof_not_applicable = "Test fixture."\n\n'
+                    '[spec]\npath = "docs/specs/demo.md"\n\n'
+                    '[assurance]\nrequired = ["spec-fact-check", "code-review"]\n\n'
+                    '[code]\npaths = ["crates/demo"]\n'
+                )
+            write_audit(
+                tmp,
+                "2026-12-02-spec-fact-check-open.toml",
+                f'''component = "demo"
+method = "spec-fact-check"
+date = "2026-12-02"
+title = "Open spec review"
+reviewed_commit = "{c1}"
+reviewer = "alice"
+reviewer_kind = "person"
+independent = true
+brief_sha256 = "not recorded"
+started = "not recorded"
+finished = "not recorded"
+result = "open"
+closed_by = []
+
+[scope]
+paths = ["docs/specs/demo.md"]
+
+[findings.open]
+blocker = 1
+should-fix = 0
+nit = 0
+
+[findings.closed]
+blocker = 0
+should-fix = 0
+nit = 0
+''',
+            )
+            write_audit(
+                tmp,
+                "2026-12-02-code-review-narrow.toml",
+                f'''component = "demo"
+method = "code-review"
+date = "2026-12-02"
+title = "Narrow review"
+reviewed_commit = "{c1}"
+reviewer = "bob"
+reviewer_kind = "person"
+independent = true
+brief_sha256 = "not recorded"
+started = "not recorded"
+finished = "not recorded"
+result = "passed"
+closed_by = []
+
+[scope]
+paths = ["crates/demo/lib.rs"]
+
+[findings.open]
+blocker = 0
+should-fix = 0
+nit = 0
+
+[findings.closed]
+blocker = 0
+should-fix = 0
+nit = 0
+''',
+            )
+            rc, rep = run_checker(tmp)
+            self.assertEqual(rc, 0)
+            sfc = rep["assurance"]["demo"]["methods"]["spec-fact-check"]
+            cr = rep["assurance"]["demo"]["methods"]["code-review"]
+            self.assertEqual(sfc["state"], "open")
+            self.assertEqual(sfc["reviewed_commit"], c1)
+            self.assertIn(f"open@{c1}: 1 finding", sfc["detail"])
+            self.assertEqual(cr["state"], "scope mismatch")
+            self.assertEqual(cr["reviewed_commit"], c1)
+            self.assertIn(f"@{c1}", cr["detail"])
+
+    def test_non_required_open_blocker_blocks_assurance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            c1 = init_repo(tmp)
+            write_audit(
+                tmp,
+                "2026-12-02-spec-fact-check-ok.toml",
+                f'''component = "demo"
+method = "spec-fact-check"
+date = "2026-12-02"
+title = "Passed required spec check"
+reviewed_commit = "{c1}"
+reviewer = "alice"
+reviewer_kind = "person"
+independent = true
+brief_sha256 = "not recorded"
+started = "not recorded"
+finished = "not recorded"
+result = "passed"
+closed_by = []
+
+[scope]
+paths = ["docs/specs/demo.md"]
+
+[findings.open]
+blocker = 0
+should-fix = 0
+nit = 0
+
+[findings.closed]
+blocker = 0
+should-fix = 0
+nit = 0
+''',
+            )
+            write_audit(
+                tmp,
+                "2026-12-02-code-review-open-blocker.toml",
+                f'''component = "demo"
+method = "code-review"
+date = "2026-12-02"
+title = "Non-required open blockers"
+reviewed_commit = "{c1}"
+reviewer = "bob"
+reviewer_kind = "person"
+independent = true
+brief_sha256 = "not recorded"
+started = "not recorded"
+finished = "not recorded"
+result = "open"
+closed_by = []
+
+[scope]
+paths = ["crates/demo"]
+
+[findings.open]
+blocker = 3
+should-fix = 0
+nit = 0
+
+[findings.closed]
+blocker = 0
+should-fix = 0
+nit = 0
+''',
+            )
+            rc_strict, rep = run_checker(tmp, "--strict")
+            self.assertEqual(rc_strict, 1)
+            self.assertFalse(rep["assurance"]["demo"]["assured"])
+            self.assertTrue(any("open non-required 'code-review'" in g for g in rep["gaps"]), rep["gaps"])
+
+            # Non-required open record with only nits (0 blocker, 0 should-fix) does not block assured.
+            write_audit(
+                tmp,
+                "2026-12-02-code-review-open-blocker.toml",
+                f'''component = "demo"
+method = "code-review"
+date = "2026-12-02"
+title = "Non-required open nit only"
+reviewed_commit = "{c1}"
+reviewer = "bob"
+reviewer_kind = "person"
+independent = true
+brief_sha256 = "not recorded"
+started = "not recorded"
+finished = "not recorded"
+result = "open"
+closed_by = []
+
+[scope]
+paths = ["crates/demo"]
+
+[findings.open]
+blocker = 0
+should-fix = 0
+nit = 1
+
+[findings.closed]
+blocker = 0
+should-fix = 0
+nit = 0
+''',
+            )
+            rc_ok, rep_ok = run_checker(tmp, "--strict")
+            self.assertEqual(rc_ok, 0, rep_ok)
+            self.assertTrue(rep_ok["assurance"]["demo"]["assured"])
+
+    def test_code_review_unverified_and_newer_non_independent_symmetry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            c1 = init_repo(tmp)
+            with open(os.path.join(tmp, "superstructure", "demo", "component.toml"), "w") as fh:
+                fh.write(
+                    'id = "demo"\ntitle = "Demo"\nkind = "feature"\ncore = true\n'
+                    'visibility = "community"\nproof_not_applicable = "Test fixture."\n\n'
+                    '[spec]\npath = "docs/specs/demo.md"\n\n'
+                    '[assurance]\nrequired = ["spec-fact-check", "code-review"]\n\n'
+                    '[code]\npaths = ["crates/demo"]\n'
+                )
+            # 1. Baseline code-review at c1; edit fix.rs at c2; per-PR code-review cites missing commit -> unverified (not stale).
+            write_audit(
+                tmp,
+                "2026-12-01-code-review-baseline.toml",
+                f'''component = "demo"
+method = "code-review"
+date = "2026-12-01"
+title = "Baseline"
+reviewed_commit = "{c1}"
+reviewer = "alice"
+reviewer_kind = "person"
+independent = true
+brief_sha256 = "not recorded"
+started = "not recorded"
+finished = "not recorded"
+result = "passed"
+closed_by = []
+
+[scope]
+paths = ["crates/demo"]
+
+[findings.open]
+blocker = 0
+should-fix = 0
+nit = 0
+
+[findings.closed]
+blocker = 0
+should-fix = 0
+nit = 0
+''',
+            )
+            with open(os.path.join(tmp, "crates", "demo", "fix.rs"), "w") as fh:
+                fh.write("pub fn fix() {}\n")
+            git(tmp, "add", "crates/demo/fix.rs")
+            git(tmp, "commit", "-q", "-m", "add fix.rs")
+            c2 = subprocess.run(
+                ["git", "rev-parse", "--short=9", "HEAD"], cwd=tmp, check=True, capture_output=True, text=True
+            ).stdout.strip()
+            write_audit(
+                tmp,
+                "2026-12-02-code-review-pr-missing.toml",
+                '''component = "demo"
+method = "code-review"
+date = "2026-12-02"
+title = "PR review with missing commit"
+reviewed_commit = "deadbeef0"
+reviewer = "bob"
+reviewer_kind = "person"
+independent = true
+brief_sha256 = "not recorded"
+started = "not recorded"
+finished = "not recorded"
+result = "passed"
+closed_by = []
+
+[scope]
+paths = ["crates/demo/fix.rs"]
+
+[findings.open]
+blocker = 0
+should-fix = 0
+nit = 0
+
+[findings.closed]
+blocker = 0
+should-fix = 0
+nit = 0
+''',
+            )
+            # 2. Fresh independent spec-fact-check at c2 + newer non-independent spec-fact-check at c2:
+            #    symmetric with code-review, the older independent pass still satisfies spec-fact-check.
+            write_audit(
+                tmp,
+                "2026-12-01-spec-fact-check-indep.toml",
+                f'''component = "demo"
+method = "spec-fact-check"
+date = "2026-12-01"
+title = "Independent spec check"
+reviewed_commit = "{c2}"
+reviewer = "alice"
+reviewer_kind = "person"
+independent = true
+brief_sha256 = "not recorded"
+started = "not recorded"
+finished = "not recorded"
+result = "passed"
+closed_by = []
+
+[scope]
+paths = ["docs/specs/demo.md"]
+
+[findings.open]
+blocker = 0
+should-fix = 0
+nit = 0
+
+[findings.closed]
+blocker = 0
+should-fix = 0
+nit = 0
+''',
+            )
+            write_audit(
+                tmp,
+                "2026-12-02-spec-fact-check-self.toml",
+                f'''component = "demo"
+method = "spec-fact-check"
+date = "2026-12-02"
+title = "Newer self check"
+reviewed_commit = "{c2}"
+reviewer = "carol"
+reviewer_kind = "person"
+independent = false
+independence_note = "Author re-read own edit."
+brief_sha256 = "not recorded"
+started = "not recorded"
+finished = "not recorded"
+result = "passed"
+closed_by = []
+
+[scope]
+paths = ["docs/specs/demo.md"]
+
+[findings.open]
+blocker = 0
+should-fix = 0
+nit = 0
+
+[findings.closed]
+blocker = 0
+should-fix = 0
+nit = 0
+''',
+            )
+            rc, rep = run_checker(tmp, "--strict")
+            self.assertEqual(rc, 1)
+            self.assertEqual(rep["errors"], [])
+            self.assertEqual(rep["assurance"]["demo"]["methods"]["code-review"]["state"], "unverified")
+            self.assertEqual(rep["assurance"]["demo"]["methods"]["code-review"]["reviewed_commit"], "deadbeef0")
+            self.assertEqual(rep["assurance"]["demo"]["methods"]["spec-fact-check"]["state"], "passed")
+
+    def test_input_hygiene_duplicates_closed_by_sha_notes_whitespace_globs_cli_flags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            c1 = init_repo(tmp)
+            full_c1 = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=tmp, check=True, capture_output=True, text=True
+            ).stdout.strip()
+            # 1. Full 40-char reviewed_commit matches 9-char closed_by prefix without spurious R9 warning.
+            write_audit(
+                tmp,
+                "2026-12-02-spec-fact-check-fullsha.toml",
+                f'''component = "demo"
+method = "spec-fact-check"
+date = "2026-12-02"
+title = "Full SHA matches short closed_by"
+reviewed_commit = "{full_c1}"
+reviewer = "alice"
+reviewer_kind = "person"
+independent = true
+brief_sha256 = "not recorded"
+started = "not recorded"
+finished = "not recorded"
+result = "passed"
+closed_by = ["{c1}"]
+
+[scope]
+paths = ["docs/specs/demo.md"]
+
+[findings.open]
+blocker = 0
+should-fix = 0
+nit = 0
+
+[findings.closed]
+blocker = 1
+should-fix = 0
+nit = 0
+''',
+            )
+            rc0, rep0 = run_checker(tmp, "--strict")
+            self.assertEqual(rc0, 0, rep0)
+            self.assertFalse(any("not in closed_by" in w for w in rep0["warnings"]), rep0["warnings"])
+
+            # 2. Unknown CLI flag fails with exit 1 and ERROR.
+            rc_flag, rep_flag = run_checker(tmp, "--strct")
+            self.assertEqual(rc_flag, 1)
+            self.assertTrue(any("unknown argument: --strct" in e for e in rep_flag["errors"]))
+
+            # 3. Duplicate audit record under a second slug is rejected with ERROR.
+            write_audit(
+                tmp,
+                "2026-12-02-spec-fact-check-fullsha-copy.toml",
+                f'''component = "demo"
+method = "spec-fact-check"
+date = "2026-12-02"
+title = "Duplicate under another slug"
+reviewed_commit = "{c1}"
+reviewer = "alice"
+reviewer_kind = "person"
+independent = true
+brief_sha256 = "not recorded"
+started = "not recorded"
+finished = "not recorded"
+result = "passed"
+closed_by = ["{c1}"]
+
+[scope]
+paths = ["docs/specs/demo.md"]
+
+[findings.open]
+blocker = 0
+should-fix = 0
+nit = 0
+
+[findings.closed]
+blocker = 1
+should-fix = 0
+nit = 0
+''',
+            )
+            # 4. Nonexistent closed_by, whitespace-padded reviewer, non-string notes, glob report, malformed URL.
+            write_audit(
+                tmp,
+                "2026-12-02-code-review-hygiene.toml",
+                f'''component = "demo"
+method = "code-review"
+date = "2026-12-02"
+title = "Hygiene violations"
+reviewed_commit = "{c1}"
+reviewer = " not recorded "
+reviewer_kind = "not recorded"
+independent = true
+brief_sha256 = "not recorded"
+started = "not recorded"
+finished = "not recorded"
+result = "passed"
+closed_by = ["{c1}", "deadbeef0"]
+notes = 123
+report = "docs/*"
+
+[scope]
+paths = ["crates/demo"]
+
+[findings.open]
+blocker = 0
+should-fix = 0
+nit = 0
+
+[findings.closed]
+blocker = 1
+should-fix = 0
+nit = 0
+''',
+            )
+            write_audit(
+                tmp,
+                "2026-12-02-code-review-badurl.toml",
+                f'''component = "demo"
+method = "code-review"
+date = "2026-12-02"
+title = "Bad URL"
+reviewed_commit = "{c1}"
+reviewer = "bob"
+reviewer_kind = "person"
+independent = true
+brief_sha256 = "not recorded"
+started = "not recorded"
+finished = "not recorded"
+result = "passed"
+closed_by = []
+report = "https://"
+
+[scope]
+paths = ["crates/demo"]
+
+[findings.open]
+blocker = 0
+should-fix = 0
+nit = 0
+
+[findings.closed]
+blocker = 0
+should-fix = 0
+nit = 0
+''',
+            )
+            rc1, rep1 = run_checker(tmp)
+            self.assertEqual(rc1, 1)
+            joined = "\n".join(rep1["errors"])
+            self.assertIn("duplicate audit record", joined)
+            self.assertIn("closed_by commit 'deadbeef0' not found in local git", joined)
+            self.assertIn("'reviewer' must not have leading or trailing whitespace", joined)
+            self.assertIn("independent cannot be true when reviewer is 'not recorded'", joined)
+            self.assertIn("'notes' must be a non-empty string", joined)
+            self.assertIn("report path does not exist: docs/*", joined)
+            self.assertIn("report URL is malformed: https://", joined)
+
+    def test_closed_findings_not_recorded_and_bool_severity_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            c1 = init_repo(tmp)
+            # Valid 'not recorded' in [findings.closed].
+            write_audit(
+                tmp,
+                "2026-12-02-spec-fact-check-unrecorded-closed.toml",
+                f'''component = "demo"
+method = "spec-fact-check"
+date = "2026-12-02"
+title = "Closed counts not recorded"
+reviewed_commit = "{c1}"
+reviewer = "alice"
+reviewer_kind = "person"
+independent = true
+brief_sha256 = "not recorded"
+started = "not recorded"
+finished = "not recorded"
+result = "passed"
+closed_by = ["{c1}"]
+
+[scope]
+paths = ["docs/specs/demo.md"]
+
+[findings.open]
+blocker = 0
+should-fix = 0
+nit = 0
+
+[findings.closed]
+blocker = "not recorded"
+should-fix = "not recorded"
+nit = "not recorded"
+''',
+            )
+            rc0, rep0 = run_checker(tmp, "--strict")
+            self.assertEqual(rc0, 0, rep0)
+            self.assertTrue(rep0["assurance"]["demo"]["assured"])
+
+            # Invalid: 'not recorded' in [findings.open], bool counts, extra/missing severities, bad closed_by hex.
+            write_audit(
+                tmp,
+                "2026-12-02-code-review-bad-counts.toml",
+                f'''component = "demo"
+method = "code-review"
+date = "2026-12-02"
+title = "Bad findings counts"
+reviewed_commit = "{c1}"
+reviewer = "bob"
+reviewer_kind = "person"
+independent = true
+brief_sha256 = "not recorded"
+started = "not recorded"
+finished = "not recorded"
+result = "passed"
+closed_by = ["NOTHEX!"]
+
+[scope]
+paths = ["crates/demo"]
+
+[findings.open]
+blocker = "not recorded"
+should-fix = true
+extra = 0
+
+[findings.closed]
+blocker = true
+should-fix = "maybe"
+nit = 0
+''',
+            )
+            rc1, rep1 = run_checker(tmp)
+            self.assertEqual(rc1, 1)
+            joined = "\n".join(rep1["errors"])
+            self.assertIn("[findings.open] has unknown severities", joined)
+            self.assertIn("[findings.open] is missing severities", joined)
+            self.assertIn("[findings.open] counts must be non-negative integers", joined)
+            self.assertIn("[findings.closed] counts must be non-negative integers or 'not recorded'", joined)
+            self.assertIn("closed_by must be a list of 7-40 character lowercase hex commit ids", joined)
+
+    def test_untested_method_and_directory_branches(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            c1 = init_repo(tmp)
+            os.makedirs(os.path.join(tmp, "formal", "lean", "demo-model"), exist_ok=True)
+            with open(os.path.join(tmp, "formal", "lean", "demo-model", "lean-check.toml"), "w") as fh:
+                fh.write("[theorems]\n")
+            with open(os.path.join(tmp, "crates", "demo", "gate_a.rs"), "w") as fh:
+                fh.write('fn cfg(meta: &mut M) { meta.create_gate("g1", |_| vec![]); }\n')
+            git(tmp, "add", ".")
+            git(tmp, "commit", "-q", "-m", "add model and gate")
+            c2 = subprocess.run(
+                ["git", "rev-parse", "--short=9", "HEAD"], cwd=tmp, check=True, capture_output=True, text=True
+            ).stdout.strip()
+
+            # 1. Duplicate method in [assurance].required, unknown method in audit, bad replay fields,
+            #    dishonest-input-test without report, bad date, wrong component, non-toml, subdir, duplicate evidence_kind.
+            with open(os.path.join(tmp, "superstructure", "demo", "component.toml"), "w") as fh:
+                fh.write(
+                    'id = "demo"\ntitle = "Demo"\nkind = "feature"\ncore = true\n'
+                    'visibility = "community"\nproof_not_applicable = "Test fixture."\n\n'
+                    '[spec]\npath = "docs/specs/demo.md"\n\n'
+                    '[assurance]\nrequired = ["spec-fact-check", "spec-fact-check", "constraint-soundness"]\n\n'
+                    '[code]\npaths = ["crates/demo/gate_a.rs"]\n'
+                )
+            os.makedirs(os.path.join(tmp, "superstructure", "demo", "audits", "nested"), exist_ok=True)
+            write_audit(tmp, "notes.txt", "not a toml\n")
+            write_audit(
+                tmp,
+                "2026-12-02-formal-vibes-bad.toml",
+                f'''component = "demo"
+method = "formal-vibes"
+date = "2026-12-02"
+title = "Unknown method in audit file"
+reviewed_commit = "{c2}"
+reviewer = "alice"
+reviewer_kind = "person"
+independent = true
+brief_sha256 = "not recorded"
+started = "not recorded"
+finished = "not recorded"
+result = "passed"
+closed_by = []
+
+[scope]
+paths = ["crates/demo/gate_a.rs"]
+
+[findings.open]
+blocker = 0
+should-fix = 0
+nit = 0
+
+[findings.closed]
+blocker = 0
+should-fix = 0
+nit = 0
+''',
+            )
+            write_audit(
+                tmp,
+                "2026-02-30-dishonest-input-test-bad.toml",
+                f'''component = "other"
+method = "dishonest-input-test"
+date = "2026-02-30"
+title = "Bad date and missing report"
+reviewed_commit = "{c2}"
+reviewer = "alice"
+reviewer_kind = "person"
+independent = true
+brief_sha256 = "not recorded"
+started = "not recorded"
+finished = "not recorded"
+result = "passed"
+closed_by = []
+
+[scope]
+paths = ["crates/demo/gate_a.rs"]
+
+[findings.open]
+blocker = 0
+should-fix = 0
+nit = 0
+
+[findings.closed]
+blocker = 0
+should-fix = 0
+nit = 0
+''',
+            )
+            write_audit(
+                tmp,
+                "2026-12-02-replay-bad-fields.toml",
+                f'''component = "demo"
+method = "replay"
+date = "2026-12-02"
+title = "Bad replay fields"
+reviewed_commit = "{c2}"
+reviewer = "not recorded"
+reviewer_kind = "not recorded"
+independent = false
+brief_sha256 = "not recorded"
+started = "not recorded"
+finished = "not recorded"
+result = "passed"
+closed_by = []
+
+[replay]
+chain = ""
+from_height = 2
+blocks = 0
+snapshot_exported = "2026-12-02"
+tool = ""
+
+[scope]
+paths = ["crates/demo/gate_a.rs"]
+
+[findings.open]
+blocker = 0
+should-fix = 0
+nit = 0
+
+[findings.closed]
+blocker = 0
+should-fix = 0
+nit = 0
+''',
+            )
+            write_audit(
+                tmp,
+                "2026-12-02-constraint-soundness-dup-ek.toml",
+                f'''component = "demo"
+method = "constraint-soundness"
+date = "2026-12-02"
+title = "Duplicate evidence_kind"
+reviewed_commit = "{c2}"
+reviewer = "alice"
+reviewer_kind = "person"
+independent = true
+brief_sha256 = "not recorded"
+started = "not recorded"
+finished = "not recorded"
+result = "passed"
+closed_by = []
+evidence_kind = ["dishonest-witness-test", "dishonest-witness-test"]
+report = "docs/specs/demo.md"
+
+[scope]
+paths = ["crates/demo/gate_a.rs"]
+gates = ["g1"]
+
+[findings.open]
+blocker = 0
+should-fix = 0
+nit = 0
+
+[findings.closed]
+blocker = 0
+should-fix = 0
+nit = 0
+''',
+            )
+            rc1, rep1 = run_checker(tmp)
+            self.assertEqual(rc1, 1)
+            joined = "\n".join(rep1["errors"])
+            self.assertIn("lists duplicate method 'spec-fact-check'", joined)
+            self.assertIn("unexpected subdirectory inside audits/", joined)
+            self.assertIn("notes.txt: filename must match", joined)
+            self.assertIn("method must be one of", joined)
+            self.assertIn("filename date '2026-02-30' is not a valid calendar date", joined)
+            self.assertIn("component must equal folder name 'demo'", joined)
+            self.assertIn("passed dishonest-input-test record requires 'report'", joined)
+            self.assertIn("[replay].chain must be a non-empty string", joined)
+            self.assertIn("[replay].from_height must be 1", joined)
+            self.assertIn("[replay].blocks must be a positive integer", joined)
+            self.assertIn("[replay].snapshot_exported must be an ISO-8601 UTC timestamp or 'not recorded'", joined)
+            self.assertIn("[replay].tool must be a non-empty string", joined)
+            self.assertIn("non-empty unique evidence_kind", joined)
+
+            # 2. Clean up errors; verify omitted circuit file in constraint-soundness scope.paths (when gates match),
+            #    model-proof staleness on lean_package edit, replay with snapshot_exported='not recorded',
+            #    and passing dishonest-input-test.
+            os.rmdir(os.path.join(tmp, "superstructure", "demo", "audits", "nested"))
+            for fn in os.listdir(os.path.join(tmp, "superstructure", "demo", "audits")):
+                os.unlink(os.path.join(tmp, "superstructure", "demo", "audits", fn))
+            with open(os.path.join(tmp, "superstructure", "demo", "component.toml"), "w") as fh:
+                fh.write(
+                    'id = "demo"\ntitle = "Demo"\nkind = "feature"\ncore = false\n'
+                    'visibility = "community"\n\n'
+                    '[spec]\npath = "docs/specs/demo.md"\n\n'
+                    '[assurance]\nrequired = ["constraint-soundness", "model-proof", "dishonest-input-test", "replay"]\n\n'
+                    '[code]\npaths = ["crates/demo/gate_a.rs"]\n'
+                )
+            write_audit(
+                tmp,
+                "2026-12-02-constraint-soundness-omit-file.toml",
+                f'''component = "demo"
+method = "constraint-soundness"
+date = "2026-12-02"
+title = "Gate named but circuit file omitted from scope.paths"
+reviewed_commit = "{c2}"
+reviewer = "alice"
+reviewer_kind = "person"
+independent = true
+brief_sha256 = "not recorded"
+started = "not recorded"
+finished = "not recorded"
+result = "passed"
+closed_by = []
+evidence_kind = ["dishonest-witness-test"]
+report = "docs/specs/demo.md"
+
+[scope]
+paths = ["docs/specs/demo.md"]
+gates = ["g1"]
+
+[findings.open]
+blocker = 0
+should-fix = 0
+nit = 0
+
+[findings.closed]
+blocker = 0
+should-fix = 0
+nit = 0
+''',
+            )
+            write_audit(
+                tmp,
+                "2026-12-02-model-proof-ok.toml",
+                f'''component = "demo"
+method = "model-proof"
+date = "2026-12-02"
+title = "Model proof"
+reviewed_commit = "{c2}"
+reviewer = "alice"
+reviewer_kind = "person"
+independent = true
+brief_sha256 = "not recorded"
+started = "not recorded"
+finished = "not recorded"
+result = "passed"
+closed_by = []
+model_boundary = "Model only; code and circuits excluded."
+lean_package = "formal/lean/demo-model"
+
+[scope]
+paths = ["crates/demo/lib.rs"]
+functions = ["f"]
+
+[findings.open]
+blocker = 0
+should-fix = 0
+nit = 0
+
+[findings.closed]
+blocker = 0
+should-fix = 0
+nit = 0
+''',
+            )
+            write_audit(
+                tmp,
+                "2026-12-02-dishonest-input-test-ok.toml",
+                f'''component = "demo"
+method = "dishonest-input-test"
+date = "2026-12-02"
+title = "Fuzz test"
+reviewed_commit = "{c2}"
+reviewer = "alice"
+reviewer_kind = "person"
+independent = true
+brief_sha256 = "not recorded"
+started = "not recorded"
+finished = "not recorded"
+result = "passed"
+closed_by = []
+report = "docs/specs/demo.md"
+
+[scope]
+paths = ["crates/demo/lib.rs"]
+
+[findings.open]
+blocker = 0
+should-fix = 0
+nit = 0
+
+[findings.closed]
+blocker = 0
+should-fix = 0
+nit = 0
+''',
+            )
+            write_audit(
+                tmp,
+                "2026-12-02-replay-unrecorded-snap.toml",
+                f'''component = "demo"
+method = "replay"
+date = "2026-12-02"
+title = "Replay with unrecorded snapshot timestamp"
+reviewed_commit = "{c2}"
+reviewer = "not recorded"
+reviewer_kind = "not recorded"
+independent = false
+brief_sha256 = "not recorded"
+started = "not recorded"
+finished = "not recorded"
+result = "passed"
+closed_by = []
+
+[replay]
+chain = "postfiat-wan-devnet-2"
+from_height = 1
+blocks = 2259
+snapshot_exported = "not recorded"
+tool = "scripts/release-replay-check"
+
+[scope]
+paths = ["crates/demo/lib.rs"]
+
+[findings.open]
+blocker = 0
+should-fix = 0
+nit = 0
+
+[findings.closed]
+blocker = 0
+should-fix = 0
+nit = 0
+''',
+            )
+            with open(os.path.join(tmp, "formal", "lean", "demo-model", "Proof.lean"), "w") as fh:
+                fh.write("-- updated proof\n")
+            git(tmp, "add", "formal/lean/demo-model/Proof.lean")
+            git(tmp, "commit", "-q", "-m", "edit lean package")
+
+            rc2, rep2 = run_checker(tmp)
+            self.assertEqual(rc2, 0, rep2)
+            self.assertEqual(rep2["errors"], [])
+            ms = rep2["assurance"]["demo"]["methods"]
+            self.assertEqual(ms["constraint-soundness"]["state"], "scope mismatch")
+            self.assertIn("scope.paths omits 1 circuit file(s)", ms["constraint-soundness"]["detail"])
+            self.assertEqual(ms["model-proof"]["state"], "stale")
+            self.assertEqual(ms["dishonest-input-test"]["state"], "passed")
+            self.assertEqual(ms["replay"]["state"], "passed")
 
 
 if __name__ == "__main__":
