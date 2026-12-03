@@ -531,7 +531,7 @@ mod request_slot_tests {
 
         /// The service ends its pass after `max_connections` accepts.
         fn start_with_budget(label: &str, max_connections: usize, timeout_ms: u64) -> Self {
-            Self::start_with(label, max_connections, timeout_ms, None)
+            Self::start_with(label, max_connections, timeout_ms, None, None)
         }
 
         fn start_with(
@@ -539,6 +539,7 @@ mod request_slot_tests {
             max_connections: usize,
             timeout_ms: u64,
             event_log: Option<PathBuf>,
+            connection_stack_bytes: Option<usize>,
         ) -> Self {
             let root = std::env::temp_dir().join(format!(
                 "postfiat-transport-slots-{label}-{}-{}",
@@ -590,6 +591,7 @@ mod request_slot_tests {
             let serve_shutdown = Arc::clone(&shutdown);
             let serve_dir = data_dir.clone();
             let serve = thread::spawn(move || {
+                CONNECTION_THREAD_STACK_BYTES_FOR_TEST.with(|bytes| bytes.set(connection_stack_bytes));
                 transport_validator_serve_inner(
                     serve_dir.clone(),
                     topology_file,
@@ -827,7 +829,11 @@ mod request_slot_tests {
             &shared_state,
             &event_writer,
             7,
-            TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS,
+            format!(
+                "transport validator service refused the connection: \
+                 {TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS} connections open, the limit is \
+                 {TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS}; connect again later"
+            ),
         )
         .expect("refusal");
         assert!(kept.is_some(), "the refused stream lingers for its peer");
@@ -936,6 +942,34 @@ mod request_slot_tests {
     }
 
     #[test]
+    fn connection_without_a_thread_gets_a_rejection_and_the_service_runs_on() {
+        // An impossible stack size makes the system refuse every connection
+        // thread, as at the task limit (`TasksMax`).
+        let validator = ServedValidator::start_with("no-thread", 100_000, 15_000, None, Some(1 << 60));
+        for peer in 0..2 {
+            let stream = TcpStream::connect(&validator.address).expect("connect peer");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("read timeout");
+            let line = read_transport_line(&stream, "refusal");
+            let rejection: Option<serde_json::Value> = line
+                .as_deref()
+                .ok()
+                .and_then(|line| serde_json::from_str(line).ok());
+            assert!(
+                rejection
+                    .as_ref()
+                    .is_some_and(|rejection| rejection["kind"] == "connection"),
+                "peer {peer} got no connection rejection when no thread could start: {line:?}"
+            );
+        }
+        assert!(
+            !validator.serve.as_ref().expect("service thread").is_finished(),
+            "the service stopped when a connection thread could not start"
+        );
+    }
+
+    #[test]
     fn pass_end_cuts_a_request_still_arriving() {
         // Two accepts end the pass: one idle connection and one that has sent
         // half a request and then nothing. Before, the pass waited for the
@@ -999,6 +1033,7 @@ mod request_slot_tests {
             HELD_CONNECTIONS + 1,
             15_000,
             Some(event_log.path.clone()),
+            None,
         );
         event_log.fill();
         let mut busy = Vec::with_capacity(HELD_CONNECTIONS);

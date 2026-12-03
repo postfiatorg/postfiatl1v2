@@ -1104,7 +1104,11 @@ pub(super) fn transport_validator_serve_inner(
                 &shared_state,
                 &event_writer,
                 connection_index,
-                open_now,
+                format!(
+                    "transport validator service refused the connection: {open_now} connections \
+                     open, the limit is {TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS}; connect again \
+                     later"
+                ),
             )? {
                 refused_streams.push_back((Instant::now(), refused));
             }
@@ -1134,7 +1138,7 @@ pub(super) fn transport_validator_serve_inner(
             idle_close_ms: TRANSPORT_VALIDATOR_IDLE_CLOSE_MS,
             request_timeout_ms: timeout_ms,
         };
-        handles.push(thread::spawn(move || {
+        let spawned = transport_validator_connection_thread().spawn(move || {
             let _open_connection = open_connection;
             let result = handle_transport_validator_connection(
                 stream,
@@ -1158,7 +1162,33 @@ pub(super) fn transport_validator_serve_inner(
                 Err(_) => {}
             }
             result
-        }));
+        });
+        match spawned {
+            Ok(handle) => handles.push(handle),
+            // The system refused a thread (the unit's `TasksMax`, memory):
+            // the peer gets a `connection` rejection and the service runs on.
+            Err(error) => {
+                let unserved = active_streams
+                    .lock()
+                    .map_err(|_| "transport validator active stream lock poisoned".to_string())?
+                    .remove(&connection_index);
+                if let Some(unserved) = unserved {
+                    if let Some(refused) = refuse_transport_validator_connection(
+                        unserved,
+                        &topology,
+                        &shared_state,
+                        &event_writer,
+                        connection_index,
+                        format!(
+                            "transport validator service could not start a thread for the \
+                             connection: {error}; connect again later"
+                        ),
+                    )? {
+                        refused_streams.push_back((Instant::now(), refused));
+                    }
+                }
+            }
+        }
     }
     // The pass accepts no more. Connections waiting for their next request
     // close within one idle poll; only requests already read (being answered
@@ -1242,6 +1272,24 @@ pub(super) fn transport_validator_serve_inner(
         rejected,
         verified: true,
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Stack size a test asks for the connection threads of a service run on
+    /// this thread; an impossible size makes every spawn fail.
+    static CONNECTION_THREAD_STACK_BYTES_FOR_TEST: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn transport_validator_connection_thread() -> thread::Builder {
+    let builder = thread::Builder::new();
+    #[cfg(test)]
+    let builder = match CONNECTION_THREAD_STACK_BYTES_FOR_TEST.with(std::cell::Cell::get) {
+        Some(bytes) => builder.stack_size(bytes),
+        None => builder,
+    };
+    builder
 }
 
 /// Counts one open connection of the validator service until its handler ends.
@@ -1366,8 +1414,9 @@ impl std::io::Read for TransportValidatorRequestReader<'_> {
     }
 }
 
-/// Answers one connection over the open-connection cap with a `connection`
-/// rejection line and half-closes it. The returned stream is kept for
+/// Answers one connection the service does not take (over the open-connection
+/// cap, or no thread for it) with a `connection` rejection line and
+/// half-closes it. The returned stream is kept for
 /// `TRANSPORT_VALIDATOR_REFUSAL_LINGER_MS` so the peer reads the line before
 /// the socket closes. No store read: the rejection carries the identity
 /// status this service read at start.
@@ -1377,7 +1426,7 @@ fn refuse_transport_validator_connection(
     shared_state: &Arc<Mutex<TransportValidatorServeSharedState>>,
     event_writer: &Arc<Mutex<Option<std::fs::File>>>,
     connection_index: u64,
-    open_connections: usize,
+    error: String,
 ) -> Result<Option<TcpStream>, String> {
     let linger = Duration::from_millis(TRANSPORT_VALIDATOR_REFUSAL_LINGER_MS);
     let _ = stream.set_write_timeout(Some(linger));
@@ -1387,10 +1436,7 @@ fn refuse_transport_validator_connection(
         shared_state,
         event_writer,
         connection_index,
-        format!(
-            "transport validator service refused the connection: {open_connections} connections \
-             open, the limit is {TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS}; connect again later"
-        ),
+        error,
     )?;
     let _ = stream.shutdown(if written {
         std::net::Shutdown::Write

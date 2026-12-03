@@ -221,7 +221,11 @@ each write call of its answer. A peer whose stream was closed
 dials again before it sends, so its round sees no error. At most 256
 connections stay open (each takes two file descriptors); one more gets a
 `postfiat-transport-validator-serve-rejection-v1` line of kind `connection`
-and is closed. `--max-connections` counts accepts per pass: at the end of a
+and is closed, as is a connection for which the system refuses a thread.
+Each open connection has a thread, so the unit's `TasksMax` must cover 256
+connections, about 3 threads per peer for outgoing requests and about 64
+others: 392 at 25 validators, 617 at 100; the example units set 1,024.
+`--max-connections` counts accepts per pass: at the end of a
 pass, waiting connections close at once, a request still arriving is cut
 after 250 ms, and requests already read are answered before the next pass
 binds the port again. Before this change (N13 of

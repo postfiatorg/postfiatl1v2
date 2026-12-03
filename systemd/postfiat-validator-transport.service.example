@@ -39,6 +39,10 @@ ReadWritePaths=/var/lib/postfiat/validator-0 /var/log/postfiat /run/postfiat-val
 UMask=0077
 LimitNOFILE=65536
 LimitCORE=0
+# Threads: up to 256 open transport connections, about 3 per peer for outgoing
+# vote, attendance and catch-up requests, and about 64 others: 256 + 3 x 24 + 64
+# = 392 at 25 validators, 256 + 3 x 99 + 64 = 617 at 100. A connection the
+# system refuses a thread gets a `connection` rejection; the service runs on.
 TasksMax=1024
 
 [Install]
