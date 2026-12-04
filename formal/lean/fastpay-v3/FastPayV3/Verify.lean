@@ -67,6 +67,7 @@ Every theorem in the package, by file. Each must depend only on Lean's standard 
 #print axioms FastPayV3.applyOwnedUnwrapCertV3At_safety
 #print axioms FastPayV3.stepFixed_safety
 #print axioms FastPayV3.fenced_persistent_step
+#print axioms FastPayV3.traceFixed_fences_append_only
 #print axioms FastPayV3.traceFixed_safety
 #print axioms FastPayV3.no_conflicting_fences_for_ref
 #print axioms FastPayV3.fenced_blocks_transfer_cert
