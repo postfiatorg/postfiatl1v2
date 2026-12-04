@@ -42,7 +42,9 @@ fn r7_legacy_signature_shape_refuses_a_foreign_algorithm_identifier() {
     validate_signature_shape(&signature).unwrap();
     signature.algorithm_id = "ML-DSA-87".into();
     assert_eq!(
-        validate_signature_shape(&signature).unwrap_err().to_string(),
+        validate_signature_shape(&signature)
+            .unwrap_err()
+            .to_string(),
         "consensus v2 signature algorithm mismatch"
     );
 }

@@ -231,7 +231,10 @@ mod tests {
     #[test]
     fn r3_r22_v1_derivation_hashes_raw_bytes_before_signature_key_validation() {
         // Derivation historically accepts any byte string. Verification enforces key length.
-        assert_eq!(address_from_public_key(&[1]), "pf01234e1c1ebf6e1bbae95db16530642e8a71daf8");
+        assert_eq!(
+            address_from_public_key(&[1]),
+            "pf01234e1c1ebf6e1bbae95db16530642e8a71daf8"
+        );
         assert!(crate::ml_dsa_65_validate_public_key(&[1]).is_err());
     }
 
