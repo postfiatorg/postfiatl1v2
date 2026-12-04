@@ -1,4 +1,9 @@
 //! External, pure FIPS 205 operations for the two experimental 256s candidates.
+//! Signing imports the serialized key on each call. fips205 checks its root by
+//! recomputing the top XMSS tree (one key generation). Its by-value private
+//! key import and WOTS+ intermediates have no explicit upstream wipe.
+//! Browser wasm32 builds need getrandom 0.2's `js` feature for WebCrypto;
+//! the wallet enables it, standalone provider consumers must enable it too.
 use super::*;
 use fips205::traits::{KeyGen, SerDes, Signer, Verifier};
 
@@ -6,6 +11,7 @@ type PublicBytes = [u8; SLH_DSA_256S_PUBLIC_KEY_BYTES];
 type PrivateBytes = [u8; SLH_DSA_256S_PRIVATE_KEY_BYTES];
 type SigBytes = [u8; SLH_DSA_256S_SIGNATURE_BYTES];
 
+#[inline(never)]
 pub(super) fn verify<K>(
     scheme: SignatureScheme,
     public_key: &[u8],
@@ -36,6 +42,7 @@ where
     Ok(key.verify(message, sig, context))
 }
 
+#[inline(never)]
 pub(super) fn sign<K>(
     scheme: SignatureScheme,
     private_key: &[u8],
@@ -66,6 +73,7 @@ where
         .map_err(|reason| SignatureError::SigningFailed { scheme, reason })
 }
 
+#[inline(never)]
 pub(super) fn keygen<G>(scheme: SignatureScheme) -> Result<SignatureKeyPair, SignatureError>
 where
     G: KeyGen,
