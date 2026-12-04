@@ -534,6 +534,16 @@ function createPrivateActions({ env = process.env, fleet = [], rpcRequest, prefi
         return { state: 'queued', code: null };
     }
 
+    function refreshStoredRefusals(record) {
+        if (record.state !== 'queued' || record.kind === 'pq_payment_v1') return;
+        const legacy = Object.values(record.sources || {})
+            .filter(view => view.final === false && ORCHARD_FINAL_REFUSALS.has(view.code));
+        if (!legacy.length) return;
+        for (const view of legacy) view.final = true;
+        Object.assign(record, aggregate(record.sources), { updated_at_ms: Date.now() });
+        store.write(record);
+    }
+
     const unreservedSources = (record) => config.sources
         .filter((source) => !(record.acknowledged_by || []).includes(source.validatorId)
             && !(record.sources?.[source.validatorId]?.final && ORCHARD_FINAL_REFUSALS.has(record.sources[source.validatorId].code)));
@@ -625,7 +635,10 @@ function createPrivateActions({ env = process.env, fleet = [], rpcRequest, prefi
         let request = validateRequest(body, principal);
         // Bind this exact intent before a submit or a concurrent retry can reach a node.
         const previous = store.read(request.intentId);
-        if (previous) checkOwner(previous, request);
+        if (previous) {
+            checkOwner(previous, request);
+            refreshStoredRefusals(previous);
+        }
         if (request.capabilityHash && !previous) store.checkCapability(request.intentId, request.capabilityHash);
         let authoritative;
         if (request.kind === 'pq_payment_v1') {
@@ -741,7 +754,10 @@ function createPrivateActions({ env = process.env, fleet = [], rpcRequest, prefi
             }
         }
         const record = store.read(request.intentId);
-        if (record) checkOwner(record, request);
+        if (record) {
+            checkOwner(record, request);
+            refreshStoredRefusals(record);
+        }
         const expected = { intent_id: request.intentId, action_hash: request.actionHash, batch_id: request.batchId };
         const pending = (state, code = null) => ({
             schema: SCHEMA, ...expected, state, transaction_id: null, inclusion_height: null, block_hash: null,

@@ -484,6 +484,17 @@ async function main() {
             }
             for (const source of [a, b]) assert.equal(submitsFor(source, intent.intent_id).length, 1);
         }
+        // Records saved before the upgrade classified these exact codes as retryable.
+        const legacyIntent = variant(100);
+        const legacyPath = path.join(storeDir, 'intents', legacyIntent.intent_id + '.json');
+        const legacy = JSON.parse(fs.readFileSync(legacyPath));
+        legacy.state = 'queued';
+        for (const view of Object.values(legacy.sources)) view.final = false;
+        fs.writeFileSync(legacyPath, JSON.stringify(legacy));
+        await refused(legacyIntent, 409, 'asset_orchard_legacy_circuit_replay_only');
+        for (const source of [a, b]) assert.equal(submitsFor(source, legacyIntent.intent_id).length, 1);
+        assert.equal(JSON.parse(fs.readFileSync(legacyPath)).state, 'rejected');
+
         const partial = variant(150);
         const permanent = 'asset_orchard_private_egress_legacy_circuit_replay_only';
         a.state.submitError = permanent;
