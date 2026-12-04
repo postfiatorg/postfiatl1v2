@@ -2226,8 +2226,12 @@ pub(super) fn verify_replayed_blocks_with_exports(
         ));
     }
     let mut replay_state_root;
+    let mut profile = crate::replay_profile::ReplayProfile::from_env(
+        blocks.blocks.last().map_or(0, |block| block.header.height),
+    )?;
 
     for block in &blocks.blocks {
+        profile.begin_block(block)?;
         validate_fastpay_pre_state_effects(&block.fastpay_pre_state_effects)?;
         for effect in &block.fastpay_pre_state_effects {
             if !replayed_fastpay_locks.insert(effect.lock_id.clone()) {
@@ -2305,6 +2309,7 @@ pub(super) fn verify_replayed_blocks_with_exports(
                 validator_registry: &validator_registry,
             },
         )?;
+        profile.executed();
         // The export root is recomputed from the replayed exports, so a header
         // whose root, or whose number of exports, disagrees fails here.
         let replayed_export_root = external_lane_export_root_for_block(
@@ -2439,6 +2444,7 @@ pub(super) fn verify_replayed_blocks_with_exports(
         let ordered_history_v2_active =
             effective_storage_commitment_activation_height(genesis, &governance)
                 .is_some_and(|activation_height| block.header.height >= activation_height);
+        profile.state_root_started();
         replay_state_root = if ordered_history_v2_active {
             replicated_state_root_v2(
                 genesis,
@@ -2473,6 +2479,13 @@ pub(super) fn verify_replayed_blocks_with_exports(
                 ),
             )
         })?;
+        profile.state_root_done(
+            if ordered_history_v2_active { 2 } else { 1 },
+            &ledger,
+            &governance,
+            &shielded,
+            &bridge,
+        )?;
         if replay_state_root != block.header.state_root {
             if ordered_history_v2_active {
                 return Err(io::Error::new(
@@ -2641,6 +2654,7 @@ pub(super) fn verify_replayed_blocks_with_exports(
             ));
         }
     }
+    profile.finish()?;
 
     validate_fastpay_pre_state_effects(&tip_fastpay_effects)?;
     for effect in &tip_fastpay_effects {

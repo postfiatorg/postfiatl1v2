@@ -34,6 +34,7 @@ mod export;
 mod fastpay_index;
 mod generation;
 mod lease;
+mod record_probe;
 
 pub use canonical_export::CanonicalExportReceiptV1;
 pub use export::CanonicalHistoryIndexEntryV1;
@@ -45,6 +46,7 @@ pub use lease::{
     release_inactive_shared_transactional_stores, transactional_open_counts,
     transactional_open_counts_for, with_writer_lease_deadline, TransactionalOpenCounts,
 };
+pub use record_probe::CurrentStateRecordProbe;
 
 pub const TRANSACTIONAL_BACKEND: &str = "redb";
 pub const TRANSACTIONAL_BACKEND_VERSION: &str = "4.2.0";
@@ -2904,13 +2906,7 @@ impl TransactionalStore {
                 "storage_transactional_read_only_write_refused: write transaction requested from a read-only store",
             ));
         };
-        let mut transaction = database.begin_write().map_err(database_error)?;
-        transaction
-            .set_durability(Durability::Immediate)
-            .map_err(database_error)?;
-        transaction.set_two_phase_commit(true);
-        transaction.set_quick_repair(true);
-        Ok(transaction)
+        begin_durable_transaction(database)
     }
 
     fn commit_durable_write(&self, transaction: redb::WriteTransaction) -> StorageResult<()> {
@@ -3935,6 +3931,18 @@ fn validate_commit_against_previous_tip(commit: &CommitFinalizedBlock<'_>) -> St
         return Err(idempotent_conflict("expected tip ordered count"));
     }
     Ok(())
+}
+
+/// A finalized-block write transaction: immediate durability, two-phase
+/// commit and quick repair.
+fn begin_durable_transaction(database: &Database) -> StorageResult<redb::WriteTransaction> {
+    let mut transaction = database.begin_write().map_err(database_error)?;
+    transaction
+        .set_durability(Durability::Immediate)
+        .map_err(database_error)?;
+    transaction.set_two_phase_commit(true);
+    transaction.set_quick_repair(true);
+    Ok(transaction)
 }
 
 fn idempotent_conflict(record: &str) -> StorageError {

@@ -424,6 +424,7 @@ include!("account_tx_disk_index.rs");
 mod block_replay_wallet;
 pub use block_replay_wallet::*;
 mod pftl_swap_service;
+mod replay_profile;
 #[allow(unused_imports)]
 use block_replay_wallet::{
     activate_due_validator_registry_updates_for_commit,

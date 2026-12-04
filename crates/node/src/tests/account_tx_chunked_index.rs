@@ -13,7 +13,7 @@ const RECIPIENT_C: &str = "pf00000000000000000000000000000000000000c3";
 /// Enough rows for the faucet to cross one 64-row chunk boundary.
 const FOLLOWED_COMMITS: usize = 66;
 
-fn chain(label: &str) -> PathBuf {
+pub(super) fn chain(label: &str) -> PathBuf {
     let data_dir = unique_test_dir(label);
     init(InitOptions {
         data_dir: data_dir.clone(),
@@ -25,7 +25,7 @@ fn chain(label: &str) -> PathBuf {
     data_dir
 }
 
-fn commit_transfer(data_dir: &Path, to: &str) {
+pub(super) fn commit_transfer(data_dir: &Path, to: &str) {
     let batch_file = data_dir.join("transfer.batch.json");
     create_transfer_batch(BatchTransferOptions {
         data_dir: data_dir.to_path_buf(),
