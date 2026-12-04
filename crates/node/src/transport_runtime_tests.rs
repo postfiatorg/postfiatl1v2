@@ -1252,6 +1252,48 @@ mod request_slot_tests {
     }
 
     #[test]
+    fn pass_end_waits_past_the_grace_for_answers_being_built() {
+        // As above, but the event log stays blocked past the pass-end grace:
+        // the 16 handlers are still busy (no peer holds them) and the 17th
+        // request still waits for a slot. Neither is cut; all are answered.
+        let mut event_log = BlockedEventLog::new("slot-wait-grace");
+        let validator = ServedValidator::start_with(
+            "slot-wait-grace",
+            HELD_CONNECTIONS + 1,
+            15_000,
+            Some(event_log.path.clone()),
+            None,
+            None,
+        );
+        event_log.fill();
+        let mut busy = Vec::with_capacity(HELD_CONNECTIONS);
+        for peer in 0..HELD_CONNECTIONS {
+            let mut stream = TcpStream::connect(&validator.address).expect("connect busy peer");
+            validator
+                .exchange(&mut stream, Duration::from_secs(10))
+                .unwrap_or_else(|error| panic!("busy peer {peer} was not served: {error}"));
+            busy.push(stream);
+        }
+        let mut waiting = TcpStream::connect(&validator.address).expect("connect 17th peer");
+        write_request(&mut waiting, &validator.health_request());
+        thread::sleep(Duration::from_millis(TRANSPORT_VALIDATOR_PASS_END_GRACE_MS + 2_000));
+        let drain = event_log.drain();
+        waiting
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("read timeout");
+        let answer = read_transport_line(&waiting, "answer after the grace");
+        assert!(
+            answer
+                .as_deref()
+                .is_ok_and(|line| transport_envelope_schema(line).as_deref()
+                    == Ok(TRANSPORT_HEALTH_RESPONSE_SCHEMA)),
+            "a request waiting for a slot past the grace was not answered: {answer:?}"
+        );
+        drop(validator);
+        drain.join().expect("drain thread");
+    }
+
+    #[test]
     fn pass_end_cuts_an_answer_the_peer_does_not_read() {
         // Small send and receive buffers stand for a catch-up window larger
         // than the units' buffers: the peer sends requests and never reads,

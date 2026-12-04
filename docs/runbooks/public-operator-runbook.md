@@ -234,13 +234,13 @@ the own vote and the loop's per-peer queue stop the process instead of failing
 one request, so keep `TasksMax` well above the sum.
 `--max-connections` counts accepts per pass. At the end of a pass,
 connections waiting for their next request close within 250 ms, a request
-still arriving is cut within 250-500 ms, and requests already read get 3 s to
-be answered. Then every stream still open is shut down: an answer the peer
-does not read is cut, so no peer holds the pass end past those 3 s; work
-already running (an answer being built) still finishes. A request still
-waiting for a slot at that point, or at a shutdown, is refused as
-`connection`; the refusal is recorded and logged but usually not delivered,
-as its stream is shut down in the same step. Before this change (N13 of
+still arriving is cut within 250-500 ms, and requests already read are
+answered. From 3 s after the pass end, a stream whose answer the peer does not
+read (its send buffer full) is shut down, so no peer holds the pass end past
+those 3 s; answers still being built are waited for. On a shutdown every
+stream is shut down at once; a request still waiting for a slot is refused as
+`connection`, and the refusal is recorded and logged but usually not
+delivered, as its stream is shut down in the same step. Before this change (N13 of
 3 December 2026) an open connection held its slot until its idle timeout, so
 at 16 validators and more the pooled vote streams alone took every slot and the
 chain stopped. A rolling upgrade of 16 or more validators still meets that fault

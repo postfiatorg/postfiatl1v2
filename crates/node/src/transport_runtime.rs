@@ -1026,10 +1026,9 @@ pub(super) fn transport_validator_serve_inner(
     // Set once this pass accepts no more: connections waiting for their next
     // request close, requests already read are answered.
     let pass_ending = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    // Set on a real shutdown, or once the pass-end grace has passed: a
-    // request waiting for a slot then stops waiting and is refused as
-    // `connection` (recorded and logged; usually not delivered, as its stream
-    // is shut down in the same step).
+    // Set on a real shutdown: a request waiting for a slot then stops waiting
+    // and is refused as `connection` (recorded and logged; usually not
+    // delivered, as its stream is shut down in the same step).
     let answers_cut = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut refused_streams = std::collections::VecDeque::<(Instant, TcpStream)>::new();
     let mut handles = Vec::with_capacity(max_connections);
@@ -1179,7 +1178,7 @@ pub(super) fn transport_validator_serve_inner(
             result
         });
         match spawned {
-            Ok(handle) => handles.push(handle),
+            Ok(handle) => handles.push((connection_index, handle)),
             // The system refused a thread (the unit's `TasksMax`, memory):
             // the peer gets a `connection` rejection and the service runs on.
             Err(error) => {
@@ -1207,46 +1206,43 @@ pub(super) fn transport_validator_serve_inner(
     }
     // The pass accepts no more. Connections waiting for their next request
     // close within one idle poll (250 ms), a request still arriving is cut
-    // within 250-500 ms; requests already read (being answered or waiting
-    // for a slot) get `TRANSPORT_VALIDATOR_PASS_END_GRACE_MS`. Then, or at
-    // once on a shutdown, every stream still open is shut down in one step:
-    // an answer being written is cut, and a request waiting for a slot is
+    // within 250-500 ms, and requests already read (being answered or
+    // waiting for a slot) are answered. From `TRANSPORT_VALIDATOR_PASS_END_GRACE_MS`
+    // on, a stream whose answer the peer does not take (its send buffer is
+    // full) is shut down, so no peer holds the pass end past the grace; work
+    // (building an answer, an event line) is waited for. On a shutdown every
+    // stream is shut down at once, and a request waiting for a slot is
     // refused as `connection`, recorded and logged but usually not delivered.
-    // So no peer holds the pass end past the grace; work already running at
-    // the cut (an answer being built, an event line) still finishes.
     pass_ending.store(true, Ordering::Release);
     let pass_ended = Instant::now();
     let grace = Duration::from_millis(TRANSPORT_VALIDATOR_PASS_END_GRACE_MS);
     refused_streams.clear();
 
-    let mut cut_handles: Option<Vec<bool>> = None;
-    while handles.iter().any(|handle| !handle.is_finished()) {
+    let mut cut_connections = BTreeSet::<u64>::new();
+    while handles.iter().any(|(_, handle)| !handle.is_finished()) {
         if shutdown_signal.load(Ordering::Acquire) {
             was_shutdown = true;
+            answers_cut.store(true, Ordering::Release);
         }
         if was_shutdown || pass_ended.elapsed() >= grace {
-            answers_cut.store(true, Ordering::Release);
-            cut_handles.get_or_insert_with(|| {
-                handles.iter().map(|handle| !handle.is_finished()).collect()
-            });
             let streams = active_streams
                 .lock()
                 .map_err(|_| "transport validator active stream lock poisoned".to_string())?;
-            for stream in streams.values() {
-                let _ = stream.shutdown(std::net::Shutdown::Both);
+            for (connection_index, stream) in streams.iter() {
+                if was_shutdown || transport_stream_write_blocked(stream) {
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                    cut_connections.insert(*connection_index);
+                }
             }
         }
         thread::sleep(Duration::from_millis(10));
     }
     let connection_count = handles.len() as u64;
     let mut first_error = None;
-    for (index, handle) in handles.into_iter().enumerate() {
+    for (connection_index, handle) in handles {
         // A connection cut at the pass end or a shutdown fails its write;
         // that is no service error.
-        let cut = was_shutdown
-            || cut_handles
-                .as_ref()
-                .is_some_and(|cut_handles| cut_handles[index]);
+        let cut = was_shutdown || cut_connections.contains(&connection_index);
         match handle.join() {
             Ok(Ok(())) => {}
             Ok(Err(error)) if !cut => {
@@ -1314,6 +1310,21 @@ thread_local! {
     /// this thread; an impossible size makes every spawn fail.
     static CONNECTION_THREAD_STACK_BYTES_FOR_TEST: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
+}
+
+/// Whether a write on `stream` would block now: its send buffer is full
+/// because the peer does not read. A stream whose answer is still being
+/// built is writable.
+fn transport_stream_write_blocked(stream: &TcpStream) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut poll_fd = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: poll reads and writes the one pollfd given, for a descriptor
+    // this process holds open; a zero timeout does not block.
+    unsafe { libc::poll(&mut poll_fd, 1, 0) == 0 }
 }
 
 fn transport_validator_connection_thread() -> thread::Builder {
@@ -1625,10 +1636,9 @@ fn handle_transport_validator_connection(
             }
         }
         // A request that has arrived waits for a slot also after the pass has
-        // ended, until the pass-end grace has passed or a shutdown. Then the
-        // wait stops and the request is refused as `connection`: recorded and
-        // logged, but usually not delivered, because the same step of the
-        // pass end shuts its stream down. Waiting requests have no order: a
+        // ended; only a shutdown stops the wait. The request is then refused
+        // as `connection`: recorded and logged, but usually not delivered,
+        // because the same step of the shutdown shuts its stream down. Waiting requests have no order: a
         // freed slot goes to whichever waiter wakes first, not to the oldest.
         let Some(slot) = acquire_transport_validator_in_flight_permit(
             &request_slots.slots,

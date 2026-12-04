@@ -365,9 +365,9 @@ const TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS: usize = 256;
 /// request, `--timeout-ms` bounds the whole read from its first byte, the
 /// whole write of a catch-up answer, and each write call of other answers.
 const TRANSPORT_VALIDATOR_IDLE_CLOSE_MS: u64 = 10_000;
-/// After a pass stops accepting, how long its open connections may still run:
-/// then every stream still open is shut down, so a peer that does not read
-/// its answer cannot hold the pass end.
+/// After a pass stops accepting, how long a peer may leave its answer unread:
+/// from then on a stream whose send buffer is full is shut down, so a peer
+/// that does not read its answer cannot hold the pass end.
 const TRANSPORT_VALIDATOR_PASS_END_GRACE_MS: u64 = 3_000;
 /// How often a connection waiting for its next request checks whether the
 /// service is ending its pass.
