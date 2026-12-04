@@ -17,6 +17,9 @@ tasks = [
 [spec]
 path = "docs/specs/navcoin-vault-v1.md"
 
+[assurance]
+required = ["spec-fact-check", "code-review"]
+
 [code]
 paths = ["crates/nav_reserve_protocol", "crates/pftl_uniswap_proofs"]
 keywords = ["navcoin", "nav_reserve"]   # source files that name one of these belong to this component

@@ -79,5 +79,13 @@ path = "crates/fuzz_harness"
 kind = "fuzz"
 
 [code]
-paths = ["crates/network"]
+# The validator-to-validator transport lives inside the node crate. These files are claimed here, file by file, so that work on them counts as networking and not as validator service. The most specific claim wins.
+paths = [
+    "crates/network",
+    "crates/node/src/transport_cli.rs",
+    "crates/node/src/transport_protocol.rs",
+    "crates/node/src/transport_runtime.rs",
+    "crates/node/src/transport_runtime",
+    "crates/node/src/transport_runtime_tests.rs",
+]
 keywords = []   # source files that name one of these belong to this component
