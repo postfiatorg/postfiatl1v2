@@ -4821,3 +4821,248 @@ fn admit_shared_entries_skips_already_pending_tx_ids_as_already_known() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// The redb directory of `data_dir`: the generation pointer's, or the data
+/// directory itself.
+fn redb_directory(data_dir: &Path) -> PathBuf {
+    NodeStore::new(data_dir)
+        .transactional_generation_pointer()
+        .expect("generation pointer")
+        .map(|pointer| pointer.database_directory)
+        .unwrap_or_else(|| data_dir.to_path_buf())
+}
+
+/// N1 (2 December): the wallet proxy asks every rpc-serve for `status` and
+/// `fastpay_recovery_committee` every 5 s, and each answer opened redb under
+/// the cross-process writer lease, so the proposer's commit waited behind it.
+/// These reads, and the finality waiter's tip read, must answer from the
+/// commit's read summary without opening the database.
+#[test]
+fn rpc_serve_status_server_info_committee_and_parent_wait_open_no_redb() {
+    let root = fresh_temp_dir("rpc-read-summary-no-redb");
+    let data_dir = init_single_validator_redb_chain(&root);
+    let faucet = data_dir.join("faucet_key.json");
+    let work_dir = root.join("blocks");
+    for height in 1..=2u64 {
+        submit_transfer_to_mempool(TransferOptions {
+            data_dir: data_dir.clone(),
+            key_file: Some(faucet.clone()),
+            to: dummy_recipient(height as usize),
+            amount: 100,
+        })
+        .expect("admit transfer");
+        commit_single_validator_mempool_block(&work_dir, &data_dir, height, 1)
+            .expect("commit block");
+    }
+    let database_directory = redb_directory(&data_dir);
+    let opens = || {
+        postfiat_storage::transactional::transactional_open_counts_for(&database_directory)
+            .database_opens
+    };
+    let mut context = crate::child_dispatch_limit_tests::child_dispatch_test_context(8, 2);
+    context.data_dir = data_dir.clone();
+    let fresh_cache = || {
+        Mutex::new(crate::RpcServeHealthCache {
+            status: None,
+            registry_update_count: None,
+            mempool: None,
+            status_checked_at: None,
+            mempool_checked_at: None,
+        })
+    };
+    let mut observed = Vec::new();
+
+    let before = opens();
+    let (status, _) =
+        crate::rpc_serve_cached_status(&data_dir, &fresh_cache()).expect("rpc-serve status");
+    observed.push(("status", opens() - before));
+    assert_eq!(status.block_height, 2);
+
+    let before = opens();
+    let (server_info, _) =
+        crate::rpc_serve_server_info(&data_dir, &fresh_cache()).expect("rpc-serve server_info");
+    observed.push(("server_info", opens() - before));
+    assert_eq!(server_info["ledger"]["height"], 2);
+
+    let before = opens();
+    let _ = postfiat_node::fastpay_recovery_committee(&data_dir, None);
+    observed.push(("fastpay_recovery_committee", opens() - before));
+
+    let before = opens();
+    let params = serde_json::json!({ "proxy_required_current_height": 2 });
+    let (_, parent) = crate::wait_for_rpc_finality_required_parent_status(
+        &context,
+        params.as_object().expect("params"),
+    )
+    .expect("parent wait");
+    observed.push(("finality parent wait", opens() - before));
+    assert_eq!(parent.expect("parent status").block_height, 2);
+
+    println!("redb opens per read: {observed:?}");
+    assert!(
+        observed.iter().all(|(_, opens)| *opens == 0),
+        "reads opened redb (and took the writer lease): {observed:?}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn commit_transfer_block(data_dir: &Path, work_dir: &Path, height: u64) {
+    submit_transfer_to_mempool(TransferOptions {
+        data_dir: data_dir.to_path_buf(),
+        key_file: Some(data_dir.join("faucet_key.json")),
+        to: dummy_recipient(height as usize),
+        amount: 100,
+    })
+    .expect("admit transfer");
+    commit_single_validator_mempool_block(work_dir, data_dir, height, 1).expect("commit block");
+}
+
+/// The storage work counters count the reading call's own database work;
+/// the summary read does none. Every other field must be equal.
+fn without_work_counters(mut value: serde_json::Value) -> serde_json::Value {
+    if let Some(storage) = value
+        .get_mut("storage")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        for key in [
+            "read_transactions",
+            "write_transactions",
+            "committed_write_transactions",
+            "records_read",
+            "records_written",
+            "bytes_read",
+            "bytes_written",
+            "pages_read",
+            "pages_written",
+            "full_history_scans",
+            "full_history_records_read",
+            "full_history_bytes_read",
+            "fsync_count",
+            "durable_commit_micros",
+        ] {
+            storage.remove(key);
+        }
+    }
+    value
+}
+
+/// The summary's answers equal the store's on the same state, and a summary
+/// that is missing, torn, older or newer than the tip sidecar is not answered:
+/// the read falls back to the store and reports the current tip.
+#[test]
+fn rpc_read_summary_answers_equal_the_store_and_fall_back_when_not_current() {
+    let root = fresh_temp_dir("rpc-read-summary-equal");
+    let data_dir = init_single_validator_redb_chain(&root);
+    let work_dir = root.join("blocks");
+    for height in 1..=2 {
+        commit_transfer_block(&data_dir, &work_dir, height);
+    }
+    let summary_path = data_dir.join("rpc_read_summary.v1");
+    let sidecar_path = data_dir.join("chain_tip_generation.v1");
+    let summary_two = std::fs::read(&summary_path).expect("commit wrote the read summary");
+    println!("rpc_read_summary.v1: {} bytes", summary_two.len());
+    assert!(
+        summary_two.len() < 20 * 1024,
+        "summary is {} bytes",
+        summary_two.len()
+    );
+    let options = || NodeOptions {
+        data_dir: data_dir.clone(),
+    };
+
+    // Same state, both paths: status, server_info, fastpay_recovery_committee.
+    let (from_summary, registry_count) = postfiat_node::status_from_rpc_read_summary(&data_dir)
+        .expect("summary read")
+        .expect("summary names the tip");
+    let from_store = status(options()).expect("store status");
+    assert_eq!(from_summary.block_height, 2);
+    let value = |report: &StatusReport| serde_json::to_value(report).expect("status json");
+    assert_eq!(
+        without_work_counters(value(&from_summary)),
+        without_work_counters(value(&from_store))
+    );
+    assert_eq!(
+        from_summary
+            .storage
+            .as_ref()
+            .map(|storage| storage.read_transactions),
+        Some(0)
+    );
+    let store_count = NodeStore::new(&data_dir)
+        .read_governance()
+        .expect("governance")
+        .validator_registry_updates
+        .len() as u64;
+    assert_eq!(registry_count, store_count);
+    assert_eq!(
+        without_work_counters(crate::rpc_dispatch::rpc_server_info_response(
+            &from_summary,
+            Ok(registry_count)
+        )),
+        without_work_counters(crate::rpc_dispatch::rpc_server_info_response(
+            &from_store,
+            Ok(store_count)
+        ))
+    );
+    let committee = |epoch| {
+        postfiat_node::fastpay_recovery_committee(&data_dir, epoch)
+            .map(|report| serde_json::to_value(report).expect("committee json"))
+            .map_err(|error| (error.kind(), error.to_string()))
+    };
+    let committee_from_summary = [committee(None), committee(Some(1))];
+    std::fs::remove_file(&summary_path).expect("remove summary");
+    assert_eq!(
+        committee_from_summary,
+        [committee(None), committee(Some(1))]
+    );
+
+    let database_directory = redb_directory(&data_dir);
+    let opens = || {
+        postfiat_storage::transactional::transactional_open_counts_for(&database_directory)
+            .database_opens
+    };
+    let assert_falls_back_to = |height: u64, case: &str| {
+        assert!(
+            postfiat_node::status_from_rpc_read_summary(&data_dir)
+                .expect("summary read")
+                .is_none(),
+            "{case}: the summary must not answer"
+        );
+        let before = opens();
+        let report = postfiat_node::read_status(options()).expect("fallback status");
+        assert_eq!(report.block_height, height, "{case}");
+        assert!(opens() > before, "{case}: the fallback reads the store");
+    };
+    assert_falls_back_to(2, "missing");
+    std::fs::write(&summary_path, &summary_two[..summary_two.len() / 2]).expect("torn");
+    assert_falls_back_to(2, "torn");
+
+    std::fs::write(&summary_path, &summary_two).expect("restore");
+    let sidecar_two = std::fs::read(&sidecar_path).expect("sidecar");
+    commit_transfer_block(&data_dir, &work_dir, 3);
+    let summary_three = std::fs::read(&summary_path).expect("summary 3");
+    std::fs::write(&summary_path, &summary_two).expect("older summary");
+    assert_falls_back_to(3, "older than the tip");
+    let (served, _) =
+        crate::rpc_serve_cached_status(&data_dir, &empty_health_cache()).expect("rpc-serve status");
+    assert_eq!(served.block_height, 3, "rpc-serve answers the current tip");
+    std::fs::write(&summary_path, &summary_three).expect("summary 3");
+    std::fs::write(&sidecar_path, &sidecar_two).expect("sidecar behind");
+    assert!(
+        postfiat_node::status_from_rpc_read_summary(&data_dir)
+            .expect("summary read")
+            .is_none(),
+        "a summary newer than the tip sidecar must not answer"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn empty_health_cache() -> Mutex<crate::RpcServeHealthCache> {
+    Mutex::new(crate::RpcServeHealthCache {
+        status: None,
+        registry_update_count: None,
+        mempool: None,
+        status_checked_at: None,
+        mempool_checked_at: None,
+    })
+}

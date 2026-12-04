@@ -470,6 +470,8 @@ fn rebuild_transactional_storage_with_basis(
     write_migration_manifest(&options.output_dir, &manifest)?;
     drop(target);
 
+    // The read summary names the store this publication replaces.
+    postfiat_storage::transactional::remove_rpc_read_summary(source.data_dir())?;
     let pointer = source
         .publish_transactional_generation(&options.output_dir, &manifest.migration_packet_root)?;
     if basis == MigrationVerification::FinalizedCheckpoint {

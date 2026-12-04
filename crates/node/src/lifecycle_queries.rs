@@ -1377,118 +1377,19 @@ pub fn status(options: NodeOptions) -> io::Result<StatusReport> {
     } else {
         None
     };
-    let genesis_hash_hex = genesis_hash(&genesis);
-    let deployment_identity = deployment_runtime_identity_from_env()?;
-    if let Some(validator_id) = &deployment_identity.validator_id {
-        if validator_id != &state.node_id {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "deployment validator binding `{validator_id}` does not match local node `{}`",
-                    state.node_id
-                ),
-            ));
-        }
-    }
-    let mut active_nav_profiles = ledger
-        .nav_assets
-        .iter()
-        .map(|asset| {
-            let profile = ledger
-                .nav_proof_profile(&asset.proof_profile)
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "NAV asset `{}` references missing proof profile `{}`",
-                            asset.asset_id, asset.proof_profile
-                        ),
-                    )
-                })?;
-            Ok(postfiat_types::ActiveNavProfileStatus {
-                asset_id: asset.asset_id.clone(),
-                profile_id: profile.profile_id.clone(),
-                verifier_kind: profile.verifier_kind.clone(),
-                source_class: profile.source_class.clone(),
-                max_snapshot_age_blocks: profile.max_snapshot_age_blocks,
-                challenge_window_blocks: profile.challenge_window_blocks,
-                max_epoch_gap_blocks: profile.max_epoch_gap_blocks,
-                settle_deadline_blocks: profile.settle_deadline_blocks,
-                min_attestations: profile.min_attestations,
-                tolerance_bp: profile.tolerance_bp,
-                bridge_observer_min_confirmations: profile.bridge_observer_min_confirmations,
-                valuation_policy_hash: profile.valuation_policy_hash.clone(),
-                public_values_schema: profile.public_values_schema.clone(),
-                source_manifest_hash: profile.source_manifest_hash.clone(),
-                valuation_unit_id: profile.valuation_unit_id.clone(),
-                max_observation_span_blocks: profile.max_observation_span_blocks,
-                allow_controlled_sources: profile.allow_controlled_sources,
-                finalized_epoch: asset.finalized_epoch,
-                nav_per_unit: asset.nav_per_unit,
-                finalized_reserve_packet_hash: asset.finalized_reserve_packet_hash.clone(),
-                halted: asset.halted,
-            })
-        })
-        .collect::<io::Result<Vec<_>>>()?;
-    active_nav_profiles.sort_by(|left, right| left.asset_id.cmp(&right.asset_id));
+    let deployment_identity = deployment_runtime_identity_for_node(&state.node_id)?;
+    let active_nav_profiles = active_nav_profile_statuses(&ledger)?;
     let scheduled_activation_height =
         effective_storage_commitment_activation_height(&genesis, &governance);
-    let commitment_version = if scheduled_activation_height
-        .is_some_and(|activation_height| block_height >= activation_height)
-    {
-        postfiat_types::STORAGE_COMMITMENT_NEW_VERSION_V1
-    } else {
-        postfiat_types::STORAGE_COMMITMENT_LEGACY_VERSION_V1
-    };
+    let commitment_version = storage_commitment_version(scheduled_activation_height, block_height);
     let backend_mode = store.storage_backend_mode()?;
     let storage = if backend_mode.is_transactional() && store.transactional_storage_configured()? {
         let transactional = store.transactional_store()?;
-        let meta = transactional.meta()?;
-        let counters = transactional.work_counters();
-        let transactional_active = meta
-            .scheduled_activation_height
-            .is_some_and(|activation_height| meta.finalized_height >= activation_height);
-        let fully_verified = meta.last_full_verification_height == Some(meta.finalized_height);
-        postfiat_types::StorageStatusReportV1 {
-            schema: "postfiat-storage-status-v1".to_owned(),
-            storage_format: meta.storage_format,
-            storage_schema: meta.schema,
-            backend: meta.backend,
-            backend_version: meta.backend_version,
-            generation: meta.generation,
-            commitment_version: commitment_version.to_owned(),
-            scheduled_activation_height: meta.scheduled_activation_height,
-            transactional_active,
-            finalized_height: meta.finalized_height,
-            finalized_block_hash: meta.finalized_block_hash,
-            finalized_state_root: meta.finalized_state_root,
-            ordered_batch_count: meta.ordered_batch_count,
-            ordered_history_accumulator: meta.ordered_history_accumulator,
-            last_full_verification_height: meta.last_full_verification_height,
-            last_rebuild_height: meta.last_full_verification_height,
-            migration_packet_root: meta.migration_packet_root,
-            read_transactions: counters.read_transactions,
-            write_transactions: counters.write_transactions,
-            committed_write_transactions: counters.committed_write_transactions,
-            records_read: counters.records_read,
-            records_written: counters.records_written,
-            bytes_read: counters.bytes_read,
-            bytes_written: counters.bytes_written,
-            pages_read: Some(counters.page_reads),
-            pages_written: Some(counters.page_writes),
-            full_history_scans: counters.full_history_scans,
-            full_history_records_read: counters.full_history_records_read,
-            full_history_bytes_read: counters.full_history_bytes_read,
-            fsync_count: counters.committed_write_transactions,
-            durable_commit_micros: counters.durable_commit_micros,
-            integrity_status: if fully_verified {
-                "full_verification_current"
-            } else {
-                "verification_stale_or_missing"
-            }
-            .to_owned(),
-            reason_code: (!fully_verified).then(|| "storage_full_verification_stale".to_owned()),
-        }
+        transactional_storage_status_report(
+            transactional.meta()?,
+            commitment_version,
+            transactional.work_counters(),
+        )
     } else {
         let commitment = if scheduled_activation_height
             .is_some_and(|activation_height| block_height >= activation_height)
@@ -1569,9 +1470,102 @@ pub fn status(options: NodeOptions) -> io::Result<StatusReport> {
             .then(|| "storage_active_generation_missing".to_owned()),
         }
     };
-    Ok(StatusReport {
+    Ok(status_report_from_parts(StatusReportParts {
+        genesis: &genesis,
+        governance_orchard_activation_height:
+            postfiat_types::orchard_ingress_binding_v1_activation_height(&genesis, &governance),
+        governance_sound_circuits_activation_height: governance
+            .asset_orchard_sound_circuits_v1_activation_height(),
+        state,
+        deployment_identity,
+        active_nav_profiles,
+        validator_count: governance.active_validator_count,
+        block_height,
+        block_tip_hash,
+        state_root: chain_tip.state_root,
+        block_tip_time_ms,
+        mempool_pending: mempool.len() as u64,
+        storage,
+        fastpay_committee: fastpay_committee_health_for_status(
+            store.data_dir(),
+            &ledger,
+            &governance,
+            block_height,
+        ),
+    }))
+}
+
+/// The deployment identity from the environment, refused when it binds
+/// another validator than `node_id`.
+pub(super) fn deployment_runtime_identity_for_node(
+    node_id: &str,
+) -> io::Result<DeploymentRuntimeIdentity> {
+    let deployment_identity = deployment_runtime_identity_from_env()?;
+    if let Some(validator_id) = &deployment_identity.validator_id {
+        if validator_id != node_id {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "deployment validator binding `{validator_id}` does not match local node `{node_id}`"
+                ),
+            ));
+        }
+    }
+    Ok(deployment_identity)
+}
+
+pub(super) fn storage_commitment_version(
+    scheduled_activation_height: Option<u64>,
+    block_height: u64,
+) -> &'static str {
+    if scheduled_activation_height
+        .is_some_and(|activation_height| block_height >= activation_height)
+    {
+        postfiat_types::STORAGE_COMMITMENT_NEW_VERSION_V1
+    } else {
+        postfiat_types::STORAGE_COMMITMENT_LEGACY_VERSION_V1
+    }
+}
+
+/// What a status report is made of, read from the store ([`status`]) or from
+/// the commit's read summary ([`crate::read_status`]).
+pub(super) struct StatusReportParts<'a> {
+    pub(super) genesis: &'a Genesis,
+    pub(super) governance_orchard_activation_height: Option<u64>,
+    pub(super) governance_sound_circuits_activation_height: Option<u64>,
+    pub(super) state: NodeState,
+    pub(super) deployment_identity: DeploymentRuntimeIdentity,
+    pub(super) active_nav_profiles: Vec<postfiat_types::ActiveNavProfileStatus>,
+    pub(super) validator_count: u32,
+    pub(super) block_height: u64,
+    pub(super) block_tip_hash: String,
+    pub(super) state_root: String,
+    pub(super) block_tip_time_ms: Option<u64>,
+    pub(super) mempool_pending: u64,
+    pub(super) storage: postfiat_types::StorageStatusReportV1,
+    pub(super) fastpay_committee: Option<postfiat_types::FastPayCommitteeHealthV1>,
+}
+
+pub(super) fn status_report_from_parts(parts: StatusReportParts<'_>) -> StatusReport {
+    let StatusReportParts {
+        genesis,
+        governance_orchard_activation_height,
+        governance_sound_circuits_activation_height,
+        state,
+        deployment_identity,
+        active_nav_profiles,
+        validator_count,
+        block_height,
+        block_tip_hash,
+        state_root,
+        block_tip_time_ms,
+        mempool_pending,
+        storage,
+        fastpay_committee,
+    } = parts;
+    StatusReport {
         chain_id: genesis.chain_id.clone(),
-        genesis_hash: genesis_hash_hex,
+        genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
         rpc_schema: "postfiat-local-rpc-v1".to_string(),
         build_git_revision: option_env!("POSTFIAT_BUILD_GIT_REV")
@@ -1586,11 +1580,11 @@ pub fn status(options: NodeOptions) -> io::Result<StatusReport> {
         deployment_validator_id: deployment_identity.validator_id,
         deployment_service_artifacts: deployment_identity.service_artifacts,
         deployment_runtime_artifacts: deployment_identity.runtime_artifacts,
-        validator_count: governance.active_validator_count,
+        validator_count,
         node_id: state.node_id,
         status: state.status,
         last_run_unix: state.last_run_unix,
-        state_root: chain_tip.state_root,
+        state_root,
         block_height,
         block_tip_hash,
         block_tip_time_ms,
@@ -1598,27 +1592,121 @@ pub fn status(options: NodeOptions) -> io::Result<StatusReport> {
             block_tip_time_ms,
             crate::block_clock::unix_now_ms(),
         ),
-        late_vote_window_ms: postfiat_types::block_clock_active_at(&genesis, block_height)
-            .then(|| postfiat_types::late_vote_window_ms(&genesis)),
-        mempool_pending: mempool.len() as u64,
+        late_vote_window_ms: postfiat_types::block_clock_active_at(genesis, block_height)
+            .then(|| postfiat_types::late_vote_window_ms(genesis)),
+        mempool_pending,
         storage: Some(storage),
-        fastpay_committee: fastpay_committee_health_for_status(
-            store.data_dir(),
-            &ledger,
-            &governance,
-            block_height,
-        ),
-        orchard_ingress_binding_v1_activation_height:
-            postfiat_types::orchard_ingress_binding_v1_activation_height(&genesis, &governance),
-        orchard_ingress_binding_v1_active:
-            postfiat_types::orchard_ingress_binding_v1_activation_height(&genesis, &governance)
-                .map(|activation_height| activation_height > 0 && block_height >= activation_height),
-        asset_orchard_sound_circuits_v1_activation_height: governance
-            .asset_orchard_sound_circuits_v1_activation_height(),
-        asset_orchard_sound_circuits_v1_active: governance
-            .asset_orchard_sound_circuits_v1_activation_height()
+        fastpay_committee,
+        orchard_ingress_binding_v1_activation_height: governance_orchard_activation_height,
+        orchard_ingress_binding_v1_active: governance_orchard_activation_height
             .map(|activation_height| activation_height > 0 && block_height >= activation_height),
-    })
+        asset_orchard_sound_circuits_v1_activation_height:
+            governance_sound_circuits_activation_height,
+        asset_orchard_sound_circuits_v1_active: governance_sound_circuits_activation_height
+            .map(|activation_height| activation_height > 0 && block_height >= activation_height),
+    }
+}
+
+/// The `active_nav_profiles` of a status report, sorted by asset.
+pub(super) fn active_nav_profile_statuses(
+    ledger: &LedgerState,
+) -> io::Result<Vec<postfiat_types::ActiveNavProfileStatus>> {
+    let mut active_nav_profiles = ledger
+        .nav_assets
+        .iter()
+        .map(|asset| {
+            let profile = ledger
+                .nav_proof_profile(&asset.proof_profile)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "NAV asset `{}` references missing proof profile `{}`",
+                            asset.asset_id, asset.proof_profile
+                        ),
+                    )
+                })?;
+            Ok(postfiat_types::ActiveNavProfileStatus {
+                asset_id: asset.asset_id.clone(),
+                profile_id: profile.profile_id.clone(),
+                verifier_kind: profile.verifier_kind.clone(),
+                source_class: profile.source_class.clone(),
+                max_snapshot_age_blocks: profile.max_snapshot_age_blocks,
+                challenge_window_blocks: profile.challenge_window_blocks,
+                max_epoch_gap_blocks: profile.max_epoch_gap_blocks,
+                settle_deadline_blocks: profile.settle_deadline_blocks,
+                min_attestations: profile.min_attestations,
+                tolerance_bp: profile.tolerance_bp,
+                bridge_observer_min_confirmations: profile.bridge_observer_min_confirmations,
+                valuation_policy_hash: profile.valuation_policy_hash.clone(),
+                public_values_schema: profile.public_values_schema.clone(),
+                source_manifest_hash: profile.source_manifest_hash.clone(),
+                valuation_unit_id: profile.valuation_unit_id.clone(),
+                max_observation_span_blocks: profile.max_observation_span_blocks,
+                allow_controlled_sources: profile.allow_controlled_sources,
+                finalized_epoch: asset.finalized_epoch,
+                nav_per_unit: asset.nav_per_unit,
+                finalized_reserve_packet_hash: asset.finalized_reserve_packet_hash.clone(),
+                halted: asset.halted,
+            })
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    active_nav_profiles.sort_by(|left, right| left.asset_id.cmp(&right.asset_id));
+    Ok(active_nav_profiles)
+}
+
+/// The `storage` field of a status report on an active transactional store.
+/// `counters` are the work counters of the handle the read used; a read that
+/// opened no database reports zeros.
+pub(super) fn transactional_storage_status_report(
+    meta: postfiat_storage::TransactionalStoreMetaV1,
+    commitment_version: &str,
+    counters: postfiat_storage::transactional::TransactionalWorkCounters,
+) -> postfiat_types::StorageStatusReportV1 {
+    let transactional_active = meta
+        .scheduled_activation_height
+        .is_some_and(|activation_height| meta.finalized_height >= activation_height);
+    let fully_verified = meta.last_full_verification_height == Some(meta.finalized_height);
+    postfiat_types::StorageStatusReportV1 {
+        schema: "postfiat-storage-status-v1".to_owned(),
+        storage_format: meta.storage_format,
+        storage_schema: meta.schema,
+        backend: meta.backend,
+        backend_version: meta.backend_version,
+        generation: meta.generation,
+        commitment_version: commitment_version.to_owned(),
+        scheduled_activation_height: meta.scheduled_activation_height,
+        transactional_active,
+        finalized_height: meta.finalized_height,
+        finalized_block_hash: meta.finalized_block_hash,
+        finalized_state_root: meta.finalized_state_root,
+        ordered_batch_count: meta.ordered_batch_count,
+        ordered_history_accumulator: meta.ordered_history_accumulator,
+        last_full_verification_height: meta.last_full_verification_height,
+        last_rebuild_height: meta.last_full_verification_height,
+        migration_packet_root: meta.migration_packet_root,
+        read_transactions: counters.read_transactions,
+        write_transactions: counters.write_transactions,
+        committed_write_transactions: counters.committed_write_transactions,
+        records_read: counters.records_read,
+        records_written: counters.records_written,
+        bytes_read: counters.bytes_read,
+        bytes_written: counters.bytes_written,
+        pages_read: Some(counters.page_reads),
+        pages_written: Some(counters.page_writes),
+        full_history_scans: counters.full_history_scans,
+        full_history_records_read: counters.full_history_records_read,
+        full_history_bytes_read: counters.full_history_bytes_read,
+        fsync_count: counters.committed_write_transactions,
+        durable_commit_micros: counters.durable_commit_micros,
+        integrity_status: if fully_verified {
+            "full_verification_current"
+        } else {
+            "verification_stale_or_missing"
+        }
+        .to_owned(),
+        reason_code: (!fully_verified).then(|| "storage_full_verification_stale".to_owned()),
+    }
 }
 
 #[derive(Debug, Default)]
@@ -5420,13 +5508,24 @@ pub fn fastpay_recovery_committee_error_code(message: &str) -> Option<&'static s
         .then_some(FASTPAY_RECOVERY_COMMITTEE_UNKNOWN_EPOCH)
 }
 
-/// Reads under the ordered-commit lock, as `owned_recovery_capabilities_v3`
-/// does, so the ledger, the tip and the committee come from one commit.
+/// Answers from the commit's read summary when it names the current tip (no
+/// database open, no writer lease, no ledger decode). Otherwise reads under
+/// the ordered-commit lock, as `owned_recovery_capabilities_v3` does, so the
+/// ledger, the tip and the committee come from one commit.
 pub fn fastpay_recovery_committee(
     data_dir: &Path,
     epoch: Option<u64>,
 ) -> io::Result<FastPayRecoveryCommitteeReport> {
     let store = NodeStore::new(data_dir);
+    if let Some(summary) = crate::rpc_read_summary::current_rpc_read_summary(&store) {
+        return fastpay_recovery_committee_report(
+            &store.read_genesis()?,
+            summary.tip_height(),
+            summary.fastpay_recovery_policy.clone(),
+            &summary.fastpay_recovery_committees,
+            epoch,
+        );
+    }
     let commit_lock = store.lock_ordered_commit()?;
     fastpay_recovery_committee_locked(&store, epoch, &commit_lock)
 }
@@ -5439,8 +5538,24 @@ fn fastpay_recovery_committee_locked(
     let genesis = store.read_genesis()?;
     let ledger = store.read_ledger()?;
     let height = read_chain_tip_or_reconstruct_for_genesis_read_only(store, &genesis)?.height;
+    fastpay_recovery_committee_report(
+        &genesis,
+        height,
+        ledger.fastpay_recovery_policy,
+        &ledger.fastpay_recovery_committees,
+        epoch,
+    )
+}
+
+fn fastpay_recovery_committee_report(
+    genesis: &Genesis,
+    height: u64,
+    policy: Option<postfiat_types::FastPayRecoveryPolicyV1>,
+    committees: &[postfiat_types::FastPayRecoveryCommitteeV1],
+    epoch: Option<u64>,
+) -> io::Result<FastPayRecoveryCommitteeReport> {
     let invalid = |error: String| io::Error::new(io::ErrorKind::InvalidData, error);
-    let policy = ledger.fastpay_recovery_policy.clone().ok_or_else(|| {
+    let policy = policy.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::Unsupported,
             "FastPay v3 recovery policy is not active",
@@ -5449,8 +5564,7 @@ fn fastpay_recovery_committee_locked(
     policy.validate().map_err(invalid)?;
     // Same selection as owned_recovery_capabilities: the highest epoch whose
     // order range contains the current height.
-    let active_epoch = ledger
-        .fastpay_recovery_committees
+    let active_epoch = committees
         .iter()
         .filter(|c| c.valid_from_height <= height && height <= c.new_orders_through_height)
         .map(|c| c.committee_epoch)
@@ -5465,8 +5579,7 @@ fn fastpay_recovery_committee_locked(
             ))
         }
     };
-    let committee = ledger
-        .fastpay_recovery_committees
+    let committee = committees
         .iter()
         .find(|c| c.committee_epoch == wanted)
         .cloned()
@@ -5479,7 +5592,7 @@ fn fastpay_recovery_committee_locked(
             )
         })?;
     committee.validate().map_err(invalid)?;
-    let genesis_hash = genesis_hash(&genesis);
+    let genesis_hash = genesis_hash(genesis);
     if committee.chain_id != genesis.chain_id
         || committee.genesis_hash != genesis_hash
         || committee.protocol_version != genesis.protocol_version
@@ -5490,7 +5603,7 @@ fn fastpay_recovery_committee_locked(
     }
     Ok(FastPayRecoveryCommitteeReport {
         schema: FASTPAY_RECOVERY_COMMITTEE_REPORT_SCHEMA.to_string(),
-        chain_id: genesis.chain_id,
+        chain_id: genesis.chain_id.clone(),
         genesis_hash,
         protocol_version: genesis.protocol_version,
         height,

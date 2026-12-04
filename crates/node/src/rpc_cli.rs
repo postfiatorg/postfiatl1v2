@@ -497,7 +497,8 @@ fn wait_for_rpc_finality_required_parent_status(
     let started = Instant::now();
     let mut last_status_error = None;
     loop {
-        let local_status = match status(NodeOptions {
+        // Polled every 20 ms: the read summary keeps the poll off the store.
+        let local_status = match postfiat_node::read_status(NodeOptions {
             data_dir: context.data_dir.clone(),
         }) {
             Ok(status) => status,
@@ -2317,8 +2318,10 @@ fn rpc_serve_cached_status(
             _ => None,
         }
     });
+    // The commit's read summary when it names the current tip; the store
+    // (under the writer lease) otherwise.
     let read = || {
-        status(NodeOptions {
+        postfiat_node::read_status(NodeOptions {
             data_dir: data_dir.to_path_buf(),
         })
     };
@@ -2375,6 +2378,15 @@ fn rpc_serve_cached_status_and_registry_count(
         }
     }
     let checked_at = Instant::now();
+    // The commit's read summary holds both, from one commit, without the store.
+    if let Ok(Some((report, count))) = postfiat_node::status_from_rpc_read_summary(data_dir) {
+        if let Ok(mut cache) = health_cache.lock() {
+            cache.status = Some(report.clone());
+            cache.registry_update_count = Some((checked_at, Ok(count)));
+            cache.status_checked_at = Some(checked_at);
+        }
+        return Ok((report, Ok(count), false));
+    }
     let store = postfiat_storage::NodeStore::new(data_dir);
     // One lease for the status and the count: `status()` reuses this
     // process's open handle instead of opening the database again.
