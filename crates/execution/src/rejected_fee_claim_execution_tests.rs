@@ -353,6 +353,27 @@ fn post_activation_authentication_sequence_and_fee_failures_are_never_charged() 
     );
 }
 
+// These four envelopes have the same authentication fields and different
+// executor entry points. Each refusal must preserve the complete ledger.
+macro_rules! check_single_signer_receipts {
+    ($valid:expr, $original:expr, $execute:expr) => {{
+        let execute = $execute;
+        let mut ledger = $original.clone();
+        let mut tx = $valid.clone();
+        tx.unsigned.signature_algorithm_id = "unknown".into();
+        tx.algorithm_id = "unknown".into();
+        assert_receipt_reason(&execute(&mut ledger, &tx), "unsupported_signature_algorithm",
+            "unsupported algorithm `unknown`");
+        assert_eq!(ledger, $original);
+
+        let mut tx = $valid.clone();
+        tx.signature_hex = "00".repeat(tx.signature_hex.len() / 2);
+        assert_receipt_reason(&execute(&mut ledger, &tx), "bad_signature",
+            "signature verification failed");
+        assert_eq!(ledger, $original);
+    }};
+}
+
 #[test]
 fn asset_escrow_nft_offer_and_atomic_swap_effect_rejections_claim_fees() {
     let fixture = fee_claim_fixture(1_000);
@@ -372,6 +393,8 @@ fn asset_escrow_nft_offer_and_atomic_swap_effect_rejections_claim_fees() {
             amount: 5,
         }),
     );
+    check_single_signer_receipts!(missing_asset, fixture.ledger, |ledger: &mut LedgerState, tx: &SignedAssetTransaction| asset_in_block(&fixture.genesis, ledger, tx, FEE_CLAIM_HEIGHT, rules));
+
     let mut ledger = fixture.ledger.clone();
     let receipt = asset_in_block(&fixture.genesis, &mut ledger, &missing_asset, FEE_CLAIM_HEIGHT, rules);
     assert!(receipt.is_fee_claimed(), "{receipt:?}");
@@ -404,6 +427,8 @@ fn asset_escrow_nft_offer_and_atomic_swap_effect_rejections_claim_fees() {
             owner: fixture.sender.clone(),
         }),
     );
+    check_single_signer_receipts!(escrow_cancel, fixture.ledger, |ledger: &mut LedgerState, tx: &SignedEscrowTransaction| execute_escrow_transaction(&fixture.genesis, ledger, tx, FEE_CLAIM_HEIGHT));
+
     let mut ledger = fixture.ledger.clone();
     let receipt = execute_escrow_transaction(&fixture.genesis, &mut ledger, &escrow_cancel, FEE_CLAIM_HEIGHT);
     let receipt = claim_rejected_escrow_transaction_fee(
@@ -432,6 +457,8 @@ fn asset_escrow_nft_offer_and_atomic_swap_effect_rejections_claim_fees() {
             issuer: String::new(),
         }),
     );
+    check_single_signer_receipts!(nft_burn, fixture.ledger, |ledger: &mut LedgerState, tx: &SignedNftTransaction| execute_nft_transaction(&fixture.genesis, ledger, tx));
+
     let mut ledger = fixture.ledger.clone();
     let receipt = execute_nft_transaction(&fixture.genesis, &mut ledger, &nft_burn);
     let receipt = claim_rejected_nft_transaction_fee(
@@ -457,6 +484,8 @@ fn asset_escrow_nft_offer_and_atomic_swap_effect_rejections_claim_fees() {
         }),
         FEE_CLAIM_HEIGHT,
     );
+    check_single_signer_receipts!(offer_cancel, fixture.ledger, |ledger: &mut LedgerState, tx: &SignedOfferTransaction| execute_offer_transaction(&fixture.genesis, ledger, tx, FEE_CLAIM_HEIGHT));
+
     let mut ledger = fixture.ledger.clone();
     let receipt =
         execute_offer_transaction(&fixture.genesis, &mut ledger, &offer_cancel, FEE_CLAIM_HEIGHT);
@@ -473,6 +502,32 @@ fn asset_escrow_nft_offer_and_atomic_swap_effect_rejections_claim_fees() {
 
     // Atomic swap: both owners signed; both legs pay and consume sequence.
     let atomic = atomic_execution_fixture();
+    for leg in [0, 1] {
+        let mut invalid = atomic.transaction.clone();
+        let (auth, owner) = if leg == 0 {
+            (&mut invalid.authorization_0, &invalid.unsigned.leg_0.owner)
+        } else {
+            (&mut invalid.authorization_1, &invalid.unsigned.leg_1.owner)
+        };
+        auth.signature_hex = "00".repeat(auth.signature_hex.len() / 2);
+        let mut ledger = atomic.ledger.clone();
+        let refusal = execute_atomic_swap_transaction_with_compatibility(
+            &atomic.genesis, &mut ledger, &invalid, FEE_CLAIM_HEIGHT, rules);
+        assert_receipt_reason(&refusal, "bad_signature", &format!("atomic swap signature verification failed for `{owner}`"));
+        let effect = Receipt::rejected(atomic_swap_transaction_tx_id(&invalid), "insufficient_funds", "fixture");
+        assert_eq!(claim_rejected_atomic_swap_fee(&atomic.genesis, &mut ledger, &invalid, effect.clone(), FEE_CLAIM_HEIGHT, rules), effect);
+        assert_eq!(ledger, atomic.ledger);
+    }
+    let mut foreign = atomic.transaction.clone();
+    foreign.unsigned.signature_algorithm_id = "unknown".into();
+    foreign.authorization_0.algorithm_id = "unknown".into();
+    foreign.authorization_1.algorithm_id = "unknown".into();
+    let mut ledger = atomic.ledger.clone();
+    let refusal = execute_atomic_swap_transaction_with_compatibility(
+        &atomic.genesis, &mut ledger, &foreign, FEE_CLAIM_HEIGHT, rules);
+    assert_receipt_reason(&refusal, "unsupported_signature_algorithm", "unsupported algorithm `unknown`");
+    assert_eq!(ledger, atomic.ledger);
+
     let mut wrong_envelope = atomic.transaction.clone();
     wrong_envelope.unsigned.market_envelope_hash = "ff".repeat(48);
     resign_atomic_swap(&mut wrong_envelope, &atomic.owner_0_key, &atomic.owner_1_key);
@@ -828,28 +883,140 @@ fn fee_claim_exclusions_cover_expiry_and_disabled_features_only() {
 }
 
 #[test]
-fn r2_r16_r22_payment_and_rejected_fee_claim_use_the_legacy_account_allowlist() {
+fn legacy_payment_scheme_errors_preserve_receipt_text_and_ledger() {
     let fixture = fee_claim_fixture(1_000);
     let rules = fee_claim_rules(Some(FEE_CLAIM_HEIGHT));
     let valid = signed_payment_v2_with_minimum_fee(
-        &fixture.genesis, &fixture.sender_key, fixture.recipient.clone(), 1, 1, vec![],
+        &fixture.genesis,
+        &fixture.sender_key,
+        fixture.recipient.clone(),
+        1,
+        1,
+        vec![],
     );
-    for (signed_id, outer_id, expected_code) in [
-        ("ML-DSA-87", "ML-DSA-87", "unsupported_signature_algorithm"),
-        ("unknown", "ML-DSA-65", "unsupported_signature_algorithm"),
-        ("ML-DSA-65", "ML-DSA-87", "signature_algorithm_mismatch"),
+    for (signed_id, outer_id, expected_code, message) in [
+        (
+            "unknown",
+            "ML-DSA-65",
+            "unsupported_signature_algorithm",
+            "unsupported algorithm `unknown`",
+        ),
+        (
+            "ML-DSA-65",
+            "ML-DSA-87",
+            "signature_algorithm_mismatch",
+            "signed envelope algorithm does not match signed payload",
+        ),
     ] {
         let mut payment = valid.clone();
         payment.unsigned.signature_algorithm_id = signed_id.into();
         payment.algorithm_id = outer_id.into();
         let mut ledger = fixture.ledger.clone();
-        let receipt = payment_v2_in_block(&fixture.genesis, &mut ledger, &payment, FEE_CLAIM_HEIGHT, rules);
-        assert_eq!(receipt.code, expected_code);
+        let receipt = payment_v2_in_block(
+            &fixture.genesis,
+            &mut ledger,
+            &payment,
+            FEE_CLAIM_HEIGHT,
+            rules,
+        );
+        assert_receipt_reason(&receipt, expected_code, message);
         assert_eq!(ledger, fixture.ledger);
 
         let effect = Receipt::rejected(payment_v2_tx_id(&payment), "insufficient_funds", "fixture");
-        let claimed = claim_rejected_payment_v2_fee(&fixture.genesis, &mut ledger, &payment, effect.clone(), FEE_CLAIM_HEIGHT, rules);
+        let claimed = claim_rejected_payment_v2_fee(
+            &fixture.genesis,
+            &mut ledger,
+            &payment,
+            effect.clone(),
+            FEE_CLAIM_HEIGHT,
+            rules,
+        );
         assert_eq!(claimed, effect);
         assert_eq!(ledger, fixture.ledger);
     }
+}
+
+fn assert_receipt_reason(receipt: &Receipt, code: &str, message: &str) {
+    assert!(!receipt.accepted);
+    assert_eq!(receipt.code, code);
+    assert_eq!(receipt.message, message);
+}
+
+#[test]
+fn legacy_fee_claim_refuses_authenticated_ml_dsa_87_payment() {
+    use postfiat_crypto_provider::{signature, SignatureScheme, TX_SIGNATURE_CONTEXT};
+    let scheme = SignatureScheme::MlDsa87;
+    let key = signature::keygen_from_seed(scheme, &[7; 32]).unwrap();
+    let fixture = fee_claim_fixture(1_000);
+    let mut payment = signed_payment_v2_with_minimum_fee(
+        &fixture.genesis,
+        &fixture.sender_key,
+        fixture.recipient.clone(),
+        10_000,
+        1,
+        vec![],
+    );
+    payment.unsigned.signature_algorithm_id = scheme.algorithm_id().into();
+    payment.algorithm_id = scheme.algorithm_id().into();
+    payment.unsigned.from = address_from_public_key(&key.public_key);
+    payment.public_key_hex = bytes_to_hex(&key.public_key);
+    payment.unsigned.fee = 100;
+    let bytes = payment.unsigned.signing_bytes();
+    let sig = signature::sign(scheme, &key.private_key, TX_SIGNATURE_CONTEXT, &bytes).unwrap();
+    signature::verify(scheme, &key.public_key, TX_SIGNATURE_CONTEXT, &bytes, &sig).unwrap();
+    payment.signature_hex = bytes_to_hex(&sig);
+    let u = &payment.unsigned;
+    let original = LedgerState::new(vec![
+        Account::new(&u.from, 1_000, Some(payment.public_key_hex.clone())),
+        Account::new(&u.to, 1_000, None),
+    ]);
+    let mut ledger = original.clone();
+    let rules = fee_claim_rules(Some(FEE_CLAIM_HEIGHT));
+    let refusal = payment_v2_in_block(
+        &fixture.genesis,
+        &mut ledger,
+        &payment,
+        FEE_CLAIM_HEIGHT,
+        rules,
+    );
+    assert_receipt_reason(
+        &refusal,
+        "bad_payment_envelope",
+        "payment.public_key_hex must not exceed 4096 lowercase hex characters",
+    );
+    let effect = Receipt::rejected(payment_v2_tx_id(&payment), "insufficient_funds", "fixture");
+    assert_eq!(
+        claim_rejected_payment_v2_fee(
+            &fixture.genesis,
+            &mut ledger,
+            &payment,
+            effect.clone(),
+            FEE_CLAIM_HEIGHT,
+            rules
+        ),
+        effect
+    );
+    // The full ML-87 envelope hits the v1 size cap first. Exercise the debit
+    // decision directly with an otherwise valid, funded and correctly sequenced claim.
+    let minimum_fee = minimum_payment_v2_fee_for_ledger(&ledger, &payment);
+    assert!(minimum_fee <= u.fee);
+    let claim = SingleSignerFeeClaim {
+        chain_id: &u.chain_id,
+        genesis_hash: &u.genesis_hash,
+        protocol_version: u.protocol_version,
+        address_namespace: &u.address_namespace,
+        transaction_kind: &u.transaction_kind,
+        expected_transaction_kind: PAYMENT_V2_TRANSACTION_KIND,
+        signature_algorithm_id: &u.signature_algorithm_id,
+        envelope_algorithm_id: &payment.algorithm_id,
+        payer: &u.from,
+        public_key_hex: &payment.public_key_hex,
+        signature_hex: &payment.signature_hex,
+        signing_bytes: &bytes,
+        sequence: u.sequence,
+        fee: u.fee,
+        minimum_fee,
+    };
+    assert!(single_signer_fee_claim_debit(&fixture.genesis, &ledger, claim).is_none());
+    assert_eq!(ledger, original);
 }
