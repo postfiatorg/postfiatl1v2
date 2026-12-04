@@ -146,7 +146,7 @@ The curve is the transfer at 6, 12, 16, 25 and 35 under L0 and L1, with W1 at ea
 
 ### 5.2 Machines and places
 
-- **One validator per machine**, with its signer and its RPC service on the same machine, as on the live validators. Every validator machine has 2 vCPUs and 4 GB of memory, the class used on 2 and 3 December (on 3 December a few had 3 vCPUs; the record names each machine's class).
+- **One validator per machine**, with its signer and its RPC service on the same machine, as on the live validators. Every validator machine of the curve has 2 vCPUs and 4 GB of memory, the class used on 2 and 3 December (on 3 December a few had 3 vCPUs; the record names each machine's class).
 - **The client on its own machine**: the load driver and the wallet proxy. A second client machine is added when the first one's CPU passes 70 % during a run; the run records it.
 - **One ordered host list.** Size `n` uses the first `n` lines of the list, so the 6 are inside the 16, the 16 inside the 25 and the 25 inside the 35, as on 3 December. The list spreads the machines over at least 10 places on at least three continents; the 3 December list had 13 places on four continents.
 - **One run at 35 on validators with 4 vCPUs**, beside the 2-vCPU curve, shows what more cores change: at 35 the proposer kept 1.19 of its 2 cores busy over its round on 4 December ([Validator Set Size v1](validator-set-size-v1.md), S2).
@@ -269,7 +269,8 @@ Estimates, from the times of 1 to 3 December: one size on rented machines with i
 | Step | Needs first | Estimate |
 | --- | --- | --- |
 | R5, the benchmark command and its record, built from the scripts used on 3 December | nothing | 1 to 2 days |
-| T1 on the curve (6, 12, 16, 25 and 35 under L0 and L1, with W1 below 35), and at 25 under L2, L3 and L4 with W2, W4 and W6 | R1 to R5 merged | 1 day of runs |
+| T1 on the curve (6, 12, 16, 25 and 35 under L0 and L1, with W1 at each size), and at 25 under L2, L3 and L4 with W2, W4 and W6 | R1 to R5 merged | 1 day of runs |
+| One run at 35 on 4-vCPU validators, under L0 and L1 | R1 to R5 merged | about an hour of runs |
 | W3 and W5 | R8 and R9 | half a day of runs once they are in |
 | T3 as an order-book offer, and T5 with 10 proofs made before the run (18 minutes each on the GPU prover) | R5 | 1 day |
 | R6, with its tests and two reads | D7 | 2 to 3 days |
