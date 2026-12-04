@@ -827,6 +827,16 @@ fn admit_with_stale_retry_with_lease(
     loop {
         match admit() {
             Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock
+                    && attempt < STALE_ADMISSION_ATTEMPTS =>
+            {
+                // A concurrent durable write invalidated the dry run. Reopen the
+                // current version and check the candidate on its ledger again.
+                attempt += 1;
+                drop(store_lease.take());
+                thread::sleep(Duration::from_millis(STALE_ADMISSION_PAUSE_MS));
+            }
+            Err(error)
                 if error.to_string().contains("stale pending")
                     && attempt < STALE_ADMISSION_ATTEMPTS =>
             {

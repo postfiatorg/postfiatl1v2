@@ -3217,6 +3217,22 @@ fn sixteen_waiting_finality_submits_do_not_starve_sibling_redb_writer() {
 }
 
 #[test]
+fn admit_retries_a_changed_pending_version_without_pruning() {
+    let root = std::env::temp_dir().join(format!("pending-retry-{}", std::process::id()));
+    let mut attempts = 0;
+    admit_with_stale_retry_with_lease(&root, &mut None, || {
+        attempts += 1;
+        if attempts == 1 {
+            Err(io::ErrorKind::WouldBlock.into())
+        } else {
+            Ok(())
+        }
+    })
+    .unwrap();
+    assert_eq!(attempts, 2);
+}
+
+#[test]
 fn admit_with_stale_retry_drops_store_lease_before_sleeping() {
     let root = fresh_temp_dir("stale-retry-drops-lease");
     let data_dir = init_single_validator_redb_chain(&root);

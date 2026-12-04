@@ -347,6 +347,8 @@ def extract_node_dispatch_methods(source: str) -> set[str]:
             continue
         left = stripped.split("=>", 1)[0]
         methods.update(re.findall(r'"([^"]+)"', left))
+    for predicate in ("is_operation_quote", "is_direct_admission"):
+        methods.update(re.findall(r'"([^"]+)"', extract_function_body(source, predicate)))
     return methods
 
 
