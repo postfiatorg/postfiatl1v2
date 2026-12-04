@@ -8,7 +8,7 @@
 
 ## 1. What this plan does, and its limits
 
-The plan has one main size, 25 validators, and a curve of 6, 12, 16 and 35 around it. At 25 each transaction type of Section 4 runs under the loads Section 4.4 gives it; the worst cases of Section 7 run with the transfer, and the proposer-off case W1 also runs under the steady load of each type that has one. On the curve, the transfer alone is measured, so the cost of each added validator can be read off. Every run leaves the record of Section 9, made by one command, so that a later run on a later commit is compared number by number.
+The plan has one main size, 25 validators, and a curve of 6, 12, 16 and 35 around it. At 25 each transaction type of Section 4 runs under the loads Section 4.4 gives it; the worst cases of Section 7 run with the transfer, the proposer-off case W1 also runs under the steady load of each type that has one, and the full-block case W4 also runs with Orchard payments. On the curve, the transfer alone is measured, so the cost of each added validator can be read off. Every run leaves the record of Section 9, made by one command, so that a later run on a later commit is compared number by number.
 
 A number counts only when the repairs of Section 10 that come before it are merged. Before that, a run is a rehearsal: its numbers are recorded and labelled as such.
 
@@ -30,7 +30,7 @@ All runs below, except the rows from #356 (one machine), put one validator on ea
 | Keeps running, `main` `8564eb18d` | yes: 227 blocks in 30 minutes | no: stopped in 4 runs of 4, within 2 to 4 minutes | no: about 16 blocks after each restart |
 | Keeps running, #492 at `38a52f099` | (not run) | yes: 211 blocks, no stop | yes: 179 blocks, no stop |
 | One transfer at a time, median / 95th percentile | 3.77 s (`main`) | 4.70 / 5.97 s (#492) | 5.02 / 7.16 s (#492) |
-| 20 senders through the proxy, median / 95th / 99th | 6.60 / 11.42 / 90.06 s (`main`, 1,011 transfers; the 99th percentile includes one 4-minute stall of the RPC reads that R2 repairs, and is 24.77 s without it†) | 7.84 / 10.59 / 12.52 s (#492) | 8.15 / 11.52 / 12.87 s (#492) |
+| 20 senders through the proxy, median / 95th / 99th | 6.60 / 11.42 / 90.06 s (`main`, 1,011 transfers; the 99th percentile includes one 4-minute stall of the RPC reads that R2 repairs, and is 24.77 s over the 953 transfers after the restart that ended it†) | 7.84 / 10.59 / 12.52 s (#492) | 8.15 / 11.52 / 12.87 s (#492) |
 | The validators' own round, median (`main`) | 2.17 s (199 blocks) | 2.83 s (14 blocks) | 3.15 s (15 blocks) |
 | Stored record of a block with one transfer (`main`) | 165,424 bytes (5 votes per set) | 346,356 (11 per set) | 527,194 (17 per set) |
 | Proposer CPU per block under 20 senders, median (`main`, 2 or 3 vCPU) | 0.97 s | 1.61 s | 2.40 s |
@@ -119,7 +119,7 @@ Shares of the mixed load L5 (proposal, open item O1): T1 50 %, T2 20 %, T3 15 %,
 
 | Size | Why | What runs |
 | --- | --- | --- |
-| 25 | the size the owner asked for; the Network P0s page measures to 25 "to show the margin" | each type under its loads of Section 4.4; W1 to W7 with the transfer; W1 also under L1 of each type that runs at L1 |
+| 25 | the size the owner asked for; the Network P0s page measures to 25 "to show the margin" | each type under its loads of Section 4.4; W1 to W7 with the transfer; W1 also under L1 of each type that runs at L1; W4 also with T7 |
 | 6 | the live chain's size today | the transfer under L0 and L1, and W1 |
 | 12 | the launch minimum of the validator program, on the Network P0s page's list of sizes | the transfer under L0 and L1, and W1 |
 | 16 | the size the Network P0s page gates on ("Every budget holds at 16 validators on separate machines") | the transfer under L0 and L1, and W1 |
@@ -155,7 +155,7 @@ The loads are closed loops (a sender sends its next transaction only when the la
 
 ## 7. Worst cases
 
-W2 to W7 run at 25 under L1 with the transfer: they test the consensus and the transport, which carry every type the same way. W1 runs at every size of the curve with the transfer, and at 25 also under L1 of each type that runs at L1 (T2, T3, T6 out, T7), because a type's own path from the client, through the proxy or a committee, can react to a missing proposer in its own way. W4 also runs with T7, the largest transactions. Each worst case starts after 5 minutes of steady load and ends 5 minutes after the last change, so the run shows the state before, during and after.
+W2, W3 and W5 to W7 run at 25 under L1 with the transfer, and W4 is L4: they test the consensus and the transport, which carry every type the same way. W1 runs at every size of the curve with the transfer, and at 25 also under L1 of each type that runs at L1 (T2, T3, T6 out, T7), because a type's own path from the client, through the proxy or a committee, can react to a missing proposer in its own way. W4 also runs with T7, the largest transactions. Each worst case starts after 5 minutes of steady load and ends 5 minutes after the last change, so the run shows the state before, during and after.
 
 | # | Worst case | What is done | What is measured |
 | --- | --- | --- | --- |
@@ -173,7 +173,7 @@ A run passes when every correctness condition holds and every budget the owner h
 
 ### 8.1 Correctness: every run, no exceptions
 
-- **No stop.** While at most `f` validators are off, every gap between two blocks is shorter than the view timeouts of the views it spans plus one round timeout: 30 s for view 0, doubling with each further view (`DEFAULT_VIEW_TIMEOUT_MS`, `crates/node/src/validator_loop.rs:46`), plus 15 s (`DEFAULT_LOOP_ROUND_TIMEOUT_MS`, `:49`).
+- **No stop.** While at most `f` validators are off, every gap between two blocks while a transaction is waiting is shorter than the view timeouts of the views it spans plus one round timeout: 30 s for view 0, doubling with each further view (`DEFAULT_VIEW_TIMEOUT_MS`, `crates/node/src/validator_loop.rs:46`), plus 15 s (`DEFAULT_LOOP_ROUND_TIMEOUT_MS`, `:49`).
 - **Nothing lost, nothing twice.** Every submitted transaction is confirmed or refused with a code (M9 shows zero lost); none is confirmed twice.
 - **One state.** At the end every validator reports the same height and state root.
 - **No crash.** No service restarts during the run, except those the worst case does on purpose.
@@ -186,7 +186,7 @@ These are the Network P0s page's proposals, copied as they stand. They are set a
 | --- | --- | --- | --- | --- |
 | B1 | A transfer through the wallet proxy confirms within two block gaps, 6 s, at the 95th percentile, at 16 validators | M1 | at 16, one at a time: 5.97 s; 20 senders: 10.59 s (#492) | at L0 yes, at L1 no |
 | B2 | Time to make a block under 1.5 s at the 95th percentile, at 16 validators | M3 | at 16, 1.29 s on one machine (#356); 2.19 s on separate machines with one sender, on `main` before a stop† | no, on separate machines |
-| B3 | A block with one transfer under 250 KB at 16 validators on the new formats | M4 | at 16, 346,356 bytes on today's formats; the compact vote format alone gives 307,785 bytes on ML-DSA-87 (#490, Section 8.3) | no; edition 2 only |
+| B3 | A block with one transfer under 250 KB at 16 validators on the new formats | M4 | at 16, 346,356 bytes on today's formats with 11 votes per set; the compact vote format on ML-DSA-87 gives 307,785 bytes with all 16 votes per set and 215,145 with 11 (#490, Section 8.3) | no on today's formats; the compact format with 11 votes per set would meet it (edition 2) |
 | B4 | A validator sends under 350 GB a month at one block every 3 s | M5 | at 16, about 700 GB by the page's arithmetic on today's code | no |
 | B5 | The wait before validators skip a proposer that is off, kept until the runs show a shorter value is safe. The setting is 30 s (`DEFAULT_VIEW_TIMEOUT_MS`); the page's "32 s" is the wait measured | M11 | at 6, 32 to 33 s to the next block (2 December) | a setting, not a pass mark |
 
