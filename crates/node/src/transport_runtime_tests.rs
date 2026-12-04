@@ -531,7 +531,7 @@ mod request_slot_tests {
 
         /// The service ends its pass after `max_connections` accepts.
         fn start_with_budget(label: &str, max_connections: usize, timeout_ms: u64) -> Self {
-            Self::start_with(label, max_connections, timeout_ms, None, None)
+            Self::start_with(label, max_connections, timeout_ms, None, None, None)
         }
 
         fn start_with(
@@ -540,6 +540,7 @@ mod request_slot_tests {
             timeout_ms: u64,
             event_log: Option<PathBuf>,
             connection_stack_bytes: Option<usize>,
+            send_buffer_bytes: Option<usize>,
         ) -> Self {
             let root = std::env::temp_dir().join(format!(
                 "postfiat-transport-slots-{label}-{}-{}",
@@ -565,7 +566,20 @@ mod request_slot_tests {
                 Some(1),
             )
             .expect("init validator chain");
-            let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind transport");
+            // Accepted streams take the listener's send buffer (Linux).
+            let listener: TcpListener = {
+                let socket =
+                    socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
+                        .expect("transport socket");
+                if let Some(bytes) = send_buffer_bytes {
+                    socket.set_send_buffer_size(bytes).expect("send buffer");
+                }
+                socket
+                    .bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into())
+                    .expect("bind transport");
+                socket.listen(128).expect("listen transport");
+                socket.into()
+            };
             let port = listener.local_addr().expect("listener address").port();
             let local_status = status(NodeOptions {
                 data_dir: data_dir.clone(),
@@ -964,7 +978,14 @@ mod request_slot_tests {
     fn connection_without_a_thread_gets_a_rejection_and_the_service_runs_on() {
         // An impossible stack size makes the system refuse every connection
         // thread, as at the task limit (`TasksMax`).
-        let validator = ServedValidator::start_with("no-thread", 100_000, 15_000, None, Some(1 << 60));
+        let validator = ServedValidator::start_with(
+            "no-thread",
+            100_000,
+            15_000,
+            None,
+            Some(1 << 60),
+            None,
+        );
         for peer in 0..2 {
             let stream = TcpStream::connect(&validator.address).expect("connect peer");
             stream
@@ -1185,6 +1206,7 @@ mod request_slot_tests {
             15_000,
             Some(event_log.path.clone()),
             None,
+            None,
         );
         event_log.fill();
         let mut busy = Vec::with_capacity(HELD_CONNECTIONS);
@@ -1212,6 +1234,87 @@ mod request_slot_tests {
         );
         drop(validator);
         drain.join().expect("drain thread");
+    }
+
+    #[test]
+    fn pass_end_cuts_an_answer_the_peer_does_not_read() {
+        // Small send and receive buffers stand for a catch-up window larger
+        // than the units' buffers: the peer sends requests and never reads,
+        // so one answer write blocks. Two accepts end the pass. Before, the
+        // pass waited for that write up to `--timeout-ms` (15 s here, 15 min
+        // on the generated units).
+        let mut validator =
+            ServedValidator::start_with("unread-answer", 2, 15_000, None, None, Some(4_096));
+        let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
+            .expect("peer socket");
+        socket.set_recv_buffer_size(4_096).expect("receive buffer");
+        let address: std::net::SocketAddr = validator.address.parse().expect("address");
+        socket.connect(&address.into()).expect("connect peer");
+        let mut unread: TcpStream = socket.into();
+        unread
+            .set_write_timeout(Some(Duration::from_secs(1)))
+            .expect("write timeout");
+        // One request at a time, so that each is read alone.
+        for _ in 0..12 {
+            if unread
+                .write_all(validator.health_request().as_bytes())
+                .and_then(|_| unread.write_all(b"\n"))
+                .is_err()
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(150));
+        }
+        let _second = TcpStream::connect(&validator.address).expect("connect second peer");
+        let serve = validator.serve.take().expect("service thread");
+        let started = Instant::now();
+        let bound = Duration::from_millis(TRANSPORT_VALIDATOR_PASS_END_GRACE_MS + 2_000);
+        while !serve.is_finished() && started.elapsed() < bound {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            serve.is_finished(),
+            "the pass end still waits for an answer the peer does not read after {:?}",
+            started.elapsed()
+        );
+        serve
+            .join()
+            .expect("service thread")
+            .expect("the pass ends without an error");
+    }
+
+    #[test]
+    fn one_deadline_bounds_the_whole_write_of_an_answer() {
+        // The peer reads 1 KiB every 50 ms, so no write call waits 1 s; the
+        // answer still ends at its 1 s deadline.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let peer = TcpStream::connect(listener.local_addr().expect("address")).expect("connect");
+        let (server_side, _) = listener.accept().expect("accept");
+        let reader = thread::spawn(move || {
+            use std::io::Read;
+            let mut peer = peer;
+            let mut chunk = [0u8; 1_024];
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_secs(8) {
+                if matches!(peer.read(&mut chunk), Ok(0) | Err(_)) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let mut writer = TransportValidatorAnswerWriter {
+            stream: &server_side,
+            deadline: Instant::now() + Duration::from_secs(1),
+        };
+        let started = Instant::now();
+        let written = writer.write_all(&vec![b'x'; 64 << 20]);
+        let elapsed = started.elapsed();
+        drop(server_side);
+        reader.join().expect("reader thread");
+        assert!(
+            written.is_err() && elapsed < Duration::from_millis(2_500),
+            "an answer read slowly was not cut at its deadline: {written:?} after {elapsed:?}"
+        );
     }
 }
 
