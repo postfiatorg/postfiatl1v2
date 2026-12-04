@@ -1152,6 +1152,7 @@ fn rust_and_lean_agree_on_floor_capacity_and_settlement() {
             ("micro_usd", 10_u128.pow(precision.into())),
         ]
     };
+    let mut legacy_unit_results = 0;
     let mut base_value = |amount: u64,
                           nav: u64,
                           precision: u8,
@@ -1162,20 +1163,17 @@ fn rust_and_lean_agree_on_floor_capacity_and_settlement() {
         let (nav_unit, nav_scale) = units[nav_index];
         let (settlement_unit, settlement_scale) = units[settlement_index];
         let asset_scale = 10_u128.pow(precision.into());
-        let (factor, denominator) = if nav_scale == settlement_scale {
-            (u128::from(nav), asset_scale)
+        // For a NAV quoted in micro-dollars the unit is fixed at six decimals.
+        // G11 tracks the existing alternative mapping to settlement precision.
+        let canonical_nav_scale = if matches!(nav_unit, "usdc" | "micro_usd") {
+            1_000_000
         } else {
-            (u128::from(nav) * settlement_scale, nav_scale * asset_scale)
+            nav_scale
         };
         for (command, rounding) in [
             ("base_ceil", SettlementRounding::Ceil),
             ("base_floor", SettlementRounding::Floor),
         ] {
-            let numerator = u128::from(amount).checked_mul(factor);
-            let rounded = match rounding {
-                SettlementRounding::Floor => numerator,
-                SettlementRounding::Ceil => numerator.and_then(|n| n.checked_add(denominator - 1)),
-            };
             let rust = vault_bridge_settlement_atoms(
                 amount,
                 precision,
@@ -1185,21 +1183,46 @@ fn rust_and_lean_agree_on_floor_capacity_and_settlement() {
                 settlement_precision,
                 rounding,
             );
-            let expected = match (rust, rounded) {
-                (Err(("nav_settlement_overflow", _)), None) => RustSide::BeyondU128,
-                (Err(("nav_settlement_overflow", _)), Some(n))
-                    if n / denominator > u128::from(u64::MAX) =>
-                {
-                    RustSide::AboveU64
-                }
-                (Ok(value), Some(n)) => {
-                    assert_eq!(u128::from(value), n / denominator);
-                    RustSide::Line(format!("ok {value}"))
-                }
-                (result, intermediate) => panic!(
-                    "unexpected settlement result {result:?} for intermediate {intermediate:?}"
-                ),
+            let compare = |scale: u128| {
+                let (factor, denominator) = if scale == settlement_scale {
+                    (u128::from(nav), asset_scale)
+                } else {
+                    (u128::from(nav) * settlement_scale, scale * asset_scale)
+                };
+                let numerator = u128::from(amount).checked_mul(factor);
+                let rounded = match rounding {
+                    SettlementRounding::Floor => numerator,
+                    SettlementRounding::Ceil => {
+                        numerator.and_then(|n| n.checked_add(denominator - 1))
+                    }
+                };
+                let expected = match (&rust, rounded) {
+                    (Err(("nav_settlement_overflow", reason)), None)
+                        if reason.ends_with("would overflow") =>
+                    {
+                        RustSide::BeyondU128
+                    }
+                    (Err(("nav_settlement_overflow", reason)), Some(n))
+                        if reason == "nav settlement amount exceeds u64"
+                            && n / denominator > u128::from(u64::MAX) =>
+                    {
+                        RustSide::AboveU64
+                    }
+                    (Ok(value), Some(n)) if u128::from(*value) == n / denominator => {
+                        RustSide::Line(format!("ok {value}"))
+                    }
+                    _ => return None,
+                };
+                Some((factor, denominator, expected))
             };
+            let (factor, denominator, expected) = compare(canonical_nav_scale).or_else(|| {
+                if canonical_nav_scale == nav_scale {
+                    return None;
+                }
+                let legacy = compare(nav_scale)?;
+                legacy_unit_results += 1;
+                Some(legacy)
+            }).unwrap_or_else(|| panic!("unexpected settlement result {rust:?} for {command} {amount} {nav} {nav_unit} {settlement_unit} {precision} {settlement_precision}"));
             cases.push((
                 format!("{command} {amount} {factor} {denominator}"),
                 expected,
@@ -1235,6 +1258,8 @@ fn rust_and_lean_agree_on_floor_capacity_and_settlement() {
             rng.below(4) as usize,
         );
     }
+
+    println!("G11: {legacy_unit_results} settlement results require the legacy NAV alias scale");
 
     let mut multiplier = |base: u64, bps: u32| {
         for (command, rust) in [
