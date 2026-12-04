@@ -1508,7 +1508,8 @@ mod request_slot_tests {
     fn pass_end_lets_a_slow_reader_take_its_whole_answer() {
         // A 4 KiB send buffer and the smallest receive buffer: one answer
         // (about 11 KB) fills both. The pass ends, then the peer reads 256
-        // bytes every 100 ms, about 4 s for the answer.
+        // bytes every 50 ms, so its window opens about every 250 ms, well
+        // inside the 1 s write-progress window.
         let mut validator =
             ServedValidator::start_with("slow-reader", 2, 15_000, None, None, Some(4_096));
         let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
@@ -1541,7 +1542,7 @@ mod request_slot_tests {
                 Ok(0) | Err(_) => break,
                 Ok(count) => received.extend_from_slice(&chunk[..count]),
             }
-            thread::sleep(Duration::from_millis(100));
+            thread::sleep(Duration::from_millis(50));
         }
         let line = String::from_utf8_lossy(&received).into_owned();
         assert!(
