@@ -1,35 +1,53 @@
-# Machine (4 December 2026)
+# Machine (4 December 2026, second-text rerun)
 CPU(s):                               32
 Model name:                           AMD EPYC Processor
 Thread(s) per core:                   2
 Core(s) per socket:                   16
                total        used        free      shared  buff/cache   available
-Mem:             122          37          11           7          82          85
+Mem:             122          44          19           7          67          77
 Linux 6.8.0-55-generic
-local disk: ext4 on a virtual disk (QEMU HARDDISK, non-rotational)
-network volume: ext4 on an attached cloud volume
-load average during the runs: 9 to 13 on 32 threads; runs not pinned
+storage: ext4 on an attached cloud volume (all runs kept off the root disk)
+load average during the runs: 12 to 66 on 32 threads (shared server; runs not pinned)
 rustc: rustc 1.95.0 (59807616e 2026-04-14)
 redb 4.2.0, sha3 0.11.0, sha2 0.10.9
 
+# Node settings built into every durable commit and stored row
+- Durability::Immediate, set_two_phase_commit(true), set_quick_repair(true)
+- Per-row integrity tag (1-byte version + 48-byte HMAC-SHA3-384) on state entries and tree nodes, checked on every read
+- 1 GiB redb cache; true medians of 30 timed blocks; build-time hash selection (`--features sha-384` for SHA-384)
+
 # Main run: time and peak memory (/usr/bin/time -v)
-	Elapsed (wall clock) time (h:mm:ss or m:ss): 19:24.36
-	Maximum resident set size (kbytes): 1844932
-loaded 11000 entries in 0.2 s
-loaded 110000 entries in 1.7 s
-loaded 1100000 entries in 38.4 s
-loaded 11000000 entries in 938.2 s
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 1:10:36
+	Maximum resident set size (kbytes): 1865732
+loaded 11000 entries in 0.6 s
+loaded 110000 entries in 5.2 s
+loaded 1100000 entries in 169.1 s
+loaded 11000000 entries in 2298.4 s
 
-# Commands
-state-tree-bench --dir run1                                   # local-disk-sha3-384
-state-tree-bench --dir run1 --resume true --sizes 11000000 --keep-versions 1000000000 --flat-max 0   # local-disk-sha3-384-no-prune
-STATE_TREE_HASH=sha-384 state-tree-bench --dir sha384 --sizes 11000,110000,1100000   # local-disk-sha-384
-state-tree-bench --dir vol-sha3 --sizes 11000,110000,1100000  # network-volume-sha3-384
-state-tree-bench --dir run2 --sizes 11000000 --touch 10 --blocks 1 --flat-max 0     # builds the second store
-state-tree-bench --dir run2 --resume true --sizes 11000000 --flat-max 0 --keep-versions 1000000000 --prune-after true   # local-disk-sha3-384-prune-after
-state-tree-bench --dir run2 --resume true --sizes 11000000 --flat-max 0 --cold true                                      # local-disk-sha3-384-cold
-state-tree-bench --dir run2 --resume true --sizes 11000000 --flat-max 0 --cold true --keep-versions 1000000000 --prune-after true   # local-disk-sha3-384-cold-prune-after
-state-tree-bench --dir run3 --in-place true --flat-max 0                                                                 # local-disk-sha3-384-in-place
-state-tree-bench --dir run3 --in-place true --resume true --sizes 11000000 --flat-max 0 --cold true                      # local-disk-sha3-384-in-place-cold
+# retain-1024-warm: time and peak memory (/usr/bin/time -v)
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 23:08.24
+	Maximum resident set size (kbytes): 1125804
+warmed up with 1024 blocks of 1000 writes in 1133.4 s (durable flush every 64 warmup blocks and on block 1024)
+prune_after median nodes deleted per block: 4414 (10w), 4420 (100w), 4416 (1000w)
 
-# Bulk load of 9.9 million entries in the three stores: 938.2 s, 817.4 s, 810.1 s
+# retain-1024-cold: time and peak memory (/usr/bin/time -v)
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 8:53.86
+	Maximum resident set size (kbytes): 1094768
+prune_after median nodes deleted per block: 4422 (10w), 4422 (100w), 4424 (1000w)
+
+# sha-384 (to 1.1M): time and peak memory (/usr/bin/time -v)
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 6:47.25
+	Maximum resident set size (kbytes): 1423492
+loaded 1100000 entries in 216.8 s
+
+# in-place (to 1.1M): time and peak memory (/usr/bin/time -v)
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 5:18.57
+	Maximum resident set size (kbytes): 1403012
+loaded 1100000 entries in 208.8 s
+
+# Commands (bench-sha3 = default release build; bench-sha384 = --features sha-384)
+bench-sha3 --dir <dir>/main                                                                                 # main/
+bench-sha3 --dir <dir>/main --resume true --sizes 11000000 --flat-max 0 --keep-versions 4000000000000000000 --prune-after true --retain 1024 --warmup-blocks 1024   # retain-1024-warm/
+bench-sha3 --dir <dir>/main --resume true --sizes 11000000 --flat-max 0 --keep-versions 4000000000000000000 --prune-after true --retain 1024 --cold true            # retain-1024-cold/
+bench-sha384 --dir <dir>/sha384 --sizes 11000,110000,1100000                                                # sha-384/
+bench-sha3 --dir <dir>/inplace --in-place true --sizes 11000,110000,1100000 --flat-max 0                    # in-place/
