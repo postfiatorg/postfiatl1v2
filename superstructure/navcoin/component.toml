@@ -115,7 +115,7 @@ detail = "The rules were written down by hand from the Rust. If the Rust changes
 [[proofs.not_covered]]
 says = "That the running Rust code matches the rules the proofs are about: the arithmetic."
 checked_by = "tests"
-detail = "One test runs the Rust and the Lean functions on the same 14,033 inputs for the NAV floor, the mint room and the settlement rounding, and compares the results. It runs on request, not in CI."
+detail = "One test runs the Rust and the Lean functions on the same fixed and generated inputs for the NAV floor, the mint room and the settlement rounding, and compares the results. It runs on request, not in CI."
 
 [[proofs.not_covered]]
 says = "That the chain refuses a mint which would leave supply unbacked."

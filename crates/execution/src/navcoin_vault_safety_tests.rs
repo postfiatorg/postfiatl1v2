@@ -479,7 +479,11 @@ fn paused_or_value_disabled_route_still_redeems() {
             H430_AMOUNT,
             "{case}"
         );
-        assert_eq!(reserve_before - route_reserve(&ledger), H430_FLOOR, "{case}");
+        assert_eq!(
+            reserve_before - route_reserve(&ledger),
+            H430_FLOOR,
+            "{case}"
+        );
     }
 }
 
@@ -1064,9 +1068,12 @@ fn rust_and_lean_agree_on_floor_capacity_and_settlement() {
 
     let mut cases: Vec<(String, RustSide)> = Vec::new();
 
-    let market = |result: Result<String, MarketPolicyError>| match result {
+    let market = |result: Result<String, MarketPolicyError>, product_overflows: bool| match result {
         Ok(line) => RustSide::Line(line),
-        Err(MarketPolicyError::Overflow) => RustSide::BeyondU128,
+        Err(MarketPolicyError::Overflow) => {
+            assert!(product_overflows, "unexpected intermediate overflow");
+            RustSide::BeyondU128
+        }
         Err(_) => RustSide::Line("err".to_string()),
     };
     let mut nav_floor = |a: u128, s: u128, f: u128, u: u128| {
@@ -1076,7 +1083,10 @@ fn rust_and_lean_agree_on_floor_capacity_and_settlement() {
                 floor.nav_per_unit_usd_e8, floor.nav_floor_usd_e8
             )
         });
-        cases.push((format!("nav_floor {a} {s} {f} {u}"), market(rust)));
+        cases.push((
+            format!("nav_floor {a} {s} {f} {u}"),
+            market(rust, a.checked_mul(u).is_none()),
+        ));
     };
     let scales = [
         1_u128,
@@ -1113,7 +1123,10 @@ fn rust_and_lean_agree_on_floor_capacity_and_settlement() {
                     cap.verified_capacity_remaining_atoms
                 )
             });
-            cases.push((format!("{command} {a} {s} {f} {u}"), market(rust)));
+            cases.push((
+                format!("{command} {a} {s} {f} {u}"),
+                market(rust, s.checked_mul(f).is_none()),
+            ));
         }
     };
     // Spec section 3.2: legacy reports 1e10 atoms, the gated rule reports 0.
@@ -1129,51 +1142,98 @@ fn rust_and_lean_agree_on_floor_capacity_and_settlement() {
         capacity(a, s, f, u);
     }
 
-    // Settlement base value. The Lean functions take the numerator factor and
-    // the denominator of spec section 4: same valuation scale gives
-    // `amount * nav / 10^precision`; a `USD_1E8` NAV settled in 6-decimal USDC
-    // gives `amount * (nav * 10^6) / (10^8 * 10^precision)`.
-    let mut base_value = |amount: u64, nav: u64, precision: u8, scaled: bool| {
-        let nav_unit = if scaled { "USD_1E8" } else { "USDC" };
+    // Arithmetic parity for the current operand mapping (spec L7). Unit selection
+    // is deliberately separate from the production valuation_unit_scale function.
+    let units = |precision: u8| {
+        [
+            ("usd_1e8", 100_000_000_u128),
+            ("usd_1e18", 10_u128.pow(18)),
+            ("usdc", 10_u128.pow(precision.into())),
+            ("micro_usd", 10_u128.pow(precision.into())),
+        ]
+    };
+    let mut base_value = |amount: u64,
+                          nav: u64,
+                          precision: u8,
+                          settlement_precision: u8,
+                          nav_index: usize,
+                          settlement_index: usize| {
+        let units = units(settlement_precision);
+        let (nav_unit, nav_scale) = units[nav_index];
+        let (settlement_unit, settlement_scale) = units[settlement_index];
         let asset_scale = 10_u128.pow(precision.into());
-        let (factor, denominator) = if scaled {
-            (u128::from(nav) * 1_000_000, 100_000_000 * asset_scale)
-        } else {
+        let (factor, denominator) = if nav_scale == settlement_scale {
             (u128::from(nav), asset_scale)
+        } else {
+            (u128::from(nav) * settlement_scale, nav_scale * asset_scale)
         };
         for (command, rounding) in [
             ("base_ceil", SettlementRounding::Ceil),
             ("base_floor", SettlementRounding::Floor),
         ] {
+            let numerator = u128::from(amount).checked_mul(factor);
+            let rounded = match rounding {
+                SettlementRounding::Floor => numerator,
+                SettlementRounding::Ceil => numerator.and_then(|n| n.checked_add(denominator - 1)),
+            };
             let rust = vault_bridge_settlement_atoms(
-                amount, precision, nav, nav_unit, "USDC", 6, rounding,
+                amount,
+                precision,
+                nav,
+                nav_unit,
+                settlement_unit,
+                settlement_precision,
+                rounding,
             );
+            let expected = match (rust, rounded) {
+                (Err(("nav_settlement_overflow", _)), None) => RustSide::BeyondU128,
+                (Err(("nav_settlement_overflow", _)), Some(n))
+                    if n / denominator > u128::from(u64::MAX) =>
+                {
+                    RustSide::AboveU64
+                }
+                (Ok(value), Some(n)) => {
+                    assert_eq!(u128::from(value), n / denominator);
+                    RustSide::Line(format!("ok {value}"))
+                }
+                (result, intermediate) => panic!(
+                    "unexpected settlement result {result:?} for intermediate {intermediate:?}"
+                ),
+            };
             cases.push((
                 format!("{command} {amount} {factor} {denominator}"),
-                match rust {
-                    Ok(value) => RustSide::Line(format!("ok {value}")),
-                    Err(_) => RustSide::AboveU64,
-                },
+                expected,
             ));
         }
     };
-    base_value(H430_AMOUNT, H430_NAV, 6, true);
-    base_value(100, 1_000_001, 6, false);
-    base_value(1, 1_000_001, 6, false);
-    base_value(0, 1, 6, false);
-    base_value(u64::MAX, u64::MAX, 0, false);
-    base_value(u64::MAX, u64::MAX, 18, false);
+    base_value(H430_AMOUNT, H430_NAV, 6, 6, 0, 2);
+    base_value(u64::MAX, u64::MAX, 0, 6, 2, 2);
+    base_value(u64::MAX, u64::MAX, 18, 18, 0, 1);
+    for precision in [0, 6, 8, 18] {
+        for nav in 0..4 {
+            for settlement in 0..4 {
+                for amount in 1..=16 {
+                    base_value(amount, 101, 6, precision, nav, settlement);
+                }
+            }
+        }
+    }
     for _ in 0..2_000 {
-        let scaled = rng.below(2) == 0;
-        let precision = [0_u8, 6, 8, 18][rng.below(4) as usize];
-        let (amount, nav) = if scaled {
-            (rng.next() >> 24, rng.next() >> 34)
-        } else if rng.below(16) == 0 {
+        let precision = [0, 6, 8, 18][rng.below(4) as usize];
+        let settlement_precision = [0, 6, 8, 18][rng.below(4) as usize];
+        let (amount, nav) = if rng.below(16) == 0 {
             (rng.next(), rng.next())
         } else {
             (rng.below(5_000_000_000_000), rng.below(300_000_000_000))
         };
-        base_value(amount, nav, precision, scaled);
+        base_value(
+            amount,
+            nav,
+            precision,
+            settlement_precision,
+            rng.below(4) as usize,
+            rng.below(4) as usize,
+        );
     }
 
     let mut multiplier = |base: u64, bps: u32| {
@@ -1188,7 +1248,8 @@ fn rust_and_lean_agree_on_floor_capacity_and_settlement() {
                 format!("{command} {base} {bps}"),
                 match rust {
                     Ok(value) => RustSide::Line(format!("ok {value}")),
-                    Err(_) => RustSide::AboveU64,
+                    Err(("pftl_uniswap_pricing_overflow", _)) => RustSide::AboveU64,
+                    Err(other) => panic!("unexpected multiplier error: {other:?}"),
                 },
             ));
         }

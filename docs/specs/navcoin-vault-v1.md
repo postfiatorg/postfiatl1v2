@@ -259,9 +259,9 @@ These are the known differences between the model and the Rust. The list is as c
 | # | Difference | Consequence |
 | --- | --- | --- |
 | L1 | Nothing derives the model from the Rust: no extraction. One differential test compares the arithmetic of both (Section 7.2). It does not compare route transitions, it is not run in CI, and it runs only where the Lean toolchain is installed. | A Rust change does not change the model. A change to the NAV floor, capacity or settlement arithmetic is caught when the differential test is run. Re-read the model when any of the five source files changes. |
-| L2 | The model uses unbounded naturals. Rust uses `u64` and `u128` with checked arithmetic. | No theorem covers overflow. In Rust an overflow is an error and nothing moves. The differential test includes 565 inputs that the Rust refuses for overflow; on each the model returns a value outside the Rust range. |
+| L2 | The model uses unbounded naturals. Rust uses `u64` and `u128` with checked arithmetic. | No theorem covers overflow. In Rust an overflow is an error and nothing moves. The differential test checks intermediate arithmetic overflow separately from a final value above the Rust range. |
 | L3 | In the route model the primary transitions take `base_value` as a free input, and the legacy primary subscribe takes its price as a free input. | The transition theorems say nothing about rounding. Rounding is covered by the arithmetic theorems only. |
-| L4 | The route model has one reserve figure. Per-source principal and the pooled remainder (Section 4.2) are modelled in a separate reserve model, `SourceReserve.lean`. The two models are not composed, and the reserve model leaves out the per-source spread counter, reservation escrows and the source asset checks. | R8 and R9 are unaffected. The per-source limits are proved for the reserve model alone: no theorem covers a full route transition together with its source accounting. |
+| L4 | The route model has one reserve figure. Per-source principal and the pooled remainder (Section 4.2) are modelled in a separate reserve model, `SourceReserve.lean`. The two models are not composed, and the reserve model leaves out the per-source spread counter, reservation escrows and the source asset checks, including governance changes to `enabled_for_issue`. | R8 and R9 are unaffected. The per-source limits are proved for the reserve model alone: no theorem covers a full route transition together with its source accounting. |
 | L5 | The model's B23 credit and B23 transfer error when no facility route exists; the Rust does nothing. | No effect on a route that exists. |
 | L6 | Nonce, expiry, policy-binding, pricing-epoch and NAV-freshness checks are left out. | Replay and staleness protection rest on the Rust tests alone. |
 | L7 | The second row of the conversion table in Section 4 (different valuation scales) is not modelled separately. | R4 to R6 are proved for any numerator factor and any positive denominator, which covers both rows, but the model does not derive the operands from asset definitions. |
@@ -270,7 +270,7 @@ These are the known differences between the model and the Rust. The list is as c
 
 ### 7.2 Differential test
 
-`rust_and_lean_agree_on_floor_capacity_and_settlement` builds 14,033 input lines from fixed cases and a fixed-seed sweep. It runs the Rust functions and the Lean executable (`lake exe navcoin_vault_check --differential`, which calls the model's own functions) on the same lines and compares every result:
+`rust_and_lean_agree_on_floor_capacity_and_settlement` builds arithmetic input lines from fixed cases and a fixed-seed sweep. It runs the Rust functions and the Lean executable (`lake exe navcoin_vault_check --differential`, which calls the model's own functions) on the same lines and compares every result:
 
 | Quantity | Rust function | Lean function |
 | --- | --- | --- |
@@ -281,7 +281,7 @@ These are the known differences between the model and the Rust. The list is as c
 | Subscribe multiplier step | `checked_mul_div_ceil` | `subscribeSettlementDue` |
 | Redeem multiplier step | `checked_mul_div_floor` | `redeemSettlementOutput` |
 
-On 13,468 lines both sides give the same result, including the refusals for a zero divisor and for a floor factor above 10000. On 565 lines the Rust refuses for overflow, which the model does not have (L2): on 3 a `u128` product overflows, and the test checks that the model returns a value; on 562 the result does not fit `u64`, and the test checks that the model's value is above `u64::MAX`. For the base value the test passes the Lean function the numerator factor and denominator of Section 4, so it also checks that table against `vault_bridge_settlement_atoms` for both rows.
+Each successful calculation must match exactly. A Rust intermediate overflow must have an independently checked overflowing operation. A result-width error requires a Lean result above `u64::MAX`. The base-value sweep covers settlement precisions 0, 6, 8 and 18 and the unit labels `usd_1e8`, `usd_1e18`, `usdc` and `micro_usd`. Its inputs describe the current conversion operands. The Lean model does not establish that the units were assigned the correct scales (L7, G11).
 
 The test is marked `#[ignore]` because it needs `lake`. It is not run in CI.
 
@@ -294,11 +294,21 @@ The test is marked `#[ignore]` because it needs `lake`. It is not run in CI.
 | G3 | Closed. R8: `route_state_that_breaks_supply_conservation_is_refused`. R11: `paused_or_value_disabled_route_refuses_private_issue`, `paused_or_value_disabled_route_refuses_reserve_funding`. R13: `paused_or_value_disabled_route_still_refunds_source`, `paused_or_value_disabled_route_still_imports_return`. R4: `subscribe_multiplier_step_rounds_up`. What remains is G9. | closed |
 | G5 | Closed by `exit_step_independent_of_liveness`, `exit_step_succeeds_on_paused_or_value_disabled_route` and `exit_step_keeps_liveness_flags`. | closed |
 | G6 | R1 is not evaluated on any mint path in PFTL execution, and `max_mint_atoms` binds no mint there (Section 3.3). Whether a mint should be refused on chain when it would break R1 is a design decision that has not been made. | high |
-| G7 | The gated rules are not active on `postfiat-wan-devnet-2`. Activation needs a release that contains PR #368 on every validator and client, then the governance amendment. Until then the rounding leak of Section 4.3 is open there. | high |
+| G7 | Vault-safe redemption rounding requires a compatible release and a governed activation height. Activation evidence for devnet-2 remains outstanding. | high |
 | G4 | Closed as a separate model: `SourceReserve.lean` with `reserveStep_preserves_valid`, `pooled_redeem_draws_only_on_pooled_remainder` and `source_redeem_draws_only_on_named_source`. It is not composed with the route model (L4); that remainder is G10. | closed |
 | G8 | The differential test is not run in CI and covers no route transition (L1). | low |
 | G9 | R10 for export debit and destination consume, and R9, are tested only inside one large route test. | low |
 | G10 | The route model and the reserve model are separate. No theorem covers a route transition together with its per-source accounting (L4), or the liveness check of reserve funding (L8). | low |
+| G11 | Require an explicit scale for each valuation unit, reject unknown units, and bind the proof valuation scale to the registered asset. | high |
+| G12 | Include base-asset settlement reservations in family supply throughout their custody lifecycle, counting each escrow once. | high |
+| G13 | Reconcile packet observations with intervening supply changes and reserve outstanding redemption liabilities before granting new mint capacity. | high |
+| G14 | Keep B23 route and holder inventory consistent with direct NAV redemption, burn and clawback. | high |
+| G15 | Bind subscriptions on version-two routes to the version-two policy, including reservation, amount, expiry and pricing rules. | medium-high |
+| G16 | A subscription overlay with no positive value needs a canonical absent representation so valid reserve updates remain available. | high |
+| G17 | Define how holders recover named-source principal when a source loses par eligibility or becomes inactive. | medium |
+| H1 | Anchor the initial receipt committee, commit to its successor and require an advancing checkpoint in both the producer and verifier. | critical |
+| M1 / C4 | Require packet-declared circulating supply to reconcile with observed family supply for every reserve profile. | high |
+| M2 | Define and enforce maximum packet age for assets without an effective profile freshness limit. | medium |
 
 Task Node tasks that track these items: G7 `task_1011df094498ff19f2657b1e7ae61982`; G6 `task_0d5e7c86521e6cf5e8e0ce1263339bb6`; G2 `task_c33bf0252dc86b57b24223a6475773c9`. G1, G3, G4 and G5 were closed under `task_97070a795ee3c709da6aabce6dac32a2`. G8, G9 and G10 have no task.
 

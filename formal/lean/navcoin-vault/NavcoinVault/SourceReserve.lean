@@ -228,7 +228,8 @@ theorem source_redeem_refused_beyond_named_principal {l : ReserveLedger}
   have h1 : ¬ l.settlementReserve < baseValue := by omega
   simp [reserveStep, h1, hlk, hlt]
 
-/-- Credits never lower a source's principal or the pooled remainder. -/
+/-- A pooled credit adds to the pooled remainder and preserves every source row.
+    A source credit preserves the remainder and adds its amount to total source principal. -/
 theorem credit_keeps_pooled_and_sources_apart {l l' : ReserveLedger}
     (hv : l.Valid) :
     (∀ amount, reserveStep l (.creditPooled amount) = Except.ok l' →

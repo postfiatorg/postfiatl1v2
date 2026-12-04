@@ -584,6 +584,8 @@ def step (s : RouteState) (act : RouteAction) : Except String RouteState :=
     -- NAV atom and is a free input here.
     if !ensureRouteLiveReplay s allowReplay then
       Except.error "pftl_uniswap_route_paused"
+    else if price == 0 then
+      Except.error "pftl_uniswap_price_zero"
     else if settlementValue / price == 0 then
       Except.error "subscription_mints_zero_nav"
     else if s.authorizedValidSupply + settlementValue / price > s.routeSupplyCap then
@@ -1352,6 +1354,7 @@ theorem legacyPrimarySubscribe_preserves_valid {s s' : RouteState}
   split at hstep; · contradiction
   split at hstep; · contradiction
   split at hstep; · contradiction
+  split at hstep; · contradiction
   rename_i _ hnz hcap
   injection hstep with hs; subst hs
   have hpos : settlementValue / price > 0 := by
@@ -1937,9 +1940,9 @@ theorem replay_legacy_subscribe_mints_on_value_disabled_route :
   exact ⟨s, s', hsValid, rfl, rfl, hrefused, hstep, step_preserves_valid hsValid hstep,
     by simp [s, s'], by simp [s, s']⟩
 
-/-- The three exits of R13: public redemption, source refund and return import. -/
+/-- Pause-independent exits: public and private redemption, source refund and return import. -/
 def RouteAction.isPauseIndependentExit : RouteAction → Bool
-  | .primaryRedeem _ _ _ => true
+  | .primaryRedeem _ _ _ | .privatePrimaryRedeem _ _ _ => true
   | .refundSource _ => true
   | .returnImport _ _ => true
   | _ => false
@@ -1948,7 +1951,7 @@ def RouteAction.isPauseIndependentExit : RouteAction → Bool
 def RouteState.withLiveness (s : RouteState) (paused liveValueEnabled : Bool) : RouteState :=
   { s with paused := paused, liveValueEnabled := liveValueEnabled }
 
-/-- R13: `step` on public redemption, source refund and return import does not read
+/-- R13: `step` on public or private redemption, source refund and return import does not read
     `paused` or `liveValueEnabled`. Replacing the two flags by any values gives the same
     outcome: the same error, or the same next state with the replaced flags. -/
 theorem exit_step_independent_of_liveness (s : RouteState) (act : RouteAction)

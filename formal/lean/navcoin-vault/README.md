@@ -41,7 +41,8 @@ both on the same inputs; it does not cover the route state machine. If the
 Rust changes, the model does not.
 Rust references name functions in `crates/execution/src/market_policy.rs`,
 `nav_vault_asset_execution.rs` and `b23_facility.rs` as of main at
-`cade001b2`, plus the `navcoin_vault_safety_v1` gate added by PR #368.
+`cade001b2`, plus the `navcoin_vault_safety_v1` gate added by PR #368. The separate source-principal model follows
+`crates/execution/src/pftl_source_settlement.rs` and assumes the source is eligible for issue.
 
 **Numbers are unbounded.** The model uses `Nat`. The Rust uses `u64` and
 `u128` with checked arithmetic that fails on overflow. Overflow is not
