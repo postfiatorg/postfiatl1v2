@@ -11,7 +11,25 @@ depends_on = []       # other component ids; code-level dependencies are derived
 path = "docs/governance/cobalt-research-spec.md"
 
 [code]
-paths = ["crates/consensus_cobalt", "crates/cobalt_decision_oracle"]
+# The node crate also holds consensus code: votes, vote locks, finality and the Cobalt runtime. These files are claimed here, file by file. The most specific claim wins.
+paths = [
+    "crates/consensus_cobalt", "crates/cobalt_decision_oracle",
+    "crates/node/src/consensus_artifacts.rs",
+    "crates/node/src/consensus_v2_finality.rs",
+    "crates/node/src/consensus_v2_store.rs",
+    "crates/node/src/consensus_v2_delayed_certificate_tests.rs",
+    "crates/node/src/cobalt_authority_certificate.rs",
+    "crates/node/src/cobalt_e5_live_drill.rs",
+    "crates/node/src/cobalt_handoff.rs",
+    "crates/node/src/cobalt_handoff_rehearsal.rs",
+    "crates/node/src/cobalt_shadow.rs",
+    "crates/node/src/cobalt_shadow_runtime.rs",
+    "crates/node/src/cobalt_shadow_tests.rs",
+    "crates/node/src/block_vote_records.rs",
+    "crates/node/src/node_types_block_vote_timing.rs",
+    "crates/node/src/storage_vote_guard.rs",
+    "crates/node/src/vote_locks.rs",
+]
 keywords = ["cobalt"]   # source files that name one of these belong to this component
 
 [[docs]]

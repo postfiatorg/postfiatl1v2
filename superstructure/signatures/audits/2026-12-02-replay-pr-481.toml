@@ -1,0 +1,48 @@
+component = "signatures"
+method = "replay"
+date = "2026-12-02"
+title = "Live chain replay of PR #481 (postfiat-wan-devnet-2, 2,259 blocks)"
+reviewed_commit = "5bcbf38ab"
+reviewer = "not recorded"
+reviewer_kind = "not recorded"
+independent = false
+brief_sha256 = "not recorded"
+started = "not recorded"
+finished = "not recorded"
+result = "passed"
+closed_by = []
+report = "https://github.com/postfiatorg/postfiatl1v2/pull/481#issuecomment-7361442026"
+notes = "scripts/release-replay-check passed on branch head 0bfbc15c5 (tree-identical to main squash commit 5bcbf38ab): replayed 2,259 blocks of postfiat-wan-devnet-2 from height 1 against snapshot exported 2026-12-02T20:20:33Z, matching every state root and receipt id list. On main, crates/types/src/core_chain.rs and crates/types/src/tests.rs changed later in PR #482 (3ce49ad0a), so this replay is stale."
+
+[replay]
+chain = "postfiat-wan-devnet-2"
+from_height = 1
+blocks = 2259
+snapshot_exported = "2026-12-02T20:20:33Z"
+tool = "scripts/release-replay-check"
+
+[scope]
+paths = [
+  "crates/crypto_provider/Cargo.toml",
+  "crates/crypto_provider/src/lib.rs",
+  "crates/crypto_provider/src/signature.rs",
+  "crates/crypto_provider/src/signature/tests.rs",
+  "crates/crypto_provider/tests/fixtures/acvp-ml-dsa-external-pure.json",
+  "crates/execution/src/entrypoints.rs",
+  "crates/execution/src/fee_replay_execution_tests.rs",
+  "crates/types/src/core_chain.rs",
+  "crates/types/src/tests.rs",
+  "crates/types/src/transactions_mempool_receipts.rs",
+  "docs/specs/signatures-multischeme-v1-callsites.md",
+  "scripts/test-crypto-callsite-policy",
+]
+
+[findings.open]
+blocker = 0
+should-fix = 0
+nit = 0
+
+[findings.closed]
+blocker = 0
+should-fix = 0
+nit = 0

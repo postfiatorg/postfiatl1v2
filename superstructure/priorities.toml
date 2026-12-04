@@ -5,6 +5,15 @@
 # SEEDED from big_milestone/pillars in pillar-number order. The order, owners and component links are the founder's to set.
 
 [[priority]]
+id = "network-p0s"
+title = "Network P0s: signature types, latency and jitter, bloat, performance"
+document = "big_milestone/pillars/12-network-p0s.md"
+owner = ""
+components = ["signatures", "consensus", "networking"]
+tasks = ["task_4c79cc272ab8235b9bee1d88ab0d0673", "task_d30c2707a24a6de556dde08c4e71bb5d", "task_62b88aa0812ae3ff491a96cb89643133"]
+terms = ["network p0", "ml-dsa-87", "slh-dsa", "signature scheme", "cnsa", "vote bloat", "jitter", "pillar 12", "compact consensus vote", "transport request slot", "16 or more validators", "read summary written at each commit"]
+
+[[priority]]
 id = "hive-governance"
 title = "Hive Chat governance module"
 document = "big_milestone/pillars/01-hive-governance.md"
@@ -36,7 +45,7 @@ id = "nft-system"
 title = "The NFT system"
 document = "big_milestone/pillars/04-nft-system.md"
 owner = ""
-components = []
+components = ["nft"]
 tasks = []
 terms = ["nft", "pillar 4"]
 
