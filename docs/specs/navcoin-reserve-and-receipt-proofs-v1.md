@@ -21,10 +21,9 @@ The SP1 guest `programs/pftl-uniswap-receipt/src/main.rs` runs one of the two fu
 
 ### 1.1 Limits of what is guaranteed, stated first
 
-1. **The statement does not say which committee signed.** Both functions take the committee from the witness. With an empty ancestry, the committee of the target block is whatever the prover supplies. With a non-empty ancestry, the committee of the first step is whatever the prover supplies. The code checks that later committees follow from the first one (R11). It does not check the first one against the chain's genesis or against any pinned value. So a proof of this statement shows that a quorum of *some* set of 1 to 64 ML-DSA-65 keys signed. It shows that the PFTL validators signed only if the verifier of the proof pins the committee.
-   - The receipt public values export `committee_root_commitment`, so a verifier can pin it. `PFTLReceiptFinalityVerifierV1.sol` checks only that it is not zero.
-   - The checkpoint public values export no committee value at all. A verifier cannot pin the committee of a checkpoint proof.
-   - `PFTLReceiptFinalityVerifierV2.sol` records this as defect P0-01 and expects five more receipt fields and four more checkpoint fields, among them `provenCommitteeRootCommitment`. No Rust in this repository at this commit produces those fields. This is open item H1.
+1. **Committee identity requires a trusted checkpoint.** R8 verifies a quorum of the witness committee. R11 verifies continuity and authorized rotations from the first committee. To establish chain finality, the initial committee must match the trusted committee for the prior checkpoint.
+   - The V1 receipt public values include the target committee's `committee_root_commitment`. The V1 checkpoint public values omit the committee commitment.
+   - H1 requires the producer and verifier to bind the initial committee to the prior checkpoint, commit to the resulting committee after any proved rotation, and require the resulting checkpoint height to exceed the prior height. The V1 statements do not establish all three properties.
 2. **Neither public function of `pftl_uniswap_proofs` is called by a test in its own crate.** The crate has three tests: two check the ABI layout and one checks the nullifier hash. The finality rules (R8, R10, R11) are tested through the pfUSDC witness functions, which share `verify_pftl_finality_segment_v1`. Those tests assert that a call fails, not which error it returns. The receipt rules R12 to R16 and the bounds R6 and R7 have no Rust test. This is open item H2.
 3. **Three assumptions sit under every rule.** SHA3-384 and Keccak-256 are collision resistant. An ML-DSA-65 signature cannot be forged. The SP1 proof system and its Groth16 wrapper are sound. None of the three is proved or modelled here.
 4. **The overlay amount is an input.** This spec covers how the overlay is added and committed. It does not cover how validators compute the amount from the ledger (`nav_subscription_reserve_overlay` in `crates/execution`), and the function does not open the overlay root: it checks only that the root is 48 bytes of lowercase hex.
@@ -227,7 +226,7 @@ The quorum rule was read from `bft_quorum_threshold`, not assumed. The intersect
 | # | Item | Severity |
 | --- | --- | --- |
 | H1 | The statement does not anchor the first committee (limit 1). The checkpoint public values carry no committee commitment. `PFTLReceiptFinalityVerifierV2.sol` expects ancestry and proven-committee fields that no Rust in this repository produces at this commit. Until a statement function produces them, the guarantee depends on what the deployed verifier pins. | high |
-| H2 | Missing Rust tests: no test calls `verify_pftl_uniswap_receipt_witness_v1` or `verify_pftl_uniswap_checkpoint_witness_v1`. R6, R7 and R12 to R16 have no test. Direct refusal tests for contiguous ancestry with valid header binding (R10) and unauthorized cross-step committee changes (R11) are also missing. The finality tests that exist assert `is_err()` and not the error. | high |
+| H2 | Missing Rust tests: no test calls `verify_pftl_uniswap_receipt_witness_v1` or `verify_pftl_uniswap_checkpoint_witness_v1`. R6, R7 and R12 to R16 have no test. Direct refusal tests for non-contiguous ancestry with valid header binding (R10) and unauthorized cross-step committee changes (R11) are also missing. The finality tests that exist assert `is_err()` and not the error. | high |
 | H3 | No differential test runs the Lean executable and the Rust on the same inputs (closes M1). | medium |
 | H4 | R16 reports one message for 24 comparisons. An operator cannot tell from the error which field differs. | low |
 | H5 | The receipt function decodes `genesis_hash` and `prior_checkpoint_block_id` last; the checkpoint function decodes them immediately after checking the schema (R6). The result is the same refusal, later. | low |
@@ -264,4 +263,5 @@ grep -rn "provenCommitteeRoot\|proven_committee_root" --include=*.rs crates prog
 | 2026-08-02 | The overlay construction is moved out of the types crate into `crates/nav_reserve_protocol`, so the SP1 guest does not change when a packet helper changes. | `af9ae4e67` |
 | 2026-11-11 | The receipt proof stops pinning one route's fee and keeps the 500 basis point guardrail (R15). | `5c74be411` |
 | 2026-12-02 | `docs/specs/navcoin-vault-v1.md` lists both crates as open item G2: no spec, no Lean model. | navcoin-vault-v1, G2 |
-| 2026-12-02 | This spec is written and the Lean package `formal/lean/navcoin-reserve-proofs` is added. G2 is closed. Open items H1 to H6 are recorded. | this document, v1 |
+| 2026-12-02 | This spec is written and the Lean package `formal/lean/navcoin-reserve-proofs` is added. G2 is closed. | this document, v1 |
+| 2026-12-04 | H7 records the zero-value overlay defect. The register now covers H1 to H7. | Section 7 |

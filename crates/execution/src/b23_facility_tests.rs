@@ -556,7 +556,7 @@ fn zero_value_overlay_should_be_absent() {
     assert!(route.settlement_reserve_atoms > 0);
     let overlay = nav_subscription_reserve_overlay_for_asset(&ledger, &route.native_nav_asset_id)
         .expect("registered fixture asset");
-    assert!(overlay.is_none(), "zero-value reserve overlay must be absent");
+    assert_eq!(overlay, None);
 }
 
 fn enable_facility(
