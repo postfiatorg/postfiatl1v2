@@ -202,7 +202,7 @@ fn main() -> postfiat_state_tree_prototype::Result<()> {
         "| Entries | Touched per block | Read | Write values | Update tree and root | Prune | Durable commit | Sum, median | Sum, worst | Hashes | Tree nodes written | Prune after, own transaction |\n|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
     );
     let mut sizes_table = String::from(
-        "| Entries | Database file | Tree nodes | Proof siblings, mean (max) | Proof bytes, mean (max) | Compact proof bytes, mean | Verify one proof | Whole-state hash pass (today's method) |\n|---:|---:|---:|---:|---:|---:|---:|---:|\n",
+        "| Entries | Database file | Tree nodes | Proof siblings, mean (max) | Proof bytes, mean (max) | Verify one proof | Whole-state hash pass (today's method) |\n|---:|---:|---:|---:|---:|---:|---:|\n",
     );
 
     // Entries are numbered 0, 1, 2, ... in the order they were added, so the
@@ -351,8 +351,7 @@ fn main() -> postfiat_state_tree_prototype::Result<()> {
         }
 
         let (_, root) = store.root()?;
-        let (mut siblings, mut plain, mut compact, mut verify_ns) =
-            (vec![], vec![], vec![], vec![]);
+        let (mut siblings, mut plain, mut verify_ns) = (vec![], vec![], vec![]);
         for probe in 0..400u64 {
             // Every other probe asks for a key that is not in the store.
             let index = if probe.is_multiple_of(2) {
@@ -372,7 +371,6 @@ fn main() -> postfiat_state_tree_prototype::Result<()> {
             }
             siblings.push(proof.siblings.len() as f64);
             plain.push(proof.plain_bytes() as f64);
-            compact.push(proof.compact_bytes() as f64);
         }
         let mean = |values: &[f64]| values.iter().sum::<f64>() / values.len() as f64;
         let flat = if target <= args.flat_max {
@@ -389,13 +387,12 @@ fn main() -> postfiat_state_tree_prototype::Result<()> {
         let (_, nodes, _) = store.counts()?;
         writeln!(
             sizes_table,
-            "| {target} | {:.2} GB | {nodes} | {:.1} ({:.0}) | {:.0} ({:.0}) | {:.0} | {:.1} µs | {flat} |",
+            "| {target} | {:.2} GB | {nodes} | {:.1} ({:.0}) | {:.0} ({:.0}) | {:.1} µs | {flat} |",
             std::fs::metadata(&file)?.len() as f64 / 1e9,
             mean(&siblings),
             max(&siblings),
             mean(&plain),
             max(&plain),
-            mean(&compact),
             median(&mut verify_ns) / 1e3,
         )?;
     }

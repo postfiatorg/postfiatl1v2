@@ -279,6 +279,121 @@ fn a_row_changed_on_disk_fails_its_integrity_tag() {
     assert!(store.prove(&key(3)).is_err());
 }
 
+fn chunks_of(items: &[(Digest, Digest)], prefix_bits: usize) -> Vec<Vec<(Digest, Digest)>> {
+    let mut chunks = vec![Vec::new(); 1 << prefix_bits];
+    for item in items {
+        chunks[prefix_of(&item.0, prefix_bits)].push(*item);
+    }
+    chunks
+}
+
+/// A snapshot manifest folds to the tree root, each chunk checks alone, and
+/// the forgeries a count-based manifest would accept are refused.
+#[test]
+fn snapshot_manifest_folds_to_the_root_and_forgeries_fail() {
+    for (entries, prefix_bits) in [(1u64, 4usize), (2, 4), (40, 4), (40, 8), (3_000, 12)] {
+        let mut items: Vec<(Digest, Digest)> = (0..entries)
+            .map(|i| (key_hash(&key(i)), value_hash(&value(i, 0))))
+            .collect();
+        items.sort_unstable();
+        let root = reference_root(&items);
+        let chunks = chunks_of(&items, prefix_bits);
+        let manifest: Vec<ChunkSummary> = chunks
+            .iter()
+            .map(|chunk| chunk_summary(chunk, prefix_bits))
+            .collect();
+        assert_eq!(
+            fold_manifest(&manifest, prefix_bits),
+            Some(root),
+            "{entries} entries"
+        );
+        for (index, chunk) in chunks.iter().enumerate() {
+            assert!(verify_chunk(&manifest[index], index, prefix_bits, chunk));
+        }
+
+        // The forgery of the review: the whole tree passed off as one chunk.
+        let mut forged = vec![ChunkSummary::Empty; 1 << prefix_bits];
+        forged[0] = ChunkSummary::Subtree { hash: root };
+        if entries > 1 {
+            assert_ne!(fold_manifest(&forged, prefix_bits), Some(root));
+        }
+        // An inner hash offered as a lone leaf cannot be: the verifier hashes
+        // the leaf itself, with the leaf tag.
+        forged[0] = ChunkSummary::SingleLeaf {
+            key_hash: EMPTY,
+            value_hash: root,
+        };
+        assert_ne!(fold_manifest(&forged, prefix_bits), Some(root));
+    }
+
+    let mut items: Vec<(Digest, Digest)> = (0..200)
+        .map(|i| (key_hash(&key(i)), value_hash(&value(i, 0))))
+        .collect();
+    items.sort_unstable();
+    let prefix_bits = 4;
+    let chunks = chunks_of(&items, prefix_bits);
+    let manifest: Vec<ChunkSummary> = chunks
+        .iter()
+        .map(|chunk| chunk_summary(chunk, prefix_bits))
+        .collect();
+    let (index, chunk) = chunks
+        .iter()
+        .enumerate()
+        .find(|(_, c)| c.len() > 3)
+        .expect("a chunk");
+
+    let mut missing = chunk.clone();
+    missing.pop();
+    assert!(!verify_chunk(
+        &manifest[index],
+        index,
+        prefix_bits,
+        &missing
+    ));
+    let mut changed = chunk.clone();
+    changed[1].1[0] ^= 1;
+    assert!(!verify_chunk(
+        &manifest[index],
+        index,
+        prefix_bits,
+        &changed
+    ));
+    let mut unsorted = chunk.clone();
+    unsorted.swap(0, 1);
+    assert!(!verify_chunk(
+        &manifest[index],
+        index,
+        prefix_bits,
+        &unsorted
+    ));
+    let mut duplicated = chunk.clone();
+    duplicated.insert(1, chunk[0]);
+    assert!(!verify_chunk(
+        &manifest[index],
+        index,
+        prefix_bits,
+        &duplicated
+    ));
+    // The right entries offered for the wrong chunk.
+    let other = (index + 1) % (1 << prefix_bits);
+    assert!(!verify_chunk(&manifest[index], other, prefix_bits, chunk));
+    // A lone leaf listed under a chunk it does not belong to.
+    let mut misplaced = vec![ChunkSummary::Empty; 1 << prefix_bits];
+    misplaced[other] = ChunkSummary::SingleLeaf {
+        key_hash: chunk[0].0,
+        value_hash: chunk[0].1,
+    };
+    assert_eq!(fold_manifest(&misplaced, prefix_bits), None);
+    assert_eq!(fold_manifest(&manifest[1..], prefix_bits), None);
+    assert_eq!(
+        fold_manifest(
+            &[ChunkSummary::Subtree { hash: EMPTY }, ChunkSummary::Empty],
+            1
+        ),
+        None
+    );
+}
+
 /// Deleting every entry returns the empty root and leaves no node behind.
 #[test]
 fn deleting_everything_returns_the_empty_root() {

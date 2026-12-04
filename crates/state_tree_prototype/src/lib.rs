@@ -202,19 +202,147 @@ fn nibble(digest: &Digest, index: usize) -> u8 {
 /// The root as a plain function of the set of (key hash, value hash) pairs.
 /// `items` must be sorted by key hash and hold no duplicate key.
 pub fn reference_root(items: &[(Digest, Digest)]) -> Digest {
-    fn subtree(items: &[(Digest, Digest)], depth: usize) -> Digest {
-        match items {
-            [] => EMPTY,
-            [(key, value)] => leaf_hash(key, value),
-            _ => {
-                let split = items.partition_point(|(key, _)| !bit(key, depth));
-                let left = subtree(&items[..split], depth + 1);
-                let right = subtree(&items[split..], depth + 1);
-                internal_hash(&left, &right)
-            }
+    reference_subtree(items, 0)
+}
+
+/// `T(items, depth)`: the hash of the entries that agree on their first
+/// `depth` bits. `items` must be sorted by key hash with no duplicate.
+pub fn reference_subtree(items: &[(Digest, Digest)], depth: usize) -> Digest {
+    match items {
+        [] => EMPTY,
+        [(key, value)] => leaf_hash(key, value),
+        _ => {
+            let split = items.partition_point(|(key, _)| !bit(key, depth));
+            let left = reference_subtree(&items[..split], depth + 1);
+            let right = reference_subtree(&items[split..], depth + 1);
+            internal_hash(&left, &right)
         }
     }
-    subtree(items, 0)
+}
+
+/// What a snapshot manifest says about one chunk: the entries whose key
+/// hashes share one prefix of `prefix_bits` bits. Entry counts are not part
+/// of it: the root does not commit to counts, so a count proves nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChunkSummary {
+    Empty,
+    /// Exactly one entry. The verifier hashes it as a leaf itself.
+    SingleLeaf {
+        key_hash: Digest,
+        value_hash: Digest,
+    },
+    /// Two or more entries: `T(entries, prefix_bits)`.
+    Subtree {
+        hash: Digest,
+    },
+}
+
+fn prefix_of(key_hash: &Digest, prefix_bits: usize) -> usize {
+    (0..prefix_bits).fold(0, |acc, index| {
+        (acc << 1) | usize::from(bit(key_hash, index))
+    })
+}
+
+/// The summary an honest server writes for the sorted entries of one chunk.
+pub fn chunk_summary(items: &[(Digest, Digest)], prefix_bits: usize) -> ChunkSummary {
+    match items {
+        [] => ChunkSummary::Empty,
+        [(key_hash, value_hash)] => ChunkSummary::SingleLeaf {
+            key_hash: *key_hash,
+            value_hash: *value_hash,
+        },
+        _ => ChunkSummary::Subtree {
+            hash: reference_subtree(items, prefix_bits),
+        },
+    }
+}
+
+enum Folded {
+    Empty,
+    LoneLeaf(Digest),
+    Inner(Digest),
+}
+
+/// Folds a manifest's `2^prefix_bits` chunk summaries into the tree root it
+/// claims, or `None` if a summary is malformed: the wrong number of chunks,
+/// a lone leaf listed under a chunk its key hash does not belong to, or a
+/// subtree with the empty hash. A lone leaf is lifted only when the verifier
+/// itself hashed it with the leaf tag, so an inner hash cannot pose as one.
+pub fn fold_manifest(chunks: &[ChunkSummary], prefix_bits: usize) -> Option<Digest> {
+    fn fold(chunks: &[ChunkSummary], low: usize, prefix_bits: usize) -> Option<Folded> {
+        if let [chunk] = chunks {
+            return Some(match chunk {
+                ChunkSummary::Empty => Folded::Empty,
+                ChunkSummary::SingleLeaf {
+                    key_hash,
+                    value_hash,
+                } => {
+                    if prefix_of(key_hash, prefix_bits) != low {
+                        return None;
+                    }
+                    Folded::LoneLeaf(leaf_hash(key_hash, value_hash))
+                }
+                ChunkSummary::Subtree { hash } => {
+                    if *hash == EMPTY {
+                        return None;
+                    }
+                    Folded::Inner(*hash)
+                }
+            });
+        }
+        let half = chunks.len() / 2;
+        let left = fold(&chunks[..half], low, prefix_bits)?;
+        let right = fold(&chunks[half..], low + half, prefix_bits)?;
+        Some(match (left, right) {
+            (Folded::Empty, Folded::Empty) => Folded::Empty,
+            (Folded::LoneLeaf(hash), Folded::Empty) | (Folded::Empty, Folded::LoneLeaf(hash)) => {
+                Folded::LoneLeaf(hash)
+            }
+            (left, right) => {
+                let hash_of = |side: &Folded| match side {
+                    Folded::Empty => EMPTY,
+                    Folded::LoneLeaf(hash) | Folded::Inner(hash) => *hash,
+                };
+                Folded::Inner(internal_hash(&hash_of(&left), &hash_of(&right)))
+            }
+        })
+    }
+    if prefix_bits == 0 || prefix_bits > 24 || chunks.len() != 1 << prefix_bits {
+        return None;
+    }
+    Some(match fold(chunks, 0, prefix_bits)? {
+        Folded::Empty => EMPTY,
+        Folded::LoneLeaf(hash) | Folded::Inner(hash) => hash,
+    })
+}
+
+/// Checks the entries received for chunk `index` against its summary, alone:
+/// strictly ascending key hashes (so no duplicate), every key hash under the
+/// chunk's prefix, and the summary's leaf or subtree hash at depth
+/// `prefix_bits`.
+pub fn verify_chunk(
+    summary: &ChunkSummary,
+    index: usize,
+    prefix_bits: usize,
+    items: &[(Digest, Digest)],
+) -> bool {
+    if items.windows(2).any(|pair| pair[0].0 >= pair[1].0)
+        || items
+            .iter()
+            .any(|(key_hash, _)| prefix_of(key_hash, prefix_bits) != index)
+    {
+        return false;
+    }
+    match summary {
+        ChunkSummary::Empty => items.is_empty(),
+        ChunkSummary::SingleLeaf {
+            key_hash,
+            value_hash,
+        } => items == [(*key_hash, *value_hash)],
+        ChunkSummary::Subtree { hash } => {
+            items.len() >= 2 && reference_subtree(items, prefix_bits) == *hash
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -607,15 +735,9 @@ pub struct Proof {
 }
 
 impl Proof {
-    /// Plain encoding: a count, every sibling, the terminal.
+    /// The one wire encoding: a count, every sibling, the end.
     pub fn plain_bytes(&self) -> usize {
         2 + self.siblings.len() * DIGEST_BYTES + self.terminal_bytes()
-    }
-
-    /// Encoding with a bitmap that marks siblings equal to `EMPTY`.
-    pub fn compact_bytes(&self) -> usize {
-        let non_empty = self.siblings.iter().filter(|s| **s != EMPTY).count();
-        2 + self.siblings.len().div_ceil(8) + non_empty * DIGEST_BYTES + self.terminal_bytes()
     }
 
     fn terminal_bytes(&self) -> usize {
