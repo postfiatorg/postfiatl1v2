@@ -3,7 +3,7 @@
 //! Grows one store through a list of sizes. Every size holds one account for
 //! ten fast-payment entries. At each size it applies blocks that touch `k`
 //! entries and reports the time of each step, then proof sizes and one
-//! whole-state hash pass (today's method) for contrast.
+//! prototype flat hash pass for contrast.
 //!
 //! ```text
 //! state-tree-bench --dir <new empty dir> [--sizes 11000,110000,1100000,11000000]
@@ -18,19 +18,19 @@
 //! `--prune-after true` prunes after each measured block in a durable
 //! transaction of its own and reports its time (use with a large
 //! `--keep-versions`). `--cold true` asks the operating system to drop its
-//! cached pages of the store before every measured block, so the block's
-//! reads come from the disk except what the store's own cache holds.
+//! cached pages of the store before every measured block, while preserving redb’s cache.
+//! This is an eviction hint.
 //! `--in-place true` keeps one version of the tree, overwritten by each
 //! block, so nothing is pruned; pass it on every run of the same store.
 //! `--retain N` (with `--prune-after true`) keeps the last N versions of the
 //! tree: the pruning transaction after block `v` deletes what was replaced
 //! at or before `v - N`. `--warmup-blocks M` first applies M untimed durable
 //! blocks of the largest `--touch` size without pruning, so that with
-//! `--retain` there are old nodes to prune. With `--cold` the cache is also
-//! dropped before each pruning transaction.
+//! `--retain` there are old nodes to prune. With `--cold` the hint is also
+//! issued before each pruning transaction.
 //!
 //! Every durable commit uses the node's settings (two-phase commit, quick
-//! repair) and every stored row carries the store's integrity tag. The hash
+//! repair) and state values carry a row integrity tag. Tree reads check parent preimages. The hash
 //! is fixed at build time: the cargo feature `sha-384` selects SHA-384.
 
 use postfiat_state_tree_prototype::{key_hash, verify_proof, Store, DIGEST_BYTES};
@@ -38,9 +38,7 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::time::Instant;
 
-/// Bytes of one stored account and of one fast-payment fence without its
-/// certificate, from the live chain at height 2,259 (accounts: 0.2 MB over
-/// 103; a fence: 53,412 bytes of which 52,572 are the certificate).
+/// Synthetic sizes. The fence approximates the difference of two JSON means.
 const ACCOUNT_VALUE_BYTES: usize = 2_000;
 const FENCE_VALUE_BYTES: usize = 840;
 const LOAD_CHUNK: u64 = 200_000;
@@ -204,13 +202,13 @@ fn main() -> postfiat_state_tree_prototype::Result<()> {
     };
 
     let mut blocks_tsv = String::from(
-        "entries\ttouched\tblock\tread_ms\tvalues_ms\ttree_ms\tprune_ms\tcommit_ms\thashes\tnodes_read\tnodes_written\tnodes_pruned\tprune_after_ms\tprune_after_nodes\n",
+        "entries\ttouched\tblock\tread_ms\tvalues_ms\ttree_ms\tprune_ms\tcommit_ms\thashes\tnodes_read\tnodes_written\tnodes_pruned\tprune_after_ms\tprune_after_nodes\tread_to_durable_ms\n",
     );
     let mut summary = String::from(
         "| Entries | Touched per block | Read | Write values | Update tree and root | Prune | Durable commit | Sum, median | Sum, worst | Hashes | Tree nodes written | Prune after, own transaction |\n|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
     );
     let mut sizes_table = String::from(
-        "| Entries | Database file | Tree nodes | Proof siblings, mean (max) | Proof bytes, mean (max) | Verify one proof | Whole-state hash pass (today's method) |\n|---:|---:|---:|---:|---:|---:|---:|\n",
+        "| Entries | Database file | Tree nodes | Proof siblings, mean (max) | Proof bytes, mean (max) | Verify one proof | Prototype flat hash pass |\n|---:|---:|---:|---:|---:|---:|---:|\n",
     );
 
     // Entries are numbered 0, 1, 2, ... in the order they were added, so the
@@ -328,6 +326,7 @@ fn main() -> postfiat_state_tree_prototype::Result<()> {
                 let work = store
                     .apply_block(version, &writes, true, args.keep_versions)?
                     .work;
+                let total_ns = started.elapsed().as_nanos() as u64;
                 let (pruned_after, prune_after_ns) = if args.prune_after {
                     if args.cold {
                         drop_page_cache(&file)?;
@@ -340,7 +339,7 @@ fn main() -> postfiat_state_tree_prototype::Result<()> {
                 prune_after_nodes.push(pruned_after as f64);
                 writeln!(
                     blocks_tsv,
-                    "{size}\t{touched}\t{block}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{}\t{}\t{}\t{}\t{:.3}\t{}",
+                    "{size}\t{touched}\t{block}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{}\t{}\t{}\t{}\t{:.3}\t{}\t{:.3}",
                     ms(read_ns),
                     ms(work.values_ns),
                     ms(work.tree_ns),
@@ -352,6 +351,7 @@ fn main() -> postfiat_state_tree_prototype::Result<()> {
                     work.nodes_pruned,
                     ms(prune_after_ns),
                     pruned_after,
+                    ms(total_ns),
                 )?;
                 read.push(ms(read_ns));
                 values.push(ms(work.values_ns));

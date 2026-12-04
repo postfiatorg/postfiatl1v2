@@ -5,9 +5,9 @@
 //! Layout (one redb file, the node's storage engine):
 //!
 //! - `state_v0`: canonical key bytes -> value bytes. Execution reads and
-//!   writes go here; they never walk the tree.
+//!   writes go here. Reads check membership against the same snapshot.
 //! - `tree_nodes_v0`: (version, nibble path) -> node. A node is a leaf
-//!   (key hash, value hash) or an internal node with up to 16 children.
+//!   (key hash, value hash) or an internal node with up to 16 child preimages.
 //! - `tree_stale_v0`: (version at which a node was replaced, node key). The
 //!   pruner deletes exactly these.
 //! - `meta_v0`: the current version and root child.
@@ -105,10 +105,11 @@ const ENVELOPE_VERSION: u8 = 1;
 const ENVELOPE_BYTES: usize = 1 + DIGEST_BYTES;
 const SHA3_384_RATE: usize = 104;
 
-/// The per-row integrity tag of the node's store (`authenticated_value` in
+/// Prototype of the node's value-row tag (`authenticated_value` in
 /// `crates/storage/src/transactional.rs`): one envelope-version byte and an
 /// HMAC-SHA3-384 over the table name, the key and the payload. It is local
-/// to a validator and is in no tree hash.
+/// to a validator and is in no tree hash. The production envelope also
+/// frames a domain and the payload length.
 pub struct Seal {
     inner: [u8; SHA3_384_RATE],
     outer: [u8; SHA3_384_RATE],
@@ -350,6 +351,9 @@ struct Child {
     version: u64,
     hash: Digest,
     leaf: bool,
+    // The two inputs to the tagged hash. For a leaf these bind its full
+    // key and value. For a branch they bind the two logical binary sides.
+    preimage: [Digest; 2],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -360,11 +364,11 @@ enum Node {
         value_hash: Digest,
     },
     Internal {
-        children: [Option<Child>; 16],
+        children: Box<[Option<Child>; 16]>,
     },
 }
 
-const CHILD_BYTES: usize = 1 + 8 + DIGEST_BYTES;
+const CHILD_BYTES: usize = 1 + 8 + 2 * DIGEST_BYTES;
 
 fn encode_node(node: &Node) -> Vec<u8> {
     match node {
@@ -391,7 +395,8 @@ fn encode_node(node: &Node) -> Vec<u8> {
             for child in children.iter().flatten() {
                 out.push(u8::from(child.leaf));
                 out.extend_from_slice(&child.version.to_be_bytes());
-                out.extend_from_slice(&child.hash);
+                out.extend_from_slice(&child.preimage[0]);
+                out.extend_from_slice(&child.preimage[1]);
             }
             out
         }
@@ -402,12 +407,18 @@ fn decode_child(bytes: &[u8]) -> Result<Child> {
     if bytes.len() != CHILD_BYTES || bytes[0] > 1 {
         return Err("tree node child is malformed".into());
     }
-    let mut hash = EMPTY;
-    hash.copy_from_slice(&bytes[9..]);
+    let left = bytes[9..9 + DIGEST_BYTES].try_into()?;
+    let right = bytes[9 + DIGEST_BYTES..].try_into()?;
+    let hash = if bytes[0] == 1 {
+        leaf_hash(&left, &right)
+    } else {
+        internal_hash(&left, &right)
+    };
     Ok(Child {
         leaf: bytes[0] == 1,
         version: u64::from_be_bytes(bytes[1..9].try_into()?),
         hash,
+        preimage: [left, right],
     })
 }
 
@@ -437,7 +448,9 @@ fn decode_node(bytes: &[u8]) -> Result<Node> {
                     offset += CHILD_BYTES;
                 }
             }
-            Ok(Node::Internal { children })
+            Ok(Node::Internal {
+                children: Box::new(children),
+            })
         }
         _ => Err("tree node is malformed".into()),
     }
@@ -477,7 +490,8 @@ fn encode_root(version: u64, root: Option<Child>) -> Vec<u8> {
             out.push(1);
             out.push(u8::from(child.leaf));
             out.extend_from_slice(&child.version.to_be_bytes());
-            out.extend_from_slice(&child.hash);
+            out.extend_from_slice(&child.preimage[0]);
+            out.extend_from_slice(&child.preimage[1]);
         }
     }
     out
@@ -490,7 +504,13 @@ fn decode_root(bytes: &[u8]) -> Result<(u64, Option<Child>)> {
     let version = u64::from_be_bytes(bytes[..8].try_into()?);
     match bytes[8] {
         0 if bytes.len() == 9 => Ok((version, None)),
-        1 => Ok((version, Some(decode_child(&bytes[9..])?))),
+        1 => {
+            let child = decode_child(&bytes[9..])?;
+            if child.version > version {
+                return Err("root points beyond its version".into());
+            }
+            Ok((version, Some(child)))
+        }
         _ => Err("root record is malformed".into()),
     }
 }
@@ -506,15 +526,50 @@ fn read_root(
 
 fn read_node(
     nodes: &impl ReadableTable<&'static [u8], &'static [u8]>,
-    seal: &Seal,
-    version: u64,
+    expected: Child,
     path: &[u8],
 ) -> Result<Node> {
-    let key = node_key(version, path);
+    let key = node_key(expected.version, path);
     let guard = nodes
         .get(key.as_slice())?
         .ok_or("tree node named by its parent is missing")?;
-    decode_node(seal.open(NODES_NAME, &key, guard.value())?)
+    let node = decode_node(guard.value())?;
+    let matches_path = |key: &Digest| path.iter().enumerate().all(|(i, n)| nibble(key, i) == *n);
+    let actual = match &node {
+        Node::Leaf {
+            key_hash,
+            value_hash,
+        } if expected.leaf && matches_path(key_hash) => [*key_hash, *value_hash],
+        Node::Internal { children } if !expected.leaf && path.len() < DIGEST_BYTES * 2 => {
+            let mut present = children.iter().flatten();
+            let first = present.next().ok_or("empty stored branch")?;
+            if first.leaf && present.next().is_none() {
+                return Err("stored branch should be a lifted leaf".into());
+            }
+            for (slot, child) in children.iter().enumerate() {
+                if let Some(child) = child {
+                    if child.version > expected.version {
+                        return Err("tree pointer leads to a future version".into());
+                    }
+                    if child.leaf
+                        && (!matches_path(&child.preimage[0])
+                            || nibble(&child.preimage[0], path.len()) as usize != slot)
+                    {
+                        return Err("lifted leaf lies outside its child slot".into());
+                    }
+                }
+            }
+            [
+                range_hash(&children[..8], &mut 0),
+                range_hash(&children[8..], &mut 0),
+            ]
+        }
+        _ => return Err("stored kind or path disagrees with parent".into()),
+    };
+    if actual != expected.preimage {
+        return Err("tree row disagrees with parent commitment".into());
+    }
+    Ok(node)
 }
 
 /// Work done by one `apply_block`, for the benchmark.
@@ -538,13 +593,65 @@ pub struct BlockOutcome {
     pub work: BlockWork,
 }
 
+// Sort each frontier by physical key (version, then path). redb serves
+// synchronous point gets. Fetch each shared path once before mutation.
+fn read_paths(
+    nodes: &impl ReadableTable<&'static [u8], &'static [u8]>,
+    root: Option<Child>,
+    updates: &[(Digest, Option<Digest>)],
+) -> Result<BTreeMap<Vec<u8>, Node>> {
+    if updates.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let Some(root) = root else {
+        return Ok(BTreeMap::new());
+    };
+    let mut fetched = BTreeMap::new();
+    let mut level = vec![(root, Vec::new(), updates)];
+    while !level.is_empty() {
+        level.sort_unstable_by(|a, b| (a.0.version, &a.1).cmp(&(b.0.version, &b.1)));
+        let mut next = Vec::new();
+        for (child, path, mut group) in level {
+            let node = read_node(nodes, child, &path)?;
+            if let Node::Internal { children } = &node {
+                while let Some(first) = group.first() {
+                    let slot = nibble(&first.0, path.len());
+                    let len = group.partition_point(|(key, _)| nibble(key, path.len()) == slot);
+                    if let Some(descendant) = children[slot as usize] {
+                        let mut child_path = path.clone();
+                        child_path.push(slot);
+                        next.push((descendant, child_path, &group[..len]));
+                    }
+                    group = &group[len..];
+                }
+            }
+            fetched.insert(path, node);
+        }
+        level = next;
+    }
+    Ok(fetched)
+}
+
+fn leaf_values(paths: &BTreeMap<Vec<u8>, Node>) -> BTreeMap<Digest, Digest> {
+    paths
+        .values()
+        .filter_map(|node| match node {
+            Node::Leaf {
+                key_hash,
+                value_hash,
+            } => Some((*key_hash, *value_hash)),
+            Node::Internal { .. } => None,
+        })
+        .collect()
+}
+
 struct TreeWriter<'a, 'txn> {
     nodes: &'a mut Table<'txn, &'static [u8], &'static [u8]>,
     stale: &'a mut Table<'txn, &'static [u8], &'static [u8]>,
     /// The height nodes are stored under: the block's height, or always 0
     /// when the store keeps one version of the tree in place.
     version: u64,
-    seal: &'a Seal,
+    prefetched: BTreeMap<Vec<u8>, Node>,
     hashes: u64,
     nodes_read: u64,
     nodes_written: u64,
@@ -552,15 +659,19 @@ struct TreeWriter<'a, 'txn> {
 }
 
 impl TreeWriter<'_, '_> {
-    fn read(&mut self, version: u64, path: &[u8]) -> Result<Node> {
+    fn read(&mut self, child: Child, path: &[u8]) -> Result<Node> {
+        if let Some(node) = self.prefetched.remove(path) {
+            return Ok(node);
+        }
+        // A deletion can promote an untouched sibling or a newly built leaf.
         self.nodes_read += 1;
-        read_node(&*self.nodes, self.seal, version, path)
+        read_node(&*self.nodes, child, path)
     }
 
     fn write(&mut self, path: &[u8], node: &Node) -> Result<()> {
         self.nodes_written += 1;
         let key = node_key(self.version, path);
-        let row = self.seal.seal(NODES_NAME, &key, &encode_node(node));
+        let row = encode_node(node);
         self.nodes.insert(key.as_slice(), row.as_slice())?;
         Ok(())
     }
@@ -596,7 +707,7 @@ impl TreeWriter<'_, '_> {
                 .collect();
             return self.build(path, &items);
         };
-        let node = self.read(current.version, path)?;
+        let node = self.read(current, path)?;
         self.retire(current.version, path)?;
         match node {
             Node::Leaf {
@@ -635,7 +746,7 @@ impl TreeWriter<'_, '_> {
                     path.pop();
                     start += len;
                 }
-                self.finish_internal(path, children)
+                self.finish_internal(path, *children)
             }
         }
     }
@@ -658,6 +769,7 @@ impl TreeWriter<'_, '_> {
                         leaf_hash(key, value)
                     },
                     leaf: true,
+                    preimage: [*key, *value],
                 }))
             }
             _ => {
@@ -692,21 +804,29 @@ impl TreeWriter<'_, '_> {
             (Some((index, only)), None) if only.leaf => {
                 // One leaf left below this node: the leaf moves up one level.
                 path.push(index as u8);
-                let leaf = self.read(only.version, path)?;
+                let leaf = self.read(only, path)?;
                 self.retire(only.version, path)?;
                 path.pop();
                 self.write(path, &leaf)?;
                 Ok(Some(Child {
                     version: self.version,
-                    hash: only.hash,
-                    leaf: true,
+                    ..only
                 }))
             }
             _ => {
-                self.write(path, &Node::Internal { children })?;
+                let left = range_hash(&children[..8], &mut self.hashes);
+                let right = range_hash(&children[8..], &mut self.hashes);
+                self.hashes += 1;
+                self.write(
+                    path,
+                    &Node::Internal {
+                        children: Box::new(children),
+                    },
+                )?;
                 Ok(Some(Child {
                     version: self.version,
-                    hash: range_hash(&children, &mut self.hashes),
+                    hash: internal_hash(&left, &right),
+                    preimage: [left, right],
                     leaf: false,
                 }))
             }
@@ -808,7 +928,8 @@ impl Store {
         transaction.open_table(NODES)?;
         transaction.open_table(STALE)?;
         transaction.open_table(STATE)?;
-        transaction.open_table(META)?;
+        // Reject the retired tagged-node layout before serving any reads.
+        read_root(&transaction.open_table(META)?)?;
         transaction.commit()?;
         Ok(Self {
             database,
@@ -826,27 +947,48 @@ impl Store {
     }
 
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        let transaction = self.database.begin_read()?;
-        let table = transaction.open_table(STATE)?;
-        match table.get(key)? {
-            None => Ok(None),
-            Some(guard) => Ok(Some(
-                self.seal.open(STATE_NAME, key, guard.value())?.to_vec(),
-            )),
-        }
+        Ok(self.checked_values(&[key.to_vec()])?.pop().flatten())
     }
 
-    /// Reads `keys` in one read transaction; returns the bytes read.
-    pub fn read_many(&self, keys: &[Vec<u8>]) -> Result<u64> {
+    // Read the root, entries and authentication paths from one snapshot.
+    // A valid entry MAC alone also verifies an older value at the same key.
+    fn checked_values(&self, keys: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>> {
         let transaction = self.database.begin_read()?;
+        let (_, root) = read_root(&transaction.open_table(META)?)?;
         let table = transaction.open_table(STATE)?;
-        let mut bytes = 0u64;
-        for key in keys {
-            if let Some(guard) = table.get(key.as_slice())? {
-                bytes += self.seal.open(STATE_NAME, key, guard.value())?.len() as u64;
-            }
-        }
-        Ok(bytes)
+        let hashes: Vec<_> = keys.iter().map(|key| key_hash(key)).collect();
+        let mut wanted: Vec<_> = hashes.iter().map(|hash| (*hash, None)).collect();
+        wanted.sort_unstable_by_key(|item| item.0);
+        wanted.dedup();
+        let paths = read_paths(&transaction.open_table(NODES)?, root, &wanted)?;
+        let leaves = leaf_values(&paths);
+        keys.iter()
+            .zip(hashes)
+            .map(|(key, hash)| {
+                let value = table
+                    .get(key.as_slice())?
+                    .map(|guard| {
+                        self.seal
+                            .open(STATE_NAME, key, guard.value())
+                            .map(<[u8]>::to_vec)
+                    })
+                    .transpose()?;
+                if value.as_deref().map(value_hash) != leaves.get(&hash).copied() {
+                    return Err("state value or absence disagrees with committed tree".into());
+                }
+                Ok(value)
+            })
+            .collect()
+    }
+
+    /// Authenticates the requested entries and absences together, level by level.
+    pub fn read_many(&self, keys: &[Vec<u8>]) -> Result<u64> {
+        Ok(self
+            .checked_values(keys)?
+            .iter()
+            .flatten()
+            .map(|v| v.len() as u64)
+            .sum())
     }
 
     /// Applies one block: `version` must be the current version plus one.
@@ -886,6 +1028,7 @@ impl Store {
 
             let started = Instant::now();
             let mut updates: BTreeMap<Digest, Option<Digest>> = BTreeMap::new();
+            let mut initial_deletions = BTreeMap::new();
             {
                 let mut state = transaction.open_table(STATE)?;
                 for (key, value) in writes {
@@ -897,12 +1040,21 @@ impl Store {
                             work.hashes += 2;
                         }
                         None => {
-                            // Deleting a key that is not there changes nothing
-                            // and must not touch the tree.
-                            let existed = state.remove(key.as_slice())?.is_some();
+                            let row = state.remove(key.as_slice())?;
                             let key_hash = key_hash(key);
                             work.hashes += 1;
-                            if existed || updates.contains_key(&key_hash) {
+                            if !updates.contains_key(&key_hash) {
+                                let digest = row
+                                    .as_ref()
+                                    .map(|guard| {
+                                        self.seal
+                                            .open(STATE_NAME, key, guard.value())
+                                            .map(value_hash)
+                                    })
+                                    .transpose()?;
+                                initial_deletions.insert(key_hash, digest);
+                            }
+                            if row.is_some() || updates.contains_key(&key_hash) {
                                 updates.insert(key_hash, None);
                             }
                         }
@@ -915,6 +1067,19 @@ impl Store {
             let started = Instant::now();
             let mut nodes = transaction.open_table(NODES)?;
             let mut stale = transaction.open_table(STALE)?;
+            if !initial_deletions.is_empty() {
+                // Absence in the value table alone must not suppress a live deletion.
+                let deleted: Vec<_> = initial_deletions.into_iter().collect();
+                let paths = read_paths(&nodes, current_root, &deleted)?;
+                let leaves = leaf_values(&paths);
+                work.nodes_read += paths.len() as u64;
+                if deleted
+                    .iter()
+                    .any(|(key, old)| leaves.get(key).copied() != *old)
+                {
+                    return Err("deleted value or absence disagrees with parent tree".into());
+                }
+            }
             let updates: Vec<(Digest, Option<Digest>)> = updates.into_iter().collect();
             let new_root = if updates.is_empty() {
                 current_root
@@ -923,15 +1088,17 @@ impl Store {
                     nodes: &mut nodes,
                     stale: &mut stale,
                     version: if self.in_place { 0 } else { version },
-                    seal: &self.seal,
+                    prefetched: BTreeMap::new(),
                     hashes: 0,
                     nodes_read: 0,
                     nodes_written: 0,
                     nodes_retired_in_block: 0,
                 };
+                writer.prefetched = read_paths(&*writer.nodes, current_root, &updates)?;
+                writer.nodes_read = writer.prefetched.len() as u64;
                 let new_root = writer.update(current_root, &mut Vec::new(), &updates)?;
                 work.hashes += writer.hashes;
-                work.nodes_read = writer.nodes_read;
+                work.nodes_read += writer.nodes_read;
                 work.nodes_written = if self.in_place {
                     writer.nodes_written
                 } else {
@@ -999,7 +1166,7 @@ impl Store {
             });
         };
         loop {
-            let node = read_node(&nodes, &self.seal, current.version, &path)?;
+            let node = read_node(&nodes, current, &path)?;
             let children = match node {
                 Node::Leaf {
                     key_hash,
@@ -1035,7 +1202,7 @@ impl Store {
                         let Node::Leaf {
                             key_hash,
                             value_hash,
-                        } = read_node(&nodes, &self.seal, only.version, &path)?
+                        } = read_node(&nodes, only, &path)?
                         else {
                             return Err("a child marked as a leaf is not a leaf".into());
                         };
@@ -1066,7 +1233,7 @@ impl Store {
         }
     }
 
-    /// Today's method, for contrast: one hash pass over every entry.
+    /// Prototype flat comparison over tagged, framed entries.
     /// Returns the digest, the entry count and the bytes hashed.
     pub fn flat_hash(&self) -> Result<(Digest, u64, u64)> {
         let transaction = self.database.begin_read()?;
@@ -1123,16 +1290,30 @@ fn prune(
     stale: &mut Table<'_, &'static [u8], &'static [u8]>,
     through: u64,
 ) -> Result<u64> {
-    let Some(end) = through.checked_add(1) else {
-        return Ok(0);
-    };
-    let end = end.to_be_bytes();
+    let end = through.to_be_bytes();
     let mut keys = Vec::new();
-    for item in stale.range::<&[u8]>(..end.as_slice())? {
-        keys.push(item?.0.value().to_vec());
+    for item in stale.iter()? {
+        let (key, _) = item?;
+        let key = key.value();
+        let retired = key.get(..8).ok_or("short retirement key")?;
+        if retired > end.as_slice() {
+            break;
+        }
+        let version = key.get(8..16).ok_or("short retired version")?;
+        let depth = usize::from(*key.get(16).ok_or("missing retired path")?);
+        if version >= retired
+            || depth > DIGEST_BYTES * 2
+            || key.len() != 17 + depth.div_ceil(2)
+            || (depth % 2 == 1 && key[key.len() - 1] & 15 != 0)
+        {
+            return Err("invalid retired node address".into());
+        }
+        keys.push(key.to_vec());
     }
     for key in &keys {
-        nodes.remove(&key[8..])?;
+        if nodes.remove(&key[8..])?.is_none() {
+            return Err("retired node is missing".into());
+        }
         stale.remove(key.as_slice())?;
     }
     Ok(keys.len() as u64)

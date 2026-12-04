@@ -213,7 +213,7 @@ fn deleting_an_absent_key_touches_nothing() {
     let outcome = store.apply_block(2, &deletes, false, 100).expect("apply");
     assert_eq!(outcome.root, root);
     assert_eq!(outcome.work.nodes_written, 0);
-    assert_eq!(outcome.work.nodes_read, 0);
+    assert!(outcome.work.nodes_read > 0, "absence is authenticated");
     assert_eq!(store.counts().expect("counts"), counts);
     // Written and deleted inside one block: also nothing.
     let both = vec![(key(5_000), Some(value(5_000, 2))), (key(5_000), None)];
@@ -223,9 +223,9 @@ fn deleting_an_absent_key_touches_nothing() {
 }
 
 /// A stored row whose bytes were changed outside the store is refused on
-/// read: an entry by its integrity tag, and a tree node the same way.
+/// read by the value tag or the authenticated tree path.
 #[test]
-fn a_row_changed_on_disk_fails_its_integrity_tag() {
+fn corrupted_value_or_tree_path_is_rejected() {
     let scratch = Scratch::new("tag");
     {
         let store = Store::open(&scratch.file(), 16 << 20).expect("open");
@@ -273,7 +273,7 @@ fn a_row_changed_on_disk_fails_its_integrity_tag() {
     let store = Store::open(&scratch.file(), 16 << 20).expect("reopen");
     assert!(store.get(&key(7)).is_err());
     assert!(store.get(&key(9)).is_err());
-    assert_eq!(store.get(&key(8)).expect("get"), Some(value(8, 0)));
+    assert!(store.get(&key(8)).is_err(), "damaged root row");
     assert!(store.recompute_root_from_entries().is_err());
     // The changed node is the root node (version 1, empty path): every proof passes through it.
     assert!(store.prove(&key(3)).is_err());
@@ -608,4 +608,128 @@ fn work_per_block_grows_with_the_logarithm_of_the_store_not_its_size() {
         large_nodes <= 3 * small_nodes,
         "{small_nodes} -> {large_nodes} node writes"
     );
+}
+
+#[test]
+fn membership_checks_catch_missing_and_replayed_tagged_values() {
+    let scratch = Scratch::new("stale-value");
+    let store = Store::open(&scratch.file(), 16 << 20).unwrap();
+    store
+        .apply_block(
+            1,
+            &[(key(1), Some(value(1, 1))), (key(2), Some(value(2, 1)))],
+            true,
+            8,
+        )
+        .unwrap();
+    let snapshot = store.database.begin_read().unwrap();
+    let table = snapshot.open_table(STATE).unwrap();
+    let old = table
+        .get(key(1).as_slice())
+        .unwrap()
+        .unwrap()
+        .value()
+        .to_vec();
+    store
+        .apply_block(2, &[(key(1), Some(value(1, 2)))], true, 8)
+        .unwrap();
+    let transaction = store.database.begin_write().unwrap();
+    {
+        let mut table = transaction.open_table(STATE).unwrap();
+        table.insert(key(1).as_slice(), old.as_slice()).unwrap();
+        table.remove(key(2).as_slice()).unwrap();
+    }
+    transaction.commit().unwrap();
+    drop(table);
+    drop(snapshot);
+    drop(store);
+    let store = Store::open(&scratch.file(), 16 << 20).unwrap();
+    assert!(store.get(&key(1)).is_err());
+    assert!(store.read_many(&[key(2)]).is_err());
+    assert!(store.apply_block(3, &[(key(2), None)], true, 0).is_err());
+    assert_eq!(store.root().unwrap().0, 2);
+}
+
+#[test]
+fn shifted_singleton_and_missing_child_refuse_an_update() {
+    let scratch = Scratch::new("child-location");
+    let store = Store::open(&scratch.file(), 16 << 20).unwrap();
+    // Two keys in opposite binary halves, each alone in its half. Moving a
+    // lifted leaf within that half leaves the binary fold unchanged.
+    let left = (0..).find(|&i| nibble(&key_hash(&key(i)), 0) == 0).unwrap();
+    let right = (0..).find(|&i| nibble(&key_hash(&key(i)), 0) == 8).unwrap();
+    let root = store
+        .apply_block(
+            1,
+            &[
+                (key(left), Some(value(left, 1))),
+                (key(right), Some(value(right, 1))),
+            ],
+            true,
+            0,
+        )
+        .unwrap()
+        .root;
+    for missing in [false, true] {
+        let txn = store.database.begin_write().unwrap();
+        {
+            let mut nodes = txn.open_table(NODES).unwrap();
+            let root_key = node_key(1, &[]);
+            let row = nodes
+                .get(root_key.as_slice())
+                .unwrap()
+                .unwrap()
+                .value()
+                .to_vec();
+            let Node::Internal { mut children } = decode_node(&row).unwrap() else {
+                panic!("expected branch");
+            };
+            if missing {
+                children[0] = children[1].take();
+                nodes.remove(node_key(1, &[0]).as_slice()).unwrap();
+            } else {
+                children[1] = children[0].take();
+            }
+            nodes
+                .insert(
+                    root_key.as_slice(),
+                    encode_node(&Node::Internal { children }).as_slice(),
+                )
+                .unwrap();
+        }
+        txn.commit().unwrap();
+        assert!(store.read_many(&[key(left)]).is_err());
+        assert!(store
+            .apply_block(2, &[(key(left), Some(value(left, 2)))], true, 0)
+            .is_err());
+        assert_eq!(store.root().unwrap(), (1, root));
+    }
+}
+
+#[test]
+fn prune_rejects_a_missing_retired_row_after_reopen() {
+    let scratch = Scratch::new("missing-retired");
+    {
+        let store = Store::open(&scratch.file(), 16 << 20).unwrap();
+        for height in 1..=2 {
+            store
+                .apply_block(height, &[(key(1), Some(value(1, height)))], true, 8)
+                .unwrap();
+        }
+        let txn = store.database.begin_write().unwrap();
+        txn.open_table(NODES)
+            .unwrap()
+            .remove(node_key(1, &[]).as_slice())
+            .unwrap();
+        txn.commit().unwrap();
+    }
+    let store = Store::open(&scratch.file(), 16 << 20).unwrap();
+    let before = store.counts().unwrap();
+    assert!(store.prune_through(2, true).is_err());
+    assert_eq!(
+        store.counts().unwrap(),
+        before,
+        "failed prune must keep its intent"
+    );
+    assert_eq!(store.get(&key(1)).unwrap(), Some(value(1, 2)));
 }
