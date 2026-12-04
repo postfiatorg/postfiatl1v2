@@ -1,0 +1,1006 @@
+// Mempool admission keeps a pending view of the ledger (`mempool_pending_view`)
+// instead of executing every pending entry again for each submission, and
+// makes its cheap account checks before the executor verifies a signature.
+//
+// These tests pin three things:
+//   (a) how many executor runs one submission costs, on the path as it was
+//       (`mempool_admission_legacy`) and on the current path;
+//   (b) that the current path admits and refuses exactly what the old one
+//       does over a random sequence of submissions, block inclusions,
+//       removed entries and restarts, and that the blocks built from the two
+//       mempools are the same;
+//   (c) that the view is rebuilt after a restart, a commit and a mempool
+//       changed behind its back.
+// `admission_time_at_0_256_1023_pending` (ignored by default) prints the
+// admission time on both paths.
+use super::*;
+use crate::mempool_admission_legacy::{
+    admit_signed_escrow_transaction_to_mempool_legacy, admit_signed_payment_v2_to_mempool_legacy,
+    admit_signed_transfer_to_mempool_legacy,
+};
+use crate::mempool_pending_view::test_support as view_test;
+
+/// What the faucet gives each test account.
+const FUNDING: u64 = 50_000_000;
+
+struct Net {
+    data_dir: PathBuf,
+    store: NodeStore,
+    genesis: Genesis,
+    #[allow(dead_code)]
+    faucet: DevKeyFile,
+}
+
+fn open_net(data_dir: PathBuf) -> Net {
+    let store = NodeStore::new(&data_dir);
+    let genesis = store.read_genesis().expect("genesis");
+    let faucet = read_transfer_key_file(&data_dir, None).expect("faucet key");
+    Net {
+        data_dir,
+        store,
+        genesis,
+        faucet,
+    }
+}
+
+fn init_net(prefix: &str) -> Net {
+    let data_dir = unique_test_dir(prefix);
+    init(InitOptions {
+        data_dir: data_dir.clone(),
+        chain_id: "postfiat-local".to_string(),
+        node_id: "validator-0".to_string(),
+        validator_count: 1,
+    })
+    .expect("init");
+    open_net(data_dir)
+}
+
+fn key_from_seed(seed: u16) -> DevKeyFile {
+    let mut bytes = [7u8; 32];
+    bytes[..2].copy_from_slice(&seed.to_le_bytes());
+    let key = ml_dsa_65_keygen_from_seed(&bytes);
+    DevKeyFile {
+        algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        address: address_from_public_key(&key.public_key),
+        public_key_hex: bytes_to_hex(&key.public_key),
+        private_key_hex: bytes_to_hex(&key.private_key),
+    }
+}
+
+/// A transfer signed by `key` with the given fields, whether or not the
+/// ledger would accept it.
+fn sign_transfer(
+    net: &Net,
+    key: &DevKeyFile,
+    to: &str,
+    amount: u64,
+    fee: u64,
+    sequence: u64,
+) -> SignedTransfer {
+    let unsigned = UnsignedTransfer {
+        chain_id: net.genesis.chain_id.clone(),
+        genesis_hash: genesis_hash(&net.genesis),
+        protocol_version: net.genesis.protocol_version,
+        address_namespace: postfiat_types::ADDRESS_NAMESPACE.to_string(),
+        transaction_kind: postfiat_types::TRANSFER_TRANSACTION_KIND.to_string(),
+        signature_algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        from: key.address.clone(),
+        to: to.to_string(),
+        amount,
+        fee,
+        sequence,
+    };
+    let private_key = hex_to_bytes(&key.private_key_hex).expect("private key bytes");
+    let signature = ml_dsa_65_sign(&private_key, &unsigned.signing_bytes()).expect("sign");
+    SignedTransfer {
+        unsigned,
+        algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        public_key_hex: key.public_key_hex.clone(),
+        signature_hex: bytes_to_hex(&signature),
+    }
+}
+
+/// The minimum fee of a transfer between two accounts that both exist.
+fn transfer_fee(net: &Net, ledger: &LedgerState, key: &DevKeyFile, to: &str) -> u64 {
+    let probe = sign_transfer(net, key, to, 1, 0, 1);
+    postfiat_execution::minimum_transfer_fee_for_ledger(ledger, &probe)
+}
+
+fn sign_payment_v2(
+    net: &Net,
+    ledger: &LedgerState,
+    key: &DevKeyFile,
+    to: &str,
+    amount: u64,
+    sequence: u64,
+) -> SignedPaymentV2 {
+    let private_key = hex_to_bytes(&key.private_key_hex).expect("private key bytes");
+    let mut fee = MIN_TRANSFER_FEE;
+    loop {
+        let unsigned = UnsignedPaymentV2 {
+            chain_id: net.genesis.chain_id.clone(),
+            genesis_hash: genesis_hash(&net.genesis),
+            protocol_version: net.genesis.protocol_version,
+            address_namespace: postfiat_types::ADDRESS_NAMESPACE.to_string(),
+            transaction_kind: PAYMENT_V2_TRANSACTION_KIND.to_string(),
+            signature_algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+            from: key.address.clone(),
+            to: to.to_string(),
+            amount,
+            fee,
+            sequence,
+            memos: vec![PaymentMemo {
+                memo_type: bytes_to_hex(b"tag"),
+                memo_format: bytes_to_hex(b"text/plain"),
+                memo_data: bytes_to_hex(b"pending-view"),
+            }],
+        };
+        let signature = ml_dsa_65_sign(&private_key, &unsigned.signing_bytes()).expect("sign");
+        let signed = SignedPaymentV2 {
+            unsigned,
+            algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+            public_key_hex: key.public_key_hex.clone(),
+            signature_hex: bytes_to_hex(&signature),
+        };
+        let minimum = postfiat_execution::minimum_payment_v2_fee_for_ledger(ledger, &signed);
+        if fee >= minimum {
+            return signed;
+        }
+        fee = minimum;
+    }
+}
+
+fn sign_escrow_create(
+    net: &Net,
+    ledger: &LedgerState,
+    key: &DevKeyFile,
+    recipient: &str,
+    amount: u64,
+    sequence: u64,
+    tag: u64,
+) -> SignedEscrowTransaction {
+    signed_escrow_transaction_for_test(
+        &net.genesis,
+        ledger,
+        &key.address,
+        &key.public_key_hex,
+        &key.private_key_hex,
+        ESCROW_CREATE_TRANSACTION_KIND,
+        sequence,
+        EscrowTransactionOperation::EscrowCreate(EscrowCreateOperation {
+            owner: key.address.clone(),
+            recipient: recipient.to_string(),
+            asset_id: postfiat_execution::NATIVE_PFT_ESCROW_ASSET_ID.to_string(),
+            amount,
+            condition: format!("pending-view-{tag}"),
+            finish_after: 0,
+            cancel_after: 1_000_000,
+        }),
+    )
+}
+
+fn flip_signature(signature_hex: &mut String) {
+    let last = signature_hex.pop().expect("signature");
+    signature_hex.push(if last == '0' { '1' } else { '0' });
+}
+
+fn submit_transfer(net: &Net, signed: &SignedTransfer) -> io::Result<MempoolEntry> {
+    submit_signed_transfer_json_to_mempool(SignedTransferJsonSubmitOptions {
+        data_dir: net.data_dir.clone(),
+        signed_transfer_json: serde_json::to_string(signed).expect("transfer json"),
+    })
+}
+
+fn submit_payment_v2(net: &Net, signed: &SignedPaymentV2) -> io::Result<MempoolPaymentV2Entry> {
+    submit_signed_payment_v2_json_to_mempool(SignedPaymentV2JsonSubmitOptions {
+        data_dir: net.data_dir.clone(),
+        signed_payment_v2_json: serde_json::to_string(signed).expect("payment json"),
+    })
+}
+
+fn submit_escrow(
+    net: &Net,
+    signed: &SignedEscrowTransaction,
+) -> io::Result<MempoolEscrowTransactionEntry> {
+    submit_signed_escrow_transaction_json_to_mempool(SignedEscrowTransactionJsonSubmitOptions {
+        data_dir: net.data_dir.clone(),
+        signed_escrow_transaction_json: serde_json::to_string(signed).expect("escrow json"),
+    })
+}
+
+/// Builds a block from at most `max_transactions` pending entries and applies
+/// it. Returns the batch and its receipts.
+fn include(net: &Net, label: &str, max_transactions: usize) -> (TransactionBatch, Vec<Receipt>) {
+    let batch_file = net.data_dir.join(format!("{label}.batch.json"));
+    let batch = create_mempool_batch(MempoolBatchOptions {
+        data_dir: net.data_dir.clone(),
+        batch_file: batch_file.clone(),
+        max_transactions,
+    })
+    .expect("mempool batch");
+    let receipts = apply_batch(ApplyBatchOptions {
+        data_dir: net.data_dir.clone(),
+        batch_file,
+        certificate_file: None,
+    })
+    .expect("apply batch");
+    (batch, receipts)
+}
+
+/// Funds `keys` from the faucet in one block.
+fn fund(net: &Net, keys: &[DevKeyFile], amount: u64) {
+    for key in keys {
+        submit_transfer_to_mempool(TransferOptions {
+            data_dir: net.data_dir.clone(),
+            key_file: None,
+            to: key.address.clone(),
+            amount,
+        })
+        .expect("funding transfer");
+    }
+    let (_, receipts) = include(net, "funding", keys.len());
+    assert_eq!(receipts.len(), keys.len());
+    assert!(receipts.iter().all(|receipt| receipt.accepted), "{receipts:?}");
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir_all(to).expect("create copy dir");
+    for entry in fs::read_dir(from).expect("read dir") {
+        let entry = entry.expect("dir entry");
+        let target = to.join(entry.file_name());
+        if entry.file_type().expect("file type").is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), &target).expect("copy file");
+        }
+    }
+}
+
+fn error_text<T>(result: &io::Result<T>) -> Option<String> {
+    result.as_ref().err().map(ToString::to_string)
+}
+
+/// The next sequence `key` can use: its ledger sequence plus its pending
+/// entries plus one.
+fn next_sequence(net: &Net, key: &DevKeyFile) -> u64 {
+    let ledger = net.store.read_ledger().expect("ledger");
+    let mempool = net.store.read_mempool().expect("mempool");
+    ledger
+        .account(&key.address)
+        .map_or(0, |account| account.sequence)
+        + crate::mempool_proposals::mempool_pending_count_for_sender(&mempool, &key.address)
+        + 1
+}
+
+struct Lcg(u64);
+
+impl Lcg {
+    fn next(&mut self) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        self.0 >> 33
+    }
+    fn below(&mut self, bound: u64) -> u64 {
+        self.next() % bound
+    }
+}
+
+// ---------------------------------------------------------------- (a) counts
+
+/// With N pending transfers, the old path runs the executor N+1 times for a
+/// refused transfer and 2N+1 times for an admitted one (the pending transfers
+/// once before the new one and once more in the atomic-swap pass). The
+/// current path runs it once for an admitted transfer, once for a transfer
+/// whose only fault is its signature, and not at all for a transfer a cheap
+/// check refuses.
+#[test]
+fn executor_runs_per_transfer_submission_before_and_after() {
+    const PENDING: u64 = 24;
+    let net = init_net("postfiat-admission-view-counts");
+    let sender = key_from_seed(1);
+    let other = key_from_seed(2);
+    let unfunded = key_from_seed(3);
+    fund(&net, &[sender.clone(), other.clone()], FUNDING);
+    let ledger = net.store.read_ledger().expect("ledger");
+    let fee = transfer_fee(&net, &ledger, &sender, &other.address);
+
+    for sequence in 1..=PENDING {
+        submit_transfer(
+            &net,
+            &sign_transfer(&net, &sender, &other.address, 10, fee, sequence),
+        )
+        .expect("pending transfer");
+    }
+    let pending = net.store.read_mempool().expect("mempool");
+    assert_eq!(pending.pending.len() as u64, PENDING);
+
+    let good = sign_transfer(&net, &other, &sender.address, 10, fee, 1);
+    let mut bad_signature = good.clone();
+    flip_signature(&mut bad_signature.signature_hex);
+    let missing_sender = sign_transfer(&net, &unfunded, &sender.address, 10, fee, 1);
+    let mut missing_sender_bad_signature = missing_sender.clone();
+    flip_signature(&mut missing_sender_bad_signature.signature_hex);
+    let wrong_sequence = sign_transfer(&net, &other, &sender.address, 10, fee, 9);
+    let too_much = sign_transfer(&net, &other, &sender.address, FUNDING * 100, fee, 1);
+
+    // The path as it was.
+    view_test::take_executor_runs();
+    let legacy_refused =
+        admit_signed_transfer_to_mempool_legacy(&net.data_dir, bad_signature.clone());
+    assert_eq!(view_test::take_executor_runs(), PENDING + 1);
+    let legacy_refused = error_text(&legacy_refused).expect("legacy refuses a bad signature");
+    assert!(legacy_refused.contains("bad_signature"), "{legacy_refused}");
+
+    let legacy_missing =
+        admit_signed_transfer_to_mempool_legacy(&net.data_dir, missing_sender.clone());
+    assert_eq!(view_test::take_executor_runs(), PENDING + 1);
+    let legacy_missing = error_text(&legacy_missing).expect("legacy refuses a missing sender");
+    assert!(legacy_missing.contains("missing_sender"), "{legacy_missing}");
+
+    let legacy_admitted = admit_signed_transfer_to_mempool_legacy(&net.data_dir, good.clone())
+        .expect("legacy admits");
+    assert_eq!(view_test::take_executor_runs(), 2 * PENDING + 1);
+    net.store.write_mempool(&pending).expect("restore mempool");
+
+    // The current path. The first call after the mempool file was rewritten
+    // above finds its view current: the pending entries are unchanged.
+    view_test::take_precheck_refusals();
+    let refused = submit_transfer(&net, &missing_sender);
+    assert_eq!(view_test::take_executor_runs(), 0, "missing sender");
+    assert_eq!(view_test::take_precheck_refusals(), 1);
+    assert_eq!(error_text(&refused).expect("refused"), legacy_missing);
+
+    let refused = submit_transfer(&net, &wrong_sequence);
+    assert_eq!(view_test::take_executor_runs(), 0, "wrong sequence");
+    assert!(error_text(&refused).expect("refused").contains("bad_sequence"));
+
+    let refused = submit_transfer(&net, &too_much);
+    assert_eq!(view_test::take_executor_runs(), 0, "amount above balance");
+    assert!(error_text(&refused)
+        .expect("refused")
+        .contains("insufficient_funds"));
+
+    // A missing sender is refused before the signature is looked at, so the
+    // refusal names the sender, where the old path named the signature.
+    let refused = submit_transfer(&net, &missing_sender_bad_signature);
+    assert_eq!(view_test::take_executor_runs(), 0);
+    assert!(error_text(&refused).expect("refused").contains("missing_sender"));
+    let legacy =
+        admit_signed_transfer_to_mempool_legacy(&net.data_dir, missing_sender_bad_signature);
+    assert!(error_text(&legacy).expect("refused").contains("bad_signature"));
+    view_test::take_executor_runs();
+    assert_eq!(view_test::take_precheck_refusals(), 3);
+
+    let refused = submit_transfer(&net, &bad_signature);
+    assert_eq!(view_test::take_executor_runs(), 1, "bad signature only");
+    assert_eq!(error_text(&refused).expect("refused"), legacy_refused);
+
+    let admitted = submit_transfer(&net, &good).expect("admitted");
+    assert_eq!(view_test::take_executor_runs(), 1, "admitted transfer");
+    assert_eq!(admitted, legacy_admitted);
+
+    // The admitted transfer is part of the view: the next one costs one run.
+    let next = sign_transfer(&net, &other, &sender.address, 10, fee, 2);
+    submit_transfer(&net, &next).expect("admitted");
+    assert_eq!(view_test::take_executor_runs(), 1, "second admitted transfer");
+
+    fs::remove_dir_all(&net.data_dir).expect("cleanup");
+}
+
+/// The same count for the other families that go through the view: with
+/// pending transfers, `payment_v2` entries and escrow entries, a new escrow
+/// transaction costs one executor run and a refused one none.
+#[test]
+fn executor_runs_per_payment_v2_and_escrow_submission() {
+    let net = init_net("postfiat-admission-view-counts-families");
+    let sender = key_from_seed(11);
+    let other = key_from_seed(12);
+    let third = key_from_seed(13);
+    let unfunded = key_from_seed(14);
+    fund(
+        &net,
+        &[sender.clone(), other.clone(), third.clone()],
+        FUNDING,
+    );
+    let ledger = net.store.read_ledger().expect("ledger");
+    let fee = transfer_fee(&net, &ledger, &sender, &other.address);
+    for sequence in 1..=6 {
+        submit_transfer(
+            &net,
+            &sign_transfer(&net, &sender, &other.address, 10, fee, sequence),
+        )
+        .expect("pending transfer");
+    }
+    view_test::take_executor_runs();
+
+    // payment_v2: 6 pending transfers before it.
+    let payment = sign_payment_v2(&net, &ledger, &other, &sender.address, 10, 1);
+    let legacy = admit_signed_payment_v2_to_mempool_legacy(&net.data_dir, payment.clone())
+        .expect("legacy admits payment_v2");
+    assert_eq!(view_test::take_executor_runs(), 2 * 6 + 1);
+    let mut mempool = net.store.read_mempool().expect("mempool");
+    mempool.pending_payment_v2.clear();
+    net.store.write_mempool(&mempool).expect("restore mempool");
+    let admitted = submit_payment_v2(&net, &payment).expect("admits payment_v2");
+    assert_eq!(view_test::take_executor_runs(), 1);
+    assert_eq!(admitted, legacy);
+
+    let unknown = sign_payment_v2(&net, &ledger, &unfunded, &sender.address, 10, 1);
+    let refused = submit_payment_v2(&net, &unknown);
+    assert_eq!(view_test::take_executor_runs(), 0);
+    assert!(error_text(&refused).expect("refused").contains("missing_sender"));
+
+    // escrow: 6 pending transfers and 1 payment_v2 before it.
+    let escrow = sign_escrow_create(&net, &ledger, &third, &sender.address, 100, 1, 0);
+    let before = net.store.read_mempool().expect("mempool");
+    let legacy = admit_signed_escrow_transaction_to_mempool_legacy(&net.data_dir, escrow.clone())
+        .expect("legacy admits escrow");
+    // 7 pending before it, the same 7 again in the atomic-swap pass, itself.
+    assert_eq!(view_test::take_executor_runs(), 2 * 7 + 1);
+    net.store.write_mempool(&before).expect("restore mempool");
+    let admitted = submit_escrow(&net, &escrow).expect("admits escrow");
+    assert_eq!(view_test::take_executor_runs(), 1);
+    assert_eq!(admitted, legacy);
+
+    let second = sign_escrow_create(&net, &ledger, &third, &sender.address, 100, 2, 1);
+    submit_escrow(&net, &second).expect("admits second escrow");
+    assert_eq!(view_test::take_executor_runs(), 1);
+
+    let unknown = sign_escrow_create(&net, &ledger, &unfunded, &sender.address, 100, 1, 2);
+    let refused = submit_escrow(&net, &unknown);
+    assert_eq!(view_test::take_executor_runs(), 0);
+    assert!(error_text(&refused).expect("refused").contains("missing_sender"));
+
+    // A transfer now has pending entries of later families behind it. They
+    // execute after it in a block, so admission runs them again: itself plus
+    // 1 payment_v2 plus 2 escrow entries.
+    let transfer = sign_transfer(&net, &sender, &other.address, 10, fee, 7);
+    submit_transfer(&net, &transfer).expect("admits transfer");
+    assert_eq!(view_test::take_executor_runs(), 1 + 1 + 2);
+
+    fs::remove_dir_all(&net.data_dir).expect("cleanup");
+}
+
+// ----------------------------------------------------------- (b) equivalence
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    None,
+    BadSignature,
+    WrongSequence,
+    UnknownSender,
+    AboveBalance,
+    UnknownSenderBadSignature,
+}
+
+fn pick_fault(rng: &mut Lcg) -> Fault {
+    match rng.below(12) {
+        0 => Fault::BadSignature,
+        1 => Fault::WrongSequence,
+        2 => Fault::UnknownSender,
+        3 => Fault::AboveBalance,
+        4 => Fault::UnknownSenderBadSignature,
+        _ => Fault::None,
+    }
+}
+
+/// Removes the pending entry at `index`, counted across the families in
+/// execution order. Returns false when the mempool has fewer entries.
+fn remove_pending(net: &Net, index: usize) -> bool {
+    let mut mempool = net.store.read_mempool().expect("mempool");
+    let transfers = mempool.pending.len();
+    let payments = mempool.pending_payment_v2.len();
+    let escrows = mempool.pending_escrow_transactions.len();
+    if index < transfers {
+        mempool.pending.remove(index);
+    } else if index < transfers + payments {
+        mempool.pending_payment_v2.remove(index - transfers);
+    } else if index < transfers + payments + escrows {
+        mempool
+            .pending_escrow_transactions
+            .remove(index - transfers - payments);
+    } else {
+        return false;
+    }
+    net.store.write_mempool(&mempool).expect("write mempool");
+    true
+}
+
+/// Runs the same random sequence of submissions, block inclusions, removed
+/// pending entries and restarts on two copies of one chain: `current` through
+/// the current admission path and `legacy` through the path as it was. After
+/// every step the two mempools, and after every block the batches, receipts
+/// and ledgers, must be equal.
+fn run_equivalence(seed: u64, steps: usize) {
+    let current = init_net(&format!("postfiat-admission-view-equivalence-{seed}"));
+    let keys: Vec<DevKeyFile> = (0..5).map(|index| key_from_seed(100 + index)).collect();
+    let unfunded = key_from_seed(999);
+    fund(&current, &keys, FUNDING);
+    let legacy_dir = unique_test_dir(&format!("postfiat-admission-view-equivalence-old-{seed}"));
+    copy_dir(&current.data_dir, &legacy_dir);
+    let legacy = open_net(legacy_dir);
+    assert_eq!(current.genesis, legacy.genesis);
+
+    let mut rng = Lcg(seed);
+    let mut admitted = 0usize;
+    let mut refused = 0usize;
+    let mut blocks = 0usize;
+    let mut tag = 0u64;
+    for step in 0..steps {
+        let ledger = current.store.read_ledger().expect("ledger");
+        let from_index = rng.below(keys.len() as u64) as usize;
+        let to_index = (from_index + 1 + rng.below(keys.len() as u64 - 1) as usize) % keys.len();
+        let to = &keys[to_index].address;
+        match rng.below(20) {
+            0..=13 => {
+                let fault = pick_fault(&mut rng);
+                let key = match fault {
+                    Fault::UnknownSender | Fault::UnknownSenderBadSignature => &unfunded,
+                    _ => &keys[from_index],
+                };
+                let mut sequence = next_sequence(&current, key);
+                if fault == Fault::WrongSequence {
+                    sequence += 1 + rng.below(3);
+                }
+                let amount = if fault == Fault::AboveBalance {
+                    FUNDING * 1_000
+                } else {
+                    1 + rng.below(50)
+                };
+                let bad_signature = matches!(
+                    fault,
+                    Fault::BadSignature | Fault::UnknownSenderBadSignature
+                );
+                let (current_error, legacy_error) = match rng.below(4) {
+                    0 => {
+                        let mut signed = sign_payment_v2(&current, &ledger, key, to, amount, sequence);
+                        if bad_signature {
+                            flip_signature(&mut signed.signature_hex);
+                        }
+                        let new = submit_payment_v2(&current, &signed);
+                        let old =
+                            admit_signed_payment_v2_to_mempool_legacy(&legacy.data_dir, signed);
+                        assert_eq!(new.as_ref().ok(), old.as_ref().ok(), "step {step}");
+                        (error_text(&new), error_text(&old))
+                    }
+                    1 => {
+                        tag += 1;
+                        let mut signed =
+                            sign_escrow_create(&current, &ledger, key, to, amount, sequence, tag);
+                        if bad_signature {
+                            flip_signature(&mut signed.signature_hex);
+                        }
+                        let new = submit_escrow(&current, &signed);
+                        let old = admit_signed_escrow_transaction_to_mempool_legacy(
+                            &legacy.data_dir,
+                            signed,
+                        );
+                        assert_eq!(new.as_ref().ok(), old.as_ref().ok(), "step {step}");
+                        (error_text(&new), error_text(&old))
+                    }
+                    _ => {
+                        let fee = transfer_fee(&current, &ledger, &keys[from_index], to);
+                        let mut signed = sign_transfer(&current, key, to, amount, fee, sequence);
+                        if bad_signature {
+                            flip_signature(&mut signed.signature_hex);
+                        }
+                        let new = submit_transfer(&current, &signed);
+                        let old = admit_signed_transfer_to_mempool_legacy(&legacy.data_dir, signed);
+                        assert_eq!(new.as_ref().ok(), old.as_ref().ok(), "step {step}");
+                        (error_text(&new), error_text(&old))
+                    }
+                };
+                assert_eq!(
+                    current_error.is_some(),
+                    legacy_error.is_some(),
+                    "step {step} {fault:?}: {current_error:?} vs {legacy_error:?}"
+                );
+                if bad_signature && current_error != legacy_error {
+                    // The one case where the text differs: the signature is
+                    // bad and a cheap check fails as well. The cheap check
+                    // answers first, where the old path named the signature.
+                    let (current_error, legacy_error) = (
+                        current_error.clone().expect("refused"),
+                        legacy_error.clone().expect("refused"),
+                    );
+                    assert!(
+                        legacy_error.contains("`bad_signature`")
+                            && ["`missing_sender`", "`bad_sequence`", "`insufficient_funds`"]
+                                .iter()
+                                .any(|code| current_error.contains(code)),
+                        "step {step}: {current_error} vs {legacy_error}"
+                    );
+                } else {
+                    assert_eq!(current_error, legacy_error, "step {step} {fault:?}");
+                }
+                if current_error.is_some() {
+                    refused += 1;
+                } else {
+                    assert_eq!(fault, Fault::None, "step {step}: a faulty entry was admitted");
+                    admitted += 1;
+                }
+            }
+            14..=16 => {
+                let max_transactions = 1 + rng.below(6) as usize;
+                // A removed entry can leave later ones unexecutable; the
+                // proposer drops those before it builds a block.
+                let pruned_current =
+                    prune_unexecutable_mempool_entries(&current.data_dir).expect("prune");
+                let pruned_legacy =
+                    prune_unexecutable_mempool_entries(&legacy.data_dir).expect("prune");
+                assert_eq!(pruned_current, pruned_legacy, "step {step}");
+                if current.store.read_mempool().expect("mempool").is_empty() {
+                    continue;
+                }
+                let label = format!("step-{step}");
+                let (current_batch, current_receipts) = include(&current, &label, max_transactions);
+                let (legacy_batch, legacy_receipts) = include(&legacy, &label, max_transactions);
+                assert_eq!(current_batch, legacy_batch, "step {step}: block contents");
+                assert_eq!(current_receipts, legacy_receipts, "step {step}: receipts");
+                assert!(
+                    current_receipts.iter().all(|receipt| receipt.accepted),
+                    "step {step}: {current_receipts:?}"
+                );
+                blocks += 1;
+            }
+            17..=18 => {
+                let total = current.store.read_mempool().expect("mempool").len();
+                if total > 0 {
+                    let index = rng.below(total as u64) as usize;
+                    assert!(remove_pending(&current, index));
+                    assert!(remove_pending(&legacy, index));
+                }
+            }
+            _ => view_test::drop_view(&current.store.read_ledger().expect("ledger")),
+        }
+        assert_eq!(
+            current.store.read_mempool().expect("mempool"),
+            legacy.store.read_mempool().expect("mempool"),
+            "step {step}: pending sets"
+        );
+        assert_eq!(
+            current.store.read_ledger().expect("ledger"),
+            legacy.store.read_ledger().expect("ledger"),
+            "step {step}: ledgers"
+        );
+    }
+
+    // Drain both mempools into blocks and compare what the blocks hold.
+    for round in 0..200 {
+        prune_unexecutable_mempool_entries(&current.data_dir).expect("prune");
+        prune_unexecutable_mempool_entries(&legacy.data_dir).expect("prune");
+        let pending = current.store.read_mempool().expect("mempool");
+        assert_eq!(pending, legacy.store.read_mempool().expect("mempool"));
+        if pending.is_empty() {
+            break;
+        }
+        let label = format!("drain-{round}");
+        let (current_batch, current_receipts) = include(&current, &label, 16);
+        let (legacy_batch, legacy_receipts) = include(&legacy, &label, 16);
+        assert_eq!(current_batch, legacy_batch, "drain {round}: block contents");
+        assert_eq!(current_receipts, legacy_receipts, "drain {round}: receipts");
+        blocks += 1;
+    }
+    assert!(current.store.read_mempool().expect("mempool").is_empty());
+    assert_eq!(
+        current.store.read_ledger().expect("ledger"),
+        legacy.store.read_ledger().expect("ledger"),
+        "final ledgers"
+    );
+    assert!(admitted >= steps / 5, "only {admitted} admitted of {steps}");
+    assert!(refused >= steps / 20, "only {refused} refused of {steps}");
+    assert!(blocks >= 3, "only {blocks} blocks");
+
+    fs::remove_dir_all(&current.data_dir).expect("cleanup");
+    fs::remove_dir_all(&legacy.data_dir).expect("cleanup");
+}
+
+#[test]
+fn random_sequences_admit_and_include_the_same_as_the_old_path() {
+    for seed in [1, 2] {
+        run_equivalence(seed, 120);
+    }
+}
+
+// ---------------------------------------------------------- (c) invalidation
+
+/// A restart has no view: the first submission executes the pending entries
+/// once to build it and the next one does not. The result is the same.
+#[test]
+fn view_is_rebuilt_after_a_restart() {
+    const PENDING: u64 = 9;
+    let net = init_net("postfiat-admission-view-restart");
+    let sender = key_from_seed(21);
+    let other = key_from_seed(22);
+    fund(&net, &[sender.clone(), other.clone()], FUNDING);
+    let ledger = net.store.read_ledger().expect("ledger");
+    let fee = transfer_fee(&net, &ledger, &sender, &other.address);
+    for sequence in 1..=PENDING {
+        submit_transfer(
+            &net,
+            &sign_transfer(&net, &sender, &other.address, 10, fee, sequence),
+        )
+        .expect("pending transfer");
+    }
+    view_test::take_executor_runs();
+
+    view_test::drop_view(&net.store.read_ledger().expect("ledger"));
+    let refused = submit_transfer(
+        &net,
+        &sign_transfer(&net, &other, &sender.address, 10, fee, 5),
+    );
+    assert!(error_text(&refused).expect("refused").contains("bad_sequence"));
+    assert_eq!(view_test::take_executor_runs(), PENDING, "view built once");
+
+    view_test::drop_view(&net.store.read_ledger().expect("ledger"));
+    submit_transfer(
+        &net,
+        &sign_transfer(&net, &other, &sender.address, 10, fee, 1),
+    )
+    .expect("admitted after restart");
+    assert_eq!(view_test::take_executor_runs(), PENDING + 1);
+    submit_transfer(
+        &net,
+        &sign_transfer(&net, &other, &sender.address, 10, fee, 2),
+    )
+    .expect("admitted");
+    assert_eq!(view_test::take_executor_runs(), 1);
+
+    fs::remove_dir_all(&net.data_dir).expect("cleanup");
+}
+
+/// A commit changes the base ledger and removes the included entries. The
+/// view of the old base is not used: the remaining entries are executed on
+/// the new base, and admission sees the committed sequences and balances.
+#[test]
+fn view_is_rebuilt_after_a_commit() {
+    let net = init_net("postfiat-admission-view-commit");
+    let sender = key_from_seed(31);
+    let other = key_from_seed(32);
+    fund(&net, &[sender.clone(), other.clone()], FUNDING);
+    let ledger = net.store.read_ledger().expect("ledger");
+    let fee = transfer_fee(&net, &ledger, &sender, &other.address);
+    for sequence in 1..=8 {
+        submit_transfer(
+            &net,
+            &sign_transfer(&net, &sender, &other.address, 10, fee, sequence),
+        )
+        .expect("pending transfer");
+    }
+    let (batch, receipts) = include(&net, "first", 5);
+    assert_eq!(batch.transactions.len(), 5);
+    assert!(receipts.iter().all(|receipt| receipt.accepted), "{receipts:?}");
+    assert_eq!(net.store.read_mempool().expect("mempool").pending.len(), 3);
+    view_test::take_executor_runs();
+
+    // Sequence 6 to 8 are still pending, so 9 is next. A replay of sequence 5,
+    // now committed, is refused on the new base.
+    let replay = submit_transfer(
+        &net,
+        &sign_transfer(&net, &sender, &other.address, 10, fee, 5),
+    );
+    assert!(error_text(&replay).expect("refused").contains("bad_sequence"));
+    assert_eq!(view_test::take_executor_runs(), 3, "remaining entries, once");
+    submit_transfer(
+        &net,
+        &sign_transfer(&net, &sender, &other.address, 10, fee, 9),
+    )
+    .expect("admitted on the new base");
+    assert_eq!(view_test::take_executor_runs(), 1);
+
+    let (batch, receipts) = include(&net, "second", 10);
+    assert_eq!(batch.transactions.len(), 4);
+    assert!(receipts.iter().all(|receipt| receipt.accepted), "{receipts:?}");
+    assert_eq!(
+        net.store
+            .read_ledger()
+            .expect("ledger")
+            .account(&sender.address)
+            .expect("sender")
+            .sequence,
+        9
+    );
+
+    fs::remove_dir_all(&net.data_dir).expect("cleanup");
+}
+
+/// A pending entry removed outside admission (evicted, expired, pruned, or
+/// written by another process) is no longer part of the ledger admission
+/// checks against.
+#[test]
+fn view_follows_a_mempool_changed_outside_admission() {
+    let net = init_net("postfiat-admission-view-evict");
+    let sender = key_from_seed(41);
+    let other = key_from_seed(42);
+    fund(&net, &[sender.clone(), other.clone()], FUNDING);
+    let ledger = net.store.read_ledger().expect("ledger");
+    let fee = transfer_fee(&net, &ledger, &sender, &other.address);
+    let transfers: Vec<SignedTransfer> = (1..=4)
+        .map(|sequence| sign_transfer(&net, &sender, &other.address, 10, fee, sequence))
+        .collect();
+    for transfer in &transfers {
+        submit_transfer(&net, transfer).expect("pending transfer");
+    }
+
+    // Drop sequence 4. The view held it; sequence 4 must be admissible again
+    // and sequence 5 must not be.
+    let mut mempool = net.store.read_mempool().expect("mempool");
+    mempool.pending.pop();
+    net.store.write_mempool(&mempool).expect("write mempool");
+    view_test::take_executor_runs();
+    let early = submit_transfer(
+        &net,
+        &sign_transfer(&net, &sender, &other.address, 10, fee, 5),
+    );
+    assert!(error_text(&early).expect("refused").contains("bad_sequence"));
+    assert_eq!(view_test::take_executor_runs(), 3, "remaining entries, once");
+    submit_transfer(&net, &transfers[3]).expect("sequence 4 again");
+    assert_eq!(view_test::take_executor_runs(), 1);
+
+    // Drop sequence 2 from the middle. Sequence 3 and 4 no longer execute, and
+    // admission says so, as the old path does.
+    let mut mempool = net.store.read_mempool().expect("mempool");
+    mempool.pending.remove(1);
+    net.store.write_mempool(&mempool).expect("write mempool");
+    let blocked = submit_transfer(
+        &net,
+        &sign_transfer(&net, &other, &sender.address, 10, fee, 1),
+    );
+    let blocked = error_text(&blocked).expect("blocked");
+    assert!(blocked.contains("blocked by stale pending"), "{blocked}");
+    let legacy = admit_signed_transfer_to_mempool_legacy(
+        &net.data_dir,
+        sign_transfer(&net, &other, &sender.address, 10, fee, 1),
+    );
+    assert!(error_text(&legacy)
+        .expect("blocked")
+        .contains("blocked by stale pending"));
+    view_test::take_executor_runs();
+    // The refusal is kept with the view: asking again runs nothing.
+    let again = submit_transfer(
+        &net,
+        &sign_transfer(&net, &other, &sender.address, 10, fee, 1),
+    );
+    assert_eq!(error_text(&again).expect("blocked"), blocked);
+    assert_eq!(view_test::take_executor_runs(), 0);
+
+    fs::remove_dir_all(&net.data_dir).expect("cleanup");
+}
+
+// ------------------------------------------------------------------- timing
+
+fn median(mut samples: Vec<std::time::Duration>) -> std::time::Duration {
+    samples.sort();
+    samples[samples.len() / 2]
+}
+
+/// Prints the admission time of one transfer with 0, 256 and 1,023 pending
+/// transfers (1,024 is the mempool limit, so nothing is admitted there), on
+/// the old path and on the current one. Run it in a release build:
+///
+/// `cargo test --release -p postfiat-node --lib admission_time_at -- --ignored --nocapture`
+#[test]
+#[ignore = "timing measurement; run in a release build"]
+fn admission_time_at_0_256_1023_pending() {
+    const SENDERS: usize = 16;
+    let net = init_net("postfiat-admission-view-timing");
+    let keys: Vec<DevKeyFile> = (0..SENDERS as u16 + 1)
+        .map(|index| key_from_seed(500 + index))
+        .collect();
+    let unfunded = key_from_seed(998);
+    fund(&net, &keys, FUNDING);
+    let ledger = net.store.read_ledger().expect("ledger");
+    let candidate_key = &keys[SENDERS];
+    let fee = transfer_fee(&net, &ledger, &keys[0], &keys[1].address);
+
+    let mut entries = Vec::new();
+    for (index, key) in keys[..SENDERS].iter().enumerate() {
+        let to = &keys[(index + 1) % SENDERS].address;
+        for sequence in 1..=MAX_MEMPOOL_PENDING_PER_SENDER as u64 {
+            let signed = sign_transfer(&net, key, to, 1, fee, sequence);
+            entries.push(MempoolEntry::new(transfer_tx_id(&signed), signed));
+        }
+    }
+    let good = sign_transfer(&net, candidate_key, &keys[0].address, 1, fee, 1);
+    let mut bad_signature = good.clone();
+    flip_signature(&mut bad_signature.signature_hex);
+    let missing_sender = sign_transfer(&net, &unfunded, &keys[0].address, 1, fee, 1);
+
+    view_test::set_shadow_check(false);
+    println!("pending | path    | refused, cheap check | refused, signature | admitted");
+    for pending in [0usize, 256, 1023] {
+        let mut mempool = MempoolState::empty();
+        mempool.pending = entries[..pending].to_vec();
+        net.store.write_mempool(&mempool).expect("write mempool");
+
+        let time = |run: &dyn Fn() -> bool| {
+            let started = std::time::Instant::now();
+            let admitted = run();
+            (started.elapsed(), admitted)
+        };
+        let legacy_missing = median(
+            (0..5)
+                .map(|_| {
+                    time(&|| {
+                        admit_signed_transfer_to_mempool_legacy(
+                            &net.data_dir,
+                            missing_sender.clone(),
+                        )
+                        .is_ok()
+                    })
+                    .0
+                })
+                .collect(),
+        );
+        let legacy_bad = median(
+            (0..5)
+                .map(|_| {
+                    time(&|| {
+                        admit_signed_transfer_to_mempool_legacy(&net.data_dir, bad_signature.clone())
+                            .is_ok()
+                    })
+                    .0
+                })
+                .collect(),
+        );
+        let mut legacy_good = Vec::new();
+        for _ in 0..3 {
+            let (elapsed, admitted) = time(&|| {
+                admit_signed_transfer_to_mempool_legacy(&net.data_dir, good.clone()).is_ok()
+            });
+            assert!(admitted);
+            legacy_good.push(elapsed);
+            net.store.write_mempool(&mempool).expect("restore mempool");
+        }
+        println!(
+            "{pending:>7} | old     | {:>20.3?} | {:>18.3?} | {:>8.3?}",
+            legacy_missing,
+            legacy_bad,
+            median(legacy_good)
+        );
+
+        // Build the view once, as the first submission after a commit does.
+        view_test::drop_view(&net.store.read_ledger().expect("ledger"));
+        let (build, _) = time(&|| submit_transfer(&net, &missing_sender).is_ok());
+        let current_missing = median(
+            (0..5)
+                .map(|_| time(&|| submit_transfer(&net, &missing_sender).is_ok()).0)
+                .collect(),
+        );
+        let current_bad = median(
+            (0..5)
+                .map(|_| time(&|| submit_transfer(&net, &bad_signature).is_ok()).0)
+                .collect(),
+        );
+        let mut current_good = Vec::new();
+        for _ in 0..3 {
+            let (elapsed, admitted) = time(&|| submit_transfer(&net, &good).is_ok());
+            assert!(admitted);
+            current_good.push(elapsed);
+            net.store.write_mempool(&mempool).expect("restore mempool");
+            // Removing the admitted entry again is a change behind the view;
+            // let it rebuild before the next sample.
+            assert!(submit_transfer(&net, &missing_sender).is_err());
+        }
+        let read_file = median(
+            (0..5)
+                .map(|_| time(&|| net.store.read_mempool().is_ok()).0)
+                .collect(),
+        );
+        println!(
+            "{pending:>7} |         | of which reading and parsing the mempool file once: {read_file:.3?}"
+        );
+        println!(
+            "{pending:>7} | current | {:>20.3?} | {:>18.3?} | {:>8.3?}   (first call after a restart or commit: {:.3?})",
+            current_missing,
+            current_bad,
+            median(current_good),
+            build
+        );
+    }
+    view_test::set_shadow_check(true);
+
+    fs::remove_dir_all(&net.data_dir).expect("cleanup");
+}
