@@ -684,6 +684,9 @@ export class RpcClient {
   async ownedSignV3(orderJson, validatorId) {
     return this.call('owned_sign_v3', { order_json: orderJson, validator_id: validatorId }, 30000);
   }
+  async ownedCancelAttestV3(orderJson, validatorId) {
+    return this.call('owned_cancel_attest_v3', { order_json: orderJson, validator_id: validatorId }, 30000);
+  }
   async ownedApplyV3(certJson) {
     return this.call('owned_apply_v3', { cert_json: certJson }, 30000);
   }
