@@ -495,7 +495,7 @@ fn isolated_receipts_and_status_answer_during_a_validator_commit() {
     commit();
     let port = free_port();
     let ready = root.join("rpc.ready.json");
-    let mut rpc = spawn_rpc_serving(&data_dir, &ready, port, false, 5);
+    let mut rpc = spawn_rpc_serving(&data_dir, &ready, port, false, 6);
     wait_for_file(&ready);
     let _reader = validator_receipt_reader::Service::start(&data_dir).unwrap();
     let lease = postfiat_storage::NodeStore::new(&data_dir)
@@ -507,9 +507,26 @@ fn isolated_receipts_and_status_answer_during_a_validator_commit() {
     // Wait beyond the full production deadline, leaving time for the typed
     // status fallback within its 30-second maximum age.
     thread::sleep(Duration::from_secs(21).saturating_sub(started.elapsed()));
-    let previous = rpc_call(port, &status_request("status-during-lease"));
-    assert!(previous.ok, "{:?}", previous.error);
-    assert_eq!(previous.result.unwrap()["block_height"], 1);
+    // Block 2 is fully committed: no journal, tip sidecar and read summary at 2.
+    let summary_file = data_dir.join(postfiat_storage::transactional::RPC_READ_SUMMARY_FILE);
+    let summary: serde_json::Value =
+        serde_json::from_slice(&fs::read(&summary_file).unwrap()).unwrap();
+    assert_eq!(summary["meta"]["finalized_height"], 2);
+    assert_eq!(
+        postfiat_node::read_transactional_tip_sidecar(&data_dir).map(|(height, _)| height),
+        Some(2)
+    );
+    assert!(!data_dir
+        .join(postfiat_storage::ORDERED_COMMIT_JOURNAL_FILE)
+        .exists());
+    // The read summary answers the committed tip without waiting for the lease.
+    let asked = Instant::now();
+    let current = rpc_call(port, &status_request("status-during-lease"));
+    let waited = asked.elapsed();
+    assert!(waited < Duration::from_secs(5), "{waited:?}");
+    assert!(current.ok, "{:?}", current.error);
+    assert_eq!(current.events[0].message, "status queried");
+    assert_eq!(current.result.unwrap()["block_height"], 2);
 
     let lookup = |id: &str, tx: Option<&str>| {
         let reply = rpc_call(port, &receipts_request(id, tx, Some(1)));
@@ -527,6 +544,22 @@ fn isolated_receipts_and_status_answer_during_a_validator_commit() {
         serde_json::json!([])
     );
     assert!(started.elapsed() >= Duration::from_secs(20));
+    // Fallback after the 2 s lease wait: the typed status cache, at 2 from the summary answer above.
+    fs::remove_file(&summary_file).unwrap();
+    thread::sleep(Duration::from_millis(1_100)); // past the 1 s fresh-cache window
+    let asked = Instant::now();
+    let fallback = rpc_call(port, &status_request("status-without-summary"));
+    let waited = asked.elapsed();
+    assert!(waited >= Duration::from_secs(2), "{waited:?}");
+    assert!(fallback.ok, "{:?}", fallback.error);
+    assert!(
+        fallback.events[0]
+            .message
+            .starts_with("cached status at height 2 block "),
+        "{:?}",
+        fallback.events
+    );
+    assert_eq!(fallback.result.unwrap()["block_height"], 2);
     drop(lease);
     let refreshed = rpc_call(port, &status_request("status-after-lease"));
     assert!(refreshed.ok, "{:?}", refreshed.error);
