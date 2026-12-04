@@ -504,8 +504,8 @@ fn isolated_receipts_and_status_answer_during_a_validator_commit() {
         .unwrap();
     let started = Instant::now();
     let latest = commit();
-    // Wait beyond the full production deadline, leaving time for the typed
-    // status fallback within its 30-second maximum age.
+    // Hold the lease past the 20 s production writer-lease deadline, so the
+    // reads below answer while a store read would end `storage_writer_busy`.
     thread::sleep(Duration::from_secs(21).saturating_sub(started.elapsed()));
     // Block 2 is fully committed: no journal, tip sidecar and read summary at 2.
     let summary_file = data_dir.join(postfiat_storage::transactional::RPC_READ_SUMMARY_FILE);
@@ -561,8 +561,14 @@ fn isolated_receipts_and_status_answer_during_a_validator_commit() {
     );
     assert_eq!(fallback.result.unwrap()["block_height"], 2);
     drop(lease);
+    // A fresh store read (the summary is gone), not the typed cache at 2.
     let refreshed = rpc_call(port, &status_request("status-after-lease"));
     assert!(refreshed.ok, "{:?}", refreshed.error);
+    assert_eq!(
+        refreshed.events[0].message, "status queried",
+        "{:?}",
+        refreshed.events
+    );
     assert_eq!(refreshed.result.unwrap()["block_height"], 2);
     assert!(rpc.wait().unwrap().success());
     drop(_reader);

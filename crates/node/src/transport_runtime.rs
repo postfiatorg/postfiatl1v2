@@ -4523,7 +4523,8 @@ pub(super) fn transport_peer_certified_batch_round(
     })?;
 
     let topology = read_topology_file(&options.topology_file)?;
-    // Identity and tip only: the read summary, not the store.
+    // Identity, tip and the sound-circuits activation height (verifier
+    // warm-up): the read summary, not the store.
     let local_status = postfiat_node::read_status(NodeOptions {
         data_dir: options.data_dir.clone(),
     })
