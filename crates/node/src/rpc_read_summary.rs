@@ -207,9 +207,11 @@ pub fn remove_rpc_read_summary_at_start_up(data_dir: &Path) -> io::Result<()> {
 }
 
 /// `status` from the read summary, with the validator-registry update count
-/// for `server_info`; `None` when the summary cannot answer. The report equals
-/// [`status`]'s except the storage work counters, which count this read's
-/// database work: none.
+/// for `server_info`; `None` when the summary cannot answer. In normal
+/// operation the report equals [`status`]'s except the storage work counters,
+/// which count this read's database work: none. Its FastPay committee health
+/// is the one computed at the commit, so an error there is answered until the
+/// next block, where [`status`] computes it again at each call.
 pub fn status_from_rpc_read_summary(data_dir: &Path) -> io::Result<Option<(StatusReport, u64)>> {
     let store = NodeStore::new(data_dir);
     let Some(summary) = current_rpc_read_summary(&store) else {
