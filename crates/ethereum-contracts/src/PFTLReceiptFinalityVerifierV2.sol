@@ -258,12 +258,15 @@ contract PFTLReceiptFinalityVerifierV2 {
 
         consumedProofNullifier[decoded.proofNullifier] = true;
         consumedReceiptIdentifier[decoded.receiptIdentifier] = true;
-        // (2) ORDERING, separately, and only ever forward.
-        _advanceTipIfStrictlyGreater(
-            decoded.priorCheckpointCommitment,
-            decoded.resultingCheckpointCommitment,
-            decoded.finalizedHeight
-        );
+        // (2) ORDERING: an older canonical prior can prove a receipt, but it
+        // cannot establish that a new checkpoint extends the current tip.
+        if (decoded.priorCheckpointCommitment == pinnedTipCommitment) {
+            _advanceTipIfStrictlyGreater(
+                decoded.priorCheckpointCommitment,
+                decoded.resultingCheckpointCommitment,
+                decoded.finalizedHeight
+            );
+        }
 
         receiptIdentifier = decoded.receiptIdentifier;
         emit ReceiptAccepted(
