@@ -365,10 +365,10 @@ const TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS: usize = 256;
 /// request, `--timeout-ms` bounds the whole read from its first byte, the
 /// whole write of a catch-up answer, and each write call of other answers.
 const TRANSPORT_VALIDATOR_IDLE_CLOSE_MS: u64 = 10_000;
-/// After a pass stops accepting, a transfer that moves no byte for this long
-/// is cut: a new connection's first request, a request still arriving, or an
-/// answer the peer does not read. A transfer that keeps moving goes on within
-/// its own total deadline, so only a stalled peer is cut.
+/// After a pass stops accepting, a connection reads no further request once
+/// answered, and a transfer that moves no byte for this long is cut: a new
+/// connection's first request or a request still arriving. A transfer that
+/// keeps moving goes on within its own total deadline.
 const TRANSPORT_VALIDATOR_PASS_END_STALL_MS: u64 = 2_000;
 /// How often a connection waiting for its next request checks whether the
 /// service is ending its pass.

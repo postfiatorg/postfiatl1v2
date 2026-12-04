@@ -1209,8 +1209,9 @@ pub(super) fn transport_validator_serve_inner(
             }
         }
     }
-    // The pass accepts no more. A connection waiting for its next request
-    // closes within one idle poll (250 ms). A transfer still running goes on
+    // The pass accepts no more. A connection that has been answered reads no
+    // further request: it closes after its current answer, or within one idle
+    // poll (250 ms) if it is waiting. A transfer still running goes on
     // while it moves: a new connection's first request, a request arriving
     // (within `--timeout-ms` for the whole read), an answer being written
     // (within `--timeout-ms` for a whole catch-up answer, per write call for
@@ -1688,6 +1689,12 @@ fn handle_transport_validator_connection(
         // A connection waiting for its next request holds no request slot
         // (N13): pooled vote streams stay open from every peer.
         drop(request_slot.take());
+        // After a pass end a connection finishes the request it was reading,
+        // or its first request, and then closes: it does not start reading
+        // another one, so a peer that keeps sending cannot hold the pass end.
+        if handled_request_count > 0 && request_slots.pass_ending.load(Ordering::Acquire) {
+            break;
+        }
         let read_start = Instant::now();
         let line_result =
             wait_for_transport_validator_request(&stream, request_slots, handled_request_count == 0)

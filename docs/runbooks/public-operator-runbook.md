@@ -235,7 +235,8 @@ one request, so keep `TasksMax` well above the sum.
 `--max-connections` counts the connections a pass takes; refused ones do not
 count, and their rejection line is written with a 50 ms timeout so the accept
 loop does not wait on them. At the end of a pass, a
-connection waiting for its next request closes within 250 ms. A transfer still
+connection that has been answered reads no further request: it closes after
+its current answer, or within 250 ms if it is waiting. A transfer still
 running goes on while it moves: a new connection's first request, a request
 arriving (within `--timeout-ms` for the whole read) and an answer being
 written (within `--timeout-ms` for a whole catch-up answer). One that moves no

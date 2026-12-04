@@ -850,6 +850,54 @@ mod request_slot_tests {
     }
 
     #[test]
+    fn pass_end_closes_a_connection_that_keeps_sending_requests() {
+        // One peer sends its next request right after each answer, so no
+        // poll ever sees an idle connection. The second accept ends the pass;
+        // the pass end must not wait for the peer's 4,096-request cap.
+        let mut validator = ServedValidator::start_with_budget("busy-peer", 2, 15_000);
+        let requests: Vec<String> = (0..400).map(|_| validator.health_request()).collect();
+        let mut busy = TcpStream::connect(&validator.address).expect("connect busy peer");
+        busy.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("read timeout");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_peer = Arc::clone(&stop);
+        let peer = thread::spawn(move || {
+            let mut answered = 0usize;
+            for request in &requests {
+                if stop_peer.load(Ordering::Acquire) {
+                    break;
+                }
+                write_request(&mut busy, request);
+                match read_transport_line(&busy, "busy answer") {
+                    Ok(_) => answered += 1,
+                    Err(_) => break,
+                }
+            }
+            answered
+        });
+        thread::sleep(Duration::from_millis(300));
+        let _second = TcpStream::connect(&validator.address).expect("connect second peer");
+        let serve = validator.serve.take().expect("service thread");
+        let started = Instant::now();
+        while !serve.is_finished() && started.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let ended = serve.is_finished();
+        stop.store(true, Ordering::Release);
+        let answered = peer.join().expect("peer thread");
+        assert!(
+            ended,
+            "the pass end still serves a peer that keeps sending requests after {:?} \
+             ({answered} answers)",
+            started.elapsed()
+        );
+        serve
+            .join()
+            .expect("service thread")
+            .expect("the pass ends without an error");
+    }
+
+    #[test]
     fn connection_over_the_open_cap_gets_a_rejection_line() {
         let validator = ServedValidator::start("open-cap", 15_000);
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind refusal listener");
