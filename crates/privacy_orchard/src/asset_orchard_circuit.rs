@@ -50,7 +50,7 @@ use std::{
     fs,
     io::Cursor,
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::{Arc, Mutex, OnceLock, RwLock},
 };
 use zeroize::Zeroizing;
 
@@ -81,11 +81,11 @@ use crate::asset_orchard::{
     AssetOrchardPrivatePrimaryIssueBindingPreimage, AssetOrchardProofBytes,
     AssetOrchardSecretValue, AssetOrchardSpendAuthSignature, AssetOrchardSwapAction,
     AssetOrchardSwapBindingHash, AssetOrchardWalletNote, AssetTag, RandomizedVerificationKeyFields,
-    ASSET_ORCHARD_ACTION_SCHEMA_V1, ASSET_ORCHARD_ACTION_VERSION_V1, ASSET_ORCHARD_CIRCUIT_ID_V1,
+    ASSET_ORCHARD_ACTION_SCHEMA_V1, ASSET_ORCHARD_ACTION_VERSION_V1,
     ASSET_ORCHARD_H_ACTION_POSEIDON_INPUT_COUNT, ASSET_ORCHARD_LEG_COUNT,
     ASSET_ORCHARD_NOTE_MESSAGE_PIECE_BITS, ASSET_ORCHARD_NOTE_MESSAGE_PIECE_COUNT,
     ASSET_ORCHARD_POOL_ID_V1, ASSET_ORCHARD_POSEIDON_RATE, ASSET_ORCHARD_POSEIDON_WIDTH,
-    ASSET_ORCHARD_PRIVATE_EGRESS_ACTION_SCHEMA_V1, ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V1,
+    ASSET_ORCHARD_PRIVATE_EGRESS_ACTION_SCHEMA_V1,
     ASSET_ORCHARD_PRIVATE_EGRESS_H_ACTION_POSEIDON_INPUT_COUNT,
     ASSET_ORCHARD_PRIVATE_EGRESS_PUBLIC_INSTANCE_LEN,
     ASSET_ORCHARD_PRIVATE_PRIMARY_ISSUE_ACTION_SCHEMA_V1,
@@ -115,8 +115,12 @@ pub const ASSET_ORCHARD_SWAP_V1_PUBLIC_INSTANCE_LAYOUT_HASH: &str =
 pub const ASSET_ORCHARD_SWAP_V1_PARAMS_HASH: &str =
     "9be0057af858459fe2b4545dec144e83f4951be0bef2bc90e30e5f26e75f88ba69f1be10ac376a6af5ce973c6b7ad0d8";
 pub const ASSET_ORCHARD_SWAP_V1_VK_HASH: &str =
-    "640e83ff0edc500eae1499eebf8c658097088de0b0e44ed6dd10906f158bbf55b781772a43fff839095ed7431823b828";
+    "2fe02278a0688ac3f3a4c6f06b6e6d46e64830b599cd064e0829e0d99da58e88920432e3af7f3c0a7466ec8186012eca";
 pub const ASSET_ORCHARD_SWAP_V1_RUNTIME_PINNED_VK_FINGERPRINT: &str =
+    "bb7b76d052d63ddf3ad1ca7ca08a2a81959e65a99460c4eef01101e7781db0494c7d3c8d9c1ae8bebd434ad9115972f2";
+pub const ASSET_ORCHARD_SWAP_V4_REPLAY_VK_HASH: &str =
+    "640e83ff0edc500eae1499eebf8c658097088de0b0e44ed6dd10906f158bbf55b781772a43fff839095ed7431823b828";
+pub const ASSET_ORCHARD_SWAP_V4_REPLAY_RUNTIME_PINNED_VK_FINGERPRINT: &str =
     "1b38a9d9906cbfce9addf9a500a1b4bec720a33118507946f427a628772fac48f1786bffa390a5254db215fadf7f3460";
 pub const ASSET_ORCHARD_SWAP_V3_REPLAY_VK_HASH: &str =
     "f8d58f14e008bef29905530f11ebdee800dacc44f19d1a52de902be643f0fbaa13074c91c12799a2fb91fa6b30fef06c";
@@ -129,6 +133,23 @@ pub const ASSET_ORCHARD_SWAP_V1_NOTE_MESSAGE_LAYOUT_HASH: &str =
 pub const ASSET_ORCHARD_SWAP_V1_MERKLE_PARAMETER_HASH: &str =
     "9dbd4596db4256918bfc85b017f0a3b9e70c881827ca9de5c238b6abe3f532fb6becb94006568aff3fd9b78c40a789e6";
 pub const ASSET_ORCHARD_SWAP_V1_VK_ATTESTATION: &str = concat!(
+    "postfiat.asset_orchard.swap_vk_attestation.v1\n",
+    "halo2_proofs=0.3.2\n",
+    "curve=vesta\n",
+    "proof_system=halo2-ipa\n",
+    "circuit_id=asset_orchard.swap.pricing_bound.v5\n",
+    "k=15\n",
+    "public_instance_len=28\n",
+    "public_instance_layout_hash=4a97e6254fe6ce1416723ebc0908f6a2a617a8d223f902905a91d7f006a8d1e8cee4cb2ccd81decd29c85b4a2c0f7ed1\n",
+    "params_hash=9be0057af858459fe2b4545dec144e83f4951be0bef2bc90e30e5f26e75f88ba69f1be10ac376a6af5ce973c6b7ad0d8\n",
+    "poseidon_parameter_hash=7249e21c01fa7cd5020c40cd2aacf08b3e22990aae202a1cf37ce6fc73ae448536a77c6f668fa23749981a69fd6fcdf3\n",
+    "note_message_layout_hash=e3d9b8681cce4331e82ffa689805bf097f575bf11b7582e87a8ed3cba98d55686bf26a7c573f9b5919c95d8e998e923c\n",
+    "merkle_tree_depth=32\n",
+    "merkle_parameter_hash=9dbd4596db4256918bfc85b017f0a3b9e70c881827ca9de5c238b6abe3f532fb6becb94006568aff3fd9b78c40a789e6\n",
+    "runtime_pinned_vk_fingerprint_domain=sha3_384(asset_orchard_swap_vk || len_le || halo2_pinned_debug)\n",
+    "runtime_pinned_vk_fingerprint=bb7b76d052d63ddf3ad1ca7ca08a2a81959e65a99460c4eef01101e7781db0494c7d3c8d9c1ae8bebd434ad9115972f2\n",
+);
+pub const ASSET_ORCHARD_SWAP_V4_REPLAY_VK_ATTESTATION: &str = concat!(
     "postfiat.asset_orchard.swap_vk_attestation.v1\n",
     "halo2_proofs=0.3.2\n",
     "curve=vesta\n",
@@ -174,6 +195,8 @@ const ASSET_ORCHARD_SWAP_VK_REBUILD_ENV: &str = "POSTFIAT_ASSET_ORCHARD_SWAP_VK_
 const ASSET_ORCHARD_SWAP_VK_ARTIFACT_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const ASSET_ORCHARD_SWAP_VK_EMBEDDED_ARTIFACT: &[u8] =
     include_bytes!("../artifacts/asset_orchard_swap_vk_pinned_assembly.v1.bin");
+const ASSET_ORCHARD_SWAP_V4_REPLAY_VK_EMBEDDED_ARTIFACT: &[u8] =
+    include_bytes!("../artifacts/replay/asset_orchard_swap_vk_pinned_assembly.pow5_v4.bin");
 const ASSET_ORCHARD_SWAP_V3_REPLAY_VK_EMBEDDED_ARTIFACT: &[u8] = include_bytes!(
     "../artifacts/replay/asset_orchard_swap_vk_pinned_assembly.custom_poseidon_v3.pre_3218ec53.bin"
 );
@@ -187,8 +210,12 @@ pub const ASSET_ORCHARD_PRIVATE_EGRESS_V1_PUBLIC_INSTANCE_LAYOUT_HASH: &str =
 pub const ASSET_ORCHARD_PRIVATE_EGRESS_V1_PARAMS_HASH: &str =
     "bcd57a07fc6729861fa7524a16825722d7c96e1703990f673d95e7c28c77db2da7844a4a9f981dd54b4499edddd3d555";
 pub const ASSET_ORCHARD_PRIVATE_EGRESS_V1_VK_HASH: &str =
-    "a8e020b877a45f9691a266990e3466b52b1518518d3a5264f9725be201b9884db80d4c9cb457c29020e65cfefa85d6be";
+    "7714628936ba25d3220644444d776559b5b746ba91b23b0b6cea99e29a0e194c3e5e8e3d16a5f60e09ee04ca1af1b04f";
 pub const ASSET_ORCHARD_PRIVATE_EGRESS_V1_RUNTIME_PINNED_VK_FINGERPRINT: &str =
+    "486b9a03e593c96670849d47519a6b65fb8ff5cf65070ea2a1f97c836f0489f6ed79e265e35406a8cbaa1db4ebfdab70";
+pub const ASSET_ORCHARD_PRIVATE_EGRESS_V2_REPLAY_VK_HASH: &str =
+    "a8e020b877a45f9691a266990e3466b52b1518518d3a5264f9725be201b9884db80d4c9cb457c29020e65cfefa85d6be";
+pub const ASSET_ORCHARD_PRIVATE_EGRESS_V2_REPLAY_RUNTIME_PINNED_VK_FINGERPRINT: &str =
     "d29cab6577eb9d968ec67d9134844c605f88ddd0241ce1147fc364e882f259a35318b869a95927be3fdb1e2e521ed4cc";
 pub const ASSET_ORCHARD_PRIVATE_EGRESS_V1_REPLAY_VK_HASH: &str =
     "3e850f6d1d0b2df310fd5b48c1917bbce7d0397fdd0bb6eaff75e02556edf382145df6c8c3ca5d6612ec5d8e94eb8520";
@@ -201,6 +228,23 @@ pub const ASSET_ORCHARD_PRIVATE_EGRESS_V1_NOTE_MESSAGE_LAYOUT_HASH: &str =
 pub const ASSET_ORCHARD_PRIVATE_EGRESS_V1_MERKLE_PARAMETER_HASH: &str =
     ASSET_ORCHARD_SWAP_V1_MERKLE_PARAMETER_HASH;
 pub const ASSET_ORCHARD_PRIVATE_EGRESS_V1_VK_ATTESTATION: &str = concat!(
+    "postfiat.asset_orchard.private_egress_vk_attestation.v1\n",
+    "halo2_proofs=0.3.2\n",
+    "curve=vesta\n",
+    "proof_system=halo2-ipa\n",
+    "circuit_id=asset_orchard.private_egress.v3\n",
+    "k=15\n",
+    "public_instance_len=13\n",
+    "public_instance_layout_hash=21e4ba88556d23e3d1c53d3f309ee90bc6321a9f6f8e7b1662083e2d712c9d576020248dd1727b2ca154e8203d09dc44\n",
+    "params_hash=bcd57a07fc6729861fa7524a16825722d7c96e1703990f673d95e7c28c77db2da7844a4a9f981dd54b4499edddd3d555\n",
+    "poseidon_parameter_hash=7249e21c01fa7cd5020c40cd2aacf08b3e22990aae202a1cf37ce6fc73ae448536a77c6f668fa23749981a69fd6fcdf3\n",
+    "note_message_layout_hash=e3d9b8681cce4331e82ffa689805bf097f575bf11b7582e87a8ed3cba98d55686bf26a7c573f9b5919c95d8e998e923c\n",
+    "merkle_tree_depth=32\n",
+    "merkle_parameter_hash=9dbd4596db4256918bfc85b017f0a3b9e70c881827ca9de5c238b6abe3f532fb6becb94006568aff3fd9b78c40a789e6\n",
+    "runtime_pinned_vk_fingerprint_domain=sha3_384(asset_orchard_private_egress_vk || len_le || halo2_pinned_debug)\n",
+    "runtime_pinned_vk_fingerprint=486b9a03e593c96670849d47519a6b65fb8ff5cf65070ea2a1f97c836f0489f6ed79e265e35406a8cbaa1db4ebfdab70\n",
+);
+pub const ASSET_ORCHARD_PRIVATE_EGRESS_V2_REPLAY_VK_ATTESTATION: &str = concat!(
     "postfiat.asset_orchard.private_egress_vk_attestation.v1\n",
     "halo2_proofs=0.3.2\n",
     "curve=vesta\n",
@@ -248,12 +292,17 @@ const ASSET_ORCHARD_PRIVATE_EGRESS_VK_REBUILD_ENV: &str =
 const ASSET_ORCHARD_PRIVATE_EGRESS_VK_ARTIFACT_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const ASSET_ORCHARD_PRIVATE_EGRESS_VK_EMBEDDED_ARTIFACT: &[u8] =
     include_bytes!("../artifacts/asset_orchard_private_egress_vk_pinned_assembly.v1.bin");
+const ASSET_ORCHARD_PRIVATE_EGRESS_V2_REPLAY_VK_EMBEDDED_ARTIFACT: &[u8] = include_bytes!(
+    "../artifacts/replay/asset_orchard_private_egress_vk_pinned_assembly.pow5_v2.bin"
+);
 const ASSET_ORCHARD_PRIVATE_EGRESS_V1_REPLAY_VK_EMBEDDED_ARTIFACT: &[u8] = include_bytes!(
     "../artifacts/replay/asset_orchard_private_egress_vk_pinned_assembly.custom_poseidon_v1.pre_3218ec53.bin"
 );
 pub const ASSET_ORCHARD_MERKLE_DEPTH: usize = orchard::NOTE_COMMITMENT_TREE_DEPTH;
 const ASSET_ORCHARD_ASSET_TAG_BITS: usize = 128;
 const ASSET_ORCHARD_VALUE_BITS: usize = 64;
+/// Low 126-bit term of the Pallas base field modulus: `p = 2^254 + PALLAS_T_P`.
+const PALLAS_T_P: u128 = 0x224698fc094cf91b992d30ed00000001;
 
 type AssetOrchardMerkleConfig = MerkleConfig<
     AssetOrchardMerkleHashDomain,
@@ -284,18 +333,30 @@ static ASSET_ORCHARD_MERKLE_Q: OnceLock<pallas::Affine> = OnceLock::new();
 static ASSET_ORCHARD_K15_PARAMS: OnceLock<Result<Params<vesta::Affine>, AssetOrchardError>> =
     OnceLock::new();
 static ASSET_ORCHARD_SWAP_PROVING_KEY: OnceLock<
-    Result<AssetOrchardSwapProvingKey, AssetOrchardError>,
+    Result<Arc<AssetOrchardSwapProvingKey>, AssetOrchardError>,
 > = OnceLock::new();
+static ASSET_ORCHARD_SWAP_V4_PRE_CUTOVER_PROVING_KEY: PreCutoverProvingKeySlot<
+    AssetOrchardSwapProvingKey,
+> = PreCutoverProvingKeySlot::new();
 static ASSET_ORCHARD_SWAP_VERIFYING_KEY: OnceLock<
+    Result<AssetOrchardSwapVerifyingKey, AssetOrchardError>,
+> = OnceLock::new();
+static ASSET_ORCHARD_SWAP_V4_REPLAY_VERIFYING_KEY: OnceLock<
     Result<AssetOrchardSwapVerifyingKey, AssetOrchardError>,
 > = OnceLock::new();
 static ASSET_ORCHARD_SWAP_V3_REPLAY_VERIFYING_KEY: OnceLock<
     Result<AssetOrchardSwapVerifyingKey, AssetOrchardError>,
 > = OnceLock::new();
 static ASSET_ORCHARD_PRIVATE_EGRESS_PROVING_KEY: OnceLock<
-    Result<AssetOrchardPrivateEgressProvingKey, AssetOrchardError>,
+    Result<Arc<AssetOrchardPrivateEgressProvingKey>, AssetOrchardError>,
 > = OnceLock::new();
+static ASSET_ORCHARD_PRIVATE_EGRESS_V2_PRE_CUTOVER_PROVING_KEY: PreCutoverProvingKeySlot<
+    AssetOrchardPrivateEgressProvingKey,
+> = PreCutoverProvingKeySlot::new();
 static ASSET_ORCHARD_PRIVATE_EGRESS_VERIFYING_KEY: OnceLock<
+    Result<AssetOrchardPrivateEgressVerifyingKey, AssetOrchardError>,
+> = OnceLock::new();
+static ASSET_ORCHARD_PRIVATE_EGRESS_V2_REPLAY_VERIFYING_KEY: OnceLock<
     Result<AssetOrchardPrivateEgressVerifyingKey, AssetOrchardError>,
 > = OnceLock::new();
 static ASSET_ORCHARD_PRIVATE_EGRESS_V1_REPLAY_VERIFYING_KEY: OnceLock<
@@ -793,12 +854,22 @@ impl Circuit<pallas::Base> for AssetOrchardPrivateEgressCircuit {
             |mut region| {
                 let mut cells = Vec::with_capacity(public_values.len());
                 for (row, value) in public_values.iter().copied().enumerate() {
-                    cells.push(region.assign_advice(
-                        || "private egress public instance",
-                        config.advice[0],
-                        row,
-                        || Value::known(value),
-                    )?);
+                    let cell = if row == 8 {
+                        region.assign_advice_from_constant(
+                            || "private egress public instance fee zero",
+                            config.advice[0],
+                            row,
+                            pallas::Base::ZERO,
+                        )?
+                    } else {
+                        region.assign_advice(
+                            || "private egress public instance",
+                            config.advice[0],
+                            row,
+                            || Value::known(value),
+                        )?
+                    };
+                    cells.push(cell);
                 }
                 Ok(cells)
             },
@@ -811,19 +882,15 @@ impl Circuit<pallas::Base> for AssetOrchardPrivateEgressCircuit {
                 &mut layouter,
                 &config,
                 public_cells[row].clone(),
-                Value::known(public_values[row]),
                 ASSET_ORCHARD_ASSET_TAG_BITS,
             )?;
         }
-        for row in [7usize, 8usize] {
-            synthesize_range_check(
-                &mut layouter,
-                &config,
-                public_cells[row].clone(),
-                Value::known(public_values[row]),
-                ASSET_ORCHARD_VALUE_BITS,
-            )?;
-        }
+        synthesize_range_check(
+            &mut layouter,
+            &config,
+            public_cells[7].clone(),
+            ASSET_ORCHARD_VALUE_BITS,
+        )?;
         let h_action_cells =
             synthesize_private_egress_h_action_binding(&mut layouter, &config, public_values)?;
         for (cell, instance_row) in h_action_cells.public_inputs {
@@ -880,6 +947,7 @@ pub struct AssetOrchardSwapConservationConfig {
     instance: Column<Instance>,
     ecc: AssetOrchardEccConfig,
     sinsemilla: AssetOrchardSinsemillaConfig,
+    range_check: PallasLookupRangeCheckConfig,
     message_piece: AssetOrchardMessagePieceConstraintConfig,
     merkle_1: AssetOrchardMerkleConfig,
     merkle_2: AssetOrchardMerkleConfig,
@@ -888,6 +956,7 @@ pub struct AssetOrchardSwapConservationConfig {
     q_value_nonzero: Selector,
     q_asset_tag_nonzero: Selector,
     q_range: Selector,
+    q_pallas_canonical: Selector,
     q_public_distinct: Selector,
     q_pricing_binding: Selector,
 }
@@ -1003,7 +1072,6 @@ impl Circuit<pallas::Base> for AssetOrchardSwapConservationCircuit {
             sinsemilla_advices[5],
             sinsemilla_advices[6],
             sinsemilla_advices[7],
-            sinsemilla_advices[8],
             message_piece_weight,
         );
         let poseidon_state = std::array::from_fn(|_| meta.advice_column());
@@ -1026,6 +1094,7 @@ impl Circuit<pallas::Base> for AssetOrchardSwapConservationCircuit {
         let q_value_nonzero = meta.selector();
         let q_asset_tag_nonzero = meta.selector();
         let q_range = meta.selector();
+        let q_pallas_canonical = meta.selector();
         let q_public_distinct = meta.selector();
         let q_pricing_binding = meta.selector();
 
@@ -1110,14 +1179,35 @@ impl Circuit<pallas::Base> for AssetOrchardSwapConservationCircuit {
         meta.create_gate("asset-orchard bit range accumulator", |meta| {
             let q = meta.query_selector(q_range);
             let bit = meta.query_advice(advice[0], Rotation::cur());
-            let acc = meta.query_advice(advice[1], Rotation::cur());
-            let next_acc = meta.query_advice(advice[2], Rotation::cur());
+            let acc_cur = meta.query_advice(advice[1], Rotation::cur());
+            let acc_next = meta.query_advice(advice[1], Rotation::next());
             let weight = meta.query_fixed(fixed[0]);
             let one = Expression::Constant(pallas::Base::ONE);
 
             vec![
                 q.clone() * bit.clone() * (bit.clone() - one),
-                q * (next_acc - acc - bit * weight),
+                q * (acc_next - acc_cur - bit * weight),
+            ]
+        });
+
+        // Pallas base field modulus p = 2^254 + PALLAS_T_P with PALLAS_T_P < 2^126.
+        // Given a 255-bit boolean decomposition where acc_126 = sum_{i=0..126} b_i 2^i and
+        // acc_254 = sum_{i=0..254} b_i 2^i:
+        //   - When b_254 = 1, bits 126..254 must be zero (acc_254 - acc_126 = 0) and
+        //     a_prime = acc_126 + (2^130 - PALLAS_T_P) must fit in 130 bits (enforced via
+        //     PallasLookupRangeCheckConfig::copy_check(_, 13, true)), which holds iff acc_126 < PALLAS_T_P.
+        //   - When b_254 = 0, a_prime = 0 (trivially in [0, 2^130)) and the value is < 2^254 < p.
+        meta.create_gate("asset-orchard pallas field canonicity", |meta| {
+            let q = meta.query_selector(q_pallas_canonical);
+            let msb = meta.query_advice(advice[0], Rotation::cur());
+            let acc_126 = meta.query_advice(advice[1], Rotation::cur());
+            let acc_254 = meta.query_advice(advice[2], Rotation::cur());
+            let a_prime = meta.query_advice(advice[3], Rotation::cur());
+            let shift = Expression::Constant(pallas_canonicity_shift());
+
+            vec![
+                q.clone() * msb.clone() * (acc_254 - acc_126.clone()),
+                q * (a_prime - msb * (acc_126 + shift)),
             ]
         });
 
@@ -1167,6 +1257,7 @@ impl Circuit<pallas::Base> for AssetOrchardSwapConservationCircuit {
             instance,
             ecc,
             sinsemilla,
+            range_check: sinsemilla_range_check,
             message_piece,
             merkle_1,
             merkle_2,
@@ -1175,6 +1266,7 @@ impl Circuit<pallas::Base> for AssetOrchardSwapConservationCircuit {
             q_value_nonzero,
             q_asset_tag_nonzero,
             q_range,
+            q_pallas_canonical,
             q_public_distinct,
             q_pricing_binding,
         }
@@ -1240,10 +1332,10 @@ impl Circuit<pallas::Base> for AssetOrchardSwapConservationCircuit {
                     input_cells[1].push(input1_cell.clone());
                     output_cells[0].push(output0_cell.clone());
                     output_cells[1].push(output1_cell.clone());
-                    range_cells.push((input0_cell, input0[row], bit_len));
-                    range_cells.push((input1_cell, input1[row], bit_len));
-                    range_cells.push((output0_cell, output0[row], bit_len));
-                    range_cells.push((output1_cell, output1[row], bit_len));
+                    range_cells.push((input0_cell, bit_len));
+                    range_cells.push((input1_cell, bit_len));
+                    range_cells.push((output0_cell, bit_len));
+                    range_cells.push((output1_cell, bit_len));
                 }
                 let first_selector_cell = selector_cells[0].cell();
                 for selector_cell in selector_cells.iter().skip(1) {
@@ -1333,8 +1425,8 @@ impl Circuit<pallas::Base> for AssetOrchardSwapConservationCircuit {
                 })
             },
         )?;
-        for (cell, value, bit_len) in private_cells.range_cells.iter() {
-            synthesize_range_check(&mut layouter, &config, cell.clone(), *value, *bit_len)?;
+        for (cell, bit_len) in private_cells.range_cells.iter() {
+            synthesize_range_check(&mut layouter, &config, cell.clone(), *bit_len)?;
         }
 
         let public_values = self
@@ -1345,13 +1437,22 @@ impl Circuit<pallas::Base> for AssetOrchardSwapConservationCircuit {
             |mut region| {
                 let mut cells = Vec::with_capacity(public_values.len());
                 for (row, value) in public_values.iter().copied().enumerate() {
-                    let assigned_value = if row == 16 { pallas::Base::ZERO } else { value };
-                    cells.push(region.assign_advice(
-                        || "public instance",
-                        config.advice[0],
-                        row,
-                        || Value::known(assigned_value),
-                    )?);
+                    let cell = if row == 16 {
+                        region.assign_advice_from_constant(
+                            || "public instance fee zero",
+                            config.advice[0],
+                            row,
+                            pallas::Base::ZERO,
+                        )?
+                    } else {
+                        region.assign_advice(
+                            || "public instance",
+                            config.advice[0],
+                            row,
+                            || Value::known(value),
+                        )?
+                    };
+                    cells.push(cell);
                 }
                 for row in [2usize, 8usize] {
                     config.q_public_distinct.enable(&mut region, row)?;
@@ -1375,92 +1476,85 @@ impl Circuit<pallas::Base> for AssetOrchardSwapConservationCircuit {
                 &mut layouter,
                 &config,
                 public_cells[row].clone(),
-                Value::known(public_values[row]),
                 ASSET_ORCHARD_ASSET_TAG_BITS,
             )?;
         }
         // Bind the public pricing tuple to both the private asset ordering and
         // private values. A claim copied from another action, or a ratio that
         // is merely JSON-consistent, cannot satisfy this gate.
-        let (rounding_remainder_cell, rounding_slack_cell, rounding_remainder, rounding_slack) =
-            layouter.assign_region(
-                || "asset-orchard pricing claim binding",
-                |mut region| {
-                    config.q_pricing_binding.enable(&mut region, 0)?;
-                    for (column, public_row) in [
-                        (0usize, 17usize),
-                        (1, 18),
-                        (2, 19),
-                        (3, 20),
-                        (6, 21),
-                        (7, 22),
-                    ] {
-                        let copied = region.assign_advice(
-                            || "pricing public value",
-                            config.advice[column],
-                            0,
-                            || Value::known(public_values[public_row]),
-                        )?;
-                        region.constrain_equal(copied.cell(), public_cells[public_row].cell())?;
-                    }
-                    for (column, private_cell) in [
-                        (4usize, &private_cells.input_cells[0][2]),
-                        (5usize, &private_cells.input_cells[1][2]),
-                    ] {
-                        let copied = region.assign_advice(
-                            || "pricing private value",
-                            config.advice[column],
-                            0,
-                            || private_cell.value().copied(),
-                        )?;
-                        region.constrain_equal(copied.cell(), private_cell.cell())?;
-                    }
-                    for (column, private_cell) in [
-                        (0usize, &private_cells.input_cells[0][0]),
-                        (1usize, &private_cells.input_cells[0][1]),
-                        (2usize, &private_cells.input_cells[1][0]),
-                        (3usize, &private_cells.input_cells[1][1]),
-                    ] {
-                        let copied = region.assign_advice(
-                            || "pricing private asset tag",
-                            config.advice[column],
-                            1,
-                            || private_cell.value().copied(),
-                        )?;
-                        region.constrain_equal(copied.cell(), private_cell.cell())?;
-                    }
-                    let (remainder, slack) = pricing_rounding_witness(
-                        self.inputs[0],
-                        self.inputs[1],
-                        self.public_instance,
-                    );
-                    let remainder_cell = region.assign_advice(
-                        || "pricing rounding remainder",
-                        config.advice[4],
-                        1,
-                        || remainder,
+        let (rounding_remainder_cell, rounding_slack_cell) = layouter.assign_region(
+            || "asset-orchard pricing claim binding",
+            |mut region| {
+                config.q_pricing_binding.enable(&mut region, 0)?;
+                for (column, public_row) in [
+                    (0usize, 17usize),
+                    (1, 18),
+                    (2, 19),
+                    (3, 20),
+                    (6, 21),
+                    (7, 22),
+                ] {
+                    let copied = region.assign_advice(
+                        || "pricing public value",
+                        config.advice[column],
+                        0,
+                        || Value::known(public_values[public_row]),
                     )?;
-                    let slack_cell = region.assign_advice(
-                        || "pricing rounding slack",
-                        config.advice[5],
-                        1,
-                        || slack,
+                    region.constrain_equal(copied.cell(), public_cells[public_row].cell())?;
+                }
+                for (column, private_cell) in [
+                    (4usize, &private_cells.input_cells[0][2]),
+                    (5usize, &private_cells.input_cells[1][2]),
+                ] {
+                    let copied = region.assign_advice(
+                        || "pricing private value",
+                        config.advice[column],
+                        0,
+                        || private_cell.value().copied(),
                     )?;
-                    Ok((remainder_cell, slack_cell, remainder, slack))
-                },
-            )?;
+                    region.constrain_equal(copied.cell(), private_cell.cell())?;
+                }
+                for (column, private_cell) in [
+                    (0usize, &private_cells.input_cells[0][0]),
+                    (1usize, &private_cells.input_cells[0][1]),
+                    (2usize, &private_cells.input_cells[1][0]),
+                    (3usize, &private_cells.input_cells[1][1]),
+                ] {
+                    let copied = region.assign_advice(
+                        || "pricing private asset tag",
+                        config.advice[column],
+                        1,
+                        || private_cell.value().copied(),
+                    )?;
+                    region.constrain_equal(copied.cell(), private_cell.cell())?;
+                }
+                let (remainder, slack) =
+                    pricing_rounding_witness(self.inputs[0], self.inputs[1], self.public_instance);
+                let remainder_cell = region.assign_advice(
+                    || "pricing rounding remainder",
+                    config.advice[4],
+                    1,
+                    || remainder,
+                )?;
+                let slack_cell = region.assign_advice(
+                    || "pricing rounding slack",
+                    config.advice[5],
+                    1,
+                    || slack,
+                )?;
+                Ok((remainder_cell, slack_cell))
+            },
+        )?;
         synthesize_range_check(
             &mut layouter,
             &config,
             rounding_remainder_cell,
-            rounding_remainder,
             ASSET_ORCHARD_PRICING_ROUNDING_BITS,
         )?;
         synthesize_range_check(
             &mut layouter,
             &config,
             rounding_slack_cell,
-            rounding_slack,
             ASSET_ORCHARD_PRICING_ROUNDING_BITS,
         )?;
         let h_action_cells = synthesize_h_action_binding(&mut layouter, &config, public_values)?;
@@ -1536,11 +1630,7 @@ struct HActionBindingCells {
 }
 
 struct PrivateConservationCells {
-    range_cells: Vec<(
-        AssignedCell<pallas::Base, pallas::Base>,
-        Value<pallas::Base>,
-        usize,
-    )>,
+    range_cells: Vec<(AssignedCell<pallas::Base, pallas::Base>, usize)>,
     input_cells: [Vec<AssignedCell<pallas::Base, pallas::Base>>; ASSET_ORCHARD_LEG_COUNT],
     output_cells: [Vec<AssignedCell<pallas::Base, pallas::Base>>; ASSET_ORCHARD_LEG_COUNT],
 }
@@ -1561,7 +1651,7 @@ struct NoteSourceBitCells {
     gd_y_sign_cell: AssignedCell<pallas::Base, pallas::Base>,
     pkd_x_cell: AssignedCell<pallas::Base, pallas::Base>,
     pkd_y_sign_cell: AssignedCell<pallas::Base, pallas::Base>,
-    nk_cell: AssignedCell<pallas::Base, pallas::Base>,
+    nk_cell: Option<AssignedCell<pallas::Base, pallas::Base>>,
     rho_cell: AssignedCell<pallas::Base, pallas::Base>,
     psi_cell: AssignedCell<pallas::Base, pallas::Base>,
 }
@@ -1616,6 +1706,7 @@ fn synthesize_note_commitment(
         pool_domain_cell.clone(),
         pool_domain,
         leg_cells,
+        public_nullifier_row.is_some(),
     )?;
     let mut piece_bits = vec![
         Vec::<AssignedCell<pallas::Base, pallas::Base>>::new();
@@ -1678,6 +1769,7 @@ fn synthesize_note_commitment(
     }
     if let Some(row) = public_nullifier_row {
         let input_index = row.checked_sub(2).ok_or(Error::Synthesis)?;
+        let nk_cell = source_bits.nk_cell.clone().ok_or(Error::Synthesis)?;
         let nullifier = synthesize_asset_nullifier(
             layouter,
             config,
@@ -1685,7 +1777,7 @@ fn synthesize_note_commitment(
             pool_domain,
             note,
             pool_domain_cell,
-            source_bits.nk_cell.clone(),
+            nk_cell.clone(),
             source_bits.rho_cell.clone(),
             source_bits.psi_cell.clone(),
             cmx.inner().clone(),
@@ -1701,6 +1793,7 @@ fn synthesize_note_commitment(
             &format!("{label} spend authority"),
             note,
             &source_bits,
+            nk_cell,
             public_rk_x_row,
             public_rk_y_row,
         )?;
@@ -1749,38 +1842,14 @@ fn synthesize_asset_output_rho(
     let sources = [
         PoseidonAssignedSource::Constant(inputs[0]),
         PoseidonAssignedSource::Constant(inputs[1]),
-        PoseidonAssignedSource::Cell {
-            value: inputs[2],
-            cell: public_cells[0].clone(),
-        },
-        PoseidonAssignedSource::Cell {
-            value: inputs[3],
-            cell: public_cells[1].clone(),
-        },
-        PoseidonAssignedSource::Cell {
-            value: inputs[4],
-            cell: public_cells[2].clone(),
-        },
-        PoseidonAssignedSource::Cell {
-            value: inputs[5],
-            cell: public_cells[3].clone(),
-        },
-        PoseidonAssignedSource::Cell {
-            value: inputs[6],
-            cell: public_cells[4].clone(),
-        },
-        PoseidonAssignedSource::Cell {
-            value: inputs[7],
-            cell: public_cells[5].clone(),
-        },
-        PoseidonAssignedSource::Cell {
-            value: inputs[8],
-            cell: public_cells[6].clone(),
-        },
-        PoseidonAssignedSource::Cell {
-            value: inputs[9],
-            cell: public_cells[7].clone(),
-        },
+        PoseidonAssignedSource::Cell(public_cells[0].clone()),
+        PoseidonAssignedSource::Cell(public_cells[1].clone()),
+        PoseidonAssignedSource::Cell(public_cells[2].clone()),
+        PoseidonAssignedSource::Cell(public_cells[3].clone()),
+        PoseidonAssignedSource::Cell(public_cells[4].clone()),
+        PoseidonAssignedSource::Cell(public_cells[5].clone()),
+        PoseidonAssignedSource::Cell(public_cells[6].clone()),
+        PoseidonAssignedSource::Cell(public_cells[7].clone()),
         PoseidonAssignedSource::Constant(inputs[10]),
     ];
     let computed = synthesize_poseidon_hash1_from_sources(layouter, config, label, &sources)?;
@@ -1805,6 +1874,7 @@ fn synthesize_input_spend_authority(
     label: &str,
     note: &AssetOrchardSwapNoteWitness,
     source_bits: &NoteSourceBitCells,
+    nk_cell: AssignedCell<pallas::Base, pallas::Base>,
     public_rk_x_row: usize,
     public_rk_y_row: usize,
 ) -> Result<(), Error> {
@@ -1851,7 +1921,7 @@ fn synthesize_input_spend_authority(
         config,
         sinsemilla_chip,
         ak.inner().x().clone(),
-        source_bits.nk_cell.clone(),
+        nk_cell,
         Value::known(*authority.rivk),
         &format!("{label} commit ivk"),
     )?;
@@ -2007,6 +2077,7 @@ fn synthesize_note_source_bits(
     pool_domain_cell: AssignedCell<pallas::Base, pallas::Base>,
     pool_domain: pallas::Base,
     leg_cells: &[AssignedCell<pallas::Base, pallas::Base>],
+    include_nk: bool,
 ) -> Result<NoteSourceBitCells, Error> {
     let (gd_x, gd_y_sign) = point_encoding_fields(*note.note.g_d)?;
     let (pkd_x, pkd_y_sign) = point_encoding_fields(*note.note.pk_d)?;
@@ -2041,14 +2112,26 @@ fn synthesize_note_source_bits(
                 0,
                 || Value::known(*note.note.psi),
             )?;
-            let nk_cell =
-                region.assign_advice(|| "nk", config.advice[7], 0, || Value::known(*note.nk))?;
-            let padding_cell = region.assign_advice(
-                || "zero padding",
-                config.advice[6],
-                0,
-                || Value::known(pallas::Base::ZERO),
-            )?;
+            let nk_cell = if include_nk {
+                Some(region.assign_advice(
+                    || "nk",
+                    config.advice[7],
+                    0,
+                    || Value::known(*note.nk),
+                )?)
+            } else {
+                None
+            };
+            let padding = (0..3)
+                .map(|row| {
+                    region.assign_advice_from_constant(
+                        || "zero padding bit",
+                        config.advice[6],
+                        row,
+                        pallas::Base::ZERO,
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             Ok((
                 gd_x_cell,
                 gd_y_sign_cell,
@@ -2057,7 +2140,7 @@ fn synthesize_note_source_bits(
                 rho_cell,
                 psi_cell,
                 nk_cell,
-                padding_cell,
+                padding,
             ))
         },
     )?;
@@ -2143,14 +2226,7 @@ fn synthesize_note_source_bits(
             Value::known(*note.note.psi),
             255,
         )?,
-        padding: synthesize_range_decomposition(
-            layouter,
-            config,
-            format!("{label} padding bits"),
-            extra.7,
-            Value::known(pallas::Base::ZERO),
-            3,
-        )?,
+        padding: extra.7,
         gd_x_cell: extra.0,
         gd_y_sign_cell: extra.1,
         pkd_x_cell: extra.2,
@@ -2218,26 +2294,11 @@ fn synthesize_asset_nullifier(
         PoseidonAssignedSource::Constant(inputs[0]),
         PoseidonAssignedSource::Constant(inputs[1]),
         PoseidonAssignedSource::Constant(inputs[2]),
-        PoseidonAssignedSource::Cell {
-            value: inputs[3],
-            cell: pool_domain_cell,
-        },
-        PoseidonAssignedSource::Cell {
-            value: inputs[4],
-            cell: nk_cell,
-        },
-        PoseidonAssignedSource::Cell {
-            value: inputs[5],
-            cell: rho_cell,
-        },
-        PoseidonAssignedSource::Cell {
-            value: inputs[6],
-            cell: psi_cell,
-        },
-        PoseidonAssignedSource::Cell {
-            value: inputs[7],
-            cell: cmx_cell,
-        },
+        PoseidonAssignedSource::Cell(pool_domain_cell),
+        PoseidonAssignedSource::Cell(nk_cell),
+        PoseidonAssignedSource::Cell(rho_cell),
+        PoseidonAssignedSource::Cell(psi_cell),
+        PoseidonAssignedSource::Cell(cmx_cell),
     ];
     synthesize_poseidon_hash1_from_sources(layouter, config, label, &sources)
 }
@@ -2245,10 +2306,7 @@ fn synthesize_asset_nullifier(
 #[derive(Clone)]
 enum PoseidonAssignedSource {
     Constant(pallas::Base),
-    Cell {
-        value: pallas::Base,
-        cell: AssignedCell<pallas::Base, pallas::Base>,
-    },
+    Cell(AssignedCell<pallas::Base, pallas::Base>),
 }
 
 fn synthesize_poseidon_hash1_from_sources(
@@ -2280,16 +2338,12 @@ fn assign_poseidon_sources(
                         row,
                         *value,
                     ),
-                    PoseidonAssignedSource::Cell { value, cell } => {
-                        let assigned = region.assign_advice(
-                            || "poseidon constrained input",
-                            config.advice[0],
-                            row,
-                            || Value::known(*value),
-                        )?;
-                        region.constrain_equal(assigned.cell(), cell.cell())?;
-                        Ok(assigned)
-                    }
+                    PoseidonAssignedSource::Cell(cell) => cell.copy_advice(
+                        || "poseidon constrained input",
+                        &mut region,
+                        config.advice[0],
+                        row,
+                    ),
                 })
                 .collect()
         },
@@ -2391,58 +2445,91 @@ fn field_to_u64(value: pallas::Base) -> Option<u64> {
     Some(u64::from_le_bytes(bytes[..8].try_into().ok()?))
 }
 
+fn pallas_canonicity_shift() -> pallas::Base {
+    let two_pow_130 = pallas::Base::from_u128(1u128 << 65).square();
+    two_pow_130 - pallas::Base::from_u128(PALLAS_T_P)
+}
+
 fn synthesize_range_check(
     layouter: &mut impl Layouter<pallas::Base>,
     config: &AssetOrchardSwapConservationConfig,
     target_cell: AssignedCell<pallas::Base, pallas::Base>,
-    target_value: Value<pallas::Base>,
     bit_len: usize,
 ) -> Result<(), Error> {
-    layouter.assign_region(
-        || "asset-orchard range check",
+    if bit_len == 0 || bit_len > pallas::Base::CAPACITY as usize {
+        return Err(Error::Synthesis);
+    }
+    let full_words = bit_len / ::sinsemilla::K;
+    let rem_bits = bit_len % ::sinsemilla::K;
+    if full_words == 0 {
+        config.range_check.copy_short_check(
+            layouter.namespace(|| format!("asset-orchard {bit_len}-bit short range check")),
+            target_cell,
+            rem_bits,
+        )
+    } else if rem_bits == 0 {
+        config.range_check.copy_check(
+            layouter.namespace(|| format!("asset-orchard {bit_len}-bit range check")),
+            target_cell,
+            full_words,
+            true,
+        )?;
+        Ok(())
+    } else {
+        let zs = config.range_check.copy_check(
+            layouter.namespace(|| format!("asset-orchard {bit_len}-bit range check")),
+            target_cell,
+            full_words,
+            false,
+        )?;
+        config.range_check.copy_short_check(
+            layouter.namespace(|| {
+                format!("asset-orchard {bit_len}-bit range check top {rem_bits} bits")
+            }),
+            zs[full_words].clone(),
+            rem_bits,
+        )
+    }
+}
+
+fn synthesize_pallas_canonicity_check(
+    layouter: &mut impl Layouter<pallas::Base>,
+    config: &AssetOrchardSwapConservationConfig,
+    label: &str,
+    msb: AssignedCell<pallas::Base, pallas::Base>,
+    acc_126: AssignedCell<pallas::Base, pallas::Base>,
+    acc_254: AssignedCell<pallas::Base, pallas::Base>,
+) -> Result<(), Error> {
+    let shift = pallas_canonicity_shift();
+    let a_prime_cell = layouter.assign_region(
+        || format!("{label} pallas canonicity"),
         |mut region| {
-            let mut acc_value = Value::known(pallas::Base::ZERO);
-            let mut final_acc = None;
-            for bit_index in 0..bit_len {
-                config.q_range.enable(&mut region, bit_index)?;
-                let bit_value = bit_from_field_value(target_value, bit_index);
-                let weight = two_pow(bit_index);
-                let next_acc_value = acc_value
-                    .zip(bit_value)
-                    .map(|(acc, bit)| acc + bit * weight);
-                region.assign_fixed(
-                    || "range weight",
-                    config.fixed[0],
-                    bit_index,
-                    || Value::known(weight),
-                )?;
-                region.assign_advice(|| "range bit", config.advice[0], bit_index, || bit_value)?;
-                region.assign_advice(
-                    || "range accumulator",
-                    config.advice[1],
-                    bit_index,
-                    || acc_value,
-                )?;
-                let next_cell = region.assign_advice(
-                    || "range next accumulator",
-                    config.advice[2],
-                    bit_index,
-                    || next_acc_value,
-                )?;
-                acc_value = next_acc_value;
-                final_acc = Some(next_cell);
-            }
-            let final_acc = final_acc.ok_or(Error::Synthesis)?;
-            let target_copy = target_cell.copy_advice(
-                || "range target copy",
-                &mut region,
+            config.q_pallas_canonical.enable(&mut region, 0)?;
+            let msb_cell = msb.copy_advice(|| "pallas msb", &mut region, config.advice[0], 0)?;
+            let acc_126_cell =
+                acc_126.copy_advice(|| "pallas acc_126", &mut region, config.advice[1], 0)?;
+            let _acc_254_cell =
+                acc_254.copy_advice(|| "pallas acc_254", &mut region, config.advice[2], 0)?;
+            let a_prime_value = msb_cell
+                .value()
+                .copied()
+                .zip(acc_126_cell.value().copied())
+                .map(|(m, low)| m * (low + shift));
+            region.assign_advice(
+                || "pallas canonicity shifted low bits",
                 config.advice[3],
-                bit_len,
-            )?;
-            region.constrain_equal(final_acc.cell(), target_copy.cell())?;
-            Ok(())
+                0,
+                || a_prime_value,
+            )
         },
-    )
+    )?;
+    config.range_check.copy_check(
+        layouter.namespace(|| format!("{label} pallas canonicity 130-bit check")),
+        a_prime_cell,
+        13,
+        true,
+    )?;
+    Ok(())
 }
 
 fn synthesize_range_decomposition(
@@ -2453,12 +2540,22 @@ fn synthesize_range_decomposition(
     target_value: Value<pallas::Base>,
     bit_len: usize,
 ) -> Result<Vec<AssignedCell<pallas::Base, pallas::Base>>, Error> {
-    layouter.assign_region(
+    if bit_len == 0 || bit_len > pallas::Base::NUM_BITS as usize {
+        return Err(Error::Synthesis);
+    }
+    let (bits, acc_126, acc_254) = layouter.assign_region(
         || label.clone(),
         |mut region| {
-            let mut acc_value = Value::known(pallas::Base::ZERO);
-            let mut final_acc = None;
+            let mut acc_cell = region.assign_advice_from_constant(
+                || "range accumulator init",
+                config.advice[1],
+                0,
+                pallas::Base::ZERO,
+            )?;
+            let mut acc_value = acc_cell.value().copied();
             let mut bits = Vec::with_capacity(bit_len);
+            let mut acc_126 = None;
+            let mut acc_254 = None;
             for bit_index in 0..bit_len {
                 config.q_range.enable(&mut region, bit_index)?;
                 let bit_value = bit_from_field_value(target_value, bit_index);
@@ -2479,32 +2576,35 @@ fn synthesize_range_decomposition(
                     || bit_value,
                 )?;
                 bits.push(bit_cell);
-                region.assign_advice(
-                    || "range accumulator",
-                    config.advice[1],
-                    bit_index,
-                    || acc_value,
-                )?;
-                let next_cell = region.assign_advice(
+                acc_cell = region.assign_advice(
                     || "range next accumulator",
-                    config.advice[2],
-                    bit_index,
+                    config.advice[1],
+                    bit_index + 1,
                     || next_acc_value,
                 )?;
                 acc_value = next_acc_value;
-                final_acc = Some(next_cell);
+                if bit_index + 1 == 126 {
+                    acc_126 = Some(acc_cell.clone());
+                }
+                if bit_index + 1 == 254 {
+                    acc_254 = Some(acc_cell.clone());
+                }
             }
-            let final_acc = final_acc.ok_or(Error::Synthesis)?;
-            let target_copy = target_cell.copy_advice(
-                || "range target copy",
-                &mut region,
-                config.advice[3],
-                bit_len,
-            )?;
-            region.constrain_equal(final_acc.cell(), target_copy.cell())?;
-            Ok(bits)
+            region.constrain_equal(acc_cell.cell(), target_cell.cell())?;
+            Ok((bits, acc_126, acc_254))
         },
-    )
+    )?;
+    if bit_len == pallas::Base::NUM_BITS as usize {
+        synthesize_pallas_canonicity_check(
+            layouter,
+            config,
+            &label,
+            bits[254].clone(),
+            acc_126.ok_or(Error::Synthesis)?,
+            acc_254.ok_or(Error::Synthesis)?,
+        )?;
+    }
+    Ok(bits)
 }
 
 fn synthesize_packed_bit_subpiece(
@@ -2513,14 +2613,19 @@ fn synthesize_packed_bit_subpiece(
     label: &str,
     bits: &[AssignedCell<pallas::Base, pallas::Base>],
 ) -> Result<AssetOrchardAssignedSubpiece, Error> {
-    if bits.is_empty() {
+    if bits.is_empty() || bits.len() > pallas::Base::CAPACITY as usize {
         return Err(Error::Synthesis);
     }
     layouter.assign_region(
         || format!("{label} packed bit subpiece"),
         |mut region| {
-            let mut acc_value = Value::known(pallas::Base::ZERO);
-            let mut final_acc = None;
+            let mut acc_cell = region.assign_advice_from_constant(
+                || "subpiece accumulator init",
+                config.advice[1],
+                0,
+                pallas::Base::ZERO,
+            )?;
+            let mut acc_value = acc_cell.value().copied();
             for (bit_index, bit) in bits.iter().enumerate() {
                 config.q_range.enable(&mut region, bit_index)?;
                 let weight = two_pow(bit_index);
@@ -2535,31 +2640,20 @@ fn synthesize_packed_bit_subpiece(
                     bit_index,
                     || Value::known(weight),
                 )?;
-                region.assign_advice(
-                    || "subpiece accumulator",
-                    config.advice[1],
-                    bit_index,
-                    || acc_value,
-                )?;
-                let next_cell = region.assign_advice(
+                acc_cell = region.assign_advice(
                     || "subpiece next accumulator",
-                    config.advice[2],
-                    bit_index,
+                    config.advice[1],
+                    bit_index + 1,
                     || next_acc_value,
                 )?;
                 acc_value = next_acc_value;
-                final_acc = Some(next_cell);
             }
-            let final_acc = final_acc.ok_or(Error::Synthesis)?;
-            let packed = region.assign_advice(
-                || "packed subpiece",
-                config.advice[3],
-                bits.len(),
-                || acc_value,
-            )?;
-            region.constrain_equal(final_acc.cell(), packed.cell())?;
+            // Soundness: every `bit_cell` is boolean-constrained by `q_range`, `acc_0` is
+            // constant-constrained to `0`, each step enforces `acc_{i+1} = acc_i + b_i * 2^i`,
+            // and `bits.len() <= pallas::Base::CAPACITY` (254), so `acc_cell` is strictly in
+            // `[0, 2^{bits.len()})` without modular wraparound.
             Ok(AssetOrchardAssignedSubpiece::unsound_unchecked(
-                packed,
+                acc_cell,
                 bits.len(),
             ))
         },
@@ -2826,6 +2920,7 @@ fn invert_or_zero(value: pallas::Base) -> pallas::Base {
 }
 
 include!("asset_orchard_legacy_circuits.rs");
+include!("asset_orchard_pre_cutover_prover.rs");
 include!("asset_orchard_action_builders.rs");
 /// Decodes fixed-size hex into an owner that wipes on drop: the value may be a spend key or `rivk`
 /// (issue #181). The intermediate buffer is wiped on every exit as well.
@@ -2905,7 +3000,11 @@ impl AssetOrchardSwapPinnedMetadata {
                 ASSET_ORCHARD_SWAP_V3_REPLAY_VK_HASH,
                 ASSET_ORCHARD_SWAP_V3_REPLAY_RUNTIME_PINNED_VK_FINGERPRINT,
             ),
-            crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V4 => (
+            crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V4_REPLAY => (
+                ASSET_ORCHARD_SWAP_V4_REPLAY_VK_HASH,
+                ASSET_ORCHARD_SWAP_V4_REPLAY_RUNTIME_PINNED_VK_FINGERPRINT,
+            ),
+            crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V5 => (
                 ASSET_ORCHARD_SWAP_V1_VK_HASH,
                 ASSET_ORCHARD_SWAP_V1_RUNTIME_PINNED_VK_FINGERPRINT,
             ),
@@ -3011,7 +3110,10 @@ fn asset_orchard_swap_vk_attestation_hash_for_circuit(
         crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V3_REPLAY => {
             ASSET_ORCHARD_SWAP_V3_REPLAY_VK_ATTESTATION.as_bytes()
         }
-        crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V4 => {
+        crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V4_REPLAY => {
+            ASSET_ORCHARD_SWAP_V4_REPLAY_VK_ATTESTATION.as_bytes()
+        }
+        crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V5 => {
             ASSET_ORCHARD_SWAP_V1_VK_ATTESTATION.as_bytes()
         }
         _ => {
@@ -3187,7 +3289,11 @@ fn validate_swap_vk_artifact_header(
             ASSET_ORCHARD_SWAP_V3_REPLAY_VK_HASH,
             ASSET_ORCHARD_SWAP_V3_REPLAY_RUNTIME_PINNED_VK_FINGERPRINT,
         ),
-        crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V4 => (
+        crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V4_REPLAY => (
+            ASSET_ORCHARD_SWAP_V4_REPLAY_VK_HASH,
+            ASSET_ORCHARD_SWAP_V4_REPLAY_RUNTIME_PINNED_VK_FINGERPRINT,
+        ),
+        crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V5 => (
             ASSET_ORCHARD_SWAP_V1_VK_HASH,
             ASSET_ORCHARD_SWAP_V1_RUNTIME_PINNED_VK_FINGERPRINT,
         ),
@@ -3425,7 +3531,11 @@ impl AssetOrchardPrivateEgressPinnedMetadata {
                 ASSET_ORCHARD_PRIVATE_EGRESS_V1_REPLAY_VK_HASH,
                 ASSET_ORCHARD_PRIVATE_EGRESS_V1_REPLAY_RUNTIME_PINNED_VK_FINGERPRINT,
             ),
-            crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2 => (
+            crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2_REPLAY => (
+                ASSET_ORCHARD_PRIVATE_EGRESS_V2_REPLAY_VK_HASH,
+                ASSET_ORCHARD_PRIVATE_EGRESS_V2_REPLAY_RUNTIME_PINNED_VK_FINGERPRINT,
+            ),
+            crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V3 => (
                 ASSET_ORCHARD_PRIVATE_EGRESS_V1_VK_HASH,
                 ASSET_ORCHARD_PRIVATE_EGRESS_V1_RUNTIME_PINNED_VK_FINGERPRINT,
             ),
@@ -3534,7 +3644,10 @@ fn asset_orchard_private_egress_vk_attestation_hash_for_circuit(
         crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V1_REPLAY => {
             ASSET_ORCHARD_PRIVATE_EGRESS_V1_REPLAY_VK_ATTESTATION.as_bytes()
         }
-        crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2 => {
+        crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2_REPLAY => {
+            ASSET_ORCHARD_PRIVATE_EGRESS_V2_REPLAY_VK_ATTESTATION.as_bytes()
+        }
+        crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V3 => {
             ASSET_ORCHARD_PRIVATE_EGRESS_V1_VK_ATTESTATION.as_bytes()
         }
         _ => {
@@ -3709,7 +3822,11 @@ fn validate_private_egress_vk_artifact_header(
             ASSET_ORCHARD_PRIVATE_EGRESS_V1_REPLAY_VK_HASH,
             ASSET_ORCHARD_PRIVATE_EGRESS_V1_REPLAY_RUNTIME_PINNED_VK_FINGERPRINT,
         ),
-        crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2 => (
+        crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2_REPLAY => (
+            ASSET_ORCHARD_PRIVATE_EGRESS_V2_REPLAY_VK_HASH,
+            ASSET_ORCHARD_PRIVATE_EGRESS_V2_REPLAY_RUNTIME_PINNED_VK_FINGERPRINT,
+        ),
+        crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V3 => (
             ASSET_ORCHARD_PRIVATE_EGRESS_V1_VK_HASH,
             ASSET_ORCHARD_PRIVATE_EGRESS_V1_RUNTIME_PINNED_VK_FINGERPRINT,
         ),

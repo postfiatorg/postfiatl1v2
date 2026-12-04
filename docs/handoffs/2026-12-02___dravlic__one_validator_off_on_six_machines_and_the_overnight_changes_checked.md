@@ -63,3 +63,28 @@ Only on your side (first asked):
 - Six machines: [#415 comment](https://github.com/postfiatorg/postfiatl1v2/pull/415#issuecomment-7347829320)
 - #366: [comment](https://github.com/postfiatorg/postfiatl1v2/pull/366#issuecomment-7340520129); #391: [comment](https://github.com/postfiatorg/postfiatl1v2/pull/391#issuecomment-7340558702)
 - Docs: [#462](https://github.com/postfiatorg/postfiatl1v2/pull/462)
+
+## End of session (15:20 UTC)
+
+**A lead on the live slowdown.** Replaying the live chain on a machine of the live size (2 CPU / 4 GB) and reading the code shows the per-block cost grows with one table:
+
+- The ledger is stored as one JSON record (redb since height 930, `transactional.rs:1238-1246`, written whole at `:3958`). Every apply decodes it several times (`batch_snapshot.rs:651, 718`; `fastpay_recovery_node.rs:1290`), the state root hashes all of it (`state_commitment.rs:35-107`, fences at `:1836-1842`), and every commit rewrites it whole (`storage_commit.rs:3174`).
+- `fastpay_version_fences` is never pruned (pushes at `transactional.rs:5325, 5464`; no removal anywhere): 43 fences at height 1915, 777 at 2059, about 53 KB each, 41.6 MB of the 49.6 MB ledger.
+- Measured: one whole-ledger decode (`status`) takes 0.03 s at 22 fences and 0.7 to 1.0 s at 799; an apply on a copy with 799 fences spends about 0.7 s more before execution starts. The replay's apply time rose from 316 to 1128 ms over the first 63 blocks.
+- The transport validator runs `status()` (one whole decode) for every request except vote requests and batches (`transport_runtime.rs:1257-1293`).
+- Not measured yet: an end-to-end apply above height 63 at the live fence count. The number of files in `transport_inbox` and `consensus-v2-qcs` does not matter (write-only, or fixed by #387).
+
+The direction this points to: prune decided fences (or keep them outside the ledger record), and stop decoding the whole ledger for `status`. To confirm on many machines next.
+
+**The rest of the afternoon:**
+
+- #406 and #409: every check is green, but review points of 1 December are still open (#406: the direct RPC catch-up path has no total deadline; #409: the byte budget and a race at start-up). The two change the same test file, so the second one needs `main` merged in. Not merged.
+- #403: `36e1a4c48` handles the case the earlier read found (a rotation admitted before the governance BFT gate that would leave two active validators on one key is now recorded as refused at activation, instead of making the blocks at that height uncommittable). Its second read asks for changes: one blocking (the pfUSDC committee lookup applies a registry update that was recorded as refused) and three medium. Not ready.
+- [#467](https://github.com/postfiatorg/postfiatl1v2/pull/467), draft: `safe_rollout` refuses a row whose signer shape does not match the host (the #423 finding). Read by the second reader and approved at `75163764f` (15:16 UTC), with four optional polish notes; it merges once its checks pass on current `main`.
+- [#468](https://github.com/postfiatorg/postfiatl1v2/pull/468), draft: #371's attendance votes are resent after every apply, pushed or pulled, and a vote that arrives before its block is kept and counted. The second reader asked for four changes (the relay budget for repeated or out-of-range messages, temporary files that the buffer clean-up can remove, limits on the early-vote buffer, a store that is opened on every applied block), and its new test fails on GitHub's runner. Not ready; the changes are my next step on it. #371's other point (f + 1 counts blocks, not proposers) needs a choice of yours: `header.proposer` differs by view for the same block id, so counting distinct proposers needs a view-independent identity bound into the block clock fields, for example a signed stamp from the validator that sets the time.
+- #415: of the two ways to fix the 4 slow runs of 10 (the quick one, `FASTPAY_ROUTE_WARMUP_ENABLED=false` on the proxy; the proper one, answering `status` and the committee read without the storage writer lease), the meeting of 2 December chose the proper one. It is not written yet; I build it on 3 December.
+- #391's rounding in the exported WASM `parse_rpc_response`: #466 has the same fix with more hardening and is merged; my #471 is closed as superseded.
+
+**Next, ours:** #467 merged once its checks pass; #468's four changes; #403's blocking and medium points; #406's and #409's open points, then `main` merged into the second; #415's proper repair (3 December); the slowdown confirmed on many machines; the receipt paper's machine check.
+
+**Yours:** the view-independent identity for #371's f + 1 rule; the items listed above in this handoff.

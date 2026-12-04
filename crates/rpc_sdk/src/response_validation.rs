@@ -29,7 +29,56 @@ fn validate_status_result(result: &Value) -> Result<(), RpcResponseValidationErr
         "block_tip_hash",
     )?;
     u64_field(result, "mempool_pending")?;
+    validate_status_activation_pair(
+        result,
+        block_height,
+        "orchard_ingress_binding_v1_activation_height",
+        "orchard_ingress_binding_v1_active",
+    )?;
+    validate_status_activation_pair(
+        result,
+        block_height,
+        "asset_orchard_sound_circuits_v1_activation_height",
+        "asset_orchard_sound_circuits_v1_active",
+    )?;
     Ok(())
+}
+
+fn validate_status_activation_pair(
+    result: &Value,
+    block_height: u64,
+    height_field: &str,
+    active_field: &str,
+) -> Result<(), RpcResponseValidationError> {
+    let activation_height = if result.get(height_field).is_some() {
+        let parsed = optional_u64_field_value(result, height_field)?;
+        if parsed == Some(0) {
+            return Err(invalid_result(height_field, "expected positive integer"));
+        }
+        parsed
+    } else {
+        None
+    };
+    let active = if result.get(active_field).is_some() {
+        optional_bool_result_field(result, active_field)?;
+        result.get(active_field).and_then(Value::as_bool)
+    } else {
+        None
+    };
+    match (activation_height, active) {
+        (None, Some(true)) => Err(invalid_result(
+            active_field,
+            format!("cannot be true when {height_field} is unset"),
+        )),
+        (Some(height), Some(flag)) if flag != (block_height >= height) => Err(invalid_result(
+            active_field,
+            format!(
+                "expected {} for block_height {block_height} and {height_field} {height}",
+                block_height >= height
+            ),
+        )),
+        _ => Ok(()),
+    }
 }
 
 fn validate_server_info_result(result: &Value) -> Result<(), RpcResponseValidationError> {
@@ -3262,7 +3311,10 @@ fn validate_shielded_archive_payload(payload: &Value) -> Result<(), RpcResponseV
             "orchard_action_v1" => validate_orchard_action_payload(action)?,
             "orchard_deposit_v1" => validate_orchard_deposit_action_payload(action)?,
             "orchard_withdraw_v1" => validate_orchard_withdraw_action_payload(action)?,
-            "shielded_swap_v1" => validate_shielded_swap_action_payload(action)?,
+            "shielded_swap_v1" => validate_shielded_swap_action_payload(
+                action,
+                AssetOrchardSwapResponseCircuitPolicy::ArchiveHistoricalOrCurrent,
+            )?,
             other => {
                 return Err(invalid_result(
                     "kind",
@@ -4279,9 +4331,52 @@ fn is_supported_offer_state(state: &str) -> bool {
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AssetOrchardSwapResponseCircuitPolicy {
+    /// Archive replay responses may carry any pinned historical or current swap circuit ID (`v3`, `v4`, `v5`).
+    ArchiveHistoricalOrCurrent,
+    /// Unconstrained live batch responses may carry either pre-cutover (`v4`) or sound v1 (`v5`).
+    LiveAnyCutoverGeneration,
+    /// Height-bound live batch responses must carry the exact generation active for `(block_height + 1, activation_height)`.
+    Exact(&'static str),
+}
+
+/// Validates a `shield_batch_swap` RPC response against the exact Asset-Orchard swap circuit
+/// generation expected for the next block (`block_height + 1`) given `activation_height`
+/// (`v4` while unset or below the height, `v5` from the height on).
+pub fn validate_shield_batch_swap_response_for_height(
+    response: &RpcResponse,
+    block_height: u64,
+    activation_height: Option<u64>,
+) -> Result<(), RpcResponseValidationError> {
+    validate_response_kind(response, RpcResponseKind::ShieldBatchSwap)?;
+    if let Some(result) = response.result.as_ref() {
+        let expected_circuit_id =
+            expected_asset_orchard_swap_circuit_id_for_height(block_height, activation_height);
+        validate_shielded_action_batch_result_with_swap_policy(
+            result,
+            "shielded_swap_v1",
+            AssetOrchardSwapResponseCircuitPolicy::Exact(expected_circuit_id),
+        )?;
+    }
+    Ok(())
+}
+
 fn validate_shielded_action_batch_result(
     result: &Value,
     expected_kind: &str,
+) -> Result<(), RpcResponseValidationError> {
+    validate_shielded_action_batch_result_with_swap_policy(
+        result,
+        expected_kind,
+        AssetOrchardSwapResponseCircuitPolicy::LiveAnyCutoverGeneration,
+    )
+}
+
+fn validate_shielded_action_batch_result_with_swap_policy(
+    result: &Value,
+    expected_kind: &str,
+    swap_circuit_policy: AssetOrchardSwapResponseCircuitPolicy,
 ) -> Result<(), RpcResponseValidationError> {
     reject_private_key_material_fields(
         result,
@@ -4304,7 +4399,9 @@ fn validate_shielded_action_batch_result(
             "orchard_action_v1" => validate_orchard_action_payload(action)?,
             "orchard_deposit_v1" => validate_orchard_deposit_action_payload(action)?,
             "orchard_withdraw_v1" => validate_orchard_withdraw_action_payload(action)?,
-            "shielded_swap_v1" => validate_shielded_swap_action_payload(action)?,
+            "shielded_swap_v1" => {
+                validate_shielded_swap_action_payload(action, swap_circuit_policy)?
+            }
             _ => {
                 return Err(invalid_result(
                     "kind",
@@ -4396,7 +4493,10 @@ fn validate_orchard_withdraw_action_payload(
     Ok(())
 }
 
-fn validate_shielded_swap_action_payload(action: &Value) -> Result<(), RpcResponseValidationError> {
+fn validate_shielded_swap_action_payload(
+    action: &Value,
+    circuit_policy: AssetOrchardSwapResponseCircuitPolicy,
+) -> Result<(), RpcResponseValidationError> {
     let swap_json = nonempty_string_field(action, "swap_json")?;
     if swap_json.len() > MAX_RPC_BATCH_ARCHIVE_PAYLOAD_BYTES {
         return Err(invalid_result(
@@ -4424,13 +4524,14 @@ fn validate_shielded_swap_action_payload(action: &Value) -> Result<(), RpcRespon
         .is_some_and(|object| object.contains_key("pool_domain")
             || object.contains_key("randomized_verification_keys"))
     {
-        return validate_asset_orchard_swap_action_payload(&parsed);
+        return validate_asset_orchard_swap_action_payload(&parsed, circuit_policy);
     }
     validate_legacy_shielded_swap_action_payload(&parsed)
 }
 
 fn validate_asset_orchard_swap_action_payload(
     parsed: &Value,
+    circuit_policy: AssetOrchardSwapResponseCircuitPolicy,
 ) -> Result<(), RpcResponseValidationError> {
     for field_name in [
         "version",
@@ -4462,7 +4563,46 @@ fn validate_asset_orchard_swap_action_payload(
         "proof_system_id",
         ASSET_ORCHARD_PROOF_SYSTEM_ID_V1,
     )?;
-    expect_string_eq(parsed, "circuit_id", ASSET_ORCHARD_CIRCUIT_ID_V1)?;
+    let circuit_id = string_field(parsed, "circuit_id")?;
+    match circuit_policy {
+        AssetOrchardSwapResponseCircuitPolicy::ArchiveHistoricalOrCurrent => {
+            if !matches!(
+                circuit_id,
+                ASSET_ORCHARD_SWAP_CIRCUIT_ID_HISTORICAL_V3
+                    | ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER
+                    | ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1
+            ) {
+                return Err(invalid_result(
+                    "circuit_id",
+                    format!(
+                        "expected `{ASSET_ORCHARD_SWAP_CIRCUIT_ID_HISTORICAL_V3}`, `{ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER}`, or `{ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1}`"
+                    ),
+                ));
+            }
+        }
+        AssetOrchardSwapResponseCircuitPolicy::LiveAnyCutoverGeneration => {
+            if !matches!(
+                circuit_id,
+                ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER
+                    | ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1
+            ) {
+                return Err(invalid_result(
+                    "circuit_id",
+                    format!(
+                        "expected `{ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER}` or `{ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1}`"
+                    ),
+                ));
+            }
+        }
+        AssetOrchardSwapResponseCircuitPolicy::Exact(expected) => {
+            if circuit_id != expected {
+                return Err(invalid_result(
+                    "circuit_id",
+                    format!("expected `{expected}`"),
+                ));
+            }
+        }
+    }
     lower_hex_field(parsed, "pool_domain", 64)?;
     lower_hex_field(parsed, "anchor", 64)?;
     validate_fixed_hex_array(parsed, "nullifiers", 2, 64)?;

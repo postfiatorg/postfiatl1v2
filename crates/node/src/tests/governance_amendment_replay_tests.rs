@@ -670,7 +670,7 @@ fn governance_amendment_current_value_every_arm_verifies_supersession_and_rollba
             postfiat_types::PQ_REHEARSAL_V1,
             KindSemantics::LastWinsPqFamily,
         ),
-        // Earliest-wins one-way activation kinds (16: 4 Group A + 11 Group B + orchard_ingress_binding_v1)
+        // Earliest-wins one-way activation kinds (17: 4 Group A + 11 Group B + orchard_ingress_binding_v1 + asset_orchard_sound_circuits_v1)
         (
             postfiat_types::GOVERNANCE_KIND_FASTPAY_FEE_V1_ACTIVATION_HEIGHT,
             KindSemantics::EarliestWins,
@@ -689,6 +689,10 @@ fn governance_amendment_current_value_every_arm_verifies_supersession_and_rollba
         ),
         (
             postfiat_types::GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT,
+            KindSemantics::EarliestWins,
+        ),
+        (
+            postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
             KindSemantics::EarliestWins,
         ),
         (

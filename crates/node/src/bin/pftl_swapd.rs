@@ -2191,6 +2191,7 @@ fn public_asset_service_readiness(report: &Value) -> Value {
             "height": report["mirror"]["height"],
             "state_root": report["mirror"]["state_root"],
         },
+        "sound_circuits": report["sound_circuits"],
         "prover_warm": {
             "ready": report["prover_warm"]["ready"],
             "status": report["prover_warm"]["status"],
@@ -3508,5 +3509,78 @@ mod tests {
                 .parent()
                 .expect("test private dir has root"),
         );
+    }
+
+    #[test]
+    fn public_asset_service_readiness_preserves_sound_circuits_cutover_state() {
+        for (effective_height, next_height, active, swap_circuit_id, egress_circuit_id) in [
+            (
+                Value::Null,
+                10u64,
+                false,
+                "asset_orchard.swap.pricing_bound.v4",
+                "asset_orchard.private_egress.v2",
+            ),
+            (
+                json!(12u64),
+                11u64,
+                false,
+                "asset_orchard.swap.pricing_bound.v4",
+                "asset_orchard.private_egress.v2",
+            ),
+            (
+                json!(12u64),
+                12u64,
+                true,
+                "asset_orchard.swap.pricing_bound.v5",
+                "asset_orchard.private_egress.v3",
+            ),
+            (
+                json!(12u64),
+                15u64,
+                true,
+                "asset_orchard.swap.pricing_bound.v5",
+                "asset_orchard.private_egress.v3",
+            ),
+        ] {
+            let raw = json!({
+                "ready": true,
+                "local_only": true,
+                "pool_id": "asset-orchard-v1",
+                "capabilities": {
+                    "private_primary_proof_timing_schema": "postfiat.asset_orchard.private_primary_proof_timing.v1",
+                    "private_primary_proof_schedule": "output_validity_then_outer_primary",
+                },
+                "mirror": { "height": next_height - 1, "state_root": "11".repeat(48) },
+                "sound_circuits": {
+                    "governance_kind": postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
+                    "effective_height": effective_height,
+                    "next_height": next_height,
+                    "active_at_next_height": active,
+                    "swap_circuit_id": swap_circuit_id,
+                    "private_egress_circuit_id": egress_circuit_id,
+                    "private_primary_circuit_id": egress_circuit_id,
+                },
+                "prover_warm": { "ready": true, "status": "ready", "circuits": {} },
+                "prover_capacity": { "active": false, "limit": 1, "available": true },
+            });
+            let public = public_asset_service_readiness(&raw);
+            assert_eq!(
+                public["sound_circuits"]["active_at_next_height"],
+                json!(active)
+            );
+            assert_eq!(
+                public["sound_circuits"]["swap_circuit_id"],
+                json!(swap_circuit_id)
+            );
+            assert_eq!(
+                public["sound_circuits"]["private_egress_circuit_id"],
+                json!(egress_circuit_id)
+            );
+            assert_eq!(
+                public["sound_circuits"]["private_primary_circuit_id"],
+                json!(egress_circuit_id)
+            );
+        }
     }
 }

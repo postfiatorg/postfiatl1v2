@@ -184,6 +184,35 @@ impl AssetOrchardSwapVerifyingKey {
         })
     }
 
+    fn build_v4_replay() -> Result<Self, AssetOrchardError> {
+        let params = asset_orchard_k15_params()?.clone();
+        let pinned_assembly = decode_swap_vk_artifact_for_circuit(
+            ASSET_ORCHARD_SWAP_V4_REPLAY_VK_EMBEDDED_ARTIFACT,
+            crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V4_REPLAY,
+        )?;
+        let vk = keygen_vk_from_pinned_assembly::<vesta::Affine, LegacyAssetOrchardSwapV4Circuit>(
+            &params,
+            pinned_assembly,
+        )
+        .map_err(|error| {
+            AssetOrchardError::new(
+                "asset_orchard_swap_v4_replay_vk_artifact_reconstruct_failed",
+                error.to_string(),
+            )
+        })?;
+        let metadata = AssetOrchardSwapPinnedMetadata::from_vk_for_circuit(
+            &vk,
+            ASSET_ORCHARD_SWAP_V1_K,
+            crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V4_REPLAY,
+        )?;
+        metadata.validate_release_pin()?;
+        Ok(Self {
+            params,
+            vk,
+            metadata,
+        })
+    }
+
     fn build_v3_replay() -> Result<Self, AssetOrchardError> {
         let params = asset_orchard_k15_params()?.clone();
         let pinned_assembly = decode_swap_vk_artifact_for_circuit(
@@ -237,11 +266,38 @@ impl AssetOrchardSwapVerifyingKey {
         }
     }
 
+    pub fn cached_for_pre_cutover() -> Result<&'static Self, AssetOrchardError> {
+        Self::cached_for_archive_replay(crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V4_REPLAY)
+    }
+
+    pub fn is_cached_for_circuit(circuit_id: &str) -> bool {
+        match circuit_id {
+            crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V5 => {
+                ASSET_ORCHARD_SWAP_VERIFYING_KEY.get().is_some()
+            }
+            crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V4_REPLAY => {
+                ASSET_ORCHARD_SWAP_V4_REPLAY_VERIFYING_KEY.get().is_some()
+            }
+            crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V3_REPLAY => {
+                ASSET_ORCHARD_SWAP_V3_REPLAY_VERIFYING_KEY.get().is_some()
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn cached_for_archive_replay(
         circuit_id: &str,
     ) -> Result<&'static Self, AssetOrchardError> {
         match circuit_id {
-            crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V4 => Self::cached(),
+            crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V5 => Self::cached(),
+            crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V4_REPLAY => {
+                match ASSET_ORCHARD_SWAP_V4_REPLAY_VERIFYING_KEY
+                    .get_or_init(Self::build_v4_replay)
+                {
+                    Ok(key) => Ok(key),
+                    Err(error) => Err(error.clone()),
+                }
+            }
             crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V3_REPLAY => {
                 match ASSET_ORCHARD_SWAP_V3_REPLAY_VERIFYING_KEY
                     .get_or_init(Self::build_v3_replay)
@@ -290,6 +346,121 @@ impl AssetOrchardSwapVerifyingKey {
     }
 }
 
+enum PreCutoverProvingKeySlotState<T> {
+    Empty,
+    Loaded(Arc<T>),
+    Retired,
+}
+
+/// Independent cache slot for a pre-cutover proving key with a one-way
+/// retirement latch.
+///
+/// - Loading or warming the post-cutover proving key slot never touches this slot.
+/// - `retire()` transitions `Empty`/`Loaded` -> `Retired` once, dropping any
+///   evicted `Arc<T>` outside the write lock while allowing any in-flight proof
+///   holding its own `Arc<T>` to finish safely.
+/// - Once `Retired`, `get_or_init()` always refuses without running keygen.
+struct PreCutoverProvingKeySlot<T> {
+    state: RwLock<PreCutoverProvingKeySlotState<T>>,
+    build_lock: Mutex<()>,
+}
+
+impl<T> PreCutoverProvingKeySlot<T> {
+    const fn new() -> Self {
+        Self {
+            state: RwLock::new(PreCutoverProvingKeySlotState::Empty),
+            build_lock: Mutex::new(()),
+        }
+    }
+
+    fn get_or_init(
+        &self,
+        build: impl FnOnce() -> Result<T, AssetOrchardError>,
+        retired_code: &'static str,
+        retired_message: &'static str,
+    ) -> Result<Arc<T>, AssetOrchardError> {
+        {
+            let guard = self
+                .state
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match &*guard {
+                PreCutoverProvingKeySlotState::Loaded(key) => return Ok(Arc::clone(key)),
+                PreCutoverProvingKeySlotState::Retired => {
+                    return Err(AssetOrchardError::new(retired_code, retired_message));
+                }
+                PreCutoverProvingKeySlotState::Empty => {}
+            }
+        }
+        let _build_guard = self
+            .build_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        {
+            let guard = self
+                .state
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match &*guard {
+                PreCutoverProvingKeySlotState::Loaded(key) => return Ok(Arc::clone(key)),
+                PreCutoverProvingKeySlotState::Retired => {
+                    return Err(AssetOrchardError::new(retired_code, retired_message));
+                }
+                PreCutoverProvingKeySlotState::Empty => {}
+            }
+        }
+        let built = Arc::new(build()?);
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match &*guard {
+            PreCutoverProvingKeySlotState::Retired => {
+                drop(guard);
+                drop(built);
+                Err(AssetOrchardError::new(retired_code, retired_message))
+            }
+            PreCutoverProvingKeySlotState::Loaded(existing) => {
+                let existing = Arc::clone(existing);
+                drop(guard);
+                drop(built);
+                Ok(existing)
+            }
+            PreCutoverProvingKeySlotState::Empty => {
+                *guard = PreCutoverProvingKeySlotState::Loaded(Arc::clone(&built));
+                Ok(built)
+            }
+        }
+    }
+
+    fn retire(&self) -> bool {
+        let evicted = {
+            let mut guard = self
+                .state
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::replace(&mut *guard, PreCutoverProvingKeySlotState::Retired)
+        };
+        let was_cached = matches!(evicted, PreCutoverProvingKeySlotState::Loaded(_));
+        drop(evicted);
+        was_cached
+    }
+
+    fn is_cached(&self) -> bool {
+        self.state
+            .read()
+            .map(|guard| matches!(&*guard, PreCutoverProvingKeySlotState::Loaded(_)))
+            .unwrap_or(false)
+    }
+
+    fn is_retired(&self) -> bool {
+        self.state
+            .read()
+            .map(|guard| matches!(&*guard, PreCutoverProvingKeySlotState::Retired))
+            .unwrap_or(false)
+    }
+}
+
 #[derive(Debug)]
 pub struct AssetOrchardSwapProvingKey {
     params: Params<vesta::Affine>,
@@ -315,9 +486,71 @@ impl AssetOrchardSwapProvingKey {
     }
 
     pub fn cached() -> Result<&'static Self, AssetOrchardError> {
-        match ASSET_ORCHARD_SWAP_PROVING_KEY.get_or_init(Self::build) {
-            Ok(key) => Ok(key),
+        match ASSET_ORCHARD_SWAP_PROVING_KEY.get_or_init(|| Self::build().map(Arc::new)) {
+            Ok(key) => Ok(key.as_ref()),
             Err(error) => Err(error.clone()),
+        }
+    }
+
+    pub fn cached_arc() -> Result<Arc<Self>, AssetOrchardError> {
+        match ASSET_ORCHARD_SWAP_PROVING_KEY.get_or_init(|| Self::build().map(Arc::new)) {
+            Ok(key) => Ok(Arc::clone(key)),
+            Err(error) => Err(error.clone()),
+        }
+    }
+
+    pub fn is_sound_v1_cached() -> bool {
+        matches!(ASSET_ORCHARD_SWAP_PROVING_KEY.get(), Some(Ok(_)))
+    }
+
+    fn build_pre_cutover_v4() -> Result<Self, AssetOrchardError> {
+        let params = asset_orchard_k15_params()?.clone();
+        let full_shape = PreCutoverAssetOrchardSwapV4Circuit::full_shape();
+        let verifying_key = AssetOrchardSwapVerifyingKey::cached_for_pre_cutover()?;
+        let vk = verifying_key.vk.clone();
+        let metadata = verifying_key.metadata.clone();
+        let pk = keygen_pk(&params, vk, &full_shape).map_err(|error| {
+            AssetOrchardError::new("asset_orchard_swap_v4_pk_build_failed", error.to_string())
+        })?;
+        Ok(Self {
+            params,
+            pk,
+            metadata,
+        })
+    }
+
+    pub fn cached_for_pre_cutover() -> Result<Arc<Self>, AssetOrchardError> {
+        ASSET_ORCHARD_SWAP_V4_PRE_CUTOVER_PROVING_KEY.get_or_init(
+            Self::build_pre_cutover_v4,
+            "asset_orchard_swap_v4_pre_cutover_retired",
+            "pre-cutover asset-orchard swap v4 proving key has been retired after sound-circuits activation",
+        )
+    }
+
+    /// Permanently retires and evicts the cached pre-cutover `v4` proving key once
+    /// `asset_orchard_sound_circuits_v1` is active. Returns `true` if a cached key
+    /// was evicted; subsequent calls are no-ops and later pre-cutover requests are
+    /// refused without re-running keygen. The evicted key is dropped outside the
+    /// write lock and any in-flight proof holding an `Arc` finishes safely.
+    pub fn evict_pre_cutover() -> bool {
+        ASSET_ORCHARD_SWAP_V4_PRE_CUTOVER_PROVING_KEY.retire()
+    }
+
+    pub fn is_pre_cutover_cached() -> bool {
+        ASSET_ORCHARD_SWAP_V4_PRE_CUTOVER_PROVING_KEY.is_cached()
+    }
+
+    pub fn is_pre_cutover_retired() -> bool {
+        ASSET_ORCHARD_SWAP_V4_PRE_CUTOVER_PROVING_KEY.is_retired()
+    }
+
+    pub fn cached_for_cutover(
+        sound_circuits_active: bool,
+    ) -> Result<Arc<Self>, AssetOrchardError> {
+        if sound_circuits_active {
+            Self::cached_arc()
+        } else {
+            Self::cached_for_pre_cutover()
         }
     }
 
@@ -340,17 +573,38 @@ impl AssetOrchardSwapProvingKey {
         let instance_column = [&public_instance[..]];
         let instances = [&instance_column[..]];
         let mut transcript = Blake2bWrite::<_, vesta::Affine, Challenge255<_>>::init(vec![]);
-        create_proof(
-            &self.params,
-            &self.pk,
-            std::slice::from_ref(circuit),
-            &instances,
-            &mut rng,
-            &mut transcript,
-        )
-        .map_err(|error| {
-            AssetOrchardError::new("asset_orchard_swap_proof_create_failed", error.to_string())
-        })?;
+        if self.metadata.circuit_id == crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V4_REPLAY {
+            let legacy_circuit = PreCutoverAssetOrchardSwapV4Circuit(circuit.clone());
+            create_proof(
+                &self.params,
+                &self.pk,
+                std::slice::from_ref(&legacy_circuit),
+                &instances,
+                &mut rng,
+                &mut transcript,
+            )
+            .map_err(|error| {
+                AssetOrchardError::new(
+                    "asset_orchard_swap_proof_create_failed",
+                    error.to_string(),
+                )
+            })?;
+        } else {
+            create_proof(
+                &self.params,
+                &self.pk,
+                std::slice::from_ref(circuit),
+                &instances,
+                &mut rng,
+                &mut transcript,
+            )
+            .map_err(|error| {
+                AssetOrchardError::new(
+                    "asset_orchard_swap_proof_create_failed",
+                    error.to_string(),
+                )
+            })?;
+        }
         Ok(transcript.finalize())
     }
 }
@@ -580,6 +834,35 @@ impl AssetOrchardPrivateEgressVerifyingKey {
         })
     }
 
+    fn build_v2_replay() -> Result<Self, AssetOrchardError> {
+        let params = asset_orchard_k15_params()?.clone();
+        let pinned_assembly = decode_private_egress_vk_artifact_for_circuit(
+            ASSET_ORCHARD_PRIVATE_EGRESS_V2_REPLAY_VK_EMBEDDED_ARTIFACT,
+            crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2_REPLAY,
+        )?;
+        let vk = keygen_vk_from_pinned_assembly::<
+            vesta::Affine,
+            LegacyAssetOrchardPrivateEgressV2Circuit,
+        >(&params, pinned_assembly)
+        .map_err(|error| {
+            AssetOrchardError::new(
+                "asset_orchard_private_egress_v2_replay_vk_artifact_reconstruct_failed",
+                error.to_string(),
+            )
+        })?;
+        let metadata = AssetOrchardPrivateEgressPinnedMetadata::from_vk_for_circuit(
+            &vk,
+            ASSET_ORCHARD_PRIVATE_EGRESS_V1_K,
+            crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2_REPLAY,
+        )?;
+        metadata.validate_release_pin()?;
+        Ok(Self {
+            params,
+            vk,
+            metadata,
+        })
+    }
+
     fn build_v1_replay() -> Result<Self, AssetOrchardError> {
         let params = asset_orchard_k15_params()?.clone();
         let pinned_assembly = decode_private_egress_vk_artifact_for_circuit(
@@ -634,11 +917,44 @@ impl AssetOrchardPrivateEgressVerifyingKey {
         }
     }
 
+    pub fn cached_for_pre_cutover() -> Result<&'static Self, AssetOrchardError> {
+        Self::cached_for_archive_replay(
+            crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2_REPLAY,
+        )
+    }
+
+    pub fn is_cached_for_circuit(circuit_id: &str) -> bool {
+        match circuit_id {
+            crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V3 => {
+                ASSET_ORCHARD_PRIVATE_EGRESS_VERIFYING_KEY.get().is_some()
+            }
+            crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2_REPLAY => {
+                ASSET_ORCHARD_PRIVATE_EGRESS_V2_REPLAY_VERIFYING_KEY
+                    .get()
+                    .is_some()
+            }
+            crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V1_REPLAY => {
+                ASSET_ORCHARD_PRIVATE_EGRESS_V1_REPLAY_VERIFYING_KEY
+                    .get()
+                    .is_some()
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn cached_for_archive_replay(
         circuit_id: &str,
     ) -> Result<&'static Self, AssetOrchardError> {
         match circuit_id {
-            crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2 => Self::cached(),
+            crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V3 => Self::cached(),
+            crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2_REPLAY => {
+                match ASSET_ORCHARD_PRIVATE_EGRESS_V2_REPLAY_VERIFYING_KEY
+                    .get_or_init(Self::build_v2_replay)
+                {
+                    Ok(key) => Ok(key),
+                    Err(error) => Err(error.clone()),
+                }
+            }
             crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V1_REPLAY => {
                 match ASSET_ORCHARD_PRIVATE_EGRESS_V1_REPLAY_VERIFYING_KEY
                     .get_or_init(Self::build_v1_replay)
@@ -675,33 +991,9 @@ impl AssetOrchardPrivateEgressVerifyingKey {
             result: "unknown".to_string(),
         };
 
-        let stage_start = std::time::Instant::now();
-        let expected = match AssetOrchardPrivateEgressPinnedMetadata::from_vk_for_circuit(
-            &self.vk,
-            ASSET_ORCHARD_PRIVATE_EGRESS_V1_K,
-            self.metadata.circuit_id,
-        ) {
-            Ok(expected) => expected,
-            Err(error) => {
-                timing.vk_metadata_recompute_ms = asset_orchard_timing_elapsed_ms(stage_start);
-                timing.total_ms = asset_orchard_timing_elapsed_ms(total_start);
-                timing.result = format!("error:{}", error.code());
-                record_asset_orchard_private_egress_proof_verify_timing(timing);
-                return Err(error);
-            }
-        };
-        timing.vk_metadata_recompute_ms = asset_orchard_timing_elapsed_ms(stage_start);
-        if expected != self.metadata {
-            let error = AssetOrchardError::new(
-                "asset_orchard_private_egress_vk_metadata_mismatch",
-                "AssetOrchard private egress verifying key metadata changed after build",
-            );
-            timing.total_ms = asset_orchard_timing_elapsed_ms(total_start);
-            timing.result = format!("error:{}", error.code());
-            record_asset_orchard_private_egress_proof_verify_timing(timing);
-            return Err(error);
-        }
-
+        // The cached key is pinned and release-validated during build (matching
+        // `AssetOrchardSwapVerifyingKey::verify_proof`); keep the timing field at
+        // 0.0 instead of debug-walking the full Halo2 VK on every proof verification.
         let stage_start = std::time::Instant::now();
         let instance_column = [&public_instance[..]];
         let instances = [&instance_column[..]];
@@ -772,9 +1064,74 @@ impl AssetOrchardPrivateEgressProvingKey {
     }
 
     pub fn cached() -> Result<&'static Self, AssetOrchardError> {
-        match ASSET_ORCHARD_PRIVATE_EGRESS_PROVING_KEY.get_or_init(Self::build) {
-            Ok(key) => Ok(key),
+        match ASSET_ORCHARD_PRIVATE_EGRESS_PROVING_KEY.get_or_init(|| Self::build().map(Arc::new)) {
+            Ok(key) => Ok(key.as_ref()),
             Err(error) => Err(error.clone()),
+        }
+    }
+
+    pub fn cached_arc() -> Result<Arc<Self>, AssetOrchardError> {
+        match ASSET_ORCHARD_PRIVATE_EGRESS_PROVING_KEY.get_or_init(|| Self::build().map(Arc::new)) {
+            Ok(key) => Ok(Arc::clone(key)),
+            Err(error) => Err(error.clone()),
+        }
+    }
+
+    pub fn is_sound_v1_cached() -> bool {
+        matches!(ASSET_ORCHARD_PRIVATE_EGRESS_PROVING_KEY.get(), Some(Ok(_)))
+    }
+
+    fn build_pre_cutover_v2() -> Result<Self, AssetOrchardError> {
+        let params = asset_orchard_k15_params()?.clone();
+        let full_shape = PreCutoverAssetOrchardPrivateEgressV2Circuit::full_shape();
+        let verifying_key = AssetOrchardPrivateEgressVerifyingKey::cached_for_pre_cutover()?;
+        let vk = verifying_key.vk.clone();
+        let metadata = verifying_key.metadata.clone();
+        let pk = keygen_pk(&params, vk, &full_shape).map_err(|error| {
+            AssetOrchardError::new(
+                "asset_orchard_private_egress_v2_pk_build_failed",
+                error.to_string(),
+            )
+        })?;
+        Ok(Self {
+            params,
+            pk,
+            metadata,
+        })
+    }
+
+    pub fn cached_for_pre_cutover() -> Result<Arc<Self>, AssetOrchardError> {
+        ASSET_ORCHARD_PRIVATE_EGRESS_V2_PRE_CUTOVER_PROVING_KEY.get_or_init(
+            Self::build_pre_cutover_v2,
+            "asset_orchard_private_egress_v2_pre_cutover_retired",
+            "pre-cutover asset-orchard private-egress v2 proving key has been retired after sound-circuits activation",
+        )
+    }
+
+    /// Permanently retires and evicts the cached pre-cutover `v2` proving key once
+    /// `asset_orchard_sound_circuits_v1` is active. Returns `true` if a cached key
+    /// was evicted; subsequent calls are no-ops and later pre-cutover requests are
+    /// refused without re-running keygen. The evicted key is dropped outside the
+    /// write lock and any in-flight proof holding an `Arc` finishes safely.
+    pub fn evict_pre_cutover() -> bool {
+        ASSET_ORCHARD_PRIVATE_EGRESS_V2_PRE_CUTOVER_PROVING_KEY.retire()
+    }
+
+    pub fn is_pre_cutover_cached() -> bool {
+        ASSET_ORCHARD_PRIVATE_EGRESS_V2_PRE_CUTOVER_PROVING_KEY.is_cached()
+    }
+
+    pub fn is_pre_cutover_retired() -> bool {
+        ASSET_ORCHARD_PRIVATE_EGRESS_V2_PRE_CUTOVER_PROVING_KEY.is_retired()
+    }
+
+    pub fn cached_for_cutover(
+        sound_circuits_active: bool,
+    ) -> Result<Arc<Self>, AssetOrchardError> {
+        if sound_circuits_active {
+            Self::cached_arc()
+        } else {
+            Self::cached_for_pre_cutover()
         }
     }
 
@@ -797,20 +1154,40 @@ impl AssetOrchardPrivateEgressProvingKey {
         let instance_column = [&public_instance[..]];
         let instances = [&instance_column[..]];
         let mut transcript = Blake2bWrite::<_, vesta::Affine, Challenge255<_>>::init(vec![]);
-        create_proof(
-            &self.params,
-            &self.pk,
-            std::slice::from_ref(circuit),
-            &instances,
-            &mut rng,
-            &mut transcript,
-        )
-        .map_err(|error| {
-            AssetOrchardError::new(
-                "asset_orchard_private_egress_proof_create_failed",
-                error.to_string(),
+        if self.metadata.circuit_id
+            == crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2_REPLAY
+        {
+            let legacy_circuit = PreCutoverAssetOrchardPrivateEgressV2Circuit(circuit.clone());
+            create_proof(
+                &self.params,
+                &self.pk,
+                std::slice::from_ref(&legacy_circuit),
+                &instances,
+                &mut rng,
+                &mut transcript,
             )
-        })?;
+            .map_err(|error| {
+                AssetOrchardError::new(
+                    "asset_orchard_private_egress_proof_create_failed",
+                    error.to_string(),
+                )
+            })?;
+        } else {
+            create_proof(
+                &self.params,
+                &self.pk,
+                std::slice::from_ref(circuit),
+                &instances,
+                &mut rng,
+                &mut transcript,
+            )
+            .map_err(|error| {
+                AssetOrchardError::new(
+                    "asset_orchard_private_egress_proof_create_failed",
+                    error.to_string(),
+                )
+            })?;
+        }
         Ok(transcript.finalize())
     }
 }
@@ -865,6 +1242,37 @@ pub fn build_asset_orchard_private_egress_action(
     policy_id: &str,
     disclosure_hash: &str,
     pool_output_commitments: &[String],
+) -> Result<AssetOrchardPrivateEgressBuildResult, AssetOrchardError> {
+    build_asset_orchard_private_egress_action_with_cutover(
+        chain_id,
+        genesis_hash,
+        protocol_version,
+        input_note,
+        to,
+        asset_id,
+        amount,
+        fee,
+        policy_id,
+        disclosure_hash,
+        pool_output_commitments,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_asset_orchard_private_egress_action_with_cutover(
+    chain_id: &str,
+    genesis_hash: [u8; 32],
+    protocol_version: u32,
+    input_note: AssetOrchardWalletNote,
+    to: &str,
+    asset_id: &str,
+    amount: u64,
+    fee: u64,
+    policy_id: &str,
+    disclosure_hash: &str,
+    pool_output_commitments: &[String],
+    sound_circuits_active: bool,
 ) -> Result<AssetOrchardPrivateEgressBuildResult, AssetOrchardError> {
     let total_start = std::time::Instant::now();
     let mut timing = AssetOrchardPrivateEgressActionBuildTimingReport::default();
@@ -936,6 +1344,8 @@ pub fn build_asset_orchard_private_egress_action(
     let rk = RandomizedVerificationKeyFields::from_affine(rk_point)?;
     timing.nullifier_rvk_ms = asset_orchard_timing_elapsed_ms(stage_start);
 
+    let circuit_id =
+        crate::asset_orchard::active_asset_orchard_private_egress_circuit_id(sound_circuits_active);
     let stage_start = std::time::Instant::now();
     let exit_binding_hash = asset_orchard_private_egress_exit_binding_hash(
         &AssetOrchardPrivateEgressExitBindingPreimage {
@@ -943,7 +1353,7 @@ pub fn build_asset_orchard_private_egress_action(
             genesis_hash,
             protocol_version,
             pool_id: ASSET_ORCHARD_POOL_ID_V1,
-            circuit_id: ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V1,
+            circuit_id,
             pool_domain,
             to,
             asset_id,
@@ -973,7 +1383,7 @@ pub fn build_asset_orchard_private_egress_action(
         + timing.exit_binding_public_fields_circuit_ms;
 
     let stage_start = std::time::Instant::now();
-    let proof_key = AssetOrchardPrivateEgressProvingKey::cached()?;
+    let proof_key = AssetOrchardPrivateEgressProvingKey::cached_for_cutover(sound_circuits_active)?;
     timing.proving_key_cached_ms = asset_orchard_timing_elapsed_ms(stage_start);
     timing.key_build_ms = timing.proving_key_cached_ms;
 
@@ -990,7 +1400,7 @@ pub fn build_asset_orchard_private_egress_action(
         schema: ASSET_ORCHARD_PRIVATE_EGRESS_ACTION_SCHEMA_V1.to_string(),
         pool_id: ASSET_ORCHARD_POOL_ID_V1.to_string(),
         proof_system_id: ASSET_ORCHARD_PROOF_SYSTEM_ID_V1.to_string(),
-        circuit_id: ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V1.to_string(),
+        circuit_id: circuit_id.to_string(),
         pool_domain: AssetOrchardFieldElement::from_field(pool_domain),
         anchor: anchor.clone(),
         nullifier: AssetOrchardFieldElement::from_field(nullifier),
@@ -1015,7 +1425,7 @@ pub fn build_asset_orchard_private_egress_action(
     action.spend_authorization_signature = AssetOrchardSpendAuthSignature::from_orchard(
         &signing_key.randomize(&alpha).sign(OsRng, &sighash),
     );
-    action.validate()?;
+    action.validate_for_sound_circuits(sound_circuits_active)?;
     timing.action_assembly_sighash_signature_ms = asset_orchard_timing_elapsed_ms(stage_start);
     timing.post_proof_ms = timing.action_assembly_sighash_signature_ms;
     timing.total_ms = asset_orchard_timing_elapsed_ms(total_start);
@@ -1048,6 +1458,57 @@ pub fn build_asset_orchard_private_primary_issue_action(
     native_nav_asset_id: &str,
     pool_output_commitments: &[String],
 ) -> Result<AssetOrchardPrivatePrimaryIssueBuildResult, AssetOrchardError> {
+    build_asset_orchard_private_primary_issue_action_with_cutover(
+        chain_id,
+        genesis_hash,
+        protocol_version,
+        input_note,
+        output_note_seed_hex,
+        route_id,
+        subscriber,
+        ethereum_recipient,
+        reservation_id,
+        subscription_nonce,
+        route_epoch,
+        policy_epoch,
+        policy_hash,
+        pricing_nav_epoch,
+        pricing_reserve_packet_hash,
+        mint_amount_atoms,
+        settlement_value_atoms,
+        expires_at_height,
+        settlement_asset_id,
+        native_nav_asset_id,
+        pool_output_commitments,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_asset_orchard_private_primary_issue_action_with_cutover(
+    chain_id: &str,
+    genesis_hash: [u8; 32],
+    protocol_version: u32,
+    input_note: AssetOrchardWalletNote,
+    output_note_seed_hex: &str,
+    route_id: &str,
+    subscriber: &str,
+    ethereum_recipient: &str,
+    reservation_id: &str,
+    subscription_nonce: &str,
+    route_epoch: u64,
+    policy_epoch: u64,
+    policy_hash: &str,
+    pricing_nav_epoch: u64,
+    pricing_reserve_packet_hash: &str,
+    mint_amount_atoms: u64,
+    settlement_value_atoms: u64,
+    expires_at_height: u64,
+    settlement_asset_id: &str,
+    native_nav_asset_id: &str,
+    pool_output_commitments: &[String],
+    sound_circuits_active: bool,
+) -> Result<AssetOrchardPrivatePrimaryIssueBuildResult, AssetOrchardError> {
     build_asset_orchard_private_primary_action(
         chain_id,
         genesis_hash,
@@ -1071,6 +1532,7 @@ pub fn build_asset_orchard_private_primary_issue_action(
         native_nav_asset_id,
         ASSET_ORCHARD_PRIVATE_PRIMARY_ISSUE_ACTION_SCHEMA_V1,
         pool_output_commitments,
+        sound_circuits_active,
     )
 }
 
@@ -1098,6 +1560,57 @@ pub fn build_asset_orchard_private_primary_redeem_action(
     native_nav_asset_id: &str,
     pool_output_commitments: &[String],
 ) -> Result<AssetOrchardPrivatePrimaryIssueBuildResult, AssetOrchardError> {
+    build_asset_orchard_private_primary_redeem_action_with_cutover(
+        chain_id,
+        genesis_hash,
+        protocol_version,
+        input_note,
+        output_note_seed_hex,
+        route_id,
+        owner,
+        settlement_recipient,
+        redemption_id,
+        redemption_nonce,
+        route_epoch,
+        policy_epoch,
+        policy_hash,
+        pricing_nav_epoch,
+        pricing_reserve_packet_hash,
+        nav_amount_atoms,
+        settlement_output_atoms,
+        expires_at_height,
+        settlement_asset_id,
+        native_nav_asset_id,
+        pool_output_commitments,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_asset_orchard_private_primary_redeem_action_with_cutover(
+    chain_id: &str,
+    genesis_hash: [u8; 32],
+    protocol_version: u32,
+    input_note: AssetOrchardWalletNote,
+    output_note_seed_hex: &str,
+    route_id: &str,
+    owner: &str,
+    settlement_recipient: &str,
+    redemption_id: &str,
+    redemption_nonce: &str,
+    route_epoch: u64,
+    policy_epoch: u64,
+    policy_hash: &str,
+    pricing_nav_epoch: u64,
+    pricing_reserve_packet_hash: &str,
+    nav_amount_atoms: u64,
+    settlement_output_atoms: u64,
+    expires_at_height: u64,
+    settlement_asset_id: &str,
+    native_nav_asset_id: &str,
+    pool_output_commitments: &[String],
+    sound_circuits_active: bool,
+) -> Result<AssetOrchardPrivatePrimaryIssueBuildResult, AssetOrchardError> {
     build_asset_orchard_private_primary_action(
         chain_id,
         genesis_hash,
@@ -1121,6 +1634,7 @@ pub fn build_asset_orchard_private_primary_redeem_action(
         native_nav_asset_id,
         ASSET_ORCHARD_PRIVATE_PRIMARY_REDEEM_ACTION_SCHEMA_V1,
         pool_output_commitments,
+        sound_circuits_active,
     )
 }
 
@@ -1148,6 +1662,7 @@ fn build_asset_orchard_private_primary_action(
     native_nav_asset_id: &str,
     schema: &str,
     pool_output_commitments: &[String],
+    sound_circuits_active: bool,
 ) -> Result<AssetOrchardPrivatePrimaryIssueBuildResult, AssetOrchardError> {
     let total_start = std::time::Instant::now();
     let witness_start = std::time::Instant::now();
@@ -1263,8 +1778,10 @@ fn build_asset_orchard_private_primary_action(
     // Validators independently derive this tree's anchor from the public
     // output commitment, so this pinned proof establishes the commitment's
     // asset tag and exact value without revealing the note opening.
+    let circuit_id =
+        crate::asset_orchard::active_asset_orchard_private_egress_circuit_id(sound_circuits_active);
     let output_validity_start = std::time::Instant::now();
-    let output_validity = build_asset_orchard_private_egress_action(
+    let output_validity = build_asset_orchard_private_egress_action_with_cutover(
         chain_id,
         genesis_hash,
         protocol_version,
@@ -1280,6 +1797,7 @@ fn build_asset_orchard_private_primary_action(
         },
         route_id,
         &[output_note.output_commitment.as_hex().to_string()],
+        sound_circuits_active,
     )?;
     let output_validity_proof_action_ns = private_primary_elapsed_ns(output_validity_start);
     let binding_start = std::time::Instant::now();
@@ -1290,7 +1808,7 @@ fn build_asset_orchard_private_primary_action(
             protocol_version,
             schema,
             pool_id: ASSET_ORCHARD_POOL_ID_V1,
-            circuit_id: ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V1,
+            circuit_id,
             pool_domain,
             route_id,
             settlement_asset_id,
@@ -1328,7 +1846,8 @@ fn build_asset_orchard_private_primary_action(
         AssetOrchardPrivateEgressCircuit::new_with_note_witness(input_witness, &public_fields)?;
     let binding_and_outer_circuit_ns = private_primary_elapsed_ns(binding_start);
     let proving_key_start = std::time::Instant::now();
-    let proving_key = AssetOrchardPrivateEgressProvingKey::cached()?;
+    let proving_key =
+        AssetOrchardPrivateEgressProvingKey::cached_for_cutover(sound_circuits_active)?;
     let outer_proving_key_ns = private_primary_elapsed_ns(proving_key_start);
     let proof_start = std::time::Instant::now();
     let proof = proving_key.create_proof(&circuit, OsRng)?;
@@ -1358,7 +1877,7 @@ fn build_asset_orchard_private_primary_action(
         encrypted_output,
         output_validity_action: Box::new(output_validity.action),
         proof_system_id: ASSET_ORCHARD_PROOF_SYSTEM_ID_V1.to_string(),
-        circuit_id: ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V1.to_string(),
+        circuit_id: circuit_id.to_string(),
         pool_domain: AssetOrchardFieldElement::from_field(pool_domain),
         anchor: anchor.clone(),
         nullifier: AssetOrchardFieldElement::from_field(nullifier),
@@ -1371,23 +1890,25 @@ fn build_asset_orchard_private_primary_action(
         proof: AssetOrchardProofBytes::from_bytes(&proof)?,
         spend_authorization_signature: placeholder,
     };
-    let sighash = action.sighash(
+    let sighash = action.sighash_for_sound_circuits(
         chain_id,
         genesis_hash,
         protocol_version,
         settlement_asset_id,
         native_nav_asset_id,
+        sound_circuits_active,
     )?;
     action.spend_authorization_signature = AssetOrchardSpendAuthSignature::from_orchard(
         &signing_key.randomize(&alpha).sign(OsRng, &sighash),
     );
-    action.validate()?;
-    action.verify_spend_authorization(
+    action.validate_for_sound_circuits(sound_circuits_active)?;
+    action.verify_spend_authorization_for_sound_circuits(
         chain_id,
         genesis_hash,
         protocol_version,
         settlement_asset_id,
         native_nav_asset_id,
+        sound_circuits_active,
     )?;
     let action_assembly_and_authorization_ns = private_primary_elapsed_ns(assembly_start);
     Ok(AssetOrchardPrivatePrimaryIssueBuildResult {
@@ -1416,6 +1937,30 @@ pub fn build_asset_orchard_swap_action(
     output_note_seed_hexes: [&str; ASSET_ORCHARD_LEG_COUNT],
     pool_output_commitments: &[String],
     pricing_claim: crate::asset_orchard::AssetOrchardPricingClaim,
+) -> Result<AssetOrchardSwapBuildResult, AssetOrchardError> {
+    build_asset_orchard_swap_action_with_cutover(
+        chain_id,
+        genesis_hash,
+        protocol_version,
+        input_notes,
+        output_note_seed_hexes,
+        pool_output_commitments,
+        pricing_claim,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_asset_orchard_swap_action_with_cutover(
+    chain_id: &str,
+    genesis_hash: [u8; 32],
+    protocol_version: u32,
+    input_notes: [AssetOrchardWalletNote; ASSET_ORCHARD_LEG_COUNT],
+    // Borrowed so the caller's owner (e.g. `Zeroizing<String>`) is the only copy; issue #181.
+    output_note_seed_hexes: [&str; ASSET_ORCHARD_LEG_COUNT],
+    pool_output_commitments: &[String],
+    pricing_claim: crate::asset_orchard::AssetOrchardPricingClaim,
+    sound_circuits_active: bool,
 ) -> Result<AssetOrchardSwapBuildResult, AssetOrchardError> {
     if input_notes[0].output_commitment == input_notes[1].output_commitment {
         return Err(AssetOrchardError::new(
@@ -1548,7 +2093,7 @@ pub fn build_asset_orchard_swap_action(
         true,
         &public_fields,
     )?;
-    let proof_key = AssetOrchardSwapProvingKey::cached()?;
+    let proof_key = AssetOrchardSwapProvingKey::cached_for_cutover(sound_circuits_active)?;
     let proof = proof_key.create_proof(&circuit, OsRng)?;
     let action = signed_asset_orchard_action_from_witnesses(
         chain_id,
@@ -1562,6 +2107,7 @@ pub fn build_asset_orchard_swap_action(
         [&input_signing_keys[0], &input_signing_keys[1]],
         proof,
         pricing_claim,
+        sound_circuits_active,
     )?;
     Ok(AssetOrchardSwapBuildResult {
         action,
@@ -1989,7 +2535,10 @@ fn signed_asset_orchard_action_from_witnesses(
     signing_keys: [&SigningKey<SpendAuth>; ASSET_ORCHARD_LEG_COUNT],
     proof: Vec<u8>,
     pricing_claim: crate::asset_orchard::AssetOrchardPricingClaim,
+    sound_circuits_active: bool,
 ) -> Result<AssetOrchardSwapAction, AssetOrchardError> {
+    let circuit_id =
+        crate::asset_orchard::active_asset_orchard_swap_circuit_id(sound_circuits_active);
     let rk_points = [
         randomized_verification_key_point(&inputs[0])?,
         randomized_verification_key_point(&inputs[1])?,
@@ -2005,7 +2554,7 @@ fn signed_asset_orchard_action_from_witnesses(
         schema: ASSET_ORCHARD_ACTION_SCHEMA_V1.to_string(),
         pool_id: ASSET_ORCHARD_POOL_ID_V1.to_string(),
         proof_system_id: ASSET_ORCHARD_PROOF_SYSTEM_ID_V1.to_string(),
-        circuit_id: ASSET_ORCHARD_CIRCUIT_ID_V1.to_string(),
+        circuit_id: circuit_id.to_string(),
         pool_domain: AssetOrchardFieldElement::from_field(fields.pool_domain),
         anchor: AssetOrchardFieldElement::from_field(fields.anchor),
         nullifiers: fields
@@ -2050,7 +2599,7 @@ fn signed_asset_orchard_action_from_witnesses(
             ))
         })
         .collect::<Result<Vec<_>, AssetOrchardError>>()?;
-    action.validate()?;
+    action.validate_for_sound_circuits(sound_circuits_active)?;
     Ok(action)
 }
 
