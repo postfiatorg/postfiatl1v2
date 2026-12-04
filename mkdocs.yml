@@ -23,6 +23,8 @@ exclude_docs: |
   !specs/wallet-exchange-custody-model.md
   !specs/wallet-mnemonic-design.md
   !specs/fast-validator-reads-20261124.md
+  !specs/network-benchmark-v1.md
+  !specs/validator-set-size-v1.md
   !specs/message-protocol-v1.md
   !specs/consensus-compact-vote-v1.md
   status/**
@@ -279,6 +281,8 @@ nav:
       - Plaintext Key File Boundary: specs/plaintext-key-file-boundary.md
       - Wallet Mnemonic Design: specs/wallet-mnemonic-design.md
       - Fast Validator Reads (2026-11-24): specs/fast-validator-reads-20261124.md
+      - Network Benchmark v1: specs/network-benchmark-v1.md
+      - Validator Set Size v1: specs/validator-set-size-v1.md
       - Message Protocol v1 (Contract C1): specs/message-protocol-v1.md
       - Consensus Compact Vote Format v1: specs/consensus-compact-vote-v1.md
       - Account History Index Runbook: runbooks/account-tx-index.md
