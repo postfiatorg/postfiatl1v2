@@ -93,10 +93,10 @@ Today's ledger is the 53 fields of `LedgerState` (`crates/types/src/market_nav_a
 | `fastpay_policy`, `fastpay_committee` | none; committee epoch | one record; list of at most 64 | Small, read whole |
 | `supply_native`, `supply_asset` | none; asset id | none: summed from whole collections on every root (`crates/node/src/state_commitment.rs:594-650`) and around replayed effects (`crates/node/src/block_replay_wallet.rs:3127`) | Running totals (R11) |
 | `history_ordered` | none | the ordered-history accumulator in the root (`state_commitment.rs:88-102`) | One entry, changes every block |
-| `ordered_batch` | batch id | none: looked up in the history table `ordered_by_id_v1` (`next_ordered_history_commitment`, `crates/storage/src/transactional.rs:1010-1040`) | One small entry per block. In the state because a block is invalid if its batch id was used before (R27) |
+| `ordered_batch` | batch id | none: looked up in the history table `ordered_by_id_v1` (`next_ordered_history_commitment`, `crates/storage/src/transactional.rs:1011-1040`) | One small entry per block. In the state because a block is invalid if its batch id was used before (R27) |
 | NAV, vault bridge, PFTL-Uniswap, fast-lane, finality and route fields | the id each record already has | lists and maps | One namespace per field |
 | `governance_*`, `validator` | per record | one 3.7 MB value; one 24 KB value | |
-| `orchard_nullifier`, `orchard_anchor`, `orchard_output`, `orchard_root` | nullifier; anchor; position; index | lists inside one value, scanned (`crates/types/src/shielded_bridge_governance.rs:357-358`, `:409-410`) | The Orchard note tree itself is unchanged (below) |
+| `orchard_nullifier`, `orchard_anchor`, `orchard_output`, `orchard_root` | nullifier; anchor; position; index | lists inside one value; the nullifier check scans its list (`crates/types/src/shielded_bridge_governance.rs:356-358`, `:409-411`) | The Orchard note tree itself is unchanged (below) |
 | `bridge_*` | per record | one small value | |
 
 The chain id, genesis hash and protocol version, which today are hashed into the root first (`state_commitment.rs:69-75`), are not entries. They are bound in the header root (2.5). Keeping the genesis hash out of the tree is what lets the genesis file name the first tree root (section 5).
@@ -171,7 +171,7 @@ The tree root is `T(all entries, 0)`. This is `reference_root` in the prototype,
 
 | Verifier | Today | With this design |
 |---|---|---|
-| Validators | Each rebuilds the proposal from its own state and compares it byte for byte, root included (`crates/node/src/mempool_proposals.rs:4306`, `:4360`) | The same. Each computes the root from the block's write set and compares |
+| Validators | Each voter rebuilds the proposal from its own state and refuses to vote unless it is equal, root included (`crates/node/src/block_finality.rs:4504`, `:4518`; the builder is `build_transparent_batch_proposal`, `crates/node/src/mempool_proposals.rs:4306`, `:4360`) | The same. Each computes the root from the block's write set and compares |
 | SP1 egress, lane-export and Uniswap-receipt guests | Check finality, then copy `state_root` into their public values. The exit itself is proven against a separate per-block root: `bridge_exit_root`, `external_lane_export_root`, `pftl_uniswap_receipt_root` (`crates/pfusdc_proofs/src/lib.rs:363`, `:145`; `crates/pft_lane_proofs/src/lib.rs:154`; `crates/pftl_uniswap_proofs/src/lib.rs:343`) | No change needed. The root is still 48 opaque bytes to them. New: a guest can also prove one ledger entry with `verify_proof`, about 27 hash calls |
 | Ethereum and Solana verifier contracts | Require the 48-byte field and do not interpret it (`crates/ethereum-contracts/src/PFTLFinalityVerifierV1.sol`, `solana/pfusdc-egress-verifier/src/values.rs:57`) | No change. A contract never checks a state proof itself: SHA3-384 and SHA-384 have no cheap form on the EVM. A state fact reaches a contract only as an SP1 guest's public value |
 | NAVCoin reserve proofs | Bind a PFTL genesis and height, and prove against an EVM state root (`tools/nav-reserve-proof`) | No change |
@@ -213,7 +213,7 @@ A new chain has a new chain id and validator set, so every deployed verifier is 
 
 **The rule behind the split (R20):** signature and certificate bytes are never in consensus state. They are evidence that a transition was allowed. The state keeps the result and a digest of the evidence.
 
-This is step 2 of #506 carried to the new chain. One thing follows from it: the committee rotation that re-encodes every fence (`crates/execution/src/owned_transfer_recovery.rs:1752-1765`) cannot exist in this form, because no transaction may walk a namespace (R2). A fence is encoded one way for its whole life.
+This is step 2 of #506 carried to the new chain. One thing follows from it. Today, when a governance update installs a committee with commitment version 2, the code walks every reveal and every fence to check that each still encodes under that version (`crates/execution/src/owned_transfer_recovery.rs:1752-1765`). It does not rewrite them. That walk cannot exist in this form, because no transaction may walk a namespace (R2). It is also not needed: here a fence has one encoding for its whole life.
 
 **The certificates still take disk, and nobody is required to keep them.** A fast-payment certificate is 52.6 KB on the live chain (five ML-DSA-65 signatures written in hex). Ten million payments are about 526 GB of certificates. This design moves them out of the state. It does not make them smaller: they are in the blocks that anchored them, and block history at that size does not fit the 200 GB disk of decision 8. That is the history-growth problem of milestone 11, item 7.5, and the compact vote format, not this spec, is what reduces it. Under this design a validator may prune them, because no rule reads a certificate after its fence is in the state. What is lost then is the evidence, not the result: the fence's digest still says which certificate it was, and an archive that kept it can show it. Whether some party must keep them is for the founder (Q3). N9 counts the state and its tree only.
 
@@ -278,7 +278,7 @@ All lines are at `bdf79d75d`. "Whole-ledger read" means: decode the one `ledger`
 |---|---|---|
 | The table and its fixed keys `ledger`, `governance`, `shielded`, `bridge`, `node_state` | `crates/storage/src/transactional.rs:81`, `:103-110` | State moves to keyed tables. `node_state` stays one local row |
 | Read one whole value, check its tag, decode | `current_state_raw` `:1220-1237`, `ledger()` `:1245-1247`, `NodeStore::read_ledger` `crates/storage/src/lib.rs:478-486` | `get(namespace, id)` returning one entry. `read_ledger` does not exist on the new chain |
-| Write whole values in the block's transaction | `:3950-3965`, `insert_state_json` `:4029-4046`, `encode_json` `:4395` | Write the block's write set, staged nodes and root record in the same transaction |
+| Write whole values in the block's transaction | `write_current_state` `:3948-3965`, `insert_state_json` `:4029-4046`, `encode_json` `:4395` | Write the block's write set, staged nodes and root record in the same transaction |
 | Size limits of 256 MiB | `MAX_CURRENT_STATE_BYTES` `:68`; `MAX_STATE_FILE_BYTES` `crates/storage/src/lib.rs:78`, checked by `validate_state_file_value_size` `:122-129` | Removed for state. Replaced by a size cap per entry (R21) and a cap on a block's write set (R19) |
 | Integrity tag over each stored value | `authenticated_value` `:4304`, `decode_authenticated_value` `:4319` | Kept, per row |
 | Whole-store integrity scan and checkpoint import | `verify_logical_integrity` `:2195`, `verify_and_mark_full_integrity` `:2800` | Gains the `verify-state` recomputation (R15) |
@@ -288,11 +288,11 @@ All lines are at `bdf79d75d`. "Whole-ledger read" means: decode the one `ledger`
 | What | Where | Change |
 |---|---|---|
 | The root: one SHA3-384 over one byte string built from everything, every list sorted on each call | `replicated_state_root_v2` `crates/node/src/state_commitment.rs:35-107`; `append_ledger_state` `:1284`; `append_shielded_state` `:2126`; `append_bridge_state` `:2219`; `append_governance_state` `:1122` | Replaced by the tree root of 2.3 and the header root of 2.5 |
-| The fences inside the root, with certificates under commitment version 2 | `:1826-1842` | A fence is one entry without its certificate |
+| The fences inside the root, with certificates under commitment version 2 | `:1834-1841` | A fence is one entry without its certificate |
 | Supply-cap check inside every root | `:44`, `verify_global_issued_asset_supply_caps` `:580-650`, `global_issued_asset_supply` `:651` | The running totals of R11; the whole-collection sum moves to `verify-state` |
 | Native supply sum around replayed effects | `native_pft_live_total` `crates/node/src/block_replay_wallet.rs:3127`, used at `:2235`, `:2283`, `:2360` | The same |
 | Legacy root variants kept for replaying the old chain | `state_commitment.rs:109-478`, `:1043`; chosen in `crates/node/src/storage_commit.rs:2033-2092` | Not carried. The new chain has one root function from block 1 |
-| Root computed for the proposal, again for the commit, a third time by a voter | `crates/node/src/batch_snapshot.rs:52-61`; `storage_commit.rs:2114-2131`; `mempool_proposals.rs:4360` | Once, staged, reused (R3) |
+| Root computed for the proposal, again for the commit, a third time by a voter | `crates/node/src/batch_snapshot.rs:52-61`; `storage_commit.rs:2114-2131`; the voter's rebuild at `crates/node/src/block_finality.rs:4504` | Once, staged, reused (R3) |
 | In the block id and every vote | `crates/ordering_fast/src/consensus_v2.rs:348`, `:1459`; format `:1659`; legacy certificate `crates/node/src/consensus_artifacts.rs:1436` | Unchanged |
 
 ### 3.3 Readers outside the block path that depend on the root's form
@@ -314,12 +314,12 @@ No reader outside the node proves a ledger entry against the PFTL state root tod
 
 ### 3.4 Whole-ledger reads and writes in the node
 
-These are the call sites outside tests that a text search finds at `bdf79d75d`. A reader that reaches the ledger another way would not be in this list; the build check of R2 is what closes that gap. There are 108 lines that call `read_ledger()` in 34 files and 31 that name `read_fastpay_ledger(` in 9 files (definitions and a comment included). Each call decodes the whole ledger. Each becomes reads of the entries it uses.
+These are the call sites outside tests that a text search finds at `bdf79d75d`. A reader that reaches the ledger another way would not be in this list; the build check of R2 is what closes that gap. Inline test modules are left out. There are 89 lines that call `read_ledger()` in 32 files and 26 that name `read_fastpay_ledger(` in 9 files (the definition and import lines included). Each call decodes the whole ledger. Each becomes reads of the entries it uses.
 
 | Group | Where (file: lines) | Becomes |
 |---|---|---|
 | Apply a finalized block | `batch_snapshot.rs`: 651, 1103 | The procedure of 2.7 |
-| Build or rebuild a proposal; admit a transaction; prune the mempool | `mempool_proposals.rs`: 1309 (`admission_base_ledger`, called at 49, 224, 386, 563, 733, 810, 914, 1095, 1166, 3126, 6034), 1803, 3352, 3896, 4306, 4386, 4488, 4613, 5149, 5355, 5485, 5599, 5776, 5963 | Admission reads the sender's account and the entries the transaction names |
+| Build or rebuild a proposal; admit a transaction; prune the mempool | `mempool_proposals.rs`: 1309 (`admission_base_ledger`, called at 49, 224, 386, 563, 733, 810, 914, 1095, 1166, 3126), 1803, 3352, 3896, 4306, 4386, 4488, 4613 | Admission reads the sender's account and the entries the transaction names |
 | The business view with pending fast-payment effects | `fastpay_recovery_node.rs`: 1262, 1280, 1305, 1325-1332, 2152, 2196, 3087, 3132, 3321 | An overlay of entries (2.7 step 1) |
 | Scan every confirmed fence against the anchor index, several times per block | `fastpay_pre_state_effects_for_next_block`, `block_replay_wallet.rs`: 2894-2925 | A keyed list of fences not yet anchored |
 | Scan every fence for an input | `owned_transfer_recovery.rs`: 726-741; capacity check 719-724 | One read of `fastpay_fenced_input`. The cap of 65,536 fences goes |
@@ -328,9 +328,9 @@ These are the call sites outside tests that a text search finds at `bdf79d75d`. 
 | Replay and history | `block_replay_wallet.rs`: 147, 1880, 2194; `history.rs`: 441 | Keyed execution, block by block |
 | Shielded and Orchard actions | `shielded_batch_actions.rs`: 323, 433, 1421; `orchard_policy_actions.rs`: 743, 974, 1610, 1778, 2647; `private_action_admission.rs`: 705; `private_pool_snapshot_points.rs`: 195; `asset_orchard_pricing_reads.rs`: 140 | Keyed reads of nullifiers, anchors, balances |
 | Bridges, NAV, vault | `market_bridge.rs`: 5, 72, 208, 462, 502, 919, 1230, 1502, 1522, 1566; `vault_bridge_workflows.rs`: 1069, 1627, 3218; `vault_bridge_conservation.rs`: 484; `pfusdc_tier4.rs`: 43, 242; `ethereum_checkpoint_signing.rs`: 72, 499; `ethereum_receipt_proof_builder.rs`: 47; `external_lane_checkpoint_source.rs`: 206; `external_lane_export_proof.rs`: 61 | Keyed reads of the route, bucket, deposit or receipt named |
-| FastSwap and committees | `fastswap_control_signing.rs`: 85, 629, 652, 660, 721, 760, 800, 929, 1003, 1066, 1111; `fastswap_service.rs`: 86, 267; `fastswap_committee_migration.rs`: 155; `fastpay_committee_prepare.rs`: 100, 459, 876; `pftl_swap_service.rs`: 417, 748; `atomic_swap_rpc.rs`: 157, 394 | Keyed reads |
+| FastSwap and committees | `fastswap_control_signing.rs`: 85; `fastswap_service.rs`: 86, 267; `fastswap_committee_migration.rs`: 155; `fastpay_committee_prepare.rs`: 100, 459; `pftl_swap_service.rs`: 417, 748; `atomic_swap_rpc.rs`: 157, 394 | Keyed reads |
 | Governance, certificates, migration | `governance.rs`: 97, 2806; `consensus_artifacts.rs`: 5102, 5173, 5241, 5301; `storage_migration.rs`: 247, 545 | Keyed reads. The migration to the transactional store is not needed on the new chain |
-| Writers of the whole ledger | `storage_commit.rs`: 2788, 3049, 3206; `storage_migration.rs`: 328-412; `fastpay_recovery_node.rs`: 2955, 3069; `fastswap_service.rs`: 2744-3201; `fastswap_control_signing.rs`: 631-1005; `vault_bridge_conservation.rs`: 1790-1897; `ethereum_checkpoint_signing.rs`: 1046-2051; `history.rs`: 658; `lifecycle_queries.rs`: 831, 868 | Every writer goes through the one commit of 2.7 with a write set |
+| Writers of the whole ledger | `storage_commit.rs`: 2788, 3049, 3206; `storage_migration.rs`: 328, 343, 352, 403, 412; `fastpay_recovery_node.rs`: 2955, 3069; `consensus_artifacts.rs`: 5117, 5188; `history.rs`: 658; `lifecycle_queries.rs`: 831, 868; `mempool_proposals.rs`: 19 | Every writer goes through the one commit of 2.7 with a write set |
 | Execution on the in-memory lists | `crates/execution/src/entrypoints.rs` and the 29 other non-test files of `crates/execution/src`; lookups by scan in `market_nav_asset_types.rs`: 4371-4546 | Reads and writes through a state-view interface (slice 4). This is the largest part of the work |
 
 ## 4. Rules and threats
@@ -473,7 +473,7 @@ Each slice ends in a pull request with its own tests and can be reviewed alone. 
 | 1 | The production tree crate: storage interface, staged update, proofs; `verify_proof` as a separate crate with no storage and no standard library, for guests and the wallet | R4, R5, R9, R17 | Differential tests against `reference_root`; fuzzing of update and verify; hash vectors; a guest build that checks one proof and reports its cycle count for both hashes |
 | 2 | The entry codec and the namespace table for every field of the ledger, governance, shielded and bridge state | R6, R7, R8, R20, R21, R22 | The round trip of R7 on the public live snapshot; rejection vectors; a fuzz target per decoder |
 | 3 | The keyed tables in `crates/storage`: one transaction per block, start-up check | R13, R14 | The crash fixture on the new tables; an altered root record refuses to start |
-| 4 | Execution on a state-view interface, one transaction family at a time. The interface has two implementations: today's `LedgerState` and the keyed store | R2, R11, R12 | Shadow run: all 2,259 blocks of the live chain through both implementations. Receipts must be equal block by block. The changed entries must be equal after the projection of R7, with three listed differences: certificate bytes, the derived entries, and the committee rotation that today re-encodes every fence. The live chain does not use every transaction type, so each family the 2,259 blocks do not cover gets generated cases |
+| 4 | Execution on a state-view interface, one transaction family at a time. The interface has two implementations: today's `LedgerState` and the keyed store | R2, R11, R12 | Shadow run: all 2,259 blocks of the live chain through both implementations. Receipts must be equal block by block. The changed entries must be equal after the projection of R7, with two listed differences: certificate bytes and the derived entries. The live chain does not use every transaction type, so each family the 2,259 blocks do not cover gets generated cases |
 | 5 | The node on the new chain's protocol version: staged root in proposal, vote and commit; reads by key; the whole-ledger reads of 3.4 removed | R1, R3, R10, R19, R23 | Counters per block at two ledger sizes; a local six-validator network; the consensus vector tests |
 | 6 | Snapshot and sync in chunks; `verify-state` | R15, R24 | A sync from three servers with one lying; altered stores |
 | 7 | `state-export`, `import-audit`, genesis with an import | R25, R26 | Synthetic states; the public live snapshot; the dress rehearsal |
@@ -602,7 +602,7 @@ The program is `state-tree-bench` in `crates/state_tree_prototype`. The data, th
 
 **Unsure of, in order of how much it matters:**
 
-1. **Execution moved to keyed reads is the risk, not the tree.** About 140 whole-ledger reads and every execution path change. The shadow run of slice 4 is the control. I have not tried to port one transaction type.
+1. **Execution moved to keyed reads is the risk, not the tree.** About 130 whole-ledger reads and every execution path change. The shadow run of slice 4 is the control. I have not tried to port one transaction type.
 2. **Ordered reads.** I did not survey how many execution paths need "the next entry in order" as the offer book does. Each one needs a keyed index with a limit, and none has a proof (Q9).
 3. **A validator's memory and disk.** Slice 0 ran on a server with 122 GB of memory, where the whole 30 GB store sat in the operating system's cache. A validator has 8 GB. With the operating system's cache dropped before each block, a block of 1,000 writes took 1.0 to 1.3 s where the warm run took 0.2 to 0.4 s. A validator will be somewhere between. On the server's network volume the commit was 5.4 times slower than on its local disk. I do not know the flush cost of the validators' disks. Until slice 0b runs on a validator machine, no target of section 1 is shown for a validator.
 4. **SP1 cost** of a 48-byte SHA-384 or SHA3-384 proof. Not measured (Q1).
@@ -618,4 +618,4 @@ The program is `state-tree-bench` in `crates/state_tree_prototype`. The data, th
 - The benchmark was not run on a validator-class machine, not pinned to a core, and the server was busy with other work.
 - The cold run drops the operating system's cache before each block. It is not a run on an 8 GB machine: the store's own 1 GiB cache stays warm, and the server's disk is not a validator's.
 - No sustained-load run: blocks were timed one at a time, and the separate pruning transaction was timed after each block, not while racing the next one.
-- The line references in section 3 were collected by search at `bdf79d75d` and spot-checked, not each opened.
+- The line references were collected by search at `bdf79d75d`. A second reader then checked about 115 of them in sections 2, 3.1 to 3.3, 4 and 5 against the source, and sampled 19 lines of 3.4; what it found wrong is corrected. The rest of 3.4's lines were not each opened.
