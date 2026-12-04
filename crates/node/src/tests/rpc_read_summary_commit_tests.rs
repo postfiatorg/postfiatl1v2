@@ -744,8 +744,9 @@ fn read_summary_without_the_sound_circuits_height_falls_back_to_the_store() {
     let _ = std::fs::remove_dir_all(&chain.root);
 }
 
-/// With no summary, `status_from_rpc_read_summary` answers nothing and
-/// `read_status` answers as the store does.
+/// With no summary, `status_from_rpc_read_summary` answers nothing; that
+/// check carries the weight. `read_status` then simply calls `status`, so the
+/// comparison after it is only a sanity check.
 pub(super) fn assert_reads_fall_back_to_the_store(data_dir: &Path, case: &str) {
     assert!(
         status_from_rpc_read_summary(data_dir)
@@ -764,8 +765,8 @@ pub(super) fn assert_reads_fall_back_to_the_store(data_dir: &Path, case: &str) {
 }
 
 /// A chain of four validators, transactional from block 1, whose blocks are
-/// all made by transactions (so `history-prune` and a storage migration can
-/// replay them), with consensus v2 and the block clock from `clock` on.
+/// all made by transactions (so a storage migration can replay them), with
+/// consensus v2 and the block clock from `clock` on.
 fn replayable_chain(label: &str, clock: Option<u64>) -> SummaryChain {
     let root = unique_test_dir(&format!("postfiat-read-summary-{label}"));
     let dir = root.join("validator-0");
