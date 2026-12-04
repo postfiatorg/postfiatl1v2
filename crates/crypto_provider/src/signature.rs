@@ -10,9 +10,14 @@
 //! ML-DSA is used in pure mode with a context string (FIPS 204, Algorithms 2
 //! and 3). The pre-hash mode, HashML-DSA, is not reachable from this module.
 //!
-//! SLH-DSA (FIPS 205) is named here and is not built: [`verify`], [`sign`]
-//! and [`keygen`] return [`SignatureError::SchemeNotBuilt`] for it, and
-//! [`AllowedSchemes::new`] refuses a set that contains it.
+//! Both SLH-DSA-256s candidates are available for offline evaluation with
+//! `experimental-slh`. No release enables that feature. Building a primitive
+//! does not add it to the chain's default allowlist.
+
+#[cfg(feature = "experimental-slh")]
+mod slh;
+#[cfg(feature = "experimental-slh")]
+use fips205::{slh_dsa_sha2_256s as sha2_256s, slh_dsa_shake_256s as shake_256s};
 
 use fips204::traits::{KeyGen, SerDes, Signer, Verifier};
 use fips204::{ml_dsa_65, ml_dsa_87};
@@ -28,7 +33,7 @@ pub const ML_DSA_87_PRIVATE_KEY_BYTES: usize = ml_dsa_87::SK_LEN;
 pub const ML_DSA_65_PRIVATE_KEY_BYTES: usize = ml_dsa_65::SK_LEN;
 
 /// FIPS 205 names of the two category 5 "small" parameter sets. Which of the
-/// two the chain uses is not decided; neither is built.
+/// two the new chain uses is a genesis policy decision.
 pub const SLH_DSA_SHA2_256S_ALGORITHM: &str = "SLH-DSA-SHA2-256s";
 pub const SLH_DSA_SHAKE_256S_ALGORITHM: &str = "SLH-DSA-SHAKE-256s";
 /// FIPS 205, Table 2: both 256s sets have the same lengths.
@@ -138,7 +143,10 @@ impl SignatureScheme {
 
     /// Whether this build can sign and verify with the scheme.
     pub const fn is_built(self) -> bool {
-        matches!(self, Self::MlDsa65 | Self::MlDsa87)
+        match self {
+            Self::MlDsa65 | Self::MlDsa87 => true,
+            Self::SlhDsaSha2_256s | Self::SlhDsaShake256s => cfg!(feature = "experimental-slh"),
+        }
     }
 
     const fn bit(self) -> u8 {
@@ -472,6 +480,15 @@ pub fn verify(
             ml_dsa_65_verify_with_context(public_key, message, signature, context)
         }
         SignatureScheme::MlDsa87 => ml_dsa_87_verify(public_key, message, signature, context)?,
+        #[cfg(feature = "experimental-slh")]
+        SignatureScheme::SlhDsaSha2_256s => {
+            slh::verify::<sha2_256s::PublicKey>(scheme, public_key, context, message, signature)?
+        }
+        #[cfg(feature = "experimental-slh")]
+        SignatureScheme::SlhDsaShake256s => {
+            slh::verify::<shake_256s::PublicKey>(scheme, public_key, context, message, signature)?
+        }
+        #[cfg(not(feature = "experimental-slh"))]
         SignatureScheme::SlhDsaSha2_256s | SignatureScheme::SlhDsaShake256s => {
             return Err(SignatureError::SchemeNotBuilt { scheme });
         }
@@ -556,6 +573,10 @@ pub fn validate_public_key(
     match scheme {
         SignatureScheme::MlDsa65 => ml_dsa_65_validate_public_key_inner(public_key),
         SignatureScheme::MlDsa87 => ml_dsa_87_validate_public_key_inner(public_key),
+        // FIPS 205 PK.seed || PK.root has no restrictions beyond its exact length.
+        #[cfg(feature = "experimental-slh")]
+        SignatureScheme::SlhDsaSha2_256s | SignatureScheme::SlhDsaShake256s => Ok(()),
+        #[cfg(not(feature = "experimental-slh"))]
         SignatureScheme::SlhDsaSha2_256s | SignatureScheme::SlhDsaShake256s => {
             Err(SignatureError::SchemeNotBuilt { scheme })
         }
@@ -574,7 +595,7 @@ pub fn sign(
     sign_inner(scheme, private_key, context, message, None)
 }
 
-/// Signs with the caller's 32-byte randomness, so the same inputs give the
+/// ML-DSA only. Signs with the caller's 32-byte randomness, so the same inputs give the
 /// same signature. An all-zero seed is the deterministic variant of FIPS 204.
 pub fn sign_with_seed(
     scheme: SignatureScheme,
@@ -653,6 +674,15 @@ fn sign_inner(
     match scheme {
         SignatureScheme::MlDsa65 => ml_dsa_65_sign_inner(private_key, context, message, seed),
         SignatureScheme::MlDsa87 => ml_dsa_87_sign_inner(private_key, context, message, seed),
+        #[cfg(feature = "experimental-slh")]
+        SignatureScheme::SlhDsaSha2_256s => {
+            slh::sign::<sha2_256s::PrivateKey>(scheme, private_key, context, message, seed)
+        }
+        #[cfg(feature = "experimental-slh")]
+        SignatureScheme::SlhDsaShake256s => {
+            slh::sign::<shake_256s::PrivateKey>(scheme, private_key, context, message, seed)
+        }
+        #[cfg(not(feature = "experimental-slh"))]
         SignatureScheme::SlhDsaSha2_256s | SignatureScheme::SlhDsaShake256s => {
             Err(SignatureError::SchemeNotBuilt { scheme })
         }
@@ -688,6 +718,11 @@ pub fn keygen(scheme: SignatureScheme) -> Result<SignatureKeyPair, SignatureErro
     match scheme {
         SignatureScheme::MlDsa65 => ml_dsa_65_keygen_inner(),
         SignatureScheme::MlDsa87 => ml_dsa_87_keygen_inner(),
+        #[cfg(feature = "experimental-slh")]
+        SignatureScheme::SlhDsaSha2_256s => slh::keygen::<sha2_256s::KG>(scheme),
+        #[cfg(feature = "experimental-slh")]
+        SignatureScheme::SlhDsaShake256s => slh::keygen::<shake_256s::KG>(scheme),
+        #[cfg(not(feature = "experimental-slh"))]
         SignatureScheme::SlhDsaSha2_256s | SignatureScheme::SlhDsaShake256s => {
             Err(SignatureError::SchemeNotBuilt { scheme })
         }
@@ -714,7 +749,7 @@ fn ml_dsa_87_keygen_from_seed_inner(seed: &[u8; 32]) -> SignatureKeyPair {
     }
 }
 
-/// Derives a key pair from a 32-byte seed (FIPS 204, `ML-DSA.KeyGen_internal`).
+/// ML-DSA only. Derives a key pair from a 32-byte seed (FIPS 204, `ML-DSA.KeyGen_internal`).
 /// The same seed gives unrelated keys under different schemes.
 pub fn keygen_from_seed(
     scheme: SignatureScheme,
@@ -723,6 +758,9 @@ pub fn keygen_from_seed(
     match scheme {
         SignatureScheme::MlDsa65 => Ok(ml_dsa_65_keygen_from_seed_inner(seed)),
         SignatureScheme::MlDsa87 => Ok(ml_dsa_87_keygen_from_seed_inner(seed)),
+        #[cfg(feature = "experimental-slh")]
+        SignatureScheme::SlhDsaSha2_256s | SignatureScheme::SlhDsaShake256s => Err(SignatureError::KeyGenerationFailed {scheme, reason:"SLH-DSA key generation needs three independent seeds; wallet derivation is unspecified"}),
+        #[cfg(not(feature = "experimental-slh"))]
         SignatureScheme::SlhDsaSha2_256s | SignatureScheme::SlhDsaShake256s => {
             Err(SignatureError::SchemeNotBuilt { scheme })
         }

@@ -1,0 +1,88 @@
+workspace = { members = ['ffi'], exclude = ["dudect", "fuzz", "wasm"] }
+
+[package]
+name = "fips205"
+version = "0.5.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "FIPS 205: Stateless Hash-Based Digital Signature Standard"
+authors = ["Eric Schorn <eschorn@integritychain.com>"]
+documentation = "https://docs.rs/fips205"
+categories = ["cryptography", "no-std"]
+keywords = ["FIPS205", "slh-dsa", "sphincs", "post-quantum", "signature"]
+repository = "https://github.com/integritychain/fips205"
+# MSRV set at 1.85 for Debian stable (trixie), e.g. https://packages.debian.org/trixie/rustc
+rust-version = "1.85"
+# The NIST ACVP vectors (38 MB) stay in the repository; the published crate omits them, except the
+# keyGen vectors (17 kB), which distribution packages use to test the FFI
+exclude = ["tests/nist_vectors/*", "!tests/nist_vectors/SLH-DSA-keyGen-FIPS205/"]
+
+
+[dependencies]
+zeroize = { version = "1.6.0", default-features = false, features = ["zeroize_derive"] }
+rand_core = { version = "0.6.4", default-features = false }
+sha3 = { version = "0.10.9", default-features = false, features = ["zeroize"] }
+sha2 = { version = "0.10.8", default-features = false }
+
+
+[dev-dependencies]
+# The crate itself, so that every `cargo test` has the NIST hooks. `cargo package` drops this line.
+fips205 = { path = ".", default-features = false, features = ["acvp-internal"] }
+rand_chacha = "0.3.1"
+hex = "0.4.3"
+criterion = "0.5"
+serde_json = "1.0"
+flate2 = "1.0.27"
+# The NIST KAT DRBG that regenerates the SLotH known-answer files
+aes = "0.8.4"
+
+[features]
+default = ["default-rng", "slh-dsa-sha2-128s", "slh-dsa-shake-128s", "slh-dsa-sha2-128f", "slh-dsa-shake-128f",
+    "slh-dsa-sha2-192s", "slh-dsa-shake-192s", "slh-dsa-sha2-192f", "slh-dsa-shake-192f",
+    "slh-dsa-sha2-256s", "slh-dsa-shake-256s", "slh-dsa-sha2-256f", "slh-dsa-shake-256f"]
+default-rng = ["rand_core/getrandom"]
+slh-dsa-sha2-128s = []
+slh-dsa-shake-128s = []
+slh-dsa-sha2-128f = []
+slh-dsa-shake-128f = []
+slh-dsa-sha2-192s = []
+slh-dsa-shake-192s = []
+slh-dsa-sha2-192f = []
+slh-dsa-shake-192f = []
+slh-dsa-sha2-256s = []
+slh-dsa-shake-256s = []
+slh-dsa-sha2-256f = []
+slh-dsa-shake-256f = []
+# Test hook only; not for use in applications.
+# `acvp-internal` lets the NIST tests apply every vector. The tests turn it on above.
+acvp-internal = []
+
+
+[[bench]]
+name = "benchmark"
+harness = false
+required-features = ["default-rng", "slh-dsa-sha2-128s", "slh-dsa-shake-128s", "slh-dsa-sha2-128f",
+    "slh-dsa-shake-128f", "slh-dsa-sha2-192s", "slh-dsa-shake-192s", "slh-dsa-sha2-192f", "slh-dsa-shake-192f",
+    "slh-dsa-sha2-256s", "slh-dsa-shake-256s", "slh-dsa-sha2-256f", "slh-dsa-shake-256f"]
+
+
+[profile.dev]
+# Not 1: at opt-level 1, compiling fips204's benchmark for i686 takes about 6.7 GB, which 32-bit
+# builders (Debian i386 autopkgtest, bug #1148395) cannot allocate. At 3 it takes about 410 MB.
+opt-level = 3
+
+
+[profile.release]
+lto = true
+opt-level = 3
+codegen-units = 1
+
+
+[profile.bench]
+debug = true
+debug-assertions = false
+incremental = false
+lto = true
+opt-level = 3
+overflow-checks = false
+codegen-units = 1

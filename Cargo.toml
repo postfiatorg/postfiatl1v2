@@ -40,6 +40,7 @@ exclude = [
     "programs/pfusdc-sol-ingress",
     "programs/pftl-uniswap-receipt",
     "third_party/fips204",
+    "third_party/fips205",
     "tools/pfusdc-tier4-prover",
     "tools/pftl-uniswap-prover",
     "tools/nav-reserve-proof",
