@@ -232,15 +232,17 @@ validators, 256 + 6 x 99 + 64 = 914 at 100. The example units set
 late-vote relay, the deliveries, the all-votes prepare and precommit requests,
 the own vote and the loop's per-peer queue stop the process instead of failing
 one request, so keep `TasksMax` well above the sum.
-`--max-connections` counts accepts per pass. At the end of a pass,
-connections waiting for their next request close within 250 ms, a request
-still arriving is cut within 250-500 ms, and requests already read are
-answered. From 3 s after the pass end, a stream whose answer the peer does not
-read (its send buffer full) is shut down, so no peer holds the pass end past
-those 3 s; answers still being built are waited for. On a shutdown every
-stream is shut down at once; a request still waiting for a slot is refused as
-`connection`, and the refusal is recorded and logged but usually not
-delivered, as its stream is shut down in the same step. Before this change (N13 of
+`--max-connections` counts accepts per pass. At the end of a pass, a
+connection waiting for its next request closes within 250 ms. A transfer still
+running goes on while it moves: a new connection's first request, a request
+arriving (within `--timeout-ms` for the whole read) and an answer being
+written (within `--timeout-ms` for a whole catch-up answer). One that moves no
+byte for 2 s is cut. Answers being built and requests waiting for a slot are
+waited for. So a stalled peer holds the pass end for 2 s, and a slow peer that
+keeps moving for its total deadlines. On a shutdown every stream is shut down
+at once; a request still waiting for a slot is refused as `connection`, and
+the refusal is recorded and logged but usually not delivered, as its stream is
+shut down in the same step. Before this change (N13 of
 3 December 2026) an open connection held its slot until its idle timeout, so
 at 16 validators and more the pooled vote streams alone took every slot and the
 chain stopped. A rolling upgrade of 16 or more validators still meets that fault

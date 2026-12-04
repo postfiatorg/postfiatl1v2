@@ -1204,37 +1204,57 @@ pub(super) fn transport_validator_serve_inner(
             }
         }
     }
-    // The pass accepts no more. Connections waiting for their next request
-    // close within one idle poll (250 ms), a request still arriving is cut
-    // within 250-500 ms, and requests already read (being answered or
-    // waiting for a slot) are answered. From `TRANSPORT_VALIDATOR_PASS_END_GRACE_MS`
-    // on, a stream whose answer the peer does not take (its send buffer is
-    // full) is shut down, so no peer holds the pass end past the grace; work
-    // (building an answer, an event line) is waited for. On a shutdown every
-    // stream is shut down at once, and a request waiting for a slot is
-    // refused as `connection`, recorded and logged but usually not delivered.
+    // The pass accepts no more. A connection waiting for its next request
+    // closes within one idle poll (250 ms). A transfer still running goes on
+    // while it moves: a new connection's first request, a request arriving
+    // (within `--timeout-ms` for the whole read), an answer being written
+    // (within `--timeout-ms` for a whole catch-up answer, per write call for
+    // the one-line answers). One that moves no byte for
+    // `TRANSPORT_VALIDATOR_PASS_END_STALL_MS` is cut. Work (building an
+    // answer, an event line) and requests waiting for a slot are waited for.
+    // So a stalled peer holds the pass end for the stall window, and a slow
+    // peer that keeps moving for its total deadlines. On a shutdown every
+    // stream is shut down at once, and a request waiting for a slot is refused
+    // as `connection`, recorded and logged but usually not delivered.
     pass_ending.store(true, Ordering::Release);
-    let pass_ended = Instant::now();
-    let grace = Duration::from_millis(TRANSPORT_VALIDATOR_PASS_END_GRACE_MS);
+    let stall = Duration::from_millis(TRANSPORT_VALIDATOR_PASS_END_STALL_MS);
     refused_streams.clear();
 
     let mut cut_connections = BTreeSet::<u64>::new();
+    // Per stream whose answer write is blocked: the bytes it has not had
+    // acknowledged, and when that last changed.
+    let mut blocked_writes = BTreeMap::<u64, (Option<i64>, Instant)>::new();
     while handles.iter().any(|(_, handle)| !handle.is_finished()) {
         if shutdown_signal.load(Ordering::Acquire) {
             was_shutdown = true;
             answers_cut.store(true, Ordering::Release);
         }
-        if was_shutdown || pass_ended.elapsed() >= grace {
-            let streams = active_streams
-                .lock()
-                .map_err(|_| "transport validator active stream lock poisoned".to_string())?;
-            for (connection_index, stream) in streams.iter() {
-                if was_shutdown || transport_stream_write_blocked(stream) {
-                    let _ = stream.shutdown(std::net::Shutdown::Both);
-                    cut_connections.insert(*connection_index);
+        let streams = active_streams
+            .lock()
+            .map_err(|_| "transport validator active stream lock poisoned".to_string())?;
+        for (connection_index, stream) in streams.iter() {
+            let stalled = if was_shutdown {
+                true
+            } else if transport_stream_write_blocked(stream) {
+                let unsent = transport_stream_unsent_bytes(stream);
+                let (seen, moved_at) = blocked_writes
+                    .entry(*connection_index)
+                    .or_insert((unsent, Instant::now()));
+                if unsent.is_some() && unsent != *seen {
+                    *seen = unsent;
+                    *moved_at = Instant::now();
                 }
+                moved_at.elapsed() >= stall
+            } else {
+                blocked_writes.remove(connection_index);
+                false
+            };
+            if stalled {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+                cut_connections.insert(*connection_index);
             }
         }
+        drop(streams);
         thread::sleep(Duration::from_millis(10));
     }
     let connection_count = handles.len() as u64;
@@ -1327,6 +1347,25 @@ fn transport_stream_write_blocked(stream: &TcpStream) -> bool {
     unsafe { libc::poll(&mut poll_fd, 1, 0) == 0 }
 }
 
+/// Bytes written to `stream` that its peer has not acknowledged yet (Linux
+/// `SIOCOUTQ`): a change shows an answer write still moving. `None` where the
+/// system does not tell; a blocked write then counts as stalled.
+fn transport_stream_unsent_bytes(stream: &TcpStream) -> Option<i64> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let mut unsent: libc::c_int = 0;
+        // SAFETY: TIOCOUTQ (SIOCOUTQ on a socket) writes one int to `unsent`.
+        let result = unsafe { libc::ioctl(stream.as_raw_fd(), libc::TIOCOUTQ, &mut unsent) };
+        (result == 0).then_some(i64::from(unsent))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = stream;
+        None
+    }
+}
+
 fn transport_validator_connection_thread() -> thread::Builder {
     let builder = thread::Builder::new();
     #[cfg(test)]
@@ -1358,12 +1397,17 @@ struct TransportValidatorRequestSlots {
 
 /// Waits for the first byte of the next request on an open connection, at
 /// most `idle_close_ms`, then sets `--timeout-ms` per read or write call
-/// (`read_transport_validator_request` bounds the whole read). An idle or ending connection returns the error the read
-/// would have returned, so the caller closes it as before.
+/// (`read_transport_validator_request` bounds the whole read). Once the pass
+/// ends, a connection that has been answered closes at its next poll; a new
+/// connection still gets to send its first request unless it has sent nothing
+/// for `TRANSPORT_VALIDATOR_PASS_END_STALL_MS`. An idle or ending connection
+/// returns the error the read would have returned, so the caller closes it.
 fn wait_for_transport_validator_request(
     stream: &TcpStream,
     request_slots: &TransportValidatorRequestSlots,
+    first_request: bool,
 ) -> Result<(), String> {
+    let stall = Duration::from_millis(TRANSPORT_VALIDATOR_PASS_END_STALL_MS);
     let idle_close = Duration::from_millis(
         request_slots
             .idle_close_ms
@@ -1390,7 +1434,8 @@ fn wait_for_transport_validator_request(
                 ) =>
             {
                 if started.elapsed() >= idle_close
-                    || request_slots.pass_ending.load(Ordering::Acquire)
+                    || (request_slots.pass_ending.load(Ordering::Acquire)
+                        && (!first_request || started.elapsed() >= stall))
                 {
                     return Err(format!("transport validator service read failed: {error}"));
                 }
@@ -1406,9 +1451,9 @@ fn wait_for_transport_validator_request(
 /// Reads one request after its first byte has arrived. `--timeout-ms` bounds
 /// the whole read, not each read call, so a peer sending a byte now and then
 /// cannot hold the connection; once the pass ends, a request still arriving
-/// is cut within 250-500 ms (the reader sees the pass end at its next 250 ms
-/// poll and allows one poll more). The slot is taken after this returns, when
-/// the whole request has arrived.
+/// goes on while it moves and is cut when no byte has come for
+/// `TRANSPORT_VALIDATOR_PASS_END_STALL_MS` (checked at each 250 ms poll). The
+/// slot is taken after this returns, when the whole request has arrived.
 fn read_transport_validator_request(
     stream: &TcpStream,
     request_slots: &TransportValidatorRequestSlots,
@@ -1417,6 +1462,7 @@ fn read_transport_validator_request(
         stream,
         deadline: Instant::now() + Duration::from_millis(request_slots.request_timeout_ms.max(1)),
         pass_ending: &request_slots.pass_ending,
+        last_byte: Instant::now(),
     };
     let line = read_transport_line_from(reader, "transport validator service read")
         .map_err(TransportLineReadError::into_message);
@@ -1432,14 +1478,19 @@ struct TransportValidatorRequestReader<'a> {
     stream: &'a TcpStream,
     deadline: Instant,
     pass_ending: &'a std::sync::atomic::AtomicBool,
+    last_byte: Instant,
 }
 
 impl std::io::Read for TransportValidatorRequestReader<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
         let poll = Duration::from_millis(TRANSPORT_VALIDATOR_IDLE_POLL_MS);
+        let stall = Duration::from_millis(TRANSPORT_VALIDATOR_PASS_END_STALL_MS);
         loop {
-            if self.pass_ending.load(Ordering::Acquire) {
-                self.deadline = self.deadline.min(Instant::now() + poll);
+            if self.pass_ending.load(Ordering::Acquire) && self.last_byte.elapsed() >= stall {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "the request stalled after the pass end (timed out)",
+                ));
             }
             let remaining = self.deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -1458,6 +1509,10 @@ impl std::io::Read for TransportValidatorRequestReader<'_> {
                             | std::io::ErrorKind::TimedOut
                             | std::io::ErrorKind::Interrupted
                     ) => {}
+                Ok(count) if count > 0 => {
+                    self.last_byte = Instant::now();
+                    return Ok(count);
+                }
                 other => return other,
             }
         }
@@ -1627,7 +1682,8 @@ fn handle_transport_validator_connection(
         // (N13): pooled vote streams stay open from every peer.
         drop(request_slot.take());
         let read_start = Instant::now();
-        let line_result = wait_for_transport_validator_request(&stream, request_slots)
+        let line_result =
+            wait_for_transport_validator_request(&stream, request_slots, handled_request_count == 0)
             .and_then(|()| read_transport_validator_request(&stream, request_slots));
         let transport_read_ms = monotonic_elapsed_ms(read_start);
         if let Err(error) = &line_result {

@@ -1252,8 +1252,8 @@ mod request_slot_tests {
     }
 
     #[test]
-    fn pass_end_waits_past_the_grace_for_answers_being_built() {
-        // As above, but the event log stays blocked past the pass-end grace:
+    fn pass_end_waits_past_the_stall_window_for_answers_being_built() {
+        // As above, but the event log stays blocked past the stall window:
         // the 16 handlers are still busy (no peer holds them) and the 17th
         // request still waits for a slot. Neither is cut; all are answered.
         let mut event_log = BlockedEventLog::new("slot-wait-grace");
@@ -1276,21 +1276,128 @@ mod request_slot_tests {
         }
         let mut waiting = TcpStream::connect(&validator.address).expect("connect 17th peer");
         write_request(&mut waiting, &validator.health_request());
-        thread::sleep(Duration::from_millis(TRANSPORT_VALIDATOR_PASS_END_GRACE_MS + 2_000));
+        thread::sleep(Duration::from_millis(TRANSPORT_VALIDATOR_PASS_END_STALL_MS + 2_000));
         let drain = event_log.drain();
         waiting
             .set_read_timeout(Some(Duration::from_secs(10)))
             .expect("read timeout");
-        let answer = read_transport_line(&waiting, "answer after the grace");
+        let answer = read_transport_line(&waiting, "answer after the stall window");
         assert!(
             answer
                 .as_deref()
                 .is_ok_and(|line| transport_envelope_schema(line).as_deref()
                     == Ok(TRANSPORT_HEALTH_RESPONSE_SCHEMA)),
-            "a request waiting for a slot past the grace was not answered: {answer:?}"
+            "a request waiting for a slot past the stall window was not answered: {answer:?}"
         );
         drop(validator);
         drain.join().expect("drain thread");
+    }
+
+    #[test]
+    fn pass_end_answers_a_first_request_that_arrives_after_a_poll() {
+        // One accept per pass, the CLI default: the pass ends right after the
+        // accept. A peer whose first request comes 700 ms later (far, signing
+        // before the write, a busy scheduler) is answered, not cut before its
+        // first byte.
+        let validator = ServedValidator::start_with_budget("late-first", 1, 15_000);
+        let request = validator.health_request();
+        let mut stream = TcpStream::connect(&validator.address).expect("connect peer");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("read timeout");
+        thread::sleep(Duration::from_millis(700));
+        write_request(&mut stream, &request);
+        let line = read_transport_line(&stream, "late first answer");
+        assert!(
+            line.as_deref().is_ok_and(|line| transport_envelope_schema(line).as_deref()
+                == Ok(TRANSPORT_HEALTH_RESPONSE_SCHEMA)),
+            "a first request 700 ms after the final accept was not answered: {line:?}"
+        );
+    }
+
+    #[test]
+    fn pass_end_reads_a_large_request_that_keeps_moving() {
+        // About 1 MiB in 64 KiB pieces every 100 ms; the second accept ends
+        // the pass after the third piece. The read goes on while bytes move.
+        let validator = ServedValidator::start_with_budget("moving-frame", 2, 15_000);
+        let request = validator.health_request();
+        let padded = format!("{{{}{}\n", " ".repeat(1 << 20), &request[1..]);
+        let mut stream = TcpStream::connect(&validator.address).expect("connect peer");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("read timeout");
+        let mut second = None;
+        for (index, piece) in padded.as_bytes().chunks(64 << 10).enumerate() {
+            if stream.write_all(piece).is_err() {
+                break;
+            }
+            if index == 2 {
+                second = Some(TcpStream::connect(&validator.address).expect("connect second peer"));
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        let line = read_transport_line(&stream, "answer to a large request");
+        assert!(
+            line.as_deref().is_ok_and(|line| transport_envelope_schema(line).as_deref()
+                == Ok(TRANSPORT_HEALTH_RESPONSE_SCHEMA)),
+            "a request still moving at the pass end was not answered: {:?}",
+            line.map(|line| line.chars().take(300).collect::<String>())
+        );
+        drop(second);
+    }
+
+    #[test]
+    fn pass_end_lets_a_slow_reader_take_its_whole_answer() {
+        // A 4 KiB send buffer and the smallest receive buffer: one answer
+        // (about 11 KB) fills both. The pass ends, then the peer reads 256
+        // bytes every 100 ms, about 4 s for the answer.
+        let mut validator =
+            ServedValidator::start_with("slow-reader", 2, 15_000, None, None, Some(4_096));
+        let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
+            .expect("peer socket");
+        socket.set_recv_buffer_size(1).expect("receive buffer");
+        let address: std::net::SocketAddr = validator.address.parse().expect("address");
+        socket.connect(&address.into()).expect("connect peer");
+        let mut slow: TcpStream = socket.into();
+        write_request(&mut slow, &validator.health_request());
+        thread::sleep(Duration::from_millis(500));
+        let _second = TcpStream::connect(&validator.address).expect("connect second peer");
+        let serve = validator.serve.take().expect("service thread");
+        thread::sleep(Duration::from_millis(300));
+        assert!(
+            !serve.is_finished(),
+            "the answer write did not block: the buffers are too large for this test"
+        );
+        slow.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("read timeout");
+        let mut received = Vec::new();
+        let mut chunk = [0u8; 256];
+        let started = Instant::now();
+        while !received.ends_with(b"\n") {
+            match std::io::Read::read(&mut slow, &mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => received.extend_from_slice(&chunk[..count]),
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        let line = String::from_utf8_lossy(&received).into_owned();
+        assert!(
+            line.ends_with('\n')
+                && transport_envelope_schema(&line).as_deref()
+                    == Ok(TRANSPORT_HEALTH_RESPONSE_SCHEMA),
+            "a slowly read answer was cut at the pass end after {} bytes and {:?}",
+            received.len(),
+            started.elapsed()
+        );
+        let ended = Instant::now();
+        while !serve.is_finished() && ended.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(serve.is_finished(), "the pass did not end after the answer");
+        serve
+            .join()
+            .expect("service thread")
+            .expect("the pass ends without an error");
     }
 
     #[test]
@@ -1325,7 +1432,7 @@ mod request_slot_tests {
         let _second = TcpStream::connect(&validator.address).expect("connect second peer");
         let serve = validator.serve.take().expect("service thread");
         let started = Instant::now();
-        let bound = Duration::from_millis(TRANSPORT_VALIDATOR_PASS_END_GRACE_MS + 2_000);
+        let bound = Duration::from_millis(TRANSPORT_VALIDATOR_PASS_END_STALL_MS + 2_000);
         while !serve.is_finished() && started.elapsed() < bound {
             thread::sleep(Duration::from_millis(20));
         }
