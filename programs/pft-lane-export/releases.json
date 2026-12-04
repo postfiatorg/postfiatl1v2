@@ -315,6 +315,38 @@
       "program_vkey": "0x003931d4fdbdb454c15e0cd795c47856f4b2e2b87857a966e7f8468b38d8b2b7",
       "cargo_lock_sha256": "09f4fcd95bf6183b89af51a3b1613d38e318562678538848e6cf4c9135a33a54",
       "expected": "programs/pft-lane-export/program-info.json"
+    },
+    {
+      "id": "pft-lane-export-v1-20261204-2",
+      "build_mode": "docker",
+      "build_command": "cargo prove build --docker --tag v6.3.1 --locked --workspace-directory <checkout> --output-directory elf",
+      "source_commit": "45d575c75715485a322b45ff84a676a5b3155923",
+      "workflow": ".github/workflows/pft-lane-export-identity.yml",
+      "reason": "Record pft-lane-export SP1 guest identity after SLH-DSA and signature-registry merges (#514, #512, #517, #515)",
+      "runs": [
+        {
+          "run_id": 47428033949,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "45d575c75715485a322b45ff84a676a5b3155923",
+          "artifact_id": 15891692890,
+          "artifact_digest": "sha256:7bfce12aa067cdb1eaf0e8a25e38254f0098ad3f7fc9325789bddc550f8daa19"
+        },
+        {
+          "run_id": 47431721946,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "45d575c75715485a322b45ff84a676a5b3155923",
+          "artifact_id": 15894447118,
+          "artifact_digest": "sha256:0d598939e29ee724a105a40e8f748861f8affba2cb280b75a1416484684e3c16"
+        }
+      ],
+      "elf_sha256": "6738a844605fe17aa027370778f2f57ca0098fdf17f547972059f0ab157bbdfb",
+      "program_vkey": "0x00dbea750fa75b0101625b7ab5c8949a14f3227a2eee3da68f6c46c9882c4fe7",
+      "cargo_lock_sha256": "09f4fcd95bf6183b89af51a3b1613d38e318562678538848e6cf4c9135a33a54",
+      "expected": "programs/pft-lane-export/program-info.json"
     }
   ]
 }
