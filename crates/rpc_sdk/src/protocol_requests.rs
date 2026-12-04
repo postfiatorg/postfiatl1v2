@@ -1163,6 +1163,10 @@ pub fn shield_batch_swap_request(
         .with_param_value("batch_file", string_value(batch_file))
 }
 
+pub fn read_shielded_swap_json_file(path: impl AsRef<Path>) -> io::Result<String> {
+    read_bounded_text_file(path.as_ref(), "swap JSON", MAX_RPC_SHIELDED_SWAP_JSON_BYTES)
+}
+
 pub fn shield_batch_swap_json_request(
     id: impl Into<String>,
     swap_json: impl Into<String>,

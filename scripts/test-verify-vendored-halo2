@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root="$(cd "$(dirname "$0")/.." && pwd)"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+if [[ $# -eq 0 ]]; then
+  git clone --quiet https://github.com/zcash/halo2.git "$work/upstream"
+  git -C "$work/upstream" checkout --quiet --detach f6200adaa6ca064d8d2eaa6fcc5e2671232d7249
+  set -- "$work/upstream"
+fi
+"$root/scripts/verify-vendored-halo2" "$@"
+mkdir -p "$work/repo/scripts" "$work/repo/third_party"
+cp "$root/scripts/verify-vendored-halo2" "$work/repo/scripts/"
+cp -R "$root/third_party/halo2_proofs" "$work/repo/third_party/"
+echo '# edited package manifest' >> "$work/repo/third_party/halo2_proofs/Cargo.toml"
+if "$work/repo/scripts/verify-vendored-halo2" "$@"; then
+  echo 'edited Cargo.toml passed provenance verification' >&2
+  exit 1
+fi

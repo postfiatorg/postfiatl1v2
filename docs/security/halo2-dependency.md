@@ -58,9 +58,11 @@ From the repository root, run:
 scripts/verify-vendored-halo2
 ```
 
-The verifier compares the local tree with a fresh checkout of the immutable
-upstream commit. It fails closed on an unexpected source file, changed license,
-different upstream revision, or normalized patch mismatch.
+The verifier checks the upstream revision, the file inventory, the license
+hashes and the normalized source patch against upstream (using
+`Cargo.toml.orig` for the upstream manifest). It separately pins the SHA-256
+of the packaged `Cargo.toml` that Cargo builds,
+`63c2f431c3bfd6b44fee7a4caf980a332edbb5d7ca7a49fe1b12801a59dbaa15`.
 
 The pinned Asset-Orchard verifying keys, their fingerprints, and the check that
 regenerates them under this dependency set are in

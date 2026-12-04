@@ -381,16 +381,25 @@ test('local prover readiness requires local-only K=15 hashes', () => {
       k: 15,
       params_hash: 'a'.repeat(96),
       vk_hash: 'b'.repeat(96),
-    }).missing,
+    }, { block_height: 10 }).missing,
     [],
   );
+  for (const activation of [11, 15]) {
+    const chainStatus = { block_height: 10, asset_orchard_sound_circuits_v1_activation_height: activation };
+    const result = normalizeLocalProverReadiness({
+      local_only: true, ready: true, circuit_id: 'asset-orchard-swap-v1', k: 15,
+      params_hash: 'params', vk_hash: 'vk', sound_circuits: null,
+    }, chainStatus);
+    assert.equal(result.ready, false);
+    assert.deepEqual(result.missing, ['sound_circuits']);
+  }
   const bad = normalizeLocalProverReadiness({
     local_only: false,
     ready: true,
     circuit_id: 'asset-orchard-swap-v1',
     k: 14,
     params_hash: 'a'.repeat(96),
-  });
+  }, { block_height: 10 });
   assert.equal(bad.ready, false);
   assert.deepEqual(bad.missing, ['k=15', 'vk_hash', 'local_only']);
 });

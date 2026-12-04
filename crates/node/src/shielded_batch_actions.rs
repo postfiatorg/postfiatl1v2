@@ -213,6 +213,106 @@ pub fn create_shielded_swap_action_batch(
     Ok(batch)
 }
 
+#[derive(Deserialize)]
+struct OrchardCircuitId {
+    circuit_id: String,
+}
+
+fn require_orchard_circuit(id: &str, expected: &str) -> io::Result<()> {
+    if id == expected {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("AssetOrchard batch requires active circuit `{expected}`, got `{id}`"),
+    ))
+}
+
+fn check_primary_circuits(outer: &str, inner_json: &str, expected: &str) -> io::Result<()> {
+    require_orchard_circuit(outer, expected)?;
+    let inner: OrchardCircuitId = serde_json::from_str(inner_json).map_err(invalid_data)?;
+    require_orchard_circuit(&inner.circuit_id, expected)
+}
+
+/// Both consumers read the resident prover response. Check the action file and
+/// the batch that will actually be submitted, including each output proof.
+pub fn private_primary_response_matches_generation(
+    response: &serde_json::Value,
+    operation: &str,
+    active: bool,
+) -> bool {
+    let kind = match operation {
+        "issue" => "asset_orchard_private_primary_issue_v1",
+        "redeem" => "asset_orchard_private_primary_redeem_v1",
+        _ => return false,
+    };
+    let Some([batch_action]) = response["batch"]["actions"].as_array().map(Vec::as_slice) else {
+        return false;
+    };
+    let expected = postfiat_privacy_orchard::active_asset_orchard_private_egress_circuit_id(active);
+    batch_action["kind"].as_str() == Some(kind)
+        && [&response["action"]["payload"], batch_action]
+            .into_iter()
+            .all(|action| {
+                match (
+                    action["circuit_id"].as_str(),
+                    action["output_validity_action_json"].as_str(),
+                ) {
+                    (Some(outer), Some(inner)) => {
+                        check_primary_circuits(outer, inner, expected).is_ok()
+                    }
+                    _ => false,
+                }
+            })
+}
+
+/// Client-side assembly only. Use the same governance snapshot and height as
+/// the atomic wrapper. Consensus hashing and replay use the original builder.
+pub fn assemble_shielded_atomic_batch_for_height(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+    height: u64,
+    actions: Vec<ShieldedAction>,
+) -> io::Result<ShieldedActionBatch> {
+    let active = asset_execution_compatibility_for_genesis_and_governance(genesis, governance)
+        .asset_orchard_sound_circuits_v1_active(height);
+    let egress_id =
+        postfiat_privacy_orchard::active_asset_orchard_private_egress_circuit_id(active);
+    for action in &actions {
+        match action {
+            ShieldedAction::ShieldedSwapV1(swap) => {
+                // ShieldedSwapV1 also carries the separate, non-Asset-Orchard swap.
+                #[derive(Deserialize)]
+                struct SwapHeader {
+                    schema: String,
+                    circuit_id: String,
+                }
+                let header: SwapHeader =
+                    serde_json::from_str(&swap.swap_json).map_err(invalid_data)?;
+                if header.schema != postfiat_privacy_orchard::SHIELDED_SWAP_ACTION_SCHEMA {
+                    require_orchard_circuit(
+                        &header.circuit_id,
+                        postfiat_privacy_orchard::active_asset_orchard_swap_circuit_id(active),
+                    )?;
+                }
+            }
+            ShieldedAction::AssetOrchardPrivateEgressV1(egress) => {
+                require_orchard_circuit(&egress.circuit_id, egress_id)?;
+            }
+            ShieldedAction::AssetOrchardPrivatePrimaryIssueV1(primary)
+            | ShieldedAction::AssetOrchardPrivatePrimaryRedeemV1(primary) => {
+                check_primary_circuits(
+                    &primary.circuit_id,
+                    &primary.output_validity_action_json,
+                    egress_id,
+                )?;
+            }
+            _ => {}
+        }
+    }
+    build_atomic_shielded_action_batch(genesis, actions)
+}
+
 pub fn create_shielded_atomic_batch(
     options: ShieldedAtomicBatchOptions,
 ) -> io::Result<ShieldedActionBatch> {
@@ -279,7 +379,12 @@ pub fn create_shielded_atomic_batch(
         }
         actions.push(source.actions[0].clone());
     }
-    let batch = build_atomic_shielded_action_batch(&genesis, actions)?;
+    let batch = assemble_shielded_atomic_batch_for_height(
+        &genesis,
+        &governance,
+        execution_height,
+        actions,
+    )?;
     consensus_artifacts::check_pq_block(&genesis, &governance, execution_height, [&batch])?;
     reject_unset_orchard_ingress_binding_openings(&genesis, &governance, &batch)?;
     write_shielded_action_batch_file(&options.batch_file, &batch)?;

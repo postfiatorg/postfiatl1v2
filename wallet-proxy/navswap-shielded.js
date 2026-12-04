@@ -9,6 +9,11 @@ const {
     shieldedCertificationPath,
 } = require('./legacy-shielded-certification');
 
+const ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER = 'asset_orchard.swap.pricing_bound.v4';
+const ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1 = 'asset_orchard.swap.pricing_bound.v5';
+const ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER = 'asset_orchard.private_egress.v2';
+const ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1 = 'asset_orchard.private_egress.v3';
+
 // The HTTP-side certifying executions answer this unless the legacy switch is on (S3.3).
 function legacyCertificationRefusal(schema) {
     if (legacyShieldedCertificationEnabled()) return null;
@@ -733,11 +738,6 @@ wss } = runtime;
         };
     }
 
-    const ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER = 'asset_orchard.swap.pricing_bound.v4';
-    const ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1 = 'asset_orchard.swap.pricing_bound.v5';
-    const ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER = 'asset_orchard.private_egress.v2';
-    const ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1 = 'asset_orchard.private_egress.v3';
-
     function isSoundCircuitsPlainObject(value) {
         return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
     }
@@ -1104,7 +1104,7 @@ wss } = runtime;
         }
     }
 
-    async function executeShieldedNavswapProverReadiness() {
+    async function executeShieldedNavswapProverReadiness(rpcRequest = rpcTcpRequest) {
         const config = assetOrchardLocalServiceConfig();
         if (!config.local_only || !config.readiness_endpoint) {
             return {
@@ -1128,18 +1128,18 @@ wss } = runtime;
             const proverWarm = service?.prover_warm || null;
             let soundCircuitsValid = true;
             let soundCircuitsError = null;
-            if (
-                service
-                && Object.prototype.hasOwnProperty.call(service, 'sound_circuits')
-                && service.sound_circuits !== undefined
-                && service.sound_circuits !== null
-            ) {
-                try {
-                    resolveAssetOrchardSoundCircuitsState({ soundCircuits: service.sound_circuits });
-                } catch (error) {
-                    soundCircuitsValid = false;
-                    soundCircuitsError = error?.message || 'invalid sound_circuits readiness';
+            try {
+                const { chainStatus, state } = await readAuthoritativeSoundCircuitsStatus(
+                    rpcRequest, 'sound_circuits_status_invalid', 'prover readiness',
+                );
+                if (service?.sound_circuits != null) {
+                    resolveAssetOrchardSoundCircuitsState({ chainStatus, soundCircuits: service.sound_circuits });
+                } else if (state.activation_height !== null) {
+                    throw new Error('local prover omitted sound_circuits for a governed activation height');
                 }
+            } catch (error) {
+                soundCircuitsValid = false;
+                soundCircuitsError = error.message;
             }
             const ready = Boolean(proverWarm?.ready) && service?.ready !== false && soundCircuitsValid;
             return {
@@ -3335,4 +3335,7 @@ validateShieldedSwapAction,
 validateShieldedSwapSubmit };
 }
 
-module.exports = { create };
+module.exports = { create,
+    ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER, ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1,
+    ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER, ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1,
+};

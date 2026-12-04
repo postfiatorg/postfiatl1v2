@@ -693,7 +693,7 @@ function hasSoundCircuitsCutoverContext(expected = {}) {
   return false;
 }
 
-export function normalizeLocalProverReadiness(payload = {}) {
+export function normalizeLocalProverReadiness(payload = {}, chainStatus = payload?.chain_status) {
   const readiness = isPlainObject(payload) ? payload : {};
   const circuitId = stringField(readiness, ['circuit_id', 'circuitId']);
   const poolId = stringField(readiness, ['pool_id', 'poolId'], ASSET_ORCHARD_POOL_ID);
@@ -715,10 +715,13 @@ export function normalizeLocalProverReadiness(payload = {}) {
   let soundCircuitsError = null;
   if (hasRawSoundCircuits) {
     try {
-      soundCircuits = resolveAssetOrchardSoundCircuitsState({ soundCircuits: rawSoundCircuits });
+      soundCircuits = resolveAssetOrchardSoundCircuitsState({ chainStatus, soundCircuits: rawSoundCircuits });
     } catch (error) {
       soundCircuitsError = error?.message || 'invalid sound_circuits readiness';
     }
+  } else if (!Number.isSafeInteger(chainStatus?.block_height) || chainStatus.block_height < 0
+      || chainStatus.asset_orchard_sound_circuits_v1_activation_height != null) {
+    soundCircuitsError = 'local prover omitted sound_circuits and chain status does not confirm an unset activation height';
   }
   const missing = [];
   if (!poolId) missing.push('pool_id');
@@ -731,7 +734,7 @@ export function normalizeLocalProverReadiness(payload = {}) {
   return {
     local_only: boolField(readiness, ['local_only', 'localOnly'], false),
     ready: boolField(readiness, ['ready'], false) && missing.length === 0,
-    status: stringField(readiness, ['status'], missing.length ? 'not_ready' : 'ready'),
+    status: soundCircuitsError ? 'not_ready' : stringField(readiness, ['status'], missing.length ? 'not_ready' : 'ready'),
     pool_id: poolId,
     circuit_id: circuitId,
     k,
@@ -786,9 +789,9 @@ export class LocalAssetOrchardProverClient {
     this._seenIngressRecipients = new Set();
   }
 
-  async readiness() {
+  async readiness(chainStatus) {
     const payload = await this._request('GET', '/asset-orchard/readiness');
-    return normalizeLocalProverReadiness(payload);
+    return normalizeLocalProverReadiness(payload, chainStatus);
   }
 
   async buildSwapAction(body, expected = {}) {
@@ -814,7 +817,7 @@ export class LocalAssetOrchardProverClient {
       action_json_bytes: payload?.action_json_bytes || actionJson.length,
       verification,
       vault_update: payload?.vault_update || null,
-      readiness: payload?.readiness ? normalizeLocalProverReadiness(payload.readiness) : null,
+      readiness: payload?.readiness ? normalizeLocalProverReadiness(payload.readiness, expected.chainStatus) : null,
     };
   }
 
@@ -849,7 +852,7 @@ export class LocalAssetOrchardProverClient {
       egress_json_bytes: payload?.egress_json_bytes || egressJson.length,
       verification,
       vault_update: payload?.vault_update || null,
-      readiness: payload?.readiness ? normalizeLocalProverReadiness(payload.readiness) : null,
+      readiness: payload?.readiness ? normalizeLocalProverReadiness(payload.readiness, expected.chainStatus) : null,
     };
   }
 
@@ -1075,7 +1078,7 @@ function assertLocalProverUrl(baseUrl) {
   }
 }
 
-export function normalizeShieldedNavswapCapability(rawCapability = {}) {
+export function normalizeShieldedNavswapCapability(rawCapability = {}, chainStatus = rawCapability?.chain_status) {
   const capability = isPlainObject(rawCapability) ? rawCapability : {};
   const registry = normalizeShieldedAssetRegistry(capability);
   const supportedPairs = normalizeShieldedSupportedPairs(capability, registry);
@@ -1084,6 +1087,7 @@ export function normalizeShieldedNavswapCapability(rawCapability = {}) {
   const adapterCanQuote = capability.can_quote === true && supportedPairs.some(pair => pair.ok);
   const proverReadiness = normalizeLocalProverReadiness(
     capability.local_prover || capability.localProver || capability.prover_readiness || {},
+    chainStatus,
   );
   const disabledReasons = [];
   if (capability.enabled !== true) {
@@ -1150,7 +1154,7 @@ export function normalizeShieldedNavswapCapability(rawCapability = {}) {
 export function normalizeShieldedCapabilitiesEnvelope(envelope = {}) {
   const caps = isPlainObject(envelope) ? { ...envelope } : {};
   const routes = isPlainObject(caps.routes) ? { ...caps.routes } : {};
-  routes[SHIELDED_NAVSWAP_ROUTE] = normalizeShieldedNavswapCapability(routes[SHIELDED_NAVSWAP_ROUTE] || {});
+  routes[SHIELDED_NAVSWAP_ROUTE] = normalizeShieldedNavswapCapability(routes[SHIELDED_NAVSWAP_ROUTE] || {}, envelope?.chain_status);
   return {
     ...caps,
     routes,

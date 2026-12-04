@@ -748,7 +748,7 @@ fn prewarm_shielded_verifier_cache_with_pre_cutover(
     include_pre_cutover: bool,
 ) -> Result<TransportShieldedVerifierPrewarmReport, String> {
     let total_start = Instant::now();
-    let requested = std::env::var_os(PREWARM_SHIELDED_VERIFIER_ENV).is_some();
+    let requested = shielded_prewarm_enabled(PREWARM_SHIELDED_VERIFIER_ENV, false);
     eprintln!(
         "INFO {context} shielded verifier prewarm start requested={requested} include_pre_cutover={include_pre_cutover}"
     );
@@ -770,7 +770,7 @@ fn prewarm_shielded_verifier_cache_with_pre_cutover(
         );
         return Ok(report);
     }
-    if shielded_prewarm_component_enabled(PREWARM_ASSET_ORCHARD_SWAP_VERIFIER_ENV) {
+    if shielded_prewarm_enabled(PREWARM_ASSET_ORCHARD_SWAP_VERIFIER_ENV, true) {
         let stage_start = Instant::now();
         postfiat_node::prewarm_asset_orchard_verifying_keys(include_pre_cutover, true, false)
             .map_err(|error| format!("{context} {error}"))?;
@@ -778,7 +778,7 @@ fn prewarm_shielded_verifier_cache_with_pre_cutover(
         report.asset_orchard_swap_verifier_warm = true;
     }
 
-    if shielded_prewarm_component_enabled(PREWARM_ASSET_ORCHARD_PRIVATE_EGRESS_VERIFIER_ENV) {
+    if shielded_prewarm_enabled(PREWARM_ASSET_ORCHARD_PRIVATE_EGRESS_VERIFIER_ENV, true) {
         postfiat_privacy_orchard::reset_asset_orchard_private_egress_timings();
         let stage_start = Instant::now();
         postfiat_node::prewarm_asset_orchard_verifying_keys(include_pre_cutover, false, true)
@@ -800,14 +800,39 @@ fn prewarm_shielded_verifier_cache_with_pre_cutover(
     Ok(report)
 }
 
-fn shielded_prewarm_component_enabled(env_name: &str) -> bool {
+fn shielded_prewarm_enabled(env_name: &str, default: bool) -> bool {
     std::env::var(env_name)
         .ok()
         .map(|value| {
             let value = value.trim();
             !(value == "0" || value.eq_ignore_ascii_case("false") || value.eq_ignore_ascii_case("no"))
         })
-        .unwrap_or(true)
+        .unwrap_or(default)
+}
+
+#[cfg(test)]
+#[test]
+fn explicitly_disabled_verifier_prewarm_skips_both_keys() {
+    // Isolate the process environment from the other transport tests.
+    const CHILD: &str = "POSTFIAT_TEST_PREWARM_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let report = prewarm_shielded_verifier_cache("disabled test").unwrap();
+        assert!(!report.requested);
+        assert!(!report.asset_orchard_swap_verifier_warm);
+        assert!(!report.asset_orchard_private_egress_verifier_warm);
+        return;
+    }
+    for value in ["0", "false"] {
+        assert!(std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("explicitly_disabled_verifier_prewarm_skips_both_keys")
+            .env(CHILD, "1")
+            .env(PREWARM_SHIELDED_VERIFIER_ENV, value)
+            .env(PREWARM_ASSET_ORCHARD_SWAP_VERIFIER_ENV, "0")
+            .env(PREWARM_ASSET_ORCHARD_PRIVATE_EGRESS_VERIFIER_ENV, "0")
+            .status()
+            .unwrap()
+            .success());
+    }
 }
 
 fn transport_startup_after_prewarm<L, P, B, W>(

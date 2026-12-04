@@ -1145,7 +1145,10 @@ async function testShieldedNavswapProverReadinessUsesLocalService() {
       ASSET_ORCHARD_LOCAL_SERVICE_URL: `http://127.0.0.1:${port}`,
       ASSET_ORCHARD_LOCAL_SERVICE_READINESS_TIMEOUT_MS: '1000',
     }, async () => {
-      const readiness = await executeShieldedNavswapProverReadiness();
+      const status = height => async () => ({ ok: true, result: {
+        block_height: 10, asset_orchard_sound_circuits_v1_activation_height: height,
+      } });
+      const readiness = await executeShieldedNavswapProverReadiness(status(null));
       assert.strictEqual(readiness.ok, true);
       assert.strictEqual(readiness.ready, true);
       assert.strictEqual(readiness.status, 'ready');
@@ -1153,6 +1156,11 @@ async function testShieldedNavswapProverReadinessUsesLocalService() {
       assert.strictEqual(readiness.vk_hash, 'swap-vk');
       assert.strictEqual(readiness.prover_warm.prewarm_ready_file, '/tmp/prewarm-ready.json');
       assert.strictEqual(calls, 1);
+      for (const height of [11, 15]) {
+        const legacy = await executeShieldedNavswapProverReadiness(status(height));
+        assert.strictEqual(legacy.ready, false);
+        assert.match(legacy.sound_circuits_error, /sound_circuits/);
+      }
     });
   } finally {
     await new Promise((resolve) => localService.close(resolve));
@@ -1499,7 +1507,8 @@ async function testShieldedSoundCircuitsCutoverBeforeAtAndAfterHeight() {
       ASSET_ORCHARD_LOCAL_SERVICE_URL: `http://127.0.0.1:${port}`,
       ASSET_ORCHARD_LOCAL_SERVICE_READINESS_TIMEOUT_MS: '1000',
     }, async () => {
-      const readiness = await executeShieldedNavswapProverReadiness();
+      const status = async () => ({ ok: true, result: { block_height: 10, asset_orchard_sound_circuits_v1_activation_height: 12 } });
+      const readiness = await executeShieldedNavswapProverReadiness(status);
       assert.strictEqual(readiness.ok, true);
       assert.strictEqual(readiness.ready, true);
       assert.strictEqual(readiness.sound_circuits.effective_height, 12);
@@ -1507,7 +1516,7 @@ async function testShieldedSoundCircuitsCutoverBeforeAtAndAfterHeight() {
       assert.strictEqual(readiness.sound_circuits.swap_circuit_id, ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER);
 
       serveCorruptSoundCircuits = true;
-      const failedReadiness = await executeShieldedNavswapProverReadiness();
+      const failedReadiness = await executeShieldedNavswapProverReadiness(status);
       assert.strictEqual(failedReadiness.ready, false);
       assert.strictEqual(failedReadiness.status, 'sound_circuits_status_invalid');
     });

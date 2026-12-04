@@ -63,6 +63,11 @@ function stub(validatorId) {
     const answer = (request) => {
         const p = request.params || {};
         // Shapes of crates/node/src/private_action_rpc.rs and private_action_admission.rs.
+        if (request.method === 'status') return { ok: true, result: {
+            ...DOMAIN, block_height: state.tip.height,
+            asset_orchard_sound_circuits_v1_activation_height: 1,
+            orchard_ingress_binding_v1_activation_height: state.bindingHeight ?? (state.tip.height + 2),
+        } };
         if (request.method === 'private_action_submit') {
             state.submits.push(p);
             const extra = Object.keys(p).find((key) => !SUBMIT_PARAMS.includes(key));
@@ -86,6 +91,10 @@ function stub(validatorId) {
                 state: 'queued', received_height: state.tip.height, dispatch_count: 0, outcome: null,
             };
             state.records.set(p.intent_id, record);
+            if (state.loseNextAdmissionReply) {
+                state.loseNextAdmissionReply = false;
+                return { ok: false, error: { code: 'rpc_internal' } };
+            }
             return { ok: true, result: { schema: NODE_RECORD_SCHEMA, existing: false, record } };
         }
         if (request.method === 'private_action_receipt') {
@@ -461,6 +470,52 @@ async function main() {
             value.amount += amountDelta;
             return withIntent(JSON.stringify(value));
         };
+        for (const [i, code] of [
+            'asset_orchard_legacy_circuit_replay_only',
+            'asset_orchard_private_egress_legacy_circuit_replay_only',
+            'asset_orchard_ingress_v2_missing_commitment_opening',
+        ].entries()) {
+            a.state.submitError = b.state.submitError = code;
+            const intent = variant(100 + i);
+            for (let retry = 0; retry < 2; retry++) {
+                const rejected = await post(port, 'submit', intent);
+                assert.equal(rejected.statusCode, 409);
+                assert.equal(rejected.body.code, code);
+            }
+            for (const source of [a, b]) assert.equal(submitsFor(source, intent.intent_id).length, 1);
+        }
+        a.state.submitError = b.state.submitError = null;
+        a.state.bindingHeight = b.state.bindingHeight = a.state.tip.height + 1;
+        const staleActions = [
+            [JSON.parse(variant(200).action_json), 'asset_orchard_private_egress_legacy_circuit_replay_only'],
+            [JSON.parse(positive.shielded_swap_v1.action_json), 'asset_orchard_legacy_circuit_replay_only'],
+            [JSON.parse(ingress.action_json), 'asset_orchard_ingress_v2_missing_commitment_opening'],
+        ];
+        staleActions[0][0].circuit_id = 'asset_orchard.private_egress.v2';
+        const staleSwap = JSON.parse(staleActions[1][0].swap_json);
+        staleSwap.circuit_id = 'asset_orchard.swap.pricing_bound.v4';
+        staleActions[1][0].swap_json = JSON.stringify(staleSwap);
+        staleActions[2][0].amount++;
+        for (const [action, code] of staleActions) {
+            const intent = withIntent(JSON.stringify(action));
+            await refused(intent, 409, code);
+            for (const source of [a, b]) assert.equal(submitsFor(source, intent.intent_id).length, 0);
+        }
+        // A retry after a lost admission reply must recover the pre-switch
+        // reservation even if the bytes could no longer be admitted today.
+        const recoveryAction = JSON.parse(ingress.action_json);
+        recoveryAction.amount += 99;
+        const recovery = withIntent(JSON.stringify(recoveryAction));
+        for (const source of [a, b]) {
+            source.state.bindingHeight = source.state.tip.height + 2;
+            source.state.loseNextAdmissionReply = true;
+        }
+        assert.equal((await post(port, 'submit', recovery)).body.state, 'queued');
+        for (const source of [a, b]) source.state.bindingHeight = source.state.tip.height + 1;
+        const recovered = await post(port, 'submit', recovery);
+        assert.equal(recovered.statusCode, 202);
+        for (const source of [a, b]) assert.equal(submitsFor(source, recovery.intent_id).length, 1);
+        a.state.bindingHeight = b.state.bindingHeight = null;
         a.state.submitError = 'private_action_request_invalid';
         b.state.submitError = 'private_action_request_invalid';
         const invalid = variant(10);

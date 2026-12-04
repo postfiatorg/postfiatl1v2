@@ -1409,6 +1409,11 @@ fn load_cached_primary_response(
             "resident prover cached response request identity mismatch",
         ));
     }
+    let (_, _, active) =
+        postfiat_node::sound_circuits_v1_state_for_next_block_in_data_dir(&config.data_dir)?;
+    if !postfiat_node::private_primary_response_matches_generation(&response, direction, active) {
+        return Ok(None);
+    }
     ensure_service_verified(&response, "cached private-primary response")?;
     Ok(Some(response))
 }
@@ -1922,6 +1927,21 @@ fn validate_lower_hex(value: &str, length: usize, label: &str) -> io::Result<()>
     Ok(())
 }
 
+fn prover_sound_circuits_match(
+    report: &Value,
+    (height, next, active): (Option<u64>, u64, bool),
+) -> bool {
+    let sound = &report["sound_circuits"];
+    if sound.is_null() {
+        return height.is_none();
+    }
+    sound.is_object()
+        && sound["error"].is_null()
+        && sound["effective_height"] == json!(height)
+        && sound["next_height"].as_u64() == Some(next)
+        && sound["active_at_next_height"].as_bool() == Some(active)
+}
+
 fn readiness_report(state: &RuntimeState) -> Value {
     let config = &state.config;
     let journal = load_pftl_swap_journal(&config.journal_file);
@@ -1974,8 +1994,11 @@ fn readiness_report(state: &RuntimeState) -> Value {
                 .ok()
                 .map(|quote| quote.quote_block_id.as_str())
         });
+    let sound_state =
+        postfiat_node::sound_circuits_v1_state_for_next_block_in_data_dir(&config.data_dir);
     let asset_service_matches = asset_service.as_ref().ok().is_some_and(|report| {
         report["ready"].as_bool() == Some(true)
+            && sound_state.as_ref().is_ok_and(|state| prover_sound_circuits_match(report, *state))
             && report["mirror"]["height"].as_u64() == expected_height
             && report["mirror"]["state_root"].as_str() == expected_state_root
             && report["capabilities"]["private_primary_proof_timing_schema"].as_str()
@@ -3509,6 +3532,53 @@ mod tests {
                 .parent()
                 .expect("test private dir has root"),
         );
+    }
+
+    #[test]
+    fn stale_private_primary_response_is_a_cache_miss() {
+        let config = test_config("stale-private-primary");
+        postfiat_node::init(postfiat_node::InitOptions {
+            data_dir: config.data_dir.clone(),
+            chain_id: "cache-test".into(),
+            node_id: "validator-0".into(),
+            validator_count: 1,
+        })
+        .unwrap();
+        let dir = config
+            .asset_service_vault_dir
+            .join("private-primary-work/issue/retry");
+        prepare_private_dir(&dir).unwrap();
+        let circuit =
+            postfiat_privacy_orchard::active_asset_orchard_private_egress_circuit_id(true);
+        let payload = json!({"circuit_id": circuit, "output_validity_action_json": json!({"circuit_id": circuit}).to_string()});
+        let mut action = payload.clone();
+        action["kind"] = json!("asset_orchard_private_primary_issue_v1");
+        write_private_json(
+            &dir.join("response.json"),
+            &json!({
+                "ok": true, "verification": {"verified": true}, "request_id": "retry",
+                "action": {"payload": payload}, "batch": {"actions": [action]},
+            }),
+        )
+        .unwrap();
+        assert!(load_cached_primary_response(&config, "issue", "retry")
+            .unwrap()
+            .is_none());
+        fs::remove_dir_all(config.private_dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn scheduled_cutover_requires_resident_prover_generation() {
+        for next in [11, 12] {
+            assert!(!prover_sound_circuits_match(
+                &json!({"ready": true}),
+                (Some(12), next, next >= 12)
+            ));
+        }
+        assert!(prover_sound_circuits_match(
+            &json!({"ready": true}),
+            (None, 11, false)
+        ));
     }
 
     #[test]

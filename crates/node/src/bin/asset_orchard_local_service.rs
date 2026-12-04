@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use postfiat_crypto_provider::{bytes_to_hex, hash_hex};
 use postfiat_execution::genesis_hash;
 use postfiat_node::{
-    build_atomic_shielded_action_batch, create_asset_orchard_private_egress,
+    assemble_shielded_atomic_batch_for_height, create_asset_orchard_private_egress,
     create_asset_orchard_private_primary_issue, create_asset_orchard_private_primary_issue_batch,
     create_asset_orchard_private_primary_redeem, create_asset_orchard_private_primary_redeem_batch,
     create_asset_orchard_swap_action, create_shielded_swap_action_batch,
@@ -1548,11 +1548,21 @@ fn cached_or_prepare_private_primary_work_dir(
     operation: &str,
     request_id: &str,
 ) -> io::Result<(PathBuf, Option<Value>)> {
+    let (activation_height, _, active) =
+        sound_circuits_v1_state_for_next_block_in_data_dir(&config.data_dir)?;
+    reconcile_prover_cutover_keys(activation_height, active);
     let work_dir = private_primary_work_dir(config, operation, request_id);
     let response_file = work_dir.join("response.json");
     if response_file.exists() {
         let response = serde_json::from_slice(&fs::read(response_file)?).map_err(invalid_json)?;
-        return Ok((work_dir, Some(response)));
+        if postfiat_node::private_primary_response_matches_generation(&response, operation, active) {
+            return Ok((work_dir, Some(response)));
+        }
+        // Keep previously issued note paths usable. Publish the replacement
+        // response at the stable request path only after both proofs complete.
+        let attempt = work_dir.join(format!("reprove-{}", bytes_to_hex(&random_bytes::<16>()?)));
+        prepare_private_dir(&attempt)?;
+        return Ok((attempt, None));
     }
     if work_dir.exists() {
         return Err(io::Error::new(
@@ -1581,7 +1591,6 @@ fn build_and_store_private_primary_issue_action(
     let output_seed_hex = bytes_to_hex(&random_seed()?);
 
     let total_start = Instant::now();
-    reconcile_prover_cutover_keys_from_data_dir(&config.data_dir)?;
     reset_asset_orchard_private_egress_timings();
     let input_note_path = resolve_client_note_path(config, &request.input_note_path)?;
     let report = match create_asset_orchard_private_primary_issue(
@@ -1631,7 +1640,10 @@ fn build_and_store_private_primary_issue_action(
         },
         "readiness": local_readiness(config),
     });
-    atomic_write_private_json(&work_dir.join("response.json"), &response)?;
+    atomic_write_private_json(
+        &private_primary_work_dir(config, "issue", &request.request_id).join("response.json"),
+        &response,
+    )?;
     Ok(response)
 }
 
@@ -1652,7 +1664,6 @@ fn build_and_store_private_primary_redeem_action(
     let redemption_nonce = bytes_to_hex(&random_seed()?);
 
     let total_start = Instant::now();
-    reconcile_prover_cutover_keys_from_data_dir(&config.data_dir)?;
     reset_asset_orchard_private_egress_timings();
     let input_note_path = resolve_client_note_path(config, &request.input_note_path)?;
     let report = match create_asset_orchard_private_primary_redeem(
@@ -1702,7 +1713,10 @@ fn build_and_store_private_primary_redeem_action(
         },
         "readiness": local_readiness(config),
     });
-    atomic_write_private_json(&work_dir.join("response.json"), &response)?;
+    atomic_write_private_json(
+        &private_primary_work_dir(config, "redeem", &request.request_id).join("response.json"),
+        &response,
+    )?;
     Ok(response)
 }
 
@@ -2421,7 +2435,12 @@ fn build_atomic_batch(config: &Config, request: &AtomicBatchRequest) -> io::Resu
         }
         actions.push(batch.actions[0].clone());
     }
-    let batch = build_atomic_shielded_action_batch(&genesis, actions)?;
+    let batch = assemble_shielded_atomic_batch_for_height(
+        &genesis,
+        &governance,
+        execution_height,
+        actions,
+    )?;
     Ok(json!({
         "ok": true,
         "schema": "postfiat-asset-orchard-local-atomic-batch-v1",
@@ -3869,22 +3888,100 @@ mod tests {
             .contains("request_id must match"));
     }
 
+    fn schedule_test_sound_circuits(store: &NodeStore, height: u32) {
+        let mut governance = store.read_governance().expect("read governance");
+        let genesis = store.read_genesis().expect("read genesis");
+        governance.apply(postfiat_types::GovernanceAmendment {
+            amendment_id: format!("sound-circuits-{height}"),
+            chain_id: genesis.chain_id.clone(),
+            genesis_hash: postfiat_execution::genesis_hash(&genesis),
+            protocol_version: genesis.protocol_version,
+            instance_id: "local-service-test".to_string(),
+            proposal_id: format!("sound-circuits-{height}"),
+            certificate_id: format!("sound-circuits-{height}"),
+            proposer: "validator-0".to_string(),
+            validators: vec!["validator-0".to_string()],
+            quorum: 1,
+            kind: postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT
+                .to_string(),
+            value: height,
+            activation_height: 0,
+            veto_until_height: 0,
+            paused: false,
+            support: vec!["validator-0".to_string()],
+            votes: Vec::new(),
+            signed_authorizations: Vec::new(),
+        });
+        store
+            .write_governance(&governance)
+            .expect("write governance");
+    }
+
     #[test]
     fn private_primary_cached_response_is_idempotent() {
         let root = asset_orchard_local_service_test_dir("primary_idempotent");
         let config = asset_orchard_local_service_test_config(&root);
+        postfiat_node::init(postfiat_node::InitOptions {
+            data_dir: config.data_dir.clone(),
+            chain_id: "cache-test".into(),
+            node_id: "validator-0".into(),
+            validator_count: 1,
+        })
+        .unwrap();
+        let store = NodeStore::new(&config.data_dir);
+        schedule_test_sound_circuits(&store, 2);
+        let circuit = active_asset_orchard_private_egress_circuit_id(false);
+        let payload = json!({"circuit_id": circuit, "output_validity_action_json": json!({"circuit_id": circuit}).to_string()});
+        let mut batch_action = payload.clone();
+        batch_action["kind"] = json!("asset_orchard_private_primary_issue_v1");
         let work_dir = private_primary_work_dir(&config, "issue", "cached-issue");
         prepare_private_dir(&work_dir).unwrap();
         let expected = json!({
             "ok": true,
             "schema": "postfiat-asset-orchard-local-private-primary-issue-action-v1",
-            "request_id": "cached-issue",
+            "request_id": "cached-issue", "action": {"payload": payload},
+            "batch": {"actions": [batch_action]},
         });
         atomic_write_private_json(&work_dir.join("response.json"), &expected).unwrap();
 
         let (_, cached) =
             cached_or_prepare_private_primary_work_dir(&config, "issue", "cached-issue").unwrap();
-        assert_eq!(cached, Some(expected));
+        assert_eq!(cached.as_ref(), Some(&expected));
+        fs::write(work_dir.join("output-note.json"), "old note").unwrap();
+        for field in [
+            "/action/payload/circuit_id",
+            "/batch/actions/0/circuit_id",
+            "/action/payload/output_validity_action_json",
+            "/batch/actions/0/output_validity_action_json",
+        ] {
+            let mut stale = expected.clone();
+            let wrong = active_asset_orchard_private_egress_circuit_id(true);
+            *stale.pointer_mut(field).unwrap() = if field.ends_with("json") {
+                json!(json!({"circuit_id": wrong}).to_string())
+            } else {
+                json!(wrong)
+            };
+            atomic_write_private_json(&work_dir.join("response.json"), &stale).unwrap();
+            let (new_dir, cached) =
+                cached_or_prepare_private_primary_work_dir(&config, "issue", "cached-issue")
+                    .unwrap();
+            assert!(cached.is_none(), "{field}");
+            assert_ne!(new_dir, work_dir);
+            assert!(new_dir.is_dir());
+            assert_eq!(
+                fs::read(work_dir.join("output-note.json")).unwrap(),
+                b"old note"
+            );
+        }
+
+        // Retry the same durable v2 response with next block exactly H.
+        atomic_write_private_json(&work_dir.join("response.json"), &expected).unwrap();
+        let mut tip = store.read_chain_tip().unwrap();
+        tip.height = 1;
+        store.write_chain_tip(&tip).unwrap();
+        let (_, cached) =
+            cached_or_prepare_private_primary_work_dir(&config, "issue", "cached-issue").unwrap();
+        assert!(cached.is_none());
 
         fs::remove_dir_all(root).expect("cleanup private-primary idempotency test");
     }
@@ -4960,32 +5057,7 @@ mod tests {
             json!("asset_orchard.private_egress.v2")
         );
 
-        let mut governance = store.read_governance().expect("read governance");
-        let genesis = store.read_genesis().expect("read genesis");
-        governance.apply(postfiat_types::GovernanceAmendment {
-            amendment_id: "sound-circuits-5".to_string(),
-            chain_id: genesis.chain_id.clone(),
-            genesis_hash: postfiat_execution::genesis_hash(&genesis),
-            protocol_version: genesis.protocol_version,
-            instance_id: "local-service-test".to_string(),
-            proposal_id: "sound-circuits-5".to_string(),
-            certificate_id: "sound-circuits-5".to_string(),
-            proposer: "validator-0".to_string(),
-            validators: vec!["validator-0".to_string()],
-            quorum: 1,
-            kind: postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT
-                .to_string(),
-            value: 5,
-            activation_height: 0,
-            veto_until_height: 0,
-            paused: false,
-            support: vec!["validator-0".to_string()],
-            votes: Vec::new(),
-            signed_authorizations: Vec::new(),
-        });
-        store
-            .write_governance(&governance)
-            .expect("write governance");
+        schedule_test_sound_circuits(&store, 5);
 
         // Before height H=5 (tip height 3 => next_height 4 < 5) -> pre-cutover circuits.
         let mut tip = store.read_chain_tip().expect("read tip");
