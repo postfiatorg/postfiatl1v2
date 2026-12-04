@@ -21,8 +21,9 @@ scripts/performance-simulation run --build
 It builds `postfiat-node` and `postfiat-rpc-sdk` in release mode, starts six
 validators as processes on this machine (template `local-6`), runs the steps,
 stops everything and prints `RESULT PASS` or `RESULT FAIL` with the checks that
-failed. It takes about twenty minutes after the build. It needs about 2 GB of
-memory and, while it runs, about 4 GB of disk; it writes only below `runs/`.
+failed. It takes about twenty-five minutes after the build on a shared machine
+(22 to 27 minutes in the samples below). It needs about 2 GB of memory and,
+while it runs, about 4 GB of disk; it writes only below `runs/`.
 
 The record of the run is `runs/<run id>/`:
 
@@ -152,6 +153,13 @@ Treat its first run as a rehearsal of the tool.
 [`samples/`](samples/) holds results of LOCAL runs on one machine. They show the
 format and are that machine's local reference. They are not the 25-machine
 baseline. The spec's Section 11 reads them.
+
+Three runs of `local-6` made by one binary: two passed, and one failed the
+long-run check by 21 % against a limit of 20 % while other work loaded the
+machine (its load average rose during the run; the run after it held). A run
+that fails is no reference for `compare`, so the passing run was compared
+with one earlier run and no time was judged. The fourth file is the control,
+which is meant to fail.
 
 ## Tests
 
