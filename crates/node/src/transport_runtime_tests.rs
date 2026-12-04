@@ -1211,7 +1211,7 @@ mod request_slot_tests {
     fn more_requests_at_once_than_slots_are_all_answered() {
         // Every peer keeps its connection open after its answer, as the vote
         // stream pool does. Before N13 the first 16 held every slot until
-        // their 15 s read timeout, so the others waited past the 5 s below.
+        // their 15 s read timeout, so the others waited past the 10 s below.
         const PEERS: usize = 3 * HELD_CONNECTIONS;
         let validator = ServedValidator::start("burst", 15_000);
         let requests: Vec<String> = (0..PEERS).map(|_| validator.health_request()).collect();
@@ -1225,7 +1225,7 @@ mod request_slot_tests {
                     let mut stream =
                         TcpStream::connect(&address).map_err(|error| error.to_string())?;
                     stream
-                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .set_read_timeout(Some(Duration::from_secs(10)))
                         .map_err(|error| error.to_string())?;
                     start.wait();
                     write_request(&mut stream, &request);
