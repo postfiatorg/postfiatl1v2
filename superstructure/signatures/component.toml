@@ -1,19 +1,25 @@
 id = "signatures"
-title = "Signatures (ML-DSA)"
+title = "Signatures (ML-DSA, multi-scheme)"
 kind = "library"
 core = true
 visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
-summary = "ML-DSA-65 verification acceleration for the SP1 egress guest"
+summary = "Where the code assumes ML-DSA-65 today, and the rules for a chain that accepts ML-DSA-87 by default and SLH-DSA for accounts"
 depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
-tasks = ["task_2b74dfa5e9c432c652a39a170bd752c3"]
+tasks = ["task_2b74dfa5e9c432c652a39a170bd752c3", "task_1e81b3a8a37006b487ffe4d668fa8ee1"]
 
 [spec]
+path = "docs/specs/signatures-multischeme-v1.md"
+
+[assurance]
+required = ["spec-fact-check", "code-review"]
+
+[[docs]]
 path = "docs/specs/mldsa-ntt-precompile-spec.md"
 
 [[proofs]]
 package = "formal/lean/crypto-provider"
-covers = "crates/crypto_provider/src/lib.rs (the 4 signing contexts in lib.rs:19-22, MlDsa65PreparedCache, prepared_ml_dsa_65_verify, ml_dsa_65_verify_arrays_reference — cached path exists only under feature mldsa-guest-acceleration), crates/crypto_provider/src/address.rs (parse_address, format_checksummed, validate_canonical_address, recipient_error_code; does not cover ~25 signing contexts in crates/node, crates/ordering_fast, and crates/types, lib.rs:114-119 length checks, FIPS 204 lattice math, or SP1 NTT precompiles)"
+covers = "crates/crypto_provider/src/lib.rs (the 4 signing contexts in lib.rs:19-22, MlDsa65PreparedCache, prepared_ml_dsa_65_verify, ml_dsa_65_verify_arrays_reference — cached path exists only under feature mldsa-guest-acceleration), crates/crypto_provider/src/address.rs (parse_address, format_checksummed, validate_canonical_address, recipient_error_code; does not cover the other 55 of the 59 signing contexts, declared beside their callers in crates/node, crates/ordering_fast, crates/types and elsewhere, lib.rs:114-119 length checks, FIPS 204 lattice math, or SP1 NTT precompiles)"
 
 # What the proofs mean, in plain words. scripts/check-superstructure checks that every theorem
 # named here is pinned in the package's lean-check.toml.

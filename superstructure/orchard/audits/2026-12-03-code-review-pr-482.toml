@@ -1,0 +1,91 @@
+component = "orchard"
+method = "code-review"
+date = "2026-12-03"
+title = "Adversarial code review of PR #482 at e4acbce5c (round 4)"
+reviewed_commit = "e4acbce5c"
+reviewer = "gemini-4-neon (xhigh)"
+reviewer_kind = "model"
+independent = false
+independence_note = "Not independent: PR #482 was authored by gemini-4-neon (xhigh) and reviewed in separate sessions of the same model (https://github.com/postfiatorg/postfiatl1v2/pull/482#issuecomment-7378159441)."
+brief_sha256 = "not recorded"
+started = "not recorded"
+finished = "not recorded"
+result = "passed"
+closed_by = []
+report = "https://github.com/postfiatorg/postfiatl1v2/pull/482#issuecomment-7370247600"
+notes = "Round 4 review at pre-squash PR head e4acbce5c reported no blocker, no should-fix, and 2 remaining notes (closed in PR #489, 39fcd3794); round 2 results are at https://github.com/postfiatorg/postfiatl1v2/pull/482#issuecomment-7365417887 and reviewer attribution is at https://github.com/postfiatorg/postfiatl1v2/pull/482#issuecomment-7378159441. Cumulative closed counts across all four rounds are not stated in a public source. PR #482 squash-merged to main as 3ce49ad0a whose tree differs from e4acbce5c (17 files differ, 3 in scope, due to PRs #481 and #485), so reviewed_commit remains e4acbce5c; 7 of 61 scope files have since changed on main, making this record stale against main (and unverified if the PR branch is absent)."
+
+[scope]
+paths = [
+  "crates/consensus_cobalt/src/internal_validation.rs",
+  "crates/consensus_cobalt/src/tests.rs",
+  "crates/execution/src/nft_escrow_asset_execution.rs",
+  "crates/node/src/bin/asset_orchard_local_service.rs",
+  "crates/node/src/bin/pftl_swapd.rs",
+  "crates/node/src/block_replay_wallet.rs",
+  "crates/node/src/consensus_artifacts.rs",
+  "crates/node/src/execution_actions.rs",
+  "crates/node/src/governance.rs",
+  "crates/node/src/lib.rs",
+  "crates/node/src/lib_tests.rs",
+  "crates/node/src/lifecycle_queries.rs",
+  "crates/node/src/main_parts/cli_dispatch.rs",
+  "crates/node/src/main_parts/cli_dispatch_parts/group_03.rs",
+  "crates/node/src/main_parts/cli_dispatch_parts/group_05.rs",
+  "crates/node/src/main_parts/runtime_helpers.rs",
+  "crates/node/src/main_parts/tests/private_action_six_validator_tests.rs",
+  "crates/node/src/main_parts/tests/transport_batch_payload_tests.rs",
+  "crates/node/src/mempool_proposals.rs",
+  "crates/node/src/node_types.rs",
+  "crates/node/src/orchard_policy_actions.rs",
+  "crates/node/src/private_action_admission.rs",
+  "crates/node/src/private_readiness_read.rs",
+  "crates/node/src/rpc_cli.rs",
+  "crates/node/src/rpc_dispatch.rs",
+  "crates/node/src/shielded_batch_actions.rs",
+  "crates/node/src/state_commitment.rs",
+  "crates/node/src/tests/asset_orchard_ingress_binding_tests.rs",
+  "crates/node/src/tests/asset_orchard_issued_tests.rs",
+  "crates/node/src/tests/governance_bft_quorum.rs",
+  "crates/node/src/tests/pq_browser_merge.rs",
+  "crates/node/src/tests/private_action_admission_tests.rs",
+  "crates/node/src/tests/private_pool_read_tests.rs",
+  "crates/node/src/tests/private_readiness_read_tests.rs",
+  "crates/node/src/transport_protocol.rs",
+  "crates/node/tests/asset_orchard_ingress_cli.rs",
+  "crates/node/tests/atomic_swap_local_six.rs",
+  "crates/node/tests/fixtures/private-actions-v1/manifest.json",
+  "crates/node/tests/fixtures/private-actions-v1/vectors.json",
+  "crates/node/tests/private_actions_contract.rs",
+  "crates/node/tests/private_actions_gateway.rs",
+  "crates/types/src/core_chain.rs",
+  "crates/types/src/private_actions_v1.rs",
+  "crates/types/src/shielded_bridge_governance.rs",
+  "crates/types/src/tests.rs",
+  "docs/runbooks/orchard-ingress-binding-v1-activation.md",
+  "docs/status/OPEN-SOURCE-PRODUCTIONIZATION-AUDIT-20260716.md",
+  "docs/status/OPEN-SOURCE-PRODUCTIONIZATION-REVIEW-CHECKLIST-20260716.md",
+  "docs/status/OPEN-SOURCE-PROOF-PUBLIC-INPUT-INVENTORY-20260716.json",
+  "scripts/wallet-shielded-ingress-timeout-gate.mjs",
+  "wallet-proxy/navswap-config-bridge.js",
+  "wallet-proxy/navswap-shielded.js",
+  "wallet-proxy/private-actions.js",
+  "wallet-proxy/server.js",
+  "wallet-proxy/test_navswap_adapter.js",
+  "wallet-proxy/test_private_actions.js",
+  "wallet-web/src/lib/rpc-client.js",
+  "wallet-web/src/lib/shielded-navswap.js",
+  "wallet-web/src/lib/shielded-navswap.test.js",
+  "wallet-web/src/lib/swap-server.js",
+  "wallet-web/src/lib/swap-server.test.js",
+]
+
+[findings.open]
+blocker = 0
+should-fix = 0
+nit = 2
+
+[findings.closed]
+blocker = "not recorded"
+should-fix = "not recorded"
+nit = "not recorded"

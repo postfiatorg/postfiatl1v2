@@ -11,6 +11,9 @@ tasks = ["task_2793a219e2bbcd21504200ea18df837a"]
 [spec]
 path = "docs/specs/xrpl-dex-v1-design.md"
 
+[assurance]
+required = ["code-review"]
+
 [[proofs]]
 package = "formal/lean/dex-orderbook"
 covers = "docs/specs/xrpl-dex-v1-design.md, crates/execution/src/fees_offer_planning.rs (compare_offer_price_for_taker reflexivity/transitivity only, apply_offer_fills limit-ratio guard and close zeroing, cancel zeroing), crates/execution/src/issued_asset_ledger_helpers.rs (model-only locked-fund conservation), crates/types/src/market_nav_asset_types.rs (Offer.WellFormed loosely based on Offer::validate; does not cover exact GCD fill sizing, multi-offer traversal, FIFO tie-breaking, account-reserve checks, issuer-cannot-offer rule, trustlines, or fees)"
