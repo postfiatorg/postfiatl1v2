@@ -251,6 +251,38 @@
       "program_vkey": "0x00801ddc04cb6ebe5f3daa7991ac41475742f4f8db32364da7c5cadcb8f46cce",
       "cargo_lock_sha256": "09f4fcd95bf6183b89af51a3b1613d38e318562678538848e6cf4c9135a33a54",
       "expected": "programs/pft-lane-export/program-info.json"
+    },
+    {
+      "id": "pft-lane-export-v1-20261203-2",
+      "build_mode": "docker",
+      "build_command": "cargo prove build --docker --tag v6.3.1 --locked --workspace-directory <checkout> --output-directory elf",
+      "source_commit": "e1bdf889ee4fca04b5008b5d180a9f40c409411d",
+      "workflow": ".github/workflows/pft-lane-export-identity.yml",
+      "reason": "Refresh pft-lane-export SP1 guest identity after Orchard sound-circuits cutover (#497) updated linked crates/types",
+      "runs": [
+        {
+          "run_id": 47205737460,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "e1bdf889ee4fca04b5008b5d180a9f40c409411d",
+          "artifact_id": 15775609117,
+          "artifact_digest": "sha256:5c3011fa063049b86ecd5247795bf05ddd2292859b971cdecb69b3b2fced32ad"
+        },
+        {
+          "run_id": 47210077746,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "e1bdf889ee4fca04b5008b5d180a9f40c409411d",
+          "artifact_id": 15776459665,
+          "artifact_digest": "sha256:4011e58162b6da2873d06ab99f245b6f963ffd2ac0977fdb0aafc67f8ccdf4fa"
+        }
+      ],
+      "elf_sha256": "bae70338a535aa2be63c9481fbce5a24caf43b30673198554a64b5099d510a78",
+      "program_vkey": "0x001330e502da2e71d539f4b6b59568e22e9e10972caf99e3d73f0b61dd80874a",
+      "cargo_lock_sha256": "09f4fcd95bf6183b89af51a3b1613d38e318562678538848e6cf4c9135a33a54",
+      "expected": "programs/pft-lane-export/program-info.json"
     }
   ]
 }
