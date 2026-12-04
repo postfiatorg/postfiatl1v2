@@ -5605,8 +5605,14 @@ fn rpc_catch_up_validate_work_dir(work_dir: &Path) -> Result<(), String> {
 /// one reply, and blocks differ in size by orders of magnitude: on devnet-2
 /// eight blocks can exceed the bound. Ask for everything that is missing, and
 /// for half as many each time the source answers `rpc_response_too_large`,
-/// down to one. A height the source does not return is simply absent from the
+/// down to one, and (at most `FETCH_DEADLINE_SHRINKS_MAX` times) when a
+/// catch-up reply ran out of time. A height the source does not return is simply absent from the
 /// result; the caller names it.
+/// How often one fetch asks again in a smaller window after a reply ran out
+/// of time (a slow link): a peer that never answers in time costs at most
+/// this many extra request budgets.
+const FETCH_DEADLINE_SHRINKS_MAX: usize = 2;
+
 fn fetch_in_shrinking_windows<T>(
     first: u64,
     last: u64,
@@ -5616,11 +5622,21 @@ fn fetch_in_shrinking_windows<T>(
     let mut by_height = std::collections::BTreeMap::new();
     let mut next = first;
     let mut window = usize::MAX;
+    let mut deadline_shrinks = 0;
     while next <= last {
         let limit = window.min(usize::try_from(last - next + 1).unwrap_or(usize::MAX));
         let items = match fetch(next, limit) {
             Ok(items) => items,
             Err(error) if limit > 1 && error.contains("rpc_response_too_large") => {
+                window = limit / 2;
+                continue;
+            }
+            Err(error)
+                if limit > 1
+                    && deadline_shrinks < FETCH_DEADLINE_SHRINKS_MAX
+                    && error.contains(CATCH_UP_DEADLINE_PASSED) =>
+            {
+                deadline_shrinks += 1;
                 window = limit / 2;
                 continue;
             }
@@ -5637,8 +5653,11 @@ fn fetch_in_shrinking_windows<T>(
         if next == before {
             break;
         }
-        // One large block should not slow down the small ones after it.
-        window = limit.saturating_mul(2);
+        // One large block should not slow down the small ones after it. A
+        // link too slow for a larger window stays at the smaller one.
+        if deadline_shrinks == 0 {
+            window = limit.saturating_mul(2);
+        }
     }
     Ok(by_height)
 }
@@ -6862,5 +6881,37 @@ mod rpc_catch_up_window_tests {
         let fetched =
             fetch_in_shrinking_windows(1, 9, |height: &u64| *height, source(&[1, 1, 1], 10)).unwrap();
         assert_eq!(fetched.len(), 3);
+    }
+
+    #[test]
+    fn a_reply_that_runs_out_of_time_is_asked_for_again_in_smaller_parts() {
+        let deadline = || {
+            Err::<Vec<u64>, _>(format!(
+                "{}: transport catch-up read passed its deadline",
+                super::CATCH_UP_DEADLINE_PASSED
+            ))
+        };
+        // A slow link: only 16 heights at a time arrive before the deadline.
+        let mut calls = 0;
+        let fetched = fetch_in_shrinking_windows(1, 64, |height: &u64| *height, |from, limit| {
+            calls += 1;
+            if limit > 16 {
+                return deadline();
+            }
+            Ok((from..from + limit as u64).collect())
+        })
+        .unwrap();
+        assert_eq!(fetched.len(), 64);
+        assert_eq!(calls, 6, "two timeouts, then four 16-height windows");
+
+        // A peer that never answers in time costs a bounded number of tries.
+        let mut calls = 0;
+        let error = fetch_in_shrinking_windows(1, 64, |height: &u64| *height, |_, _| {
+            calls += 1;
+            deadline()
+        })
+        .unwrap_err();
+        assert!(error.contains(super::CATCH_UP_DEADLINE_PASSED), "{error}");
+        assert_eq!(calls, 3);
     }
 }

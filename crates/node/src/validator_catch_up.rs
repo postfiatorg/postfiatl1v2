@@ -62,6 +62,9 @@ const CATCH_UP_BLOCKS_MAX_BYTES: usize = 3 * 1024 * 1024;
 /// closes a connection after `TRANSPORT_VALIDATOR_MAX_REQUESTS_PER_CONNECTION`.
 const CATCH_UP_REQUESTS_PER_CONNECTION: u64 = 4_000;
 const CATCH_UP_RATE_LIMITED: &str = "catch_up_rate_limited";
+/// Marks a catch-up read that ran out of time; the window is asked for again
+/// in smaller parts (`fetch_in_shrinking_windows`).
+pub(super) const CATCH_UP_DEADLINE_PASSED: &str = "catch_up_deadline_passed";
 const CATCH_UP_HISTORY_PRUNED: &str = "catch_up_history_pruned";
 const CATCH_UP_HISTORY_LOG_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -249,15 +252,26 @@ impl TransportCatchUpSession {
     fn exchange_on(
         stream: &mut TcpStream,
         request: &TransportCatchUpReadRequest,
+        deadline: Instant,
     ) -> Result<String, String> {
-        write_json_line(stream, request)?;
+        let mut line = serde_json::to_vec(request)
+            .map_err(|error| format!("transport serialization failed: {error}"))?;
+        if line.len() as u64 > MAX_TRANSPORT_FRAME_BYTES {
+            return Err(format!(
+                "transport frame exceeded {MAX_TRANSPORT_FRAME_BYTES} bytes"
+            ));
+        }
+        line.push(b'\n');
+        write_catch_up_line(stream, &line, deadline)?;
         stream
             .flush()
             .map_err(|error| format!("transport catch-up read flush failed: {error}"))?;
-        read_transport_line(stream, "transport catch-up read response")
+        read_transport_line_by(stream, deadline, "transport catch-up read response")
     }
 
-    /// One read, on the session's connection (opened once, reused).
+    /// One read, on the session's connection (opened once, reused). The
+    /// whole read, retries included, must finish within `timeout_ms`; a peer
+    /// that is too slow is dropped so the pass can ask the next one.
     fn read(
         &self,
         data_dir: &Path,
@@ -272,6 +286,7 @@ impl TransportCatchUpSession {
             )
         })?;
         let peer_address = socket_address(&peer.host, peer.p2p_port);
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         for attempt in 0..40u64 {
             let mut request = self.signed_request(data_dir, method, &params)?;
             let mut slot = self
@@ -288,7 +303,7 @@ impl TransportCatchUpSession {
             if reusable {
                 let (stream, used) = slot.as_mut().expect("checked above");
                 *used += 1;
-                match Self::exchange_on(stream, &request) {
+                match Self::exchange_on(stream, &request, deadline) {
                     Ok(answer) => line = Some(answer),
                     Err(_) => {
                         *slot = None;
@@ -302,14 +317,13 @@ impl TransportCatchUpSession {
             let line = match line {
                 Some(line) => line,
                 None => {
-                    let mut stream = connect_transport_stream(
-                        &peer_address,
-                        timeout_ms,
-                        "transport catch-up read dial",
-                    )?;
-                    set_stream_timeout(&stream, timeout_ms)?;
+                    let mut stream = connect_catch_up_stream(&peer_address, deadline)
+                        .map_err(|error| catch_up_deadline_error(deadline, error))?;
+                    let left_ms = catch_up_time_left(deadline)?.as_millis().max(1) as u64;
+                    set_stream_timeout(&stream, left_ms)?;
                     self.connections_opened.fetch_add(1, Ordering::Relaxed);
-                    let answer = Self::exchange_on(&mut stream, &request)?;
+                    let answer = Self::exchange_on(&mut stream, &request, deadline)
+                        .map_err(|error| catch_up_deadline_error(deadline, error))?;
                     *slot = Some((stream, 1));
                     answer
                 }
@@ -346,7 +360,8 @@ impl TransportCatchUpSession {
             match (response.result, response.error) {
                 (Some(result), None) => return Ok(result),
                 (None, Some(error)) if error.starts_with(CATCH_UP_RATE_LIMITED) => {
-                    std::thread::sleep(Duration::from_millis((150 * (attempt + 1)).min(1_000)));
+                    let pause = Duration::from_millis((150 * (attempt + 1)).min(1_000));
+                    std::thread::sleep(pause.min(catch_up_time_left(deadline)?));
                 }
                 (None, Some(error)) => return Err(error),
                 _ => {
@@ -366,6 +381,168 @@ impl TransportCatchUpSession {
             self.target
         ))
     }
+}
+
+/// The time left before `deadline`, or an error once it has passed.
+fn catch_up_time_left(deadline: Instant) -> Result<Duration, String> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(format!(
+            "{CATCH_UP_DEADLINE_PASSED}: transport catch-up read passed its deadline"
+        ));
+    }
+    Ok(left)
+}
+
+/// Most host-name lookups that may be running at once. A lookup that outlives
+/// its request deadline keeps its thread until the resolver returns, so at
+/// this many the next host-name dial fails at once instead of starting
+/// another thread.
+const CATCH_UP_RESOLVE_THREADS_MAX: usize = 4;
+
+/// Host-name lookup threads still running, including those whose caller has
+/// already given up on them.
+static CATCH_UP_RESOLVE_THREADS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Dials `peer_address` before `deadline`. An address given as an IP is not
+/// resolved; a host name is resolved on a helper thread, so a stalled resolver
+/// costs the time left and no more.
+fn connect_catch_up_stream(peer_address: &str, deadline: Instant) -> Result<TcpStream, String> {
+    let addresses = match peer_address.parse::<std::net::SocketAddr>() {
+        Ok(address) => vec![address],
+        Err(_) => resolve_catch_up_host(
+            peer_address,
+            deadline,
+            &CATCH_UP_RESOLVE_THREADS,
+            |host| host.to_socket_addrs().map(|addresses| addresses.collect()),
+        )?,
+    };
+    connect_catch_up_addresses(peer_address, &addresses, deadline)
+}
+
+/// Resolves `peer_address` with `resolve` on a helper thread counted in
+/// `running`, waiting only until `deadline`.
+fn resolve_catch_up_host(
+    peer_address: &str,
+    deadline: Instant,
+    running: &'static std::sync::atomic::AtomicUsize,
+    resolve: fn(&str) -> std::io::Result<Vec<std::net::SocketAddr>>,
+) -> Result<Vec<std::net::SocketAddr>, String> {
+    let left = catch_up_time_left(deadline)?;
+    running
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
+            (count < CATCH_UP_RESOLVE_THREADS_MAX).then_some(count + 1)
+        })
+        .map_err(|_| {
+            format!(
+                "transport catch-up read dial `{peer_address}`: {CATCH_UP_RESOLVE_THREADS_MAX} host-name lookups are still running"
+            )
+        })?;
+    /// Releases the thread's place in `running` however the lookup ends.
+    struct Running(&'static std::sync::atomic::AtomicUsize);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    let place = Running(running);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let host = peer_address.to_string();
+    std::thread::Builder::new()
+        .name("catch-up-resolve".to_string())
+        .spawn(move || {
+            let _place = place;
+            let _ = sender.send(resolve(&host));
+        })
+        .map_err(|error| format!("transport catch-up resolve thread failed: {error}"))?;
+    match receiver.recv_timeout(left) {
+        Ok(Ok(addresses)) => Ok(addresses),
+        Ok(Err(error)) => Err(format!(
+            "transport catch-up read dial `{peer_address}` resolve failed: {error}"
+        )),
+        Err(_) => Err(format!(
+            "{CATCH_UP_DEADLINE_PASSED}: resolving `{peer_address}` took the whole request deadline"
+        )),
+    }
+}
+
+/// Tries `addresses` in turn, each with the time left before `deadline`
+/// (at most `TRANSPORT_CONNECT_TIMEOUT_MAX_MS`), so several stalled addresses
+/// share one budget instead of each taking it whole.
+fn connect_catch_up_addresses(
+    peer_address: &str,
+    addresses: &[std::net::SocketAddr],
+    deadline: Instant,
+) -> Result<TcpStream, String> {
+    let mut errors = Vec::with_capacity(addresses.len());
+    for address in addresses {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            errors.push(format!("{CATCH_UP_DEADLINE_PASSED} before {address}"));
+            break;
+        }
+        let timeout = left.min(Duration::from_millis(TRANSPORT_CONNECT_TIMEOUT_MAX_MS));
+        match TcpStream::connect_timeout(address, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => errors.push(format!("{address}: {error}")),
+        }
+    }
+    if errors.is_empty() {
+        return Err(format!(
+            "transport catch-up read dial `{peer_address}` resolved no socket addresses"
+        ));
+    }
+    Err(format!(
+        "transport catch-up read dial `{peer_address}` failed: {}",
+        errors.join("; ")
+    ))
+}
+
+/// Writes `line` before `deadline`: every write waits only for the time left,
+/// so a peer that drains a little now and then cannot stretch the write.
+fn write_catch_up_line(stream: &mut TcpStream, line: &[u8], deadline: Instant) -> Result<(), String> {
+    let mut written = 0;
+    while written < line.len() {
+        stream
+            .set_write_timeout(Some(catch_up_time_left(deadline)?))
+            .map_err(|error| format!("transport catch-up set write timeout failed: {error}"))?;
+        match stream.write(&line[written..]) {
+            Ok(0) => return Err("transport catch-up write failed: peer closed".to_string()),
+            Ok(count) => written += count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(format!("transport catch-up write failed: {error}")),
+        }
+    }
+    Ok(())
+}
+
+/// Marks `error` when the request ran out of time, so the caller can ask for
+/// a smaller window.
+fn catch_up_deadline_error(deadline: Instant, error: String) -> String {
+    if Instant::now() >= deadline && !error.starts_with(CATCH_UP_DEADLINE_PASSED) {
+        format!("{CATCH_UP_DEADLINE_PASSED}: {error}")
+    } else {
+        error
+    }
+}
+
+/// The slowest link a catch-up answer must still arrive over: 128 KiB/s,
+/// about 1 Mbit/s. That is a slow but honest path (a congested uplink or a
+/// VPN), with margin below the 320 KiB/s link that failed at the plain 5 s
+/// request timeout. A peer slower than this is treated as a stalled one.
+const CATCH_UP_MIN_THROUGHPUT_BYTES_PER_SECOND: u64 = 128 * 1024;
+
+/// The whole budget of a request that carries blocks or archives: the request
+/// timeout (dial, server work, first byte) plus the largest blocks answer
+/// (`CATCH_UP_BLOCKS_MAX_BYTES`) at the minimum throughput, 5 s + 24 s by
+/// default, never more than `VALIDATOR_CATCH_UP_TIMEOUT_MAX_MS`.
+fn catch_up_transfer_budget_ms(timeout_ms: u64) -> u64 {
+    let transfer_ms =
+        CATCH_UP_BLOCKS_MAX_BYTES as u64 * 1_000 / CATCH_UP_MIN_THROUGHPUT_BYTES_PER_SECOND;
+    timeout_ms
+        .saturating_add(transfer_ms)
+        .min(VALIDATOR_CATCH_UP_TIMEOUT_MAX_MS)
 }
 
 /// The three reads `rpc_catch_up_with_audit` makes, answered from a peer
@@ -413,7 +590,7 @@ pub(super) fn transport_catch_up_call(
                 data_dir,
                 "certified_blocks",
                 serde_json::json!({ "from_height": from_height, "limit": limit }),
-                timeout_ms,
+                catch_up_transfer_budget_ms(timeout_ms),
             )?)
             .map_err(|error| format!("transport catch-up blocks parse failed: {error}"))?;
             if let Some(starts_at) = answer.history_starts_at {
@@ -458,7 +635,12 @@ pub(super) fn transport_catch_up_call(
                 .remove(&key);
             match cached {
                 Some(entry) => to_value(serde_json::to_value(vec![entry])),
-                None => source.read(data_dir, "batch_archive", params, timeout_ms),
+                None => source.read(
+                    data_dir,
+                    "batch_archive",
+                    params,
+                    catch_up_transfer_budget_ms(timeout_ms),
+                ),
             }
         }
         other => Err(format!(
@@ -1910,5 +2092,123 @@ mod stranded_population_tests {
             !log.contains("validator-2") && !log.contains("validator-6"),
             "stranded log leaked unfiltered peers: {log}"
         );
+    }
+}
+
+#[cfg(test)]
+mod request_deadline_tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    /// A listener whose accept queue is full: a further dial gets no answer.
+    fn stalled_listener() -> (std::net::TcpListener, TcpStream, std::net::SocketAddr) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        // SAFETY: `listener` owns a valid listening socket; listen(0) only
+        // shrinks its accept queue.
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+        let address = listener.local_addr().expect("address");
+        let queued = TcpStream::connect(address).expect("fill the accept queue");
+        (listener, queued, address)
+    }
+
+    #[test]
+    fn stalled_addresses_share_one_dial_deadline() {
+        let stalled = (0..3).map(|_| stalled_listener()).collect::<Vec<_>>();
+        let addresses = stalled.iter().map(|(_, _, address)| *address).collect::<Vec<_>>();
+        let started = Instant::now();
+        let dial = connect_catch_up_addresses(
+            "stalled",
+            &addresses,
+            started + Duration::from_millis(200),
+        );
+        let elapsed = started.elapsed();
+        assert!(dial.is_err(), "a stalled listener accepted: {dial:?}");
+        assert!(
+            elapsed < Duration::from_millis(450),
+            "three stalled addresses took {elapsed:?} of a 200 ms deadline: {dial:?}"
+        );
+    }
+
+    #[test]
+    fn a_slowly_draining_peer_cannot_stretch_a_write_past_its_deadline() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let mut client = TcpStream::connect(listener.local_addr().expect("address")).expect("dial");
+        // The peer frees its receive buffer every 150 ms for 2 s, so every
+        // single write makes progress within a 200 ms socket timeout.
+        let peer = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut chunk = vec![0u8; 1024 * 1024];
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_secs(2) {
+                std::thread::sleep(Duration::from_millis(150));
+                if matches!(stream.read(&mut chunk), Ok(0) | Err(_)) {
+                    break;
+                }
+            }
+        });
+        let line = vec![b' '; 32 * 1024 * 1024];
+        let started = Instant::now();
+        let write = write_catch_up_line(&mut client, &line, started + Duration::from_millis(200));
+        let elapsed = started.elapsed();
+        drop(client);
+        peer.join().expect("peer");
+        assert!(write.is_err(), "32 MiB went through a slow peer in {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_millis(700),
+            "a 200 ms write deadline took {elapsed:?}: {write:?}"
+        );
+    }
+
+    /// Holds every lookup until the test lets it go.
+    static RESOLVER_RELEASED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    fn stalled_resolver(_host: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
+        while !RESOLVER_RELEASED.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Err(std::io::Error::other("resolver released"))
+    }
+
+    #[test]
+    fn a_stalled_resolver_cannot_pile_up_lookup_threads() {
+        static RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        for attempt in 0..CATCH_UP_RESOLVE_THREADS_MAX * 3 {
+            let started = Instant::now();
+            let dial = resolve_catch_up_host(
+                "stalled.invalid:1",
+                started + Duration::from_millis(20),
+                &RUNNING,
+                stalled_resolver,
+            );
+            assert!(dial.is_err(), "a stalled lookup answered: {dial:?}");
+            assert!(started.elapsed() < Duration::from_millis(500), "attempt {attempt} waited");
+            let running = RUNNING.load(Ordering::SeqCst);
+            assert!(
+                running <= CATCH_UP_RESOLVE_THREADS_MAX,
+                "attempt {attempt} left {running} lookup threads running"
+            );
+        }
+        assert_eq!(RUNNING.load(Ordering::SeqCst), CATCH_UP_RESOLVE_THREADS_MAX);
+        // At the bound a dial fails at once, not at its deadline.
+        let started = Instant::now();
+        let refused = resolve_catch_up_host(
+            "stalled.invalid:1",
+            started + Duration::from_secs(5),
+            &RUNNING,
+            stalled_resolver,
+        );
+        assert!(started.elapsed() < Duration::from_millis(500), "{refused:?}");
+        assert!(
+            refused.as_ref().is_err_and(|error| error.contains("lookups are still running")),
+            "{refused:?}"
+        );
+        // Once the resolver returns, every place is given back.
+        RESOLVER_RELEASED.store(true, Ordering::SeqCst);
+        let released = Instant::now();
+        while RUNNING.load(Ordering::SeqCst) > 0 && released.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(RUNNING.load(Ordering::SeqCst), 0);
     }
 }

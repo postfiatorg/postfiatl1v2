@@ -1873,4 +1873,187 @@ mod quorum_delivery_six_validator_tests {
         assert_eq!(state.history_unavailable_from, None, "{state:?}");
         assert!(state.current, "{state:?}");
     }
+
+    /// A peer that answers one byte at a time cannot hold a catch-up read past
+    /// its timeout: the timeout is a deadline for the whole request, not a
+    /// limit on the gap between two bytes.
+    #[test]
+    fn a_trickling_peer_cannot_hold_a_catch_up_read_past_its_deadline() {
+        let root = std::env::temp_dir().join(format!(
+            "postfiat-catch-up-deadline-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let data_dir = root.join("validator-0");
+        init_consensus_v2(InitConsensusV2Options {
+            data_dir: data_dir.clone(),
+            chain_id: "postfiat-catch-up-deadline-test".to_string(),
+            node_id: "validator-0".to_string(),
+            validator_count: VALIDATORS as u32,
+            activation_height: 1,
+            storage_activation_height: None,
+        })
+        .expect("init");
+        let (base_port, mut listeners) = reserve_ports();
+        let topology = write_consensus_v2_topology(TopologyConsensusV2Options {
+            chain_id: "postfiat-catch-up-deadline-test".to_string(),
+            validators: VALIDATORS as u32,
+            base_port,
+            rpc_base_port: Some(base_port + 100),
+            hosts: Some(vec!["127.0.0.1".to_string(); VALIDATORS]),
+            output_file: root.join("topology.json"),
+            activation_height: 1,
+            storage_activation_height: None,
+        })
+        .expect("topology");
+        let local = status(NodeOptions {
+            data_dir: data_dir.clone(),
+        })
+        .expect("status");
+        let tip = serde_json::json!({
+            "node_id": "validator-1",
+            "chain_id": local.chain_id,
+            "genesis_hash": local.genesis_hash,
+            "protocol_version": local.protocol_version,
+            "block_height": local.block_height,
+            "block_tip_hash": local.block_tip_hash,
+            "state_root": local.state_root,
+        });
+        let topology_id = topology.topology_id.clone();
+        let listener = listeners.remove(1);
+        // validator-1 sends a space every 20 ms for 2 s, then a valid answer.
+        let peer = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let line = read_transport_line(&stream, "catch-up request").expect("request");
+            let request: serde_json::Value = serde_json::from_str(&line).expect("request JSON");
+            for _ in 0..100 {
+                if stream.write_all(b" ").is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let response = serde_json::json!({
+                "schema": "postfiat-transport-catch-up-read-response-v1",
+                "topology_id": topology_id,
+                "from": "validator-1",
+                "request_message_id": request["frame"]["message_id"],
+                "result": tip,
+            });
+            let _ = writeln!(stream, "{response}");
+        });
+        let session = TransportCatchUpSession::new(
+            topology,
+            "validator-0".to_string(),
+            "validator-1".to_string(),
+            local,
+        );
+        let started = Instant::now();
+        let answer =
+            transport_catch_up_call(&data_dir, &session, "status", serde_json::json!({}), 200);
+        let elapsed = started.elapsed();
+        drop(session);
+        peer.join().expect("peer");
+        std::fs::remove_dir_all(&root).expect("cleanup");
+        assert!(
+            answer.is_err(),
+            "an answer completed after the deadline was taken: {answer:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(1_000),
+            "a 200 ms catch-up read took {elapsed:?}"
+        );
+    }
+
+    /// An honest peer on a slow link still delivers a full-size answer: 3 MiB
+    /// at 32 KiB every 100 ms (about 320 KiB/s, 9.6 s) under the transport
+    /// service's default 5 s request timeout. The answer is a valid JSON line
+    /// padded with whitespace to the size of the largest blocks answer.
+    #[test]
+    fn an_honest_slow_peer_delivers_a_full_catch_up_answer() {
+        let root = std::env::temp_dir().join(format!(
+            "postfiat-catch-up-slow-link-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let data_dir = root.join("validator-0");
+        init_consensus_v2(InitConsensusV2Options {
+            data_dir: data_dir.clone(),
+            chain_id: "postfiat-catch-up-slow-link-test".to_string(),
+            node_id: "validator-0".to_string(),
+            validator_count: VALIDATORS as u32,
+            activation_height: 1,
+            storage_activation_height: None,
+        })
+        .expect("init");
+        let (base_port, mut listeners) = reserve_ports();
+        let topology = write_consensus_v2_topology(TopologyConsensusV2Options {
+            chain_id: "postfiat-catch-up-slow-link-test".to_string(),
+            validators: VALIDATORS as u32,
+            base_port,
+            rpc_base_port: Some(base_port + 100),
+            hosts: Some(vec!["127.0.0.1".to_string(); VALIDATORS]),
+            output_file: root.join("topology.json"),
+            activation_height: 1,
+            storage_activation_height: None,
+        })
+        .expect("topology");
+        let local = status(NodeOptions {
+            data_dir: data_dir.clone(),
+        })
+        .expect("status");
+        let topology_id = topology.topology_id.clone();
+        let listener = listeners.remove(1);
+        let peer = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let line = read_transport_line(&stream, "catch-up request").expect("request");
+            let request: serde_json::Value = serde_json::from_str(&line).expect("request JSON");
+            let response = serde_json::json!({
+                "schema": "postfiat-transport-catch-up-read-response-v1",
+                "topology_id": topology_id,
+                "from": "validator-1",
+                "request_message_id": request["frame"]["message_id"],
+                "result": { "blocks": [], "tip_height": 0 },
+            })
+            .to_string();
+            let mut answer = response.into_bytes();
+            let close = answer.pop().expect("closing brace");
+            answer.resize(3 * 1024 * 1024 - 2, b' ');
+            answer.extend_from_slice(&[close, b'\n']);
+            for chunk in answer.chunks(32 * 1024) {
+                if stream.write_all(chunk).is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let session = TransportCatchUpSession::new(
+            topology,
+            "validator-0".to_string(),
+            "validator-1".to_string(),
+            local,
+        );
+        let started = Instant::now();
+        let answer = transport_catch_up_call(
+            &data_dir,
+            &session,
+            "blocks",
+            serde_json::json!({ "from_height": 1, "limit": 64 }),
+            5_000,
+        );
+        let elapsed = started.elapsed();
+        drop(session);
+        peer.join().expect("peer");
+        std::fs::remove_dir_all(&root).expect("cleanup");
+        assert_eq!(
+            answer,
+            Ok(serde_json::json!([])),
+            "a 3 MiB answer at 320 KiB/s was refused after {elapsed:?}"
+        );
+    }
 }

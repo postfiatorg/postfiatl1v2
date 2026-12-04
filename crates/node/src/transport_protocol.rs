@@ -703,6 +703,58 @@ pub(super) fn read_transport_line(stream: &TcpStream, context: &str) -> Result<S
     read_transport_line_detailed(stream, context).map_err(TransportLineReadError::into_message)
 }
 
+/// Like `read_transport_line`, with one absolute deadline for the whole line:
+/// a peer that sends a byte now and then cannot keep the read going, because
+/// every read waits only for the time left. The frame-size bound is the same.
+pub(super) fn read_transport_line_by(
+    stream: &TcpStream,
+    deadline: Instant,
+    context: &str,
+) -> Result<String, String> {
+    use std::io::Read as _;
+    let limit = MAX_TRANSPORT_FRAME_BYTES + 1;
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(format!("{context} failed: deadline passed"));
+        }
+        stream
+            .set_read_timeout(Some(remaining))
+            .map_err(|error| format!("{context} failed: set read timeout: {error}"))?;
+        let wanted = (limit - bytes.len() as u64).min(chunk.len() as u64) as usize;
+        let read = match (&*stream).read(&mut chunk[..wanted]) {
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(format!("{context} failed: {error}")),
+        };
+        if read == 0 {
+            if bytes.is_empty() {
+                return Err(format!("{context} returned empty frame"));
+            }
+            return Err(format!("{context} missing newline terminator"));
+        }
+        if let Some(end) = chunk[..read].iter().position(|byte| *byte == b'\n') {
+            bytes.extend_from_slice(&chunk[..=end]);
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..read]);
+        if bytes.len() as u64 >= limit {
+            break;
+        }
+    }
+    if bytes.len() as u64 > MAX_TRANSPORT_FRAME_BYTES {
+        return Err(format!(
+            "{context} exceeded {MAX_TRANSPORT_FRAME_BYTES} bytes"
+        ));
+    }
+    if !bytes.ends_with(b"\n") {
+        return Err(format!("{context} missing newline terminator"));
+    }
+    String::from_utf8(bytes).map_err(|error| format!("{context} was not UTF-8: {error}"))
+}
+
 pub(super) fn read_rpc_line<R: BufRead>(reader: &mut R, context: &str) -> Result<String, String> {
     let mut bytes = Vec::new();
     let max_line_bytes = MAX_RPC_REQUEST_BYTES as u64 + 1;
