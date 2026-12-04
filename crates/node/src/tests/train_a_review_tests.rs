@@ -112,6 +112,7 @@ fn train_a_activation_kinds_ratify_certify_apply_and_switch_at_the_height() {
         postfiat_types::GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT,
         postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
         postfiat_types::GOVERNANCE_KIND_FASTPAY_RECOVERY_V2_ACTIVATION_HEIGHT,
+        postfiat_types::GOVERNANCE_KIND_FASTPAY_REVEAL_PRUNING_V1_ACTIVATION_HEIGHT,
     ] {
         assert!(
             ratify(kind, 0, "zero.json").is_err(),
@@ -154,6 +155,9 @@ fn train_a_activation_kinds_ratify_certify_apply_and_switch_at_the_height() {
             }
             postfiat_types::GOVERNANCE_KIND_FASTPAY_RECOVERY_V2_ACTIVATION_HEIGHT => {
                 compatibility.fastpay_recovery_v2_active(height)
+            }
+            postfiat_types::GOVERNANCE_KIND_FASTPAY_REVEAL_PRUNING_V1_ACTIVATION_HEIGHT => {
+                compatibility.fastpay_reveal_pruning_v1_active(height)
             }
             _ => compatibility.asset_gate_v1_active(height),
         };

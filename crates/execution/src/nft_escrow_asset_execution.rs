@@ -894,6 +894,8 @@ pub struct AssetExecutionCompatibility {
     /// FastPay recovery v2 (`fastpay_recovery_v2_activation_height`, genesis
     /// first, else governance). `None` keeps the historical recovery rules.
     pub fastpay_recovery_v2_activation_height: Option<u64>,
+    /// Dedicated governance gate for final-fence recovery reveal cleanup.
+    pub fastpay_reveal_pruning_v1_activation_height: Option<u64>,
 }
 
 /// Which external-lane inputs of an [`AssetExecutionCompatibility`] came
@@ -979,6 +981,7 @@ impl AssetExecutionCompatibility {
             asset_orchard_sound_circuits_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
+            fastpay_reveal_pruning_v1_activation_height: None,
         }
     }
 
@@ -1019,6 +1022,7 @@ impl AssetExecutionCompatibility {
             asset_orchard_sound_circuits_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
+            fastpay_reveal_pruning_v1_activation_height: None,
         }
     }
 
@@ -1059,6 +1063,7 @@ impl AssetExecutionCompatibility {
             asset_orchard_sound_circuits_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
+            fastpay_reveal_pruning_v1_activation_height: None,
         }
     }
 
@@ -1099,6 +1104,7 @@ impl AssetExecutionCompatibility {
             asset_orchard_sound_circuits_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
+            fastpay_reveal_pruning_v1_activation_height: None,
         }
     }
 
@@ -1139,6 +1145,7 @@ impl AssetExecutionCompatibility {
             asset_orchard_sound_circuits_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
+            fastpay_reveal_pruning_v1_activation_height: None,
         }
     }
 
@@ -1419,6 +1426,19 @@ impl AssetExecutionCompatibility {
 
     pub fn fastpay_recovery_v2_active(&self, block_height: u64) -> bool {
         self.fastpay_recovery_v2_activation_height
+            .is_some_and(|a| a > 0 && block_height >= a)
+    }
+
+    pub const fn with_fastpay_reveal_pruning_v1_activation_height(
+        mut self,
+        activation_height: Option<u64>,
+    ) -> Self {
+        self.fastpay_reveal_pruning_v1_activation_height = activation_height;
+        self
+    }
+
+    pub fn fastpay_reveal_pruning_v1_active(&self, block_height: u64) -> bool {
+        self.fastpay_reveal_pruning_v1_activation_height
             .is_some_and(|a| a > 0 && block_height >= a)
     }
 }

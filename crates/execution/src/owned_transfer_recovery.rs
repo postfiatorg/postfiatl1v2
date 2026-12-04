@@ -815,6 +815,51 @@ fn unwrap_confirmed_fence(
     Ok(fence)
 }
 
+/// Prune only reveals made unusable by a final fence already in ordered
+/// state. Call on the prospective ledger: a rejected transaction must not
+/// commit cleanup. Do not call on the node's rollbackable speculative state.
+/// Indices are bounded by the reveal table, rather than the larger fence set;
+/// matching uses exactly the (id, version) equality of the fence admission check.
+pub(crate) fn prune_fastpay_recovery_reveals_v1(ledger: &mut LedgerState) {
+    if ledger.fastpay_recovery_reveals.is_empty() || ledger.fastpay_version_fences.is_empty() {
+        return;
+    }
+    let mut obsolete = vec![false; ledger.fastpay_recovery_reveals.len()];
+    {
+        let mut locks = std::collections::BTreeMap::<&str, Vec<usize>>::new();
+        let mut inputs = std::collections::BTreeMap::<(&str, u64), Vec<usize>>::new();
+        for (index, reveal) in ledger.fastpay_recovery_reveals.iter().enumerate() {
+            locks.entry(&reveal.lock_id).or_default().push(index);
+            for input in reveal.certificate.inputs() {
+                inputs
+                    .entry((&input.id, input.version))
+                    .or_default()
+                    .push(index);
+            }
+        }
+        for fence in &ledger.fastpay_version_fences {
+            if let Some(indices) = locks.get(fence.lock_id.as_str()) {
+                for &index in indices {
+                    obsolete[index] = true;
+                }
+            }
+            for input in &fence.inputs {
+                if let Some(indices) = inputs.get(&(input.id.as_str(), input.version)) {
+                    for &index in indices {
+                        obsolete[index] = true;
+                    }
+                }
+            }
+        }
+    }
+    let mut index = 0;
+    ledger.fastpay_recovery_reveals.retain(|_| {
+        let keep = !obsolete[index];
+        index += 1;
+        keep
+    });
+}
+
 pub fn record_fastpay_recovery_reveal_v1(
     ledger: &mut LedgerState,
     certificate: postfiat_types::FastPayCertificateV1,

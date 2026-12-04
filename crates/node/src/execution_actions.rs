@@ -594,6 +594,9 @@ pub(super) fn asset_execution_compatibility_for_genesis_and_governance(
         .with_fastpay_recovery_v2_activation_height(
             postfiat_types::fastpay_recovery_v2_activation_height(genesis, governance),
         )
+        .with_fastpay_reveal_pruning_v1_activation_height(
+            governance.fastpay_reveal_pruning_v1_activation_height(),
+        )
 }
 
 pub(super) fn asset_execution_compatibility_with_chain_activation(
@@ -645,6 +648,9 @@ pub(super) fn asset_execution_compatibility_with_chain_activation(
         )
         .with_fastpay_recovery_v2_activation_height(
             postfiat_types::fastpay_recovery_v2_activation_height(genesis, governance),
+        )
+        .with_fastpay_reveal_pruning_v1_activation_height(
+            governance.fastpay_reveal_pruning_v1_activation_height(),
         )
 }
 
@@ -2819,6 +2825,11 @@ pub(super) fn governance_amendment_lifecycle_rejection(
             "invalid_fastpay_recovery_v2_activation_height",
             "fastpay-recovery-v2",
         ),
+        (
+            postfiat_types::GOVERNANCE_KIND_FASTPAY_REVEAL_PRUNING_V1_ACTIVATION_HEIGHT,
+            "invalid_fastpay_reveal_pruning_v1_activation_height",
+            "fastpay-reveal-pruning-v1",
+        ),
     ] {
         if amendment.kind == kind && u64::from(amendment.value) <= block_height {
             return Some((
@@ -3137,6 +3148,10 @@ pub(super) fn governance_amendment_current_value(governance: &GovernanceState, k
             .unwrap_or(0),
         postfiat_types::GOVERNANCE_KIND_FASTPAY_RECOVERY_V2_ACTIVATION_HEIGHT => governance
             .fastpay_recovery_v2_activation_height()
+            .and_then(|height| u32::try_from(height).ok())
+            .unwrap_or(0),
+        postfiat_types::GOVERNANCE_KIND_FASTPAY_REVEAL_PRUNING_V1_ACTIVATION_HEIGHT => governance
+            .fastpay_reveal_pruning_v1_activation_height()
             .and_then(|height| u32::try_from(height).ok())
             .unwrap_or(0),
         kind if postfiat_types::is_pq_rehearsal_kind(kind) => governance
