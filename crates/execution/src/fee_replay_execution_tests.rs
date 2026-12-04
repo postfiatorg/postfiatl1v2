@@ -1034,6 +1034,148 @@
         panic!("minimum transfer fee did not converge");
     }
 
+    // Offline §7.4 probe with the existing transfer codec and v1 addresses.
+    // The node never passes this experimental allowlist to block execution.
+    #[cfg(feature = "experimental-slh")]
+    #[test]
+    fn slh_transfer_checks_scheme_context_lengths_and_fees() {
+        use postfiat_crypto_provider::{signature, SignatureScheme, TX_SIGNATURE_CONTEXT};
+        let genesis = Genesis::new("postfiat-local");
+        for scheme in [
+            SignatureScheme::SlhDsaSha2_256s,
+            SignatureScheme::SlhDsaShake256s,
+        ] {
+            let pair = signature::keygen(scheme).unwrap();
+            let from = address_from_public_key(&pair.public_key);
+            let funded = LedgerState::new(vec![Account::new(from.clone(), 1_000, None)]);
+            let unsigned = UnsignedTransfer {
+                chain_id: genesis.chain_id.clone(),
+                genesis_hash: genesis_hash(&genesis),
+                protocol_version: genesis.protocol_version,
+                address_namespace: ADDRESS_NAMESPACE.into(),
+                transaction_kind: TRANSFER_TRANSACTION_KIND.into(),
+                signature_algorithm_id: scheme.algorithm_id().into(),
+                from: from.clone(),
+                to: format!("pf{}", "ab".repeat(20)),
+                amount: 25,
+                fee: 250,
+                sequence: 1,
+            };
+            let sig = signature::sign(
+                scheme,
+                &pair.private_key,
+                TX_SIGNATURE_CONTEXT,
+                &unsigned.signing_bytes(),
+            )
+            .unwrap();
+            let original = SignedTransfer {
+                unsigned,
+                algorithm_id: scheme.algorithm_id().into(),
+                public_key_hex: bytes_to_hex(&pair.public_key),
+                signature_hex: bytes_to_hex(&sig),
+            };
+            let encoded = serde_json::to_vec(&original).unwrap();
+            let transfer: SignedTransfer = serde_json::from_slice(&encoded).unwrap();
+            assert_eq!(transfer, original);
+            let mut ledger = funded.clone();
+            assert_eq!(
+                execute_transfer(&genesis, &mut ledger, &transfer).code,
+                "bad_transfer_envelope"
+            );
+            assert_eq!(ledger, funded);
+
+            let policy = AllowedSchemes::new(SignatureScheme::MlDsa87, &[scheme]).unwrap();
+            let other = if scheme == SignatureScheme::SlhDsaSha2_256s {
+                SignatureScheme::SlhDsaShake256s
+            } else {
+                SignatureScheme::SlhDsaSha2_256s
+            };
+            let other_policy = AllowedSchemes::new(SignatureScheme::MlDsa87, &[other]).unwrap();
+            let refusal =
+                execute_transfer_with_allowed_schemes(&genesis, &mut ledger, &transfer, &other_policy);
+            assert_eq!(refusal.code, "unsupported_signature_algorithm");
+            assert_eq!(refusal.message, format!("unsupported algorithm `{scheme}`"));
+            assert_eq!(ledger, funded);
+            // A legacy-sized envelope reaches the legacy algorithm check.
+            let mut short = transfer.clone();
+            short.signature_hex.truncate(2);
+            assert_eq!(
+                execute_transfer(&genesis, &mut ledger, &short).code,
+                "unsupported_signature_algorithm"
+            );
+            let mut wrong_context = transfer.clone();
+            wrong_context.signature_hex = bytes_to_hex(
+                &signature::sign(
+                    scheme,
+                    &pair.private_key,
+                    postfiat_crypto_provider::BLOCK_CERTIFICATE_SIGNATURE_CONTEXT,
+                    &transfer.unsigned.signing_bytes(),
+                )
+                .unwrap(),
+            );
+            assert_eq!(
+                execute_transfer_with_allowed_schemes(&genesis, &mut ledger, &wrong_context, &policy)
+                    .code,
+                "bad_signature"
+            );
+            assert_eq!(ledger, funded);
+            assert_eq!(transfer.public_key_hex.len(), 128);
+            assert_eq!(transfer.signature_hex.len(), 59_584);
+            for trailing in [false, true] {
+                let mut bad_key = transfer.clone();
+                let mut bad_sig = transfer.clone();
+                if trailing {
+                    bad_key.public_key_hex.push_str("00");
+                    bad_sig.signature_hex.push_str("00");
+                } else {
+                    bad_key.public_key_hex.truncate(126);
+                    bad_sig.signature_hex.truncate(59_582);
+                }
+                assert_eq!(
+                    execute_transfer_with_allowed_schemes(&genesis, &mut ledger, &bad_key, &policy)
+                        .code,
+                    "sender_mismatch"
+                );
+                let code = if trailing {
+                    "bad_transfer_envelope"
+                } else {
+                    "bad_signature"
+                };
+                assert_eq!(
+                    execute_transfer_with_allowed_schemes(&genesis, &mut ledger, &bad_sig, &policy)
+                        .code,
+                    code
+                );
+                assert_eq!(ledger, funded);
+            }
+            let mut mismatched = transfer.clone();
+            mismatched.algorithm_id = SignatureScheme::MlDsa87.algorithm_id().into();
+            assert_eq!(
+                execute_transfer_with_allowed_schemes(&genesis, &mut ledger, &mismatched, &policy).code,
+                "signature_algorithm_mismatch"
+            );
+            let mut changed = transfer.clone();
+            changed.unsigned.amount += 1;
+            assert_eq!(
+                execute_transfer_with_allowed_schemes(&genesis, &mut ledger, &changed, &policy).code,
+                "bad_signature"
+            );
+            assert_eq!(ledger, funded);
+            let receipt =
+                execute_transfer_with_allowed_schemes(&genesis, &mut ledger, &transfer, &policy);
+            assert!(receipt.accepted, "{receipt:?}");
+            assert_eq!(receipt.minimum_fee, 128); // 118 byte fee + 10 account creation
+            assert_eq!(receipt.fee_charged, 250);
+            let account = ledger.account(&from).unwrap();
+            assert_eq!(account.balance, 725);
+            assert_eq!(account.sequence, 1);
+            assert_eq!(
+                account.public_key_hex.as_deref(),
+                Some(transfer.public_key_hex.as_str())
+            );
+        }
+    }
+
     #[test]
     fn transfer_default_allowed_schemes_refuses_ml_dsa_87_and_unknown_algorithms() {
         let genesis = Genesis::new("postfiat-local");
