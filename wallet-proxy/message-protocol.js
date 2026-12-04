@@ -1703,6 +1703,15 @@ async function openEnvelope(
     );
   }
 
+  // Spec section 2.4: readers MUST refuse VISIBILITY_UNSPECIFIED (0) and any value they do not know.
+  if (
+    header.visibility !== Visibility.PUBLIC &&
+    header.visibility !== Visibility.PRIVATE &&
+    header.visibility !== Visibility.SEALED
+  ) {
+    throw new MessageProtocolError(`unsupported MessageHeader.visibility: ${header.visibility}`);
+  }
+
   if (header.visibility === Visibility.PUBLIC) {
     if (envelope.encryption_header_bytes.length !== 0) {
       throw new MessageProtocolError('VISIBILITY_PUBLIC envelope must have empty encryption_header_bytes');
