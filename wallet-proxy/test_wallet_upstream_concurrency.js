@@ -1,10 +1,12 @@
 'use strict';
 
 // Many wallets against one slow validator, through the real proxy with its
-// default settings (upstream keep-alive on). The fixture validator behaves like
-// rpc-serve: it answers the requests of one connection in order and serves
-// connections side by side; a finality submit is held as if it waited for a
-// block.
+// default settings (upstream keep-alive on). The fixture validator keeps the
+// rpc-serve rules that matter here: it answers the requests of one connection
+// in order and serves connections side by side; a finality submit takes the
+// mempool lock to be admitted and is then held as if it waited for its block;
+// a plain submit is refused while the lock is taken (`rpc_mempool_mutation_busy`);
+// a worker-served read is refused past 4 at once from one caller.
 
 const assert = require('assert');
 const net = require('net');
@@ -13,21 +15,85 @@ const WebSocket = require('ws');
 const ORIGIN = 'https://wallet.example.test';
 const SENDERS = 20;
 const FINALITY_HOLD_MS = 600;
+const FINALITY_ADMIT_MS = 20;
+const PLAIN_SUBMIT_MS = 20;
+const QUOTE_MS = 5;
+const WORKER_READ_MS = 50;
+const WORKER_READS_PER_CALLER = 4;
 const FINALITY_METHOD = 'mempool_submit_signed_transfer_finality';
+const PLAIN_METHOD = 'mempool_submit_signed_transfer';
 const QUOTE_METHOD = 'transfer_fee_quote';
+const READ_METHOD = 'account';
 const RESPONSE_TIMEOUT_MS = 60_000;
-// The proxy's default for WALLET_PROXY_UPSTREAM_CONNECTIONS_PER_VALIDATOR.
-const DEFAULT_UPSTREAM_CONNECTIONS = 8;
+// The proxy's default for WALLET_PROXY_FINALITY_CONNECTIONS_PER_VALIDATOR.
+const DEFAULT_FINALITY_CONNECTIONS = 4;
 
 const tokens = Object.fromEntries(Array.from({ length: SENDERS }, (_, i) => [
     `sender-${i}`,
     `wallet-upstream-concurrency-token-${String(i).padStart(2, '0')}-32b`,
 ]));
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 function fixtureValidator() {
-    const stats = { open: 0, maxOpen: 0, inFlight: 0, maxInFlight: 0, received: [] };
+    const stats = { open: 0, maxOpen: 0, workerReads: 0, maxWorkerReads: 0, finalityRunning: 0, maxFinalityRunning: 0,
+        received: [], timeline: [], refusals: [] };
     const receivedWaiters = new Map();
     const sockets = new Set();
+    let mempoolLocked = false;
+    const lockWaiters = [];
+    const takeLock = async () => {
+        while (mempoolLocked) await new Promise((resolve) => lockWaiters.push(resolve));
+        mempoolLocked = true;
+    };
+    const dropLock = () => {
+        mempoolLocked = false;
+        lockWaiters.shift()?.();
+    };
+    const answer = (request, error = null) => ({
+        version: 'postfiat-local-rpc-v1',
+        id: request.id,
+        ok: error === null,
+        result: error === null ? { method: request.method } : null,
+        error,
+        events: [],
+    });
+    async function handle(request) {
+        if (request.method === FINALITY_METHOD) {
+            stats.finalityRunning += 1;
+            stats.maxFinalityRunning = Math.max(stats.maxFinalityRunning, stats.finalityRunning);
+            const admitMs = request.params?.admit_ms ?? FINALITY_ADMIT_MS;
+            await takeLock();
+            await sleep(admitMs);
+            dropLock();
+            await sleep(Math.max(0, FINALITY_HOLD_MS - admitMs));
+            stats.finalityRunning -= 1;
+            return answer(request);
+        }
+        if (request.method === PLAIN_METHOD) {
+            if (mempoolLocked) {
+                stats.refusals.push('rpc_mempool_mutation_busy');
+                return answer(request, { code: 'rpc_mempool_mutation_busy', message: 'another mempool mutation is already in progress' });
+            }
+            mempoolLocked = true;
+            await sleep(PLAIN_SUBMIT_MS);
+            dropLock();
+            return answer(request);
+        }
+        if (request.method === QUOTE_METHOD) {
+            await sleep(QUOTE_MS);
+            return answer(request);
+        }
+        if (stats.workerReads >= WORKER_READS_PER_CALLER) {
+            stats.refusals.push('rpc_server_error');
+            return answer(request, { code: 'rpc_server_error', message: 'rpc serve exceeded per-peer concurrent child dispatch limit 4' });
+        }
+        stats.workerReads += 1;
+        stats.maxWorkerReads = Math.max(stats.maxWorkerReads, stats.workerReads);
+        await sleep(WORKER_READ_MS);
+        stats.workerReads -= 1;
+        return answer(request);
+    }
     const server = net.createServer((socket) => {
         sockets.add(socket);
         stats.open += 1;
@@ -37,30 +103,18 @@ function fixtureValidator() {
         let buffer = '';
         const lines = [];
         let busy = false;
-        const next = () => {
+        const next = async () => {
             if (busy || lines.length === 0) return;
             busy = true;
             const request = JSON.parse(lines.shift());
             stats.received.push(request.id);
+            stats.timeline.push(`received ${request.id}`);
             receivedWaiters.get(request.id)?.();
-            stats.inFlight += 1;
-            stats.maxInFlight = Math.max(stats.maxInFlight, stats.inFlight);
-            const holdMs = request.method === FINALITY_METHOD ? FINALITY_HOLD_MS : 5;
-            setTimeout(() => {
-                stats.inFlight -= 1;
-                busy = false;
-                if (!socket.destroyed) {
-                    socket.write(`${JSON.stringify({
-                        version: 'postfiat-local-rpc-v1',
-                        id: request.id,
-                        ok: true,
-                        result: { method: request.method },
-                        error: null,
-                        events: [],
-                    })}\n`);
-                }
-                next();
-            }, holdMs);
+            const response = await handle(request);
+            stats.timeline.push(`answered ${request.id}`);
+            if (!socket.destroyed) socket.write(`${JSON.stringify(response)}\n`);
+            busy = false;
+            next();
         };
         socket.on('data', (chunk) => {
             buffer += chunk.toString('utf8');
@@ -93,7 +147,7 @@ function openWallet(port) {
             pending.delete(response.id);
         });
         ws.on('open', () => resolve({
-            call(principal, id, method) {
+            call(principal, id, method, params = {}) {
                 const started = Date.now();
                 return new Promise((done, fail) => {
                     const timer = setTimeout(() => fail(new Error(`${id} got no answer`)), RESPONSE_TIMEOUT_MS);
@@ -105,7 +159,7 @@ function openWallet(port) {
                         version: 'postfiat-local-rpc-v1',
                         id,
                         method,
-                        params: { signed_transfer_json: '{}' },
+                        params: { signed_transfer_json: '{}', ...params },
                         proxy_auth_token: tokens[principal],
                     }));
                 });
@@ -126,7 +180,7 @@ async function check(name, run) {
     }
 }
 
-const settle = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const refusedCodes = (results) => results.filter((result) => !result.response.ok).map((result) => result.response.error?.code);
 
 async function main() {
     const validator = fixtureValidator();
@@ -153,28 +207,56 @@ async function main() {
             assert.ok(quote.ms < FINALITY_HOLD_MS / 2, `the quote waited ${quote.ms} ms`);
         });
 
-        await settle(50);
-
         await check(`${SENDERS} wallets' finality submits to one validator run side by side, none refused`, async () => {
             const started = Date.now();
             const results = await Promise.all(wallets.map((wallet, i) => wallet.call(`sender-${i}`, `burst-${i}`, FINALITY_METHOD)));
             const elapsed = Date.now() - started;
-            const refused = results.filter((result) => !result.response.ok);
+            const refused = refusedCodes(results);
             const times = results.map((result) => result.ms).sort((a, b) => a - b);
             console.log(`  ${SENDERS} submits in ${elapsed} ms; median ${times[Math.floor(SENDERS / 2)]} ms, `
-                + `slowest ${times[SENDERS - 1]} ms; refused ${refused.length}`
-                + ` (${[...new Set(refused.map((result) => result.response.error?.code))].join(', ') || 'none'}); `
-                + `validator saw at most ${validator.stats.maxInFlight} at once on ${validator.stats.maxOpen} connections`);
+                + `slowest ${times[SENDERS - 1]} ms; refused ${refused.length} (${[...new Set(refused)].join(', ') || 'none'}); `
+                + `validator ran at most ${validator.stats.maxFinalityRunning} at once`);
             assert.strictEqual(refused.length, 0, `${refused.length} submits were refused`);
-            assert.ok(elapsed < FINALITY_HOLD_MS * 5, `the burst took ${elapsed} ms`);
+            assert.ok(validator.stats.maxFinalityRunning <= DEFAULT_FINALITY_CONNECTIONS);
+            assert.ok(elapsed < FINALITY_HOLD_MS * 7, `the burst took ${elapsed} ms`);
         });
 
-        await settle(100);
+        await check('wallet reads beside finality submits stay within the node\'s per-caller worker limit', async () => {
+            const refusalsBefore = validator.stats.refusals.length;
+            const submits = [wallets[0].call('sender-0', 'reads-submit-0', FINALITY_METHOD)];
+            await validator.received('reads-submit-0');
+            const reads = await Promise.all(wallets.map((wallet, i) => wallet.call(`sender-${i}`, `read-${i}`, READ_METHOD)));
+            const refused = refusedCodes(reads);
+            console.log(`  ${reads.length} reads, refused ${refused.length}; the validator ran at most ${validator.stats.maxWorkerReads} reads at once`);
+            assert.strictEqual(refused.length, 0, `refused: ${[...new Set(refused)].join(', ')}`);
+            assert.strictEqual(refusedCodes(await Promise.all(submits)).length, 0);
+            assert.strictEqual(validator.stats.refusals.length, refusalsBefore);
+        });
 
-        await check('the proxy holds a bounded number of connections and keeps one warm', async () => {
-            assert.ok(validator.stats.maxOpen <= DEFAULT_UPSTREAM_CONNECTIONS,
+        await check('a plain submit is not refused for another wallet\'s finality submit holding the mempool lock', async () => {
+            const submits = wallets.slice(0, 4).map((wallet, i) => wallet.call(`sender-${i}`, `lock-submit-${i}`, FINALITY_METHOD,
+                { admit_ms: FINALITY_HOLD_MS / 2 }));
+            await validator.received('lock-submit-0');
+            const plain = await wallets[4].call('sender-4', 'plain-beside', PLAIN_METHOD);
+            console.log(`  plain submit answered after ${plain.ms} ms: ${plain.response.ok ? 'ok' : plain.response.error?.code}`);
+            assert.strictEqual(plain.response.ok, true, JSON.stringify(plain.response.error));
+            assert.strictEqual(refusedCodes(await Promise.all(submits)).length, 0);
+        });
+
+        await check('one wallet\'s own finality submits reach the validator in order, one at a time', async () => {
+            const first = wallets[5].call('sender-5', 'own-first', FINALITY_METHOD);
+            const second = wallets[5].call('sender-5', 'own-second', FINALITY_METHOD);
+            assert.strictEqual(refusedCodes(await Promise.all([first, second])).length, 0);
+            const { timeline } = validator.stats;
+            assert.ok(timeline.indexOf('answered own-first') >= 0 && timeline.indexOf('received own-second') >= 0);
+            assert.ok(timeline.indexOf('answered own-first') < timeline.indexOf('received own-second'),
+                'the second was written only after the first was answered');
+        });
+
+        await check('the proxy holds a bounded number of connections', async () => {
+            console.log(`  the validator saw at most ${validator.stats.maxOpen} connections at once`);
+            assert.ok(validator.stats.maxOpen <= DEFAULT_FINALITY_CONNECTIONS + 1,
                 `the validator saw ${validator.stats.maxOpen} connections at once`);
-            assert.strictEqual(validator.stats.open, 1, `${validator.stats.open} connections stay open after the burst`);
         });
     } finally {
         for (const wallet of wallets) wallet.close();

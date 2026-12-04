@@ -928,7 +928,14 @@ function createPrivateActions({ env = process.env, fleet = [], rpcRequest, prefi
         }
         let admission = null;
         if (route === 'submit' || route === 'authorize') {
-            admission = auth.admitMutation(authentication.principal);
+            const cancelWaiting = () => auth.cancelWaiting?.(res);
+            res.once('close', cancelWaiting);
+            admission = await auth.admitMutation(authentication.principal, res);
+            res.off('close', cancelWaiting);
+            if (res.destroyed) {
+                admission.release?.();
+                return true;
+            }
             if (!admission.ok) return send(res, 429, { ...error(admission.code), retry_after_ms: admission.retry_after_ms });
         }
         try {

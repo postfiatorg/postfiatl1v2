@@ -170,110 +170,226 @@ async function main() {
         c.close();
     });
 
-    // Wallet requests to one validator run side by side, each connection still
-    // one request at a time; past the connections they wait in order, past the
-    // queue they are refused before any byte is written.
-    await check('the wallet pool runs requests side by side within its bounds', async () => {
+    // Finality submits to one validator run side by side, each connection still
+    // one request at a time; past the connections they wait in order.
+    await check('the finality pool runs requests side by side within its bounds', async () => {
         const { sockets, routing } = fixture();
-        const pool = new routing.UpstreamRpcLanePool('fixture', 1, 2, 1);
+        const pool = new routing.UpstreamRpcLanePool('fixture', 1, 2);
         const first = pool.requestLine({ id: 'first', method: 'mempool_submit_signed_transfer_finality' });
-        const second = pool.requestLine({ id: 'second', method: 'transfer_fee_quote' });
-        const third = pool.requestLine({ id: 'third', method: 'transfer_fee_quote' });
-        const refused = await settledWithin(pool.requestLine({ id: 'refused', method: 'transfer_fee_quote' }), 100);
-        assert.strictEqual(refused.state, 'rejected');
-        assert.strictEqual(refused.error.transportClass, 'rpc_upstream_busy');
-        assert.strictEqual(refused.error.beforeWrite, true);
+        const second = pool.requestLine({ id: 'second', method: 'mempool_submit_signed_transfer_finality' });
+        const third = pool.requestLine({ id: 'third', method: 'mempool_submit_signed_transfer_finality' });
         assert.strictEqual(sockets.length, 2);
         sockets[0].connect(); sockets[1].connect();
         assert.deepStrictEqual(sockets.map((socket) => socket.writes.map((row) => row.id)), [['first'], ['second']]);
         sockets[1].reply({ id: 'second' });
         assert.deepStrictEqual(JSON.parse(await second), { id: 'second' });
+        await settledWithin(new Promise(() => {}), 0);
         assert.deepStrictEqual(sockets[1].writes.map((row) => row.id), ['second', 'third']);
         sockets[1].reply({ id: 'third' }); await third;
         sockets[0].reply({ id: 'first' }); await first;
-        await settledWithin(new Promise(() => {}), 0);
-        assert.strictEqual(sockets.filter((socket) => !socket.destroyed).length, 1, 'one idle connection stays open');
-        assert.strictEqual(pool.lanes.length, 1);
         const written = sockets.flatMap((socket) => socket.writes.map((row) => row.id)).sort();
         assert.deepStrictEqual(written, ['first', 'second', 'third']);
         pool.close();
     });
 
-    await check('a request that waits out its timeout is refused unwritten', async () => {
-        const { sockets, routing } = fixture();
-        const pool = new routing.UpstreamRpcLanePool('fixture', 1, 1, 4);
+    // The review of 4 December: a request that waited is written with what is
+    // left of its timeout, not a fresh one.
+    await check('a request that waited keeps only the rest of its timeout', async () => {
+        const { sockets, routing } = fixture({ UPSTREAM_WAIT_MS: 1000 });
+        const pool = new routing.UpstreamRpcLanePool('fixture', 1, 1);
         const held = pool.requestLine({ id: 'held', method: 'mempool_submit_signed_transfer_finality' }, 1000);
-        const waiting = pool.requestLine({ id: 'waiting', method: 'transfer_fee_quote' }, 30);
+        const waiting = pool.requestLine({ id: 'waiting', method: 'mempool_submit_signed_transfer_finality' }, 300);
+        sockets[0].connect();
+        await settledWithin(new Promise(() => {}), 200);
+        sockets[0].reply({ id: 'held' }); await held;
+        const started = Date.now();
+        const outcome = await settledWithin(waiting, 1000);
+        assert.strictEqual(outcome.state, 'rejected');
+        assert.strictEqual(outcome.error.transportClass, 'rpc_timeout');
+        assert.ok(Date.now() - started < 250, `timed out ${Date.now() - started} ms after the write`);
+        pool.close();
+    });
+
+    // The review of 4 December: a request still waiting when its wait runs out
+    // was never written, so it moves to the next validator.
+    await check('a request whose wait runs out is refused unwritten, to move on', async () => {
+        const { sockets, routing } = fixture({ UPSTREAM_WAIT_MS: 30 });
+        const pool = new routing.UpstreamRpcLanePool('fixture', 1, 1);
+        const held = pool.requestLine({ id: 'held', method: 'mempool_submit_signed_transfer_finality' }, 1000);
+        const waiting = pool.requestLine({ id: 'waiting', method: 'mempool_submit_signed_transfer_finality' }, 1000);
         sockets[0].connect();
         const outcome = await settledWithin(waiting, 500);
         assert.strictEqual(outcome.state, 'rejected');
-        assert.strictEqual(outcome.error.transportClass, 'rpc_timeout');
-        assert.notStrictEqual(outcome.error.beforeWrite, true, 'a request that waited its timeout is not moved to another validator');
+        assert.strictEqual(outcome.error.transportClass, 'rpc_upstream_busy');
+        assert.strictEqual(outcome.error.beforeWrite, true);
         sockets[0].reply({ id: 'held' }); await held;
         assert.deepStrictEqual(sockets.flatMap((socket) => socket.writes.map((row) => row.id)), ['held']);
         pool.close();
     });
 
-    await check('a failed connection rejects only its request; the waiting one goes on a new connection', async () => {
+    // The review of 4 December: a connect that fails while no connection is
+    // open moves every waiting request on at once, as one connection's queue does.
+    await check('a failed connect moves the waiting requests on at once', async () => {
         const { sockets, routing } = fixture();
-        const pool = new routing.UpstreamRpcLanePool('fixture', 1, 1, 4);
-        const lost = pool.requestLine({ id: 'lost', method: 'mempool_submit_signed_transfer_finality' });
-        const waiting = pool.requestLine({ id: 'waiting', method: 'transfer_fee_quote' });
-        sockets[0].connect();
-        sockets[0].emit('error', new Error('fixture reset'));
-        await assert.rejects(lost, /fixture reset/);
-        await settledWithin(new Promise(() => {}), 0);
-        sockets[1].connect(); sockets[1].reply({ id: 'waiting' });
-        assert.deepStrictEqual(JSON.parse(await waiting), { id: 'waiting' });
-        assert.deepStrictEqual(sockets.map((socket) => socket.writes.map((row) => row.id)), [['lost'], ['waiting']]);
+        const pool = new routing.UpstreamRpcLanePool('fixture', 1, 1);
+        const first = pool.requestLine({ id: 'first', method: 'mempool_submit_signed_transfer_finality' });
+        const waiting = pool.requestLine({ id: 'waiting', method: 'mempool_submit_signed_transfer_finality' });
+        sockets[0].emit('error', Object.assign(new Error('fixture refused'), { code: 'ECONNREFUSED' }));
+        const [firstOutcome, waitingOutcome] = await Promise.all([settledWithin(first, 100), settledWithin(waiting, 100)]);
+        assert.strictEqual(firstOutcome.error?.beforeWrite, true);
+        assert.strictEqual(waitingOutcome.state, 'rejected');
+        assert.strictEqual(waitingOutcome.error.beforeWrite, true);
+        assert.strictEqual(sockets.length, 1, 'the dead validator is not dialled again for the waiting request');
         pool.close();
     });
 
-    await check('closing the pool refuses the waiting requests before any write', async () => {
+    await check('a failed connect beside an open connection leaves the waiting requests queued', async () => {
         const { sockets, routing } = fixture();
-        const pool = new routing.UpstreamRpcLanePool('fixture', 1, 1, 4);
-        const running = pool.requestLine({ id: 'running', method: 'status' });
-        const waiting = pool.requestLine({ id: 'waiting', method: 'status' });
+        const pool = new routing.UpstreamRpcLanePool('fixture', 1, 2);
+        const open = pool.requestLine({ id: 'open', method: 'mempool_submit_signed_transfer_finality' });
+        sockets[0].connect();
+        const failing = pool.requestLine({ id: 'failing', method: 'mempool_submit_signed_transfer_finality' });
+        const waiting = pool.requestLine({ id: 'waiting', method: 'mempool_submit_signed_transfer_finality' });
+        sockets[1].emit('error', Object.assign(new Error('fixture refused'), { code: 'ECONNREFUSED' }));
+        await assert.rejects(failing, (error) => error.beforeWrite === true);
+        await settledWithin(new Promise(() => {}), 0);
+        assert.strictEqual(sockets.length, 3, 'the waiting request gets a new connection');
+        sockets[2].connect(); sockets[2].reply({ id: 'waiting' });
+        assert.deepStrictEqual(JSON.parse(await waiting), { id: 'waiting' });
+        sockets[0].reply({ id: 'open' }); await open;
+        pool.close();
+    });
+
+    // Our own read of 4 December: at shutdown nothing waiting moves to another validator.
+    await check('closing the pool refuses the waiting requests without moving them on', async () => {
+        const { sockets, routing } = fixture();
+        const pool = new routing.UpstreamRpcLanePool('fixture', 1, 1);
+        const running = pool.requestLine({ id: 'running', method: 'mempool_submit_signed_transfer_finality' });
+        const waiting = pool.requestLine({ id: 'waiting', method: 'mempool_submit_signed_transfer_finality' });
         sockets[0].connect();
         pool.close();
         await assert.rejects(running, (error) => error.transportClass === 'rpc_connection_closed');
-        await assert.rejects(waiting, (error) => error.transportClass === 'rpc_connection_closed' && error.beforeWrite === true);
+        await assert.rejects(waiting, (error) => error.transportClass === 'rpc_connection_closed' && error.beforeWrite !== true);
         assert.deepStrictEqual(sockets[0].writes.map((row) => row.id), ['running']);
         assert.ok(sockets[0].destroyed);
     });
 
-    await check('only the wallet channel is pooled', async () => {
+    // Our own read of 4 December: steady overlapping load reuses its connections.
+    await check('overlapping requests reuse the open connections', async () => {
+        const { sockets, routing } = fixture();
+        const pool = new routing.UpstreamRpcLanePool('fixture', 1, 4);
+        for (let wave = 0; wave < 50; wave += 1) {
+            const pair = [0, 1].map((i) => pool.requestLine({ id: `w${wave}-${i}`, method: 'mempool_submit_signed_transfer_finality' }));
+            for (const socket of sockets) if (socket.readyState === 'opening') socket.connect();
+            for (const socket of sockets) {
+                const last = socket.writes[socket.writes.length - 1];
+                if (last && last.id.startsWith(`w${wave}-`)) socket.reply({ id: last.id });
+            }
+            await Promise.all(pair);
+        }
+        assert.ok(sockets.length <= 3, `${sockets.length} connections for 100 requests`);
+        pool.close();
+    });
+
+    await check('a spare idle connection is closed after a while; one stays open', async () => {
+        const { sockets, routing } = fixture({ UPSTREAM_SPARE_IDLE_MS: 40 });
+        const pool = new routing.UpstreamRpcLanePool('fixture', 1, 2);
+        const pair = [0, 1].map((i) => pool.requestLine({ id: `p${i}`, method: 'mempool_submit_signed_transfer_finality' }));
+        sockets[0].connect(); sockets[1].connect();
+        sockets[0].reply({ id: 'p0' }); sockets[1].reply({ id: 'p1' });
+        await Promise.all(pair);
+        assert.strictEqual(sockets.filter((socket) => !socket.destroyed).length, 2);
+        await settledWithin(new Promise(() => {}), 200);
+        assert.strictEqual(sockets.filter((socket) => !socket.destroyed).length, 1);
+        assert.strictEqual(pool.lanes.length, 1);
+        pool.close();
+    });
+
+    // Both reads of 4 December: only finality submits get more than one
+    // connection; everything else keeps one per channel, as before.
+    await check('only the finality channel is pooled', async () => {
         const { routing } = fixture({ ENABLE_UPSTREAM_KEEPALIVE: true });
-        assert.ok(routing.upstreamRpcConnection('fixture', 1, routing.WALLET_UPSTREAM_CHANNEL) instanceof routing.UpstreamRpcLanePool);
+        assert.ok(routing.upstreamRpcConnection('fixture', 1, routing.FINALITY_UPSTREAM_CHANNEL) instanceof routing.UpstreamRpcLanePool);
         for (const channel of ['default', 'status', 'fastpay-vote', 'fastpay-apply']) {
             assert.ok(routing.upstreamRpcConnection('fixture', 1, channel) instanceof routing.UpstreamRpcConnection, channel);
         }
         routing.closeUpstreamRpcConnections();
     });
 
-    await check('a validator with a full queue is passed over without being marked down', async () => {
+    await check('a validator whose finality connections stay busy is passed over without being marked down', async () => {
         const fleet = [
             { validatorId: 'validator-0', host: 'busy', port: 1 },
             { validatorId: 'validator-1', host: 'free', port: 2 },
         ];
         const { sockets, routing } = fixture({ ENABLE_UPSTREAM_KEEPALIVE: true, RPC_FLEET: fleet, RPC_FLEET_CONFIGURED: true,
-            UPSTREAM_CONNECTIONS_PER_VALIDATOR: 1, UPSTREAM_QUEUE_PER_VALIDATOR: 0 });
-        const channel = routing.WALLET_UPSTREAM_CHANNEL;
-        const held = routing.rpcForwardLine({ id: 'held', method: 'status' }, 1000, channel, fleet[0]);
-        const moved = routing.rpcForwardLine({ id: 'moved', method: 'status' }, 1000, channel, fleet[0]);
-        await settledWithin(new Promise(() => {}), 0);
+            FINALITY_CONNECTIONS_PER_VALIDATOR: 1, UPSTREAM_WAIT_MS: 30 });
+        const channel = routing.FINALITY_UPSTREAM_CHANNEL;
+        const submit = (id) => ({ id, method: 'mempool_submit_signed_transfer_finality' });
+        const held = routing.rpcForwardLine(submit('held'), 1000, channel, fleet[0]);
+        const moved = routing.rpcForwardLine(submit('moved'), 1000, channel, fleet[0]);
+        sockets[0].connect();
+        await settledWithin(new Promise(() => {}), 100);
         assert.strictEqual(sockets.length, 2);
         sockets[1].connect(); sockets[1].reply({ id: 'moved' });
-        const answer = await moved;
-        assert.strictEqual(answer.endpoint.validatorId, 'validator-1');
-        assert.deepStrictEqual(sockets[0].writes, []);
-        // A validator marked down is skipped by the rotation; a busy one is not.
+        assert.strictEqual((await moved).endpoint.validatorId, 'validator-1');
+        assert.deepStrictEqual(sockets[0].writes.map((row) => row.id), ['held']);
         const targets = [];
         for (let i = 0; i < fleet.length; i += 1) targets.push((await routing.resolveRpcTarget('status')).endpoint.validatorId);
         assert.ok(targets.includes('validator-0'), `the rotation chose ${targets.join(', ')}`);
-        sockets[0].connect(); sockets[0].reply({ id: 'held' });
+        sockets[0].reply({ id: 'held' });
         assert.strictEqual((await held).endpoint.validatorId, 'validator-0');
         routing.closeUpstreamRpcConnections();
+    });
+
+    // Both reads of 4 December: rpc-serve refuses a plain mempool submit while
+    // another submit holds its mempool lock, so this proxy never sends a plain
+    // submit to a validator beside another submit there, on any channel.
+    await check('a plain submit waits for the submits running on the same validator', async () => {
+        const { sockets, routing } = fixture({ ENABLE_UPSTREAM_KEEPALIVE: true });
+        const finality = routing.rpcTcpRequestLine('fixture', 1, { id: 'fin', method: 'mempool_submit_signed_transfer_finality' },
+            1000, routing.FINALITY_UPSTREAM_CHANNEL);
+        const plain = routing.rpcTcpRequestLine('fixture', 1, { id: 'plain', method: 'mempool_submit_signed_transfer' }, 1000, 'default');
+        const laterFinality = routing.rpcTcpRequestLine('fixture', 1, { id: 'fin-later', method: 'mempool_submit_signed_payment_v2_finality' },
+            1000, routing.FINALITY_UPSTREAM_CHANNEL);
+        const read = routing.rpcTcpRequestLine('fixture', 1, { id: 'read', method: 'account' }, 1000, 'default');
+        assert.strictEqual(sockets.length, 2, 'the plain submit waits; the read goes ahead on its channel');
+        sockets[0].connect(); sockets[1].connect();
+        assert.deepStrictEqual(sockets.map((socket) => socket.writes.map((row) => row.id)), [['fin'], ['read']]);
+        sockets[1].reply({ id: 'read' }); await read;
+        sockets[0].reply({ id: 'fin' }); await finality;
+        await settledWithin(new Promise(() => {}), 0);
+        assert.deepStrictEqual(sockets[1].writes.map((row) => row.id), ['read', 'plain'], 'the plain submit runs alone');
+        assert.strictEqual(sockets.flatMap((socket) => socket.writes).filter((row) => row.id === 'fin-later').length, 0,
+            'a later finality submit does not pass the waiting plain submit');
+        sockets[1].reply({ id: 'plain' }); await plain;
+        await settledWithin(new Promise(() => {}), 0);
+        const laterSocket = sockets.find((socket) => socket.writes.some((row) => row.id === 'fin-later'));
+        laterSocket.connect?.(); laterSocket.reply({ id: 'fin-later' }); await laterFinality;
+        routing.closeUpstreamRpcConnections();
+    });
+
+    await check('finality submits to one validator run side by side through the gate', async () => {
+        const { sockets, routing } = fixture({ ENABLE_UPSTREAM_KEEPALIVE: true });
+        const submits = [0, 1].map((i) => routing.rpcTcpRequestLine('fixture', 1,
+            { id: `fin-${i}`, method: 'mempool_submit_signed_transfer_finality' }, 1000, routing.FINALITY_UPSTREAM_CHANNEL));
+        assert.strictEqual(sockets.length, 2);
+        sockets.forEach((socket, i) => { socket.connect(); socket.reply({ id: `fin-${i}` }); });
+        await Promise.all(submits);
+        routing.closeUpstreamRpcConnections();
+    });
+
+    await check('the gate\'s two lists are rpc-serve\'s mempool submit methods', async () => {
+        const rpcCli = fs.readFileSync(path.join(__dirname, '..', 'crates', 'node', 'src', 'rpc_cli.rs'), 'utf8');
+        const body = /fn is_mempool_submit_signed_method\(method: &str\) -> bool \{([\s\S]*?)\n\}/.exec(rpcCli)?.[1] || '';
+        const nodeMethods = [...body.matchAll(/"([a-z0-9_]+)"/g)].map((match) => match[1]);
+        if (body.includes('RPC_FINALITY_TIMEOUT_VOTE_METHOD')) nodeMethods.push('consensus_v2_timeout_vote');
+        const { routing } = fixture();
+        const proxyMethods = [...routing.FINALITY_MEMPOOL_SUBMIT_METHODS, ...routing.PLAIN_MEMPOOL_SUBMIT_METHODS];
+        assert.deepStrictEqual(proxyMethods.sort(), nodeMethods.sort());
+        const loopBody = /fn is_mempool_submit_signed_transfer_finality_method\(method: &str\) -> bool \{([\s\S]*?)\n\}/.exec(rpcCli)?.[1] || '';
+        for (const method of routing.FINALITY_MEMPOOL_SUBMIT_METHODS) {
+            assert.ok(loopBody.includes(`"${method}"`), `${method} is taken by the validator loop`);
+        }
     });
 
     // Transport errors carry their class from the throw site.
