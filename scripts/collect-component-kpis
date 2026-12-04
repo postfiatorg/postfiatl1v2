@@ -166,10 +166,10 @@ def nav():
             if age is not None and age > integer(profile["max_snapshot_age_blocks"]):
                 row = sample(0, observed, reason="stale reserve proof")
             else:
-                reason = "prover GPU availability unobserved"
+                reason = "no source yet for prover GPU availability"
                 if packet is None:
                     reason = "finalized proof missing from bounded history; " + reason
-                row = sample(None, observed, status="no source yet", reason=reason)
+                row = sample(None, observed, status="partial", reason=reason)
         except READ_ERRORS:
             row = sample(None, observed, status="failed", reason="reserve proof read failed")
         rows.append(dict(row, series=asset, height=state["block_height"]))

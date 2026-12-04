@@ -79,7 +79,8 @@ class SourceTests(unittest.TestCase):
             rows = c.nav()
         self.assertEqual([r["series"] for r in rows], assets)
         self.assertEqual([r["value"] for r in rows], [0, None, None])
-        self.assertEqual(rows[1]["status"], "no source yet")
+        self.assertEqual(rows[1]["status"], "partial")
+        self.assertIn("no source yet for prover GPU", rows[1]["reason"])
 
     def test_failure_timeout_append_and_nonoverlap(self):
         specs = [("demo","c",dict(valid, name=s, source=s)) for s in
