@@ -1,6 +1,6 @@
 # Signature sprint before the reset
 
-Public source baseline `bdf79d75df66c4943afe5bf71d52dcb8e1557914`. Paths and lines below refer to that commit. Main contains the call-site inventory. The reviewed specification is on the manifests branch. PR #480 reports a final writing score of 88.4. The milestone still calls for a named cryptography reviewer and human confirmation of the NSA source. [Specification R1–R22 and O1–O14](https://github.com/postfiatorg/postfiatl1v2/blob/1d955f9955163e145fc9f5ba7ec191b9027f58a8/docs/specs/signatures-multischeme-v1.md) · [Milestone §1](https://github.com/postfiatorg/postfiatl1v2/blob/9f48fdbc96e276c4173cbc333bba5a4caf7b3057/big_milestone/pillars/12-network-p0s.md) · [Inventory](../specs/signatures-multischeme-v1-callsites.md)
+Public source baseline `bdf79d75df66c4943afe5bf71d52dcb8e1557914`. Paths and lines below refer to that commit. At this revision, `public/main` contains the call-site inventory. The normative R1–R22 text is on `superstructure/manifests`, pending integration into main. PR #480 reports a final writing score of 88.4. The milestone still calls for a named cryptography reviewer and human confirmation of the NSA source. [Specification R1–R22 and O1–O14](https://github.com/postfiatorg/postfiatl1v2/blob/1d955f9955163e145fc9f5ba7ec191b9027f58a8/docs/specs/signatures-multischeme-v1.md) · [Milestone §1](https://github.com/postfiatorg/postfiatl1v2/blob/9f48fdbc96e276c4173cbc333bba5a4caf7b3057/big_milestone/pillars/12-network-p0s.md) · [Inventory](../specs/signatures-multischeme-v1-callsites.md)
 
 ## Rule audit
 
@@ -20,7 +20,7 @@ Paths starting with a crate name are under `crates/`. “Legacy” means the def
 | R10 — role lists in signed genesis | Partial. An in-memory allowlist rejects unbuilt schemes. Genesis has no role policy for these account schemes. A locally constructed set is insufficient to activate a chain. | `crypto_provider/src/signature.rs:313`, `types/src/core_chain.rs:350` |
 | R11 — ML-87 default after reset | Primitive and explicit allowlist exist. The legacy wallet and default chain still create/use ML-65. | `crypto_provider/src/signature.rs:675`, `:396`, `rpc_sdk/src/wallet_sdk.rs:1106` |
 | R12 — SLH parameter set | Two 256s candidates have metadata (64-byte key, 29,792-byte signature). Neither is built into the baseline provider. | `crypto_provider/src/signature.rs:32`, `:140`, `:457` |
-| R13 — envelope and exact lengths | Partial. Transfer checks both IDs and verification checks exact lengths. Structural caps follow the allowed set. Reset-specific early rejection codes and a second rotation authorization are absent. | `types/src/transactions_mempool_receipts.rs:66`, `execution/src/entrypoints.rs:295`, `crypto_provider/src/signature.rs:402` |
+| R13 — envelope and exact lengths | Partial. Transfer checks both IDs and verification checks exact lengths. Transfer shape validation uses the largest key length and the largest signature length in the allowed set. Exact per-scheme lengths are checked later by the provider. Reset-specific early rejection codes and a second rotation authorization are absent. | `types/src/transactions_mempool_receipts.rs:66`, `execution/src/entrypoints.rs:295`, `crypto_provider/src/signature.rs:402` |
 | R14 — v2 address | Open. V1 commits only to key bytes. Parser and checksum assume the v1 width. | `crypto_provider/src/lib.rs:229`, `crypto_provider/src/address.rs:122` |
 | R15 — pure mode with context | Implemented for both ML variants in the registry. SLH lacks an implementation in the baseline. | `crypto_provider/src/signature.rs:457`, `:568`, `:641` |
 | R16 — one verifier by role | Partial. PR #481 converted ordinary transfer execution and structural validation. Payment v2, other account families, rejected-fee authentication and the other inventory areas remain. | `execution/src/entrypoints.rs:226`, `:664`, `:1115`, `execution/src/rejected_fee_claim.rs:124` |
@@ -30,6 +30,17 @@ Paths starting with a crate name are under `crates/`. “Legacy” means the def
 | R20 — stable address, two-authority rotation | Open. Present execution checks the address before the bound key. A rotated account needs record-first checking and old/new proof of possession over the same preimage. | `execution/src/entrypoints.rs:348`, `:369`, `types/src/account_owned_asset_types.rs:8` |
 | R21 — height-based retirement | Open. No scheduled retirement, fallback reveal or freeze rule in account execution. Replay needs historical policy at the block height. | `types/src/shielded_bridge_governance.rs:2429`, `execution/src/entrypoints.rs:295` |
 | R22 — legacy replay | Default list, v1 address, receipt order and account layout are preserved by the transfer slice. Its unit tests compare legacy behavior. Archived release replay is a separate check. | `execution/src/entrypoints.rs:200`, `:226`, `execution/src/fee_replay_execution_tests.rs:1043`, `types/src/account_owned_asset_types.rs:8` |
+
+## Before the new schemes can be switched on
+
+All four slices are required for activation on the reset chain. Compiling an experimental provider does not activate it.
+
+| Required slice | Rules | Reset-chain design |
+|---|---|---|
+| BLOCKER-2 · Admission and verification cost | R4, R10, R16, R17 | Check the sender account, bound key, sequence, minimum fee and ability to pay before signature verification. Admit against a cached pending ledger. Reuse authentication for entries already admitted and invalidate pending state when its parent or policy changes. Charge the signed-policy verification fee for the selected scheme. |
+| BLOCKER-3 · Rejected fees | R2, R10, R16, R17, R22 | Pass the account policy for the block height through execution and every rejected-fee claim. Carry the authentication result for the same signed bytes and signer(s) into the claim. Charge claimable, authenticated rejections once, without repeating verification. Check fee, sequence and reserve for each payer. |
+| BLOCKER-4 · Lengths, addresses and account binding | R1, R4, R13, R14, R19, R20 | Resolve the signed scheme, check the matching outer ID and enforce its exact key and signature hex lengths before allocating decoded bytes. Return the specified key or signature error. Derive v2 addresses from scheme and key, and store the scheme beside the bound public key. Exercise both SLH candidates, including identical key bytes under different IDs. |
+| SHOULD-FIX-6 · Envelope and transport budgets | R6, R13, R16, R17, R20, O7 | Size SDK, RPC and HTTP limits for complete signed requests, including two-owner swaps and dual-authority rotations. Alternatively specify a bounded binary or base64 encoding and price its bytes. Apply exact scheme lengths to every account envelope. Budget batch bytes and verification work together. Decide whether swaps support mixed schemes and, if so, commit each leg's scheme in the signed bytes. |
 
 ## Decision log
 
@@ -51,6 +62,8 @@ The founder settled the CNSA-listed signature algorithm and parameter set for th
 O7/O14 cover encoding and compact votes. The [compact vote spec](../specs/consensus-compact-vote-v1.md) and codec already define the binary vote representation. Domagoj owns live wiring, registry lookup by height, quorum/root validation and replay. O7 also leaves the new account envelope's hex or binary encoding open. Retain canonical hex for v1 and agree byte-fee units before pricing any binary successor. O8 requires FastPay's frame/committee budget, O9 covers missing baseline tests, O11 covers vendoring and ACVP tests, and O13 covers the missing Lean dispatch/rotation model. These are engineering items.
 
 ## Native verification measurement
+
+The standalone benchmark pins the crates.io `fips205` 0.5.0 release (SHA-256 `4a5a5dcc490a93ad15deabf0534af8b2b6e9d20e01e8066f6fcba4da7e316100`). Once #512 makes that source available on main, point the benchmark dependency at `../../third_party/fips205` and refresh its standalone lockfile.
 
 Optimized Rust 1.95.0, x86-64 AMD EPYC, shared host. One synthetic 417-byte message and the account transaction context. Each row times 201 successful verifies after ten warmups on one ephemeral key/signature. Includes decoding the public key. Key generation, signing and wire decoding are outside the timed region. ML uses the baseline provider. SLH uses pure external verification in fips205 0.5.0 directly. These measurements do not establish a fee or a browser, proof-guest or node throughput budget.
 
