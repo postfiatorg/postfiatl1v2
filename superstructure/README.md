@@ -26,7 +26,7 @@ The folder name is the component's id.
 | `visibility` | `community`, `team` or `restricted`. |
 | `depends_on` | Other components it cannot work without, where the code does not already show it. |
 | `[spec] path` | **The one spec document.** This is the document the Text Improvement Harness scores. |
-| `[assurance] required` | List of assurance methods this component must hold (`spec-fact-check`, `code-review`, `model-proof`, `constraint-soundness`, `dishonest-input-test`, `replay`, `external-audit`). See `docs/specs/adversarial-review-process-v1.md`. |
+| `[assurance] required` | List of assurance methods this component must hold (`spec-fact-check`, `code-review`, `model-proof`, `constraint-soundness`, `dishonest-input-test`, `replay`, `external-audit`, `performance-audit`). See `docs/specs/adversarial-review-process-v1.md`. |
 | `[[docs]] path` | Other documents: repair notes, designs, runbooks. |
 | `[code] paths` | Folders that are this component's code. |
 | `[code] keywords` | For a feature spread across folders: source files that name a keyword belong to it. |
@@ -74,7 +74,7 @@ Each review gets one TOML file under `superstructure/<component>/audits/`:
 | Field | Format and rules |
 | --- | --- |
 | `component` | Must equal the component folder name. |
-| `method` | One of `spec-fact-check`, `code-review`, `model-proof`, `constraint-soundness`, `dishonest-input-test`, `replay`, `external-audit`. Must match the filename. |
+| `method` | One of `spec-fact-check`, `code-review`, `model-proof`, `constraint-soundness`, `dishonest-input-test`, `replay`, `external-audit`, `performance-audit`. Must match the filename. |
 | `date` | `YYYY-MM-DD` calendar date (not in the future). Must match the filename prefix. |
 | `title` | Non-empty short description. |
 | `[scope] paths` | Non-empty list of clean repo-relative paths (no globs, `..`, `.`, `\`, leading `/`, or `//`), each existing at `reviewed_commit` in git (`ERROR` when `reviewed_commit` is in local git; degrades to a `warning` in plain mode and becomes an `ERROR` under `--strict` when `reviewed_commit` is absent from local git or outside a git repo). For component-level assurance, `spec-fact-check` must cover `[spec].path`, `code-review` requires non-empty `[code].paths` and a full baseline covering `[code].paths`, and `constraint-soundness` must cover every file defining a Halo2 `create_gate`. |
@@ -89,7 +89,7 @@ Each review gets one TOML file under `superstructure/<component>/audits/`:
 | `result` | `"passed"` (zero open `blocker` and zero open `should-fix`), `"open"` (at least one open finding), or `"failed"` (withdrawn or rejected). |
 | `[findings.open]`, `[findings.closed]` | Exact keys `blocker`, `should-fix`, and `nit`: non-negative integers in `[findings.open]`; non-negative integers or `"not recorded"` in `[findings.closed]`. |
 | `closed_by` | List of 7–40 lowercase hex commit ids existing in local git and ancestors of `HEAD` (`ERROR` in non-shallow repos; on `main`, reachable from `main`); must be non-empty whenever numeric closed findings > 0. When a review closes as `passed`, the reviewer updates `reviewed_commit` to the closing commit they re-read; leaving `reviewed_commit` at the pre-fix commit warns and fails closed as stale. |
-| `report` | Optional clean repo-relative path or valid `http(s)://` URL. Required on passed `constraint-soundness`, `dishonest-input-test`, and `external-audit` records. Forbidden (even `""`) when `detail = "withheld"`. |
+| `report` | Optional clean repo-relative path or valid `http(s)://` URL. Required on passed `constraint-soundness`, `dishonest-input-test`, `external-audit`, and `performance-audit` records. Forbidden (even `""`) when `detail = "withheld"`. |
 | `detail` | Optional `"public"` (default) or `"withheld"`. A withheld record cannot have `result = "passed"`, carries counts only, and must omit `report` and `notes` (even empty strings). |
 | `model_boundary` | Required for `model-proof`: states that implementation code and proof circuits are outside the model. |
 | `lean_package` | Required for `model-proof`: clean path to a Lean package directory containing `lean-check.toml`. |
