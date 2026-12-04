@@ -4628,3 +4628,45 @@
             assert!(error.to_string().contains("transaction_rows"), "{error}");
         }
     }
+
+    #[test]
+    fn r2_r5_r22_wallet_restores_v1_backup_and_round_trips_both_transfer_scheme_fields() {
+        let backup = wallet_backup_from_master_seed("postfiat-local", "51".repeat(32), 2).unwrap();
+        let encoded = serde_json::to_vec(&backup).unwrap();
+        let mut restored: WalletBackupFile = serde_json::from_slice(&encoded).unwrap();
+        let legacy = derive_wallet_key_pair(&restored).unwrap();
+        let fields = WalletSignTransferFields {
+            chain_id: restored.chain_id.clone(),
+            genesis_hash: "ab".repeat(48),
+            protocol_version: 1,
+            to: format!("pf{}", "12".repeat(20)),
+            amount: 1,
+            fee: 100,
+            sequence: 1,
+        };
+        let signed = wallet_sign_transfer_from_fields(&restored, fields.clone()).unwrap();
+        let envelope: SignedTransfer =
+            serde_json::from_slice(&serde_json::to_vec(&signed).unwrap()).unwrap();
+        assert_eq!(envelope, signed);
+        assert_eq!(envelope.algorithm_id, restored.algorithm_id);
+        assert_eq!(
+            envelope.algorithm_id,
+            envelope.unsigned.signature_algorithm_id
+        );
+        assert_eq!(
+            envelope.public_key_hex,
+            crypto_bytes_to_hex(&legacy.public_key)
+        );
+        assert_eq!(
+            envelope.unsigned.from,
+            address_from_public_key(&legacy.public_key)
+        );
+        let signature = crypto_hex_to_bytes(&envelope.signature_hex).unwrap();
+        assert!(ml_dsa_65_verify(
+            &legacy.public_key,
+            &envelope.unsigned.signing_bytes(),
+            &signature
+        ));
+        restored.algorithm_id = "SLH-DSA-SHA2-256s".into();
+        assert!(wallet_sign_transfer_from_fields(&restored, fields).is_err());
+    }

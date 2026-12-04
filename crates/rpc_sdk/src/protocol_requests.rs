@@ -1,3 +1,5 @@
+#[cfg(test)]
+use postfiat_crypto_provider::ml_dsa_65_verify;
 use std::fmt;
 use std::fs;
 use std::io;
@@ -5,8 +7,8 @@ use std::path::Path;
 
 use postfiat_crypto_provider::{
     address_from_public_key, bytes_to_hex as crypto_bytes_to_hex, hash_bytes as crypto_hash_bytes,
-    hex_to_bytes as crypto_hex_to_bytes, ml_dsa_65_keygen_from_seed, ml_dsa_65_sign,
-    ml_dsa_65_sign_with_context, ml_dsa_65_verify, ml_dsa_65_verify_with_context,
+    hex_to_bytes as crypto_hex_to_bytes, ml_dsa_65_keygen_from_seed,
+    ml_dsa_65_sign_with_context, ml_dsa_65_verify_with_context,
 };
 use postfiat_types::{
     AssetTransactionOperation, EscrowTransactionOperation, NftTransactionOperation,
