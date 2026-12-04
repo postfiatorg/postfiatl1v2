@@ -1,0 +1,20 @@
+[package]
+name = "postfiat-state-tree-prototype"
+version = "0.1.0"
+description = "Research prototype: ledger state stored by key with an incrementally updated Merkle root (docs/specs/ledger-state-by-key-v1.md, slice 0). Not wired into the node."
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "state-tree-bench"
+path = "src/main.rs"
+
+[dependencies]
+redb = { workspace = true }
+sha2 = { workspace = true }
+sha3 = { workspace = true }

@@ -1,0 +1,298 @@
+//! `state-tree-bench`: slice 0 of `docs/specs/ledger-state-by-key-v1.md`.
+//!
+//! Grows one store through a list of sizes. Every size holds one account for
+//! ten fast-payment entries. At each size it applies blocks that touch `k`
+//! entries and reports the time of each step, then proof sizes and one
+//! whole-state hash pass (today's method) for contrast.
+//!
+//! ```text
+//! state-tree-bench --dir <new empty dir> [--sizes 11000,110000,1100000,11000000]
+//!     [--touch 10,100,1000] [--blocks 30] [--cache-mb 1024] [--flat-max 11000000]
+//! ```
+
+use postfiat_state_tree_prototype::{key_hash, verify_proof, Store, DIGEST_BYTES};
+use std::fmt::Write as _;
+use std::path::PathBuf;
+use std::time::Instant;
+
+/// Bytes of one stored account and of one fast-payment fence without its
+/// certificate, from the live chain at height 2,259 (accounts: 0.2 MB over
+/// 103; a fence: 53,412 bytes of which 52,572 are the certificate).
+const ACCOUNT_VALUE_BYTES: usize = 2_000;
+const FENCE_VALUE_BYTES: usize = 840;
+const LOAD_CHUNK: u64 = 200_000;
+
+fn split_mix(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// Entry `index` is an account when `index % 11 == 0`, else a fence.
+fn is_account(index: u64) -> bool {
+    index.is_multiple_of(11)
+}
+
+fn entry_key(index: u64) -> Vec<u8> {
+    let id = key_hash(&index.to_be_bytes());
+    let mut key = if is_account(index) {
+        b"account/".to_vec()
+    } else {
+        b"fastpay_fence/".to_vec()
+    };
+    key.extend_from_slice(&id[..if is_account(index) { 20 } else { DIGEST_BYTES }]);
+    key
+}
+
+fn entry_value(index: u64, revision: u64) -> Vec<u8> {
+    let len = if is_account(index) {
+        ACCOUNT_VALUE_BYTES
+    } else {
+        FENCE_VALUE_BYTES
+    };
+    let mut seed = index ^ revision.rotate_left(32) ^ 0x5bd1_e995;
+    let mut value = Vec::with_capacity(len + 8);
+    while value.len() < len {
+        value.extend_from_slice(&split_mix(&mut seed).to_le_bytes());
+    }
+    value.truncate(len);
+    value
+}
+
+fn median(values: &mut [f64]) -> f64 {
+    values.sort_by(f64::total_cmp);
+    values[values.len() / 2]
+}
+
+fn max(values: &[f64]) -> f64 {
+    values.iter().copied().fold(0.0, f64::max)
+}
+
+fn ms(nanos: u64) -> f64 {
+    nanos as f64 / 1e6
+}
+
+struct Args {
+    dir: PathBuf,
+    sizes: Vec<u64>,
+    touch: Vec<u64>,
+    blocks: u64,
+    cache_mb: usize,
+    flat_max: u64,
+}
+
+fn parse_list(text: &str) -> Vec<u64> {
+    text.split(',')
+        .map(|part| part.trim().parse().expect("a list of whole numbers"))
+        .collect()
+}
+
+fn parse_args() -> Args {
+    let mut args = Args {
+        dir: PathBuf::new(),
+        sizes: vec![11_000, 110_000, 1_100_000, 11_000_000],
+        touch: vec![10, 100, 1_000],
+        blocks: 30,
+        cache_mb: 1024,
+        flat_max: 11_000_000,
+    };
+    let mut input = std::env::args().skip(1);
+    while let Some(flag) = input.next() {
+        let value = input
+            .next()
+            .unwrap_or_else(|| panic!("{flag} needs a value"));
+        match flag.as_str() {
+            "--dir" => args.dir = PathBuf::from(value),
+            "--sizes" => args.sizes = parse_list(&value),
+            "--touch" => args.touch = parse_list(&value),
+            "--blocks" => args.blocks = value.parse().expect("--blocks"),
+            "--cache-mb" => args.cache_mb = value.parse().expect("--cache-mb"),
+            "--flat-max" => args.flat_max = value.parse().expect("--flat-max"),
+            other => panic!("unknown flag {other}"),
+        }
+    }
+    assert!(
+        !args.dir.as_os_str().is_empty(),
+        "--dir <new empty dir> is required"
+    );
+    args
+}
+
+fn main() -> postfiat_state_tree_prototype::Result<()> {
+    let args = parse_args();
+    std::fs::create_dir_all(&args.dir)?;
+    if std::fs::read_dir(&args.dir)?.next().is_some() {
+        return Err("--dir must be a new or empty directory".into());
+    }
+    eprintln!("hash: {:?}", postfiat_state_tree_prototype::hash_kind());
+    let file = args.dir.join("state.redb");
+    let store = Store::open(&file, args.cache_mb << 20)?;
+
+    let mut blocks_tsv = String::from(
+        "entries\ttouched\tblock\tread_ms\tvalues_ms\ttree_ms\tprune_ms\tcommit_ms\thashes\tnodes_read\tnodes_written\tnodes_pruned\n",
+    );
+    let mut summary = String::from(
+        "| Entries | Touched per block | Read | Write values | Update tree and root | Prune | Durable commit | Sum, median | Sum, worst | Hashes | Tree nodes written |\n|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
+    );
+    let mut sizes_table = String::from(
+        "| Entries | Database file | Tree nodes | Proof siblings, mean (max) | Proof bytes, mean (max) | Compact proof bytes, mean | Verify one proof | Whole-state hash pass (today's method) |\n|---:|---:|---:|---:|---:|---:|---:|---:|\n",
+    );
+
+    let mut version = 0u64;
+    let mut size = 0u64;
+    let mut seed = 0x706f_7374_6669_6174u64;
+
+    for &target in &args.sizes {
+        let load_started = Instant::now();
+        while size < target {
+            let end = (size + LOAD_CHUNK).min(target);
+            let writes: Vec<_> = (size..end)
+                .map(|index| (entry_key(index), Some(entry_value(index, 0))))
+                .collect();
+            version += 1;
+            store.apply_block(version, &writes, false, 0)?;
+            size = end;
+        }
+        // One durable empty block so the load is on disk before timing.
+        version += 1;
+        store.apply_block(version, &[], true, 0)?;
+        eprintln!(
+            "loaded {size} entries in {:.1} s",
+            load_started.elapsed().as_secs_f64()
+        );
+
+        for &touched in &args.touch {
+            let (mut read, mut values, mut tree, mut prune, mut commit, mut sum) =
+                (vec![], vec![], vec![], vec![], vec![], vec![]);
+            let (mut hashes, mut written) = (vec![], vec![]);
+            for block in 0..args.blocks {
+                // Half the touches change an existing account, a quarter
+                // change an existing fence, a quarter add a new entry.
+                let mut writes = Vec::with_capacity(touched as usize);
+                let mut next_new = size;
+                for slot in 0..touched {
+                    let index = match slot % 4 {
+                        0 | 1 => (split_mix(&mut seed) % size.div_ceil(11)) * 11,
+                        2 => loop {
+                            let index = split_mix(&mut seed) % size;
+                            if !is_account(index) {
+                                break index;
+                            }
+                        },
+                        _ => {
+                            next_new += 1;
+                            next_new - 1
+                        }
+                    };
+                    writes.push((entry_key(index), Some(entry_value(index, version + 1))));
+                }
+                size = next_new;
+                let keys: Vec<Vec<u8>> = writes.iter().map(|(key, _)| key.clone()).collect();
+
+                let started = Instant::now();
+                store.read_many(&keys)?;
+                let read_ns = started.elapsed().as_nanos() as u64;
+
+                version += 1;
+                let work = store.apply_block(version, &writes, true, 0)?.work;
+                writeln!(
+                    blocks_tsv,
+                    "{size}\t{touched}\t{block}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{}\t{}\t{}\t{}",
+                    ms(read_ns),
+                    ms(work.values_ns),
+                    ms(work.tree_ns),
+                    ms(work.prune_ns),
+                    ms(work.commit_ns),
+                    work.hashes,
+                    work.nodes_read,
+                    work.nodes_written,
+                    work.nodes_pruned
+                )?;
+                read.push(ms(read_ns));
+                values.push(ms(work.values_ns));
+                tree.push(ms(work.tree_ns));
+                prune.push(ms(work.prune_ns));
+                commit.push(ms(work.commit_ns));
+                sum.push(ms(read_ns
+                    + work.values_ns
+                    + work.tree_ns
+                    + work.prune_ns
+                    + work.commit_ns));
+                hashes.push(work.hashes as f64);
+                written.push(work.nodes_written as f64);
+            }
+            let worst = max(&sum);
+            writeln!(
+                summary,
+                "| {target} | {touched} | {:.2} ms | {:.2} ms | {:.2} ms | {:.2} ms | {:.2} ms | {:.2} ms | {:.2} ms | {:.0} | {:.0} |",
+                median(&mut read),
+                median(&mut values),
+                median(&mut tree),
+                median(&mut prune),
+                median(&mut commit),
+                median(&mut sum),
+                worst,
+                median(&mut hashes),
+                median(&mut written),
+            )?;
+            eprintln!("measured {target} entries, {touched} touched per block");
+        }
+
+        let (_, root) = store.root()?;
+        let (mut siblings, mut plain, mut compact, mut verify_ns) =
+            (vec![], vec![], vec![], vec![]);
+        for probe in 0..400u64 {
+            // Every other probe asks for a key that is not in the store.
+            let index = if probe.is_multiple_of(2) {
+                split_mix(&mut seed) % size
+            } else {
+                u64::MAX - probe
+            };
+            let key = entry_key(index);
+            let proof = store.prove(&key)?;
+            let target_hash = key_hash(&key);
+            let started = Instant::now();
+            let proven = verify_proof(&root, &target_hash, &proof);
+            verify_ns.push(started.elapsed().as_nanos() as f64);
+            let proven = proven.ok_or("a proof made by the store did not verify")?;
+            if proven.is_some() != probe.is_multiple_of(2) {
+                return Err("a proof proved the wrong presence".into());
+            }
+            siblings.push(proof.siblings.len() as f64);
+            plain.push(proof.plain_bytes() as f64);
+            compact.push(proof.compact_bytes() as f64);
+        }
+        let mean = |values: &[f64]| values.iter().sum::<f64>() / values.len() as f64;
+        let flat = if target <= args.flat_max {
+            let started = Instant::now();
+            let (_, entries, bytes) = store.flat_hash()?;
+            format!(
+                "{:.0} ms over {entries} entries, {:.1} MB",
+                started.elapsed().as_secs_f64() * 1e3,
+                bytes as f64 / 1e6
+            )
+        } else {
+            "not run".to_string()
+        };
+        let (_, nodes, _) = store.counts()?;
+        writeln!(
+            sizes_table,
+            "| {target} | {:.2} GB | {nodes} | {:.1} ({:.0}) | {:.0} ({:.0}) | {:.0} | {:.1} µs | {flat} |",
+            std::fs::metadata(&file)?.len() as f64 / 1e9,
+            mean(&siblings),
+            max(&siblings),
+            mean(&plain),
+            max(&plain),
+            mean(&compact),
+            median(&mut verify_ns) / 1e3,
+        )?;
+    }
+
+    std::fs::write(args.dir.join("blocks.tsv"), blocks_tsv)?;
+    let report = format!("{summary}\n{sizes_table}");
+    std::fs::write(args.dir.join("summary.md"), &report)?;
+    println!("{report}");
+    Ok(())
+}

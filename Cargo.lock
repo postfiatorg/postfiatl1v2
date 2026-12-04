@@ -3432,6 +3432,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "postfiat-state-tree-prototype"
+version = "0.1.0"
+dependencies = [
+ "redb",
+ "sha2 0.10.9",
+ "sha3 0.11.0",
+]
+
+[[package]]
 name = "postfiat-storage"
 version = "0.1.0"
 dependencies = [
