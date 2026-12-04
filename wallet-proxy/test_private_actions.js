@@ -484,6 +484,15 @@ async function main() {
             }
             for (const source of [a, b]) assert.equal(submitsFor(source, intent.intent_id).length, 1);
         }
+        const partial = variant(150);
+        const permanent = 'asset_orchard_private_egress_legacy_circuit_replay_only';
+        a.state.submitError = permanent;
+        b.state.submitError = 'private_action_stale_tip';
+        assert.equal((await post(port, 'submit', partial)).body.state, 'queued');
+        b.state.submitError = permanent;
+        await refused(partial, 409, permanent);
+        assert.equal(submitsFor(a, partial.intent_id).length, 1);
+        assert.equal(submitsFor(b, partial.intent_id).length, 2);
         a.state.submitError = b.state.submitError = null;
         a.state.bindingHeight = b.state.bindingHeight = a.state.tip.height + 1;
         const staleActions = [
