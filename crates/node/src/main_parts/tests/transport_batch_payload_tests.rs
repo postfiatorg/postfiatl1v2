@@ -3409,7 +3409,12 @@ mod transport_batch_payload_tests {
         let mempool_mutation_lock = std::sync::Arc::new(Mutex::new(()));
         let lock = std::sync::Arc::clone(&mempool_mutation_lock);
         let round_start = Instant::now();
+        // A test that makes outgoing request threads fail asks it here.
+        let client_threads = crate::transport_runtime::CLIENT_THREADS_LEFT_FOR_TEST
+            .with(std::cell::Cell::get);
         let round: RoundHandle = std::thread::spawn(move || {
+            crate::transport_runtime::CLIENT_THREADS_LEFT_FOR_TEST
+                .with(|left| left.set(client_threads));
             let _mutation_guard = lock.try_lock().expect("mempool mutation lock free");
             transport_peer_certified_batch_round(options)
         });
@@ -3470,6 +3475,42 @@ mod transport_batch_payload_tests {
         );
         assert!(elapsed >= Duration::from_secs(19), "phase ended early: {elapsed:?}");
         assert!(!fixture.artifact_dir.join("block-certificate.json").exists());
+        clear_transport_vote_stream_pool_for_test(&fixture.topology_file).expect("close persistent streams");
+    }
+
+    /// Six validators, quorum 5, every peer silent: the system refuses three
+    /// of the five prepare request threads. With two answers at most still
+    /// possible the round sees the quorum out of reach at once, instead of
+    /// waiting for the phase deadline.
+    #[test]
+    fn vote_requests_without_a_thread_end_the_round_early() {
+        let _guard = CONSENSUS_V2_TRANSPORT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let silent = ProxyVote::Silent;
+        let fixture = vote_phase_round_fixture(
+            "vote-no-thread",
+            &(1..=5).map(|index| (index, silent, silent)).collect::<Vec<_>>(),
+        );
+        crate::transport_runtime::CLIENT_THREADS_LEFT_FOR_TEST
+            .with(|left| left.set(Some(2)));
+        let (result, elapsed, _) = run_vote_phase_round(
+            &fixture,
+            UNIT_TIMEOUT_MS,
+            UNIT_SEND_RETRIES,
+            UNIT_RETRY_BACKOFF_MS,
+            true,
+            Duration::from_secs(30),
+        );
+        crate::transport_runtime::CLIENT_THREADS_LEFT_FOR_TEST.with(|left| left.set(None));
+        let error = result
+            .expect("round still running")
+            .expect_err("no peer voted");
+        eprintln!("no-thread round: elapsed={elapsed:?} error={error}");
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "the round waited {elapsed:?} for vote requests that never started: {error}"
+        );
         clear_transport_vote_stream_pool_for_test(&fixture.topology_file).expect("close persistent streams");
     }
 

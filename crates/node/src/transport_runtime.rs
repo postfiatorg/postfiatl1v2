@@ -1379,6 +1379,31 @@ fn transport_stream_unsent_bytes(stream: &TcpStream) -> Option<i64> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Outgoing request threads a test lets start on this thread; every
+    /// later one fails as if the system refused it.
+    pub(super) static CLIENT_THREADS_LEFT_FOR_TEST: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Builder of an outgoing vote or clock-field request thread.
+fn transport_client_thread() -> thread::Builder {
+    let builder = thread::Builder::new();
+    #[cfg(test)]
+    let left = CLIENT_THREADS_LEFT_FOR_TEST.with(|left| {
+        let now = left.get();
+        left.set(now.map(|now| now.saturating_sub(1)));
+        now
+    });
+    #[cfg(test)]
+    let builder = match left {
+        Some(0) => builder.stack_size(usize::MAX / 2),
+        _ => builder,
+    };
+    builder
+}
+
 fn transport_validator_connection_thread() -> thread::Builder {
     let builder = thread::Builder::new();
     #[cfg(test)]
@@ -2492,8 +2517,9 @@ pub(super) fn fetch_block_clock_fields_by_root(
             peer.node_id.clone(),
             root.to_string(),
         );
-        // No thread: this peer is not asked and its answer counts as missing.
-        let _ = std::thread::Builder::new().spawn(move || {
+        // No thread: this peer is not asked; one answer fewer is awaited.
+        let peer_id = peer.node_id.clone();
+        if let Err(error) = transport_client_thread().spawn(move || {
             let answer = (|| {
                 let frame = frame_message(
                     &network_domain_from_topology(&topology),
@@ -2528,7 +2554,10 @@ pub(super) fn fetch_block_clock_fields_by_root(
                     .map_err(|error| format!("{error}: {line}"))
             })();
             let _ = sender.send(answer);
-        });
+        }) {
+            eprintln!("WARN block clock fields not asked of `{peer_id}`: no thread: {error}");
+            asked -= 1;
+        }
     }
     drop(sender);
     for _ in 0..asked {
@@ -4397,11 +4426,23 @@ fn collect_consensus_v2_precommit_votes(
 ) -> Result<Vec<postfiat_types::ConsensusV2Vote>, String> {
     type PrecommitReply = (String, Result<TransportBlockVoteRequestReport, String>);
     type PrecommitRequest = Box<dyn FnOnce() -> PrecommitReply + Send>;
-    fn spawn_precommit_request(request: PrecommitRequest, sender: mpsc::Sender<PrecommitReply>) {
-        // No thread: the peer is not asked and its reply counts as missing.
-        let _ = std::thread::Builder::new().spawn(move || {
+    fn spawn_precommit_request(
+        target: &str,
+        request: PrecommitRequest,
+        sender: mpsc::Sender<PrecommitReply>,
+    ) {
+        // No thread: the peer is not asked, and a failed reply takes it out of
+        // the answers still possible.
+        let failed = sender.clone();
+        if let Err(error) = transport_client_thread().spawn(move || {
             let _ = sender.send(request());
-        });
+        }) {
+            eprintln!("WARN precommit vote request to `{target}` not sent: no thread: {error}");
+            let _ = failed.send((
+                target.to_string(),
+                Err(format!("no thread for the precommit vote request: {error}")),
+            ));
+        }
     }
     let local_vote = create_consensus_v2_precommit_vote(
         &options.data_dir,
@@ -4470,9 +4511,9 @@ fn collect_consensus_v2_precommit_votes(
             .collect::<BTreeSet<_>>();
         let (sender, receiver) = mpsc::channel();
         for target in prepared_targets {
-            spawn_precommit_request(Box::new(precommit_request(target)), sender.clone());
+            spawn_precommit_request(target, Box::new(precommit_request(target)), sender.clone());
         }
-        let late_target_count = late_prepares
+        let mut late_target_count = late_prepares
             .as_ref()
             .map_or(0, |late| late.targets.len());
         if let Some(LatePrepareOutcomes {
@@ -4492,8 +4533,9 @@ fn collect_consensus_v2_precommit_votes(
             let phase = phase.clone();
             let prepare_context = (domain.clone(), validators.clone());
             let proposal = consensus_v2_proposal.clone();
-            // No thread: late prepare responders are not asked this round.
-            let _ = std::thread::Builder::new().spawn(move || {
+            // No thread: late prepare responders are not asked this round and
+            // no longer count as possible answers.
+            if let Err(error) = transport_client_thread().spawn(move || {
                 while !late_requests.is_empty() && !phase.finished() {
                     let wait = phase.remaining().min(Duration::from_millis(100));
                     if wait.is_zero() {
@@ -4504,7 +4546,11 @@ fn collect_consensus_v2_precommit_votes(
                             reject_late_prepare_reply(&mut outcome, &proposal, &prepare_context);
                             if let Some(request) = late_requests.remove(&outcome.target) {
                                 match &outcome.result {
-                                    Ok(_) => spawn_precommit_request(request, sender.clone()),
+                                    Ok(_) => spawn_precommit_request(
+                                        &outcome.target,
+                                        request,
+                                        sender.clone(),
+                                    ),
                                     // No prepare vote, so no precommit: one
                                     // answer fewer the precommit quorum can use.
                                     Err(error) => {
@@ -4528,7 +4574,10 @@ fn collect_consensus_v2_precommit_votes(
                     reject_late_prepare_reply(&mut outcome, &proposal, &prepare_context);
                     let _ = relay.send(outcome);
                 }
-            });
+            }) {
+                eprintln!("WARN late prepare responders not asked for precommit votes: no thread: {error}");
+                late_target_count = 0;
+            }
         }
         drop(sender);
         let mut failures = Vec::new();
@@ -5435,8 +5484,10 @@ pub(super) fn transport_peer_certified_batch_round(
             let sender = sender.clone();
             let local_status = local_status.clone();
             let phase = prepare_phase.clone();
-            // No thread: the peer is not asked and its vote counts as missing.
-            let _ = std::thread::Builder::new().spawn(move || {
+            // No thread: the peer is not asked, and a failed outcome takes it
+            // out of the pending answers.
+            let failed = (sender.clone(), target.clone(), vote_file.clone());
+            if let Err(error) = transport_client_thread().spawn(move || {
                 let vote_request_start = Instant::now();
                 let result = transport_block_vote_request_with_retries(
                     data_dir,
@@ -5461,7 +5512,16 @@ pub(super) fn transport_peer_certified_batch_round(
                     duration_ms: monotonic_elapsed_ms(vote_request_start),
                     result,
                 });
-            });
+            }) {
+                let (failed, target, vote_file) = failed;
+                eprintln!("WARN prepare vote request to `{target}` not sent: no thread: {error}");
+                let _ = failed.send(TransportPeerVoteRequestOutcome {
+                    target,
+                    vote_file,
+                    duration_ms: 0.0,
+                    result: Err(format!("no thread for the vote request: {error}")),
+                });
+            }
         }
         drop(sender);
 
