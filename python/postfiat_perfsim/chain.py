@@ -46,15 +46,27 @@ tck=$(getconf CLK_TCK 2>/dev/null || echo 100)
 service() {
   pid=$(cat "$1" 2>/dev/null)
   if [ -n "$pid" ] && [ -r "/proc/$pid/stat" ]; then
-    # Memory and threads over the whole session of the service (it starts its
-    # own session), CPU of the main process with its finished children.
-    rss=$(ps -o rss= -s "$pid" 2>/dev/null | awk '{s+=$1} END{print s+0}')
-    threads=$(ps -o nlwp= -s "$pid" 2>/dev/null | awk '{s+=$1} END{print s+0}')
-    hwm=$(awk '/^VmHWM:/{print $2}' "/proc/$pid/status" 2>/dev/null)
-    ticks=$(awk '{print $14+$15+$16+$17}' "/proc/$pid/stat" 2>/dev/null)
-    fds=$(ls "/proc/$pid/fd" 2>/dev/null | wc -l)
-    printf '{"up":true,"rss_kb":%s,"hwm_kb":%s,"threads":%s,"cpu_ticks":%s,"fds":%s}' \
-      "${rss:-0}" "${hwm:-0}" "${threads:-0}" "${ticks:-0}" "${fds:-0}"
+    # The session leader is the service itself, or `timeout`, which a run puts
+    # in front of every service and which is no part of it. The service's own
+    # process is the leader, or the one the wrapper started; without that
+    # process the service is down, whatever the wrapper does meanwhile.
+    main=$pid
+    wrap=""
+    if [ "$(cat "/proc/$pid/comm" 2>/dev/null)" = "timeout" ]; then
+      wrap=$pid
+      main=$(ps -o pid= --ppid "$pid" 2>/dev/null | head -n 1 | tr -d ' ')
+      if [ -z "$main" ]; then printf '{"up":false}'; return; fi
+    fi
+    # Memory and threads of the service with its children (its session, without
+    # the wrapper); the memory high-water mark, CPU with its finished children
+    # and open files of its main process.
+    rss=$(ps -o rss=,pid= -s "$pid" 2>/dev/null | awk -v w="$wrap" '$2 != w {s+=$1} END{print s+0}')
+    threads=$(ps -o nlwp=,pid= -s "$pid" 2>/dev/null | awk -v w="$wrap" '$2 != w {s+=$1} END{print s+0}')
+    hwm=$(awk '/^VmHWM:/{print $2}' "/proc/$main/status" 2>/dev/null)
+    ticks=$(awk '{print $14+$15+$16+$17}' "/proc/$main/stat" 2>/dev/null)
+    fds=$(ls "/proc/$main/fd" 2>/dev/null | wc -l)
+    printf '{"up":true,"pid":%s,"rss_kb":%s,"hwm_kb":%s,"threads":%s,"cpu_ticks":%s,"fds":%s}' \
+      "${main:-0}" "${rss:-0}" "${hwm:-0}" "${threads:-0}" "${ticks:-0}" "${fds:-0}"
   else
     printf '{"up":false}'
   fi

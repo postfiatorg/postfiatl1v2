@@ -1499,6 +1499,59 @@ def test_sampler_script_writes_json_lines_for_a_real_process(tmp_path):
     assert numbers["rpc_down_samples"] == len(samples) and numbers["node_down_samples"] == 0
 
 
+def test_the_sampler_reads_the_service_under_its_timeout_wrapper(tmp_path):
+    """Every service of a run is started under `timeout`, so its pid file names
+    the wrapper. On a real run the sampler read the wrapper: CPU per block came
+    out 0.0, open files 3 and the memory high-water mark 1,792 KB. The services
+    are started the way a run starts them; the sampler must read the process the
+    wrapper started, and count the wrapper to nothing."""
+
+    host = LocalHost(name="validator-0", address="127.0.0.1", work_dir=str(tmp_path))
+    script = tmp_path / "sampler.sh"
+    script.write_text(SAMPLER_SH)
+    try:
+        host.spawn("node", ["sh", "-c", "while :; do :; done"], max_seconds=60)   # uses CPU
+        host.spawn("rpc", ["sh", "-c", "sleep 60 & wait"], max_seconds=60)        # has a child
+        # The pid file names the wrapper: `setsid nohup` hand over to `timeout`.
+        wrapper = int((tmp_path / "node.pid").read_text())
+        deadline = time.monotonic() + 10
+        while (Path(f"/proc/{wrapper}/comm").read_text().strip() != "timeout"
+               and time.monotonic() < deadline):
+            time.sleep(0.05)
+        assert Path(f"/proc/{wrapper}/comm").read_text().strip() == "timeout"
+        out = tmp_path / "samples.jsonl"
+        sampler = subprocess.Popen(["sh", str(script), str(out), "0.3", str(tmp_path),
+                                    str(tmp_path / "node.pid"), str(tmp_path / "rpc.pid")])
+        try:
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline and not (
+                    out.exists() and len(out.read_text().splitlines()) >= 3):
+                time.sleep(0.1)
+        finally:
+            sampler.kill()
+            sampler.wait()
+        samples = metrics.read_jsonl(out)
+        node = [s["node"] for s in samples]
+        rpc = [s["rpc"] for s in samples]
+        assert len(samples) >= 3 and all(s.get("up") for s in node + rpc)
+        assert max(s["cpu_ticks"] for s in node) > 0            # the wrapper's stayed at 0
+        assert all(s["pid"] != wrapper for s in node)
+        assert Path(f"/proc/{node[0]['pid']}/comm").read_text().strip() == "sh"
+        assert all(s["hwm_kb"] >= s["rss_kb"] > 0 for s in node)   # the service's own mark
+        assert all(s["threads"] == 1 for s in node)             # the service, without the wrapper
+        assert all(s["threads"] == 2 for s in rpc)              # the service and its child
+        numbers = metrics.validator_numbers("v", samples, 1, 1)
+        assert numbers["cpu_s_per_block"]["node"] > 0
+        assert numbers["threads_peak"]["node"] == 1 and numbers["threads_peak"]["rpc"] == 2
+    finally:
+        host.stop("node")
+        host.stop("rpc")
+        deadline = time.monotonic() + 10
+        while processes_of(tmp_path) and time.monotonic() < deadline:
+            time.sleep(0.1)
+    assert processes_of(tmp_path) == []
+
+
 def test_local_clock_offset_and_ssh_offset_from_the_round_trip():
     assert LocalHost(name="v", address="a", work_dir="/tmp").clock_offset_ms()["offset_ms"] == 0.0
 
