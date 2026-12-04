@@ -1559,12 +1559,53 @@ mod request_slot_tests {
     }
 
     #[test]
+    fn pass_end_cuts_a_trickling_request_at_the_hard_limit() {
+        // A peer sends one byte every 1.5 s, so the 2 s stall rule never cuts
+        // it (1.5 s leaves a margin under load), with `--timeout-ms` 30 s as on
+        // the example unit. The second accept ends the pass; the pass end must
+        // complete within the 10 s hard limit plus a margin.
+        let mut validator = ServedValidator::start_with_budget("trickle-pass-end", 2, 30_000);
+        let mut trickle = TcpStream::connect(&validator.address).expect("connect peer");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_peer = Arc::clone(&stop);
+        let peer = thread::spawn(move || {
+            let mut byte = b'{';
+            while !stop_peer.load(Ordering::Acquire) {
+                if trickle.write_all(&[byte]).is_err() {
+                    break;
+                }
+                byte = b' ';
+                thread::sleep(Duration::from_millis(1_500));
+            }
+        });
+        thread::sleep(Duration::from_millis(200));
+        let _second = TcpStream::connect(&validator.address).expect("connect second peer");
+        let serve = validator.serve.take().expect("service thread");
+        let started = Instant::now();
+        while !serve.is_finished() && started.elapsed() < Duration::from_secs(14) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let elapsed = started.elapsed();
+        let ended = serve.is_finished();
+        stop.store(true, Ordering::Release);
+        peer.join().expect("peer thread");
+        assert!(
+            ended && elapsed < Duration::from_secs(13),
+            "a request arriving one byte every 1.5 s held the pass end for {elapsed:?}"
+        );
+        serve
+            .join()
+            .expect("service thread")
+            .expect("the pass ends without an error");
+    }
+
+    #[test]
     fn pass_end_cuts_a_slow_reader_at_the_hard_limit() {
-        // `--timeout-ms` 3 s sets the hard limit of a pass end to 3 s. The
-        // peer reads 64 bytes every 100 ms, so its answer (about 11 KB) keeps
-        // moving for about 17 s; the pass end still ends near the limit.
+        // The peer reads 64 bytes every 100 ms, so its answer (about 11 KB)
+        // keeps moving for about 17 s; the pass end still ends near the 10 s
+        // hard limit, with `--timeout-ms` 30 s as on the example unit.
         let mut validator =
-            ServedValidator::start_with("hard-limit", 2, 3_000, None, None, Some(4_096));
+            ServedValidator::start_with("hard-limit", 2, 30_000, None, None, Some(4_096));
         let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
             .expect("peer socket");
         socket.set_recv_buffer_size(1).expect("receive buffer");
@@ -1579,17 +1620,17 @@ mod request_slot_tests {
         slow.set_read_timeout(Some(Duration::from_secs(2)))
             .expect("read timeout");
         let mut chunk = [0u8; 64];
-        while !serve.is_finished() && started.elapsed() < Duration::from_secs(8) {
+        while !serve.is_finished() && started.elapsed() < Duration::from_secs(15) {
             if matches!(std::io::Read::read(&mut slow, &mut chunk), Ok(0) | Err(_)) {
                 break;
             }
             thread::sleep(Duration::from_millis(100));
         }
-        while !serve.is_finished() && started.elapsed() < Duration::from_secs(8) {
+        while !serve.is_finished() && started.elapsed() < Duration::from_secs(15) {
             thread::sleep(Duration::from_millis(20));
         }
         assert!(
-            serve.is_finished() && started.elapsed() < Duration::from_secs(6),
+            serve.is_finished() && started.elapsed() < Duration::from_secs(13),
             "a slow reader held the pass end past its hard limit: {:?}",
             started.elapsed()
         );

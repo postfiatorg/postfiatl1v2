@@ -235,20 +235,17 @@ the deliveries and the loop's per-peer queue stop the process; so keep
 `TasksMax` well above the sum.
 `--max-connections` counts the connections a pass takes; refused ones do not
 count, and their rejection line is written with a 50 ms timeout so the accept
-loop does not wait on them. At the end of a pass, a
-connection that has been answered reads no further request: it closes after
-its current answer, or within 250 ms if it is waiting. A transfer still
-running goes on while it moves: a new connection's first request, a request
-arriving (within `--timeout-ms` for the whole read) and an answer being
-written (within `--timeout-ms` for a whole catch-up answer). A request that
-moves no byte for 2 s, or an answer that makes no progress for 1 s, is cut;
-30 s after the pass end (or `--timeout-ms`, if lower) every stream still open
-is. Answers being built and requests waiting for a slot are waited for. So a
-stalled peer holds the pass end for 1-2 s, and a slow peer that keeps moving
-for 30 s at most. On a shutdown every stream is shut down
-at once; a request still waiting for a slot is refused as `connection`, and
-the refusal is recorded and logged but usually not delivered, as its stream is
-shut down in the same step. Before this change (N13 of
+loop does not wait on them. At the end of a pass, the service accepts no new
+connection until the next pass binds, and this bounds the pass end: a
+connection that has been answered reads no further request (it closes after
+its current answer, or within 250 ms); a stalled peer is cut (a request that
+moves no byte for 2 s, an answer that makes no write progress for 1 s); and
+10 s after the pass end every stream still open is shut down, moving or not.
+`--timeout-ms` plays no part at a pass end. Work already running still
+finishes, without delivering its answer. On a shutdown every stream is shut
+down at once; a request still waiting for a slot is refused as `connection`,
+and the refusal is recorded and logged but usually not delivered, as its
+stream is shut down in the same step. Before this change (N13 of
 3 December 2026) an open connection held its slot until its idle timeout, so
 at 16 validators and more the pooled vote streams alone took every slot and the
 chain stopped. A rolling upgrade of 16 or more validators still meets that fault

@@ -1209,27 +1209,24 @@ pub(super) fn transport_validator_serve_inner(
             }
         }
     }
-    // The pass accepts no more. A connection that has been answered reads no
-    // further request: it closes after its current answer, or within one idle
-    // poll (250 ms) if it is waiting. A transfer still running goes on
-    // while it moves: a new connection's first request, a request arriving
-    // (within `--timeout-ms` for the whole read), an answer being written
-    // (within `--timeout-ms` for a whole catch-up answer, per write call for
-    // the one-line answers). A request that moves no byte for
-    // `TRANSPORT_VALIDATOR_PASS_END_STALL_MS`, or an answer that makes no
-    // progress for `TRANSPORT_VALIDATOR_PASS_END_WRITE_STALL_MS`, is cut, and
-    // at `TRANSPORT_VALIDATOR_PASS_END_HARD_LIMIT_MS` (or `--timeout-ms`, if
-    // lower) every stream still open is. Work (building an answer, an event
-    // line) and requests waiting for a slot are waited for. So a stalled peer
-    // holds the pass end for 1-2 s, and a slow peer that keeps moving for the
-    // hard limit at most. On a shutdown every
-    // stream is shut down at once, and a request waiting for a slot is refused
-    // as `connection`, recorded and logged but usually not delivered.
+    // The pass accepts no more. What bounds the pass end:
+    // - a connection that has been answered reads no further request: it
+    //   closes after its current answer, or within one idle poll (250 ms);
+    // - a stalled peer: a request that moves no byte for
+    //   `TRANSPORT_VALIDATOR_PASS_END_STALL_MS` (2 s), or an answer that makes
+    //   no write progress for `TRANSPORT_VALIDATOR_PASS_END_WRITE_STALL_MS`
+    //   (1 s), is cut;
+    // - everything else: `TRANSPORT_VALIDATOR_PASS_END_HARD_LIMIT_MS` (10 s)
+    //   after the pass end every stream still open is shut down, moving or not.
+    // `--timeout-ms` plays no part here. Work already running (building an
+    // answer, an event line) still finishes; its answer is then not delivered.
+    // On a shutdown every stream is shut down at once, and a request waiting
+    // for a slot is refused as `connection`, recorded and logged but usually
+    // not delivered.
     pass_ending.store(true, Ordering::Release);
     let pass_ended = Instant::now();
     let write_stall = Duration::from_millis(TRANSPORT_VALIDATOR_PASS_END_WRITE_STALL_MS);
-    let hard_limit =
-        Duration::from_millis(TRANSPORT_VALIDATOR_PASS_END_HARD_LIMIT_MS.min(timeout_ms));
+    let hard_limit = Duration::from_millis(TRANSPORT_VALIDATOR_PASS_END_HARD_LIMIT_MS);
     refused_streams.clear();
 
     let mut cut_connections = BTreeSet::<u64>::new();
