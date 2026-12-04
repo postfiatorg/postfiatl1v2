@@ -4225,7 +4225,9 @@ fn validate_offer_operation_fields(
             nonzero_u64_field(value, "taker_gets_amount")?;
             clean_string_field(value, "taker_pays_asset_id")?;
             nonzero_u64_field(value, "taker_pays_amount")?;
-            u64_field(value, "expiration_height")?;
+            // A zero `expiration_height` (no expiry) is not serialized by the
+            // node's `OfferCreateOperation`, so an absent key means 0.
+            u64_field_default_zero(value, "expiration_height")?;
         }
         OFFER_CANCEL_TRANSACTION_KIND => {
             lower_hex_field(value, "offer_id", OFFER_ID_HEX_LEN)?;
