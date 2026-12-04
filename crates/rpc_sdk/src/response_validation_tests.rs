@@ -1522,6 +1522,9 @@
         .expect("asset fee quote response");
         let signed_asset = wallet_sign_asset_transaction_from_quote(&backup, &asset_fee_quote)
             .expect("signed quoted asset transaction");
+        assert_eq!(signed_asset.unsigned.signature_algorithm_id, backup.algorithm_id);
+        assert_wallet_context_binding(&signed_asset.public_key_hex, &signed_asset.signature_hex,
+            &signed_asset.unsigned.signing_bytes());
         assert_eq!(signed_asset.unsigned.chain_id, "postfiat-wallet-sdk");
         assert_eq!(signed_asset.unsigned.genesis_hash, hex96);
         assert_eq!(signed_asset.unsigned.protocol_version, 1);
@@ -1587,6 +1590,9 @@
         .expect("escrow fee quote response");
         let signed_escrow = wallet_sign_escrow_transaction_from_quote(&backup, &escrow_fee_quote)
             .expect("signed quoted escrow transaction");
+        assert_eq!(signed_escrow.unsigned.signature_algorithm_id, backup.algorithm_id);
+        assert_wallet_context_binding(&signed_escrow.public_key_hex, &signed_escrow.signature_hex,
+            &signed_escrow.unsigned.signing_bytes());
         assert_eq!(signed_escrow.unsigned.chain_id, "postfiat-wallet-sdk");
         assert_eq!(signed_escrow.unsigned.genesis_hash, hex96);
         assert_eq!(signed_escrow.unsigned.protocol_version, 1);
@@ -1665,6 +1671,9 @@
         .expect("nft fee quote response");
         let signed_nft = wallet_sign_nft_transaction_from_quote(&backup, &nft_fee_quote)
             .expect("signed quoted nft transaction");
+        assert_eq!(signed_nft.unsigned.signature_algorithm_id, backup.algorithm_id);
+        assert_wallet_context_binding(&signed_nft.public_key_hex, &signed_nft.signature_hex,
+            &signed_nft.unsigned.signing_bytes());
         assert_eq!(signed_nft.unsigned.chain_id, "postfiat-wallet-sdk");
         assert_eq!(signed_nft.unsigned.genesis_hash, hex96);
         assert_eq!(signed_nft.unsigned.protocol_version, 1);
@@ -1734,6 +1743,9 @@
         .expect("offer fee quote response");
         let signed_offer = wallet_sign_offer_transaction_from_quote(&backup, &offer_fee_quote)
             .expect("signed quoted offer transaction");
+        assert_eq!(signed_offer.unsigned.signature_algorithm_id, backup.algorithm_id);
+        assert_wallet_context_binding(&signed_offer.public_key_hex, &signed_offer.signature_hex,
+            &signed_offer.unsigned.signing_bytes());
         assert_eq!(signed_offer.unsigned.chain_id, "postfiat-wallet-sdk");
         assert_eq!(signed_offer.unsigned.genesis_hash, hex96);
         assert_eq!(signed_offer.unsigned.protocol_version, 1);
@@ -5259,4 +5271,131 @@
                 .expect_err("foreign transaction row is rejected");
             assert!(error.to_string().contains("transaction_rows"), "{error}");
         }
+    }
+
+    #[test]
+    fn r2_r5_r22_wallet_restores_v1_backup_and_round_trips_both_transfer_scheme_fields() {
+        let backup = wallet_backup_from_master_seed("postfiat-local", "51".repeat(32), 2).unwrap();
+        let encoded = serde_json::to_vec(&backup).unwrap();
+        let mut restored: WalletBackupFile = serde_json::from_slice(&encoded).unwrap();
+        let legacy = derive_wallet_key_pair(&restored).unwrap();
+        let fields = WalletSignTransferFields {
+            chain_id: restored.chain_id.clone(),
+            genesis_hash: "ab".repeat(48),
+            protocol_version: 1,
+            to: format!("pf{}", "12".repeat(20)),
+            amount: 1,
+            fee: 100,
+            sequence: 1,
+        };
+        let signed = wallet_sign_transfer_from_fields(&restored, fields.clone()).unwrap();
+        let envelope: SignedTransfer =
+            serde_json::from_slice(&serde_json::to_vec(&signed).unwrap()).unwrap();
+        assert_eq!(envelope, signed);
+        assert_eq!(envelope.algorithm_id, restored.algorithm_id);
+        assert_eq!(
+            envelope.algorithm_id,
+            envelope.unsigned.signature_algorithm_id
+        );
+        assert_eq!(
+            envelope.public_key_hex,
+            crypto_bytes_to_hex(&legacy.public_key)
+        );
+        assert_eq!(
+            envelope.unsigned.from,
+            address_from_public_key(&legacy.public_key)
+        );
+        let signature = crypto_hex_to_bytes(&envelope.signature_hex).unwrap();
+        assert!(ml_dsa_65_verify(
+            &legacy.public_key,
+            &envelope.unsigned.signing_bytes(),
+            &signature
+        ));
+        assert_wallet_context_binding(&envelope.public_key_hex, &envelope.signature_hex, &envelope.unsigned.signing_bytes());
+        restored.algorithm_id = "SLH-DSA-SHA2-256s".into();
+        assert!(wallet_sign_transfer_from_fields(&restored, fields).is_err());
+    }
+
+    fn assert_wallet_context_binding(pk: &str, sig: &str, message: &[u8]) {
+        use postfiat_crypto_provider::{
+            signature, SignatureError, SignatureScheme, BLOCK_CERTIFICATE_SIGNATURE_CONTEXT,
+            TX_SIGNATURE_CONTEXT,
+        };
+        let scheme = SignatureScheme::MlDsa65;
+        let key = crypto_hex_to_bytes(pk).unwrap();
+        let signature = crypto_hex_to_bytes(sig).unwrap();
+        signature::verify(scheme, &key, TX_SIGNATURE_CONTEXT, message, &signature).unwrap();
+        assert_eq!(
+            signature::verify(
+                scheme,
+                &key,
+                BLOCK_CERTIFICATE_SIGNATURE_CONTEXT,
+                message,
+                &signature
+            ),
+            Err(SignatureError::VerificationFailed { scheme })
+        );
+    }
+
+    #[test]
+    fn v1_backup_pins_identity_and_signing_to_ml_dsa_65() {
+        let mut backup = wallet_backup_from_master_seed("postfiat-local", "51".repeat(32), 2).unwrap();
+        assert_eq!(backup.algorithm_id, ML_DSA_65_ALGORITHM);
+        let identity = wallet_identity_from_backup(&backup).unwrap();
+        let key = derive_wallet_key_pair(&backup).unwrap();
+        assert_eq!(
+            identity.public_key_hex,
+            crypto_bytes_to_hex(&key.public_key)
+        );
+        assert_eq!(identity.address, address_from_public_key(&key.public_key));
+        let fields = WalletSignPaymentV2Fields {
+            chain_id: backup.chain_id.clone(),
+            genesis_hash: "ab".repeat(48),
+            protocol_version: 1,
+            to: format!("pf{}", "12".repeat(20)),
+            amount: 1,
+            fee: 100,
+            sequence: 1,
+            memos: vec![],
+        };
+        let payment = wallet_sign_payment_v2_from_fields(&backup, fields.clone()).unwrap();
+        assert_eq!(payment.public_key_hex, identity.public_key_hex);
+        assert_eq!(payment.algorithm_id, identity.algorithm_id);
+        assert_eq!(payment.unsigned.signature_algorithm_id, ML_DSA_65_ALGORITHM);
+        assert_wallet_context_binding(
+            &payment.public_key_hex,
+            &payment.signature_hex,
+            &payment.unsigned.signing_bytes(),
+        );
+        for foreign in ["ML-DSA-87", "SLH-DSA-SHA2-256s", "unknown"] {
+            backup.algorithm_id = foreign.into();
+            let expected = format!("wallet backup uses unsupported algorithm `{foreign}`");
+            assert_eq!(
+                derive_wallet_key_pair(&backup).unwrap_err().to_string(),
+                expected
+            );
+            assert_eq!(
+                wallet_identity_from_backup(&backup)
+                    .unwrap_err()
+                    .to_string(),
+                expected
+            );
+            assert_eq!(
+                wallet_sign_payment_v2_from_fields(&backup, fields.clone())
+                    .unwrap_err()
+                    .to_string(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn v1_backup_debug_redacts_secret_fields() {
+        let backup = wallet_backup_from_master_seed("postfiat-local", "51".repeat(32), 2).unwrap();
+        let key = derive_wallet_key_pair(&backup).unwrap();
+        fn wipes_on_drop(_: &impl zeroize::ZeroizeOnDrop) {}
+        wipes_on_drop(&backup);
+        wipes_on_drop(&key);
+        assert!(!format!("{backup:?}").contains(&backup.master_seed_hex));
+        assert!(!format!("{key:?}").contains(&format!("{:?}", &key.private_key[..])));
     }

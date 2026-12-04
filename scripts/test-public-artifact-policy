@@ -23,6 +23,8 @@ MEDIA_SUFFIXES = {
 }
 IMMUTABLE_ARCHIVE_PREFIXES = ("docs/evidence/", "deployments/")
 EXPECTED = {
+    # Public NIST key-generation vectors shipped in the fips205 0.5.0 crate.
+    "third_party/fips205/tests/nist_vectors/SLH-DSA-keyGen-FIPS205/internalProjection.json.gz": "24e7b1b257558c42ee46dd60d0a0ffb473e6887c891f90863c5fb03eaec17dcd",
     # Hash-pinned benchmark evidence.
     "benchmarks/cobalt-adversarial-verification/e1/initial/classifications.jsonl.gz": "b88464141849cd2fa02f9cbb71656cbe7cbd1d107e561c69cb7eec31cf535b3f",
     "benchmarks/cobalt-adversarial-verification/e1/initial/disagreements.json.gz": "3951855ea11cf61e4567470a5acf6de6dc7f19e1ca05359346aa720423684e29",

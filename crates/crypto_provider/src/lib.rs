@@ -30,11 +30,21 @@ pub const BLOCK_CERTIFICATE_SIGNATURE_CONTEXT: &[u8] = b"postfiat-l1-v2/block-ce
 pub const BRIDGE_WITNESS_SIGNATURE_CONTEXT: &[u8] = b"postfiat-l1-v2/bridge-witness/v1";
 pub const ADMISSION_RECEIPT_SIGNATURE_CONTEXT: &[u8] = b"postfiat-l1-v2/admission-receipt/v1";
 
-#[derive(Debug)]
 pub struct MlDsa65KeyPair {
     pub public_key: Vec<u8>,
     pub private_key: Zeroizing<Vec<u8>>,
 }
+
+impl std::fmt::Debug for MlDsa65KeyPair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MlDsa65KeyPair")
+            .field("public_key_len", &self.public_key.len())
+            .finish_non_exhaustive()
+    }
+}
+
+// The private field owns a Zeroizing<Vec<u8>> and wipes its allocation on drop.
+impl zeroize::ZeroizeOnDrop for MlDsa65KeyPair {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CryptoError {
