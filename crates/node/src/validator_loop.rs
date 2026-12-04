@@ -3359,6 +3359,22 @@ mod admission_route_tests {
                     let response: RpcResponse = serde_json::from_str(&line).unwrap();
                     assert!(response.ok, "{method}: {:?}", response.error);
                     assert_eq!(event.handler_mode.as_deref(), Some("in_process_read"));
+                    if let Some(reference) = std::env::var_os("POSTFIAT_ADMISSION_REFERENCE_NODE") {
+                        let output = std::process::Command::new(reference)
+                            .args(["rpc", "--id", "quote", "--method", method, "--data-dir"])
+                            .arg(&dir)
+                            .args(["--source", owner, "--operation-json", &op.to_string()])
+                            .output()
+                            .unwrap();
+                        let expected: serde_json::Value =
+                            serde_json::from_slice(&output.stdout).unwrap();
+                        assert!(output.status.success(), "{method}: {expected}");
+                        assert_eq!(
+                            serde_json::to_value(&response).unwrap(),
+                            expected,
+                            "{method}"
+                        );
+                    }
                 }
             }
         }
