@@ -208,6 +208,7 @@ nav:
       - Runbooks:
           - Public Operator Runbook: runbooks/public-operator-runbook.md
           - Operator Day Two: runbooks/operator-day-two.md
+          - Audit an Exported Ledger History: runbooks/ledger-history-audit.md
           - Incident Response: runbooks/incident-response.md
           - Safe Validator Rollout: runbooks/safe-validator-rollout.md
           - Quorum Delivery Rollout: runbooks/quorum-delivery-rollout.md

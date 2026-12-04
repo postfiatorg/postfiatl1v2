@@ -1,0 +1,58 @@
+{
+  "blocks": [
+    {
+      "receipt_ids": [],
+      "header": {
+        "height": 1,
+        "parent_hash": "genesis",
+        "batch_kind": "fixture",
+        "batch_id": "81ff094492f0160c2231f88ca28baf87e9469a983bae6fea5dbcc2945b8fbf07d14963d59011e43c00c6bc244b7ef20f",
+        "state_root": "2900617e7f87cd129b5e1335e07e3ea867170624bece45448d10f00e021b216b89bd8909e53c1d4ae5a67a29a6af0b4f",
+        "receipt_count": 0,
+        "certificate_id": "087ccdc1110938617d52e0a13199a83cc0c71ae62e5b161d3753664b72814b6aed973ac256a1ba21cf41b870b04d33d9",
+        "certificate": {
+          "validators": [],
+          "quorum": 0,
+          "votes": []
+        },
+        "block_hash": "8fa886342f23a181e68e5f3f6353778c62fb752e13a24e33d8adad450a37d676a5e830d64a6de8b193971b77bb4085a9"
+      }
+    },
+    {
+      "receipt_ids": [],
+      "header": {
+        "height": 2,
+        "parent_hash": "8fa886342f23a181e68e5f3f6353778c62fb752e13a24e33d8adad450a37d676a5e830d64a6de8b193971b77bb4085a9",
+        "batch_kind": "fixture",
+        "batch_id": "1e84b3c2518907bddce153963d912d4cbf482b83652f1f8e610d5d04d46dd58575288d27b777a29badb7e248b3846221",
+        "state_root": "6a43d8be9a0c3ca4231acd21dce755e5849ae914597b55b1ba1bf7627a356f538239f3b281c4802d8b7abc7667f68a39",
+        "receipt_count": 0,
+        "certificate_id": "11967d6ab08d8c99f35534c98be99be351b1e4eed8f083361be95a962096015229f42f34a8bcf8b1cd4c44370de12c5b",
+        "certificate": {
+          "validators": [],
+          "quorum": 0,
+          "votes": []
+        },
+        "block_hash": "999593d22465378c9470637c27403f325233913bb7dfeb5d5a75f51cfe808317670d5acc7e795a5ab25cb849ec9ffd69"
+      }
+    },
+    {
+      "receipt_ids": [],
+      "header": {
+        "height": 3,
+        "parent_hash": "999593d22465378c9470637c27403f325233913bb7dfeb5d5a75f51cfe808317670d5acc7e795a5ab25cb849ec9ffd69",
+        "batch_kind": "fixture",
+        "batch_id": "0de94963e9333c5c8cf2e2b4dc27d462c33dae3f388a28b2d51ab632522c60fa8effe44a7b6c9d79cd797151d9f990f4",
+        "state_root": "35673f7313613109d1157a2d7581efd13d1d9259401a654df66ce333cd916eca784ece4cb0ddc707d9b62a604ef312f3",
+        "receipt_count": 0,
+        "certificate_id": "a69cc3f1c31f550e1022994b2fc14985ba432f62e7493382280f192fe8ce92f2134fa2fe5f93abbc877370ebd11b09fb",
+        "certificate": {
+          "validators": [],
+          "quorum": 0,
+          "votes": []
+        },
+        "block_hash": "f06a1c548f8a85d92faa26291d46809e17cafa7b9c8928a6066cc6ec51efb3b253730c7be08728e7e5fb2520955b42d2"
+      }
+    }
+  ]
+}
