@@ -1,7 +1,9 @@
+#[cfg(test)]
+use postfiat_crypto_provider::ML_DSA_65_ALGORITHM;
 use postfiat_crypto_provider::{
     address_from_public_key, bytes_to_hex, hash_hex, hex_to_bytes, ml_dsa_65_verify,
-    signature::{verify as verify_signature, AllowedSchemes},
-    ML_DSA_65_ALGORITHM, TX_SIGNATURE_CONTEXT,
+    signature::{verify as verify_signature, AllowedSchemes, SignatureScheme},
+    TX_SIGNATURE_CONTEXT,
 };
 use postfiat_types::{
     escrow_id, market_ops_asset_id, market_ops_evidence_root, market_ops_reserve_packet_hash,
@@ -170,6 +172,15 @@ struct OfferFillPlan {
     maker_offer_index: usize,
     maker_sends_amount: u64,
     taker_sends_amount: u64,
+}
+
+fn verify_account_signature(
+    scheme: SignatureScheme,
+    public_key: &[u8],
+    signing_bytes: &[u8],
+    signature: &[u8],
+) -> bool {
+    verify_signature(scheme, public_key, TX_SIGNATURE_CONTEXT, signing_bytes, signature).is_ok()
 }
 
 pub fn execute_transfer(
@@ -350,15 +361,9 @@ fn execute_transfer_checked(
         );
     }
 
-    if verify_signature(
-        scheme,
-        &public_key,
-        TX_SIGNATURE_CONTEXT,
-        &transfer.unsigned.signing_bytes(),
-        &signature,
-    )
-    .is_err()
-    {
+    if !verify_account_signature(
+        scheme, &public_key, &transfer.unsigned.signing_bytes(), &signature,
+    ) {
         return Receipt::rejected(tx_id, "bad_signature", "signature verification failed");
     }
 
@@ -603,16 +608,10 @@ fn execute_payment_v2_checked(
         );
     }
 
-    if payment.unsigned.signature_algorithm_id != ML_DSA_65_ALGORITHM {
-        return Receipt::rejected(
-            tx_id,
-            "unsupported_signature_algorithm",
-            format!(
-                "unsupported algorithm `{}`",
-                payment.unsigned.signature_algorithm_id
-            ),
-        );
-    }
+    let scheme = match AllowedSchemes::default().parse(&payment.unsigned.signature_algorithm_id) {
+        Ok(scheme) => scheme,
+        Err(error) => return Receipt::rejected(tx_id, error.code(), error.to_string()),
+    };
 
     if payment.algorithm_id != payment.unsigned.signature_algorithm_id {
         return Receipt::rejected(
@@ -661,7 +660,9 @@ fn execute_payment_v2_checked(
         );
     }
 
-    if !ml_dsa_65_verify(&public_key, &payment.unsigned.signing_bytes(), &signature) {
+    if !verify_account_signature(
+        scheme, &public_key, &payment.unsigned.signing_bytes(), &signature,
+    ) {
         return Receipt::rejected(tx_id, "bad_signature", "signature verification failed");
     }
 
@@ -1075,16 +1076,10 @@ fn execute_asset_transaction_with_checked_preimage(
         );
     }
 
-    if transaction.unsigned.signature_algorithm_id != ML_DSA_65_ALGORITHM {
-        return Receipt::rejected(
-            tx_id,
-            "unsupported_signature_algorithm",
-            format!(
-                "unsupported algorithm `{}`",
-                transaction.unsigned.signature_algorithm_id
-            ),
-        );
-    }
+    let scheme = match AllowedSchemes::default().parse(&transaction.unsigned.signature_algorithm_id) {
+        Ok(scheme) => scheme,
+        Err(error) => return Receipt::rejected(tx_id, error.code(), error.to_string()),
+    };
 
     if transaction.algorithm_id != transaction.unsigned.signature_algorithm_id {
         return Receipt::rejected(
@@ -1112,7 +1107,7 @@ fn execute_asset_transaction_with_checked_preimage(
         );
     }
 
-    if !ml_dsa_65_verify(&public_key, signing_bytes, &signature) {
+    if !verify_account_signature(scheme, &public_key, signing_bytes, &signature) {
         return Receipt::rejected(tx_id, "bad_signature", "signature verification failed");
     }
 
@@ -1406,16 +1401,10 @@ pub fn execute_atomic_swap_transaction_with_compatibility(
             ),
         );
     }
-    if transaction.unsigned.signature_algorithm_id != ML_DSA_65_ALGORITHM {
-        return Receipt::rejected(
-            tx_id,
-            "unsupported_signature_algorithm",
-            format!(
-                "unsupported algorithm `{}`",
-                transaction.unsigned.signature_algorithm_id
-            ),
-        );
-    }
+    let scheme = match AllowedSchemes::default().parse(&transaction.unsigned.signature_algorithm_id) {
+        Ok(scheme) => scheme,
+        Err(error) => return Receipt::rejected(tx_id, error.code(), error.to_string()),
+    };
 
     let minimum_fee_0 = minimum_atomic_swap_leg_fee_for_ledger(
         ledger,
@@ -1460,6 +1449,7 @@ pub fn execute_atomic_swap_transaction_with_compatibility(
         ledger,
         &transaction.unsigned.leg_0,
         &transaction.authorization_0,
+        scheme,
         &signing_bytes,
         minimum_fee_0,
     ) {
@@ -1470,6 +1460,7 @@ pub fn execute_atomic_swap_transaction_with_compatibility(
         ledger,
         &transaction.unsigned.leg_1,
         &transaction.authorization_1,
+        scheme,
         &signing_bytes,
         minimum_fee_1,
     ) {
@@ -1554,13 +1545,14 @@ fn prepare_atomic_swap_owner(
     ledger: &LedgerState,
     leg: &AtomicSwapLeg,
     authorization: &AtomicSwapAuthorization,
+    scheme: SignatureScheme,
     signing_bytes: &[u8],
     minimum_fee: u64,
 ) -> Result<AtomicSwapOwnerPreparation, (&'static str, String)> {
-    if authorization.algorithm_id != ML_DSA_65_ALGORITHM {
+    if authorization.algorithm_id != scheme.algorithm_id() {
         return Err((
             "signature_algorithm_mismatch",
-            "atomic swap authorization algorithm does not match ML-DSA-65".to_string(),
+            format!("atomic swap authorization algorithm does not match {scheme}"),
         ));
     }
     let public_key = hex_to_bytes(&authorization.public_key_hex)
@@ -1573,7 +1565,7 @@ fn prepare_atomic_swap_owner(
             format!("atomic swap authorization does not match owner `{}`", leg.owner),
         ));
     }
-    if !ml_dsa_65_verify(&public_key, signing_bytes, &signature) {
+    if !verify_account_signature(scheme, &public_key, signing_bytes, &signature) {
         return Err((
             "bad_signature",
             format!("atomic swap signature verification failed for `{}`", leg.owner),
@@ -1835,16 +1827,10 @@ fn execute_escrow_transaction_inner(
         );
     }
 
-    if transaction.unsigned.signature_algorithm_id != ML_DSA_65_ALGORITHM {
-        return Receipt::rejected(
-            tx_id,
-            "unsupported_signature_algorithm",
-            format!(
-                "unsupported algorithm `{}`",
-                transaction.unsigned.signature_algorithm_id
-            ),
-        );
-    }
+    let scheme = match AllowedSchemes::default().parse(&transaction.unsigned.signature_algorithm_id) {
+        Ok(scheme) => scheme,
+        Err(error) => return Receipt::rejected(tx_id, error.code(), error.to_string()),
+    };
 
     if transaction.algorithm_id != transaction.unsigned.signature_algorithm_id {
         return Receipt::rejected(
@@ -1872,10 +1858,8 @@ fn execute_escrow_transaction_inner(
         );
     }
 
-    if !ml_dsa_65_verify(
-        &public_key,
-        &transaction.unsigned.signing_bytes(),
-        &signature,
+    if !verify_account_signature(
+        scheme, &public_key, &transaction.unsigned.signing_bytes(), &signature,
     ) {
         return Receipt::rejected(tx_id, "bad_signature", "signature verification failed");
     }
@@ -2082,16 +2066,10 @@ fn execute_nft_transaction_inner(
         );
     }
 
-    if transaction.unsigned.signature_algorithm_id != ML_DSA_65_ALGORITHM {
-        return Receipt::rejected(
-            tx_id,
-            "unsupported_signature_algorithm",
-            format!(
-                "unsupported algorithm `{}`",
-                transaction.unsigned.signature_algorithm_id
-            ),
-        );
-    }
+    let scheme = match AllowedSchemes::default().parse(&transaction.unsigned.signature_algorithm_id) {
+        Ok(scheme) => scheme,
+        Err(error) => return Receipt::rejected(tx_id, error.code(), error.to_string()),
+    };
 
     if transaction.algorithm_id != transaction.unsigned.signature_algorithm_id {
         return Receipt::rejected(
@@ -2119,10 +2097,8 @@ fn execute_nft_transaction_inner(
         );
     }
 
-    if !ml_dsa_65_verify(
-        &public_key,
-        &transaction.unsigned.signing_bytes(),
-        &signature,
+    if !verify_account_signature(
+        scheme, &public_key, &transaction.unsigned.signing_bytes(), &signature,
     ) {
         return Receipt::rejected(tx_id, "bad_signature", "signature verification failed");
     }
@@ -2342,16 +2318,10 @@ pub fn execute_offer_transaction_with_compatibility(
         );
     }
 
-    if transaction.unsigned.signature_algorithm_id != ML_DSA_65_ALGORITHM {
-        return Receipt::rejected(
-            tx_id,
-            "unsupported_signature_algorithm",
-            format!(
-                "unsupported algorithm `{}`",
-                transaction.unsigned.signature_algorithm_id
-            ),
-        );
-    }
+    let scheme = match AllowedSchemes::default().parse(&transaction.unsigned.signature_algorithm_id) {
+        Ok(scheme) => scheme,
+        Err(error) => return Receipt::rejected(tx_id, error.code(), error.to_string()),
+    };
 
     if transaction.algorithm_id != transaction.unsigned.signature_algorithm_id {
         return Receipt::rejected(
@@ -2379,10 +2349,8 @@ pub fn execute_offer_transaction_with_compatibility(
         );
     }
 
-    if !ml_dsa_65_verify(
-        &public_key,
-        &transaction.unsigned.signing_bytes(),
-        &signature,
+    if !verify_account_signature(
+        scheme, &public_key, &transaction.unsigned.signing_bytes(), &signature,
     ) {
         return Receipt::rejected(tx_id, "bad_signature", "signature verification failed");
     }
