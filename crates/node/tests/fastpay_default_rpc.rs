@@ -597,7 +597,9 @@ fn committed_transactional_node(chain_id: &str) -> (PathBuf, PathBuf) {
 /// One more transfer block through the validator's commit path.
 #[cfg(target_os = "linux")]
 fn commit_transfer(root: &Path, data_dir: &Path, chain_id: &str) {
-    use postfiat_node::{apply_batch, create_transfer_batch, ApplyBatchOptions, BatchTransferOptions};
+    use postfiat_node::{
+        apply_batch, create_transfer_batch, ApplyBatchOptions, BatchTransferOptions,
+    };
     let backup =
         postfiat_rpc_sdk::wallet_backup_from_master_seed(chain_id, "ab".repeat(32), 0).unwrap();
     let key = postfiat_rpc_sdk::derive_wallet_key_pair(&backup).unwrap();
@@ -636,7 +638,10 @@ fn rpc_serve_removes_the_read_summary_at_start_up() {
         let ready = root.join(format!("{case}.ready.json"));
         let mut rpc = spawn_rpc_serving(&data_dir, &ready, port, false, 1);
         wait_for_file(&ready);
-        assert!(!summary_file.exists(), "{case}: the summary survives start-up");
+        assert!(
+            !summary_file.exists(),
+            "{case}: the summary survives start-up"
+        );
         let reply = rpc_call(port, &status_request(case));
         assert!(reply.ok, "{case}: {:?}", reply.error);
         assert!(rpc.wait().unwrap().success(), "{case}: rpc-serve failed");
