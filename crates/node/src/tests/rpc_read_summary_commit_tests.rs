@@ -160,9 +160,22 @@ impl SummaryChain {
     }
 
     pub(super) fn transfer_block_write(&self) -> OrderedCommitWrite {
+        self.transfer_block_write_under(&self.store.read_governance().expect("governance"))
+    }
+
+    /// One block with a faucet transfer that also commits `governance`, as a
+    /// block applying a ratified amendment does.
+    fn commit_block_with_governance(&self, governance: GovernanceState) {
+        let mut write = self.transfer_block_write_under(&governance);
+        write.governance = Some(governance);
+        let lock = self.store.lock_ordered_commit().expect("commit lock");
+        write_ordered_commit_with_journal_timed_locked(&self.store, &lock, write)
+            .expect("commit block");
+    }
+
+    fn transfer_block_write_under(&self, governance: &GovernanceState) -> OrderedCommitWrite {
         let genesis = self.store.read_genesis().expect("genesis");
         let mut ledger = self.store.read_ledger().expect("ledger");
-        let governance = self.store.read_governance().expect("governance");
         let faucet = read_transfer_key_file(&self.dir, None).expect("faucet key");
         let transfer =
             build_signed_transfer(&genesis, &ledger, &self.dir, None, faucet.address, 1)
@@ -175,14 +188,14 @@ impl SummaryChain {
         .batch;
         let receipts = execute_transparent_batch(
             &genesis,
-            &governance,
+            governance,
             &mut ledger,
             &batch,
             self.tip() + 1,
             AssetExecutionCompatibility::strict(),
         );
         assert!(receipts[0].accepted, "{receipts:?}");
-        self.block_write(&genesis, &governance, &ledger, &batch, &receipts)
+        self.block_write(&genesis, governance, &ledger, &batch, &receipts)
     }
 
     fn block_write(
@@ -540,5 +553,135 @@ fn read_summary_commit_refuses_to_start_when_the_summary_cannot_be_removed() {
     let error = committed.expect_err("the commit must not start");
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
     assert_eq!(tip, 2);
+    let _ = std::fs::remove_dir_all(&chain.root);
+}
+
+/// The sound-circuits activation height and `*_active` flag, the ingress
+/// binding `*_active` flag, and the verifier warm-up decision.
+type OrchardActivation = (Option<u64>, Option<bool>, Option<bool>, bool);
+
+/// The Orchard activation fields of a status report and the verifier warm-up
+/// decision the validator's round setup takes from it.
+fn orchard_activation(report: &StatusReport) -> OrchardActivation {
+    (
+        report.asset_orchard_sound_circuits_v1_activation_height,
+        report.asset_orchard_sound_circuits_v1_active,
+        report.orchard_ingress_binding_v1_active,
+        should_prewarm_pre_cutover_asset_orchard_verifying_keys_for_status(report),
+    )
+}
+
+/// Commits a block whose governance sets both Orchard activation heights to
+/// `activation_height` (`Some(0)` is an amendment of value 0).
+fn commit_orchard_activation(chain: &SummaryChain, activation_height: Option<u64>) {
+    let genesis = chain.store.read_genesis().expect("genesis");
+    let mut governance = chain.store.read_governance().expect("governance");
+    for kind in [
+        GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
+        postfiat_types::GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT,
+    ] {
+        super::asset_orchard_sound_circuits_cutover_tests::set_governed_activation_height_for_test(
+            &genesis,
+            &mut governance,
+            kind,
+            activation_height,
+        );
+    }
+    chain.commit_block_with_governance(governance);
+}
+
+/// The sound-circuits activation height and both `*_active` flags in `status`
+/// from the summary, and the verifier warm-up decision taken from that status,
+/// equal the store's with the height unset, set to 0, above the tip (two
+/// blocks and one block: the warm-up flips at the latter), at and below it.
+#[test]
+fn read_summary_reports_the_orchard_activation_as_the_store() {
+    let chain = SummaryChain::new("orchard-activation");
+    // (case, activation height from the committed block's height, expected).
+    let cases: [(&str, Option<fn(u64) -> u64>, fn(u64) -> OrchardActivation); 6] = [
+        ("unset", None, |_| (None, None, None, true)),
+        ("set to 0", Some(|_| 0), |_| (None, None, None, true)),
+        ("two blocks above the tip", Some(|tip| tip + 2), |tip| {
+            (Some(tip + 2), Some(false), Some(false), true)
+        }),
+        ("one block above the tip", Some(|tip| tip + 1), |tip| {
+            (Some(tip + 1), Some(false), Some(false), false)
+        }),
+        ("at the tip", Some(|tip| tip), |tip| {
+            (Some(tip), Some(true), Some(true), false)
+        }),
+        ("below the tip", Some(|tip| tip - 2), |tip| {
+            (Some(tip - 2), Some(true), Some(true), false)
+        }),
+    ];
+    for (case, activation, expected) in cases {
+        let tip = chain.tip() + 1;
+        commit_orchard_activation(&chain, activation.map(|height| height(tip)));
+        assert_eq!(chain.tip(), tip);
+        let options = || NodeOptions {
+            data_dir: chain.dir.clone(),
+        };
+        let from_store = status(options()).expect("store status");
+        let (from_summary, _) = status_from_rpc_read_summary(&chain.dir)
+            .expect("summary read")
+            .unwrap_or_else(|| panic!("{case}: the summary does not name the tip"));
+        let from_read_status = read_status(options()).expect("read_status");
+        assert_eq!(orchard_activation(&from_store), expected(tip), "{case}: store");
+        assert_eq!(
+            orchard_activation(&from_summary),
+            orchard_activation(&from_store),
+            "{case}: status from the summary differs from the store's"
+        );
+        assert_eq!(
+            orchard_activation(&from_read_status),
+            orchard_activation(&from_store),
+            "{case}: read_status differs from the store's"
+        );
+        assert_eq!(
+            should_prewarm_pre_cutover_asset_orchard_verifying_keys(&chain.dir),
+            expected(tip).3,
+            "{case}: warm-up decision read from the store"
+        );
+        chain.assert_summary_equals_store(case);
+    }
+    let _ = std::fs::remove_dir_all(&chain.root);
+}
+
+/// A summary written without the sound-circuits activation height (by a build
+/// before the field) is not answered: `status` reads the store, and
+/// `rpc-serve`'s start-up check removes it.
+#[test]
+fn read_summary_without_the_sound_circuits_height_falls_back_to_the_store() {
+    let chain = SummaryChain::new("orchard-activation-old");
+    let tip = chain.tip() + 1;
+    commit_orchard_activation(&chain, Some(tip));
+    let summary_path = chain.dir.join(crate::rpc_read_summary::RPC_READ_SUMMARY_FILE);
+    let mut summary: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&summary_path).expect("summary")).expect("json");
+    summary
+        .as_object_mut()
+        .expect("summary object")
+        .remove("asset_orchard_sound_circuits_v1_activation_height");
+    std::fs::write(&summary_path, serde_json::to_vec(&summary).expect("json")).expect("write");
+    assert!(
+        status_from_rpc_read_summary(&chain.dir)
+            .expect("summary read")
+            .is_none(),
+        "a summary without the sound-circuits activation height is answered"
+    );
+    let options = || NodeOptions {
+        data_dir: chain.dir.clone(),
+    };
+    let report = read_status(options()).expect("read_status");
+    assert_eq!(
+        orchard_activation(&report),
+        (Some(tip), Some(true), Some(true), false)
+    );
+    assert_eq!(
+        orchard_activation(&report),
+        orchard_activation(&status(options()).expect("store status"))
+    );
+    assert!(crate::rpc_read_summary::validate_rpc_read_summary(&chain.dir).expect("validate"));
+    assert!(!summary_path.exists());
     let _ = std::fs::remove_dir_all(&chain.root);
 }

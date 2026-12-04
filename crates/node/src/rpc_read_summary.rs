@@ -35,10 +35,21 @@ pub(super) struct RpcReadSummaryV1 {
     validator_registry_update_count: u64,
     storage_commitment_activation_height: Option<u64>,
     orchard_ingress_binding_v1_activation_height: Option<u64>,
+    /// Required when read (`null` when unset): a summary written before this
+    /// field would read as unset, so it is not answered and the store is read.
+    #[serde(deserialize_with = "present_option")]
+    asset_orchard_sound_circuits_v1_activation_height: Option<u64>,
     active_nav_profiles: Vec<postfiat_types::ActiveNavProfileStatus>,
     fastpay_committee: Option<postfiat_types::FastPayCommitteeHealthV1>,
     pub(super) fastpay_recovery_policy: Option<postfiat_types::FastPayRecoveryPolicyV1>,
     pub(super) fastpay_recovery_committees: Vec<postfiat_types::FastPayRecoveryCommitteeV1>,
+}
+
+/// An `Option` field that must be present; `null` reads as `None`.
+fn present_option<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u64>, D::Error> {
+    <Option<u64> as serde::Deserialize>::deserialize(deserializer)
 }
 
 impl RpcReadSummaryV1 {
@@ -137,6 +148,8 @@ fn build_rpc_read_summary(
         ),
         orchard_ingress_binding_v1_activation_height:
             postfiat_types::orchard_ingress_binding_v1_activation_height(genesis, governance),
+        asset_orchard_sound_circuits_v1_activation_height: governance
+            .asset_orchard_sound_circuits_v1_activation_height(),
         active_nav_profiles: active_nav_profile_statuses(ledger)?,
         // The registry this commit writes: `validator_registry.json` mirrors
         // it only after the commit, and a key rotation reaches the health
@@ -233,6 +246,7 @@ pub fn status_from_rpc_read_summary(data_dir: &Path) -> io::Result<Option<(Statu
         validator_registry_update_count,
         storage_commitment_activation_height,
         orchard_ingress_binding_v1_activation_height,
+        asset_orchard_sound_circuits_v1_activation_height,
         active_nav_profiles,
         fastpay_committee,
         ..
@@ -248,7 +262,8 @@ pub fn status_from_rpc_read_summary(data_dir: &Path) -> io::Result<Option<(Statu
     let report = status_report_from_parts(StatusReportParts {
         genesis: &genesis,
         governance_orchard_activation_height: orchard_ingress_binding_v1_activation_height,
-        governance_sound_circuits_activation_height: None,
+        governance_sound_circuits_activation_height:
+            asset_orchard_sound_circuits_v1_activation_height,
         state,
         deployment_identity,
         active_nav_profiles,

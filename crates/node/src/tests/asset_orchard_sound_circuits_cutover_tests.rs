@@ -319,23 +319,45 @@ fn set_governed_sound_circuits_height_for_test(
 ) {
     let genesis = store.read_genesis().expect("genesis");
     let mut governance = store.read_governance().expect("governance");
-    governance.amendments.retain(|amendment| {
-        amendment.kind != GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT
-    });
+    set_governed_activation_height_for_test(
+        &genesis,
+        &mut governance,
+        GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
+        activation_height,
+    );
+    store.write_governance(&governance).expect("write governance");
+    let mut tip = store.read_chain_tip().expect("read tip");
+    tip.height = tip_height;
+    tip.state_root = current_replicated_state_root(store, &genesis).expect("state root");
+    store.write_chain_tip(&tip).expect("write tip");
+}
+
+/// Replaces the governed activation height of `kind` in `governance` (none
+/// when `activation_height` is `None`), as a ratified amendment would set it.
+pub(super) fn set_governed_activation_height_for_test(
+    genesis: &Genesis,
+    governance: &mut GovernanceState,
+    kind: &str,
+    activation_height: Option<u64>,
+) {
+    governance
+        .amendments
+        .retain(|amendment| amendment.kind != kind);
     if let Some(height) = activation_height {
+        let id = format!("{kind}-{height}");
         governance.apply(GovernanceAmendment {
-            amendment_id: format!("sound-circuits-{height}"),
+            amendment_id: id.clone(),
             chain_id: genesis.chain_id.clone(),
-            genesis_hash: genesis_hash(&genesis),
+            genesis_hash: genesis_hash(genesis),
             protocol_version: genesis.protocol_version,
             instance_id: "cutover-test".to_string(),
-            proposal_id: format!("sound-circuits-{height}"),
-            certificate_id: format!("sound-circuits-{height}"),
+            proposal_id: id.clone(),
+            certificate_id: id,
             proposer: "validator-0".to_string(),
             validators: vec!["validator-0".to_string()],
             quorum: 1,
-            kind: GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT.to_string(),
-            value: height as u32,
+            kind: kind.to_string(),
+            value: u32::try_from(height).expect("activation height fits an amendment value"),
             activation_height: 0,
             veto_until_height: 0,
             paused: false,
@@ -344,11 +366,6 @@ fn set_governed_sound_circuits_height_for_test(
             signed_authorizations: Vec::new(),
         });
     }
-    store.write_governance(&governance).expect("write governance");
-    let mut tip = store.read_chain_tip().expect("read tip");
-    tip.height = tip_height;
-    tip.state_root = current_replicated_state_root(store, &genesis).expect("state root");
-    store.write_chain_tip(&tip).expect("write tip");
 }
 
 #[test]
