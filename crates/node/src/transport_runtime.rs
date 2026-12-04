@@ -2081,18 +2081,14 @@ fn handle_transport_validator_connection(
                             deadline: Instant::now()
                                 + Duration::from_millis(request_slots.request_timeout_ms.max(1)),
                         };
-                        if let Err(error) = writer
+                        let written = writer
                             .write_all(response_line.as_bytes())
                             .and_then(|()| writer.write_all(b"\n"))
-                            .and_then(|()| writer.flush())
-                            .map_err(|error| {
-                                format!("transport catch-up read response write failed: {error}")
-                            })
-                        {
-                            if transport_connection_idle_or_closed(&error) {
-                                break;
-                            }
-                            return Err(error);
+                            .and_then(|()| writer.flush());
+                        // A failed write is the peer closing, resetting or
+                        // stalling: the connection ends, the service runs on.
+                        if written.is_err() {
+                            break;
                         }
                     }
                     Err(error) => {
@@ -2218,8 +2214,11 @@ fn record_transport_validator_rejection(
         kind,
         error,
     )?;
+    // A peer that reset or closed its connection does not get the line; that
+    // is a closed connection, not a service error. The rejection is still
+    // recorded and logged.
     if let Some(stream) = response_stream {
-        write_transport_validator_rejection_response(stream, &rejection)?;
+        let _ = write_transport_validator_rejection_response(stream, &rejection);
     }
     {
         let mut writer = event_writer

@@ -906,6 +906,35 @@ mod request_slot_tests {
     }
 
     #[test]
+    fn peer_reset_during_the_answer_is_no_service_error() {
+        // The peer sends a request and resets the connection at once (as a
+        // reset socket does on macOS). One accept ends the pass, which must
+        // end without a service error.
+        let mut validator = ServedValidator::start_with_budget("reset-peer", 1, 15_000);
+        let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
+            .expect("peer socket");
+        let address: std::net::SocketAddr = validator.address.parse().expect("address");
+        socket.connect(&address.into()).expect("connect peer");
+        socket
+            .set_linger(Some(Duration::ZERO))
+            .expect("reset on close");
+        let mut peer: TcpStream = socket.into();
+        write_request(&mut peer, &validator.health_request());
+        drop(peer);
+        let serve = validator.serve.take().expect("service thread");
+        let started = Instant::now();
+        while !serve.is_finished() && started.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let result = serve.join().expect("service thread");
+        assert!(
+            result.is_ok(),
+            "a peer reset during its answer stopped the service: {:?}",
+            result.err()
+        );
+    }
+
+    #[test]
     fn connection_over_the_open_cap_gets_a_rejection_line() {
         let validator = ServedValidator::start("open-cap", 15_000);
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind refusal listener");
