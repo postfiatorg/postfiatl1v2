@@ -2768,7 +2768,12 @@ fn apply_transactional_ordered_commit_delta(
     // until this commit's summary and tip sidecar are both written. A summary
     // that cannot be removed would stay matched with the old tip sidecar and
     // be answered for the old tip, so the commit does not start.
-    crate::rpc_read_summary::remove_rpc_read_summary(store.data_dir())?;
+    crate::rpc_read_summary::remove_rpc_read_summary(store.data_dir()).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("the block commit did not start: {error}"),
+        )
+    })?;
     let outcome = transactional
         .commit_finalized_block(postfiat_storage::CommitFinalizedBlock {
             expected_tip: &expected_tip,

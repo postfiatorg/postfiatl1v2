@@ -552,6 +552,15 @@ fn read_summary_commit_refuses_to_start_when_the_summary_cannot_be_removed() {
     }
     let error = committed.expect_err("the commit must not start");
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+    let summary_path = chain
+        .dir
+        .join(crate::rpc_read_summary::RPC_READ_SUMMARY_FILE);
+    let message = error.to_string();
+    assert!(
+        message.contains("the block commit did not start")
+            && message.contains(&summary_path.display().to_string()),
+        "the error does not name the summary or say the commit did not start: {message}"
+    );
     assert_eq!(tip, 2);
     let _ = std::fs::remove_dir_all(&chain.root);
 }
