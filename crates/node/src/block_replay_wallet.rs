@@ -61,7 +61,9 @@ impl<'a> RegistryReplayPolicy<'a> {
 pub fn verify_blocks(options: NodeOptions) -> io::Result<BlockVerificationReport> {
     let store = NodeStore::try_new(&options.data_dir)?;
     recover_ordered_commit_journal(&store)?;
-    verify_blocks_from_store(&store, RegistryReplayPolicy::Historical)
+    let report = verify_blocks_from_store(&store, RegistryReplayPolicy::Historical)?;
+    crate::replay_profile::probe_tip(&store)?;
+    Ok(report)
 }
 
 pub(super) fn verify_blocks_read_only(store: &NodeStore) -> io::Result<BlockVerificationReport> {

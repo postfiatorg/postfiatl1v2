@@ -45,6 +45,22 @@ fn verify_blocks_profile_keeps_the_report_and_writes_a_row_per_block() {
 
     let fields = fs::read_to_string(profile_dir.join("fields.tsv")).expect("fields.tsv");
     assert!(fields.lines().any(|line| line.starts_with("3\taccounts\t")));
+
+    let tip = fs::read_to_string(profile_dir.join("tip.tsv")).expect("tip.tsv");
+    assert_eq!(
+        tip.lines()
+            .skip(1)
+            .map(|line| line.split('\t').next().unwrap_or_default())
+            .collect::<Vec<_>>(),
+        [
+            "read_fastpay_ledger",
+            "NodeStore::read_ledger",
+            "fastpay_pre_state_effects_for_next_block",
+            "validate_state_file_value_size",
+            "write_fastpay_ledger_snapshot_sidecar",
+            "replicated_state_root_of_parts",
+        ]
+    );
     fs::remove_dir_all(&data_dir).ok();
     fs::remove_dir_all(&profile_dir).ok();
 }

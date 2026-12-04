@@ -6,7 +6,9 @@
 //! bridge) its size and the cost to encode, decode and write it the way the
 //! store does. Every `POSTFIAT_REPLAY_PROFILE_FIELDS_EVERY` blocks (default
 //! 25) and at the last block, `fields.tsv` gets the count and encoded size of
-//! every top-level ledger field. The profile only reads the replayed state.
+//! every top-level ledger field. After the replay, `tip.tsv` times the
+//! validator's whole-ledger operations on the store at its tip. The profile
+//! only reads the replayed state and the store.
 
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
@@ -14,7 +16,11 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use postfiat_storage::transactional::CurrentStateRecordProbe;
-use postfiat_types::{BlockRecord, BridgeState, GovernanceState, LedgerState, ShieldedState};
+use postfiat_storage::NodeStore;
+use postfiat_types::{
+    BlockRecord, BridgeState, FastPayFenceOriginV1, FastPayRecoveryCommitmentVersion,
+    FastPayRecoveryDecisionV1, GovernanceState, LedgerState, ShieldedState,
+};
 use serde::{de::DeserializeOwned, Serialize};
 
 pub(crate) const PROFILE_DIR_ENV: &str = "POSTFIAT_REPLAY_PROFILE_DIR";
@@ -22,6 +28,8 @@ pub(crate) const FIELDS_EVERY_ENV: &str = "POSTFIAT_REPLAY_PROFILE_FIELDS_EVERY"
 const DEFAULT_FIELDS_EVERY: u64 = 25;
 const BLOCKS_FILE: &str = "blocks.tsv";
 const FIELDS_FILE: &str = "fields.tsv";
+const TIP_FILE: &str = "tip.tsv";
+const TIP_REPEATS: usize = 5;
 const RECORDS: [&str; 4] = ["ledger", "governance", "shielded", "bridge"];
 const RECORD_COLUMNS: [&str; 5] = [
     "bytes",
@@ -268,6 +276,136 @@ impl Recorder {
             row.records.join("\t"),
         )
     }
+}
+
+/// With the profile on, time on `store` (the replayed store, at its tip) the
+/// whole-ledger operations of a validator's block path, `TIP_REPEATS` times
+/// each, through the node's own functions. The sidecar goes to the profile
+/// folder; nothing is written to the store.
+pub(crate) fn probe_tip(store: &NodeStore) -> io::Result<()> {
+    let Some(dir) = configured_dir() else {
+        return Ok(());
+    };
+    let genesis = store.read_genesis()?;
+    let governance = store.read_governance()?;
+    let ledger = store.read_ledger()?;
+    let shielded = store.read_shielded()?;
+    let bridge = store.read_bridge()?;
+    let tip_root = store.read_chain_tip()?.state_root;
+    let anchored_scan = ledger
+        .fastpay_version_fences
+        .iter()
+        .filter(|fence| {
+            fence.origin == FastPayFenceOriginV1::Consensusless
+                && matches!(fence.decision, FastPayRecoveryDecisionV1::Confirmed { .. })
+        })
+        .count();
+    let unanchored =
+        crate::block_replay_wallet::fastpay_pre_state_effects_for_next_block(store, &ledger)?.len();
+    let version =
+        FastPayRecoveryCommitmentVersion::for_committees(&ledger.fastpay_recovery_committees)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let fits = postfiat_storage::validate_state_file_value_size("ledger", &ledger).is_ok();
+    let mut tip = BufWriter::new(File::create(dir.join(TIP_FILE))?);
+    writeln!(tip, "operation\trepeats\tmedian_ms\tmin_ms\tmax_ms\tnote")?;
+    timed(
+        &mut tip,
+        "read_fastpay_ledger",
+        "lease, tip, redb get + HMAC check + decode, speculative journal",
+        || crate::fastpay_recovery_node::read_fastpay_ledger(store),
+    )?;
+    timed(
+        &mut tip,
+        "NodeStore::read_ledger",
+        "redb get + HMAC check + decode",
+        || store.read_ledger(),
+    )?;
+    timed(
+        &mut tip,
+        "fastpay_pre_state_effects_for_next_block",
+        &format!(
+            "one call: {anchored_scan} anchor reads (Consensusless + Confirmed) of {} fences; {unanchored} unanchored",
+            ledger.fastpay_version_fences.len()
+        ),
+        || crate::block_replay_wallet::fastpay_pre_state_effects_for_next_block(store, &ledger),
+    )?;
+    timed(
+        &mut tip,
+        "validate_state_file_value_size",
+        &format!("ledger, pretty JSON into a byte counter; fits: {fits}"),
+        || Ok(postfiat_storage::validate_state_file_value_size("ledger", &ledger).is_ok()),
+    )?;
+    if store.transactional_storage_active()? {
+        let meta = store.transactional_store()?.meta()?;
+        timed(
+            &mut tip,
+            "write_fastpay_ledger_snapshot_sidecar",
+            "the commit path's function, into the profile folder",
+            || {
+                crate::fastpay_recovery_node::write_fastpay_ledger_snapshot_sidecar(
+                    &dir,
+                    &meta,
+                    &ledger,
+                    &genesis,
+                    governance.fastpay_fee_v1_activation_height(),
+                    unanchored,
+                )
+            },
+        )?;
+    } else {
+        writeln!(
+            tip,
+            "write_fastpay_ledger_snapshot_sidecar\t0\t\t\t\tnot run: no transactional store"
+        )?;
+    }
+    let mut root = String::new();
+    timed(
+        &mut tip,
+        "replicated_state_root_of_parts",
+        &format!("tip state; FastPay recovery commitment {version:?} (V2 hashes each fence's full certificate)"),
+        || {
+            root = crate::lifecycle_queries::replicated_state_root_of_parts(
+                store,
+                &genesis,
+                &governance,
+                &ledger,
+                &shielded,
+                &bridge,
+            )?;
+            Ok(())
+        },
+    )?;
+    if root != tip_root {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "tip probe state root differs from the chain tip",
+        ));
+    }
+    tip.flush()
+}
+
+/// Run `operation` `TIP_REPEATS` times; drop each result outside the timing.
+fn timed<T>(
+    out: &mut impl Write,
+    name: &str,
+    note: &str,
+    mut operation: impl FnMut() -> io::Result<T>,
+) -> io::Result<()> {
+    let mut samples = Vec::with_capacity(TIP_REPEATS);
+    for _ in 0..TIP_REPEATS {
+        let started = Instant::now();
+        let result = operation()?;
+        samples.push(started.elapsed());
+        drop(result);
+    }
+    samples.sort();
+    writeln!(
+        out,
+        "{name}\t{TIP_REPEATS}\t{}\t{}\t{}\t{note}",
+        ms(samples[TIP_REPEATS / 2]),
+        ms(samples[0]),
+        ms(samples[TIP_REPEATS - 1])
+    )
 }
 
 fn configured_dir() -> Option<PathBuf> {
