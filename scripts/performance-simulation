@@ -1,0 +1,20 @@
+#!/usr/bin/env python3
+"""The standing performance simulator of the Post Fiat L1.
+
+  scripts/performance-simulation run --template local-6 --build
+  scripts/performance-simulation summary runs/<run id>
+  scripts/performance-simulation compare runs/<run id> runs/<earlier run id>
+  scripts/performance-simulation templates
+
+Spec: docs/specs/performance-simulator-v1.md. How to repeat a run:
+benchmarks/performance-simulator/README.md.
+"""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
+
+from postfiat_perfsim.cli import main  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(main())

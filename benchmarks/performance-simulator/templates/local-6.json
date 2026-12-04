@@ -1,0 +1,69 @@
+{
+ "schema": "postfiat-performance-simulator-template-v1",
+ "name": "local-6",
+ "description": "Six validators as processes on one machine: the sample run and the quick check after a change. Smaller loads than default-25; a long run by block count.",
+ "validators": 6,
+ "intended_mode": "local",
+ "node": {
+  "sample_interval_s": 1
+ },
+ "tx_deadline_seconds": 180,
+ "steps": [
+  {
+   "name": "transfer-L0",
+   "type": "transfer",
+   "load": "L0",
+   "senders": 1,
+   "transactions": 50
+  },
+  {
+   "name": "transfer-L1",
+   "type": "transfer",
+   "load": "L1",
+   "senders": 20,
+   "transactions": 400,
+   "max_seconds": 600
+  },
+  {
+   "name": "swap-L0",
+   "type": "order_book_swap",
+   "load": "L0",
+   "senders": 1,
+   "transactions": 30
+  },
+  {
+   "name": "swap-L1",
+   "type": "order_book_swap",
+   "load": "L1",
+   "senders": 10,
+   "transactions": 200,
+   "max_seconds": 600
+  },
+  {
+   "name": "nav-L0",
+   "type": "nav_reserve_submit",
+   "load": "L0",
+   "senders": 1,
+   "transactions": 10
+  },
+  {
+   "name": "long-run",
+   "type": "transfer",
+   "load": "W6",
+   "senders": 4,
+   "blocks": 600,
+   "max_seconds": 1800,
+   "options": {
+    "recipient": "fresh"
+   },
+   "long_run": true
+  }
+ ],
+ "long_run": {
+  "min_blocks": 200,
+  "max_rise_pct": 20
+ },
+ "compare": {
+  "tolerance_pct": 10
+ }
+}

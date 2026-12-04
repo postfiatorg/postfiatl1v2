@@ -1,0 +1,286 @@
+{
+ "schema": "postfiat-performance-simulator-inventory-v1",
+ "note": "An example. The addresses are documentation addresses (RFC 5737), not machines. Order matters: size n uses the first n hosts.",
+ "ssh": {
+  "user": "root",
+  "port": 22,
+  "options": [
+   "UserKnownHostsFile=~/.ssh/perfsim_known_hosts"
+  ]
+ },
+ "remote_dir": "/var/tmp/postfiat-perfsim",
+ "p2p_base_port": 26600,
+ "rpc_base_port": 27650,
+ "hosts": [
+  {
+   "name": "bench-00",
+   "address": "192.0.2.10",
+   "provider": "example-host-company",
+   "place": "fra",
+   "cpu_class": "shared",
+   "vcpus": 2,
+   "memory_gb": 4
+  },
+  {
+   "name": "bench-01",
+   "address": "198.51.100.11",
+   "provider": "example-host-company",
+   "place": "hel",
+   "cpu_class": "shared",
+   "vcpus": 2,
+   "memory_gb": 4
+  },
+  {
+   "name": "bench-02",
+   "address": "203.0.113.12",
+   "provider": "example-host-company",
+   "place": "nbg",
+   "cpu_class": "shared",
+   "vcpus": 2,
+   "memory_gb": 4
+  },
+  {
+   "name": "bench-03",
+   "address": "192.0.2.13",
+   "provider": "example-host-company",
+   "place": "ash",
+   "cpu_class": "shared",
+   "vcpus": 2,
+   "memory_gb": 4
+  },
+  {
+   "name": "bench-04",
+   "address": "198.51.100.14",
+   "provider": "example-host-company",
+   "place": "sin",
+   "cpu_class": "shared",
+   "vcpus": 2,
+   "memory_gb": 4
+  },
+  {
+   "name": "bench-05",
+   "address": "203.0.113.15",
+   "provider": "example-host-company",
+   "place": "lon",
+   "cpu_class": "shared",
+   "vcpus": 2,
+   "memory_gb": 4
+  },
+  {
+   "name": "bench-06",
+   "address": "192.0.2.16",
+   "provider": "example-host-company",
+   "place": "ams",
+   "cpu_class": "shared",
+   "vcpus": 2,
+   "memory_gb": 4
+  },
+  {
+   "name": "bench-07",
+   "address": "198.51.100.17",
+   "provider": "example-host-company",
+   "place": "nyc",
+   "cpu_class": "shared",
+   "vcpus": 2,
+   "memory_gb": 4
+  },
+  {
+   "name": "bench-08",
+   "address": "203.0.113.18",
+   "provider": "example-host-company",
+   "place": "sfo",
+   "cpu_class": "shared",
+   "vcpus": 2,
+   "memory_gb": 4
+  },
+  {
+   "name": "bench-09",
+   "address": "192.0.2.19",
+   "provider": "example-host-company",
+   "place": "syd",
+   "cpu_class": "shared",
+   "vcpus": 2,
+   "memory_gb": 4
+  },
+  {
+   "name": "bench-10",
+   "address": "198.51.100.20",
+   "provider": "example-host-company",
+   "place": "blr",
+   "cpu_class": "shared",
+   "vcpus": 2,
+   "memory_gb": 4
+  },
+  {
+   "name": "bench-11",
+   "address": "203.0.113.21",
+   "provider": "example-host-company",
+   "place": "tor",
+   "cpu_class": "shared",
+   "vcpus": 2,
+   "memory_gb": 4
+  },
+  {
+   "name": "bench-12",
+   "address": "192.0.2.22",
+   "provider": "example-host-company",
+   "place": "fra",
+   "cpu_class": "shared",
+   "vcpus": 2,
+   "memory_gb": 4
+  },
+  {
+   "name": "bench-13",
+   "address": "198.51.100.23",
+   "provider": "example-host-company",
+   "place": "hel",
+   "cpu_class": "shared",
+   "vcpus": 2,
+   "memory_gb": 4
+  },
+  {
+   "name": "bench-14",
+   "address": "203.0.113.24",
+   "provider": "example-host-company",
+   "place": "nbg",
+   "cpu_class": "shared",
+   "vcpus": 2,
+   "memory_gb": 4
+  },
+  {
+   "name": "bench-15",
+   "address": "192.0.2.25",
+   "provider": "example-host-company",
+   "place": "ash",
+   "cpu_class": "shared",
+   "vcpus": 2,
+   "memory_gb": 4
+  },
+  {
+   "name": "bench-16",
+   "address": "198.51.100.26",
+   "provider": "example-host-company",
+   "place": "sin",
+   "cpu_class": "shared",
+   "vcpus": 2,
+   "memory_gb": 4
+  },
+  {
+   "name": "bench-17",
+   "address": "203.0.113.27",
+   "provider": "example-host-company",
+   "place": "lon",
+   "cpu_class": "shared",
+   "vcpus": 2,
+   "memory_gb": 4
+  },
+  {
+   "name": "bench-18",
+   "address": "192.0.2.28",
+   "provider": "example-host-company",
+   "place": "ams",
+   "cpu_class": "shared",
+   "vcpus": 2,
+   "memory_gb": 4
+  },
+  {
+   "name": "bench-19",
+   "address": "198.51.100.29",
+   "provider": "example-host-company",
+   "place": "nyc",
+   "cpu_class": "shared",
+   "vcpus": 2,
+   "memory_gb": 4
+  },
+  {
+   "name": "bench-20",
+   "address": "203.0.113.30",
+   "provider": "example-host-company",
+   "place": "sfo",
+   "cpu_class": "shared",
+   "vcpus": 2,
+   "memory_gb": 4
+  },
+  {
+   "name": "bench-21",
+   "address": "192.0.2.31",
+   "provider": "example-host-company",
+   "place": "syd",
+   "cpu_class": "shared",
+   "vcpus": 2,
+   "memory_gb": 4
+  },
+  {
+   "name": "bench-22",
+   "address": "198.51.100.32",
+   "provider": "example-host-company",
+   "place": "blr",
+   "cpu_class": "shared",
+   "vcpus": 2,
+   "memory_gb": 4
+  },
+  {
+   "name": "bench-23",
+   "address": "203.0.113.33",
+   "provider": "example-host-company",
+   "place": "tor",
+   "cpu_class": "shared",
+   "vcpus": 2,
+   "memory_gb": 4
+  },
+  {
+   "name": "bench-24",
+   "address": "192.0.2.34",
+   "provider": "example-host-company",
+   "place": "fra",
+   "cpu_class": "shared",
+   "vcpus": 2,
+   "memory_gb": 4
+  },
+  {
+   "name": "bench-25",
+   "address": "198.51.100.35",
+   "provider": "example-host-company",
+   "place": "hel",
+   "cpu_class": "shared",
+   "vcpus": 2,
+   "memory_gb": 4
+  },
+  {
+   "name": "bench-26",
+   "address": "203.0.113.36",
+   "provider": "example-host-company",
+   "place": "nbg",
+   "cpu_class": "shared",
+   "vcpus": 2,
+   "memory_gb": 4
+  },
+  {
+   "name": "bench-27",
+   "address": "192.0.2.37",
+   "provider": "example-host-company",
+   "place": "ash",
+   "cpu_class": "shared",
+   "vcpus": 2,
+   "memory_gb": 4
+  },
+  {
+   "name": "bench-28",
+   "address": "198.51.100.38",
+   "provider": "example-host-company",
+   "place": "sin",
+   "cpu_class": "shared",
+   "vcpus": 2,
+   "memory_gb": 4
+  },
+  {
+   "name": "bench-29",
+   "address": "203.0.113.39",
+   "provider": "example-host-company",
+   "place": "lon",
+   "cpu_class": "shared",
+   "vcpus": 2,
+   "memory_gb": 4
+  }
+ ]
+}

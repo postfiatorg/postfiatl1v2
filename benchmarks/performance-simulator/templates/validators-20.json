@@ -1,0 +1,68 @@
+{
+ "schema": "postfiat-performance-simulator-template-v1",
+ "name": "validators-20",
+ "description": "The steps of default-25 at 20 validators, a point beside 25 on the curve.",
+ "validators": 20,
+ "intended_mode": "machines",
+ "node": {
+  "sample_interval_s": 5
+ },
+ "tx_deadline_seconds": 300,
+ "steps": [
+  {
+   "name": "transfer-L0",
+   "type": "transfer",
+   "load": "L0",
+   "senders": 1,
+   "transactions": 50
+  },
+  {
+   "name": "transfer-L1",
+   "type": "transfer",
+   "load": "L1",
+   "senders": 20,
+   "transactions": 1000,
+   "max_seconds": 600
+  },
+  {
+   "name": "swap-L0",
+   "type": "order_book_swap",
+   "load": "L0",
+   "senders": 1,
+   "transactions": 50
+  },
+  {
+   "name": "swap-L1",
+   "type": "order_book_swap",
+   "load": "L1",
+   "senders": 20,
+   "transactions": 1000,
+   "max_seconds": 600
+  },
+  {
+   "name": "nav-L0",
+   "type": "nav_reserve_submit",
+   "load": "L0",
+   "senders": 1,
+   "transactions": 10
+  },
+  {
+   "name": "long-run",
+   "type": "transfer",
+   "load": "W6",
+   "senders": 20,
+   "max_seconds": 3600,
+   "options": {
+    "recipient": "fresh"
+   },
+   "long_run": true
+  }
+ ],
+ "long_run": {
+  "min_blocks": 200,
+  "max_rise_pct": 20
+ },
+ "compare": {
+  "tolerance_pct": 10
+ }
+}
