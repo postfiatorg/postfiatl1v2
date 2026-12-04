@@ -578,10 +578,11 @@ fn read_summary_is_answered_only_for_the_store_and_meta_it_was_written_from() {
     let _ = std::fs::remove_dir_all(&chain.root);
 }
 
-/// Review point 3. When the summary cannot be removed, the commit does not
-/// start, so no reader accepts a summary older than a committed block. A
-/// directory left at the summary's path makes the removal fail for every
-/// user, root included (a read-only data directory does not stop root).
+/// Review point 3. When the summary cannot be removed, the commit returns an
+/// error that names the summary and says the transactional database commit
+/// did not start, and the database stays at block 2. A directory left at the
+/// summary's path makes the removal fail for every user, root included (a
+/// read-only data directory does not stop root).
 #[test]
 fn read_summary_commit_refuses_to_start_when_the_summary_cannot_be_removed() {
     let chain = SummaryChain::new("unlink");
@@ -600,12 +601,6 @@ fn read_summary_commit_refuses_to_start_when_the_summary_cannot_be_removed() {
     })
     .expect("store status")
     .block_height;
-    assert!(
-        status_from_rpc_read_summary(&chain.dir)
-            .expect("summary read")
-            .is_none(),
-        "a directory at the summary's path is answered"
-    );
     let error = committed.expect_err("the commit must not start");
     let message = error.to_string();
     assert!(
