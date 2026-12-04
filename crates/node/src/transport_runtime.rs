@@ -1107,6 +1107,12 @@ pub(super) fn transport_validator_serve_inner(
         {
             refused_streams.pop_front();
         }
+        // Where an accepted socket inherits the listener's non-blocking mode
+        // (macOS, the BSDs), the idle wait would spin and a refusal line would
+        // not get its write timeout: set blocking mode first.
+        stream.set_nonblocking(false).map_err(|error| {
+            format!("transport validator blocking stream mode failed: {error}")
+        })?;
         // An open connection is cheap but not free (a thread, a socket): over
         // the cap the peer gets a rejection line at once, not a full queue.
         let open_now = open_connections.load(Ordering::Acquire);
@@ -1127,11 +1133,6 @@ pub(super) fn transport_validator_serve_inner(
             }
             continue;
         }
-        // Where an accepted socket inherits the listener's non-blocking mode
-        // (macOS, the BSDs), the idle wait would spin: set blocking mode.
-        stream.set_nonblocking(false).map_err(|error| {
-            format!("transport validator blocking stream mode failed: {error}")
-        })?;
         set_stream_timeout(&stream, timeout_ms)?;
         let shutdown_stream = stream.try_clone().map_err(|error| {
             format!("transport validator shutdown stream clone failed: {error}")

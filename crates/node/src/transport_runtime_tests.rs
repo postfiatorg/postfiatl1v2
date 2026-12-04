@@ -991,7 +991,7 @@ mod request_slot_tests {
             100_000,
             15_000,
             None,
-            Some(1 << 60),
+            Some(usize::MAX / 2),
             None,
         );
         for peer in 0..2 {
@@ -1281,15 +1281,18 @@ mod request_slot_tests {
     fn pass_end_answers_a_request_waiting_for_a_slot() {
         // The pass ends at the 17th accept, while 16 requests hold every slot
         // and the 17th request, fully read, waits for one.
-        let mut event_log = BlockedEventLog::new("slot-wait");
+        let blocked = BlockedEventLog::new("slot-wait");
         let validator = ServedValidator::start_with(
             "slot-wait",
             HELD_CONNECTIONS + 1,
             15_000,
-            Some(event_log.path.clone()),
+            Some(blocked.path.clone()),
             None,
             None,
         );
+        // Declared after the service: dropped first, so a failed check before
+        // the drain unblocks the handlers instead of hanging in `Drop`.
+        let mut event_log = blocked;
         event_log.fill();
         let mut busy = Vec::with_capacity(HELD_CONNECTIONS);
         for peer in 0..HELD_CONNECTIONS {
@@ -1323,15 +1326,18 @@ mod request_slot_tests {
         // As above, but the event log stays blocked past the stall window:
         // the 16 handlers are still busy (no peer holds them) and the 17th
         // request still waits for a slot. Neither is cut; all are answered.
-        let mut event_log = BlockedEventLog::new("slot-wait-grace");
+        let blocked = BlockedEventLog::new("slot-wait-grace");
         let validator = ServedValidator::start_with(
             "slot-wait-grace",
             HELD_CONNECTIONS + 1,
             15_000,
-            Some(event_log.path.clone()),
+            Some(blocked.path.clone()),
             None,
             None,
         );
+        // Declared after the service: dropped first, so a failed check before
+        // the drain unblocks the handlers instead of hanging in `Drop`.
+        let mut event_log = blocked;
         event_log.fill();
         let mut busy = Vec::with_capacity(HELD_CONNECTIONS);
         for peer in 0..HELD_CONNECTIONS {
@@ -1584,7 +1590,7 @@ mod request_slot_tests {
             100_000,
             15_000,
             None,
-            Some(1 << 60),
+            Some(usize::MAX / 2),
             None,
         );
         for peer in 0..TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS + 8 {
@@ -1605,15 +1611,18 @@ mod request_slot_tests {
     fn shutdown_refuses_a_request_waiting_for_a_slot_as_connection() {
         // 16 requests hold every slot (their handlers block on the event log)
         // and a 17th, fully read, waits for one when the service shuts down.
-        let mut event_log = BlockedEventLog::new("slot-shutdown");
+        let blocked = BlockedEventLog::new("slot-shutdown");
         let mut validator = ServedValidator::start_with(
             "slot-shutdown",
             100_000,
             15_000,
-            Some(event_log.path.clone()),
+            Some(blocked.path.clone()),
             None,
             None,
         );
+        // Declared after the service: dropped first, so a failed check before
+        // the drain unblocks the handlers instead of hanging in `Drop`.
+        let mut event_log = blocked;
         event_log.fill();
         let mut busy = Vec::with_capacity(HELD_CONNECTIONS);
         for peer in 0..HELD_CONNECTIONS {
