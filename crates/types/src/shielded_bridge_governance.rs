@@ -73,6 +73,14 @@ pub const GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT: &str =
 /// or one whose live value is disabled. Unset keeps the historical rules.
 pub const GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT: &str =
     "navcoin_vault_safety_v1_activation_height";
+/// NAVCoin mint backing gate (one-way, earliest committed height wins): from
+/// this height the issuer of a NAV-tracked asset can raise its supply only
+/// through `nav_mint_at_nav` (an issuer-sided `issued_payment` is refused), the
+/// `nav_mint_at_nav` supply cap counts shielded supply as well as ledger
+/// supply, and `nav_redeem_at_nav` lowers that cap by the redeemed amount.
+/// Unset keeps the historical rules.
+pub const GOVERNANCE_KIND_NAVCOIN_MINT_BACKING_V1_ACTIVATION_HEIGHT: &str =
+    "navcoin_mint_backing_v1_activation_height";
 /// Governance BFT quorum v1 (one-way, earliest committed height wins). From
 /// this height every signed governance action needs a declared quorum of at
 /// least the BFT quorum of the current active validators, and at least that
@@ -1914,6 +1922,11 @@ impl GovernanceState {
     /// Execution gate for the NAVCoin vault safety rules; one-way.
     pub fn navcoin_vault_safety_v1_activation_height(&self) -> Option<u64> {
         self.earliest_amendment_value(GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT)
+    }
+
+    /// Execution gate for the NAVCoin mint backing rules; one-way.
+    pub fn navcoin_mint_backing_v1_activation_height(&self) -> Option<u64> {
+        self.earliest_amendment_value(GOVERNANCE_KIND_NAVCOIN_MINT_BACKING_V1_ACTIVATION_HEIGHT)
     }
 
     /// Governance BFT quorum v1 scheduled by governance; one-way. Use

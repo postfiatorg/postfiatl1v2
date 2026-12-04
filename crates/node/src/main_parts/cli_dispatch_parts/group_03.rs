@@ -2255,6 +2255,7 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
         | "ratify-nft-scaling-v1-activation-height"
         | "ratify-asset-gate-v1-activation-height"
         | "ratify-navcoin-vault-safety-v1-activation-height"
+        | "ratify-navcoin-mint-backing-v1-activation-height"
         | "ratify-governance-bft-quorum-v1-activation-height"
         | "ratify-fastpay-committee-rules-v1-activation-height"
         | "ratify-fastpay-recovery-v2-activation-height"
@@ -2320,6 +2321,10 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                 "ratify-navcoin-vault-safety-v1-activation-height" => (
                     postfiat_types::GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT,
                     "--navcoin-vault-safety-v1-activation-height",
+                ),
+                "ratify-navcoin-mint-backing-v1-activation-height" => (
+                    postfiat_types::GOVERNANCE_KIND_NAVCOIN_MINT_BACKING_V1_ACTIVATION_HEIGHT,
+                    "--navcoin-mint-backing-v1-activation-height",
                 ),
                 "ratify-governance-bft-quorum-v1-activation-height" => (
                     postfiat_types::GOVERNANCE_KIND_GOVERNANCE_BFT_QUORUM_V1_ACTIVATION_HEIGHT,

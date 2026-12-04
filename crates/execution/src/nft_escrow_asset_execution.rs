@@ -881,6 +881,9 @@ pub struct AssetExecutionCompatibility {
     /// Governance `navcoin_vault_safety_v1_activation_height`. `None` keeps
     /// the historical rounding and B23 mint rules for replay.
     pub navcoin_vault_safety_v1_activation_height: Option<u64>,
+    /// Governance `navcoin_mint_backing_v1_activation_height`. `None` keeps
+    /// the historical issuer mint and supply cap rules for replay.
+    pub navcoin_mint_backing_v1_activation_height: Option<u64>,
     /// Refuse owned deposits when no FastPay committee admits orders now or later.
     pub fastpay_committee_rules_v1_activation_height: Option<u64>,
     /// FastPay recovery v2 (`fastpay_recovery_v2_activation_height`, genesis
@@ -967,6 +970,7 @@ impl AssetExecutionCompatibility {
             nft_scaling_v1_activation_height: None,
             asset_gate_v1_activation_height: None,
             navcoin_vault_safety_v1_activation_height: None,
+            navcoin_mint_backing_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
         }
@@ -1005,6 +1009,7 @@ impl AssetExecutionCompatibility {
             nft_scaling_v1_activation_height: None,
             asset_gate_v1_activation_height: None,
             navcoin_vault_safety_v1_activation_height: None,
+            navcoin_mint_backing_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
         }
@@ -1043,6 +1048,7 @@ impl AssetExecutionCompatibility {
             nft_scaling_v1_activation_height: None,
             asset_gate_v1_activation_height: None,
             navcoin_vault_safety_v1_activation_height: None,
+            navcoin_mint_backing_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
         }
@@ -1081,6 +1087,7 @@ impl AssetExecutionCompatibility {
             nft_scaling_v1_activation_height: None,
             asset_gate_v1_activation_height: None,
             navcoin_vault_safety_v1_activation_height: None,
+            navcoin_mint_backing_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
         }
@@ -1119,6 +1126,7 @@ impl AssetExecutionCompatibility {
             nft_scaling_v1_activation_height: None,
             asset_gate_v1_activation_height: None,
             navcoin_vault_safety_v1_activation_height: None,
+            navcoin_mint_backing_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
         }
@@ -1340,6 +1348,24 @@ impl AssetExecutionCompatibility {
     /// historical rules apply so archived blocks replay unchanged.
     pub fn navcoin_vault_safety_v1_active(&self, block_height: u64) -> bool {
         self.navcoin_vault_safety_v1_activation_height
+            .is_some_and(|a| a > 0 && block_height >= a)
+    }
+
+    pub const fn with_navcoin_mint_backing_v1_activation_height(
+        mut self,
+        activation_height: Option<u64>,
+    ) -> Self {
+        self.navcoin_mint_backing_v1_activation_height = activation_height;
+        self
+    }
+
+    /// From this height the issuer of a NAV-tracked asset can raise supply
+    /// only through `nav_mint_at_nav`, that mint's supply cap counts shielded
+    /// supply too, and `nav_redeem_at_nav` lowers the cap by the redeemed
+    /// amount. Before it, or when unset, the historical rules apply so
+    /// archived blocks replay unchanged.
+    pub fn navcoin_mint_backing_v1_active(&self, block_height: u64) -> bool {
+        self.navcoin_mint_backing_v1_activation_height
             .is_some_and(|a| a > 0 && block_height >= a)
     }
 
@@ -2304,7 +2330,7 @@ fn apply_asset_operation(
                     decoded_reserve_public_values = Some(decoded);
                 }
                 if profile.source_class.starts_with(VAULT_BRIDGE_PROFILE_SOURCE_CLASS_PREFIX) {
-                    validate_vault_bridge_reserve_packet_fields(ledger, &nav_asset, profile, operation, compatibility)?;
+                    validate_vault_bridge_reserve_packet_fields(ledger, &nav_asset, profile, operation, compatibility, block_height, orchard_balances)?;
                 }
             }
             let mut packet = NavReservePacket::new(
@@ -3115,8 +3141,25 @@ fn apply_asset_operation(
                     "nav mint would exceed finalized reserve packet supply".to_string(),
                 ));
             }
+            let total_after_mint = if compatibility.navcoin_mint_backing_v1_active(block_height) {
+                let family_supply = nav_family_supply_with_orchard(
+                    ledger, &asset.asset_id, orchard_balances, compatibility,
+                )?;
+                let total = family_supply.checked_add(operation.amount).ok_or_else(|| (
+                    "issued_supply_overflow", "nav mint would overflow family supply".to_string(),
+                ))?;
+                if total > nav_asset.circulating_supply {
+                    return Err((
+                        "nav_shielded_supply_cap_exceeded",
+                        "nav mint would exceed finalized reserve packet supply across the asset family".to_string(),
+                    ));
+                }
+                total
+            } else {
+                supply_after_mint
+            };
             if let Some(max_supply) = asset.max_supply {
-                if supply_after_mint > max_supply {
+                if total_after_mint > max_supply {
                     return Err((
                         "issued_supply_cap_exceeded",
                         "nav mint exceeds issued asset max_supply".to_string(),
@@ -3305,6 +3348,17 @@ fn apply_asset_operation(
                 redemption.created_at_height = block_height;
             }
             ledger.nav_redemptions.push(redemption);
+            // From `navcoin_mint_backing_v1` the supply cap follows this burn,
+            // as it follows a route redemption, so the redeemed atoms cannot
+            // be minted again under the same reserve packet. Saturating: a
+            // cap already below supply never refuses a holder's exit.
+            if compatibility.navcoin_mint_backing_v1_active(block_height) {
+                if let Some(nav_asset) = ledger.nav_asset_mut(&operation.asset_id) {
+                    nav_asset.circulating_supply = nav_asset
+                        .circulating_supply
+                        .saturating_sub(operation.amount);
+                }
+            }
             if gate_active {
                 auto_prune_empty_implicit_trustline(ledger, &operation.owner, &operation.asset_id)?;
             }

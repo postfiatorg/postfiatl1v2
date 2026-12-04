@@ -110,6 +110,7 @@ fn train_a_activation_kinds_ratify_certify_apply_and_switch_at_the_height() {
         GOVERNANCE_KIND_NFT_SCALING_V1_ACTIVATION_HEIGHT,
         GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT,
         postfiat_types::GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT,
+        postfiat_types::GOVERNANCE_KIND_NAVCOIN_MINT_BACKING_V1_ACTIVATION_HEIGHT,
         postfiat_types::GOVERNANCE_KIND_FASTPAY_RECOVERY_V2_ACTIVATION_HEIGHT,
     ] {
         assert!(
@@ -148,12 +149,34 @@ fn train_a_activation_kinds_ratify_certify_apply_and_switch_at_the_height() {
             postfiat_types::GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT => {
                 compatibility.navcoin_vault_safety_v1_active(height)
             }
+            postfiat_types::GOVERNANCE_KIND_NAVCOIN_MINT_BACKING_V1_ACTIVATION_HEIGHT => {
+                compatibility.navcoin_mint_backing_v1_active(height)
+            }
             postfiat_types::GOVERNANCE_KIND_FASTPAY_RECOVERY_V2_ACTIVATION_HEIGHT => {
                 compatibility.fastpay_recovery_v2_active(height)
             }
             _ => compatibility.asset_gate_v1_active(height),
         };
         assert!(!active(9) && active(10), "{kind} must switch at height 10");
+
+        if kind == postfiat_types::GOVERNANCE_KIND_NAVCOIN_MINT_BACKING_V1_ACTIVATION_HEIGHT {
+            for (candidate, accepted) in [(11, false), (10, false), (8, true)] {
+                let amendment = ratify(kind, candidate, "reschedule.json").unwrap();
+                let batch = build_governance_action_batch(&genesis, vec![amendment], vec![]).unwrap();
+                assert_eq!(
+                    crate::execution_actions::ensure_navcoin_mint_backing_activation_earlier(&governance, &batch).is_ok(),
+                    accepted
+                );
+                let receipts = execute_governance_batch(&mut governance, Some(&mut ledger), None, &batch, 2);
+                assert_eq!(receipts[0].accepted, accepted, "{receipts:?}");
+                if !accepted {
+                    assert_eq!(receipts[0].code, "navcoin_mint_backing_v1_activation_not_earlier");
+                }
+                assert_eq!(governance_amendment_current_value(&governance, kind), if accepted { 8 } else { 10 });
+            }
+            verify_governance_amendment_supersession_records(&genesis, &governance)
+                .expect("replay the effective height superseded by the earlier amendment");
+        }
 
         if kind == GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT {
             // The real rule: offer_prune_ineligible is refused before the
