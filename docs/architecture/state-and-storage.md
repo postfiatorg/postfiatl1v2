@@ -153,8 +153,9 @@ sidecar files alongside the transactional store (`crates/node/src/fastpay_recove
   lets `rpc-serve` answer `status`, `server_info` and
   `fastpay_recovery_committee` without opening `redb` while it names the
   sidecar's tip and database file (path and inode); otherwise they read the
-  store. A commit that cannot remove it does not start; `postfiat-storage-verify`,
-  `history-prune` and a storage migration remove it; `rpc-serve` removes it
+  store. If it cannot be removed, the transactional database commit does not
+  start; `postfiat-storage-verify`, `history-prune` and a storage migration
+  remove it; `rpc-serve` removes it
   at start-up without opening `redb` (one it cannot remove stops start-up).
   After restoring or replacing `redb` in place, delete it before starting the
   services: the validator's own reads use it too. Not hashed or replicated.

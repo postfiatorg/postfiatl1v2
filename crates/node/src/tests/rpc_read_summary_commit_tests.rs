@@ -609,7 +609,7 @@ fn read_summary_commit_refuses_to_start_when_the_summary_cannot_be_removed() {
     let error = committed.expect_err("the commit must not start");
     let message = error.to_string();
     assert!(
-        message.contains("the block commit did not start")
+        message.contains("the transactional database commit did not start")
             && message.contains(&summary_path.display().to_string()),
         "the error does not name the summary or say the commit did not start: {message}"
     );

@@ -2767,11 +2767,13 @@ fn apply_transactional_ordered_commit_delta(
     // No read summary while the tip moves: readers fall back to the store
     // until this commit's summary and tip sidecar are both written. A summary
     // that cannot be removed would stay matched with the old tip sidecar and
-    // be answered for the old tip, so the commit does not start.
+    // be answered for the old tip, so the transactional database commit does
+    // not start (on the journal path the block is already journaled and in
+    // the legacy store).
     crate::rpc_read_summary::remove_rpc_read_summary(store.data_dir()).map_err(|error| {
         io::Error::new(
             error.kind(),
-            format!("the block commit did not start: {error}"),
+            format!("the transactional database commit did not start: {error}"),
         )
     })?;
     let outcome = transactional
