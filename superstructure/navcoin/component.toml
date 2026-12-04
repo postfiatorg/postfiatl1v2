@@ -87,10 +87,10 @@ needs = "The mint-room half holds only under the new rounding rule (navcoin_vaul
 theorems = ["NavcoinVault.computeNavFloor_satisfies_backing_invariant", "NavcoinVault.computeBackingCapacityCeil_preserves_invariant", "NavcoinVault.computeMintCap_bounded_by_all_limits"]
 
 [[proofs.found]]
-says = "Redeeming one coin at a time paid out almost double."
-numbers = "Buy 100 atoms for 101. Redeem them one at a time. The old rule rounded each payout up, so 100 redemptions paid 200."
-size = "On the live chain the leak is at most 0.000001 USDC per redemption, repeated for every redemption."
-status = "Fixed in the code (PR #368). Not switched on: devnet-2 still runs the old rule."
+says = "Redemption must round the base value down when debiting the reserve."
+numbers = "The legacy ceiling and the corrected floor agree for an integral base value and differ by one atom when there is a remainder."
+size = "The reserve debit differs by at most one settlement atom per redemption."
+status = "The corrected rule is in the code (PR #368) and awaits governed activation."
 theorems = ["NavcoinVault.primary_split_redemption_par_extracts_profit"]
 
 [[proofs.found]]

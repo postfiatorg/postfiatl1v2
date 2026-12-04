@@ -20,7 +20,7 @@ A NAVCoin is an issued asset whose price in the primary market is its net asset 
 Two limits on what this spec guarantees, stated first:
 
 - **R1 to R3 are published figures, not mint checks.** Validators compute the NAV floor and the mint capacity and cross-check them in the `market_ops_finalize` envelope. No mint is refused because of them. Section 3.3 says what does limit a mint, and open item G6 tracks the decision.
-- **The gated rules R3, R5, R6 and R12 are not live.** The redemption rounding leak of Section 4.3 is open on `postfiat-wan-devnet-2` until activation (open item G7).
+- **R3, R5, R6 and R12 await governed activation.** The corrected redemption rule is in the code. Section 4.3 gives its per-redemption bound, and G7 tracks activation.
 
 One principle drives every rounding choice: **a remainder never leaves the vault.** An amount paid into the vault rounds up. An amount paid out of the vault rounds down.
 
@@ -158,17 +158,9 @@ A redemption is also refused, paused or not, when the NAV asset is halted (`pftl
 
 The private redemption has its own codes: `pftl_uniswap_private_redemption_unavailable` for an output mismatch or a pooled reserve below `base_value`, and `pftl_uniswap_private_redemption_disabled` on a facility route.
 
-### 4.3 Worked example: why redemption must round down
+### 4.3 Redemption rounding bound
 
-NAV `1.000001`, precision 6, both multipliers at 10000, minimum order 1 atom.
-
-| Step | Legacy (ceil on redeem) | Gated (floor on redeem) |
-| --- | --- | --- |
-| Subscribe 100 atoms | pays `ceil(100.0001) = 101` | pays 101 |
-| Redeem 1 atom, 100 times | each pays `ceil(1.000001) = 2`, total 200 | each pays `floor(1.000001) = 1`, total 100 |
-| Net to the redeemer | **+99 atoms taken from the reserve** | −1 atom |
-
-The legacy rule is the one in force on `postfiat-wan-devnet-2` today (see Live status). Under it each redemption can take at most one extra settlement atom (0.000001 USDC) from the reserve, and the total grows with the number of redemptions. The gated rule ends it. A second fixed point is checked in Rust: 1,000,000 atoms at NAV 0.90103113 give 901,032 with ceil and 901,031 with floor.
+For the exact base value in Section 4.2, the legacy ceiling and the corrected floor agree when the division has no remainder. Otherwise the ceiling debits exactly one more settlement atom from the reserve. The difference is therefore at most one settlement atom per redemption. Both rules round the subsequent multiplier step down.
 
 ### 4.4 What changes for a client at the activation height
 
@@ -294,7 +286,7 @@ The test is marked `#[ignore]` because it needs `lake`. It is not run in CI.
 | G3 | Closed. R8: `route_state_that_breaks_supply_conservation_is_refused`. R11: `paused_or_value_disabled_route_refuses_private_issue`, `paused_or_value_disabled_route_refuses_reserve_funding`. R13: `paused_or_value_disabled_route_still_refunds_source`, `paused_or_value_disabled_route_still_imports_return`. R4: `subscribe_multiplier_step_rounds_up`. What remains is G9. | closed |
 | G5 | Closed by `exit_step_independent_of_liveness`, `exit_step_succeeds_on_paused_or_value_disabled_route` and `exit_step_keeps_liveness_flags`. | closed |
 | G6 | R1 is not evaluated on any mint path in PFTL execution, and `max_mint_atoms` binds no mint there (Section 3.3). Whether a mint should be refused on chain when it would break R1 is a design decision that has not been made. | high |
-| G7 | Vault-safe redemption rounding requires a compatible release and a governed activation height. Activation evidence for devnet-2 remains outstanding. | high |
+| G7 | A compatible release and a governed activation height are required for vault-safe backing capacity (R3), redemption rounding (R5) and its split-redemption bound (R6), the B23 facility mint liveness check (R12), rounding down vault-bridge NAV redeem settlement, and rounding up the alignment reserve requirement. Activation evidence for devnet-2 remains outstanding. | high |
 | G4 | Closed as a separate model: `SourceReserve.lean` with `reserveStep_preserves_valid`, `pooled_redeem_draws_only_on_pooled_remainder` and `source_redeem_draws_only_on_named_source`. It is not composed with the route model (L4); that remainder is G10. | closed |
 | G8 | The differential test is not run in CI and covers no route transition (L1). | low |
 | G9 | R10 for export debit and destination consume, and R9, are tested only inside one large route test. | low |
@@ -306,11 +298,11 @@ The test is marked `#[ignore]` because it needs `lake`. It is not run in CI.
 | G15 | Bind subscriptions on version-two routes to the version-two policy, including reservation, amount, expiry and pricing rules. | medium-high |
 | G16 | A subscription overlay with no positive value needs a canonical absent representation so valid reserve updates remain available. | high |
 | G17 | Define how holders recover named-source principal when a source loses par eligibility or becomes inactive. | medium |
-| H1 | Anchor the initial receipt committee, commit to its successor and require an advancing checkpoint in both the producer and verifier. | critical |
+| H1 | Anchor the initial receipt committee, commit to its successor and require an advancing checkpoint in both the producer and verifier. | high |
 | M1 / C4 | Require packet-declared circulating supply to reconcile with observed family supply for every reserve profile. | high |
 | M2 | Define and enforce maximum packet age for assets without an effective profile freshness limit. | medium |
 
-Task Node tasks that track these items: G7 `task_1011df094498ff19f2657b1e7ae61982`; G6 `task_0d5e7c86521e6cf5e8e0ce1263339bb6`; G2 `task_c33bf0252dc86b57b24223a6475773c9`. G1, G3, G4 and G5 were closed under `task_97070a795ee3c709da6aabce6dac32a2`. G8, G9 and G10 have no task.
+Task Node tasks that track these items: G7 `task_1011df094498ff19f2657b1e7ae61982`; G6 `task_0d5e7c86521e6cf5e8e0ce1263339bb6`; G2 `task_c33bf0252dc86b57b24223a6475773c9`. G1, G3, G4 and G5 were closed under `task_97070a795ee3c709da6aabce6dac32a2`. G8, G9, G10, G11–G17, H1, M1/C4 and M2 have no task IDs yet.
 
 ## 9. How to check this spec
 
