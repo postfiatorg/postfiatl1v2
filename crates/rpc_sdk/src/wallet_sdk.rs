@@ -11,7 +11,7 @@ pub fn wallet_backup_from_master_seed(
     validate_wallet_chain_id(&chain_id)?;
     let backup = WalletBackupFile {
         schema: WALLET_BACKUP_FILE_SCHEMA.to_string(),
-        algorithm_id: AllowedSchemes::default()
+        algorithm_id: AllowedSchemes::ml_dsa_65_only()
             .default_scheme()
             .algorithm_id()
             .into(),
@@ -29,12 +29,11 @@ pub fn wallet_backup_from_master_seed(
 pub fn wallet_identity_from_backup(
     backup: &WalletBackupFile,
 ) -> Result<WalletIdentity, WalletSdkError> {
-    validate_wallet_backup_file(backup)?;
-    let key_pair = derive_wallet_key_pair(backup)?;
+    let key_pair = derive_account_signing_key(backup)?;
     let address = address_from_public_key(&key_pair.public_key);
     let address_checksummed = postfiat_crypto_provider::display_address(&address);
     Ok(WalletIdentity {
-        algorithm_id: backup.algorithm_id.clone(),
+        algorithm_id: key_pair.scheme.algorithm_id().into(),
         kdf: backup.kdf.clone(),
         derivation_domain: backup.derivation_domain.clone(),
         chain_id: backup.chain_id.clone(),
@@ -1055,7 +1054,7 @@ fn validate_wallet_backup_file(backup: &WalletBackupFile) -> Result<(), WalletSd
             backup.schema
         )));
     }
-    if AllowedSchemes::default()
+    if AllowedSchemes::ml_dsa_65_only()
         .parse(&backup.algorithm_id)
         .is_err()
     {
@@ -1098,13 +1097,12 @@ fn validate_wallet_chain_id(chain_id: &str) -> Result<(), WalletSdkError> {
     Ok(())
 }
 
-// V1 backups include the algorithm in the KDF preimage. The default account
-// policy is deliberately the same for creating a backup and restoring it.
+// Backup v1 fixes ML-DSA-65 independently of the chain admission policy.
 pub(super) fn derive_account_signing_key(
     backup: &WalletBackupFile,
 ) -> Result<SignatureKeyPair, WalletSdkError> {
     let seed = derive_wallet_seed(backup)?;
-    let scheme = AllowedSchemes::default()
+    let scheme = AllowedSchemes::ml_dsa_65_only()
         .parse(&backup.algorithm_id)
         .map_err(|error| WalletSdkError::new(error.to_string()))?;
     signature::keygen_from_seed(scheme, &seed)
@@ -1132,8 +1130,17 @@ pub(super) fn sign_account_bytes(
 pub fn derive_wallet_key_pair(
     backup: &WalletBackupFile,
 ) -> Result<postfiat_crypto_provider::MlDsa65KeyPair, WalletSdkError> {
-    let seed = derive_wallet_seed(backup)?;
-    Ok(ml_dsa_65_keygen_from_seed(&seed))
+    if backup.algorithm_id != ML_DSA_65_ALGORITHM {
+        return Err(WalletSdkError::new(format!(
+            "wallet backup uses unsupported algorithm `{}`",
+            backup.algorithm_id
+        )));
+    }
+    let key = derive_account_signing_key(backup)?;
+    Ok(postfiat_crypto_provider::MlDsa65KeyPair {
+        public_key: key.public_key,
+        private_key: key.private_key,
+    })
 }
 
 fn derive_wallet_seed(backup: &WalletBackupFile) -> Result<Zeroizing<[u8; 32]>, WalletSdkError> {

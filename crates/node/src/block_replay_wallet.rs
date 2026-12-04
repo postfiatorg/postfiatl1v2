@@ -4133,7 +4133,7 @@ pub fn wallet_test_vector(options: WalletTestVectorOptions) -> io::Result<Wallet
         genesis_hash: genesis_hash_hex,
         protocol_version: genesis.protocol_version,
         account_index: backup.account_index,
-        key_role: backup.key_role,
+        key_role: backup.key_role.clone(),
         address: key_file.address,
         public_key_hex: key_file.public_key_hex,
         transfer_signing_bytes_hex: bytes_to_hex(&signing_bytes),

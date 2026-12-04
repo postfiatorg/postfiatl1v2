@@ -271,17 +271,7 @@ pub struct DevKeyFile {
     pub private_key_hex: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WalletBackupFile {
-    pub schema: String,
-    pub algorithm_id: String,
-    pub kdf: String,
-    pub derivation_domain: String,
-    pub chain_id: String,
-    pub account_index: u32,
-    pub key_role: String,
-    pub master_seed_hex: String,
-}
+pub use postfiat_rpc_sdk::WalletBackupFile;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WalletKeyReport {

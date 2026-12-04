@@ -63,7 +63,6 @@ EXPECTED = {
         "crates/node/src/cobalt_handoff_rehearsal.rs": 1,
         "crates/node/src/governance_agent_parts/implementation_guarded_apply.rs": 1,
         "crates/node/src/storage_commit.rs": 1,
-        "crates/rpc_sdk/src/wallet_sdk.rs": 1,
     },
 }
 
