@@ -8,7 +8,7 @@
 
 ## 1. What this plan does, and its limits
 
-The plan has one main size, 25 validators, and a curve of 6, 16 and 35 around it. At 25 every transaction type of Section 4 is measured under every load of Section 6 and every worst case of Section 7. On the curve, the transfer alone is measured, so the cost of each added validator can be read off. Every run leaves the record of Section 9, made by one command, so that a later run on a later commit is compared number by number.
+The plan has one main size, 25 validators, and a curve of 6, 12, 16 and 35 around it. At 25 each transaction type of Section 4 runs under the loads Section 4.4 gives it; the worst cases of Section 7 run with the transfer, and the proposer-off case W1 also runs under the steady load of each type that has one. On the curve, the transfer alone is measured, so the cost of each added validator can be read off. Every run leaves the record of Section 9, made by one command, so that a later run on a later commit is compared number by number.
 
 A number counts only when the repairs of Section 10 that come before it are merged. Before that, a run is a rehearsal: its numbers are recorded and labelled as such.
 
@@ -23,34 +23,34 @@ A number counts only when the repairs of Section 10 that come before it are merg
 
 ## 2. What exists today: the baseline
 
-All runs below put one validator on each machine, with its separate signer, `transport-validator-node` with `main`'s defaults, and a heartbeat from block 1. The client (the load driver and `main`'s wallet proxy) ran on its own machine in London. "One transfer at a time" is one sender that sends the next transfer only after the last one is confirmed. "20 senders" is twenty such senders at once, 1,000 transfers in all. Times are from the client's submit to its confirmation. Sources: the handoffs of [2 December](../handoffs/2026-12-02___dravlic__one_validator_off_on_six_machines_and_the_overnight_changes_checked.md) and [3 December](../handoffs/2026-12-03___dravlic__sixteen_validators_stop_on_separate_machines_the_compact_vote_and_the_read_summary.md), and issue [#356](https://github.com/postfiatorg/postfiatl1v2/issues/356); the bytes sent per block come from the run report of 3 December, kept with the runs' raw records outside this repository.
+All runs below, except the rows from #356 (one machine), put one validator on each machine, with its separate signer, `transport-validator-node` with `main`'s defaults, and a heartbeat from block 1. The client (the load driver and `main`'s wallet proxy) ran on its own machine in London. "One transfer at a time" is one sender that sends the next transfer only after the last one is confirmed. "20 senders" is twenty such senders at once, about 1,000 transfers in all. Times are from the client's submit to its confirmation. Sources: the handoffs of [2 December](../handoffs/2026-12-02___dravlic__one_validator_off_on_six_machines_and_the_overnight_changes_checked.md) and [3 December](../handoffs/2026-12-03___dravlic__sixteen_validators_stop_on_separate_machines_the_compact_vote_and_the_read_summary.md), the [run comment on #492](https://github.com/postfiatorg/postfiatl1v2/pull/492#issuecomment-7378747292) of 3 December for every figure marked #492, and issue [#356](https://github.com/postfiatorg/postfiatl1v2/issues/356). Figures marked † come from the run record of 3 December, which is kept with the raw records and is not published.
 
 | Measure | 6 validators | 16 validators | 25 validators |
 | --- | --- | --- | --- |
 | Keeps running, `main` `8564eb18d` | yes: 227 blocks in 30 minutes | no: stopped in 4 runs of 4, within 2 to 4 minutes | no: about 16 blocks after each restart |
 | Keeps running, #492 at `38a52f099` | (not run) | yes: 211 blocks, no stop | yes: 179 blocks, no stop |
 | One transfer at a time, median / 95th percentile | 3.77 s (`main`) | 4.70 / 5.97 s (#492) | 5.02 / 7.16 s (#492) |
-| 20 senders through the proxy, median / 95th / 99th | 6.60 / 11.42 / 90.06 s (`main`, 1,011 transfers) | 7.84 / 10.59 / 12.52 s (#492) | 8.15 / 11.52 / 12.87 s (#492) |
+| 20 senders through the proxy, median / 95th / 99th | 6.60 / 11.42 / 90.06 s (`main`, 1,011 transfers; the 99th percentile includes one 4-minute stall of the RPC reads that R2 repairs, and is 24.77 s without it†) | 7.84 / 10.59 / 12.52 s (#492) | 8.15 / 11.52 / 12.87 s (#492) |
 | The validators' own round, median (`main`) | 2.17 s (199 blocks) | 2.83 s (14 blocks) | 3.15 s (15 blocks) |
 | Stored record of a block with one transfer (`main`) | 165,424 bytes (5 votes per set) | 346,356 (11 per set) | 527,194 (17 per set) |
-| Bytes sent per block with one transfer, whole network, median (`main`) | (not measured) | 12.6 MB | 26.7 MB |
 | Proposer CPU per block under 20 senders, median (`main`, 2 or 3 vCPU) | 0.97 s | 1.61 s | 2.40 s |
-| Time to make a block, median, one 16-CPU machine (#356) | 0.44 s | 0.86 s | 1.40 s |
-| Proposer CPU per block, one 16-CPU machine (#356) | 0.40 s | 1.39 s | 2.62 s |
+| Time to make a block, median / 95th, separate machines (`main`)† | 1.89 / 2.37 s (20 senders) | 1.98 / 2.19 s (one sender) | 2.13 / 3.15 s (one sender) |
+| Time to make a block, median / 95th, one 16-CPU machine (#356) | 0.44 / 0.58 s | 0.86 / 1.29 s | 1.40 / 2.05 s |
+| CPU of proposing, on top of what every validator spends per block, one 16-CPU machine (#356) | 0.40 s (on top of 0.17 s) | 1.39 s (on top of 0.39 s) | 2.62 s (on top of 0.56 s) |
 
 Worst cases measured so far, all at 6 validators on `main` (2 December): with the next proposer switched off, the chain made its next block at view 1 after 32 to 33 s in 10 runs of 10, and the client through the proxy waited 85 to 96 s in 4 of them. With two validators off the chain stops, loses nothing and makes its first block 30 s after one returns. One sender that sent 50 transfers at once had 1 finalised and 49 refused.
 
-Nothing has been measured above 25 validators, at 12, with full blocks, for a validator returning after time off, or for any transaction type other than the transfer.
+Nothing has been measured above 25 validators, at 12 on separate machines, with full blocks, for a validator returning after time off, or for any transaction type other than the transfer.
 
 ### 2.1 How these runs differ from a counted run
 
-- **Two settings were changed from the staged defaults.** `rpc-serve` takes 16 transfers a minute from one peer and 64 in total (`DEFAULT_RPC_MEMPOOL_SUBMIT_PER_PEER` and `DEFAULT_RPC_MEMPOOL_SUBMIT_TOTAL`, `crates/node/src/main_parts/cli_dispatch.rs:340-341`), and a wallet proxy is one peer for each validator; the runs raised both to 1,000,000. The proxy's FastPay route warm-up and its upstream keep-alive (`FASTPAY_ROUTE_WARMUP_ENABLED` and `ENABLE_UPSTREAM_KEEPALIVE`, `wallet-proxy/server.js:774, 784`) were switched off, because with both on the proxy confirmed 18 transfers and failed 74 in 4.5 minutes at 6 validators.
-- **Two ways of computing a percentile were used.** The handoff's figures at 16 and 25 were recomputed from the raw records; the run's own table gives 4.68 / 6.14 s at 16 for the same 72 transfers. Section 9 fixes one method.
+- **Two settings were changed from the staged defaults.** `rpc-serve` takes 16 transfers a minute from one peer and 64 in total (`DEFAULT_RPC_MEMPOOL_SUBMIT_PER_PEER` and `DEFAULT_RPC_MEMPOOL_SUBMIT_TOTAL`, `crates/node/src/main_parts/cli_dispatch.rs:340-341`), and a wallet proxy is one peer for each validator; the runs raised both to 1,000,000. The proxy's FastPay route warm-up and its upstream keep-alive (`FASTPAY_ROUTE_WARMUP_ENABLED` and `ENABLE_UPSTREAM_KEEPALIVE`, `wallet-proxy/server.js:774, 784`) were switched off: on `main` the route refresh holds each validator's store and, without R2, stalls the chain. With both on, the proxy confirmed 18 transfers and failed 74 in 4.5 minutes at 6 validators; with #491 and the same settings, 221 and 10.
+- **Two ways of computing a percentile were used.** The #492 figures were recomputed from the raw records; the run's own table† gives 4.68 / 6.14 s at 16 for the same 72 transfers. Section 9 fixes one method.
 - **At 16 and 25, the rows marked `main`** come from the few minutes the chain ran before a stop.
 
 ## 3. What is measured
 
-Every measure is taken for every run. "Final" has one meaning in this plan: the block that holds the transaction has its precommit certificate, the only commit boundary of consensus v2. A transaction in a final block cannot be undone.
+Every measure is taken for every run. "Final" has one meaning in this plan: the block that holds the transaction has its precommit certificate, the only commit boundary of consensus v2 (`durable_lock_rejects_conflict_and_precommit_qc_is_the_only_commit_boundary`, `crates/ordering_fast/src/consensus_v2/tests.rs`).
 
 | # | Measure | Definition | Where it is read | Reported as |
 | --- | --- | --- | --- | --- |
@@ -60,11 +60,13 @@ Every measure is taken for every run. "Final" has one meaning in this plan: the 
 | M4 | Block size | The stored record of a block, counted part by part with `scripts/block-byte-account` (added by #490); the batch beside it; the frame of the certified send that carries both | one block per load step, kept with the run | bytes |
 | M5 | Data sent | Bytes sent per block by each validator and by the whole network | per-peer packet counters on each validator | bytes per block; per validator per month at one block every 3 s |
 | M6 | CPU per block | CPU seconds of the transport, RPC and signer services per block, for the proposer and for the others | the services' control-group counters, sampled every 0.5 s | median and 95th percentile |
-| M7 | Vote spread | From the first to the last prepare vote that reaches the proposer in a block | the proposer's round files | median and 95th percentile |
+| M7 | Vote spread | From the first to the last prepare vote that reaches the proposer in a block | the proposer's round files, copied by the run before the loop prunes them | median and 95th percentile |
 | M8 | Throughput | Transactions confirmed per second at a load; and the highest arrival rate at which M1 stays within budget (load L3) | the driver's record | per second |
 | M9 | Refusals and losses | Every refusal and failure by its code; transactions lost (submitted, never confirmed, never refused) and transactions confirmed twice | the driver's record and a scan of the chain at the end | counts |
-| M10 | Resources | Memory peak per service, threads per process, open connections, and the growth of each validator's data directory per block | samples every 60 s on each validator | peaks and growth per block |
+| M10 | Resources | Memory peak per service, threads per process, open connections, and the growth of each validator's data directory per block | samples every 5 s on each validator (samples every 60 s on 3 December missed short-lived threads) | peaks and growth per block |
 | M11 | Recovery | For W1: time from the proposer going off to the next block, and the client's longest wait. For W3: time from a validator's return to its first vote in a final block | the event logs and the driver's record | seconds |
+
+M1 and M2 start and end as written above for every type whose submit is one RPC call: T1, T3 as an offer, T5, T6 and T7 (Section 4). T2 and FastSwap are final when their certificate is applied, outside any block: M1 and M2 both run from the first signing request to the applied certificate, and the block that later anchors the effects is reported apart. T4 has no client: M2 runs from queuing the assembled governance batch to the block that carries it being final, the activation height that follows is reported apart, and M1 is not defined. For T6 out, M1 and M2 end with the burn's block; the payout on Solana is reported apart.
 
 ## 4. Transaction types
 
@@ -76,7 +78,7 @@ The owner named four types: consensus changes, NAVCoin proofs, the Solana bridge
 | --- | --- | --- | --- | --- | --- |
 | T1 | Transfer | `execute_transfer` (`crates/execution/src/entrypoints.rs:175`) | `transfer_fee_quote`, then `mempool_submit_signed_transfer_finality` | nothing | yes |
 | T2 | Fast payment | an owned-object payment outside blocks: validators sign the order (`owned_sign_v3`), the certificate is applied (`owned_apply_v3`), the effects are anchored in a later block | `send_fastpay` (`python/postfiat_rpc/wallet.py:1491`); funding through `mempool_submit_fastlane_primary_finality` | nothing, but the chain needs an active fast payment recovery committee, which a governance batch sets up (`fastpay_recovery_bootstraps`, `crates/types/src/shielded_bridge_governance.rs:2650`) | no |
-| T3 | Swap | three readings (decision D6): an order-book offer, `offer_create` (`entrypoints.rs:2263`); a FastSwap, a two-owner swap outside blocks (`fastswap_*` methods); the wallet's swap screen, the NAVCoin primary market | offer: `offer_fee_quote`, then `mempool_submit_signed_offer_transaction_finality`; FastSwap: `fastswap_preview`, `prepare`, `commit`, `apply` | offer: two issued assets and trust lines; FastSwap: a committee set up by governance (`fastswap_bootstraps`, `shielded_bridge_governance.rs:2648`) | no |
+| T3 | Swap | three readings (decision D6): an order-book offer, `offer_create`, executed by `execute_offer_transaction` (`entrypoints.rs:2263`); a FastSwap, a two-owner swap outside blocks (`fastswap_*` methods); the wallet's swap screen, the NAVCoin primary market | offer: `offer_fee_quote`, then `mempool_submit_signed_offer_transaction_finality`; FastSwap: `fastswap_preview`, `prepare`, `commit`, `apply` | offer: two issued assets and trust lines; FastSwap: a committee set up by governance (`fastswap_bootstraps`, `shielded_bridge_governance.rs:2648`) | no |
 | T4 | Consensus changes | a governance batch (`GovernanceActionBatch`, `shielded_bridge_governance.rs:2637-2658`): parameter amendments and validator registry updates (decision D4) | no RPC: authorisations signed by the validators, the batch assembled (`governance-amendment-assemble`, `validator-registry-update-assemble`) and carried by a certified round with `--batch-kind governance` | nothing | no |
 | T5 | NAVCoin proofs | the asset operation `nav_reserve_submit`; the chain checks an SP1 Groth16 proof for the `sp1-groth16` profile | the signed asset path: `asset_fee_quote`, then `mempool_submit_signed_asset_transaction_finality` | a GPU prover: one NAV proof took 18 minutes (`docs/navcoins/navcoin-create-and-swap-spec.md:689`); each asset and epoch takes exactly one proof, so every submit needs a new one | no |
 | T6 | Solana bridge in and out | in: the asset operation `solana_bridge_proof_v1`, an SP1 Groth16 proof checked against an active Solana route; out: `vault_bridge_burn_to_redeem`, settled later on Solana and recorded by a governance amendment | the signed asset path, as T5 | a Solana vault, a real deposit for each credit, and a GPU prover (186 s per proof, `docs/specs/pfusdc-solana-alpenglow-ingress-spec.md:44`); the route itself is activated by governance | no |
@@ -103,9 +105,11 @@ A block's header names its batch kind but not the kinds of the transactions in i
 | T2 | L0, L1, L2 | one owner per sender, each payment spending the change of the last |
 | T3 | L0, L1 | |
 | T4 | L0, plus one batch under L1 of T1 | rare by nature: the question is whether one goes through under load and what it does to the round, not how many fit |
-| T5 | L0 with 10 proofs made before the run; the chain's checking cost per proof | proving is outside the chain (Section 1.1); a profile without a prover (`ledger-transparent`) measures the chain without the proof check and is reported as such |
-| T6 | in: L0 with proofs recorded before the run; out: L0 and L1 of the burn | each credit needs its own deposit and proof, so the inbound leg cannot be loaded like a transfer |
+| T5 | L0 with 10 transactions, each with a proof made before the run for a newer epoch; the chain's checking cost per proof | proving is outside the chain (Section 1.1); a profile without a prover (`ledger-transparent`) measures the chain without the proof check and is reported as such |
+| T6 | in: L0 with 10 transactions whose proofs were recorded before the run; out: L0 and L1 of the burn | each credit needs its own deposit and proof, so the inbound leg cannot be loaded like a transfer |
 | T7 | L0, L1, L4 with actions proven before the run | the largest transactions; the full-block case |
+
+L0 is 50 transactions unless a row says otherwise. This table is the only list of which loads each type runs.
 
 Shares of the mixed load L5 (proposal, open item O1): T1 50 %, T2 20 %, T3 15 %, T7 10 %, T5 and T6 together 5 %, and one T4 batch.
 
@@ -115,44 +119,43 @@ Shares of the mixed load L5 (proposal, open item O1): T1 50 %, T2 20 %, T3 15 %,
 
 | Size | Why | What runs |
 | --- | --- | --- |
-| 25 | the size the owner asked for; the Network P0s page measures to 25 "to show the margin" | everything: each type of Section 4 under each load of Section 6, and each worst case of Section 7 |
+| 25 | the size the owner asked for; the Network P0s page measures to 25 "to show the margin" | each type under its loads of Section 4.4; W1 to W7 with the transfer; W1 also under L1 of each type that runs at L1 |
 | 6 | the live chain's size today | the transfer under L0 and L1, and W1 |
+| 12 | the launch minimum of the validator program, on the Network P0s page's list of sizes | the transfer under L0 and L1, and W1 |
 | 16 | the size the Network P0s page gates on ("Every budget holds at 16 validators on separate machines") | the transfer under L0 and L1, and W1 |
-| 35 | the size other networks' validator lists are compared with | the transfer under L0 and L1, and W1 |
+| 35 | the size the owner asked to compare with 25 | the transfer under L0 and L1, and W1 |
 
-The curve is the transfer at 6, 16, 25 and 35 under the same loads. The page also names 12, the launch minimum of the validator program; 12 is run when a day has room, with the transfer under L0 and L1 only.
+The curve is the transfer at 6, 12, 16, 25 and 35 under L0 and L1, with W1 at each size.
 
 ### 5.2 Machines and places
 
 - **One validator per machine**, with its signer and its RPC service on the same machine, as on the live validators. Every validator machine has 2 vCPUs and 4 GB of memory, the class used on 2 and 3 December (on 3 December a few had 3 vCPUs; the record names each machine's class).
 - **The client on its own machine**: the load driver and the wallet proxy. A second client machine is added when the first one's CPU passes 70 % during a run; the run records it.
 - **One ordered host list.** Size `n` uses the first `n` lines of the list, so the 6 are inside the 16, the 16 inside the 25 and the 25 inside the 35, as on 3 December. The list spreads the machines over at least 10 places on at least three continents; the 3 December list had 13 places on four continents.
-- **One class of CPU per comparison.** Two hosting accounts give 32 two-core machines on shared CPUs today, so 35 validators and a client (36 machines) need some machines with dedicated CPUs. A dedicated core is faster than a shared one. So when 35 is run on a mix, 25 is run again on the same mix, and only runs on the same mix are compared.
+- **One class of CPU per comparison.** As of 4 December the two hosting accounts used give 32 two-core machines on shared CPUs, so 35 validators and a client (36 machines) need some machines with dedicated CPUs. A dedicated core is faster than a shared one. So when 35 is run on a mix, 25 is run again on the same mix, and only runs on the same mix are compared.
 - **The test chain is new for every run**, made from a genesis file the run keeps, with the binary built from the commit under test; the same binary, checked by its SHA-256, on every machine.
 
 ### 5.3 Clocks and the network between machines
 
 - Every machine keeps its clock in sync with NTP. The run records each machine's offset at its start and end; a run with an offset above 50 ms is marked, and its M2 is not reported.
-- The run records the round-trip time between every pair of machines (the matrix of 3 December: 8 to 244 ms between validators at 6).
+- The run records the round-trip time between every pair of machines (on 3 December, 8 to 244 ms between validators at 6†).
 
 ## 6. Load
 
-The loads are closed loops (a sender sends its next transaction only when the last one is confirmed or refused) except L3, which sends at a fixed rate whatever comes back. Each sender has its own account and its own token at the proxy. Every load runs first through the wallet proxy and then straight to one validator's RPC, so the proxy's part of M1 can be told apart from the chain's.
+The loads are closed loops (a sender sends its next transaction only when the last one is confirmed or refused) except L3, which sends at a fixed rate whatever comes back. Each sender has its own account and its own token at the proxy. Every load except L4 runs first through the wallet proxy and then straight to one validator's RPC, so the proxy's part of M1 can be told apart from the chain's. Section 4.4 says which loads each type runs.
 
 | # | Load | Shape | What it shows |
 | --- | --- | --- | --- |
 | L0 | One at a time | 1 sender, 50 transactions | the floor of M1 and M2: a block per transaction, no queue |
 | L1 | Steady | 20 senders, 1,000 transactions | the comparison point with 3 December |
-| L2 | Audit | 50 senders, 5,000 transactions | the size of a performance audit: 25 machines, 5,000 transactions, the change measured against the last run |
-| L3 | Rising rate | open loop at 1, 2, 5, 10, 20 and 50 transactions a second, 3 minutes each, stopped at the first step where M1's 95th percentile passes twice its budget or more than 1 % fail | the throughput limit M8 |
-| L4 | Full blocks | enough transactions in each round to fill the batch to `DEFAULT_MAX_BLOCK_BYTES`, 2,000,000 bytes (`crates/node/src/validator_loop.rs:96`), for 100 blocks | M3, M4 and M5 at the largest block the proposer builds; whether the frame of 4,194,304 bytes (`MAX_NODE_TRANSPORT_FRAME_BYTES`, `crates/node/src/lib.rs:312`) holds a full batch with its certificates |
-| L5 | Mixed | after each type has run alone: all types at once, in the shares of Section 4.2, 20 senders | what one type does to another's M1 |
-
-At 25, each type runs under L0, L1 and L2; the transfer also under L3 and L4. A type whose transactions are large (Section 4) also runs under L4.
+| L2 | Large | 50 senders, 5,000 transactions | a 99th percentile that rests on 50 transactions, not 10; the run that later runs on later commits are compared with |
+| L3 | Rising rate | open loop at 1, 2, 5, 10, 20 and 50 transactions a second, 3 minutes each, with the transfer; stopped at the first step where M1's 95th percentile passes twice B1 (the proposed 6 s until the owner sets B1; the summary says which) or more than 1 % fail | the throughput limit M8 |
+| L4 | Full blocks | 200 senders sending straight to the RPC of every validator, with the RPC's submit limits raised (R4); a signed transfer is about 11 KB (#490, Section 2), so a full batch holds about 180; a step counts when its batch reaches 95 % of `DEFAULT_MAX_BLOCK_BYTES`, 2,000,000 bytes (`crates/node/src/validator_loop.rs:96`); 100 such blocks | M3, M4 and M5 at the largest block the proposer builds; whether the frame of 4,194,304 bytes (`MAX_NODE_TRANSPORT_FRAME_BYTES`, `crates/node/src/lib.rs:312`) holds a full batch with its certificates |
+| L5 | Mixed | after each type has run alone: all types at once, in the shares of Section 4.4, 20 senders, 2,000 transactions | what one type does to another's M1 |
 
 ## 7. Worst cases
 
-Each worst case runs at 25 under L1 with the transfer, and W1 also on the curve. Each starts after 5 minutes of steady load and ends 5 minutes after the last change, so the run shows the state before, during and after.
+W2 to W7 run at 25 under L1 with the transfer: they test the consensus and the transport, which carry every type the same way. W1 runs at every size of the curve with the transfer, and at 25 also under L1 of each type that runs at L1 (T2, T3, T6 out, T7), because a type's own path from the client, through the proxy or a committee, can react to a missing proposer in its own way. W4 also runs with T7, the largest transactions. Each worst case starts after 5 minutes of steady load and ends 5 minutes after the last change, so the run shows the state before, during and after.
 
 | # | Worst case | What is done | What is measured |
 | --- | --- | --- | --- |
@@ -160,7 +163,7 @@ Each worst case runs at 25 under L1 with the transfer, and W1 also on the curve.
 | W2 | One validator off | the validator farthest from the others, not the next proposer, is switched off for 10 minutes | M1, M3, M7 against the minutes before |
 | W3 | A validator returning | the validator of W2 is switched on again | M11: time to its first vote in a final block; bytes it fetches to catch up; M1 and M3 of the others while it catches up |
 | W4 | Full blocks | L4 | M3, M4, M5, M6; the largest frame sent |
-| W5 | The most validators off | `f` validators off at once, `f = floor((n - 1) / 3)`, 8 at 25 and 11 at 35, then one more for 2 minutes, then all back | blocks continue with `f` off; with `f + 1` off the chain stops and loses nothing; time to the first block after enough return |
+| W5 | The most validators off | `f` validators off at once, `f = floor((n - 1) / 3)` (`bft_fault_tolerance`, `crates/ordering_fast/src/lib.rs:337`), 8 at 25, then one more for 2 minutes, then all back | blocks continue with `f` off; with `f + 1` off the chain stops and loses nothing; time to the first block after enough return |
 | W6 | Long run | L1 for 60 minutes | the slope of M3, of the apply time per block and of M10's data directory growth over the hour |
 | W7 | A validator added under load | a validator is added to the set by a registry update while L1 runs (a consensus change, T4; needs R6) | M3 and M1 across the activation height; that every validator applies the new set at the same height |
 
@@ -170,7 +173,7 @@ A run passes when every correctness condition holds and every budget the owner h
 
 ### 8.1 Correctness: every run, no exceptions
 
-- **No stop.** No gap between blocks longer than the view timeout while at most `f` validators are off.
+- **No stop.** While at most `f` validators are off, every gap between two blocks is shorter than the view timeouts of the views it spans plus one round timeout: 30 s for view 0, doubling with each further view (`DEFAULT_VIEW_TIMEOUT_MS`, `crates/node/src/validator_loop.rs:46`), plus 15 s (`DEFAULT_LOOP_ROUND_TIMEOUT_MS`, `:49`).
 - **Nothing lost, nothing twice.** Every submitted transaction is confirmed or refused with a code (M9 shows zero lost); none is confirmed twice.
 - **One state.** At the end every validator reports the same height and state root.
 - **No crash.** No service restarts during the run, except those the worst case does on purpose.
@@ -179,13 +182,13 @@ A run passes when every correctness condition holds and every budget the owner h
 
 These are the Network P0s page's proposals, copied as they stand. They are set at 16 validators, the page's gate; the page says the runs at 25 "show the margin and do not gate". This plan reports each budget at every size.
 
-| # | Budget (proposed) | Measure | Measured so far at 16 | Holds so far |
+| # | Budget (proposed) | Measure | Measured so far | Holds so far |
 | --- | --- | --- | --- | --- |
-| B1 | A transfer through the wallet proxy confirms within two block gaps, 6 s, at the 95th percentile, at 16 validators | M1 | one at a time: 5.97 s; 20 senders: 10.59 s (#492) | at L0 yes, at L1 no |
-| B2 | Time to make a block under 1.5 s at the 95th percentile, at 16 validators | M3 | 0.86 s median on one machine (#356); not measured on separate machines as defined in M3 | not known |
-| B3 | A block with one transfer under 250 KB at 16 validators on the new formats | M4 | 346,356 bytes on today's formats; the compact vote format alone gives 307,785 bytes on ML-DSA-87 (#490, Section 8.3) | no; edition 2 only |
-| B4 | A validator sends under 350 GB a month at one block every 3 s | M5 | about 700 GB by the page's arithmetic on today's code | no |
-| B5 | The wait before validators skip a proposer that is off: 32 s today, kept until the runs show a shorter value is safe | M11 | 32 to 33 s at 6 (2 December) | a setting, not a pass mark |
+| B1 | A transfer through the wallet proxy confirms within two block gaps, 6 s, at the 95th percentile, at 16 validators | M1 | at 16, one at a time: 5.97 s; 20 senders: 10.59 s (#492) | at L0 yes, at L1 no |
+| B2 | Time to make a block under 1.5 s at the 95th percentile, at 16 validators | M3 | at 16, 1.29 s on one machine (#356); 2.19 s on separate machines with one sender, on `main` before a stop† | no, on separate machines |
+| B3 | A block with one transfer under 250 KB at 16 validators on the new formats | M4 | at 16, 346,356 bytes on today's formats; the compact vote format alone gives 307,785 bytes on ML-DSA-87 (#490, Section 8.3) | no; edition 2 only |
+| B4 | A validator sends under 350 GB a month at one block every 3 s | M5 | at 16, about 700 GB by the page's arithmetic on today's code | no |
+| B5 | The wait before validators skip a proposer that is off, kept until the runs show a shorter value is safe. The setting is 30 s (`DEFAULT_VIEW_TIMEOUT_MS`); the page's "32 s" is the wait measured | M11 | at 6, 32 to 33 s to the next block (2 December) | a setting, not a pass mark |
 
 Two of B1's numbers show why the budget needs a stated load: one transfer at a time meets 6 s at 16, twenty senders do not. This plan proposes that B1 is read under L1.
 
@@ -205,7 +208,7 @@ Every run writes one folder, `runs/<run id>/`, and nothing in it is typed by han
 | `blocks/` | one stored block per load step and the output of `scripts/block-byte-account` for it |
 | `summary.md` | every measure of Section 3 for every step, made from the files above by the summary command, and the budget table of Section 8 filled in |
 
-- **Percentiles** are by the nearest-rank method over all confirmed transactions of a step, refusals included in their time, computed only by the summary command.
+- **Percentiles** are by the nearest-rank method, computed only by the summary command: over all confirmed transactions of a step for M1 and M2, refusals included in their time, and over all blocks of a step for M3, M6 and M7.
 - **The summary of a counted run is published** as `docs/reports/benchmarks/<date>-<size>-<commit>.md`, with the SHA-256 of the archive of its run folder. The archive is kept outside git (tens of megabytes per size).
 - **A rehearsal** (a run before its repairs are merged) is recorded the same way, with `rehearsal` in its manifest and its summary's first line.
 
@@ -223,12 +226,12 @@ scripts/network-benchmark compare runs/<run id> runs/<earlier run id>
 
 ## 10. Repairs before a number counts
 
-In order. The transfer's numbers count once R1 to R5 are merged. A type's numbers count once R6 and its sender of R7 are in as well. W3 also needs R8, W5 also needs R9, size 35 needs R10, and edition 2 needs R11. Before that, a run is a rehearsal (Section 9.1).
+In order. The transfer's numbers count once R1 to R5 are merged. Every other type's numbers also need its sender (R7); those of T2, T4, T6, T7, FastSwap and W7 also need R6. W3 also needs R8, W5 needs R9, size 35 needs R10, and edition 2 needs R11. Before that, a run is a rehearsal (Section 9.1).
 
 | # | Repair | Why the benchmark needs it | State on 4 December 2026 |
 | --- | --- | --- | --- |
-| R1 | The transport request slots: a slot is held per request, not per open connection ([#492](https://github.com/postfiatorg/postfiatl1v2/pull/492)) | without it the chain stops at 16 validators and above | draft; read three times, its corrections confirmed; run at 16 and 25 on machines with an earlier head; to be run again with the final head, then merged |
-| R2 | The read summary for `rpc-serve`: answers that do not take the store's writer lease ([#491](https://github.com/postfiatorg/postfiatl1v2/pull/491)) | without it the RPC's reads starve the validator and the chain stands for minutes under load (4 to 6 minutes at 6 validators) | draft; read three times; a red test and a conflict with `main` to close, then merged |
+| R1 | The transport request slots: a slot is held per request, not per open connection ([#492](https://github.com/postfiatorg/postfiatl1v2/pull/492)) | without it the chain stops at 16 validators and above | draft; the [re-review of its head `1bf1fe2f1`](https://github.com/postfiatorg/postfiatl1v2/pull/492#issuecomment-7379364707) asks for changes: one blocking point (a pass end cuts newly accepted connections and arriving requests after 250 ms) and one medium point; run at 16 and 25 on machines with an earlier head; to be corrected, run again with the final head, then merged |
+| R2 | The read summary for `rpc-serve`: answers that do not take the store's writer lease ([#491](https://github.com/postfiatorg/postfiatl1v2/pull/491)) | without it the RPC's reads starve the validator and the chain stands for minutes under load (4 to 6 minutes at 6 validators) | draft; read three times; a failing test and a conflict with `main` to close, then merged |
 | R3 | The wallet proxy's own queue: one request at a time per validator, and one cap of 16 mutations in flight for all wallets (`wallet-proxy/rpc-routing.js:512-590`, `wallet-proxy/server.js:680-684`) | with the defaults the proxy, not the chain, decides M1's tail: the 95th percentile was 31 to 43 s while the validators' round stayed at 2.0 s | not written; in work |
 | R4 | The RPC's submit limits sized for a proxy: 16 a minute per peer and 64 in total, while a proxy is one peer for each validator | at the defaults L1 is refused at the RPC, not measured | open, no pull request; until it is decided every run raises them and records it in its manifest |
 | R5 | The benchmark command and its record in this repository (Section 9) | the owner asked for a record of each run and the code that repeats it | not started |
@@ -237,7 +240,7 @@ In order. The transfer's numbers count once R1 to R5 are merged. A type's number
 | R8 | The catch-up of a returning validator: a total deadline on the direct catch-up path ([#406](https://github.com/postfiatorg/postfiatl1v2/pull/406)) and a byte budget with a start-up race closed ([#409](https://github.com/postfiatorg/postfiatl1v2/pull/409)) | needed for W3 | drafts; review points of 1 December open |
 | R9 | A loop that restarts at view 0 while its signer's round floor is above view 0 cannot help change view (seen once on 3 December after a restart of all validators) | needed for W5's recovery and any step that restarts validators | open; cause not yet traced in the code |
 | R10 | 36 machines for the run at 35 | needed for size 35 | the two hosting accounts give 32 shared machines; machines with dedicated CPUs fill the rest |
-| R11 | The new chain's formats: ML-DSA-87 signatures and the compact vote format wired into validators | needed for edition 2 | the compact vote's spec and codec are in #490, not wired; the signatures spec is written and scored |
+| R11 | The new chain's formats: ML-DSA-87 signatures and the compact vote format wired into validators | needed for edition 2 | the compact vote's spec and codec are in #490, not wired; the [signatures spec](https://github.com/postfiatorg/postfiatl1v2/blob/superstructure/manifests/docs/specs/signatures-multischeme-v1.md) (#480, on branch `superstructure/manifests`) is written and scored |
 
 Faults that show in the numbers but do not block a run, listed so a reader of a summary knows them: one sender's burst is refused by sequence when its transactions arrive out of order (the loads send one transaction per sender at a time); a far validator that misses a block delivery waits 15 s for its peers' acknowledgement (`DEFAULT_LOOP_ROUND_TIMEOUT_MS`, `crates/node/src/validator_loop.rs:49`); fee quotes fail on a validator one block behind and are retried; a validator's data directory grows about five times the block record per block (0.9 MB per block at 6 validators).
 
@@ -248,24 +251,25 @@ Estimates, from the times of 1 to 3 December: one size on rented machines with i
 | Step | Needs first | Estimate |
 | --- | --- | --- |
 | R5, the benchmark command and its record, built from the scripts used on 3 December | nothing | 1 to 2 days |
-| Edition 1 for T1: 6, 16, 25 and 35 under L0 to L4, and W1 to W6 at 25 | R1 to R5 merged; R8 and R9 for W3 and W5; R10 for 35 | 1 day of runs |
+| T1 on the curve (6, 12, 16, 25 under L0 and L1, with W1), and at 25 under L2, L3 and L4 with W2, W4 and W6 | R1 to R5 merged | 1 day of runs |
+| W3, W5 and size 35 | R8, R9 and R10 | half a day of runs once they are in |
 | T3 as an order-book offer, and T5 with 10 proofs made before the run (18 minutes each on the GPU prover) | R5 | 1 day |
 | R6, with its tests and two reads | D7 | 2 to 3 days |
-| T2, T4, T6 and T7: senders, set-up and runs | R6 | 2 to 3 days |
+| T2, T4, T6 and T7: senders, set-up and runs; then L5 and W7 | R6 | 2 to 3 days |
 
-So the transfer's curve and its worst cases can be shown about three working days after R1 to R4 are merged, with T3 and T5 a day later. All seven types take about 7 to 10 working days, most of it in R6 and the four types that wait for it.
+So the transfer at 6, 12, 16 and 25 with W1, W2, W4 and W6 can be shown about three working days after R1 to R4 are merged, with T3 and T5 a day later; W3, W5 and size 35 follow R8, R9 and R10, whose dates are not known. All seven types take about 7 to 10 working days, most of it in R6 and the four types that wait for it.
 
 ## 12. Decisions for the owner
 
 | # | Decision | Our proposal |
 | --- | --- | --- |
-| D1 | Is this the benchmark asked for: the measures of Section 3, the types of Section 4, 25 with the curve of 6, 16 and 35, the loads and the worst cases | yes; if no answer comes, edition 1 runs as written |
+| D1 | Is this the benchmark asked for: the measures of Section 3, the types of Section 4, 25 with the curve of 6, 12, 16 and 35, the loads and the worst cases | yes; if no answer comes, edition 1 runs as written |
 | D2 | The budgets of Section 8.2, and a budget per transaction type | set B1 under L1; set the per-type budgets after edition 1 |
 | D3 | Where the gate sits: at 16, as the Network P0s page says, or at 25, the size this benchmark is asked at | report both; gate at 16 until the owner moves it |
 | D4 | What "consensus changes" covers (Section 4) | the registry updates that change the validator set, and the governance amendments that change a consensus parameter |
 | D5 | For the bridges and NAV proofs, the chain's part alone counts against a budget; the outside parts are reported beside it | yes |
 | D6 | Which swap T3 is: the order-book offer, FastSwap, or the wallet's NAVCoin market | the order-book offer in edition 1, because it runs on a loop chain after a small set-up; FastSwap beside the fast payment once R6 is in |
-| D7 | How the four types of Section 4.2 are measured: the loop learns to propose governance and shielded batches (R6), or they run on a chain without the loop | R6, so that every type runs on the block path the validators use. Its shielded half touches the Orchard path, which is outside our area: we write the governance half and agree the shielded half with the owner |
+| D7 | How the four types of Section 4.2 are measured: the loop learns to propose governance and shielded batches (R6), or they run on a chain without the loop | R6, so that every type runs on the block path the validators use. Its shielded half changes the Orchard path, so it is agreed with the owner before it is written |
 
 ## 13. Open items
 
@@ -278,5 +282,5 @@ So the transfer's curve and its worst cases can be shown about three working day
 ## 14. How to check this plan
 
 - Every constant and line cited is read at `b55e4f0a2`; `git grep -n` on the names in Sections 2.1, 6, 7 and 10 finds them.
-- The numbers of Section 2 are in the two handoffs it links and in issue #356, each with the run it came from.
+- The numbers of Section 2 are in the two handoffs it links, the run comment on #492 and issue #356; the figures marked † are in the run record of 3 December, which is not published.
 - The budgets of Section 8.2 are in the Network P0s page at `9f48fdbc` of the branch `superstructure/manifests`, sections 2, 3 and 4.
