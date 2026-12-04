@@ -302,17 +302,6 @@ fn query_rpc_timed(
     Ok((result, elapsed_ms))
 }
 
-fn read_process_rss_mib() -> Option<f64> {
-    let raw = fs::read_to_string("/proc/self/status").ok()?;
-    for line in raw.lines() {
-        if let Some(rest) = line.strip_prefix("VmRSS:") {
-            let kb: f64 = rest.split_whitespace().next()?.parse().ok()?;
-            return Some((kb / 1024.0 * 10.0).round() / 10.0);
-        }
-    }
-    None
-}
-
 fn p95_latency_ms(samples: &VecDeque<f64>) -> f64 {
     if samples.is_empty() {
         return 0.0;
@@ -458,12 +447,9 @@ pub fn collect_top_snapshot(
                 .and_then(serde_json::Value::as_u64)
         })
         .unwrap_or(0) as usize;
-    let connected_peers = metrics_val
-        .as_ref()
-        .and_then(|m| m.get("rpc"))
-        .and_then(|r| r.get("active_connections"))
-        .and_then(serde_json::Value::as_u64)
-        .map(|n| n as usize);
+    // The read RPC does not report connected validator peers.
+    // `metrics.rpc.active_connections` counts RPC clients, this dashboard included.
+    let connected_peers: Option<usize> = None;
     let quorum_size = if configured_peers == 0 {
         0
     } else {
@@ -561,11 +547,10 @@ pub fn collect_top_snapshot(
     } else {
         (None, None, None)
     };
-    let history_retention_mode = status_val
-        .get("storage")
-        .and_then(|s| s.get("backend"))
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_string);
+    // The read RPC does not report the history retention mode; `history_status`
+    // is refused by the read-only server and `status.storage.backend` is the
+    // storage engine, not a retention mode.
+    let history_retention_mode: Option<String> = None;
 
     // Panel 1 & 7: Optional 2-of-3 signed release manifest check (fail-soft).
     let (upgrade_alert, latest_release_id, activation_height, blocks_until_activation) =
@@ -654,7 +639,9 @@ pub fn collect_top_snapshot(
             upgrade_headroom_ok,
             rpc_read_p95_ms: p95_latency_ms(latency_samples),
             last_status_ms: (status_ms * 100.0).round() / 100.0,
-            rss_mib: read_process_rss_mib(),
+            // The node's memory is not reported over the read RPC; `top`
+            // runs as its own process, so its /proc/self is not the node.
+            rss_mib: None,
             history_retention_mode,
             mempool_pending,
         },
@@ -1548,6 +1535,7 @@ mod tests {
                         "validator_count": 6,
                         "mempool_pending": 3,
                         "build_git_revision": "11".repeat(20),
+                        "storage": { "backend": "filesystem" },
                     }),
                     "server_info" => serde_json::json!({
                         "node_id": "validator-0",
@@ -1609,6 +1597,11 @@ mod tests {
         assert_eq!(snap.height.view, Some(7));
         assert_eq!(snap.peers_votes.configured_peers, 6);
         assert_eq!(snap.peers_votes.quorum_size, 5);
+        // RPC client connections are not validator peers, the storage backend
+        // is not a retention mode, and `top`'s own RSS is not the node's.
+        assert_eq!(snap.peers_votes.connected_peers, None);
+        assert_eq!(snap.disk_latency.history_retention_mode, None);
+        assert_eq!(snap.disk_latency.rss_mib, None);
         assert_eq!(snap.signer.signer_mode, "socket");
         assert_eq!(snap.signer.signer_double_sign_protection, Some(true));
         assert_eq!(snap.signer.separate_uid_enforced, Some(true));
@@ -1618,6 +1611,8 @@ mod tests {
         assert!(rendered.contains("POST FIAT NODE TOP"));
         assert!(rendered.contains("validator-0"));
         assert!(rendered.contains("FEED_UNAVAILABLE"));
+        assert!(rendered.contains("peers=-/6 "));
+        assert!(rendered.contains(" rss=-MiB "));
     }
 
     const MANIFEST_REV: &str = "099ba56700d35b31853dd5478f7bf8319f2a5e46";
