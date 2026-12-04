@@ -4284,6 +4284,7 @@ fn build_governance_batch_proposal(
 
     verify_storage_commitment_action_readiness(store, &genesis, &batch, &chain_tip)?;
     ensure_governance_batch_lifecycle_ready(&genesis, &batch, block_height)?;
+    crate::execution_actions::ensure_navcoin_mint_backing_activation_earlier(&governance, &batch)?;
     let receipts = crate::execution_actions::execute_governance_batch_with_replay(
         &mut governance,
         Some(&mut ledger),

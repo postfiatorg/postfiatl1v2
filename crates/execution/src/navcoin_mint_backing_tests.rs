@@ -468,3 +468,209 @@ fn nav_redeem_at_nav_is_never_refused_over_the_cap() {
         );
     }
 }
+
+#[test]
+fn funded_route_exits_at_zero_packet_cap_follow_activation() {
+    for (case, compatibility, active) in cases() {
+        let (genesis, mut ledger, key, redeem) = facility_fixture(false);
+        ledger.nav_assets[0].circulating_supply = 100;
+        let nav = &ledger.nav_assets[0];
+        let direct_exit = AssetTransactionOperation::NavRedeemAtNav(NavRedeemAtNavOperation {
+            owner: redeem.owner.clone(),
+            issuer: nav.issuer.clone(),
+            asset_id: nav.asset_id.clone(),
+            amount: 100,
+            epoch: nav.finalized_epoch,
+            reserve_packet_hash: nav.finalized_reserve_packet_hash.clone(),
+        });
+        let receipt = submit(
+            &genesis,
+            &mut ledger,
+            &key,
+            NAV_REDEEM_AT_NAV_TRANSACTION_KIND,
+            direct_exit,
+            compatibility,
+            &[],
+        );
+        assert!(receipt.accepted, "{case}: {receipt:?}");
+        assert_eq!(
+            ledger.nav_assets[0].circulating_supply,
+            if active { 0 } else { 100 }
+        );
+        let mut private_ledger = ledger.clone();
+        let private_redeem = AssetOrchardPrivatePrimaryRedeemActionPayload {
+            version: 1,
+            schema: "postfiat-asset-orchard-private-primary-redeem-action-v1".to_string(),
+            pool_id: "asset-orchard-v1".to_string(),
+            route_id: redeem.route_id.clone(),
+            subscriber: redeem.owner.clone(),
+            ethereum_recipient: redeem.owner.clone(),
+            reservation_id: "c7".repeat(48),
+            subscription_nonce: "c8".repeat(32),
+            route_epoch: redeem.route_epoch,
+            policy_epoch: redeem.policy_epoch,
+            policy_hash: redeem.policy_hash.clone(),
+            pricing_nav_epoch: 7,
+            pricing_reserve_packet_hash: redeem.pricing_reserve_packet_hash.clone(),
+            mint_amount_atoms: redeem.nav_amount_atoms,
+            settlement_value_atoms: redeem.min_settlement_value_atoms,
+            expires_at_height: 30,
+            output_commitment: String::new(),
+            encrypted_output: String::new(),
+            output_validity_action_json: String::new(),
+            proof_system_id: String::new(),
+            circuit_id: String::new(),
+            pool_domain: String::new(),
+            anchor: String::new(),
+            nullifier: String::new(),
+            randomized_verification_key: String::new(),
+            settlement_asset_tag_lo: 0,
+            settlement_asset_tag_hi: 0,
+            native_nav_asset_tag_lo: 0,
+            native_nav_asset_tag_hi: 0,
+            primary_binding_hash: String::new(),
+            proof: String::new(),
+            spend_authorization_signature: String::new(),
+        };
+
+        let receipt = submit(
+            &genesis,
+            &mut ledger,
+            &key,
+            PFTL_UNISWAP_PRIMARY_REDEEM_TRANSACTION_KIND,
+            AssetTransactionOperation::PftlUniswapPrimaryRedeem(redeem),
+            compatibility,
+            &[],
+        );
+        let private = apply_asset_orchard_private_primary_redeem_route_transition(
+            &mut private_ledger,
+            &private_redeem,
+            HEIGHT,
+            compatibility,
+        );
+        if active {
+            assert!(receipt.accepted, "{case}: {receipt:?}");
+            private.expect("funded private route exit");
+            for result in [&ledger, &private_ledger] {
+                let route = &result.pftl_uniswap_routes[0];
+                assert_eq!(route.authorized_valid_supply_atoms, HOLDER_SUPPLY - MINT);
+                assert_eq!(route.settlement_reserve_atoms, 7_000_000);
+                assert_eq!(result.nav_assets[0].circulating_supply, 0);
+            }
+        } else {
+            assert_eq!(receipt.code, "pftl_uniswap_nav_supply_underflow", "{case}");
+            assert_eq!(private.unwrap_err().0, "pftl_uniswap_nav_supply_underflow");
+        }
+    }
+}
+
+#[test]
+fn mint_max_supply_counts_orchard_from_activation() {
+    for (case, compatibility, active) in cases() {
+        let mut fixture = fixture_with_cap(HOLDER_SUPPLY + 2 * MINT);
+        fixture
+            .ledger
+            .asset_definitions
+            .iter_mut()
+            .find(|asset| asset.asset_id == fixture.nav_asset_id)
+            .unwrap()
+            .max_supply = Some(HOLDER_SUPPLY + MINT);
+        let orchard = shielded(&fixture.nav_asset_id, MINT);
+        let op = mint_operation(&fixture, MINT);
+        let receipt = fixture.issuer_submit(
+            NAV_MINT_AT_NAV_TRANSACTION_KIND,
+            op,
+            compatibility,
+            &orchard,
+        );
+        assert_eq!(
+            receipt.code,
+            if active {
+                "issued_supply_cap_exceeded"
+            } else {
+                "accepted"
+            },
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn family_packet_supply_includes_shielded_source_series_after_activation() {
+    let fixture = fixture(true);
+    let family = &fixture.ledger.nav_assets[1];
+    let series = fixture.source_series_id.as_ref().unwrap();
+    let bucket = &fixture.ledger.vault_bridge_bucket_states[0];
+    let profile = NavProofProfile::new(
+        fixture.issuer.clone(),
+        NAV_PROFILE_VERIFIER_MULTI_FETCH,
+        format!("vault_bridge:{}", bucket.source_domain),
+        100,
+        1,
+        100,
+        0,
+        0,
+        1,
+        0,
+        bucket.policy_hash.clone(),
+        "",
+        "",
+        0,
+        0,
+    )
+    .unwrap();
+    let ledger_supply = issued_asset_family_supply(&fixture.ledger, &family.asset_id).unwrap();
+    // Shield part of an existing source-series balance so economic supply stays constant.
+    let mut ledger = fixture.ledger.clone();
+    ledger
+        .trustlines
+        .iter_mut()
+        .find(|line| line.asset_id == *series)
+        .unwrap()
+        .balance -= MINT;
+    let orchard = shielded(series, MINT);
+    let packet = NavReserveSubmitOperation {
+        issuer: fixture.issuer.clone(),
+        submitter: fixture.issuer.clone(),
+        asset_id: family.asset_id.clone(),
+        epoch: 1,
+        nav_per_unit: VAULT_BRIDGE_UNIT,
+        circulating_supply: ledger_supply,
+        verified_net_assets: vault_bridge_counted_value_for_asset(
+            &ledger.vault_bridge_bucket_states,
+            &family.asset_id,
+        )
+        .unwrap(),
+        proof_profile: profile.profile_id.clone(),
+        source_root: vault_bridge_source_root_for_asset(
+            &ledger.vault_bridge_bucket_states,
+            &family.asset_id,
+        )
+        .unwrap(),
+        attestor_root: String::new(),
+        reserve_packet_hash: String::new(),
+        reserve_accounts: vec![],
+        sp1_proof_bytes: vec![],
+        sp1_public_values: vec![],
+    };
+    for (case, compatibility, active) in cases() {
+        let validation = validate_vault_bridge_reserve_packet_fields(
+            &ledger,
+            family,
+            &profile,
+            &packet,
+            compatibility,
+            HEIGHT,
+            &orchard,
+        );
+        if active {
+            validation.expect("shielding preserves the packet supply");
+        } else {
+            assert_eq!(
+                validation.unwrap_err().0,
+                "vault_bridge_circulating_supply_mismatch",
+                "{case}"
+            );
+        }
+    }
+}

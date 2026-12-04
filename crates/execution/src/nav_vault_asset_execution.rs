@@ -2853,21 +2853,24 @@ fn bridge_source_series_asset(
     }
 }
 
-fn bridge_supply_after_claim(ledger: &LedgerState, asset: &AssetDefinition, claim_amount: u64,
-    orchard_balances: &[AssetOrchardAssetBalance], compatibility: AssetExecutionCompatibility)
-    -> Result<u64, (&'static str, String)> {
+fn nav_family_supply_with_orchard(
+    ledger: &LedgerState,
+    asset_id: &str,
+    orchard_balances: &[AssetOrchardAssetBalance],
+    compatibility: AssetExecutionCompatibility,
+) -> Result<u64, (&'static str, String)> {
     let ledger_supply = issued_asset_family_supply_with_non_nav_spread(
         ledger,
-        &asset.asset_id,
+        asset_id,
         !compatibility.allow_legacy_non_nav_spread_supply_omission,
     )?;
     let orchard_live = orchard_balances
         .iter()
         .filter(|balance| {
-            balance.asset_id == asset.asset_id
+            balance.asset_id == asset_id
                 || ledger
                     .asset_definition(&balance.asset_id)
-                    .is_some_and(|definition| definition.asset_family_id == asset.asset_id)
+                    .is_some_and(|definition| definition.asset_family_id == asset_id)
         })
         .try_fold(0_u64, |total, balance| {
             total.checked_add(balance.live_total).ok_or((
@@ -2875,12 +2878,18 @@ fn bridge_supply_after_claim(ledger: &LedgerState, asset: &AssetDefinition, clai
                 "vault bridge asset family Orchard supply overflowed".to_string(),
             ))
         })?;
-    let current_supply = ledger_supply.checked_add(orchard_live).ok_or_else(|| {
+    ledger_supply.checked_add(orchard_live).ok_or_else(|| {
         (
             "issued_supply_orchard_overflow",
             "vault bridge asset claim orchard-inclusive issued supply overflowed".to_string(),
         )
-    })?;
+    })
+}
+
+fn bridge_supply_after_claim(ledger: &LedgerState, asset: &AssetDefinition, claim_amount: u64,
+    orchard_balances: &[AssetOrchardAssetBalance], compatibility: AssetExecutionCompatibility)
+    -> Result<u64, (&'static str, String)> {
+    let current_supply = nav_family_supply_with_orchard(ledger, &asset.asset_id, orchard_balances, compatibility)?;
     let supply_after_claim = current_supply.checked_add(claim_amount).ok_or_else(|| {
         (
             "issued_supply_overflow",
@@ -5708,15 +5717,15 @@ pub fn apply_asset_orchard_private_primary_redeem_route_transition(
     next_route
         .validate()
         .map_err(|error| ("bad_pftl_uniswap_route", error))?;
-    let circulating_after = nav_asset
-        .circulating_supply
-        .checked_sub(operation.mint_amount_atoms)
-        .ok_or_else(|| {
-            (
-                "pftl_uniswap_nav_supply_underflow",
-                "private redemption exceeds NAV circulating supply".to_string(),
-            )
-        })?;
+    let circulating_after = if compatibility.navcoin_mint_backing_v1_active(block_height) {
+        // Route supply, principal and the holder's inventory were checked above.
+        nav_asset.circulating_supply.saturating_sub(operation.mint_amount_atoms)
+    } else {
+        nav_asset.circulating_supply.checked_sub(operation.mint_amount_atoms).ok_or_else(|| (
+            "pftl_uniswap_nav_supply_underflow",
+            "private redemption exceeds NAV circulating supply".to_string(),
+        ))?
+    };
     let state_after_hash = pftl_uniswap_route_state_hash(&next_route);
     ledger
         .nav_asset_mut(&next_route.native_nav_asset_id)
@@ -5947,15 +5956,15 @@ fn apply_pftl_uniswap_primary_redeem(
     next_route
         .validate()
         .map_err(|error| ("bad_pftl_uniswap_route", error))?;
-    let circulating_after = nav_asset
-        .circulating_supply
-        .checked_sub(operation.nav_amount_atoms)
-        .ok_or_else(|| {
-            (
-                "pftl_uniswap_nav_supply_underflow",
-                "redemption exceeds NAV circulating supply".to_string(),
-            )
-        })?;
+    let circulating_after = if compatibility.navcoin_mint_backing_v1_active(block_height) {
+        // Route supply, principal and the holder's inventory were checked above.
+        nav_asset.circulating_supply.saturating_sub(operation.nav_amount_atoms)
+    } else {
+        nav_asset.circulating_supply.checked_sub(operation.nav_amount_atoms).ok_or_else(|| (
+            "pftl_uniswap_nav_supply_underflow",
+            "redemption exceeds NAV circulating supply".to_string(),
+        ))?
+    };
     let state_after_hash = pftl_uniswap_route_state_hash(&next_route);
     ledger
         .nav_asset_mut(&next_route.native_nav_asset_id)
@@ -9167,6 +9176,8 @@ fn validate_vault_bridge_reserve_packet_fields(
     profile: &NavProofProfile,
     operation: &NavReserveSubmitOperation,
     compatibility: AssetExecutionCompatibility,
+    block_height: u64,
+    orchard_balances: &[AssetOrchardAssetBalance],
 ) -> Result<(), (&'static str, String)> {
     ensure_vault_bridge_asset_policy(ledger, nav_asset, &operation.submitter)?;
     if operation.nav_per_unit != VAULT_BRIDGE_UNIT {
@@ -9209,7 +9220,9 @@ fn validate_vault_bridge_reserve_packet_fields(
     }
     // New packets count the base asset plus its source-specific series.
     // Archive replay can select the old calculation only for pinned packets.
-    let current_supply = if compatibility.allow_legacy_base_only_vault_reserve_supply {
+    let current_supply = if compatibility.navcoin_mint_backing_v1_active(block_height) {
+        nav_family_supply_with_orchard(ledger, &operation.asset_id, orchard_balances, compatibility)?
+    } else if compatibility.allow_legacy_base_only_vault_reserve_supply {
         issued_asset_supply(ledger, &operation.asset_id)?
     } else {
         issued_asset_family_supply(ledger, &operation.asset_id)?

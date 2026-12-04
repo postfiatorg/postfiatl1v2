@@ -1432,6 +1432,12 @@ pub(super) fn execute_governance_batch_with_replay(
                 "pq_fee_unconfigured",
                 "Supply the replacement fee or explicitly pause the pool with value zero",
             ));
+        } else if let Some(message) = navcoin_activation_reschedule_refusal(
+            governance.navcoin_mint_backing_v1_activation_height(), amendment,
+        ) {
+            receipts.push(Receipt::rejected(
+                amendment.amendment_id.clone(), "navcoin_mint_backing_v1_activation_not_earlier", message,
+            ));
         } else if governance
             .amendments
             .iter()
@@ -2634,6 +2640,12 @@ pub(super) fn governance_amendment_lifecycle_rejection(
                 .to_string(),
         ));
     }
+    if amendment.kind == postfiat_types::GOVERNANCE_KIND_NAVCOIN_MINT_BACKING_V1_ACTIVATION_HEIGHT
+        && u64::from(amendment.value) <= block_height
+    {
+        return Some(("invalid_navcoin_mint_backing_v1_activation_height",
+            "navcoin-mint-backing-v1 activation must be scheduled strictly after the amendment block".to_string()));
+    }
     for (kind, code, rule) in [
         (
             GOVERNANCE_KIND_REJECTED_TX_FEE_V2_ACTIVATION_HEIGHT,
@@ -2669,11 +2681,6 @@ pub(super) fn governance_amendment_lifecycle_rejection(
             postfiat_types::GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT,
             "invalid_navcoin_vault_safety_v1_activation_height",
             "navcoin-vault-safety-v1",
-        ),
-        (
-            postfiat_types::GOVERNANCE_KIND_NAVCOIN_MINT_BACKING_V1_ACTIVATION_HEIGHT,
-            "invalid_navcoin_mint_backing_v1_activation_height",
-            "navcoin-mint-backing-v1",
         ),
         (
             postfiat_types::GOVERNANCE_KIND_GOVERNANCE_BFT_QUORUM_V1_ACTIVATION_HEIGHT,
@@ -2734,6 +2741,37 @@ pub(super) fn governance_amendment_lifecycle_rejection(
         ));
     }
     None
+}
+
+fn navcoin_activation_reschedule_refusal(
+    current: Option<u64>,
+    amendment: &GovernanceAmendment,
+) -> Option<String> {
+    if amendment.kind != postfiat_types::GOVERNANCE_KIND_NAVCOIN_MINT_BACKING_V1_ACTIVATION_HEIGHT {
+        return None;
+    }
+    let existing = current?;
+    (u64::from(amendment.value) >= existing).then(|| format!(
+        "navcoin-mint-backing-v1 activation height {} must precede existing height {existing}",
+        amendment.value
+    ))
+}
+
+pub(super) fn ensure_navcoin_mint_backing_activation_earlier(
+    governance: &GovernanceState,
+    batch: &GovernanceActionBatch,
+) -> io::Result<()> {
+    let mut current = governance.navcoin_mint_backing_v1_activation_height();
+    for amendment in &batch.amendments {
+        if amendment.kind == postfiat_types::GOVERNANCE_KIND_NAVCOIN_MINT_BACKING_V1_ACTIVATION_HEIGHT {
+            if let Some(message) = navcoin_activation_reschedule_refusal(current, amendment) {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput,
+                    format!("navcoin_mint_backing_v1_activation_not_earlier: {message}")));
+            }
+            current = Some(u64::from(amendment.value));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn ensure_governance_batch_lifecycle_ready(
@@ -2945,53 +2983,6 @@ pub(super) fn governance_amendment_current_value(governance: &GovernanceState, k
             .and_then(|blocks| u32::try_from(blocks).ok())
             .unwrap_or(0),
         _ => 0,
-    }
-}
-
-fn governance_amendment_has_materialized_current_value(kind: &str) -> bool {
-    if postfiat_types::is_pq_rehearsal_kind(kind) {
-        return true;
-    }
-    matches!(
-        kind,
-        GOVERNANCE_KIND_VALIDATOR_SET
-            | GOVERNANCE_KIND_CRYPTO_POLICY
-            | GOVERNANCE_KIND_BRIDGE_WITNESS_EPOCH
-            | GOVERNANCE_KIND_AUTHORITY_MODE
-            | GOVERNANCE_KIND_ORCHARD_POOL_PAUSE
-            | GOVERNANCE_KIND_ATOMIC_SWAP_PAUSE
-            | GOVERNANCE_KIND_BRIDGE_VERIFICATION_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_ORCHARD_AWARE_BRIDGE_CLAIM_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_PFUSDC_SOURCE_SERIES_ACTIVATION_HEIGHT
-            | postfiat_types::GOVERNANCE_KIND_YOLO_TARGET_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_ATOMIC_SWAP_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_REJECTED_TX_FEE_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_REQUIRE_MEMO_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_REJECTED_TX_FEE_V2_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_REQUIRE_MEMO_V2_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_RECIPIENT_FORMAT_V2_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_REPLICATED_STATE_V2_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_BRIDGE_EXIT_ROOT_ACTIVATION_HEIGHT
-            | postfiat_types::GOVERNANCE_KIND_EXTERNAL_LANE_EXPORT_ROOT_ACTIVATION_HEIGHT
-            | postfiat_types::GOVERNANCE_KIND_CONSENSUS_V2_TIMEOUT_QC_MERGE_ACTIVATION_HEIGHT
-            | postfiat_types::GOVERNANCE_KIND_GOVERNANCE_BFT_QUORUM_V1_ACTIVATION_HEIGHT
-            | postfiat_types::GOVERNANCE_KIND_FASTPAY_COMMITTEE_RULES_V1_ACTIVATION_HEIGHT
-            | postfiat_types::GOVERNANCE_KIND_FASTPAY_RECOVERY_V2_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_SHIELDED_ATOMIC_BATCH_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_RECIPIENT_FORMAT_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_ASSET_ORCHARD_PRICING_ENFORCEMENT_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_ASSET_ORCHARD_PRICING_MAX_NAV_AGE_BLOCKS
-    )
-}
-
-fn recorded_superseded_current_value(kind: &str, superseded_value: u32) -> u32 {
-    if governance_amendment_has_materialized_current_value(kind) {
-        superseded_value
-    } else {
-        // The v1 lifecycle-record constructor deliberately records the
-        // materialized runtime value. Extension kinds that are represented
-        // only by their ordered amendments therefore record zero.
-        0
     }
 }
 
@@ -3630,7 +3621,10 @@ pub(super) fn verify_governance_amendment_supersession_records(
     genesis: &Genesis,
     governance: &GovernanceState,
 ) -> io::Result<()> {
-    let expected = expected_governance_amendment_supersessions(&governance.amendments);
+    let expected = expected_governance_amendment_supersessions_with_previous(
+        genesis.validator_count,
+        &governance.amendments,
+    );
     if expected.len() != governance.amendment_supersession_records.len() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -3638,16 +3632,18 @@ pub(super) fn verify_governance_amendment_supersession_records(
         ));
     }
 
+    let domain = cobalt_domain(genesis);
     let mut seen_record_ids = HashSet::new();
     let mut seen_superseding_ids = HashSet::new();
-    for (index, (superseded, superseding)) in expected.iter().enumerate() {
+    for (index, (superseded, superseding, replayed_previous_value)) in expected.iter().enumerate() {
         let record = &governance.amendment_supersession_records[index];
-        verify_governance_amendment_supersession_record(
-            genesis,
+        verify_governance_amendment_supersession_record_for_domain_with_previous(
+            &domain,
             superseded,
             superseding,
             record,
             governance.validator_registry_updates.is_empty(),
+            *replayed_previous_value,
         )?;
         if !seen_record_ids.insert(record.supersession_record_id.as_str()) {
             return Err(io::Error::new(
@@ -3665,44 +3661,37 @@ pub(super) fn verify_governance_amendment_supersession_records(
     Ok(())
 }
 
-pub(super) fn expected_governance_amendment_supersessions(
+pub(super) fn expected_governance_amendment_supersessions_with_previous(
+    validator_count: u32,
     amendments: &[GovernanceAmendment],
-) -> Vec<(&GovernanceAmendment, &GovernanceAmendment)> {
+) -> Vec<(&GovernanceAmendment, &GovernanceAmendment, u32)> {
     let mut expected = Vec::new();
+    let mut replay = GovernanceState::new(validator_count);
     for (index, amendment) in amendments.iter().enumerate() {
         if let Some(previous_index) = amendments[..index]
             .iter()
             .rposition(|previous| same_amendment_family(&previous.kind, &amendment.kind))
         {
-            expected.push((&amendments[previous_index], amendment));
+            let replayed_previous_value =
+                governance_amendment_current_value(&replay, &amendment.kind);
+            expected.push((
+                &amendments[previous_index],
+                amendment,
+                replayed_previous_value,
+            ));
         }
+        replay.apply(amendment.clone());
     }
     expected
 }
 
-pub(super) fn verify_governance_amendment_supersession_record(
-    genesis: &Genesis,
-    superseded: &GovernanceAmendment,
-    superseding: &GovernanceAmendment,
-    record: &GovernanceAmendmentSupersessionRecord,
-    can_replay_validator_set_previous_value: bool,
-) -> io::Result<()> {
-    let domain = cobalt_domain(genesis);
-    verify_governance_amendment_supersession_record_for_domain(
-        &domain,
-        superseded,
-        superseding,
-        record,
-        can_replay_validator_set_previous_value,
-    )
-}
-
-pub(super) fn verify_governance_amendment_supersession_record_for_domain(
+pub(super) fn verify_governance_amendment_supersession_record_for_domain_with_previous(
     domain: &CobaltDomain,
     superseded: &GovernanceAmendment,
     superseding: &GovernanceAmendment,
     record: &GovernanceAmendmentSupersessionRecord,
     can_replay_validator_set_previous_value: bool,
+    expected_previous_value: u32,
 ) -> io::Result<()> {
     if record.schema != GOVERNANCE_AMENDMENT_SUPERSESSION_SCHEMA {
         return Err(io::Error::new(
@@ -3732,7 +3721,6 @@ pub(super) fn verify_governance_amendment_supersession_record_for_domain(
     }
     let can_replay_previous_value =
         record.kind != GOVERNANCE_KIND_VALIDATOR_SET || can_replay_validator_set_previous_value;
-    let expected_previous_value = recorded_superseded_current_value(&record.kind, superseded.value);
     if can_replay_previous_value && record.previous_value != expected_previous_value {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -3783,7 +3771,10 @@ pub(super) fn verify_governance_amendment_rollback_records(
     genesis: &Genesis,
     governance: &GovernanceState,
 ) -> io::Result<()> {
-    let expected = expected_governance_amendment_rollbacks(&governance.amendments);
+    let expected = expected_governance_amendment_rollbacks_with_previous(
+        genesis.validator_count,
+        &governance.amendments,
+    );
     if expected.len() != governance.amendment_rollback_records.len() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -3791,17 +3782,21 @@ pub(super) fn verify_governance_amendment_rollback_records(
         ));
     }
 
+    let domain = cobalt_domain(genesis);
     let mut seen_record_ids = HashSet::new();
     let mut seen_rollback_ids = HashSet::new();
-    for (index, (rolled_back, restored, rollback)) in expected.iter().enumerate() {
+    for (index, (rolled_back, restored, rollback, replayed_previous_value)) in
+        expected.iter().enumerate()
+    {
         let record = &governance.amendment_rollback_records[index];
-        verify_governance_amendment_rollback_record(
-            genesis,
+        verify_governance_amendment_rollback_record_for_domain_with_previous(
+            &domain,
             rolled_back,
             restored,
             rollback,
             record,
             governance.validator_registry_updates.is_empty(),
+            *replayed_previous_value,
         )?;
         if !seen_record_ids.insert(record.rollback_record_id.as_str()) {
             return Err(io::Error::new(
@@ -3819,62 +3814,51 @@ pub(super) fn verify_governance_amendment_rollback_records(
     Ok(())
 }
 
-pub(super) fn expected_governance_amendment_rollbacks(
+pub(super) fn expected_governance_amendment_rollbacks_with_previous(
+    validator_count: u32,
     amendments: &[GovernanceAmendment],
 ) -> Vec<(
     &GovernanceAmendment,
     &GovernanceAmendment,
     &GovernanceAmendment,
+    u32,
 )> {
     let mut expected = Vec::new();
+    let mut replay = GovernanceState::new(validator_count);
     for (index, rollback) in amendments.iter().enumerate() {
         let previous = &amendments[..index];
-        let Some(rolled_back_index) = previous
+        if let Some(rolled_back_index) = previous
             .iter()
             .rposition(|existing| same_amendment_family(&existing.kind, &rollback.kind))
-        else {
-            continue;
-        };
-        let Some(restored_index) = previous[..rolled_back_index].iter().rposition(|existing| {
-            existing.kind == rollback.kind && existing.value == rollback.value
-        }) else {
-            continue;
-        };
-        expected.push((
-            &amendments[rolled_back_index],
-            &amendments[restored_index],
-            rollback,
-        ));
+        {
+            if let Some(restored_index) =
+                previous[..rolled_back_index].iter().rposition(|existing| {
+                    existing.kind == rollback.kind && existing.value == rollback.value
+                })
+            {
+                let replayed_previous_value =
+                    governance_amendment_current_value(&replay, &rollback.kind);
+                expected.push((
+                    &amendments[rolled_back_index],
+                    &amendments[restored_index],
+                    rollback,
+                    replayed_previous_value,
+                ));
+            }
+        }
+        replay.apply(rollback.clone());
     }
     expected
 }
 
-pub(super) fn verify_governance_amendment_rollback_record(
-    genesis: &Genesis,
-    rolled_back: &GovernanceAmendment,
-    restored: &GovernanceAmendment,
-    rollback: &GovernanceAmendment,
-    record: &GovernanceAmendmentRollbackRecord,
-    can_replay_validator_set_previous_value: bool,
-) -> io::Result<()> {
-    let domain = cobalt_domain(genesis);
-    verify_governance_amendment_rollback_record_for_domain(
-        &domain,
-        rolled_back,
-        restored,
-        rollback,
-        record,
-        can_replay_validator_set_previous_value,
-    )
-}
-
-pub(super) fn verify_governance_amendment_rollback_record_for_domain(
+pub(super) fn verify_governance_amendment_rollback_record_for_domain_with_previous(
     domain: &CobaltDomain,
     rolled_back: &GovernanceAmendment,
     restored: &GovernanceAmendment,
     rollback: &GovernanceAmendment,
     record: &GovernanceAmendmentRollbackRecord,
     can_replay_validator_set_previous_value: bool,
+    expected_previous_value: u32,
 ) -> io::Result<()> {
     if record.schema != GOVERNANCE_AMENDMENT_ROLLBACK_SCHEMA {
         return Err(io::Error::new(
@@ -3907,8 +3891,6 @@ pub(super) fn verify_governance_amendment_rollback_record_for_domain(
     }
     let can_replay_previous_value =
         record.kind != GOVERNANCE_KIND_VALIDATOR_SET || can_replay_validator_set_previous_value;
-    let expected_previous_value =
-        recorded_superseded_current_value(&record.kind, rolled_back.value);
     if can_replay_previous_value && record.previous_value != expected_previous_value {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,

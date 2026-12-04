@@ -1,7 +1,7 @@
 # NAVCoin Mint Backing Check: Design Note
 
-**Status:** design note for founder review. It answers open item G6 of `docs/specs/navcoin-vault-v1.md`. The change in Section 7 is in code behind a governed height that is not set on any network. Nothing changes on a chain until governance sets that height.
-**Scope of the code read:** `crates/execution/src` at the commit that adds this note (parent `ad33891d7`). Every line reference is at that commit.
+**Status:** draft. G6 remains open. The gated changes below cover issuer payments, family supply and funded holder exits. Merge and activation depend on packet and liability reconciliation, settlement escrow coverage, paid-mint liveness, governance integration and independent review.
+**Scope of the code read:** `crates/execution/src` at `f0d830f41`, the original proposal. Numbered code references and the historical path inventory describe that revision.
 **Task:** `task_0d5e7c86521e6cf5e8e0ce1263339bb6`.
 **Component:** `navcoin` (`superstructure/navcoin/component.toml`).
 
@@ -22,7 +22,7 @@ Line references use a file tag and a line number, for example `E:3140`:
 
 - **Nothing here proves a reserve.** Every check discussed compares supply with figures that a reserve packet declares. Whether the packet is true is the job of the proof profile (`crates/nav_reserve_protocol`), which this note does not examine.
 - **The new rules are not live.** `navcoin_mint_backing_v1_activation_height` is unset everywhere. With it unset, the three new branches cannot run.
-- **No full-chain replay was run.** One must be run against the archived chain before any release that contains this change.
+- **Release verification.** The exact candidate needs a passing signed public archive replay. See the pull request for the latest run.
 - **Live exposure was not measured.** This note does not say how much shielded supply, or how many issuer payments, exist on any network today.
 - **One condition of the argument stays unenforced.** A reserve packet may declare less supply than exists (gap M1, Section 8). The change does not close it. Section 9 asks the founder whether to.
 - **Not verified:** whether any archived block holds an issuer payment of a NAV-tracked asset. Replay does not depend on the answer, because the rule is off below the height. Operations do: such a flow must move to `nav_mint_at_nav` before activation.
@@ -37,9 +37,9 @@ The question in G6 was: should a mint be refused when it would break the backing
    - An issuer `issued_payment` raises supply with no cap at all.
    - The cap is compared with ledger supply only. Shielded supply shows up as free room.
    - `nav_redeem_at_nav` burns atoms and leaves the cap in place, so the same atoms can be minted again.
-4. **Recommendation:** close all three with three small changes behind one new height. This is built and tested.
+4. **Review correction.** The original tests covered individual operations. They did not establish the packet lifecycle invariant. The outstanding rules are listed in Section 7.
 
-Only the issuer's key can use any of the three holes. No holder or outside party can.
+Issuer authorization is required for the issuer mint and issuer payment paths.
 
 ## 3. Terms
 
@@ -105,7 +105,7 @@ The argument needs **four** conditions. Three concern mints and one concerns the
 | C3 | The cap falls when atoms are burned for value | No. Hole 3 |
 | C4 | When a packet is finalized, `Sp` is at least `S` | Enforced only for vault-bridge profiles (`vault_bridge_circulating_supply_mismatch`, V:9229). For other profiles nothing compares `Sp` with real supply |
 
-C4 is about packets, not mints. If `Sp` is below `S` at finalization, R1 can already be false before any mint, and every issuer mint is refused because supply is over the cap. Holes 1 to 3 are how supply gets past the cap **between** packets. The change in Section 7 closes them. It does not touch C4.
+C4 is about packets, not mints. If `Sp` is below `S` at finalization, R1 can already be false before any mint, and every issuer mint is refused because supply is over the cap. Holes 1 to 3 are how supply gets past the cap **between** packets. Section 7 records where supply accounting and packet reconciliation remain incomplete.
 
 ### 5.2 Hole 1: issuer `issued_payment` (path 4)
 
@@ -144,7 +144,7 @@ Test `nav_redeem_at_nav_lowers_the_cap_from_activation_height`, before the heigh
 - The issuer mints 500,000 in the same epoch: accepted, nothing paid in.
 - Supply is back at 2,000,000 while 500,000 atoms of redemption value are still owed.
 
-The size of the hole is the amount redeemed this way since the last finalized packet. It closes at the next packet. `nav_redemptions_overdue` blocks the mint only after the profile's settlement deadline has passed.
+The size of the hole is the amount redeemed this way since the last finalized packet. A new packet needs to reconcile unpaid claims before it can renew mint capacity. `nav_redemptions_overdue` blocks the mint only after the profile's settlement deadline has passed.
 
 A plain burn or a clawback also lowers supply under an unchanged cap. No value leaves the reserve in those cases, so minting back to the cap is still covered. The change leaves them alone.
 
@@ -162,24 +162,23 @@ A plain burn or a clawback also lowers supply under an unchanged cap. No value l
 - **Replay:** unaffected.
 - **Why not:** hole 1 makes the cap optional for the issuer. A cap that the capped party can step around is not a cap.
 
-### Option B: close the three holes in the existing cap (recommended, built)
+### Option B: gated changes to the existing cap (partial)
 
-Three changes behind `navcoin_mint_backing_v1_activation_height`. They establish C1, C2 and C3.
+Three changes behind `navcoin_mint_backing_v1_activation_height`. C2 still requires complete custody accounting and C3 still requires packet reconciliation.
 
 | | B1 | B2 | B3 |
 | --- | --- | --- | --- |
-| Rule | An issuer `issued_payment` cannot raise the supply of a NAV-tracked asset or of a source series of one. The issuer uses `nav_mint_at_nav` | The `nav_mint_at_nav` cap is compared with total supply: ledger supply plus shielded supply | `nav_redeem_at_nav` lowers the cap by the redeemed amount, as a route redemption does |
-| Refuses | Every payment whose sender is the issuer of such an asset | A mint where `ledger supply + shielded supply + amount > cap` | Nothing itself. A later mint of the redeemed atoms is refused by the existing cap |
+| Rule | An issuer `issued_payment` cannot raise the supply of a NAV-tracked asset or of a source series of one. Base assets use their authorized mint path. Source series require their source issuance path. | The `nav_mint_at_nav` cap is compared with total supply: ledger supply plus shielded supply | `nav_redeem_at_nav` lowers the cap by the redeemed amount, as a route redemption does |
+| Refuses | Every payment whose sender is the issuer of such an asset | A mint where `ledger supply + shielded supply + amount > cap` | The direct redemption burns supply and lowers the current cap. A later packet may replace this cap |
 | Code | `nav_issuer_payment_disabled` | `nav_shielded_supply_cap_exceeded` | existing `nav_supply_cap_exceeded` |
 | Where | H:756 | E:3148 | E:3363 |
 | Figures read | Whether the asset, or its family, is in `nav_assets` | The cap; ledger supply; `live_total` from the Orchard balances already passed to the handler | The cap and the redeemed amount |
 | Freshness | Current ledger state | Cap: the last finalized packet plus later moves. Ledger supply: current. Shielded supply: the end of the previous block (see below) | Current ledger state |
 
 - **Shielded supply is never ahead of the mint.** A block holds one kind of batch. The replay code branches on `batch_kind` (N:3455) and, for a transparent block, takes the Orchard balances from the shielded state before it executes any transaction (N:3459). An asset transaction is in a transparent block, so no shielded action runs between that reading and the mint. This is by reading; no test puts a shielded action and a mint in one block.
-- **Does not refuse:** a payment between holders, a payment back to the issuer, an issuer payment of an asset that is not NAV-tracked (test `rule_leaves_other_issued_payments_alone`), a mint the packet covers, or any redemption. B3 uses a saturating subtraction: a cap already below the redeemed amount goes to zero and the exit is accepted (test `nav_redeem_at_nav_is_never_refused_over_the_cap`).
-- **What changes for an honest issuer:** after a `nav_redeem_at_nav`, the issuer can no longer re-issue the redeemed atoms under the same packet. It must finalize a packet that declares them. This is the one change in B that removes something an operator can do today.
-- **Replay:** with the height unset, or below it, all three branches are skipped and every archived block executes as before. From the height, two refusals are new and one existing field (`circulating_supply` of the asset) takes a lower value after a `nav_redeem_at_nav`. No field is added.
-- **Cost:** three changes, about 60 lines, in two handlers. The standard wiring for a governed height is about 70 lines in seven source files. Tests are one new file.
+- **Holder exits.** From the height, direct redemption and funded public and private route redemptions can reduce the packet counter to zero. Balance, route supply, principal and policy checks still apply.
+- **Mint limits.** The gated cap and asset maximum use transparent and Orchard family inventory. Vault-bridge packet validation also counts Orchard family balances. Base-asset settlement escrow accounting remains open.
+- **Replay.** The new accounting is height-gated. Historical equivalence needs archive verification.
 - **Age of the cap:** B adds no freshness rule. The existing one stays: a profile with `max_epoch_gap_blocks` stops the mint when the packet is too old (`nav_reserve_stale_deadman`). An asset with no profile has no age limit (gap M2).
 
 ### Option C: evaluate the backing rule at the issuer mint
@@ -204,14 +203,7 @@ Call `post_mint_backing_invariant_holds_with_unit_scale(A, total supply after, n
 
 ## 7. Recommendation
 
-**Option B.** Reasons:
-
-1. It fixes what the analysis found broken. Where the packet declares the real supply, the cap already implies the backing rule. The cap is what leaks, in three places, and B closes the three.
-2. It refuses only actions that the issuer can still perform the right way. A legitimate mint goes through `nav_mint_at_nav` under a packet that declares it.
-3. It reads no stale reserve figure and adds no state field. Options C and D both need new accounting to avoid refusing backed mints.
-4. It is three small changes in two handlers and is gated, so archived blocks are untouched.
-
-B does not make the backing rule hold by itself. It makes the cap hold between packets. Whether a packet may under-declare supply (C4) is a separate decision, in Section 9.
+Hold activation. The candidate needs a packet observation baseline and a deterministic way to reconcile subscription and redemption changes up to finalization, including transaction order within a height. Deduct outstanding claims in the packet's valuation units before granting unpaid mint capacity. A self-funded mint needs an atomic, independently valued allocation retirement and matching supply credit. Until these rules are verified, neither a new packet nor a payment alone establishes usable headroom.
 
 ### What is built
 
@@ -227,7 +219,7 @@ B does not make the backing rule hold by itself. It makes the cap hold between p
 | Rule B3 | E:3363 |
 | Tests | `crates/execution/src/navcoin_mint_backing_tests.rs` |
 
-The height is one-way: the earliest committed height wins, as for `navcoin_vault_safety_v1`.
+Batch admission and execution require a future height. Each subsequent schedule must move the height strictly earlier. Supersession and rollback verification replay the effective previous value as in #489.
 
 Tests, each run with the height unset, set but not reached, and reached:
 
@@ -249,7 +241,7 @@ Not built: a status field that reports the new height over RPC, a runbook, and a
 
 1. Run a full-chain replay with the height unset. It must reach the same state roots.
 2. Search the archive and the operator scripts for issuer payments of NAV-tracked assets. Move each such flow to `nav_mint_at_nav`.
-3. For each live asset, compare the cap with total supply, shielded included. Where the cap is lower, B2 refuses every issuer mint until a packet declares the full supply. That is the correct result, and the operator should know it in advance.
+3. For each live asset, compare the cap with total supply, shielded included. Where the cap is lower, B2 refuses every issuer mint until a packet declares the full supply. This remains a liveness issue for a fully funded mint.
 
 ## 8. Open after this change
 
@@ -265,7 +257,7 @@ Not built: a status field that reports the new height over RPC, a runbook, and a
 Each has a recommended answer. B1 and B2 do not depend on any of them.
 
 1. **Issuer payments of a NAV-tracked asset: refuse outright (built), or allow them up to the cap?** Recommended: refuse. Allowing them up to the cap would let the issuer mint on a halted asset or a stale packet, because only `nav_mint_at_nav` makes those checks.
-2. **Keep B3: should `nav_redeem_at_nav` lower the cap (built)?** Recommended: yes. The cost is that an issuer cannot re-issue redeemed atoms until the next packet. A no removes one block of code and its test, and leaves hole 3 open.
+2. **How should a new packet discharge reserved liabilities?** Define the observation reference, settlement evidence and units. The current decrement covers only the existing packet.
 3. **Should every reserve packet be refused when its `circulating_supply` is below total supply, as vault-bridge packets are (not built)?** Recommended: yes, as a separate change. It closes M1. The cost: on a route with live subscriptions, supply can rise between the moment a packet is built and the block that takes it, and that packet would then be refused and have to be rebuilt.
 
 ## 10. Commands

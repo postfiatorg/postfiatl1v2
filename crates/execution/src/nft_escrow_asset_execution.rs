@@ -2330,7 +2330,7 @@ fn apply_asset_operation(
                     decoded_reserve_public_values = Some(decoded);
                 }
                 if profile.source_class.starts_with(VAULT_BRIDGE_PROFILE_SOURCE_CLASS_PREFIX) {
-                    validate_vault_bridge_reserve_packet_fields(ledger, &nav_asset, profile, operation, compatibility)?;
+                    validate_vault_bridge_reserve_packet_fields(ledger, &nav_asset, profile, operation, compatibility, block_height, orchard_balances)?;
                 }
             }
             let mut packet = NavReservePacket::new(
@@ -3141,33 +3141,25 @@ fn apply_asset_operation(
                     "nav mint would exceed finalized reserve packet supply".to_string(),
                 ));
             }
-            // `issued_asset_supply` counts ledger custody only. The cap it is
-            // compared with counts every atom, shielded ones included, so the
-            // shielded supply showed up as free headroom. From
-            // `navcoin_mint_backing_v1` it is counted on the supply side too.
-            if compatibility.navcoin_mint_backing_v1_active(block_height) {
-                let total_after_mint = orchard_balances
-                    .iter()
-                    .filter(|balance| balance.asset_id == operation.asset_id)
-                    .try_fold(supply_after_mint, |total, balance| {
-                        total.checked_add(balance.live_total)
-                    })
-                    .ok_or_else(|| {
-                        (
-                            "issued_supply_overflow",
-                            "nav mint would overflow shielded-inclusive supply".to_string(),
-                        )
-                    })?;
-                if total_after_mint > nav_asset.circulating_supply {
+            let total_after_mint = if compatibility.navcoin_mint_backing_v1_active(block_height) {
+                let family_supply = nav_family_supply_with_orchard(
+                    ledger, &asset.asset_id, orchard_balances, compatibility,
+                )?;
+                let total = family_supply.checked_add(operation.amount).ok_or_else(|| (
+                    "issued_supply_overflow", "nav mint would overflow family supply".to_string(),
+                ))?;
+                if total > nav_asset.circulating_supply {
                     return Err((
                         "nav_shielded_supply_cap_exceeded",
-                        "nav mint would exceed finalized reserve packet supply once shielded supply is counted"
-                            .to_string(),
+                        "nav mint would exceed finalized reserve packet supply across the asset family".to_string(),
                     ));
                 }
-            }
+                total
+            } else {
+                supply_after_mint
+            };
             if let Some(max_supply) = asset.max_supply {
-                if supply_after_mint > max_supply {
+                if total_after_mint > max_supply {
                     return Err((
                         "issued_supply_cap_exceeded",
                         "nav mint exceeds issued asset max_supply".to_string(),

@@ -754,16 +754,12 @@ fn apply_issued_payment_for_op(
         // made no NAV check at all: no supply cap, no epoch, no halt. The
         // issuer mints through `nav_mint_at_nav`, which makes those checks.
         if compatibility.navcoin_mint_backing_v1_active(block_height) {
-            let nav_asset_id = if asset.asset_family_id.is_empty() {
-                asset.asset_id.as_str()
-            } else {
-                asset.asset_family_id.as_str()
-            };
-            if ledger.nav_asset(nav_asset_id).is_some() {
+            if ledger.nav_asset(&asset.asset_id).is_some()
+                || (!asset.asset_family_id.is_empty() && ledger.nav_asset(&asset.asset_family_id).is_some())
+            {
                 return Err((
                     "nav_issuer_payment_disabled",
-                    "an issuer payment cannot raise the supply of a NAV-tracked asset; use nav_mint_at_nav"
-                        .to_string(),
+                    "issuer payments cannot create NAV-tracked assets or their source series".to_string(),
                 ));
             }
         }

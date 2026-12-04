@@ -1844,7 +1844,10 @@ fn verify_governance_amendment_replay_supersession_records(
     domain: &CobaltDomain,
     bundle: &GovernanceAmendmentReplayBundle,
 ) -> io::Result<()> {
-    let expected = expected_governance_amendment_supersessions(&bundle.ordered_amendments);
+    let expected = expected_governance_amendment_supersessions_with_previous(
+        initial_amendment_replay_validator_count(bundle),
+        &bundle.ordered_amendments,
+    );
     if expected.len() != bundle.ordered_supersession_records.len() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1854,14 +1857,15 @@ fn verify_governance_amendment_replay_supersession_records(
 
     let mut seen_record_ids = HashSet::new();
     let mut seen_superseding_ids = HashSet::new();
-    for (index, (superseded, superseding)) in expected.iter().enumerate() {
+    for (index, (superseded, superseding, replayed_previous_value)) in expected.iter().enumerate() {
         let record = &bundle.ordered_supersession_records[index];
-        verify_governance_amendment_supersession_record_for_domain(
+        verify_governance_amendment_supersession_record_for_domain_with_previous(
             domain,
             superseded,
             superseding,
             record,
             true,
+            *replayed_previous_value,
         )?;
         if !seen_record_ids.insert(record.supersession_record_id.as_str()) {
             return Err(io::Error::new(
@@ -1883,7 +1887,10 @@ fn verify_governance_amendment_replay_rollback_records(
     domain: &CobaltDomain,
     bundle: &GovernanceAmendmentReplayBundle,
 ) -> io::Result<()> {
-    let expected = expected_governance_amendment_rollbacks(&bundle.ordered_amendments);
+    let expected = expected_governance_amendment_rollbacks_with_previous(
+        initial_amendment_replay_validator_count(bundle),
+        &bundle.ordered_amendments,
+    );
     if expected.len() != bundle.ordered_rollback_records.len() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1893,15 +1900,18 @@ fn verify_governance_amendment_replay_rollback_records(
 
     let mut seen_record_ids = HashSet::new();
     let mut seen_rollback_ids = HashSet::new();
-    for (index, (rolled_back, restored, rollback)) in expected.iter().enumerate() {
+    for (index, (rolled_back, restored, rollback, replayed_previous_value)) in
+        expected.iter().enumerate()
+    {
         let record = &bundle.ordered_rollback_records[index];
-        verify_governance_amendment_rollback_record_for_domain(
+        verify_governance_amendment_rollback_record_for_domain_with_previous(
             domain,
             rolled_back,
             restored,
             rollback,
             record,
             true,
+            *replayed_previous_value,
         )?;
         if !seen_record_ids.insert(record.rollback_record_id.as_str()) {
             return Err(io::Error::new(
@@ -2867,6 +2877,7 @@ fn apply_governance_batch_internal(
     }
     verify_storage_commitment_action_readiness(&store, &genesis, &batch, &chain_tip)?;
     ensure_governance_batch_lifecycle_ready(&genesis, &batch, block_height)?;
+    crate::execution_actions::ensure_navcoin_mint_backing_activation_earlier(&governance, &batch)?;
     let receipts = crate::execution_actions::execute_governance_batch_with_replay(
         &mut governance,
         Some(&mut ledger),
