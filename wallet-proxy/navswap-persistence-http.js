@@ -119,7 +119,8 @@ wss } = runtime;
     const httpMutationPrincipal = (...args) => runtime.httpMutationPrincipal(...args);
     const httpMutationAuthentication = (...args) => runtime.httpMutationAuthentication(...args);
     const httpRequestRequiresAuth = (...args) => runtime.httpRequestRequiresAuth(...args);
-    const acquireMutationAdmission = (...args) => runtime.acquireMutationAdmission(...args);
+    const queueMutationAdmission = (...args) => runtime.queueMutationAdmission(...args);
+    const cancelMutationAdmissionWaiters = (...args) => runtime.cancelMutationAdmissionWaiters(...args);
     const boundedHttpBodyLimit = (...args) => runtime.boundedHttpBodyLimit(...args);
     const solRelay = solanaRelay();
     const trustlessBridgeReadiness = (...args) => runtime.trustlessBridgeReadiness(...args);
@@ -1507,7 +1508,15 @@ wss } = runtime;
         }
         let admission = null;
         if (requiresAuth) {
-            admission = acquireMutationAdmission(principalId);
+            const cancelWaiting = () => cancelMutationAdmissionWaiters(res);
+            res.once('close', cancelWaiting);
+            admission = await queueMutationAdmission(principalId, res);
+            res.off('close', cancelWaiting);
+            if (!admission.ok && res.destroyed) return true;
+            if (admission.ok && res.destroyed) {
+                admission.release();
+                return true;
+            }
             if (!admission.ok) {
                 sendJson(req, res, 429, {
                     ok: false,

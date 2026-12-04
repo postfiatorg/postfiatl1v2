@@ -11,7 +11,7 @@ const os = require('os');
 const path = require('path');
 const { execFile, execFileSync, spawn } = require('child_process');
 const { promisify } = require('util');
-const { WebSocketServer } = require('ws');
+const { WebSocket, WebSocketServer } = require('ws');
 const atomicNavswapModule = require('./navswap-atomic');
 const { FastpayCertificateOutbox } = require('./fastpay-certificate-outbox');
 const {
@@ -682,7 +682,18 @@ const MUTATION_CONCURRENCY = parseBoundedPositiveIntegerEnv(
     16,
     4096,
 );
+// A mutation that finds every slot taken waits for one instead of being
+// refused at once: at most this many wait in all. 0 refuses at once.
+const MUTATION_QUEUE_LIMIT = parseBoundedIntegerEnv('WALLET_PROXY_MUTATION_QUEUE_LIMIT', 64, 0, 4096);
+const MUTATION_QUEUE_WAIT_MS = parseBoundedPositiveIntegerEnv('WALLET_PROXY_MUTATION_QUEUE_WAIT_MS', 10_000, 120_000);
+// One principal waits for at most this many, so it can never fill the queue.
+const MUTATION_QUEUE_LIMIT_PER_PRINCIPAL = Math.min(MUTATION_CONCURRENCY, Math.max(1, Math.floor(MUTATION_QUEUE_LIMIT / 2)));
+const MUTATION_CONCURRENCY_RETRY_AFTER_MS = 100;
+// The refusal a waiter gets when its client connection closed; nothing is sent.
+const MUTATION_CLIENT_GONE_CODE = 'proxy_client_gone';
 const mutationAdmissionByPrincipal = new Map();
+const activeMutationAdmissionsByPrincipal = new Map();
+const mutationAdmissionWaiters = [];
 const nativeSessions = createNativeSessions({
     env: process.env,
     caps: {
@@ -719,11 +730,7 @@ function boundedHttpBodyLimit(routeLimit) {
     return Math.min(requested, MAX_HTTP_BODY_BYTES);
 }
 
-function acquireMutationAdmission(principalId, nowMs = Date.now()) {
-    const principal = String(principalId || '').trim();
-    if (!principal) {
-        return { ok: false, code: 'proxy_auth_required', retry_after_ms: 0 };
-    }
+function mutationRateRefusal(principal, nowMs) {
     let window = mutationAdmissionByPrincipal.get(principal);
     if (!window || nowMs - window.started_at_ms >= MUTATION_RATE_WINDOW_MS) {
         window = { started_at_ms: nowMs, count: 0 };
@@ -736,15 +743,21 @@ function acquireMutationAdmission(principalId, nowMs = Date.now()) {
             retry_after_ms: Math.max(1, MUTATION_RATE_WINDOW_MS - (nowMs - window.started_at_ms)),
         };
     }
-    if (activeMutationAdmissions >= MUTATION_CONCURRENCY) {
-        return {
-            ok: false,
-            code: 'proxy_mutation_concurrency_limited',
-            retry_after_ms: 100,
-        };
-    }
-    window.count += 1;
+    return null;
+}
+
+function mutationConcurrencyRefusal() {
+    return {
+        ok: false,
+        code: 'proxy_mutation_concurrency_limited',
+        retry_after_ms: MUTATION_CONCURRENCY_RETRY_AFTER_MS,
+    };
+}
+
+function grantMutationAdmission(principal) {
+    mutationAdmissionByPrincipal.get(principal).count += 1;
     activeMutationAdmissions += 1;
+    activeMutationAdmissionsByPrincipal.set(principal, (activeMutationAdmissionsByPrincipal.get(principal) || 0) + 1);
     let released = false;
     return {
         ok: true,
@@ -753,12 +766,87 @@ function acquireMutationAdmission(principalId, nowMs = Date.now()) {
             if (released) return;
             released = true;
             activeMutationAdmissions = Math.max(0, activeMutationAdmissions - 1);
+            const held = (activeMutationAdmissionsByPrincipal.get(principal) || 1) - 1;
+            if (held > 0) activeMutationAdmissionsByPrincipal.set(principal, held);
+            else activeMutationAdmissionsByPrincipal.delete(principal);
+            admitWaitingMutations();
         },
     };
 }
 
+// A freed slot goes to the waiting principal that holds the fewest slots,
+// the earliest of them first, so one busy principal cannot starve the others.
+function admitWaitingMutations(nowMs = Date.now()) {
+    while (activeMutationAdmissions < MUTATION_CONCURRENCY && mutationAdmissionWaiters.length > 0) {
+        let chosen = 0;
+        for (let i = 1; i < mutationAdmissionWaiters.length; i += 1) {
+            const held = activeMutationAdmissionsByPrincipal.get(mutationAdmissionWaiters[i].principal) || 0;
+            const chosenHeld = activeMutationAdmissionsByPrincipal.get(mutationAdmissionWaiters[chosen].principal) || 0;
+            if (held < chosenHeld) chosen = i;
+        }
+        const [waiter] = mutationAdmissionWaiters.splice(chosen, 1);
+        clearTimeout(waiter.timer);
+        waiter.resolve(mutationRateRefusal(waiter.principal, nowMs) || grantMutationAdmission(waiter.principal));
+    }
+}
+
+function acquireMutationAdmission(principalId, nowMs = Date.now()) {
+    const principal = String(principalId || '').trim();
+    if (!principal) {
+        return { ok: false, code: 'proxy_auth_required', retry_after_ms: 0 };
+    }
+    const rateRefusal = mutationRateRefusal(principal, nowMs);
+    if (rateRefusal) return rateRefusal;
+    if (activeMutationAdmissions >= MUTATION_CONCURRENCY) return mutationConcurrencyRefusal();
+    return grantMutationAdmission(principal);
+}
+
+// Like acquireMutationAdmission, but a request refused only for want of a slot
+// waits for one, within MUTATION_QUEUE_LIMIT, MUTATION_QUEUE_LIMIT_PER_PRINCIPAL
+// and MUTATION_QUEUE_WAIT_MS. `owner` is the client connection: when it goes,
+// cancelMutationAdmissionWaiters drops its waiters before any slot or rate
+// count is spent on them.
+function queueMutationAdmission(principalId, owner = null, nowMs = Date.now()) {
+    const admission = acquireMutationAdmission(principalId, nowMs);
+    if (admission.ok || admission.code !== 'proxy_mutation_concurrency_limited') return Promise.resolve(admission);
+    const principal = String(principalId).trim();
+    const waitingForPrincipal = mutationAdmissionWaiters.filter((waiter) => waiter.principal === principal).length;
+    if (mutationAdmissionWaiters.length >= MUTATION_QUEUE_LIMIT || waitingForPrincipal >= MUTATION_QUEUE_LIMIT_PER_PRINCIPAL) {
+        return Promise.resolve(admission);
+    }
+    return new Promise((resolve) => {
+        const waiter = { principal, owner, resolve, timer: null };
+        waiter.timer = setTimeout(() => {
+            const index = mutationAdmissionWaiters.indexOf(waiter);
+            if (index < 0) return;
+            mutationAdmissionWaiters.splice(index, 1);
+            resolve(mutationConcurrencyRefusal());
+        }, MUTATION_QUEUE_WAIT_MS);
+        mutationAdmissionWaiters.push(waiter);
+    });
+}
+
+function cancelMutationAdmissionWaiters(owner) {
+    for (let i = mutationAdmissionWaiters.length - 1; i >= 0; i -= 1) {
+        const waiter = mutationAdmissionWaiters[i];
+        if (waiter.owner !== owner) continue;
+        mutationAdmissionWaiters.splice(i, 1);
+        clearTimeout(waiter.timer);
+        waiter.resolve({ ok: false, code: MUTATION_CLIENT_GONE_CODE, retry_after_ms: 0 });
+    }
+}
+
+function mutationAdmissionWaiterCountForTest() {
+    return mutationAdmissionWaiters.length;
+}
+
 function clearMutationAdmissionForTest() {
+    for (const waiter of mutationAdmissionWaiters.splice(0)) {
+        clearTimeout(waiter.timer);
+        waiter.resolve(mutationConcurrencyRefusal());
+    }
     mutationAdmissionByPrincipal.clear();
+    activeMutationAdmissionsByPrincipal.clear();
     activeMutationAdmissions = 0;
 }
 // S3.4: TCP connection timeout
@@ -782,6 +870,16 @@ const FASTPAY_ROUTE_TIMEOUT_MS = parseBoundedPositiveIntegerEnv('FASTPAY_ROUTE_T
 const FASTPAY_ROUTE_RETRY_MS = parseBoundedIntegerEnv('FASTPAY_ROUTE_RETRY_MS', 50, 0, 60_000);
 const FASTPAY_REQUIRE_PRIMARY_SUCCESS = parseBooleanEnv('FASTPAY_REQUIRE_PRIMARY_SUCCESS', false);
 const ENABLE_UPSTREAM_KEEPALIVE = parseBooleanEnv('ENABLE_UPSTREAM_KEEPALIVE', true);
+// With keep-alive, the connections finality submits may use side by side per
+// validator (1 keeps one), and the longest a request waits for a connection or
+// for the mempool submit gate before it moves on unwritten.
+const FINALITY_CONNECTIONS_PER_VALIDATOR = parseBoundedPositiveIntegerEnv(
+    'WALLET_PROXY_FINALITY_CONNECTIONS_PER_VALIDATOR',
+    4,
+    16,
+);
+const UPSTREAM_WAIT_MS = parseBoundedPositiveIntegerEnv('WALLET_PROXY_UPSTREAM_WAIT_MS', 10_000, 120_000);
+const UPSTREAM_BUSY_RETRY_AFTER_MS = 1000;
 const FASTPAY_CERTIFICATE_FINALITY_ENABLED = parseBooleanEnv('FASTPAY_CERTIFICATE_FINALITY_ENABLED', true);
 const FASTPAY_CERTIFICATE_RETRY_MS = parseBoundedIntegerEnv('FASTPAY_CERTIFICATE_RETRY_MS', 2000, 250, 600_000);
 const FASTPAY_CERTIFICATE_OUTBOX_PATH = process.env.FASTPAY_CERTIFICATE_OUTBOX_PATH
@@ -875,6 +973,7 @@ FASTPAY_OWNED_OBJECT_LOOKUP_LIMIT,
 FASTPAY_REQUIRE_PRIMARY_SUCCESS,
 FASTPAY_ROUTE_RETRY_MS,
 FASTPAY_ROUTE_TIMEOUT_MS,
+FINALITY_CONNECTIONS_PER_VALIDATOR,
 FINALITY_METHODS,
 FINALITY_TCP_TIMEOUT_MS,
 INJECT_RPC_CAPS,
@@ -925,6 +1024,7 @@ SHIELDED_NAVSWAP_STATUS_SCHEMA,
 SHIELDED_NAVSWAP_SWAP_SCHEMA,
 SHIELDED_ROUND_TIMEOUT_DEFAULT_MS,
 TCP_TIMEOUT_MS,
+UPSTREAM_WAIT_MS,
 VAULT_BRIDGE_ALLOCATION_PURPOSE_NAV_SUBSCRIPTION,
 VAULT_BRIDGE_ALLOCATION_PURPOSE_SUPPLY,
 VAULT_BRIDGE_BUCKET_STATUS_ACTIVE,
@@ -944,6 +1044,8 @@ WALLET_SUBSCRIPTION_MIN_INTERVAL_MS,
 WALLET_SUBSCRIPTION_READ_TIMEOUT_MS,
 acquireMutationAdmission,
 boundedHttpBodyLimit,
+cancelMutationAdmissionWaiters,
+queueMutationAdmission,
 crypto,
 execFileAsync,
 fastpayCertificateOutbox,
@@ -972,6 +1074,9 @@ Object.assign(walletProxyRuntime, {
 });
 Object.assign(walletProxyRuntime, require('./rpc-routing').create(walletProxyRuntime));
 const { UpstreamRpcConnection,
+FINALITY_UPSTREAM_CHANNEL,
+mempoolSubmitKind,
+stopUpstreamRpc,
 readFastpayFenceStatuses,
 addProxyRouteEvent,
 bftQuorumThreshold,
@@ -1333,7 +1438,8 @@ const pqPrivateActions = createPrivateActions({
 const privateActionsAuth = {
     originAllowed,
     authenticate: httpMutationAuthentication,
-    admitMutation: acquireMutationAdmission,
+    admitMutation: queueMutationAdmission,
+    cancelWaiting: cancelMutationAdmissionWaiters,
 };
 const server = http.createServer(async (req, res) => {
     const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
@@ -1398,7 +1504,26 @@ wss.on('connection', (ws, req) => {
     const fenceStatusSource = String(req.socket?.remoteAddress || 'unknown').replace(/^::ffff:/, '');
     const walletSubscriptions = new Map();
 
+    // Each mempool submit of this wallet to a validator starts after its
+    // previous one there has settled, so its own submits keep their order.
+    const mempoolSubmitTails = new Map();
+    async function inWalletSubmitOrder(endpoint, send) {
+        const orderKey = `${endpoint.host}:${endpoint.port}`;
+        const previous = mempoolSubmitTails.get(orderKey);
+        let settled;
+        const tail = new Promise((resolve) => { settled = resolve; });
+        mempoolSubmitTails.set(orderKey, tail);
+        try {
+            if (previous) await previous;
+            return await send();
+        } finally {
+            settled();
+            if (mempoolSubmitTails.get(orderKey) === tail) mempoolSubmitTails.delete(orderKey);
+        }
+    }
+
     ws.on('close', () => {
+        cancelMutationAdmissionWaiters(ws);
         for (const subscription of walletSubscriptions.values()) {
             stopWalletSubscription(subscription);
         }
@@ -1609,7 +1734,12 @@ wss.on('connection', (ws, req) => {
 
         let mutationAdmission = null;
         if (requiresAuth) {
-            const admission = acquireMutationAdmission(principalId);
+            const admission = await queueMutationAdmission(principalId, ws);
+            if (admission.code === MUTATION_CLIENT_GONE_CODE) return;
+            if (admission.ok && ws.readyState !== WebSocket.OPEN) {
+                admission.release();
+                return;
+            }
             if (!admission.ok) {
                 ws.send(JSON.stringify(responseEnvelope(
                     parsed.id,
@@ -1633,6 +1763,7 @@ wss.on('connection', (ws, req) => {
         // clients resolve the pending RPC immediately instead of waiting for
         // their own timeout and retrying.
         if (activeTcpConnections >= MAX_TCP_PER_WS) {
+            mutationAdmission?.release();
             ws.send(JSON.stringify({
                 version: 'postfiat-local-rpc-v1',
                 id: parsed.id,
@@ -1641,7 +1772,6 @@ wss.on('connection', (ws, req) => {
                 error: { code: 'proxy_rate_limited', message: 'too many concurrent requests' },
                 events: []
             }));
-            mutationAdmission?.release();
             return;
         }
 
@@ -1693,6 +1823,7 @@ wss.on('connection', (ws, req) => {
                 console.log(`[fastpay-${parsed.method}] routed to ${target.endpoint.validatorId} (${target.endpoint.host}:${target.endpoint.port})`);
             }
         } catch (e) {
+            mutationAdmission?.release();
             ws.send(JSON.stringify({
                 version: 'postfiat-local-rpc-v1',
                 id: parsed.id,
@@ -1706,7 +1837,6 @@ wss.on('connection', (ws, req) => {
                 },
                 events: []
             }));
-            mutationAdmission?.release();
             return;
         }
 
@@ -1750,6 +1880,13 @@ wss.on('connection', (ws, req) => {
                         }
                     } catch (_) { /* preserve the original response */ }
                 }
+            } else if (mempoolSubmitKind(parsed.method) !== null) {
+                const channel = isFinalityMethod(parsed.method) ? FINALITY_UPSTREAM_CHANNEL : 'default';
+                const forwarded = await inWalletSubmitOrder(
+                    target.endpoint,
+                    () => rpcForwardLine(outbound, timeoutMs, channel, target.endpoint),
+                );
+                line = forwarded.line;
             } else {
                 const forwarded = await rpcForwardLine(outbound, timeoutMs, 'default', target.endpoint);
                 line = forwarded.line;
@@ -1782,7 +1919,13 @@ wss.on('connection', (ws, req) => {
                 id: parsed.id,
                 ok: false,
                 result: null,
-                error: { code: 'proxy_connection_error', message: 'could not connect to RPC server' },
+                error: initialError?.transportClass === 'rpc_upstream_busy'
+                    ? {
+                        code: 'proxy_upstream_busy',
+                        message: 'validators are busy; nothing was sent',
+                        retry_after_ms: UPSTREAM_BUSY_RETRY_AFTER_MS,
+                    }
+                    : { code: 'proxy_connection_error', message: 'could not connect to RPC server' },
                 events: []
             }));
         } finally {
@@ -1818,7 +1961,7 @@ if (require.main === module) {
         try { walletProxyRuntime.closeNavcoinReturnRelayJobs?.(); } catch (_) { /* best effort */ }
         try { walletProxyRuntime.closePnokFixWalletJobs?.(); } catch (_) { /* best effort */ }
         try { walletProxyRuntime.closeTrustlessBridgeJobs?.(); } catch (_) { /* best effort */ }
-        try { closeUpstreamRpcConnections(); } catch (_) { /* best effort */ }
+        try { stopUpstreamRpc(); } catch (_) { /* best effort */ }
         try {
             for (const client of wss.clients) client.terminate();
             wss.close();
@@ -1869,7 +2012,12 @@ if (require.main === module) {
         } else {
             console.log(`RPC forwarding: single upstream ${RPC_HOST}:${RPC_PORT}`);
         }
-        console.log(`Upstream RPC keep-alive: ${ENABLE_UPSTREAM_KEEPALIVE ? 'enabled' : 'disabled'}`);
+        console.log(`Upstream RPC keep-alive: ${ENABLE_UPSTREAM_KEEPALIVE
+            ? `enabled; finality submits use up to ${FINALITY_CONNECTIONS_PER_VALIDATOR} connections per validator, `
+                + `a request waits at most ${UPSTREAM_WAIT_MS}ms for one`
+            : 'disabled'}`);
+        console.log(`Mutation slots: ${MUTATION_CONCURRENCY}; up to ${MUTATION_QUEUE_LIMIT} mutations (HTTP and WebSocket) `
+            + `wait ${MUTATION_QUEUE_WAIT_MS}ms for one`);
         console.log(`Finality RPC timeout: ${FINALITY_TCP_TIMEOUT_MS}ms`);
         if (ALLOWED_ORIGINS.length > 0) {
             console.log(`Allowed origins: ${ALLOWED_ORIGINS.join(', ')}`);
@@ -1898,9 +2046,11 @@ module.exports = {
     chooseOwnedVoteEndpoint,
     clearUnhealthyEndpoints,
     closeUpstreamRpcConnections,
+    stopUpstreamRpc,
     clearFastpayCommitteeCache,
     clearFastpayFleetStatusCache,
     clearMutationAdmissionForTest,
+    mutationAdmissionWaiterCountForTest,
     compactFastpayVoteRequest,
     collectFastpayFleetStatuses,
     convergedFleetGroup,
@@ -1911,6 +2061,7 @@ module.exports = {
     isFinalityMethod,
     parseFastpayCapabilitiesReport,
     parseFastpayCommitteeReport,
+    queueMutationAdmission,
     resolveFastpayCommittee,
     httpRequestRequiresAuth,
     handleLocalSessionRequest,

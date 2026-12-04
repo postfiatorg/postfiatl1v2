@@ -11,6 +11,7 @@ const RPC_TRANSPORT_ERROR_CLASSES = Object.freeze([
     'rpc_unreachable',
     'rpc_invalid_json',
     'rpc_response_id_mismatch',
+    'rpc_upstream_busy',
     'rpc_transport_error',
 ]);
 
