@@ -782,6 +782,7 @@ pub fn admit_fastlane_primary_to_mempool(
     // primary transaction and are not read.
     let before = pending_checkpoint(&ledger, &mempool, &execution, PendingStage::FastLane)
         .map_err(|stale| stale.into_error_with_code("mempool dry-run"))?;
+    precheck_fastlane_deposit(&before, &transaction)?;
     let mut dry_run_ledger = (*before).clone();
     let receipt = admission_exec::fastlane_primary(
         &genesis,
@@ -1277,6 +1278,131 @@ fn precheck_atomic_swap_owners(
                 ),
             ));
         }
+        let minimum_fee =
+            postfiat_execution::minimum_atomic_swap_leg_fee_for_ledger(ledger, signed, leg);
+        if leg.fee < minimum_fee {
+            return Err((
+                "fee_too_low",
+                format!(
+                    "minimum atomic swap fee for `{}` is {minimum_fee}",
+                    leg.owner
+                ),
+            ));
+        }
+        let balance = account.balance.checked_sub(leg.fee).ok_or_else(|| {
+            (
+                "insufficient_funds",
+                format!(
+                    "atomic swap owner `{}` balance is too low for fee",
+                    leg.owner
+                ),
+            )
+        })?;
+        let reserve = postfiat_execution::required_account_reserve(&leg.owner);
+        if balance < reserve {
+            return Err((
+                "below_account_reserve",
+                format!(
+                    "account `{}` final balance {balance} is below reserve {reserve}",
+                    leg.owner
+                ),
+            ));
+        }
+        // Swap legs spend distinct assets. The other leg cannot fund this debit.
+        let line = ledger
+            .trustline_for_account_asset(&leg.owner, &leg.asset_id)
+            .ok_or_else(|| {
+                (
+                    "missing_asset_balance",
+                    "atomic swap owner has no balance for the issued asset".to_string(),
+                )
+            })?;
+        if line.balance < leg.amount {
+            return Err((
+                "insufficient_issued_balance",
+                "atomic swap amount exceeds the owner's issued-asset balance".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Only Deposit and OwnedDeposit debit a source account in the ordered ledger.
+fn precheck_fastlane_deposit(
+    ledger: &LedgerState,
+    transaction: &postfiat_types::FastLanePrimaryTransactionV1,
+) -> io::Result<()> {
+    use postfiat_types::FastLanePrimaryOperationV1::{Deposit, OwnedDeposit};
+    let (source, public_key, sequence, native_amount, fee, owned) = match &transaction.operation {
+        Deposit { signed } => {
+            let d = &signed.deposit;
+            let native_amount = if d.asset_id == postfiat_types::FastAssetIdV1::native_pft() {
+                d.amount_atoms
+            } else {
+                let line = ledger
+                    .trustline_for_account_asset(&d.source_address, &bytes_to_hex(&d.asset_id.0));
+                let reason = match line {
+                    None => Some("TrustlineMissing"),
+                    Some(line) if line.balance < d.amount_atoms => Some("InsufficientBalance"),
+                    _ => None,
+                };
+                if let Some(reason) = reason {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput,
+                        format!("FastLane primary admission rejected `fastlane_deposit_rejected`: FastLane deposit rejected: {reason}")));
+                }
+                0
+            };
+            (
+                &d.source_address,
+                &d.source_pubkey,
+                d.sequence,
+                native_amount,
+                d.fee_pft,
+                false,
+            )
+        }
+        OwnedDeposit { signed } => {
+            let d = &signed.deposit;
+            (
+                &d.source_address,
+                &d.source_pubkey,
+                d.sequence,
+                d.amount_atoms,
+                d.fee_pft,
+                true,
+            )
+        }
+        _ => return Ok(()),
+    };
+    let refused = |deposit_reason: &str, owned_reason: &str| {
+        let message = if owned {
+            format!("FastLane primary admission rejected `owned_deposit_rejected`: signed account-to-FastPay deposit rejected: {owned_reason}")
+        } else {
+            format!("FastLane primary admission rejected `fastlane_deposit_rejected`: FastLane deposit rejected: {deposit_reason}")
+        };
+        io::Error::new(io::ErrorKind::InvalidInput, message)
+    };
+    let account = ledger
+        .account(source)
+        .ok_or_else(|| refused("AccountMissing", "UnknownInput"))?;
+    if account.sequence.checked_add(1) != Some(sequence) {
+        return Err(refused("InvalidSequence", "InvalidSequence"));
+    }
+    if address_from_public_key(public_key) != *source {
+        return Err(refused("SourceKeyMismatch", "OwnerAuthFailed"));
+    }
+    if account
+        .public_key_hex
+        .as_ref()
+        .is_some_and(|key| *key != bytes_to_hex(public_key))
+    {
+        return Err(refused("SourceKeyMismatch", "NotOwner"));
+    }
+    let debit = native_amount
+        .checked_add(fee)
+        .ok_or_else(|| refused("AmountOverflow", "Overflow"))?;
+    if account.balance < debit {
+        return Err(refused("InsufficientBalance", "NotConserved"));
     }
     Ok(())
 }

@@ -1004,3 +1004,109 @@ fn admission_time_at_0_256_1023_pending() {
 
     fs::remove_dir_all(&net.data_dir).expect("cleanup");
 }
+
+#[path = "mempool_admission_reference.rs"]
+mod reference;
+
+#[test]
+#[ignore = "release timing for successful transfer admission, durable reads and checkpoint rebuilds"]
+fn admission_read_and_rebuild_cost() {
+    use crate::mempool_proposals::{apply_pending_before_new_transfer, PendingPrefix};
+    use std::time::Instant;
+    view_test::set_shadow_check(false);
+    for size in [0usize, 256, 1023] {
+        let net = init_net("admission-read-and-rebuild");
+        let keys: Vec<_> = (700..717).map(key_from_seed).collect();
+        fund(&net, &keys, FUNDING);
+        let ledger = net.store.read_ledger().unwrap();
+        let fee = transfer_fee(&net, &ledger, &keys[0], &keys[1].address);
+        let mut pool = MempoolState::empty();
+        for i in 0..size {
+            let sender = i % 16;
+            let tx = sign_transfer(
+                &net,
+                &keys[sender],
+                &keys[(sender + 1) % 16].address,
+                1,
+                fee,
+                (i / 16 + 1) as u64,
+            );
+            pool.pending
+                .push(MempoolEntry::new(transfer_tx_id(&tx), tx));
+        }
+        net.store.write_mempool(&pool).unwrap();
+        let read = median(
+            (0..5)
+                .map(|_| {
+                    let start = Instant::now();
+                    let saved = net.store.read_mempool().unwrap();
+                    let time = start.elapsed();
+                    assert_eq!(saved, pool);
+                    time
+                })
+                .collect(),
+        );
+        println!("N={size} durable_read={read:?}");
+        let checkpoint = |event: &str, expected_runs: usize| {
+            let mut base = net.store.read_ledger().unwrap();
+            let current = net.store.read_mempool().unwrap();
+            let height = next_block_height_from_chain_tip(&net.store, &net.genesis).unwrap();
+            let compat = asset_execution_compatibility_from_store(&net.store).unwrap();
+            view_test::take_executor_runs();
+            let start = Instant::now();
+            apply_pending_before_new_transfer(
+                &net.genesis,
+                &mut base,
+                &current,
+                height,
+                compat,
+                PendingPrefix::Transfer,
+                "timing",
+            )
+            .unwrap();
+            let elapsed = start.elapsed();
+            let runs = view_test::take_executor_runs();
+            assert_eq!(runs, expected_runs as u64);
+            println!(
+                "N={} {event}={elapsed:?} executor_runs={runs}",
+                current.len()
+            );
+        };
+        view_test::drop_view(&ledger);
+        checkpoint("restart", size);
+        let candidate = sign_transfer(&net, &keys[16], &keys[0].address, 1, fee, 1);
+        for old in [true, false] {
+            let mut samples = Vec::new();
+            for _ in 0..3 {
+                let start = Instant::now();
+                if old {
+                    admit_signed_transfer_to_mempool_legacy(&net.data_dir, candidate.clone())
+                        .unwrap();
+                } else {
+                    submit_transfer(&net, &candidate).unwrap();
+                }
+                samples.push(start.elapsed());
+                net.store.write_mempool(&pool).unwrap();
+                if !old {
+                    checkpoint("restore", size);
+                }
+            }
+            println!(
+                "N={size} legacy={old} successful_admission={:?}",
+                median(samples)
+            );
+        }
+        if size > 1 {
+            let (_, receipts) = include(&net, "one-transfer", 1);
+            assert!(receipts[0].accepted);
+            checkpoint("commit", size - 1);
+            let mut pending = net.store.read_mempool().unwrap();
+            pending.pending.pop().unwrap();
+            net.store.write_mempool(&pending).unwrap();
+            checkpoint("evict", size - 2);
+            checkpoint("warm", 0);
+        }
+        fs::remove_dir_all(net.data_dir).unwrap();
+    }
+    view_test::set_shadow_check(true);
+}
