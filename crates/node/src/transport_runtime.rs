@@ -2287,7 +2287,8 @@ pub(super) fn broadcast_own_attendance_after_apply(
     let key_file = key_file.to_path_buf();
     let topology = topology.clone();
     let local_status = local_status.clone();
-    let handle = std::thread::spawn(move || {
+    // Where the system refuses a thread, the vote is not sent this time.
+    let spawned = std::thread::Builder::new().spawn(move || {
         let vote = match postfiat_node::block_clock::own_attendance_after_apply(
             &data_dir,
             &key_file,
@@ -2329,6 +2330,13 @@ pub(super) fn broadcast_own_attendance_after_apply(
             }
         });
     });
+    let handle = match spawned {
+        Ok(handle) => handle,
+        Err(error) => {
+            eprintln!("WARN attendance vote for block {height} not sent: no thread: {error}");
+            return;
+        }
+    };
     let mut pending = match PENDING_ATTENDANCE_BROADCASTS.lock() {
         Ok(pending) => pending,
         Err(poisoned) => poisoned.into_inner(),
@@ -2393,7 +2401,8 @@ pub(super) fn fetch_block_clock_fields_by_root(
             peer.node_id.clone(),
             root.to_string(),
         );
-        let _ = std::thread::spawn(move || {
+        // No thread: this peer is not asked and its answer counts as missing.
+        let _ = std::thread::Builder::new().spawn(move || {
             let answer = (|| {
                 let frame = frame_message(
                     &network_domain_from_topology(&topology),
@@ -4298,7 +4307,8 @@ fn collect_consensus_v2_precommit_votes(
     type PrecommitReply = (String, Result<TransportBlockVoteRequestReport, String>);
     type PrecommitRequest = Box<dyn FnOnce() -> PrecommitReply + Send>;
     fn spawn_precommit_request(request: PrecommitRequest, sender: mpsc::Sender<PrecommitReply>) {
-        let _ = std::thread::spawn(move || {
+        // No thread: the peer is not asked and its reply counts as missing.
+        let _ = std::thread::Builder::new().spawn(move || {
             let _ = sender.send(request());
         });
     }
@@ -4391,7 +4401,8 @@ fn collect_consensus_v2_precommit_votes(
             let phase = phase.clone();
             let prepare_context = (domain.clone(), validators.clone());
             let proposal = consensus_v2_proposal.clone();
-            let _ = std::thread::spawn(move || {
+            // No thread: late prepare responders are not asked this round.
+            let _ = std::thread::Builder::new().spawn(move || {
                 while !late_requests.is_empty() && !phase.finished() {
                     let wait = phase.remaining().min(Duration::from_millis(100));
                     if wait.is_zero() {
@@ -5333,7 +5344,8 @@ pub(super) fn transport_peer_certified_batch_round(
             let sender = sender.clone();
             let local_status = local_status.clone();
             let phase = prepare_phase.clone();
-            let _ = std::thread::spawn(move || {
+            // No thread: the peer is not asked and its vote counts as missing.
+            let _ = std::thread::Builder::new().spawn(move || {
                 let vote_request_start = Instant::now();
                 let result = transport_block_vote_request_with_retries(
                     data_dir,

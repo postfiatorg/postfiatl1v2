@@ -223,9 +223,14 @@ dials again before it sends, so its round sees no error. At most 256
 connections stay open (each takes two file descriptors); one more gets a
 `postfiat-transport-validator-serve-rejection-v1` line of kind `connection`
 and is closed, as is a connection for which the system refuses a thread.
-Each open connection has a thread, so the unit's `TasksMax` must cover 256
-connections, about 3 threads per peer for outgoing requests and about 64
-others: 392 at 25 validators, 617 at 100; the example units set 1,024.
+Each open connection has a thread, and at a leader turn a validator runs 4 to
+6 outgoing request threads per peer (prepare, precommit, late prepare,
+late-vote relay, clock-field fetch, deliveries kept up to 90 s, the loop's
+per-peer queue), plus about 64 others: 256 + 6 x 24 + 64 = 464 at 25
+validators, 256 + 6 x 99 + 64 = 914 at 100. The example units set
+`TasksMax=4096`. Known limit: where the system refuses an outgoing request
+thread, most of these sites stop the process instead of failing the request,
+so keep `TasksMax` well above the sum.
 `--max-connections` counts accepts per pass. At the end of a pass,
 connections waiting for their next request close within 250 ms, a request
 still arriving is cut within 250-500 ms, and requests already read get 3 s to
