@@ -20,6 +20,7 @@ use super::{
 use crate::integrity::IntegrityKey;
 
 const PROBE_DATABASE_FILE: &str = "current-state-probe.redb";
+const PROBE_KEY_FILE: &str = "current-state-probe.key";
 
 pub struct CurrentStateRecordProbe {
     database: Database,
@@ -30,7 +31,7 @@ pub struct CurrentStateRecordProbe {
 impl CurrentStateRecordProbe {
     /// Create (or reopen) the scratch database and its integrity key in `dir`.
     pub fn create(dir: &Path) -> io::Result<Self> {
-        let integrity_key = IntegrityKey::load_or_create(dir)?;
+        let integrity_key = IntegrityKey::load_or_create_at(&dir.join(PROBE_KEY_FILE))?;
         let database = Database::create(dir.join(PROBE_DATABASE_FILE)).map_err(database_error)?;
         Ok(Self {
             database,

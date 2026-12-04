@@ -43,6 +43,20 @@ sets the field sampling (default 25). Encode and decode use the store's own
 transaction and authenticated envelope, on a scratch file in the profile folder. The
 file write uses `atomic_write`.
 
+`POSTFIAT_REPLAY_PROFILE_DIR` is meant for `verify-blocks` only. While it is set,
+every replay in the process reads it, including the payment-finality, export-proof
+and storage-migration replays. Because of that, the profile has three guards:
+
+- It takes only a folder that does not exist or is empty. It refuses a node's data
+  folder by name, and refuses any other non-empty folder too.
+- It names its files apart from a node's: `blocks.tsv`, `fields.tsv`, `tip.tsv`,
+  `record-<record>.json`, `current-state-probe.redb` and `current-state-probe.key`.
+  The tip's FastPay sidecar goes under `sidecar-probe/`.
+- With the profile on, an error inside the profile fails the replay.
+
+Runs 1 and 2 in this packet were made before these guards were added, by `704888314` and
+`dd6082853`. Those builds wrote the record files as `<record>.json`.
+
 ## Repeat
 
 From a checkout of `dd6082853` or later, on Linux with `taskset` and GNU `time`:

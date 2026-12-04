@@ -61,6 +61,31 @@ fn verify_blocks_profile_keeps_the_report_and_writes_a_row_per_block() {
             "replicated_state_root_of_parts",
         ]
     );
+
+    // A folder that is not empty, or holds a node store file, is refused
+    // before any row is written, and its files are left as they were.
+    for (file, problem) in [
+        ("notes.txt", "is not empty"),
+        (postfiat_storage::LEDGER_FILE, "a node store file"),
+    ] {
+        let occupied = unique_test_dir("replay-profile-occupied");
+        fs::create_dir_all(&occupied).expect("occupied folder");
+        fs::write(occupied.join(file), b"{}").expect("occupying file");
+        crate::replay_profile::TEST_PROFILE_DIR
+            .with(|dir| *dir.borrow_mut() = Some(occupied.clone()));
+        let refused = verify();
+        crate::replay_profile::TEST_PROFILE_DIR.with(|dir| dir.borrow_mut().take());
+        let error = refused
+            .expect_err("an occupied profile folder is refused")
+            .to_string();
+        assert!(
+            error.contains("POSTFIAT_REPLAY_PROFILE_DIR") && error.contains(problem),
+            "{error}"
+        );
+        assert!(!occupied.join("blocks.tsv").exists());
+        assert_eq!(fs::read(occupied.join(file)).expect("file kept"), b"{}");
+        fs::remove_dir_all(&occupied).ok();
+    }
     fs::remove_dir_all(&data_dir).ok();
     fs::remove_dir_all(&profile_dir).ok();
 }

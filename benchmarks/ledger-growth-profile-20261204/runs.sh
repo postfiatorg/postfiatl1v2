@@ -7,7 +7,8 @@
 #   OUT    folder for the run files (created)
 #   CORE   CPU to pin to (default 15)
 #   STEP   any of: baseline profiled status (default: all three)
-# The profile goes to $PROFILE (default OUT/profile).
+# The profile goes to $PROFILE (default OUT/profile), which must not exist or be empty:
+# the profile refuses any other folder. Use a new OUT (or PROFILE) for every run.
 set -u
 NODE=$1; STORE=$2; OUT=$3; CORE=${4:-15}; shift $(( $# < 4 ? $# : 4 ))
 STEPS=${*:-baseline profiled status}

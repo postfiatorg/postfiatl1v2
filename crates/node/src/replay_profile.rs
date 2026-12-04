@@ -9,10 +9,18 @@
 //! every top-level ledger field. After the replay, `tip.tsv` times the
 //! validator's whole-ledger operations on the store at its tip. The profile
 //! only reads the replayed state and the store.
+//!
+//! The variable is meant for `verify-blocks`, but while it is set every
+//! replay in the process reads it (payment finality, export proofs and
+//! storage migration replay too). So the profile takes only a folder that does
+//! not exist or is empty, refuses a node's data folder by name, and names its
+//! own files apart from a node's (`record-ledger.json`, `current-state-probe.*`,
+//! the tip's FastPay sidecar under `sidecar-probe/`). With the profile on, an
+//! error inside the profile fails the replay.
 
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use postfiat_storage::transactional::CurrentStateRecordProbe;
@@ -29,6 +37,22 @@ const DEFAULT_FIELDS_EVERY: u64 = 25;
 const BLOCKS_FILE: &str = "blocks.tsv";
 const FIELDS_FILE: &str = "fields.tsv";
 const TIP_FILE: &str = "tip.tsv";
+const RECORD_FILE_PREFIX: &str = "record-";
+const SIDECAR_DIR: &str = "sidecar-probe";
+/// Files of a node's data folder: a profile folder holding one is refused by
+/// name (any other non-empty folder is refused too).
+const NODE_STORE_FILES: [&str; 10] = [
+    postfiat_storage::GENESIS_FILE,
+    postfiat_storage::LEDGER_FILE,
+    postfiat_storage::GOVERNANCE_FILE,
+    postfiat_storage::SHIELDED_FILE,
+    postfiat_storage::BRIDGE_FILE,
+    postfiat_storage::NODE_STATE_FILE,
+    postfiat_storage::CHAIN_TIP_FILE,
+    postfiat_storage::BLOCKS_FILE,
+    postfiat_storage::transactional::TRANSACTIONAL_GENERATION_POINTER_FILE,
+    postfiat_storage::backend_mode::STORAGE_BACKEND_MODE_FILE,
+];
 const TIP_REPEATS: usize = 5;
 const RECORDS: [&str; 4] = ["ledger", "governance", "shielded", "bridge"];
 const RECORD_COLUMNS: [&str; 5] = [
@@ -91,7 +115,7 @@ impl ReplayProfile {
                 })?,
             Err(_) => DEFAULT_FIELDS_EVERY,
         };
-        fs::create_dir_all(&dir)?;
+        claim_empty_dir(&dir)?;
         let mut blocks = BufWriter::new(File::create(dir.join(BLOCKS_FILE))?);
         let record_columns = RECORDS.iter().flat_map(|record| {
             RECORD_COLUMNS
@@ -226,7 +250,8 @@ impl Recorder {
         self.probe.write(name, &bytes)?;
         let redb_write = started.elapsed();
         let started = Instant::now();
-        postfiat_storage::atomic_write(self.dir.join(format!("{name}.json")), &bytes)?;
+        let file = self.dir.join(format!("{RECORD_FILE_PREFIX}{name}.json"));
+        postfiat_storage::atomic_write(file, &bytes)?;
         let file_write = started.elapsed();
         Ok(vec![
             bytes.len().to_string(),
@@ -286,6 +311,9 @@ pub(crate) fn probe_tip(store: &NodeStore) -> io::Result<()> {
     let Some(dir) = configured_dir() else {
         return Ok(());
     };
+    if !dir.join(BLOCKS_FILE).is_file() {
+        return Err(profile_dir_error(&dir, "holds no profile of this replay"));
+    }
     let genesis = store.read_genesis()?;
     let governance = store.read_governance()?;
     let ledger = store.read_ledger()?;
@@ -337,13 +365,15 @@ pub(crate) fn probe_tip(store: &NodeStore) -> io::Result<()> {
     )?;
     if store.transactional_storage_active()? {
         let meta = store.transactional_store()?.meta()?;
+        let sidecar_dir = dir.join(SIDECAR_DIR);
+        fs::create_dir(&sidecar_dir)?;
         timed(
             &mut tip,
             "write_fastpay_ledger_snapshot_sidecar",
-            "the commit path's function, into the profile folder",
+            "the commit path's function, into the profile's sidecar-probe folder",
             || {
                 crate::fastpay_recovery_node::write_fastpay_ledger_snapshot_sidecar(
-                    &dir,
+                    &sidecar_dir,
                     &meta,
                     &ledger,
                     &genesis,
@@ -405,6 +435,40 @@ fn timed<T>(
         ms(samples[TIP_REPEATS / 2]),
         ms(samples[0]),
         ms(samples[TIP_REPEATS - 1])
+    )
+}
+
+/// Create the profile folder, or take it if it exists and is empty.
+fn claim_empty_dir(dir: &Path) -> io::Result<()> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<io::Result<Vec<_>>>()?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return fs::create_dir_all(dir),
+        Err(error) => return Err(error),
+    };
+    if let Some(node_file) = entries
+        .iter()
+        .find(|name| NODE_STORE_FILES.iter().any(|node_file| name == node_file))
+    {
+        return Err(profile_dir_error(
+            dir,
+            &format!("holds `{}`, a node store file", node_file.to_string_lossy()),
+        ));
+    }
+    if !entries.is_empty() {
+        return Err(profile_dir_error(dir, "is not empty"));
+    }
+    Ok(())
+}
+
+fn profile_dir_error(dir: &Path, problem: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "{PROFILE_DIR_ENV} `{}` {problem}; name a new or empty folder",
+            dir.display()
+        ),
     )
 }
 
