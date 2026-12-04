@@ -107,17 +107,17 @@ For the two default-context functions tracked by the call-site check, direct ML-
 
 ## Review evidence
 
-Each implementation PR has a rule-named regression test. To run just the new cases on the corresponding branch, use `cargo test --locked --release` followed by the arguments below.
+To exercise the reviewed paths on each branch, use `cargo test --locked --release` followed by the arguments below.
 
 | PR | Cargo arguments | Rules exercised |
 |---|---|---|
-| #512 | `-p postfiat-crypto-provider --features experimental-slh slh_` | R10/R15 allowlist, message and context binding, exact lengths and four NIST signature-verification vectors |
+| #512 | `-p postfiat-crypto-provider --features experimental-slh slh_` | Explicit policy, pure-mode context binding, exact errors, hedged signing, all 28 external-pure 256s sigVer cases and 20 keyGen cases |
 | #514 | `-p postfiat-crypto-provider r3_r22` and `-p postfiat-ordering-fast r7_legacy` | R3/R22 raw-byte v1 address derivation and R7 legacy vote-shape rejection |
-| #515 | `-p postfiat-rpc-sdk r2_r5_r22` | R2/R5/R22 restore, sign and JSON round-trip against the v1 verifier |
-| #516 | `-p postfiat-execution --features experimental-slh r2_r15_r16_r22` | Both candidates sign and execute transfers under explicit policy. Wrong message, mismatched ID and default-policy refusal are covered. |
-| #517 | `-p postfiat-execution r2_r16_r22` | R2/R16/R22 payment and rejected-fee verification preserve legacy policy and state on rejection |
+| #515 | `-p postfiat-rpc-sdk --lib` | V1 backup policy, wallet identity and signing, scheme mismatch on swaps and transaction-context binding |
+| #516 | `-p postfiat-execution --features experimental-slh slh_transfer_checks` | Both candidates sign and execute transfers under explicit policy. Checks both policies, wrong context, malformed lengths and exact fees. |
+| #517 | `-p postfiat-execution --lib` | All migrated executors, exact refusal text and an authenticated ML-DSA-87 fee claim under the legacy policy |
 
-The following checks also exercised the slices together, except where the candidate is identified separately.
+These are the original sprint measurements. The replay row identifies its single-PR binary. The combined release candidate and its archive replay are tracked in [PR #511](https://github.com/postfiatorg/postfiatl1v2/pull/511).
 
 | Command or surface | Result |
 |---|---|
