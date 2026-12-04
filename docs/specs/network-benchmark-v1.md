@@ -1,7 +1,7 @@
 # Network Benchmark v1
 
 **Status:** a plan. No benchmark has run under it yet. It defines what the benchmark measures, for which transaction types, at which validator counts, on which machines, under which loads and worst cases, what passes, the record every run leaves, and the repairs that must be in before a number counts. Every number in Section 2 comes from earlier runs and is the baseline the benchmark is compared with, not one of its results. The budgets of Section 8 are the proposals of the Network P0s page and wait for the owner's decision.
-**Scored** on 4 December 2026 by the Text Improvement Harness at commit `91efe096c`: screen 86, then the full run 87.87/100 (Claude Fable 5.1 86.60, GPT-6 Astra Pro 87.60, GLM 5.3 89.40). The score checks the writing, not the design. Changed after the score and not scored again: Section 2 adds the runs of 4 December at 16, 25 and 35 (Section 2.1), and R1, R10, B1 and Section 11 give the state those runs leave.
+**Scored** on 4 December 2026 by the Text Improvement Harness at commit `91efe096c`: screen 86, then the full run 87.87/100 (Claude Fable 5.1 86.60, GPT-6 Astra Pro 87.60, GLM 5.3 89.40). The score checks the writing, not the design. Changed after the score and not scored again: Section 2 adds the runs of 4 December at 16, 25 and 35 (Section 2.1); Sections 1.1, 5.2, 10, 11 and 14, R1, R10 and B1 give the state those runs leave.
 **Version scope:** `postfiatl1v2` `main` at `b55e4f0a2`. Every cited file, line, constant and command is read at that commit unless the text names a pull request or a branch.
 **Component:** networking and consensus. Every component that sends one of the transaction types of Section 4 is measured, not changed.
 **Answers:** the item "The plan is written: what is measured, on which machines, at which sizes, and what passes" in section 4 of the [Network P0s page](https://github.com/postfiatorg/postfiatl1v2/blob/superstructure/manifests/big_milestone/pillars/12-network-p0s.md) (branch `superstructure/manifests`), and the plan half of its STEP 2. The section 2 item "Measure time to confirm at the median, 95th and 99th percentile on separate machines, for a transfer, a fast payment and a swap" is part of this plan. The validator set size is specified apart, in [Validator Set Size v1](validator-set-size-v1.md).
@@ -43,7 +43,7 @@ Worst cases measured so far, all at 6 validators on `main` (2 December): with th
 
 ### 2.1 4 December: 16, 25 and 35 on the same machines
 
-On 4 December the transfer ran at 16, 25 and 35 validators with #492 at `076cf7ab1`, on 35 rented machines of 2 vCPUs each at two hosting companies (31 with shared, 4 with dedicated CPUs), sizes 16 and 25 on the first machines of the same list, chosen to keep its mix. Each size ran once, 15 to 18 minutes, with the same load: one sender for 240 s, then 20 senders up to 1,000 transfers or 600 s. Percentiles are by the nearest rank. The full table is Section 2.1 of [Validator Set Size v1](validator-set-size-v1.md); its source is the run record of 4 December, which is not published.
+On 4 December the transfer ran at 16, 25 and 35 validators with #492 at `076cf7ab1`, on 35 rented machines of 2 vCPUs each at two hosting companies (31 with shared, 4 with dedicated CPUs), sizes 16 and 25 on the first machines of the same list, chosen to keep its mix. Each size ran once, 14 to 18 minutes, with the same load: one sender for 240 s, then 20 senders up to 1,000 transfers or 600 s. Percentiles are by the nearest rank. The full table is Section 2.1 of [Validator Set Size v1](validator-set-size-v1.md); its source is the run record of 4 December, which is not published.
 
 | Measure | 16 | 25 | 35 |
 | --- | --- | --- | --- |
@@ -149,6 +149,7 @@ The curve is the transfer at 6, 12, 16, 25 and 35 under L0 and L1, with W1 at ea
 - **One validator per machine**, with its signer and its RPC service on the same machine, as on the live validators. Every validator machine has 2 vCPUs and 4 GB of memory, the class used on 2 and 3 December (on 3 December a few had 3 vCPUs; the record names each machine's class).
 - **The client on its own machine**: the load driver and the wallet proxy. A second client machine is added when the first one's CPU passes 70 % during a run; the run records it.
 - **One ordered host list.** Size `n` uses the first `n` lines of the list, so the 6 are inside the 16, the 16 inside the 25 and the 25 inside the 35, as on 3 December. The list spreads the machines over at least 10 places on at least three continents; the 3 December list had 13 places on four continents.
+- **One run at 35 on validators with 4 vCPUs**, beside the 2-vCPU curve, shows what more cores change: at 35 the proposer kept 1.19 of its 2 cores busy over its round on 4 December ([Validator Set Size v1](validator-set-size-v1.md), S2).
 - **One class of CPU per comparison.** As of 4 December the two hosting accounts used give 32 two-core machines on shared CPUs, so 35 validators and a client (36 machines) need some machines with dedicated CPUs. A dedicated core is faster than a shared one. So when 35 is run on a mix, 25 is run again on the same mix, and only runs on the same mix are compared.
 - **The test chain is new for every run**, made from a genesis file the run keeps, with the binary built from the commit under test; the same binary, checked by its SHA-256, on every machine.
 
@@ -269,7 +270,7 @@ Estimates, from the times of 1 to 3 December: one size on rented machines with i
 | --- | --- | --- |
 | R5, the benchmark command and its record, built from the scripts used on 3 December | nothing | 1 to 2 days |
 | T1 on the curve (6, 12, 16, 25 and 35 under L0 and L1, with W1 below 35), and at 25 under L2, L3 and L4 with W2, W4 and W6 | R1 to R5 merged | 1 day of runs |
-| W3, W5, and W1 at 35 | R8 and R9 | half a day of runs once they are in |
+| W3 and W5 | R8 and R9 | half a day of runs once they are in |
 | T3 as an order-book offer, and T5 with 10 proofs made before the run (18 minutes each on the GPU prover) | R5 | 1 day |
 | R6, with its tests and two reads | D7 | 2 to 3 days |
 | T2, T4, T6 and T7: senders, set-up and runs; then L5 and W7 | R6 | 2 to 3 days |
@@ -298,6 +299,6 @@ So the transfer at 6, 12, 16, 25 and 35 with W1, W2, W4 and W6 can be shown abou
 
 ## 14. How to check this plan
 
-- Every constant and line cited is read at `b55e4f0a2`; `git grep -n` on the names in Sections 2.1, 6, 7 and 10 finds them.
+- Every constant and line cited is read at `b55e4f0a2`; `git grep -n` on the names in Sections 2.2, 6, 7 and 10 finds them.
 - The numbers of Section 2 are in the two handoffs it links, the run comment on #492 and issue #356; the figures marked † are in the run record of 3 December, and those of Section 2.1 in the run record of 4 December. Neither record is published.
 - The budgets of Section 8.2 are in the Network P0s page at `9f48fdbc` of the branch `superstructure/manifests`, sections 2, 3 and 4.
