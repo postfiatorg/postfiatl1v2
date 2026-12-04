@@ -1,3 +1,5 @@
+#[cfg(test)]
+use postfiat_crypto_provider::{ml_dsa_65_keygen_from_seed, ml_dsa_65_verify};
 use std::fmt;
 use std::fs;
 use std::io;
@@ -5,8 +7,8 @@ use std::path::Path;
 
 use postfiat_crypto_provider::{
     address_from_public_key, bytes_to_hex as crypto_bytes_to_hex, hash_bytes as crypto_hash_bytes,
-    hex_to_bytes as crypto_hex_to_bytes, ml_dsa_65_keygen_from_seed, ml_dsa_65_sign,
-    ml_dsa_65_sign_with_context, ml_dsa_65_verify, ml_dsa_65_verify_with_context,
+    hex_to_bytes as crypto_hex_to_bytes,
+    ml_dsa_65_sign_with_context, ml_dsa_65_verify_with_context,
 };
 use postfiat_types::{
     AssetTransactionOperation, EscrowTransactionOperation, NftTransactionOperation,
@@ -2444,7 +2446,7 @@ pub struct ReceiptSummary {
     pub message: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WalletBackupFile {
     pub schema: String,
     pub algorithm_id: String,
@@ -2455,6 +2457,24 @@ pub struct WalletBackupFile {
     pub key_role: String,
     pub master_seed_hex: String,
 }
+
+impl fmt::Debug for WalletBackupFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WalletBackupFile")
+            .field("schema", &self.schema)
+            .field("algorithm_id", &self.algorithm_id)
+            .field("account_index", &self.account_index)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for WalletBackupFile {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.master_seed_hex);
+    }
+}
+
+impl zeroize::ZeroizeOnDrop for WalletBackupFile {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WalletIdentity {

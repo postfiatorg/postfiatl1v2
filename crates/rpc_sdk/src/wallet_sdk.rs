@@ -1,4 +1,5 @@
 use super::*;
+use postfiat_crypto_provider::{signature, AllowedSchemes, SignatureKeyPair, TX_SIGNATURE_CONTEXT};
 use zeroize::Zeroizing;
 
 pub fn wallet_backup_from_master_seed(
@@ -10,7 +11,10 @@ pub fn wallet_backup_from_master_seed(
     validate_wallet_chain_id(&chain_id)?;
     let backup = WalletBackupFile {
         schema: WALLET_BACKUP_FILE_SCHEMA.to_string(),
-        algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        algorithm_id: AllowedSchemes::ml_dsa_65_only()
+            .default_scheme()
+            .algorithm_id()
+            .into(),
         kdf: WALLET_DERIVATION_KDF.to_string(),
         derivation_domain: WALLET_DERIVATION_DOMAIN.to_string(),
         chain_id,
@@ -25,12 +29,11 @@ pub fn wallet_backup_from_master_seed(
 pub fn wallet_identity_from_backup(
     backup: &WalletBackupFile,
 ) -> Result<WalletIdentity, WalletSdkError> {
-    validate_wallet_backup_file(backup)?;
-    let key_pair = derive_wallet_key_pair(backup)?;
+    let key_pair = derive_account_signing_key(backup)?;
     let address = address_from_public_key(&key_pair.public_key);
     let address_checksummed = postfiat_crypto_provider::display_address(&address);
     Ok(WalletIdentity {
-        algorithm_id: backup.algorithm_id.clone(),
+        algorithm_id: key_pair.scheme.algorithm_id().into(),
         kdf: backup.kdf.clone(),
         derivation_domain: backup.derivation_domain.clone(),
         chain_id: backup.chain_id.clone(),
@@ -167,7 +170,7 @@ pub fn wallet_sign_transfer_from_fields(
     }
     wallet_require_canonical_destinations(&[("transfer.to", fields.to.as_str())])?;
 
-    let key_pair = derive_wallet_key_pair(backup)?;
+    let key_pair = derive_account_signing_key(backup)?;
     let from = address_from_public_key(&key_pair.public_key);
     let public_key_hex = crypto_bytes_to_hex(&key_pair.public_key);
     let unsigned = UnsignedTransfer {
@@ -176,7 +179,7 @@ pub fn wallet_sign_transfer_from_fields(
         protocol_version: fields.protocol_version,
         address_namespace: postfiat_types::ADDRESS_NAMESPACE.to_string(),
         transaction_kind: postfiat_types::TRANSFER_TRANSACTION_KIND.to_string(),
-        signature_algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        signature_algorithm_id: key_pair.scheme.algorithm_id().to_string(),
         from,
         to: fields.to,
         amount: fields.amount,
@@ -185,16 +188,14 @@ pub fn wallet_sign_transfer_from_fields(
     };
     unsigned.validate().map_err(WalletSdkError::new)?;
     let signing_bytes = unsigned.signing_bytes();
-    let signature = ml_dsa_65_sign(&key_pair.private_key, &signing_bytes)
-        .map_err(|error| WalletSdkError::new(error.to_string()))?;
-    if !ml_dsa_65_verify(&key_pair.public_key, &signing_bytes, &signature) {
-        return Err(WalletSdkError::new(
-            "wallet transfer signature verification failed",
-        ));
-    }
+    let signature = sign_account_bytes(
+        &key_pair,
+        &signing_bytes,
+        "wallet transfer signature verification failed",
+    )?;
     let signed = SignedTransfer {
         unsigned,
-        algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        algorithm_id: key_pair.scheme.algorithm_id().to_string(),
         public_key_hex,
         signature_hex: crypto_bytes_to_hex(&signature),
     };
@@ -226,7 +227,7 @@ pub fn wallet_sign_payment_v2_from_fields(
     }
     wallet_require_canonical_destinations(&[("payment.to", fields.to.as_str())])?;
 
-    let key_pair = derive_wallet_key_pair(backup)?;
+    let key_pair = derive_account_signing_key(backup)?;
     let from = address_from_public_key(&key_pair.public_key);
     let public_key_hex = crypto_bytes_to_hex(&key_pair.public_key);
     let unsigned = UnsignedPaymentV2 {
@@ -235,7 +236,7 @@ pub fn wallet_sign_payment_v2_from_fields(
         protocol_version: fields.protocol_version,
         address_namespace: postfiat_types::ADDRESS_NAMESPACE.to_string(),
         transaction_kind: PAYMENT_V2_TRANSACTION_KIND.to_string(),
-        signature_algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        signature_algorithm_id: key_pair.scheme.algorithm_id().to_string(),
         from,
         to: fields.to,
         amount: fields.amount,
@@ -245,16 +246,14 @@ pub fn wallet_sign_payment_v2_from_fields(
     };
     unsigned.validate().map_err(WalletSdkError::new)?;
     let signing_bytes = unsigned.signing_bytes();
-    let signature = ml_dsa_65_sign(&key_pair.private_key, &signing_bytes)
-        .map_err(|error| WalletSdkError::new(error.to_string()))?;
-    if !ml_dsa_65_verify(&key_pair.public_key, &signing_bytes, &signature) {
-        return Err(WalletSdkError::new(
-            "wallet payment v2 signature verification failed",
-        ));
-    }
+    let signature = sign_account_bytes(
+        &key_pair,
+        &signing_bytes,
+        "wallet payment v2 signature verification failed",
+    )?;
     let signed = SignedPaymentV2 {
         unsigned,
-        algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        algorithm_id: key_pair.scheme.algorithm_id().to_string(),
         public_key_hex,
         signature_hex: crypto_bytes_to_hex(&signature),
     };
@@ -324,7 +323,7 @@ pub fn wallet_sign_asset_transaction_from_fields(
         ));
     }
 
-    let key_pair = derive_wallet_key_pair(backup)?;
+    let key_pair = derive_account_signing_key(backup)?;
     let source = address_from_public_key(&key_pair.public_key);
     if fields.source != source {
         return Err(WalletSdkError::new(format!(
@@ -339,7 +338,7 @@ pub fn wallet_sign_asset_transaction_from_fields(
         protocol_version: fields.protocol_version,
         address_namespace: postfiat_types::ADDRESS_NAMESPACE.to_string(),
         transaction_kind: fields.operation.transaction_kind().to_string(),
-        signature_algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        signature_algorithm_id: key_pair.scheme.algorithm_id().to_string(),
         source,
         fee: fields.fee,
         sequence: fields.sequence,
@@ -347,16 +346,14 @@ pub fn wallet_sign_asset_transaction_from_fields(
     };
     unsigned.validate().map_err(WalletSdkError::new)?;
     let signing_bytes = unsigned.signing_bytes();
-    let signature = ml_dsa_65_sign(&key_pair.private_key, &signing_bytes)
-        .map_err(|error| WalletSdkError::new(error.to_string()))?;
-    if !ml_dsa_65_verify(&key_pair.public_key, &signing_bytes, &signature) {
-        return Err(WalletSdkError::new(
-            "wallet asset transaction signature verification failed",
-        ));
-    }
+    let signature = sign_account_bytes(
+        &key_pair,
+        &signing_bytes,
+        "wallet asset transaction signature verification failed",
+    )?;
     let signed = SignedAssetTransaction {
         unsigned,
-        algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        algorithm_id: key_pair.scheme.algorithm_id().to_string(),
         public_key_hex,
         signature_hex: crypto_bytes_to_hex(&signature),
     };
@@ -429,7 +426,7 @@ pub fn wallet_sign_escrow_transaction_from_fields(
         ));
     }
 
-    let key_pair = derive_wallet_key_pair(backup)?;
+    let key_pair = derive_account_signing_key(backup)?;
     let source = address_from_public_key(&key_pair.public_key);
     if fields.source != source {
         return Err(WalletSdkError::new(format!(
@@ -444,7 +441,7 @@ pub fn wallet_sign_escrow_transaction_from_fields(
         protocol_version: fields.protocol_version,
         address_namespace: postfiat_types::ADDRESS_NAMESPACE.to_string(),
         transaction_kind: fields.operation.transaction_kind().to_string(),
-        signature_algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        signature_algorithm_id: key_pair.scheme.algorithm_id().to_string(),
         source,
         fee: fields.fee,
         sequence: fields.sequence,
@@ -452,16 +449,14 @@ pub fn wallet_sign_escrow_transaction_from_fields(
     };
     unsigned.validate().map_err(WalletSdkError::new)?;
     let signing_bytes = unsigned.signing_bytes();
-    let signature = ml_dsa_65_sign(&key_pair.private_key, &signing_bytes)
-        .map_err(|error| WalletSdkError::new(error.to_string()))?;
-    if !ml_dsa_65_verify(&key_pair.public_key, &signing_bytes, &signature) {
-        return Err(WalletSdkError::new(
-            "wallet escrow transaction signature verification failed",
-        ));
-    }
+    let signature = sign_account_bytes(
+        &key_pair,
+        &signing_bytes,
+        "wallet escrow transaction signature verification failed",
+    )?;
     let signed = SignedEscrowTransaction {
         unsigned,
-        algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        algorithm_id: key_pair.scheme.algorithm_id().to_string(),
         public_key_hex,
         signature_hex: crypto_bytes_to_hex(&signature),
     };
@@ -534,7 +529,7 @@ pub fn wallet_sign_nft_transaction_from_fields(
         ));
     }
 
-    let key_pair = derive_wallet_key_pair(backup)?;
+    let key_pair = derive_account_signing_key(backup)?;
     let source = address_from_public_key(&key_pair.public_key);
     if fields.source != source {
         return Err(WalletSdkError::new(format!(
@@ -549,7 +544,7 @@ pub fn wallet_sign_nft_transaction_from_fields(
         protocol_version: fields.protocol_version,
         address_namespace: postfiat_types::ADDRESS_NAMESPACE.to_string(),
         transaction_kind: fields.operation.transaction_kind().to_string(),
-        signature_algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        signature_algorithm_id: key_pair.scheme.algorithm_id().to_string(),
         source,
         fee: fields.fee,
         sequence: fields.sequence,
@@ -557,16 +552,14 @@ pub fn wallet_sign_nft_transaction_from_fields(
     };
     unsigned.validate().map_err(WalletSdkError::new)?;
     let signing_bytes = unsigned.signing_bytes();
-    let signature = ml_dsa_65_sign(&key_pair.private_key, &signing_bytes)
-        .map_err(|error| WalletSdkError::new(error.to_string()))?;
-    if !ml_dsa_65_verify(&key_pair.public_key, &signing_bytes, &signature) {
-        return Err(WalletSdkError::new(
-            "wallet nft transaction signature verification failed",
-        ));
-    }
+    let signature = sign_account_bytes(
+        &key_pair,
+        &signing_bytes,
+        "wallet nft transaction signature verification failed",
+    )?;
     let signed = SignedNftTransaction {
         unsigned,
-        algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        algorithm_id: key_pair.scheme.algorithm_id().to_string(),
         public_key_hex,
         signature_hex: crypto_bytes_to_hex(&signature),
     };
@@ -639,7 +632,7 @@ pub fn wallet_sign_offer_transaction_from_fields(
         ));
     }
 
-    let key_pair = derive_wallet_key_pair(backup)?;
+    let key_pair = derive_account_signing_key(backup)?;
     let source = address_from_public_key(&key_pair.public_key);
     if fields.source != source {
         return Err(WalletSdkError::new(format!(
@@ -654,7 +647,7 @@ pub fn wallet_sign_offer_transaction_from_fields(
         protocol_version: fields.protocol_version,
         address_namespace: postfiat_types::ADDRESS_NAMESPACE.to_string(),
         transaction_kind: fields.operation.transaction_kind().to_string(),
-        signature_algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        signature_algorithm_id: key_pair.scheme.algorithm_id().to_string(),
         source,
         fee: fields.fee,
         sequence: fields.sequence,
@@ -662,16 +655,14 @@ pub fn wallet_sign_offer_transaction_from_fields(
     };
     unsigned.validate().map_err(WalletSdkError::new)?;
     let signing_bytes = unsigned.signing_bytes();
-    let signature = ml_dsa_65_sign(&key_pair.private_key, &signing_bytes)
-        .map_err(|error| WalletSdkError::new(error.to_string()))?;
-    if !ml_dsa_65_verify(&key_pair.public_key, &signing_bytes, &signature) {
-        return Err(WalletSdkError::new(
-            "wallet offer transaction signature verification failed",
-        ));
-    }
+    let signature = sign_account_bytes(
+        &key_pair,
+        &signing_bytes,
+        "wallet offer transaction signature verification failed",
+    )?;
     let signed = SignedOfferTransaction {
         unsigned,
-        algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        algorithm_id: key_pair.scheme.algorithm_id().to_string(),
         public_key_hex,
         signature_hex: crypto_bytes_to_hex(&signature),
     };
@@ -1063,7 +1054,10 @@ fn validate_wallet_backup_file(backup: &WalletBackupFile) -> Result<(), WalletSd
             backup.schema
         )));
     }
-    if backup.algorithm_id != ML_DSA_65_ALGORITHM {
+    if AllowedSchemes::ml_dsa_65_only()
+        .parse(&backup.algorithm_id)
+        .is_err()
+    {
         return Err(WalletSdkError::new(format!(
             "wallet backup uses unsupported algorithm `{}`",
             backup.algorithm_id
@@ -1103,11 +1097,50 @@ fn validate_wallet_chain_id(chain_id: &str) -> Result<(), WalletSdkError> {
     Ok(())
 }
 
+// Backup v1 fixes ML-DSA-65 independently of the chain admission policy.
+pub(super) fn derive_account_signing_key(
+    backup: &WalletBackupFile,
+) -> Result<SignatureKeyPair, WalletSdkError> {
+    let seed = derive_wallet_seed(backup)?;
+    let scheme = AllowedSchemes::ml_dsa_65_only()
+        .parse(&backup.algorithm_id)
+        .map_err(|error| WalletSdkError::new(error.to_string()))?;
+    signature::keygen_from_seed(scheme, &seed)
+        .map_err(|error| WalletSdkError::new(error.to_string()))
+}
+
+pub(super) fn sign_account_bytes(
+    key: &SignatureKeyPair,
+    message: &[u8],
+    verification_error: &'static str,
+) -> Result<Vec<u8>, WalletSdkError> {
+    let signature = signature::sign(key.scheme, &key.private_key, TX_SIGNATURE_CONTEXT, message)
+        .map_err(|error| WalletSdkError::new(error.to_string()))?;
+    signature::verify(
+        key.scheme,
+        &key.public_key,
+        TX_SIGNATURE_CONTEXT,
+        message,
+        &signature,
+    )
+    .map_err(|_| WalletSdkError::new(verification_error))?;
+    Ok(signature)
+}
+
 pub fn derive_wallet_key_pair(
     backup: &WalletBackupFile,
 ) -> Result<postfiat_crypto_provider::MlDsa65KeyPair, WalletSdkError> {
-    let seed = derive_wallet_seed(backup)?;
-    Ok(ml_dsa_65_keygen_from_seed(&seed))
+    if backup.algorithm_id != ML_DSA_65_ALGORITHM {
+        return Err(WalletSdkError::new(format!(
+            "wallet backup uses unsupported algorithm `{}`",
+            backup.algorithm_id
+        )));
+    }
+    let key = derive_account_signing_key(backup)?;
+    Ok(postfiat_crypto_provider::MlDsa65KeyPair {
+        public_key: key.public_key,
+        private_key: key.private_key,
+    })
 }
 
 fn derive_wallet_seed(backup: &WalletBackupFile) -> Result<Zeroizing<[u8; 32]>, WalletSdkError> {

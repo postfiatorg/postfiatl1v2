@@ -36,7 +36,7 @@ use postfiat_types::{
     OwnedUnwrapOrder, OwnedUnwrapOrderV3, PftlUniswapMintPacketV2,
 };
 use serde::{Deserialize, Serialize};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 const PFTL_SWAP_INTENT_SCHEMA_V1: &str = "postfiat.pftl_swap.intent.v1";
 const PFTL_SWAP_SIGNED_INTENT_SCHEMA_V1: &str = "postfiat.pftl_swap.signed_intent.v1";
@@ -79,14 +79,6 @@ struct BrowserPftlSwapIntentV1 {
     policy_hash: String,
     expiry_height: u64,
     idempotency_key: String,
-}
-
-struct BrowserWalletBackup(WalletBackupFile);
-
-impl Drop for BrowserWalletBackup {
-    fn drop(&mut self) {
-        self.0.master_seed_hex.zeroize();
-    }
 }
 
 fn browser_pftl_swap_bounded_id(value: &str) -> bool {
@@ -313,20 +305,16 @@ pub fn wallet_sign_pftl_swap_intent(
     backup_json: String,
     intent_json: &str,
 ) -> Result<JsValue, JsValue> {
-    let backup_json = Zeroizing::new(backup_json);
-    let backup = BrowserWalletBackup(
-        serde_json::from_str(&backup_json)
-            .map_err(|error| JsValue::from_str(&format!("backup parse: {error}")))?,
-    );
+    let backup = parse_browser_backup(backup_json)?;
     let intent: BrowserPftlSwapIntentV1 = serde_json::from_str(intent_json)
         .map_err(|error| JsValue::from_str(&format!("PFTL swap intent parse: {error}")))?;
-    let identity = wallet_identity_from_backup(&backup.0)
+    let identity = wallet_identity_from_backup(&backup)
         .map_err(|error| JsValue::from_str(&error.to_string()))?;
     intent
-        .validate(&backup.0, &identity.address)
+        .validate(&backup, &identity.address)
         .map_err(|error| JsValue::from_str(&error))?;
     let key_pair =
-        derive_wallet_key_pair(&backup.0).map_err(|error| JsValue::from_str(&error.to_string()))?;
+        derive_wallet_key_pair(&backup).map_err(|error| JsValue::from_str(&error.to_string()))?;
     let signing_bytes = serde_json::to_vec(&intent)
         .map_err(|error| JsValue::from_str(&format!("PFTL swap intent serialize: {error}")))?;
     let signature = ml_dsa_65_sign_with_context(
@@ -1128,11 +1116,9 @@ pub fn pq_review_payment(action_json: &str) -> Result<String, JsError> {
 // - Pillar 7/8 transaction builders & delegated 0-PFT credential acceptance
 // ===========================================================================
 
-fn parse_browser_backup(backup_json: String) -> Result<BrowserWalletBackup, JsValue> {
+fn parse_browser_backup(backup_json: String) -> Result<WalletBackupFile, JsValue> {
     let backup_json = Zeroizing::new(backup_json);
-    let backup: WalletBackupFile = serde_json::from_str(&backup_json)
-        .map_err(|e| JsValue::from_str(&format!("backup parse: {e}")))?;
-    Ok(BrowserWalletBackup(backup))
+    serde_json::from_str(&backup_json).map_err(|e| JsValue::from_str(&format!("backup parse: {e}")))
 }
 
 // --- Unified v2 BIP-39 KDF ---
@@ -1259,7 +1245,7 @@ pub fn wallet_sign_nft_metadata_envelope(
     let backup = parse_browser_backup(backup_json)?;
     let metadata: nft_signing::NftMetadataInput = serde_json::from_str(metadata_json)
         .map_err(|e| JsValue::from_str(&format!("nft metadata parse: {e}")))?;
-    let signed = nft_signing::sign_nft_metadata_envelope(&backup.0, &metadata, created_at_unix_ms)
+    let signed = nft_signing::sign_nft_metadata_envelope(&backup, &metadata, created_at_unix_ms)
         .map_err(|e| JsValue::from_str(&e))?;
     to_json_js_value(&signed)
 }
@@ -1274,7 +1260,7 @@ pub fn wallet_sign_nft_claim_envelope(
     let backup = parse_browser_backup(backup_json)?;
     let claim: nft_signing::NftMigrationClaimInput = serde_json::from_str(claim_json)
         .map_err(|e| JsValue::from_str(&format!("nft claim parse: {e}")))?;
-    let signed = nft_signing::sign_nft_claim_envelope(&backup.0, &claim, created_at_unix_ms)
+    let signed = nft_signing::sign_nft_claim_envelope(&backup, &claim, created_at_unix_ms)
         .map_err(|e| JsValue::from_str(&e))?;
     to_json_js_value(&signed)
 }
@@ -1308,7 +1294,7 @@ pub fn wallet_sign_nft_transaction(
     let backup = parse_browser_backup(backup_json)?;
     let quote_response: RpcResponse = serde_json::from_str(quote_json)
         .map_err(|e| JsValue::from_str(&format!("nft quote parse: {e}")))?;
-    let signed = nft_signing::sign_nft_transaction_quote(&backup.0, &quote_response)
+    let signed = nft_signing::sign_nft_transaction_quote(&backup, &quote_response)
         .map_err(|e| JsValue::from_str(&e))?;
     to_json_js_value(&signed)
 }
@@ -1323,7 +1309,7 @@ pub fn wallet_sign_nft_transaction_fields(
     let fields: postfiat_rpc_sdk::WalletSignNftTransactionFields =
         serde_json::from_str(fields_json)
             .map_err(|e| JsValue::from_str(&format!("nft fields parse: {e}")))?;
-    let signed = nft_signing::sign_nft_transaction_fields(&backup.0, fields)
+    let signed = nft_signing::sign_nft_transaction_fields(&backup, fields)
         .map_err(|e| JsValue::from_str(&e))?;
     to_json_js_value(&signed)
 }
@@ -1394,7 +1380,7 @@ pub fn wallet_sign_identity_set_mint_v2(
     let bip39_seed64_hex = Zeroizing::new(bip39_seed64_hex);
     let params: identity_signing::IdentityMintParams = serde_json::from_str(params_json)
         .map_err(|e| JsValue::from_str(&format!("identity mint params parse: {e}")))?;
-    let bundle = identity_signing::sign_identity_set_mint_v2(&backup.0, &bip39_seed64_hex, params)
+    let bundle = identity_signing::sign_identity_set_mint_v2(&backup, &bip39_seed64_hex, params)
         .map_err(|e| JsValue::from_str(&e))?;
     to_json_js_value(&bundle)
 }
@@ -1410,9 +1396,8 @@ pub fn wallet_sign_identity_set_mint_v1(
     let nostr_v1_secret_hex = Zeroizing::new(nostr_v1_secret_hex);
     let params: identity_signing::IdentityMintParams = serde_json::from_str(params_json)
         .map_err(|e| JsValue::from_str(&format!("identity mint params parse: {e}")))?;
-    let bundle =
-        identity_signing::sign_identity_set_mint_v1(&backup.0, &nostr_v1_secret_hex, params)
-            .map_err(|e| JsValue::from_str(&e))?;
+    let bundle = identity_signing::sign_identity_set_mint_v1(&backup, &nostr_v1_secret_hex, params)
+        .map_err(|e| JsValue::from_str(&e))?;
     to_json_js_value(&bundle)
 }
 
@@ -1427,9 +1412,8 @@ pub fn wallet_sign_identity_set_rotate_v2(
     let bip39_seed64_hex = Zeroizing::new(bip39_seed64_hex);
     let params: identity_signing::IdentityRotateParams = serde_json::from_str(params_json)
         .map_err(|e| JsValue::from_str(&format!("identity rotate params parse: {e}")))?;
-    let bundle =
-        identity_signing::sign_identity_set_rotate_v2(&backup.0, &bip39_seed64_hex, params)
-            .map_err(|e| JsValue::from_str(&e))?;
+    let bundle = identity_signing::sign_identity_set_rotate_v2(&backup, &bip39_seed64_hex, params)
+        .map_err(|e| JsValue::from_str(&e))?;
     to_json_js_value(&bundle)
 }
 
@@ -1471,7 +1455,7 @@ pub fn wallet_sign_identity_rotate_account_cosig(
 ) -> Result<JsValue, JsValue> {
     let backup = parse_browser_backup(new_account_backup_json)?;
     let proof = identity_signing::sign_identity_rotate_account_cosig(
-        &backup.0,
+        &backup,
         old_account,
         identity_sequence,
     )
@@ -1487,12 +1471,9 @@ pub fn wallet_sign_identity_controller_link_proof(
     tx_sequence: u64,
 ) -> Result<JsValue, JsValue> {
     let backup = parse_browser_backup(controller_backup_json)?;
-    let proof = identity_signing::sign_identity_controller_link_proof(
-        &backup.0,
-        agent_account,
-        tx_sequence,
-    )
-    .map_err(|e| JsValue::from_str(&e))?;
+    let proof =
+        identity_signing::sign_identity_controller_link_proof(&backup, agent_account, tx_sequence)
+            .map_err(|e| JsValue::from_str(&e))?;
     to_json_js_value(&proof)
 }
 
@@ -1503,7 +1484,7 @@ pub fn wallet_sign_identity_self_unlink_proof(
     link_id: &str,
 ) -> Result<JsValue, JsValue> {
     let backup = parse_browser_backup(linked_backup_json)?;
-    let proof = identity_signing::sign_identity_self_unlink_proof(&backup.0, link_id)
+    let proof = identity_signing::sign_identity_self_unlink_proof(&backup, link_id)
         .map_err(|e| JsValue::from_str(&e))?;
     to_json_js_value(&proof)
 }
@@ -1711,7 +1692,7 @@ pub fn wallet_sign_delegated_credential_accept(
     let backup = parse_browser_backup(subject_backup_json)?;
     let input: pillar78_builders::DelegatedCredentialAcceptInput = serde_json::from_str(input_json)
         .map_err(|e| JsValue::from_str(&format!("delegated accept input parse: {e}")))?;
-    let signed = pillar78_builders::sign_delegated_credential_accept(&backup.0, &input)
+    let signed = pillar78_builders::sign_delegated_credential_accept(&backup, &input)
         .map_err(|e| JsValue::from_str(&e))?;
     to_json_js_value(&signed)
 }
