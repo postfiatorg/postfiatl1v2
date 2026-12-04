@@ -1029,7 +1029,7 @@ pub(super) fn transport_validator_serve_inner(
     // Set on a real shutdown: a request waiting for a slot then stops waiting
     // and is refused as `connection` (recorded and logged; usually not
     // delivered, as its stream is shut down in the same step).
-    let answers_cut = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let shutting_down = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut refused_streams = std::collections::VecDeque::<(Instant, TcpStream)>::new();
     let mut handles = Vec::with_capacity(max_connections);
     let (listener, shielded_verifier_prewarm) = transport_startup_after_prewarm(
@@ -1096,7 +1096,7 @@ pub(super) fn transport_validator_serve_inner(
             accept_transport_validator_connection(&listener, shutdown_signal)?
         else {
             was_shutdown = true;
-            answers_cut.store(true, Ordering::Release);
+            shutting_down.store(true, Ordering::Release);
             break 'accept_connections;
         };
         let linger = Duration::from_millis(TRANSPORT_VALIDATOR_REFUSAL_LINGER_MS);
@@ -1153,7 +1153,7 @@ pub(super) fn transport_validator_serve_inner(
         let request_slots = TransportValidatorRequestSlots {
             slots: Arc::clone(&in_flight_slots),
             pass_ending: Arc::clone(&pass_ending),
-            answers_cut: Arc::clone(&answers_cut),
+            shutting_down: Arc::clone(&shutting_down),
             idle_close_ms: TRANSPORT_VALIDATOR_IDLE_CLOSE_MS,
             request_timeout_ms: timeout_ms,
         };
@@ -1239,7 +1239,7 @@ pub(super) fn transport_validator_serve_inner(
     while handles.iter().any(|(_, handle)| !handle.is_finished()) {
         if shutdown_signal.load(Ordering::Acquire) {
             was_shutdown = true;
-            answers_cut.store(true, Ordering::Release);
+            shutting_down.store(true, Ordering::Release);
         }
         let streams = active_streams
             .lock()
@@ -1428,7 +1428,7 @@ impl Drop for TransportValidatorOpenConnection {
 struct TransportValidatorRequestSlots {
     slots: Arc<(Mutex<usize>, Condvar)>,
     pass_ending: Arc<std::sync::atomic::AtomicBool>,
-    answers_cut: Arc<std::sync::atomic::AtomicBool>,
+    shutting_down: Arc<std::sync::atomic::AtomicBool>,
     idle_close_ms: u64,
     request_timeout_ms: u64,
 }
@@ -1744,7 +1744,7 @@ fn handle_transport_validator_connection(
         // freed slot goes to whichever waiter wakes first, not to the oldest.
         let Some(slot) = acquire_transport_validator_in_flight_permit(
             &request_slots.slots,
-            &request_slots.answers_cut,
+            &request_slots.shutting_down,
         )?
         else {
             write_transport_validator_connection_refusal(
@@ -1753,8 +1753,8 @@ fn handle_transport_validator_connection(
                 &shared_state,
                 &event_writer,
                 connection_index,
-                "transport validator service stopped taking requests (a shutdown, or the end \
-                 of its pass) and did not take the request; connect again later"
+                "transport validator service is shutting down and did not take the request; \
+                 connect again later"
                     .to_string(),
             )?;
             break;

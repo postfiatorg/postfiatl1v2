@@ -229,9 +229,10 @@ late-vote relay, clock-field fetch, deliveries kept up to 90 s, the loop's
 per-peer queue), plus about 64 others: 256 + 6 x 24 + 64 = 464 at 25
 validators, 256 + 6 x 99 + 64 = 914 at 100. The example units set
 `TasksMax=4096`. Known limit: where the system refuses a thread, the
-late-vote relay, the deliveries, the all-votes prepare and precommit requests,
-the own vote and the loop's per-peer queue stop the process instead of failing
-one request, so keep `TasksMax` well above the sum.
+late-vote relay fails its attendance thread (that vote is not relayed), and
+the all-votes prepare and precommit requests, the own vote, the vote record,
+the deliveries and the loop's per-peer queue stop the process; so keep
+`TasksMax` well above the sum.
 `--max-connections` counts the connections a pass takes; refused ones do not
 count, and their rejection line is written with a 50 ms timeout so the accept
 loop does not wait on them. At the end of a pass, a
