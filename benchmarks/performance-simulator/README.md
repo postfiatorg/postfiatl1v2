@@ -3,7 +3,7 @@
 The standing performance tool of the Post Fiat L1. One command makes a new test
 chain of N validators, loads it with each transaction type that has a sender,
 measures it and writes one result file. Run it again after any change (a new
-signature type, a new vote format) and compare the two files.
+signature type, a new vote format) and compare the files.
 
 Spec: [`docs/specs/performance-simulator-v1.md`](../../docs/specs/performance-simulator-v1.md).
 The benchmark it runs is defined in
@@ -11,51 +11,95 @@ The benchmark it runs is defined in
 
 ## The one command
 
-From a checkout of the commit you want to measure, on Linux, with the
+From a clean checkout of the commit you want to measure, on Linux, with the
 repository's Rust toolchain and Python 3.10 or newer:
 
 ```bash
-scripts/performance-simulation run --template local-6 --build
+scripts/performance-simulation run --build
 ```
 
 It builds `postfiat-node` and `postfiat-rpc-sdk` in release mode, starts six
-validators as processes on this machine, runs the steps of the template, stops
-everything and prints `RESULT PASS` or `RESULT FAIL`. It takes ten to
-twenty minutes after the build, depending on the machine. It needs about
-2 GB of memory and, while it runs, about 4 GB of disk; it writes only below
-`runs/`, and after a passing run it deletes the validators' data folders and
-keeps the record (a few megabytes).
+validators as processes on this machine (template `local-6`), runs the steps,
+stops everything and prints `RESULT PASS` or `RESULT FAIL` with the checks that
+failed. It takes about twenty minutes after the build. It needs about 2 GB of
+memory and, while it runs, about 4 GB of disk; it writes only below `runs/`.
 
 The record of the run is `runs/<run id>/`:
 
 | File | What it holds |
 | --- | --- |
-| `result.json` | the build, the template and every number: the file to keep and to compare |
+| `result.json` | the binary that ran, the template and every number: the file to keep and to compare |
 | `summary.md` | the same numbers as tables |
 | `tx.jsonl` | one line per transaction |
 | `manifest.json`, `validators/`, `blocks/` | the settings, each validator's event log and samples, one whole block per step |
+| `run-state.json` | what `stop` needs to end the run's services |
+
+What a run refuses, and why:
+
+- **A binary that is not the checkout's build.** The run asks the binary which
+  revision it was built from. If that is not the checkout's commit, or the
+  checkout has uncommitted changes, it stops: otherwise a forgotten `--build`
+  would give a clean result for code that never ran. `--allow-mismatch` runs
+  anyway and writes the mismatch into the first line of the result.
+- **A template made for another mode.** `default-25` is for MACHINES mode; it
+  does not start 25 validators on this machine unless you pass
+  `--force-template`.
+
+## How a run ends
+
+Ctrl-C, `kill`, a closed terminal and an error all end a run the same way: every
+process it started is stopped, the records are fetched, and a result is written
+that says `interrupted` or carries the error. If the command itself is killed
+with `kill -9`, nothing can clean up; then
+
+```bash
+scripts/performance-simulation stop runs/<run id>
+```
+
+stops the run's services from its folder alone. Left alone, each service also
+ends by itself at a time limit set from the template.
+
+After a run the chain's keys and the wallet seeds are deleted from the run
+folder. A passing run also deletes the validators' data folders; a failed run
+keeps them (several GB for `local-6`) until you delete the folder.
+
+## After a change: is it slower, bigger, heavier?
+
+A time on a shared machine moves between two runs of the same code, so one run
+before and one after cannot judge a time. Make two runs of the old code, then
+one of the new:
+
+```bash
+git checkout main      && scripts/performance-simulation run --build    # before, 1
+                          scripts/performance-simulation run            # before, 2
+git checkout my-branch && scripts/performance-simulation run --build    # after
+scripts/performance-simulation compare runs/<after> runs/<before 1> --old-repeat runs/<before 2>
+```
+
+`compare` answers with one of four verdicts (its exit code in brackets):
+
+| Verdict | Meaning |
+| --- | --- |
+| PASS (0) | every number was judged and none is worse |
+| FAIL (1) | a number is worse or missing, or the new run itself failed |
+| NOT DECIDED (3) | sizes and memory hold, but times were not judged because the old side has one run. Not a pass |
+| NOT COMPARABLE (4) | different template, size, machine or mode; a failed old run; a binary that was not its checkout's build |
+
+Block sizes decide at 1 %, memory at 5 %, a time at twice its measured spread
+between the old runs and at least 10 %. With one run on each side only a median
+time more than twice as slow fails. A number the old run has and the new one
+lacks fails.
+
+`run --against runs/<before 1> --against runs/<before 2>` does the comparison at
+the end of the run and exits with its code.
 
 ## How a second person repeats a run
 
-1. Check out the commit named in the earlier result (`build.commit`).
-2. Run the same template: `scripts/performance-simulation run --template local-6 --build`.
-3. Compare: `scripts/performance-simulation compare runs/<your run> <the earlier result.json>`.
-
-`compare` lists every number of both runs with its change in percent. Block
-sizes and memory decide its result; in LOCAL mode times are listed and marked
-but decide only with `--gate-times`, for two runs on an idle machine. It refuses
-two runs of different templates or sizes, and two LOCAL runs from different
-machines: a LOCAL number depends on the machine, so on your own machine first
-make your own earlier run (step 2 on the old commit), then the new one, and
-compare those two.
-
-## After a change
-
-```bash
-git checkout main && scripts/performance-simulation run --template local-6 --build   # before
-git checkout my-branch && scripts/performance-simulation run --template local-6 --build   # after
-scripts/performance-simulation compare runs/<after> runs/<before>
-```
+1. Check out the commit named in the earlier result (`build.commit`) and build.
+2. Run the same template: `scripts/performance-simulation run --build`.
+3. A LOCAL number depends on the machine, so `compare` refuses results from
+   another machine. On your own machine make your own earlier runs (the block
+   above), then compare those.
 
 ## Templates
 
@@ -63,22 +107,23 @@ scripts/performance-simulation compare runs/<after> runs/<before>
 
 | Template | Validators | Mode |
 | --- | --- | --- |
-| `default-25` | 25 | MACHINES |
-| `validators-20`, `validators-30` | 20, 30 | MACHINES |
-| `local-6` | 6 | LOCAL |
-| `local-4-smoke` | 4 | LOCAL; one minute; checks the tool, not the chain |
+| `local-6` | 6 | LOCAL; the default of `run` |
+| `local-4-smoke` | 4 | LOCAL; one to two minutes; checks the tool, not the chain |
 | `local-4-json-control` | 4 | LOCAL; ten minutes; expected to FAIL: it shows the long-run check catching a slowdown that is known to be there |
+| `default-25` | 25 | MACHINES; the default of `run --mode machines` |
+| `validators-20`, `validators-30` | 20, 30 | MACHINES |
 
 `--validators N` runs any template at another size.
 
 ## Transaction types
 
-Sent: the normal payment (transfer), the order-book swap, and the NAVCoin
-reserve proof on the `ledger-transparent` profile (no proof check). Stubbed,
-each with its reason in every result: the fast payment, governance, the Solana
-bridge in and out, and the private payment. They cannot reach a chain whose
-validators run the block loop until the loop proposes governance and shielded
-batches.
+Sent: the normal payment (transfer) and the order-book swap. Sent without its
+proof check: the NAVCoin reserve proof (on the `ledger-transparent` profile).
+Stubbed, each with its reason in every result: the fast payment, governance, the
+Solana bridge in and out, and the private payment. They cannot reach a chain
+whose validators run the block loop until the loop proposes governance and
+shielded batches. Every result and every comparison says in its head how many of
+the eight rows were measured.
 
 ## MACHINES mode
 
@@ -88,37 +133,25 @@ scripts/performance-simulation run --mode machines --inventory my-hosts.json --b
 ```
 
 The inventory is an ordered list of hosts, one validator per host;
-[`inventory.example.json`](inventory.example.json) shows the format. The
-machines must accept SSH from this one with a key from your agent, allow the p2p
-ports between each other, and be throwaway machines: the run starts a new test
-chain on them and deletes its folder afterwards.
+[`inventory.example.json`](inventory.example.json) shows the format. Each host
+needs its public SSH host key in `host_key` (what
+`ssh-keyscan -t ed25519 <address>` prints after the address); the run pins it
+and refuses a machine that answers with another key. Before anything is copied,
+a read-only preflight checks that every host is reachable, is a different
+machine from the others, runs no `postfiat-node` already, and has the tools,
+disk and free ports a run needs. The machines must accept SSH from this one with
+a key from your agent, allow the p2p ports between each other, and be throwaway
+machines: the run starts a new test chain on them and deletes its folder
+afterwards.
 
 **MACHINES mode is written and unit-tested and has not been run on machines.**
 Treat its first run as a rehearsal of the tool.
 
-## The sample
+## The samples
 
-[`samples/`](samples/) holds the result of a LOCAL run of `local-6` on
-4 December 2026 (`…a1ceaabb5.result.json` with its summary, its transaction
-record and the byte account of one of its blocks), the result of an earlier run
-of the same template on the same machine (`…bdf79d75d.earlier-run.result.json`),
-the result of the positive control, which is meant to fail
-(`…json-control.expected-fail.result.json`), and a short run of the smoke steps
-at 25 validators on that machine (`…local-25-smoke.result.json`). They show the format
-and are that one machine's local reference. They are not the 25-machine
-baseline. The machine was shared with other work during both runs; comparing the
-two shows how much a time under load moves between two runs of the same code:
-
-```bash
-scripts/performance-simulation summary benchmarks/performance-simulator/samples/2026-12-04-local-6-a1ceaabb5.result.json
-scripts/performance-simulation compare \
-  benchmarks/performance-simulator/samples/2026-12-04-local-6-a1ceaabb5.result.json \
-  benchmarks/performance-simulator/samples/2026-12-04-local-6-bdf79d75d.earlier-run.result.json
-```
-
-Block sizes and memory repeat between runs on a shared machine. Times under
-many senders do not: before a difference in them is blamed on a change, run both
-commits on an idle machine, or several times.
+[`samples/`](samples/) holds results of LOCAL runs on one machine. They show the
+format and are that machine's local reference. They are not the 25-machine
+baseline. The spec's Section 11 reads them.
 
 ## Tests
 
