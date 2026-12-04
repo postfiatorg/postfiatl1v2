@@ -56,11 +56,11 @@ fn rpc_serve_drain(
         data_dir: options.data_dir.clone(),
     })
     .map_err(|error| format!("rpc serve status failed: {error}"))?;
-    // A read summary not written from this database at its current meta (a
-    // file replaced in place keeps path, inode and tip) is removed once here;
-    // after this, every commit removes and rewrites it.
-    postfiat_node::validate_rpc_read_summary(&options.data_dir)
-        .map_err(|error| format!("rpc serve read summary check failed: {error}"))?;
+    // The read summary is removed once here, unread (a database replaced in
+    // place keeps path, inode and tip); reads use the store until the next
+    // commit writes one. One that cannot be removed stops start-up.
+    postfiat_node::remove_rpc_read_summary_at_start_up(&options.data_dir)
+        .map_err(|error| format!("rpc serve read summary removal failed: {error}"))?;
     let reconciled_terminal_entries = reconcile_terminal_mempool_entries(&options.data_dir)
         .map_err(|error| format!("rpc serve terminal mempool reconciliation failed: {error}"))?;
     if reconciled_terminal_entries > 0 {

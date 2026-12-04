@@ -154,9 +154,10 @@ sidecar files alongside the transactional store (`crates/node/src/fastpay_recove
   `fastpay_recovery_committee` without opening `redb` while it names the
   sidecar's tip and database file (path and inode); otherwise they read the
   store. A commit that cannot remove it does not start; `postfiat-storage-verify`,
-  `history-prune` and a storage migration remove it; `rpc-serve` removes a
-  stale one at start-up. After restoring or replacing `redb` in place, delete
-  it. Not hashed or replicated.
+  `history-prune` and a storage migration remove it; `rpc-serve` removes it
+  at start-up without opening `redb` (one it cannot remove stops start-up).
+  After restoring or replacing `redb` in place, delete it before starting the
+  services: the validator's own reads use it too. Not hashed or replicated.
 - **Commit-time WAL pruning:** `prune_fastpay_speculative_wal_after_block_commit`
   runs inside `apply_transactional_ordered_commit_delta()` after each block
   commit so anchored records are removed immediately (`v2.wal` drops to `0 B`),

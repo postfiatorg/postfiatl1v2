@@ -650,7 +650,7 @@ fn read_summary_reports_the_orchard_activation_as_the_store() {
 
 /// A summary written without the sound-circuits activation height (by a build
 /// before the field) is not answered: `status` reads the store, and
-/// `rpc-serve`'s start-up check removes it.
+/// `rpc-serve`'s start-up removal removes it.
 #[test]
 fn read_summary_without_the_sound_circuits_height_falls_back_to_the_store() {
     let chain = SummaryChain::new("orchard-activation-old");
@@ -682,7 +682,8 @@ fn read_summary_without_the_sound_circuits_height_falls_back_to_the_store() {
         orchard_activation(&report),
         orchard_activation(&status(options()).expect("store status"))
     );
-    assert!(crate::rpc_read_summary::validate_rpc_read_summary(&chain.dir).expect("validate"));
+    crate::rpc_read_summary::remove_rpc_read_summary_at_start_up(&chain.dir)
+        .expect("start-up removal");
     assert!(!summary_path.exists());
     let _ = std::fs::remove_dir_all(&chain.root);
 }

@@ -578,10 +578,7 @@ fn isolated_receipts_and_status_answer_during_a_validator_commit() {
 /// One committed transfer in a transactional consensus-v2 node, as in the commit-window test.
 #[cfg(target_os = "linux")]
 fn committed_transactional_node(chain_id: &str) -> (PathBuf, PathBuf) {
-    use postfiat_node::{
-        apply_batch, create_transfer_batch, init_consensus_v2, ApplyBatchOptions,
-        BatchTransferOptions, InitConsensusV2Options,
-    };
+    use postfiat_node::{init_consensus_v2, InitConsensusV2Options};
     let root = unique_root();
     let data_dir = root.join("node");
     init_consensus_v2(InitConsensusV2Options {
@@ -593,12 +590,20 @@ fn committed_transactional_node(chain_id: &str) -> (PathBuf, PathBuf) {
         storage_activation_height: Some(1),
     })
     .unwrap();
+    commit_transfer(&root, &data_dir, chain_id);
+    (root, data_dir)
+}
+
+/// One more transfer block through the validator's commit path.
+#[cfg(target_os = "linux")]
+fn commit_transfer(root: &Path, data_dir: &Path, chain_id: &str) {
+    use postfiat_node::{apply_batch, create_transfer_batch, ApplyBatchOptions, BatchTransferOptions};
     let backup =
         postfiat_rpc_sdk::wallet_backup_from_master_seed(chain_id, "ab".repeat(32), 0).unwrap();
     let key = postfiat_rpc_sdk::derive_wallet_key_pair(&backup).unwrap();
     let batch_file = root.join("transfer.batch.json");
     create_transfer_batch(BatchTransferOptions {
-        data_dir: data_dir.clone(),
+        data_dir: data_dir.to_path_buf(),
         key_file: Some(data_dir.join(postfiat_node::FAUCET_KEY_FILE)),
         to: postfiat_crypto_provider::address_from_public_key(&key.public_key),
         amount: 250_000,
@@ -606,13 +611,66 @@ fn committed_transactional_node(chain_id: &str) -> (PathBuf, PathBuf) {
     })
     .unwrap();
     let rows = apply_batch(ApplyBatchOptions {
-        data_dir: data_dir.clone(),
+        data_dir: data_dir.to_path_buf(),
         batch_file,
         certificate_file: None,
     })
     .unwrap();
     assert!(rows[0].accepted);
-    (root, data_dir)
+}
+
+/// `rpc-serve` removes the read summary at start-up without opening the
+/// database, whatever it holds: the current tip's, an older tip's, or one
+/// written from another database file. Reads fall back to the store until
+/// the next commit. A summary it cannot remove stops start-up, named.
+#[cfg(target_os = "linux")]
+#[test]
+fn rpc_serve_removes_the_read_summary_at_start_up() {
+    use postfiat_rpc_sdk::status_request;
+    let chain_id = "summary-start-up";
+    let (root, data_dir) = committed_transactional_node(chain_id);
+    let summary_file = data_dir.join(postfiat_storage::transactional::RPC_READ_SUMMARY_FILE);
+    let start = |case: &str| {
+        assert!(summary_file.is_file(), "{case}: no summary before start-up");
+        let port = free_port();
+        let ready = root.join(format!("{case}.ready.json"));
+        let mut rpc = spawn_rpc_serving(&data_dir, &ready, port, false, 1);
+        wait_for_file(&ready);
+        assert!(!summary_file.exists(), "{case}: the summary survives start-up");
+        let reply = rpc_call(port, &status_request(case));
+        assert!(reply.ok, "{case}: {:?}", reply.error);
+        assert!(rpc.wait().unwrap().success(), "{case}: rpc-serve failed");
+    };
+    let tip_summary = fs::read(&summary_file).expect("the commit wrote a summary");
+    start("current");
+    // An older tip's summary: block 1's, with the database at block 2.
+    commit_transfer(&root, &data_dir, chain_id);
+    fs::write(&summary_file, &tip_summary).unwrap();
+    start("older-tip");
+    // The current tip's summary, written from another database file: a copy
+    // renamed over the live path (new inode, same path and tip).
+    commit_transfer(&root, &data_dir, chain_id);
+    let tip_summary = fs::read(&summary_file).expect("the commit wrote a summary");
+    let summary: serde_json::Value = serde_json::from_slice(&tip_summary).unwrap();
+    let db_path = PathBuf::from(summary["db_path"].as_str().expect("db_path"));
+    let copy = db_path.with_extension("copy");
+    fs::copy(&db_path, &copy).unwrap();
+    fs::rename(&copy, &db_path).unwrap();
+    start("another-database-file");
+    // A directory left at the summary's path cannot be removed: start-up stops
+    // and names it.
+    fs::create_dir(&summary_file).unwrap();
+    let ready = root.join("undeletable.ready.json");
+    let rpc = spawn_rpc_serving(&data_dir, &ready, free_port(), false, 1);
+    let output = rpc.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "rpc-serve started: {stderr}");
+    assert!(!ready.exists());
+    assert!(
+        stderr.contains(&summary_file.display().to_string()),
+        "the error does not name the summary: {stderr}"
+    );
+    fs::remove_dir_all(root).unwrap();
 }
 
 /// The receipt reader takes its snapshot from the validator's handle. If the

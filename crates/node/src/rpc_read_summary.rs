@@ -196,43 +196,14 @@ pub(super) fn current_rpc_read_summary(store: &NodeStore) -> Option<RpcReadSumma
     summary.names(&sidecar).then_some(summary)
 }
 
-/// Removes the read summary unless it was written from the live database file
-/// at its current meta (the whole meta, path and inode). `rpc-serve` calls it
-/// once at start-up, where it reads the store anyway: a database replaced in
-/// place (same path, inode and tip) passes the tip-sidecar binding, and the
-/// validator may not restart to reconcile it. Returns whether it removed one.
-pub fn validate_rpc_read_summary(data_dir: &Path) -> io::Result<bool> {
-    let path = data_dir.join(RPC_READ_SUMMARY_FILE);
-    if !path.exists() {
-        return Ok(false);
-    }
-    let store = NodeStore::new(data_dir);
-    let current = {
-        let _lease = store.transactional_store_lease()?;
-        if !store.transactional_storage_active()? {
-            false
-        } else {
-            let transactional = store.transactional_store()?;
-            let meta = transactional.meta()?;
-            let (db_path, db_ino) = crate::fastpay_recovery_node::transactional_database_identity(
-                transactional.database_path(),
-            )?;
-            std::fs::read(&path)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<RpcReadSummaryV1>(&bytes).ok())
-                .is_some_and(|summary| {
-                    summary.schema == RPC_READ_SUMMARY_SCHEMA_V1
-                        && summary.meta == meta
-                        && summary.db_path == db_path
-                        && summary.db_ino == db_ino
-                })
-        }
-    };
-    if current {
-        return Ok(false);
-    }
-    remove_rpc_read_summary(data_dir)?;
-    Ok(true)
+/// Removes the read summary; `rpc-serve` calls it once at start-up. Reads
+/// fall back to the store until the validator's next commit writes a fresh
+/// one, so the removal is always safe, and it also drops a summary of a
+/// database replaced in place (same path, inode and tip), which the
+/// tip-sidecar binding cannot tell apart. Opens no database and takes no
+/// lock. A summary that cannot be removed is an error that names it.
+pub fn remove_rpc_read_summary_at_start_up(data_dir: &Path) -> io::Result<()> {
+    remove_rpc_read_summary(data_dir)
 }
 
 /// `status` from the read summary, with the validator-registry update count
