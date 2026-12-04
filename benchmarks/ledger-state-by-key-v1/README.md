@@ -24,6 +24,11 @@ The load between sizes is not timed as block work. It uses blocks of 200,000 new
 |---|---|
 | `local-disk-sha3-384/summary.md`, `blocks.tsv` | The main run: SHA3-384, sizes 11,000 to 11,000,000, on the server's local disk |
 | `local-disk-sha3-384-no-prune/summary.md`, `blocks.tsv` | The main run's store at 11,000,000 entries, continued with pruning left out of the block (`--resume true --keep-versions 1000000000`) |
+| `local-disk-sha3-384-prune-after/` | A second store at 11,000,000 entries: pruning after each block in a durable transaction of its own, timed in the last column (`--keep-versions 1000000000 --prune-after true`) |
+| `local-disk-sha3-384-cold/` | The same store with the operating system's cached pages of the file dropped before every block (`--cold true`), pruning inside the block |
+| `local-disk-sha3-384-cold-prune-after/` | Cold, with pruning after each block in its own transaction |
+| `local-disk-sha3-384-in-place/` | A third store, all four sizes, with one version of the tree kept in place (`--in-place true`): nothing to prune |
+| `local-disk-sha3-384-in-place-cold/` | That store at 11,000,000 entries, cold |
 | `local-disk-sha-384/summary.md`, `blocks.tsv` | The same as the main run with SHA-384, sizes to 1,100,000 |
 | `network-volume-sha3-384/summary.md`, `blocks.tsv` | SHA3-384 on the server's network volume, sizes to 1,100,000 |
 | `machine.txt` | The machine and the commands |
@@ -41,6 +46,9 @@ STATE_TREE_HASH=sha-384 cargo test --release -p postfiat-state-tree-prototype
 The full run took 19 minutes, most of it the load, and needs about 35 GB of disk. It writes `summary.md` and `blocks.tsv` into the folder.
 
 ## Limits
+
+- `--cold` drops the operating system's cache, not the store's own 1 GiB cache, and the server's disk is not a validator's. It is not a run on an 8 GB machine.
+- Blocks are timed one at a time. The separate pruning transaction is timed after each block, not while racing the next block's commit.
 
 - A shared 32-thread server, busy with other work, not pinned to a core. Not a validator machine.
 - The operating system's page cache held the file. No cold run.

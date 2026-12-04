@@ -25,3 +25,11 @@ state-tree-bench --dir run1                                   # local-disk-sha3-
 state-tree-bench --dir run1 --resume true --sizes 11000000 --keep-versions 1000000000 --flat-max 0   # local-disk-sha3-384-no-prune
 STATE_TREE_HASH=sha-384 state-tree-bench --dir sha384 --sizes 11000,110000,1100000   # local-disk-sha-384
 state-tree-bench --dir vol-sha3 --sizes 11000,110000,1100000  # network-volume-sha3-384
+state-tree-bench --dir run2 --sizes 11000000 --touch 10 --blocks 1 --flat-max 0     # builds the second store
+state-tree-bench --dir run2 --resume true --sizes 11000000 --flat-max 0 --keep-versions 1000000000 --prune-after true   # local-disk-sha3-384-prune-after
+state-tree-bench --dir run2 --resume true --sizes 11000000 --flat-max 0 --cold true                                      # local-disk-sha3-384-cold
+state-tree-bench --dir run2 --resume true --sizes 11000000 --flat-max 0 --cold true --keep-versions 1000000000 --prune-after true   # local-disk-sha3-384-cold-prune-after
+state-tree-bench --dir run3 --in-place true --flat-max 0                                                                 # local-disk-sha3-384-in-place
+state-tree-bench --dir run3 --in-place true --resume true --sizes 11000000 --flat-max 0 --cold true                      # local-disk-sha3-384-in-place-cold
+
+# Bulk load of 9.9 million entries in the three stores: 938.2 s, 817.4 s, 810.1 s

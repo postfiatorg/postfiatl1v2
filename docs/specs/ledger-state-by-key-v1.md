@@ -1,22 +1,27 @@
 # Ledger State By Key v1
 
 > **Status:** design for review, 4 December 2026. Nothing here is built except slice 0, a prototype that is not wired into the node (`crates/state_tree_prototype`). Code references are to `main` at `bdf79d75d`. This is step 3 of the repair proposed in pull request [#506](https://github.com/postfiatorg/postfiatl1v2/pull/506) (`docs/architecture/ledger-growth-and-consensus-state.md` on that branch, by Domagoj); steps 1 and 2 are his and are not changed here. It applies to the **new chain** of [milestone 11](https://github.com/postfiatorg/postfiatl1v2/blob/docs/big-milestone/big_milestone/pillars/11-network-scaling-and-expanded-testing.md), from its first block. It is consensus-critical. A separate security reviewer reads it before any slice after slice 0 starts; section 8 lists what I assumed and what I am unsure of.
+>
+> **How to read it.** The design that would be built is sections 2.2 to 2.10 and the rules of 4.1. Section 3 is an inventory of today's code. Section 6.2 is evidence from a prototype that differs from the design in stated ways. Section 7 is for the founder. Section 8 is for the security reviewer.
 
 ## What this guarantees, and what it does not
 
 **Guaranteed by the design (once built and its tests pass):**
 
-- The work a validator does for one block depends on the entries that block reads and writes, times the logarithm of the ledger's size. It does not depend on the ledger's size directly. Slice 0 measures this (section 6.2).
+- The **counted work** a validator does for one block (store reads, store writes, hash calls) is bounded by the entries that block reads and writes, times the logarithm of the ledger's size. It does not grow in step with the ledger. Slice 0 counts it and times it (section 6.2).
+- A block's validity depends only on the block, the entries and the genesis file. It never depends on history a validator may have pruned (R27).
 - Every validator derives the same state root from the same set of entries, whatever order the entries were written in and whatever was pruned.
 - Any single entry, or its absence, can be proven against the state root with about 1.2 KB of hashes at 11 million entries (measured, 6.2).
 - A crash leaves the store at one block or the block before it, never between.
 
 **Not guaranteed, and not claimed:**
 
+- **Wall-clock time is not bounded by this design alone.** It also depends on the disk and on how much of the store fits in memory. In slice 0, on a server with far more memory than a validator, a block of 1,000 writes took 2.57 times longer on a store a hundred times larger; the counted work grew 2.1 times. With the operating system's cache dropped before each block, the same block took 1.0 to 1.3 s at 11 million entries. The validator of decision 8 has 8 GB of memory and the store at 11 million entries is 30 GB, so the validator's own numbers have to be measured (slice 0b).
 - It does not make the first sync, a snapshot, the import at genesis or an offline audit independent of the ledger's size. Those read every entry once. Only per-block work is bounded.
 - It does not bound the ledger's size. It makes a large ledger cheap per block. What may create entries, and what that costs, is rule R22 and still has to be filled in per kind of entry.
 - It does not give lightweight validators (step 4 of #506). It gives the proofs they need. Ordered scans, such as the best offer in a book, have no proof in this design (question Q9).
-- The numbers in section 6.2 are from a prototype on a shared server, not from a validator. The durable write depends on the disk more than on anything in this design.
+- The numbers in section 6.2 are from a prototype on a shared server with 122 GB of memory, not from a validator. They show the direction. They do not show that a validator meets a budget.
+- It does not shrink history. Fast-payment certificates leave the state, not the disk (2.6).
 
 ## 1. The requirement
 
@@ -31,9 +36,9 @@
 
 | # | Quantity | Target | Slice 0 measured (section 6.2; shared server, not a validator) |
 |---|---|---:|---:|
-| N1 | State work for a block that writes 1,000 entries: reads, value writes, tree update, root, durable commit. Median | 250 ms | 391 ms with pruning inside the block, of which 259 ms is the commit; 199 ms with pruning outside it |
-| N2 | The same for a block that writes 10 entries. Median | 20 ms | 8.3 ms |
-| N3 | Ratio of N1 at 11 million entries to N1 at 1.1 million (ten times fewer) | at most 1.5 | 1.26. Against 110,000 entries (a hundred times fewer): 2.57 |
+| N1 | State work for a block that writes 1,000 entries: reads, value writes, tree update, root, durable commit. Median | 250 ms | **Missed as first built:** 391 ms with pruning inside the block, of which 259 ms is the commit. With pruning after the block: 187 ms for the block, then 218 ms for the pruning transaction. Cold: 1,006 to 1,278 ms |
+| N2 | The same for a block that writes 10 entries. Median | 20 ms | 8.3 ms warm; 22 to 34 ms cold |
+| N3 | Counted work for the block of N1 at 11 million entries against 110,000 entries (a hundred times fewer): hash calls, tree nodes written | at most 2.5 times | 2.08 times the hash calls, 1.50 times the nodes. Wall-clock time over the same step: 2.57 times; over the last ten-fold step: 1.26 times |
 | N4 | State roots computed per block per validator | 1 | not measured: needs the node |
 | N5 | Proof of one entry: bytes, mean | at most 2,000 | 1,236; largest of 400: 1,779 |
 | N6 | Checking one proof, native code | at most 100 µs | 14 µs |
@@ -44,6 +49,8 @@
 For contrast, today's method (one hash pass over every entry) on the same store took 143.7 s at 11 million entries (11.1 GB), before any decode, encode or write.
 
 N1 and N2 are the budgets I propose. They are for the founder to set with the other budgets of the Network P0s plan (section 7, Q12).
+
+**Entries are not transactions.** From the namespace table of 2.2, a plain transfer writes about 3 entries (two accounts and the ordered-history entry, shared by the block). A fast payment with one input and two outputs writes about 5: a fence, a fenced-input entry, the spent object and two new objects. So a block of 1,000 writes is roughly 200 to 300 payments. This is a count from the design, not a measurement. It also means 10 million fast payments are more than 10 million entries: each adds at least one fenced-input entry of about 100 bytes. The benchmark's 11 million entries understate that store by about half in entry count and by one level of tree depth.
 
 ## 2. The design
 
@@ -67,7 +74,9 @@ N1 and N2 are the budgets I propose. They are for the founder to set with the ot
 An entry is a pair (key, value).
 
 - **Key.** `namespace` (2 bytes, big-endian) followed by the entry's id bytes. The namespace list is fixed at genesis. A new namespace needs an activation height.
-- **Value.** A version byte followed by the canonical binary encoding of the entry. The stored bytes are the committed bytes: what is hashed for the root is exactly what is in the table. There is no second encoding. JSON is not used for stored or committed state.
+- **Value.** A version byte followed by the canonical binary encoding of the entry. These are the **committed bytes**: `value_hash` is taken over exactly them, and there is no second encoding. JSON is not used for stored or committed state.
+- **The stored row** is the committed bytes inside the store's existing envelope: one envelope-version byte and a 48-byte integrity tag keyed by the validator's local integrity key (`authenticated_value`, `crates/storage/src/transactional.rs:4304`). The envelope is local. It is in no hash and no proof, and differs between validators. It costs 49 bytes a row.
+- **Encoding rules** that every entry type follows (the per-type layouts are slice 2): integers are fixed-width and big-endian; a byte string is a 4-byte big-endian length and the bytes; a list is a 4-byte count and its items in an order the type defines; an optional field is one byte, 0 or 1, then the value; an enum is one tag byte; there is no padding and no trailing byte; an unknown version byte is refused.
 - **Presence.** An entry is present or absent. A namespace never stores an "empty" value; where an empty record would be written, the entry is deleted.
 
 Today's ledger is the 53 fields of `LedgerState` (`crates/types/src/market_nav_asset_types.rs:3766-3887`), most of them lists searched front to back (for example `account()` at `:4371`). Each field becomes one namespace, or a fixed single entry when it is one small record. The same is done for governance, the validator registry, the shielded state and the bridge state, which are also single values today (`crates/storage/src/transactional.rs:103-110`).
@@ -84,13 +93,15 @@ Today's ledger is the 53 fields of `LedgerState` (`crates/types/src/market_nav_a
 | `fastpay_policy`, `fastpay_committee` | none; committee epoch | one record; list of at most 64 | Small, read whole |
 | `supply_native`, `supply_asset` | none; asset id | none: summed from whole collections on every root (`crates/node/src/state_commitment.rs:594-650`) and around replayed effects (`crates/node/src/block_replay_wallet.rs:3127`) | Running totals (R11) |
 | `history_ordered` | none | the ordered-history accumulator in the root (`state_commitment.rs:88-102`) | One entry, changes every block |
+| `ordered_batch` | batch id | none: looked up in the history table `ordered_by_id_v1` (`next_ordered_history_commitment`, `crates/storage/src/transactional.rs:1010-1040`) | One small entry per block. In the state because a block is invalid if its batch id was used before (R27) |
 | NAV, vault bridge, PFTL-Uniswap, fast-lane, finality and route fields | the id each record already has | lists and maps | One namespace per field |
 | `governance_*`, `validator` | per record | one 3.7 MB value; one 24 KB value | |
 | `orchard_nullifier`, `orchard_anchor`, `orchard_output`, `orchard_root` | nullifier; anchor; position; index | lists inside one value, scanned (`crates/types/src/shielded_bridge_governance.rs:357-358`, `:409-410`) | The Orchard note tree itself is unchanged (below) |
 | `bridge_*` | per record | one small value | |
-| `chain` | none | chain id, genesis hash and protocol version, hashed into the root first (`state_commitment.rs:69-75`) | Also bound in the header root (2.5) |
 
-Slice 2 fixes the exact key of every namespace and proves, on the public snapshot of the live chain, that turning the ledger into entries and back gives the same ledger.
+The chain id, genesis hash and protocol version, which today are hashed into the root first (`state_commitment.rs:69-75`), are not entries. They are bound in the header root (2.5). Keeping the genesis hash out of the tree is what lets the genesis file name the first tree root (section 5).
+
+Slice 2 fixes the exact key of every namespace and proves the conversion on the public snapshot of the live chain (R7).
 
 **The Orchard note tree is not replaced.** Its hash (Sinsemilla) and depth are fixed by the circuit (`crates/privacy_orchard/src/verify.rs:55`). Its frontier becomes one entry. Nullifiers and anchors become keyed entries, so "was this nullifier used" is one read and not a scan.
 
@@ -110,11 +121,11 @@ Slice 2 fixes the exact key of every namespace and proves, on the public snapsho
 
 - **The flat hash** is what must go.
 - **The lattice hash** updates fastest but proves nothing about one entry. Step 4 of #506, bridges and light clients all need single-entry proofs. Rejected.
-- **The Merkle Patricia trie** works and is widely deployed. It is rejected for three reasons: its proofs are three to four times larger; its three node kinds and their encoding are a known source of consensus faults; and it is the most expensive of the three to check inside an SP1 guest.
+- **The Merkle Patricia trie** works and is widely deployed. It is rejected for three reasons: its proofs are three to four times larger; its three node kinds and their encoding are a known source of consensus faults; and a verifier hashes about twice the bytes per proof (6 nodes of about 780 bytes against 24 inputs of 97), which is what a guest pays for.
 - **Verkle trees** and other curve-based commitments are rejected without a table row: they are not post-quantum.
 - **Chosen: the sparse Merkle tree with the lone-leaf shortcut.** A proof is a plain list of sibling hashes. The verifier is about 30 lines (`verify_proof`, `crates/state_tree_prototype/src/lib.rs`). The root is a function of the set of entries and nothing else.
 
-**Build it in this repository, not on the `jmt` crate.** The public `jmt` crate implements the same tree. As I recall it, it fixes digests at 32 bytes; I did not check its source in this work (section 8). This chain needs 48 (2.4). The tree, its proofs and its store are under 900 lines in the prototype, small enough to review line by line, and it must run on redb.
+**Build it in this repository, not on the `jmt` crate.** The public `jmt` crate implements the same tree, with digests fixed at 32 bytes (`KeyHash(pub [u8; 32])`, read on docs.rs on 4 December 2026). This chain needs 48 (2.4). The tree, its proofs and its store are under 900 lines in the prototype, small enough to review line by line, and it must run on redb.
 
 **The tree, exactly.** `H` is the chain's 48-byte hash. Every input starts with one tag byte.
 
@@ -126,7 +137,7 @@ Slice 2 fixes the exact key of every namespace and proves, on the public snapsho
 | inner hash | `H(0x01 ‖ left ‖ right)` |
 | empty subtree | 48 zero bytes |
 
-Take all `key_hash` values as 384-bit strings. `T(S, d)` is the hash of the set `S` of entries whose first `d` bits agree:
+Take all `key_hash` values as 384-bit strings. Bit 0 is the most significant bit of byte 0; bit `i` is bit `7 − (i mod 8)` of byte `i / 8`. `T(S, d)` is the hash of the set `S` of entries whose first `d` bits agree:
 
 - `S` empty: the empty subtree;
 - `S` has one entry: its leaf hash, at whatever depth this happens;
@@ -134,9 +145,10 @@ Take all `key_hash` values as 384-bit strings. `T(S, d)` is the hash of the set 
 
 The tree root is `T(all entries, 0)`. This is `reference_root` in the prototype, 15 lines. The stored tree is an index for computing the same value from the changed entries only:
 
-- A stored **inner node** covers 4 bits of the path and holds up to 16 children. For each child it holds: its hash, whether it is a leaf, and the height at which it was last written.
-- A stored **leaf node** holds `key_hash` and `value_hash`.
-- A node's storage key is (height it was written at, path from the root in 4-bit steps). A block writes new nodes under its own height and never overwrites an old one. The node heights are storage addresses only. They are in no hash.
+- A stored **inner node** covers 4 bits of the path, most significant first, and holds up to 16 children. For each child it holds: its hash, whether it is a leaf, and the height at which it was last written. An inner node exists at a path only when two or more entries lie under it.
+- A stored **leaf node** holds `key_hash`, `value_hash` and the key itself. It sits one 4-bit step below the deepest inner node on its path.
+- The 16 children of an inner node are the bottom of a 4-level binary tree. The hash of any half, quarter or pair of them follows `T`: no child gives the empty subtree; exactly one child that is a leaf gives that leaf's hash; anything else gives the inner hash of its two halves. So a lone leaf is lifted to the binary depth `T` puts it at, although it is stored at a 4-bit boundary.
+- A node's storage key is (height it was written at, path from the root in 4-bit steps). A block writes new nodes under its own height and never overwrites an old one. The node heights are storage addresses only. They are in no hash. How nodes are stored is therefore local and not a consensus rule: slice 0 also ran with one version of the tree stored under the path alone, got the same roots, and found no gain (6.2).
 
 **Update cost.** A changed entry rewrites the nodes on its path: `log16 N` stored nodes, 6 at 11 million. Entries of one block share the top of their paths.
 
@@ -153,9 +165,9 @@ The tree root is `T(all entries, 0)`. This is `reference_root` in the prototype,
 
 ### 2.5 The header root, and who verifies against it
 
-**The header root.** `state_root = H(0x04 ‖ "postfiat.state.sbk1" ‖ chain id ‖ genesis hash ‖ protocol version ‖ tree root)`, with the chain id length-prefixed. It is 48 bytes, written as 96 lowercase hex characters. It goes where `state_root` goes today: into the block id (`consensus_v2_block_ref_internal`, `crates/ordering_fast/src/consensus_v2.rs:348`) and so into every vote (`:1459`); `validate_hash` (`:1659`) keeps accepting it. No vote format changes. The compact vote work is not touched.
+**The header root.** `state_root = H(0x04 ‖ "postfiat.state.sbk1" ‖ len ‖ chain id ‖ genesis hash ‖ protocol version ‖ tree root)`. The domain string is its 19 ASCII bytes with no length and no terminator. `len` is the chain id's length in bytes as 2 bytes, big-endian; the chain id is its UTF-8 bytes. The genesis hash is 48 raw bytes. The protocol version is 4 bytes, big-endian. The tree root is 48 bytes. The result is 48 bytes, written as 96 lowercase hex characters. It goes where `state_root` goes today: into the block id (`consensus_v2_block_ref_internal`, `crates/ordering_fast/src/consensus_v2.rs:348`) and so into every vote (`:1459`); `validate_hash` (`:1659`) keeps accepting it. No vote format changes. The compact vote work is not touched.
 
-**A proof** is: the list of sibling hashes from the root down, and what the path ends in. The path ends in an empty subtree (the key is absent), in the leaf for this key (present, with this value hash), or in the leaf of another key (absent). `verify_proof(root, key_hash, proof)` returns "present with value hash v", "absent" or "invalid". It needs no storage and no allocation beyond the proof.
+**A proof** on the wire is: a 2-byte big-endian count of siblings; that many 48-byte sibling hashes from the root down; one byte for the end, 0 for an empty subtree or 1 for a leaf; and for a leaf its `key_hash` and `value_hash`. In words: the list of sibling hashes, and what the path ends in. The path ends in an empty subtree (the key is absent), in the leaf for this key (present, with this value hash), or in the leaf of another key (absent). `verify_proof(root, key_hash, proof)` returns "present with value hash v", "absent" or "invalid". It needs no storage and no allocation beyond the proof.
 
 | Verifier | Today | With this design |
 |---|---|---|
@@ -176,7 +188,7 @@ A new chain has a new chain id and validator set, so every deployed verifier is 
 
 ### 2.6 What is consensus state and what is validator-local
 
-**Consensus state** is exactly the set of entries. Every validator holds the same set at the same height, and the root commits to all of it.
+**Consensus state** is exactly the set of entries. Every validator holds the same set at the same height, and the root commits to all of it. Whether a block is valid, and what it does, depends on the block, these entries and the genesis file, and on nothing else (R27).
 
 | In consensus state | Why |
 |---|---|
@@ -188,11 +200,12 @@ A new chain has a new chain id and validator set, so every deployed verifier is 
 | Governance, the validator set | A block's validity depends on them |
 | Orchard nullifiers, anchors, frontier, outputs | Shielded spends are checked against them |
 | Bridge replay guards: every "this deposit or claim was already used" record | They stop a second mint |
+| The id of every ordered batch | A block that repeats a batch id is invalid. Today that is a lookup in a history table (`crates/node/src/mempool_proposals.rs:4174-4186`). A validator synced from a snapshot has no such table, so the fact must be an entry |
 
 | Validator-local, outside the root | Where it is today | Why it can be local |
 |---|---|---|
 | Fast-payment certificates and their validator signatures | In every fence in the ledger, and again in the keyed anchor index `history_indexes_v1` | Bound by the digest in the fence. Anyone can check a certificate against it. They are also in the block that anchored them |
-| Blocks, receipts, the batch archive, the ordering tables | Keyed tables, by height or id | History. A block's result does not read them, except the two uniqueness checks of Q10 |
+| Blocks, receipts, the batch archive, the ordering tables | Keyed tables, by height or id | History. No block's validity reads them (R27). The two checks that read history today move into the state: the batch id as the `ordered_batch` entry, and "this fast-payment effect was anchored before" as the fence entry itself |
 | Tree nodes and the stale-node list | new | Derived from the entries. A validator that lost them rebuilds them |
 | Mempool, vote locks, the consensus safety snapshot, the speculative fast-payment journal, owned-lock log | Files and tables beside the store | Per validator by nature |
 | The read summary of #491, the account-history index, read caches | Files beside the store | Derived, unsigned, not in any root (`crates/node/src/rpc_read_summary.rs:6-9`) |
@@ -202,17 +215,21 @@ A new chain has a new chain id and validator set, so every deployed verifier is 
 
 This is step 2 of #506 carried to the new chain. One thing follows from it: the committee rotation that re-encodes every fence (`crates/execution/src/owned_transfer_recovery.rs:1752-1765`) cannot exist in this form, because no transaction may walk a namespace (R2). A fence is encoded one way for its whole life.
 
+**The certificates still take disk, and nobody is required to keep them.** A fast-payment certificate is 52.6 KB on the live chain (five ML-DSA-65 signatures written in hex). Ten million payments are about 526 GB of certificates. This design moves them out of the state. It does not make them smaller: they are in the blocks that anchored them, and block history at that size does not fit the 200 GB disk of decision 8. That is the history-growth problem of milestone 11, item 7.5, and the compact vote format, not this spec, is what reduces it. Under this design a validator may prune them, because no rule reads a certificate after its fence is in the state. What is lost then is the evidence, not the result: the fence's digest still says which certificate it was, and an archive that kept it can show it. Whether some party must keep them is for the founder (Q3). N9 counts the state and its tree only.
+
 **Whether a fence may ever be deleted is not decided here.** #506 explains why not today: a late recovery decision reads it, and an object id can come back at a spent version. This design makes ten million fences affordable, at about 8.4 GB of values. It does not make them free (Q3).
 
 ### 2.7 What a validator does for one block
 
-1. **Read view.** Open a read transaction on the store at the parent block. The fast-payment effects a validator has applied ahead of the chain are an overlay of entries on top of it, replacing the whole-ledger rebuild in `read_fastpay_ledger` (`crates/node/src/fastpay_recovery_node.rs:1325`).
-2. **Execute.** Each transaction reads entries by key through the overlay and writes to a write set: key to new value, or key to "deleted". No transaction clones the ledger (today: `crates/execution/src/entrypoints.rs:1198`, `:1494`, `:1952`, `:2199`, `:2460`).
+1. **Read view.** Open a read transaction on the store at the parent block. The parent must be committed in this validator's store (R28): a validator that has not committed block `h` does not execute or vote on block `h + 1`; it catches up first. There is no execution on top of staged, uncommitted blocks in v1.
+
+   A block's result uses the committed parent state and the effects the block itself carries, and nothing else. A validator's own fast-payment effects applied ahead of the chain are local. Today the apply path starts from a view that includes them (`read_fastpay_ledger`, `crates/node/src/fastpay_recovery_node.rs:1325`, called at `crates/node/src/batch_snapshot.rs:651`) and then reconciles that view to the effects the block's certificate lists (`reconcile_certified_fastpay_pre_state_effects`, `batch_snapshot.rs:722-729`). In this design the local effects are an overlay of entries used for read calls and for admission. For a block, the overlay is set aside and the block's listed effects are applied to the committed state. I did not trace every path of today's reconciliation; the owner of fast payments confirms this reading in slice 4.
+2. **Execute.** Each transaction reads entries by key, first from the block's own write set and then from the committed state, and writes to the write set: key to new value, or key to "deleted". No transaction clones the ledger (today: `crates/execution/src/entrypoints.rs:1198`, `:1494`, `:1952`, `:2199`, `:2460`).
 3. **Check totals.** For each asset the block touched, the change of its supply entry must equal the sum of the balance changes in the write set (R11).
-4. **Stage the root.** Compute the new tree nodes and the root from the write set, against the read view, in memory. Nothing is written yet. The result is kept under (parent block, write-set digest).
+4. **Stage the root.** Compute the new tree nodes and the root from the write set, against the read view, in memory. The nodes on the paths of all written keys are read together, one tree level at a time, not key by key: slice 0 read them one after another and took 557 ms for a block of 1,000 writes on a cold cache (6.2). Nothing is written yet. The result is kept under (parent block, write-set digest). At most 4 staged results are kept; the oldest is dropped, and a dropped one is computed again if its block does finalize. A staged result for a block that does not finalize is dropped when its height is committed.
 5. **Propose or vote.** The proposer puts the root in the header. A voter runs steps 1 to 4 itself and votes only if its root equals the header's.
 6. **Commit.** When the block is final, one durable transaction writes: the write set's values, the staged nodes, the stale-node list, the root record (height and root), the block, its receipts and the history indexes. The staged root is reused. It is not computed again (R3).
-7. **Prune, outside the block.** After the commit, in its own transaction, delete the nodes whose replacement is older than the retention window, a bounded number at a time. Slice 0 measured that pruning inside the block's transaction doubles the commit (6.2). A crash between the two transactions loses nothing: the stale list still names the nodes.
+7. **Prune, outside the block.** After the commit, in its own transaction, delete the nodes whose replacement is older than the retention window, a bounded number at a time. Slice 0 measured 391 ms for a block of 1,000 writes with pruning inside its transaction, and 187 ms for the block plus 218 ms for a pruning transaction after it (6.2). A crash between the two transactions loses nothing: the stale list still names the nodes. Moving the pruning does not remove its work. redb has one writer, so the pruning transaction and the next block's commit take turns, and under back-to-back full blocks the sum of the two is what limits throughput (6.2). The pruner must keep pace: the stale list's length is exported as a metric, and a validator whose list keeps growing is misconfigured or too slow (T13).
 
 A block that changes nothing but the fixed per-block entries (the ordered-history entry) writes one path of the tree: about six nodes.
 
@@ -229,6 +246,8 @@ Values have no history in the store: the state table holds the current value onl
 
 A receiver checks the manifest by folding the 4,096 subtree hashes into the tree root and the tree root into the certified header root. The fold follows the rule of 2.3 and so needs the counts: a range of chunks with no entry is the empty subtree, a range with exactly one entry is that entry's leaf hash, and any other range is the inner hash of its two halves. It then checks each chunk alone: it computes `T` over the chunk's entries and compares with that chunk's subtree hash. A wrong, missing or extra entry is found in the chunk it is in, without waiting for the rest. Chunks can come from different servers.
 
+The state table is ordered by key, not by key hash. A snapshot is made by walking the tree in path order: each leaf node holds its key, and the value is read by that key. That is two random reads per entry and no second copy of the values. Ordered scans on the block path (R2) use the state table's own order.
+
 Making or restoring a snapshot reads every entry once. That is allowed: it is not block work.
 
 ### 2.9 Crash safety
@@ -236,18 +255,18 @@ Making or restoring a snapshot reads every entry once. That is allowed: it is no
 - **One transaction per block.** Step 6 is one redb write transaction with the settings the store uses today: immediate durability and two-phase commit (`crates/storage/src/transactional.rs:2908-2913`). After a crash the store holds all of block `h` or none of it (R13).
 - **Start-up check.** On open, the root record's height and root must equal the stored finalized header at that height. If not, the node refuses to start and names both roots (R14). This is two reads. It does not read the state.
 - **What the start-up check does not catch:** a value changed on disk without its tree node, in an entry no later block touched. Three things catch that. The store's per-row integrity tag is kept (`authenticated_value`, `transactional.rs:4304`), now over one small row and not 47 MB. A block that reads the bad value gives a different root from the other validators, so this validator's vote does not match and it stops. And `verify-state` recomputes the root from the entries alone and compares it with the root record (R15); it runs after an import, before a snapshot is published, in the release replay check, and on demand.
-- **Restoring an old database file** takes a validator back in time. The vote guard that stops a second vote at a height it already voted on (`crates/node/src/storage_vote_guard.rs`) is outside the state store and is unchanged.
-- **The engine.** redb is a copy-on-write B-tree: a changed row costs about one 4 KB page, wherever it is. Slice 0 shows the durable commit, not the hashing, is the largest step, and that it depends on the device (6.2). The tree code reaches storage through four calls (get node, put node, delete node, range over the stale list), so the engine can be changed without changing a hash (Q2).
+- **Restoring an old database file** takes a validator back in time. What stops a second vote then is outside the state store and is unchanged: the vote locks (`crates/node/src/vote_locks.rs`), and the check before any signature that the store is present, current and at the vote's parent (`require_unambiguous_storage_for_vote`, `crates/node/src/storage_vote_guard.rs`).
+- **The engine.** redb is a copy-on-write B-tree: a changed row costs about one 4 KB page, wherever it is. Slice 0 shows that on a warm cache the durable commit, not the hashing, is the largest step, that it depends on the device, and that on a cold cache the reads are larger still (6.2). The tree code reaches storage through four calls (get node, put node, delete node, range over the stale list), so the engine can be changed without changing a hash (Q2).
 
 ### 2.10 How a new validator syncs
 
-1. It starts from the genesis file, which fixes the chain id, the first validator set and the genesis state root.
+1. It starts from the genesis file, which fixes the chain id, the first validator set and the genesis tree root.
 2. It gets a recent finalized header and certificate and checks the certificate against the validator set, following recorded set changes from genesis. This is today's follower path and is not changed here.
 3. It downloads a snapshot manifest for that header, checks it against the header's root, downloads the chunks from any servers, and checks each against its subtree hash.
 4. It builds its tree from the entries, and its root must equal the header's.
 5. It replays the blocks after the snapshot to the tip, as a voter would, and then votes.
 
-It never needs the history before the snapshot. A server can withhold chunks, which delays the sync. It cannot make the validator accept a wrong entry.
+It never needs the history before the snapshot. That is true only because of R27: everything a block's validity reads is an entry. A server can withhold chunks, which delays the sync. It cannot make the validator accept a wrong entry.
 
 ## 3. Every reader and writer of today's state
 
@@ -284,7 +303,7 @@ All lines are at `bdf79d75d`. "Whole-ledger read" means: decode the one `ledger`
 | Lane-export proofs | `crates/pft_lane_proofs/src/lib.rs:82-110`, `:154`, `:204-206` | The same | None |
 | Uniswap-receipt proofs | `crates/pftl_uniswap_proofs/src/lib.rs:343-346` | Exactly 48 bytes, hashed into a commitment | None |
 | Public-value layouts | `crates/types/src/pfusdc_tier4_types.rs:1533`, `:1572`, `:1644`, `:1702` | A 96-hex field | None |
-| Ethereum contracts | `crates/ethereum-contracts/src/PFTLFinalityVerifierV1.sol`, `PFTLReceiptFinalityVerifierV1.sol`, `ThresholdMintSettlementVerifier.sol` | A 48-byte non-zero field | None |
+| Ethereum contracts | `crates/ethereum-contracts/src/PFTLFinalityVerifierV1.sol`, `ThresholdMintSettlementVerifier.sol`; `PFTLReceiptFinalityVerifierV1.sol` and `V2` | A 48-byte field in the first two; a non-zero 32-byte commitment to it in the receipt verifiers | None |
 | Solana verifier | `solana/pfusdc-egress-verifier/src/values.rs:57` | A 48-byte field | None |
 | Snapshot manifest, import and restore | `crates/types/src/core_chain.rs:873`; `crates/node/src/batch_snapshot.rs:1505-1549`, `:4059`, `:4105`; file list `crates/node/src/lifecycle_queries.rs:127-148` | Restored root equals the manifest's | New snapshot format (2.8) |
 | Whole-chain replay | `verify_replayed_blocks_with_exports` `crates/node/src/block_replay_wallet.rs:2161`; `scripts/release-replay-check` | Each block's root | Re-executes with keyed state; ends with `verify-state` |
@@ -295,7 +314,7 @@ No reader outside the node proves a ledger entry against the PFTL state root tod
 
 ### 3.4 Whole-ledger reads and writes in the node
 
-These are all the call sites outside tests, found by search at `bdf79d75d`. There are 108 lines that call `read_ledger()` in 34 files and 31 that name `read_fastpay_ledger(` in 9 files (definitions and a comment included). Each call decodes the whole ledger. Each becomes reads of the entries it uses.
+These are the call sites outside tests that a text search finds at `bdf79d75d`. A reader that reaches the ledger another way would not be in this list; the build check of R2 is what closes that gap. There are 108 lines that call `read_ledger()` in 34 files and 31 that name `read_fastpay_ledger(` in 9 files (definitions and a comment included). Each call decodes the whole ledger. Each becomes reads of the entries it uses.
 
 | Group | Where (file: lines) | Becomes |
 |---|---|---|
@@ -318,7 +337,7 @@ These are all the call sites outside tests, found by search at `bdf79d75d`. Ther
 
 ### 4.1 Rules
 
-Each rule is written so a test can fail it. "Slice" is where its test lands. Rules R4, R5, R13 (in part), R16 and R17 already have a test in slice 0 (6.1).
+Each rule is written so a test can fail it. "Slice" is where its test lands. Rules R1, R4, R5, R16 and R17, and parts of R13 and R15, already have a test in slice 0 (6.1), on the prototype and not on the node.
 
 **Work per block**
 
@@ -331,15 +350,15 @@ Each rule is written so a test can fail it. "Slice" is where its test lands. Rul
 - **R4.** The tree root is `T(all entries, 0)` of section 2.3. It is the same for the same set of entries whatever the order of writes, the number of blocks, earlier deleted entries, node heights and pruning. Test: random histories against `reference_root`. (Slice 0.)
 - **R5.** Deleting an entry gives the root the state would have if the entry had never existed. Deleting every entry gives 48 zero bytes and leaves no node. (Slice 0.)
 - **R6.** For every entry type there is one encoding. Decoding accepts only bytes that encoding produces: `encode(decode(b)) = b` for every accepted `b`. Committed bytes contain no JSON, no floating-point number and no map in unspecified order. Test: round-trip and rejection vectors per type; a fuzz target per decoder. (Slice 2.)
-- **R7.** Within a namespace, different ids give different keys, and one logical record has one id. The namespace list is fixed at genesis. Test: per namespace, the conversion of the public live snapshot to entries and back is the identity. (Slice 2.)
+- **R7.** Within a namespace, different ids give different keys, and one logical record has one id. The namespace list is fixed at genesis. Test, on the public live snapshot: take the ledger with the certificate removed from every fence; convert it to entries and back; the result is the same ledger. The entries that have no source record (supply totals, fenced inputs, ordered batches) must equal their recomputation from the source records. (Slice 2.)
 - **R8.** An entry is present or absent. Each namespace states when an entry is deleted. No code path stores an empty value. (Slice 2.)
-- **R9.** Every hash input begins with its tag byte: `0x00` leaf, `0x01` inner, `0x02` value, `0x03` key, `0x04` header root. Leaf and inner inputs are exactly 97 bytes. Test: vectors. (Slice 1.)
+- **R9.** Every hash input begins with its tag byte: `0x00` leaf, `0x01` inner, `0x02` value, `0x03` key, `0x04` header root. Leaf and inner inputs are exactly 97 bytes. Bits and 4-bit steps of a key hash are taken most significant first. The header root's input is the bytes of 2.5. Test: vectors for each hash, for a tree of a few entries whose lone leaves sit at depths that are not multiples of 4, and for the header root; a second, independent implementation of `T` and `verify_proof` agrees on them. (Slice 1.)
 - **R10.** `state_root` in the header is 48 bytes as 96 lowercase hex characters and is the value of section 2.5. It is in the block id and the vote bytes at the same places as today. Test: the consensus v2 vector tests with a tree-derived root. (Slice 5.)
 
 **Totals and uniqueness**
 
-- **R11.** For each asset and for the native token there is one supply entry. A block is invalid unless, for every asset it touches, the change of the supply entry equals the sum of the changes of the balance-holding entries of that asset in its write set. Test: per transaction type; and a block with a hand-altered total is refused by a voter. (Slice 4.)
-- **R12.** Every "used before" check is one keyed read: fenced input, bridge deposit, NFT serial, nullifier, fast-lane claim. Test: each check's read count is constant at two store sizes. (Slice 4.)
+- **R11.** For each asset and for the native token there is one supply entry. A block is invalid unless both hold for every asset it touches. (a) The change of the supply entry equals the sum of the changes of the balance-holding entries of that asset in its write set. (b) After the block the supply entry is within the bound today's whole-collection check enforces: an issued asset's total is at most its cap, and the native total is at most the genesis supply. The balance-holding kinds are exactly the collections today's two sums walk (`global_issued_asset_supply`, `crates/node/src/state_commitment.rs:651`; `native_pft_live_total`, `crates/node/src/block_replay_wallet.rs:3127`); shielded value counts through the pools' public reserve totals, as `issued_shielded_reserves` does today (`state_commitment.rs:679`). R11 is bookkeeping. Who may mint or burn stays with each transaction's own rules, which this spec does not change. Test: per transaction type; a block with a hand-altered total and a block that passes a cap are each refused by a voter. (Slice 4.)
+- **R12.** Every "used before" check is one keyed read of an entry: fenced input, anchored fast-payment effect, ordered batch id, bridge deposit, NFT serial, nullifier, fast-lane claim. Test: each check's read count is constant at two store sizes. (Slice 4.)
 
 **Storage**
 
@@ -364,15 +383,20 @@ Each rule is written so a test can fail it. "Slice" is where its test lands. Rul
 
 - **R23.** A read call for one account, object or fence reads only that entry and the tip record, in one read transaction, so the answer belongs to one height. (Slice 5.)
 - **R24.** A snapshot chunk is accepted only if `T` over its entries equals its subtree hash in a manifest that folds to a certified header root. (Slice 6.)
-- **R25.** The genesis file holds the import manifest's digest and the genesis state root. A node computes the root from the import set and refuses to start on any difference. (Slice 7.)
-- **R26.** The import keeps every total: per asset and for the native token, the sum over the source state at the freeze block equals the sum over the carried entries, and each carried balance equals its source balance. Test: on the dress rehearsal and on synthetic states. (Slice 7.)
+- **R25.** The genesis file holds the import manifest's digest and the genesis tree root. No entry and no field of the manifest contains the new chain's genesis hash. A node computes the tree root from the import set and refuses to start on any difference. (Slice 7.)
+- **R26.** The import keeps every total. For each issued asset, the sum over the source state at the freeze block equals the sum over the carried entries. For the native token, the source sum plus the allocations the genesis parameters name equals the new chain's supply. Each carried balance equals its source balance. Test: on the dress rehearsal and on synthetic states. (Slice 7.)
+
+**What validity may read**
+
+- **R27.** Whether a block is valid, and its result, are a function of the block, the entries at its parent and the genesis file. No rule on the block path reads a block, receipt, certificate, index or file outside the entries. Test: two validators, one with full history and one restored from a snapshot with no history, replay the same blocks and give the same votes, on a chain that includes a repeated batch id, a repeated fast-payment effect and a recovery decision for an old fence. (Slice 5 and slice 6.)
+- **R28.** A validator executes and votes on block `h + 1` only when block `h` is committed in its store. Test: a validator that is one block behind refuses to vote until it has caught up. (Slice 5.)
 
 ### 4.2 Threats
 
 | # | What an attacker tries | Who | What stops it | Left open |
 |---|---|---|---|---|
 | T1 | **State bloat.** Create entries faster than they cost, until disks fill | Any sender | R22: a cost or cap per namespace. R21: size cap. R19: cap per block. Per-block work stays flat, so bloat costs disk, not block time | The costs were set for a 47 MB ledger and a 1,000 PFT supply. They are not re-derived here. Fast-payment fences are created by payments and never deleted (Q3) |
-| T2 | **Deep paths.** Choose keys whose hashes share a long prefix with a victim's, to make its proofs and updates longer | Any sender who picks ids | The path is over `H(namespace ‖ id)`, so each extra shared bit doubles the attacker's hashing. 40 bits costs 2^40 hashes and adds 40 siblings near one key. R17 caps a proof at 384 siblings (18.4 KB) | A guest that checks proofs must budget for the cap, not the mean |
+| T2 | **Deep paths.** Choose keys whose hashes share a long prefix with a victim's, to make its proofs and updates longer | Any sender who picks ids | Nothing prevents it; the harm is bounded. The path is over `H(namespace ‖ id)`, so each extra shared bit doubles the attacker's hashing. A natural path at 11 million entries is about 24 bits. 2^40 hashes, which is cheap, makes one victim's path 40 bits: 16 more siblings and 16 more hash calls for that key and no other. 2^64 makes it 64. R17 caps a proof at 384 siblings (18.4 KB) | A guest that checks proofs must budget for a long path, not the mean. An id the sender chooses freely is cheaper to grind than an address derived from a key |
 | T3 | **Forge a proof of presence** | A server, a relayer | Collision resistance of the hash at 192 bits classical, about 128 quantum. The tags stop a leaf from being passed off as an inner node (R9) | A weakness in the chosen hash breaks every proof at once. There is no second hash |
 | T4 | **Forge a proof of absence** for a present key | A server | The end of the path must be empty or another key's leaf on the same path (R17). An empty end where the real tree has a leaf folds to a different root | None known |
 | T5 | **Replay a true proof**: from another chain, or from an old height | A relayer | R18 and the three conditions of 2.5. The header root binds the chain id and genesis hash | Freshness is the consumer's rule. Each consumer must state one |
@@ -383,7 +407,8 @@ Each rule is written so a test can fail it. "Slice" is where its test lands. Rul
 | T10 | **Silent change of a stored value** | Someone with the validator's disk | The per-row tag, if the key is not also stolen. A block that reads the value gives a root the others reject. R15 finds it without waiting for a read | Between two runs of `verify-state`, an untouched changed value is not noticed. It cannot spread: the validator can only fail to agree |
 | T11 | **A false snapshot**: wrong, missing or extra entries | A snapshot server | R24, per chunk. The root comes from a certified header | Withholding chunks delays a sync. Use several servers |
 | T12 | **A false import at genesis**: a changed balance, an added account | Whoever runs the import | R25 and R26, and anyone can rerun it (section 5.3). The genesis hash commits to the result | If nobody outside reruns it, the checks are ours alone |
-| T13 | **Old tree nodes kept forever** to fill a disk | Nobody: local | The stale list bounds what the pruner must delete to what blocks replaced | A pruner that falls behind grows the file. It must be monitored |
+| T13 | **The pruner falls behind** and the file grows | Nobody: local, under sustained full blocks | The stale list bounds what the pruner must delete to what blocks replaced. Its length is a metric (2.7) | The pruner shares the one writer with block commits, and slice 0 found pruning costs as much as the block's own commit. It timed one pruning transaction after each block, not sustained load (6.2) |
+| T14 | **Validators that hold different history disagree** on a block: one synced from a snapshot, one with every block | A sender who repeats an old batch id or effect | R27: validity reads entries only, and the entries are in the root | Depends on the survey of slice 0b finding every rule that reads history today. I found two (2.6) and did not search for more |
 
 ## 5. The migration: import into a new genesis
 
@@ -399,8 +424,10 @@ Today there is nothing to build on. A genesis has no account list: it makes one 
 - **STEP 4. Verify the source.** On a copy of the store, `verify-blocks` replays every block to `F`. Its root must equal the header of `F`. This is today's replay check.
 - **STEP 5. Export.** A new command, `state-export`, reads the four state values at `F` and the genesis parameters, and writes the **import set**: every entry of the new chain's first state, in key-hash order. It also writes the **import manifest**: the old chain id and genesis hash, `F`, the block id and state root of `F` with its certificate, the git commit of the exporter, the entry count and total per namespace, the supply totals, the digest of the import set, and the new tree root.
 - **STEP 6. Check** (5.3).
-- **STEP 7. Make the genesis file.** It holds the manifest's digest and the genesis state root, beside the new chain's parameters and first validator set. The genesis hash covers them. Every validator's identity of the chain therefore commits to the exact import.
-- **STEP 8. Start.** Each validator loads the import set, builds its tree, and refuses to start unless its root equals the genesis file's (R25).
+- **STEP 7. Make the genesis file.** It holds the manifest's digest and the **genesis tree root**, beside the new chain's parameters and first validator set. The genesis tree root is the tree root of 2.3 over the first state's entries. It is not a header root. The genesis hash is the hash of the genesis file, so it covers both. Every validator's identity of the chain therefore commits to the exact import.
+- **STEP 8. Start.** Each validator loads the import set, builds its tree, and refuses to start unless its tree root equals the genesis file's (R25). The header root of the first state is then computed from the genesis hash and that tree root (2.5).
+
+**The order has no circle.** The entries do not contain the new chain's genesis hash (2.2), and the manifest does not either. So the tree root is computed first, from entries alone; then the genesis file, which names it; then the genesis hash; then the header root, which takes both.
 
 ### 5.2 What is carried, exactly
 
@@ -409,8 +436,8 @@ Today there is nothing to build on. A genesis has no account list: it makes one 
 | Disposition | Meaning | Applies to (my recommendation; the list is the founder's to confirm, Q6) |
 |---|---|---|
 | **Carried** | One old record gives one entry with the same amounts and ids, re-encoded | Accounts (balance, sequence), asset definitions, trustlines, NFTs and used serials, owned objects, open escrows, open offers, NAV assets with their profiles and reserve records, vault and fast-lane balances, holds, every bridge replay guard, governance settings in force |
-| **Carried, reduced** | Carried without bytes that are evidence only | Fast-payment fences and reveals, without certificates; the fenced-input index is derived from them |
-| **Rebuilt** | Not copied; computed from carried entries or set by the genesis parameters | Supply totals (summed once, here); the chain entry; the validator set and fast-payment committees (new keys); the ordered-history entry (starts empty) |
+| **Carried, reduced** | Carried without bytes that are evidence only | Fast-payment fences and reveals, without certificates; the fenced-input index is derived from them. The certificates of carried fences stay in the old chain's public archive, bound by the digests; the new chain's blocks never held them |
+| **Rebuilt** | Not copied; computed from carried entries or set by the genesis parameters | Supply totals (summed once, here); the validator set and fast-payment committees (new keys); the ordered-history entry and the ordered-batch ids (start empty: the new chain's batch domain is new) |
 | **Not carried** | Finished records that guard nothing | To be listed per namespace by its owner. I name none here: dropping a record that guards a replay mints money |
 
 Four points need a decision before the export can be written. Each is in section 7.
@@ -426,8 +453,8 @@ Four checks. Each can be run by someone who is not us, from public data.
 
 1. **The source is the chain.** Replay the public snapshot of the old chain to `F` and compare the root with the manifest's and with the certificate (STEP 4).
 2. **The import set is the export of that source.** Run `state-export` at the manifest's commit on the replayed store. The digest of the import set and the tree root must equal the manifest's, byte for byte. We run it on two machines from two builds before the genesis file is made.
-3. **Nothing was created or lost,** checked by a second program that shares no code with the export (`import-audit`, R26). For the native token and every asset, the old total equals the new total. Every old balance-holding record has a carried entry with the same amount. Every carried entry traces to an old record or to a rebuilt entry the genesis parameters name. Entry counts per namespace match the manifest.
-4. **Each holder can check their own entry.** `state-export` also writes a proof per account against the genesis state root. A holder checks it with `verify_proof` and the genesis file alone.
+3. **Nothing was created or lost,** checked by a second program that shares no code with the export (`import-audit`, R26). For every issued asset, the old total equals the new total. For the native token, the old total plus the allocations the genesis parameters name equals the new supply. Every old balance-holding record has a carried entry with the same amount. Every carried entry traces to an old record or to a rebuilt entry the genesis parameters name. Entry counts per namespace match the manifest.
+4. **Each holder can check their own entry.** `state-export` also writes a proof per account against the genesis tree root. A holder checks it with `verify_proof` and the genesis file alone.
 
 The dress rehearsal of the transition plan (its STEP 4) runs all of this on a copy first: export twice, audit, start a practice chain from it, run `verify-state`, then throw it away.
 
@@ -435,15 +462,18 @@ The dress rehearsal of the transition plan (its STEP 4) runs all of this on a co
 
 ### 6.1 Slices
 
-Each slice ends in a pull request with its own tests and can be reviewed alone. Slices 1 to 3 touch no consensus code. Slices 4 and 5 are in execution and consensus, which Domagoj owns; they are planned with him (Q11). No slice carries dates.
+Each slice ends in a pull request with its own tests and can be reviewed alone. Slices 1 to 3 change no code the node runs today, but they define consensus bytes (the tree and the encoding), so they get the same review as consensus code. Slices 4 and 5 are in execution and consensus, which Domagoj owns; they are planned with him (Q11). No slice carries dates.
+
+**What each slice waits on.** Slice 0b waits on nothing. Slice 1 can be built with the hash as a parameter; its final vectors wait on Q1. Slice 2 can do every namespace whose key and rules are known today; the account key waits on Q5, and R22's answers wait on each namespace's owner and on Q3. Slices 4 and later wait on slice 0b: if the survey finds an execution path that cannot be expressed as keyed reads and bounded scans, the design changes before more is built.
 
 | Slice | What | Proves | Tested by |
 |---|---|---|---|
-| **0 (done here)** | Prototype crate `crates/state_tree_prototype` and its benchmark | The performance claim: flat per-block work; proof size | 8 tests, listed below; the benchmark of 6.2 |
+| **0 (done here)** | Prototype crate `crates/state_tree_prototype` and its benchmark | The direction of the performance claim: counted work per block against the store's size; proof size. Not a validator's timings | 9 tests, listed below; the benchmark of 6.2 |
+| **0b (next)** | The risk first. (i) A survey of every execution, governance, shielded and bridge apply path for reads that are ordered, that walk a whole collection, or that read history. (ii) A spike that ports two transaction families, the plain transfer and the fast payment with its recovery, to keyed reads on the prototype. (iii) The benchmark again on a machine of decision 8 (4 processors, 8 GB), cold, with sustained back-to-back blocks and the pruner running, and with the fenced-input entries included | Whether execution fits keyed reads at all; N1 to N3 and N7 on a validator's machine | The survey as a table with file and line; the spike's receipts equal today's on the live blocks of those two families; the benchmark's data |
 | 1 | The production tree crate: storage interface, staged update, proofs; `verify_proof` as a separate crate with no storage and no standard library, for guests and the wallet | R4, R5, R9, R17 | Differential tests against `reference_root`; fuzzing of update and verify; hash vectors; a guest build that checks one proof and reports its cycle count for both hashes |
-| 2 | The entry codec and the namespace table for every field of the ledger, governance, shielded and bridge state | R6, R7, R8, R20, R21, R22 | Round trip of the public live snapshot: ledger to entries to ledger is the identity; rejection vectors; a fuzz target per decoder |
+| 2 | The entry codec and the namespace table for every field of the ledger, governance, shielded and bridge state | R6, R7, R8, R20, R21, R22 | The round trip of R7 on the public live snapshot; rejection vectors; a fuzz target per decoder |
 | 3 | The keyed tables in `crates/storage`: one transaction per block, start-up check | R13, R14 | The crash fixture on the new tables; an altered root record refuses to start |
-| 4 | Execution on a state-view interface, one transaction family at a time. The interface has two implementations: today's `LedgerState` and the keyed store | R2, R11, R12 | Shadow run: all 2,259 blocks of the live chain through both implementations; receipts and the set of changed entries must be equal block by block |
+| 4 | Execution on a state-view interface, one transaction family at a time. The interface has two implementations: today's `LedgerState` and the keyed store | R2, R11, R12 | Shadow run: all 2,259 blocks of the live chain through both implementations. Receipts must be equal block by block. The changed entries must be equal after the projection of R7, with three listed differences: certificate bytes, the derived entries, and the committee rotation that today re-encodes every fence. The live chain does not use every transaction type, so each family the 2,259 blocks do not cover gets generated cases |
 | 5 | The node on the new chain's protocol version: staged root in proposal, vote and commit; reads by key; the whole-ledger reads of 3.4 removed | R1, R3, R10, R19, R23 | Counters per block at two ledger sizes; a local six-validator network; the consensus vector tests |
 | 6 | Snapshot and sync in chunks; `verify-state` | R15, R24 | A sync from three servers with one lying; altered stores |
 | 7 | `state-export`, `import-audit`, genesis with an import | R25, R26 | Synthetic states; the public live snapshot; the dress rehearsal |
@@ -455,11 +485,12 @@ Each slice ends in a pull request with its own tests and can be reviewed alone. 
 |---|---|
 | `incremental_root_equals_the_root_of_the_whole_set_after_every_block` | R4, R16 |
 | `root_does_not_depend_on_order_batching_or_history` | R4 |
+| `a_tree_kept_in_place_has_the_same_roots` | R4: the root does not depend on how nodes are stored |
 | `deleting_everything_returns_the_empty_root` | R5 |
 | `proofs_hold_and_tampered_proofs_fail` | R17 |
 | `root_and_entries_survive_a_reopen` | R13 in part, R15 in part |
 | `a_block_out_of_sequence_changes_nothing` | R13 in part |
-| `pruning_removes_exactly_the_replaced_nodes` | R16 |
+| `pruning_removes_exactly_the_replaced_nodes` | R16, in the block and in a transaction of its own |
 | `work_per_block_grows_with_the_logarithm_of_the_store_not_its_size` | R1 |
 
 ### 6.2 Slice 0 results
@@ -496,46 +527,66 @@ The program is `state-tree-bench` in `crates/state_tree_prototype`. The data, th
 | 1,100,000 | 4.29 GB | 1,514,739 | 20.7 (27) | 1,077 (1,395) | 9.9 µs | 7.2 s over 1.12 GB |
 | 11,000,000 | 30.06 GB | 14,721,863 | 24.0 (35) | 1,236 (1,779) | 14.4 µs | 143.7 s over 11.14 GB |
 
-**Three more runs:**
+**More runs at 11,000,000 entries** (SHA3-384, local disk, median of 30 blocks, milliseconds). "Cold" means the operating system was told to drop its cached pages of the store before every block; the store's own 1 GiB cache stayed.
 
-| Run | Store | Writes per block | Update tree and root | Durable commit | Sum |
-|---|---:|---:|---:|---:|---:|
-| Pruning left out of the block, local disk, SHA3-384 | 11,000,000 | 10 | 1.36 | 3.46 | 5.1 |
-| | 11,000,000 | 100 | 9.00 | 14.43 | 26.4 |
-| | 11,000,000 | 1,000 | 67.76 | 100.38 | 198.6 |
-| SHA-384 in place of SHA3-384, local disk | 1,100,000 | 1,000 | 24.15 | 199.19 | 255.0 |
-| The server's network volume in place of its local disk, SHA3-384 | 1,100,000 | 1,000 | 29.53 | 1,177.21 | 1,254.8 |
+| Run | Writes per block | Read the entries | Update tree and root | Prune in the block | Durable commit | Block sum | Worst block | Pruning afterwards, in its own transaction |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Main run, for reference: warm, pruning in the block | 1,000 | 17.40 | 58.02 | 28.76 | 259.19 | 390.8 | 451.2 | – |
+| Warm, pruning after the block | 10 | 0.13 | 1.16 | – | 2.52 | 4.3 | 6.9 | 6.1 |
+| | 100 | 0.80 | 6.33 | – | 11.40 | 19.7 | 42.7 | 28.1 |
+| | 1,000 | 7.40 | 48.56 | – | 113.86 | 187.0 | 209.2 | 218.1 |
+| Cold, pruning in the block | 10 | 5.43 | 18.30 | 2.93 | 6.59 | 34.2 | 48.1 | – |
+| | 100 | 40.88 | 104.74 | 20.28 | 45.94 | 219.5 | 284.8 | – |
+| | 1,000 | 274.22 | 556.88 | 130.24 | 299.93 | 1,278.3 | 1,698.6 | – |
+| Cold, pruning after the block | 10 | 5.16 | 14.36 | – | 2.30 | 21.8 | 48.5 | 6.5 |
+| | 100 | 38.57 | 103.90 | – | 15.14 | 156.9 | 230.7 | 48.0 |
+| | 1,000 | 287.84 | 564.47 | – | 122.05 | 1,005.8 | 1,394.0 | 324.3 |
+| Warm, one version of the tree kept in place (nothing to prune) | 10 | 0.15 | 1.57 | – | 7.97 | 10.0 | 23.3 | – |
+| | 100 | 1.52 | 11.21 | – | 45.79 | 60.6 | 87.8 | – |
+| | 1,000 | 11.78 | 83.24 | – | 272.93 | 378.1 | 433.0 | – |
+| Cold, tree kept in place | 1,000 | 275.11 | 631.32 | – | 254.13 | 1,177.5 | 1,623.6 | – |
+
+**Two runs at 1,100,000 entries, 1,000 writes per block, pruning in the block:**
+
+| Run | Update tree and root | Durable commit | Block sum |
+|---|---:|---:|---:|
+| Main run, for reference: SHA3-384, local disk | 44.16 | 217.68 | 311.4 |
+| SHA-384 in place of SHA3-384 | 24.15 | 199.19 | 255.0 |
+| The server's network volume in place of its local disk | 29.53 | 1,177.21 | 1,254.8 |
 
 **What the numbers say.**
 
-- **The claim holds.** From 1.1 million to 11 million entries, ten times more, a block of 1,000 writes went from 311 to 391 ms: 1.26 times. A block of 10 writes did not move: 8.9 and 8.3 ms. Over the same step today's method went from 7.2 s to 143.7 s for the hash pass alone. Part of that pass at 11 million is reading a file larger than the cache.
-- **It is not perfectly flat, and why.** From 110,000 to 11 million entries, a hundred times more, the block of 1,000 writes went from 152 to 391 ms: 2.57 times. Two things grow. The tree is deeper: 22 hash calls per written entry at 110,000 and 46 at 11 million. And in a small store the 1,000 written entries share disk pages; past about a million entries each one is on its own page, and after that only the depth grows. The count of tree nodes written, 3,161 to 4,754, shows the same.
-- **The durable commit is two thirds of the time,** not the hashing: 259 of 391 ms. redb writes about one 4 KB page per changed row.
-- **Pruning belongs outside the block.** Deleting the replaced nodes in the block's own transaction doubles its commit. Without it the block of 1,000 writes takes 199 ms at 11 million entries. Section 2.7 step 7 is written accordingly.
-- **The disk decides.** The same block at 1.1 million entries took 311 ms on the local disk and 1,255 ms on the network volume, with a commit 5.4 times slower. A validator's disk has to be measured before a budget is set (Q12).
-- **SHA-384 is faster in native code here:** 24 against 44 ms for the tree step, 8 against 19 ms for hashing keys and values. This says nothing about its cost in an SP1 guest (Q1).
+- **The counted work follows the claim.** With a hundred times more entries (110,000 to 11 million), a block of 1,000 writes made 2.08 times the hash calls and wrote 1.50 times the tree nodes. Today's method does a hundred times the work: its hash pass alone went from 0.47 s to 143.7 s, part of which at 11 million is reading a file larger than the cache.
+- **Warm wall-clock time follows it less closely.** Over the same step the block went from 152 to 391 ms: 2.57 times. Over the last ten-fold step, 1.1 to 11 million entries, it went from 311 to 391 ms: 1.26 times, and a block of 10 writes did not move (8.9 and 8.3 ms). The extra growth is disk pages. In a small store the 1,000 written entries share pages; past about a million entries each is on its own page, and after that only the tree's depth grows.
+- **Cold, the prototype misses the budget by four to five times.** With the operating system's cache dropped before each block, a block of 1,000 writes took 1,278 ms: 274 ms to read the 1,000 entries, 557 ms in the tree step, which reads about 4,800 nodes one after another, and 300 ms to commit. A block of 10 writes took 34 ms. A validator with 8 GB of memory and a 30 GB store sits between the warm and the cold rows; where, I do not know. Two requirements on the build follow, neither measured: the entries and tree paths of a block are read together and not one after another (2.7 step 4), and a validator has memory for the tree's inner nodes.
+- **The durable commit is the largest warm step,** not the hashing: 259 of 391 ms. redb writes about one 4 KB page per changed row.
+- **Pruning moved is not pruning removed.** After the block, in its own transaction, pruning took 218 ms; the block then took 187 ms. The sum is 405 ms, the same work as the 391 ms with pruning inside. What moves is when a validator can vote, not how many full blocks per second the disk can take.
+- **Keeping one version of the tree in place does not help.** It removes pruning, but its commit is as slow as the commit with pruning inside (273 against 259 ms), because an overwritten node is a random page just as a deleted one is. And it has nothing left to defer. The design therefore keeps a version per block and prunes after it (2.3, 2.7). Both layouts give the same roots (`a_tree_kept_in_place_has_the_same_roots`).
+- **The engine sets the floor.** About 5,750 changed rows cost about 270 ms of commit on this disk, in either layout. That is the reason Q2 stays open.
+- **The disk decides the rest.** The same block at 1.1 million entries took 311 ms on the local disk and 1,255 ms on the network volume, with a commit 5.4 times slower.
+- **SHA-384 is faster in native code here:** 24 against 44 ms for the tree step. This says nothing about its cost in an SP1 guest (Q1).
 - **Proofs are 1.2 KB** at 11 million entries and take about 14 µs to check.
-- **The bulk load** of 9.9 million entries took 938 s, about 10,500 entries a second. That is the order of a new validator's snapshot import at this size, before any tuning.
-- **Peak memory** of the process was 1.8 GB with the 1 GiB cache, reached during the bulk load.
+- **The bulk load** of 9.9 million entries took 810 to 938 s in three runs, about 11,000 entries a second. That is the order of a new validator's snapshot import at this size, before any tuning.
+- **Peak memory** of the process was 1.8 GB with the 1 GiB cache, reached during the bulk load. The operating system's cache held the rest of the file, which is why the warm rows are warm.
 
-**Against the targets of section 1.** N1 is missed with pruning inside the block (391 ms against 250) and met with pruning outside it (199 ms). N2, N5 and N6 are met. N3 is met for ten times more entries (1.26). N4 and N8 need the node. N9 is met (30 GB). For N7, the process peaked at 1.8 GB while the store grew to 30 GB; memory was not recorded per size.
+**Against the targets of section 1.** N1 is missed: 391 ms warm with pruning in the block, 187 ms for the block with pruning deferred, 1,006 to 1,278 ms cold. N2 is met warm (8.3 ms) and missed cold (22 to 34 ms). N3 is met (2.08 and 1.50 times). N5 and N6 are met. N9 is met (30 GB). N4 and N8 need the node. For N7, the process peaked at 1.8 GB while the store grew to 30 GB; memory was not recorded per size, and the warm rows also used the operating system's cache.
 
-**How the prototype differs from the design.** It hashes the key bytes without a separate namespace field. It has no header root. It writes tree nodes directly inside the block's transaction; it does not stage them. It recomputes all 15 inner positions of every 16-way node it touches; keeping them would cut the hash calls, by how much was not measured. Its values are random bytes. It has no execution, no signatures and no network.
+**How the prototype differs from the design.** It hashes the key bytes without a separate namespace field. It has no header root. It writes tree nodes directly inside the block's transaction; it does not stage them. It reads entries and nodes one after another, not together. It recomputes all 15 inner positions of every 16-way node it touches; keeping them would cut the hash calls, by how much was not measured. It has no fenced-input entries. A leaf node does not hold its key. Its values are random bytes. It has no execution, no signatures and no network, and its block's transaction holds no block, receipt or history index.
 
 ## 7. Open questions for the founder
 
 | # | Question | Recommendation |
 |---|---|---|
 | Q1 | **Which 48-byte hash for the tree?** | The same one the chain uses for block roots: one decision, in the Network P0s plan. Do not lock it before slice 1 reports the SP1 cycle cost of one proof under SHA3-384 and under SHA-384. If SHA-384 is slow in a guest, that is a cost on every bridge proof and you should see the number first |
-| Q2 | **Keep redb, or move the state tables to a log-structured engine?** | Keep redb for the first block. It is the engine the store's crash tests and audit cover. Decide again after slice 3 measures the commit on a validator's own disk. The tree is written so that the engine can change without changing a root |
-| Q3 | **Do fast-payment fences live forever?** | Yes for the first block, without their certificates, at about 840 bytes each. Ask the owner of fast payments for a deletion rule before the chain carries real volume. Without one, the fence namespace is the bloat risk of T1 |
+| Q2 | **Keep redb, or move the state tables to a log-structured engine?** (An engineering call; listed because it sets what a validator's disk must do) | Keep redb for now, and do not treat that as settled. Slice 0 found that redb's cost of about one page per changed row sets the floor of the commit, in either node layout. An engine that writes changes as a log would lower that floor and bring its own crash model and audit. Slice 0b's run on a validator machine decides. It is the engine the store's crash tests and audit cover. Decide again after slice 3 measures the commit on a validator's own disk. The tree is written so that the engine can change without changing a root |
+| Q3 | **Do fast-payment fences live forever?** | Yes for the first block, without their certificates, at about 840 bytes each. Ask the owner of fast payments for a deletion rule before the chain carries real volume. Without one, the fence namespace is the bloat risk of T1. Separately: say whether anyone must keep the certificates once they leave the state (2.6). My recommendation is that validators may prune them and the foundation's archive keeps them |
 | Q4 | **Private balances at the reset: unshield before the freeze, or carry the shielded records whole?** | Carry them whole. The records become keyed entries and the note tree does not change. Unshielding forces every holder to act and reveals amounts |
 | Q5 | **Account identity across the reset,** if the signature scheme and address format change | Before the freeze, each holder signs on the old chain a statement naming their new key; the export writes the account under the new address. An account that did not do so is carried as a claim record that the old key can claim once on the new chain. This needs the signatures spec's owner to agree: the new chain must still verify one ML-DSA-65 signature per claim |
 | Q6 | **Which records are carried and which are dropped** (5.2) | Carry everything unless its owner shows that it guards nothing. The table of 5.2 is the starting list |
 | Q7 | **The native supply.** 1,000 PFT of placeholder becomes 100 billion | Carry every balance atom for atom. The rest of the supply goes to accounts named in the first-block parameters file. The audit of 5.3 then checks: carried balances plus named allocations equal the new supply |
 | Q8 | **How many past heights can a validator prove against?** | 1,024 blocks by default, a local setting. A prover that needs older state runs with a larger window. No archive role in the first release |
 | Q9 | **Ordered scans** such as the best offer in a book have no proof in a tree over hashed keys | Accept for the first block: full validators do the scan from their own table, with a stated limit (R2). Design the proof when lightweight validators are designed |
-| Q10 | **The two uniqueness checks that read history** (a batch id not used before; a fast-payment effect not anchored before) | The second becomes the fence entry itself. For the first, reserve a namespace now and fill it only if lightweight validators need it. Both are Domagoj's area |
+| Q10 | **The batch-id check costs one permanent entry per block** (`ordered_batch`, 2.6). It must be in the state as long as the rule exists (R27) | Keep the entry for the first block. Ask Domagoj whether the batch id can be bound to its parent block so that a repeat is impossible by construction; if so the namespace and the rule go together |
 | Q11 | **Who builds slices 4 and 5?** They are the weeks of work #506 names, in execution and consensus | Domagoj owns the design of both; agents build under his review. Slices 1 to 3 can start without him |
 | Q12 | **The budgets** N1 and N2, and the write-set cap of R19 | Set N1 and N2 with the other budgets of the Network P0s plan, after slice 3's numbers on a validator disk. Set the cap so that a full block meets N1 |
 
@@ -553,9 +604,9 @@ The program is `state-tree-bench` in `crates/state_tree_prototype`. The data, th
 
 1. **Execution moved to keyed reads is the risk, not the tree.** About 140 whole-ledger reads and every execution path change. The shadow run of slice 4 is the control. I have not tried to port one transaction type.
 2. **Ordered reads.** I did not survey how many execution paths need "the next entry in order" as the offer book does. Each one needs a keyed index with a limit, and none has a proof (Q9).
-3. **The commit on a validator's disk.** Slice 0 ran on a shared server. On its network volume the commit was 5.4 times slower than on its local disk. I do not know the flush cost of the validators' disks.
+3. **A validator's memory and disk.** Slice 0 ran on a server with 122 GB of memory, where the whole 30 GB store sat in the operating system's cache. A validator has 8 GB. With the operating system's cache dropped before each block, a block of 1,000 writes took 1.0 to 1.3 s where the warm run took 0.2 to 0.4 s. A validator will be somewhere between. On the server's network volume the commit was 5.4 times slower than on its local disk. I do not know the flush cost of the validators' disks. Until slice 0b runs on a validator machine, no target of section 1 is shown for a validator.
 4. **SP1 cost** of a 48-byte SHA-384 or SHA3-384 proof. Not measured (Q1).
-5. **The `jmt` crate's 32-byte limit** is from memory. I did not read its source in this work. If it supports 48 bytes, using it is still not my recommendation, but the reason weakens to "must run on redb, and small enough to own".
+5. **Rules that read history.** R27 needs every one found. I know of two (batch id, anchored effect) because #506 names them. I did not search for others.
 6. **The key of each namespace** beyond the main ones in 2.2. I did not check that every list has a unique id today.
 7. **Governance, shielded and bridge batches** have their own apply paths. #506 did not trace them and neither did I.
 8. **Per-row tag versus none.** I keep it because the store has it today. Its value against an attacker who can already write the disk is small.
@@ -565,5 +616,6 @@ The program is `state-tree-bench` in `crates/state_tree_prototype`. The data, th
 
 - No node code was changed. Nothing here ran in a validator.
 - The benchmark was not run on a validator-class machine, not pinned to a core, and the server was busy with other work.
-- No cold-cache run: the operating system's page cache held the file.
+- The cold run drops the operating system's cache before each block. It is not a run on an 8 GB machine: the store's own 1 GiB cache stays warm, and the server's disk is not a validator's.
+- No sustained-load run: blocks were timed one at a time, and the separate pruning transaction was timed after each block, not while racing the next one.
 - The line references in section 3 were collected by search at `bdf79d75d` and spot-checked, not each opened.
