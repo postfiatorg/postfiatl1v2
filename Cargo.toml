@@ -71,4 +71,5 @@ zeroize = "1"
 zip32 = "0.2.1"
 
 [patch.crates-io]
+fips205 = { path = "third_party/fips205" }
 halo2_proofs = { path = "third_party/halo2_proofs" }

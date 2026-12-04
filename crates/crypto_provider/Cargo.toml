@@ -19,7 +19,7 @@ mldsa-guest-acceleration = [
 sp1-cycle-tracking = ["fips204/sp1-cycle-tracking", "dep:sp1-zkvm"]
 
 [dependencies]
-fips205 = { path = "../../third_party/fips205", version = "=0.5.0", optional = true, default-features = false, features = ["default-rng", "slh-dsa-sha2-256s", "slh-dsa-shake-256s"] }
+fips205 = { version = "=0.5.0", optional = true, default-features = false, features = ["default-rng", "slh-dsa-sha2-256s", "slh-dsa-shake-256s"] }
 fips204 = { workspace = true }
 sha3 = { workspace = true }
 sp1-zkvm = { version = "=6.3.1", optional = true }
