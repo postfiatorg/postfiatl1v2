@@ -1,0 +1,98 @@
+"""scripts/block-byte-account: the parts of a block add up to the record."""
+
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "scripts" / "block-byte-account"
+
+
+def load():
+    loader = importlib.machinery.SourceFileLoader("block_byte_account", str(SCRIPT))
+    spec = importlib.util.spec_from_loader("block_byte_account", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def v2_vote(phase: str, validator: str) -> dict:
+    return {
+        "schema": "postfiat-consensus-vote-v2",
+        "domain": {"schema": "d", "chain_id": "c", "genesis_hash": "g" * 96,
+                   "protocol_version": 1, "committee_epoch": 0, "committee_root": "r" * 96},
+        "round": {"height": 3, "view": 0},
+        "phase": phase,
+        "block": {"height": 3, "block_id": "b" * 96},
+        "validator": validator,
+        "signature": {"algorithm_id": "ML-DSA-65", "signer": validator,
+                      "public_key_hex": "ab" * 1952, "signature_hex": "cd" * 3309},
+    }
+
+
+def qc(phase: str, names: list[str]) -> dict:
+    return {"schema": "q", "round": {"height": 3, "view": 0}, "phase": phase,
+            "validators": names, "quorum": 3, "votes": [v2_vote(phase, n) for n in names],
+            "certificate_id": "i" * 96}
+
+
+def block(n: int) -> dict:
+    names = [f"validator-{i}" for i in range(n)]
+    return {
+        "header": {
+            "height": 3, "view": 0, "parent_hash": "p" * 96, "batch_id": "x" * 96,
+            "certificate": {
+                "validators": names, "quorum": 3, "registry_root": "r" * 96,
+                "votes": [{"vote_id": "v" * 96, "validator": name, "accept": True,
+                           "algorithm_id": "ML-DSA-65", "registry_root": "r" * 96,
+                           "signature_hex": "ef" * 3309} for name in names],
+            },
+            "consensus_v2_commit": {"schema": "c", "proposal": {"signature": {"signature_hex": "00"}},
+                                    "prepare_qc": qc("prepare", names),
+                                    "precommit_qc": qc("precommit", names)},
+            "block_hash": "h" * 96,
+        },
+        "receipt_ids": ["t" * 96],
+    }
+
+
+class BlockByteAccountTest(unittest.TestCase):
+    def test_parts_and_vote_fields_add_up_to_the_record(self):
+        module = load()
+        record = block(4)
+        report = module.account(record, {"batch_id": "x" * 96, "payload_json": '{"a":"b"}'})
+        total = len(json.dumps(record, separators=(",", ":")))
+        self.assertEqual(report["record_bytes"], total)
+        self.assertEqual(sum(n for _, n, _ in report["parts"]), total)
+        votes = {name: count for name, _, count in report["parts"] if count is not None}
+        self.assertEqual(votes, {"block certificate: votes": 4, "prepare_qc: votes": 4,
+                                 "precommit_qc: votes": 4})
+        prepare = report["votes"]["prepare_qc vote (ConsensusV2Vote)"]
+        self.assertEqual(prepare["public_key_decoded_bytes"], 1952)
+        self.assertEqual(prepare["signature_decoded_bytes"], 3309)
+        self.assertEqual(sum(n for _, n in prepare["fields"]), prepare["bytes"])
+        certificate = report["votes"]["block certificate vote (BlockCertificateVote)"]
+        self.assertEqual(certificate["public_key_decoded_bytes"], 0)
+        self.assertEqual(report["transactions"]["payload_json_bytes"], 9)
+
+    def test_reads_an_authenticated_jsonl_log_and_picks_the_height(self):
+        module = load()
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "blocks.append.jsonl"
+            rows = []
+            for height in (1, 2):
+                record = block(4)
+                record["header"]["height"] = height
+                rows.append(json.dumps({"pftmac": "v1", "chain": "genesis", "record": record, "mac": "m"}))
+            path.write_text("\n".join(rows) + "\n")
+            blocks = module.load_blocks(Path(folder))
+            self.assertEqual([b["header"]["height"] for b in blocks], [1, 2])
+
+
+if __name__ == "__main__":
+    unittest.main()
