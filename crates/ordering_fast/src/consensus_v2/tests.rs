@@ -36,6 +36,18 @@ fn domain(validators: &ConsensusV2ValidatorSet) -> ConsensusV2Domain {
 }
 
 #[test]
+fn r7_legacy_signature_shape_refuses_a_foreign_algorithm_identifier() {
+    let (validators, _) = committee(4);
+    let mut signature = empty_signature(&validators.validators[0]);
+    validate_signature_shape(&signature).unwrap();
+    signature.algorithm_id = "ML-DSA-87".into();
+    assert_eq!(
+        validate_signature_shape(&signature).unwrap_err().to_string(),
+        "consensus v2 signature algorithm mismatch"
+    );
+}
+
+#[test]
 fn consensus_v2_proposal_rejects_exhausted_timeout_view_without_overflow() {
     let (validators, keys) = committee(4);
     let domain = domain(&validators);

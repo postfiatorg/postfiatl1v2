@@ -229,6 +229,13 @@ mod tests {
         include_str!("../../../docs/fixtures/addresses/pftl-address-vectors-v1.json");
 
     #[test]
+    fn r3_r22_v1_derivation_hashes_raw_bytes_before_signature_key_validation() {
+        // Derivation historically accepts any byte string. Verification enforces key length.
+        assert_eq!(address_from_public_key(&[1]), "pf01234e1c1ebf6e1bbae95db16530642e8a71daf8");
+        assert!(crate::ml_dsa_65_validate_public_key(&[1]).is_err());
+    }
+
+    #[test]
     fn derived_addresses_are_canonical_and_round_trip_through_the_checksum() {
         for seed_byte in 0u8..32 {
             let key_pair = ml_dsa_65_keygen_from_seed(&[seed_byte; 32]);
