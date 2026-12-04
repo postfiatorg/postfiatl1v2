@@ -319,7 +319,8 @@ SDK pass the request to `wallet_sign_offer_transaction_for_request`;
 `wallet_sign_offer_transaction_from_quote` signs nothing. In the browser,
 `wallet_sign_offer_transaction` takes the request as its third argument. A
 caller that already holds the terms it reviewed signs them with
-`wallet_sign_offer_transaction_fields` (Rust or WASM), which takes no quote.
+`wallet_sign_offer_transaction_from_fields` in the Rust SDK, or with
+`wallet_sign_offer_transaction_fields` in the browser. Both take no quote.
 
 The asset, escrow and NFT signers sign the quote's operation, fee and
 sequence. The Python check and the SDK's offer check run the same vectors,
