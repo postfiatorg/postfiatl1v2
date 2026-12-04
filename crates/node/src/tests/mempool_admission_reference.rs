@@ -494,7 +494,7 @@ fn swap_and_fastlane_admission_check_available_balances() {
 fn mixed_admission_work_by_pending_count() {
     let net = init_net("mixed-admission-work");
     let keys: Vec<_> = (800..823).map(key_from_seed).collect();
-    fund(&net, &keys, FUNDING);
+    fund(&net, &keys, FUNDING / 2);
     let (swap, low_fee) = super::super::atomic_swap_consensus::install_admission_swap_fixture(
         &net.store,
         &keys[2].address,

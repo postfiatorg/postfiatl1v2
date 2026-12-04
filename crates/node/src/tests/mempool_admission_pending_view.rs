@@ -1231,6 +1231,18 @@ fn warm_quote_work_by_pending_count() {
 
 #[test]
 fn admission_snapshot_checks_file_replacement_and_integrity() {
+    // The same test executable acts as an independent storage writer.
+    const WRITER: &str = "POSTFIAT_TEST_ADMISSION_SNAPSHOT_WRITER";
+    if std::env::var_os(WRITER).is_some() {
+        let cwd = std::env::current_dir().unwrap();
+        assert!(cwd.starts_with(std::env::temp_dir()));
+        assert!(cwd.file_name().unwrap().to_string_lossy().contains("admission-snapshot-version"));
+        let store = NodeStore::try_new(cwd).unwrap();
+        let pending = store.read_mempool().unwrap();
+        store.write_mempool(&pending).unwrap();
+        return;
+    }
+
     let net = init_net("admission-snapshot-version");
     let state = MempoolState::empty();
     net.store.write_mempool(&state).unwrap();
@@ -1239,8 +1251,14 @@ fn admission_snapshot_checks_file_replacement_and_integrity() {
         &first,
         &admission_snapshot(&net.store).unwrap()
     ));
-    let other_store = NodeStore::new(&net.data_dir);
-    other_store.write_mempool(&state).unwrap();
+    let writer = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", std::thread::current().name().unwrap()])
+        .current_dir(&net.data_dir)
+        .env(WRITER, "1")
+        .output()
+        .unwrap();
+    assert!(writer.status.success(), "{}", String::from_utf8_lossy(&writer.stderr));
+
     assert!(!std::sync::Arc::ptr_eq(
         &first,
         &admission_snapshot(&net.store).unwrap()
