@@ -1215,15 +1215,21 @@ pub(super) fn transport_validator_serve_inner(
     // while it moves: a new connection's first request, a request arriving
     // (within `--timeout-ms` for the whole read), an answer being written
     // (within `--timeout-ms` for a whole catch-up answer, per write call for
-    // the one-line answers). One that moves no byte for
-    // `TRANSPORT_VALIDATOR_PASS_END_STALL_MS` is cut. Work (building an
-    // answer, an event line) and requests waiting for a slot are waited for.
-    // So a stalled peer holds the pass end for the stall window, and a slow
-    // peer that keeps moving for its total deadlines. On a shutdown every
+    // the one-line answers). A request that moves no byte for
+    // `TRANSPORT_VALIDATOR_PASS_END_STALL_MS`, or an answer that makes no
+    // progress for `TRANSPORT_VALIDATOR_PASS_END_WRITE_STALL_MS`, is cut, and
+    // at `TRANSPORT_VALIDATOR_PASS_END_HARD_LIMIT_MS` (or `--timeout-ms`, if
+    // lower) every stream still open is. Work (building an answer, an event
+    // line) and requests waiting for a slot are waited for. So a stalled peer
+    // holds the pass end for 1-2 s, and a slow peer that keeps moving for the
+    // hard limit at most. On a shutdown every
     // stream is shut down at once, and a request waiting for a slot is refused
     // as `connection`, recorded and logged but usually not delivered.
     pass_ending.store(true, Ordering::Release);
-    let stall = Duration::from_millis(TRANSPORT_VALIDATOR_PASS_END_STALL_MS);
+    let pass_ended = Instant::now();
+    let write_stall = Duration::from_millis(TRANSPORT_VALIDATOR_PASS_END_WRITE_STALL_MS);
+    let hard_limit =
+        Duration::from_millis(TRANSPORT_VALIDATOR_PASS_END_HARD_LIMIT_MS.min(timeout_ms));
     refused_streams.clear();
 
     let mut cut_connections = BTreeSet::<u64>::new();
@@ -1239,7 +1245,7 @@ pub(super) fn transport_validator_serve_inner(
             .lock()
             .map_err(|_| "transport validator active stream lock poisoned".to_string())?;
         for (connection_index, stream) in streams.iter() {
-            let stalled = if was_shutdown {
+            let stalled = if was_shutdown || pass_ended.elapsed() >= hard_limit {
                 true
             } else if transport_stream_write_blocked(stream) {
                 let unsent = transport_stream_unsent_bytes(stream);
@@ -1250,7 +1256,7 @@ pub(super) fn transport_validator_serve_inner(
                     *seen = unsent;
                     *moved_at = Instant::now();
                 }
-                moved_at.elapsed() >= stall
+                moved_at.elapsed() >= write_stall
             } else {
                 blocked_writes.remove(connection_index);
                 false
@@ -1338,9 +1344,10 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// Whether a write on `stream` would block now: its send buffer is full
-/// because the peer does not read. A stream whose answer is still being
-/// built is writable.
+/// Whether a write on `stream` would block now. On Linux this is already so
+/// when about two thirds of the send buffer is queued, also for a peer that
+/// reads (a far one); `transport_stream_unsent_bytes` tells whether it still
+/// moves. A stream whose answer is still being built is writable.
 fn transport_stream_write_blocked(stream: &TcpStream) -> bool {
     use std::os::fd::AsRawFd;
     let mut poll_fd = libc::pollfd {

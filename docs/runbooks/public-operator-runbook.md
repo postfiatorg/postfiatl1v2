@@ -239,10 +239,12 @@ connection that has been answered reads no further request: it closes after
 its current answer, or within 250 ms if it is waiting. A transfer still
 running goes on while it moves: a new connection's first request, a request
 arriving (within `--timeout-ms` for the whole read) and an answer being
-written (within `--timeout-ms` for a whole catch-up answer). One that moves no
-byte for 2 s is cut. Answers being built and requests waiting for a slot are
-waited for. So a stalled peer holds the pass end for 2 s, and a slow peer that
-keeps moving for its total deadlines. On a shutdown every stream is shut down
+written (within `--timeout-ms` for a whole catch-up answer). A request that
+moves no byte for 2 s, or an answer that makes no progress for 1 s, is cut;
+30 s after the pass end (or `--timeout-ms`, if lower) every stream still open
+is. Answers being built and requests waiting for a slot are waited for. So a
+stalled peer holds the pass end for 1-2 s, and a slow peer that keeps moving
+for 30 s at most. On a shutdown every stream is shut down
 at once; a request still waiting for a slot is refused as `connection`, and
 the refusal is recorded and logged but usually not delivered, as its stream is
 shut down in the same step. Before this change (N13 of

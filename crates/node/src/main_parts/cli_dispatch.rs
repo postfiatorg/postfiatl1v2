@@ -370,6 +370,14 @@ const TRANSPORT_VALIDATOR_IDLE_CLOSE_MS: u64 = 10_000;
 /// connection's first request or a request still arriving. A transfer that
 /// keeps moving goes on within its own total deadline.
 const TRANSPORT_VALIDATOR_PASS_END_STALL_MS: u64 = 2_000;
+/// After a pass stops accepting, an answer write that has made no progress
+/// (no byte acknowledged by the peer) for this long is cut. An answer still
+/// moving to a peer that reads, however far, goes on.
+const TRANSPORT_VALIDATOR_PASS_END_WRITE_STALL_MS: u64 = 1_000;
+/// Hard limit of a pass end (or `--timeout-ms`, if lower): every stream still
+/// open then is shut down, so a peer that keeps moving slowly holds the pass
+/// end no longer than this. Work already running still finishes.
+const TRANSPORT_VALIDATOR_PASS_END_HARD_LIMIT_MS: u64 = 30_000;
 /// How often a connection waiting for its next request checks whether the
 /// service is ending its pass.
 const TRANSPORT_VALIDATOR_IDLE_POLL_MS: u64 = 250;

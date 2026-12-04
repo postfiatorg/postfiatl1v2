@@ -867,7 +867,15 @@ mod request_slot_tests {
                 if stop_peer.load(Ordering::Acquire) {
                     break;
                 }
-                write_request(&mut busy, request);
+                // The service closes the connection after an answer: a write
+                // can then fail, which ends this peer.
+                if busy
+                    .write_all(request.as_bytes())
+                    .and_then(|_| busy.write_all(b"\n"))
+                    .is_err()
+                {
+                    break;
+                }
                 match read_transport_line(&busy, "busy answer") {
                     Ok(_) => answered += 1,
                     Err(_) => break,
@@ -1515,6 +1523,47 @@ mod request_slot_tests {
             thread::sleep(Duration::from_millis(20));
         }
         assert!(serve.is_finished(), "the pass did not end after the answer");
+        serve
+            .join()
+            .expect("service thread")
+            .expect("the pass ends without an error");
+    }
+
+    #[test]
+    fn pass_end_cuts_a_slow_reader_at_the_hard_limit() {
+        // `--timeout-ms` 3 s sets the hard limit of a pass end to 3 s. The
+        // peer reads 64 bytes every 100 ms, so its answer (about 11 KB) keeps
+        // moving for about 17 s; the pass end still ends near the limit.
+        let mut validator =
+            ServedValidator::start_with("hard-limit", 2, 3_000, None, None, Some(4_096));
+        let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
+            .expect("peer socket");
+        socket.set_recv_buffer_size(1).expect("receive buffer");
+        let address: std::net::SocketAddr = validator.address.parse().expect("address");
+        socket.connect(&address.into()).expect("connect peer");
+        let mut slow: TcpStream = socket.into();
+        write_request(&mut slow, &validator.health_request());
+        thread::sleep(Duration::from_millis(500));
+        let _second = TcpStream::connect(&validator.address).expect("connect second peer");
+        let serve = validator.serve.take().expect("service thread");
+        let started = Instant::now();
+        slow.set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("read timeout");
+        let mut chunk = [0u8; 64];
+        while !serve.is_finished() && started.elapsed() < Duration::from_secs(8) {
+            if matches!(std::io::Read::read(&mut slow, &mut chunk), Ok(0) | Err(_)) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        while !serve.is_finished() && started.elapsed() < Duration::from_secs(8) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            serve.is_finished() && started.elapsed() < Duration::from_secs(6),
+            "a slow reader held the pass end past its hard limit: {:?}",
+            started.elapsed()
+        );
         serve
             .join()
             .expect("service thread")
