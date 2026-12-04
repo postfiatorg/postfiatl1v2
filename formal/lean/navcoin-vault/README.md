@@ -105,7 +105,7 @@ modelled, so no theorem here says anything about it.
   `value_disabled_route_refuses_live_transitions` (the same with live value
   disabled, for a transition that does not carry the replay flag),
   `replay_flag_irrelevant_when_value_enabled`.
-- Exits: `exit_step_independent_of_liveness` (public redemption, source refund
+- Exits: `exit_step_independent_of_liveness` (public and private redemption, source refund
   and return import give the same result whatever `paused` and
   `liveValueEnabled` are), `exit_step_succeeds_on_paused_or_value_disabled_route`,
   `exit_step_keeps_liveness_flags`.
