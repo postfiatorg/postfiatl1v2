@@ -1,6 +1,7 @@
 # Network Benchmark v1
 
 **Status:** a plan. No benchmark has run under it yet. It defines what the benchmark measures, for which transaction types, at which validator counts, on which machines, under which loads and worst cases, what passes, the record every run leaves, and the repairs that must be in before a number counts. Every number in Section 2 comes from earlier runs and is the baseline the benchmark is compared with, not one of its results. The budgets of Section 8 are the proposals of the Network P0s page and wait for the owner's decision.
+**Scored** on 4 December 2026 by the Text Improvement Harness at commit `91efe096c`: screen 86, then the full run 87.87/100 (Claude Fable 5.1 86.60, GPT-6 Astra Pro 87.60, GLM 5.3 89.40). The score checks the writing, not the design. Changed after the score and not scored again: Section 2 adds the runs of 4 December at 16, 25 and 35 (Section 2.1), and R1, R10, B1 and Section 11 give the state those runs leave.
 **Version scope:** `postfiatl1v2` `main` at `b55e4f0a2`. Every cited file, line, constant and command is read at that commit unless the text names a pull request or a branch.
 **Component:** networking and consensus. Every component that sends one of the transaction types of Section 4 is measured, not changed.
 **Answers:** the item "The plan is written: what is measured, on which machines, at which sizes, and what passes" in section 4 of the [Network P0s page](https://github.com/postfiatorg/postfiatl1v2/blob/superstructure/manifests/big_milestone/pillars/12-network-p0s.md) (branch `superstructure/manifests`), and the plan half of its STEP 2. The section 2 item "Measure time to confirm at the median, 95th and 99th percentile on separate machines, for a transfer, a fast payment and a swap" is part of this plan. The validator set size is specified apart, in [Validator Set Size v1](validator-set-size-v1.md).
@@ -14,7 +15,7 @@ A number counts only when the repairs of Section 10 that come before it are merg
 
 ### 1.1 Limits, stated first
 
-- **No number here is a benchmark result.** Section 2 quotes runs of 2 and 3 December 2026 on `main` at `8564eb18d` and on the branch of #492. They used a test toolkit that is not in this repository and two settings changed from the defaults (Section 2.1).
+- **No number here is a benchmark result.** Section 2 quotes runs of 2 and 3 December 2026 on `main` at `8564eb18d` and on the branch of #492, and runs of 4 December on #492 at `076cf7ab1`. They used a test toolkit that is not in this repository and two settings changed from the defaults (Section 2.2).
 - **Two editions.** Edition 1 is the baseline on today's formats: ML-DSA-65 signatures and today's vote format. Edition 2 repeats the same plan on the formats of the new chain: ML-DSA-87 and the compact vote format of `consensus-compact-vote-v1.md` (#490), once they are wired into validators. The owner decided on 2 December that signatures come first and that every number is measured again after they land. Edition 1 can run for the transfer once the repairs R1 to R5 of Section 10 are merged; edition 2 waits for the signature work.
 - **The toolkit sends one type of seven: the transfer.** Four of the others cannot reach a chain whose validators run the block loop (Section 4.2). Section 4 says what each type needs, and that decides how long the benchmark takes (Section 11).
 - **The chain's time and the outside world's time are kept apart.** Solana's own confirmation, the proving time of a NAV proof and the client's time to build an Orchard proof are measured and reported beside the chain's numbers, never inside them.
@@ -40,13 +41,29 @@ All runs below, except the rows from #356 (one machine), put one validator on ea
 
 Worst cases measured so far, all at 6 validators on `main` (2 December): with the next proposer switched off, the chain made its next block at view 1 after 32 to 33 s in 10 runs of 10, and the client through the proxy waited 85 to 96 s in 4 of them. With two validators off the chain stops, loses nothing and makes its first block 30 s after one returns. One sender that sent 50 transfers at once had 1 finalised and 49 refused.
 
-Nothing has been measured above 25 validators, at 12 on separate machines, with full blocks, for a validator returning after time off, or for any transaction type other than the transfer.
+### 2.1 4 December: 16, 25 and 35 on the same machines
 
-### 2.1 How these runs differ from a counted run
+On 4 December the transfer ran at 16, 25 and 35 validators with #492 at `076cf7ab1`, on 35 rented machines of 2 vCPUs each at two hosting companies (31 with shared, 4 with dedicated CPUs), sizes 16 and 25 on the first machines of the same list, chosen to keep its mix. Each size ran once, 15 to 18 minutes, with the same load: one sender for 240 s, then 20 senders up to 1,000 transfers or 600 s. Percentiles are by the nearest rank. The full table is Section 2.1 of [Validator Set Size v1](validator-set-size-v1.md); its source is the run record of 4 December, which is not published.
+
+| Measure | 16 | 25 | 35 |
+| --- | --- | --- | --- |
+| Blocks made; failed proposals; view changes | 202; 0; 0 | 185; 0; 0 | 168; 0; 0 |
+| One transfer at a time, median / 95th | 3.31 / 4.78 s | 4.22 / 6.87 s | 4.95 / 6.96 s |
+| 20 senders, median / 95th / 99th | 6.14 / 8.54 / 10.45 s | 7.29 / 10.71 / 12.00 s | 9.63 / 12.68 / 14.24 s |
+| Round per block at the proposer, 20 senders, median / 95th | 2.12 / 2.99 s | 2.77 / 3.77 s | 3.89 / 4.97 s |
+| Stored record of a block with one transfer | 346,547 bytes | 527,559 bytes | 738,617 bytes |
+| Bytes the whole network sends per one-transfer block | 11.9 MB | 26.4 MB | 49.8 MB |
+
+The two days differ in binary, machines and places, so their numbers are compared only within one day.
+
+Nothing has been measured above 35 validators, at 12 on separate machines, with full blocks, for a validator returning after time off, or for any transaction type other than the transfer.
+
+### 2.2 How these runs differ from a counted run
 
 - **Two settings were changed from the staged defaults.** `rpc-serve` takes 16 transfers a minute from one peer and 64 in total (`DEFAULT_RPC_MEMPOOL_SUBMIT_PER_PEER` and `DEFAULT_RPC_MEMPOOL_SUBMIT_TOTAL`, `crates/node/src/main_parts/cli_dispatch.rs:340-341`), and a wallet proxy is one peer for each validator; the runs raised both to 1,000,000. The proxy's FastPay route warm-up and its upstream keep-alive (`FASTPAY_ROUTE_WARMUP_ENABLED` and `ENABLE_UPSTREAM_KEEPALIVE`, `wallet-proxy/server.js:774, 784`) were switched off: on `main` the route refresh holds each validator's store and, without R2, stalls the chain. With both on, the proxy confirmed 18 transfers and failed 74 in 4.5 minutes at 6 validators; with #491 and the same settings, 221 and 10.
 - **Two ways of computing a percentile were used.** The #492 figures were recomputed from the raw records; the run's own table† gives 4.68 / 6.14 s at 16 for the same 72 transfers. Section 9 fixes one method.
 - **At 16 and 25, the rows marked `main`** come from the few minutes the chain ran before a stop.
+- **The runs of 4 December** used the same two changed settings and the same wallet proxy; its global cap of 16 transfers in flight was met 2,225, 2,947 and 3,908 times at 16, 25 and 35, and those transfers were retried.
 
 ## 3. What is measured
 
@@ -184,7 +201,7 @@ These are the Network P0s page's proposals, copied as they stand. They are set a
 
 | # | Budget (proposed) | Measure | Measured so far | Holds so far |
 | --- | --- | --- | --- | --- |
-| B1 | A transfer through the wallet proxy confirms within two block gaps, 6 s, at the 95th percentile, at 16 validators | M1 | at 16, one at a time: 5.97 s; 20 senders: 10.59 s (#492) | at L0 yes, at L1 no |
+| B1 | A transfer through the wallet proxy confirms within two block gaps, 6 s, at the 95th percentile, at 16 validators | M1 | at 16, one at a time: 5.97 s (3 December) and 4.78 s (4 December); 20 senders: 10.59 s and 8.54 s (#492) | at L0 yes, at L1 no |
 | B2 | Time to make a block under 1.5 s at the 95th percentile, at 16 validators | M3 | at 16, 1.29 s on one machine (#356); 2.19 s on separate machines with one sender, on `main` before a stop† | no, on separate machines |
 | B3 | A block with one transfer under 250 KB at 16 validators on the new formats | M4 | at 16, 346,356 bytes on today's formats with 11 votes per set; the compact vote format on ML-DSA-87 gives 307,785 bytes with all 16 votes per set and 215,145 with 11 (#490, Section 8.3) | no on today's formats; the compact format with 11 votes per set would meet it (edition 2) |
 | B4 | A validator sends under 350 GB a month at one block every 3 s | M5 | at 16, about 700 GB by the page's arithmetic on today's code | no |
@@ -230,7 +247,7 @@ In order. The transfer's numbers count once R1 to R5 are merged. Every other typ
 
 | # | Repair | Why the benchmark needs it | State on 4 December 2026 |
 | --- | --- | --- | --- |
-| R1 | The transport request slots: a slot is held per request, not per open connection ([#492](https://github.com/postfiatorg/postfiatl1v2/pull/492)) | without it the chain stops at 16 validators and above | draft; the [re-review of its head `1bf1fe2f1`](https://github.com/postfiatorg/postfiatl1v2/pull/492#issuecomment-7379364707) asks for changes: one blocking point (a pass end cuts newly accepted connections and arriving requests after 250 ms) and one medium point; run at 16 and 25 on machines with an earlier head; to be corrected, run again with the final head, then merged |
+| R1 | The transport request slots: a slot is held per request, not per open connection ([#492](https://github.com/postfiatorg/postfiatl1v2/pull/492)) | without it the chain stops at 16 validators and above | draft; the [re-review of its head `076cf7ab1`](https://github.com/postfiatorg/postfiatl1v2/pull/492#issuecomment-7408766128) of 4 December asks for changes; with that head, 16, 25 and 35 ran on machines without a stop (Section 2.1); to be corrected, then merged |
 | R2 | The read summary for `rpc-serve`: answers that do not take the store's writer lease ([#491](https://github.com/postfiatorg/postfiatl1v2/pull/491)) | without it the RPC's reads starve the validator and the chain stands for minutes under load (4 to 6 minutes at 6 validators) | draft; read three times; a failing test and a conflict with `main` to close, then merged |
 | R3 | The wallet proxy's own queue: one request at a time per validator, and one cap of 16 mutations in flight for all wallets (`wallet-proxy/rpc-routing.js:512-590`, `wallet-proxy/server.js:680-684`) | with the defaults the proxy, not the chain, decides M1's tail: the 95th percentile was 31 to 43 s while the validators' round stayed at 2.0 s | not written; in work |
 | R4 | The RPC's submit limits sized for a proxy: 16 a minute per peer and 64 in total, while a proxy is one peer for each validator | at the defaults L1 is refused at the RPC, not measured | open, no pull request; until it is decided every run raises them and records it in its manifest |
@@ -239,7 +256,7 @@ In order. The transfer's numbers count once R1 to R5 are merged. Every other typ
 | R7 | A sender for each type the toolkit cannot send: T2 to T7 (Section 4.4) | without it the type is not measured | not started; T3 as an order-book offer and T5 need no change to the chain |
 | R8 | The catch-up of a returning validator: a total deadline on the direct catch-up path ([#406](https://github.com/postfiatorg/postfiatl1v2/pull/406)) and a byte budget with a start-up race closed ([#409](https://github.com/postfiatorg/postfiatl1v2/pull/409)) | needed for W3 | drafts; review points of 1 December open |
 | R9 | A loop that restarts at view 0 while its signer's round floor is above view 0 cannot help change view (seen once on 3 December after a restart of all validators) | needed for W5's recovery and any step that restarts validators | open; cause not yet traced in the code |
-| R10 | 36 machines for the run at 35 | needed for size 35 | the two hosting accounts give 32 shared machines; machines with dedicated CPUs fill the rest |
+| R10 | 36 machines for the run at 35 | needed for size 35 | done on 4 December: 35 validators and a client on two hosting companies, 4 of them with dedicated CPUs |
 | R11 | The new chain's formats: ML-DSA-87 signatures and the compact vote format wired into validators | needed for edition 2 | the compact vote's spec and codec are in #490, not wired; the [signatures spec](https://github.com/postfiatorg/postfiatl1v2/blob/superstructure/manifests/docs/specs/signatures-multischeme-v1.md) (#480, on branch `superstructure/manifests`) is written and scored |
 
 Faults that show in the numbers but do not block a run, listed so a reader of a summary knows them: one sender's burst is refused by sequence when its transactions arrive out of order (the loads send one transaction per sender at a time); a far validator that misses a block delivery waits 15 s for its peers' acknowledgement (`DEFAULT_LOOP_ROUND_TIMEOUT_MS`, `crates/node/src/validator_loop.rs:49`); fee quotes fail on a validator one block behind and are retried; a validator's data directory grows about five times the block record per block (0.9 MB per block at 6 validators).
@@ -251,13 +268,13 @@ Estimates, from the times of 1 to 3 December: one size on rented machines with i
 | Step | Needs first | Estimate |
 | --- | --- | --- |
 | R5, the benchmark command and its record, built from the scripts used on 3 December | nothing | 1 to 2 days |
-| T1 on the curve (6, 12, 16, 25 under L0 and L1, with W1), and at 25 under L2, L3 and L4 with W2, W4 and W6 | R1 to R5 merged | 1 day of runs |
-| W3, W5 and size 35 | R8, R9 and R10 | half a day of runs once they are in |
+| T1 on the curve (6, 12, 16, 25 and 35 under L0 and L1, with W1 below 35), and at 25 under L2, L3 and L4 with W2, W4 and W6 | R1 to R5 merged | 1 day of runs |
+| W3, W5, and W1 at 35 | R8 and R9 | half a day of runs once they are in |
 | T3 as an order-book offer, and T5 with 10 proofs made before the run (18 minutes each on the GPU prover) | R5 | 1 day |
 | R6, with its tests and two reads | D7 | 2 to 3 days |
 | T2, T4, T6 and T7: senders, set-up and runs; then L5 and W7 | R6 | 2 to 3 days |
 
-So the transfer at 6, 12, 16 and 25 with W1, W2, W4 and W6 can be shown about three working days after R1 to R4 are merged, with T3 and T5 a day later; W3, W5 and size 35 follow R8, R9 and R10, whose dates are not known. All seven types take about 7 to 10 working days, most of it in R6 and the four types that wait for it.
+So the transfer at 6, 12, 16, 25 and 35 with W1, W2, W4 and W6 can be shown about three working days after R1 to R4 are merged, with T3 and T5 a day later; W3 and W5 follow R8 and R9, whose dates are not known. All seven types take about 7 to 10 working days, most of it in R6 and the four types that wait for it.
 
 ## 12. Decisions for the owner
 
@@ -282,5 +299,5 @@ So the transfer at 6, 12, 16 and 25 with W1, W2, W4 and W6 can be shown about th
 ## 14. How to check this plan
 
 - Every constant and line cited is read at `b55e4f0a2`; `git grep -n` on the names in Sections 2.1, 6, 7 and 10 finds them.
-- The numbers of Section 2 are in the two handoffs it links, the run comment on #492 and issue #356; the figures marked † are in the run record of 3 December, which is not published.
+- The numbers of Section 2 are in the two handoffs it links, the run comment on #492 and issue #356; the figures marked † are in the run record of 3 December, and those of Section 2.1 in the run record of 4 December. Neither record is published.
 - The budgets of Section 8.2 are in the Network P0s page at `9f48fdbc` of the branch `superstructure/manifests`, sections 2, 3 and 4.
