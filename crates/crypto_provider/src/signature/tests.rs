@@ -16,7 +16,7 @@ fn built_schemes() -> [SignatureScheme; 2] {
     [SignatureScheme::MlDsa65, SignatureScheme::MlDsa87]
 }
 
-fn unbuilt_schemes() -> [SignatureScheme; 2] {
+fn slh_candidates() -> [SignatureScheme; 2] {
     [
         SignatureScheme::SlhDsaSha2_256s,
         SignatureScheme::SlhDsaShake256s,
@@ -49,14 +49,14 @@ fn scheme_metadata_matches_standards_and_cnsa_policy() {
     assert!(SignatureScheme::MlDsa87.in_cnsa_2_0());
     assert!(SignatureScheme::MlDsa87.is_built());
 
-    for slh in unbuilt_schemes() {
+    for slh in slh_candidates() {
         assert_eq!(slh.public_key_len(), 64);
         assert_eq!(slh.signature_len(), 29_792);
         assert_eq!(slh.private_key_len(), 128);
         assert_eq!(slh.security_category(), 5);
         assert_eq!(slh.family(), SignatureFamily::HashBased);
         assert!(!slh.in_cnsa_2_0());
-        assert!(!slh.is_built());
+        assert_eq!(slh.is_built(), cfg!(feature = "experimental-slh"));
     }
     assert_eq!(
         SignatureScheme::SlhDsaSha2_256s.algorithm_id(),
@@ -98,9 +98,10 @@ fn key_pair_debug_redacts_private_key() {
     assert!(!rendered.contains(&prefix));
 }
 
+#[cfg(not(feature = "experimental-slh"))]
 #[test]
 fn slh_dsa_variants_return_scheme_not_built_without_panicking() {
-    for scheme in unbuilt_schemes() {
+    for scheme in slh_candidates() {
         let err = keygen(scheme).expect_err("keygen not built");
         assert_eq!(err, SignatureError::SchemeNotBuilt { scheme });
         assert_eq!(err.code(), "signature_scheme_not_built");
@@ -197,7 +198,7 @@ fn allowed_schemes_custom_sets_and_unbuilt_rejection() {
     assert_eq!(both.max_public_key_len(), 2_592);
     assert_eq!(both.max_signature_len(), 4_627);
 
-    for unbuilt in unbuilt_schemes() {
+    for unbuilt in slh_candidates().into_iter().filter(|s| !s.is_built()) {
         assert_eq!(
             AllowedSchemes::new(unbuilt, &[]),
             Err(SignatureError::SchemeNotBuilt { scheme: unbuilt })
@@ -778,4 +779,202 @@ fn ml_dsa_65_and_87_median_verify_time() {
         min87.as_secs_f64() * 1e6,
         p95_87.as_secs_f64() * 1e6,
     );
+}
+
+#[cfg(feature = "experimental-slh")]
+fn acvp_slh_vectors() -> Value {
+    serde_json::from_str(include_str!(
+        "../../tests/fixtures/acvp-slh-dsa-external-pure.json"
+    ))
+    .unwrap()
+}
+
+#[cfg(feature = "experimental-slh")]
+#[test]
+fn slh_pure_verification_matches_all_nist_external_256s_cases() {
+    let vectors = acvp_slh_vectors();
+    let cases = vectors["cases"].as_array().unwrap();
+    for scheme in slh_candidates() {
+        let group: Vec<_> = cases
+            .iter()
+            .filter(|c| c["scheme"] == scheme.algorithm_id())
+            .collect();
+        assert_eq!(group.len(), 14);
+        for case in group {
+            let bytes = |field: &str| hex_to_bytes(case[field].as_str().unwrap()).unwrap();
+            let sig = bytes("signature");
+            let expected = if case["testPassed"].as_bool().unwrap() {
+                Ok(())
+            } else if sig.len() != scheme.signature_len() {
+                Err(SignatureError::InvalidSignatureLength {
+                    scheme,
+                    expected: scheme.signature_len(),
+                    actual: sig.len(),
+                })
+            } else {
+                Err(SignatureError::VerificationFailed { scheme })
+            };
+            assert_eq!(
+                verify(
+                    scheme,
+                    &bytes("pk"),
+                    &bytes("context"),
+                    &bytes("message"),
+                    &sig
+                ),
+                expected,
+                "tcId {}",
+                case["tcId"]
+            );
+        }
+    }
+}
+
+#[cfg(feature = "experimental-slh")]
+#[test]
+fn slh_keygen_matches_all_nist_256s_cases() {
+    use fips205::traits::{KeyGen, SerDes};
+    let vectors = acvp_slh_vectors();
+    let cases = vectors["keyGenCases"].as_array().expect("keyGen vectors");
+    for scheme in slh_candidates() {
+        let group: Vec<_> = cases
+            .iter()
+            .filter(|c| c["scheme"] == scheme.algorithm_id())
+            .collect();
+        assert_eq!(group.len(), 10);
+        for case in group {
+            let bytes = |field: &str| hex_to_bytes(case[field].as_str().unwrap()).unwrap();
+            let seed = |field: &str| <[u8; 32]>::try_from(bytes(field)).unwrap();
+            let (a, b, c) = (seed("skSeed"), seed("skPrf"), seed("pkSeed"));
+            let (pk, sk) = match scheme {
+                SignatureScheme::SlhDsaSha2_256s => {
+                    let (pk, sk) = fips205::slh_dsa_sha2_256s::KG::keygen_from_seed(&a, &b, &c);
+                    (pk.into_bytes(), sk.into_bytes())
+                }
+                SignatureScheme::SlhDsaShake256s => {
+                    let (pk, sk) = fips205::slh_dsa_shake_256s::KG::keygen_from_seed(&a, &b, &c);
+                    (pk.into_bytes(), sk.into_bytes())
+                }
+                _ => unreachable!(),
+            };
+            assert_eq!(pk.as_slice(), bytes("pk"), "tcId {}", case["tcId"]);
+            assert_eq!(sk.as_slice(), bytes("sk"), "tcId {}", case["tcId"]);
+        }
+    }
+}
+
+#[cfg(feature = "experimental-slh")]
+#[test]
+fn slh_hedged_signatures_bind_message_context_and_scheme() {
+    let message = b"synthetic transfer";
+    for scheme in slh_candidates() {
+        assert_eq!(
+            AllowedSchemes::default().parse(scheme.algorithm_id()),
+            Err(SignatureError::UnsupportedAlgorithm {
+                algorithm_id: scheme.algorithm_id().into()
+            })
+        );
+        let allowed = AllowedSchemes::new(SignatureScheme::MlDsa87, &[scheme]).unwrap();
+        assert_eq!(allowed.parse(scheme.algorithm_id()), Ok(scheme));
+        let pair = keygen(scheme).unwrap();
+        assert!(
+            matches!(keygen_from_seed(scheme, &[0; 32]), Err(SignatureError::KeyGenerationFailed { scheme: s, .. }) if s == scheme)
+        );
+        assert_eq!(
+            sign_with_seed(
+                scheme,
+                &pair.private_key,
+                TX_SIGNATURE_CONTEXT,
+                message,
+                &[0; 32]
+            ),
+            Err(SignatureError::SigningFailed {
+                scheme,
+                reason: "seeded signing is ML-DSA only"
+            })
+        );
+        validate_public_key(scheme, &pair.public_key).unwrap();
+        let first = sign(scheme, &pair.private_key, TX_SIGNATURE_CONTEXT, message).unwrap();
+        let second = sign(scheme, &pair.private_key, TX_SIGNATURE_CONTEXT, message).unwrap();
+        assert_ne!(first, second);
+        for sig in [&first, &second] {
+            assert_eq!(sig.len(), 29_792);
+            verify(scheme, &pair.public_key, TX_SIGNATURE_CONTEXT, message, sig).unwrap();
+        }
+        for (ctx, msg) in [
+            (BLOCK_CERTIFICATE_SIGNATURE_CONTEXT, message.as_slice()),
+            (TX_SIGNATURE_CONTEXT, b"other".as_slice()),
+        ] {
+            assert_eq!(
+                verify(scheme, &pair.public_key, ctx, msg, &first),
+                Err(SignatureError::VerificationFailed { scheme })
+            );
+        }
+        for other in slh_candidates().into_iter().filter(|s| *s != scheme) {
+            assert_eq!(
+                verify(
+                    other,
+                    &pair.public_key,
+                    TX_SIGNATURE_CONTEXT,
+                    message,
+                    &first
+                ),
+                Err(SignatureError::VerificationFailed { scheme: other })
+            );
+        }
+        assert_eq!(
+            sign(scheme, &pair.private_key, &[1; 256], message),
+            Err(SignatureError::ContextTooLong { actual: 256 })
+        );
+        assert_eq!(
+            verify(scheme, &pair.public_key, &[1; 256], message, &first),
+            Err(SignatureError::ContextTooLong { actual: 256 })
+        );
+
+        // Preserve the original bytes for the trailing-byte cases.
+        for actual in [0, 63, 65] {
+            let mut pk = pair.public_key.clone();
+            pk.resize(actual, 0);
+            let expected = SignatureError::InvalidPublicKeyLength {
+                scheme,
+                expected: 64,
+                actual,
+            };
+            assert_eq!(validate_public_key(scheme, &pk), Err(expected.clone()));
+            assert_eq!(
+                verify(scheme, &pk, TX_SIGNATURE_CONTEXT, message, &first),
+                Err(expected)
+            );
+        }
+        for actual in [0, 29_791, 29_793] {
+            let mut sig = first.clone();
+            sig.resize(actual, 0);
+            assert_eq!(
+                verify(
+                    scheme,
+                    &pair.public_key,
+                    TX_SIGNATURE_CONTEXT,
+                    message,
+                    &sig
+                ),
+                Err(SignatureError::InvalidSignatureLength {
+                    scheme,
+                    expected: 29_792,
+                    actual
+                })
+            );
+        }
+        for actual in [0, 127, 129] {
+            let mut sk = pair.private_key.clone();
+            sk.resize(actual, 0);
+            assert_eq!(
+                sign(scheme, &sk, TX_SIGNATURE_CONTEXT, message),
+                Err(SignatureError::InvalidPrivateKeyLength {
+                    scheme,
+                    expected: 128,
+                    actual
+                })
+            );
+        }
+    }
 }
