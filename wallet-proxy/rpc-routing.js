@@ -471,6 +471,18 @@ wss } = runtime;
     const UPSTREAM_IDLE_RETIRE_MS = Number.isFinite(runtime.UPSTREAM_IDLE_RETIRE_MS)
         ? runtime.UPSTREAM_IDLE_RETIRE_MS : 25_000;
     const upstreamClockMs = typeof runtime.upstreamClockMs === 'function' ? runtime.upstreamClockMs : Date.now;
+    // The wallets' own requests run side by side on up to this many connections
+    // per validator. Every other channel keeps one connection, whose
+    // one-at-a-time order paces the proxy's own work (status refresh, FastPay
+    // votes, certificate replication). rpc-serve serves at most 64 connections from all
+    // its clients together (MAX_RPC_SERVE_ACTIVE_CONNECTIONS,
+    // crates/node/src/main_parts/cli_dispatch.rs), so the bound stays far below it.
+    const WALLET_UPSTREAM_CHANNEL = 'wallet';
+    const UPSTREAM_CONNECTIONS_PER_VALIDATOR = Number.isInteger(runtime.UPSTREAM_CONNECTIONS_PER_VALIDATOR)
+        ? runtime.UPSTREAM_CONNECTIONS_PER_VALIDATOR : 8;
+    // Wallet requests that may wait for a free connection to one validator.
+    const UPSTREAM_QUEUE_PER_VALIDATOR = Number.isInteger(runtime.UPSTREAM_QUEUE_PER_VALIDATOR)
+        ? runtime.UPSTREAM_QUEUE_PER_VALIDATOR : 256;
 
     // A response must answer the request it is matched to. rpc-serve echoes
     // every request id, so a response naming another id means the stream no
@@ -539,6 +551,10 @@ wss } = runtime;
             this.socket = null;
             this.buffer = '';
             this.connecting = false;
+        }
+
+        isIdle() {
+            return !this.current && this.queue.length === 0 && !this.connecting;
         }
 
         _socketReady() {
@@ -695,13 +711,97 @@ wss } = runtime;
         }
     }
 
+    // Up to `laneLimit` connections to one validator, each carrying one request
+    // at a time, so every response still pairs with its request and nothing
+    // written is resent. A request that finds every connection busy waits in
+    // order, at most `queueLimit` of them and each at most its own timeout;
+    // past the limit it is refused before any byte is written. When the burst
+    // is over one idle connection stays open, as with a single connection.
+    class UpstreamRpcLanePool {
+        constructor(host, port, laneLimit = UPSTREAM_CONNECTIONS_PER_VALIDATOR, queueLimit = UPSTREAM_QUEUE_PER_VALIDATOR) {
+            this.host = host;
+            this.port = port;
+            this.laneLimit = laneLimit;
+            this.queueLimit = queueLimit;
+            this.lanes = [];
+            this.waiting = [];
+        }
+
+        requestLine(request, timeoutMs = TCP_TIMEOUT_MS) {
+            const lane = this._freeLane();
+            if (lane) return this._send(lane, request, timeoutMs);
+            if (this.waiting.length >= this.queueLimit) {
+                return Promise.reject(createBeforeWriteError(
+                    rpcTransportError('rpc_upstream_busy', `RPC queue full for ${this.host}:${this.port}`),
+                ));
+            }
+            return new Promise((resolve, reject) => {
+                const waiter = { request, timeoutMs, resolve, reject, timer: null };
+                // Not marked before-write: a request that waited its whole
+                // timeout is answered, not moved to another validator.
+                waiter.timer = setTimeout(() => {
+                    const index = this.waiting.indexOf(waiter);
+                    if (index < 0) return;
+                    this.waiting.splice(index, 1);
+                    reject(rpcTransportError('rpc_timeout', `RPC timeout waiting for ${this.host}:${this.port}`));
+                }, timeoutMs);
+                this.waiting.push(waiter);
+            });
+        }
+
+        close() {
+            for (const waiter of this.waiting.splice(0)) {
+                clearTimeout(waiter.timer);
+                waiter.reject(createBeforeWriteError(
+                    rpcTransportError('rpc_connection_closed', `RPC connection closed for ${this.host}:${this.port}`),
+                ));
+            }
+            for (const lane of this.lanes.splice(0)) lane.close();
+        }
+
+        _freeLane() {
+            const idle = this.lanes.find((lane) => lane.isIdle());
+            if (idle) return idle;
+            if (this.lanes.length >= this.laneLimit) return null;
+            const lane = new UpstreamRpcConnection(this.host, this.port);
+            this.lanes.push(lane);
+            return lane;
+        }
+
+        _send(lane, request, timeoutMs) {
+            const line = lane.requestLine(request, timeoutMs);
+            const settled = () => this._afterSettle();
+            line.then(settled, settled);
+            return line;
+        }
+
+        _afterSettle() {
+            while (this.waiting.length > 0) {
+                const lane = this._freeLane();
+                if (!lane) break;
+                const waiter = this.waiting.shift();
+                clearTimeout(waiter.timer);
+                this._send(lane, waiter.request, waiter.timeoutMs).then(waiter.resolve, waiter.reject);
+            }
+            const idle = this.lanes.filter((lane) => lane.isIdle());
+            const kept = idle.find((lane) => lane._socketReady()) || idle[0];
+            for (const lane of idle) {
+                if (lane === kept) continue;
+                lane.close();
+                this.lanes.splice(this.lanes.indexOf(lane), 1);
+            }
+        }
+    }
+
     const upstreamRpcConnections = new Map();
 
     function upstreamRpcConnection(host, port, channel = 'default') {
         const key = upstreamEndpointKey(host, port, channel);
         let connection = upstreamRpcConnections.get(key);
         if (!connection) {
-            connection = new UpstreamRpcConnection(host, port);
+            connection = channel === WALLET_UPSTREAM_CHANNEL
+                ? new UpstreamRpcLanePool(host, port)
+                : new UpstreamRpcConnection(host, port);
             upstreamRpcConnections.set(key, connection);
         }
         return connection;
@@ -1164,7 +1264,8 @@ wss } = runtime;
                 // Fail over only when TCP connect failed before any request bytes
                 // were written. Once bytes are written, keep single-shot semantics.
                 if (RPC_FLEET_CONFIGURED && error && error.beforeWrite === true) {
-                    markEndpointUnhealthy(endpoint);
+                    // A full queue means the validator is busy, not unreachable.
+                    if (error.transportClass !== 'rpc_upstream_busy') markEndpointUnhealthy(endpoint);
                     lastError = error;
                     continue;
                 }
@@ -2520,6 +2621,8 @@ wss } = runtime;
 
 
     return { readFastpayFenceStatuses, UPSTREAM_IDLE_RETIRE_MS, UPSTREAM_MAX_REQUESTS_PER_CONNECTION, UpstreamRpcConnection,
+UpstreamRpcLanePool,
+WALLET_UPSTREAM_CHANNEL,
 addProxyRouteEvent,
 bftQuorumThreshold,
 broadcastFastpayMutation,
