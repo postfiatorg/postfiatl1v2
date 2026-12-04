@@ -161,9 +161,16 @@ async function main() {
         }
         // The swap vector carries no chain domain of its own, so it binds to this chain's.
         const vector = vectors.positive.find((entry) => entry.kind === 'shielded_swap_v1');
-        const intentId = intentIdFor(domain, vector.action_json);
+        // The fresh fixture chain has no sound-circuits activation height. Use its
+        // current generation so this exercise reaches validator-owned admission.
+        const action = JSON.parse(vector.action_json);
+        const swap = JSON.parse(action.swap_json);
+        swap.circuit_id = 'asset_orchard.swap.pricing_bound.v4';
+        action.swap_json = JSON.stringify(swap);
+        const actionJson = JSON.stringify(action);
+        const intentId = intentIdFor(domain, actionJson);
         const submitted = await request(proxyPort, 'POST', '/api/private/v1/submit',
-            { address: WALLET, intent_id: intentId, action_json: vector.action_json });
+            { address: WALLET, intent_id: intentId, action_json: actionJson });
         assert.ok([200, 202].includes(submitted.statusCode), JSON.stringify(submitted.body));
         // Both validators' admission answered: a held record, or the node's own refusal of this
         // vector on a fresh chain (for example shielded_atomic_batch_not_active), never a
