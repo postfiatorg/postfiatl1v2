@@ -517,44 +517,35 @@ fn read_summary_is_answered_only_for_the_store_and_meta_it_was_written_from() {
     let _ = std::fs::remove_dir_all(&chain.root);
 }
 
-/// Review point 3. When the data directory refuses to unlink the summary,
-/// the commit does not start, so no reader accepts a summary older than a
-/// committed block.
-#[cfg(unix)]
+/// Review point 3. When the summary cannot be removed, the commit does not
+/// start, so no reader accepts a summary older than a committed block. A
+/// directory left at the summary's path makes the removal fail for every
+/// user, root included (a read-only data directory does not stop root).
 #[test]
 fn read_summary_commit_refuses_to_start_when_the_summary_cannot_be_removed() {
-    use std::os::unix::fs::PermissionsExt;
     let chain = SummaryChain::new("unlink");
     chain.commit_block();
     let write = chain.transfer_block_write();
     let lock = chain.store.lock_ordered_commit().expect("commit lock");
-    let mode = |mode| {
-        std::fs::set_permissions(&chain.dir, std::fs::Permissions::from_mode(mode))
-            .expect("chmod data directory")
-    };
-    mode(0o555);
+    let summary_path = chain
+        .dir
+        .join(crate::rpc_read_summary::RPC_READ_SUMMARY_FILE);
+    std::fs::remove_file(&summary_path).expect("remove summary");
+    std::fs::create_dir(&summary_path).expect("directory at the summary's path");
     let committed = write_ordered_commit_with_journal_timed_locked(&chain.store, &lock, write);
-    mode(0o755);
     drop(lock);
     let tip = status(NodeOptions {
         data_dir: chain.dir.clone(),
     })
     .expect("store status")
     .block_height;
-    if let Some((from_summary, _)) =
-        status_from_rpc_read_summary(&chain.dir).expect("summary read")
-    {
-        assert_eq!(
-            from_summary.block_height, tip,
-            "the summary of block {} is answered while the database is at block {tip}",
-            from_summary.block_height
-        );
-    }
+    assert!(
+        status_from_rpc_read_summary(&chain.dir)
+            .expect("summary read")
+            .is_none(),
+        "a directory at the summary's path is answered"
+    );
     let error = committed.expect_err("the commit must not start");
-    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
-    let summary_path = chain
-        .dir
-        .join(crate::rpc_read_summary::RPC_READ_SUMMARY_FILE);
     let message = error.to_string();
     assert!(
         message.contains("the block commit did not start")
