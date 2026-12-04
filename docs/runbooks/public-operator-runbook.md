@@ -228,9 +228,10 @@ Each open connection has a thread, and at a leader turn a validator runs 4 to
 late-vote relay, clock-field fetch, deliveries kept up to 90 s, the loop's
 per-peer queue), plus about 64 others: 256 + 6 x 24 + 64 = 464 at 25
 validators, 256 + 6 x 99 + 64 = 914 at 100. The example units set
-`TasksMax=4096`. Known limit: where the system refuses an outgoing request
-thread, most of these sites stop the process instead of failing the request,
-so keep `TasksMax` well above the sum.
+`TasksMax=4096`. Known limit: where the system refuses a thread, the
+late-vote relay, the deliveries, the all-votes prepare and precommit requests,
+the own vote and the loop's per-peer queue stop the process instead of failing
+one request, so keep `TasksMax` well above the sum.
 `--max-connections` counts accepts per pass. At the end of a pass,
 connections waiting for their next request close within 250 ms, a request
 still arriving is cut within 250-500 ms, and requests already read get 3 s to

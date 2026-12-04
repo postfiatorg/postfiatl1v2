@@ -44,8 +44,8 @@ LimitCORE=0
 # deliveries kept up to 90 s, the loop's per-peer queue), and about 64 others:
 # 256 + 6 x 24 + 64 = 464 at 25 validators, 256 + 6 x 99 + 64 = 914 at 100.
 # A connection the system refuses a thread gets a `connection` rejection and
-# the service runs on; most outgoing request threads stop the process instead
-# (known limit), so the limit keeps a wide margin.
+# the service runs on; the late-vote relay, deliveries and the loop's per-peer
+# queue stop the process instead (known limit), so the limit keeps a margin.
 TasksMax=4096
 
 [Install]
