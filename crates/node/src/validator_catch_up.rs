@@ -158,7 +158,7 @@ pub(super) struct TransportCatchUpSession {
     /// `status` are filled in from its cheap tip record.
     local_template: StatusReport,
     stream: Mutex<Option<(TcpStream, u64)>>,
-    archives: Mutex<BTreeMap<(String, String), BatchArchiveEntry>>,
+    archives: Mutex<CatchUpArchiveCache>,
     pub(super) connections_opened: std::sync::atomic::AtomicU64,
     pub(super) requests_sent: std::sync::atomic::AtomicU64,
 }
@@ -173,7 +173,197 @@ impl std::fmt::Debug for TransportCatchUpSession {
     }
 }
 
+/// Archived batches that came with the blocks of the current catch-up
+/// window, kept for that window's `batch_archive` reads. The preflight reads
+/// all of a window's blocks, in several bounded answers, before its first
+/// archive read, so archives are kept across answers until they are read or
+/// the window ends, not cleared per answer. Only an archive of a requested
+/// block's own batch is kept: `CATCH_UP_ARCHIVE_CACHE_MAX_BYTES` of payload
+/// in memory, the rest staged as files in the window's folder, up to
+/// `CATCH_UP_ARCHIVE_STAGE_MAX_BYTES`. A block whose archive is not kept has
+/// it fetched on its own; every archive is checked by the preflight as before.
+#[derive(Debug, Default)]
+struct CatchUpArchiveCache {
+    entries: BTreeMap<(String, String), BatchArchiveEntry>,
+    payload_bytes: usize,
+    /// The current window's folder; without one nothing is staged.
+    stage_dir: Option<PathBuf>,
+    staged: BTreeMap<(String, String), (PathBuf, usize)>,
+    staged_bytes: usize,
+    staged_files: u64,
+}
+
+/// Archive payload kept in memory: one transport frame.
+const CATCH_UP_ARCHIVE_CACHE_MAX_BYTES: usize = MAX_TRANSPORT_FRAME_BYTES as usize;
+
+/// Archives staged on disk for one window: 16 frames (64 MiB), enough for a
+/// 64-block window of 1 MiB archives. Beyond it an archive is fetched again.
+const CATCH_UP_ARCHIVE_STAGE_MAX_BYTES: usize = 16 * MAX_TRANSPORT_FRAME_BYTES as usize;
+
+/// The folder under a worker's work root holding every window's staged
+/// archives, and the prefix of each window's folder in it. A starting worker
+/// deletes the folders with that prefix: they were left by an earlier worker
+/// that crashed or was killed before its window ended.
+const CATCH_UP_ARCHIVE_STAGE_PARENT: &str = "catch-up-archives";
+const CATCH_UP_ARCHIVE_STAGE_PREFIX: &str = "window-";
+
+/// Names tried for a window's folder before it stages nothing.
+const CATCH_UP_ARCHIVE_STAGE_NAME_ATTEMPTS: usize = 16;
+
+/// Creates a folder of the window's own at `wanted`, or at `wanted-1`,
+/// `wanted-2`, ... when that name is taken (by an earlier process with the
+/// same PID, say), so a window never stages into a folder it did not create.
+/// `None`, and nothing is staged, when no folder can be created.
+fn allocate_catch_up_stage_dir(wanted: &Path) -> Option<PathBuf> {
+    std::fs::create_dir_all(wanted.parent()?).ok()?;
+    let base = wanted.file_name()?;
+    for attempt in 0..CATCH_UP_ARCHIVE_STAGE_NAME_ATTEMPTS {
+        let mut name = base.to_os_string();
+        if attempt > 0 {
+            name.push(format!("-{attempt}"));
+        }
+        let dir = wanted.with_file_name(name);
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Some(dir),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// Deletes the window folders in `work_root`'s staging folder. At a worker's
+/// start none belongs to a window still being read: they were left by an
+/// earlier worker that crashed or was killed. Other entries are left alone.
+fn clear_stale_catch_up_stages(work_root: &Path) -> Result<(), String> {
+    let parent = work_root.join(CATCH_UP_ARCHIVE_STAGE_PARENT);
+    let entries = match std::fs::read_dir(&parent) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("reading `{}` failed: {error}", parent.display())),
+    };
+    let mut failures = Vec::new();
+    for entry in entries.flatten() {
+        let window = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(CATCH_UP_ARCHIVE_STAGE_PREFIX))
+            && entry.file_type().is_ok_and(|kind| kind.is_dir());
+        if window {
+            if let Err(error) = std::fs::remove_dir_all(entry.path()) {
+                failures.push(format!("`{}`: {error}", entry.path().display()));
+            }
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "clearing staged archives left by an earlier worker failed: {}",
+            failures.join("; ")
+        ))
+    }
+}
+
+impl CatchUpArchiveCache {
+    /// Forgets every kept archive and deletes the window's folder.
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.payload_bytes = 0;
+        self.staged.clear();
+        self.staged_bytes = 0;
+        if let Some(dir) = self.stage_dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// A new window, staging into a folder of its own at `stage_dir` (see
+    /// `allocate_catch_up_stage_dir`).
+    fn begin_window(&mut self, stage_dir: PathBuf) {
+        self.clear();
+        self.stage_dir = allocate_catch_up_stage_dir(&stage_dir);
+    }
+
+    fn remove(&mut self, key: &(String, String)) {
+        if let Some(previous) = self.entries.remove(key) {
+            self.payload_bytes -= previous.payload_json.len();
+        }
+        if let Some((path, size)) = self.staged.remove(key) {
+            self.staged_bytes -= size;
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// Keeps `archive` when it is the batch a block names and fits a budget.
+    fn admit(&mut self, batch_kind: &str, batch_id: &str, archive: BatchArchiveEntry) -> bool {
+        if archive.batch_kind != batch_kind || archive.batch_id != batch_id {
+            return false;
+        }
+        let key = (archive.batch_kind.clone(), archive.batch_id.clone());
+        self.remove(&key);
+        let size = archive.payload_json.len();
+        if self.payload_bytes.saturating_add(size) <= CATCH_UP_ARCHIVE_CACHE_MAX_BYTES {
+            self.payload_bytes += size;
+            self.entries.insert(key, archive);
+            return true;
+        }
+        self.stage(key, &archive)
+    }
+
+    fn stage(&mut self, key: (String, String), archive: &BatchArchiveEntry) -> bool {
+        let Some(dir) = self.stage_dir.as_ref() else {
+            return false;
+        };
+        let Ok(bytes) = serde_json::to_vec(archive) else {
+            return false;
+        };
+        if self.staged_bytes.saturating_add(bytes.len()) > CATCH_UP_ARCHIVE_STAGE_MAX_BYTES {
+            return false;
+        }
+        let path = dir.join(format!("archive-{}.json", self.staged_files));
+        if std::fs::write(&path, &bytes).is_err() {
+            let _ = std::fs::remove_file(&path);
+            return false;
+        }
+        self.staged_files += 1;
+        self.staged_bytes += bytes.len();
+        self.staged.insert(key, (path, bytes.len()));
+        true
+    }
+
+    fn take(&mut self, key: &(String, String)) -> Option<BatchArchiveEntry> {
+        if let Some(entry) = self.entries.remove(key) {
+            self.payload_bytes -= entry.payload_json.len();
+            return Some(entry);
+        }
+        let (path, size) = self.staged.remove(key)?;
+        self.staged_bytes -= size;
+        let entry = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        let _ = std::fs::remove_file(&path);
+        entry
+    }
+}
+
 impl TransportCatchUpSession {
+    /// Drops the archives kept for the last window.
+    pub(super) fn clear_archives(&self) {
+        self.archives
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
+    /// Starts a catch-up window whose archives may be staged in `stage_dir`;
+    /// `clear_archives` ends it and deletes the folder.
+    pub(super) fn begin_archive_window(&self, stage_dir: PathBuf) {
+        self.archives
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .begin_window(stage_dir);
+    }
+
     pub(super) fn new(
         topology: NetworkTopology,
         local_node_id: String,
@@ -186,7 +376,7 @@ impl TransportCatchUpSession {
             target,
             local_template,
             stream: Mutex::new(None),
-            archives: Mutex::new(BTreeMap::new()),
+            archives: Mutex::new(CatchUpArchiveCache::default()),
             connections_opened: std::sync::atomic::AtomicU64::new(0),
             requests_sent: std::sync::atomic::AtomicU64::new(0),
         })
@@ -422,17 +612,24 @@ pub(super) fn transport_catch_up_call(
                     source.target, answer.tip_height
                 ));
             }
+            // One answer of the window: its archives stay until they are read
+            // or the window ends, since the preflight reads all of the
+            // window's blocks before its first archive.
             let mut archives = source
                 .archives
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let requested = from_height..from_height.saturating_add(limit);
             let mut blocks = Vec::with_capacity(answer.blocks.len());
             for entry in answer.blocks {
                 if let Some(archive) = entry.archive {
-                    archives.insert(
-                        (archive.batch_kind.clone(), archive.batch_id.clone()),
-                        archive,
-                    );
+                    if requested.contains(&entry.block.header.height) {
+                        archives.admit(
+                            &entry.block.header.batch_kind,
+                            &entry.block.header.batch_id,
+                            archive,
+                        );
+                    }
                 }
                 blocks.push(entry.block);
             }
@@ -455,7 +652,7 @@ pub(super) fn transport_catch_up_call(
                 .archives
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&key);
+                .take(&key);
             match cached {
                 Some(entry) => to_value(serde_json::to_value(vec![entry])),
                 None => source.read(data_dir, "batch_archive", params, timeout_ms),
@@ -1007,6 +1204,9 @@ impl ValidatorCatchUpWorker {
         let signal = validator_catch_up_signal(&data_dir);
         let generation = signal.generation.fetch_add(1, Ordering::AcqRel) + 1;
         signal.wake.notify_all();
+        if let Err(error) = clear_stale_catch_up_stages(&work_root) {
+            eprintln!("validator catch-up `{local_node_id}`: {error}");
+        }
         if catch_up_on_start {
             request_validator_catch_up(&data_dir);
         }
@@ -1179,12 +1379,18 @@ fn validator_pull_catch_up_pass(
             .collect::<Vec<_>>();
         let peer = candidates[next % candidates.len()].clone();
         next = next.wrapping_add(1);
-        let work_dir = work_root.join(format!(
+        let work_name = format!(
             "{}-{}-{}",
             transport_artifact_component(&peer),
             std::process::id(),
             WORK_COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
+        );
+        let work_dir = work_root.join(&work_name);
+        sessions[&peer].begin_archive_window(
+            work_root
+                .join(CATCH_UP_ARCHIVE_STAGE_PARENT)
+                .join(format!("{CATCH_UP_ARCHIVE_STAGE_PREFIX}{work_name}")),
+        );
         let topology_peer = topology
             .peer(&peer)
             .ok_or_else(|| format!("peer `{peer}` left the topology"))?;
@@ -1197,6 +1403,8 @@ fn validator_pull_catch_up_pass(
             timeout_ms,
             transport_source: Some(Arc::clone(&sessions[&peer])),
         });
+        // The window is over, applied or not.
+        sessions[&peer].clear_archives();
         let _ = std::fs::remove_dir_all(&work_dir);
         match result {
             Ok(report) => {
@@ -1910,5 +2118,338 @@ mod stranded_population_tests {
             !log.contains("validator-2") && !log.contains("validator-6"),
             "stranded log leaked unfiltered peers: {log}"
         );
+    }
+}
+
+#[cfg(test)]
+mod archive_cache_tests {
+    use super::*;
+
+    fn archive(batch_id: &str, bytes: usize) -> BatchArchiveEntry {
+        BatchArchiveEntry {
+            batch_kind: "transparent".to_string(),
+            batch_id: batch_id.to_string(),
+            payload_hash: String::new(),
+            payload_json: "x".repeat(bytes),
+        }
+    }
+
+    #[test]
+    fn keeps_only_the_named_batch_within_the_byte_budget() {
+        let mut cache = CatchUpArchiveCache::default();
+        assert!(!cache.admit("transparent", "a", archive("b", 10)));
+        assert!(!cache.admit("governance", "a", archive("a", 10)));
+        assert!(cache.admit("transparent", "a", archive("a", 10)));
+        let half = CATCH_UP_ARCHIVE_CACHE_MAX_BYTES / 2;
+        assert!(cache.admit("transparent", "b", archive("b", half)));
+        assert!(!cache.admit("transparent", "c", archive("c", half)));
+        assert_eq!(cache.payload_bytes, 10 + half);
+        // The same batch again replaces its entry instead of counting twice.
+        assert!(cache.admit("transparent", "a", archive("a", 20)));
+        assert_eq!(cache.payload_bytes, 20 + half);
+        let key = ("transparent".to_string(), "b".to_string());
+        assert_eq!(
+            cache.take(&key).map(|entry| entry.payload_json.len()),
+            Some(half)
+        );
+        assert_eq!(cache.payload_bytes, 20);
+        cache.clear();
+        assert!(cache.entries.is_empty());
+        assert_eq!(cache.payload_bytes, 0);
+    }
+
+    #[test]
+    fn stages_beyond_the_memory_budget_within_the_window_and_clears_the_folder() {
+        let dir = std::env::temp_dir().join(format!(
+            "postfiat-archive-stage-{}",
+            std::process::id()
+        ));
+        let mut cache = CatchUpArchiveCache::default();
+        cache.begin_window(dir.clone());
+        let full = CATCH_UP_ARCHIVE_CACHE_MAX_BYTES;
+        assert!(cache.admit("transparent", "a", archive("a", full)));
+        // Over the memory budget: staged in the window's folder.
+        assert!(cache.admit("transparent", "b", archive("b", 10)));
+        assert_eq!((cache.entries.len(), cache.staged.len()), (1, 1));
+        let key = ("transparent".to_string(), "b".to_string());
+        assert_eq!(
+            cache.take(&key).map(|entry| entry.payload_json.len()),
+            Some(10)
+        );
+        assert_eq!(cache.staged_bytes, 0);
+        // The staging budget holds.
+        let mut staged = 0;
+        while cache.admit("transparent", &format!("s{staged}"), archive(&format!("s{staged}"), full)) {
+            staged += 1;
+        }
+        assert_eq!(staged, CATCH_UP_ARCHIVE_STAGE_MAX_BYTES / full - 1);
+        assert!(cache.staged_bytes <= CATCH_UP_ARCHIVE_STAGE_MAX_BYTES);
+        assert!(dir.exists());
+        cache.clear();
+        assert!(!dir.exists(), "the window's folder outlived it");
+        assert_eq!((cache.staged.len(), cache.staged_bytes), (0, 0));
+        // Without a window nothing is staged.
+        assert!(!cache.admit("transparent", "c", archive("c", full + 1)));
+    }
+}
+
+#[cfg(test)]
+mod archive_window_tests {
+    use super::*;
+
+    const BLOCKS: u64 = 64;
+    const ARCHIVE_BYTES: usize = 128 * 1024;
+    const PER_ANSWER: u64 = 12;
+
+    fn block(height: u64) -> serde_json::Value {
+        serde_json::json!({
+            "header": {
+                "height": height,
+                "parent_hash": format!("parent-{height}"),
+                "batch_kind": "transparent",
+                "batch_id": format!("batch-{height}"),
+                "state_root": "root",
+                "receipt_count": 0,
+                "certificate_id": "certificate",
+                "certificate": { "validators": [], "quorum": 0, "votes": [] },
+                "block_hash": format!("block-{height}"),
+            },
+            "receipt_ids": [],
+        })
+    }
+
+    fn archive(batch_id: &str) -> serde_json::Value {
+        serde_json::json!({
+            "batch_kind": "transparent",
+            "batch_id": batch_id,
+            "payload_hash": "hash",
+            "payload_json": "x".repeat(ARCHIVE_BYTES),
+        })
+    }
+
+    /// The second read's probe on the real session: a 64-block window with
+    /// 8 MiB of archives, served at most 12 blocks per answer. The preflight
+    /// (`fetch_in_shrinking_windows`, then one archive read per block in
+    /// height order) must find every archive that came with the blocks
+    /// instead of reading it again from the peer.
+    #[test]
+    fn a_window_reads_each_archive_once_across_its_answers() {
+        static RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "postfiat-archive-window-{}-{}",
+            std::process::id(),
+            RUN.fetch_add(1, Ordering::Relaxed)
+        ));
+        let dir = root.join("validator-0");
+        init_consensus_v2(InitConsensusV2Options {
+            data_dir: dir.clone(),
+            chain_id: "postfiat-archive-window-test".to_string(),
+            node_id: "validator-0".to_string(),
+            validator_count: 6,
+            activation_height: 1,
+            storage_activation_height: None,
+        })
+        .expect("init");
+        let local = status(NodeOptions {
+            data_dir: dir.clone(),
+        })
+        .expect("status");
+        let mut topology = postfiat_network::local_topology(
+            NetworkDomain {
+                chain_id: local.chain_id.clone(),
+                genesis_hash: local.genesis_hash.clone(),
+                protocol_version: local.protocol_version,
+            },
+            6,
+            20_000,
+        )
+        .expect("topology");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        topology
+            .peers
+            .iter_mut()
+            .find(|peer| peer.node_id == "validator-1")
+            .expect("validator-1")
+            .p2p_port = listener.local_addr().expect("address").port();
+        // validator-1 serves honest-shaped answers and counts the reads.
+        let peer = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut reads = BTreeMap::<String, u64>::new();
+            while let Ok(line) = read_transport_line(&stream, "catch-up request") {
+                let request: serde_json::Value = serde_json::from_str(&line).expect("request");
+                let method = request["method"].as_str().expect("method").to_string();
+                let params: serde_json::Value =
+                    serde_json::from_str(request["params_json"].as_str().expect("params"))
+                        .expect("params JSON");
+                *reads.entry(method.clone()).or_default() += 1;
+                let result = if method == "certified_blocks" {
+                    let from = params["from_height"].as_u64().expect("from");
+                    let limit = params["limit"].as_u64().expect("limit");
+                    let last = (from + limit.min(PER_ANSWER) - 1).min(BLOCKS);
+                    let blocks = (from..=last)
+                        .map(|height| {
+                            serde_json::json!({
+                                "block": block(height),
+                                "archive": archive(&format!("batch-{height}")),
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    serde_json::json!({ "blocks": blocks, "tip_height": BLOCKS })
+                } else {
+                    serde_json::json!([archive(params["batch_id"].as_str().expect("id"))])
+                };
+                let response = serde_json::json!({
+                    "schema": TRANSPORT_CATCH_UP_READ_RESPONSE_SCHEMA,
+                    "topology_id": request["topology_id"],
+                    "from": "validator-1",
+                    "request_message_id": request["frame"]["message_id"],
+                    "result": result,
+                });
+                if writeln!(stream, "{response}").is_err() {
+                    break;
+                }
+            }
+            reads
+        });
+        let session = TransportCatchUpSession::new(
+            topology,
+            "validator-0".to_string(),
+            "validator-1".to_string(),
+            local,
+        );
+        let stage_dir = root.join("window-archives");
+        session.begin_archive_window(stage_dir.clone());
+        let blocks = fetch_in_shrinking_windows(
+            1,
+            BLOCKS,
+            |block: &BlockRecord| block.header.height,
+            |from_height, limit| {
+                let value = transport_catch_up_call(
+                    &dir,
+                    &session,
+                    "blocks",
+                    serde_json::json!({ "from_height": from_height, "limit": limit }),
+                    5_000,
+                )?;
+                serde_json::from_value::<Vec<BlockRecord>>(value).map_err(|error| error.to_string())
+            },
+        )
+        .expect("blocks");
+        assert_eq!(blocks.len() as u64, BLOCKS);
+        for block in blocks.values() {
+            let value = transport_catch_up_call(
+                &dir,
+                &session,
+                "batch_archive",
+                serde_json::json!({
+                    "batch_kind": block.header.batch_kind,
+                    "batch_id": block.header.batch_id,
+                    "limit": 1,
+                }),
+                5_000,
+            )
+            .expect("archive");
+            let archives: Vec<BatchArchiveEntry> = serde_json::from_value(value).expect("entries");
+            assert_eq!(archives.len(), 1);
+            assert_eq!(archives[0].batch_id, block.header.batch_id);
+            assert_eq!(archives[0].payload_json.len(), ARCHIVE_BYTES);
+        }
+        session.clear_archives();
+        let stage_left = stage_dir.exists();
+        drop(session);
+        let reads = peer.join().expect("peer");
+        std::fs::remove_dir_all(&root).expect("cleanup");
+        assert_eq!(
+            (
+                reads.get("certified_blocks").copied().unwrap_or(0),
+                reads.get("batch_archive").copied().unwrap_or(0)
+            ),
+            (6, 0),
+            "reads of a 64-block, 8 MiB window: {reads:?}"
+        );
+        assert!(!stage_left, "the window's staged archives outlived it");
+    }
+}
+
+#[cfg(test)]
+mod archive_restart_tests {
+    use super::*;
+
+    const KILLED_ROOT: &str = "POSTFIAT_KILLED_STAGE_ROOT";
+
+    /// Run by the test below in a child process: stages an archive, then
+    /// exits abruptly, without unwinding or dropping anything.
+    #[test]
+    #[ignore = "child process of a_folder_left_by_a_killed_process_is_removed_at_the_next_start"]
+    fn killed_process_child() {
+        let Ok(root) = std::env::var(KILLED_ROOT) else {
+            return;
+        };
+        let mut cache = CatchUpArchiveCache::default();
+        cache.begin_window(
+            PathBuf::from(root)
+                .join(CATCH_UP_ARCHIVE_STAGE_PARENT)
+                .join(format!("{CATCH_UP_ARCHIVE_STAGE_PREFIX}killed")),
+        );
+        let archive = |id: &str, size: usize| BatchArchiveEntry {
+            batch_kind: "transparent".to_string(),
+            batch_id: id.to_string(),
+            payload_hash: "hash".to_string(),
+            payload_json: "x".repeat(size),
+        };
+        assert!(cache.admit("transparent", "a", archive("a", CATCH_UP_ARCHIVE_CACHE_MAX_BYTES)));
+        assert!(cache.admit("transparent", "b", archive("b", 1024)));
+        std::process::abort();
+    }
+
+    #[test]
+    fn a_folder_left_by_a_killed_process_is_removed_at_the_next_start() {
+        let root = std::env::temp_dir().join(format!(
+            "postfiat-killed-stage-{}-{}",
+            std::process::id(),
+            unix_ms_now()
+        ));
+        let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "validator_catch_up::archive_restart_tests::killed_process_child",
+                "--ignored",
+                "--test-threads=1",
+            ])
+            .env(KILLED_ROOT, &root)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("run the child");
+        assert!(!child.success(), "the child was not killed: {child:?}");
+        let stages = root.join(CATCH_UP_ARCHIVE_STAGE_PARENT);
+        let left = stages.join(format!("{CATCH_UP_ARCHIVE_STAGE_PREFIX}killed"));
+        assert!(left.join("archive-0.json").exists(), "the child staged nothing");
+        // Not a window's folder: a start leaves it alone.
+        let other = stages.join("operator-notes");
+        std::fs::create_dir_all(&other).expect("other folder");
+
+        let data_dir = root.join("data");
+        let worker = ValidatorCatchUpWorker::start(
+            data_dir.clone(),
+            NetworkTopology {
+                topology_id: "test".to_string(),
+                chain_id: "test".to_string(),
+                genesis_hash: "genesis".to_string(),
+                protocol_version: 1,
+                peers: Vec::new(),
+            },
+            "validator-0".to_string(),
+            root.clone(),
+            1_000,
+            false,
+        )
+        .expect("start");
+        drop(worker);
+        let removed = !left.exists();
+        let kept = other.exists();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(removed, "the killed process's staged archives survived a start");
+        assert!(kept, "a start removed a folder that is not a window's");
     }
 }
