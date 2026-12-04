@@ -1357,13 +1357,20 @@ pub fn recover_interrupted_ordered_commit(data_dir: &std::path::Path) -> io::Res
 }
 
 pub fn status(options: NodeOptions) -> io::Result<StatusReport> {
+    status_with_pending_count(options, |s| Ok(s.read_mempool()?.len()))
+}
+
+pub(super) fn status_with_pending_count(
+    options: NodeOptions,
+    pending_count: impl FnOnce(&NodeStore) -> io::Result<usize>,
+) -> io::Result<StatusReport> {
     let store = NodeStore::new(options.data_dir);
     let _store_lease = store.transactional_store_lease()?;
     recover_ordered_commit_journal(&store)?;
     let genesis = store.read_genesis()?;
     let state = store.read_node_state()?;
     let governance = store.read_governance()?;
-    let mempool = store.read_mempool()?;
+    let mempool_pending = pending_count(&store)? as u64;
     let ledger = store.read_ledger()?;
     let chain_tip = read_chain_tip_or_reconstruct_for_genesis(&store, &genesis)?;
     let block_height = chain_tip.height;
@@ -1485,7 +1492,7 @@ pub fn status(options: NodeOptions) -> io::Result<StatusReport> {
         block_tip_hash,
         state_root: chain_tip.state_root,
         block_tip_time_ms,
-        mempool_pending: mempool.len() as u64,
+        mempool_pending,
         storage,
         fastpay_committee: fastpay_committee_health_for_status(
             store.data_dir(),

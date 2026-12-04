@@ -250,6 +250,7 @@ fn rpc_replica_lag(
 /// `Some(error response)` when a replica must not answer a read because it is
 /// behind its source or cannot tell.
 fn rpc_replica_lag_refusal(
+    method: &str,
     request_id: &str,
     context: &RpcServeConnectionContext,
 ) -> Option<RpcResponse> {
@@ -264,7 +265,12 @@ fn rpc_replica_lag_refusal(
             &format!("replica is not serving: {}", refusal.reason),
         ));
     }
-    let local_height = rpc_serve_cached_status(&context.data_dir, &context.health_cache)
+    let read_status = if rpc_serve_method_accepts_proxy_parent_wait(method) || is_mempool_submit_signed_method(method) {
+        postfiat_node::read_admission_status
+    } else {
+        postfiat_node::read_status
+    };
+    let local_height = rpc_serve_cached_status_with(&context.data_dir, &context.health_cache, read_status)
         .ok()
         .map(|(report, _)| report.block_height)?;
     match rpc_replica_lag(
@@ -526,7 +532,7 @@ fn rpc_replica_lag_refusal_for(
                 )
             });
     }
-    rpc_replica_lag_refusal(request_id, context)
+    rpc_replica_lag_refusal(method, request_id, context)
 }
 
 /// What a replica may answer from its cache.

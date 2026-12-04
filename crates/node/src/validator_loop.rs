@@ -3316,17 +3316,51 @@ mod admission_route_tests {
                     cancel_after: 10000,
                 },
             );
-            let request = RpcRequest::new(
-                "quote",
-                "escrow_fee_quote",
-                serde_json::json!({
-                    "source": candidate.unsigned.from, "operation_json": serde_json::to_string(&op).unwrap()
-                }),
-            );
-            counts();
-            let response = crate::run_admission_rpc(&request, &context);
-            assert!(response.ok, "{:?}", response.error);
-            assert_eq!(counts(), (0, 0), "quote at {n}");
+            let owner = &candidate.unsigned.from;
+            let operations = [
+                ("escrow_fee_quote", serde_json::to_value(&op).unwrap()),
+                (
+                    "asset_fee_quote",
+                    serde_json::json!({"operation":"account_set", "account":owner, "set_flags":1}),
+                ),
+                (
+                    "nft_fee_quote",
+                    serde_json::json!({"operation":"nft_burn", "nft_id":"ab".repeat(48), "owner":owner}),
+                ),
+                (
+                    "offer_fee_quote",
+                    serde_json::json!({"operation":"offer_cancel", "offer_id":"cd".repeat(48), "owner":owner}),
+                ),
+            ];
+            for (method, op) in operations {
+                for pinned in [false, true] {
+                    let mut params =
+                        serde_json::json!({"source":owner, "operation_json":op.to_string()});
+                    if pinned {
+                        params["proxy_required_current_height"] = serde_json::json!(0);
+                    }
+                    let request = RpcRequest::new("quote", method, params);
+                    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+                    let mut client =
+                        std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+                    client
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let (stream, _) = listener.accept().unwrap();
+                    crate::write_json_line(&mut client, &request).unwrap();
+                    let mut server =
+                        std::io::BufReader::new(crate::RpcServeDeadlineStream::new(stream, 5000));
+                    counts();
+                    let event = crate::handle_rpc_serve_connection(&mut server, 1, &mut context);
+                    assert_eq!(counts(), (0, 0), "{method} at {n} (pinned={pinned})");
+                    let mut line = String::new();
+                    std::io::BufRead::read_line(&mut std::io::BufReader::new(client), &mut line)
+                        .unwrap();
+                    let response: RpcResponse = serde_json::from_str(&line).unwrap();
+                    assert!(response.ok, "{method}: {:?}", response.error);
+                    assert_eq!(event.handler_mode.as_deref(), Some("in_process_read"));
+                }
+            }
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
