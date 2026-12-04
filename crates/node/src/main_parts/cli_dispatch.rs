@@ -376,6 +376,9 @@ const TRANSPORT_VALIDATOR_IDLE_POLL_MS: u64 = 250;
 /// How long a refused connection stays half-open so its peer can read the
 /// rejection line before the socket closes.
 const TRANSPORT_VALIDATOR_REFUSAL_LINGER_MS: u64 = 1_000;
+/// Write timeout of a refusal line, written on the accept thread: a peer that
+/// does not take it cannot hold the accept loop longer than this.
+const TRANSPORT_VALIDATOR_REFUSAL_WRITE_TIMEOUT_MS: u64 = 50;
 /// Refused sockets kept half-open at once; past this the oldest is closed at
 /// once, so a burst of refusals cannot take the descriptors the cap saved.
 const TRANSPORT_VALIDATOR_MAX_LINGERING_REFUSALS: usize = 32;

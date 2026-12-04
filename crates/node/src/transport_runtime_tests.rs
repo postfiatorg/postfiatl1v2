@@ -1085,6 +1085,73 @@ mod request_slot_tests {
     }
 
     #[test]
+    fn refused_connections_do_not_end_a_pass_early() {
+        // The pass has room for 8 accepts past the open-connection cap. Ten
+        // connections are refused at the cap; then one open connection closes
+        // and the next is served in the same pass.
+        raise_open_file_limit();
+        const SLACK: usize = 8;
+        const REFUSED: usize = 10;
+        let validator = ServedValidator::start_with_budget(
+            "refusal-budget",
+            TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS + SLACK,
+            15_000,
+        );
+        let request = validator.health_request();
+        let mut open = Vec::with_capacity(TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS + SLACK);
+        for _ in 0..TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS {
+            open.push(TcpStream::connect(&validator.address).expect("connect peer"));
+        }
+        let mut refusals = 0;
+        let started = Instant::now();
+        while refusals < REFUSED && started.elapsed() < Duration::from_secs(5) {
+            let extra = TcpStream::connect(&validator.address).expect("connect one more");
+            extra
+                .set_read_timeout(Some(Duration::from_millis(500)))
+                .expect("read timeout");
+            match read_transport_line(&extra, "refusal") {
+                Ok(line) if line.contains("connections open") => refusals += 1,
+                _ => open.push(extra),
+            }
+        }
+        assert_eq!(refusals, REFUSED, "the connections past the cap were not all refused");
+        assert!(
+            open.len() < TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS + SLACK,
+            "{} connections were accepted",
+            open.len()
+        );
+        drop(open.pop());
+        let started = Instant::now();
+        let answer = loop {
+            let answer = TcpStream::connect(&validator.address)
+                .map_err(|error| error.to_string())
+                .and_then(|mut stream| {
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .map_err(|error| error.to_string())?;
+                    stream
+                        .write_all(request.as_bytes())
+                        .and_then(|_| stream.write_all(b"\n"))
+                        .map_err(|error| error.to_string())?;
+                    read_transport_line(&stream, "answer after the refusals")
+                });
+            let refused = answer
+                .as_deref()
+                .is_ok_and(|line| line.contains("connections open"));
+            if !refused || started.elapsed() > Duration::from_secs(4) {
+                break answer;
+            }
+            thread::sleep(Duration::from_millis(100));
+        };
+        assert!(
+            answer.as_deref().is_ok_and(|line| transport_envelope_schema(line).as_deref()
+                == Ok(TRANSPORT_HEALTH_RESPONSE_SCHEMA)),
+            "a connection after {REFUSED} refusals was not served in the same pass: {:?}",
+            answer.map(|line| line.chars().take(200).collect::<String>())
+        );
+    }
+
+    #[test]
     fn more_requests_at_once_than_slots_are_all_answered() {
         // Every peer keeps its connection open after its answer, as the vote
         // stream pool does. Before N13 the first 16 held every slot until

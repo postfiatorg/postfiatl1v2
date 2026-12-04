@@ -1086,8 +1086,12 @@ pub(super) fn transport_validator_serve_inner(
         },
     )?;
     let mut was_shutdown = false;
-    'accept_connections: for connection_index in 1..=max_connections {
-        let connection_index = connection_index as u64;
+    // `--max-connections` counts the connections this pass takes; refused
+    // ones (over the open cap, no thread) are counted apart, as rejections,
+    // and do not end the pass. Each accepted socket has its own index.
+    let mut connection_index = 0u64;
+    'accept_connections: while handles.len() < max_connections {
+        connection_index += 1;
         let Some((stream, _)) =
             accept_transport_validator_connection(&listener, shutdown_signal)?
         else {
@@ -1561,10 +1565,11 @@ impl std::io::Write for TransportValidatorAnswerWriter<'_> {
 
 /// Answers one connection the service does not take (over the open-connection
 /// cap, or no thread for it) with a `connection` rejection line and
-/// half-closes it. The returned stream is kept for
-/// `TRANSPORT_VALIDATOR_REFUSAL_LINGER_MS` so the peer reads the line before
-/// the socket closes. No store read: the rejection carries the identity
-/// status this service read at start.
+/// half-closes it. The line is written on the accept thread with
+/// `TRANSPORT_VALIDATOR_REFUSAL_WRITE_TIMEOUT_MS`; the returned stream is
+/// kept for `TRANSPORT_VALIDATOR_REFUSAL_LINGER_MS` so the peer reads the line
+/// before the socket closes. No store read: the rejection carries the
+/// identity status this service read at start.
 fn refuse_transport_validator_connection(
     mut stream: TcpStream,
     topology: &NetworkTopology,
@@ -1573,8 +1578,9 @@ fn refuse_transport_validator_connection(
     connection_index: u64,
     error: String,
 ) -> Result<Option<TcpStream>, String> {
-    let linger = Duration::from_millis(TRANSPORT_VALIDATOR_REFUSAL_LINGER_MS);
-    let _ = stream.set_write_timeout(Some(linger));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(
+        TRANSPORT_VALIDATOR_REFUSAL_WRITE_TIMEOUT_MS,
+    )));
     let written = write_transport_validator_connection_refusal(
         &mut stream,
         topology,

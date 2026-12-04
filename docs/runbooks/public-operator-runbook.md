@@ -232,7 +232,9 @@ validators, 256 + 6 x 99 + 64 = 914 at 100. The example units set
 late-vote relay, the deliveries, the all-votes prepare and precommit requests,
 the own vote and the loop's per-peer queue stop the process instead of failing
 one request, so keep `TasksMax` well above the sum.
-`--max-connections` counts accepts per pass. At the end of a pass, a
+`--max-connections` counts the connections a pass takes; refused ones do not
+count, and their rejection line is written with a 50 ms timeout so the accept
+loop does not wait on them. At the end of a pass, a
 connection waiting for its next request closes within 250 ms. A transfer still
 running goes on while it moves: a new connection's first request, a request
 arriving (within `--timeout-ms` for the whole read) and an answer being
