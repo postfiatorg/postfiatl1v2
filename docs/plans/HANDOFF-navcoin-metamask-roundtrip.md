@@ -8,6 +8,8 @@ Chain: devnet-2, six validators. We are the only users of it.
 
 ---
 
+The [completed Ethereum export journal](completed/MILESTONE-navcoin-metamask-roundtrip.md) records the later anchor evidence and local export qualification. The remainder of this handoff describes 12 November.
+
 ## 1. STOP — do not pin the beacon finality anchor
 
 An independent review (astra, full text at `/tmp/astra-review.md`) found a **critical, unfixed** hole in
@@ -43,8 +45,7 @@ commitment), and the guest must take its committee from that commitment rather t
 Same shape as the P0-01 fix on the Ethereum side — ancestry must come from a pinned value, never from
 the prover.
 
-Treat "R2-1 closed" in `docs/plans/MILESTONE-navcoin-metamask-roundtrip.md` and in commit `830e75b3b`'s
-message as **wrong**. It is partially closed: monotonic advancement yes, committee authentication no.
+At the time of this handoff, the ingress check enforced monotonic advancement and still lacked committee authentication.
 
 ---
 
@@ -173,9 +174,7 @@ the anchor, because that changes the exposure from $76 to the whole vault.
 | `.scratch-deposit/facility-state.json` | Current facility state. |
 | `.scratch-deposit/status_page.py` | Renders `navcoin-status.html`. |
 | `.scratch-deposit/verify_binding.py` | Derives and checks route-profile/binding hashes for the ceremony. |
-| `docs/plans/MILESTONE-navcoin-metamask-roundtrip.md` | Milestone journal (AGENTS.md mandate). Its "R2-1 closed" claim is wrong — see §1. |
-| `execution/SPEC-navcoin-metamask-roundtrip.md` (emergency-plan repo) | **Locked at TIH 86.00.** The requirements spec. Do not edit without re-running TIH. |
-| `execution/DESIGN-brokerage-backed-navcoin.md` (emergency-plan repo) | Design doc, TIH ~79.5, 24 `[ ]` deliverables in phases A/B/C with gates C-GATE-1/2/3. |
+| `docs/plans/completed/MILESTONE-navcoin-metamask-roundtrip.md` | Completed Ethereum export journal with the subsequent anchor correction. |
 | `/tmp/astra-review.md` | The review. 26.8KB. Read it, do not take my summary as a substitute. |
 
 **Security cleanup still outstanding:** `~/.postfiat/trusted-deployment-publisher.private.json` is the

@@ -171,10 +171,15 @@ contract PFTLUniswapPrimaryMarketV2 {
 
     function consumeMintOnly(MintPacket calldata packet)
         external
+        virtual
         nonReentrant
         returns (bytes32 consumedDigest)
     {
         if (mintPaused) revert MintingPaused();
+        return _consumeMintOnly(packet);
+    }
+
+    function _consumeMintOnly(MintPacket calldata packet) internal returns (bytes32 consumedDigest) {
         consumedDigest = _packetDigest(packet);
         _validatePacket(packet, consumedDigest);
         bytes32 sourcePacketCommitment = _sourcePacketCommitment(packet.sourcePacketHash);

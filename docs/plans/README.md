@@ -28,6 +28,8 @@ are still active is the owner's decision.
 
 ## Completed
 
+- [NAVCoin MetaMask Ethereum export qualification](completed/MILESTONE-navcoin-metamask-roundtrip.md) (local fork, 4 December 2026)
+
 - [Storage Scaling: Time-Budgeted Qualification and Release Gates](completed/storage-scaling-milestone.md) (`OFFLINE QUALIFIED` 2026-10-23)
 - [Task Node UNL Amendment V2 Implementation Journal](completed/tasknode-unl-amendment-v2-milestone.md)
 - [Task Node Identity-Derived UNL MVP Execution Plan](completed/tasknode-unl-mvp-plan.md)

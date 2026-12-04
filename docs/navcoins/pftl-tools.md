@@ -162,3 +162,38 @@ Excluded internal handoffs and runbooks remain useful for operators, but they
 are not part of the hosted MkDocs nav. Search them by path, for example
 `docs/status/otc-swaps-mvp-proven-2026-06-19.md` and
 `docs/runbooks/wan-devnet-full-live-end-to-end-run.md`.
+
+## Local Ethereum export checks
+
+From the repository root, run the following on Linux with Docker, Rust, Foundry and Python 3. Allow space for a release build of the SP1 host. The first run builds the pinned guest and host. Anvil reads Ethereum at a finalized block. The CLI runs Foundry against its disposable loopback fork.
+
+```sh
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target/navcoin-export}"
+export CARGO_BUILD_JOBS=4 RAYON_NUM_THREADS=4
+python3 scripts/navcoin-verify-export.py --output /tmp/navcoin-export.json
+```
+
+To reproduce the program identity independently, build the ELF in an empty target directory with the same pinned image. The following commands print its SHA-256 and derive the SP1 verification key for comparison with the [recorded program identity](../../programs/pftl-uniswap-receipt-v2/program-info.json).
+
+```sh
+programs/pftl-uniswap-receipt-v2/build.sh
+SP1_PROVER=cpu cargo run --release --locked --manifest-path tools/pftl-uniswap-prover/Cargo.toml -- \
+  program-info --elf "$CARGO_TARGET_DIR/export-elf/pftl-uniswap-receipt-v2-program"
+```
+
+Use a fresh report filename for each run. To repeat a specific observation, add `--block BLOCK_NUMBER` and choose an upstream that serves state at that block. To use an existing untouched Anvil mainnet fork on chain 31337, pass `--fork http://127.0.0.1:8545`.
+
+The signed synthetic fixture issues at 10020 and redeems at 9980 basis points. The native route carries a SHA3-384 digest of the ASCII domain `postfiat.pftl_uniswap.export_route.v2`, one zero byte, the 48-byte base configuration digest, and both multipliers as four-byte big-endian integers in issue, redeem order. Register that digest as the route configuration and supply its base digest to the guest. The Ethereum verifier pins Keccak-256 of the base digest. A finalized native policy can change the fees by committing a new matching route digest.
+
+The CLI compares the SP1 execution output with the bytes decoded by Solidity. It also checks rejection of a forged committee, a stale checkpoint, a changed mint and a replay. The EVM mint fixture calls the production mint body without changing a pause setting. It supplies the verified output through an SP1 test double. A fresh Groth16 proof for this program is still outstanding. The report identifies the Ethereum fork block and records the return values of both legacy mint pause reads.
+
+To view the report in NAV Markets, start the existing local interface and open **Local export checks** under Trade. The loopback market link also works without opening a wallet.
+
+```sh
+cd wallet-web
+npm ci
+npm run dev -- --host 127.0.0.1
+# Open http://127.0.0.1:5173/?navcoin-market and select the CLI's JSON file.
+```
+
+Open the [recorded CLI result](../assets/navcoin-export-fork.json) in that view or see the [qualification screenshot](../assets/navcoin-export-fork.png) and [completed milestone](../plans/completed/MILESTONE-navcoin-metamask-roundtrip.md).

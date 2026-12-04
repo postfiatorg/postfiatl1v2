@@ -2,6 +2,7 @@ use std::{env, fs, path::PathBuf, time::Instant};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use postfiat_pftl_uniswap_proofs::v2::ExportProofInput;
 use postfiat_pftl_uniswap_proofs::{
     verify_pftl_uniswap_checkpoint_witness_v1, verify_pftl_uniswap_receipt_witness_v1,
     PftlUniswapCheckpointProofWitnessV1, PftlUniswapProofInputV1, PftlUniswapReceiptProofWitnessV1,
@@ -23,6 +24,17 @@ struct Args {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Execute or prove a V2 export or checkpoint using the separately built V2 ELF.
+    ExportV2 {
+        #[arg(long)]
+        witness: PathBuf,
+        #[arg(long)]
+        elf: PathBuf,
+        #[arg(long)]
+        output_dir: PathBuf,
+        #[arg(long)]
+        prove: bool,
+    },
     /// Derive the immutable guest ELF hash and SP1 program verification key.
     ProgramInfo {
         /// Override the embedded ELF, for reproducing an already-deployed program key.
@@ -73,6 +85,27 @@ enum Command {
 async fn main() -> Result<()> {
     sp1_sdk::utils::setup_logger();
     match Args::parse().command {
+        Command::ExportV2 {
+            witness,
+            elf,
+            output_dir,
+            prove,
+        } => {
+            let input: ExportProofInput = serde_json::from_slice(&fs::read(&witness)?)?;
+            let expected = input.verify().map_err(anyhow::Error::msg)?;
+            let encoded = serde_cbor::to_vec(&input)?;
+            process_input(
+                witness,
+                output_dir,
+                load_elf(Some(&elf))?,
+                prove,
+                encoded,
+                expected,
+                "export-v2",
+                false,
+            )
+            .await
+        }
         Command::ProgramInfo { elf, output } => program_info(elf, output).await,
         Command::Receipt {
             witness,
@@ -198,10 +231,6 @@ async fn execute_or_prove(
     proof_kind: &str,
     skip_redundant_execute: bool,
 ) -> Result<()> {
-    #[cfg(debug_assertions)]
-    if prove {
-        anyhow::bail!("Groth16 proving requires a --release build");
-    }
     let mut cbor_value =
         serde_cbor::value::to_value(&input).context("encode witness as CBOR value")?;
     normalize_cbor_byte_strings(&mut cbor_value);
@@ -227,6 +256,34 @@ async fn execute_or_prove(
         roundtrip_public_values == expected_public_values,
         "host CBOR round trip changed canonical public values"
     );
+    process_input(
+        witness_path,
+        output_dir,
+        elf,
+        prove,
+        encoded_input,
+        expected_public_values,
+        proof_kind,
+        skip_redundant_execute,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn process_input(
+    witness_path: PathBuf,
+    output_dir: PathBuf,
+    elf: Elf,
+    prove: bool,
+    encoded_input: Vec<u8>,
+    expected_public_values: Vec<u8>,
+    proof_kind: &str,
+    skip_redundant_execute: bool,
+) -> Result<()> {
+    #[cfg(debug_assertions)]
+    if prove {
+        anyhow::bail!("Groth16 proving requires a --release build");
+    }
     let mut stdin = SP1Stdin::new();
     stdin.write_vec(encoded_input);
     let client = ProverClient::from_env().await;

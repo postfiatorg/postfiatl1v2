@@ -73,3 +73,134 @@ fn checkpoint_public_values_use_exact_static_solidity_abi_layout() {
     assert_eq!(&encoded[4 * 32..5 * 32], &[4; 32]);
     assert_eq!(&encoded[7 * 32..8 * 32], &[7; 32]);
 }
+
+mod export_v2 {
+    use super::*;
+    use crate::v2::ExportProofInput;
+
+    fn receipt() -> ExportProofInput {
+        serde_json::from_str(include_str!(
+            "../../../programs/pftl-uniswap-receipt-v2/fixtures/export.json"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn signed_20_bps_export_and_valid_ancestry_accepted() {
+        let input = receipt();
+        let ExportProofInput::Receipt { witness, .. } = &input else {
+            unreachable!()
+        };
+        let policy = &witness
+            .route_state_after
+            .v2
+            .as_ref()
+            .unwrap()
+            .primary_market_policy;
+        assert_eq!(
+            (policy.issue_multiplier_bps, policy.redeem_multiplier_bps),
+            (10020, 9980)
+        );
+        let encoded = input.verify().unwrap();
+        assert_eq!(
+            encoded.as_slice(),
+            include_bytes!("../../ethereum-contracts/test/fixtures/navcoin-export-values.bin")
+        );
+        let checkpoint = ExportProofInput::Checkpoint {
+            witness: Box::new(PftlUniswapCheckpointProofWitnessV1 {
+                schema: PFTL_UNISWAP_CHECKPOINT_PROOF_WITNESS_SCHEMA_V1.into(),
+                chain_id: witness.chain_id.clone(),
+                genesis_hash: witness.genesis_hash.clone(),
+                protocol_version: witness.protocol_version,
+                prior_checkpoint_block_id: witness.prior_checkpoint_block_id.clone(),
+                finality_ancestry: witness.finality_ancestry.clone(),
+                block: witness.block.clone(),
+                committee_epoch: witness.committee_epoch,
+                committee: witness.committee.clone(),
+            }),
+        };
+        let cp = checkpoint.verify().unwrap();
+        assert_eq!(cp.len(), 12 * 32);
+        assert_eq!(&cp[9 * 32..], &encoded[37 * 32..40 * 32]);
+    }
+
+    #[test]
+    fn disagreeing_route_rejected() {
+        let mut input = receipt();
+        let ExportProofInput::Receipt {
+            base_route_config_digest,
+            ..
+        } = &mut input
+        else {
+            unreachable!()
+        };
+        *base_route_config_digest = "ee".repeat(48);
+        assert_eq!(
+            input.verify().unwrap_err(),
+            "export multipliers disagree with route configuration"
+        );
+    }
+
+    #[test]
+    fn either_multiplier_changes_committed_route() {
+        let ExportProofInput::Receipt {
+            witness,
+            base_route_config_digest,
+        } = receipt()
+        else {
+            unreachable!()
+        };
+        let route = &witness.route_state_after;
+        for (issue, redeem) in [(10021, 9980), (10020, 9979)] {
+            let mut policy = route.v2.as_ref().unwrap().primary_market_policy.clone();
+            policy.issue_multiplier_bps = issue;
+            policy.redeem_multiplier_bps = redeem;
+            policy.policy_hash = policy.computed_hash();
+            assert_eq!(
+                super::super::v2::verify_fees(
+                    &base_route_config_digest,
+                    &policy,
+                    &route.route_config_digest
+                )
+                .unwrap_err(),
+                "export multipliers disagree with route configuration"
+            );
+        }
+    }
+
+    #[test]
+    fn forged_committee_rejected_by_signed_ancestry() {
+        let mut input = receipt();
+        let ExportProofInput::Receipt { witness, .. } = &mut input else {
+            unreachable!()
+        };
+        witness.finality_ancestry[0].committee[0].node_id = "untrusted-member".into();
+        assert!(input.verify().is_err());
+    }
+
+    #[test]
+    fn later_signed_checkpoint_preserves_source_identity() {
+        let mut input = receipt();
+        let first = input.verify().unwrap();
+        let ExportProofInput::Receipt { witness, .. } = &mut input else {
+            unreachable!()
+        };
+        witness.prior_checkpoint_block_id = witness.block.header.block_hash.clone();
+        witness.finality_ancestry.clear();
+        witness.block = serde_json::from_str(include_str!(
+            "../../../programs/pftl-uniswap-receipt-v2/fixtures/later-block.json"
+        ))
+        .unwrap();
+        let next = input.verify().unwrap();
+        assert_ne!(
+            &first[34 * 32..35 * 32],
+            &next[34 * 32..35 * 32],
+            "fresh proof nullifier"
+        );
+        assert_eq!(
+            &first[36 * 32..37 * 32],
+            &next[36 * 32..37 * 32],
+            "same export ID"
+        );
+    }
+}

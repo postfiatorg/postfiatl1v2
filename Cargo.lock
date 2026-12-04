@@ -3332,6 +3332,7 @@ dependencies = [
  "postfiat-pfusdc-proofs",
  "postfiat-types",
  "serde",
+ "serde_json",
  "sha3 0.11.0",
 ]
 

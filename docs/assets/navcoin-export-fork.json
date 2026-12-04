@@ -1,0 +1,139 @@
+{
+  "schema": "navcoin-export-fork-checks-v1",
+  "block": 26560130,
+  "block_hash": "0xaa286d73de3aeae5eebe283d26a65ad04b5507e4445f352912e1520318fc0fac",
+  "scope": "Signed synthetic export executed in SP1. EVM mint tests use an SP1 output fixture.",
+  "checks": [
+    {
+      "label": "SP1 guest execution matches Solidity fixture",
+      "passed": true
+    },
+    {
+      "label": "wA666 mint paused",
+      "passed": true,
+      "controller": "0x9a0262c0572fb4db08765408eb225e207f40c3d9",
+      "token": "0xeE4C92eDB03efdD9B519339edc19ad70C69A9bE5",
+      "result": "0x0000000000000000000000000000000000000000000000000000000000000001"
+    },
+    {
+      "label": "wBMNRC mint paused",
+      "passed": true,
+      "controller": "0xca88fc8f873e2b59c1e1b3c86578aa36090469a7",
+      "token": "0x8804b6f3a842ACF291e57235Efda1812E515174b",
+      "result": "0x0000000000000000000000000000000000000000000000000000000000000001"
+    },
+    {
+      "label": "Signed 20 bps export accepted",
+      "test": "signed_20_bps_export_and_valid_ancestry_accepted",
+      "passed": true
+    },
+    {
+      "label": "Forged committee rejected",
+      "test": "forged_committee_rejected_by_signed_ancestry",
+      "passed": true
+    },
+    {
+      "label": "Mismatched route digest rejected",
+      "test": "disagreeing_route_rejected",
+      "passed": true
+    },
+    {
+      "label": "Both multipliers bound",
+      "test": "either_multiplier_changes_committed_route",
+      "passed": true
+    },
+    {
+      "label": "Later signed checkpoint preserves receipt ID",
+      "test": "later_signed_checkpoint_preserves_source_identity",
+      "passed": true
+    },
+    {
+      "label": "Verifier pins the recorded guest key",
+      "test": "testVerifierPinsRecordedGuestKey",
+      "passed": true
+    },
+    {
+      "label": "Paused controller preserves the receipt",
+      "test": "testPausedProductionControllerPreservesReceipt",
+      "passed": true
+    },
+    {
+      "label": "Different base route rejected",
+      "test": "testDifferentBaseRouteCannotUseProof",
+      "passed": true
+    },
+    {
+      "label": "Signed 20 bps output authorizes the fixture mint",
+      "test": "testSignedExportMintsThroughBoundController",
+      "passed": true
+    },
+    {
+      "label": "Signed guest output decodes in Solidity",
+      "test": "testSignedGuestTupleDecodes",
+      "passed": true
+    },
+    {
+      "label": "Unproven checkpoint rejected",
+      "test": "testGenuinePriorCannotIntroduceUnprovenCheckpoint",
+      "passed": true
+    },
+    {
+      "label": "Used proof nullifier rejected",
+      "test": "testReusedProofNullifierRejected",
+      "passed": true
+    },
+    {
+      "label": "Valid ancestry mints once",
+      "test": "testValidAncestryMintsExactlyOnce",
+      "passed": true
+    },
+    {
+      "label": "Non-advancing checkpoint rejected",
+      "test": "testStaleCheckpointRejected",
+      "passed": true
+    },
+    {
+      "label": "Untrusted starting authority rejected",
+      "test": "testRejectsMadeUpCommittee",
+      "passed": true
+    },
+    {
+      "label": "Changed mint destination or terms rejected",
+      "test": "testChangedPacketOrRouteRejected",
+      "passed": true
+    },
+    {
+      "label": "Later-checkpoint replay rejected",
+      "test": "testRejectsSameReceiptReProvedAgainstLaterCheckpoint",
+      "passed": true
+    },
+    {
+      "label": "Failed mint rolls back",
+      "test": "testRevertedMintRollsBackAndCanRetry",
+      "passed": true
+    },
+    {
+      "label": "Prior acceptance cannot authorize mint",
+      "test": "testPlantedAcceptanceCannotAuthorizeMint",
+      "passed": true
+    },
+    {
+      "label": "Unknown prior and absent ancestry rejected",
+      "test": "testUnknownPriorAndAbsentSegmentRejected",
+      "passed": true
+    },
+    {
+      "label": "Invalid proof rejected before decoding",
+      "test": "testUnprovenValuesRejectedBeforeDecoding",
+      "passed": true
+    }
+  ],
+  "guest": {
+    "elf_sha256": "7738b3a38df1ed7360658506dd4a7618be9e12ade158b201dd7d6c6fbfd88f2d",
+    "program_vkey": "0x0075601def944d18e41997cee98a9603afc0ef025d0f8a5c10d6c55c10b7d585",
+    "schema": "postfiat-pftl-uniswap-program-info-v1",
+    "cycles": 13090742,
+    "public_values_bytes": 1312,
+    "public_values_sha256": "011135b675c1d4eeea5d2be81a4bdc78c7481dfacb212e90df4e02d92d117bb5"
+  }
+}

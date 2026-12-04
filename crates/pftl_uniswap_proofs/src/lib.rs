@@ -1,3 +1,5 @@
+pub mod v2;
+
 use postfiat_crypto_provider::{bytes_to_hex, hex_to_bytes};
 use postfiat_pfusdc_proofs::verify_pftl_finality_segment_v1;
 use postfiat_types::{
@@ -184,6 +186,13 @@ pub fn verify_pftl_uniswap_checkpoint_witness_v1(
         witness.committee_epoch,
         &witness.committee,
     )?;
+    checkpoint_public_values(witness, &finalized)
+}
+
+fn checkpoint_public_values(
+    witness: &PftlUniswapCheckpointProofWitnessV1,
+    finalized: &postfiat_pfusdc_proofs::VerifiedPftlFinalityV1,
+) -> Result<PftlUniswapCheckpointPublicValuesV1, String> {
     let prior_checkpoint_commitment =
         keccak_hex48("prior_checkpoint", &witness.prior_checkpoint_block_id)?;
     let resulting_checkpoint_bytes =
