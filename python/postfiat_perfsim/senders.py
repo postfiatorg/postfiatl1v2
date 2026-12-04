@@ -75,6 +75,9 @@ class TxType:
     title = ""
     family = ""
     note = ""
+    # What a result calls this type when a step ran it. A type measured with a
+    # part left out says so in its status, so no reader takes it as whole.
+    measured_status = "measured"
 
     def prepare(self, ctx: Context, senders: int, per_sender: int) -> list[Sender]:
         raise NotImplementedError
@@ -217,10 +220,12 @@ class OrderBookSwap(TxType):
         filled = None if remaining is None else self.maker_offer_amount - remaining
         expected = confirmed * OFFER_AMOUNT
         return {
-            "check": "every confirmed offer crossed the resting offer",
+            "check": "the resting offer was filled by exactly the confirmed amount",
             "resting_offer_filled": filled,
             "expected_filled": expected,
-            "pass": filled is not None and filled >= expected,
+            # Exactly: an offer that filled more than it asked for is as wrong as
+            # one that did not cross.
+            "pass": filled is not None and filled == expected,
         }
 
 
@@ -241,6 +246,7 @@ class NavReserveProof(TxType):
     note = ("ledger-transparent profile: the chain checks the reserve accounts' balances, not "
             "an SP1 proof; the proof check and the proving time are not in these numbers")
     RESERVE_ATOMS = 5_000_000
+    measured_status = "measured_without_proof_check"
 
     def __init__(self) -> None:
         self._assets: dict[int, tuple[str, str]] = {}

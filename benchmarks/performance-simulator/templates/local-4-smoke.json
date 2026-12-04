@@ -1,7 +1,7 @@
 {
  "schema": "postfiat-performance-simulator-template-v1",
  "name": "local-4-smoke",
- "description": "Four validators on one machine, a few transactions of each type: checks that the simulator itself works. Too short for any number to be read.",
+ "description": "Four validators on one machine, a few transactions of each type: checks that the simulator itself works. Too short for any number to be read, so it has no long-run check.",
  "validators": 4,
  "intended_mode": "local",
  "node": {
@@ -19,7 +19,7 @@
   {
    "name": "transfer-many",
    "type": "transfer",
-   "load": "L1",
+   "load": null,
    "senders": 4,
    "transactions": 16,
    "max_seconds": 300
@@ -39,23 +39,17 @@
    "transactions": 3
   },
   {
-   "name": "long-run",
+   "name": "transfer-fresh",
    "type": "transfer",
-   "load": "W6",
+   "load": null,
    "senders": 2,
    "blocks": 24,
    "max_seconds": 300,
    "options": {
     "recipient": "fresh"
-   },
-   "long_run": true
+   }
   }
  ],
- "long_run": {
-  "min_blocks": 16,
-  "max_rise_pct": 50
- },
- "compare": {
-  "tolerance_pct": 25
- }
+ "max_unconfirmed_pct": 1.0,
+ "warm_up_transactions": 5
 }

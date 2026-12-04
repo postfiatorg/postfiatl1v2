@@ -1,12 +1,9 @@
 {
  "schema": "postfiat-performance-simulator-inventory-v1",
- "note": "An example. The addresses are documentation addresses (RFC 5737), not machines. Order matters: size n uses the first n hosts.",
+ "note": "An example. The addresses are documentation addresses (RFC 5737) and the host keys are placeholders, not machines. Order matters: size n uses the first n hosts. `host_key` is required: the machine's public SSH host key, as `ssh-keyscan -t ed25519 <address>` prints it without the address; the run pins it and refuses any other key.",
  "ssh": {
   "user": "root",
-  "port": 22,
-  "options": [
-   "UserKnownHostsFile=~/.ssh/perfsim_known_hosts"
-  ]
+  "port": 22
  },
  "remote_dir": "/var/tmp/postfiat-perfsim",
  "p2p_base_port": 26600,
@@ -19,7 +16,8 @@
    "place": "fra",
    "cpu_class": "shared",
    "vcpus": 2,
-   "memory_gb": 4
+   "memory_gb": 4,
+   "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEYNOTAREALMACHINE0000"
   },
   {
    "name": "bench-01",
@@ -28,7 +26,8 @@
    "place": "hel",
    "cpu_class": "shared",
    "vcpus": 2,
-   "memory_gb": 4
+   "memory_gb": 4,
+   "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEYNOTAREALMACHINE0001"
   },
   {
    "name": "bench-02",
@@ -37,7 +36,8 @@
    "place": "nbg",
    "cpu_class": "shared",
    "vcpus": 2,
-   "memory_gb": 4
+   "memory_gb": 4,
+   "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEYNOTAREALMACHINE0002"
   },
   {
    "name": "bench-03",
@@ -46,7 +46,8 @@
    "place": "ash",
    "cpu_class": "shared",
    "vcpus": 2,
-   "memory_gb": 4
+   "memory_gb": 4,
+   "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEYNOTAREALMACHINE0003"
   },
   {
    "name": "bench-04",
@@ -55,7 +56,8 @@
    "place": "sin",
    "cpu_class": "shared",
    "vcpus": 2,
-   "memory_gb": 4
+   "memory_gb": 4,
+   "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEYNOTAREALMACHINE0004"
   },
   {
    "name": "bench-05",
@@ -64,7 +66,8 @@
    "place": "lon",
    "cpu_class": "shared",
    "vcpus": 2,
-   "memory_gb": 4
+   "memory_gb": 4,
+   "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEYNOTAREALMACHINE0005"
   },
   {
    "name": "bench-06",
@@ -73,7 +76,8 @@
    "place": "ams",
    "cpu_class": "shared",
    "vcpus": 2,
-   "memory_gb": 4
+   "memory_gb": 4,
+   "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEYNOTAREALMACHINE0006"
   },
   {
    "name": "bench-07",
@@ -82,7 +86,8 @@
    "place": "nyc",
    "cpu_class": "shared",
    "vcpus": 2,
-   "memory_gb": 4
+   "memory_gb": 4,
+   "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEYNOTAREALMACHINE0007"
   },
   {
    "name": "bench-08",
@@ -91,7 +96,8 @@
    "place": "sfo",
    "cpu_class": "shared",
    "vcpus": 2,
-   "memory_gb": 4
+   "memory_gb": 4,
+   "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEYNOTAREALMACHINE0008"
   },
   {
    "name": "bench-09",
@@ -100,7 +106,8 @@
    "place": "syd",
    "cpu_class": "shared",
    "vcpus": 2,
-   "memory_gb": 4
+   "memory_gb": 4,
+   "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEYNOTAREALMACHINE0009"
   },
   {
    "name": "bench-10",
@@ -109,7 +116,8 @@
    "place": "blr",
    "cpu_class": "shared",
    "vcpus": 2,
-   "memory_gb": 4
+   "memory_gb": 4,
+   "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEYNOTAREALMACHINE0010"
   },
   {
    "name": "bench-11",
@@ -118,7 +126,8 @@
    "place": "tor",
    "cpu_class": "shared",
    "vcpus": 2,
-   "memory_gb": 4
+   "memory_gb": 4,
+   "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEYNOTAREALMACHINE0011"
   },
   {
    "name": "bench-12",
@@ -127,7 +136,8 @@
    "place": "fra",
    "cpu_class": "shared",
    "vcpus": 2,
-   "memory_gb": 4
+   "memory_gb": 4,
+   "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEYNOTAREALMACHINE0012"
   },
   {
    "name": "bench-13",
@@ -136,7 +146,8 @@
    "place": "hel",
    "cpu_class": "shared",
    "vcpus": 2,
-   "memory_gb": 4
+   "memory_gb": 4,
+   "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEYNOTAREALMACHINE0013"
   },
   {
    "name": "bench-14",
@@ -145,7 +156,8 @@
    "place": "nbg",
    "cpu_class": "shared",
    "vcpus": 2,
-   "memory_gb": 4
+   "memory_gb": 4,
+   "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEYNOTAREALMACHINE0014"
   },
   {
    "name": "bench-15",
@@ -154,7 +166,8 @@
    "place": "ash",
    "cpu_class": "shared",
    "vcpus": 2,
-   "memory_gb": 4
+   "memory_gb": 4,
+   "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEYNOTAREALMACHINE0015"
   },
   {
    "name": "bench-16",
@@ -163,7 +176,8 @@
    "place": "sin",
    "cpu_class": "shared",
    "vcpus": 2,
-   "memory_gb": 4
+   "memory_gb": 4,
+   "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEYNOTAREALMACHINE0016"
   },
   {
    "name": "bench-17",
@@ -172,7 +186,8 @@
    "place": "lon",
    "cpu_class": "shared",
    "vcpus": 2,
-   "memory_gb": 4
+   "memory_gb": 4,
+   "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEYNOTAREALMACHINE0017"
   },
   {
    "name": "bench-18",
@@ -181,7 +196,8 @@
    "place": "ams",
    "cpu_class": "shared",
    "vcpus": 2,
-   "memory_gb": 4
+   "memory_gb": 4,
+   "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEYNOTAREALMACHINE0018"
   },
   {
    "name": "bench-19",
@@ -190,7 +206,8 @@
    "place": "nyc",
    "cpu_class": "shared",
    "vcpus": 2,
-   "memory_gb": 4
+   "memory_gb": 4,
+   "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEYNOTAREALMACHINE0019"
   },
   {
    "name": "bench-20",
@@ -199,7 +216,8 @@
    "place": "sfo",
    "cpu_class": "shared",
    "vcpus": 2,
-   "memory_gb": 4
+   "memory_gb": 4,
+   "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEYNOTAREALMACHINE0020"
   },
   {
    "name": "bench-21",
@@ -208,7 +226,8 @@
    "place": "syd",
    "cpu_class": "shared",
    "vcpus": 2,
-   "memory_gb": 4
+   "memory_gb": 4,
+   "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEYNOTAREALMACHINE0021"
   },
   {
    "name": "bench-22",
@@ -217,7 +236,8 @@
    "place": "blr",
    "cpu_class": "shared",
    "vcpus": 2,
-   "memory_gb": 4
+   "memory_gb": 4,
+   "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEYNOTAREALMACHINE0022"
   },
   {
    "name": "bench-23",
@@ -226,7 +246,8 @@
    "place": "tor",
    "cpu_class": "shared",
    "vcpus": 2,
-   "memory_gb": 4
+   "memory_gb": 4,
+   "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEYNOTAREALMACHINE0023"
   },
   {
    "name": "bench-24",
@@ -235,7 +256,8 @@
    "place": "fra",
    "cpu_class": "shared",
    "vcpus": 2,
-   "memory_gb": 4
+   "memory_gb": 4,
+   "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEYNOTAREALMACHINE0024"
   },
   {
    "name": "bench-25",
@@ -244,7 +266,8 @@
    "place": "hel",
    "cpu_class": "shared",
    "vcpus": 2,
-   "memory_gb": 4
+   "memory_gb": 4,
+   "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEYNOTAREALMACHINE0025"
   },
   {
    "name": "bench-26",
@@ -253,7 +276,8 @@
    "place": "nbg",
    "cpu_class": "shared",
    "vcpus": 2,
-   "memory_gb": 4
+   "memory_gb": 4,
+   "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEYNOTAREALMACHINE0026"
   },
   {
    "name": "bench-27",
@@ -262,7 +286,8 @@
    "place": "ash",
    "cpu_class": "shared",
    "vcpus": 2,
-   "memory_gb": 4
+   "memory_gb": 4,
+   "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEYNOTAREALMACHINE0027"
   },
   {
    "name": "bench-28",
@@ -271,7 +296,8 @@
    "place": "sin",
    "cpu_class": "shared",
    "vcpus": 2,
-   "memory_gb": 4
+   "memory_gb": 4,
+   "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEYNOTAREALMACHINE0028"
   },
   {
    "name": "bench-29",
@@ -280,7 +306,8 @@
    "place": "lon",
    "cpu_class": "shared",
    "vcpus": 2,
-   "memory_gb": 4
+   "memory_gb": 4,
+   "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEYNOTAREALMACHINE0029"
   }
  ]
 }

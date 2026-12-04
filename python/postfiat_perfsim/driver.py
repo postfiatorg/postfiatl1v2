@@ -57,11 +57,16 @@ def run_closed_loop(tx_type: TxType, senders: list[Sender], *, step: str,
                for index in range(len(senders))]
     for thread in threads:
         thread.start()
-    while any(thread.is_alive() for thread in threads):
-        if (deadline is not None and time.monotonic() >= deadline) or (
-                stop_when is not None and stop_when()):
-            stop.set()
-        time.sleep(0.25)
+    try:
+        while any(thread.is_alive() for thread in threads):
+            if (deadline is not None and time.monotonic() >= deadline) or (
+                    stop_when is not None and stop_when()):
+                stop.set()
+            time.sleep(0.25)
+    except BaseException:
+        # An interrupt of the run: no sender starts another transaction.
+        stop.set()
+        raise
     for thread in threads:
         thread.join()
     return {"step": step, "type": tx_type.key, "senders": len(senders),

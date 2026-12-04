@@ -60,16 +60,25 @@ class SendRecord:
     confirmed_unix_ms: int | None = None
     tx_id: str | None = None
     height: int | None = None
-    status: str = "failed"  # confirmed | refused | failed
+    # confirmed: in a final block and accepted.
+    # refused:   in a final block with a rejected receipt (the chain's answer is no).
+    # abandoned: no final answer when the deadline passed, whatever the last refusal was.
+    # not_sent:  the client could not sign it.
+    # Only `confirmed` is a success; the other three fail check C8.
+    status: str = "abandoned"
     code: str | None = None
     refusals: list[dict[str, Any]] | None = None
     step: str | None = None
+    ended_unix_ms: int | None = None
+    # From the first try to the confirmation, or to the moment the sender gave
+    # up, on the monotonic clock: a step of the wall clock is not in it.
+    elapsed_ms: int | None = None
 
     def to_json(self) -> dict[str, Any]:
         out = dict(self.__dict__)
         out["refusals"] = self.refusals or []
-        if self.confirmed_unix_ms is not None:
-            out["confirm_ms"] = self.confirmed_unix_ms - self.first_try_unix_ms
+        if self.status == "confirmed":
+            out["confirm_ms"] = self.elapsed_ms
         return out
 
 
@@ -185,7 +194,8 @@ class Sender:
         record = SendRecord(tx_type=tx_type, sender=self.wallet.address, endpoint=self.endpoint,
                             first_try_unix_ms=now_ms(), step=step)
         refusals: list[dict[str, Any]] = []
-        deadline = time.monotonic() + self.tx_deadline_seconds
+        started = time.monotonic()
+        deadline = started + self.tx_deadline_seconds
         method, param = FINALITY_METHODS[family]
         signed: str | None = None
         while True:
@@ -222,8 +232,12 @@ class Sender:
                         str(error).split("rejected receipt `", 1)[-1].split("`", 1)[0])
                     record.confirmed_unix_ms = None
                     break
-                if code == "local_sign_failed" or time.monotonic() >= deadline:
-                    record.status = "refused" if code.startswith("rpc_") else "failed"
+                if code == "local_sign_failed":
+                    record.status = "not_sent"
+                    record.code = code
+                    break
+                if time.monotonic() >= deadline:
+                    record.status = "abandoned"
                     record.code = code
                     break
                 # A quote goes stale when a block lands between quote and submit.
@@ -231,6 +245,8 @@ class Sender:
                     signed = None
                 time.sleep(self.retry_sleep_seconds)
         record.refusals = refusals
+        record.ended_unix_ms = now_ms()
+        record.elapsed_ms = int(round((time.monotonic() - started) * 1000.0))
         return record
 
     def must_send(self, tx_type: str, family: str, payload: dict[str, Any]) -> SendRecord:

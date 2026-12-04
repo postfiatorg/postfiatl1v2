@@ -60,9 +60,10 @@
  ],
  "long_run": {
   "min_blocks": 200,
-  "max_rise_pct": 20
+  "max_rise_pct": 20,
+  "max_rise_pct_per_1000_blocks": 20,
+  "max_more_failed_proposals": 2
  },
- "compare": {
-  "tolerance_pct": 10
- }
+ "max_unconfirmed_pct": 1.0,
+ "warm_up_transactions": 5
 }
