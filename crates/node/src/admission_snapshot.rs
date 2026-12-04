@@ -247,3 +247,26 @@ pub(super) fn admission_snapshot(store: &NodeStore) -> io::Result<Arc<AdmissionS
     });
     Ok(snapshot)
 }
+
+/// Load the pending ledger once before a long-lived RPC reader starts serving.
+/// A stale entry is cached at its family, so earlier prefixes remain usable.
+pub fn warm_admission_quotes(data_dir: &Path) -> io::Result<()> {
+    let store = NodeStore::new(data_dir);
+    let _lease = store.transactional_store_lease()?;
+    let snapshot = admission_snapshot(&store)?;
+    if snapshot.is_empty() {
+        return Ok(());
+    }
+    let genesis = store.read_genesis()?;
+    let base = admission_base_ledger(&store)?;
+    let execution = PendingExecution {
+        genesis: &genesis,
+        block_height: next_block_height_from_chain_tip(&store, &genesis)?,
+        compatibility: asset_execution_compatibility_from_store(&store)?,
+        orchard_balances: &crate::mempool_proposals::pending_asset_orchard_balances(
+            &store, &snapshot,
+        )?,
+    };
+    let _ = snapshot.checkpoint(&base, &execution, PendingStage::Offers);
+    Ok(())
+}
