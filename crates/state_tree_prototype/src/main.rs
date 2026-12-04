@@ -8,12 +8,17 @@
 //! ```text
 //! state-tree-bench --dir <new empty dir> [--sizes 11000,110000,1100000,11000000]
 //!     [--touch 10,100,1000] [--blocks 30] [--cache-mb 1024] [--flat-max 11000000]
-//!     [--keep-versions 0] [--resume true]
+//!     [--keep-versions 0] [--resume true] [--prune-after true] [--cold true]
 //! ```
 //!
 //! `--keep-versions` is how many earlier versions of the tree stay stored
 //! after each measured block; a large number means no pruning in the block.
 //! `--resume true` continues on the store a finished run left in `--dir`.
+//! `--prune-after true` prunes after each measured block in a durable
+//! transaction of its own and reports its time (use with a large
+//! `--keep-versions`). `--cold true` asks the operating system to drop its
+//! cached pages of the store before every measured block, so the block's
+//! reads come from the disk except what the store's own cache holds.
 
 use postfiat_state_tree_prototype::{key_hash, verify_proof, Store, DIGEST_BYTES};
 use std::fmt::Write as _;
@@ -88,6 +93,8 @@ struct Args {
     flat_max: u64,
     keep_versions: u64,
     resume: bool,
+    prune_after: bool,
+    cold: bool,
 }
 
 fn parse_list(text: &str) -> Vec<u64> {
@@ -106,6 +113,8 @@ fn parse_args() -> Args {
         flat_max: 11_000_000,
         keep_versions: 0,
         resume: false,
+        prune_after: false,
+        cold: false,
     };
     let mut input = std::env::args().skip(1);
     while let Some(flag) = input.next() {
@@ -121,6 +130,8 @@ fn parse_args() -> Args {
             "--flat-max" => args.flat_max = value.parse().expect("--flat-max"),
             "--keep-versions" => args.keep_versions = value.parse().expect("--keep-versions"),
             "--resume" => args.resume = value.parse().expect("--resume true|false"),
+            "--prune-after" => args.prune_after = value.parse().expect("--prune-after true|false"),
+            "--cold" => args.cold = value.parse().expect("--cold true|false"),
             other => panic!("unknown flag {other}"),
         }
     }
@@ -129,6 +140,22 @@ fn parse_args() -> Args {
         "--dir <new empty dir> is required"
     );
     args
+}
+
+/// Asks the operating system to drop its cached pages of `file`. Pages that
+/// are dirty stay; after a durable commit none are.
+fn drop_page_cache(file: &std::path::Path) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let handle = std::fs::File::open(file)?;
+    // SAFETY: the descriptor is open for the whole call and the call only
+    // advises the kernel about cached pages of that file.
+    let result =
+        unsafe { libc::posix_fadvise(handle.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::from_raw_os_error(result))
+    }
 }
 
 fn main() -> postfiat_state_tree_prototype::Result<()> {
@@ -142,10 +169,10 @@ fn main() -> postfiat_state_tree_prototype::Result<()> {
     let store = Store::open(&file, args.cache_mb << 20)?;
 
     let mut blocks_tsv = String::from(
-        "entries\ttouched\tblock\tread_ms\tvalues_ms\ttree_ms\tprune_ms\tcommit_ms\thashes\tnodes_read\tnodes_written\tnodes_pruned\n",
+        "entries\ttouched\tblock\tread_ms\tvalues_ms\ttree_ms\tprune_ms\tcommit_ms\thashes\tnodes_read\tnodes_written\tnodes_pruned\tprune_after_ms\n",
     );
     let mut summary = String::from(
-        "| Entries | Touched per block | Read | Write values | Update tree and root | Prune | Durable commit | Sum, median | Sum, worst | Hashes | Tree nodes written |\n|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
+        "| Entries | Touched per block | Read | Write values | Update tree and root | Prune | Durable commit | Sum, median | Sum, worst | Hashes | Tree nodes written | Prune after, own transaction |\n|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
     );
     let mut sizes_table = String::from(
         "| Entries | Database file | Tree nodes | Proof siblings, mean (max) | Proof bytes, mean (max) | Compact proof bytes, mean | Verify one proof | Whole-state hash pass (today's method) |\n|---:|---:|---:|---:|---:|---:|---:|---:|\n",
@@ -179,7 +206,7 @@ fn main() -> postfiat_state_tree_prototype::Result<()> {
         for &touched in &args.touch {
             let (mut read, mut values, mut tree, mut prune, mut commit, mut sum) =
                 (vec![], vec![], vec![], vec![], vec![], vec![]);
-            let (mut hashes, mut written) = (vec![], vec![]);
+            let (mut hashes, mut written, mut prune_after) = (vec![], vec![], vec![]);
             for block in 0..args.blocks {
                 // Half the touches change an existing account, a quarter
                 // change an existing fence, a quarter add a new entry.
@@ -204,6 +231,9 @@ fn main() -> postfiat_state_tree_prototype::Result<()> {
                 size = next_new;
                 let keys: Vec<Vec<u8>> = writes.iter().map(|(key, _)| key.clone()).collect();
 
+                if args.cold {
+                    drop_page_cache(&file)?;
+                }
                 let started = Instant::now();
                 store.read_many(&keys)?;
                 let read_ns = started.elapsed().as_nanos() as u64;
@@ -212,9 +242,15 @@ fn main() -> postfiat_state_tree_prototype::Result<()> {
                 let work = store
                     .apply_block(version, &writes, true, args.keep_versions)?
                     .work;
+                let prune_after_ns = if args.prune_after {
+                    store.prune_through(version, true)?.1
+                } else {
+                    0
+                };
+                prune_after.push(ms(prune_after_ns));
                 writeln!(
                     blocks_tsv,
-                    "{size}\t{touched}\t{block}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{}\t{}\t{}\t{}",
+                    "{size}\t{touched}\t{block}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{}\t{}\t{}\t{}\t{:.3}",
                     ms(read_ns),
                     ms(work.values_ns),
                     ms(work.tree_ns),
@@ -223,7 +259,8 @@ fn main() -> postfiat_state_tree_prototype::Result<()> {
                     work.hashes,
                     work.nodes_read,
                     work.nodes_written,
-                    work.nodes_pruned
+                    work.nodes_pruned,
+                    ms(prune_after_ns)
                 )?;
                 read.push(ms(read_ns));
                 values.push(ms(work.values_ns));
@@ -241,7 +278,7 @@ fn main() -> postfiat_state_tree_prototype::Result<()> {
             let worst = max(&sum);
             writeln!(
                 summary,
-                "| {target} | {touched} | {:.2} ms | {:.2} ms | {:.2} ms | {:.2} ms | {:.2} ms | {:.2} ms | {:.2} ms | {:.0} | {:.0} |",
+                "| {target} | {touched} | {:.2} ms | {:.2} ms | {:.2} ms | {:.2} ms | {:.2} ms | {:.2} ms | {:.2} ms | {:.0} | {:.0} | {:.2} ms |",
                 median(&mut read),
                 median(&mut values),
                 median(&mut tree),
@@ -251,6 +288,7 @@ fn main() -> postfiat_state_tree_prototype::Result<()> {
                 worst,
                 median(&mut hashes),
                 median(&mut written),
+                median(&mut prune_after),
             )?;
             eprintln!("measured {target} entries, {touched} touched per block");
         }
@@ -305,7 +343,13 @@ fn main() -> postfiat_state_tree_prototype::Result<()> {
         )?;
     }
 
-    let suffix = if args.resume { "-resumed" } else { "" };
+    let suffix = match (args.resume, args.cold, args.prune_after) {
+        (false, _, _) => "",
+        (true, true, true) => "-cold-prune-after",
+        (true, true, false) => "-cold",
+        (true, false, true) => "-prune-after",
+        (true, false, false) => "-resumed",
+    };
     std::fs::write(args.dir.join(format!("blocks{suffix}.tsv")), blocks_tsv)?;
     let report = format!("{summary}\n{sizes_table}");
     std::fs::write(args.dir.join(format!("summary{suffix}.md")), &report)?;

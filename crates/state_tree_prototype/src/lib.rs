@@ -708,6 +708,26 @@ impl Store {
         })
     }
 
+    /// Deletes, in a transaction of its own, the nodes replaced at or before
+    /// `through`. Returns the nodes deleted and the time taken, commit
+    /// included.
+    pub fn prune_through(&self, through: u64, durable: bool) -> Result<(u64, u64)> {
+        let started = Instant::now();
+        let mut transaction = self.database.begin_write()?;
+        transaction.set_durability(if durable {
+            Durability::Immediate
+        } else {
+            Durability::None
+        })?;
+        let pruned = {
+            let mut nodes = transaction.open_table(NODES)?;
+            let mut stale = transaction.open_table(STALE)?;
+            prune(&mut nodes, &mut stale, through)?
+        };
+        transaction.commit()?;
+        Ok((pruned, started.elapsed().as_nanos() as u64))
+    }
+
     /// A proof for `key` against the current root.
     pub fn prove(&self, key: &[u8]) -> Result<Proof> {
         let transaction = self.database.begin_read()?;

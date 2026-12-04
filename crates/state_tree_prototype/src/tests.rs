@@ -294,8 +294,15 @@ fn pruning_removes_exactly_the_replaced_nodes() {
     let (_, nodes, stale) = store.counts().expect("counts");
     assert!(stale > 0);
     assert_eq!(nodes, live_nodes + stale, "old versions are still stored");
+    // Half in a transaction of its own, the rest with the next block.
+    let (pruned_alone, _) = store.prune_through(5, false).expect("prune");
+    assert!(pruned_alone > 0 && pruned_alone < stale);
+    assert_eq!(
+        store.recompute_root_from_entries().expect("recompute"),
+        store.root().expect("root").1
+    );
     let outcome = store.apply_block(11, &[], false, 0).expect("apply");
-    assert_eq!(outcome.work.nodes_pruned, stale);
+    assert_eq!(outcome.work.nodes_pruned + pruned_alone, stale);
     assert_eq!(store.counts().expect("counts"), (400, live_nodes, 0));
     assert_eq!(
         store.recompute_root_from_entries().expect("recompute"),
