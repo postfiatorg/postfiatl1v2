@@ -230,6 +230,7 @@ nav:
   - Security:
       - Overview: security/index.md
       - Threat Model: security/threat-model.md
+      - Production Readiness Gate (proposal): security/production-readiness-gate.md
       - Public Launch Boundary: security/public-launch-boundary.md
       - Halo2 Dependency: security/halo2-dependency.md
       - AssetOrchard h_action Audit Scope: security/orchard-h-action-binding-audit-scope.md
