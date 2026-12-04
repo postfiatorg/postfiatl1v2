@@ -243,14 +243,19 @@ async function main() {
             assert.strictEqual(refusedCodes(await Promise.all(submits)).length, 0);
         });
 
-        await check('one wallet\'s own finality submits reach the validator in order, one at a time', async () => {
-            const first = wallets[5].call('sender-5', 'own-first', FINALITY_METHOD);
-            const second = wallets[5].call('sender-5', 'own-second', FINALITY_METHOD);
-            assert.strictEqual(refusedCodes(await Promise.all([first, second])).length, 0);
+        await check('one wallet\'s own submits reach the validator in order, one at a time', async () => {
+            const sent = [
+                wallets[5].call('sender-5', 'own-first', FINALITY_METHOD),
+                wallets[5].call('sender-5', 'own-second', FINALITY_METHOD),
+                wallets[5].call('sender-5', 'own-plain', PLAIN_METHOD),
+            ];
+            assert.strictEqual(refusedCodes(await Promise.all(sent)).length, 0);
             const { timeline } = validator.stats;
-            assert.ok(timeline.indexOf('answered own-first') >= 0 && timeline.indexOf('received own-second') >= 0);
-            assert.ok(timeline.indexOf('answered own-first') < timeline.indexOf('received own-second'),
-                'the second was written only after the first was answered');
+            for (const [earlier, later] of [['own-first', 'own-second'], ['own-second', 'own-plain']]) {
+                assert.ok(timeline.indexOf(`answered ${earlier}`) >= 0 && timeline.indexOf(`received ${later}`) >= 0);
+                assert.ok(timeline.indexOf(`answered ${earlier}`) < timeline.indexOf(`received ${later}`),
+                    `${later} was written only after ${earlier} was answered`);
+            }
         });
 
         await check('the proxy holds a bounded number of connections', async () => {

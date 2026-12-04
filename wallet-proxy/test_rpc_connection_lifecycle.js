@@ -378,6 +378,44 @@ async function main() {
         routing.closeUpstreamRpcConnections();
     });
 
+    // Confirming read of 4 December: with one finality connection, which a
+    // node without a validator loop needs, submits on any channel run alone.
+    await check('with one finality connection every submit to a validator runs alone', async () => {
+        const { sockets, routing } = fixture({ ENABLE_UPSTREAM_KEEPALIVE: true, FINALITY_CONNECTIONS_PER_VALIDATOR: 1 });
+        const wallet = routing.rpcTcpRequestLine('fixture', 1, { id: 'wallet', method: 'mempool_submit_signed_transfer_finality' },
+            1000, routing.FINALITY_UPSTREAM_CHANNEL);
+        const background = routing.rpcTcpRequestLine('fixture', 1, { id: 'background', method: 'mempool_submit_signed_asset_transaction_finality' },
+            1000, 'default');
+        assert.strictEqual(sockets.length, 1, 'the second finality submit waits');
+        sockets[0].connect(); sockets[0].reply({ id: 'wallet' }); await wallet;
+        await settledWithin(new Promise(() => {}), 0);
+        assert.strictEqual(sockets.length, 2);
+        sockets[1].connect(); sockets[1].reply({ id: 'background' }); await background;
+        routing.closeUpstreamRpcConnections();
+    });
+
+    // Confirming read of 4 December: after shutdown nothing new is written,
+    // also not a request that was waiting behind another and nothing moves on.
+    await check('after shutdown no request is written or moved to another validator', async () => {
+        const fleet = [
+            { validatorId: 'validator-0', host: 'first', port: 1 },
+            { validatorId: 'validator-1', host: 'second', port: 2 },
+        ];
+        const { sockets, routing } = fixture({ ENABLE_UPSTREAM_KEEPALIVE: true, RPC_FLEET: fleet, RPC_FLEET_CONFIGURED: true });
+        const first = routing.rpcForwardLine({ id: 'first', method: 'mempool_submit_signed_transfer_finality' }, 1000,
+            routing.FINALITY_UPSTREAM_CHANNEL, fleet[0]);
+        sockets[0].connect();
+        const chained = first.catch(() => routing.rpcForwardLine({ id: 'chained', method: 'mempool_submit_signed_transfer_finality' },
+            1000, routing.FINALITY_UPSTREAM_CHANNEL, fleet[0]));
+        routing.stopUpstreamRpc();
+        await assert.rejects(first, (error) => error.transportClass === 'rpc_connection_closed');
+        await assert.rejects(chained, (error) => error.transportClass === 'rpc_connection_closed' && error.beforeWrite !== true);
+        await assert.rejects(routing.rpcTcpRequestLine('second', 2, { id: 'late-read', method: 'account' }, 1000, 'default'),
+            (error) => error.transportClass === 'rpc_connection_closed');
+        assert.deepStrictEqual(sockets.flatMap((socket) => socket.writes.map((row) => row.id)), ['first']);
+        assert.strictEqual(sockets.length, 1);
+    });
+
     await check('the gate\'s two lists are rpc-serve\'s mempool submit methods', async () => {
         const rpcCli = fs.readFileSync(path.join(__dirname, '..', 'crates', 'node', 'src', 'rpc_cli.rs'), 'utf8');
         const body = /fn is_mempool_submit_signed_method\(method: &str\) -> bool \{([\s\S]*?)\n\}/.exec(rpcCli)?.[1] || '';

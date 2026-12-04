@@ -1075,6 +1075,8 @@ Object.assign(walletProxyRuntime, {
 Object.assign(walletProxyRuntime, require('./rpc-routing').create(walletProxyRuntime));
 const { UpstreamRpcConnection,
 FINALITY_UPSTREAM_CHANNEL,
+mempoolSubmitKind,
+stopUpstreamRpc,
 readFastpayFenceStatuses,
 addProxyRouteEvent,
 bftQuorumThreshold,
@@ -1502,9 +1504,23 @@ wss.on('connection', (ws, req) => {
     const fenceStatusSource = String(req.socket?.remoteAddress || 'unknown').replace(/^::ffff:/, '');
     const walletSubscriptions = new Map();
 
-    // Each finality submit of this wallet to a validator starts after its
+    // Each mempool submit of this wallet to a validator starts after its
     // previous one there has settled, so its own submits keep their order.
-    const finalitySubmitTails = new Map();
+    const mempoolSubmitTails = new Map();
+    async function inWalletSubmitOrder(endpoint, send) {
+        const orderKey = `${endpoint.host}:${endpoint.port}`;
+        const previous = mempoolSubmitTails.get(orderKey);
+        let settled;
+        const tail = new Promise((resolve) => { settled = resolve; });
+        mempoolSubmitTails.set(orderKey, tail);
+        try {
+            if (previous) await previous;
+            return await send();
+        } finally {
+            settled();
+            if (mempoolSubmitTails.get(orderKey) === tail) mempoolSubmitTails.delete(orderKey);
+        }
+    }
 
     ws.on('close', () => {
         cancelMutationAdmissionWaiters(ws);
@@ -1864,20 +1880,13 @@ wss.on('connection', (ws, req) => {
                         }
                     } catch (_) { /* preserve the original response */ }
                 }
-            } else if (isFinalityMethod(parsed.method)) {
-                const orderKey = `${target.endpoint.host}:${target.endpoint.port}`;
-                const previous = finalitySubmitTails.get(orderKey);
-                let settled;
-                const tail = new Promise((resolve) => { settled = resolve; });
-                finalitySubmitTails.set(orderKey, tail);
-                try {
-                    if (previous) await previous;
-                    const forwarded = await rpcForwardLine(outbound, timeoutMs, FINALITY_UPSTREAM_CHANNEL, target.endpoint);
-                    line = forwarded.line;
-                } finally {
-                    settled();
-                    if (finalitySubmitTails.get(orderKey) === tail) finalitySubmitTails.delete(orderKey);
-                }
+            } else if (mempoolSubmitKind(parsed.method) !== null) {
+                const channel = isFinalityMethod(parsed.method) ? FINALITY_UPSTREAM_CHANNEL : 'default';
+                const forwarded = await inWalletSubmitOrder(
+                    target.endpoint,
+                    () => rpcForwardLine(outbound, timeoutMs, channel, target.endpoint),
+                );
+                line = forwarded.line;
             } else {
                 const forwarded = await rpcForwardLine(outbound, timeoutMs, 'default', target.endpoint);
                 line = forwarded.line;
@@ -1952,7 +1961,7 @@ if (require.main === module) {
         try { walletProxyRuntime.closeNavcoinReturnRelayJobs?.(); } catch (_) { /* best effort */ }
         try { walletProxyRuntime.closePnokFixWalletJobs?.(); } catch (_) { /* best effort */ }
         try { walletProxyRuntime.closeTrustlessBridgeJobs?.(); } catch (_) { /* best effort */ }
-        try { closeUpstreamRpcConnections(); } catch (_) { /* best effort */ }
+        try { stopUpstreamRpc(); } catch (_) { /* best effort */ }
         try {
             for (const client of wss.clients) client.terminate();
             wss.close();
@@ -2007,8 +2016,8 @@ if (require.main === module) {
             ? `enabled; finality submits use up to ${FINALITY_CONNECTIONS_PER_VALIDATOR} connections per validator, `
                 + `a request waits at most ${UPSTREAM_WAIT_MS}ms for one`
             : 'disabled'}`);
-        console.log(`Mutation slots: ${MUTATION_CONCURRENCY}; up to ${MUTATION_QUEUE_LIMIT} WebSocket mutations wait `
-            + `${MUTATION_QUEUE_WAIT_MS}ms for one`);
+        console.log(`Mutation slots: ${MUTATION_CONCURRENCY}; up to ${MUTATION_QUEUE_LIMIT} mutations (HTTP and WebSocket) `
+            + `wait ${MUTATION_QUEUE_WAIT_MS}ms for one`);
         console.log(`Finality RPC timeout: ${FINALITY_TCP_TIMEOUT_MS}ms`);
         if (ALLOWED_ORIGINS.length > 0) {
             console.log(`Allowed origins: ${ALLOWED_ORIGINS.join(', ')}`);
@@ -2037,6 +2046,7 @@ module.exports = {
     chooseOwnedVoteEndpoint,
     clearUnhealthyEndpoints,
     closeUpstreamRpcConnections,
+    stopUpstreamRpc,
     clearFastpayCommitteeCache,
     clearFastpayFleetStatusCache,
     clearMutationAdmissionForTest,

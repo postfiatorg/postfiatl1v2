@@ -21,6 +21,8 @@ const RATE_LIMIT = 3;
 const UPSTREAM_WAIT_MS = 150;
 const BUSY_RETRY_AFTER_MS = 1000;
 const POLL_MS = 5;
+// Well below WAIT_MS: the waiter must go because its client left, not because its wait ran out.
+const LEAVE_NOTICED_MS = WAIT_MS / 2;
 const tokens = {
     alpha: 'mutation-admission-queue-token-alpha-32-bytes',
     beta: 'mutation-admission-queue-token-beta-32-bytes-',
@@ -51,8 +53,8 @@ const pendingWithin = (promise, ms) => Promise.race([
     new Promise((resolve) => setTimeout(() => resolve({ state: 'pending' }), ms)),
 ]);
 
-async function until(condition, what) {
-    const deadline = Date.now() + 5000;
+async function until(condition, what, withinMs = 5000) {
+    const deadline = Date.now() + withinMs;
     while (!condition()) {
         if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
         await new Promise((resolve) => setTimeout(resolve, POLL_MS));
@@ -204,7 +206,7 @@ async function main() {
             }));
             await until(() => mutationAdmissionWaiterCountForTest() === 1, 'the request to wait');
             ws.terminate();
-            await until(() => mutationAdmissionWaiterCountForTest() === 0, 'the waiter to be dropped');
+            await until(() => mutationAdmissionWaiterCountForTest() === 0, 'the waiter to be dropped', LEAVE_NOTICED_MS);
             held[0].release();
             const gamma = acquireMutationAdmission('gamma');
             assert.ok(gamma.ok, 'the freed slot was not given to the departed wallet');
@@ -246,7 +248,7 @@ async function main() {
             const leaving = post();
             await until(() => mutationAdmissionWaiterCountForTest() === 1, 'the second HTTP request to wait');
             leaving.request.destroy();
-            await until(() => mutationAdmissionWaiterCountForTest() === 0, 'the HTTP waiter to be dropped');
+            await until(() => mutationAdmissionWaiterCountForTest() === 0, 'the HTTP waiter to be dropped', LEAVE_NOTICED_MS);
             held[1].release();
             second.release();
         });
@@ -290,7 +292,9 @@ async function main() {
                 ['WALLET_PROXY_UPSTREAM_WAIT_MS', '0'],
                 ['WALLET_PROXY_UPSTREAM_WAIT_MS', '120001'],
                 ['WALLET_PROXY_MUTATION_QUEUE_LIMIT', '4097'],
+                ['WALLET_PROXY_MUTATION_QUEUE_LIMIT', '-1'],
                 ['WALLET_PROXY_MUTATION_QUEUE_WAIT_MS', '120001'],
+                ['WALLET_PROXY_MUTATION_QUEUE_WAIT_MS', '0'],
             ];
             for (const [name, value] of cases) {
                 const run = spawnSync(process.execPath, ['-e', "require('./server')"], {

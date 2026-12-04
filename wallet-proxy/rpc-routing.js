@@ -901,10 +901,11 @@ wss } = runtime;
             }
         }
 
+        // With one finality connection per validator, which a node without a
+        // validator loop needs, every submit runs alone, as on one connection.
         _fits(kind) {
-            return kind === 'finality'
-                ? !this.plainRunning
-                : !this.plainRunning && this.finalityRunning === 0;
+            if (this.plainRunning) return false;
+            return kind === 'finality' && FINALITY_CONNECTIONS_PER_VALIDATOR > 1 ? true : this.finalityRunning === 0;
         }
 
         _start(entry) {
@@ -974,7 +975,19 @@ wss } = runtime;
         upstreamRpcConnections.clear();
     }
 
+    // Set at shutdown: nothing new is written after the upstream connections
+    // were closed, also for a request that was waiting behind them.
+    let upstreamStopped = false;
+
+    function stopUpstreamRpc() {
+        upstreamStopped = true;
+        closeUpstreamRpcConnections();
+    }
+
     function rpcTcpRequestLine(host, port, request, timeoutMs = TCP_TIMEOUT_MS, channel = 'default') {
+        if (upstreamStopped) {
+            return Promise.reject(rpcTransportError('rpc_connection_closed', 'the proxy is shutting down'));
+        }
         if (!ENABLE_UPSTREAM_KEEPALIVE) {
             return rpcTcpRequestOneShotLine(host, port, request, timeoutMs);
         }
@@ -2791,6 +2804,8 @@ FINALITY_MEMPOOL_SUBMIT_METHODS,
 FINALITY_UPSTREAM_CHANNEL,
 MempoolSubmitGate,
 PLAIN_MEMPOOL_SUBMIT_METHODS,
+mempoolSubmitKind,
+stopUpstreamRpc,
 UpstreamRpcLanePool,
 addProxyRouteEvent,
 bftQuorumThreshold,
