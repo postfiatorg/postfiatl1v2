@@ -189,8 +189,8 @@ The existing `crates/wallet_wasm/` module already exports:
   Wraps `wallet_sign_asset_transaction_from_quote`
 - `wallet_sign_asset_transaction_fields(backup_json, fields_json)` → SignedAssetTransaction
   Wraps `wallet_sign_asset_transaction_from_fields`
-- `wallet_sign_offer_transaction(backup_json, quote_json)` → SignedOfferTransaction
-  Wraps `wallet_sign_offer_transaction_from_quote`
+- `wallet_sign_offer_transaction(backup_json, quote_json, request_json)` → SignedOfferTransaction
+  Wraps `wallet_sign_offer_transaction_for_request`; the `offer_fee_quote` request that produced the quote is required
 - `wallet_sign_offer_transaction_fields(backup_json, fields_json)` → SignedOfferTransaction
   Wraps `wallet_sign_offer_transaction_from_fields`
 

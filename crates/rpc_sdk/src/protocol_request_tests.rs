@@ -544,6 +544,192 @@
         }
     }
 
+    /// An `offer_fee_quote` request for the test offer, with the proxy parent
+    /// pins added.
+    fn pinned_offer_fee_quote_request(
+        height: Option<u64>,
+        state_root: Option<&str>,
+        parent_hash: Option<&str>,
+        timeout_ms: Option<u64>,
+    ) -> RpcRequest {
+        let plain = offer_fee_quote_request(
+            "offer-fee-quote-pinned",
+            "pf-holder",
+            serde_json::to_string(&requested_offer_create("pf-holder", 500))
+                .expect("requested operation JSON"),
+            Some(11),
+        );
+        with_proxy_parent_pins(plain, height, state_root, parent_hash, timeout_ms)
+    }
+
+    #[test]
+    fn offer_fee_quote_request_accepts_the_proxy_parent_pins() {
+        // The node's `rpc serve` waits for a parent block before it answers a
+        // fee quote that carries these (`crates/node/src/rpc_cli.rs`,
+        // `wait_for_rpc_finality_required_parent`), and a wallet proxy sends
+        // them. A caller that sent such a request must be able to give it, as
+        // it is, to the offer signer.
+        let state_root = "22".repeat(48);
+        let parent_hash = "11".repeat(48);
+        // (height, state root, parent hash, readiness timeout in ms)
+        let accepted: [(&str, ProxyPins); 11] = [
+            ("no pins", (None, None, None, None)),
+            ("the height", (Some(20), None, None, None)),
+            ("height and state root", (Some(20), Some(&state_root), None, None)),
+            ("height and parent hash", (Some(20), None, Some(&parent_hash), None)),
+            ("height and both", (Some(20), Some(&state_root), Some(&parent_hash), None)),
+            (
+                "height, both and a timeout",
+                (Some(20), Some(&state_root), Some(&parent_hash), Some(5_000)),
+            ),
+            ("height 0", (Some(0), None, None, None)),
+            ("the height alone, with a timeout", (Some(20), None, None, Some(1))),
+            ("a timeout alone", (None, None, None, Some(1))),
+            // The node compares the strings with its own status and does not
+            // read their shape.
+            ("a short hash", (Some(20), None, Some("aa"), None)),
+            ("the largest height", (Some(u64::MAX), None, None, None)),
+        ];
+        for (case, pins) in accepted {
+            let request = pinned_offer_fee_quote_request(pins.0, pins.1, pins.2, pins.3);
+            validate_request(&request, None, Some(RpcRequestKind::OfferFeeQuote))
+                .unwrap_or_else(|error| panic!("{case} is accepted by the node: {error}"));
+        }
+        // A present null is "no requirement" for the node, with or without
+        // the height.
+        for height in [None, Some(20)] {
+            let mut request = pinned_offer_fee_quote_request(height, None, None, None);
+            request.params
+                .as_object_mut()
+                .expect("request params")
+                .extend(
+                    json!({
+                        "proxy_required_state_root": null,
+                        "proxy_required_parent_hash": null,
+                    })
+                    .as_object()
+                    .expect("object")
+                    .clone(),
+                );
+            validate_request(&request, None, Some(RpcRequestKind::OfferFeeQuote))
+                .unwrap_or_else(|error| panic!("null pins with height {height:?}: {error}"));
+        }
+    }
+
+    #[test]
+    fn offer_fee_quote_request_refuses_malformed_proxy_parent_pins() {
+        let state_root = "22".repeat(48);
+        let parent_hash = "11".repeat(48);
+        // (case, pins on top of the height, the key that is refused)
+        let refused: [(&str, ProxyPins, &str); 5] = [
+            (
+                "a state root without the height",
+                (None, Some(&state_root), None, None),
+                "proxy_required_state_root",
+            ),
+            (
+                "a parent hash without the height",
+                (None, None, Some(&parent_hash), None),
+                "proxy_required_parent_hash",
+            ),
+            // The node's own rule for a pinned fee quote: a timeout does not
+            // stand in for the height.
+            (
+                "a state root with a timeout, without the height",
+                (None, Some(&state_root), None, Some(5)),
+                "proxy_required_state_root",
+            ),
+            (
+                "an empty state root",
+                (Some(20), Some(""), None, None),
+                "proxy_required_state_root",
+            ),
+            (
+                "an empty parent hash",
+                (Some(20), None, Some(""), None),
+                "proxy_required_parent_hash",
+            ),
+        ];
+        for (case, pins, key) in refused {
+            let request = pinned_offer_fee_quote_request(pins.0, pins.1, pins.2, pins.3);
+            assert!(
+                matches!(
+                    validate_request(&request, None, Some(RpcRequestKind::OfferFeeQuote)),
+                    Err(RpcRequestValidationError::InvalidParams { field, .. }) if field == key
+                ),
+                "{case} must be refused on `{key}`"
+            );
+        }
+
+        // A pin of the wrong JSON type, each of the four keys.
+        let wrong: [(&str, serde_json::Value); 12] = [
+            ("proxy_required_current_height", json!("20")),
+            ("proxy_required_current_height", json!(-1)),
+            ("proxy_required_current_height", json!(1.5)),
+            ("proxy_required_current_height", json!(20.0)),
+            ("proxy_required_current_height", json!(null)),
+            ("proxy_required_current_height", json!(true)),
+            ("proxy_required_state_root", json!(7)),
+            ("proxy_required_state_root", json!(["22"])),
+            ("proxy_required_parent_hash", json!(11)),
+            ("proxy_required_parent_hash", json!(false)),
+            ("proxy_readiness_timeout_ms", json!("1000")),
+            ("proxy_readiness_timeout_ms", json!(-1)),
+        ];
+        for (key, value) in wrong {
+            let mut request = pinned_offer_fee_quote_request(Some(20), None, None, None);
+            request
+                .params
+                .as_object_mut()
+                .expect("request params")
+                .insert(key.to_string(), value.clone());
+            assert!(
+                matches!(
+                    validate_request(&request, None, Some(RpcRequestKind::OfferFeeQuote)),
+                    Err(RpcRequestValidationError::InvalidParams { field, .. }) if field == key
+                ),
+                "{key}: {value} must be refused on `{key}`"
+            );
+        }
+
+        // Only the four keys the node reads. A misspelt one is still a param
+        // the request does not have.
+        for key in [
+            "proxy_required_current_heigth",
+            "proxy_required",
+            "proxy_required_roots",
+        ] {
+            let mut request = pinned_offer_fee_quote_request(Some(20), None, None, None);
+            request
+                .params
+                .as_object_mut()
+                .expect("request params")
+                .insert(key.to_string(), json!(20));
+            assert!(
+                matches!(
+                    validate_request(&request, None, Some(RpcRequestKind::OfferFeeQuote)),
+                    Err(RpcRequestValidationError::InvalidParams { field, .. }) if field == key
+                ),
+                "{key} is not a pin"
+            );
+        }
+        // The rule does not make a request that needs `source` and
+        // `operation_json` any looser.
+        let mut request = pinned_offer_fee_quote_request(Some(20), None, None, None);
+        request
+            .params
+            .as_object_mut()
+            .expect("request params")
+            .remove("operation_json");
+        assert!(
+            matches!(
+                validate_request(&request, None, Some(RpcRequestKind::OfferFeeQuote)),
+                Err(RpcRequestValidationError::InvalidParams { field, .. }) if field == "operation_json"
+            ),
+            "operation_json is still required"
+        );
+    }
+
     fn valid_signed_payment_v2(hex96: &str) -> serde_json::Value {
         json!({
             "unsigned": {

@@ -1,4 +1,6 @@
-use super::b23_signing::{offer_envelope_for_browser, sign_offer_fields_for_browser};
+use super::b23_signing::{
+    offer_envelope_for_browser, sign_offer_fields_for_browser, sign_offer_quote_for_browser,
+};
 use postfiat_crypto_provider::{hex_to_bytes, ml_dsa_65_verify};
 use postfiat_execution::{execute_offer_transaction, genesis_hash};
 use postfiat_node::{
@@ -152,6 +154,364 @@ fn browser_offer_quote_presentation_and_unknown_fields() {
         unknown["operation"]["unsupported_review_field"] = json!(true);
         assert!(sign_offer_fields_for_browser(&backup, &unknown.to_string()).is_err());
     }
+}
+
+/// The raw `offer_fee_quote` response the browser export takes, for
+/// `operation` as a node echoes it.
+fn offer_quote_json(
+    wallet: &WalletIdentity,
+    id: &str,
+    operation: &Value,
+    genesis_hash: &str,
+    protocol_version: u32,
+) -> String {
+    serde_json::to_string(
+        &postfiat_rpc_sdk::success_response(
+            id,
+            &json!({
+                "schema": postfiat_rpc_sdk::OFFER_FEE_QUOTE_SCHEMA,
+                "transaction_kind": operation["operation"],
+                "chain_id": wallet.chain_id,
+                "genesis_hash": genesis_hash,
+                "protocol_version": protocol_version,
+                "source": wallet.address,
+                "sequence": 1,
+                "sequence_source": "explicit",
+                "sender_balance": 100,
+                "sender_sequence": 0,
+                "mempool_pending_for_sender": 0,
+                "base_offer_fee": 22,
+                "match_fee": 0,
+                "state_expansion_fee": 10,
+                "estimated_cross_count": 0,
+                "max_dex_crosses_per_transaction": 64,
+                "will_create_residual_offer": true,
+                "offer_object_reserve": 10,
+                "minimum_fee": 32,
+                "account_reserve": 10,
+                "transfer_fee_byte_quantum": 512,
+                "transfer_fee_per_quantum": 1,
+                "offer_weight_bytes": 11000,
+                "sender_balance_after_fee": 68,
+                "sender_balance_after_fee_and_reserve": 58,
+                "sender_meets_reserve_after_fee": true,
+                "sender_meets_reserve_after_fee_and_reserve": true,
+                "operation": operation
+            }),
+            Vec::new(),
+        )
+        .expect("offer fee quote response"),
+    )
+    .expect("quote JSON")
+}
+
+/// The raw `offer_fee_quote` request the browser export takes: the request
+/// for `operation`, plus `extra_params` (the proxy parent pins).
+fn offer_request_json(
+    wallet: &WalletIdentity,
+    id: &str,
+    operation: &Value,
+    extra_params: Value,
+) -> String {
+    let mut request = postfiat_rpc_sdk::offer_fee_quote_request(
+        id,
+        &wallet.address,
+        operation.to_string(),
+        Some(1),
+    );
+    request
+        .params
+        .as_object_mut()
+        .expect("request params")
+        .extend(extra_params.as_object().expect("object").clone());
+    serde_json::to_string(&request).expect("request JSON")
+}
+
+/// The `offer_create` the browser tests ask for: it sells 25 PFT for 10 of an
+/// issued asset and expires at `expiration_height`.
+fn browser_offer_create(owner: &str, expiration_height: u64) -> Value {
+    json!({"operation":"offer_create", "owner":owner,
+        "taker_gets_asset_id":"PFT", "taker_gets_amount":25,
+        "taker_pays_asset_id":"12".repeat(48), "taker_pays_amount":10,
+        "expiration_height":expiration_height})
+}
+
+/// The quote of the second review of the offer signer: the caller asked to
+/// sell 25 PFT for 10 of an issued asset through height 500, and the node
+/// quotes 25 for 1 through height 501.
+fn browser_reviewers_quote(owner: &str) -> Value {
+    let mut quoted = browser_offer_create(owner, 501);
+    quoted["taker_pays_amount"] = json!(1);
+    quoted
+}
+
+const OFFER_REQUEST_REQUIRED: &str = "offer quote signing needs the request that produced it: \
+     the wallet signs an offer only for the offer_fee_quote request the caller sent \
+     (pass it as the third argument, request_json)";
+
+#[test]
+fn browser_offer_quote_needs_the_request() {
+    let (backup, identity) = wallet();
+    let backup_json = serde_json::to_string(&backup).expect("backup JSON");
+    let hash = "22".repeat(48);
+    let cancel =
+        json!({"operation":"offer_cancel", "owner":identity.address, "offer_id":"cd".repeat(48)});
+    // A create that has an expiry, and a cancellation: with no request to
+    // compare with, the export signs neither.
+    let quotes = [
+        (
+            "create with an expiry",
+            browser_reviewers_quote(&identity.address),
+        ),
+        ("cancel", cancel),
+    ];
+    for (shape, quoted) in quotes {
+        let quote_json = offer_quote_json(&identity, "offer-quote", &quoted, &hash, 1);
+        let error = sign_offer_quote_for_browser(&backup_json, &quote_json, None)
+            .expect_err("without the request nothing is signed");
+        assert_eq!(error, OFFER_REQUEST_REQUIRED, "{shape}");
+    }
+    // `wallet_sign_offer_transaction` only forwards to that function. The export
+    // itself cannot be called off wasm32; it is run on the built bundle in Node
+    // by wallet-web/src/lib/wasm-offer-quote.test.js.
+}
+
+#[test]
+fn browser_offer_quote_signs_only_the_requested_operation() {
+    let (backup, identity) = wallet();
+    let backup_json = serde_json::to_string(&backup).expect("backup JSON");
+    let hash = "22".repeat(48);
+    let requested = browser_offer_create(&identity.address, 500);
+    let request_json = offer_request_json(&identity, "offer-quote", &requested, json!({}));
+    let matching = offer_quote_json(&identity, "offer-quote", &requested, &hash, 1);
+
+    // The quote is for the request.
+    let envelope = sign_offer_quote_for_browser(&backup_json, &matching, Some(&request_json))
+        .expect("the quote is for the request");
+    assert_reviewed_fields(&envelope, &requested);
+    let signed: SignedOfferTransaction = serde_json::from_value(envelope).expect("signed offer");
+    assert!(signed
+        .unsigned
+        .signing_bytes()
+        .ends_with(b"expiration_height=500\n"));
+    assert!(ml_dsa_65_verify(
+        &hex_to_bytes(&signed.public_key_hex).unwrap(),
+        &signed.unsigned.signing_bytes(),
+        &hex_to_bytes(&signed.signature_hex).unwrap()
+    ));
+
+    // The second review's example: another expiry and another price. The
+    // first field that differs is reported, in the order the Python wallet
+    // reports fields.
+    let reviewers = browser_reviewers_quote(&identity.address);
+    let error = sign_offer_quote_for_browser(
+        &backup_json,
+        &offer_quote_json(&identity, "offer-quote", &reviewers, &hash, 1),
+        Some(&request_json),
+    )
+    .expect_err("a quote with another expiry and price is refused");
+    assert!(
+        error.contains("operation.expiration_height")
+            && error.contains("the request asks for 500 and the quote has 501"),
+        "{error}"
+    );
+    // The price alone.
+    let mut another_price = browser_offer_create(&identity.address, 500);
+    another_price["taker_pays_amount"] = json!(1);
+    let error = sign_offer_quote_for_browser(
+        &backup_json,
+        &offer_quote_json(&identity, "offer-quote", &another_price, &hash, 1),
+        Some(&request_json),
+    )
+    .expect_err("a quote with another price is refused");
+    assert!(
+        error.contains("operation.taker_pays_amount")
+            && error.contains("the request asks for 10 and the quote has 1"),
+        "{error}"
+    );
+
+    // The response is for another request.
+    let other_request = offer_request_json(&identity, "another-request", &requested, json!({}));
+    assert!(
+        sign_offer_quote_for_browser(&backup_json, &matching, Some(&other_request)).is_err(),
+        "a response for another request is refused"
+    );
+    // The request is for another method.
+    let transfer = postfiat_rpc_sdk::transfer_fee_quote_request(
+        "offer-quote",
+        &identity.address,
+        "pf0000000000000000000000000000000000000001",
+        25,
+        Some(1),
+    );
+    assert!(
+        sign_offer_quote_for_browser(
+            &backup_json,
+            &matching,
+            Some(&serde_json::to_string(&transfer).expect("request JSON")),
+        )
+        .is_err(),
+        "a request for another method is refused"
+    );
+
+    // An offer with no expiry. The node's quote leaves the key out; the
+    // request asks for it, with a 0 or by leaving the key out too.
+    let mut node_quote_without_the_key = browser_offer_create(&identity.address, 0);
+    node_quote_without_the_key
+        .as_object_mut()
+        .expect("operation")
+        .remove("expiration_height");
+    let quote_without_the_key = offer_quote_json(
+        &identity,
+        "offer-quote",
+        &node_quote_without_the_key,
+        &hash,
+        1,
+    );
+    for (shape, requested_no_expiry) in [
+        (
+            "asked for with a 0",
+            browser_offer_create(&identity.address, 0),
+        ),
+        (
+            "asked for without the key",
+            node_quote_without_the_key.clone(),
+        ),
+    ] {
+        let request_json =
+            offer_request_json(&identity, "offer-quote", &requested_no_expiry, json!({}));
+        let envelope =
+            sign_offer_quote_for_browser(&backup_json, &quote_without_the_key, Some(&request_json))
+                .unwrap_or_else(|error| panic!("an offer with no expiry, {shape}: {error}"));
+        assert_reviewed_fields(&envelope, &requested_no_expiry);
+        let signed: SignedOfferTransaction =
+            serde_json::from_value(envelope).expect("signed offer");
+        let OfferTransactionOperation::OfferCreate(create) = &signed.unsigned.operation else {
+            panic!("expected an offer_create transaction");
+        };
+        assert_eq!(create.expiration_height, 0, "{shape}");
+    }
+    // A request for an offer with an expiry is not signed for that quote.
+    let request_json = offer_request_json(&identity, "offer-quote", &requested, json!({}));
+    let error =
+        sign_offer_quote_for_browser(&backup_json, &quote_without_the_key, Some(&request_json))
+            .expect_err("a dropped expiry is refused");
+    assert!(error.contains("operation.expiration_height"), "{error}");
+
+    // A cancellation names the offer the caller named, not another one.
+    let requested_cancel =
+        json!({"operation":"offer_cancel", "owner":identity.address, "offer_id":"ab".repeat(48)});
+    let request_json = offer_request_json(&identity, "offer-cancel", &requested_cancel, json!({}));
+    let envelope = sign_offer_quote_for_browser(
+        &backup_json,
+        &offer_quote_json(&identity, "offer-cancel", &requested_cancel, &hash, 1),
+        Some(&request_json),
+    )
+    .expect("the requested cancellation is signed");
+    assert_reviewed_fields(&envelope, &requested_cancel);
+    let mut other_cancel = requested_cancel.clone();
+    other_cancel["offer_id"] = json!("cd".repeat(48));
+    let error = sign_offer_quote_for_browser(
+        &backup_json,
+        &offer_quote_json(&identity, "offer-cancel", &other_cancel, &hash, 1),
+        Some(&request_json),
+    )
+    .expect_err("a cancellation of another offer is refused");
+    assert!(error.contains("operation.offer_id"), "{error}");
+
+    // With the proxy parent pins a wallet proxy adds, the request is given as
+    // it was sent.
+    let pins = json!({
+        "proxy_required_current_height": 20,
+        "proxy_required_state_root": "22".repeat(48),
+        "proxy_required_parent_hash": "11".repeat(48)
+    });
+    let request_json = offer_request_json(&identity, "offer-quote", &requested, pins);
+    sign_offer_quote_for_browser(&backup_json, &matching, Some(&request_json))
+        .expect("a pinned request is given to the signer as it was sent");
+}
+
+#[test]
+fn browser_offer_quote_envelope_passes_node_admission_and_execution() {
+    // The same temporary node as the round-trip test above, so that the
+    // quote's chain id, genesis hash and protocol version are the node's own.
+    let dir = tempfile::tempdir().unwrap();
+    init(InitOptions {
+        data_dir: dir.path().to_owned(),
+        chain_id: "b23-wallet-test".into(),
+        node_id: "validator-0".into(),
+        validator_count: 2,
+    })
+    .unwrap();
+    let store = NodeStore::new(dir.path());
+    let genesis = store.read_genesis().unwrap();
+    let mut ledger = store.read_ledger().unwrap();
+    let (backup, identity) = wallet();
+    ledger.accounts.push(Account::new(
+        identity.address.clone(),
+        10_000_000,
+        Some(identity.public_key_hex.clone()),
+    ));
+    let issuer = ledger.accounts[0].address.clone();
+    let asset = AssetDefinition::new(&genesis.chain_id, &issuer, "B23TEST", 1, 6).unwrap();
+    ledger.trustlines.push(
+        TrustLine::new(
+            identity.address.clone(),
+            issuer,
+            asset.asset_id.clone(),
+            100_000,
+            0,
+        )
+        .unwrap(),
+    );
+    ledger.asset_definitions.push(asset.clone());
+    store.write_ledger(&ledger).unwrap();
+    let tip = dir.path().join("chain_tip.json");
+    if tip.exists() {
+        std::fs::remove_file(tip).unwrap();
+    }
+
+    let requested = json!({"operation":"offer_create", "owner":identity.address,
+        "taker_gets_asset_id":"PFT", "taker_gets_amount":100,
+        "taker_pays_asset_id":asset.asset_id, "taker_pays_amount":10});
+    let quote_json = offer_quote_json(
+        &identity,
+        "offer-quote",
+        &requested,
+        &genesis_hash(&genesis),
+        genesis.protocol_version,
+    );
+    let request_json = offer_request_json(&identity, "offer-quote", &requested, json!({}));
+    let envelope = sign_offer_quote_for_browser(
+        &serde_json::to_string(&backup).expect("backup JSON"),
+        &quote_json,
+        Some(&request_json),
+    )
+    .expect("the quote is for the request");
+    assert_reviewed_fields(&envelope, &requested);
+    // A browser-only presentation change must never alter the node's signed bytes.
+    let signed: SignedOfferTransaction =
+        serde_json::from_value(envelope.clone()).expect("signed offer");
+    let sdk = postfiat_rpc_sdk::wallet_sign_offer_transaction_for_request(
+        &backup,
+        &serde_json::from_str(&request_json).expect("request"),
+        &serde_json::from_str(&quote_json).expect("quote"),
+    )
+    .expect("the SDK signs the same quote for the request");
+    assert_eq!(
+        signed.unsigned.signing_bytes(),
+        sdk.unsigned.signing_bytes()
+    );
+    let entry =
+        submit_signed_offer_transaction_json_to_mempool(SignedOfferTransactionJsonSubmitOptions {
+            data_dir: dir.path().to_owned(),
+            signed_offer_transaction_json: envelope.to_string(),
+        })
+        .unwrap();
+    assert_eq!(entry.transaction, signed);
+    let receipt = execute_offer_transaction(&genesis, &mut ledger, &signed, 1);
+    assert!(receipt.accepted, "{receipt:?}");
+    assert_eq!(ledger.offers.len(), 1);
 }
 
 #[test]

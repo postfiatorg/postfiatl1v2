@@ -199,9 +199,10 @@ def _offer_request_given_to_the_signer(command: object) -> dict[str, Any]:
 
 
 class OfferSignerRequestTests(unittest.TestCase):
-    """The SDK's offer signer signs a quote only when it is for the request it is given
-    (`wallet-sign-offer-transaction --quote-request`). The wallet's own `check_signing_quote`
-    stays; this is what the signer sees when the two are through."""
+    """The SDK's offer signer takes the request the caller sent
+    (`wallet-sign-offer-transaction --quote-request`, which it requires) and signs a quote only
+    when it is for that request. The wallet's own `check_signing_quote` stays; this is what the
+    signer sees when the two are through."""
 
     def _sign(self, operation: dict[str, Any], quoted: dict[str, Any]) -> tuple[mock.Mock, dict[str, Any]]:
         client = mock.Mock()
@@ -247,6 +248,52 @@ class OfferSignerRequestTests(unittest.TestCase):
         requested = {**FAMILIES["offer"][3], "expiration_height": 0}
         _, request = self._sign(requested, FAMILIES["offer"][3])
         self.assertEqual(json.loads(request["params"]["operation_json"]), requested)
+        self.assertEqual(request["params"]["sequence"], 7)
+
+    def _cancel(self, offer_id: str) -> tuple[mock.Mock, dict[str, Any]]:
+        """`cancel_offer` with the signer replaced; what the signer was given."""
+        client = mock.Mock()
+        given: list[dict[str, Any]] = []
+
+        def signer_run(args: object, *, json_output: bool, cwd: Path = wallet_module.REPO_ROOT) -> None:
+            del json_output, cwd
+            command = list(args)  # type: ignore[arg-type]
+            Path(command[command.index("--output") + 1]).write_text("{}", encoding="utf-8")
+            given.append(_offer_request_given_to_the_signer(command))
+
+        requested = {"operation": "offer_cancel", "offer_id": offer_id, "owner": "pf-holder"}
+        quote = _operation_quote("pf-holder", requested, sequence=7)
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            client, "offer_fee_quote_response", return_value=quote
+        ) as quote_method, mock.patch.object(
+            wallet_module, "_run", side_effect=signer_run
+        ), mock.patch.object(
+            client, "mempool_submit_signed_offer_transaction", return_value={"tx_id": "ff" * 48}
+        ):
+            wallet_module.cancel_offer(client, wallet=_wallet(), offer_id=offer_id, work_dir=tmp, sequence=7)
+        return quote_method, given[0]
+
+    def test_a_cancellation_is_given_to_the_signer_as_the_request_that_was_sent(self) -> None:
+        # The signer takes the request for a cancellation as it does for a
+        # create. Without it nothing ties a quoted cancellation to the offer.
+        offer_id = "ab" * 48
+        quote_method, request = self._cancel(offer_id)
+        (source, sent_operation), sent = quote_method.call_args
+        self.assertEqual(request["version"], "postfiat-local-rpc-v1")
+        self.assertEqual(request["method"], "offer_fee_quote")
+        self.assertEqual(request["id"], sent["request_id"])
+        self.assertEqual(
+            request["params"],
+            {
+                "source": source,
+                "operation_json": json.dumps(sent_operation, separators=(",", ":")),
+                "sequence": sent["sequence"],
+            },
+        )
+        self.assertEqual(
+            json.loads(request["params"]["operation_json"]),
+            {"operation": "offer_cancel", "offer_id": offer_id, "owner": "pf-holder"},
+        )
         self.assertEqual(request["params"]["sequence"], 7)
 
 

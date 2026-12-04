@@ -836,8 +836,16 @@ pub fn offer_operation_difference(
     object_difference(requested, quoted, "operation", requested_tag.as_str())
 }
 
-/// The operation the caller asked for: the `operation_json` of its
-/// `offer_fee_quote` request.
+/// The operation a caller asked for: the `operation_json` of its
+/// `offer_fee_quote` request, as JSON. It has to be a JSON object.
+pub fn offer_quote_requested_operation(request: &RpcRequest) -> Result<Value, WalletSdkError> {
+    let params = request
+        .params
+        .as_object()
+        .ok_or_else(|| WalletSdkError::new("offer quote request params must be an object"))?;
+    requested_offer_operation(params)
+}
+
 fn requested_offer_operation(params: &Map<String, Value>) -> Result<Value, WalletSdkError> {
     let operation_json = params
         .get("operation_json")
@@ -920,11 +928,24 @@ fn offer_quote_checked_for_request<'a>(
     }
 }
 
+/// What is said when an offer quote would be signed without the request that
+/// produced it. The command line and the browser export add how the request is
+/// passed there.
+pub const OFFER_QUOTE_REQUEST_REQUIRED: &str =
+    "offer quote signing needs the request that produced it: the wallet signs an offer only for \
+     the offer_fee_quote request the caller sent";
+
 /// Signs the `offer_fee_quote` in `quote_response`, but only when it is for
-/// the operation the caller asked for in `request`
-/// ([`validate_offer_quote_for_request`]). The alternative is
-/// [`wallet_sign_offer_transaction_from_quote`], which has no request to
-/// compare with and so signs no offer that has no expiry.
+/// the `offer_fee_quote` `request` the caller sent
+/// ([`validate_offer_quote_for_request`]). This is the only way the wallet
+/// signs an offer quote: a quote is what a node chose to answer, and on its own
+/// it lets the node choose the amounts, the assets and the expiry of an offer,
+/// and the offer a cancellation cancels.
+///
+/// The request is the one that was sent, as it was sent. It may carry the
+/// proxy parent pins a wallet proxy adds (`proxy_required_current_height` and
+/// the other `proxy_required_*` keys): they are checked as the node reads them
+/// and take no part in the comparison.
 pub fn wallet_sign_offer_transaction_for_request(
     backup: &WalletBackupFile,
     request: &RpcRequest,
@@ -934,44 +955,23 @@ pub fn wallet_sign_offer_transaction_for_request(
     sign_validated_offer_quote(backup, result)
 }
 
-/// An `offer_create` with no expiry: its `expiration_height` is absent (the
-/// node's wire form of 0) or 0.
-fn is_offer_create_with_no_expiry(quoted_operation: &Value) -> bool {
-    quoted_operation.get("operation").and_then(Value::as_str)
-        == Some(postfiat_types::OFFER_CREATE_TRANSACTION_KIND)
-        && quoted_operation
-            .get("expiration_height")
-            .is_none_or(|expiration_height| expiration_height.as_u64() == Some(0))
-}
-
-/// Signs the operation a node quoted, without a request to compare it with.
+/// Signs nothing.
 ///
-/// The quote's `source` must be the wallet's address, which every operation's
-/// owner or pruner must equal as well. The other fields are the node's. A
-/// caller that knows what it asked for should pass the request instead:
-/// [`wallet_sign_offer_transaction_for_request`].
+/// This is the signer that took a quote and no request. The quote is what a
+/// node chose to answer. With no request to compare it with, the node chose
+/// what was signed: for an offer that has an expiry, its amounts, its assets
+/// and its expiry; for a cancellation, the offer it cancels. An offer quote is
+/// signed only by [`wallet_sign_offer_transaction_for_request`].
 ///
-/// One thing this refuses. An offer with no expiry is signed only for a
-/// request that asks for it. The node leaves `expiration_height` out of such a
-/// quote, and without the request that quote cannot be told from one whose
-/// expiry a buggy or dishonest node dropped.
+/// The name and the arguments are kept so that a caller which has not been
+/// changed yet still compiles, and gets this error where it used to sign.
 pub fn wallet_sign_offer_transaction_from_quote(
-    backup: &WalletBackupFile,
-    quote_response: &RpcResponse,
+    _backup: &WalletBackupFile,
+    _quote_response: &RpcResponse,
 ) -> Result<SignedOfferTransaction, WalletSdkError> {
-    let result = validated_summary_result(quote_response, RpcResponseKind::OfferFeeQuote)
-        .map_err(|error| WalletSdkError::new(format!("offer fee quote invalid: {error}")))?;
-    let quoted_operation = field(result, "operation").map_err(|error| {
-        WalletSdkError::new(format!("offer fee quote operation missing: {error}"))
-    })?;
-    if is_offer_create_with_no_expiry(quoted_operation) {
-        return Err(WalletSdkError::new(
-            "offer quote is for an offer with no expiry: the wallet signs one only when the \
-             offer_fee_quote request asks for it (pass the request: \
-             wallet_sign_offer_transaction_for_request, or --quote-request on the command line)",
-        ));
-    }
-    sign_validated_offer_quote(backup, result)
+    Err(WalletSdkError::new(format!(
+        "{OFFER_QUOTE_REQUEST_REQUIRED} (pass it to wallet_sign_offer_transaction_for_request)"
+    )))
 }
 
 /// Signs the operation of `result`, a validated `offer_fee_quote` result.

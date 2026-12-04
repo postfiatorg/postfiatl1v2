@@ -1,5 +1,7 @@
 use postfiat_rpc_sdk::{
-    wallet_sign_offer_transaction_from_fields, WalletBackupFile, WalletSignOfferTransactionFields,
+    offer_quote_requested_operation, wallet_sign_offer_transaction_for_request,
+    wallet_sign_offer_transaction_from_fields, RpcRequest, RpcResponse, WalletBackupFile,
+    WalletSignOfferTransactionFields, OFFER_QUOTE_REQUEST_REQUIRED,
 };
 use postfiat_types::{OfferTransactionOperation, SignedOfferTransaction};
 use serde_json::Value;
@@ -37,4 +39,42 @@ pub(crate) fn sign_offer_fields_for_browser(
     let signed = wallet_sign_offer_transaction_from_fields(backup, fields)
         .map_err(|error| error.to_string())?;
     offer_envelope_for_browser(&signed, &reviewed["operation"])
+}
+
+/// Signs the `offer_fee_quote` response in `quote_json`, but only for the
+/// `offer_fee_quote` request in `request_json`, and gives the envelope the
+/// browser submits. Without the request nothing is signed: a quote on its own
+/// lets the node choose the terms of an offer, and the offer a cancellation
+/// cancels.
+pub(crate) fn sign_offer_quote_for_browser(
+    backup_json: &str,
+    quote_json: &str,
+    request_json: Option<&str>,
+) -> Result<Value, String> {
+    let Some(request_json) = request_json else {
+        return Err(format!(
+            "{OFFER_QUOTE_REQUEST_REQUIRED} (pass it as the third argument, request_json)"
+        ));
+    };
+    let backup: WalletBackupFile =
+        serde_json::from_str(backup_json).map_err(|error| format!("backup parse: {error}"))?;
+    let quote_response: RpcResponse =
+        serde_json::from_str(quote_json).map_err(|error| format!("quote parse: {error}"))?;
+    let request: RpcRequest =
+        serde_json::from_str(request_json).map_err(|error| format!("request parse: {error}"))?;
+    sign_offer_quote_for_request(&backup, &request, &quote_response)
+}
+
+/// [`sign_offer_quote_for_browser`] with the request parsed. The SDK has
+/// checked the quote against the request, so the envelope holds the operation
+/// the caller asked for, which is what the browser reviewed.
+fn sign_offer_quote_for_request(
+    backup: &WalletBackupFile,
+    request: &RpcRequest,
+    quote_response: &RpcResponse,
+) -> Result<Value, String> {
+    let signed = wallet_sign_offer_transaction_for_request(backup, request, quote_response)
+        .map_err(|error| error.to_string())?;
+    let requested = offer_quote_requested_operation(request).map_err(|error| error.to_string())?;
+    offer_envelope_for_browser(&signed, &requested)
 }

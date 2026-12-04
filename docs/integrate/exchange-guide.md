@@ -302,14 +302,22 @@ SDK), compare the quote with your request before you sign. Two signers are
 given the request:
 
 - `wallet-sign-quote` (plain transfers) always takes it.
-- `wallet-sign-offer-transaction` takes it with `--quote-request` (the
-  `offer_fee_quote` request file). It then signs only a quote with the same
-  id, `source`, requested `sequence` and operation, compared field by field
-  with the first rule above: a request for `expiration_height` 0 matches the
-  node's quote for an offer with no expiry, which leaves the key out, and a
-  quote that leaves out an expiry the request asked for is refused. Without
-  `--quote-request` it signs the quote's operation, fee and sequence as the
-  node wrote them, except that it refuses an offer with no expiry.
+- `wallet-sign-offer-transaction` requires it: `--quote-request`, the
+  `offer_fee_quote` request file the caller sent. Without it nothing is
+  signed. It signs only a quote with the same id, `source`, requested
+  `sequence` and operation, compared field by field with the first rule
+  above: a request for `expiration_height` 0 matches the node's quote for an
+  offer with no expiry, which leaves the key out, and a quote that leaves out
+  an expiry the request asked for is refused. The request may carry the proxy
+  parent pins (`proxy_required_current_height` and the other
+  `proxy_required_*` keys).
+
+The same rule holds wherever the offer quote signer is reached. In the Rust
+SDK pass the request to `wallet_sign_offer_transaction_for_request`;
+`wallet_sign_offer_transaction_from_quote` signs nothing. In the browser,
+`wallet_sign_offer_transaction` takes the request as its third argument. A
+caller that already holds the terms it reviewed signs them with
+`wallet_sign_offer_transaction_fields` (Rust or WASM), which takes no quote.
 
 The asset, escrow and NFT signers sign the quote's operation, fee and
 sequence. The Python check and the SDK's offer check run the same vectors,

@@ -3398,11 +3398,54 @@ fn validate_offer_fee_quote_request_params(
     params: &Value,
 ) -> Result<(), RpcRequestValidationError> {
     let params = request_params(params)?;
-    require_only_params(params, &["source", "operation_json", "sequence"])?;
+    // The proxy parent pins are allowed here so that a caller can give the
+    // offer signer the request it sent as it sent it (`validate_proxy_parent_pins`).
+    require_only_params(params, &[
+        "source",
+        "operation_json",
+        "sequence",
+        "proxy_required_current_height",
+        "proxy_required_state_root",
+        "proxy_required_parent_hash",
+        "proxy_readiness_timeout_ms",
+    ])?;
     string_param(params, "source")?;
     string_param(params, "operation_json")?;
     optional_nonzero_u64_param(params, "sequence")?;
-    Ok(())
+    validate_proxy_parent_pins(params)
+}
+
+/// Checks the proxy parent pins of a request as the node's `rpc serve` reads
+/// them before it answers a fee quote (`crates/node/src/rpc_cli.rs`,
+/// `wait_for_rpc_finality_required_parent`). A wallet proxy sends them so that
+/// the quote waits for a parent block it has seen.
+///
+/// - `proxy_required_current_height` is an unsigned integer, when it is given.
+/// - `proxy_required_state_root` and `proxy_required_parent_hash` are absent,
+///   `null` or a string. Absent and `null` both mean "no requirement".
+/// - A string state root or parent hash needs the height: the node rejects one
+///   without it, because the pin is relative to that height.
+/// - `proxy_readiness_timeout_ms` is an unsigned integer, when it is given.
+///
+/// The pins say nothing about what the request asks for. They are accepted so
+/// that a caller can give the offer signer the request it sent, as it sent it.
+fn validate_proxy_parent_pins(
+    params: &Map<String, Value>,
+) -> Result<(), RpcRequestValidationError> {
+    optional_u64_param(params, "proxy_required_current_height")?;
+    let height_is_given = params.contains_key("proxy_required_current_height");
+    for key in ["proxy_required_state_root", "proxy_required_parent_hash"] {
+        if params.get(key).is_some_and(|value| !value.is_null()) {
+            string_param(params, key)?;
+            if !height_is_given {
+                return Err(invalid_request_params(
+                    key,
+                    format!("{key} requires proxy_required_current_height"),
+                ));
+            }
+        }
+    }
+    optional_u64_param(params, "proxy_readiness_timeout_ms")
 }
 
 fn validate_atomic_settlement_template_request_params(

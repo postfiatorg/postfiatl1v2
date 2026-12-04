@@ -22,7 +22,6 @@ use postfiat_rpc_sdk::{
     wallet_fastpay_unwrap_lock_id_v1, wallet_identity_from_backup,
     wallet_sign_asset_transaction_from_fields, wallet_sign_asset_transaction_from_quote,
     wallet_sign_escrow_transaction_from_fields, wallet_sign_escrow_transaction_from_quote,
-    wallet_sign_offer_transaction_from_quote,
     wallet_sign_owned_deposit as sdk_wallet_sign_owned_deposit,
     wallet_sign_owned_transfer_order_v3, wallet_sign_owned_unwrap_order_v3,
     wallet_sign_payment_v2_from_fields, wallet_sign_transfer_from_fields,
@@ -526,29 +525,24 @@ pub fn wallet_sign_escrow_transaction_fields(
     to_json_js_value(&signed)
 }
 
-/// Sign an offer transaction using a fee quote from the RPC server.
+/// Sign an offer transaction using a fee quote from the RPC server, only when
+/// the quote is for the request the caller sent.
 ///
 /// backup_json: WalletBackupFile as JSON string
 /// quote_json: raw RPC response JSON string containing OfferFeeQuoteSummary
+/// request_json: the offer_fee_quote request the caller sent, as a JSON string.
+///   Required. Without it nothing is signed: on its own a quote lets the node
+///   choose the terms of an offer, and the offer a cancellation cancels.
 /// Returns: SignedOfferTransaction as JS object
 #[wasm_bindgen]
 pub fn wallet_sign_offer_transaction(
     backup_json: &str,
     quote_json: &str,
+    request_json: Option<String>,
 ) -> Result<JsValue, JsValue> {
-    let backup: WalletBackupFile = serde_json::from_str(backup_json)
-        .map_err(|e| JsValue::from_str(&format!("backup parse: {e}")))?;
-    let quote_response: RpcResponse = serde_json::from_str(quote_json)
-        .map_err(|e| JsValue::from_str(&format!("quote parse: {e}")))?;
-
-    let signed = wallet_sign_offer_transaction_from_quote(&backup, &quote_response)
-        .map_err(|e| JsValue::from_str(&e.to_string()))?;
-    let reviewed_operation = &quote_response
-        .result
-        .as_ref()
-        .ok_or_else(|| JsValue::from_str("offer quote result missing"))?["operation"];
-    let envelope = b23_signing::offer_envelope_for_browser(&signed, reviewed_operation)
-        .map_err(|e| JsValue::from_str(&e))?;
+    let envelope =
+        b23_signing::sign_offer_quote_for_browser(backup_json, quote_json, request_json.as_deref())
+            .map_err(|error| JsValue::from_str(&error))?;
     to_json_js_value(&envelope)
 }
 

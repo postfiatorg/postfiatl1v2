@@ -61,15 +61,15 @@ use postfiat_rpc_sdk::{
     wallet_sign_atomic_swap_from_quote, wallet_sign_escrow_transaction_from_quote,
     wallet_sign_fast_asset_control_command, wallet_sign_fastlane_deposit,
     wallet_sign_nft_transaction_from_quote, wallet_sign_offer_transaction_for_request,
-    wallet_sign_offer_transaction_from_quote, wallet_sign_owned_deposit,
-    wallet_sign_owned_transfer_order, wallet_sign_owned_transfer_order_v3,
-    wallet_sign_owned_unwrap_order, wallet_sign_owned_unwrap_order_v3,
-    wallet_sign_payment_v2_from_fields, wallet_sign_transfer_from_quote,
-    wallet_verify_fastpay_apply_ack_v1, write_request_file, BatchArchiveValidationContext,
-    BridgeBatchDomainParams, BridgeBatchTransferParams, MarketOpsStatusParams,
-    NavcoinBridgeClaimsParams, NavcoinBridgePacketParams, NavcoinBridgePacketPreflightParams,
-    NavcoinBridgeReceiptReplayParams, NavcoinBridgeSupplyStatusParams, OwnedCertificateSelector,
-    OwnedObjectsParams, OwnedRecoveryStatusParams, RpcRequest, RpcRequestKind, RpcResponseKind,
+    wallet_sign_owned_deposit, wallet_sign_owned_transfer_order,
+    wallet_sign_owned_transfer_order_v3, wallet_sign_owned_unwrap_order,
+    wallet_sign_owned_unwrap_order_v3, wallet_sign_payment_v2_from_fields,
+    wallet_sign_transfer_from_quote, wallet_verify_fastpay_apply_ack_v1, write_request_file,
+    BatchArchiveValidationContext, BridgeBatchDomainParams, BridgeBatchTransferParams,
+    MarketOpsStatusParams, NavcoinBridgeClaimsParams, NavcoinBridgePacketParams,
+    NavcoinBridgePacketPreflightParams, NavcoinBridgeReceiptReplayParams,
+    NavcoinBridgeSupplyStatusParams, OwnedCertificateSelector, OwnedObjectsParams,
+    OwnedRecoveryStatusParams, RpcRequest, RpcRequestKind, RpcResponseKind,
     VaultBridgeStatusParams, WalletBackupFile, WalletSignPaymentV2Fields, METHOD_ACCOUNT,
     METHOD_ACCOUNT_ESCROWS, METHOD_ACCOUNT_NFTS, METHOD_ACCOUNT_OFFERS, METHOD_ACCOUNT_TX,
     METHOD_ACCOUNT_TX_INDEX_STATUS, METHOD_APPLY_BATCH, METHOD_APPLY_BRIDGE_BATCH,
@@ -105,6 +105,7 @@ use postfiat_rpc_sdk::{
     METHOD_TRANSFER_FEE_QUOTE, METHOD_TX, METHOD_VALIDATE_LOCAL_KEYS, METHOD_VALIDATORS,
     METHOD_VAULT_BRIDGE_ROUTE, METHOD_VAULT_BRIDGE_STATUS, METHOD_VERIFY_BLOCKS,
     METHOD_VERIFY_BRIDGE, METHOD_VERIFY_MEMPOOL, METHOD_VERIFY_SHIELDED, METHOD_VERIFY_STATE,
+    OFFER_QUOTE_REQUEST_REQUIRED,
 };
 use postfiat_types::PaymentMemo;
 
@@ -1419,8 +1420,8 @@ fn write_wallet_signed_nft_transaction(flags: &[String]) -> Result<(), String> {
 }
 
 fn write_wallet_signed_offer_transaction(flags: &[String]) -> Result<(), String> {
-    // `--quote-request` is optional here, so a misspelled flag must not
-    // quietly leave the signer without the request.
+    // The request is what the quote is compared with, so a misspelled flag
+    // must not quietly leave the signer without it.
     require_known_flags(
         flags,
         "wallet-sign-offer-transaction",
@@ -1432,26 +1433,42 @@ fn write_wallet_signed_offer_transaction(flags: &[String]) -> Result<(), String>
         ],
     )?;
     let backup_file = flag_value(flags, "--backup-file").ok_or("missing --backup-file")?;
-    let quote_request_file = flag_value(flags, "--quote-request");
+    let quote_request_file = required_flag_value(flags, "--quote-request").map_err(|problem| {
+        format!(
+            "{problem}. {OFFER_QUOTE_REQUEST_REQUIRED}; pass the offer_fee_quote request file \
+             that was sent to the node"
+        )
+    })?;
     let quote_response_file =
         flag_value(flags, "--quote-response").ok_or("missing --quote-response")?;
     let output = flag_value(flags, "--output").ok_or("missing --output")?;
-    let backup = read_wallet_backup_file(backup_file)?;
+    let quote_request = read_request_file(quote_request_file).map_err(|error| {
+        format!("offer quote request read failed at {quote_request_file}: {error}")
+    })?;
     let quote_response = read_response_file(quote_response_file).map_err(|error| {
         format!("offer quote response read failed at {quote_response_file}: {error}")
     })?;
-    // With the request the quote is signed only when it is for the operation
-    // the caller asked for. Without it an offer with no expiry is refused.
-    let signed = match quote_request_file {
-        Some(path) => {
-            let quote_request = read_request_file(path)
-                .map_err(|error| format!("offer quote request read failed at {path}: {error}"))?;
-            wallet_sign_offer_transaction_for_request(&backup, &quote_request, &quote_response)
-        }
-        None => wallet_sign_offer_transaction_from_quote(&backup, &quote_response),
-    }
-    .map_err(|error| format!("wallet offer transaction signing failed: {error}"))?;
+    let backup = read_wallet_backup_file(backup_file)?;
+    // The quote is signed only when it is for the request the caller sent.
+    let signed =
+        wallet_sign_offer_transaction_for_request(&backup, &quote_request, &quote_response)
+            .map_err(|error| format!("wallet offer transaction signing failed: {error}"))?;
     write_json_output(output, &signed)
+}
+
+/// The value of a flag a command must be given. A flag that is given without
+/// a value, because nothing follows it or another flag does, has its own
+/// error, so that it is not read as a path.
+fn required_flag_value<'a>(args: &'a [String], flag: &str) -> Result<&'a str, String> {
+    match flag_value(args, flag) {
+        Some(value) if value.starts_with("--") => Err(format!(
+            "{flag} is given without a value: `{value}` follows it, and that is a flag"
+        )),
+        Some(value) => Ok(value),
+        // The flag is the last argument.
+        None if has_flag(args, flag) => Err(format!("{flag} is given without a value")),
+        None => Err(format!("missing {flag}")),
+    }
 }
 
 fn write_wallet_signed_atomic_swap(flags: &[String]) -> Result<(), String> {
@@ -2886,7 +2903,7 @@ fn print_usage() {
   postfiat-rpc-sdk wallet-sign-asset-transaction --backup-file PATH --quote-response PATH --output PATH
   postfiat-rpc-sdk wallet-sign-escrow-transaction --backup-file PATH --quote-response PATH --output PATH
   postfiat-rpc-sdk wallet-sign-nft-transaction --backup-file PATH --quote-response PATH --output PATH
-  postfiat-rpc-sdk wallet-sign-offer-transaction --backup-file PATH --quote-response PATH --output PATH [--quote-request PATH]
+  postfiat-rpc-sdk wallet-sign-offer-transaction --backup-file PATH --quote-request PATH --quote-response PATH --output PATH
   postfiat-rpc-sdk wallet-sign-atomic-swap --owner-0-backup-file PATH --owner-1-backup-file PATH --quote-request PATH --quote-response PATH --output PATH
   postfiat-rpc-sdk wallet-sign-fastswap-intent --owner-0-backup-file PATH --owner-1-backup-file PATH --intent-file PATH --output PATH
   postfiat-rpc-sdk wallet-sign-fastlane-deposit --backup-file PATH --deposit-file PATH --output PATH
@@ -2905,8 +2922,8 @@ Supported request kinds: {kind_methods}.
 FastLane primary submit requires exactly one of --fastlane-primary-json or --fastlane-primary-json-file.
 Account_tx request supports --address, --from-height, --to-height, and --limit.
 Escrow_fee_quote request supports --source, --operation-json, and --sequence.
-Offer_fee_quote request supports --source, --operation-json, and --sequence.
-wallet-sign-offer-transaction signs the quoted operation as it is, except that it refuses an offer with no expiry. Given --quote-request (the offer_fee_quote request file), it signs only a quote that is for that request: same id, source, requested sequence and operation field for field, where a request that asks for expiration_height 0 matches a quote that leaves the key out.
+Offer_fee_quote request supports --source, --operation-json, and --sequence. A request file may also carry the proxy parent pins (proxy_required_current_height, proxy_required_state_root, proxy_required_parent_hash, proxy_readiness_timeout_ms), as the wallet proxy sends them.
+wallet-sign-offer-transaction takes the offer_fee_quote request the caller sent (--quote-request) and signs only a quote that is for that request: same id, source, requested sequence and operation field for field, where a request that asks for expiration_height 0 matches a quote that leaves the key out. Without the request it signs nothing.
 Atomic_settlement_template request supports --left-owner, --left-recipient, --left-asset-id, --left-amount, --right-owner, --right-recipient, --right-asset-id, --right-amount, --condition, --finish-after, --cancel-after, --left-sequence, and --right-sequence.
 Atomic_swap_fee_quote supports --rfq-hash, --market-envelope-hash, --nav-epoch, --expires-at-height, --swap-nonce, and --leg-N-owner/recipient/issuer/asset-id/amount for N=0,1.
 Atomic swap submit supports exactly one of --signed-atomic-swap-transaction-json or --signed-atomic-swap-transaction-json-file. Finality submit additionally requires --proxy-required-current-height, --proxy-required-state-root, and --proxy-required-parent-hash, with optional --proxy-readiness-timeout-ms.
@@ -4374,7 +4391,9 @@ mod atomic_swap_cli_tests {
 }
 
 /// `wallet-sign-offer-transaction` through its command handler, with the files
-/// it reads and writes on disk.
+/// it reads and writes on disk. The command takes the caller's
+/// `offer_fee_quote` request (`--quote-request`) and signs the quote only when
+/// it is for that request.
 #[cfg(test)]
 mod offer_signing_cli_tests {
     use super::*;
@@ -4437,6 +4456,47 @@ mod offer_signing_cli_tests {
             write_request_file(&self.quote_request_file, &request).expect("write quote request");
         }
 
+        /// The same, with the proxy parent pins a wallet proxy adds so that
+        /// the node answers at `height`, on the parent block named by
+        /// `state_root` and `parent_hash` when they are given. The node
+        /// accepts these on a fee quote (`crates/node/src/rpc_cli.rs`).
+        fn write_pinned_quote_request(
+            &self,
+            id: &str,
+            operation: &Value,
+            height: u64,
+            state_root: Option<&str>,
+            parent_hash: Option<&str>,
+        ) {
+            let mut request = offer_fee_quote_request(
+                id,
+                &self.address,
+                serde_json::to_string(operation).expect("operation JSON"),
+                None,
+            );
+            let pins = [
+                (
+                    "proxy_required_current_height",
+                    Some(serde_json::json!(height)),
+                ),
+                (
+                    "proxy_required_state_root",
+                    state_root.map(|state_root| serde_json::json!(state_root)),
+                ),
+                (
+                    "proxy_required_parent_hash",
+                    parent_hash.map(|parent_hash| serde_json::json!(parent_hash)),
+                ),
+            ];
+            for (key, value) in pins {
+                if let Some(value) = value {
+                    request = request.with_param(key, value).expect("add a pin");
+                }
+            }
+            write_request_file(&self.quote_request_file, &request)
+                .expect("write pinned quote request");
+        }
+
         /// Writes an `offer_fee_quote` response whose `operation` is `quoted`
         /// and whose envelope is for this wallet at sequence 11.
         fn write_quote_response(&self, id: &str, quoted: &Value) {
@@ -4480,7 +4540,7 @@ mod offer_signing_cli_tests {
         }
 
         /// The command's flags. `quote_request` says whether `--quote-request`
-        /// is among them.
+        /// and its file are among them; without them the command is refused.
         fn flags(&self, quote_request: bool) -> Vec<String> {
             let mut flags = vec![
                 "--backup-file".to_string(),
@@ -4544,17 +4604,37 @@ mod offer_signing_cli_tests {
     /// The `operation` a node echoes in its quote: `OfferCreateOperation` as
     /// serde writes it, so an expiry of 0 leaves the key out.
     fn quoted_offer_create(owner: &str, expiration_height: u64) -> Value {
+        node_quote_for(owner, 25, 10, expiration_height)
+    }
+
+    /// The same for an `offer_create` that sells `taker_gets_amount` PFT for
+    /// `taker_pays_amount` of the issued asset and expires at
+    /// `expiration_height`.
+    fn node_quote_for(
+        owner: &str,
+        taker_gets_amount: u64,
+        taker_pays_amount: u64,
+        expiration_height: u64,
+    ) -> Value {
         serde_json::to_value(postfiat_types::OfferTransactionOperation::OfferCreate(
             postfiat_types::OfferCreateOperation {
                 owner: owner.to_string(),
                 taker_gets_asset_id: "PFT".to_string(),
-                taker_gets_amount: 25,
+                taker_gets_amount,
                 taker_pays_asset_id: "01".repeat(48),
-                taker_pays_amount: 10,
+                taker_pays_amount,
                 expiration_height,
             },
         ))
         .expect("offer_create operation serializes")
+    }
+
+    /// The quote of the second review of this signer: the caller asked to sell
+    /// 25 PFT for 10 of an issued asset through height 500, and the node quotes
+    /// 25 for 1 through height 501. The offer has an expiry, so this is not a
+    /// dropped expiry: the node chose the price and the expiry.
+    fn reviewers_quote(owner: &str) -> Value {
+        node_quote_for(owner, 25, 1, 501)
     }
 
     #[test]
@@ -4870,22 +4950,62 @@ mod offer_signing_cli_tests {
     }
 
     #[test]
-    fn offer_signer_without_a_request_signs_an_offer_that_has_an_expiry() {
-        let cli = OfferCli::new("no-request-with-expiry");
-        cli.write_quote_response("offer-quote", &quoted_offer_create(&cli.address, 500));
+    fn offer_signer_refuses_a_create_quote_when_no_request_is_given() {
+        // The second review's example. The caller asked to sell 25 PFT for 10
+        // of an issued asset through height 500; a dishonest node quotes 25
+        // for 1 through height 501. With no request to compare with, the node
+        // chose the price and the expiry of what would be signed.
+        let cli = OfferCli::new("no-request-finite-create");
+        let quoted = reviewers_quote(&cli.address);
+        assert_eq!(quoted["expiration_height"], 501);
+        assert_eq!(quoted["taker_pays_amount"], 1);
+        cli.write_quote_response("offer-quote", &quoted);
 
-        cli.sign(false)
-            .expect("an offer with an expiry is signed as before");
-        let postfiat_types::OfferTransactionOperation::OfferCreate(create) =
-            &cli.signed().unsigned.operation
-        else {
-            panic!("expected an offer_create transaction");
-        };
-        assert_eq!(create.expiration_height, 500);
+        let error = cli
+            .sign(false)
+            .expect_err("without the request no offer_create is signed");
+        assert!(
+            error.contains("--quote-request")
+                && error.contains("the offer_fee_quote request the caller sent"),
+            "the error says which request is needed: {error}"
+        );
+        assert!(
+            !cli.signed_file_exists(),
+            "nothing is written when signing is refused"
+        );
     }
 
     #[test]
-    fn offer_signer_without_a_request_refuses_an_explicit_zero_expiry() {
+    fn offer_signer_refuses_a_cancel_quote_when_no_request_is_given() {
+        // The caller wants to cancel one offer. With no request, nothing ties
+        // the quote to it: the node can name another offer, and its ownership
+        // and state are all the ledger would check.
+        let cli = OfferCli::new("no-request-cancel");
+        cli.write_quote_response(
+            "offer-quote",
+            &serde_json::json!({
+                "operation": "offer_cancel",
+                "offer_id": "cd".repeat(48),
+                "owner": cli.address
+            }),
+        );
+
+        let error = cli
+            .sign(false)
+            .expect_err("without the request no cancellation is signed");
+        assert!(
+            error.contains("--quote-request")
+                && error.contains("the offer_fee_quote request the caller sent"),
+            "the error says which request is needed: {error}"
+        );
+        assert!(
+            !cli.signed_file_exists(),
+            "nothing is written when signing is refused"
+        );
+    }
+
+    #[test]
+    fn offer_signer_refuses_an_explicit_zero_expiry_when_no_request_is_given() {
         let cli = OfferCli::new("no-request-explicit-zero");
         cli.write_quote_response(
             "offer-quote",
@@ -4904,10 +5024,159 @@ mod offer_signing_cli_tests {
     }
 
     #[test]
+    fn offer_signer_refuses_the_reviewers_quote_when_the_request_is_given() {
+        // The same quote with the caller's request: refused. The first field
+        // that differs is the one reported, in the order the Python wallet
+        // reports fields.
+        let cli = OfferCli::new("reviewers-quote-with-request");
+        cli.write_quote_request(
+            "offer-quote",
+            &requested_offer_create(&cli.address, 500),
+            None,
+        );
+        cli.write_quote_response("offer-quote", &reviewers_quote(&cli.address));
+        let error = cli
+            .sign(true)
+            .expect_err("a quote with another expiry and price is refused");
+        assert!(
+            error.contains("operation.expiration_height")
+                && error.contains("the request asks for 500 and the quote has 501"),
+            "{error}"
+        );
+        assert!(!cli.signed_file_exists());
+
+        // The price alone.
+        let mut another_price = quoted_offer_create(&cli.address, 500);
+        another_price["taker_pays_amount"] = serde_json::json!(1);
+        cli.write_quote_response("offer-quote", &another_price);
+        let error = cli
+            .sign(true)
+            .expect_err("a quote with another price is refused");
+        assert!(
+            error.contains("operation.taker_pays_amount")
+                && error.contains("the request asks for 10 and the quote has 1"),
+            "{error}"
+        );
+        assert!(!cli.signed_file_exists());
+    }
+
+    #[test]
+    fn offer_signer_refuses_a_request_flag_given_without_a_value() {
+        // The flag is there, but no file follows it.
+        let cli = OfferCli::new("request-without-a-value");
+        cli.write_quote_response("offer-quote", &reviewers_quote(&cli.address));
+        let mut flags = cli.flags(false);
+        flags.push("--quote-request".to_string());
+        let error = write_wallet_signed_offer_transaction(&flags)
+            .expect_err("a flag without a value is not a request");
+        assert!(
+            error.contains("--quote-request") && error.contains("without a value"),
+            "the error names the flag and what is wrong with it: {error}"
+        );
+        assert!(!cli.signed_file_exists());
+
+        // A value that is not a request file.
+        let mut flags = cli.flags(true);
+        let position = flags
+            .iter()
+            .position(|flag| flag == "--quote-request")
+            .expect("flag");
+        flags[position + 1] = format!("{}/does-not-exist.request.json", cli.root.display());
+        let error = write_wallet_signed_offer_transaction(&flags)
+            .expect_err("a path that is not a request file is refused");
+        assert!(
+            error.contains("offer quote request read failed") && error.contains("does-not-exist"),
+            "{error}"
+        );
+        assert!(!cli.signed_file_exists());
+    }
+
+    #[test]
+    fn offer_signer_refuses_a_request_flag_followed_by_another_flag() {
+        // Another flag stands where the request file should be, so every flag
+        // is known and the command cannot blame an unknown one.
+        let cli = OfferCli::new("request-then-flag");
+        cli.write_quote_response("offer-quote", &reviewers_quote(&cli.address));
+        let mut flags = cli.flags(false);
+        flags.extend(["--quote-request".to_string(), "--backup-file".to_string()]);
+
+        let error = write_wallet_signed_offer_transaction(&flags)
+            .expect_err("a flag in place of the request file is not a request");
+        assert!(
+            error.contains("--quote-request is given without a value"),
+            "{error}"
+        );
+        assert!(!cli.signed_file_exists());
+    }
+
+    #[test]
+    fn offer_signer_signs_a_quote_for_a_request_with_proxy_parent_pins() {
+        // A wallet proxy pins the request to a parent block. The node accepts
+        // that, so the caller must be able to give the signer the request as
+        // it was sent.
+        let state_root = "22".repeat(48);
+        let parent_hash = "11".repeat(48);
+        let pins = [
+            ("height", None, None),
+            ("root", Some(state_root.as_str()), None),
+            ("hash", None, Some(parent_hash.as_str())),
+            (
+                "both",
+                Some(state_root.as_str()),
+                Some(parent_hash.as_str()),
+            ),
+        ];
+        for (label, state_root, parent_hash) in pins {
+            let cli = OfferCli::new(label);
+            cli.write_pinned_quote_request(
+                "offer-quote",
+                &requested_offer_create(&cli.address, 500),
+                20,
+                state_root,
+                parent_hash,
+            );
+            cli.write_quote_response("offer-quote", &reviewers_quote(&cli.address));
+            // The pins do not loosen the comparison.
+            let error = cli.sign(true).expect_err(label);
+            assert!(
+                error.contains("operation.expiration_height"),
+                "{label}: {error}"
+            );
+            assert!(!cli.signed_file_exists(), "{label}");
+
+            cli.write_quote_response("offer-quote", &quoted_offer_create(&cli.address, 500));
+            cli.sign(true)
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+            cli.forget_signed_output();
+        }
+        // The node's own rule: a root or a parent hash needs the height.
+        let cli = OfferCli::new("root-without-height");
+        let request = offer_fee_quote_request(
+            "offer-quote",
+            &cli.address,
+            serde_json::to_string(&requested_offer_create(&cli.address, 500))
+                .expect("operation JSON"),
+            None,
+        )
+        .with_param("proxy_required_state_root", "22".repeat(48))
+        .expect("add a pin");
+        write_request_file(&cli.quote_request_file, &request).expect("write quote request");
+        cli.write_quote_response("offer-quote", &quoted_offer_create(&cli.address, 500));
+        let error = cli.sign(true).expect_err("a root pin without the height");
+        assert!(
+            error.contains("proxy_required_state_root")
+                && error.contains("requires proxy_required_current_height"),
+            "{error}"
+        );
+        assert!(!cli.signed_file_exists());
+    }
+
+    #[test]
     fn offer_signer_refuses_a_flag_it_does_not_know() {
         let cli = matching_offer_at_expiry_500("misspelled-flag");
-        // Given no request, this quote would be signed. A misspelled
-        // `--quote-request` must not read as "no request".
+        // A misspelled `--quote-request` is refused as a flag the command does
+        // not know. It must not read as some other flag, nor as a missing
+        // request that the error puts down to the caller's path.
         let mut flags = cli.flags(false);
         flags.extend(["--quote-reqest".to_string(), cli.quote_request_file.clone()]);
         let error = write_wallet_signed_offer_transaction(&flags)

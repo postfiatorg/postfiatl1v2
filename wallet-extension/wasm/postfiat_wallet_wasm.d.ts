@@ -290,13 +290,17 @@ export function wallet_sign_nft_transaction(backup_json: string, quote_json: str
 export function wallet_sign_nft_transaction_fields(backup_json: string, fields_json: string): any;
 
 /**
- * Sign an offer transaction using a fee quote from the RPC server.
+ * Sign an offer transaction using a fee quote from the RPC server, only when
+ * the quote is for the request the caller sent.
  *
  * backup_json: WalletBackupFile as JSON string
  * quote_json: raw RPC response JSON string containing OfferFeeQuoteSummary
+ * request_json: the offer_fee_quote request the caller sent, as a JSON string.
+ *   Required. Without it nothing is signed: on its own a quote lets the node
+ *   choose the terms of an offer, and the offer a cancellation cancels.
  * Returns: SignedOfferTransaction as JS object
  */
-export function wallet_sign_offer_transaction(backup_json: string, quote_json: string): any;
+export function wallet_sign_offer_transaction(backup_json: string, quote_json: string, request_json?: string | null): any;
 
 /**
  * Sign an offer transaction from explicit fields (no quote needed).
@@ -469,7 +473,7 @@ export interface InitOutput {
     readonly wallet_sign_nft_metadata_envelope: (a: number, b: number, c: number, d: number, e: bigint) => [number, number, number];
     readonly wallet_sign_nft_transaction: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly wallet_sign_nft_transaction_fields: (a: number, b: number, c: number, d: number) => [number, number, number];
-    readonly wallet_sign_offer_transaction: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly wallet_sign_offer_transaction: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
     readonly wallet_sign_offer_transaction_fields: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly wallet_sign_owned_deposit: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly wallet_sign_owned_transfer: (a: number, b: number, c: number, d: number) => [number, number, number];
