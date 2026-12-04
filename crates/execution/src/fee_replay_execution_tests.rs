@@ -1038,7 +1038,7 @@
     // The node never passes this experimental allowlist to block execution.
     #[cfg(feature = "experimental-slh")]
     #[test]
-    fn r2_r15_r16_r22_slh_transfer_round_trips_and_requires_its_explicit_scheme() {
+    fn slh_transfer_checks_scheme_context_lengths_and_fees() {
         use postfiat_crypto_provider::{signature, SignatureScheme, TX_SIGNATURE_CONTEXT};
         let genesis = Genesis::new("postfiat-local");
         for scheme in [
@@ -1085,6 +1085,69 @@
             assert_eq!(ledger, funded);
 
             let policy = AllowedSchemes::new(SignatureScheme::MlDsa87, &[scheme]).unwrap();
+            let other = if scheme == SignatureScheme::SlhDsaSha2_256s {
+                SignatureScheme::SlhDsaShake256s
+            } else {
+                SignatureScheme::SlhDsaSha2_256s
+            };
+            let other_policy = AllowedSchemes::new(SignatureScheme::MlDsa87, &[other]).unwrap();
+            let refusal =
+                execute_transfer_with_allowed_schemes(&genesis, &mut ledger, &transfer, &other_policy);
+            assert_eq!(refusal.code, "unsupported_signature_algorithm");
+            assert_eq!(refusal.message, format!("unsupported algorithm `{scheme}`"));
+            assert_eq!(ledger, funded);
+            // A legacy-sized envelope reaches the legacy algorithm check.
+            let mut short = transfer.clone();
+            short.signature_hex.truncate(2);
+            assert_eq!(
+                execute_transfer(&genesis, &mut ledger, &short).code,
+                "unsupported_signature_algorithm"
+            );
+            let mut wrong_context = transfer.clone();
+            wrong_context.signature_hex = bytes_to_hex(
+                &signature::sign(
+                    scheme,
+                    &pair.private_key,
+                    postfiat_crypto_provider::BLOCK_CERTIFICATE_SIGNATURE_CONTEXT,
+                    &transfer.unsigned.signing_bytes(),
+                )
+                .unwrap(),
+            );
+            assert_eq!(
+                execute_transfer_with_allowed_schemes(&genesis, &mut ledger, &wrong_context, &policy)
+                    .code,
+                "bad_signature"
+            );
+            assert_eq!(ledger, funded);
+            assert_eq!(transfer.public_key_hex.len(), 128);
+            assert_eq!(transfer.signature_hex.len(), 59_584);
+            for trailing in [false, true] {
+                let mut bad_key = transfer.clone();
+                let mut bad_sig = transfer.clone();
+                if trailing {
+                    bad_key.public_key_hex.push_str("00");
+                    bad_sig.signature_hex.push_str("00");
+                } else {
+                    bad_key.public_key_hex.truncate(126);
+                    bad_sig.signature_hex.truncate(59_582);
+                }
+                assert_eq!(
+                    execute_transfer_with_allowed_schemes(&genesis, &mut ledger, &bad_key, &policy)
+                        .code,
+                    "sender_mismatch"
+                );
+                let code = if trailing {
+                    "bad_transfer_envelope"
+                } else {
+                    "bad_signature"
+                };
+                assert_eq!(
+                    execute_transfer_with_allowed_schemes(&genesis, &mut ledger, &bad_sig, &policy)
+                        .code,
+                    code
+                );
+                assert_eq!(ledger, funded);
+            }
             let mut mismatched = transfer.clone();
             mismatched.algorithm_id = SignatureScheme::MlDsa87.algorithm_id().into();
             assert_eq!(
@@ -1101,6 +1164,8 @@
             let receipt =
                 execute_transfer_with_allowed_schemes(&genesis, &mut ledger, &transfer, &policy);
             assert!(receipt.accepted, "{receipt:?}");
+            assert_eq!(receipt.minimum_fee, 128); // 118 byte fee + 10 account creation
+            assert_eq!(receipt.fee_charged, 250);
             let account = ledger.account(&from).unwrap();
             assert_eq!(account.balance, 725);
             assert_eq!(account.sequence, 1);
