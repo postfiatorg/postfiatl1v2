@@ -1519,9 +1519,14 @@ mod request_slot_tests {
         let mut slow: TcpStream = socket.into();
         write_request(&mut slow, &validator.health_request());
         thread::sleep(Duration::from_millis(500));
-        let _second = TcpStream::connect(&validator.address).expect("connect second peer");
+        // The second peer ends the pass and is answered, so its connection
+        // closes at once: only a blocked answer write keeps the pass open.
+        let mut second = TcpStream::connect(&validator.address).expect("connect second peer");
+        validator
+            .exchange(&mut second, Duration::from_secs(5))
+            .expect("second peer answered");
         let serve = validator.serve.take().expect("service thread");
-        thread::sleep(Duration::from_millis(300));
+        thread::sleep(Duration::from_millis(500));
         assert!(
             !serve.is_finished(),
             "the answer write did not block: the buffers are too large for this test"
