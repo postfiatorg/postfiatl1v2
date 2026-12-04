@@ -197,6 +197,88 @@ fn a_tree_kept_in_place_has_the_same_roots() {
     }
 }
 
+/// Deleting a key that is not in the store changes no root, writes no tree
+/// node and makes nothing stale, whether or not another leaf sits on its path.
+#[test]
+fn deleting_an_absent_key_touches_nothing() {
+    let scratch = Scratch::new("absent-delete");
+    let store = Store::open(&scratch.file(), 16 << 20).expect("open");
+    let writes: Vec<_> = (0..300).map(|i| (key(i), Some(value(i, 0)))).collect();
+    let root = store
+        .apply_block(1, &writes, false, 100)
+        .expect("apply")
+        .root;
+    let counts = store.counts().expect("counts");
+    let deletes: Vec<_> = (1_000..1_200).map(|i| (key(i), None)).collect();
+    let outcome = store.apply_block(2, &deletes, false, 100).expect("apply");
+    assert_eq!(outcome.root, root);
+    assert_eq!(outcome.work.nodes_written, 0);
+    assert_eq!(outcome.work.nodes_read, 0);
+    assert_eq!(store.counts().expect("counts"), counts);
+    // Written and deleted inside one block: also nothing.
+    let both = vec![(key(5_000), Some(value(5_000, 2))), (key(5_000), None)];
+    let outcome = store.apply_block(3, &both, false, 100).expect("apply");
+    assert_eq!(outcome.root, root);
+    assert_eq!(store.get(&key(5_000)).expect("get"), None);
+}
+
+/// A stored row whose bytes were changed outside the store is refused on
+/// read: an entry by its integrity tag, and a tree node the same way.
+#[test]
+fn a_row_changed_on_disk_fails_its_integrity_tag() {
+    let scratch = Scratch::new("tag");
+    {
+        let store = Store::open(&scratch.file(), 16 << 20).expect("open");
+        let writes: Vec<_> = (0..50).map(|i| (key(i), Some(value(i, 0)))).collect();
+        store.apply_block(1, &writes, true, 0).expect("apply");
+        assert_eq!(store.get(&key(7)).expect("get"), Some(value(7, 0)));
+    }
+    {
+        let database = redb::Database::create(scratch.file()).expect("raw open");
+        let transaction = database.begin_write().expect("write");
+        {
+            let mut state = transaction.open_table(STATE).expect("state");
+            let mut row = state
+                .get(key(7).as_slice())
+                .expect("get")
+                .expect("row")
+                .value()
+                .to_vec();
+            *row.last_mut().expect("payload") ^= 1;
+            state
+                .insert(key(7).as_slice(), row.as_slice())
+                .expect("insert");
+            // Move a valid row under another key: the tag binds the key.
+            let row8 = state
+                .get(key(8).as_slice())
+                .expect("get")
+                .expect("row")
+                .value()
+                .to_vec();
+            state
+                .insert(key(9).as_slice(), row8.as_slice())
+                .expect("insert");
+            let mut nodes = transaction.open_table(NODES).expect("nodes");
+            let (node_key, mut node_row) = {
+                let first = nodes.first().expect("first").expect("a node");
+                (first.0.value().to_vec(), first.1.value().to_vec())
+            };
+            *node_row.last_mut().expect("payload") ^= 1;
+            nodes
+                .insert(node_key.as_slice(), node_row.as_slice())
+                .expect("insert");
+        }
+        transaction.commit().expect("commit");
+    }
+    let store = Store::open(&scratch.file(), 16 << 20).expect("reopen");
+    assert!(store.get(&key(7)).is_err());
+    assert!(store.get(&key(9)).is_err());
+    assert_eq!(store.get(&key(8)).expect("get"), Some(value(8, 0)));
+    assert!(store.recompute_root_from_entries().is_err());
+    // The changed node is the root node (version 1, empty path): every proof passes through it.
+    assert!(store.prove(&key(3)).is_err());
+}
+
 /// Deleting every entry returns the empty root and leaves no node behind.
 #[test]
 fn deleting_everything_returns_the_empty_root() {

@@ -20,7 +20,6 @@
 
 use redb::{Database, Durability, ReadableDatabase, ReadableTable, Table, TableDefinition};
 use sha3::{Digest as _, Sha3_384};
-use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Instant;
@@ -35,18 +34,14 @@ const TAG_INTERNAL: u8 = 0x01;
 const TAG_VALUE: u8 = 0x02;
 const TAG_KEY: u8 = 0x03;
 
-const NODES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("tree_nodes_v0");
+const NODES: TableDefinition<&[u8], &[u8]> = TableDefinition::new(NODES_NAME);
 const STALE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("tree_stale_v0");
-const STATE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("state_v0");
+const STATE: TableDefinition<&[u8], &[u8]> = TableDefinition::new(STATE_NAME);
 const META: TableDefinition<&[u8], &[u8]> = TableDefinition::new("meta_v0");
 const META_ROOT: &[u8] = b"root";
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub type Result<T> = std::result::Result<T, Error>;
-
-thread_local! {
-    static HASHES: Cell<u64> = const { Cell::new(0) };
-}
 
 /// The 48-byte hash used for every tree and key hash.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,40 +52,123 @@ pub enum HashKind {
     Sha384,
 }
 
-/// Chosen once per process: `STATE_TREE_HASH=sha-384` selects SHA-384,
-/// anything else or nothing selects SHA3-384.
-pub fn hash_kind() -> HashKind {
-    static KIND: std::sync::OnceLock<HashKind> = std::sync::OnceLock::new();
-    *KIND.get_or_init(|| match std::env::var("STATE_TREE_HASH").as_deref() {
-        Ok("sha-384") => HashKind::Sha384,
-        _ => HashKind::Sha3_384,
-    })
+/// Fixed when the crate is built: the cargo feature `sha-384` selects
+/// SHA-384, otherwise SHA3-384. There is no way to choose at run time.
+pub const fn hash_kind() -> HashKind {
+    if cfg!(feature = "sha-384") {
+        HashKind::Sha384
+    } else {
+        HashKind::Sha3_384
+    }
+}
+
+enum Stream {
+    Sha3(Sha3_384),
+    Sha2(sha2::Sha384),
+}
+
+impl Stream {
+    fn new() -> Self {
+        match hash_kind() {
+            HashKind::Sha3_384 => Self::Sha3(Sha3_384::new()),
+            HashKind::Sha384 => Self::Sha2(<sha2::Sha384 as sha2::Digest>::new()),
+        }
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        match self {
+            Self::Sha3(hasher) => hasher.update(bytes),
+            Self::Sha2(hasher) => sha2::Digest::update(hasher, bytes),
+        }
+    }
+
+    fn finish(self) -> Digest {
+        let mut out = EMPTY;
+        match self {
+            Self::Sha3(hasher) => out.copy_from_slice(&hasher.finalize()),
+            Self::Sha2(hasher) => out.copy_from_slice(&sha2::Digest::finalize(hasher)),
+        }
+        out
+    }
 }
 
 fn hash_parts(tag: u8, parts: &[&[u8]]) -> Digest {
-    HASHES.with(|count| count.set(count.get() + 1));
-    let mut out = EMPTY;
-    match hash_kind() {
-        HashKind::Sha3_384 => {
-            let mut hasher = Sha3_384::new();
-            hasher.update([tag]);
-            for part in parts {
-                hasher.update(part);
-            }
-            out.copy_from_slice(&hasher.finalize());
-        }
-        HashKind::Sha384 => {
-            use sha2::Digest as _;
-            let mut hasher = sha2::Sha384::new();
-            hasher.update([tag]);
-            for part in parts {
-                hasher.update(part);
-            }
-            out.copy_from_slice(&hasher.finalize());
-        }
+    let mut stream = Stream::new();
+    stream.update(&[tag]);
+    for part in parts {
+        stream.update(part);
     }
-    out
+    stream.finish()
 }
+
+const ENVELOPE_VERSION: u8 = 1;
+const ENVELOPE_BYTES: usize = 1 + DIGEST_BYTES;
+const SHA3_384_RATE: usize = 104;
+
+/// The per-row integrity tag of the node's store (`authenticated_value` in
+/// `crates/storage/src/transactional.rs`): one envelope-version byte and an
+/// HMAC-SHA3-384 over the table name, the key and the payload. It is local
+/// to a validator and is in no tree hash.
+pub struct Seal {
+    inner: [u8; SHA3_384_RATE],
+    outer: [u8; SHA3_384_RATE],
+}
+
+impl Seal {
+    pub fn new(key: &[u8; DIGEST_BYTES]) -> Self {
+        let mut inner = [0x36u8; SHA3_384_RATE];
+        let mut outer = [0x5cu8; SHA3_384_RATE];
+        for (index, byte) in key.iter().enumerate() {
+            inner[index] ^= byte;
+            outer[index] ^= byte;
+        }
+        Self { inner, outer }
+    }
+
+    fn tag(&self, table: &str, key: &[u8], payload: &[u8]) -> Digest {
+        let mut hasher = Sha3_384::new();
+        hasher.update(self.inner);
+        hasher.update((table.len() as u16).to_be_bytes());
+        hasher.update(table.as_bytes());
+        hasher.update((key.len() as u32).to_be_bytes());
+        hasher.update(key);
+        hasher.update(payload);
+        let first = hasher.finalize();
+        let mut hasher = Sha3_384::new();
+        hasher.update(self.outer);
+        hasher.update(first);
+        let mut out = EMPTY;
+        out.copy_from_slice(&hasher.finalize());
+        out
+    }
+
+    fn seal(&self, table: &str, key: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut row = Vec::with_capacity(ENVELOPE_BYTES + payload.len());
+        row.push(ENVELOPE_VERSION);
+        row.extend_from_slice(&self.tag(table, key, payload));
+        row.extend_from_slice(payload);
+        row
+    }
+
+    fn open<'a>(&self, table: &str, key: &[u8], row: &'a [u8]) -> Result<&'a [u8]> {
+        if row.len() < ENVELOPE_BYTES || row[0] != ENVELOPE_VERSION {
+            return Err(format!("row in `{table}` has no valid envelope").into());
+        }
+        let payload = &row[ENVELOPE_BYTES..];
+        let expected = self.tag(table, key, payload);
+        let mut difference = 0u8;
+        for (left, right) in expected.iter().zip(&row[1..ENVELOPE_BYTES]) {
+            difference |= left ^ right;
+        }
+        if difference != 0 {
+            return Err(format!("row in `{table}` fails its integrity tag").into());
+        }
+        Ok(payload)
+    }
+}
+
+const NODES_NAME: &str = "tree_nodes_v0";
+const STATE_NAME: &str = "state_v0";
 
 pub fn key_hash(key: &[u8]) -> Digest {
     hash_parts(TAG_KEY, &[key])
@@ -249,14 +327,15 @@ fn node_key(version: u64, path: &[u8]) -> Vec<u8> {
 
 /// Hash of the binary subtree over a power-of-two slice of one node's
 /// children: empty -> `EMPTY`; exactly one leaf below -> that leaf's hash.
-fn range_hash(children: &[Option<Child>]) -> Digest {
+fn range_hash(children: &[Option<Child>], hashes: &mut u64) -> Digest {
     let mut present = children.iter().flatten();
     match (present.next(), present.next()) {
         (None, _) => EMPTY,
         (Some(only), None) if only.leaf || children.len() == 1 => only.hash,
         _ => {
             let (left, right) = children.split_at(children.len() / 2);
-            internal_hash(&range_hash(left), &range_hash(right))
+            *hashes += 1;
+            internal_hash(&range_hash(left, hashes), &range_hash(right, hashes))
         }
     }
 }
@@ -299,6 +378,7 @@ fn read_root(
 
 fn read_node(
     nodes: &impl ReadableTable<&'static [u8], &'static [u8]>,
+    seal: &Seal,
     version: u64,
     path: &[u8],
 ) -> Result<Node> {
@@ -306,7 +386,7 @@ fn read_node(
     let guard = nodes
         .get(key.as_slice())?
         .ok_or("tree node named by its parent is missing")?;
-    decode_node(guard.value())
+    decode_node(seal.open(NODES_NAME, &key, guard.value())?)
 }
 
 /// Work done by one `apply_block`, for the benchmark.
@@ -336,6 +416,8 @@ struct TreeWriter<'a, 'txn> {
     /// The height nodes are stored under: the block's height, or always 0
     /// when the store keeps one version of the tree in place.
     version: u64,
+    seal: &'a Seal,
+    hashes: u64,
     nodes_read: u64,
     nodes_written: u64,
     nodes_retired_in_block: u64,
@@ -344,14 +426,14 @@ struct TreeWriter<'a, 'txn> {
 impl TreeWriter<'_, '_> {
     fn read(&mut self, version: u64, path: &[u8]) -> Result<Node> {
         self.nodes_read += 1;
-        read_node(&*self.nodes, version, path)
+        read_node(&*self.nodes, self.seal, version, path)
     }
 
     fn write(&mut self, path: &[u8], node: &Node) -> Result<()> {
         self.nodes_written += 1;
         let key = node_key(self.version, path);
-        self.nodes
-            .insert(key.as_slice(), encode_node(node).as_slice())?;
+        let row = self.seal.seal(NODES_NAME, &key, &encode_node(node));
+        self.nodes.insert(key.as_slice(), row.as_slice())?;
         Ok(())
     }
 
@@ -443,7 +525,10 @@ impl TreeWriter<'_, '_> {
                 )?;
                 Ok(Some(Child {
                     version: self.version,
-                    hash: leaf_hash(key, value),
+                    hash: {
+                        self.hashes += 1;
+                        leaf_hash(key, value)
+                    },
                     leaf: true,
                 }))
             }
@@ -493,7 +578,7 @@ impl TreeWriter<'_, '_> {
                 self.write(path, &Node::Internal { children })?;
                 Ok(Some(Child {
                     version: self.version,
-                    hash: range_hash(&children),
+                    hash: range_hash(&children, &mut self.hashes),
                     leaf: false,
                 }))
             }
@@ -580,6 +665,7 @@ pub fn verify_proof(root: &Digest, key_hash: &Digest, proof: &Proof) -> Option<O
 pub struct Store {
     database: Database,
     in_place: bool,
+    seal: Seal,
 }
 
 impl Store {
@@ -602,7 +688,12 @@ impl Store {
         transaction.open_table(STATE)?;
         transaction.open_table(META)?;
         transaction.commit()?;
-        Ok(Self { database, in_place })
+        Ok(Self {
+            database,
+            in_place,
+            // A fixed key: the prototype measures the tag's cost, not its secrecy.
+            seal: Seal::new(&[0x5a; DIGEST_BYTES]),
+        })
     }
 
     /// The version (block height) last applied and its root.
@@ -615,7 +706,12 @@ impl Store {
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let transaction = self.database.begin_read()?;
         let table = transaction.open_table(STATE)?;
-        Ok(table.get(key)?.map(|guard| guard.value().to_vec()))
+        match table.get(key)? {
+            None => Ok(None),
+            Some(guard) => Ok(Some(
+                self.seal.open(STATE_NAME, key, guard.value())?.to_vec(),
+            )),
+        }
     }
 
     /// Reads `keys` in one read transaction; returns the bytes read.
@@ -625,7 +721,7 @@ impl Store {
         let mut bytes = 0u64;
         for key in keys {
             if let Some(guard) = table.get(key.as_slice())? {
-                bytes += guard.value().len() as u64;
+                bytes += self.seal.open(STATE_NAME, key, guard.value())?.len() as u64;
             }
         }
         Ok(bytes)
@@ -649,7 +745,11 @@ impl Store {
         } else {
             Durability::None
         })?;
-        let hashes_before = HASHES.with(Cell::get);
+        if durable {
+            // The node's settings (`begin_durable_write`).
+            transaction.set_two_phase_commit(true);
+            transaction.set_quick_repair(true);
+        }
         let mut work = BlockWork::default();
         let root;
         {
@@ -669,12 +769,20 @@ impl Store {
                 for (key, value) in writes {
                     match value {
                         Some(value) => {
-                            state.insert(key.as_slice(), value.as_slice())?;
+                            let row = self.seal.seal(STATE_NAME, key, value);
+                            state.insert(key.as_slice(), row.as_slice())?;
                             updates.insert(key_hash(key), Some(value_hash(value)));
+                            work.hashes += 2;
                         }
                         None => {
-                            state.remove(key.as_slice())?;
-                            updates.insert(key_hash(key), None);
+                            // Deleting a key that is not there changes nothing
+                            // and must not touch the tree.
+                            let existed = state.remove(key.as_slice())?.is_some();
+                            let key_hash = key_hash(key);
+                            work.hashes += 1;
+                            if existed || updates.contains_key(&key_hash) {
+                                updates.insert(key_hash, None);
+                            }
                         }
                     }
                 }
@@ -693,11 +801,14 @@ impl Store {
                     nodes: &mut nodes,
                     stale: &mut stale,
                     version: if self.in_place { 0 } else { version },
+                    seal: &self.seal,
+                    hashes: 0,
                     nodes_read: 0,
                     nodes_written: 0,
                     nodes_retired_in_block: 0,
                 };
                 let new_root = writer.update(current_root, &mut Vec::new(), &updates)?;
+                work.hashes += writer.hashes;
                 work.nodes_read = writer.nodes_read;
                 work.nodes_written = if self.in_place {
                     writer.nodes_written
@@ -716,7 +827,6 @@ impl Store {
             }
             work.prune_ns = started.elapsed().as_nanos() as u64;
         }
-        work.hashes = HASHES.with(Cell::get) - hashes_before;
         let started = Instant::now();
         transaction.commit()?;
         work.commit_ns = started.elapsed().as_nanos() as u64;
@@ -738,6 +848,11 @@ impl Store {
         } else {
             Durability::None
         })?;
+        if durable {
+            // The node's settings (`begin_durable_write`).
+            transaction.set_two_phase_commit(true);
+            transaction.set_quick_repair(true);
+        }
         let pruned = {
             let mut nodes = transaction.open_table(NODES)?;
             let mut stale = transaction.open_table(STALE)?;
@@ -762,7 +877,7 @@ impl Store {
             });
         };
         loop {
-            let node = read_node(&nodes, current.version, &path)?;
+            let node = read_node(&nodes, &self.seal, current.version, &path)?;
             let children = match node {
                 Node::Leaf {
                     key_hash,
@@ -798,7 +913,7 @@ impl Store {
                         let Node::Leaf {
                             key_hash,
                             value_hash,
-                        } = read_node(&nodes, only.version, &path)?
+                        } = read_node(&nodes, &self.seal, only.version, &path)?
                         else {
                             return Err("a child marked as a leaf is not a leaf".into());
                         };
@@ -818,9 +933,9 @@ impl Store {
                 }
                 let half = len / 2;
                 if index < low + half {
-                    siblings.push(range_hash(&children[low + half..low + len]));
+                    siblings.push(range_hash(&children[low + half..low + len], &mut 0));
                 } else {
-                    siblings.push(range_hash(&children[low..low + half]));
+                    siblings.push(range_hash(&children[low..low + half], &mut 0));
                     low += half;
                 }
                 len = half;
@@ -834,20 +949,20 @@ impl Store {
     pub fn flat_hash(&self) -> Result<(Digest, u64, u64)> {
         let transaction = self.database.begin_read()?;
         let table = transaction.open_table(STATE)?;
-        let mut hasher = Sha3_384::new();
+        let mut stream = Stream::new();
         let (mut entries, mut bytes) = (0u64, 0u64);
         for item in table.iter()? {
-            let (key, value) = item?;
-            let (key, value) = (key.value(), value.value());
-            hasher.update((key.len() as u32).to_be_bytes());
-            hasher.update(key);
-            hasher.update((value.len() as u32).to_be_bytes());
-            hasher.update(value);
+            let (key, row) = item?;
+            let key = key.value();
+            let value = self.seal.open(STATE_NAME, key, row.value())?;
+            stream.update(&(key.len() as u32).to_be_bytes());
+            stream.update(key);
+            stream.update(&(value.len() as u32).to_be_bytes());
+            stream.update(value);
             entries += 1;
             bytes += (key.len() + value.len() + 8) as u64;
         }
-        let mut out = EMPTY;
-        out.copy_from_slice(&hasher.finalize());
+        let out = stream.finish();
         Ok((out, entries, bytes))
     }
 
@@ -859,7 +974,9 @@ impl Store {
         let mut items = Vec::new();
         for item in table.iter()? {
             let (key, value) = item?;
-            items.push((key_hash(key.value()), value_hash(value.value())));
+            let key = key.value();
+            let value = self.seal.open(STATE_NAME, key, value.value())?;
+            items.push((key_hash(key), value_hash(value)));
         }
         items.sort_unstable();
         Ok(reference_root(&items))

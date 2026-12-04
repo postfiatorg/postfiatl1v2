@@ -9,7 +9,7 @@
 //! state-tree-bench --dir <new empty dir> [--sizes 11000,110000,1100000,11000000]
 //!     [--touch 10,100,1000] [--blocks 30] [--cache-mb 1024] [--flat-max 11000000]
 //!     [--keep-versions 0] [--resume true] [--prune-after true] [--cold true]
-//!     [--in-place true]
+//!     [--in-place true] [--retain 0] [--warmup-blocks 0]
 //! ```
 //!
 //! `--keep-versions` is how many earlier versions of the tree stay stored
@@ -22,6 +22,16 @@
 //! reads come from the disk except what the store's own cache holds.
 //! `--in-place true` keeps one version of the tree, overwritten by each
 //! block, so nothing is pruned; pass it on every run of the same store.
+//! `--retain N` (with `--prune-after true`) keeps the last N versions of the
+//! tree: the pruning transaction after block `v` deletes what was replaced
+//! at or before `v - N`. `--warmup-blocks M` first applies M untimed durable
+//! blocks of the largest `--touch` size without pruning, so that with
+//! `--retain` there are old nodes to prune. With `--cold` the cache is also
+//! dropped before each pruning transaction.
+//!
+//! Every durable commit uses the node's settings (two-phase commit, quick
+//! repair) and every stored row carries the store's integrity tag. The hash
+//! is fixed at build time: the cargo feature `sha-384` selects SHA-384.
 
 use postfiat_state_tree_prototype::{key_hash, verify_proof, Store, DIGEST_BYTES};
 use std::fmt::Write as _;
@@ -76,7 +86,12 @@ fn entry_value(index: u64, revision: u64) -> Vec<u8> {
 
 fn median(values: &mut [f64]) -> f64 {
     values.sort_by(f64::total_cmp);
-    values[values.len() / 2]
+    let middle = values.len() / 2;
+    if values.len().is_multiple_of(2) {
+        (values[middle - 1] + values[middle]) / 2.0
+    } else {
+        values[middle]
+    }
 }
 
 fn max(values: &[f64]) -> f64 {
@@ -99,6 +114,8 @@ struct Args {
     prune_after: bool,
     cold: bool,
     in_place: bool,
+    retain: u64,
+    warmup_blocks: u64,
 }
 
 fn parse_list(text: &str) -> Vec<u64> {
@@ -120,6 +137,8 @@ fn parse_args() -> Args {
         prune_after: false,
         cold: false,
         in_place: false,
+        retain: 0,
+        warmup_blocks: 0,
     };
     let mut input = std::env::args().skip(1);
     while let Some(flag) = input.next() {
@@ -138,6 +157,8 @@ fn parse_args() -> Args {
             "--prune-after" => args.prune_after = value.parse().expect("--prune-after true|false"),
             "--cold" => args.cold = value.parse().expect("--cold true|false"),
             "--in-place" => args.in_place = value.parse().expect("--in-place true|false"),
+            "--retain" => args.retain = value.parse().expect("--retain"),
+            "--warmup-blocks" => args.warmup_blocks = value.parse().expect("--warmup-blocks"),
             other => panic!("unknown flag {other}"),
         }
     }
@@ -209,6 +230,31 @@ fn main() -> postfiat_state_tree_prototype::Result<()> {
             load_started.elapsed().as_secs_f64()
         );
 
+        if args.warmup_blocks > 0 {
+            let touched = args.touch.iter().copied().max().unwrap_or(1_000);
+            let started = Instant::now();
+            for _ in 0..args.warmup_blocks {
+                let writes: Vec<_> = (0..touched)
+                    .map(|slot| {
+                        let index = if slot % 4 == 3 {
+                            size += 1;
+                            size - 1
+                        } else {
+                            split_mix(&mut seed) % size
+                        };
+                        (entry_key(index), Some(entry_value(index, version + 1)))
+                    })
+                    .collect();
+                version += 1;
+                store.apply_block(version, &writes, true, u64::MAX / 2)?;
+            }
+            eprintln!(
+                "warmed up with {} blocks of {touched} writes in {:.1} s",
+                args.warmup_blocks,
+                started.elapsed().as_secs_f64()
+            );
+        }
+
         for &touched in &args.touch {
             let (mut read, mut values, mut tree, mut prune, mut commit, mut sum) =
                 (vec![], vec![], vec![], vec![], vec![], vec![]);
@@ -249,7 +295,12 @@ fn main() -> postfiat_state_tree_prototype::Result<()> {
                     .apply_block(version, &writes, true, args.keep_versions)?
                     .work;
                 let prune_after_ns = if args.prune_after {
-                    store.prune_through(version, true)?.1
+                    if args.cold {
+                        drop_page_cache(&file)?;
+                    }
+                    store
+                        .prune_through(version.saturating_sub(args.retain), true)?
+                        .1
                 } else {
                     0
                 };

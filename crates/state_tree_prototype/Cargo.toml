@@ -14,6 +14,10 @@ path = "src/lib.rs"
 name = "state-tree-bench"
 path = "src/main.rs"
 
+[features]
+# Build the tree with SHA-384 in place of SHA3-384.
+sha-384 = []
+
 [dependencies]
 libc = { workspace = true }
 redb = { workspace = true }
