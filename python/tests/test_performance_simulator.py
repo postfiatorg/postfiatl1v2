@@ -143,6 +143,7 @@ def test_step_numbers_measures_confirm_final_gap_and_size():
     assert out["time_to_confirm_s"]["median"] == 1.1 and out["time_to_confirm_s"]["max"] == 1.7
     assert out["time_until_final_s"]["median"] == 1.0   # 10_000 - 9_000
     assert out["answer_return_s"]["max"] == 0.2
+    assert out["client_before_submit_s"]["count"] == 0   # no submit time in these records
     assert out["throughput_tps"] == pytest.approx(2 / 5.0)
     assert out["blocks"]["count"] == 3
     assert out["blocks"]["gap_s"]["max"] == 2.0 and out["blocks"]["gap_s"]["min"] == 1.0
@@ -164,14 +165,23 @@ def test_receipt_placement_finds_twice_missing_and_wrong_height():
 
 
 def test_no_stop_check_uses_the_view_timeouts_of_the_block():
-    steps = [{"started_unix_ms": 0, "ended_unix_ms": 1_000_000}]
-    fine = {1: {"unix_ms": 1_000, "view": 0}, 2: {"unix_ms": 45_999, "view": 0}}
+    steps = [{"started_unix_ms": 0, "ended_unix_ms": 101_000}]
+    fine = {1: {"unix_ms": 1_000, "view": 0}, 2: {"unix_ms": 45_999, "view": 0},
+            3: {"unix_ms": 80_000, "view": 0}}
     assert metrics.no_stop_check(fine, steps)["violations"] == []
-    stalled = {1: {"unix_ms": 1_000, "view": 0}, 2: {"unix_ms": 46_000, "view": 0}}
-    assert metrics.no_stop_check(stalled, steps)["violations"][0]["allowed_ms"] == 45_000
+    stalled = {1: {"unix_ms": 1_000, "view": 0}, 2: {"unix_ms": 46_000, "view": 0},
+               3: {"unix_ms": 80_000, "view": 0}}
+    found = metrics.no_stop_check(stalled, steps)["violations"]
+    assert len(found) == 1 and found[0]["allowed_ms"] == 45_000 and found[0]["height"] == 2
     # A block made at view 1 may take 30 s + 60 s + 15 s.
     view_one = {1: {"unix_ms": 1_000, "view": 0}, 2: {"unix_ms": 100_000, "view": 1}}
     assert metrics.no_stop_check(view_one, steps)["violations"] == []
+    # A chain that stops for good: no later block, but the step went on for a minute.
+    dead = metrics.no_stop_check({1: {"unix_ms": 1_000, "view": 0}},
+                                 [{"step": "s", "started_unix_ms": 0, "ended_unix_ms": 61_000}])
+    assert dead["violations"][0]["no_block_until_the_step_ended"] is True
+    never = metrics.no_stop_check({}, [{"step": "s", "started_unix_ms": 0, "ended_unix_ms": 45_000}])
+    assert never["violations"][0]["gap_ms"] == 45_000
     # A gap outside every load step is idle time, not a stop.
     idle = metrics.no_stop_check(stalled, [{"started_unix_ms": 0, "ended_unix_ms": 10_000}])
     assert idle["violations"] == [] and idle["worst"] is None
@@ -283,16 +293,35 @@ def test_summary_states_the_label_the_build_and_the_result():
     assert "| transfer-L0 | T1 transfer | 1 | 5 of 5 | 1 / 2 / 2 / 2 s |" in text
 
 
-def test_compare_same_run_passes_and_a_slower_run_fails():
+def test_compare_same_run_passes_and_a_bigger_block_fails():
     old = result_fixture()
     assert report.compare(result_fixture(run_id="r2"), old)["pass"] is True
+    bigger = result_fixture(run_id="r2")
+    bigger["steps"][0]["blocks"]["record_bytes"]["median"] = 120_000      # +20 %
+    out = report.compare(bigger, old, tolerance_pct=10.0)
+    assert out["pass"] is False and out["worse"] == 1 and out["worse_that_decide"] == 1
+    row = next(r for r in out["rows"] if r["number"] == "transfer-L0: block record, median bytes")
+    assert row["verdict"] == "worse" and row["change_pct"] == 20.0 and row["decides"] is True
+    assert report.compare(bigger, old, tolerance_pct=25.0)["pass"] is True
+    fatter = result_fixture(run_id="r3", memory_per_validator_mb={"median": 150.0, "max": 160.0})
+    assert report.compare(fatter, old)["pass"] is False
+
+
+def test_compare_lists_a_slower_local_time_but_lets_it_decide_only_when_asked():
+    old = result_fixture()
     slower = result_fixture(run_id="r2")
     slower["steps"][0]["time_to_confirm_s"]["median"] = 1.2      # +20 %, lower is better
-    out = report.compare(slower, old, tolerance_pct=10.0)
-    assert out["pass"] is False and out["worse"] == 1
+    out = report.compare(slower, old)
     row = next(r for r in out["rows"] if r["number"] == "transfer-L0: time to confirm, median s")
-    assert row["verdict"] == "worse" and row["change_pct"] == 20.0
-    assert report.compare(slower, old, tolerance_pct=25.0)["pass"] is True
+    assert row["verdict"] == "worse" and row["decides"] is False
+    assert out["worse"] == 1 and out["worse_that_decide"] == 0 and out["pass"] is True
+    assert "do not decide" in report.render_compare(out)
+    gated = report.compare(slower, old, gate_times=True)
+    assert gated["pass"] is False and gated["worse_that_decide"] == 1
+    # On separate machines a time decides by default.
+    machines = report.compare(result_fixture(run_id="m2", mode="machines", steps=slower["steps"]),
+                              result_fixture(mode="machines"))
+    assert machines["times_decide"] is True and machines["pass"] is False
 
 
 def test_compare_knows_which_direction_is_better():
@@ -300,12 +329,12 @@ def test_compare_knows_which_direction_is_better():
     faster = result_fixture(run_id="r2")
     faster["steps"][0]["throughput_tps"] = 7.0                   # higher is better
     faster["steps"][0]["time_to_confirm_s"]["p95"] = 1.0         # lower is better
-    out = report.compare(faster, old)
+    out = report.compare(faster, old, gate_times=True)
     assert out["pass"] is True
     assert {r["verdict"] for r in out["rows"] if r["change_pct"]} == {"better"}
     fewer = result_fixture(run_id="r3")
     fewer["steps"][0]["throughput_tps"] = 3.0
-    assert report.compare(fewer, old)["worse"] == 1
+    assert report.compare(fewer, old, gate_times=True)["worse"] == 1
 
 
 def test_compare_refuses_runs_that_are_not_comparable():
@@ -317,13 +346,15 @@ def test_compare_refuses_runs_that_are_not_comparable():
     failed = report.compare(result_fixture(**{"pass": False}), old)
     assert failed["comparable"] is True and failed["pass"] is False
     assert "| Number | Old | New |" in report.render_compare(failed)
+    assert "The new run itself passed: no" in report.render_compare(failed)
 
 
 # -- templates --------------------------------------------------------------
 
 def test_the_shipped_templates_are_valid_and_25_is_the_default():
     names = {path.stem for path in TEMPLATE_DIR.glob("*.json")}
-    assert {"default-25", "validators-20", "validators-30", "local-6", "local-4-smoke"} <= names
+    assert {"default-25", "validators-20", "validators-30", "local-6", "local-4-smoke",
+            "local-4-json-control"} == names
     sizes = {name: load_template(name)["validators"] for name in names}
     assert sizes["default-25"] == 25 and sizes["validators-20"] == 20
     assert sizes["validators-30"] == 30 and sizes["local-6"] == 6

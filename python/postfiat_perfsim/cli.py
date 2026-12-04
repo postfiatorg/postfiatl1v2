@@ -41,7 +41,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         raise SystemExit("--mode machines needs --inventory FILE")
     run = Run(template=template, mode=args.mode, validators=args.validators, node_bin=node_bin,
               sdk_bin=sdk_bin, out_root=Path(args.out), inventory=inventory, label=args.label,
-              keep_remote=args.keep_remote)
+              keep_remote=args.keep_remote, keep_data=args.keep_data)
     if args.commit and not (run.build["commit"] or "").startswith(args.commit):
         raise SystemExit(f"the checkout is at {run.build['commit']}, not at {args.commit}")
     result = run.execute()
@@ -55,7 +55,7 @@ def cmd_summary(args: argparse.Namespace) -> int:
 
 def cmd_compare(args: argparse.Namespace) -> int:
     report = compare(load_result(args.new), load_result(args.old),
-                     tolerance_pct=args.tolerance_pct)
+                     tolerance_pct=args.tolerance_pct, gate_times=args.gate_times)
     sys.stdout.write(json.dumps(report, indent=1) + "\n" if args.json else render_compare(report))
     return 0 if report["pass"] else 1
 
@@ -93,6 +93,9 @@ def cmd_plan(args: argparse.Namespace) -> int:
         print("prepare:", " ".join(host.argv_for(chain.prepare_script(index, "<sha256>"))))
         print("node:", " ".join(chain.node_argv(index)))
         print("rpc:", " ".join(chain.rpc_argv(index)))
+        if chain.settings.storage == "transactional":
+            print("store (after block 1, services stopped):",
+                  " ".join(host.argv_for(chain.rebuild_script(index, "<tip hash>", "<state root>"))))
         print("rpc tunnel:", " ".join(host.tunnel_argv(20000 + index, chain.rpc_port(index))))
         print()
     return 0
@@ -120,6 +123,8 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--label", help="replaces the default first line of the result")
     run.add_argument("--keep-remote", action="store_true",
                      help="MACHINES mode: leave the run's folder on the machines")
+    run.add_argument("--keep-data", action="store_true",
+                     help="LOCAL mode: keep the validators' data folders after a passing run")
     run.set_defaults(handler=cmd_run)
 
     summary = sub.add_parser("summary", help="print the readable summary of a result file")
@@ -130,6 +135,9 @@ def main(argv: list[str] | None = None) -> int:
     comp.add_argument("new")
     comp.add_argument("old")
     comp.add_argument("--tolerance-pct", type=float, default=10.0)
+    comp.add_argument("--gate-times", action=argparse.BooleanOptionalAction, default=None,
+                      help="let times and rates decide the result (default: in MACHINES mode "
+                           "only; in LOCAL mode pass it when both runs used an idle machine)")
     comp.add_argument("--json", action="store_true")
     comp.set_defaults(handler=cmd_compare)
 

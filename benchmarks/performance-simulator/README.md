@@ -20,9 +20,11 @@ scripts/performance-simulation run --template local-6 --build
 
 It builds `postfiat-node` and `postfiat-rpc-sdk` in release mode, starts six
 validators as processes on this machine, runs the steps of the template, stops
-everything and prints `RESULT PASS` or `RESULT FAIL`. It takes about ten minutes
-after the build. It needs about 1 GB of memory and 1 GB of disk, and writes only
-below `runs/`.
+everything and prints `RESULT PASS` or `RESULT FAIL`. It takes ten to
+twenty minutes after the build, depending on the machine. It needs about
+2 GB of memory and, while it runs, about 4 GB of disk; it writes only below
+`runs/`, and after a passing run it deletes the validators' data folders and
+keeps the record (a few megabytes).
 
 The record of the run is `runs/<run id>/`:
 
@@ -39,7 +41,9 @@ The record of the run is `runs/<run id>/`:
 2. Run the same template: `scripts/performance-simulation run --template local-6 --build`.
 3. Compare: `scripts/performance-simulation compare runs/<your run> <the earlier result.json>`.
 
-`compare` lists every number of both runs with its change in percent. It refuses
+`compare` lists every number of both runs with its change in percent. Block
+sizes and memory decide its result; in LOCAL mode times are listed and marked
+but decide only with `--gate-times`, for two runs on an idle machine. It refuses
 two runs of different templates or sizes, and two LOCAL runs from different
 machines: a LOCAL number depends on the machine, so on your own machine first
 make your own earlier run (step 2 on the old commit), then the new one, and
@@ -63,6 +67,7 @@ scripts/performance-simulation compare runs/<after> runs/<before>
 | `validators-20`, `validators-30` | 20, 30 | MACHINES |
 | `local-6` | 6 | LOCAL |
 | `local-4-smoke` | 4 | LOCAL; one minute; checks the tool, not the chain |
+| `local-4-json-control` | 4 | LOCAL; ten minutes; expected to FAIL: it shows the long-run check catching a slowdown that is known to be there |
 
 `--validators N` runs any template at another size.
 
@@ -93,9 +98,27 @@ Treat its first run as a rehearsal of the tool.
 
 ## The sample
 
-[`samples/`](samples/) holds the result of the first LOCAL run. It is a sample
-of the format and a local reference for that one machine. It is not the
-25-machine baseline.
+[`samples/`](samples/) holds the result of a LOCAL run of `local-6` on
+4 December 2026 (`…a1ceaabb5.result.json` with its summary, its transaction
+record and the byte account of one of its blocks), the result of an earlier run
+of the same template on the same machine (`…bdf79d75d.earlier-run.result.json`),
+the result of the positive control, which is meant to fail
+(`…json-control.expected-fail.result.json`), and a short run of the smoke steps
+at 25 validators on that machine (`…local-25-smoke.result.json`). They show the format
+and are that one machine's local reference. They are not the 25-machine
+baseline. The machine was shared with other work during both runs; comparing the
+two shows how much a time under load moves between two runs of the same code:
+
+```bash
+scripts/performance-simulation summary benchmarks/performance-simulator/samples/2026-12-04-local-6-a1ceaabb5.result.json
+scripts/performance-simulation compare \
+  benchmarks/performance-simulator/samples/2026-12-04-local-6-a1ceaabb5.result.json \
+  benchmarks/performance-simulator/samples/2026-12-04-local-6-bdf79d75d.earlier-run.result.json
+```
+
+Block sizes and memory repeat between runs on a shared machine. Times under
+many senders do not: before a difference in them is blamed on a change, run both
+commits on an idle machine, or several times.
 
 ## Tests
 

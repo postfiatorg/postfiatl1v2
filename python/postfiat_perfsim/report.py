@@ -112,18 +112,21 @@ def render_summary(result: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
-# name, path into a step, direction ("lower" is better or "higher" is better)
+# name, path into a step, direction ("lower" or "higher" is better), kind.
+# Sizes and memory repeat between runs; times and rates move with the machine's
+# other work (performance-simulator-v1, Section 11), so in LOCAL mode they are
+# reported but do not decide the exit code unless asked.
 COMPARED = [
-    ("time to confirm, median s", ("time_to_confirm_s", "median"), "lower"),
-    ("time to confirm, p95 s", ("time_to_confirm_s", "p95"), "lower"),
-    ("time until final, median s", ("time_until_final_s", "median"), "lower"),
-    ("time until final, p95 s", ("time_until_final_s", "p95"), "lower"),
-    ("transactions per second", ("throughput_tps",), "higher"),
-    ("gap between blocks, median s", ("blocks", "gap_s", "median"), "lower"),
-    ("time to make a block, median s", ("blocks", "make_block_s", "median"), "lower"),
-    ("time to make a block, p95 s", ("blocks", "make_block_s", "p95"), "lower"),
-    ("block record, median bytes", ("blocks", "record_bytes", "median"), "lower"),
-    ("one-transaction block, bytes", ("blocks", "one_transaction_record_bytes"), "lower"),
+    ("time to confirm, median s", ("time_to_confirm_s", "median"), "lower", "time"),
+    ("time to confirm, p95 s", ("time_to_confirm_s", "p95"), "lower", "time"),
+    ("time until final, median s", ("time_until_final_s", "median"), "lower", "time"),
+    ("time until final, p95 s", ("time_until_final_s", "p95"), "lower", "time"),
+    ("transactions per second", ("throughput_tps",), "higher", "time"),
+    ("gap between blocks, median s", ("blocks", "gap_s", "median"), "lower", "time"),
+    ("time to make a block, median s", ("blocks", "make_block_s", "median"), "lower", "time"),
+    ("time to make a block, p95 s", ("blocks", "make_block_s", "p95"), "lower", "time"),
+    ("block record, median bytes", ("blocks", "record_bytes", "median"), "lower", "size"),
+    ("one-transaction block, bytes", ("blocks", "one_transaction_record_bytes"), "lower", "size"),
 ]
 
 
@@ -135,15 +138,21 @@ def dig(value: Any, path: tuple[str, ...]) -> Any:
     return value
 
 
-def compare(new: dict[str, Any], old: dict[str, Any], *, tolerance_pct: float = 10.0
-            ) -> dict[str, Any]:
+def compare(new: dict[str, Any], old: dict[str, Any], *, tolerance_pct: float = 10.0,
+            gate_times: bool | None = None) -> dict[str, Any]:
     """Number by number, the new run against the old one.
 
     A number is `worse` when it moved in the bad direction by more than the
     tolerance. Two runs are comparable only with the same mode, template,
     validator count and, in LOCAL mode, the same client machine.
+
+    Which numbers decide the result: block sizes and memory always. Times and
+    rates decide in MACHINES mode; in LOCAL mode they are listed and marked,
+    and decide only with `gate_times=True` (an idle machine).
     """
 
+    if gate_times is None:
+        gate_times = new.get("mode") == "machines"
     reasons = []
     for title, path in (("mode", ("mode",)), ("template", ("template", "sha256")),
                         ("validators", ("chain", "validators"))):
@@ -159,25 +168,31 @@ def compare(new: dict[str, Any], old: dict[str, Any], *, tolerance_pct: float = 
         before = old_steps.get(step["name"])
         if before is None:
             continue
-        for title, path, direction in COMPARED:
+        for title, path, direction, kind in COMPARED:
             a, b = dig(before, path), dig(step, path)
-            rows.append(_row(f"{step['name']}: {title}", a, b, direction, tolerance_pct))
+            rows.append(_row(f"{step['name']}: {title}", a, b, direction, tolerance_pct, kind,
+                             kind != "time" or gate_times))
     rows.append(_row("memory per validator, median MB",
                      dig(old, ("memory_per_validator_mb", "median")),
-                     dig(new, ("memory_per_validator_mb", "median")), "lower", tolerance_pct))
+                     dig(new, ("memory_per_validator_mb", "median")), "lower", tolerance_pct,
+                     "memory", True))
     rows.append(_row("long run: change of the time to make a block, %",
                      dig(old, ("long_run", "make_block", "rise_pct")),
-                     dig(new, ("long_run", "make_block", "rise_pct")), "info", tolerance_pct))
+                     dig(new, ("long_run", "make_block", "rise_pct")), "info", tolerance_pct,
+                     "time", False))
     worse = [row for row in rows if row["verdict"] == "worse"]
+    deciding = [row for row in worse if row["decides"]]
     return {"comparable": not reasons, "not_comparable_because": reasons,
-            "tolerance_pct": tolerance_pct, "old": old.get("run_id"), "new": new.get("run_id"),
+            "tolerance_pct": tolerance_pct, "times_decide": gate_times,
+            "old": old.get("run_id"), "new": new.get("run_id"),
             "old_commit": dig(old, ("build", "commit")), "new_commit": dig(new, ("build", "commit")),
-            "rows": rows, "worse": len(worse),
+            "rows": rows, "worse": len(worse), "worse_that_decide": len(deciding),
             "new_passes": bool(new.get("pass")),
-            "pass": not reasons and not worse and bool(new.get("pass"))}
+            "pass": not reasons and not deciding and bool(new.get("pass"))}
 
 
-def _row(name: str, old: Any, new: Any, direction: str, tolerance_pct: float) -> dict[str, Any]:
+def _row(name: str, old: Any, new: Any, direction: str, tolerance_pct: float, kind: str,
+         decides: bool) -> dict[str, Any]:
     change = None
     verdict = "not measured"
     if isinstance(old, (int, float)) and isinstance(new, (int, float)):
@@ -188,7 +203,8 @@ def _row(name: str, old: Any, new: Any, direction: str, tolerance_pct: float) ->
             verdict = "worse" if bad else "better"
         if direction == "info":
             verdict = "info"
-    return {"number": name, "old": old, "new": new, "change_pct": change, "verdict": verdict}
+    return {"number": name, "kind": kind, "old": old, "new": new, "change_pct": change,
+            "verdict": verdict, "decides": bool(decides) and direction != "info"}
 
 
 def render_compare(report: dict[str, Any]) -> str:
@@ -196,10 +212,15 @@ def render_compare(report: dict[str, Any]) -> str:
              f"- Commits: `{report['new_commit']}` against `{report['old_commit']}`",
              f"- Comparable: {fmt(report['comparable'])}"
              + ("" if report["comparable"] else " (" + "; ".join(report["not_comparable_because"]) + ")"),
-             f"- Tolerance: {fmt(report['tolerance_pct'])} %; numbers worse: {report['worse']}; "
-             f"result: **{'PASS' if report['pass'] else 'FAIL'}**", "",
-             "| Number | Old | New | Change % | Verdict |", "| --- | ---: | ---: | ---: | --- |"]
+             f"- Tolerance: {fmt(report['tolerance_pct'])} %; numbers worse: {report['worse']}, "
+             f"of which {report['worse_that_decide']} decide the result"
+             + ("" if report["times_decide"] else
+                " (times and rates are listed but do not decide: pass --gate-times on an idle machine)"),
+             f"- The new run itself passed: {fmt(report['new_passes'])}",
+             f"- Result: **{'PASS' if report['pass'] else 'FAIL'}**", "",
+             "| Number | Old | New | Change % | Verdict | Decides |",
+             "| --- | ---: | ---: | ---: | --- | --- |"]
     for row in report["rows"]:
         lines.append(f"| {row['number']} | {fmt(row['old'])} | {fmt(row['new'])} | "
-                     f"{fmt(row['change_pct'])} | {row['verdict']} |")
+                     f"{fmt(row['change_pct'])} | {row['verdict']} | {fmt(row['decides'])} |")
     return "\n".join(lines) + "\n"

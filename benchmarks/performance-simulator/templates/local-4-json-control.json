@@ -1,0 +1,40 @@
+{
+ "schema": "postfiat-performance-simulator-template-v1",
+ "name": "local-4-json-control",
+ "description": "A positive control for the long-run check C6, expected to FAIL: four validators kept on the legacy JSON files, whose per-block cost grows with the chain. A simulator that reports `holds` here is broken.",
+ "validators": 4,
+ "intended_mode": "local",
+ "node": {
+  "sample_interval_s": 1,
+  "storage": "json"
+ },
+ "tx_deadline_seconds": 180,
+ "steps": [
+  {
+   "name": "transfer-L0",
+   "type": "transfer",
+   "load": "L0",
+   "senders": 1,
+   "transactions": 10
+  },
+  {
+   "name": "long-run",
+   "type": "transfer",
+   "load": "W6",
+   "senders": 2,
+   "blocks": 260,
+   "max_seconds": 1500,
+   "options": {
+    "recipient": "fresh"
+   },
+   "long_run": true
+  }
+ ],
+ "long_run": {
+  "min_blocks": 200,
+  "max_rise_pct": 20
+ },
+ "compare": {
+  "tolerance_pct": 10
+ }
+}

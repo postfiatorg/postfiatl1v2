@@ -141,6 +141,10 @@ def step_numbers(step: dict[str, Any], records: list[dict[str, Any]],
         for refusal in record.get("refusals", []):
             refusal_codes[refusal.get("code", "unknown")] += 1
     confirm_ms = [r["confirmed_unix_ms"] - r["first_try_unix_ms"] for r in confirmed]
+    # The client's own share of M1: the quote and the signature before the first
+    # submit, for transactions that needed no retry.
+    before_submit_ms = [r["submit_unix_ms"] - r["first_try_unix_ms"] for r in confirmed
+                        if not r.get("refusals") and r.get("submit_unix_ms") is not None]
     final_ms = []
     return_ms = []
     for record in confirmed:
@@ -187,6 +191,7 @@ def step_numbers(step: dict[str, Any], records: list[dict[str, Any]],
         "time_to_confirm_s": seconds(summarize(confirm_ms)),          # M1
         "time_until_final_s": seconds(summarize(final_ms)),           # M2
         "answer_return_s": seconds(summarize(return_ms)),             # M1 - M2
+        "client_before_submit_s": seconds(summarize(before_submit_ms)),
         "throughput_tps": round(len(confirmed) / duration_s, 3),      # M8
         "blocks": {
             "count": len(heights),
@@ -310,6 +315,16 @@ def no_stop_check(loop_blocks: dict[int, dict[str, Any]], steps: list[dict[str, 
             worst = {"height": b, "gap_ms": gap, "view": view, "allowed_ms": allowed}
         if gap >= allowed:
             violations.append({"height": b, "gap_ms": gap, "view": view, "allowed_ms": allowed})
+    # A chain that stops for good makes no later block to measure a gap to: the
+    # time from a step's last block (or its start) to its end counts as a gap.
+    allowed = VIEW_TIMEOUT_MS + ROUND_TIMEOUT_MS
+    for step in steps:
+        inside = [loop_blocks[h]["unix_ms"] for h in ordered
+                  if step["started_unix_ms"] <= loop_blocks[h]["unix_ms"] <= step["ended_unix_ms"]]
+        tail = step["ended_unix_ms"] - (max(inside) if inside else step["started_unix_ms"])
+        if tail >= allowed:
+            violations.append({"step": step.get("step"), "gap_ms": tail, "allowed_ms": allowed,
+                               "no_block_until_the_step_ended": True})
     return {"worst": worst, "violations": violations}
 
 

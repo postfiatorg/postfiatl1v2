@@ -8,6 +8,7 @@ import json
 import math
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import time
@@ -42,6 +43,9 @@ NOT_MEASURED = [
     {"measure": "the wallet proxy's part of M1", "reason": "senders talk straight to a "
      "validator's RPC; no wallet proxy is started"},
     {"measure": "loads L2 to L5", "reason": "the templates run L0, L1 and the long run"},
+    {"measure": "capacity (M8's highest rate within budget)", "reason": "every load here is a "
+     "closed loop, so transactions per second is senders divided by the time to confirm, not "
+     "what the chain can carry; capacity needs the open-loop load L3"},
 ]
 
 
@@ -151,7 +155,7 @@ def per_sender_budget(step: dict[str, Any]) -> int:
 class Run:
     def __init__(self, *, template: dict[str, Any], mode: str, validators: int | None,
                  node_bin: Path, sdk_bin: Path, out_root: Path, inventory: Inventory | None = None,
-                 label: str | None = None, keep_remote: bool = False,
+                 label: str | None = None, keep_remote: bool = False, keep_data: bool = False,
                  log: Callable[[str], None] | None = None) -> None:
         if mode not in ("local", "machines"):
             raise ValueError("mode must be `local` or `machines`")
@@ -164,6 +168,7 @@ class Run:
         self.sdk_bin = Path(sdk_bin).resolve()
         self.inventory = inventory
         self.keep_remote = keep_remote
+        self.keep_data = keep_data
         self.log = log or (lambda message: print(message, flush=True))
         self.build = git_build_info()
         stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -391,6 +396,10 @@ class Run:
                 error = error or f"collect failed: {failure}"
         result = self.build_result(started, node_sha, end_state, alive, error)
         self.write(result)
+        if self.mode == "local" and not self.keep_data and result["pass"]:
+            # The validators' data folders are most of a run's size and hold
+            # nothing the record needs. A failed run keeps them for a look.
+            shutil.rmtree(self.run_dir / "hosts", ignore_errors=True)
         return result
 
     def build_result(self, started_ms: int, node_sha: str, end_state: dict[str, Any],
