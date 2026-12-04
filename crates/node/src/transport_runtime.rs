@@ -1409,7 +1409,11 @@ fn read_transport_validator_request(
     };
     let line = read_transport_line_from(reader, "transport validator service read")
         .map_err(TransportLineReadError::into_message);
-    set_stream_timeout(stream, request_slots.request_timeout_ms)?;
+    // A request read in full is processed or rejected, not replaced by a
+    // failed timeout reset (a reset socket gives EINVAL on macOS): the stream
+    // keeps the write timeout set before the read, and the answer write then
+    // fails on its own.
+    let _ = set_stream_timeout(stream, request_slots.request_timeout_ms);
     line
 }
 
