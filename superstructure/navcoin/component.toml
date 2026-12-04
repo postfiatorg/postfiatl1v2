@@ -9,7 +9,7 @@ depends_on = []       # other component ids; code-level dependencies are derived
 tasks = [
   "task_eea4a7f9463cee08f7d3b64bafab8ade",
   "task_1011df094498ff19f2657b1e7ae61982",   # activate navcoin_vault_safety_v1 on devnet-2 (spec open item G7)
-  "task_97070a795ee3c709da6aabce6dac32a2",   # missing tests and proof gaps (G1, G3, G4, G5)
+  "task_97070a795ee3c709da6aabce6dac32a2",   # tests and proof gaps G1, G3, G4, G5: closed
   "task_0d5e7c86521e6cf5e8e0ce1263339bb6",   # backing check at mint (G6)
   "task_c33bf0252dc86b57b24223a6475773c9",   # Lean models for nav_reserve_protocol and pftl_uniswap_proofs (G2)
 ]
@@ -44,7 +44,7 @@ path = "docs/vault-bridge-deposit-evidence-spec.md"
 
 [[proofs]]
 package = "formal/lean/navcoin-vault"
-covers = "rules R1 to R13 of docs/specs/navcoin-vault-v1.md: hand-written model of crates/execution/src/market_policy.rs (NAV floor, backing invariant, capacity, caps), nav_vault_asset_execution.rs (subscribe and redeem rounding, PFTL-Uniswap route transitions) and b23_facility.rs (facility mint); limits L1 to L9 of the spec apply; does not cover crates/nav_reserve_protocol or crates/pftl_uniswap_proofs"
+covers = "rules R1 to R13 of docs/specs/navcoin-vault-v1.md: hand-written model of crates/execution/src/market_policy.rs (NAV floor, backing invariant, capacity, caps), nav_vault_asset_execution.rs (subscribe and redeem rounding, PFTL-Uniswap route transitions), b23_facility.rs (facility mint) and pftl_source_settlement.rs (per-source reserve principal, as a separate model); limits L1 to L8 of the spec apply; does not cover crates/nav_reserve_protocol or crates/pftl_uniswap_proofs"
 
 # What the proofs mean, in plain words. scripts/check-superstructure checks that every theorem
 # named here is pinned in the package's lean-check.toml.
@@ -67,9 +67,21 @@ theorems = ["NavcoinVault.steps_preserves_valid"]
 
 [[proofs.rules_out]]
 says = "A paused route cannot issue coins or send more to Ethereum."
-detail = "While a route is paused, no operation raises the coins exposed on Ethereum, and no ordinary operation raises supply."
-needs = "For the issuer's own mint, this holds only under the new rule (navcoin_vault_safety_v1), which is in the code but not switched on."
-theorems = ["NavcoinVault.paused_blocks_exposure_increase", "NavcoinVault.paused_core_route_blocks_supply_mint", "NavcoinVault.b23_credit_v1_refuses_unless_live"]
+detail = "While a route is paused, every operation that issues coins or sends them to Ethereum is refused. No operation raises the coins exposed on Ethereum, and no ordinary operation raises supply. The same operations are refused while the route's live value is switched off."
+needs = "For the issuer's own mint, this holds only under the new rule (navcoin_vault_safety_v1), which is in the code but not switched on. One exception is for replaying old blocks only: with the replay flag, three operations run while live value is off. None runs while the route is paused."
+theorems = ["NavcoinVault.paused_route_refuses_live_transitions", "NavcoinVault.value_disabled_route_refuses_live_transitions", "NavcoinVault.paused_blocks_exposure_increase", "NavcoinVault.paused_core_route_blocks_supply_mint", "NavcoinVault.b23_credit_v1_refuses_unless_live"]
+
+[[proofs.rules_out]]
+says = "Pausing a route cannot lock coins in."
+detail = "Redeeming, refunding an export that never arrived, and bringing coins back from Ethereum give the same result whether the route is paused or not."
+needs = "The other conditions still apply: a fresh price, enough reserve. Refund and return are sent by the operator, not the holder."
+theorems = ["NavcoinVault.exit_step_independent_of_liveness", "NavcoinVault.exit_step_succeeds_on_paused_or_value_disabled_route"]
+
+[[proofs.rules_out]]
+says = "A redemption cannot be paid from reserve that belongs to another source."
+detail = "A redemption that names a source asset can take only that source's principal. A redemption that names none can take only the pooled part. Source principal never exceeds the total reserve."
+needs = "This is proved on a separate small model of the reserve figures. It is not joined to the route model."
+theorems = ["NavcoinVault.source_redeem_draws_only_on_named_source", "NavcoinVault.pooled_redeem_draws_only_on_pooled_remainder", "NavcoinVault.reserveStep_preserves_valid"]
 
 [[proofs.rules_out]]
 says = "The published price floor and mint room are never overstated."
@@ -99,9 +111,14 @@ status = "Fixed in the code (PR #368). Not switched on."
 theorems = ["NavcoinVault.paused_b23_credit_mints_supply_counterexample"]
 
 [[proofs.not_covered]]
-says = "That the running Rust code matches the rules the proofs are about."
+says = "That the running Rust code matches the rules the proofs are about: route operations."
 checked_by = "nobody"
 detail = "The rules were written down by hand from the Rust. If the Rust changes and the written rules do not, the proofs still pass."
+
+[[proofs.not_covered]]
+says = "That the running Rust code matches the rules the proofs are about: the arithmetic."
+checked_by = "tests"
+detail = "One test runs the Rust and the Lean functions on the same fixed and generated inputs for the NAV floor, the mint room and the settlement rounding, and compares the results. It runs on request, not in CI."
 
 [[proofs.not_covered]]
 says = "That the chain refuses a mint which would leave supply unbacked."
