@@ -2396,6 +2396,96 @@
         assert!(error.message().contains("sequence"), "{}", error.message());
     }
 
+    /// The third review of this signer. `operation(address)` is what the caller
+    /// asked for, with a field that no offer operation of this SDK has. The
+    /// quote carries it too: a node on a later protocol echoes the request. The
+    /// two agree, so the comparison lets the quote through, and the typed
+    /// operation the wallet signs left the field out without a word.
+    fn assert_wallet_signs_no_operation_with_a_dropped_field(
+        operation: impl Fn(&str) -> serde_json::Value,
+        extra: serde_json::Value,
+        what_is_asked_for: &str,
+    ) {
+        let (backup, identity) = offer_test_wallet();
+        let requested = with_field(operation(&identity.address), "extra", extra);
+        let request = offer_quote_request(&identity, &requested, Some(11));
+        let quote = offer_fee_quote_response(&identity, requested.clone());
+        validate_response_kind(&quote, RpcResponseKind::OfferFeeQuote)
+            .expect("the quote passes the SDK's quote validator");
+        assert_eq!(
+            offer_operation_difference(
+                &requested,
+                &quote.result.as_ref().expect("result")["operation"]
+            ),
+            None,
+            "the quote is the requested operation, field for field"
+        );
+        // The typed operation the wallet signs does not hold the field.
+        let typed: OfferTransactionOperation =
+            serde_json::from_value(requested.clone()).expect("the typed operation parses");
+        assert_eq!(
+            serde_json::to_value(&typed)
+                .expect("the typed operation serializes")
+                .get("extra"),
+            None,
+            "the typed operation dropped `extra`"
+        );
+
+        let error = wallet_sign_offer_transaction_for_request(&backup, &request, &quote)
+            .expect_err("a field the signed operation would drop is refused");
+        assert_eq!(
+            error.message(),
+            format!(
+                "offer quote operation.extra is not the requested one: the operation the wallet \
+                 would sign has no extra and the request asks for {what_is_asked_for}"
+            )
+        );
+    }
+
+    #[test]
+    fn wallet_signs_no_offer_create_with_a_field_the_signed_operation_would_drop() {
+        assert_wallet_signs_no_operation_with_a_dropped_field(
+            |owner| requested_offer_create(owner, 500),
+            json!({ "a": [1, 2] }),
+            "{\"a\":[1,2]}",
+        );
+    }
+
+    #[test]
+    fn wallet_signs_no_cancellation_with_a_field_the_signed_operation_would_drop() {
+        assert_wallet_signs_no_operation_with_a_dropped_field(
+            |owner| offer_cancel(owner, &"ab".repeat(48)),
+            json!("only_if_still_open"),
+            "\"only_if_still_open\"",
+        );
+    }
+
+    #[test]
+    fn wallet_still_signs_the_requested_expiry_through_the_field_preservation_check() {
+        // The check compares the request with the typed operation as serde
+        // writes it, which leaves a zero `expiration_height` out. That is the
+        // one equivalence it keeps: a request that asks for 0, or that leaves
+        // the key out, is signed for a quote that leaves it out.
+        let (backup, identity) = offer_test_wallet();
+        let absent = node_offer_create_operation_without_expiry(&identity.address);
+        let quote = offer_fee_quote_response(&identity, absent);
+        for (shape, requested) in [
+            ("asks for 0", requested_offer_create(&identity.address, 0)),
+            (
+                "leaves the key out",
+                without_field(requested_offer_create(&identity.address, 0), "expiration_height"),
+            ),
+        ] {
+            let request = offer_quote_request(&identity, &requested, Some(11));
+            let signed = wallet_sign_offer_transaction_for_request(&backup, &request, &quote)
+                .unwrap_or_else(|error| panic!("a request that {shape}: {error}"));
+            let OfferTransactionOperation::OfferCreate(create) = &signed.unsigned.operation else {
+                panic!("expected an offer_create transaction");
+            };
+            assert_eq!(create.expiration_height, 0, "{shape}");
+        }
+    }
+
     /// `operation` with `field` set to `value`.
     fn with_field(mut operation: serde_json::Value, field: &str, value: serde_json::Value) -> serde_json::Value {
         operation[field] = value;

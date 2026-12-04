@@ -23,6 +23,11 @@ pub(crate) fn offer_envelope_for_browser(
         }
     }
     // Do not return an envelope if serde discarded an unrecognized review field.
+    // This is what holds the fields path (`sign_offer_fields_for_browser`),
+    // where the caller's operation is read into a typed value here. For a quote
+    // it cannot happen: the SDK has already refused, before signing, an
+    // operation that would not hold every field of the request
+    // (`wallet_sign_offer_transaction_for_request`).
     if operation != *reviewed_operation {
         return Err("offer signing cannot preserve the reviewed operation".to_string());
     }

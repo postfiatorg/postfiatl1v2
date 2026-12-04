@@ -5228,4 +5228,57 @@ mod offer_signing_cli_tests {
             assert!(!cli.signed_file_exists(), "{field}");
         }
     }
+
+    /// The third review of this signer. `operation(address)` is what the caller
+    /// asked for, with a field that no offer operation of this SDK has. The
+    /// quote carries it too: a node on a later protocol echoes the request.
+    /// They agree, so the comparison lets the quote through, and the typed
+    /// operation left the field out of what was signed.
+    fn assert_signer_refuses_a_dropped_field(
+        label: &str,
+        operation: impl Fn(&str) -> Value,
+        extra: Value,
+    ) {
+        let cli = OfferCli::new(label);
+        let requested = with_field(operation(&cli.address), "extra", extra);
+        cli.write_quote_request("offer-quote", &requested, Some(11));
+        cli.write_quote_response("offer-quote", &requested);
+
+        let error = cli
+            .sign(true)
+            .expect_err("a field the signed operation would drop is refused");
+        assert!(
+            error.contains("operation.extra")
+                && error.contains("the operation the wallet would sign has no extra"),
+            "{error}"
+        );
+        assert!(
+            !cli.signed_file_exists(),
+            "nothing is written when signing is refused"
+        );
+    }
+
+    #[test]
+    fn offer_signer_refuses_a_create_with_a_field_the_signed_operation_would_drop() {
+        assert_signer_refuses_a_dropped_field(
+            "dropped-field-create",
+            |owner| requested_offer_create(owner, 500),
+            serde_json::json!({ "a": [1, 2] }),
+        );
+    }
+
+    #[test]
+    fn offer_signer_refuses_a_cancel_with_a_field_the_signed_operation_would_drop() {
+        assert_signer_refuses_a_dropped_field(
+            "dropped-field-cancel",
+            |owner| {
+                serde_json::json!({
+                    "operation": "offer_cancel",
+                    "offer_id": "ab".repeat(48),
+                    "owner": owner
+                })
+            },
+            serde_json::json!("only_if_still_open"),
+        );
+    }
 }

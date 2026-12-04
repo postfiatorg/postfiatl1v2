@@ -432,6 +432,54 @@ fn browser_offer_quote_signs_only_the_requested_operation() {
 }
 
 #[test]
+fn browser_offer_quote_signs_no_operation_with_a_field_the_wallet_would_drop() {
+    // The third review: the request and the quote carry the same field that no
+    // offer operation of the wallet has, as a node on a later protocol quotes
+    // it. The two agree, so the quote is the requested operation. The typed
+    // operation the wallet signs has no such field. The browser's own check
+    // saw that, but only after the SDK had signed. The SDK now refuses first.
+    let (backup, identity) = wallet();
+    let backup_json = serde_json::to_string(&backup).expect("backup JSON");
+    let hash = "22".repeat(48);
+    let create = browser_offer_create(&identity.address, 500);
+    let cancel = json!({
+        "operation": "offer_cancel",
+        "owner": identity.address,
+        "offer_id": "cd".repeat(48)
+    });
+    let dropped: Vec<(&str, Value, Value)> = vec![
+        ("create", create, json!({ "a": [1, 2] })),
+        ("cancel", cancel, json!("only_if_still_open")),
+    ];
+    for (shape, mut requested, extra) in dropped {
+        requested["extra"] = extra;
+        let request_json = offer_request_json(&identity, "offer-quote", &requested, json!({}));
+        let quote_json = offer_quote_json(&identity, "offer-quote", &requested, &hash, 1);
+
+        // The shared SDK signer refuses. Before the fix it returned a
+        // signature over an operation without the field.
+        let sdk_error = postfiat_rpc_sdk::wallet_sign_offer_transaction_for_request(
+            &backup,
+            &serde_json::from_str(&request_json).expect("request"),
+            &serde_json::from_str(&quote_json).expect("quote"),
+        )
+        .expect_err(format!("the SDK signs no {shape} with a field it would drop").as_str());
+        assert!(
+            sdk_error
+                .message()
+                .contains("the operation the wallet would sign has no extra"),
+            "{shape}: {}",
+            sdk_error.message()
+        );
+
+        // So does the export the browser calls, with the same reason.
+        let error = sign_offer_quote_for_browser(&backup_json, &quote_json, Some(&request_json))
+            .expect_err(shape);
+        assert_eq!(error, sdk_error.message(), "{shape}");
+    }
+}
+
+#[test]
 fn browser_offer_quote_envelope_passes_node_admission_and_execution() {
     // The same temporary node as the round-trip test above, so that the
     // quote's chain id, genesis hash and protocol version are the node's own.

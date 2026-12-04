@@ -605,7 +605,8 @@ impl AbsentField {
     }
 }
 
-/// The first place where a quoted offer operation is not the requested one.
+/// The first place where an offer operation is not the requested one: the
+/// operation a node quoted, or the operation the wallet would sign.
 /// `path` is the field's path from the operation, spelled as the Python wallet
 /// spells it (`operation.expiration_height`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -648,32 +649,35 @@ impl OfferOperationDifference {
             absent_value: rule.value(),
         }
     }
+
+    /// The difference as one sentence. `other` names the side the request is
+    /// compared with: the quote, or the operation the wallet would sign.
+    fn sentence(&self, other: &str) -> String {
+        // A field's name is the last part of its path.
+        let field = self.path.rsplit('.').next().unwrap_or(&self.path);
+        let said = match (&self.requested, &self.quoted) {
+            (Some(requested), Some(quoted)) => {
+                format!("the request asks for {requested} and the {other} has {quoted}")
+            }
+            (Some(requested), None) => {
+                let absent = match &self.absent_value {
+                    Some(absent_value) => format!(" (which the chain reads as {absent_value})"),
+                    None => String::new(),
+                };
+                format!("the {other} has no {field}{absent} and the request asks for {requested}")
+            }
+            (None, Some(quoted)) => {
+                format!("the request has no {field} and the {other} has {quoted}")
+            }
+            (None, None) => format!("neither has {field}"),
+        };
+        format!("offer quote {} is not the requested one: {said}", self.path)
+    }
 }
 
 impl std::fmt::Display for OfferOperationDifference {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "offer quote {} is not the requested one: ", self.path)?;
-        // A field's name is the last part of its path.
-        let field = self.path.rsplit('.').next().unwrap_or(&self.path);
-        match (&self.requested, &self.quoted) {
-            (Some(requested), Some(quoted)) => {
-                write!(
-                    f,
-                    "the request asks for {requested} and the quote has {quoted}"
-                )
-            }
-            (Some(requested), None) => {
-                write!(f, "the quote has no {field}")?;
-                if let Some(absent_value) = &self.absent_value {
-                    write!(f, " (which the chain reads as {absent_value})")?;
-                }
-                write!(f, " and the request asks for {requested}")
-            }
-            (None, Some(quoted)) => {
-                write!(f, "the request has no {field} and the quote has {quoted}")
-            }
-            (None, None) => write!(f, "neither has {field}"),
-        }
+        write!(f, "{}", self.sentence("quote"))
     }
 }
 
@@ -877,11 +881,12 @@ pub fn validate_offer_quote_for_request(
     offer_quote_checked_for_request(request, quote_response).map(|_| ())
 }
 
-/// [`validate_offer_quote_for_request`], returning the validated quote result.
+/// [`validate_offer_quote_for_request`], returning the validated quote result
+/// and the operation the caller requested.
 fn offer_quote_checked_for_request<'a>(
     request: &RpcRequest,
     quote_response: &'a RpcResponse,
-) -> Result<&'a Value, WalletSdkError> {
+) -> Result<(&'a Value, Value), WalletSdkError> {
     let result = validated_summary_result(quote_response, RpcResponseKind::OfferFeeQuote)
         .map_err(|error| WalletSdkError::new(format!("offer fee quote invalid: {error}")))?;
     validate_request(
@@ -924,7 +929,7 @@ fn offer_quote_checked_for_request<'a>(
         .ok_or_else(|| WalletSdkError::new("offer quote operation is missing"))?;
     match offer_operation_difference(&requested, quoted) {
         Some(difference) => Err(WalletSdkError::new(difference.to_string())),
-        None => Ok(result),
+        None => Ok((result, requested)),
     }
 }
 
@@ -946,13 +951,18 @@ pub const OFFER_QUOTE_REQUEST_REQUIRED: &str =
 /// proxy parent pins a wallet proxy adds (`proxy_required_current_height` and
 /// the other `proxy_required_*` keys): they are checked as the node reads them
 /// and take no part in the comparison.
+///
+/// What is signed must also hold every field of the requested operation. It is
+/// this SDK's `OfferTransactionOperation`, which does not hold a field it does
+/// not know. A quote that echoes such a field is refused, because the signature
+/// would leave it out.
 pub fn wallet_sign_offer_transaction_for_request(
     backup: &WalletBackupFile,
     request: &RpcRequest,
     quote_response: &RpcResponse,
 ) -> Result<SignedOfferTransaction, WalletSdkError> {
-    let result = offer_quote_checked_for_request(request, quote_response)?;
-    sign_validated_offer_quote(backup, result)
+    let (result, requested) = offer_quote_checked_for_request(request, quote_response)?;
+    sign_validated_offer_quote(backup, result, &requested)
 }
 
 /// Signs nothing.
@@ -974,10 +984,31 @@ pub fn wallet_sign_offer_transaction_from_quote(
     )))
 }
 
-/// Signs the operation of `result`, a validated `offer_fee_quote` result.
+/// The first field of `requested` that would not be signed as the caller asked
+/// for it, when `operation` is the operation the wallet would sign.
+///
+/// `operation` is the typed `OfferTransactionOperation`, which holds only the
+/// fields this SDK knows. Read from JSON it leaves every other field out
+/// without a word. So it is written back out as JSON and compared with the
+/// request by [`offer_operation_difference`], which keeps the one equivalence:
+/// an `offer_create` `expiration_height` that is absent is `0`.
+fn offer_operation_not_preserved(
+    requested: &Value,
+    operation: &OfferTransactionOperation,
+) -> Result<Option<OfferOperationDifference>, WalletSdkError> {
+    let signed = serde_json::to_value(operation).map_err(|error| {
+        WalletSdkError::new(format!("offer operation does not serialize: {error}"))
+    })?;
+    Ok(offer_operation_difference(requested, &signed))
+}
+
+/// Signs the operation of `result`, a validated `offer_fee_quote` result that
+/// is for the request whose operation is `requested`
+/// ([`validate_offer_quote_for_request`]).
 fn sign_validated_offer_quote(
     backup: &WalletBackupFile,
     result: &Value,
+    requested: &Value,
 ) -> Result<SignedOfferTransaction, WalletSdkError> {
     let operation: OfferTransactionOperation = serde_json::from_value(
         field(result, "operation")
@@ -989,6 +1020,15 @@ fn sign_validated_offer_quote(
     .map_err(|error| {
         WalletSdkError::new(format!("offer fee quote operation parse failed: {error}"))
     })?;
+    // What is signed is the typed operation. A field it does not hold would be
+    // left out of the signature, and the comparison with the quote cannot see
+    // that when the quote echoes the request. So that is refused here, before
+    // anything is signed.
+    if let Some(difference) = offer_operation_not_preserved(requested, &operation)? {
+        return Err(WalletSdkError::new(
+            difference.sentence("operation the wallet would sign"),
+        ));
+    }
     operation.validate().map_err(WalletSdkError::new)?;
     wallet_sign_offer_transaction_from_fields(
         backup,

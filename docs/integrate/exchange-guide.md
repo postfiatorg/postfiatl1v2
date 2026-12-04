@@ -308,8 +308,10 @@ given the request:
   `sequence` and operation, compared field by field with the first rule
   above: a request for `expiration_height` 0 matches the node's quote for an
   offer with no expiry, which leaves the key out, and a quote that leaves out
-  an expiry the request asked for is refused. The request may carry the proxy
-  parent pins (`proxy_required_current_height` and the other
+  an expiry the request asked for is refused. A field the signer's own offer
+  types do not have is refused as well, even when the quote carries it: the
+  signature would leave it out, so nothing is signed. The request may carry
+  the proxy parent pins (`proxy_required_current_height` and the other
   `proxy_required_*` keys).
 
 The same rule holds wherever the offer quote signer is reached. In the Rust
