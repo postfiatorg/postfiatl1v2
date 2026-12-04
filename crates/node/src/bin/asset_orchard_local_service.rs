@@ -1555,7 +1555,8 @@ fn cached_or_prepare_private_primary_work_dir(
     let response_file = work_dir.join("response.json");
     if response_file.exists() {
         let response = serde_json::from_slice(&fs::read(response_file)?).map_err(invalid_json)?;
-        if postfiat_node::private_primary_response_matches_generation(&response, operation, active) {
+        if postfiat_node::private_primary_response_matches_generation(&response, operation, active)
+        {
             return Ok((work_dir, Some(response)));
         }
         // Keep previously issued note paths usable. Publish the replacement

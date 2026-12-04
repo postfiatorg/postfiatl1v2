@@ -1998,7 +1998,9 @@ fn readiness_report(state: &RuntimeState) -> Value {
         postfiat_node::sound_circuits_v1_state_for_next_block_in_data_dir(&config.data_dir);
     let asset_service_matches = asset_service.as_ref().ok().is_some_and(|report| {
         report["ready"].as_bool() == Some(true)
-            && sound_state.as_ref().is_ok_and(|state| prover_sound_circuits_match(report, *state))
+            && sound_state
+                .as_ref()
+                .is_ok_and(|state| prover_sound_circuits_match(report, *state))
             && report["mirror"]["height"].as_u64() == expected_height
             && report["mirror"]["state_root"].as_str() == expected_state_root
             && report["capabilities"]["private_primary_proof_timing_schema"].as_str()

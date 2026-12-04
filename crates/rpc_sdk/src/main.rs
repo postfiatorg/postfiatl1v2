@@ -645,8 +645,11 @@ fn write_request(flags: &[String]) -> Result<(), String> {
                         .map_err(|error| error.to_string())?;
                     let inline = build_cli_shield_batch_swap_json_request(id, &json, flags)?;
                     postfiat_rpc_sdk::validate_request(
-                        &inline, Some(id), Some(postfiat_rpc_sdk::RpcRequestKind::ShieldBatchSwap),
-                    ).map_err(|error| error.to_string())?;
+                        &inline,
+                        Some(id),
+                        Some(postfiat_rpc_sdk::RpcRequestKind::ShieldBatchSwap),
+                    )
+                    .map_err(|error| error.to_string())?;
                     shield_batch_swap_request(id, swap_file, batch_file)
                 }
                 (None, Some(swap_json), None) => {
