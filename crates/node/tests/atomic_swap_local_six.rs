@@ -24,10 +24,10 @@ use postfiat_node::{
     create_asset_orchard_private_primary_redeem, create_asset_orchard_private_primary_redeem_batch,
     create_consensus_v2_precommit_vote, create_consensus_v2_prepare_vote,
     create_consensus_v2_proposal_for_block, create_fastswap_governance_bootstrap,
-    create_lifecycle_checkpoint, create_mempool_batch, create_transfer_batch,
-    export_signed_snapshot_from_finalized_checkpoint, export_snapshot,
+    create_governance_batch, create_lifecycle_checkpoint, create_mempool_batch,
+    create_transfer_batch, export_signed_snapshot_from_finalized_checkpoint, export_snapshot,
     export_snapshot_publisher_public_key, faucet_key, import_lifecycle_checkpoint,
-    import_signed_snapshot_from_finalized_checkpoint, import_snapshot, init,
+    import_signed_snapshot_from_finalized_checkpoint, import_snapshot, init, ratify_governance,
     sign_governance_amendment_authorization, simulate_shielded_batch,
     submit_signed_asset_transaction_json_to_mempool, verify_blocks, ApplyBatchOptions,
     AssetFeeQuoteOptions, AssetOrchardIngressBatchOptions, AssetOrchardIngressCreateOptions,
@@ -35,13 +35,13 @@ use postfiat_node::{
     AssetOrchardPrivatePrimaryRedeemBatchOptions, AssetOrchardPrivatePrimaryRedeemCreateOptions,
     BatchCertificateRoundOptions, BatchTransferOptions, BlockCertificateFile, BlockProposalFile,
     DevKeyFile, FastSwapGovernanceBootstrapOptions, GovernanceAmendmentAssembleOptions,
-    GovernanceAuthorizationSignOptions, InitOptions, LifecycleCheckpointCreateOptions,
-    LifecycleCheckpointIdentityPins, LifecycleCheckpointImportOptions,
-    LifecycleCheckpointSnapshotBasis, MempoolBatchOptions, NodeOptions,
-    ShieldedBatchSimulateOptions, SignedAssetTransactionJsonSubmitOptions,
-    SignedFastSwapGovernanceBootstrapOptions, SignedSnapshotExportOptions,
-    SignedSnapshotImportOptions, SnapshotExportOptions, SnapshotImportOptions,
-    SnapshotPublisherKeyExportOptions,
+    GovernanceAuthorizationSignOptions, GovernanceBatchOptions, InitOptions,
+    LifecycleCheckpointCreateOptions, LifecycleCheckpointIdentityPins,
+    LifecycleCheckpointImportOptions, LifecycleCheckpointSnapshotBasis, MempoolBatchOptions,
+    NodeOptions, RatifyGovernanceOptions, ShieldedBatchSimulateOptions,
+    SignedAssetTransactionJsonSubmitOptions, SignedFastSwapGovernanceBootstrapOptions,
+    SignedSnapshotExportOptions, SignedSnapshotImportOptions, SnapshotExportOptions,
+    SnapshotImportOptions, SnapshotPublisherKeyExportOptions,
 };
 use postfiat_rpc_sdk::{
     asset_fee_quote_request, atomic_swap_fee_quote_request, decode_asset_fee_quote_summary,
@@ -4384,6 +4384,80 @@ fn a666_successor_lifecycle_from_network(
     let private_issue_action = harness.root.join("a666-private-primary-issue.json");
     let private_a666_note = harness.root.join("a666-private-a666-note.json");
     let private_reservation_id = "b3".repeat(48);
+    // Activate sound Asset-Orchard circuits (v5/v3) by six-validator governance
+    // strictly before the private-primary issue/redeem blocks so the local six-validator
+    // flow exercises the sound-circuits cutover end to end.
+    stop_services(&mut harness);
+    for path in &ready {
+        let _ = fs::remove_file(path);
+    }
+    let sound_activation_height = finalized.0 + 2;
+    let sound_amendment_file = harness.root.join("a666-sound-circuits-amendment.json");
+    let sound_signed_file = harness
+        .root
+        .join("a666-sound-circuits-amendment.signed.json");
+    let sound_gov_batch = harness
+        .root
+        .join("a666-sound-circuits-governance.batch.json");
+    let gov_validators = (0..VALIDATORS)
+        .map(|index| format!("validator-{index}"))
+        .collect::<Vec<_>>();
+    ratify_governance(RatifyGovernanceOptions {
+        data_dir: harness.node(0),
+        kind: postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT
+            .to_string(),
+        value: sound_activation_height as u32,
+        validators: gov_validators.clone(),
+        support: gov_validators.clone(),
+        activation_height: 0,
+        veto_until_height: 0,
+        paused: false,
+        amendment_file: sound_amendment_file.clone(),
+    })
+    .expect("create sound-circuits governance amendment");
+    let sound_auth_files = gov_validators
+        .iter()
+        .map(|validator| {
+            let key_file = split_validator_key(&harness.node(0), validator);
+            let auth_file = harness
+                .root
+                .join(format!("{validator}.sound-circuits-auth.json"));
+            sign_governance_amendment_authorization(GovernanceAuthorizationSignOptions {
+                data_dir: harness.node(0),
+                amendment_file: sound_amendment_file.clone(),
+                validator: validator.clone(),
+                validator_key_file: key_file,
+                proposal_slot: finalized.0 + 1,
+                expires_at_height: finalized.0 + 100,
+                authorization_file: auth_file.clone(),
+            })
+            .expect("sign sound-circuits governance authorization");
+            auth_file
+        })
+        .collect::<Vec<_>>();
+    assemble_signed_governance_amendment(GovernanceAmendmentAssembleOptions {
+        data_dir: harness.node(0),
+        amendment_file: sound_amendment_file,
+        authorization_files: sound_auth_files,
+        proposal_slot: finalized.0 + 1,
+        output_file: sound_signed_file.clone(),
+    })
+    .expect("assemble signed sound-circuits governance amendment");
+    create_governance_batch(GovernanceBatchOptions {
+        data_dir: harness.node(0),
+        amendment_file: Some(sound_signed_file),
+        registry_update_file: None,
+        batch_file: sound_gov_batch.clone(),
+    })
+    .expect("create sound-circuits governance batch");
+    finalized = finalize_offline_batch_all_validators(
+        &data_dirs,
+        &sound_gov_batch,
+        "governance",
+        "a666-activate-sound-circuits",
+    );
+    assert_eq!(finalized.0 + 1, sound_activation_height);
+
     create_asset_orchard_private_primary_issue(AssetOrchardPrivatePrimaryIssueCreateOptions {
         data_dir: harness.node(0),
         note_file: private_pfusdc_note,
@@ -4409,10 +4483,6 @@ fn a666_successor_lifecycle_from_network(
         batch_file: private_issue_batch.clone(),
     })
     .expect("build private A666 primary issue batch");
-    stop_services(&mut harness);
-    for path in &ready {
-        let _ = fs::remove_file(path);
-    }
     finalized = finalize_offline_batch_all_validators(
         &data_dirs,
         &private_issue_batch,

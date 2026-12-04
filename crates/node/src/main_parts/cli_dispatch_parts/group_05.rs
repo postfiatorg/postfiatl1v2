@@ -1801,12 +1801,27 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
 
             let prewarm_prover_cache_ms = if prewarm_prover_cache {
                 let prewarm_start = Instant::now();
-                AssetOrchardSwapProvingKey::cached().map_err(|error| {
-                    format!("AssetOrchard swap proving-key prewarm failed: {error}")
-                })?;
-                AssetOrchardSwapVerifyingKey::cached().map_err(|error| {
-                    format!("AssetOrchard swap verifying-key prewarm failed: {error}")
-                })?;
+                let (_, _, sound_circuits_active) =
+                    postfiat_node::sound_circuits_v1_state_for_next_block_in_data_dir(&data_dir)
+                        .map_err(|error| {
+                            format!(
+                                "AssetOrchard sound-circuits state read failed for prewarm: {error}"
+                            )
+                        })?;
+                AssetOrchardSwapProvingKey::cached_for_cutover(sound_circuits_active).map_err(
+                    |error| format!("AssetOrchard swap proving-key prewarm failed: {error}"),
+                )?;
+                if sound_circuits_active {
+                    AssetOrchardSwapVerifyingKey::cached().map_err(|error| {
+                        format!("AssetOrchard swap verifying-key prewarm failed: {error}")
+                    })?;
+                } else {
+                    AssetOrchardSwapVerifyingKey::cached_for_pre_cutover().map_err(|error| {
+                        format!(
+                            "AssetOrchard pre-cutover swap verifying-key prewarm failed: {error}"
+                        )
+                    })?;
+                }
                 Some(monotonic_elapsed_ms(prewarm_start))
             } else {
                 None

@@ -727,12 +727,31 @@ fn retain_transport_validator_summary<T>(
     *retained_summary_count = (*retained_summary_count).saturating_add(1);
 }
 
+fn prewarm_shielded_verifier_cache_for_status(
+    context: &str,
+    status: &StatusReport,
+) -> Result<TransportShieldedVerifierPrewarmReport, String> {
+    let include_pre_cutover =
+        postfiat_node::should_prewarm_pre_cutover_asset_orchard_verifying_keys_for_status(status);
+    prewarm_shielded_verifier_cache_with_pre_cutover(context, include_pre_cutover)
+}
+
+#[cfg(test)]
 fn prewarm_shielded_verifier_cache(
     context: &str,
 ) -> Result<TransportShieldedVerifierPrewarmReport, String> {
+    prewarm_shielded_verifier_cache_with_pre_cutover(context, true)
+}
+
+fn prewarm_shielded_verifier_cache_with_pre_cutover(
+    context: &str,
+    include_pre_cutover: bool,
+) -> Result<TransportShieldedVerifierPrewarmReport, String> {
     let total_start = Instant::now();
     let requested = std::env::var_os(PREWARM_SHIELDED_VERIFIER_ENV).is_some();
-    eprintln!("INFO {context} shielded verifier prewarm start requested={requested}");
+    eprintln!(
+        "INFO {context} shielded verifier prewarm start requested={requested} include_pre_cutover={include_pre_cutover}"
+    );
     let mut report = TransportShieldedVerifierPrewarmReport {
         schema: "postfiat-transport-shielded-verifier-prewarm-v1".to_string(),
         requested,
@@ -753,12 +772,8 @@ fn prewarm_shielded_verifier_cache(
     }
     if shielded_prewarm_component_enabled(PREWARM_ASSET_ORCHARD_SWAP_VERIFIER_ENV) {
         let stage_start = Instant::now();
-        let verifying_key = postfiat_privacy_orchard::AssetOrchardSwapVerifyingKey::cached()
-            .map_err(|error| format!("{context} shielded verifier prewarm failed: {error}"))?;
-        verifying_key
-            .metadata()
-            .validate_release_pin()
-            .map_err(|error| format!("{context} shielded verifier release pin failed: {error}"))?;
+        postfiat_node::prewarm_asset_orchard_verifying_keys(include_pre_cutover, true, false)
+            .map_err(|error| format!("{context} {error}"))?;
         report.asset_orchard_swap_verifier_ms = Some(monotonic_elapsed_ms(stage_start));
         report.asset_orchard_swap_verifier_warm = true;
     }
@@ -766,16 +781,8 @@ fn prewarm_shielded_verifier_cache(
     if shielded_prewarm_component_enabled(PREWARM_ASSET_ORCHARD_PRIVATE_EGRESS_VERIFIER_ENV) {
         postfiat_privacy_orchard::reset_asset_orchard_private_egress_timings();
         let stage_start = Instant::now();
-        let private_egress_verifying_key =
-            postfiat_privacy_orchard::AssetOrchardPrivateEgressVerifyingKey::cached().map_err(
-                |error| format!("{context} private-egress verifier prewarm failed: {error}"),
-            )?;
-        private_egress_verifying_key
-            .metadata()
-            .validate_release_pin()
-            .map_err(|error| {
-                format!("{context} private-egress verifier release pin failed: {error}")
-            })?;
+        postfiat_node::prewarm_asset_orchard_verifying_keys(include_pre_cutover, false, true)
+            .map_err(|error| format!("{context} {error}"))?;
         report.asset_orchard_private_egress_verifier_ms = Some(monotonic_elapsed_ms(stage_start));
         report.asset_orchard_private_egress_verifier_warm = true;
         report.asset_orchard_private_egress_verifier_breakdown = Some(

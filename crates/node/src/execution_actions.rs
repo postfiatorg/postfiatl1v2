@@ -585,6 +585,9 @@ pub(super) fn asset_execution_compatibility_for_genesis_and_governance(
         .with_orchard_ingress_binding_v1_activation_height(
             postfiat_types::orchard_ingress_binding_v1_activation_height(genesis, governance),
         )
+        .with_asset_orchard_sound_circuits_v1_activation_height(
+            governance.asset_orchard_sound_circuits_v1_activation_height(),
+        )
         .with_fastpay_committee_rules_v1_activation_height(
             governance.fastpay_committee_rules_v1_activation_height(),
         )
@@ -633,6 +636,9 @@ pub(super) fn asset_execution_compatibility_with_chain_activation(
         )
         .with_orchard_ingress_binding_v1_activation_height(
             postfiat_types::orchard_ingress_binding_v1_activation_height(genesis, governance),
+        )
+        .with_asset_orchard_sound_circuits_v1_activation_height(
+            governance.asset_orchard_sound_circuits_v1_activation_height(),
         )
         .with_fastpay_committee_rules_v1_activation_height(
             governance.fastpay_committee_rules_v1_activation_height(),
@@ -1460,6 +1466,23 @@ pub(super) fn execute_governance_batch_with_replay(
                 ORCHARD_INGRESS_BINDING_V1_ACTIVATION_NOT_EARLIER,
                 format!(
                     "orchard-ingress-binding-v1 activation height {} does not move existing height {existing} earlier",
+                    amendment.value
+                ),
+            ));
+        } else if amendment.kind
+            == postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT
+            && governance
+                .asset_orchard_sound_circuits_v1_activation_height()
+                .is_some_and(|existing| u64::from(amendment.value) >= existing)
+        {
+            let existing = governance
+                .asset_orchard_sound_circuits_v1_activation_height()
+                .unwrap_or(0);
+            receipts.push(Receipt::rejected(
+                amendment.amendment_id.clone(),
+                ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_NOT_EARLIER,
+                format!(
+                    "asset-orchard-sound-circuits-v1 activation height {} does not move existing height {existing} earlier",
                     amendment.value
                 ),
             ));
@@ -2816,6 +2839,16 @@ pub(super) fn governance_amendment_lifecycle_rejection(
                 .to_string(),
         ));
     }
+    if amendment.kind
+        == postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT
+        && u64::from(amendment.value) <= block_height
+    {
+        return Some((
+            "invalid_asset_orchard_sound_circuits_v1_activation_height",
+            "asset-orchard-sound-circuits-v1 activation must be scheduled strictly after the amendment block"
+                .to_string(),
+        ));
+    }
     if amendment.kind == GOVERNANCE_KIND_PFUSDC_SOURCE_SERIES_ACTIVATION_HEIGHT
         && u64::from(amendment.value) <= block_height
     {
@@ -2855,6 +2888,9 @@ pub(super) fn governance_amendment_lifecycle_rejection(
 pub(super) const ORCHARD_INGRESS_BINDING_V1_ACTIVATION_NOT_EARLIER: &str =
     "orchard_ingress_binding_v1_activation_not_earlier";
 
+pub(super) const ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_NOT_EARLIER: &str =
+    "asset_orchard_sound_circuits_v1_activation_not_earlier";
+
 pub(super) fn ensure_orchard_ingress_binding_v1_activation_earlier(
     genesis: &Genesis,
     governance: &GovernanceState,
@@ -2875,6 +2911,33 @@ pub(super) fn ensure_orchard_ingress_binding_v1_activation_earlier(
                     io::ErrorKind::InvalidInput,
                     format!(
                         "{ORCHARD_INGRESS_BINDING_V1_ACTIVATION_NOT_EARLIER}: orchard-ingress-binding-v1 activation height {candidate} does not move existing height {existing} earlier"
+                    ),
+                ));
+            }
+        }
+        current = Some(candidate);
+    }
+    Ok(())
+}
+
+pub(super) fn ensure_asset_orchard_sound_circuits_v1_activation_earlier(
+    governance: &GovernanceState,
+    batch: &GovernanceActionBatch,
+) -> io::Result<()> {
+    let mut current = governance.asset_orchard_sound_circuits_v1_activation_height();
+    for amendment in &batch.amendments {
+        if amendment.kind
+            != postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT
+        {
+            continue;
+        }
+        let candidate = u64::from(amendment.value);
+        if let Some(existing) = current {
+            if candidate >= existing {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "{ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_NOT_EARLIER}: asset-orchard-sound-circuits-v1 activation height {candidate} does not move existing height {existing} earlier"
                     ),
                 ));
             }
@@ -3058,6 +3121,12 @@ pub(super) fn governance_amendment_current_value(governance: &GovernanceState, k
             .orchard_ingress_binding_v1_activation_height()
             .and_then(|height| u32::try_from(height).ok())
             .unwrap_or(0),
+        postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT => {
+            governance
+                .asset_orchard_sound_circuits_v1_activation_height()
+                .and_then(|height| u32::try_from(height).ok())
+                .unwrap_or(0)
+        }
         postfiat_types::GOVERNANCE_KIND_GOVERNANCE_BFT_QUORUM_V1_ACTIVATION_HEIGHT => governance
             .governance_bft_quorum_v1_activation_height()
             .and_then(|height| u32::try_from(height).ok())
@@ -3093,54 +3162,6 @@ pub(super) fn governance_amendment_current_value(governance: &GovernanceState, k
             .and_then(|blocks| u32::try_from(blocks).ok())
             .unwrap_or(0),
         _ => 0,
-    }
-}
-
-fn governance_amendment_has_materialized_current_value(kind: &str) -> bool {
-    if postfiat_types::is_pq_rehearsal_kind(kind) {
-        return true;
-    }
-    matches!(
-        kind,
-        GOVERNANCE_KIND_VALIDATOR_SET
-            | GOVERNANCE_KIND_CRYPTO_POLICY
-            | GOVERNANCE_KIND_BRIDGE_WITNESS_EPOCH
-            | GOVERNANCE_KIND_AUTHORITY_MODE
-            | GOVERNANCE_KIND_ORCHARD_POOL_PAUSE
-            | GOVERNANCE_KIND_ATOMIC_SWAP_PAUSE
-            | GOVERNANCE_KIND_BRIDGE_VERIFICATION_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_ORCHARD_AWARE_BRIDGE_CLAIM_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_PFUSDC_SOURCE_SERIES_ACTIVATION_HEIGHT
-            | postfiat_types::GOVERNANCE_KIND_YOLO_TARGET_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_ATOMIC_SWAP_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_REJECTED_TX_FEE_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_REQUIRE_MEMO_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_REJECTED_TX_FEE_V2_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_REQUIRE_MEMO_V2_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_RECIPIENT_FORMAT_V2_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_REPLICATED_STATE_V2_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_BRIDGE_EXIT_ROOT_ACTIVATION_HEIGHT
-            | postfiat_types::GOVERNANCE_KIND_EXTERNAL_LANE_EXPORT_ROOT_ACTIVATION_HEIGHT
-            | postfiat_types::GOVERNANCE_KIND_CONSENSUS_V2_TIMEOUT_QC_MERGE_ACTIVATION_HEIGHT
-            | postfiat_types::GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT
-            | postfiat_types::GOVERNANCE_KIND_GOVERNANCE_BFT_QUORUM_V1_ACTIVATION_HEIGHT
-            | postfiat_types::GOVERNANCE_KIND_FASTPAY_COMMITTEE_RULES_V1_ACTIVATION_HEIGHT
-            | postfiat_types::GOVERNANCE_KIND_FASTPAY_RECOVERY_V2_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_SHIELDED_ATOMIC_BATCH_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_RECIPIENT_FORMAT_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_ASSET_ORCHARD_PRICING_ENFORCEMENT_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_ASSET_ORCHARD_PRICING_MAX_NAV_AGE_BLOCKS
-    )
-}
-
-fn recorded_superseded_current_value(kind: &str, superseded_value: u32) -> u32 {
-    if governance_amendment_has_materialized_current_value(kind) {
-        superseded_value
-    } else {
-        // The v1 lifecycle-record constructor deliberately records the
-        // materialized runtime value. Extension kinds that are represented
-        // only by their ordered amendments therefore record zero.
-        0
     }
 }
 
@@ -3822,7 +3843,7 @@ pub(super) fn verify_governance_amendment_supersession_records(
 pub(super) fn expected_governance_amendment_supersessions_with_previous(
     validator_count: u32,
     amendments: &[GovernanceAmendment],
-) -> Vec<(&GovernanceAmendment, &GovernanceAmendment, Option<u32>)> {
+) -> Vec<(&GovernanceAmendment, &GovernanceAmendment, u32)> {
     let mut expected = Vec::new();
     let mut replay = GovernanceState::new(validator_count);
     for (index, amendment) in amendments.iter().enumerate() {
@@ -3830,9 +3851,8 @@ pub(super) fn expected_governance_amendment_supersessions_with_previous(
             .iter()
             .rposition(|previous| same_amendment_family(&previous.kind, &amendment.kind))
         {
-            let replayed_previous_value = (amendment.kind
-                == postfiat_types::GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT)
-                .then(|| governance_amendment_current_value(&replay, &amendment.kind));
+            let replayed_previous_value =
+                governance_amendment_current_value(&replay, &amendment.kind);
             expected.push((
                 &amendments[previous_index],
                 amendment,
@@ -3850,7 +3870,7 @@ pub(super) fn verify_governance_amendment_supersession_record_for_domain_with_pr
     superseding: &GovernanceAmendment,
     record: &GovernanceAmendmentSupersessionRecord,
     can_replay_validator_set_previous_value: bool,
-    replayed_previous_value: Option<u32>,
+    expected_previous_value: u32,
 ) -> io::Result<()> {
     if record.schema != GOVERNANCE_AMENDMENT_SUPERSESSION_SCHEMA {
         return Err(io::Error::new(
@@ -3880,8 +3900,6 @@ pub(super) fn verify_governance_amendment_supersession_record_for_domain_with_pr
     }
     let can_replay_previous_value =
         record.kind != GOVERNANCE_KIND_VALIDATOR_SET || can_replay_validator_set_previous_value;
-    let expected_previous_value = replayed_previous_value
-        .unwrap_or_else(|| recorded_superseded_current_value(&record.kind, superseded.value));
     if can_replay_previous_value && record.previous_value != expected_previous_value {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -3982,7 +4000,7 @@ pub(super) fn expected_governance_amendment_rollbacks_with_previous(
     &GovernanceAmendment,
     &GovernanceAmendment,
     &GovernanceAmendment,
-    Option<u32>,
+    u32,
 )> {
     let mut expected = Vec::new();
     let mut replay = GovernanceState::new(validator_count);
@@ -3997,9 +4015,8 @@ pub(super) fn expected_governance_amendment_rollbacks_with_previous(
                     existing.kind == rollback.kind && existing.value == rollback.value
                 })
             {
-                let replayed_previous_value = (rollback.kind
-                    == postfiat_types::GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT)
-                    .then(|| governance_amendment_current_value(&replay, &rollback.kind));
+                let replayed_previous_value =
+                    governance_amendment_current_value(&replay, &rollback.kind);
                 expected.push((
                     &amendments[rolled_back_index],
                     &amendments[restored_index],
@@ -4020,7 +4037,7 @@ pub(super) fn verify_governance_amendment_rollback_record_for_domain_with_previo
     rollback: &GovernanceAmendment,
     record: &GovernanceAmendmentRollbackRecord,
     can_replay_validator_set_previous_value: bool,
-    replayed_previous_value: Option<u32>,
+    expected_previous_value: u32,
 ) -> io::Result<()> {
     if record.schema != GOVERNANCE_AMENDMENT_ROLLBACK_SCHEMA {
         return Err(io::Error::new(
@@ -4053,8 +4070,6 @@ pub(super) fn verify_governance_amendment_rollback_record_for_domain_with_previo
     }
     let can_replay_previous_value =
         record.kind != GOVERNANCE_KIND_VALIDATOR_SET || can_replay_validator_set_previous_value;
-    let expected_previous_value = replayed_previous_value
-        .unwrap_or_else(|| recorded_superseded_current_value(&record.kind, rolled_back.value));
     if can_replay_previous_value && record.previous_value != expected_previous_value {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -4967,7 +4982,10 @@ pub(super) fn execute_asset_orchard_private_egress_action(
             message,
         );
     }
-    if let Err(error) = validate_asset_orchard_private_egress_payload(payload) {
+    let sound_circuits_active = compatibility.asset_orchard_sound_circuits_v1_active(block_height);
+    if let Err(error) =
+        validate_asset_orchard_private_egress_payload_for_cutover(payload, sound_circuits_active)
+    {
         return Receipt::rejected(
             shielded_action_rejection_id(
                 batch_id,
@@ -5044,7 +5062,11 @@ pub(super) fn execute_asset_orchard_private_primary_issue_action(
             batch_id,
             false,
         );
-    if let Err(error) = validate_asset_orchard_private_primary_issue_payload(payload) {
+    let sound_circuits_active = compatibility.asset_orchard_sound_circuits_v1_active(block_height);
+    if let Err(error) = validate_asset_orchard_private_primary_issue_payload_for_cutover(
+        payload,
+        sound_circuits_active,
+    ) {
         return Receipt::rejected(
             shielded_action_rejection_id(
                 batch_id,
@@ -5097,7 +5119,11 @@ pub(super) fn execute_asset_orchard_private_primary_redeem_action(
             batch_id,
             true,
         );
-    if let Err(error) = validate_asset_orchard_private_primary_redeem_payload(payload) {
+    let sound_circuits_active = compatibility.asset_orchard_sound_circuits_v1_active(block_height);
+    if let Err(error) = validate_asset_orchard_private_primary_redeem_payload_for_cutover(
+        payload,
+        sound_circuits_active,
+    ) {
         return Receipt::rejected(
             shielded_action_rejection_id(
                 batch_id,
@@ -5308,11 +5334,14 @@ pub(super) fn execute_shielded_swap_action(
                 );
             }
         };
-        let verified_result = if archive_replay {
-            verify_serialized_asset_orchard_swap_action_for_archive_replay(&action, &domain)
-        } else {
-            verify_serialized_asset_orchard_swap_action(&action, &domain)
-        };
+        let sound_circuits_active =
+            asset_execution_compatibility.asset_orchard_sound_circuits_v1_active(block_height);
+        let verified_result = verify_serialized_asset_orchard_swap_action_for_execution(
+            &action,
+            &domain,
+            sound_circuits_active,
+            archive_replay,
+        );
         let verified = match verified_result {
             Ok(verified) => verified,
             Err(error) => {

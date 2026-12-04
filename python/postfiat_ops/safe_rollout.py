@@ -956,6 +956,41 @@ def _entry_by_id(inventory: Sequence[InventoryEntry], validator_id: str) -> Inve
     raise SafetyError(f"validator is absent from inventory: {validator_id}")
 
 
+def require_signer_shape(
+    validator_id: str,
+    entries: Sequence[CopyEntry],
+    committee_rosters: Sequence[dict[str, Any]],
+) -> None:
+    """Refuse a stage row whose signer shape differs from the live host.
+
+    A two-user row stops transport and RPC and then starts a separate signer;
+    on a key-file host that signer cannot start and the validator stays down.
+    """
+    signer_unit = PurePosixPath(
+        f"/etc/systemd/system/postfiat-{validator_id}-signer.service"
+    )
+    staged = (
+        "two-user" if any(entry.target == signer_unit for entry in entries) else "key-file"
+    )
+    reported = [
+        roster.get("signer_mode")
+        for roster in committee_rosters
+        if roster.get("node_id") == validator_id
+    ]
+    live = reported[0] if len(reported) == 1 else None
+    if live == staged:
+        return
+    remedy = (
+        "move the host by docs/runbooks/validator-signer-move.md first"
+        if staged == "two-user"
+        else "stage its row with the two-user shape"
+    )
+    raise SafetyError(
+        f"{validator_id} is staged {staged} but the host reports signer_mode "
+        f"{live!r}; {remedy}"
+    )
+
+
 def verify_local_stage(
     runner: Runner, stage_report: Path, validator_id: str
 ) -> None:
@@ -1030,6 +1065,7 @@ def preflight(args: argparse.Namespace, runner: Runner) -> dict[str, Any]:
         if release_id and current_release != release_id:
             raise SafetyError("stage report release changed during preflight")
         release_id = current_release
+        require_signer_shape(row.validator_id, entries, committee_rosters)
         all_diffs[row.validator_id] = build_diff(
             entries, remote_hashes(runner, row, entries, args.ssh_user)
         )
@@ -1312,6 +1348,7 @@ def apply_next(args: argparse.Namespace, runner: Runner) -> dict[str, Any]:
     release_id, entries = copy_entries(Path(state["stage_report"]), validator_id)
     if release_id != state.get("release_id"):
         raise SafetyError("release ID differs from preflight state")
+    require_signer_shape(validator_id, entries, committee_rosters)
     # Re-check the exact target diff immediately before mutation.
     diff = build_diff(entries, remote_hashes(runner, row, entries, str(state["ssh_user"])))
     _copy_release(runner, row, str(state["ssh_user"]), release_id, entries)

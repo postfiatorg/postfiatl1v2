@@ -2256,6 +2256,7 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
         | "ratify-asset-gate-v1-activation-height"
         | "ratify-navcoin-vault-safety-v1-activation-height"
         | "ratify-orchard-ingress-binding-v1-activation-height"
+        | "ratify-asset-orchard-sound-circuits-v1-activation-height"
         | "ratify-governance-bft-quorum-v1-activation-height"
         | "ratify-fastpay-committee-rules-v1-activation-height"
         | "ratify-fastpay-recovery-v2-activation-height"
@@ -2325,6 +2326,10 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                 "ratify-orchard-ingress-binding-v1-activation-height" => (
                     postfiat_types::GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT,
                     "--orchard-ingress-binding-v1-activation-height",
+                ),
+                "ratify-asset-orchard-sound-circuits-v1-activation-height" => (
+                    postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
+                    "--asset-orchard-sound-circuits-v1-activation-height",
                 ),
                 "ratify-governance-bft-quorum-v1-activation-height" => (
                     postfiat_types::GOVERNANCE_KIND_GOVERNANCE_BFT_QUORUM_V1_ACTIVATION_HEIGHT,

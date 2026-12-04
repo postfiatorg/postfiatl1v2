@@ -1544,7 +1544,7 @@
                 &rollback_state.amendments,
             );
         assert_eq!(expected_rollbacks.len(), 1);
-        assert_eq!(expected_rollbacks[0].3, Some(300));
+        assert_eq!(expected_rollbacks[0].3, 300);
         assert_eq!(rollback_state.amendment_rollback_records.len(), 1);
         assert_eq!(rollback_state.amendment_rollback_records[0].previous_value, 300);
         assert_eq!(rollback_state.amendment_rollback_records[0].restored_value, 500);
@@ -2089,90 +2089,106 @@
         // Default random seed generation (note_seed_hex: None) succeeds against a read-only
         // data_dir (matching pftl_swapd's ProtectSystem=strict sandbox), produces distinct notes,
         // and creates zero files inside data_dir.
-        let readonly_out_dir = unique_test_dir("asset_orchard_ingress_readonly_data_dir_out");
-        fs::create_dir_all(&readonly_out_dir).expect("create readonly out dir");
-        let mut data_dir_entries_before: Vec<String> = fs::read_dir(&data_dir)
-            .expect("list data_dir before")
-            .map(|entry| {
-                entry
-                    .expect("dir entry")
-                    .file_name()
-                    .to_string_lossy()
-                    .into_owned()
-            })
-            .collect();
-        data_dir_entries_before.sort();
-        #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o555))
-                .expect("set data_dir read-only");
-        }
-        let rand_ingress_a_file = readonly_out_dir.join("random-default-a-ingress.json");
-        let rand_note_a_file = readonly_out_dir.join("random-default-a-note.json");
-        let rand_ingress_b_file = readonly_out_dir.join("random-default-b-ingress.json");
-        let rand_note_b_file = readonly_out_dir.join("random-default-b-note.json");
-        let rand_a_result = create_asset_orchard_ingress(AssetOrchardIngressCreateOptions {
-            data_dir: data_dir.clone(),
-            key_file: holder_key_file.clone(),
-            asset_id: asset_a.clone(),
-            amount: 10,
-            fee: 0,
-            note_seed_hex: None,
-            encrypted_output_hex: None,
-            ingress_file: rand_ingress_a_file,
-            note_file: rand_note_a_file.clone(),
-            overwrite: false,
-        });
-        let rand_b_result = create_asset_orchard_ingress(AssetOrchardIngressCreateOptions {
-            data_dir: data_dir.clone(),
-            key_file: holder_key_file.clone(),
-            asset_id: asset_a.clone(),
-            amount: 10,
-            fee: 0,
-            note_seed_hex: None,
-            encrypted_output_hex: None,
-            ingress_file: rand_ingress_b_file,
-            note_file: rand_note_b_file.clone(),
-            overwrite: false,
-        });
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o755))
-                .expect("restore data_dir writable");
-        }
-        let rand_a_report = rand_a_result.expect("default random ingress a on read-only data_dir");
-        let rand_b_report = rand_b_result.expect("default random ingress b on read-only data_dir");
-        assert_ne!(
-            rand_a_report.output_commitment,
-            rand_b_report.output_commitment
-        );
-        let rand_note_a: AssetOrchardWalletNote =
-            read_json_file(&rand_note_a_file, "rand note a").expect("read rand note a");
-        let rand_note_b: AssetOrchardWalletNote =
-            read_json_file(&rand_note_b_file, "rand note b").expect("read rand note b");
-        assert_ne!(rand_note_a.note.g_d.as_hex(), rand_note_b.note.g_d.as_hex());
-        assert_ne!(
-            rand_note_a.note.pk_d.as_hex(),
-            rand_note_b.note.pk_d.as_hex()
-        );
-        let mut data_dir_entries_after: Vec<String> = fs::read_dir(&data_dir)
-            .expect("list data_dir after")
-            .map(|entry| {
-                entry
-                    .expect("dir entry")
-                    .file_name()
-                    .to_string_lossy()
-                    .into_owned()
+            struct ReadOnlyDataDirGuard {
+                data_dir: PathBuf,
+                out_dir: PathBuf,
+            }
+
+            impl Drop for ReadOnlyDataDirGuard {
+                fn drop(&mut self) {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ =
+                            fs::set_permissions(&self.data_dir, fs::Permissions::from_mode(0o755));
+                    }
+                    let _ = fs::remove_dir_all(&self.out_dir);
+                }
+            }
+
+            let readonly_out_dir = unique_test_dir("asset_orchard_ingress_readonly_data_dir_out");
+            fs::create_dir_all(&readonly_out_dir).expect("create readonly out dir");
+            let _readonly_guard = ReadOnlyDataDirGuard {
+                data_dir: data_dir.clone(),
+                out_dir: readonly_out_dir.clone(),
+            };
+            let mut data_dir_entries_before: Vec<String> = fs::read_dir(&data_dir)
+                .expect("list data_dir before")
+                .map(|entry| {
+                    entry
+                        .expect("dir entry")
+                        .file_name()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect();
+            data_dir_entries_before.sort();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o555))
+                    .expect("set data_dir read-only");
+            }
+            let rand_ingress_a_file = readonly_out_dir.join("random-default-a-ingress.json");
+            let rand_note_a_file = readonly_out_dir.join("random-default-a-note.json");
+            let rand_ingress_b_file = readonly_out_dir.join("random-default-b-ingress.json");
+            let rand_note_b_file = readonly_out_dir.join("random-default-b-note.json");
+            let rand_a_report = create_asset_orchard_ingress(AssetOrchardIngressCreateOptions {
+                data_dir: data_dir.clone(),
+                key_file: holder_key_file.clone(),
+                asset_id: asset_a.clone(),
+                amount: 10,
+                fee: 0,
+                note_seed_hex: None,
+                encrypted_output_hex: None,
+                ingress_file: rand_ingress_a_file,
+                note_file: rand_note_a_file.clone(),
+                overwrite: false,
             })
-            .collect();
-        data_dir_entries_after.sort();
-        assert_eq!(
-            data_dir_entries_before, data_dir_entries_after,
-            "create_asset_orchard_ingress must write nothing inside data_dir"
-        );
-        fs::remove_dir_all(&readonly_out_dir).expect("cleanup readonly out dir");
+            .expect("default random ingress a on read-only data_dir");
+            let rand_b_report = create_asset_orchard_ingress(AssetOrchardIngressCreateOptions {
+                data_dir: data_dir.clone(),
+                key_file: holder_key_file.clone(),
+                asset_id: asset_a.clone(),
+                amount: 10,
+                fee: 0,
+                note_seed_hex: None,
+                encrypted_output_hex: None,
+                ingress_file: rand_ingress_b_file,
+                note_file: rand_note_b_file.clone(),
+                overwrite: false,
+            })
+            .expect("default random ingress b on read-only data_dir");
+            assert_ne!(
+                rand_a_report.output_commitment,
+                rand_b_report.output_commitment
+            );
+            let rand_note_a: AssetOrchardWalletNote =
+                read_json_file(&rand_note_a_file, "rand note a").expect("read rand note a");
+            let rand_note_b: AssetOrchardWalletNote =
+                read_json_file(&rand_note_b_file, "rand note b").expect("read rand note b");
+            assert_ne!(rand_note_a.note.g_d.as_hex(), rand_note_b.note.g_d.as_hex());
+            assert_ne!(
+                rand_note_a.note.pk_d.as_hex(),
+                rand_note_b.note.pk_d.as_hex()
+            );
+            let mut data_dir_entries_after: Vec<String> = fs::read_dir(&data_dir)
+                .expect("list data_dir after")
+                .map(|entry| {
+                    entry
+                        .expect("dir entry")
+                        .file_name()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect();
+            data_dir_entries_after.sort();
+            assert_eq!(
+                data_dir_entries_before, data_dir_entries_after,
+                "create_asset_orchard_ingress must write nothing inside data_dir"
+            );
+        }
 
         // Fresh CSPRNG note-seed helper used as default generates distinct 32-byte lowercase hex.
         let random_seed_a =
