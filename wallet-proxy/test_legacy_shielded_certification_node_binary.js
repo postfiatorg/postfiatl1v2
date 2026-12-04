@@ -100,7 +100,8 @@ async function main() {
         let domain;
         for (const index of [0, 1]) {
             const init = JSON.parse(execFileSync(NODE_BIN, ['init', '--data-dir', path.join(root, `v${index}`),
-                '--chain-id', 'postfiat-local', '--node-id', `validator-${index}`, '--validators', '2'], { encoding: 'utf8' }));
+                '--chain-id', 'postfiat-local', '--node-id', `validator-${index}`, '--validators', '2',
+                '--faucet-key-output', path.join(root, `fixture-faucet-${index}.json`)], { encoding: 'utf8' }));
             domain = { chain_id: init.chain_id, genesis_hash: init.genesis_hash, protocol_version: init.protocol_version };
         }
         execFileSync(NODE_BIN, ['topology', '--validators', '2', '--base-port', String(await freePort()),
@@ -178,7 +179,7 @@ async function main() {
         const record = JSON.parse(fs.readFileSync(path.join(root, 'gateway-store', 'intents', `${intentId}.json`), 'utf8'));
         const answers = record.last_dispatch.sources;
         assert.deepStrictEqual(answers.map((answer) => answer.source), ['validator-0', 'validator-1'], JSON.stringify(record));
-        assert.ok(answers.every((answer) => answer.ok === true || (/^[a-z][a-z0-9_]+$/.test(answer.code) && !/^rpc_/.test(answer.code))), JSON.stringify(answers));
+        assert.ok(answers.every((answer) => answer.ok === true || answer.code === 'shielded_atomic_batch_not_active'), JSON.stringify(answers));
         admitted = answers.map((answer) => `${answer.source}: ${answer.ok ? 'held' : answer.code}`).join(', ');
         assert.ok(!fs.existsSync(path.join(root, '.local', 'share', 'postfiat', 'wallet-proxy', 'shielded-ingress')),
             'no legacy ingress artifact directory');
@@ -191,12 +192,12 @@ async function main() {
         assert.notEqual(rawSnapshots[0].result.snapshot_token,rawSnapshots[1].result.snapshot_token);
         assert.deepEqual([pqSnapshot.statusCode,pqSnapshot.body.code],[503,'private_snapshot_sources_diverged']);
         const wrongPool = await request(proxyPort, 'POST', '/api/private/v1/pq/submit',
-            { address: WALLET, intent_id: intentId, action_json: vector.action_json });
+            { address: WALLET, intent_id: intentId, action_json: actionJson });
         assert.deepEqual([wrongPool.statusCode, wrongPool.body.code], [403, 'private_action_pool_mismatch']);
         for (const rpcPort of rpcPorts) {
             const result = await nodeRpc(rpcPort, 'private_action_submit', {
                 ...domain, pool_id:'PFT-PQ-SHIELDED-POOL-V1', session_scope:'pool-routing',
-                intent_id:intentId, action_hash:vector.action_hash, action_json:vector.action_json,
+                intent_id:intentId, action_hash:record.action_hash, action_json:actionJson,
             });
             assert.equal(result.ok, false);
             assert.equal(result.error.code, 'private_action_wrong_domain');
