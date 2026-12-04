@@ -1015,6 +1015,79 @@ nit = 0
             self.assertIn("passed external-audit record requires 'report'", joined)
             self.assertIn("reviewer_kind = 'person'", joined)
 
+    def test_performance_audit_is_a_method_and_needs_a_report_to_pass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            c1 = init_repo(tmp)
+            write_audit(
+                tmp,
+                "2026-12-04-performance-audit-load.toml",
+                f'''component = "demo"
+method = "performance-audit"
+date = "2026-12-04"
+title = "Measured under load"
+reviewed_commit = "{c1}"
+reviewer = "model-x"
+reviewer_kind = "model"
+independent = false
+brief_sha256 = "not recorded"
+started = "not recorded"
+finished = "not recorded"
+result = "passed"
+closed_by = []
+report = "https://example.com/performance-report"
+[scope]
+paths = ["crates/demo"]
+
+[findings.open]
+blocker = 0
+should-fix = 0
+nit = 0
+
+[findings.closed]
+blocker = 0
+should-fix = 0
+nit = 0
+''',
+            )
+            rc, rep = run_checker(tmp)
+            joined = "\n".join(rep["errors"])
+            self.assertNotIn("performance-audit", joined)
+            self.assertNotIn("method must be one of", joined)
+            write_audit(
+                tmp,
+                "2026-12-04-performance-audit-no-report.toml",
+                f'''component = "demo"
+method = "performance-audit"
+date = "2026-12-04"
+title = "Measured under load, no report"
+reviewed_commit = "{c1}"
+reviewer = "model-x"
+reviewer_kind = "model"
+independent = false
+brief_sha256 = "not recorded"
+started = "not recorded"
+finished = "not recorded"
+result = "passed"
+closed_by = []
+
+[scope]
+paths = ["crates/demo"]
+
+[findings.open]
+blocker = 0
+should-fix = 0
+nit = 0
+
+[findings.closed]
+blocker = 0
+should-fix = 0
+nit = 0
+''',
+            )
+            rc, rep = run_checker(tmp)
+            self.assertEqual(rc, 1)
+            self.assertIn("passed performance-audit record requires 'report'", "\n".join(rep["errors"]))
+
     def test_same_day_finished_timestamp_ordering(self):
         with tempfile.TemporaryDirectory() as tmp:
             c1 = init_repo(tmp)

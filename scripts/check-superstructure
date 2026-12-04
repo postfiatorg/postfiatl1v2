@@ -38,6 +38,7 @@ ASSURANCE_METHODS = (
     "dishonest-input-test",
     "replay",
     "external-audit",
+    "performance-audit",
 )
 ASSURANCE_METHOD_SET = set(ASSURANCE_METHODS)
 INDEPENDENT_REQUIRED_METHODS = {
@@ -768,7 +769,7 @@ def validate_audit_record(
             if not isinstance(rp.get("tool"), str) or not rp["tool"].strip():
                 errors.append(f"{where}: [replay].tool must be a non-empty string")
 
-    if method in ("dishonest-input-test", "external-audit") and result == "passed":
+    if method in ("dishonest-input-test", "external-audit", "performance-audit") and result == "passed":
         if not isinstance(report, str) or not report.strip():
             errors.append(
                 f"{where}: passed {method} record requires 'report'"
