@@ -1372,6 +1372,9 @@ class WalletHelperTests(unittest.TestCase):
         offer_id = _offer_id("postfiat-local", "pf-owner", 1)
         quote_calls: list[dict[str, object]] = []
         submitted: list[dict[str, object]] = []
+        # The request and the quote each signer call was given.
+        sign_requests: list[dict[str, object]] = []
+        sign_quotes: list[dict[str, object]] = []
 
         def quote_response(
             source: str,
@@ -1382,7 +1385,14 @@ class WalletHelperTests(unittest.TestCase):
         ) -> dict[str, object]:
             self.assertIsInstance(operation, dict)
             operation_obj = dict(operation) if isinstance(operation, dict) else {}
-            quote_calls.append({"source": source, "operation": operation_obj, "sequence": sequence})
+            quote_calls.append(
+                {"source": source, "operation": operation_obj, "sequence": sequence, "request_id": request_id}
+            )
+            # The node echoes the operation as OfferCreateOperation serializes,
+            # which leaves a zero expiration_height out.
+            quoted_operation = dict(operation_obj)
+            if quoted_operation.get("expiration_height") == 0:
+                del quoted_operation["expiration_height"]
             return {
                 "version": "postfiat-local-rpc-v1",
                 "id": request_id or "offer-quote",
@@ -1415,7 +1425,7 @@ class WalletHelperTests(unittest.TestCase):
                     "sender_balance_after_fee_and_reserve": 58,
                     "sender_meets_reserve_after_fee": True,
                     "sender_meets_reserve_after_fee_and_reserve": True,
-                    "operation": operation_obj,
+                    "operation": quoted_operation,
                 },
             }
 
@@ -1438,9 +1448,12 @@ class WalletHelperTests(unittest.TestCase):
             command = list(args)  # type: ignore[arg-type]
             self.assertFalse(json_output)
             self.assertIn("wallet-sign-offer-transaction", command)
+            request_path = Path(command[command.index("--quote-request") + 1])
             quote_path = Path(command[command.index("--quote-response") + 1])
+            sign_requests.append(json.loads(request_path.read_text(encoding="utf-8")))
             output_path = Path(command[command.index("--output") + 1])
             quote = json.loads(quote_path.read_text(encoding="utf-8"))
+            sign_quotes.append(quote["result"]["operation"])
             signed = {
                 "unsigned": {
                     "transaction_kind": quote["result"]["transaction_kind"],
@@ -1449,6 +1462,8 @@ class WalletHelperTests(unittest.TestCase):
             }
             output_path.write_text(json.dumps(signed), encoding="utf-8")
             return None
+
+        no_expiry_offer_id = _offer_id("postfiat-local", "pf-owner", 3)
 
         with tempfile.TemporaryDirectory() as tmp:
             work_dir = Path(tmp)
@@ -1479,16 +1494,28 @@ class WalletHelperTests(unittest.TestCase):
                     work_dir=work_dir,
                     sequence=2,
                 )
+                # The default: an offer with no expiry.
+                no_expiry_result = create_offer(
+                    client,
+                    max_fee_atoms=200,
+                    wallet=owner_wallet,
+                    taker_gets_asset_id="PFT",
+                    taker_gets_amount=25,
+                    taker_pays_asset_id=asset_id,
+                    taker_pays_amount=10,
+                    work_dir=work_dir,
+                )
 
         self.assertEqual(create_result.offer_id, offer_id)
         self.assertEqual(cancel_result.offer_id, offer_id)
-        self.assertEqual([call["source"] for call in quote_calls], ["pf-owner"] * 2)
+        self.assertEqual(no_expiry_result.offer_id, no_expiry_offer_id)
+        self.assertEqual([call["source"] for call in quote_calls], ["pf-owner"] * 3)
         self.assertEqual(
             [call["operation"]["operation"] for call in quote_calls],  # type: ignore[index]
-            ["offer_create", "offer_cancel"],
+            ["offer_create", "offer_cancel", "offer_create"],
         )
         self.assertEqual(quote_calls[1]["sequence"], 2)
-        self.assertEqual(len(submitted), 2)
+        self.assertEqual(len(submitted), 3)
         self.assertEqual(
             submitted[0]["unsigned"]["transaction_kind"],  # type: ignore[index]
             "offer_create",
@@ -1497,6 +1524,17 @@ class WalletHelperTests(unittest.TestCase):
             submitted[1]["unsigned"]["operation"]["offer_id"],  # type: ignore[index]
             offer_id,
         )
+        # The node leaves expiration_height out of a quote for an offer with no expiry.
+        self.assertNotIn("expiration_height", sign_quotes[2])
+        # Each signer call is given the request that was sent, so that the
+        # signer can compare the quote with the operation the caller asked for.
+        self.assertEqual([request["method"] for request in sign_requests], ["offer_fee_quote"] * 3)
+        for request, call in zip(sign_requests, quote_calls):
+            self.assertEqual(request["version"], "postfiat-local-rpc-v1")
+            self.assertEqual(request["id"], call["request_id"])
+            self.assertEqual(request["params"]["source"], call["source"])
+            self.assertEqual(json.loads(request["params"]["operation_json"]), call["operation"])
+            self.assertEqual(request["params"].get("sequence"), call["sequence"])
 
     def test_atomic_settlement_wallet_helper_builds_template(self) -> None:
         client = PostFiatRpcClient("127.0.0.1:1234")

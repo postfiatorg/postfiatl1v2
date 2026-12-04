@@ -298,9 +298,22 @@ rule does not bound, so `create_offer` and `place_offer` require
 `max_fee_atoms`. `python -m postfiat_rpc.pftl_transfer send` takes `--max-fee-atoms`.
 
 If you call the signer yourself (`postfiat-rpc-sdk wallet-sign-*` or the Rust
-SDK), compare the quote with your request before you sign: only
-`wallet-sign-quote` (plain transfers) is given the request; the asset,
-escrow, NFT and offer signers sign the quote's operation, fee and sequence.
+SDK), compare the quote with your request before you sign. Two signers are
+given the request:
+
+- `wallet-sign-quote` (plain transfers) always takes it.
+- `wallet-sign-offer-transaction` takes it with `--quote-request` (the
+  `offer_fee_quote` request file). It then signs only a quote with the same
+  id, `source`, requested `sequence` and operation, compared field by field
+  with the first rule above: a request for `expiration_height` 0 matches the
+  node's quote for an offer with no expiry, which leaves the key out, and a
+  quote that leaves out an expiry the request asked for is refused. Without
+  `--quote-request` it signs the quote's operation, fee and sequence as the
+  node wrote them, except that it refuses an offer with no expiry.
+
+The asset, escrow and NFT signers sign the quote's operation, fee and
+sequence. The Python check and the SDK's offer check run the same vectors,
+[`offer-operation-difference-vectors-v1.json`](../fixtures/wallets/offer-operation-difference-vectors-v1.json).
 
 Sequence and mempool rules (`crates/execution/src/entrypoints.rs`,
 `crates/node/src/mempool_proposals.rs`, `crates/node/src/lifecycle_queries.rs`):

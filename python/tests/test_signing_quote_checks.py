@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import copy
 import importlib.util
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -16,6 +17,7 @@ from postfiat_rpc import latency as latency_module
 from postfiat_rpc import wallet as wallet_module
 from postfiat_rpc.wallet import (
     ASSET_TRANSACTION_DEFAULT_MAX_FEE_ATOMS,
+    QUOTE_MISMATCH,
     TRANSFER_DEFAULT_MAX_FEE_ATOMS,
     QuoteRefusedError,
     TransparentWallet,
@@ -187,7 +189,119 @@ class OperationHelperQuoteTests(unittest.TestCase):
                 submit.assert_not_called()
 
 
+def _offer_request_given_to_the_signer(command: object) -> dict[str, Any]:
+    """The `offer_fee_quote` request the offer signer was given with `--quote-request`."""
+    command = list(command)  # type: ignore[arg-type]
+    if "--quote-request" not in command:
+        raise AssertionError(f"the offer signer was not given the request: {command}")
+    path = Path(command[command.index("--quote-request") + 1])
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+class OfferSignerRequestTests(unittest.TestCase):
+    """The SDK's offer signer signs a quote only when it is for the request it is given
+    (`wallet-sign-offer-transaction --quote-request`). The wallet's own `check_signing_quote`
+    stays; this is what the signer sees when the two are through."""
+
+    def _sign(self, operation: dict[str, Any], quoted: dict[str, Any]) -> tuple[mock.Mock, dict[str, Any]]:
+        client = mock.Mock()
+        given: list[dict[str, Any]] = []
+
+        def signer_run(args: object, *, json_output: bool, cwd: Path = wallet_module.REPO_ROOT) -> None:
+            del json_output, cwd
+            command = list(args)  # type: ignore[arg-type]
+            Path(command[command.index("--output") + 1]).write_text("{}", encoding="utf-8")
+            given.append(_offer_request_given_to_the_signer(command))
+
+        quote = _operation_quote("pf-holder", quoted, sequence=7)
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            client, "offer_fee_quote_response", return_value=quote
+        ) as quote_method, mock.patch.object(
+            wallet_module, "_run", side_effect=signer_run
+        ), mock.patch.object(
+            client, "mempool_submit_signed_offer_transaction", return_value={"tx_id": "ff" * 48}
+        ):
+            wallet_module.submit_offer_transaction(
+                client, wallet=_wallet(), operation=operation, work_dir=tmp, sequence=7, max_fee_atoms=200
+            )
+        return quote_method, given[0]
+
+    def test_the_signer_is_given_the_request_that_was_sent(self) -> None:
+        requested = {**FAMILIES["offer"][3], "expiration_height": 500}
+        quote_method, request = self._sign(requested, requested)
+        (source, sent_operation), sent = quote_method.call_args
+        self.assertEqual(request["version"], "postfiat-local-rpc-v1")
+        self.assertEqual(request["method"], "offer_fee_quote")
+        self.assertEqual(request["id"], sent["request_id"])
+        self.assertEqual(
+            request["params"],
+            {
+                "source": source,
+                "operation_json": json.dumps(sent_operation, separators=(",", ":")),
+                "sequence": sent["sequence"],
+            },
+        )
+
+    def test_a_no_expiry_offer_reaches_the_signer_as_a_request_for_no_expiry(self) -> None:
+        # The node's quote for `expiration_height` 0 leaves the key out.
+        requested = {**FAMILIES["offer"][3], "expiration_height": 0}
+        _, request = self._sign(requested, FAMILIES["offer"][3])
+        self.assertEqual(json.loads(request["params"]["operation_json"]), requested)
+        self.assertEqual(request["params"]["sequence"], 7)
+
+
 SCHEMAS = wallet_module.OPERATION_SCHEMAS
+
+# Offer operations a wallet requested and the operations a node quoted, each
+# with the path this wallet reports. The Rust SDK's offer signer runs the same
+# file (`offer_operation_difference`, crates/rpc_sdk/src/wallet_sdk.rs), so
+# that its rule and this one stay the same: a change here needs the vectors
+# regenerated and the SDK rule changed with them.
+OFFER_VECTORS = json.loads(
+    (
+        Path(__file__).resolve().parents[2]
+        / "docs"
+        / "fixtures"
+        / "wallets"
+        / "offer-operation-difference-vectors-v1.json"
+    ).read_text(encoding="utf-8")
+)
+
+
+class OfferOperationVectorTests(unittest.TestCase):
+    def test_the_vectors_name_their_schema(self) -> None:
+        self.assertEqual(OFFER_VECTORS["schema"], "postfiat.offer_operation_difference_vectors.v1")
+        self.assertGreaterEqual(len(OFFER_VECTORS["cases"]), 60)
+
+    def test_the_wallet_reports_the_difference_of_every_vector(self) -> None:
+        for case in OFFER_VECTORS["cases"]:
+            with self.subTest(case=case["name"]):
+                self.assertEqual(
+                    wallet_module._operation_difference(case["requested"], case["quoted"]),
+                    case["difference"],
+                )
+
+    def test_check_signing_quote_refuses_each_difference_by_its_path(self) -> None:
+        for case in OFFER_VECTORS["cases"]:
+            requested = copy.deepcopy(case["requested"])
+            quote = _operation_quote("pf-holder", {"operation": requested.get("operation")})
+            quote["result"]["operation"] = copy.deepcopy(case["quoted"])
+            # `kind` is what the caller asked for, whatever its tag is.
+            kind = requested.get("operation")
+            with self.subTest(case=case["name"]):
+                if case["difference"] is None:
+                    wallet_module.check_signing_quote(
+                        quote, wallet=_wallet(), kind=kind, sequence=7, max_fee_atoms=200,
+                        operation=requested,
+                    )
+                    continue
+                with self.assertRaises(QuoteRefusedError) as raised:
+                    wallet_module.check_signing_quote(
+                        quote, wallet=_wallet(), kind=kind, sequence=7, max_fee_atoms=200,
+                        operation=requested,
+                    )
+                self.assertEqual(raised.exception.code, QUOTE_MISMATCH)
+                self.assertIn(f"the quote's {case['difference']} is not the requested one", str(raised.exception))
 
 
 def _check(operation: dict[str, Any], quoted: dict[str, Any]) -> None:

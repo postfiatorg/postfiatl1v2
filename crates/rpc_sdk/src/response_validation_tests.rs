@@ -1841,22 +1841,28 @@
         (backup, identity)
     }
 
-    /// The `operation` object of a node `offer_fee_quote` for an offer with no
-    /// expiry. The node echoes the parsed `OfferCreateOperation`
-    /// (`crates/node/src/lifecycle_queries.rs`, `offer_fee_quote`), and that
-    /// type does not serialize a zero `expiration_height`, so the key is absent.
-    fn node_offer_create_operation_without_expiry(owner: &str) -> serde_json::Value {
-        let operation = serde_json::to_value(OfferTransactionOperation::OfferCreate(
+    /// The `operation` object of a node `offer_fee_quote` for the test offer
+    /// with expiry `expiration_height`. The node echoes the parsed
+    /// `OfferCreateOperation` (`crates/node/src/lifecycle_queries.rs`,
+    /// `offer_fee_quote`) as serde writes it.
+    fn node_offer_create_operation(owner: &str, expiration_height: u64) -> serde_json::Value {
+        serde_json::to_value(OfferTransactionOperation::OfferCreate(
             postfiat_types::OfferCreateOperation {
                 owner: owner.to_string(),
                 taker_gets_asset_id: "PFT".to_string(),
                 taker_gets_amount: 25,
                 taker_pays_asset_id: "01".repeat(48),
                 taker_pays_amount: 10,
-                expiration_height: 0,
+                expiration_height,
             },
         ))
-        .expect("offer_create operation serializes");
+        .expect("offer_create operation serializes")
+    }
+
+    /// The same for an offer with no expiry. `OfferCreateOperation` does not
+    /// serialize a zero `expiration_height`, so the key is absent.
+    fn node_offer_create_operation_without_expiry(owner: &str) -> serde_json::Value {
+        let operation = node_offer_create_operation(owner, 0);
         assert_eq!(
             operation.get("expiration_height"),
             None,
@@ -1865,15 +1871,56 @@
         operation
     }
 
+    /// The same for an offer with a positive expiry, which the node writes out.
+    fn node_offer_create_operation_with_expiry(
+        owner: &str,
+        expiration_height: u64,
+    ) -> serde_json::Value {
+        assert!(expiration_height > 0);
+        let operation = node_offer_create_operation(owner, expiration_height);
+        assert_eq!(operation["expiration_height"], json!(expiration_height));
+        operation
+    }
+
+    /// The `offer_create` a caller asks for: it sells 25 PFT for 10 of an
+    /// issued asset and expires at `expiration_height`.
+    fn requested_offer_create(owner: &str, expiration_height: u64) -> serde_json::Value {
+        json!({
+            "operation": OFFER_CREATE_TRANSACTION_KIND,
+            "owner": owner,
+            "taker_gets_asset_id": "PFT",
+            "taker_gets_amount": 25,
+            "taker_pays_asset_id": "01".repeat(48),
+            "taker_pays_amount": 10,
+            "expiration_height": expiration_height
+        })
+    }
+
+    /// The `offer_fee_quote` request in which `wallet` asks for `operation`.
+    fn offer_quote_request(
+        wallet: &WalletIdentity,
+        operation: &serde_json::Value,
+        sequence: Option<u64>,
+    ) -> RpcRequest {
+        offer_fee_quote_request(
+            "offer-fee-quote-no-expiry",
+            &wallet.address,
+            serde_json::to_string(operation).expect("requested operation JSON"),
+            sequence,
+        )
+    }
+
     /// The `offer_fee_quote` response for `operation`, an `offer_create` quoted
     /// for `wallet` that sells 25 PFT for 10 of an issued asset.
     fn offer_fee_quote_response(wallet: &WalletIdentity, operation: serde_json::Value) -> RpcResponse {
         let hex96 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        // The node's `transaction_kind` is the kind of the operation it echoes.
+        let transaction_kind = operation["operation"].clone();
         success_response(
             "offer-fee-quote-no-expiry",
             &json!({
                 "schema": OFFER_FEE_QUOTE_SCHEMA,
-                "transaction_kind": OFFER_CREATE_TRANSACTION_KIND,
+                "transaction_kind": transaction_kind,
                 "chain_id": "postfiat-wallet-sdk",
                 "genesis_hash": hex96,
                 "protocol_version": 1,
@@ -1906,15 +1953,21 @@
         .expect("offer fee quote response")
     }
 
-    /// Signs the node's quote for a no-expiry `offer_create` with the test wallet.
-    fn sign_no_expiry_offer_from_node_quote() -> SignedOfferTransaction {
+    /// Signs, for the request that asked for it, the node's quote for an
+    /// `offer_create` with no expiry.
+    fn sign_requested_no_expiry_offer() -> SignedOfferTransaction {
         let (backup, identity) = offer_test_wallet();
+        let request = offer_quote_request(
+            &identity,
+            &requested_offer_create(&identity.address, 0),
+            Some(11),
+        );
         let quote = offer_fee_quote_response(
             &identity,
             node_offer_create_operation_without_expiry(&identity.address),
         );
-        wallet_sign_offer_transaction_from_quote(&backup, &quote)
-            .expect("the wallet signs the quote for an offer_create with no expiry")
+        wallet_sign_offer_transaction_for_request(&backup, &request, &quote)
+            .expect("the wallet signs the quote for a requested offer_create with no expiry")
     }
 
     fn assert_signed_offer_create_has_no_expiry(signed: &SignedOfferTransaction) {
@@ -1941,20 +1994,386 @@
     }
 
     #[test]
-    fn wallet_signs_offer_quote_whose_operation_has_no_expiration_height() {
-        let signed = sign_no_expiry_offer_from_node_quote();
+    fn wallet_signs_a_requested_no_expiry_offer_from_a_node_quote() {
+        let signed = sign_requested_no_expiry_offer();
         assert_signed_offer_create_has_no_expiry(&signed);
     }
 
     #[test]
-    fn wallet_signs_offer_quote_with_an_explicit_zero_expiration_height() {
+    fn wallet_signs_a_requested_no_expiry_offer_when_the_quote_says_zero() {
         let (backup, identity) = offer_test_wallet();
+        let request = offer_quote_request(
+            &identity,
+            &requested_offer_create(&identity.address, 0),
+            Some(11),
+        );
         let mut operation = node_offer_create_operation_without_expiry(&identity.address);
         operation["expiration_height"] = json!(0);
         let quote = offer_fee_quote_response(&identity, operation);
-        let signed = wallet_sign_offer_transaction_from_quote(&backup, &quote)
+        let signed = wallet_sign_offer_transaction_for_request(&backup, &request, &quote)
             .expect("the wallet signs a quote whose expiration_height is 0");
         assert_signed_offer_create_has_no_expiry(&signed);
+    }
+
+    #[test]
+    fn wallet_signs_no_offer_with_no_expiry_without_a_request() {
+        let (backup, identity) = offer_test_wallet();
+        let absent = node_offer_create_operation_without_expiry(&identity.address);
+        let mut explicit_zero = absent.clone();
+        explicit_zero["expiration_height"] = json!(0);
+        for (shape, operation) in [("absent", absent), ("explicit 0", explicit_zero)] {
+            let quote = offer_fee_quote_response(&identity, operation);
+            let error = wallet_sign_offer_transaction_from_quote(&backup, &quote)
+                .expect_err("without a request an offer with no expiry is not signed");
+            assert_eq!(
+                error.message(),
+                "offer quote is for an offer with no expiry: the wallet signs one only when the \
+                 offer_fee_quote request asks for it (pass the request: \
+                 wallet_sign_offer_transaction_for_request, or --quote-request on the command line)",
+                "expiration_height {shape}"
+            );
+        }
+    }
+
+    #[test]
+    fn wallet_refuses_to_sign_a_quote_that_dropped_the_requested_expiry() {
+        let (backup, identity) = offer_test_wallet();
+        let request = offer_quote_request(
+            &identity,
+            &requested_offer_create(&identity.address, 500),
+            Some(11),
+        );
+        // The node answers with the same offer as one with no expiry.
+        let quote = offer_fee_quote_response(
+            &identity,
+            node_offer_create_operation_without_expiry(&identity.address),
+        );
+        let error = wallet_sign_offer_transaction_for_request(&backup, &request, &quote)
+            .expect_err("a dropped expiry is not signed");
+        assert_eq!(
+            error.message(),
+            "offer quote operation.expiration_height is not the requested one: the quote has no \
+             expiration_height (which the chain reads as 0) and the request asks for 500"
+        );
+        assert_eq!(
+            validate_offer_quote_for_request(&request, &quote)
+                .expect_err("the same refusal without a wallet")
+                .message(),
+            error.message()
+        );
+
+        // A matching expiry is signed, and the signature commits to it.
+        let quote = offer_fee_quote_response(
+            &identity,
+            node_offer_create_operation_with_expiry(&identity.address, 500),
+        );
+        let signed = wallet_sign_offer_transaction_for_request(&backup, &request, &quote)
+            .expect("the quote is for the requested offer");
+        let OfferTransactionOperation::OfferCreate(create) = &signed.unsigned.operation else {
+            panic!("expected an offer_create transaction");
+        };
+        assert_eq!(create.expiration_height, 500);
+        assert!(
+            signed
+                .unsigned
+                .signing_bytes()
+                .ends_with(b"expiration_height=500\n")
+        );
+    }
+
+    #[test]
+    fn wallet_refuses_to_sign_a_quote_whose_operation_or_envelope_is_not_the_request() {
+        let (backup, identity) = offer_test_wallet();
+        let requested = requested_offer_create(&identity.address, 500);
+        let request = offer_quote_request(&identity, &requested, Some(11));
+        let matching = node_offer_create_operation_with_expiry(&identity.address, 500);
+
+        // Every field of the operation, each changed in the quote.
+        let changed: Vec<(&str, serde_json::Value)> = vec![
+            ("owner", json!("pf0000000000000000000000000000000000000001")),
+            ("taker_gets_asset_id", json!("XPT")),
+            ("taker_gets_amount", json!(2500)),
+            ("taker_pays_asset_id", json!("02".repeat(48))),
+            ("taker_pays_amount", json!(1)),
+            ("expiration_height", json!(501)),
+            ("extra", json!(1)),
+        ];
+        for (field, value) in &changed {
+            let mut quoted = matching.clone();
+            quoted[*field] = value.clone();
+            let error = wallet_sign_offer_transaction_for_request(
+                &backup,
+                &request,
+                &offer_fee_quote_response(&identity, quoted),
+            )
+            .expect_err(format!("{field} changed in the quote").as_str());
+            assert!(
+                error.message().contains(&format!("operation.{field}")),
+                "{field}: {}",
+                error.message()
+            );
+        }
+        // A field the request has and the operation does not.
+        let misspelled = json!({
+            "operation": OFFER_CREATE_TRANSACTION_KIND,
+            "owner": identity.address,
+            "taker_gets_asset_id": "PFT",
+            "taker_gets_amount": 25,
+            "taker_pays_asset_id": "01".repeat(48),
+            "taker_pays_amount": 10,
+            "expiration_heigth": 500
+        });
+        let error = wallet_sign_offer_transaction_for_request(
+            &backup,
+            &offer_quote_request(&identity, &misspelled, Some(11)),
+            &offer_fee_quote_response(
+                &identity,
+                node_offer_create_operation_without_expiry(&identity.address),
+            ),
+        )
+        .expect_err("a misspelled field is not signed as if it had never been asked for");
+        assert!(
+            error.message().contains("operation.expiration_heigth"),
+            "{}",
+            error.message()
+        );
+
+        // Another kind of operation, valid on its own.
+        let cancel = json!({
+            "operation": OFFER_CANCEL_TRANSACTION_KIND,
+            "offer_id": "ab".repeat(48),
+            "owner": identity.address
+        });
+        let error = wallet_sign_offer_transaction_for_request(
+            &backup,
+            &request,
+            &offer_fee_quote_response(&identity, cancel),
+        )
+        .expect_err("another operation is not signed");
+        assert!(
+            error
+                .message()
+                .contains("the request asks for \"offer_create\" and the quote has \"offer_cancel\""),
+            "{}",
+            error.message()
+        );
+
+        // The envelope: another response, source or sequence.
+        let quote = offer_fee_quote_response(&identity, matching);
+        let other_request = offer_fee_quote_request(
+            "offer-fee-quote-for-someone-else",
+            &identity.address,
+            serde_json::to_string(&requested).expect("requested operation JSON"),
+            Some(11),
+        );
+        let error = wallet_sign_offer_transaction_for_request(&backup, &other_request, &quote)
+            .expect_err("a response for another request is not signed");
+        assert!(error.message().contains("id"), "{}", error.message());
+
+        let other_source = offer_fee_quote_request(
+            "offer-fee-quote-no-expiry",
+            "pf0000000000000000000000000000000000000001",
+            serde_json::to_string(&requested).expect("requested operation JSON"),
+            Some(11),
+        );
+        let error = wallet_sign_offer_transaction_for_request(&backup, &other_source, &quote)
+            .expect_err("a quote for another source is not signed");
+        assert!(error.message().contains("source"), "{}", error.message());
+
+        let other_sequence = offer_quote_request(&identity, &requested, Some(12));
+        let error = wallet_sign_offer_transaction_for_request(&backup, &other_sequence, &quote)
+            .expect_err("a quote for another sequence is not signed");
+        assert!(error.message().contains("sequence"), "{}", error.message());
+    }
+
+    /// `operation` with `field` set to `value`.
+    fn with_field(mut operation: serde_json::Value, field: &str, value: serde_json::Value) -> serde_json::Value {
+        operation[field] = value;
+        operation
+    }
+
+    /// `operation` without `field`.
+    fn without_field(mut operation: serde_json::Value, field: &str) -> serde_json::Value {
+        operation
+            .as_object_mut()
+            .expect("operation object")
+            .remove(field);
+        operation
+    }
+
+    /// The offer-operation vectors, which the Python wallet runs too
+    /// (`python/tests/test_signing_quote_checks.py`). Their `difference` is
+    /// what the Python wallet's `_operation_difference` returns for the pair.
+    /// `POSTFIAT_OFFER_OPERATION_DIFFERENCE_VECTORS` points the test at
+    /// another file of the same shape.
+    fn offer_operation_difference_vectors() -> serde_json::Value {
+        const VECTORS: &str =
+            include_str!("../../../docs/fixtures/wallets/offer-operation-difference-vectors-v1.json");
+        let text = match std::env::var("POSTFIAT_OFFER_OPERATION_DIFFERENCE_VECTORS") {
+            Ok(path) => std::fs::read_to_string(path).expect("read the vectors file"),
+            Err(_) => VECTORS.to_string(),
+        };
+        serde_json::from_str(&text).expect("vectors JSON")
+    }
+
+    #[test]
+    fn offer_operation_difference_is_what_the_python_wallet_reports() {
+        let vectors = offer_operation_difference_vectors();
+        assert_eq!(
+            vectors["schema"],
+            "postfiat.offer_operation_difference_vectors.v1"
+        );
+        let cases = vectors["cases"].as_array().expect("cases");
+        assert!(cases.len() >= 60, "{} cases", cases.len());
+        for case in cases {
+            assert_eq!(
+                offer_operation_difference(&case["requested"], &case["quoted"])
+                    .map(|difference| difference.path().to_string()),
+                case["difference"].as_str().map(str::to_string),
+                "{}: requested {} quoted {}",
+                case["name"],
+                case["requested"],
+                case["quoted"]
+            );
+        }
+    }
+
+    #[test]
+    fn offer_operation_difference_of_what_the_signer_cannot_pass_it() {
+        // A request's `operation_json` has to be a JSON object, and a quote's
+        // tag has to be a string (the quote validator requires both). The rule
+        // still holds for the rest: it is not the requested operation.
+        let create = requested_offer_create("pf-owner", 500);
+        for requested in [json!("x"), json!(null), json!(["offer_create"])] {
+            assert_eq!(
+                offer_operation_difference(&requested, &create)
+                    .map(|difference| difference.path().to_string()),
+                Some("operation.operation".to_string())
+            );
+        }
+        // Two tags that Python's `==` takes for one. The Python wallet reports
+        // another field here; both refuse.
+        for (requested_tag, quoted_tag) in [
+            (json!(1), json!(true)),
+            (json!(0), json!(0.0)),
+            (json!(1), json!(1.0)),
+        ] {
+            assert_eq!(
+                offer_operation_difference(
+                    &with_field(create.clone(), "operation", requested_tag),
+                    &with_field(create.clone(), "operation", quoted_tag),
+                )
+                .map(|difference| difference.path().to_string()),
+                Some("operation.operation".to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn offer_operation_difference_says_what_the_two_sides_ask_for() {
+        let create = requested_offer_create("pf-owner", 500);
+        let message = |requested: &serde_json::Value, quoted: &serde_json::Value| {
+            offer_operation_difference(requested, quoted)
+                .map(|difference| difference.to_string())
+        };
+        assert_eq!(
+            message(&create, &without_field(create.clone(), "expiration_height")),
+            Some(
+                "offer quote operation.expiration_height is not the requested one: the quote has \
+                 no expiration_height (which the chain reads as 0) and the request asks for 500"
+                    .to_string()
+            )
+        );
+        // A request that leaves the key out asked for no expiry, so a quote
+        // that says 0 is the same offer.
+        let no_expiry = without_field(requested_offer_create("pf-owner", 0), "expiration_height");
+        assert_eq!(message(&no_expiry, &requested_offer_create("pf-owner", 0)), None);
+        assert_eq!(
+            message(&no_expiry, &create),
+            Some(
+                "offer quote operation.expiration_height is not the requested one: the request \
+                 has no expiration_height and the quote has 500"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            message(&create, &with_field(create.clone(), "expiration_height", json!(501))),
+            Some(
+                "offer quote operation.expiration_height is not the requested one: the request \
+                 asks for 500 and the quote has 501"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            message(&create, &with_field(create.clone(), "owner", json!("pf-other"))),
+            Some(
+                "offer quote operation.owner is not the requested one: the request asks for \
+                 \"pf-owner\" and the quote has \"pf-other\""
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            message(&create, &with_field(create.clone(), "extra", json!(1))),
+            Some(
+                "offer quote operation.extra is not the requested one: the request has no extra \
+                 and the quote has 1"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn offer_operation_absent_fields_are_the_ones_the_rust_types_default() {
+        use crate::wallet_sdk::AbsentField;
+
+        // One complete operation per kind the type has. The literals list
+        // every field, so a new one fails to compile here until it is tried.
+        let complete = [
+            (
+                OFFER_CREATE_TRANSACTION_KIND,
+                json!(postfiat_types::OfferCreateOperation {
+                    owner: "pf-owner".to_string(),
+                    taker_gets_asset_id: "PFT".to_string(),
+                    taker_gets_amount: 25,
+                    taker_pays_asset_id: "01".repeat(48),
+                    taker_pays_amount: 10,
+                    expiration_height: 1,
+                }),
+            ),
+            (
+                OFFER_CANCEL_TRANSACTION_KIND,
+                json!(postfiat_types::OfferCancelOperation {
+                    offer_id: "ab".repeat(48),
+                    owner: "pf-owner".to_string(),
+                }),
+            ),
+            (
+                postfiat_types::OFFER_PRUNE_INELIGIBLE_TRANSACTION_KIND,
+                json!(postfiat_types::OfferPruneIneligibleOperation {
+                    pruner: "pf-owner".to_string(),
+                    offer_ids: vec!["ab".repeat(48)],
+                }),
+            ),
+        ];
+        for (variant, complete) in complete {
+            let complete = complete.as_object().expect("operation object");
+            for (field, value) in complete {
+                // The comparison does not model a nested struct.
+                assert!(!value.is_object(), "{variant}.{field}");
+                let mut without_field = complete.clone();
+                without_field.remove(field);
+                without_field.insert("operation".to_string(), json!(variant));
+                let type_fills_it_in =
+                    serde_json::from_value::<OfferTransactionOperation>(json!(without_field))
+                        .is_ok();
+                let comparison_fills_it_in =
+                    AbsentField::of(Some(variant), field) == AbsentField::IntegerZero;
+                assert_eq!(
+                    type_fills_it_in, comparison_fills_it_in,
+                    "{variant}.{field}: AbsentField::of is out of date"
+                );
+            }
+        }
     }
 
     #[test]
