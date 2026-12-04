@@ -218,6 +218,9 @@ def runChecks : IO Unit := do
     issueCapacity := 10_000_000, issueCapacityUsed := 0,
     redeemCapacity := 10_000_000, redeemCapacityUsed := 0 }
   assertCheck "Legacy route: initial state valid" legacyRoute.checkValidBool
+  match step legacyRoute (.legacyPrimarySubscribe "alice" 1 0 true) with
+  | Except.error err => assertCheck "Legacy subscribe requires a positive price" (err == "pftl_uniswap_price_zero")
+  | Except.ok _ => assertCheck "Legacy subscribe requires a positive price" false
   match step legacyRoute (.legacyPrimarySubscribe "alice" 7_000_005 7 false) with
   | Except.error err =>
     assertCheck s!"Value-disabled route refuses the legacy subscribe without the replay flag ({err})"
