@@ -219,8 +219,8 @@ a connection with no request for 10 s (or for `--timeout-ms`, if lower), and
 cuts a request that moves no byte for as long, so a connection that sends a
 byte and stops frees its place; `--timeout-ms` bounds the whole read of a
 request from its first byte, the
-whole write of a catch-up answer, and each write call of other answers (one
-line each). A peer whose stream was closed
+whole write of a catch-up answer, and each write call of the other answers
+(one line each; no total deadline for them outside a pass end). A peer whose stream was closed
 dials again before it sends, so its round sees no error. At most 256
 connections stay open (each takes two file descriptors); one more gets a
 `postfiat-transport-validator-serve-rejection-v1` line of kind `connection`

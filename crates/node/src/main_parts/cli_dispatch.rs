@@ -364,7 +364,8 @@ const TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS: usize = 256;
 /// An open connection with no request for this long is closed, and a request
 /// that moves no byte for this long is cut and its connection closed. Inside a
 /// request, `--timeout-ms` bounds the whole read from its first byte, the
-/// whole write of a catch-up answer, and each write call of other answers.
+/// whole write of a catch-up answer, and each write call of the one-line
+/// answers (at a pass end, the stall rules and the hard limit bound them).
 const TRANSPORT_VALIDATOR_IDLE_CLOSE_MS: u64 = 10_000;
 /// After a pass stops accepting, a request that moves no byte for this long
 /// (a new connection's first request, or one still arriving) is cut. A

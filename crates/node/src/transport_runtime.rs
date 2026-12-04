@@ -1572,7 +1572,9 @@ impl std::io::Read for TransportValidatorRequestReader<'_> {
 /// Writes one answer under one deadline for the whole write (`--timeout-ms`),
 /// not per write call, as `TransportValidatorRequestReader` reads: a peer that
 /// reads a large answer (a catch-up window) slowly cannot hold its request
-/// slot past it.
+/// slot past it. Only the catch-up answer uses it: the one-line answers are
+/// bounded per write call, and at a pass end by the stall rule and the hard
+/// limit (a one-deadline writer for them is later work).
 struct TransportValidatorAnswerWriter<'a> {
     stream: &'a TcpStream,
     deadline: Instant,
