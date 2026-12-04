@@ -163,7 +163,7 @@ W2, W3 and W5 to W7 run at 25 under L1 with the transfer, and W4 is L4: they tes
 | W2 | One validator off | the validator farthest from the others, not the next proposer, is switched off for 10 minutes | M1, M3, M7 against the minutes before |
 | W3 | A validator returning | the validator of W2 is switched on again | M11: time to its first vote in a final block; bytes it fetches to catch up; M1 and M3 of the others while it catches up |
 | W4 | Full blocks | L4 | M3, M4, M5, M6; the largest frame sent |
-| W5 | The most validators off | `f` validators off at once, `f = floor((n - 1) / 3)` (`bft_fault_tolerance`, `crates/ordering_fast/src/lib.rs:337`), 8 at 25, then one more for 2 minutes, then all back | blocks continue with `f` off; with `f + 1` off the chain stops and loses nothing; time to the first block after enough return |
+| W5 | The most validators off | `f` validators off at once, `f = floor((n - 1) / 3)` (`bft_fault_tolerance`, `crates/ordering_fast/src/lib.rs:338`), 8 at 25, then one more for 2 minutes, then all back | blocks continue with `f` off; with `f + 1` off the chain stops and loses nothing; time to the first block after enough return |
 | W6 | Long run | L1 for 60 minutes | the slope of M3, of the apply time per block and of M10's data directory growth over the hour |
 | W7 | A validator added under load | a validator is added to the set by a registry update while L1 runs (a consensus change, T4; needs R6) | M3 and M1 across the activation height; that every validator applies the new set at the same height |
 
