@@ -113,15 +113,16 @@ pub(super) fn write_rpc_read_summary(
 }
 
 /// Removes the summary and flushes the removal; readers fall back to the
-/// store until the next commit writes one. A missing summary is not an error;
-/// any other failure is, and names the file, so a committer that cannot
-/// remove it does not commit.
+/// store until the next commit writes one. A missing summary is not an error
+/// (its directory is still flushed); any other failure, or a failed flush,
+/// is, and names the file, so a committer that cannot remove it does not
+/// commit.
 pub(super) fn remove_rpc_read_summary(data_dir: &Path) -> io::Result<()> {
     postfiat_storage::transactional::remove_rpc_read_summary(data_dir).map_err(|error| {
         io::Error::new(
             error.kind(),
             format!(
-                "read summary `{}` cannot be removed: {error}",
+                "read summary `{}` cannot be removed, or its removal cannot be flushed: {error}",
                 data_dir.join(RPC_READ_SUMMARY_FILE).display()
             ),
         )

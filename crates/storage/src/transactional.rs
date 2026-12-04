@@ -7051,4 +7051,29 @@ mod tests {
         );
         drop(held);
     }
+
+    /// The read summary is unlinked but the directory flush fails (a data
+    /// directory that can be written but not opened: mode 0300). The retry
+    /// finds no summary and must still flush, so it fails too rather than
+    /// report a removal that may not be on disk.
+    #[cfg(unix)]
+    #[test]
+    fn read_summary_removal_is_not_reported_before_its_flush_succeeds() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TestDir::new("read-summary-removal-flush");
+        let summary = dir.0.join(RPC_READ_SUMMARY_FILE);
+        fs::write(&summary, b"{}").expect("write summary");
+        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o300)).expect("chmod 0300");
+        let unreadable = fs::File::open(&dir.0).is_err();
+        let first = remove_rpc_read_summary(&dir.0);
+        let retry = remove_rpc_read_summary(&dir.0);
+        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+        if !unreadable {
+            // Root opens it anyway: the flush cannot be made to fail here.
+            return;
+        }
+        assert!(!summary.exists(), "the summary was not unlinked");
+        first.expect_err("a removal whose flush fails is an error");
+        retry.expect_err("a retry that finds no summary must still flush");
+    }
 }

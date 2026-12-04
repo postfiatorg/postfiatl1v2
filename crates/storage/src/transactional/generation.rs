@@ -51,13 +51,15 @@ pub struct GenerationVerificationReport {
 pub const RPC_READ_SUMMARY_FILE: &str = "rpc_read_summary.v1";
 
 /// Removes `data_dir`'s read summary and flushes the removal; a missing
-/// summary is not an error.
+/// summary is not an error, but its directory is still flushed: an earlier
+/// attempt may have removed it and then failed to flush, and no attempt
+/// returns before the removal is durable.
 pub fn remove_rpc_read_summary(data_dir: &Path) -> io::Result<()> {
     let path = data_dir.join(RPC_READ_SUMMARY_FILE);
     match std::fs::remove_file(&path) {
         // The directory flush is Unix-only, as for every other removal here.
         Ok(()) => crate::sync_parent_dir(&path),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => crate::sync_parent_dir(&path),
         Err(error) => Err(error),
     }
 }
