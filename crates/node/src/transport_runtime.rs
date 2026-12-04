@@ -1498,6 +1498,12 @@ fn read_transport_validator_request(
         deadline: Instant::now() + Duration::from_millis(request_slots.request_timeout_ms.max(1)),
         pass_ending: &request_slots.pass_ending,
         last_byte: Instant::now(),
+        idle_close: Duration::from_millis(
+            request_slots
+                .idle_close_ms
+                .min(request_slots.request_timeout_ms)
+                .max(1),
+        ),
     };
     let line = read_transport_line_from(reader, "transport validator service read")
         .map_err(TransportLineReadError::into_message);
@@ -1514,6 +1520,9 @@ struct TransportValidatorRequestReader<'a> {
     deadline: Instant,
     pass_ending: &'a std::sync::atomic::AtomicBool,
     last_byte: Instant,
+    /// A request that moves no byte for this long is cut, also outside a pass
+    /// end, so a connection that sends a byte and stops frees its place.
+    idle_close: Duration,
 }
 
 impl std::io::Read for TransportValidatorRequestReader<'_> {
@@ -1525,6 +1534,12 @@ impl std::io::Read for TransportValidatorRequestReader<'_> {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     "the request stalled after the pass end (timed out)",
+                ));
+            }
+            if self.last_byte.elapsed() >= self.idle_close {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "the request moved no byte for the idle window (timed out)",
                 ));
             }
             let remaining = self.deadline.saturating_duration_since(Instant::now());

@@ -1600,6 +1600,72 @@ mod request_slot_tests {
     }
 
     #[test]
+    fn a_request_that_stops_frees_its_place_after_the_idle_window() {
+        // Outside a pass end, connections that send one byte and stop fill
+        // the open-connection cap. With `--timeout-ms` 30 s each is closed
+        // after the 10 s idle window, and a new connection is served again.
+        raise_open_file_limit();
+        let validator = ServedValidator::start("one-byte", 30_000);
+        let request = validator.health_request();
+        let mut stopped = Vec::with_capacity(TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS + 8);
+        for _ in 0..TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS {
+            let mut stream = TcpStream::connect(&validator.address).expect("connect peer");
+            stream.write_all(b"{").expect("first byte");
+            stopped.push(stream);
+        }
+        let mut full = false;
+        let started = Instant::now();
+        while !full && started.elapsed() < Duration::from_secs(5) {
+            let mut extra = TcpStream::connect(&validator.address).expect("connect one more");
+            extra
+                .set_read_timeout(Some(Duration::from_millis(500)))
+                .expect("read timeout");
+            match read_transport_line(&extra, "refusal") {
+                Ok(line) if line.contains("connections open") => full = true,
+                _ => {
+                    let _ = extra.write_all(b"{");
+                    stopped.push(extra);
+                }
+            }
+        }
+        assert!(full, "the one-byte connections did not fill the cap");
+        let started = Instant::now();
+        let answer = loop {
+            let answer = TcpStream::connect(&validator.address)
+                .map_err(|error| error.to_string())
+                .and_then(|mut stream| {
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .map_err(|error| error.to_string())?;
+                    stream
+                        .write_all(request.as_bytes())
+                        .and_then(|_| stream.write_all(b"\n"))
+                        .map_err(|error| error.to_string())?;
+                    read_transport_line(&stream, "answer after the idle window")
+                });
+            let served = answer.as_deref().is_ok_and(|line| {
+                transport_envelope_schema(line).as_deref() == Ok(TRANSPORT_HEALTH_RESPONSE_SCHEMA)
+            });
+            if served || started.elapsed() > Duration::from_secs(20) {
+                break answer;
+            }
+            thread::sleep(Duration::from_millis(250));
+        };
+        let elapsed = started.elapsed();
+        assert!(
+            answer.as_deref().is_ok_and(|line| transport_envelope_schema(line).as_deref()
+                == Ok(TRANSPORT_HEALTH_RESPONSE_SCHEMA))
+                && elapsed < Duration::from_secs(20),
+            "connections that sent one byte still held the cap after {elapsed:?}: {:?}",
+            answer.map(|line| line.chars().take(160).collect::<String>())
+        );
+        assert!(
+            pooled_transport_stream_closed(&stopped[0]),
+            "a connection that sent one byte and stopped is still open"
+        );
+    }
+
+    #[test]
     fn pass_end_cuts_a_slow_reader_at_the_hard_limit() {
         // The peer reads 64 bytes every 100 ms, so its answer (about 11 KB)
         // keeps moving for about 17 s; the pass end still ends near the 10 s

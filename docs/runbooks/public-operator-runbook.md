@@ -215,8 +215,10 @@ request holds none. Peers keep connections
 open: a validator that has proposed keeps one to every peer for its vote
 requests (`POSTFIAT_TRANSPORT_PERSISTENT_VOTE_STREAMS`, on by default, `0`
 turns it off), and catch-up keeps one per source for a pass. The service closes
-a connection with no request for 10 s (or for `--timeout-ms`, if lower);
-`--timeout-ms` bounds the whole read of a request from its first byte, the
+a connection with no request for 10 s (or for `--timeout-ms`, if lower), and
+cuts a request that moves no byte for as long, so a connection that sends a
+byte and stops frees its place; `--timeout-ms` bounds the whole read of a
+request from its first byte, the
 whole write of a catch-up answer, and each write call of other answers (one
 line each). A peer whose stream was closed
 dials again before it sends, so its round sees no error. At most 256

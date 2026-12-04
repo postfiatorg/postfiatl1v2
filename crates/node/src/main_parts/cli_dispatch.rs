@@ -361,7 +361,8 @@ const TRANSPORT_VALIDATOR_MAX_IN_FLIGHT: usize = 16;
 /// so 2 x 256 + 32 = 544 stays within the default soft limit of 1,024 with
 /// room for the validator's own outgoing streams.
 const TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS: usize = 256;
-/// An open connection with no request for this long is closed. Inside a
+/// An open connection with no request for this long is closed, and a request
+/// that moves no byte for this long is cut and its connection closed. Inside a
 /// request, `--timeout-ms` bounds the whole read from its first byte, the
 /// whole write of a catch-up answer, and each write call of other answers.
 const TRANSPORT_VALIDATOR_IDLE_CLOSE_MS: u64 = 10_000;
