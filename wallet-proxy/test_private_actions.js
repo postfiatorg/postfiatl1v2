@@ -65,8 +65,8 @@ function stub(validatorId) {
         // Shapes of crates/node/src/private_action_rpc.rs and private_action_admission.rs.
         if (request.method === 'status') return { ok: true, result: {
             ...DOMAIN, block_height: state.tip.height,
-            asset_orchard_sound_circuits_v1_activation_height: 1,
-            orchard_ingress_binding_v1_activation_height: state.bindingHeight ?? (state.tip.height + 2),
+            asset_orchard_sound_circuits_v1_activation_height: state.soundHeight ?? 1,
+            orchard_ingress_binding_v1_activation_height: state.bindingHeight === undefined ? state.tip.height + 2 : state.bindingHeight,
         } };
         if (request.method === 'private_action_submit') {
             state.submits.push(p);
@@ -534,8 +534,48 @@ async function main() {
         for (const source of [a, b]) source.state.bindingHeight = source.state.tip.height + 1;
         const recovered = await post(port, 'submit', recovery);
         assert.equal(recovered.statusCode, 202);
+        assert.equal(recovered.body.state, 'queued');
+        const saved = intent => JSON.parse(fs.readFileSync(path.join(storeDir, 'intents', intent.intent_id + '.json')));
+        assert.deepEqual(saved(recovery).acknowledged_by.sort(), [a.validatorId, b.validatorId].sort());
         for (const source of [a, b]) assert.equal(submitsFor(source, recovery.intent_id).length, 1);
+        // No local admission record when the identical batch was ordered elsewhere.
+        recoveryAction.amount++;
+        const external = withIntent(JSON.stringify(recoveryAction));
+        for (const source of [a, b]) {
+            source.state.bindingHeight = source.state.tip.height + 2;
+            source.state.submitError = 'rpc_internal';
+        }
+        await post(port, 'submit', external);
+        for (const source of [a, b]) {
+            source.state.bindingHeight = source.state.tip.height + 1;
+            source.state.submitError = 'private_action_duplicate';
+        }
+        await Promise.all([post(port, 'submit', external), post(port, 'receipt', external)]);
+        for (const source of [a, b]) {
+            assert.equal(submitsFor(source, external.intent_id).length, 2);
+            assert.deepEqual(saved(external).sources[source.validatorId], {final: false, code: 'private_action_duplicate'});
+            source.state.submitError = null;
+        }
         a.state.bindingHeight = b.state.bindingHeight = null;
+        const opening = Object.fromEntries(['g_d','pk_d','rho','psi','rcm'].map(k => [k, '11'.repeat(32)]));
+        for (const [action, code] of [
+            [{...recoveryAction, commitment_opening: opening}, 'asset_orchard_ingress_v2_commitment_opening_not_active'],
+            [JSON.parse(positive.shielded_swap_v1.action_json), 'unsupported_asset_orchard_circuit'],
+            [{...recoveryAction, amount: recoveryAction.amount + 1}, 'private_action_status_invalid'],
+        ]) {
+            if (action.swap_json) {
+                a.state.soundHeight = b.state.soundHeight = a.state.tip.height + 2;
+                action.swap_json += ' '; // distinct intent with the post-switch circuit
+            }
+            if (code === 'private_action_status_invalid') a.state.bindingHeight = b.state.bindingHeight = -1;
+            const intent = withIntent(JSON.stringify(action));
+            await post(port, 'submit', intent);
+            assert.equal(saved(intent).code, code);
+            for (const source of [a,b]) assert.equal(submitsFor(source, intent.intent_id).length, 0);
+        }
+        a.state.soundHeight = b.state.soundHeight = 1;
+        delete a.state.bindingHeight;
+        delete b.state.bindingHeight;
         a.state.submitError = 'private_action_request_invalid';
         b.state.submitError = 'private_action_request_invalid';
         const invalid = variant(10);

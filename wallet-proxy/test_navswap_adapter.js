@@ -1152,6 +1152,9 @@ async function testShieldedNavswapProverReadinessUsesLocalService() {
       assert.strictEqual(readiness.ok, true);
       assert.strictEqual(readiness.ready, true);
       assert.strictEqual(readiness.status, 'ready');
+      assert.deepEqual(readiness.chain_status, (await status(null)()).result);
+      const caps = await executeNavswapCapabilities(new Date(), status(null));
+      assert.deepEqual(caps.chain_status, readiness.chain_status);
       assert.strictEqual(readiness.params_hash, 'swap-params');
       assert.strictEqual(readiness.vk_hash, 'swap-vk');
       assert.strictEqual(readiness.prover_warm.prewarm_ready_file, '/tmp/prewarm-ready.json');
@@ -1515,6 +1518,13 @@ async function testShieldedSoundCircuitsCutoverBeforeAtAndAfterHeight() {
       assert.strictEqual(readiness.sound_circuits.active_at_next_height, false);
       assert.strictEqual(readiness.sound_circuits.swap_circuit_id, ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER);
 
+      const skew = h => async () => ({ ok: true, result: { block_height: h, asset_orchard_sound_circuits_v1_activation_height: 12 } });
+      assert.equal((await executeShieldedNavswapProverReadiness(skew(9))).ready, true);
+      assert.equal((await executeShieldedNavswapProverReadiness(skew(11))).ready, false);
+      const unavailable = await executeShieldedNavswapProverReadiness(async () => { throw new Error('RPC timeout'); });
+      assert.equal(unavailable.ready, false);
+      assert.equal(unavailable.status, 'chain_status_unavailable');
+      assert.match(unavailable.message, /chain status/i);
       serveCorruptSoundCircuits = true;
       const failedReadiness = await executeShieldedNavswapProverReadiness(status);
       assert.strictEqual(failedReadiness.ready, false);

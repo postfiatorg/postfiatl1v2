@@ -535,7 +535,7 @@ function createPrivateActions({ env = process.env, fleet = [], rpcRequest, prefi
     }
 
     function refreshStoredRefusals(record) {
-        if (record.state !== 'queued' || record.kind === 'pq_payment_v1') return;
+        if (inflight.has(record.intent_id) || record.state !== 'queued' || record.kind === 'pq_payment_v1') return;
         const legacy = Object.values(record.sources || {})
             .filter(view => view.final === false && ORCHARD_FINAL_REFUSALS.has(view.code));
         if (!legacy.length) return;
@@ -567,6 +567,9 @@ function createPrivateActions({ env = process.env, fleet = [], rpcRequest, prefi
                         return { source: source.validatorId, ok: true,
                             result: { schema: NODE_RECORD_SCHEMA, existing: true, record: report.record } };
                     }
+                    // No local reservation proves nothing about inclusion through a peer.
+                    // Submit the reserved bytes so the node checks its ordered batches.
+                    return callSource(source, 'private_action_submit', params);
                 }
                 return { source: source.validatorId, ok: false, final, code };
             }
@@ -637,7 +640,6 @@ function createPrivateActions({ env = process.env, fleet = [], rpcRequest, prefi
         const previous = store.read(request.intentId);
         if (previous) {
             checkOwner(previous, request);
-            refreshStoredRefusals(previous);
         }
         if (request.capabilityHash && !previous) store.checkCapability(request.intentId, request.capabilityHash);
         let authoritative;
@@ -679,6 +681,7 @@ function createPrivateActions({ env = process.env, fleet = [], rpcRequest, prefi
             const existing = store.read(request.intentId);
             if (existing) {
                 checkOwner(existing, request);
+                refreshStoredRefusals(existing);
                 if (existing.state === 'abandoned') {
                     // The wallet's explicit resubmit of the same bytes after an operator
                     // abandonment: the record goes back to queued and is sent again to the
@@ -753,11 +756,14 @@ function createPrivateActions({ env = process.env, fleet = [], rpcRequest, prefi
                 request = bound;
             }
         }
-        const record = store.read(request.intentId);
-        if (record) {
-            checkOwner(record, request);
-            refreshStoredRefusals(record);
-        }
+        const record = await serialized(() => {
+            const current = store.read(request.intentId);
+            if (current) {
+                checkOwner(current, request);
+                refreshStoredRefusals(current);
+            }
+            return current;
+        });
         const expected = { intent_id: request.intentId, action_hash: request.actionHash, batch_id: request.batchId };
         const pending = (state, code = null) => ({
             schema: SCHEMA, ...expected, state, transaction_id: null, inclusion_height: null, block_hash: null,

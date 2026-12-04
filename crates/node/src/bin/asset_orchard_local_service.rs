@@ -1875,6 +1875,19 @@ fn swap_circuit_order(request: &SwapActionRequest) -> io::Result<SwapCircuitOrde
     }
 }
 
+#[derive(Debug)]
+struct StaleSwapCircuit {
+    swap_id: String,
+}
+
+impl std::fmt::Display for StaleSwapCircuit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Cached swap uses a stale circuit. Reconcile inclusion before finalizing. If confirmed absent, finalize with accepted: false and use a new request_id.")
+    }
+}
+
+impl std::error::Error for StaleSwapCircuit {}
+
 fn build_and_store_swap_action(config: &Config, request: &SwapActionRequest) -> io::Result<Value> {
     let request_fingerprint = swap_action_request_fingerprint(request)?;
     let durable_work_dir = request.request_id.as_deref().map(|request_id| {
@@ -1895,6 +1908,22 @@ fn build_and_store_swap_action(config: &Config, request: &SwapActionRequest) -> 
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     "swap request_id is already bound to different immutable request fields",
+                ));
+            }
+            let (height, _, active) =
+                sound_circuits_v1_state_for_next_block_in_data_dir(&config.data_dir)?;
+            reconcile_prover_cutover_keys(height, active);
+            let action: Value =
+                serde_json::from_str(response["action_json"].as_str().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "cached swap has no action_json")
+                })?)
+                .map_err(invalid_json)?;
+            if action["circuit_id"].as_str() != Some(active_asset_orchard_swap_circuit_id(active)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    StaleSwapCircuit {
+                        swap_id: hex_field(&response, "swap_id", 96)?,
+                    },
                 ));
             }
             return Ok(response);
@@ -3663,6 +3692,12 @@ fn invalid_json(error: serde_json::Error) -> io::Error {
 }
 
 fn error_response(error: &io::Error) -> Value {
+    if let Some(stale) = error
+        .get_ref()
+        .and_then(|cause| cause.downcast_ref::<StaleSwapCircuit>())
+    {
+        return json!({"ok": false, "error": "stale_swap_circuit", "swap_id": stale.swap_id, "message": stale.to_string()});
+    }
     let code = match error.kind() {
         io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => "invalid_request",
         io::ErrorKind::NotFound => "not_found",
@@ -3890,21 +3925,28 @@ mod tests {
     }
 
     fn schedule_test_sound_circuits(store: &NodeStore, height: u32) {
+        schedule_test_amendment(
+            store,
+            postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
+            height,
+        );
+    }
+
+    fn schedule_test_amendment(store: &NodeStore, kind: &str, height: u32) {
         let mut governance = store.read_governance().expect("read governance");
         let genesis = store.read_genesis().expect("read genesis");
         governance.apply(postfiat_types::GovernanceAmendment {
-            amendment_id: format!("sound-circuits-{height}"),
+            amendment_id: format!("{kind}-{height}"),
             chain_id: genesis.chain_id.clone(),
             genesis_hash: postfiat_execution::genesis_hash(&genesis),
             protocol_version: genesis.protocol_version,
             instance_id: "local-service-test".to_string(),
-            proposal_id: format!("sound-circuits-{height}"),
-            certificate_id: format!("sound-circuits-{height}"),
+            proposal_id: format!("{kind}-{height}"),
+            certificate_id: format!("{kind}-{height}"),
             proposer: "validator-0".to_string(),
             validators: vec!["validator-0".to_string()],
             quorum: 1,
-            kind: postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT
-                .to_string(),
+            kind: kind.to_string(),
             value: height,
             activation_height: 0,
             veto_until_height: 0,
@@ -3919,72 +3961,123 @@ mod tests {
     }
 
     #[test]
-    fn private_primary_cached_response_is_idempotent() {
-        let root = asset_orchard_local_service_test_dir("primary_idempotent");
+    fn atomic_service_rejects_a_stale_swap_at_the_switch() {
+        let root = asset_orchard_local_service_test_dir("atomic-switch");
         let config = asset_orchard_local_service_test_config(&root);
         postfiat_node::init(postfiat_node::InitOptions {
             data_dir: config.data_dir.clone(),
-            chain_id: "cache-test".into(),
+            chain_id: "atomic-test".into(),
             node_id: "validator-0".into(),
             validator_count: 1,
         })
         .unwrap();
         let store = NodeStore::new(&config.data_dir);
-        schedule_test_sound_circuits(&store, 2);
-        let circuit = active_asset_orchard_private_egress_circuit_id(false);
-        let payload = json!({"circuit_id": circuit, "output_validity_action_json": json!({"circuit_id": circuit}).to_string()});
-        let mut batch_action = payload.clone();
-        batch_action["kind"] = json!("asset_orchard_private_primary_issue_v1");
-        let work_dir = private_primary_work_dir(&config, "issue", "cached-issue");
-        prepare_private_dir(&work_dir).unwrap();
-        let expected = json!({
-            "ok": true,
-            "schema": "postfiat-asset-orchard-local-private-primary-issue-action-v1",
-            "request_id": "cached-issue", "action": {"payload": payload},
-            "batch": {"actions": [batch_action]},
-        });
-        atomic_write_private_json(&work_dir.join("response.json"), &expected).unwrap();
+        schedule_test_amendment(
+            &store,
+            postfiat_types::GOVERNANCE_KIND_SHIELDED_ATOMIC_BATCH_ACTIVATION_HEIGHT,
+            1,
+        );
+        let genesis = store.read_genesis().unwrap();
+        let actions = vec![postfiat_types::ShieldedAction::ShieldedSwapV1(postfiat_types::ShieldedSwapActionPayload {
+            swap_json: json!({"schema": "postfiat-asset-orchard-swap-action-v1", "circuit_id": active_asset_orchard_swap_circuit_id(false)}).to_string(),
+        })];
+        let id = postfiat_crypto_provider::hash_hex(
+            "postfiat.shielded_action_batch.v1",
+            &serde_json::to_vec(&(
+                &genesis.chain_id,
+                postfiat_execution::genesis_hash(&genesis),
+                genesis.protocol_version,
+                "shielded",
+                &actions,
+            ))
+            .unwrap(),
+        );
+        let request = AtomicBatchRequest {
+            batches: vec![ShieldedActionBatch::new(id, actions)],
+        };
+        assert_eq!(build_atomic_batch(&config, &request).unwrap()["ok"], true);
+        schedule_test_sound_circuits(&store, 1);
+        assert!(build_atomic_batch(&config, &request)
+            .unwrap_err()
+            .to_string()
+            .contains("requires active circuit"));
+        fs::remove_dir_all(root).unwrap();
+    }
 
-        let (_, cached) =
-            cached_or_prepare_private_primary_work_dir(&config, "issue", "cached-issue").unwrap();
-        assert_eq!(cached.as_ref(), Some(&expected));
-        fs::write(work_dir.join("output-note.json"), "old note").unwrap();
-        for field in [
-            "/action/payload/circuit_id",
-            "/batch/actions/0/circuit_id",
-            "/action/payload/output_validity_action_json",
-            "/batch/actions/0/output_validity_action_json",
-        ] {
-            let mut stale = expected.clone();
-            let wrong = active_asset_orchard_private_egress_circuit_id(true);
-            *stale.pointer_mut(field).unwrap() = if field.ends_with("json") {
-                json!(json!({"circuit_id": wrong}).to_string())
-            } else {
-                json!(wrong)
-            };
-            atomic_write_private_json(&work_dir.join("response.json"), &stale).unwrap();
-            let (new_dir, cached) =
-                cached_or_prepare_private_primary_work_dir(&config, "issue", "cached-issue")
+    #[test]
+    fn private_primary_cached_response_is_idempotent() {
+        for operation in ["issue", "redeem"] {
+            let root = asset_orchard_local_service_test_dir("primary_idempotent");
+            let config = asset_orchard_local_service_test_config(&root);
+            postfiat_node::init(postfiat_node::InitOptions {
+                data_dir: config.data_dir.clone(),
+                chain_id: "cache-test".into(),
+                node_id: "validator-0".into(),
+                validator_count: 1,
+            })
+            .unwrap();
+            let store = NodeStore::new(&config.data_dir);
+            schedule_test_sound_circuits(&store, 2);
+            let circuit = active_asset_orchard_private_egress_circuit_id(false);
+            let payload = json!({"circuit_id": circuit, "output_validity_action_json": json!({"circuit_id": circuit}).to_string()});
+            let mut batch_action = payload.clone();
+            batch_action["kind"] = json!(format!("asset_orchard_private_primary_{operation}_v1"));
+            let work_dir = private_primary_work_dir(&config, operation, "cached-primary");
+            prepare_private_dir(&work_dir).unwrap();
+            let expected = json!({
+                "ok": true,
+                "schema": format!("postfiat-asset-orchard-local-private-primary-{operation}-action-v1"),
+                "request_id": "cached-primary", "action": {"payload": payload},
+                "batch": {"actions": [batch_action]},
+            });
+            atomic_write_private_json(&work_dir.join("response.json"), &expected).unwrap();
+
+            let (_, cached) =
+                cached_or_prepare_private_primary_work_dir(&config, operation, "cached-primary")
                     .unwrap();
-            assert!(cached.is_none(), "{field}");
-            assert_ne!(new_dir, work_dir);
-            assert!(new_dir.is_dir());
-            assert_eq!(
-                fs::read(work_dir.join("output-note.json")).unwrap(),
-                b"old note"
-            );
+            assert_eq!(cached.as_ref(), Some(&expected));
+            fs::write(work_dir.join("output-note.json"), "old note").unwrap();
+            for field in [
+                "/action/payload/circuit_id",
+                "/batch/actions/0/circuit_id",
+                "/action/payload/output_validity_action_json",
+                "/batch/actions/0/output_validity_action_json",
+            ] {
+                let mut stale = expected.clone();
+                let wrong = active_asset_orchard_private_egress_circuit_id(true);
+                *stale.pointer_mut(field).unwrap() = if field.ends_with("json") {
+                    json!(json!({"circuit_id": wrong}).to_string())
+                } else {
+                    json!(wrong)
+                };
+                atomic_write_private_json(&work_dir.join("response.json"), &stale).unwrap();
+                let (new_dir, cached) = cached_or_prepare_private_primary_work_dir(
+                    &config,
+                    operation,
+                    "cached-primary",
+                )
+                .unwrap();
+                assert!(cached.is_none(), "{field}");
+                assert_ne!(new_dir, work_dir);
+                assert!(new_dir.is_dir());
+                assert_eq!(
+                    fs::read(work_dir.join("output-note.json")).unwrap(),
+                    b"old note"
+                );
+            }
+
+            // Retry the same durable v2 response with next block exactly H.
+            atomic_write_private_json(&work_dir.join("response.json"), &expected).unwrap();
+            let mut tip = store.read_chain_tip().unwrap();
+            tip.height = 1;
+            store.write_chain_tip(&tip).unwrap();
+            let (_, cached) =
+                cached_or_prepare_private_primary_work_dir(&config, operation, "cached-primary")
+                    .unwrap();
+            assert!(cached.is_none());
+
+            fs::remove_dir_all(root).expect("cleanup private-primary idempotency test");
         }
-
-        // Retry the same durable v2 response with next block exactly H.
-        atomic_write_private_json(&work_dir.join("response.json"), &expected).unwrap();
-        let mut tip = store.read_chain_tip().unwrap();
-        tip.height = 1;
-        store.write_chain_tip(&tip).unwrap();
-        let (_, cached) =
-            cached_or_prepare_private_primary_work_dir(&config, "issue", "cached-issue").unwrap();
-        assert!(cached.is_none());
-
-        fs::remove_dir_all(root).expect("cleanup private-primary idempotency test");
     }
 
     #[test]
@@ -4580,6 +4673,13 @@ mod tests {
     fn asset_orchard_local_service_swap_retry_recovers_cached_response_before_note_selection() {
         let root = asset_orchard_local_service_test_dir("swap_cached_response");
         let config = asset_orchard_local_service_test_config(&root);
+        postfiat_node::init(postfiat_node::InitOptions {
+            data_dir: config.data_dir.clone(),
+            chain_id: "swap-cache".into(),
+            node_id: "validator-0".into(),
+            validator_count: 1,
+        })
+        .unwrap();
         let mut body = asset_orchard_local_service_swap_body(None, None);
         body["request_id"] = Value::String("pnok-fix-recovery-01".to_string());
         let request = parse_swap_action_request(&body).unwrap();
@@ -4593,11 +4693,26 @@ mod tests {
             "request_id": "pnok-fix-recovery-01",
             "request_fingerprint": fingerprint,
             "swap_id": "a".repeat(96),
+            "action_json": json!({"circuit_id": active_asset_orchard_swap_circuit_id(false)}).to_string(),
         });
         atomic_write_private_json(&work_dir.join("response.json"), &cached).unwrap();
 
         let recovered = build_and_store_swap_action(&config, &request).unwrap();
         assert_eq!(recovered, cached);
+        schedule_test_sound_circuits(&NodeStore::new(&config.data_dir), 1);
+        let error = build_and_store_swap_action(&config, &request).unwrap_err();
+        let refusal = error_response(&error);
+        assert_eq!(refusal["error"], "stale_swap_circuit");
+        assert_eq!(refusal["swap_id"], cached["swap_id"]);
+        assert!(refusal["message"]
+            .as_str()
+            .unwrap()
+            .contains("confirmed absent"));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(work_dir.join("response.json")).unwrap())
+                .unwrap(),
+            cached
+        );
 
         body["amount_atoms"] = Value::from(43_u64);
         let changed = parse_swap_action_request(&body).unwrap();

@@ -2897,6 +2897,7 @@ Owned_certificate request supports exactly one of --lock-id or --certificate-dig
 Tx request supports --audit-block-log for full replay verification.
 Supported response kinds: {kind_methods}.
 Batch archive response validation can bind payload hashes with --chain-id, --genesis-hash, and --protocol-version.
+shield_batch_swap reads --swap-file locally for validation and sends the original path to the server.
 Asset-Orchard shield_batch_swap requests require --block-height N (and --sound-circuits-activation-height N when scheduled); validate-response --expect-kind shield_batch_swap accepts the same flags to enforce the height-bound circuit generation.
 Use --output - to print request, wallet identity, wallet backup, or signed transaction JSON to stdout.
 The request subcommand validates the built request (id, method, params) with the same rules as validate-request --expect-kind before writing it; a request that would fail is not written.

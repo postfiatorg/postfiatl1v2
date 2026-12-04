@@ -371,6 +371,25 @@ test('private egress verifier permits public proof fields and rejects note openi
   );
 });
 
+test('prover mirror and RPC may differ by a block within the same generation', () => {
+  const base = {local_only: true, ready: true, circuit_id: 'swap', k: 15, params_hash: 'p', vk_hash: 'v'};
+  const sound_circuits = {effective_height: 12, next_height: 13, active_at_next_height: true};
+  for (const [block_height, ready] of [[13,true],[11,true],[10,false]]) {
+    const chainStatus = {block_height, asset_orchard_sound_circuits_v1_activation_height: 12};
+    assert.equal(normalizeLocalProverReadiness({...base, sound_circuits}, chainStatus).ready, ready);
+  }
+});
+
+test('legacy local prover readiness obtains missing chain context from wallet capabilities', async () => {
+  const client = new LocalAssetOrchardProverClient({fetchImpl: async url => ({
+    ok: true, json: async () => url === '/api/navswap/capabilities'
+      ? {chain_status: {block_height: 10}}
+      : {ready: true, local_only: true, circuit_id: 'swap', k: 15, prover_warm: {circuits: {swap: {params_hash: 'p', vk_hash: 'v'}}}},
+  })});
+  assert.equal((await client.readiness()).ready, true);
+  assert.equal((await client.readiness({block_height: 10, asset_orchard_sound_circuits_v1_activation_height: 11})).ready, false);
+});
+
 test('local prover readiness requires local-only K=15 hashes', () => {
   assert.deepEqual(
     normalizeLocalProverReadiness({
@@ -518,7 +537,7 @@ test('local Asset-Orchard prover client is loopback-only and verifies returned a
       return {
         ok: true,
         async json() {
-          return { ok: true, action };
+          return { ok: true, action, readiness: {ready: true, local_only: true, circuit_id: 'swap', k: 15, params_hash: 'p', vk_hash: 'v'} };
         },
       };
     },
@@ -543,9 +562,10 @@ test('local Asset-Orchard prover client is loopback-only and verifies returned a
     anchor: 'anchor-1',
     nullifier_count: 2,
     output_count: 2,
-    chainStatus: { block_height: 10 },
+    blockHeight: 10, activationHeight: null,
   });
   assert.equal(result.ok, true);
+  assert.equal(result.readiness.ready, true);
   assert.equal(calls[0].url, 'http://127.0.0.1:8789/asset-orchard/swap-actions');
   assert.equal(calls[0].options.method, 'POST');
   assert.deepEqual(JSON.parse(calls[0].options.body).note_refs, ['note-local-ref-1', 'note-local-ref-2']);

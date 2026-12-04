@@ -693,13 +693,30 @@ function hasSoundCircuitsCutoverContext(expected = {}) {
   return false;
 }
 
+function resolveProverGeneration(soundCircuits, chainState) {
+  const mirror = resolveAssetOrchardSoundCircuitsState({soundCircuits});
+  if (!Object.hasOwn(soundCircuits, 'effective_height') || typeof soundCircuits.active_at_next_height !== 'boolean') {
+    throw new Error('Incomplete local prover sound_circuits state');
+  }
+  if (chainState && (mirror.activation_height !== chainState.activation_height || mirror.active !== chainState.active)) {
+    throw new Error('Local prover generation disagrees with chain status');
+  }
+  for (const key of ['swap_circuit_id', 'private_egress_circuit_id', 'private_primary_circuit_id']) {
+    if (Object.hasOwn(soundCircuits, key) && soundCircuits[key] !== mirror[key]) {
+      throw new Error(`Local prover ${key} disagrees with its generation`);
+    }
+  }
+  return mirror;
+}
+
 export function normalizeLocalProverReadiness(payload = {}, chainStatus = payload?.chain_status) {
   const readiness = isPlainObject(payload) ? payload : {};
   const circuitId = stringField(readiness, ['circuit_id', 'circuitId']);
   const poolId = stringField(readiness, ['pool_id', 'poolId'], ASSET_ORCHARD_POOL_ID);
   const k = integerField(readiness, ['k', 'circuit_k']);
-  const paramsHash = stringField(readiness, ['params_hash', 'paramsHash']);
-  const vkHash = stringField(readiness, ['vk_hash', 'vkHash']);
+  const warmSwap = readiness.prover_warm?.circuits?.swap;
+  const paramsHash = stringField(readiness, ['params_hash', 'paramsHash']) || stringField(warmSwap || {}, ['params_hash']);
+  const vkHash = stringField(readiness, ['vk_hash', 'vkHash']) || stringField(warmSwap || {}, ['vk_hash']);
   const provingKeyHash = stringField(readiness, ['proving_key_hash', 'provingKeyHash', 'pk_hash']);
   const hasRawSoundCircuits = (
     (Object.prototype.hasOwnProperty.call(readiness, 'sound_circuits') && readiness.sound_circuits !== undefined && readiness.sound_circuits !== null)
@@ -715,11 +732,11 @@ export function normalizeLocalProverReadiness(payload = {}, chainStatus = payloa
   let soundCircuitsError = null;
   if (hasRawSoundCircuits) {
     try {
-      soundCircuits = resolveAssetOrchardSoundCircuitsState({ chainStatus, soundCircuits: rawSoundCircuits });
+      soundCircuits = resolveProverGeneration(rawSoundCircuits, chainStatus == null ? null : resolveAssetOrchardSoundCircuitsState({chainStatus}));
     } catch (error) {
       soundCircuitsError = error?.message || 'invalid sound_circuits readiness';
     }
-  } else if (!Number.isSafeInteger(chainStatus?.block_height) || chainStatus.block_height < 0
+  } else if (chainStatus?.ok === false || !Number.isSafeInteger(chainStatus?.block_height) || chainStatus.block_height < 0
       || chainStatus.asset_orchard_sound_circuits_v1_activation_height != null) {
     soundCircuitsError = 'local prover omitted sound_circuits and chain status does not confirm an unset activation height';
   }
@@ -777,6 +794,12 @@ export async function shieldedPrivateEgressDisclosureHash(disclosure, { cryptoIm
   return Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
+function readinessChainStatus(expected) {
+  if (expected.chainStatus || !hasSoundCircuitsCutoverContext(expected)) return expected.chainStatus;
+  const state = resolveAssetOrchardSoundCircuitsState(expected);
+  return {block_height: state.next_height - 1, asset_orchard_sound_circuits_v1_activation_height: state.activation_height};
+}
+
 export class LocalAssetOrchardProverClient {
   constructor({
     baseUrl = 'http://127.0.0.1:8789',
@@ -791,6 +814,15 @@ export class LocalAssetOrchardProverClient {
 
   async readiness(chainStatus) {
     const payload = await this._request('GET', '/asset-orchard/readiness');
+    if (chainStatus === undefined && !payload.chain_status && !payload.sound_circuits && !payload.service_readiness?.sound_circuits) {
+      // Older local provers omit the schedule. Ask the wallet's own gateway.
+      try {
+        const response = await this.fetchImpl('/api/navswap/capabilities', {headers: {Accept: 'application/json'}});
+        if (response.ok) chainStatus = (await response.json()).chain_status;
+      } catch {
+        // Missing authoritative context is surfaced by the normalizer below.
+      }
+    }
     return normalizeLocalProverReadiness(payload, chainStatus);
   }
 
@@ -817,7 +849,7 @@ export class LocalAssetOrchardProverClient {
       action_json_bytes: payload?.action_json_bytes || actionJson.length,
       verification,
       vault_update: payload?.vault_update || null,
-      readiness: payload?.readiness ? normalizeLocalProverReadiness(payload.readiness, expected.chainStatus) : null,
+      readiness: payload?.readiness ? normalizeLocalProverReadiness(payload.readiness, readinessChainStatus(expected)) : null,
     };
   }
 
@@ -852,7 +884,7 @@ export class LocalAssetOrchardProverClient {
       egress_json_bytes: payload?.egress_json_bytes || egressJson.length,
       verification,
       vault_update: payload?.vault_update || null,
-      readiness: payload?.readiness ? normalizeLocalProverReadiness(payload.readiness, expected.chainStatus) : null,
+      readiness: payload?.readiness ? normalizeLocalProverReadiness(payload.readiness, readinessChainStatus(expected)) : null,
     };
   }
 

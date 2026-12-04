@@ -2424,8 +2424,17 @@ wss } = runtime;
         };
     }
 
-    async function executeNavswapCapabilities(now = new Date()) {
-        return navswapCapabilities(now);
+    async function executeNavswapCapabilities(now = new Date(), rpcRequest = rpcTcpRequest) {
+        const capabilities = navswapCapabilities(now);
+        if (legacyShieldedCertificationEnabled()) {
+            try {
+                const status = await runtime.readAuthoritativeSoundCircuitsStatus(rpcRequest, 'chain_status_unavailable', 'prover readiness');
+                capabilities.chain_status = status.readinessStatus;
+            } catch {
+                capabilities.chain_status = null;
+            }
+        }
+        return capabilities;
     }
 
 

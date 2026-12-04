@@ -59,6 +59,8 @@ diff -u "$expected_inventory" "$actual_inventory"
 printf '%s  %s\n' \
   "63c2f431c3bfd6b44fee7a4caf980a332edbb5d7ca7a49fe1b12801a59dbaa15" \
   "$VENDOR/Cargo.toml" \
+  "d746835335f13837543788f7a4a4f2d4fbf5fab0e7f3f52a52e9f14c3a8b5538" \
+  "$VENDOR/Cargo.lock" \
   "3708458dee7f359ac6c9c5558023ed481be87e5372c43ebd7f2ca7ad23c12026" \
   "$VENDOR/LICENSE-APACHE" \
   "cc6e3688129428de0b1f9e35d796955f0c826671700097b26a920b3112a7a697" \

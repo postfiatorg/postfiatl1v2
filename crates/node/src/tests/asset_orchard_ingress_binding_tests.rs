@@ -1,4 +1,4 @@
-    fn setup_two_asset_ingress_fixture(
+fn setup_two_asset_ingress_fixture(
         prefix: &str,
     ) -> (
         PathBuf,
@@ -293,7 +293,7 @@
             note_seed_hex: Some(bytes_to_hex(&[80u8; 32])),
             encrypted_output_hex: None,
             ingress_file: unset_ingress_file.clone(),
-            note_file: unset_note_file,
+            note_file: unset_note_file.clone(),
             overwrite: false,
         })
         .expect("create unset ingress v2");
@@ -338,6 +338,70 @@
             "honest builder must attach commitment_opening once activation height is scheduled"
         );
 
+        for (gov, height, ingress, refusal) in [
+            (
+                &unset_gov,
+                1,
+                &honest,
+                Some("asset_orchard_ingress_v2_commitment_opening_not_active"),
+            ),
+            (
+                &active_gov,
+                ACTIVATION_HEIGHT - 1,
+                &unset_built.payload,
+                None,
+            ),
+            (
+                &active_gov,
+                ACTIVATION_HEIGHT,
+                &unset_built.payload,
+                Some("asset_orchard_ingress_v2_missing_commitment_opening"),
+            ),
+            (&active_gov, ACTIVATION_HEIGHT, &honest, None),
+        ] {
+            let result = assemble_shielded_atomic_batch_for_height(
+                &genesis,
+                gov,
+                height,
+                vec![ShieldedAction::AssetOrchardIngressV2(ingress.clone())],
+            );
+            if let Some(code) = refusal {
+                assert!(result.unwrap_err().to_string().contains(code));
+            } else {
+                result.unwrap();
+            }
+        }
+        let old_batch = build_shielded_action_batch(
+            &genesis,
+            vec![ShieldedAction::AssetOrchardIngressV2(
+                unset_built.payload.clone(),
+            )],
+        )
+        .unwrap();
+        let refreshed = reconcile_cached_issue_ingress(
+            &genesis,
+            &active_gov,
+            ACTIVATION_HEIGHT,
+            old_batch.clone(),
+            &unset_note_file,
+        )
+        .unwrap();
+        assert_ne!(old_batch.batch_id, refreshed.batch_id);
+        verify_shielded_action_batch_id(&genesis, &refreshed).unwrap();
+        let [ShieldedAction::AssetOrchardIngressV2(bound)] = refreshed.actions.as_slice() else {
+            panic!("expected bound ingress")
+        };
+        let mut original = bound.clone();
+        assert!(original.commitment_opening.take().is_some());
+        assert_eq!(original, unset_built.payload);
+        assert!(reconcile_cached_issue_ingress(
+            &genesis,
+            &active_gov,
+            ACTIVATION_HEIGHT,
+            old_batch,
+            &note_file
+        )
+        .is_err());
         let genesis_hash_32 =
             asset_orchard_domain_genesis_hash(&genesis_hash(&genesis)).expect("genesis hash 32");
 

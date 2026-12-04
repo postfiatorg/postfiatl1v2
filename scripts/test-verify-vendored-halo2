@@ -4,7 +4,7 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 if [[ $# -eq 0 ]]; then
-  git clone --quiet https://github.com/zcash/halo2.git "$work/upstream"
+  git clone --quiet --filter=blob:none --no-checkout https://github.com/zcash/halo2.git "$work/upstream"
   git -C "$work/upstream" checkout --quiet --detach f6200adaa6ca064d8d2eaa6fcc5e2671232d7249
   set -- "$work/upstream"
 fi
@@ -12,8 +12,24 @@ mkdir -p "$work/repo/scripts" "$work/repo/third_party"
 cp "$root/scripts/verify-vendored-halo2" "$work/repo/scripts/"
 cp -R "$root/third_party/halo2_proofs" "$work/repo/third_party/"
 "$work/repo/scripts/verify-vendored-halo2" "$@"
-echo '# edited package manifest' >> "$work/repo/third_party/halo2_proofs/Cargo.toml"
-if "$work/repo/scripts/verify-vendored-halo2" "$@"; then
-  echo 'edited Cargo.toml passed provenance verification' >&2
-  exit 1
-fi
+vendor="$work/repo/third_party/halo2_proofs"
+expect_refusal() {
+  local reason=$1
+  shift
+  if "$work/repo/scripts/verify-vendored-halo2" "$@" >"$work/result" 2>&1; then
+    echo "tampered vendor tree passed, expected $reason" >&2
+    exit 1
+  fi
+  grep -F -- "$reason" "$work/result" || { cat "$work/result" >&2; exit 1; }
+}
+
+for name in Cargo.toml Cargo.lock; do
+  echo '# modified' >> "$vendor/$name"
+  expect_refusal "$name: FAILED" "$@"
+  cp "$root/third_party/halo2_proofs/$name" "$vendor/$name"
+done
+touch "$vendor/build.rs"
+expect_refusal 'Only in VENDORED: build.rs' "$@"
+rm "$vendor/build.rs"
+echo '// modified' >> "$vendor/src/lib.rs"
+expect_refusal 'Halo2 local patch hash' "$@"

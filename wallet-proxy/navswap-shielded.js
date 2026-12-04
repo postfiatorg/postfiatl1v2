@@ -1096,12 +1096,31 @@ wss } = runtime;
         }
         try {
             const state = resolveAssetOrchardSoundCircuitsState({ chainStatus });
-            return { chainStatus, state };
+            return { chainStatus, state, readinessStatus: {
+                block_height: state.block_height,
+                asset_orchard_sound_circuits_v1_activation_height: state.activation_height,
+            } };
         } catch (error) {
             const err = new Error(error?.message || `Chain status response was missing or malformed for ${actionLabel}.`);
             err.code = errorCode;
             throw err;
         }
+    }
+
+    function resolveProverGeneration(soundCircuits, chainState) {
+        const mirror = resolveAssetOrchardSoundCircuitsState({soundCircuits});
+        if (!Object.hasOwn(soundCircuits, 'effective_height') || typeof soundCircuits.active_at_next_height !== 'boolean') {
+            throw new Error('Incomplete local prover sound_circuits state');
+        }
+        if (chainState && (mirror.activation_height !== chainState.activation_height || mirror.active !== chainState.active)) {
+            throw new Error('Local prover generation disagrees with chain status');
+        }
+        for (const key of ['swap_circuit_id', 'private_egress_circuit_id', 'private_primary_circuit_id']) {
+            if (Object.hasOwn(soundCircuits, key) && soundCircuits[key] !== mirror[key]) {
+                throw new Error(`Local prover ${key} disagrees with its generation`);
+            }
+        }
+        return mirror;
     }
 
     async function executeShieldedNavswapProverReadiness(rpcRequest = rpcTcpRequest) {
@@ -1126,21 +1145,25 @@ wss } = runtime;
         try {
             const service = await fetchJsonWithTimeout(config.readiness_endpoint, config.timeout_ms);
             const proverWarm = service?.prover_warm || null;
-            let soundCircuitsValid = true;
+            let chainStatus;
             let soundCircuitsError = null;
+            let errorStatus;
             try {
-                const { chainStatus, state } = await readAuthoritativeSoundCircuitsStatus(
-                    rpcRequest, 'sound_circuits_status_invalid', 'prover readiness',
+                const authoritative = await readAuthoritativeSoundCircuitsStatus(
+                    rpcRequest, 'chain_status_unavailable', 'prover readiness',
                 );
+                chainStatus = authoritative.readinessStatus;
+                errorStatus = 'sound_circuits_status_invalid';
                 if (service?.sound_circuits != null) {
-                    resolveAssetOrchardSoundCircuitsState({ chainStatus, soundCircuits: service.sound_circuits });
-                } else if (state.activation_height !== null) {
+                    resolveProverGeneration(service.sound_circuits, authoritative.state);
+                } else if (authoritative.state.activation_height !== null) {
                     throw new Error('local prover omitted sound_circuits for a governed activation height');
                 }
             } catch (error) {
-                soundCircuitsValid = false;
+                errorStatus ??= 'chain_status_unavailable';
                 soundCircuitsError = error.message;
             }
+            const soundCircuitsValid = soundCircuitsError === null;
             const ready = Boolean(proverWarm?.ready) && service?.ready !== false && soundCircuitsValid;
             return {
                 ok: true,
@@ -1149,15 +1172,18 @@ wss } = runtime;
                 local_only: true,
                 ready,
                 status: !soundCircuitsValid
-                    ? 'sound_circuits_status_invalid'
+                    ? errorStatus
                     : proverWarm?.status || (service?.ready ? 'service_ready_without_prover_state' : 'service_not_ready'),
                 message: !soundCircuitsValid
-                    ? `Asset-Orchard local prover service reported unreadable sound-circuits state: ${soundCircuitsError}`
+                    ? (errorStatus === 'chain_status_unavailable'
+                        ? `Could not read validator chain status: ${soundCircuitsError}`
+                        : `Invalid local prover sound-circuits state: ${soundCircuitsError}`)
                     : ready
                         ? 'Asset-Orchard local prover service is warm.'
                         : 'Asset-Orchard local prover service is reachable; prover may still be warming.',
                 pool_id: service?.pool_id || ASSET_ORCHARD_POOL_ID,
                 circuit_id: service?.circuit_id || 'asset-orchard-swap-v1',
+                chain_status: chainStatus,
                 sound_circuits: service?.sound_circuits || null,
                 ...(soundCircuitsError ? { sound_circuits_error: soundCircuitsError } : {}),
                 k: service?.k || 15,
@@ -3301,6 +3327,7 @@ newNavswapRunId,
 parseShieldedPrivateEgressJson,
 parseShieldedSwapActionJson,
 resolveAssetOrchardSoundCircuitsState,
+readAuthoritativeSoundCircuitsStatus,
 runShieldedLaggardCatchUp,
 runShieldedRpcCatchUp,
 shellQuote,

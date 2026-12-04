@@ -869,38 +869,68 @@ fn resolve_published_swap(
         .ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "PFTL swap journal entry missing")
         })?;
-    if entry.state == PftlSwapJournalState::Committed {
-        mark_committed_note_index(state, &entry)?;
+    let already_committed = entry.state == PftlSwapJournalState::Committed;
+    if !already_committed && entry.state != PftlSwapJournalState::Published {
         return Ok(entry);
     }
-    if entry.state != PftlSwapJournalState::Published {
-        return Ok(entry);
-    }
-    let batch_hash = entry.batch_hash.as_ref().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "published swap has no batch hash",
-        )
-    })?;
+    let batch_hash = entry
+        .batch_hash
+        .as_ref()
+        .ok_or_else(|| invalid_data("published swap has no batch hash"))?;
     let processed = config
         .processed_batch_dir
         .join(certified_round_batch_file_name(batch_hash));
-    if !processed.exists() {
+    if already_committed {
+        // Normal status reads still work after the processed archive rotates. An
+        // interrupted index update or a legacy duplicate needs the actual batch.
+        let index = load_private_note_index(config)?;
+        let mut outputs = index
+            .notes
+            .values()
+            .filter(|r| r.swap_id == entry.swap_id && r.state != PrivateNoteStateV1::Discarded);
+        if outputs
+            .next()
+            .is_some_and(|r| r.state != PrivateNoteStateV1::Pending)
+            && outputs.next().is_none()
+        {
+            return Ok(entry);
+        }
+    } else if !processed.exists() {
         return Ok(entry);
     }
-    let processed_payload = fs::read_to_string(&processed)?;
-    if processed_payload.len() > MAX_PRIVATE_STATE_FILE_BYTES {
-        return Err(invalid_data(
-            "processed swap batch exceeds private file bound",
-        ));
-    }
+    let batch_file = if already_committed && !processed.exists() {
+        let attempt = entry
+            .transitions
+            .iter()
+            .filter(|t| t.state == PftlSwapJournalState::Proving)
+            .count();
+        config
+            .private_dir
+            .join("work")
+            .join(&entry.swap_id)
+            .join(format!("attempt-{attempt}"))
+            .join("prepared-batch.json")
+    } else {
+        processed
+    };
+    let bytes = read_bounded_file(
+        &batch_file,
+        MAX_PRIVATE_STATE_FILE_BYTES,
+        "committed swap batch",
+    )?;
     let processed_batch: ShieldedActionBatch =
-        serde_json::from_str(&processed_payload).map_err(invalid_data)?;
-    if processed_batch.batch_id != *batch_hash {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "processed swap batch identity mismatch",
-        ));
+        serde_json::from_slice(&bytes).map_err(invalid_data)?;
+    if &processed_batch.batch_id != batch_hash {
+        return Err(invalid_data("processed swap batch identity mismatch"));
+    }
+    if already_committed {
+        // The journal already attests finality. Bind these actions to its recorded hash.
+        postfiat_node::verify_shielded_action_batch_id(
+            &NodeStore::new(&config.data_dir).read_genesis()?,
+            &processed_batch,
+        )?;
+        mark_committed_note_index(state, &entry, &processed_batch)?;
+        return Ok(entry);
     }
     let canonical_processed_payload =
         serde_json::to_string(&processed_batch).map_err(invalid_data)?;
@@ -917,7 +947,10 @@ fn resolve_published_swap(
             BTreeMap::from([(finality_stage.to_string(), finality.verification_ns)]);
         record_pftl_swap_stage_timings(&config.journal_file, idempotency_key, &finality_timing)?;
     }
-    let committed = transition_pftl_swap_journal_entry(
+    // Finality is verified. Persist the index first so a restart can finish
+    // the journal transition by replaying this same certified batch.
+    mark_committed_note_index(state, &entry, &processed_batch)?;
+    transition_pftl_swap_journal_entry(
         &config.journal_file,
         idempotency_key,
         PftlSwapJournalState::Committed,
@@ -925,9 +958,7 @@ fn resolve_published_swap(
         Some(finality.committed_height),
         Some(finality.certificate_ref),
         None,
-    )?;
-    mark_committed_note_index(state, &committed)?;
-    Ok(committed)
+    )
 }
 
 fn verify_processed_swap_finality(
@@ -1029,22 +1060,63 @@ fn transition_swap_journal(
     )
 }
 
-fn mark_committed_note_index(state: &RuntimeState, entry: &PftlSwapJournalEntry) -> io::Result<()> {
+fn mark_committed_note_index(
+    state: &RuntimeState,
+    entry: &PftlSwapJournalEntry,
+    batch: &ShieldedActionBatch,
+) -> io::Result<()> {
     let config = &state.config;
     let _note_index = state
         .note_index_lock
         .lock()
         .map_err(|_| invalid_data("private note index lock poisoned"))?;
     let mut index = load_private_note_index(config)?;
-    let quote = find_pftl_swap_quote(&config.quote_store_file, &entry.quote_id)?;
+    use PrivateNoteStateV1::*;
+    let outputs: Vec<_> = batch
+        .actions
+        .iter()
+        .filter_map(|action| match action {
+            ShieldedAction::AssetOrchardPrivatePrimaryIssueV1(primary)
+            | ShieldedAction::AssetOrchardPrivatePrimaryRedeemV1(primary) => {
+                Some(primary.output_commitment.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    if outputs.is_empty()
+        || outputs.iter().any(|cm| {
+            !index
+                .notes
+                .get(*cm)
+                .is_some_and(|r| r.swap_id == entry.swap_id && r.state != Discarded)
+        })
+    {
+        return Err(invalid_data(
+            "committed primary output missing from the swap note index",
+        ));
+    }
+    let output_state = if batch
+        .actions
+        .iter()
+        .any(|a| matches!(a, ShieldedAction::AssetOrchardPrivateEgressV1(_)))
+    {
+        Egressed
+    } else {
+        Spendable
+    };
     for (commitment, record) in &mut index.notes {
         if record.swap_id == entry.swap_id {
-            let next = if quote.output_mode == PftlSwapOutputMode::Private {
-                PrivateNoteStateV1::Spendable
-            } else {
-                PrivateNoteStateV1::Egressed
-            };
-            transition_private_note_state(record, next)?;
+            if outputs.contains(&commitment.as_str()) {
+                if record.state == Pending {
+                    transition_private_note_state(record, output_state)?;
+                }
+            } else if record.state == Pending {
+                transition_private_note_state(record, Discarded)?;
+            } else if matches!(record.state, Spendable | Egressed) {
+                // Older releases could promote both attempts. Only a verified
+                // committed batch can establish that this output never landed.
+                record.state = Discarded;
+            }
         }
         let reference_hash = hash_hex(
             "postfiat.pftl_swap.input_reference.v1",
@@ -1062,10 +1134,6 @@ fn committed_output_note_refs(
     entry: &PftlSwapJournalEntry,
 ) -> io::Result<Vec<String>> {
     if entry.state != PftlSwapJournalState::Committed {
-        return Ok(Vec::new());
-    }
-    let quote = find_pftl_swap_quote(&config.quote_store_file, &entry.quote_id)?;
-    if quote.output_mode != PftlSwapOutputMode::Private {
         return Ok(Vec::new());
     }
     let index = load_private_note_index(config)?;
@@ -1265,6 +1333,19 @@ fn prepare_issue_swap(
     let (ingress_batch, ingress_output_commitment, issue_request) = if ingress_batch_file.exists() {
         let ingress_batch: ShieldedActionBatch =
             read_private_json(&ingress_batch_file, "durable issue ingress batch")?;
+        let store = NodeStore::new(&config.data_dir);
+        let height = store
+            .read_chain_tip()?
+            .height
+            .checked_add(1)
+            .ok_or_else(|| invalid_data("block height overflow"))?;
+        let ingress_batch = postfiat_node::reconcile_cached_issue_ingress(
+            &store.read_genesis()?,
+            &store.read_governance()?,
+            height,
+            ingress_batch,
+            &first_attempt_dir.join("ingress-note.json"),
+        )?;
         let ingress_output_commitment = ingress_output_commitment(&ingress_batch)?.to_string();
         let issue_request = request_file
             .exists()
@@ -1940,6 +2021,18 @@ fn prover_sound_circuits_match(
         && sound["effective_height"] == json!(height)
         && sound["next_height"].as_u64() == Some(next)
         && sound["active_at_next_height"].as_bool() == Some(active)
+        && sound["swap_circuit_id"].as_str()
+            == Some(postfiat_privacy_orchard::active_asset_orchard_swap_circuit_id(active))
+        && ["private_egress_circuit_id", "private_primary_circuit_id"]
+            .iter()
+            .all(|key| {
+                sound[*key].as_str()
+                    == Some(
+                        postfiat_privacy_orchard::active_asset_orchard_private_egress_circuit_id(
+                            active,
+                        ),
+                    )
+            })
 }
 
 fn readiness_report(state: &RuntimeState) -> Value {
@@ -1996,11 +2089,14 @@ fn readiness_report(state: &RuntimeState) -> Value {
         });
     let sound_state =
         postfiat_node::sound_circuits_v1_state_for_next_block_in_data_dir(&config.data_dir);
+    let generation_matches = asset_service.as_ref().ok().is_some_and(|report| {
+        sound_state
+            .as_ref()
+            .is_ok_and(|state| prover_sound_circuits_match(report, *state))
+    });
     let asset_service_matches = asset_service.as_ref().ok().is_some_and(|report| {
         report["ready"].as_bool() == Some(true)
-            && sound_state
-                .as_ref()
-                .is_ok_and(|state| prover_sound_circuits_match(report, *state))
+            && generation_matches
             && report["mirror"]["height"].as_u64() == expected_height
             && report["mirror"]["state_root"].as_str() == expected_state_root
             && report["capabilities"]["private_primary_proof_timing_schema"].as_str()
@@ -2076,6 +2172,7 @@ fn readiness_report(state: &RuntimeState) -> Value {
             "redeem_quote": result_status(&redeem),
             "asset_service": {
                 "ok": asset_service.is_ok(),
+                "generation_matches": generation_matches,
                 "mirror_matches": asset_service_matches,
                 "report": public_asset_service,
             },
@@ -2862,6 +2959,13 @@ mod tests {
     }
 
     fn processed_finality_fixture(label: &str) -> ProcessedFinalityFixture {
+        processed_finality_with_actions(label, Vec::new())
+    }
+
+    fn processed_finality_with_actions(
+        label: &str,
+        actions: Vec<ShieldedAction>,
+    ) -> ProcessedFinalityFixture {
         let config = test_config(label);
         let root = config
             .private_dir
@@ -2902,12 +3006,14 @@ mod tests {
                 .expect("stage shared validator registry");
         }
 
-        let batch_hash = "ab".repeat(48);
-        let batch = ShieldedActionBatch::new(batch_hash.clone(), Vec::new());
-        let payload = serde_json::to_string(&batch).expect("serialize finality test batch");
-        let genesis = NodeStore::new(&config.data_dir)
-            .read_genesis()
-            .expect("read finality test genesis");
+        let genesis = NodeStore::new(&config.data_dir).read_genesis().unwrap();
+        let batch = if actions.is_empty() {
+            ShieldedActionBatch::new("ab".repeat(48), actions)
+        } else {
+            postfiat_node::build_atomic_shielded_action_batch(&genesis, actions).unwrap()
+        };
+        let batch_hash = batch.batch_id.clone();
+        let payload = serde_json::to_string(&batch).unwrap();
         let payload_hash = batch_archive_payload_hash(&genesis, "shielded", &batch_hash, &payload)
             .expect("hash finality test batch");
         let (domain, validators) =
@@ -3320,6 +3426,217 @@ mod tests {
         assert_ne!(request_id, pftl_swap_proving_request_id(&"cd".repeat(48)));
     }
 
+    fn test_state(config: Config) -> RuntimeState {
+        RuntimeState {
+            config,
+            active_connections: AtomicUsize::new(0),
+            swap_active: AtomicBool::new(false),
+            private_state_lock: Mutex::new(()),
+            note_index_lock: Mutex::new(()),
+            principal_rates: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    #[test]
+    fn committed_reproof_skips_previously_discarded_note() {
+        check_committed_reproof(false, false);
+    }
+
+    #[test]
+    fn committed_reproof_discards_pending_note_after_crash() {
+        check_committed_reproof(true, false);
+    }
+
+    #[test]
+    fn committed_reproof_with_egress_leaves_no_spendable_output() {
+        check_committed_reproof(true, true);
+    }
+
+    fn check_committed_reproof(crashed: bool, egress: bool) {
+        let old = "11".repeat(32);
+        let new = "22".repeat(32);
+        let primary = postfiat_types::AssetOrchardPrivatePrimaryIssueActionPayload {
+            version: 1,
+            schema: String::new(),
+            pool_id: String::new(),
+            route_id: String::new(),
+            subscriber: String::new(),
+            ethereum_recipient: String::new(),
+            reservation_id: String::new(),
+            subscription_nonce: String::new(),
+            route_epoch: 1,
+            policy_epoch: 1,
+            policy_hash: String::new(),
+            pricing_nav_epoch: 1,
+            pricing_reserve_packet_hash: String::new(),
+            mint_amount_atoms: 1,
+            settlement_value_atoms: 1,
+            expires_at_height: 1,
+            output_commitment: new.clone(),
+            encrypted_output: String::new(),
+            output_validity_action_json: String::new(),
+            proof_system_id: String::new(),
+            circuit_id: postfiat_privacy_orchard::active_asset_orchard_private_egress_circuit_id(
+                true,
+            )
+            .into(),
+            pool_domain: String::new(),
+            anchor: String::new(),
+            nullifier: String::new(),
+            randomized_verification_key: String::new(),
+            settlement_asset_tag_lo: 1,
+            settlement_asset_tag_hi: 1,
+            native_nav_asset_tag_lo: 1,
+            native_nav_asset_tag_hi: 1,
+            primary_binding_hash: String::new(),
+            proof: String::new(),
+            spend_authorization_signature: String::new(),
+        };
+        let action = if crashed {
+            ShieldedAction::AssetOrchardPrivatePrimaryRedeemV1(primary)
+        } else {
+            ShieldedAction::AssetOrchardPrivatePrimaryIssueV1(primary)
+        };
+        let mut actions = vec![action];
+        if egress {
+            let vectors: Value = serde_json::from_str(include_str!(
+                "../../tests/fixtures/private-actions-v1/vectors.json"
+            ))
+            .unwrap();
+            let vector = vectors["positive"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["kind"] == "asset_orchard_private_egress_v1")
+                .unwrap();
+            actions.push(serde_json::from_str(vector["action_json"].as_str().unwrap()).unwrap());
+        }
+        let fixture = processed_finality_with_actions("commit-reproof", actions);
+        let state = test_state(fixture.config);
+        let config = &state.config;
+
+        let swap = "aa".repeat(48);
+        let id = "retry";
+        let mut journal = postfiat_node::PftlSwapJournalV1::default();
+        use PftlSwapJournalState::*;
+        journal.entries.insert(
+            id.into(),
+            PftlSwapJournalEntry {
+                swap_id: swap.clone(),
+                quote_id: "66".repeat(48),
+                idempotency_key: id.into(),
+                intent_hash: "33".repeat(48),
+                principal: format!("pf{}", "44".repeat(20)),
+                controlled_wallet_id: "wallet".into(),
+                input_reference_hash: "55".repeat(48),
+                direction: if crashed {
+                    PftlSwapDirection::Redeem
+                } else {
+                    PftlSwapDirection::Issue
+                },
+                input_amount_atoms: 1,
+                minimum_output_amount_atoms: 1,
+                state: Proving,
+                batch_hash: None,
+                committed_height: None,
+                certificate_ref: None,
+                transitions: vec![postfiat_node::PftlSwapJournalTransition {
+                    state: Proving,
+                    at_unix_ms: 1,
+                    at_monotonic_ns: 1,
+                    reason: None,
+                }],
+                timing: None,
+            },
+        );
+        postfiat_node::persist_pftl_swap_journal(&config.journal_file, &journal).unwrap();
+        let index_note = |commitment: &str| {
+            let path = config
+                .asset_service_vault_dir
+                .join(format!("{commitment}.json"));
+            write_private_json(&path, &json!({"fixture": true})).unwrap();
+            index_pending_output_note(&state, commitment, &path, &swap).unwrap();
+        };
+        index_note(&old);
+        postfiat_node::recover_pftl_swap_journal(&config.journal_file).unwrap();
+        if !crashed {
+            discard_pending_output_notes(&state, &swap).unwrap();
+        }
+        transition_swap_journal(&state, id, Proving, None, None, None, None).unwrap();
+        index_note(&new);
+        for next in [Prepared, Published] {
+            transition_swap_journal(
+                &state,
+                id,
+                next,
+                Some(fixture.batch_hash.clone()),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        }
+        fs::write(
+            config
+                .processed_batch_dir
+                .join(certified_round_batch_file_name(&fixture.batch_hash)),
+            fixture.payload,
+        )
+        .unwrap();
+        let pending = load_private_note_index(config).unwrap();
+        let expected = if egress {
+            Vec::new()
+        } else {
+            vec![new.clone()]
+        };
+        for read in 0..4 {
+            if read == 1 {
+                // Older versions could persist Committed just before the index write.
+                persist_private_note_index(config, &pending).unwrap();
+                let dir = config
+                    .private_dir
+                    .join("work")
+                    .join(&swap)
+                    .join("attempt-2");
+                prepare_private_dir(&dir).unwrap();
+                fs::rename(
+                    config
+                        .processed_batch_dir
+                        .join(certified_round_batch_file_name(&fixture.batch_hash)),
+                    dir.join("prepared-batch.json"),
+                )
+                .unwrap();
+            }
+            if read == 2 {
+                // Repair an index written by a version which promoted both attempts.
+                let mut duplicate = load_private_note_index(config).unwrap();
+                duplicate.notes.get_mut(&old).unwrap().state = PrivateNoteStateV1::Spendable;
+                persist_private_note_index(config, &duplicate).unwrap();
+            }
+            let entry = resolve_published_swap(&state, id).unwrap();
+            assert_eq!(entry.state, Committed);
+            assert_eq!(
+                committed_output_note_refs(config, &entry).unwrap(),
+                expected
+            );
+            assert_eq!(resolve_indexed_note(&state, &new, true).is_ok(), !egress);
+            assert_eq!(
+                load_private_note_index(config).unwrap().notes[&new].state,
+                if egress {
+                    PrivateNoteStateV1::Egressed
+                } else {
+                    PrivateNoteStateV1::Spendable
+                }
+            );
+            assert!(resolve_indexed_note(&state, &old, true).is_err());
+            assert_eq!(
+                load_private_note_index(config).unwrap().notes[&old].state,
+                PrivateNoteStateV1::Discarded
+            );
+        }
+        fs::remove_dir_all(fixture.root).unwrap();
+    }
+
     #[test]
     fn private_note_state_machine_is_fail_closed() {
         let mut record = PrivateNoteRecordV1 {
@@ -3536,6 +3853,37 @@ mod tests {
         );
     }
 
+    fn activate_sound_circuits(store: &NodeStore) {
+        let height = 1;
+        let kind =
+            postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT;
+        let mut governance = store.read_governance().expect("read governance");
+        let genesis = store.read_genesis().expect("read genesis");
+        governance.apply(postfiat_types::GovernanceAmendment {
+            amendment_id: format!("{kind}-{height}"),
+            chain_id: genesis.chain_id.clone(),
+            genesis_hash: postfiat_execution::genesis_hash(&genesis),
+            protocol_version: genesis.protocol_version,
+            instance_id: "local-service-test".to_string(),
+            proposal_id: format!("{kind}-{height}"),
+            certificate_id: format!("{kind}-{height}"),
+            proposer: "validator-0".to_string(),
+            validators: vec!["validator-0".to_string()],
+            quorum: 1,
+            kind: kind.to_string(),
+            value: height,
+            activation_height: 0,
+            veto_until_height: 0,
+            paused: false,
+            support: vec!["validator-0".to_string()],
+            votes: Vec::new(),
+            signed_authorizations: Vec::new(),
+        });
+        store
+            .write_governance(&governance)
+            .expect("write governance");
+    }
+
     #[test]
     fn stale_private_primary_response_is_a_cache_miss() {
         let config = test_config("stale-private-primary");
@@ -3546,27 +3894,84 @@ mod tests {
             validator_count: 1,
         })
         .unwrap();
-        let dir = config
-            .asset_service_vault_dir
-            .join("private-primary-work/issue/retry");
-        prepare_private_dir(&dir).unwrap();
-        let circuit =
-            postfiat_privacy_orchard::active_asset_orchard_private_egress_circuit_id(true);
-        let payload = json!({"circuit_id": circuit, "output_validity_action_json": json!({"circuit_id": circuit}).to_string()});
-        let mut action = payload.clone();
-        action["kind"] = json!("asset_orchard_private_primary_issue_v1");
-        write_private_json(
-            &dir.join("response.json"),
-            &json!({
-                "ok": true, "verification": {"verified": true}, "request_id": "retry",
-                "action": {"payload": payload}, "batch": {"actions": [action]},
-            }),
-        )
-        .unwrap();
-        assert!(load_cached_primary_response(&config, "issue", "retry")
-            .unwrap()
-            .is_none());
+        let store = NodeStore::new(&config.data_dir);
+        for active in [false, true] {
+            if active {
+                activate_sound_circuits(&store);
+            }
+            for operation in ["issue", "redeem"] {
+                let dir = config
+                    .asset_service_vault_dir
+                    .join("private-primary-work")
+                    .join(operation)
+                    .join("retry");
+                prepare_private_dir(&dir).unwrap();
+                for cached_active in [false, true] {
+                    let circuit =
+                        postfiat_privacy_orchard::active_asset_orchard_private_egress_circuit_id(
+                            cached_active,
+                        );
+                    let payload = json!({"circuit_id": circuit, "output_validity_action_json": json!({"circuit_id": circuit}).to_string()});
+                    let mut action = payload.clone();
+                    action["kind"] = json!(format!("asset_orchard_private_primary_{operation}_v1"));
+                    let response = json!({"ok": true, "verification": {"verified": true}, "request_id":"retry",
+                        "action": {"payload": payload}, "batch": {"actions":[action]}});
+                    write_private_json(&dir.join("response.json"), &response).unwrap();
+                    let cached = load_cached_primary_response(&config, operation, "retry").unwrap();
+                    assert_eq!(cached, (active == cached_active).then_some(response));
+                }
+            }
+        }
         fs::remove_dir_all(config.private_dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn readiness_report_checks_all_resident_prover_circuit_ids() {
+        let mut config = test_config("resident-generation");
+        postfiat_node::init(postfiat_node::InitOptions {
+            data_dir: config.data_dir.clone(),
+            chain_id: "readiness-test".into(),
+            node_id: "validator-0".into(),
+            validator_count: 1,
+        })
+        .unwrap();
+        activate_sound_circuits(&NodeStore::new(&config.data_dir));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        config.asset_service_address = listener.local_addr().unwrap();
+        let state = test_state(config);
+        for field in [
+            None,
+            Some("swap_circuit_id"),
+            Some("private_egress_circuit_id"),
+            Some("private_primary_circuit_id"),
+        ] {
+            let mut sound = json!({"effective_height":1,"next_height":1,"active_at_next_height":true,
+                "swap_circuit_id":postfiat_privacy_orchard::active_asset_orchard_swap_circuit_id(true),
+                "private_egress_circuit_id":postfiat_privacy_orchard::active_asset_orchard_private_egress_circuit_id(true),
+                "private_primary_circuit_id":postfiat_privacy_orchard::active_asset_orchard_private_egress_circuit_id(true)});
+            if let Some(field) = field {
+                sound[field] = json!("stale");
+            }
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    read_http_request(&mut stream, 1024).unwrap();
+                    let body = json!({"ready":true,"sound_circuits":sound}).to_string();
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
+                });
+                let report = readiness_report(&state);
+                assert_eq!(
+                    report["checks"]["asset_service"]["generation_matches"],
+                    field.is_none()
+                );
+            });
+        }
+        fs::remove_dir_all(state.config.private_dir.parent().unwrap()).unwrap();
     }
 
     #[test]

@@ -36,6 +36,7 @@ hashes and the normalized source patch against upstream (using
 `Cargo.toml.orig` for the upstream manifest). It separately pins the SHA-256
 of the packaged `Cargo.toml` that Cargo builds,
 `63c2f431c3bfd6b44fee7a4caf980a332edbb5d7ca7a49fe1b12801a59dbaa15`.
+It also pins the packaged `Cargo.lock` for standalone builds.
 Updating this vendor requires a new cryptography review and
 updated proof/circuit compatibility vectors; editing the expected hash alone is
 not review.

@@ -266,6 +266,70 @@ pub fn private_primary_response_matches_generation(
             })
 }
 
+/// Reuse the original burn and note on a prepublication retry. Only the
+/// opening and the derived batch ID change when an old deposit needs binding.
+pub fn reconcile_cached_issue_ingress(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+    height: u64,
+    batch: ShieldedActionBatch,
+    note_path: &Path,
+) -> io::Result<ShieldedActionBatch> {
+    verify_shielded_action_batch_id(genesis, &batch)?;
+    let [ShieldedAction::AssetOrchardIngressV2(ingress)] = batch.actions.as_slice() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected cached issue ingress shape",
+        ));
+    };
+    if batch.atomic {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "cached issue ingress cannot be atomic",
+        ));
+    }
+    let rules = asset_execution_compatibility_for_genesis_and_governance(genesis, governance);
+    if rules.orchard_ingress_binding_v1_active(height) && ingress.commitment_opening.is_none() {
+        let note: AssetOrchardWalletNote =
+            read_json_file(note_path, "cached issue ingress wallet note")?;
+        let mut bound = ingress.clone();
+        bound.commitment_opening = Some(asset_orchard_ingress_commitment_opening_from_public(
+            &note.note,
+        ));
+        check_client_ingress_binding(genesis, &rules, height, &bound)?;
+        return build_shielded_action_batch(
+            genesis,
+            vec![ShieldedAction::AssetOrchardIngressV2(bound)],
+        );
+    }
+    check_client_ingress_binding(genesis, &rules, height, ingress)?;
+    Ok(batch)
+}
+
+fn check_client_ingress_binding(
+    genesis: &Genesis,
+    rules: &AssetExecutionCompatibility,
+    height: u64,
+    ingress: &AssetOrchardIngressV2ActionPayload,
+) -> io::Result<()> {
+    if rules.orchard_ingress_binding_v1_activation_height.is_none()
+        && ingress.commitment_opening.is_some()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            ASSET_ORCHARD_INGRESS_V2_COMMITMENT_OPENING_NOT_ACTIVE,
+        ));
+    }
+    if ingress.commitment_opening.is_some() || rules.orchard_ingress_binding_v1_active(height) {
+        validate_asset_orchard_ingress_v2_commitment_binding(genesis, ingress).map_err(
+            |(code, message)| {
+                io::Error::new(io::ErrorKind::InvalidInput, format!("{code}: {message}"))
+            },
+        )?;
+    }
+    Ok(())
+}
+
 /// Client-side assembly only. Use the same governance snapshot and height as
 /// the atomic wrapper. Consensus hashing and replay use the original builder.
 pub fn assemble_shielded_atomic_batch_for_height(
@@ -274,12 +338,15 @@ pub fn assemble_shielded_atomic_batch_for_height(
     height: u64,
     actions: Vec<ShieldedAction>,
 ) -> io::Result<ShieldedActionBatch> {
-    let active = asset_execution_compatibility_for_genesis_and_governance(genesis, governance)
-        .asset_orchard_sound_circuits_v1_active(height);
+    let rules = asset_execution_compatibility_for_genesis_and_governance(genesis, governance);
+    let active = rules.asset_orchard_sound_circuits_v1_active(height);
     let egress_id =
         postfiat_privacy_orchard::active_asset_orchard_private_egress_circuit_id(active);
     for action in &actions {
         match action {
+            ShieldedAction::AssetOrchardIngressV2(ingress) => {
+                check_client_ingress_binding(genesis, &rules, height, ingress)?;
+            }
             ShieldedAction::ShieldedSwapV1(swap) => {
                 // ShieldedSwapV1 also carries the separate, non-Asset-Orchard swap.
                 #[derive(Deserialize)]
@@ -386,7 +453,6 @@ pub fn create_shielded_atomic_batch(
         actions,
     )?;
     consensus_artifacts::check_pq_block(&genesis, &governance, execution_height, [&batch])?;
-    reject_unset_orchard_ingress_binding_openings(&genesis, &governance, &batch)?;
     write_shielded_action_batch_file(&options.batch_file, &batch)?;
     Ok(batch)
 }
