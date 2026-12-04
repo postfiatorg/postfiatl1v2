@@ -1027,8 +1027,9 @@ pub(super) fn transport_validator_serve_inner(
     // request close, requests already read are answered.
     let pass_ending = Arc::new(std::sync::atomic::AtomicBool::new(false));
     // Set on a real shutdown, or once the pass-end grace has passed: a
-    // request waiting for a slot then gets a `connection` rejection instead
-    // of an answer.
+    // request waiting for a slot then stops waiting and is refused as
+    // `connection` (recorded and logged; usually not delivered, as its stream
+    // is shut down in the same step).
     let answers_cut = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut refused_streams = std::collections::VecDeque::<(Instant, TcpStream)>::new();
     let mut handles = Vec::with_capacity(max_connections);
@@ -1206,12 +1207,13 @@ pub(super) fn transport_validator_serve_inner(
     }
     // The pass accepts no more. Connections waiting for their next request
     // close within one idle poll (250 ms), a request still arriving is cut
-    // within two (250-500 ms); requests already read (being answered or
-    // waiting for a slot) get `TRANSPORT_VALIDATOR_PASS_END_GRACE_MS`. Then,
-    // or at once on a shutdown, every stream still open is shut down: an
-    // answer being written is cut, a request waiting for a slot gets a
-    // `connection` rejection, and work already running (an answer being
-    // built, an event line) finishes without a peer to wait for.
+    // within 250-500 ms; requests already read (being answered or waiting
+    // for a slot) get `TRANSPORT_VALIDATOR_PASS_END_GRACE_MS`. Then, or at
+    // once on a shutdown, every stream still open is shut down in one step:
+    // an answer being written is cut, and a request waiting for a slot is
+    // refused as `connection`, recorded and logged but usually not delivered.
+    // So no peer holds the pass end past the grace; work already running at
+    // the cut (an answer being built, an event line) still finishes.
     pass_ending.store(true, Ordering::Release);
     let pass_ended = Instant::now();
     let grace = Duration::from_millis(TRANSPORT_VALIDATOR_PASS_END_GRACE_MS);
@@ -1393,8 +1395,9 @@ fn wait_for_transport_validator_request(
 /// Reads one request after its first byte has arrived. `--timeout-ms` bounds
 /// the whole read, not each read call, so a peer sending a byte now and then
 /// cannot hold the connection; once the pass ends, a request still arriving
-/// gets one idle poll more and is then cut. The slot is taken after this
-/// returns, when the whole request has arrived.
+/// is cut within 250-500 ms (the reader sees the pass end at its next 250 ms
+/// poll and allows one poll more). The slot is taken after this returns, when
+/// the whole request has arrived.
 fn read_transport_validator_request(
     stream: &TcpStream,
     request_slots: &TransportValidatorRequestSlots,
@@ -1618,10 +1621,11 @@ fn handle_transport_validator_connection(
             }
         }
         // A request that has arrived waits for a slot also after the pass has
-        // ended (the requests holding the slots finish); only a shutdown stops
-        // the wait, and the peer then gets a `connection` rejection. Waiting
-        // requests have no order: a freed slot goes to whichever waiter wakes
-        // first, not to the oldest.
+        // ended, until the pass-end grace has passed or a shutdown. Then the
+        // wait stops and the request is refused as `connection`: recorded and
+        // logged, but usually not delivered, because the same step of the
+        // pass end shuts its stream down. Waiting requests have no order: a
+        // freed slot goes to whichever waiter wakes first, not to the oldest.
         let Some(slot) = acquire_transport_validator_in_flight_permit(
             &request_slots.slots,
             &request_slots.answers_cut,

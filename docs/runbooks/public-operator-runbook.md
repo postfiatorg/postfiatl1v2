@@ -216,8 +216,9 @@ open: a validator that has proposed keeps one to every peer for its vote
 requests (`POSTFIAT_TRANSPORT_PERSISTENT_VOTE_STREAMS`, on by default, `0`
 turns it off), and catch-up keeps one per source for a pass. The service closes
 a connection with no request for 10 s (or for `--timeout-ms`, if lower);
-`--timeout-ms` bounds the whole read of a request from its first byte, and
-each write call of its answer. A peer whose stream was closed
+`--timeout-ms` bounds the whole read of a request from its first byte, the
+whole write of a catch-up answer, and each write call of other answers (one
+line each). A peer whose stream was closed
 dials again before it sends, so its round sees no error. At most 256
 connections stay open (each takes two file descriptors); one more gets a
 `postfiat-transport-validator-serve-rejection-v1` line of kind `connection`
@@ -225,10 +226,15 @@ and is closed, as is a connection for which the system refuses a thread.
 Each open connection has a thread, so the unit's `TasksMax` must cover 256
 connections, about 3 threads per peer for outgoing requests and about 64
 others: 392 at 25 validators, 617 at 100; the example units set 1,024.
-`--max-connections` counts accepts per pass: at the end of a
-pass, waiting connections close at once, a request still arriving is cut
-after 250 ms, and requests already read are answered before the next pass
-binds the port again. Before this change (N13 of
+`--max-connections` counts accepts per pass. At the end of a pass,
+connections waiting for their next request close within 250 ms, a request
+still arriving is cut within 250-500 ms, and requests already read get 3 s to
+be answered. Then every stream still open is shut down: an answer the peer
+does not read is cut, so no peer holds the pass end past those 3 s; work
+already running (an answer being built) still finishes. A request still
+waiting for a slot at that point, or at a shutdown, is refused as
+`connection`; the refusal is recorded and logged but usually not delivered,
+as its stream is shut down in the same step. Before this change (N13 of
 3 December 2026) an open connection held its slot until its idle timeout, so
 at 16 validators and more the pooled vote streams alone took every slot and the
 chain stopped. A rolling upgrade of 16 or more validators still meets that fault
