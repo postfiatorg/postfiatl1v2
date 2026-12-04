@@ -159,6 +159,7 @@ nav:
           - XRP-Style Transactions: python/xrp-style-transactions.md
           - Examples: python/examples.md
           - Python RPC Client Runbook: runbooks/python-rpc-client.md
+          - RPC Upgrade Compatibility Audit: runbooks/rpc-upgrade-audit.md
       - Wallets:
           - Transparent Wallet: wallets/transparent-wallet.md
           - Web Wallet: wallets/web-wallet.md

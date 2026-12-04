@@ -1,0 +1,24 @@
+{
+  "schema": "postfiat.rpc-upgrade-capture.v1",
+  "release": "release-B",
+  "methods": {
+    "account": {
+      "account-1": {
+        "params": {
+          "address": "fixture"
+        },
+        "response": {
+          "version": "postfiat-local-rpc-v1",
+          "id": "account-1",
+          "ok": false,
+          "result": null,
+          "error": {
+            "code": "rpc_error",
+            "message": "fixture account error"
+          },
+          "events": []
+        }
+      }
+    }
+  }
+}
