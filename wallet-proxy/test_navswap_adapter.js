@@ -1153,8 +1153,14 @@ async function testShieldedNavswapProverReadinessUsesLocalService() {
       assert.strictEqual(readiness.ready, true);
       assert.strictEqual(readiness.status, 'ready');
       assert.deepEqual(readiness.chain_status, (await status(null)()).result);
-      const caps = await executeNavswapCapabilities(new Date(), status(null));
-      assert.deepEqual(caps.chain_status, readiness.chain_status);
+      for (const certification of [undefined, 'off', 'on']) {
+        await withEnvAsync({ WALLET_PROXY_LEGACY_SHIELDED_CERTIFICATION: certification }, async () => {
+          const caps = await executeNavswapCapabilities(new Date(), status(null));
+          assert.deepEqual(caps.chain_status, readiness.chain_status);
+          const unavailable = await executeNavswapCapabilities(new Date(), async () => { throw new Error('RPC timeout'); });
+          assert.equal(unavailable.chain_status, null);
+        });
+      }
       assert.strictEqual(readiness.params_hash, 'swap-params');
       assert.strictEqual(readiness.vk_hash, 'swap-vk');
       assert.strictEqual(readiness.prover_warm.prewarm_ready_file, '/tmp/prewarm-ready.json');
@@ -1460,6 +1466,7 @@ async function testShieldedSoundCircuitsCutoverBeforeAtAndAfterHeight() {
   // Verify executeShieldedNavswapProverReadiness propagates sound_circuits from local service
   // and fails closed (ready=false) when sound_circuits reports an error.
   let serveCorruptSoundCircuits = false;
+  let circuitOverrides = {};
   const localService = http.createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     if (serveCorruptSoundCircuits) {
@@ -1499,6 +1506,7 @@ async function testShieldedSoundCircuitsCutoverBeforeAtAndAfterHeight() {
         swap_circuit_id: ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER,
         private_egress_circuit_id: ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER,
         private_primary_circuit_id: ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER,
+        ...circuitOverrides,
       },
       prover_warm: { ready: true, status: 'ready', circuits: { swap: { params_hash: 'p', vk_hash: 'v' } } },
     }));
@@ -1525,6 +1533,17 @@ async function testShieldedSoundCircuitsCutoverBeforeAtAndAfterHeight() {
       assert.equal(unavailable.ready, false);
       assert.equal(unavailable.status, 'chain_status_unavailable');
       assert.match(unavailable.message, /chain status/i);
+      for (circuitOverrides of [
+        { error: 'InvalidData' },
+        { error: '' },
+        { swap_circuit_id: undefined },
+        { private_egress_circuit_id: undefined },
+        { private_primary_circuit_id: undefined },
+      ]) {
+        const incomplete = await executeShieldedNavswapProverReadiness(status);
+        assert.equal(incomplete.ready, false);
+        assert.equal(incomplete.status, 'sound_circuits_status_invalid');
+      }
       serveCorruptSoundCircuits = true;
       const failedReadiness = await executeShieldedNavswapProverReadiness(status);
       assert.strictEqual(failedReadiness.ready, false);

@@ -805,10 +805,13 @@ fn shielded_prewarm_enabled(env_name: &str, default: bool) -> bool {
         .ok()
         .map(|value| {
             let value = value.trim();
-            if value.is_empty() || value.eq_ignore_ascii_case("off") {
+            if value.is_empty() {
                 return default;
             }
-            !(value == "0" || value.eq_ignore_ascii_case("false") || value.eq_ignore_ascii_case("no"))
+            !(value == "0"
+                || value.eq_ignore_ascii_case("off")
+                || value.eq_ignore_ascii_case("false")
+                || value.eq_ignore_ascii_case("no"))
         })
         .unwrap_or(default)
 }
@@ -818,21 +821,33 @@ fn shielded_prewarm_enabled(env_name: &str, default: bool) -> bool {
 fn explicitly_disabled_verifier_prewarm_skips_both_keys() {
     // Isolate the process environment from the other transport tests.
     const CHILD: &str = "POSTFIAT_TEST_PREWARM_CHILD";
-    if std::env::var_os(CHILD).is_some() {
-        assert!(!shielded_prewarm_enabled(PREWARM_SHIELDED_VERIFIER_ENV, false));
+    if let Ok(mode) = std::env::var(CHILD) {
+        let requested = mode == "components";
+        assert_eq!(shielded_prewarm_enabled(PREWARM_SHIELDED_VERIFIER_ENV, false), requested);
+        if requested {
+            assert!(!shielded_prewarm_enabled(PREWARM_ASSET_ORCHARD_SWAP_VERIFIER_ENV, true));
+            assert!(!shielded_prewarm_enabled(PREWARM_ASSET_ORCHARD_PRIVATE_EGRESS_VERIFIER_ENV, true));
+        }
         let report = prewarm_shielded_verifier_cache("disabled test").unwrap();
-        assert!(!report.requested);
+        assert_eq!(report.requested, requested);
         assert!(!report.asset_orchard_swap_verifier_warm);
         assert!(!report.asset_orchard_private_egress_verifier_warm);
         return;
     }
-    for value in ["0", "false", "no", "OFF", "  "] {
+    for (mode, master, component) in [
+        ("master", "0", "1"),
+        ("master", "false", "1"),
+        ("master", "no", "1"),
+        ("master", "OFF", "1"),
+        ("master", "  ", "1"),
+        ("components", "1", " off "),
+    ] {
         assert!(std::process::Command::new(std::env::current_exe().unwrap())
             .arg("explicitly_disabled_verifier_prewarm_skips_both_keys")
-            .env(CHILD, "1")
-            .env(PREWARM_SHIELDED_VERIFIER_ENV, value)
-            .env(PREWARM_ASSET_ORCHARD_SWAP_VERIFIER_ENV, "1")
-            .env(PREWARM_ASSET_ORCHARD_PRIVATE_EGRESS_VERIFIER_ENV, "1")
+            .env(CHILD, mode)
+            .env(PREWARM_SHIELDED_VERIFIER_ENV, master)
+            .env(PREWARM_ASSET_ORCHARD_SWAP_VERIFIER_ENV, component)
+            .env(PREWARM_ASSET_ORCHARD_PRIVATE_EGRESS_VERIFIER_ENV, component)
             .status()
             .unwrap()
             .success());

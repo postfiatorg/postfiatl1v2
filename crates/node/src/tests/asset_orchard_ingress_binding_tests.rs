@@ -386,6 +386,24 @@ fn setup_two_asset_ingress_fixture(
             &unset_note_file,
         )
         .unwrap();
+        let before_ratification = reconcile_cached_issue_ingress(
+            &genesis,
+            &unset_gov,
+            ACTIVATION_HEIGHT - 1,
+            old_batch.clone(),
+            &unset_note_file,
+        )
+        .unwrap();
+        assert_eq!(before_ratification, old_batch);
+        let scheduled = reconcile_cached_issue_ingress(
+            &genesis,
+            &active_gov,
+            ACTIVATION_HEIGHT - 1,
+            old_batch.clone(),
+            &unset_note_file,
+        )
+        .unwrap();
+        assert_eq!(scheduled.batch_id, refreshed.batch_id);
         assert_ne!(old_batch.batch_id, refreshed.batch_id);
         verify_shielded_action_batch_id(&genesis, &refreshed).unwrap();
         let [ShieldedAction::AssetOrchardIngressV2(bound)] = refreshed.actions.as_slice() else {

@@ -289,7 +289,9 @@ pub fn reconcile_cached_issue_ingress(
         ));
     }
     let rules = asset_execution_compatibility_for_genesis_and_governance(genesis, governance);
-    if rules.orchard_ingress_binding_v1_active(height) && ingress.commitment_opening.is_none() {
+    if rules.orchard_ingress_binding_v1_activation_height.is_some()
+        && ingress.commitment_opening.is_none()
+    {
         let note: AssetOrchardWalletNote =
             read_json_file(note_path, "cached issue ingress wallet note")?;
         let mut bound = ingress.clone();

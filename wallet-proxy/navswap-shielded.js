@@ -1108,15 +1108,18 @@ wss } = runtime;
     }
 
     function resolveProverGeneration(soundCircuits, chainState) {
+        if (soundCircuits?.error != null) {
+            throw new Error(`Local prover reported a sound_circuits error: ${soundCircuits.error}`);
+        }
         const mirror = resolveAssetOrchardSoundCircuitsState({soundCircuits});
         if (!Object.hasOwn(soundCircuits, 'effective_height') || typeof soundCircuits.active_at_next_height !== 'boolean') {
             throw new Error('Incomplete local prover sound_circuits state');
         }
-        if (chainState && (mirror.activation_height !== chainState.activation_height || mirror.active !== chainState.active)) {
+        if (mirror.activation_height !== chainState.activation_height || mirror.active !== chainState.active) {
             throw new Error('Local prover generation disagrees with chain status');
         }
         for (const key of ['swap_circuit_id', 'private_egress_circuit_id', 'private_primary_circuit_id']) {
-            if (Object.hasOwn(soundCircuits, key) && soundCircuits[key] !== mirror[key]) {
+            if (soundCircuits[key] !== mirror[key]) {
                 throw new Error(`Local prover ${key} disagrees with its generation`);
             }
         }
