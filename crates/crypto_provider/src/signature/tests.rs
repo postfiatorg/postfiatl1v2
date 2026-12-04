@@ -802,8 +802,15 @@ fn slh_pure_verification_matches_all_nist_external_256s_cases() {
         assert_eq!(group.len(), 14);
         for case in group {
             let bytes = |field: &str| hex_to_bytes(case[field].as_str().unwrap()).unwrap();
+            let sig = bytes("signature");
             let expected = if case["testPassed"].as_bool().unwrap() {
                 Ok(())
+            } else if sig.len() != scheme.signature_len() {
+                Err(SignatureError::InvalidSignatureLength {
+                    scheme,
+                    expected: scheme.signature_len(),
+                    actual: sig.len(),
+                })
             } else {
                 Err(SignatureError::VerificationFailed { scheme })
             };
@@ -813,7 +820,7 @@ fn slh_pure_verification_matches_all_nist_external_256s_cases() {
                     &bytes("pk"),
                     &bytes("context"),
                     &bytes("message"),
-                    &bytes("signature")
+                    &sig
                 ),
                 expected,
                 "tcId {}",
