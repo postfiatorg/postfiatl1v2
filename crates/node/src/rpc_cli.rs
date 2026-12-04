@@ -6401,6 +6401,8 @@ mod catch_up_source_not_ahead_tests {
             fastpay_committee: None,
             orchard_ingress_binding_v1_activation_height: None,
             orchard_ingress_binding_v1_active: None,
+            asset_orchard_sound_circuits_v1_activation_height: None,
+            asset_orchard_sound_circuits_v1_active: None,
         }
     }
 
@@ -6465,6 +6467,8 @@ mod oversized_reply_tests {
             fastpay_committee: None,
             orchard_ingress_binding_v1_activation_height: None,
             orchard_ingress_binding_v1_active: None,
+            asset_orchard_sound_circuits_v1_activation_height: None,
+            asset_orchard_sound_circuits_v1_active: None,
         }
     }
 

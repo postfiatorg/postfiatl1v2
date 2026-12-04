@@ -11,6 +11,9 @@ fn two_browser_wallets_and_orchard_migration() {
     let mut schedule = crate::tests::pq_payment_activation::amendment(&f.genesis, 1);
     schedule.kind = "pq_payment_rehearsal_v1:fee:2".into();
     governance.apply(schedule);
+    let mut sound_circuits = crate::tests::pq_payment_activation::amendment(&f.genesis, 1);
+    sound_circuits.kind = GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT.into();
+    governance.apply(sound_circuits);
     disk.write_governance(&governance).unwrap();
     let key = |name: &str, seed| {
         let path = f.dir.join(name);

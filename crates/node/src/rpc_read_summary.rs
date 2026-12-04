@@ -248,6 +248,7 @@ pub fn status_from_rpc_read_summary(data_dir: &Path) -> io::Result<Option<(Statu
     let report = status_report_from_parts(StatusReportParts {
         genesis: &genesis,
         governance_orchard_activation_height: orchard_ingress_binding_v1_activation_height,
+        governance_sound_circuits_activation_height: None,
         state,
         deployment_identity,
         active_nav_profiles,

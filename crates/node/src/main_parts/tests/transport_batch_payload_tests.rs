@@ -6061,6 +6061,8 @@ mod transport_batch_payload_tests {
             fastpay_committee: None,
             orchard_ingress_binding_v1_activation_height: None,
             orchard_ingress_binding_v1_active: None,
+            asset_orchard_sound_circuits_v1_activation_height: None,
+            asset_orchard_sound_circuits_v1_active: None,
         };
         let batch_json = r#"{"schema":"test-batch","batch_id":"batch-1"}"#;
         let proposal_json = serde_json::json!({

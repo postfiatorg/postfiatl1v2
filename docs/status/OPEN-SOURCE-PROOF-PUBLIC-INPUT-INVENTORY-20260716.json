@@ -3,9 +3,9 @@
   "audit_date": "2026-08-02",
   "baseline_commit": "bfe0ded03033085ab1db9df274f93cc41d0d2690",
   "source_hashes": {
-    "crates/privacy_orchard/src/asset_orchard.rs": "187a742085453f6dff6c3972626c79c8f9f8336e154118fd404e7bdd90acfa86",
-    "crates/privacy_orchard/src/asset_orchard_circuit.rs": "91b616b8fd562e0bba1ccc7cbe1cc17d5ee003928686f420ce9b39efcf59be55",
-    "crates/privacy_orchard/src/verify.rs": "f0f8f017cbf4b3b3d667008bac3a8be04122377cbf1ffa46662c4629678a086b",
+    "crates/privacy_orchard/src/asset_orchard.rs": "00400991596de687b302ac6efe2151436569d392d76206ab109aedaf67a38b4f",
+    "crates/privacy_orchard/src/asset_orchard_circuit.rs": "7b0072b44793e83ec72e9c4c3bf15093aef92c5c22f5018a7d610c932d04ca4f",
+    "crates/privacy_orchard/src/verify.rs": "0d364c5c749466b77bbf8dcb17dbc796603a0ad8849d8bffeac5de45a6f07549",
     "crates/execution/src/nav_sp1_verifier.rs": "04ba754797c122c326e71fe2ed99452f559f387367b4128c0979eb6574d4ff54",
     "crates/nav_reserve_protocol/src/lib.rs": "8de1f518993479564da9bd6c400826490cd4875abf8fd18ecc0008216b8ce228",
     "crates/proofs/src/lib.rs": "6ad08dd265fc25958daf6e0ae3d55bbecaa13cdebdcafc9739c2d682d0eb4527",
@@ -119,15 +119,19 @@
     "crates/types/src/market_nav_asset_types.rs": "c7ad8d745bce6a2ed67a10162f4675cbaf0543304ddea5cb2602892a24cf59fc",
     "crates/ethereum-contracts/src/ERC20BridgeVaultL1.sol": "0ccced8deed6a10d1ec631c7b78cfa14dcf5b5490cf50a9ca4bfcd1cdc6aa08a",
     "crates/execution/src/vault_bridge_profile_resolution.rs": "8ffdb016183c6afce588c08625b00071bab0c231506d1065787a963c9962ae16",
-    "crates/node/src/execution_actions.rs": "e15e88effcdd6c180205732761b8d75fd948b742b09bcd17a5b35f556eae8fe1"
+    "crates/node/src/execution_actions.rs": "5ed9e0d0f9b3f4eff0f11050f935cb3540d60c3853ef603a6264bf84eafd1b07"
   },
   "systems": [
     {
       "name": "AssetOrchard swap",
       "status": "live",
       "proof_system_id": "postfiat.privacy.asset-orchard-halo2.v1",
-      "live_circuit_id": "asset_orchard.swap.pricing_bound.v4",
-      "replay_only_circuit_id": "asset_orchard.swap.pricing_bound.v3",
+      "live_circuit_id": "asset_orchard.swap.pricing_bound.v5",
+      "replay_only_circuit_id": "asset_orchard.swap.pricing_bound.v4",
+      "replay_only_circuit_ids": [
+        "asset_orchard.swap.pricing_bound.v4",
+        "asset_orchard.swap.pricing_bound.v3"
+      ],
       "public_instance_length": 28,
       "public_instance_layout_hash": "4a97e6254fe6ce1416723ebc0908f6a2a617a8d223f902905a91d7f006a8d1e8cee4cb2ccd81decd29c85b4a2c0f7ed1",
       "public_instances": [
@@ -287,14 +291,18 @@
         "RedPallas spend signatures over the action sighash",
         "nullifier uniqueness and replicated-state availability"
       ],
-      "compatibility_note": "H_action retains the v3 proof-binding constant while live proof verification requires the v4 VK; replay v3 is reachable only through the archive policy. Circuit selection, not H_action alone, prevents cross-version acceptance."
+      "compatibility_note": "H_action retains the v3 proof-binding constant while circuit selection is strictly height-gated by governed asset_orchard_sound_circuits_v1_activation_height: below H (or unset), live verification requires v4, v3 is archive-replay-only, and v5 is refused on every path; at and after H, every path including archive replay requires v5. Circuit selection, not H_action alone, prevents cross-version acceptance."
     },
     {
       "name": "AssetOrchard private egress",
       "status": "live",
       "proof_system_id": "postfiat.privacy.asset-orchard-halo2.v1",
-      "live_circuit_id": "asset_orchard.private_egress.v2",
-      "replay_only_circuit_id": "asset_orchard.private_egress.v1",
+      "live_circuit_id": "asset_orchard.private_egress.v3",
+      "replay_only_circuit_id": "asset_orchard.private_egress.v2",
+      "replay_only_circuit_ids": [
+        "asset_orchard.private_egress.v2",
+        "asset_orchard.private_egress.v1"
+      ],
       "public_instance_length": 13,
       "public_instance_layout_hash": "21e4ba88556d23e3d1c53d3f309ee90bc6321a9f6f8e7b1662083e2d712c9d576020248dd1727b2ca154e8203d09dc44",
       "public_instances": [
@@ -341,7 +349,7 @@
         {
           "index": 8,
           "name": "fee",
-          "binding": "v1 action requires zero"
+          "binding": "constant-constrained to zero in circuit and required zero by host validation"
         },
         {
           "index": 9,
@@ -376,7 +384,7 @@
         "RedPallas spend signature",
         "nullifier uniqueness and public-credit state transition"
       ],
-      "compatibility_note": "H_action retains the v1 proof-binding constant while live proof verification requires the v2 VK; v1 is archive-replay-only."
+      "compatibility_note": "H_action retains the v1 proof-binding constant while circuit selection is strictly height-gated by governed asset_orchard_sound_circuits_v1_activation_height: below H (or unset), live verification requires v2, v1 is archive-replay-only, and v3 is refused on every path; at and after H, every path including archive replay requires v3."
     },
     {
       "name": "Legacy NAV SP1 Groth16 aggregate",
@@ -1305,8 +1313,8 @@
       "name": "PFT lane export egress",
       "status": "guest identity committed from two matching reproducible builds; no proof generated and no verifier constructed with this key yet",
       "proof_system_id": "sp1-pft-lane-export-v1",
-      "program_vkey": "0x00801ddc04cb6ebe5f3daa7991ac41475742f4f8db32364da7c5cadcb8f46cce",
-      "elf_sha256": "2337d76ca0014a9d187588d092acc58a92f7323194d7ed4c69136ee8ec48b995",
+      "program_vkey": "0x001330e502da2e71d539f4b6b59568e22e9e10972caf99e3d73f0b61dd80874a",
+      "elf_sha256": "bae70338a535aa2be63c9481fbce5a24caf43b30673198554a64b5099d510a78",
       "program": "programs/pft-lane-export",
       "withdrawal_public_values_schema": "postfiat.pfusdc.egress_public_values.v1",
       "checkpoint_public_values_schema": "postfiat.pfusdc.checkpoint_public_values.v1",
@@ -1683,6 +1691,14 @@
     "scope": "Re-pin of execution_actions.rs for the orchard_ingress_binding_v1 activation height. No SP1 proof statement, public-value layout, route policy or ELF changed.",
     "sources": {
       "crates/node/src/execution_actions.rs": "Re-pinned. Adds orchard_ingress_binding_v1_activation_height to governance scheduling, materialized current-value read, earliest-wins not-earlier refusal, supersession/rollback replay verification, and execution compatibility; refuses commitment_opening while activation height is unset, accepts valid commitment_opening in the pre-activation scheduled window, and requires valid commitment_opening and disclosed-egress governed policy enforcement from activation onward. The Ethereum ingress route policy selection is unchanged."
+    }
+  },
+  "governance_amendment_replay_source_refresh": {
+    "date": "2026-12-03",
+    "branch": "fix/governance-amendment-replay",
+    "scope": "Re-pin of execution_actions.rs for generalized governance supersession and rollback replay verification. No proof statement, public-value layout, route policy, execution rule, or ELF changed.",
+    "sources": {
+      "crates/node/src/execution_actions.rs": "Re-pinned. Removes governance_amendment_has_materialized_current_value and recorded_superseded_current_value so expected_governance_amendment_supersessions_with_previous and expected_governance_amendment_rollbacks_with_previous always compute expected previous_value by replaying GovernanceState through governance_amendment_current_value. Execution, state roots, and ingress route policy selection are unchanged."
     }
   }
 }

@@ -1474,6 +1474,8 @@ pub fn status(options: NodeOptions) -> io::Result<StatusReport> {
         genesis: &genesis,
         governance_orchard_activation_height:
             postfiat_types::orchard_ingress_binding_v1_activation_height(&genesis, &governance),
+        governance_sound_circuits_activation_height: governance
+            .asset_orchard_sound_circuits_v1_activation_height(),
         state,
         deployment_identity,
         active_nav_profiles,
@@ -1530,6 +1532,7 @@ pub(super) fn storage_commitment_version(
 pub(super) struct StatusReportParts<'a> {
     pub(super) genesis: &'a Genesis,
     pub(super) governance_orchard_activation_height: Option<u64>,
+    pub(super) governance_sound_circuits_activation_height: Option<u64>,
     pub(super) state: NodeState,
     pub(super) deployment_identity: DeploymentRuntimeIdentity,
     pub(super) active_nav_profiles: Vec<postfiat_types::ActiveNavProfileStatus>,
@@ -1547,6 +1550,7 @@ pub(super) fn status_report_from_parts(parts: StatusReportParts<'_>) -> StatusRe
     let StatusReportParts {
         genesis,
         governance_orchard_activation_height,
+        governance_sound_circuits_activation_height,
         state,
         deployment_identity,
         active_nav_profiles,
@@ -1595,7 +1599,11 @@ pub(super) fn status_report_from_parts(parts: StatusReportParts<'_>) -> StatusRe
         fastpay_committee,
         orchard_ingress_binding_v1_activation_height: governance_orchard_activation_height,
         orchard_ingress_binding_v1_active: governance_orchard_activation_height
-            .map(|activation_height| block_height >= activation_height),
+            .map(|activation_height| activation_height > 0 && block_height >= activation_height),
+        asset_orchard_sound_circuits_v1_activation_height:
+            governance_sound_circuits_activation_height,
+        asset_orchard_sound_circuits_v1_active: governance_sound_circuits_activation_height
+            .map(|activation_height| activation_height > 0 && block_height >= activation_height),
     }
 }
 

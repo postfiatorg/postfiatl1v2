@@ -4427,6 +4427,7 @@ fn build_governance_batch_proposal(
     verify_storage_commitment_action_readiness(store, &genesis, &batch, &chain_tip)?;
     ensure_governance_batch_lifecycle_ready(&genesis, &batch, block_height)?;
     ensure_orchard_ingress_binding_v1_activation_earlier(&genesis, &governance, &batch)?;
+    ensure_asset_orchard_sound_circuits_v1_activation_earlier(&governance, &batch)?;
     let receipts = crate::execution_actions::execute_governance_batch_with_replay(
         &mut governance,
         Some(&mut ledger),

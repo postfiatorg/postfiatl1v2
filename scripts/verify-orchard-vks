@@ -46,8 +46,8 @@ done
 
 echo "== Embedded and replay verifying-key artifacts against their pins"
 cargo test --locked --release -p "$PACKAGE" --lib vk 2>&1 | tee "$work/pins.log"
-grep -Eq '^test result: ok\. 14 passed; 0 failed' "$work/pins.log" || {
-  echo "expected 14 passing verifying-key pin tests" >&2
+grep -Eq '^test result: ok\. 16 passed; 0 failed' "$work/pins.log" || {
+  echo "expected 16 passing verifying-key pin tests" >&2
   exit 1
 }
 
