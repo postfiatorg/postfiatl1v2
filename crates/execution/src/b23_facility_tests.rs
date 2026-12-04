@@ -547,6 +547,18 @@ fn b23_legacy_hash_baseline() {
         .is_none());
 }
 
+/// H7 records the intended builder contract for an aggregate with no eligible value.
+#[test]
+#[ignore = "known defect H7: zero aggregate value must yield an absent overlay"]
+fn zero_value_overlay_should_be_absent() {
+    let (_, ledger, _, _) = facility_fixture(false);
+    let route = &ledger.pftl_uniswap_routes[0];
+    assert!(route.settlement_reserve_atoms > 0);
+    let overlay = nav_subscription_reserve_overlay_for_asset(&ledger, &route.native_nav_asset_id)
+        .expect("registered fixture asset");
+    assert!(overlay.is_none(), "zero-value reserve overlay must be absent");
+}
+
 fn enable_facility(
     ledger: &mut LedgerState,
     redeem: &mut PftlUniswapPrimaryRedeemOperation,
@@ -1166,15 +1178,3 @@ mod atomic;
 
 #[path = "navcoin_vault_safety_tests.rs"]
 mod navcoin_vault_safety;
-
-/// H7 records the intended builder contract for an aggregate with no eligible value.
-#[test]
-#[ignore = "known defect H7: zero aggregate value must yield an absent overlay"]
-fn zero_value_overlay_should_be_absent() {
-    let (_, ledger, _, _) = facility_fixture(false);
-    let route = &ledger.pftl_uniswap_routes[0];
-    assert!(route.settlement_reserve_atoms > 0);
-    let overlay = nav_subscription_reserve_overlay_for_asset(&ledger, &route.native_nav_asset_id)
-        .expect("registered fixture asset");
-    assert!(overlay.is_none(), "zero-value reserve overlay must be absent");
-}
