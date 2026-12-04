@@ -53,8 +53,10 @@ pub const RPC_READ_SUMMARY_FILE: &str = "rpc_read_summary.v1";
 /// Removes `data_dir`'s read summary and flushes the removal; a missing
 /// summary is not an error.
 pub fn remove_rpc_read_summary(data_dir: &Path) -> io::Result<()> {
-    match std::fs::remove_file(data_dir.join(RPC_READ_SUMMARY_FILE)) {
-        Ok(()) => std::fs::File::open(data_dir)?.sync_all(),
+    let path = data_dir.join(RPC_READ_SUMMARY_FILE);
+    match std::fs::remove_file(&path) {
+        // The directory flush is Unix-only, as for every other removal here.
+        Ok(()) => crate::sync_parent_dir(&path),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
     }
