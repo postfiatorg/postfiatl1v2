@@ -81,3 +81,12 @@ keywords = ["solana"]   # source files that name one of these belong to this com
 
 [[docs]]
 path = "docs/specs/solana-exit-refund-design-20261124.md"
+
+[[kpi]]
+name = "Deposit to credit"
+unit = "s"
+measurement = "Seconds from the latest finalized Solana deposit to the matching spendable L1 credit. The public explorer does not provide a joined pair of Solana deposit and L1 credit timestamps."
+source = "no source yet"
+good = 300
+bad = 1800
+max_age_seconds = 3600

@@ -137,3 +137,12 @@ url = "https://postfiat.org/research/glass-institutionalizing-navcoins/"
 
 [[posts]]
 url = "https://postfiat.org/docs/create-a-navcoin/"
+
+[[kpi]]
+name = "NAV epoch freshness"
+unit = "healthy"
+measurement = "For each NAVCoin asset ID: 0 (bad) when its finalized reserve proof is stale under the profile limit or its prover GPU is unavailable. 1 requires a fresh proof AND an available GPU. GPU availability has no public feed. Unknown inputs cannot establish health."
+source = "rpc:nav-proof"
+good = 1
+bad = 0
+max_age_seconds = 3600

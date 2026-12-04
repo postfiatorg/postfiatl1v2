@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+"""Sample each declared KPI once and append an immutable UTC batch to --output."""
+import argparse
+from collections import Counter
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import fcntl
+from http.client import HTTPException
+import json
+import math
+import os
+from pathlib import Path
+import signal
+import tempfile
+import time
+import urllib.request
+
+from component_kpis import declarations
+
+ROOT = Path(__file__).resolve().parents[1]
+RPC = "https://rpc.testnet.postfiat.org/l1v2/rpc"
+EXPLORER = "https://postfiat-explorer-api.fly.dev/api/explorer/v1"
+CHAIN = "postfiat-wan-devnet-2"
+READ_ERRORS = (ValueError, LookupError, TypeError, OSError, OverflowError, HTTPException)
+PFUSDC = "02c46a36eb0da3516b4d8affea8f4028ad3f36825a3e8f0e009ea9dbbbcfb3c233f6830bd5221fe2717fb6a1a7005d7b"
+
+
+def check(condition):
+    if not condition:
+        raise ValueError("incomplete or inconsistent source response")
+
+
+def integer(value):
+    check(type(value) is int and value >= 0)
+    return value
+
+
+def instant(value):
+    check(type(value) in (int, float) and math.isfinite(value) and 0 < value <= time.time())
+    return value
+
+
+def stamp(seconds):
+    return datetime.fromtimestamp(seconds, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+class Deadline(Exception):
+    pass
+
+
+@contextmanager
+def deadline(seconds):
+    def expired(*_):
+        raise Deadline()
+    previous = signal.signal(signal.SIGALRM, expired)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def fetch(request):
+    # A source redirect must not extend the set of allowed read destinations.
+    opener = urllib.request.build_opener(NoRedirect())
+    with opener.open(request, timeout=6) as response:
+        data = response.read(8_000_001)
+    check(len(data) <= 8_000_000)
+    return json.loads(data)
+
+
+def rpc(method, **params):
+    data = json.dumps(dict(version="postfiat-local-rpc-v1", id="kpi", method=method, params=params)).encode()
+    response = fetch(urllib.request.Request(RPC, data=data, headers={"Content-Type": "application/json"}))
+    check(response["ok"] is True and response["id"] == "kpi")
+    return response["result"]
+
+
+def explorer(path):
+    response = fetch(EXPLORER + path)
+    meta = response["meta"]
+    check(response["ok"] is True and integer(meta["index_height"]) == integer(meta["chain_height"]))
+    age = meta["status_age"]
+    check(type(age) in (int, float) and age >= 0 and time.time() - instant(meta["built_at"]) + age <= 120)
+    return response["data"], meta["index_height"]
+
+
+def replica():
+    state = rpc("status")
+    check(state["chain_id"] == CHAIN and state["replica_ready"] is True)
+    height = integer(state["block_height"])
+    # The replica can report zero lag while a public explorer already sees newer blocks.
+    data, indexed = explorer(f"/block/{height}")
+    block = data["block"]
+    check(height <= indexed and block["height"] == height and block["hash"] == state["block_tip_hash"])
+    observed = time.time() if height == indexed else instant(block["time"])
+    return state, observed
+
+
+def sample(value, observed, **extra):
+    return dict(value=value, observed_at=stamp(observed), **extra)
+
+
+def deposits():
+    state, observed = replica()
+    d = rpc("vault_bridge_status", asset_id=PFUSDC)
+    check(d["asset_id"] == PFUSDC and d["schema"] == "postfiat-vault-bridge-status-v1")
+    items = d["bridge_deposits"]
+    check(isinstance(items, list) and len(items) == integer(d["bridge_deposit_count"]))
+    check(len({i["deposit_id"] for i in items}) == len(items))
+    total = 0
+    for item in items:
+        check(isinstance(item["status"], str) and item["status"])
+        if item["status"] == "finalized":
+            total += integer(item["amount_atoms"])
+    check(rpc("status")["block_tip_hash"] == state["block_tip_hash"])
+    return [sample(total / 1_000_000, observed, height=state["block_height"])]
+
+
+def votes():
+    summary, tip = explorer("/summary")
+    check(summary["network"]["chain_id"] == CHAIN and integer(summary["height"]) == tip)
+    end = time.time()
+    height, count, newer = tip, 0, end
+    while height > 0:
+        # Pin pagination to the starting tip even if the chain advances mid-read.
+        page, _ = explorer(f"/blocks?before={height + 1}")
+        blocks = page["blocks"]
+        check(isinstance(blocks, list) and blocks)
+        for block in blocks:
+            check(block["height"] == height and block["evidence"] != "disputed")
+            at = instant(block["time"])
+            check(at <= newer and block["time_source"] in ("seen by the explorer", "validator vote record"))
+            if at <= end - 86400:
+                return [sample(count, end, height=tip)]
+            count += integer(block["votes"])
+            newer, height = at, height - 1
+    return [sample(count, end, height=tip)]
+
+
+def nav():
+    state, observed = replica()
+    profiles = state["active_nav_profiles"]
+    check(isinstance(profiles, list) and profiles)
+    rows = []
+    for profile in profiles:
+        asset = profile["asset_id"]
+        check(isinstance(asset, str) and len(asset) == 96 and all(c in "0123456789abcdef" for c in asset))
+        try:
+            report = rpc("nav_reserve_proof_status", asset_id=asset)
+            height = integer(report["current_height"])
+            check(report["asset_id"] == asset and report["found"] is True and
+                  report["chain_id"] == CHAIN and height == state["block_height"])
+            packet = next((p for p in report["packets"] if p["state"] == "finalized" and
+                           p["reserve_packet_hash"] == profile["finalized_reserve_packet_hash"] and
+                           p["epoch"] == profile["finalized_epoch"]), None)
+            # Age since submission is a lower bound on the age of the underlying proof.
+            age = height - integer(packet["submitted_at_height"]) if packet else None
+            check(age is None or age >= 0)
+            if age is not None and age > integer(profile["max_snapshot_age_blocks"]):
+                row = sample(0, observed, reason="stale reserve proof")
+            else:
+                reason = "prover GPU availability unobserved"
+                if packet is None:
+                    reason = "finalized proof missing from bounded history; " + reason
+                row = sample(None, observed, status="no source yet", reason=reason)
+        except READ_ERRORS:
+            row = sample(None, observed, status="failed", reason="reserve proof read failed")
+        rows.append(dict(row, series=asset, height=state["block_height"]))
+    check(len({r["series"] for r in rows}) == len(rows))
+    return rows
+
+
+def activity(path):
+    if path is None:
+        raise ValueError("activity aggregate missing")
+    with path.open("rb") as f:
+        raw = f.read(1025)
+    check(len(raw) <= 1024)
+    d = json.loads(raw)
+    return [sample(integer(d["value"]), instant(d["as_of_unix"]))]
+
+
+def collect(output, activity_file, timeout):
+    output.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (output / ".lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("Collection already in progress.")
+            return
+        batch = []
+        readers = {"rpc:nav-proof": nav, "rpc:vault-deposits": deposits, "rpc:explorer-votes": votes,
+                   "command:activity-count": lambda: activity(activity_file)}
+        for product, component, spec in declarations(ROOT):
+            source = spec["source"]
+            try:
+                with deadline(timeout):
+                    rows = readers[source]() if source in readers else [dict(value=None, status="no source yet")]
+            except Deadline:
+                rows = [dict(value=None, status="failed", reason="source deadline exceeded")]
+            except READ_ERRORS:
+                rows = [dict(value=None, status="failed", reason="source read failed")]
+            at = stamp(time.time())
+            for row in rows:
+                row.setdefault("status", "ok")
+                batch.append(dict(product=product, component=component, name=spec["name"],
+                                  source=source, timestamp=at, **row))
+        at = stamp(time.time())
+        day = output / at[:10]
+        day.mkdir(mode=0o700, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=day, prefix=".", delete=False) as f:
+            temp = Path(f.name)
+            try:
+                f.write(json.dumps(batch, allow_nan=False).encode())
+                f.flush()
+                os.fsync(f.fileno())
+                os.rename(temp, day / (at.replace(":", "-") + "-" + temp.name[1:] + ".json"))
+            finally:
+                temp.unlink(missing_ok=True)
+        print(at, dict(Counter(row["status"] for row in batch)))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", required=True, type=Path, help="append-only history directory")
+    parser.add_argument("--activity-reading", type=Path, help="optional aggregate JSON with value and as_of_unix")
+    parser.add_argument("--timeout", type=int, choices=range(1, 61), metavar="1..60", default=25)
+    args = parser.parse_args()
+    collect(args.output, args.activity_reading, args.timeout)

@@ -136,3 +136,12 @@ path = "deployments/pfusdc-tier4-v3-accel-short-epoch6-20260719"
 
 [[posts]]
 url = "https://postfiat.org/pfusdc-trustless-bridge/"
+
+[[kpi]]
+name = "pfUSDC bridged"
+unit = "pfUSDC"
+measurement = "Gross finalized vault bridge deposits for the canonical devnet pfUSDC asset, in six-decimal units. Includes historical deposits subsequently redeemed. Excludes other issuance paths."
+source = "rpc:vault-deposits"
+good = 1e-06
+bad = 0
+max_age_seconds = 3600

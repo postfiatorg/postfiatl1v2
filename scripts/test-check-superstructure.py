@@ -79,6 +79,26 @@ def write_audit(tmp, name, content, comp="demo"):
 
 
 class CheckSuperstructureAssuranceTests(unittest.TestCase):
+    def test_invalid_kpi_is_a_plain_checker_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            init_repo(tmp)
+            with open(os.path.join(tmp, "superstructure/demo/component.toml"), "a") as f:
+                f.write('\n[[kpi]]\nname = "Votes"\nsource = "sh -c anything"\n')
+            rc, report = run_checker(tmp)
+            self.assertNotEqual(rc, 0)
+            self.assertTrue(any("kpi #1" in err for err in report["errors"]))
+
+    def test_invalid_integration_kpi_is_a_checker_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            init_repo(tmp)
+            folder = os.path.join(tmp, "integrations", "external", "superstructure", "tasks")
+            os.makedirs(folder)
+            with open(os.path.join(folder, "component.toml"), "w") as f:
+                f.write('id = "tasks"\n[kpi]\nname = "tasks"\n')
+            rc, report = run_checker(tmp)
+            self.assertNotEqual(rc, 0)
+            self.assertTrue(any("integrations/external" in err for err in report["errors"]))
+
     def test_valid_passed_record_marks_component_assured(self):
         with tempfile.TemporaryDirectory() as tmp:
             c1 = init_repo(tmp)

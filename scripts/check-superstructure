@@ -20,6 +20,7 @@ only with --strict.
 --check-urls fetches every declared post address and reports any that does not answer 200 as an error.
 """
 import datetime, glob, json, os, re, subprocess, sys, urllib.parse
+from component_kpis import integration_manifests, validate as validate_kpis
 try:
     import tomllib
 except ImportError:  # Python < 3.11
@@ -1251,6 +1252,15 @@ def main(root=ROOT, argv=None, now=None):
     for k in ("id", "title", "visibility", "vertical"):
         if not prod.get(k):
             errors.append(f"product.toml: '{k}' is required")
+    for path in integration_manifests(root):
+        try:
+            with path.open("rb") as fh:
+                manifest = tomllib.load(fh)
+            if manifest.get("id") != path.parent.name:
+                errors.append(f"{path.relative_to(root)}: id must equal folder name")
+            errors.extend(f"{path.relative_to(root)}: {err}" for err in validate_kpis(manifest.get("kpi")))
+        except (ValueError, OSError) as err:
+            errors.append(f"{path.relative_to(root)}: {err}")
     for d in sorted(os.listdir(ss_dir)):
         comp_dir = os.path.join(ss_dir, d)
         mp = os.path.join(comp_dir, "component.toml")
@@ -1266,6 +1276,7 @@ def main(root=ROOT, argv=None, now=None):
             errors.append(f"{d}/component.toml: does not parse: {e}")
             continue
         where = f"{d}/component.toml"
+        errors.extend(f"{where}: {err}" for err in validate_kpis(m.get("kpi", [])))
         if m.get("id") != d:
             errors.append(f"{where}: id must equal its folder name '{d}'")
         if not m.get("title"):

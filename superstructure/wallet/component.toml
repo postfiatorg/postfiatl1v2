@@ -39,3 +39,12 @@ path = "docs/specs/wallet-wan-devnet-finality-fix.md"
 [[live]]
 kind = "deployment record"
 path = "deployments/wallet-bridge-mainnet-20260730"
+
+[[kpi]]
+name = "Wallet installs"
+unit = "installs"
+measurement = "Cumulative installations of the Post Fiat wallet. No public installation counter is available."
+source = "no source yet"
+good = 1
+bad = 0
+max_age_seconds = 86400

@@ -95,3 +95,12 @@ url = "https://postfiat.org/research/private-otc-swaps/"
 
 [[posts]]
 url = "https://postfiat.org/research/trustless-pftl-uniswap-bridges/"
+
+[[kpi]]
+name = "FastSwap latency"
+unit = "ms"
+measurement = "Elapsed milliseconds from submission of the latest completed swap to its terminal Confirm effects certificate. No public paired start and finish timestamps are available."
+source = "no source yet"
+good = 1000
+bad = 5000
+max_age_seconds = 3600

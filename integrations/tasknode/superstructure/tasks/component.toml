@@ -1,0 +1,11 @@
+id = "tasks"
+title = "Task Node tasks"
+
+[[kpi]]
+name = "Active task users"
+unit = "users/24h"
+measurement = "Distinct covered accounts that created a task in the 24 hours ending at the activity snapshot. Coverage is limited to accounts in that snapshot."
+source = "command:activity-count"
+good = 1
+bad = 0
+max_age_seconds = 3600

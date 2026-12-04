@@ -27,6 +27,7 @@ The folder name is the component's id.
 | `depends_on` | Other components it cannot work without, where the code does not already show it. |
 | `[spec] path` | **The one spec document.** This is the document the Text Improvement Harness scores. |
 | `[assurance] required` | List of assurance methods this component must hold (`spec-fact-check`, `code-review`, `model-proof`, `constraint-soundness`, `dishonest-input-test`, `replay`, `external-audit`). See `docs/specs/adversarial-review-process-v1.md`. |
+| `[[kpi]]` | Operating measurement, source, healthy and bad thresholds, and maximum reading age. See the [KPI contract and collector](../docs/specs/component-kpis.md). |
 | `[[docs]] path` | Other documents: repair notes, designs, runbooks. |
 | `[code] paths` | Folders that are this component's code. |
 | `[code] keywords` | For a feature spread across folders: source files that name a keyword belong to it. |

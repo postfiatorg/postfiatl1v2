@@ -150,3 +150,12 @@ url = "https://postfiat.org/blog/cobalt-implementation-evidence/"
 
 [[posts]]
 url = "https://postfiat.org/research/cobalt-consensus-governance-decision/"
+
+[[kpi]]
+name = "Validator votes"
+unit = "votes/24h"
+measurement = "Sum of accepting certificate votes on consecutive devnet blocks timed by the explorer in the trailing 24 hours. One validator can count once per block. The window uses explorer or vote-record times."
+source = "rpc:explorer-votes"
+good = 1
+bad = 0
+max_age_seconds = 3600
