@@ -598,7 +598,8 @@ fn commit_orchard_activation(chain: &SummaryChain, activation_height: Option<u64
 fn read_summary_reports_the_orchard_activation_as_the_store() {
     let chain = SummaryChain::new("orchard-activation");
     // (case, activation height from the committed block's height, expected).
-    let cases: [(&str, Option<fn(u64) -> u64>, fn(u64) -> OrchardActivation); 6] = [
+    type Case = (&'static str, Option<fn(u64) -> u64>, fn(u64) -> OrchardActivation);
+    let cases: [Case; 6] = [
         ("unset", None, |_| (None, None, None, true)),
         ("set to 0", Some(|_| 0), |_| (None, None, None, true)),
         ("two blocks above the tip", Some(|tip| tip + 2), |tip| {
