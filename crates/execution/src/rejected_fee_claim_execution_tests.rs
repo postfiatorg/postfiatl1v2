@@ -826,3 +826,30 @@ fn fee_claim_exclusions_cover_expiry_and_disabled_features_only() {
     }
     assert!(!rejection_code_is_fee_claimable("tec_insufficient_funds"));
 }
+
+#[test]
+fn r2_r16_r22_payment_and_rejected_fee_claim_use_the_legacy_account_allowlist() {
+    let fixture = fee_claim_fixture(1_000);
+    let rules = fee_claim_rules(Some(FEE_CLAIM_HEIGHT));
+    let valid = signed_payment_v2_with_minimum_fee(
+        &fixture.genesis, &fixture.sender_key, fixture.recipient.clone(), 1, 1, vec![],
+    );
+    for (signed_id, outer_id, expected_code) in [
+        ("ML-DSA-87", "ML-DSA-87", "unsupported_signature_algorithm"),
+        ("unknown", "ML-DSA-65", "unsupported_signature_algorithm"),
+        ("ML-DSA-65", "ML-DSA-87", "signature_algorithm_mismatch"),
+    ] {
+        let mut payment = valid.clone();
+        payment.unsigned.signature_algorithm_id = signed_id.into();
+        payment.algorithm_id = outer_id.into();
+        let mut ledger = fixture.ledger.clone();
+        let receipt = payment_v2_in_block(&fixture.genesis, &mut ledger, &payment, FEE_CLAIM_HEIGHT, rules);
+        assert_eq!(receipt.code, expected_code);
+        assert_eq!(ledger, fixture.ledger);
+
+        let effect = Receipt::rejected(payment_v2_tx_id(&payment), "insufficient_funds", "fixture");
+        let claimed = claim_rejected_payment_v2_fee(&fixture.genesis, &mut ledger, &payment, effect.clone(), FEE_CLAIM_HEIGHT, rules);
+        assert_eq!(claimed, effect);
+        assert_eq!(ledger, fixture.ledger);
+    }
+}
