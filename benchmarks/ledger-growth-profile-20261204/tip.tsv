@@ -1,0 +1,7 @@
+operation	repeats	median_ms	min_ms	max_ms	note
+read_fastpay_ledger	5	272.560	270.658	285.624	lease, tip, redb get + HMAC check + decode, speculative journal
+NodeStore::read_ledger	5	280.338	274.444	297.264	redb get + HMAC check + decode
+fastpay_pre_state_effects_for_next_block	5	188.503	176.602	197.980	one call: 777 anchor reads (Consensusless + Confirmed) of 777 fences; 0 unanchored
+validate_state_file_value_size	5	21.811	19.921	22.686	ledger, pretty JSON into a byte counter; fits: true
+write_fastpay_ledger_snapshot_sidecar	5	90.651	76.696	103.780	the commit path's function, into the profile folder
+replicated_state_root_of_parts	5	206.021	199.118	221.256	tip state; FastPay recovery commitment V2 (V2 hashes each fence's full certificate)

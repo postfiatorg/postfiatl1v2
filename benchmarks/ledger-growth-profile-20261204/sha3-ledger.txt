@@ -1,0 +1,6 @@
+# SHA3-384 (sha3 0.11.0) over the tip ledger record's JSON, 5 passes on core 15: bytes, ms, first digest byte
+47262406 bytes 161.0 ms a2
+47262406 bytes 164.2 ms a2
+47262406 bytes 172.5 ms a2
+47262406 bytes 167.3 ms a2
+47262406 bytes 166.9 ms a2
