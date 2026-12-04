@@ -74,7 +74,7 @@ Read this before relying on any theorem here.
   Those refusals are not modelled.
 - **The one difference between the two witness kinds.** The checkpoint bounds
   check requires the genesis hash and the prior checkpoint to be 48 bytes of
-  hex before anything else. The receipt bounds check requires only that they
+  hex after checking the schema and before the other bounds. The receipt bounds check requires only that they
   are not empty and decodes them later. The model has the receipt form.
 
 ## What is proved
@@ -90,8 +90,9 @@ Read this before relying on any theorem here.
 - `packetProofNetAssets_refuses_excess`: the validator refuses an overlay
   larger than the packet's net assets.
 - `overlay_roundtrip_from_packet`, `packet_roundtrip_from_overlay`: on the
-  validator path the total equals the packet's own figure, so the addition
-  cannot overflow there.
+  validator path with a positive overlay the total equals the packet's own figure, so the addition
+  cannot overflow there. The positivity hypothesis excludes H7, where a present
+  zero-valued overlay prevents submission.
 - `overlayTotal_strict_mono`: a larger overlay on the same proof gives a larger
   total.
 
