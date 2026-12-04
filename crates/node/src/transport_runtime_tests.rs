@@ -754,8 +754,8 @@ mod request_slot_tests {
     #[test]
     fn idle_connection_closes_and_pooled_stream_redials_without_error() {
         // `--timeout-ms` above the idle close, as on the units: the server
-        // before N13 kept this connection open until 15 s, so the checks
-        // below at 11 s fail against it.
+        // before N13 kept this connection open until 15 s, so the check below,
+        // which waits for the close up to 13 s, fails against it.
         let validator = ServedValidator::start("idle-close", 15_000);
         let mut idle = TcpStream::connect(&validator.address).expect("connect idle peer");
         validator
@@ -765,7 +765,12 @@ mod request_slot_tests {
             !pooled_transport_stream_closed(&idle),
             "a connection that just got its answer is open"
         );
-        thread::sleep(Duration::from_millis(TRANSPORT_VALIDATOR_IDLE_CLOSE_MS + 1_000));
+        let idle_since = Instant::now();
+        while !pooled_transport_stream_closed(&idle)
+            && idle_since.elapsed() < Duration::from_millis(TRANSPORT_VALIDATOR_IDLE_CLOSE_MS + 3_000)
+        {
+            thread::sleep(Duration::from_millis(100));
+        }
         assert!(
             pooled_transport_stream_closed(&idle),
             "the service closes a connection with no request for its idle time"
@@ -939,23 +944,26 @@ mod request_slot_tests {
             }
         }
 
-        /// Reads the pipe from now on, so blocked handlers finish.
-        fn drain(&mut self) -> thread::JoinHandle<()> {
+        /// Reads the pipe from now on, so blocked handlers finish; returns
+        /// what it read.
+        fn drain(&mut self) -> thread::JoinHandle<Vec<u8>> {
             let mut reader = self.reader.take().expect("event pipe reader");
             thread::spawn(move || {
                 use std::io::Read;
                 let started = Instant::now();
                 let mut buffer = [0u8; 8192];
+                let mut read = Vec::new();
                 while started.elapsed() < Duration::from_secs(60) {
                     match reader.read(&mut buffer) {
                         Ok(0) => break,
-                        Ok(_) => {}
+                        Ok(count) => read.extend_from_slice(&buffer[..count]),
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(5));
                         }
                         Err(_) => break,
                     }
                 }
+                read
             })
         }
     }
@@ -1078,6 +1086,9 @@ mod request_slot_tests {
 
     #[test]
     fn more_requests_at_once_than_slots_are_all_answered() {
+        // Every peer keeps its connection open after its answer, as the vote
+        // stream pool does. Before N13 the first 16 held every slot until
+        // their 15 s read timeout, so the others waited past the 5 s below.
         const PEERS: usize = 3 * HELD_CONNECTIONS;
         let validator = ServedValidator::start("burst", 15_000);
         let requests: Vec<String> = (0..PEERS).map(|_| validator.health_request()).collect();
@@ -1087,20 +1098,22 @@ mod request_slot_tests {
             .map(|request| {
                 let address = validator.address.clone();
                 let start = Arc::clone(&start);
-                thread::spawn(move || -> Result<String, String> {
+                thread::spawn(move || -> Result<(TcpStream, String), String> {
                     let mut stream =
                         TcpStream::connect(&address).map_err(|error| error.to_string())?;
                     stream
-                        .set_read_timeout(Some(Duration::from_secs(20)))
+                        .set_read_timeout(Some(Duration::from_secs(5)))
                         .map_err(|error| error.to_string())?;
                     start.wait();
                     write_request(&mut stream, &request);
-                    read_transport_line(&stream, "burst answer")
+                    let line = read_transport_line(&stream, "burst answer")?;
+                    Ok((stream, line))
                 })
             })
             .collect();
+        let mut kept_open = Vec::with_capacity(PEERS);
         for (peer, handle) in peers.into_iter().enumerate() {
-            let line = handle
+            let (stream, line) = handle
                 .join()
                 .expect("peer thread")
                 .unwrap_or_else(|error| panic!("peer {peer} of {PEERS} was not answered: {error}"));
@@ -1108,6 +1121,7 @@ mod request_slot_tests {
                 transport_envelope_schema(&line).as_deref(),
                 Ok(TRANSPORT_HEALTH_RESPONSE_SCHEMA)
             );
+            kept_open.push(stream);
         }
     }
 
@@ -1132,7 +1146,8 @@ mod request_slot_tests {
         read().expect("first catch-up read");
         read().expect("second catch-up read on the same connection");
         assert_eq!(session.connections_opened.load(Ordering::Relaxed), 1);
-        thread::sleep(Duration::from_millis(TRANSPORT_VALIDATOR_IDLE_CLOSE_MS + 1_000));
+        // The close comes at 10.0-10.25 s; 12 s leaves a wide margin.
+        thread::sleep(Duration::from_millis(TRANSPORT_VALIDATOR_IDLE_CLOSE_MS + 2_000));
         read().expect("a catch-up read after the source closed the idle connection");
         assert_eq!(
             session.connections_opened.load(Ordering::Relaxed),
@@ -1314,6 +1329,113 @@ mod request_slot_tests {
         assert!(
             written.is_err() && elapsed < Duration::from_millis(2_500),
             "an answer read slowly was not cut at its deadline: {written:?} after {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn open_connection_count_goes_down_after_connections_close() {
+        let validator = ServedValidator::start("count-close", 15_000);
+        for peer in 0..TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS + 8 {
+            let mut stream = TcpStream::connect(&validator.address).expect("connect peer");
+            validator
+                .exchange(&mut stream, Duration::from_secs(5))
+                .unwrap_or_else(|error| panic!("peer {peer} was not served: {error}"));
+        }
+        // Every connection above has closed: one more is served, not refused
+        // as over the cap.
+        let started = Instant::now();
+        let answer = loop {
+            let mut stream = TcpStream::connect(&validator.address).expect("connect last peer");
+            let answer = validator.exchange(&mut stream, Duration::from_secs(5));
+            if answer.is_ok() || started.elapsed() > Duration::from_secs(5) {
+                break answer;
+            }
+            thread::sleep(Duration::from_millis(100));
+        };
+        assert!(
+            answer.is_ok(),
+            "a connection after {} closed ones was not served: {answer:?}",
+            TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS + 8
+        );
+    }
+
+    #[test]
+    fn open_connection_count_goes_down_after_a_failed_thread() {
+        // Every connection thread fails to start. Each refusal must name the
+        // thread, never the open-connection cap: the count went back down.
+        let validator = ServedValidator::start_with(
+            "count-no-thread",
+            100_000,
+            15_000,
+            None,
+            Some(1 << 60),
+            None,
+        );
+        for peer in 0..TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS + 8 {
+            let stream = TcpStream::connect(&validator.address).expect("connect peer");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("read timeout");
+            let line = read_transport_line(&stream, "refusal")
+                .unwrap_or_else(|error| panic!("peer {peer} got no refusal: {error}"));
+            assert!(
+                line.contains("could not start a thread"),
+                "peer {peer} was refused for another reason after failed threads: {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn shutdown_refuses_a_request_waiting_for_a_slot_as_connection() {
+        // 16 requests hold every slot (their handlers block on the event log)
+        // and a 17th, fully read, waits for one when the service shuts down.
+        let mut event_log = BlockedEventLog::new("slot-shutdown");
+        let mut validator = ServedValidator::start_with(
+            "slot-shutdown",
+            100_000,
+            15_000,
+            Some(event_log.path.clone()),
+            None,
+            None,
+        );
+        event_log.fill();
+        let mut busy = Vec::with_capacity(HELD_CONNECTIONS);
+        for peer in 0..HELD_CONNECTIONS {
+            let mut stream = TcpStream::connect(&validator.address).expect("connect busy peer");
+            validator
+                .exchange(&mut stream, Duration::from_secs(10))
+                .unwrap_or_else(|error| panic!("busy peer {peer} was not served: {error}"));
+            busy.push(stream);
+        }
+        let mut waiting = TcpStream::connect(&validator.address).expect("connect 17th peer");
+        write_request(&mut waiting, &validator.health_request());
+        thread::sleep(Duration::from_millis(1_000));
+        validator.shutdown.store(true, Ordering::Release);
+        // The service sees the shutdown before any slot frees.
+        thread::sleep(Duration::from_millis(500));
+        let drain = event_log.drain();
+        let report = validator
+            .serve
+            .take()
+            .expect("service thread")
+            .join()
+            .expect("service thread")
+            .expect("the service stops without an error");
+        let logged = String::from_utf8_lossy(&drain.join().expect("drain thread")).into_owned();
+        let refusal = "did not take the request";
+        assert!(
+            report
+                .rejected
+                .iter()
+                .any(|rejection| rejection.kind == "connection" && rejection.error.contains(refusal)),
+            "the waiting request was not recorded as a `connection` refusal: {:?}",
+            report.rejected
+        );
+        assert!(
+            logged
+                .lines()
+                .any(|line| line.contains("\"connection\"") && line.contains(refusal)),
+            "the waiting request's `connection` refusal was not logged"
         );
     }
 }

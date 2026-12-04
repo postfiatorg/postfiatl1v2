@@ -1637,8 +1637,8 @@ fn handle_transport_validator_connection(
                 &shared_state,
                 &event_writer,
                 connection_index,
-                "transport validator service is shutting down and did not take the request; \
-                 connect again later"
+                "transport validator service stopped taking requests (a shutdown, or the end \
+                 of its pass) and did not take the request; connect again later"
                     .to_string(),
             )?;
             break;
