@@ -2093,8 +2093,16 @@ fn existing_chain_governance_schedule_switches_only_at_the_recorded_height() {
     prune_options.minimum_replay_window_blocks = 0;
     prune_options.prune_up_to_height = Some(1);
     prune_options.archive_handoff_file = Some(archive_handoff_file);
+    // The read summary block 3 wrote carries the meta the prune changes.
+    let summary_path = data_dir.join(crate::rpc_read_summary::RPC_READ_SUMMARY_FILE);
+    assert!(summary_path.is_file(), "no read summary before the prune");
     let prune = history_prune(prune_options).expect("prune active transactional history");
     assert_eq!(prune.checkpoint.pruned_up_to_height, 1);
+    assert!(!summary_path.exists(), "history-prune left the read summary");
+    super::rpc_read_summary_commit_tests::assert_reads_fall_back_to_the_store(
+        &data_dir,
+        "after history-prune",
+    );
     let pruned_store = store
         .transactional_store()
         .expect("open pruned transactional generation");

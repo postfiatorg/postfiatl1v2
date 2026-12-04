@@ -174,8 +174,17 @@ impl SummaryChain {
     }
 
     fn transfer_block_write_under(&self, governance: &GovernanceState) -> OrderedCommitWrite {
+        self.transfer_block_write_on(governance, self.store.read_ledger().expect("ledger"))
+    }
+
+    /// One block with a faucet transfer applied to `ledger` (the committed
+    /// ledger, possibly with changes the block also commits).
+    fn transfer_block_write_on(
+        &self,
+        governance: &GovernanceState,
+        mut ledger: LedgerState,
+    ) -> OrderedCommitWrite {
         let genesis = self.store.read_genesis().expect("genesis");
-        let mut ledger = self.store.read_ledger().expect("ledger");
         let faucet = read_transfer_key_file(&self.dir, None).expect("faucet key");
         let transfer =
             build_signed_transfer(&genesis, &ledger, &self.dir, None, faucet.address, 1)
@@ -268,16 +277,23 @@ impl SummaryChain {
             read_validator_registry_file(&self.dir.join(VALIDATOR_REGISTRY_FILE)).expect("registry");
         let mut updated = registry.clone();
         updated.validators.retain(|record| record.node_id != subject);
-        if let Some(entry) = &new {
+        // A suspension's new record is inactive: the registry drops it.
+        if let Some(entry) = new.as_ref().filter(|entry| entry.active) {
             updated
                 .validators
                 .push(validator_registry_record_from_entry(entry));
         }
         sort_validator_registry_records(&mut updated.validators);
         let mut new_validators = self.validators.clone();
-        if operation == VALIDATOR_REGISTRY_OP_ADMIT {
-            new_validators.push(subject.to_string());
-            new_validators.sort();
+        match operation {
+            VALIDATOR_REGISTRY_OP_ADMIT | VALIDATOR_REGISTRY_OP_REACTIVATE => {
+                new_validators.push(subject.to_string());
+                new_validators.sort();
+            }
+            VALIDATOR_REGISTRY_OP_REMOVE | VALIDATOR_REGISTRY_OP_SUSPEND => {
+                new_validators.retain(|validator| validator != subject);
+            }
+            _ => {}
         }
         let write_entry = |name: &str, entry: &Option<ValidatorRegistryEntry>| {
             entry.as_ref().map(|entry| {
@@ -326,7 +342,8 @@ impl SummaryChain {
         self.validators = new_validators;
     }
 
-    fn rotate_key(&mut self, validator: &str, seed: u8) {
+    /// `validator`'s active entry in the registry file.
+    fn registry_entry(&self, validator: &str) -> ValidatorRegistryEntry {
         let registry =
             read_validator_registry_file(&self.dir.join(VALIDATOR_REGISTRY_FILE)).expect("registry");
         let record = registry
@@ -334,12 +351,56 @@ impl SummaryChain {
             .iter()
             .find(|record| record.node_id == validator)
             .expect("validator");
-        let previous = ValidatorRegistryEntry {
+        ValidatorRegistryEntry {
             node_id: record.node_id.clone(),
             algorithm_id: record.algorithm_id.clone(),
             public_key_hex: record.public_key_hex.clone(),
             active: true,
+        }
+    }
+
+    /// Suspends `validator`; returns its entry for the reactivation.
+    fn suspend(&mut self, validator: &str) -> ValidatorRegistryEntry {
+        let entry = self.registry_entry(validator);
+        let suspended = ValidatorRegistryEntry {
+            active: false,
+            ..entry.clone()
         };
+        let tag = format!("suspend-{validator}-{}", self.tip());
+        self.registry_update(
+            &tag,
+            VALIDATOR_REGISTRY_OP_SUSPEND,
+            validator,
+            Some(entry.clone()),
+            Some(suspended),
+        );
+        entry
+    }
+
+    fn reactivate(&mut self, entry: ValidatorRegistryEntry) {
+        let suspended = ValidatorRegistryEntry {
+            active: false,
+            ..entry.clone()
+        };
+        let validator = entry.node_id.clone();
+        let tag = format!("reactivate-{validator}-{}", self.tip());
+        self.registry_update(
+            &tag,
+            VALIDATOR_REGISTRY_OP_REACTIVATE,
+            &validator,
+            Some(suspended),
+            Some(entry),
+        );
+    }
+
+    fn remove(&mut self, validator: &str) {
+        let entry = self.registry_entry(validator);
+        let tag = format!("remove-{validator}-{}", self.tip());
+        self.registry_update(&tag, VALIDATOR_REGISTRY_OP_REMOVE, validator, Some(entry), None);
+    }
+
+    fn rotate_key(&mut self, validator: &str, seed: u8) {
+        let previous = self.registry_entry(validator);
         let new = ValidatorRegistryEntry {
             public_key_hex: bytes_to_hex(&ml_dsa_65_keygen_from_seed(&[seed; 32]).public_key),
             ..previous.clone()
@@ -685,5 +746,217 @@ fn read_summary_without_the_sound_circuits_height_falls_back_to_the_store() {
     crate::rpc_read_summary::remove_rpc_read_summary_at_start_up(&chain.dir)
         .expect("start-up removal");
     assert!(!summary_path.exists());
+    let _ = std::fs::remove_dir_all(&chain.root);
+}
+
+/// With no summary, `status_from_rpc_read_summary` answers nothing and
+/// `read_status` answers as the store does.
+pub(super) fn assert_reads_fall_back_to_the_store(data_dir: &Path, case: &str) {
+    assert!(
+        status_from_rpc_read_summary(data_dir)
+            .expect("summary read")
+            .is_none(),
+        "{case}: a summary is answered"
+    );
+    let options = || NodeOptions {
+        data_dir: data_dir.to_path_buf(),
+    };
+    assert_eq!(
+        without_work_counters(&read_status(options()).expect("read_status")),
+        without_work_counters(&status(options()).expect("store status")),
+        "{case}: read_status differs from the store's"
+    );
+}
+
+/// A chain of four validators, transactional from block 1, whose blocks are
+/// all made by transactions (so `history-prune` and a storage migration can
+/// replay them), with consensus v2 and the block clock from `clock` on.
+fn replayable_chain(label: &str, clock: Option<u64>) -> SummaryChain {
+    let root = unique_test_dir(&format!("postfiat-read-summary-{label}"));
+    let dir = root.join("validator-0");
+    init_consensus_v2_with_block_clock(
+        InitConsensusV2Options {
+            data_dir: dir.clone(),
+            chain_id: format!("postfiat-read-summary-{label}"),
+            node_id: "validator-0".to_string(),
+            validator_count: 4,
+            activation_height: clock.unwrap_or(1_000),
+            storage_activation_height: Some(1),
+        },
+        clock,
+    )
+    .expect("init");
+    SummaryChain {
+        root,
+        store: NodeStore::new(&dir),
+        dir,
+        validators: local_validator_ids(4).expect("validator ids"),
+    }
+}
+
+/// One faucet transfer block through `apply_batch`; from consensus v2 on its
+/// commit is certified by every validator, as the lane export proof test on
+/// a block clock chain builds it.
+fn apply_transfer_block(chain: &SummaryChain) {
+    let genesis = chain.store.read_genesis().expect("genesis");
+    let height = chain.tip() + 1;
+    let label = format!("block-{height}");
+    let batch_file = chain.root.join(format!("{label}.batch.json"));
+    create_transfer_batch(BatchTransferOptions {
+        data_dir: chain.dir.clone(),
+        key_file: Some(chain.dir.join(FAUCET_KEY_FILE)),
+        to: address_from_public_key(&ml_dsa_65_keygen_from_seed(&[0x42; 32]).public_key),
+        amount: 250_000,
+        batch_file: batch_file.clone(),
+    })
+    .expect("transfer batch");
+    let certificate_file = consensus_v2_active_at(&genesis, height).then(|| {
+        super::genesis_external_lane_tests::release_path::signed_batch_certificate(
+            &chain.dir,
+            &batch_file,
+            &label,
+            BATCH_KIND_TRANSPARENT,
+            &chain.dir.join(VALIDATOR_KEYS_FILE),
+        )
+    });
+    let receipts = apply_batch(ApplyBatchOptions {
+        data_dir: chain.dir.clone(),
+        batch_file,
+        certificate_file,
+    })
+    .expect("apply batch");
+    assert!(receipts.iter().all(|receipt| receipt.accepted), "{receipts:?}");
+    assert_eq!(chain.tip(), height);
+}
+
+/// Review point 5 (a): on a chain with the block clock active from block 2,
+/// `status` and `server_info` from the summary equal the store's, the tip's
+/// block time included, before and after the activation.
+#[test]
+fn read_summary_equals_the_store_on_a_block_clock_chain() {
+    let chain = replayable_chain("block-clock", Some(2));
+    let genesis = chain.store.read_genesis().expect("genesis");
+    for height in 1..=3 {
+        apply_transfer_block(&chain);
+        let case = format!("block {height}");
+        let report = chain.assert_summary_equals_store(&case);
+        assert_eq!(
+            report.block_tip_time_ms.is_some(),
+            postfiat_types::block_clock_active_at(&genesis, height),
+            "{case}: the tip's block time"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&chain.root);
+}
+
+/// Review point 5 (b): on the blocks where a suspension, a reactivation and
+/// a removal take effect, and the block after each, the summary's FastPay
+/// committee health and every other answer equal the store's.
+#[test]
+fn read_summary_equals_the_store_on_suspension_reactivation_and_removal_blocks() {
+    let mut chain = SummaryChain::new("membership");
+    chain.commit_block();
+    // The validator set the health counts: the next block's.
+    let set_size = |report: StatusReport| {
+        report
+            .fastpay_committee
+            .expect("FastPay committee health")
+            .validator_set_size
+    };
+    let entry = chain.suspend("validator-3");
+    let report = chain.assert_summary_equals_store("suspension block");
+    assert_eq!(set_size(report), 3, "validator-3 suspended");
+    chain.commit_block();
+    chain.assert_summary_equals_store("block after the suspension");
+    chain.reactivate(entry);
+    let report = chain.assert_summary_equals_store("reactivation block");
+    assert_eq!(set_size(report), 4, "validator-3 reactivated");
+    chain.commit_block();
+    chain.assert_summary_equals_store("block after the reactivation");
+    chain.remove("validator-2");
+    let report = chain.assert_summary_equals_store("removal block");
+    assert_eq!(set_size(report), 3, "validator-2 removed");
+    chain.commit_block();
+    chain.assert_summary_equals_store("block after the removal");
+    let _ = std::fs::remove_dir_all(&chain.root);
+}
+
+/// Review point 5 (c), a storage migration's publication: the summary present
+/// before the new generation is published is gone after it, reads answer as
+/// the store, and the next commit's summary equals the store. (`history-prune`:
+/// `existing_chain_governance_schedule_switches_only_at_the_recorded_height`.)
+#[test]
+fn read_summary_is_removed_by_a_storage_migration_publication() {
+    let chain = replayable_chain("migration", None);
+    for _ in 0..2 {
+        apply_transfer_block(&chain);
+    }
+    let summary_path = chain.dir.join(crate::rpc_read_summary::RPC_READ_SUMMARY_FILE);
+    assert!(summary_path.is_file(), "no summary before the migration");
+    let tip = chain.store.read_chain_tip().expect("tip");
+    postfiat_storage::transactional::release_inactive_shared_transactional_stores()
+        .expect("close idle handles");
+    let report = rebuild_transactional_storage(StorageMigrationOptions {
+        data_dir: chain.dir.clone(),
+        output_dir: chain.root.join("migration-output"),
+        expected_tip: tip.block_hash.clone(),
+        expected_state_root: tip.state_root.clone(),
+        verify_only: false,
+    })
+    .expect("storage migration");
+    assert!(report.published);
+    assert!(
+        report.generation_pointer.is_some(),
+        "the migration published a generation"
+    );
+    assert!(!summary_path.exists(), "the publication left the summary");
+    assert_reads_fall_back_to_the_store(&chain.dir, "after the publication");
+    apply_transfer_block(&chain);
+    chain.assert_summary_equals_store("block after the publication");
+    let _ = std::fs::remove_dir_all(&chain.root);
+}
+
+/// Review point 5 (d): with FastPay committee epochs 1 and 2 in the ledger,
+/// `fastpay_recovery_committee` for the active epoch (2), the older epoch (1)
+/// and the default request, and the committee health, equal the store's.
+#[test]
+fn read_summary_answers_an_older_fastpay_committee_epoch_as_the_store() {
+    let chain = SummaryChain::new("older-epoch");
+    chain.commit_block();
+    let genesis = chain.store.read_genesis().expect("genesis");
+    let keys = read_validator_key_file(&chain.dir.join(VALIDATOR_KEYS_FILE)).expect("keys");
+    let mut ledger = chain.store.read_ledger().expect("ledger");
+    ledger.fastpay_recovery_committees.push(
+        postfiat_types::FastPayRecoveryCommitteeV1::from_public_keys(
+            genesis.chain_id.clone(),
+            genesis_hash(&genesis),
+            genesis.protocol_version,
+            2,
+            chain.tip() + 1,
+            2_000,
+            keys.validators
+                .iter()
+                .map(|record| (record.node_id.clone(), record.public_key_hex.clone()))
+                .collect(),
+        )
+        .expect("epoch 2"),
+    );
+    let write = chain.transfer_block_write_on(
+        &chain.store.read_governance().expect("governance"),
+        ledger,
+    );
+    let lock = chain.store.lock_ordered_commit().expect("commit lock");
+    write_ordered_commit_with_journal_timed_locked(&chain.store, &lock, write)
+        .expect("commit epoch 2");
+    drop(lock);
+    chain.assert_summary_equals_store("epoch 2 block");
+    assert!(crate::rpc_read_summary::current_rpc_read_summary(&chain.store).is_some());
+    let current = fastpay_recovery_committee(&chain.dir, None).expect("active committee");
+    assert_eq!(current.committee.committee_epoch, 2);
+    let older = fastpay_recovery_committee(&chain.dir, Some(1)).expect("older committee");
+    assert_eq!(older.committee.committee_epoch, 1);
+    assert!(!older.active, "epoch 1 is not the active epoch");
+    chain.commit_block();
+    chain.assert_summary_equals_store("block after epoch 2");
     let _ = std::fs::remove_dir_all(&chain.root);
 }
