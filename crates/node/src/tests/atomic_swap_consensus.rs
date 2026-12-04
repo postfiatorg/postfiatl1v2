@@ -419,6 +419,30 @@ fn atomic_node_fixture() -> AtomicNodeFixture {
     }
 }
 
+/// Put the two issued assets and an active swap on an initialized test chain.
+pub(super) fn install_admission_swap_fixture(
+    store: &NodeStore,
+    offer_owner: &str,
+) -> (SignedAtomicSwapTransaction, SignedAtomicSwapTransaction) {
+    let fixture = atomic_node_fixture();
+    let mut swap = fixture.transaction.clone();
+    swap.unsigned.genesis_hash = genesis_hash(&store.read_genesis().expect("genesis"));
+    resign_atomic_node_transaction(&fixture, &mut swap);
+    let mut low_fee = swap.clone();
+    low_fee.unsigned.leg_1.fee = 1;
+    resign_atomic_node_transaction(&fixture, &mut low_fee);
+    let mut ledger = fixture.ledger;
+    ledger.accounts.extend(store.read_ledger().expect("funded accounts").accounts);
+    let asset = ledger.asset_definition(&swap.unsigned.leg_0.asset_id).expect("offered asset");
+    let line = atomic_node_balance_row(offer_owner, asset, 0);
+    ledger.trustlines.push(line);
+    store.write_ledger(&ledger).expect("install swap assets");
+    let mut governance = store.read_governance().expect("governance");
+    governance.apply(atomic_node_activation_amendment(1));
+    store.write_governance(&governance).expect("activate swap");
+    (swap, low_fee)
+}
+
 fn atomic_node_batch(transaction: SignedAtomicSwapTransaction) -> TransactionBatch {
     let mut batch = TransactionBatch::new("atomic-node-batch", Vec::new());
     batch.atomic_swap_transactions.push(transaction);

@@ -48,6 +48,7 @@ mod tests {
     mod pq_pool_state;
     mod pq_payment_accounting;
     mod pq_payment_activation;
+    mod mempool_admission_pending_view;
     mod transfer_fee_quote_pending_recipient;
     mod signer_two_user_units;
     mod genesis_external_lane_tests;

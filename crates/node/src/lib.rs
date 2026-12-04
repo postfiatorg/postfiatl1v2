@@ -357,6 +357,9 @@ use lifecycle_queries::{
     build_history_checkpoint_state, build_history_prune_artifacts, read_history_prune_journal,
     write_history_checkpoint_state_file, write_history_prune_pending_file,
 };
+#[cfg(test)]
+mod mempool_admission_legacy;
+mod mempool_pending_view;
 mod mempool_proposals;
 use mempool_proposals::mempool_admission_limit_refusal;
 use mempool_proposals::{
