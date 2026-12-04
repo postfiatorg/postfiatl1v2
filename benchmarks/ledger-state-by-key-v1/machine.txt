@@ -1,0 +1,27 @@
+# Machine (4 December 2026)
+CPU(s):                               32
+Model name:                           AMD EPYC Processor
+Thread(s) per core:                   2
+Core(s) per socket:                   16
+               total        used        free      shared  buff/cache   available
+Mem:             122          37          11           7          82          85
+Linux 6.8.0-55-generic
+local disk: ext4 on a virtual disk (QEMU HARDDISK, non-rotational)
+network volume: ext4 on an attached cloud volume
+load average during the runs: 9 to 13 on 32 threads; runs not pinned
+rustc: rustc 1.95.0 (59807616e 2026-04-14)
+redb 4.2.0, sha3 0.11.0, sha2 0.10.9
+
+# Main run: time and peak memory (/usr/bin/time -v)
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 19:24.36
+	Maximum resident set size (kbytes): 1844932
+loaded 11000 entries in 0.2 s
+loaded 110000 entries in 1.7 s
+loaded 1100000 entries in 38.4 s
+loaded 11000000 entries in 938.2 s
+
+# Commands
+state-tree-bench --dir run1                                   # local-disk-sha3-384
+state-tree-bench --dir run1 --resume true --sizes 11000000 --keep-versions 1000000000 --flat-max 0   # local-disk-sha3-384-no-prune
+STATE_TREE_HASH=sha-384 state-tree-bench --dir sha384 --sizes 11000,110000,1100000   # local-disk-sha-384
+state-tree-bench --dir vol-sha3 --sizes 11000,110000,1100000  # network-volume-sha3-384

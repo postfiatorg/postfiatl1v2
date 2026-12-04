@@ -8,7 +8,12 @@
 //! ```text
 //! state-tree-bench --dir <new empty dir> [--sizes 11000,110000,1100000,11000000]
 //!     [--touch 10,100,1000] [--blocks 30] [--cache-mb 1024] [--flat-max 11000000]
+//!     [--keep-versions 0] [--resume true]
 //! ```
+//!
+//! `--keep-versions` is how many earlier versions of the tree stay stored
+//! after each measured block; a large number means no pruning in the block.
+//! `--resume true` continues on the store a finished run left in `--dir`.
 
 use postfiat_state_tree_prototype::{key_hash, verify_proof, Store, DIGEST_BYTES};
 use std::fmt::Write as _;
@@ -81,6 +86,8 @@ struct Args {
     blocks: u64,
     cache_mb: usize,
     flat_max: u64,
+    keep_versions: u64,
+    resume: bool,
 }
 
 fn parse_list(text: &str) -> Vec<u64> {
@@ -97,6 +104,8 @@ fn parse_args() -> Args {
         blocks: 30,
         cache_mb: 1024,
         flat_max: 11_000_000,
+        keep_versions: 0,
+        resume: false,
     };
     let mut input = std::env::args().skip(1);
     while let Some(flag) = input.next() {
@@ -110,6 +119,8 @@ fn parse_args() -> Args {
             "--blocks" => args.blocks = value.parse().expect("--blocks"),
             "--cache-mb" => args.cache_mb = value.parse().expect("--cache-mb"),
             "--flat-max" => args.flat_max = value.parse().expect("--flat-max"),
+            "--keep-versions" => args.keep_versions = value.parse().expect("--keep-versions"),
+            "--resume" => args.resume = value.parse().expect("--resume true|false"),
             other => panic!("unknown flag {other}"),
         }
     }
@@ -123,7 +134,7 @@ fn parse_args() -> Args {
 fn main() -> postfiat_state_tree_prototype::Result<()> {
     let args = parse_args();
     std::fs::create_dir_all(&args.dir)?;
-    if std::fs::read_dir(&args.dir)?.next().is_some() {
+    if !args.resume && std::fs::read_dir(&args.dir)?.next().is_some() {
         return Err("--dir must be a new or empty directory".into());
     }
     eprintln!("hash: {:?}", postfiat_state_tree_prototype::hash_kind());
@@ -140,8 +151,10 @@ fn main() -> postfiat_state_tree_prototype::Result<()> {
         "| Entries | Database file | Tree nodes | Proof siblings, mean (max) | Proof bytes, mean (max) | Compact proof bytes, mean | Verify one proof | Whole-state hash pass (today's method) |\n|---:|---:|---:|---:|---:|---:|---:|---:|\n",
     );
 
-    let mut version = 0u64;
-    let mut size = 0u64;
+    // Entries are numbered 0, 1, 2, ... in the order they were added, so the
+    // entry count of a store left by a finished run is its next index.
+    let mut version = store.root()?.0;
+    let mut size = store.counts()?.0;
     let mut seed = 0x706f_7374_6669_6174u64;
 
     for &target in &args.sizes {
@@ -196,7 +209,9 @@ fn main() -> postfiat_state_tree_prototype::Result<()> {
                 let read_ns = started.elapsed().as_nanos() as u64;
 
                 version += 1;
-                let work = store.apply_block(version, &writes, true, 0)?.work;
+                let work = store
+                    .apply_block(version, &writes, true, args.keep_versions)?
+                    .work;
                 writeln!(
                     blocks_tsv,
                     "{size}\t{touched}\t{block}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{}\t{}\t{}\t{}",
@@ -290,9 +305,10 @@ fn main() -> postfiat_state_tree_prototype::Result<()> {
         )?;
     }
 
-    std::fs::write(args.dir.join("blocks.tsv"), blocks_tsv)?;
+    let suffix = if args.resume { "-resumed" } else { "" };
+    std::fs::write(args.dir.join(format!("blocks{suffix}.tsv")), blocks_tsv)?;
     let report = format!("{summary}\n{sizes_table}");
-    std::fs::write(args.dir.join("summary.md"), &report)?;
+    std::fs::write(args.dir.join(format!("summary{suffix}.md")), &report)?;
     println!("{report}");
     Ok(())
 }
