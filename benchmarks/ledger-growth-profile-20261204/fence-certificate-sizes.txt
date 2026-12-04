@@ -1,0 +1,6 @@
+# python3 -I fence_sizes.py <the profile's ledger record at height 2259, run 1>
+# Python's compact JSON; the stored record is 47,262,406 bytes (serde_json), so totals differ by a few bytes.
+ledger_bytes 47262502
+fences 777 with_certificate 777
+fence_bytes total 41501356 average 53412
+certificate_bytes total 40848757 average 52572 min 44790 max 76363

@@ -31,6 +31,7 @@ record at the tip). See `summary.md`.
 | `redb-tables-tip.tsv` | the imported store's redb tables at the tip (entries, bytes) and the size of each `current_state_v1` value |
 | `redb_stats.rs` | the program that printed `redb-tables-tip.tsv` (dependency `redb = "=4.2.0"`) |
 | `sha3-ledger.txt`, `sha3_bench.rs` | SHA3-384 over the tip ledger record's 47,262,406 bytes (dependency `sha3 = "=0.11.0"`). This approximates the HMAC check that every store read and write of the ledger pays |
+| `fence-certificate-sizes.txt`, `fence_sizes.py` | the compact JSON size of every FastPay fence in the tip ledger and of its certificate (777 fences, certificates 40.8 of 41.5 MB) |
 
 ## Code
 
