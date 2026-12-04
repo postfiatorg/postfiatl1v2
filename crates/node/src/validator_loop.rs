@@ -2848,7 +2848,7 @@ pub(crate) fn rpc_submit_via_validator_loop(
             }
             if immediate_finality.is_none() {
                 let admit_start = Instant::now();
-                let _ = postfiat_node::prune_unexecutable_mempool_entries(&context.data_dir);
+                let _ = postfiat_node::prepare_finality_admission(&context.data_dir);
                 let admitted =
                     admit_with_stale_retry_with_lease(&context.data_dir, &mut store_lease, || {
                         (submit.admit)(&context.data_dir)
@@ -3188,3 +3188,146 @@ where
 #[cfg(test)]
 #[path = "validator_loop_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod admission_route_tests {
+    use super::*;
+    use postfiat_crypto_provider::{
+        address_from_public_key, bytes_to_hex, ml_dsa_65_keygen_from_seed, ml_dsa_65_sign,
+    };
+    use postfiat_types::{Account, MempoolEntry, MempoolState, SignedTransfer, UnsignedTransfer};
+
+    #[test]
+    fn rpc_admission_and_quote_use_the_current_snapshot() {
+        let mut context = crate::child_dispatch_limit_tests::child_dispatch_test_context(2, 1);
+        let dir = std::env::temp_dir().join(format!(
+            "admission-route-{}-{}",
+            std::process::id(),
+            unix_ms()
+        ));
+        context.data_dir = dir.clone();
+        postfiat_node::init(postfiat_node::InitOptions {
+            data_dir: dir.clone(),
+            chain_id: "postfiat-local".into(),
+            node_id: "validator-0".into(),
+            validator_count: 1,
+        })
+        .unwrap();
+        let store = NodeStore::new(&dir);
+        let genesis = store.read_genesis().unwrap();
+        let mut ledger = store.read_ledger().unwrap();
+        let mut pending = Vec::new();
+        let mut candidate = None;
+        for index in 0..17 {
+            let key = ml_dsa_65_keygen_from_seed(&[80 + index; 32]);
+            let sender = address_from_public_key(&key.public_key);
+            ledger.accounts.push(Account::new(
+                &sender,
+                50_000_000,
+                Some(bytes_to_hex(&key.public_key)),
+            ));
+            let sign = |sequence| {
+                let unsigned = UnsignedTransfer {
+                    chain_id: genesis.chain_id.clone(),
+                    genesis_hash: postfiat_execution::genesis_hash(&genesis),
+                    protocol_version: genesis.protocol_version,
+                    address_namespace: postfiat_types::ADDRESS_NAMESPACE.into(),
+                    transaction_kind: postfiat_types::TRANSFER_TRANSACTION_KIND.into(),
+                    signature_algorithm_id: postfiat_crypto_provider::ML_DSA_65_ALGORITHM.into(),
+                    from: sender.clone(),
+                    to: sender.clone(),
+                    amount: 1,
+                    fee: 100,
+                    sequence,
+                };
+                SignedTransfer {
+                    algorithm_id: unsigned.signature_algorithm_id.clone(),
+                    public_key_hex: bytes_to_hex(&key.public_key),
+                    signature_hex: bytes_to_hex(
+                        &ml_dsa_65_sign(&key.private_key, &unsigned.signing_bytes()).unwrap(),
+                    ),
+                    unsigned,
+                }
+            };
+            if index == 16 {
+                candidate = Some(sign(2));
+            } else {
+                for seq in 1..=64 {
+                    let signed = sign(seq);
+                    pending.push(MempoolEntry::new(
+                        postfiat_execution::transfer_tx_id(&signed),
+                        signed,
+                    ));
+                }
+            }
+        }
+        store.write_ledger(&ledger).unwrap();
+        let candidate = candidate.unwrap();
+        let signed = serde_json::to_string(&candidate).unwrap();
+        let counts = || {
+            (
+                postfiat_crypto_provider::take_signature_verifications(),
+                postfiat_storage::take_mempool_reads(),
+            )
+        };
+        std::fs::create_dir_all(validator_loop_dir(&dir)).unwrap();
+        for n in [0, 256, 1023] {
+            let mut pool = MempoolState::empty();
+            pool.pending = pending[..n].to_vec();
+            store.write_mempool(&pool).unwrap();
+            postfiat_node::prepare_finality_admission(&dir).unwrap();
+            write_heartbeat(
+                &dir,
+                &ValidatorLoopHeartbeat {
+                    schema: "test".into(),
+                    node_id: "validator-0".into(),
+                    pid: std::process::id(),
+                    unix_ms: unix_ms(),
+                    height: 0,
+                    view: 0,
+                },
+            );
+            for method in [
+                "mempool_submit_signed_transfer",
+                "mempool_submit_signed_transfer_finality",
+            ] {
+                let request = RpcRequest::new(
+                    "admit",
+                    method,
+                    serde_json::json!({"signed_transfer_json": signed}),
+                );
+                counts();
+                let response = crate::run_serialized_rpc_mempool_submit(1, &request, &context);
+                assert!(!response.ok, "{method}");
+                assert!(
+                    response.error.unwrap().message.contains("bad_sequence"),
+                    "{method}"
+                );
+                assert_eq!(counts(), (0, 0), "{method} at {n}");
+            }
+            let op = postfiat_types::EscrowTransactionOperation::EscrowCreate(
+                postfiat_types::EscrowCreateOperation {
+                    owner: candidate.unsigned.from.clone(),
+                    recipient: pending[0].transfer.unsigned.from.clone(),
+                    asset_id: postfiat_execution::NATIVE_PFT_ESCROW_ASSET_ID.into(),
+                    amount: 1,
+                    condition: "admission-route".into(),
+                    finish_after: 0,
+                    cancel_after: 10000,
+                },
+            );
+            let request = RpcRequest::new(
+                "quote",
+                "escrow_fee_quote",
+                serde_json::json!({
+                    "source": candidate.unsigned.from, "operation_json": serde_json::to_string(&op).unwrap()
+                }),
+            );
+            counts();
+            let response = crate::run_admission_rpc(&request, &context);
+            assert!(response.ok, "{:?}", response.error);
+            assert_eq!(counts(), (0, 0), "quote at {n}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

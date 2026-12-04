@@ -149,21 +149,19 @@ pub fn atomic_swap_fee_quote(
     let store = NodeStore::new(&options.data_dir);
     let mut coherent_snapshot = None;
     for _ in 0..3 {
-        let before = status(NodeOptions {
-            data_dir: options.data_dir.clone(),
-        })?;
+        let _lease = store.transactional_store_lease()?;
+        recover_ordered_commit_journal(&store)?;
         let genesis = store.read_genesis()?;
-        // The ledger admission starts from, FastPay effects included.
+        let before = read_chain_tip_or_reconstruct_for_genesis(&store, &genesis)?;
         let ledger = admission_base_ledger(&store)?;
-        let mempool = store.read_mempool()?;
-        let mempool_after = store.read_mempool()?;
-        let after = status(NodeOptions {
-            data_dir: options.data_dir.clone(),
-        })?;
-        if before.block_height == after.block_height
-            && before.block_tip_hash == after.block_tip_hash
+        let mempool = admission_snapshot(&store)?;
+        let mempool_after = admission_snapshot(&store)?;
+        let after = read_chain_tip_or_reconstruct_for_genesis(&store, &genesis)?;
+        if before.height == after.height
+            && before.block_hash == after.block_hash
             && before.state_root == after.state_root
-            && mempool == mempool_after
+            && (std::sync::Arc::ptr_eq(&mempool, &mempool_after)
+                || mempool.state == mempool_after.state)
         {
             coherent_snapshot = Some((before, genesis, ledger, mempool));
             break;
@@ -175,7 +173,7 @@ pub fn atomic_swap_fee_quote(
             "atomic swap fee quote could not obtain a coherent ledger/mempool parent snapshot",
         )
     })?;
-    let quote_height = parent.block_height.checked_add(1).ok_or_else(|| {
+    let quote_height = parent.height.checked_add(1).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             "atomic swap quote height overflow",
@@ -223,8 +221,8 @@ pub fn atomic_swap_fee_quote(
     let owner_0_sequence = owner_0.sequence;
     let owner_1_balance = owner_1.balance;
     let owner_1_sequence = owner_1.sequence;
-    let pending_0 = mempool_pending_count_for_sender(&mempool, &options.leg_0.owner);
-    let pending_1 = mempool_pending_count_for_sender(&mempool, &options.leg_1.owner);
+    let pending_0 = mempool.count(&options.leg_0.owner);
+    let pending_1 = mempool.count(&options.leg_1.owner);
     if pending_0 != 0 || pending_1 != 0 {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -332,8 +330,8 @@ pub fn atomic_swap_fee_quote(
     Ok(AtomicSwapFeeQuoteReport {
         schema: ATOMIC_SWAP_FEE_QUOTE_SCHEMA.to_string(),
         transaction_kind: postfiat_types::ATOMIC_SWAP_TRANSACTION_KIND.to_string(),
-        parent_height: parent.block_height,
-        parent_hash: parent.block_tip_hash,
+        parent_height: parent.height,
+        parent_hash: parent.block_hash,
         parent_state_root: parent.state_root,
         quote_height,
         account_reserve: ACCOUNT_RESERVE,

@@ -1110,3 +1110,151 @@ fn admission_read_and_rebuild_cost() {
     }
     view_test::set_shadow_check(true);
 }
+
+#[test]
+fn warm_quote_work_by_pending_count() {
+    let net = init_net("postfiat-quote-work");
+    let keys: Vec<_> = (0..17).map(|i| key_from_seed(740 + i)).collect();
+    fund(&net, &keys, FUNDING);
+    let ledger = net.store.read_ledger().unwrap();
+    let fee = transfer_fee(&net, &ledger, &keys[0], &keys[1].address);
+    let source = keys[16].address.clone();
+    let escrow = sign_escrow_create(&net, &ledger, &keys[16], &keys[0].address, 1, 1, 8);
+    let mut entries = Vec::new();
+    for key in &keys[..16] {
+        for sequence in 1..=64 {
+            let signed = sign_transfer(&net, key, &source, 1, fee, sequence);
+            entries.push(MempoolEntry::new(transfer_tx_id(&signed), signed));
+        }
+    }
+    view_test::set_shadow_check(false);
+    let counts = || {
+        (
+            postfiat_crypto_provider::take_signature_verifications(),
+            postfiat_storage::take_mempool_reads(),
+        )
+    };
+    let mut observed = Vec::new();
+    for n in [0, 256, 1023] {
+        let mut mempool = MempoolState::empty();
+        mempool.pending = entries[..n].to_vec();
+        net.store.write_mempool(&mempool).unwrap();
+        macro_rules! check {
+            ($quote:ident, $options:ident, $operation:expr) => {{
+                let quote = || {
+                    $quote($options {
+                        data_dir: net.data_dir.clone(),
+                        source: source.clone(),
+                        sequence: None,
+                        operation_json: serde_json::to_string(&$operation).unwrap(),
+                    })
+                    .unwrap()
+                };
+                let first = serde_json::to_value(quote()).unwrap();
+                counts();
+                let start = std::time::Instant::now();
+                let second = quote();
+                let cost = counts();
+                eprintln!("{} {n}: {:?} {cost:?}", stringify!($quote), start.elapsed());
+                assert_eq!(first, serde_json::to_value(second).unwrap());
+                if let Some(reference) = std::env::var_os("POSTFIAT_ADMISSION_REFERENCE_NODE") {
+                    let output = std::process::Command::new(reference)
+                        .args(["rpc", "--method", stringify!($quote), "--data-dir"])
+                        .arg(&net.data_dir)
+                        .args(["--source", &source, "--operation-json"])
+                        .arg(serde_json::to_string(&$operation).unwrap())
+                        .output()
+                        .unwrap();
+                    let response: serde_json::Value =
+                        serde_json::from_slice(&output.stdout).unwrap();
+                    assert!(output.status.success(), "{response}");
+                    assert_eq!(response["result"], first);
+                }
+                observed.push((stringify!($quote), n, cost));
+            }};
+        }
+        check!(
+            escrow_fee_quote,
+            EscrowFeeQuoteOptions,
+            escrow.unsigned.operation
+        );
+        check!(
+            asset_fee_quote,
+            AssetFeeQuoteOptions,
+            AssetTransactionOperation::AssetCreate(AssetCreateOperation {
+                issuer: source.clone(),
+                code: "VIEW".into(),
+                version: 1,
+                precision: 2,
+                display_name: "Admission fixture".into(),
+                max_supply: Some(1000),
+                requires_authorization: false,
+                freeze_enabled: false,
+                clawback_enabled: false,
+            })
+        );
+        check!(
+            nft_fee_quote,
+            NftFeeQuoteOptions,
+            NftTransactionOperation::NftMint(NftMintOperation {
+                issuer: source.clone(),
+                collection_id: "NFT-003".into(),
+                serial: 1,
+                owner: source.clone(),
+                metadata_hash: "ab".repeat(32),
+                metadata_uri: "ipfs://admission".into(),
+                flags: NFT_FLAG_TRANSFERABLE,
+                collection_flags: 0,
+                issuer_transfer_fee: 0,
+            })
+        );
+        check!(
+            offer_fee_quote,
+            OfferFeeQuoteOptions,
+            OfferTransactionOperation::OfferCreate(OfferCreateOperation {
+                owner: source.clone(),
+                taker_gets_asset_id: "PFT".into(),
+                taker_gets_amount: 60,
+                taker_pays_asset_id: "ab".repeat(48),
+                taker_pays_amount: 30,
+                expiration_height: 100,
+            })
+        );
+    }
+    view_test::set_shadow_check(true);
+    std::fs::remove_dir_all(net.data_dir).unwrap();
+    assert!(
+        observed.iter().all(|(_, _, cost)| *cost == (0, 0)),
+        "{observed:?}"
+    );
+}
+
+#[test]
+fn admission_snapshot_checks_file_replacement_and_integrity() {
+    let net = init_net("admission-snapshot-version");
+    let state = MempoolState::empty();
+    net.store.write_mempool(&state).unwrap();
+    let first = admission_snapshot(&net.store).unwrap();
+    assert!(std::sync::Arc::ptr_eq(
+        &first,
+        &admission_snapshot(&net.store).unwrap()
+    ));
+    let other_store = NodeStore::new(&net.data_dir);
+    other_store.write_mempool(&state).unwrap();
+    assert!(!std::sync::Arc::ptr_eq(
+        &first,
+        &admission_snapshot(&net.store).unwrap()
+    ));
+    let error = first
+        .append(&net.store, |_| panic!("stale append"))
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    let path = net.data_dir.join(postfiat_storage::MEMPOOL_FILE);
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[0] ^= 1;
+    fs::write(&path, bytes).unwrap();
+    assert!(admission_snapshot(&net.store).is_err());
+    fs::remove_file(&path).unwrap();
+    assert!(admission_snapshot(&net.store).unwrap().is_empty());
+    fs::remove_dir_all(net.data_dir).unwrap();
+}

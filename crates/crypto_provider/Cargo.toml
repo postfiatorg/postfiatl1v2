@@ -11,6 +11,7 @@ publish = false
 path = "src/lib.rs"
 
 [features]
+admission-work-counts = []
 experimental-slh = ["dep:fips205"]
 mldsa-guest-acceleration = [
   "fips204/precompute-verify-matrix",

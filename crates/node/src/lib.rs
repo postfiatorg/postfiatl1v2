@@ -357,22 +357,22 @@ use lifecycle_queries::{
     build_history_checkpoint_state, build_history_prune_artifacts, read_history_prune_journal,
     write_history_checkpoint_state_file, write_history_prune_pending_file,
 };
+mod admission_snapshot;
 #[cfg(test)]
 mod mempool_admission_legacy;
+use admission_snapshot::admission_snapshot;
 mod mempool_pending_view;
 mod mempool_proposals;
-use mempool_proposals::mempool_admission_limit_refusal;
+
 use mempool_proposals::{
-    admission_base_ledger, apply_pending_before_new_asset_transaction,
-    apply_pending_before_new_transfer, build_ordered_batch_proposal_with_timings,
-    ledger_after_executable_mempool, mempool_pending_count_for_sender,
-    normalize_block_proposal_batch_kind, proposed_ordered_state, PendingPrefix,
+    admission_base_ledger, build_ordered_batch_proposal_with_timings,
+    ledger_after_executable_mempool, normalize_block_proposal_batch_kind, proposed_ordered_state,
 };
 pub use mempool_proposals::{
     admit_fastlane_primary_to_mempool, check_operator_batch_submission, create_mempool_batch,
     create_mempool_batch_with_max_bytes, create_mempool_batch_with_max_bytes_retaining_pending,
     create_signed_asset_transaction_batch, create_transfer_batch,
-    fastlane_primary_receipt_is_success, mempool_state, propose_batch,
+    fastlane_primary_receipt_is_success, mempool_state, prepare_finality_admission, propose_batch,
     propose_batch_with_required_parent_with_timings, propose_batch_with_timings,
     prune_unexecutable_mempool_entries, recipient_address_error_code,
     reconcile_terminal_mempool_entries, submit_signed_asset_transaction_json_to_mempool,

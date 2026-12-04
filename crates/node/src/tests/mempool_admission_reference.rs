@@ -141,6 +141,11 @@ impl Submission {
     fn submit(&self, dir: &Path) -> io::Result<String> {
         let data_dir = dir.to_owned();
         match self.method {
+            "mempool_submit_signed_escrow_transaction" => {
+                submit_signed_escrow_transaction_json_to_mempool(SignedEscrowTransactionJsonSubmitOptions {
+                    data_dir, signed_escrow_transaction_json: self.json.clone(),
+                }).map(|entry| entry.tx_id)
+            }
             "mempool_submit_signed_atomic_swap_transaction" => {
                 submit_signed_atomic_swap_transaction_json_to_mempool(
                     SignedAtomicSwapTransactionJsonSubmitOptions {
@@ -226,7 +231,7 @@ fn randomized_family_admission_matches_reference_node() {
         std::env::var_os("POSTFIAT_ADMISSION_REFERENCE_NODE").expect("reference node path"),
     );
     let current = init_net("admission-family-equivalence");
-    let keys: Vec<_> = (600..606).map(key_from_seed).collect();
+    let keys: Vec<_> = (600..607).map(key_from_seed).collect();
     fund(&current, &keys, FUNDING);
     let (swap, low_fee) = super::super::atomic_swap_consensus::install_admission_swap_fixture(
         &current.store,
@@ -301,6 +306,8 @@ fn randomized_family_admission_matches_reference_node() {
             [4; 32],
         );
         vec![
+            Submission::new("mempool_submit_signed_escrow_transaction", "--signed-escrow-transaction-json",
+                sign_escrow_create(&current, &ledger, &keys[6], &keys[0].address, 1, sequence, 12)),
             Submission::new(
                 "mempool_submit_signed_asset_transaction",
                 "--signed-asset-transaction-json",
@@ -480,5 +487,78 @@ fn swap_and_fastlane_admission_check_available_balances() {
     }
     assert!(net.store.read_mempool().unwrap().is_empty());
     assert_eq!(net.store.read_ledger().unwrap(), ledger);
+    fs::remove_dir_all(net.data_dir).unwrap();
+}
+
+#[test]
+fn mixed_admission_work_by_pending_count() {
+    let net = init_net("mixed-admission-work");
+    let keys: Vec<_> = (800..823).map(key_from_seed).collect();
+    fund(&net, &keys, FUNDING);
+    let (swap, low_fee) = super::super::atomic_swap_consensus::install_admission_swap_fixture(
+        &net.store,
+        &keys[2].address,
+    );
+    let (domain, rule, _) = install_deposit_rules(&net, &keys[..6]);
+    let ledger = net.store.read_ledger().unwrap();
+    let fee = transfer_fee(&net, &ledger, &keys[7], &keys[6].address);
+    let mut pool = Vec::new();
+    for key in &keys[7..] {
+        for sequence in 1..=64 {
+            let tx = sign_transfer(&net, key, &keys[6].address, 1, fee, sequence);
+            pool.push(MempoolEntry::new(transfer_tx_id(&tx), tx));
+        }
+    }
+    let deposit = sign_deposit(&keys[3], &domain, &rule, 1);
+    let deposit_id = bytes_to_hex(&deposit.tx_id().unwrap().0);
+    let submit_swap = |swap: &SignedAtomicSwapTransaction| {
+        admit_signed_atomic_swap_to_mempool(&net.data_dir, swap.clone())
+    };
+    let counts = || {
+        (
+            postfiat_crypto_provider::take_signature_verifications(),
+            postfiat_storage::take_mempool_reads(),
+        )
+    };
+    let early = sign_escrow_create(&net, &ledger, &keys[6], &keys[0].address, 1, 2, 1);
+    let good = sign_escrow_create(&net, &ledger, &keys[6], &keys[0].address, 1, 1, 1);
+    view_test::set_shadow_check(false);
+    for n in [0usize, 256, 1023] {
+        let mut state = MempoolState::empty();
+        if n != 0 {
+            state.pending = pool[..n - 1].to_vec();
+            state
+                .pending_fastlane_primary
+                .push(MempoolFastLanePrimaryEntry::new(
+                    deposit_id.clone(),
+                    deposit.clone(),
+                ));
+        }
+        net.store.write_mempool(&state).unwrap();
+        prepare_finality_admission(&net.data_dir).unwrap();
+        counts();
+        prepare_finality_admission(&net.data_dir).unwrap();
+        assert_eq!(counts(), (0, 0));
+        assert!(submit_swap(&low_fee)
+            .unwrap_err()
+            .to_string()
+            .contains("fee_too_low"));
+        assert_eq!(counts(), (0, 0));
+        assert!(submit_escrow(&net, &early)
+            .unwrap_err()
+            .to_string()
+            .contains("bad_sequence"));
+        assert_eq!(counts(), (0, 0));
+        submit_escrow(&net, &good).unwrap();
+        assert_eq!(counts(), (1, 0));
+        net.store.write_mempool(&state).unwrap();
+        prepare_finality_admission(&net.data_dir).unwrap();
+        counts();
+        submit_swap(&swap).unwrap();
+        let cost = counts();
+        eprintln!("swap admission {n}: {cost:?}");
+        assert_eq!(cost, (2 + u64::from(n != 0), 0));
+    }
+    view_test::set_shadow_check(true);
     fs::remove_dir_all(net.data_dir).unwrap();
 }

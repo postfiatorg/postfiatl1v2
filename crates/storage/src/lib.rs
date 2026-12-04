@@ -31,6 +31,8 @@ use serde::{Deserialize, Serialize};
 pub mod backend_mode;
 pub mod fastswap_store;
 pub mod integrity;
+mod mempool_file;
+pub use mempool_file::AdmissionMempoolFile;
 pub mod ordered_history;
 pub mod pq_archive;
 pub mod pq_pool;
@@ -627,6 +629,8 @@ impl NodeStore {
     }
 
     pub fn read_mempool(&self) -> io::Result<MempoolState> {
+        #[cfg(feature = "admission-work-counts")]
+        WORK_COUNT.with(|n| n.set(n.get() + 1));
         match self.read_json(self.data_dir.join(MEMPOOL_FILE)) {
             Ok(mempool) => Ok(mempool),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(MempoolState::empty()),
@@ -968,6 +972,10 @@ impl NodeStore {
     /// with the keyed trailer (migration window — see [`integrity`]).
     fn read_body_with_mac(&self, path: &Path, label: &str) -> io::Result<String> {
         let raw = read_text(path, label)?;
+        self.verify_file_body(path, label, raw)
+    }
+
+    fn verify_file_body(&self, path: &Path, label: &str, raw: String) -> io::Result<String> {
         match split_mac_trailer(&raw) {
             Some((body, tag_hex)) => {
                 let tag = from_hex(tag_hex).ok_or_else(|| {
@@ -4651,4 +4659,12 @@ mod block_log_bound_tests {
             );
         }
     }
+}
+
+#[cfg(feature = "admission-work-counts")]
+std::thread_local! { static WORK_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(feature = "admission-work-counts")]
+pub fn take_mempool_reads() -> u64 {
+    WORK_COUNT.with(|n| n.replace(0))
 }

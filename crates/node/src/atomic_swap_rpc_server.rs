@@ -54,7 +54,6 @@ fn rpc_serve_destination_address_rejection(
 fn run_serialized_rpc_mempool_submit(
     request_index: u64,
     request: &RpcRequest,
-    raw_request: &str,
     context: &RpcServeConnectionContext,
 ) -> RpcResponse {
     if let Some((code, message)) = rpc_serve_destination_address_rejection(request) {
@@ -130,18 +129,119 @@ fn run_serialized_rpc_mempool_submit(
     } else if method == "mempool_submit_signed_transfer_finality" {
         run_rpc_serve_mempool_submit_signed_transfer_finality(request_index, request, context)
     } else {
-        match run_rpc_request_via_child(
-            &context.data_dir,
-            &context.spool_dir,
-            request_index,
-            &request.id,
-            raw_request,
-            context.child_timeout_ms,
-        ) {
-            Ok(response) => response,
-            Err(error) => rpc_serve_child_error_response(&request.id, &error),
-        }
+        run_admission_rpc(request, context)
     }
+}
+
+/// Shares the local dispatcher's parameter parsing, result and event format.
+fn run_admission_rpc(request: &RpcRequest, context: &RpcServeConnectionContext) -> RpcResponse {
+    let is_quote = rpc_dispatch::is_operation_quote(&request.method);
+    let _dispatch_guard = if is_quote {
+        match try_acquire_rpc_serve_child_dispatch(context) {
+            Ok(guard) => Some(guard),
+            Err(error) => return rpc_serve_child_error_response(&request.id, &error),
+        }
+    } else {
+        None
+    };
+    let run = || {
+        let params = request
+            .params
+            .as_object()
+            .ok_or("rpc request params must be an object")?;
+        let mut flags = Vec::new();
+        // The store location is fixed by rpc-serve.
+        let fields: &[&str] = match request.method.as_str() {
+            "mempool_submit_signed_transfer" => &["signed_transfer_json"],
+            "mempool_submit_signed_payment_v2" => &["signed_payment_v2_json"],
+            "mempool_submit_signed_asset_transaction" => &["signed_asset_transaction_json"],
+            "mempool_submit_signed_atomic_swap_transaction" => {
+                &["signed_atomic_swap_transaction_json"]
+            }
+            "mempool_submit_fastlane_primary" => &["fastlane_primary_json"],
+            "mempool_submit_signed_escrow_transaction" => &["signed_escrow_transaction_json"],
+            "mempool_submit_signed_nft_transaction" => &["signed_nft_transaction_json"],
+            "mempool_submit_signed_offer_transaction" => &["signed_offer_transaction_json"],
+            _ if is_quote => &["source", "operation_json", "sequence"],
+            _ => return Err("unsupported admission method".to_owned()),
+        };
+        let file_input = match request.method.as_str() {
+            "mempool_submit_signed_transfer" => Some(("transfer_file", "signed_transfer_json")),
+            "mempool_submit_fastlane_primary" => {
+                Some(("fastlane_primary_file", "fastlane_primary_json"))
+            }
+            _ => None,
+        };
+        if let Some((file_key, inline_key)) = file_input {
+            if let Some(path) = params.get(file_key).and_then(serde_json::Value::as_str) {
+                if params.get(inline_key).is_some_and(|v| !v.is_null()) {
+                    return Err(format!("use only one of {file_key} or {inline_key}"));
+                }
+                let mut options = std::fs::OpenOptions::new();
+                options.read(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+                }
+                let file = options
+                    .open(path)
+                    .map_err(|e| format!("read {file_key}: {e}"))?;
+                let meta = file
+                    .metadata()
+                    .map_err(|e| format!("read {file_key}: {e}"))?;
+                // Local JSON inputs can include whitespace and the full FastLane certificate.
+                let limit = 8 * 1024 * 1024;
+                if !meta.is_file() || meta.len() > limit {
+                    return Err(format!(
+                        "{file_key} must be a bounded regular transaction file"
+                    ));
+                }
+                let mut payload = String::new();
+                std::io::Read::take(file, limit + 1)
+                    .read_to_string(&mut payload)
+                    .map_err(|e| format!("read {file_key}: {e}"))?;
+                if payload.len() as u64 > limit {
+                    return Err(format!("{file_key} exceeds the signed transaction limit"));
+                }
+                // Decode locally and expose only a generic diagnostic for an unrelated file.
+                fn compact<T: serde::de::DeserializeOwned + serde::Serialize>(text: &str) -> Result<String, String> {
+                    let signed: T = serde_json::from_str(text).map_err(|_| "file does not contain the requested transaction".to_owned())?;
+                    serde_json::to_string(&signed).map_err(|e| e.to_string())
+                }
+                let payload = if file_key == "transfer_file" {
+                    compact::<postfiat_types::SignedTransfer>(&payload)?
+                } else {
+                    compact::<postfiat_types::FastLanePrimaryTransactionV1>(&payload)?
+                };
+                flags.extend([format!("--{}", inline_key.replace('_', "-")), payload]);
+            }
+        }
+        for &field in fields {
+            if let Some(value) = params.get(field) {
+                rpc_dispatch::append_rpc_param_flags(&mut flags, field, value)?;
+            }
+        }
+        rpc_dispatch::admission_rpc_response(
+            &request.id,
+            &request.method,
+            context.data_dir.clone(),
+            &flags,
+        )
+    };
+    postfiat_storage::transactional::with_writer_lease_deadline(
+        Duration::from_millis(context.child_timeout_ms),
+        run,
+    )
+    .unwrap_or_else(|error| {
+        let (code, message) = rpc_dispatch::rpc_dispatch_error_response_parts(&error);
+        error_response(
+            &request.id,
+            code,
+            message,
+            vec![RpcEvent::new("error", code, "rpc request failed")],
+        )
+    })
 }
 
 fn atomic_swap_rpc_required_string(

@@ -1117,6 +1117,8 @@ fn handle_rpc_serve_connection(
                         run_rpc_serve_transfer_fee_quote(&request, context)
                     } else if method == "atomic_swap_fee_quote" {
                         run_rpc_serve_atomic_swap_fee_quote(&request, context)
+                    } else if rpc_dispatch::is_operation_quote(&method) {
+                        run_admission_rpc(&request, context)
                     } else {
                         match run_rpc_request_via_child_limited(context, request_index, &id, &line) {
                             Ok(response) => response,
@@ -1162,8 +1164,11 @@ fn handle_rpc_serve_connection(
                 ),
             )
         } else {
-            run_serialized_rpc_mempool_submit(request_index, &request, &line, context)
+            run_serialized_rpc_mempool_submit(request_index, &request, context)
         }
+    } else if rpc_dispatch::is_operation_quote(&method) {
+        in_process_read_used = true;
+        run_admission_rpc(&request, context)
     } else if method == "transfer_fee_quote" {
         run_rpc_serve_transfer_fee_quote(&request, context)
     } else if method == "atomic_swap_fee_quote" {
