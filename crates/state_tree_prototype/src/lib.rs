@@ -333,9 +333,12 @@ pub struct BlockOutcome {
 struct TreeWriter<'a, 'txn> {
     nodes: &'a mut Table<'txn, &'static [u8], &'static [u8]>,
     stale: &'a mut Table<'txn, &'static [u8], &'static [u8]>,
+    /// The height nodes are stored under: the block's height, or always 0
+    /// when the store keeps one version of the tree in place.
     version: u64,
     nodes_read: u64,
     nodes_written: u64,
+    nodes_retired_in_block: u64,
 }
 
 impl TreeWriter<'_, '_> {
@@ -352,13 +355,14 @@ impl TreeWriter<'_, '_> {
         Ok(())
     }
 
-    /// A node of an earlier version is listed for the pruner; a node written
-    /// by this same block is simply removed.
+    /// A node of an earlier version is listed for the pruner; a node stored
+    /// under this block's own version is simply removed (always the case
+    /// when the tree is kept in place).
     fn retire(&mut self, version: u64, path: &[u8]) -> Result<()> {
         let key = node_key(version, path);
         if version == self.version {
             self.nodes.remove(key.as_slice())?;
-            self.nodes_written -= 1;
+            self.nodes_retired_in_block += 1;
         } else {
             let mut stale_key = self.version.to_be_bytes().to_vec();
             stale_key.extend_from_slice(&key);
@@ -575,10 +579,20 @@ pub fn verify_proof(root: &Digest, key_hash: &Digest, proof: &Proof) -> Option<O
 
 pub struct Store {
     database: Database,
+    in_place: bool,
 }
 
 impl Store {
     pub fn open(path: &Path, cache_bytes: usize) -> Result<Self> {
+        Self::open_with(path, cache_bytes, false)
+    }
+
+    /// `in_place` keeps one version of the tree: a node is stored under its
+    /// path alone and a block overwrites it. Nothing becomes stale and there
+    /// is nothing to prune, but only the newest tree can be read. The roots
+    /// are the same either way. A store must always be opened the way it was
+    /// created.
+    pub fn open_with(path: &Path, cache_bytes: usize, in_place: bool) -> Result<Self> {
         let database = redb::Builder::new()
             .set_cache_size(cache_bytes)
             .create(path)?;
@@ -588,7 +602,7 @@ impl Store {
         transaction.open_table(STATE)?;
         transaction.open_table(META)?;
         transaction.commit()?;
-        Ok(Self { database })
+        Ok(Self { database, in_place })
     }
 
     /// The version (block height) last applied and its root.
@@ -678,13 +692,18 @@ impl Store {
                 let mut writer = TreeWriter {
                     nodes: &mut nodes,
                     stale: &mut stale,
-                    version,
+                    version: if self.in_place { 0 } else { version },
                     nodes_read: 0,
                     nodes_written: 0,
+                    nodes_retired_in_block: 0,
                 };
                 let new_root = writer.update(current_root, &mut Vec::new(), &updates)?;
                 work.nodes_read = writer.nodes_read;
-                work.nodes_written = writer.nodes_written;
+                work.nodes_written = if self.in_place {
+                    writer.nodes_written
+                } else {
+                    writer.nodes_written - writer.nodes_retired_in_block
+                };
                 new_root
             };
             meta.insert(META_ROOT, encode_root(version, new_root).as_slice())?;

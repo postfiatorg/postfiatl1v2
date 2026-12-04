@@ -9,6 +9,7 @@
 //! state-tree-bench --dir <new empty dir> [--sizes 11000,110000,1100000,11000000]
 //!     [--touch 10,100,1000] [--blocks 30] [--cache-mb 1024] [--flat-max 11000000]
 //!     [--keep-versions 0] [--resume true] [--prune-after true] [--cold true]
+//!     [--in-place true]
 //! ```
 //!
 //! `--keep-versions` is how many earlier versions of the tree stay stored
@@ -19,6 +20,8 @@
 //! `--keep-versions`). `--cold true` asks the operating system to drop its
 //! cached pages of the store before every measured block, so the block's
 //! reads come from the disk except what the store's own cache holds.
+//! `--in-place true` keeps one version of the tree, overwritten by each
+//! block, so nothing is pruned; pass it on every run of the same store.
 
 use postfiat_state_tree_prototype::{key_hash, verify_proof, Store, DIGEST_BYTES};
 use std::fmt::Write as _;
@@ -95,6 +98,7 @@ struct Args {
     resume: bool,
     prune_after: bool,
     cold: bool,
+    in_place: bool,
 }
 
 fn parse_list(text: &str) -> Vec<u64> {
@@ -115,6 +119,7 @@ fn parse_args() -> Args {
         resume: false,
         prune_after: false,
         cold: false,
+        in_place: false,
     };
     let mut input = std::env::args().skip(1);
     while let Some(flag) = input.next() {
@@ -132,6 +137,7 @@ fn parse_args() -> Args {
             "--resume" => args.resume = value.parse().expect("--resume true|false"),
             "--prune-after" => args.prune_after = value.parse().expect("--prune-after true|false"),
             "--cold" => args.cold = value.parse().expect("--cold true|false"),
+            "--in-place" => args.in_place = value.parse().expect("--in-place true|false"),
             other => panic!("unknown flag {other}"),
         }
     }
@@ -166,7 +172,7 @@ fn main() -> postfiat_state_tree_prototype::Result<()> {
     }
     eprintln!("hash: {:?}", postfiat_state_tree_prototype::hash_kind());
     let file = args.dir.join("state.redb");
-    let store = Store::open(&file, args.cache_mb << 20)?;
+    let store = Store::open_with(&file, args.cache_mb << 20, args.in_place)?;
 
     let mut blocks_tsv = String::from(
         "entries\ttouched\tblock\tread_ms\tvalues_ms\ttree_ms\tprune_ms\tcommit_ms\thashes\tnodes_read\tnodes_written\tnodes_pruned\tprune_after_ms\n",

@@ -146,6 +146,57 @@ fn root_does_not_depend_on_order_batching_or_history() {
     assert_eq!(root_one, model_root(&model));
 }
 
+/// A store that keeps its tree in place gives the same root after every
+/// block as one that stores a version per block, makes proofs that check,
+/// and never has a stale node.
+#[test]
+fn a_tree_kept_in_place_has_the_same_roots() {
+    let versioned = Scratch::new("in-place-versioned");
+    let in_place = Scratch::new("in-place");
+    let store_versioned = Store::open(&versioned.file(), 16 << 20).expect("open");
+    let store_in_place = Store::open_with(&in_place.file(), 16 << 20, true).expect("open");
+    let mut seed = 21u64;
+    let mut live = std::collections::BTreeSet::new();
+    for version in 1..=80u64 {
+        let mut writes = Vec::new();
+        for _ in 0..(1 + split_mix(&mut seed) % 30) {
+            let index = split_mix(&mut seed) % 200;
+            if split_mix(&mut seed).is_multiple_of(3) {
+                writes.push((key(index), None));
+            } else {
+                writes.push((key(index), Some(value(index, version))));
+            }
+        }
+        for (key, value) in &writes {
+            match value {
+                Some(_) => live.insert(key.clone()),
+                None => live.remove(key),
+            };
+        }
+        let a = store_versioned
+            .apply_block(version, &writes, false, 0)
+            .expect("apply");
+        let b = store_in_place
+            .apply_block(version, &writes, false, 0)
+            .expect("apply");
+        assert_eq!(a.root, b.root, "version {version}");
+        assert_eq!(b.work.nodes_pruned, 0);
+        let (entries, nodes, stale) = store_in_place.counts().expect("counts");
+        assert_eq!(stale, 0);
+        assert_eq!((entries, nodes), {
+            let (entries, nodes, _) = store_versioned.counts().expect("counts");
+            (entries, nodes)
+        });
+    }
+    let root = store_in_place.root().expect("root").1;
+    for index in 0..200 {
+        let key = key(index);
+        let proof = store_in_place.prove(&key).expect("prove");
+        let proven = verify_proof(&root, &key_hash(&key), &proof).expect("proof holds");
+        assert_eq!(proven.is_some(), live.contains(&key), "entry {index}");
+    }
+}
+
 /// Deleting every entry returns the empty root and leaves no node behind.
 #[test]
 fn deleting_everything_returns_the_empty_root() {
