@@ -1,0 +1,16 @@
+{
+  "schema": "postfiat.finalized_checkpoint_verification.v1",
+  "verified": true,
+  "verification_basis": "consensus-v2-finalized-checkpoint",
+  "chain_id": "audit-fixture",
+  "genesis_hash": "a43636e6aa0dfa8b3f5c6391ffcfd1ab5848ab4ae1bccb56b4e9aa2c233409f54f0102098fab56cadd7db42fee23b705",
+  "protocol_version": 1,
+  "consensus_v2_activation_height": 1,
+  "checkpoint_height": 2,
+  "checkpoint_block_hash": "999593d22465378c9470637c27403f325233913bb7dfeb5d5a75f51cfe808317670d5acc7e795a5ab25cb849ec9ffd69",
+  "checkpoint_state_root": "6a43d8be9a0c3ca4231acd21dce755e5849ae914597b55b1ba1bf7627a356f538239f3b281c4802d8b7abc7667f68a39",
+  "certificate_id": "11967d6ab08d8c99f35534c98be99be351b1e4eed8f083361be95a962096015229f42f34a8bcf8b1cd4c44370de12c5b",
+  "committee_epoch": 0,
+  "validator_count": 1,
+  "quorum": 1
+}

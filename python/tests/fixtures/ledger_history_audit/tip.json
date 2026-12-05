@@ -1,0 +1,12 @@
+{
+  "schema": "postfiat-chain-tip-v1",
+  "chain_id": "audit-fixture",
+  "genesis_hash": "a43636e6aa0dfa8b3f5c6391ffcfd1ab5848ab4ae1bccb56b4e9aa2c233409f54f0102098fab56cadd7db42fee23b705",
+  "protocol_version": 1,
+  "height": 3,
+  "block_hash": "f06a1c548f8a85d92faa26291d46809e17cafa7b9c8928a6066cc6ec51efb3b253730c7be08728e7e5fb2520955b42d2",
+  "state_root": "35673f7313613109d1157a2d7581efd13d1d9259401a654df66ce333cd916eca784ece4cb0ddc707d9b62a604ef312f3",
+  "ordered_batch_count": 3,
+  "receipt_count": 0,
+  "history_base_height": 0
+}
