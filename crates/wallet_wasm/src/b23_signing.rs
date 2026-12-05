@@ -1,7 +1,7 @@
 use postfiat_rpc_sdk::{
     offer_quote_requested_operation, wallet_sign_offer_transaction_for_request,
     wallet_sign_offer_transaction_from_fields, RpcRequest, RpcResponse, WalletBackupFile,
-    WalletSignOfferTransactionFields, OFFER_QUOTE_REQUEST_REQUIRED,
+    WalletSignOfferTransactionFields,
 };
 use postfiat_types::{OfferTransactionOperation, SignedOfferTransaction};
 use serde_json::Value;
@@ -50,17 +50,14 @@ pub(crate) fn sign_offer_fields_for_browser(
 /// `offer_fee_quote` request in `request_json`, and gives the envelope the
 /// browser submits. Without the request nothing is signed: a quote on its own
 /// lets the node choose the terms of an offer, and the offer a cancellation
-/// cancels.
+/// cancels. `request_json` is a required argument of the export, so a call
+/// that leaves it out fails in the generated JavaScript before this runs; text
+/// that is not the request fails here, before anything is signed.
 pub(crate) fn sign_offer_quote_for_browser(
     backup_json: &str,
     quote_json: &str,
-    request_json: Option<&str>,
+    request_json: &str,
 ) -> Result<Value, String> {
-    let Some(request_json) = request_json else {
-        return Err(format!(
-            "{OFFER_QUOTE_REQUEST_REQUIRED} (pass it as the third argument, request_json)"
-        ));
-    };
     let backup: WalletBackupFile =
         serde_json::from_str(backup_json).map_err(|error| format!("backup parse: {error}"))?;
     let quote_response: RpcResponse =

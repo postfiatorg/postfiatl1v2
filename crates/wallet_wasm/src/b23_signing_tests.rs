@@ -245,19 +245,17 @@ fn browser_reviewers_quote(owner: &str) -> Value {
     quoted
 }
 
-const OFFER_REQUEST_REQUIRED: &str = "offer quote signing needs the request that produced it: \
-     the wallet signs an offer only for the offer_fee_quote request the caller sent \
-     (pass it as the third argument, request_json)";
-
 #[test]
-fn browser_offer_quote_needs_the_request() {
+fn browser_offer_quote_signs_nothing_for_text_that_is_not_the_request() {
+    // The export's third argument is required in the binding, so a call that
+    // leaves it out fails in the generated JavaScript before anything reaches
+    // the signer. Text that is not the request fails here, before anything is
+    // signed: for a create that has an expiry, and for a cancellation.
     let (backup, identity) = wallet();
     let backup_json = serde_json::to_string(&backup).expect("backup JSON");
     let hash = "22".repeat(48);
     let cancel =
         json!({"operation":"offer_cancel", "owner":identity.address, "offer_id":"cd".repeat(48)});
-    // A create that has an expiry, and a cancellation: with no request to
-    // compare with, the export signs neither.
     let quotes = [
         (
             "create with an expiry",
@@ -267,9 +265,14 @@ fn browser_offer_quote_needs_the_request() {
     ];
     for (shape, quoted) in quotes {
         let quote_json = offer_quote_json(&identity, "offer-quote", &quoted, &hash, 1);
-        let error = sign_offer_quote_for_browser(&backup_json, &quote_json, None)
-            .expect_err("without the request nothing is signed");
-        assert_eq!(error, OFFER_REQUEST_REQUIRED, "{shape}");
+        for text in ["", "{}", "null", "undefined"] {
+            let error = sign_offer_quote_for_browser(&backup_json, &quote_json, text)
+                .expect_err("text that is not the request signs nothing");
+            assert!(
+                error.starts_with("request parse:"),
+                "{shape}, {text:?}: {error}"
+            );
+        }
     }
     // `wallet_sign_offer_transaction` only forwards to that function. The export
     // itself cannot be called off wasm32; it is run on the built bundle in Node
@@ -286,7 +289,7 @@ fn browser_offer_quote_signs_only_the_requested_operation() {
     let matching = offer_quote_json(&identity, "offer-quote", &requested, &hash, 1);
 
     // The quote is for the request.
-    let envelope = sign_offer_quote_for_browser(&backup_json, &matching, Some(&request_json))
+    let envelope = sign_offer_quote_for_browser(&backup_json, &matching, &request_json)
         .expect("the quote is for the request");
     assert_reviewed_fields(&envelope, &requested);
     let signed: SignedOfferTransaction = serde_json::from_value(envelope).expect("signed offer");
@@ -307,7 +310,7 @@ fn browser_offer_quote_signs_only_the_requested_operation() {
     let error = sign_offer_quote_for_browser(
         &backup_json,
         &offer_quote_json(&identity, "offer-quote", &reviewers, &hash, 1),
-        Some(&request_json),
+        &request_json,
     )
     .expect_err("a quote with another expiry and price is refused");
     assert!(
@@ -321,7 +324,7 @@ fn browser_offer_quote_signs_only_the_requested_operation() {
     let error = sign_offer_quote_for_browser(
         &backup_json,
         &offer_quote_json(&identity, "offer-quote", &another_price, &hash, 1),
-        Some(&request_json),
+        &request_json,
     )
     .expect_err("a quote with another price is refused");
     assert!(
@@ -333,7 +336,7 @@ fn browser_offer_quote_signs_only_the_requested_operation() {
     // The response is for another request.
     let other_request = offer_request_json(&identity, "another-request", &requested, json!({}));
     assert!(
-        sign_offer_quote_for_browser(&backup_json, &matching, Some(&other_request)).is_err(),
+        sign_offer_quote_for_browser(&backup_json, &matching, &other_request).is_err(),
         "a response for another request is refused"
     );
     // The request is for another method.
@@ -348,7 +351,7 @@ fn browser_offer_quote_signs_only_the_requested_operation() {
         sign_offer_quote_for_browser(
             &backup_json,
             &matching,
-            Some(&serde_json::to_string(&transfer).expect("request JSON")),
+            &serde_json::to_string(&transfer).expect("request JSON"),
         )
         .is_err(),
         "a request for another method is refused"
@@ -381,7 +384,7 @@ fn browser_offer_quote_signs_only_the_requested_operation() {
         let request_json =
             offer_request_json(&identity, "offer-quote", &requested_no_expiry, json!({}));
         let envelope =
-            sign_offer_quote_for_browser(&backup_json, &quote_without_the_key, Some(&request_json))
+            sign_offer_quote_for_browser(&backup_json, &quote_without_the_key, &request_json)
                 .unwrap_or_else(|error| panic!("an offer with no expiry, {shape}: {error}"));
         assert_reviewed_fields(&envelope, &requested_no_expiry);
         let signed: SignedOfferTransaction =
@@ -393,9 +396,8 @@ fn browser_offer_quote_signs_only_the_requested_operation() {
     }
     // A request for an offer with an expiry is not signed for that quote.
     let request_json = offer_request_json(&identity, "offer-quote", &requested, json!({}));
-    let error =
-        sign_offer_quote_for_browser(&backup_json, &quote_without_the_key, Some(&request_json))
-            .expect_err("a dropped expiry is refused");
+    let error = sign_offer_quote_for_browser(&backup_json, &quote_without_the_key, &request_json)
+        .expect_err("a dropped expiry is refused");
     assert!(error.contains("operation.expiration_height"), "{error}");
 
     // A cancellation names the offer the caller named, not another one.
@@ -405,7 +407,7 @@ fn browser_offer_quote_signs_only_the_requested_operation() {
     let envelope = sign_offer_quote_for_browser(
         &backup_json,
         &offer_quote_json(&identity, "offer-cancel", &requested_cancel, &hash, 1),
-        Some(&request_json),
+        &request_json,
     )
     .expect("the requested cancellation is signed");
     assert_reviewed_fields(&envelope, &requested_cancel);
@@ -414,7 +416,7 @@ fn browser_offer_quote_signs_only_the_requested_operation() {
     let error = sign_offer_quote_for_browser(
         &backup_json,
         &offer_quote_json(&identity, "offer-cancel", &other_cancel, &hash, 1),
-        Some(&request_json),
+        &request_json,
     )
     .expect_err("a cancellation of another offer is refused");
     assert!(error.contains("operation.offer_id"), "{error}");
@@ -427,7 +429,7 @@ fn browser_offer_quote_signs_only_the_requested_operation() {
         "proxy_required_parent_hash": "11".repeat(48)
     });
     let request_json = offer_request_json(&identity, "offer-quote", &requested, pins);
-    sign_offer_quote_for_browser(&backup_json, &matching, Some(&request_json))
+    sign_offer_quote_for_browser(&backup_json, &matching, &request_json)
         .expect("a pinned request is given to the signer as it was sent");
 }
 
@@ -473,7 +475,7 @@ fn browser_offer_quote_signs_no_operation_with_a_field_the_wallet_would_drop() {
         );
 
         // So does the export the browser calls, with the same reason.
-        let error = sign_offer_quote_for_browser(&backup_json, &quote_json, Some(&request_json))
+        let error = sign_offer_quote_for_browser(&backup_json, &quote_json, &request_json)
             .expect_err(shape);
         assert_eq!(error, sdk_error.message(), "{shape}");
     }
@@ -533,7 +535,7 @@ fn browser_offer_quote_envelope_passes_node_admission_and_execution() {
     let envelope = sign_offer_quote_for_browser(
         &serde_json::to_string(&backup).expect("backup JSON"),
         &quote_json,
-        Some(&request_json),
+        &request_json,
     )
     .expect("the quote is for the request");
     assert_reviewed_fields(&envelope, &requested);

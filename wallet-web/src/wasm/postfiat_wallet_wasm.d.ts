@@ -296,11 +296,12 @@ export function wallet_sign_nft_transaction_fields(backup_json: string, fields_j
  * backup_json: WalletBackupFile as JSON string
  * quote_json: raw RPC response JSON string containing OfferFeeQuoteSummary
  * request_json: the offer_fee_quote request the caller sent, as a JSON string.
- *   Required. Without it nothing is signed: on its own a quote lets the node
- *   choose the terms of an offer, and the offer a cancellation cancels.
+ *   It is a required argument, so the TypeScript declaration has it as a
+ *   required string. Without it nothing is signed: on its own a quote lets the
+ *   node choose the terms of an offer, and the offer a cancellation cancels.
  * Returns: SignedOfferTransaction as JS object
  */
-export function wallet_sign_offer_transaction(backup_json: string, quote_json: string, request_json?: string | null): any;
+export function wallet_sign_offer_transaction(backup_json: string, quote_json: string, request_json: string): any;
 
 /**
  * Sign an offer transaction from explicit fields (no quote needed).

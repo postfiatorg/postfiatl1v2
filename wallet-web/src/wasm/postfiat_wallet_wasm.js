@@ -1222,12 +1222,13 @@ export function wallet_sign_nft_transaction_fields(backup_json, fields_json) {
  * backup_json: WalletBackupFile as JSON string
  * quote_json: raw RPC response JSON string containing OfferFeeQuoteSummary
  * request_json: the offer_fee_quote request the caller sent, as a JSON string.
- *   Required. Without it nothing is signed: on its own a quote lets the node
- *   choose the terms of an offer, and the offer a cancellation cancels.
+ *   It is a required argument, so the TypeScript declaration has it as a
+ *   required string. Without it nothing is signed: on its own a quote lets the
+ *   node choose the terms of an offer, and the offer a cancellation cancels.
  * Returns: SignedOfferTransaction as JS object
  * @param {string} backup_json
  * @param {string} quote_json
- * @param {string | null} [request_json]
+ * @param {string} request_json
  * @returns {any}
  */
 export function wallet_sign_offer_transaction(backup_json, quote_json, request_json) {
@@ -1235,8 +1236,8 @@ export function wallet_sign_offer_transaction(backup_json, quote_json, request_j
     const len0 = WASM_VECTOR_LEN;
     const ptr1 = passStringToWasm0(quote_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
     const len1 = WASM_VECTOR_LEN;
-    var ptr2 = isLikeNone(request_json) ? 0 : passStringToWasm0(request_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    var len2 = WASM_VECTOR_LEN;
+    const ptr2 = passStringToWasm0(request_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len2 = WASM_VECTOR_LEN;
     const ret = wasm.wallet_sign_offer_transaction(ptr0, len0, ptr1, len1, ptr2, len2);
     if (ret[2]) {
         throw takeFromExternrefTable0(ret[1]);

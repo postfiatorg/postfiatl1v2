@@ -100,34 +100,80 @@ function requestJson(id, operation, extraParams = {}) {
   });
 }
 
+test('the TypeScript declaration requires the request argument', () => {
+  // wasm-bindgen writes the declaration from the Rust signature. With an
+  // optional argument there, TypeScript accepted a two-argument call, which
+  // is the call that lets a node choose what is signed. The third review of
+  // the offer signer asked for a required one.
+  const declaration = readFileSync(
+    new URL('../wasm/postfiat_wallet_wasm.d.ts', import.meta.url),
+    'utf8',
+  );
+  const line = declaration.split('\n').find(text => text.startsWith('export function wallet_sign_offer_transaction('));
+  assert.equal(
+    line,
+    'export function wallet_sign_offer_transaction(backup_json: string, quote_json: string, request_json: string): any;',
+  );
+});
+
 test('real WASM wallet_sign_offer_transaction signs nothing without the request', () => {
   // An offer_create that has an expiry. Without the request a node chooses its price.
+  // The argument is required in the binding, so a call that leaves it out, or
+  // passes undefined or null, fails in the generated JavaScript before anything
+  // reaches the signer.
   for (const request of [undefined, null]) {
     assert.throws(
       () => wasm.wallet_sign_offer_transaction(wallet.backup_json, quoteJson('q', reviewersQuote()), request),
-      /offer_fee_quote request the caller sent/,
     );
   }
   // Called with two arguments, as every caller of the old export did.
   assert.throws(
     () => wasm.wallet_sign_offer_transaction(wallet.backup_json, quoteJson('q', reviewersQuote())),
-    /offer quote signing needs the request that produced it/,
   );
   // A cancellation: without the request a node chooses which offer it cancels.
   assert.throws(
     () => wasm.wallet_sign_offer_transaction(wallet.backup_json, quoteJson('q', requestedCancel('cd'.repeat(48)))),
-    /offer_fee_quote request the caller sent/,
   );
   // An offer with no expiry.
   assert.throws(
     () => wasm.wallet_sign_offer_transaction(wallet.backup_json, quoteJson('q', requestedCreate(0))),
-    /offer_fee_quote request the caller sent/,
   );
-  // A value that is not a request.
-  assert.throws(() => wasm.wallet_sign_offer_transaction(wallet.backup_json, quoteJson('q', requestedCreate(500)), ''));
-  assert.throws(
-    () => wasm.wallet_sign_offer_transaction(wallet.backup_json, quoteJson('q', requestedCreate(500)), '{}'),
-  );
+  // A string that is not a request.
+  for (const request of ['', '{}', 'null', 'undefined']) {
+    assert.throws(
+      () => wasm.wallet_sign_offer_transaction(wallet.backup_json, quoteJson('q', requestedCreate(500)), request),
+    );
+  }
+});
+
+test('real WASM wallet_sign_offer_transaction signs no operation with a field the wallet would drop', () => {
+  // The third review of the offer signer: the request and the quote carry the
+  // same field that the wallet's offer operations do not have, as a node on a
+  // later protocol quotes it. The two agree, so the quote is the requested
+  // operation. The typed operation the wallet signs has no such field, so the
+  // SDK refuses before anything is signed.
+  const cases = [
+    ['create', { ...requestedCreate(500), extra: { a: [1, 2] } }, 'the request asks for {"a":[1,2]}'],
+    ['cancel', { ...requestedCancel('ab'.repeat(48)), extra: 'only_if_still_open' }, 'the request asks for "only_if_still_open"'],
+  ];
+  for (const [shape, requested, asked] of cases) {
+    const request = requestJson('q', requested);
+    const quote = quoteJson('q', requested);
+    // The quote echoes the request, the field included.
+    assert.deepEqual(JSON.parse(quote).result.operation.extra, requested.extra, `${shape}: the quote echoes the field`);
+    // The bundle throws the reason as a string.
+    assert.throws(
+      () => wasm.wallet_sign_offer_transaction(wallet.backup_json, quote, request),
+      error => {
+        assert.equal(
+          typeof error === 'string' ? error : error.message,
+          `offer quote operation.extra is not the requested one: the operation the wallet would sign has no extra and ${asked}`,
+        );
+        return true;
+      },
+      shape,
+    );
+  }
 });
 
 test('real WASM wallet_sign_offer_transaction signs only the operation the request asked for', () => {

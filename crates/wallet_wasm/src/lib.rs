@@ -531,18 +531,18 @@ pub fn wallet_sign_escrow_transaction_fields(
 /// backup_json: WalletBackupFile as JSON string
 /// quote_json: raw RPC response JSON string containing OfferFeeQuoteSummary
 /// request_json: the offer_fee_quote request the caller sent, as a JSON string.
-///   Required. Without it nothing is signed: on its own a quote lets the node
-///   choose the terms of an offer, and the offer a cancellation cancels.
+///   It is a required argument, so the TypeScript declaration has it as a
+///   required string. Without it nothing is signed: on its own a quote lets the
+///   node choose the terms of an offer, and the offer a cancellation cancels.
 /// Returns: SignedOfferTransaction as JS object
 #[wasm_bindgen]
 pub fn wallet_sign_offer_transaction(
     backup_json: &str,
     quote_json: &str,
-    request_json: Option<String>,
+    request_json: &str,
 ) -> Result<JsValue, JsValue> {
-    let envelope =
-        b23_signing::sign_offer_quote_for_browser(backup_json, quote_json, request_json.as_deref())
-            .map_err(|error| JsValue::from_str(&error))?;
+    let envelope = b23_signing::sign_offer_quote_for_browser(backup_json, quote_json, request_json)
+        .map_err(|error| JsValue::from_str(&error))?;
     to_json_js_value(&envelope)
 }
 
