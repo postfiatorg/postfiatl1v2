@@ -4,6 +4,8 @@ use postfiat_crypto_provider::signature::{self, SignatureKeyPair};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Domain {
     pub chain_id: String,
+    /// Hash selected by the authenticated genesis.
+    pub chain_hash: ChainHash,
     pub genesis: [u8; 48],
     pub protocol_version: u32,
 }
@@ -59,6 +61,7 @@ impl Operation {
                 if authority(*tag)?.0 != 0 {
                     return Err("root control requires typed fields");
                 }
+                BusinessFields::parse(*tag, fields)?;
                 out.extend(fields);
             }
         }
@@ -126,6 +129,7 @@ pub struct Envelope<'a> {
     intent: Intent,
     kind: u8,
     fields: &'a [u8],
+    business: Option<BusinessFields<'a>>,
     proposed_key: Option<&'a [u8]>,
 }
 impl<'a> Envelope<'a> {
@@ -188,13 +192,20 @@ impl<'a> Envelope<'a> {
             kind,
             fields,
             proposed_key,
+            business: BusinessFields::parse(kind, fields)?,
         })
+    }
+    pub fn scheme(&self) -> SignatureScheme {
+        self.scheme
     }
     pub fn kind(&self) -> u8 {
         self.kind
     }
     pub fn intent(&self) -> Intent {
         self.intent
+    }
+    pub fn business(&self) -> Option<BusinessFields<'a>> {
+        self.business
     }
     pub fn fields(&self) -> &'a [u8] {
         self.fields
@@ -243,7 +254,6 @@ impl<'a> Envelope<'a> {
         row: &Account,
         id: RootAddress,
         domain: &Domain,
-        hash: ChainHash,
     ) -> Result<Account> {
         let pk = self.proposed_key.ok_or("expected root control")?;
         self.check_domain(row, id, domain, row.root_seq)?;
@@ -251,11 +261,11 @@ impl<'a> Envelope<'a> {
             .primary
             .try_into()
             .map_err(|_| "invalid root key length")?;
-        if RootAddress::derive(hash, &root) != id {
+        if RootAddress::derive(domain.chain_hash, &root) != id {
             return Err("root does not own address");
         }
         match (self.kind, row.root_key()) {
-            (4, None) => (),
+            (4, None) if row.unbound() => {}
             (5, Some(old)) if old == &root && row.everyday_key() != Some(pk) => (),
             _ => return Err("invalid root control transition"),
         }
@@ -272,69 +282,11 @@ impl<'a> Envelope<'a> {
         if self.scheme != EVERYDAY || row.everyday_key() != Some(self.primary) {
             return Err("unbound or incorrect everyday key");
         }
+        let root = row.root_key().ok_or("missing account root")?;
+        if RootAddress::derive(domain.chain_hash, root) != id {
+            return Err("row does not belong to address");
+        }
         self.check_domain(row, id, domain, row.spend_seq)?;
         self.verify()
-    }
-}
-
-impl Envelope<'_> {
-    pub fn native_payment(&self) -> Result<(RootAddress, u64, usize)> {
-        if !matches!(self.kind, 1 | 2) {
-            return Err("expected native payment");
-        }
-        let mut r = Reader(self.fields);
-        let to = RootAddress(r.fixed()?);
-        let amount = r.u64()?;
-        if amount == 0 {
-            return Err("zero payment");
-        }
-        let count = if self.kind == 2 {
-            usize::from(r.byte()?)
-        } else {
-            0
-        };
-        if count > crate::MAX_PAYMENT_MEMOS {
-            return Err("too many memos");
-        }
-        let mut total = 0;
-        for _ in 0..count {
-            let mut size = 0;
-            for limit in [
-                crate::MAX_PAYMENT_MEMO_TYPE_BYTES,
-                crate::MAX_PAYMENT_MEMO_FORMAT_BYTES,
-                crate::MAX_PAYMENT_MEMO_DATA_BYTES,
-            ] {
-                let len = r.field()?.len();
-                if len > limit {
-                    return Err("oversize memo field");
-                }
-                size += len;
-            }
-            if size == 0 {
-                return Err("empty memo");
-            }
-            total += size;
-        }
-        if total > crate::MAX_PAYMENT_MEMO_TOTAL_BYTES {
-            return Err("oversize memo list");
-        }
-        r.end()?;
-        Ok((to, amount, count))
-    }
-    pub fn account_flags(&self) -> Result<(u32, u32)> {
-        if self.kind != 3 {
-            return Err("expected account set");
-        }
-        let mut r = Reader(self.fields);
-        let set = u32::from_be_bytes(r.fixed()?);
-        let clear = u32::from_be_bytes(r.fixed()?);
-        r.end()?;
-        if (set | clear) == 0
-            || (set | clear) & !crate::ACCOUNT_ALLOWED_FLAGS != 0
-            || set & clear != 0
-        {
-            return Err("invalid account flag masks");
-        }
-        Ok((set, clear))
     }
 }

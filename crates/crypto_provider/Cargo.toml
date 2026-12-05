@@ -11,9 +11,10 @@ publish = false
 path = "src/lib.rs"
 
 [features]
-new-devnet-accounts = ["experimental-slh"]
+new-devnet-accounts = ["slh-sha2"]
+slh-sha2 = ["dep:fips205", "fips205/slh-dsa-sha2-256s"]
 admission-work-counts = []
-experimental-slh = ["dep:fips205"]
+experimental-slh = ["slh-sha2", "fips205/slh-dsa-shake-256s"]
 mldsa-guest-acceleration = [
   "fips204/precompute-verify-matrix",
   "fips204/riscv32-verify-arithmetic",
@@ -21,7 +22,7 @@ mldsa-guest-acceleration = [
 sp1-cycle-tracking = ["fips204/sp1-cycle-tracking", "dep:sp1-zkvm"]
 
 [dependencies]
-fips205 = { version = "=0.5.0", optional = true, default-features = false, features = ["default-rng", "slh-dsa-sha2-256s", "slh-dsa-shake-256s"] }
+fips205 = { version = "=0.5.0", optional = true, default-features = false, features = ["default-rng"] }
 fips204 = { workspace = true }
 sha3 = { workspace = true }
 sp1-zkvm = { version = "=6.3.1", optional = true }

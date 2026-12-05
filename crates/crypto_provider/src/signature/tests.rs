@@ -56,7 +56,12 @@ fn scheme_metadata_matches_standards_and_cnsa_policy() {
         assert_eq!(slh.security_category(), 5);
         assert_eq!(slh.family(), SignatureFamily::HashBased);
         assert!(!slh.in_cnsa_2_0());
-        assert_eq!(slh.is_built(), cfg!(feature = "experimental-slh"));
+        let built = match slh {
+            SignatureScheme::SlhDsaSha2_256s => cfg!(feature = "slh-sha2"),
+            SignatureScheme::SlhDsaShake256s => cfg!(feature = "experimental-slh"),
+            _ => unreachable!(),
+        };
+        assert_eq!(slh.is_built(), built);
     }
     assert_eq!(
         SignatureScheme::SlhDsaSha2_256s.algorithm_id(),
@@ -101,7 +106,7 @@ fn key_pair_debug_redacts_private_key() {
 #[cfg(not(feature = "experimental-slh"))]
 #[test]
 fn slh_dsa_variants_return_scheme_not_built_without_panicking() {
-    for scheme in slh_candidates() {
+    for scheme in slh_candidates().into_iter().filter(|s| !s.is_built()) {
         let err = keygen(scheme).expect_err("keygen not built");
         assert_eq!(err, SignatureError::SchemeNotBuilt { scheme });
         assert_eq!(err.code(), "signature_scheme_not_built");
@@ -781,7 +786,7 @@ fn ml_dsa_65_and_87_median_verify_time() {
     );
 }
 
-#[cfg(feature = "experimental-slh")]
+#[cfg(feature = "slh-sha2")]
 fn acvp_slh_vectors() -> Value {
     serde_json::from_str(include_str!(
         "../../tests/fixtures/acvp-slh-dsa-external-pure.json"
@@ -789,12 +794,12 @@ fn acvp_slh_vectors() -> Value {
     .unwrap()
 }
 
-#[cfg(feature = "experimental-slh")]
+#[cfg(feature = "slh-sha2")]
 #[test]
 fn slh_pure_verification_matches_all_nist_external_256s_cases() {
     let vectors = acvp_slh_vectors();
     let cases = vectors["cases"].as_array().unwrap();
-    for scheme in slh_candidates() {
+    for scheme in slh_candidates().into_iter().filter(|s| s.is_built()) {
         let group: Vec<_> = cases
             .iter()
             .filter(|c| c["scheme"] == scheme.algorithm_id())
@@ -830,13 +835,12 @@ fn slh_pure_verification_matches_all_nist_external_256s_cases() {
     }
 }
 
-#[cfg(feature = "experimental-slh")]
+#[cfg(feature = "slh-sha2")]
 #[test]
 fn slh_keygen_matches_all_nist_256s_cases() {
-    use fips205::traits::{KeyGen, SerDes};
     let vectors = acvp_slh_vectors();
     let cases = vectors["keyGenCases"].as_array().expect("keyGen vectors");
-    for scheme in slh_candidates() {
+    for scheme in slh_candidates().into_iter().filter(|s| s.is_built()) {
         let group: Vec<_> = cases
             .iter()
             .filter(|c| c["scheme"] == scheme.algorithm_id())
@@ -848,12 +852,18 @@ fn slh_keygen_matches_all_nist_256s_cases() {
             let (a, b, c) = (seed("skSeed"), seed("skPrf"), seed("pkSeed"));
             let (pk, sk) = match scheme {
                 SignatureScheme::SlhDsaSha2_256s => {
-                    let (pk, sk) = fips205::slh_dsa_sha2_256s::KG::keygen_from_seed(&a, &b, &c);
-                    (pk.into_bytes(), sk.into_bytes())
+                    let mut seeds = [0; 96];
+                    seeds[..32].copy_from_slice(&a);
+                    seeds[32..64].copy_from_slice(&b);
+                    seeds[64..].copy_from_slice(&c);
+                    let key = root_key_from_seeds(&seeds);
+                    (key.public_key, key.private_key.to_vec())
                 }
+                #[cfg(feature = "experimental-slh")]
                 SignatureScheme::SlhDsaShake256s => {
+                    use fips205::traits::{KeyGen, SerDes};
                     let (pk, sk) = fips205::slh_dsa_shake_256s::KG::keygen_from_seed(&a, &b, &c);
-                    (pk.into_bytes(), sk.into_bytes())
+                    (pk.into_bytes().to_vec(), sk.into_bytes().to_vec())
                 }
                 _ => unreachable!(),
             };
@@ -863,11 +873,11 @@ fn slh_keygen_matches_all_nist_256s_cases() {
     }
 }
 
-#[cfg(feature = "experimental-slh")]
+#[cfg(feature = "slh-sha2")]
 #[test]
 fn slh_hedged_signatures_bind_message_context_and_scheme() {
     let message = b"synthetic transfer";
-    for scheme in slh_candidates() {
+    for scheme in slh_candidates().into_iter().filter(|s| s.is_built()) {
         assert_eq!(
             AllowedSchemes::default().parse(scheme.algorithm_id()),
             Err(SignatureError::UnsupportedAlgorithm {
@@ -910,7 +920,10 @@ fn slh_hedged_signatures_bind_message_context_and_scheme() {
                 Err(SignatureError::VerificationFailed { scheme })
             );
         }
-        for other in slh_candidates().into_iter().filter(|s| *s != scheme) {
+        for other in slh_candidates()
+            .into_iter()
+            .filter(|s| *s != scheme && s.is_built())
+        {
             assert_eq!(
                 verify(
                     other,

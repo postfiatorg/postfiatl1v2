@@ -62,14 +62,15 @@ fn random_entropy() -> Result<Zeroizing<[u8; 32]>> {
     Ok(entropy)
 }
 impl RootBackup {
-    pub fn generate(domain: &Domain, hash: ChainHash) -> Result<Self> {
-        Self::from_entropy(domain, hash, *random_entropy()?)
+    pub fn generate(domain: &Domain) -> Result<Self> {
+        let entropy = random_entropy()?;
+        Self::from_entropy(domain, &entropy)
     }
-    pub fn from_entropy(domain: &Domain, hash: ChainHash, entropy: [u8; 32]) -> Result<Self> {
+    pub fn from_entropy(domain: &Domain, entropy: &[u8; 32]) -> Result<Self> {
         domain.validate()?;
-        let key = signature::root_key_from_seeds(&root_seeds(&entropy));
+        let key = signature::root_key_from_seeds(&root_seeds(entropy));
         let address = RootAddress::derive(
-            hash,
+            domain.chain_hash,
             key.public_key
                 .as_slice()
                 .try_into()
@@ -80,13 +81,14 @@ impl RootBackup {
             chain_id: domain.chain_id.clone(),
             genesis_hex: bytes_to_hex(&domain.genesis),
             protocol_version: domain.protocol_version,
-            general_hash: hash,
+            general_hash: domain.chain_hash,
             address,
-            entropy,
+            entropy: *entropy,
         })
     }
     fn restore(&self, domain: &Domain) -> Result<SignatureKeyPair> {
         if self.profile != 1
+            || self.general_hash != domain.chain_hash
             || self.chain_id != domain.chain_id
             || self.protocol_version != domain.protocol_version
             || self.genesis_hex != bytes_to_hex(&domain.genesis)
@@ -154,7 +156,10 @@ pub fn sign_control(
 ) -> Result<Vec<u8>> {
     match &op {
         Operation::Appoint(_) if sequence == 1 && epoch == 0 => (),
-        Operation::Replace(_) if epoch > 0 && sequence > epoch => (),
+        Operation::Replace(_) if fee != 0 => {
+            return Err("pinned replacement encoding requires a zero signed fee")
+        }
+        Operation::Replace(_) if epoch > 0 && epoch < u64::MAX && sequence > epoch => (),
         _ => return Err("invalid control or counters"),
     }
     codec::sign(

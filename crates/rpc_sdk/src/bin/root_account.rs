@@ -1,29 +1,43 @@
-//! Local file-based signer. Only public information and signed transactions leave this process.
+//! Offline signer with separate root and everyday backups.
 use postfiat_crypto_provider::{bytes_to_hex, hex_to_bytes};
 use postfiat_rpc_sdk::root_accounts::{sign_control, EverydayBackup, RootBackup};
 use postfiat_types::root_accounts::{ChainHash, Domain, Operation, EVERYDAY};
 use serde::Serialize;
 use std::{
-    fs::OpenOptions,
     io::{Read, Write},
     path::Path,
 };
 use zeroize::Zeroizing;
 
-const HELP:&str="postfiat-root-account create CHAIN GENESIS_HEX VERSION ROOT_BACKUP\npostfiat-root-account everyday EVERYDAY_BACKUP PUBLIC_KEY_FILE\npostfiat-root-account appoint CHAIN GENESIS_HEX VERSION ROOT_BACKUP PUBLIC_KEY_FILE FEE TX_FILE\npostfiat-root-account replace CHAIN GENESIS_HEX VERSION ROOT_BACKUP PUBLIC_KEY_FILE ROOT_SEQUENCE KEY_EPOCH FEE TX_FILE\ncreate uses SHA3-384. Keep ROOT_BACKUP offline. Run everyday on the everyday device and transfer only PUBLIC_KEY_FILE. Both backups are unencrypted. Commands create new files.";
+const HELP: &str = "postfiat-root-account create CHAIN GENESIS_HEX VERSION ROOT_BACKUP
+postfiat-root-account everyday EVERYDAY_BACKUP PUBLIC_KEY_FILE
+postfiat-root-account export-public EVERYDAY_BACKUP PUBLIC_KEY_FILE
+postfiat-root-account appoint CHAIN GENESIS_HEX VERSION ROOT_BACKUP PUBLIC_KEY_FILE FEE TX_FILE
+postfiat-root-account replace CHAIN GENESIS_HEX VERSION ROOT_BACKUP PUBLIC_KEY_FILE ROOT_SEQUENCE KEY_EPOCH FEE TX_FILE
+
+create uses SHA3-384. Keep ROOT_BACKUP offline. Run everyday on the everyday device
+and transfer only PUBLIC_KEY_FILE. Store the two unencrypted backups separately.
+All output paths must be new files. replace only prepares the signed control.";
+
 fn create_file(path: &str, bytes: &[u8]) -> Result<(), String> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
+    let parent = Path::new(path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut temp = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|e| format!("create temporary file: {e}"))?;
+    temp.write_all(bytes)
+        .and_then(|()| temp.as_file().sync_all())
+        .map_err(|e| format!("write output: {e}"))?;
+    temp.persist_noclobber(path)
+        .map_err(|e| format!("create {path}: {}", e.error))?;
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(path).map_err(|e| format!("create {path}: {e}"))?;
-    file.write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .map_err(|e| format!("incomplete output {path}: {e}"))
+    std::fs::File::open(parent)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|e| format!("sync output directory: {e}"))?;
+    Ok(())
 }
+
 fn backup(path: &str, b: &impl Serialize) -> Result<(), String> {
     let bytes = Zeroizing::new(serde_json::to_vec(b).map_err(|_| "cannot encode backup")?);
     create_file(path, &bytes)
@@ -37,6 +51,7 @@ fn domain(chain: &str, genesis: &str, version: &str) -> Result<Domain, String> {
     }
     let d = Domain {
         chain_id: chain.into(),
+        chain_hash: ChainHash::Sha3_384,
         genesis: hex_to_bytes(genesis)
             .map_err(|_| "invalid genesis hex")?
             .try_into()
@@ -64,7 +79,7 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         ["create", chain, gen, ver, path] => {
-            let root = RootBackup::generate(&domain(chain, gen, ver)?, ChainHash::Sha3_384)?;
+            let root = RootBackup::generate(&domain(chain, gen, ver)?)?;
             backup(path, &root)?;
             println!("{}", root.address.checksummed());
             Ok(())
@@ -77,6 +92,11 @@ fn run(args: &[String]) -> Result<(), String> {
             let key = b.restore()?;
             backup(path, &b)?;
             create_file(public, &key.public_key)
+        }
+        ["export-public", path, public] => {
+            let b: EverydayBackup = serde_json::from_slice(&bounded_read(path, 8192)?)
+                .map_err(|_| "invalid everyday backup")?;
+            create_file(public, &b.restore()?.public_key)
         }
         [cmd @ ("appoint" | "replace"), chain, gen, ver, path, public, tail @ ..] => {
             let d = domain(chain, gen, ver)?;

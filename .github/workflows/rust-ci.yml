@@ -20,6 +20,8 @@ jobs:
         run: cargo build --locked --release -p postfiat-node --bin postfiat-node
       - name: Generate a testnet config bundle above ten validators
         run: POSTFIAT_NODE_BIN=target/release/postfiat-node scripts/test-testnet-config-bundle
+      - name: Test opt-in new-devnet account formats and offline signer
+        run: cargo test --locked --release -p postfiat-rpc-sdk --features new-devnet-accounts --test root_accounts
 
   check:
     runs-on: ubuntu-latest

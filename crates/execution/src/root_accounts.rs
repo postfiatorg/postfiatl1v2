@@ -1,6 +1,8 @@
 //! Guard-off account transitions for the new devnet. The caller stages rows, receipts,
 //! supply burns and work in the same block overlay.
-use postfiat_types::root_accounts::{Account, ChainHash, Domain, Envelope, Result, RootAddress};
+use postfiat_types::root_accounts::{
+    Account, BusinessFields, ChainHash, Domain, Envelope, Result, RootAddress,
+};
 use std::collections::BTreeMap;
 
 /// The verification price for the operation's role, applicable expansion price and reserve
@@ -17,14 +19,15 @@ pub struct Prices {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkBudget {
     pub bytes: usize,
-    pub verifications: u64,
+    pub root_verifications: u64,
+    pub everyday_verifications: u64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct AccountReceipt {
     pub intent_id: [u8; 48],
     pub signed_bytes: usize,
-    pub verifications: u64,
+    pub scheme: postfiat_crypto_provider::signature::SignatureScheme,
     pub fee_burned: u64,
     pub minimum_fee: u64,
     pub reserve: u64,
@@ -33,14 +36,22 @@ pub struct AccountReceipt {
 impl WorkBudget {
     fn decode<'a>(&self, prices: &Prices, wire: &'a [u8]) -> Result<Envelope<'a>> {
         let env = Envelope::decode(wire, prices.max_transaction_bytes.min(self.bytes))?;
-        if self.verifications == 0 {
+        if match env.scheme() {
+            postfiat_types::root_accounts::ROOT => self.root_verifications,
+            _ => self.everyday_verifications,
+        } == 0
+        {
             return Err("verification budget exhausted");
         }
         Ok(env)
     }
     fn consume(&mut self, receipt: &AccountReceipt) {
         self.bytes -= receipt.signed_bytes;
-        self.verifications -= receipt.verifications;
+        if receipt.scheme == postfiat_types::root_accounts::ROOT {
+            self.root_verifications -= 1
+        } else {
+            self.everyday_verifications -= 1
+        }
     }
 }
 impl Prices {
@@ -54,7 +65,7 @@ impl Prices {
         let minimum_fee = (len as u64)
             .div_ceil(512)
             .max(1)
-            .checked_add(if env.kind() == 4 {
+            .checked_add(if env.scheme() == postfiat_types::root_accounts::ROOT {
                 self.root_verify_fee
             } else {
                 self.everyday_verify_fee
@@ -68,7 +79,7 @@ impl Prices {
         Ok(AccountReceipt {
             intent_id: env.id(hash),
             signed_bytes: len,
-            verifications: 1,
+            scheme: env.scheme(),
             fee_burned: fee,
             minimum_fee,
             reserve: self.reserve,
@@ -79,31 +90,53 @@ impl Prices {
 /// Execute against the caller's historical chain parameters and remaining block capacity.
 pub struct AccountBlock<'a> {
     pub domain: &'a Domain,
-    pub hash: ChainHash,
     pub prices: Prices,
     pub budget: WorkBudget,
     pub window: BlockWindow,
 }
 impl AccountBlock<'_> {
-    pub fn apply_appointment(
+    /// Apply the settled account-row operations. Other business families require their own state executor.
+    pub fn apply_row_transaction(
         &mut self,
-        row: &mut Account,
-        id: RootAddress,
+        rows: &mut BTreeMap<RootAddress, Account>,
         wire: &[u8],
     ) -> Result<AccountReceipt> {
         let env = self.budget.decode(&self.prices, wire)?;
-        if env.kind() != 4 {
-            return Err("expected first appointment");
+        let sender = env.intent().sender;
+        match env.kind() {
+            1 | 2 => self.apply_native_transfer(rows, &env, wire.len()),
+            3 | 4 => {
+                let row = rows.get_mut(&sender).ok_or("missing funded account row")?;
+                if env.kind() == 4 {
+                    self.apply_appointment(row, sender, &env, wire.len())
+                } else {
+                    self.apply_account_set(row, sender, &env, wire.len())
+                }
+            }
+            5 => Err("replacement admission requires a protective-edit policy"),
+            _ => Err("operation requires its business executor"),
         }
-        let receipt =
-            self.prices
-                .receipt(&env, self.hash, wire.len(), self.prices.bind_expansion)?;
+    }
+
+    fn apply_appointment(
+        &mut self,
+        row: &mut Account,
+        id: RootAddress,
+        env: &Envelope<'_>,
+        size: usize,
+    ) -> Result<AccountReceipt> {
+        let receipt = self.prices.receipt(
+            env,
+            self.domain.chain_hash,
+            size,
+            self.prices.bind_expansion,
+        )?;
         let balance = row
             .balance
             .checked_sub(receipt.fee_burned)
             .filter(|b| *b >= self.prices.reserve)
             .ok_or("insufficient spendable balance")?;
-        let mut next = env.verify_root_control(row, id, self.domain, self.hash)?;
+        let mut next = env.verify_root_control(row, id, self.domain)?;
         next.balance = balance;
         self.budget.consume(&receipt);
         *row = next;
@@ -137,13 +170,21 @@ impl BlockWindow {
 }
 impl AccountBlock<'_> {
     /// Settle a canonical native payment on staged account rows. Recipient creation grants no signing authority.
-    pub fn apply_native_transfer(
+    fn apply_native_transfer(
         &mut self,
         rows: &mut BTreeMap<RootAddress, Account>,
-        wire: &[u8],
+        env: &Envelope<'_>,
+        size: usize,
     ) -> Result<AccountReceipt> {
-        let env = self.budget.decode(&self.prices, wire)?;
-        let (to, amount, memo_count) = env.native_payment()?;
+        let Some(BusinessFields::NativePayment {
+            to,
+            amount,
+            memo_count,
+            ..
+        }) = env.business()
+        else {
+            return Err("expected native payment");
+        };
         let intent = env.intent();
         let sender = rows.get(&intent.sender).ok_or("missing sender")?;
         let dest = rows.get(&to);
@@ -159,7 +200,7 @@ impl AccountBlock<'_> {
         };
         let receipt = self
             .prices
-            .receipt(&env, self.hash, wire.len(), expansion)?;
+            .receipt(env, self.domain.chain_hash, size, expansion)?;
         let debit = amount.checked_add(intent.fee).ok_or("debit overflow")?;
         let after_debit = sender
             .balance
@@ -196,15 +237,17 @@ impl AccountBlock<'_> {
         Ok(receipt)
     }
     /// Apply the memo flag under ordinary account authority.
-    pub fn apply_account_set(
+    fn apply_account_set(
         &mut self,
         row: &mut Account,
         id: RootAddress,
-        wire: &[u8],
+        env: &Envelope<'_>,
+        size: usize,
     ) -> Result<AccountReceipt> {
-        let env = self.budget.decode(&self.prices, wire)?;
-        let (set, clear) = env.account_flags()?;
-        let receipt = self.prices.receipt(&env, self.hash, wire.len(), 0)?;
+        let Some(BusinessFields::Flags { set, clear }) = env.business() else {
+            return Err("expected account flags");
+        };
+        let receipt = self.prices.receipt(env, self.domain.chain_hash, size, 0)?;
         let balance = row
             .balance
             .checked_sub(receipt.fee_burned)

@@ -1,8 +1,10 @@
 //! Binary account formats for the new devnet. Legacy account types use a different codec.
 mod address;
+mod business;
 mod envelope;
 mod row;
 pub use address::*;
+pub use business::*;
 pub use envelope::*;
 use postfiat_crypto_provider::signature::SignatureScheme;
 pub use row::*;

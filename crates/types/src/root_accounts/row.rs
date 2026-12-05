@@ -34,18 +34,20 @@ impl Account {
     pub fn everyday_key(&self) -> Option<&[u8]> {
         self.everyday.as_deref()
     }
+    pub(super) fn unbound(&self) -> bool {
+        self.root.is_none()
+            && self.everyday.is_none()
+            && self.key_epoch == 0
+            && self.root_seq == 0
+            && self.spend_seq == 0
+            && self.window == 0
+            && self.used == 0
+    }
     fn check(&self) -> Result<()> {
         if self.flags & !crate::ACCOUNT_ALLOWED_FLAGS != 0 {
             return Err("unknown account flag");
         }
-        if self.root.is_none()
-            && (self.everyday.is_some()
-                || self.key_epoch != 0
-                || self.root_seq != 0
-                || self.spend_seq != 0
-                || self.window != 0
-                || self.used != 0)
-        {
+        if self.root.is_none() && !self.unbound() {
             return Err("invalid unbound row");
         }
         if self.root.is_some() && (self.key_epoch == 0 || self.root_seq < self.key_epoch) {
