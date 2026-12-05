@@ -28,6 +28,7 @@ members = [
     "crates/pftl_uniswap_proofs",
     "crates/proofs",
     "crates/rpc_sdk",
+    "crates/state_tree_prototype",
     "crates/storage",
     "crates/types",
     "crates/wallet_wasm",
