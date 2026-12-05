@@ -6,58 +6,133 @@ height and state root.
 
 On `postfiat-wan-devnet-2`, `orchard_ingress_binding_v1` (`#482`) activated at
 block 2263 and `asset_orchard_sound_circuits_v1` (`#497`) activated at block
-2264, so the pre-cutover history window is **genesis (block 1) through block
-2263 inclusive**. On another network, the pre-cutover window is block 1 through
-`max(H_ingress, H_sound) - 1` inclusive.
+2264, so the pre-cutover history window is **genesis (block 1) through
+`H_PRE_CUTOVER = 2263` inclusive**. On another network, set
+`H_PRE_CUTOVER = max(H_ingress, H_sound) - 1` (or `0` if both activated at
+block 1); the two fixed archive allowlists named below (31 pre-pricing swaps
+at heights 17–596 and 28 pre-repin private egresses at heights 82–597) apply
+only to `postfiat-wan-devnet-2`.
 
 Do not run these commands against a live validator or a live service data
 directory. Never paste, print, pass as a command-line argument, or commit any
-key, note seed, or raw wallet note file.
+key, note seed, or raw wallet note file. Treat `AssetOrchardNoteStatusReport`
+outputs and any linked note inventories as **confidential audit evidence**:
+never commit them or paste them into public issues, pull requests, logs, or
+chat.
 
-## Scope, coverage, and verdict rules
+## Scope, coverage, and separate verdict gates
 
-This audit answers two separate questions:
+This audit answers two separate questions with **two independent verdict
+gates**:
 
-1. **Observed economic misuse in pre-cutover history (blocks `1..=2263`).**
-   Requires authenticated, gap-free block coverage from block 1 through block
-   2263 inclusive, established against your own verified archive—including
-   verified absence of relevant shielded actions in any empty sub-range (for
-   example, blocks 2260–2263 on `postfiat-wan-devnet-2` must be verified in
-   your own archive rather than assumed from an earlier handoff or report).
-2. **Pool solvency at a named tip `(H_audit, block_tip_hash, state_root)`.**
-   Identify `H_audit`, `block_tip_hash`, and `state_root` separately from the
-   pre-cutover cutoff. If `H_audit > 2263`, you must also include every accepted
-   Asset-Orchard action in `2264..=H_audit` so cumulative commitments,
-   nullifiers, and per-asset `live_total` values match the exact state at
-   `H_audit`.
+### Verdict 1 — Observed economic misuse in pre-cutover history (`1..=H_PRE_CUTOVER`)
 
-Record one of three outcomes for each question:
+- **Height and scope:** Block 1 through `H_PRE_CUTOVER` inclusive (`1..=2263`
+  on `postfiat-wan-devnet-2`). Missing evidence in later blocks
+  `(H_PRE_CUTOVER + 1)..=H_audit` does **not** invalidate Verdict 1 when
+  `1..=H_PRE_CUTOVER` is completely authenticated and reconciled.
+- **Required evidence:**
+  - Authenticated, gap-free block coverage from block 1 through `H_PRE_CUTOVER`
+    inclusive against your own verified archive—including verified absence of
+    relevant shielded actions in any empty sub-range (for example, blocks
+    2260–2263 on `postfiat-wan-devnet-2` must be verified in your own archive
+    rather than assumed from an earlier handoff or report), with `chain_id` and
+    `genesis_hash` matched against an independent trusted source.
+  - Verified opening evidence for every commitment created in
+    `1..=H_PRE_CUTOVER`, independently authenticated ownership/nullifier
+    evidence for every privately matched spend in `1..=H_PRE_CUTOVER`, and a
+    verified explicit join for every disclosed egress in `1..=H_PRE_CUTOVER`.
+  - Authenticated consensus pricing records for every swap in
+    `1..=H_PRE_CUTOVER` carrying a `pricing_claim` (and independent price
+    evidence if price compliance is claimed for pre-pricing archive swaps).
+- **Outcomes (discrepancy takes precedence over gaps):**
+  - **`discrepancy / incident`:** Mandatory whenever **any** verified note or
+    action in `1..=H_PRE_CUTOVER` contradicts on-chain public fields, deposit
+    `(asset_id, amount)` binding, swap two-note pair conservation, swap price
+    rules (against an authenticated price record), or nullifier/anchor
+    ordering—**even when other blocks, notes, or price records are missing**
+    (record both every verified discrepancy and every remaining coverage gap).
+  - **`reconciled` ("no unexplained economic discrepancy in the covered
+    pre-cutover history"):** Only when zero discrepancies exist in
+    `1..=H_PRE_CUTOVER`, every block `1..=H_PRE_CUTOVER` is authenticated,
+    every commitment and spend in `1..=H_PRE_CUTOVER` is uniquely matched with
+    the required opening/ownership/nullifier evidence, and every swap's pair
+    conservation and price compliance are verified. If pre-pricing archive
+    swaps omit `pricing_claim` and lack independent price evidence, record
+    **historical price compliance** as `inconclusive` even when value and
+    two-note pair conservation across `1..=H_PRE_CUTOVER` are reconciled. Even
+    complete economic reconciliation establishes only "no unexplained economic
+    discrepancy in the covered history": a historical zero-knowledge proof
+    transcript does not reveal which private witness an old prover actually
+    used.
+  - **`inconclusive`:** Whenever no discrepancy is found in
+    `1..=H_PRE_CUTOVER`, yet any block in `1..=H_PRE_CUTOVER` is missing, any
+    required opening or ownership/nullifier evidence for an action in
+    `1..=H_PRE_CUTOVER` is missing, or any required historical swap pricing
+    record is unavailable.
 
-- **Reconciled ("no unexplained economic discrepancy in the covered history").**
-  Only when every block `1..=H_audit` is authenticated, every on-chain output
-  commitment and spent nullifier is uniquely matched, every action reconciles
-  under Step 4, and per-asset unspent note sums equal `live_total` at
-  `(H_audit, state_root)`. Even complete economic reconciliation establishes
-  only "no unexplained economic discrepancy in the covered history": a
-  historical zero-knowledge proof transcript does not reveal which private
-  witness an old prover actually used.
-- **Inconclusive.** Mandatory whenever any block in `1..=H_audit` is missing,
-  any required output commitment lacks a verified opening/note, or any required
-  swap pricing record is unavailable (for example, pre-pricing archive swaps
-  that omit `pricing_claim`). An individual wallet's notes establish only that
-  wallet's own coverage unless the combined verified note set opens every
-  relevant output commitment in the covered history.
-- **Discrepancy / Incident.** Mandatory whenever any verified note or action
-  contradicts on-chain public fields, swap pair conservation or pricing rules,
-  nullifier/anchor ordering, or per-asset `live_total`.
+### Verdict 2 — Pool solvency at named tip `(H_audit, block_tip_hash, state_root)`
+
+- **Height and scope:** Block 1 through `H_audit` inclusive
+  (`H_audit >= H_PRE_CUTOVER`). Identify `H_audit`, `block_tip_hash`, and
+  `state_root` separately from `H_PRE_CUTOVER`. If `H_audit > H_PRE_CUTOVER`,
+  include every accepted Asset-Orchard action in
+  `(H_PRE_CUTOVER + 1)..=H_audit` so cumulative commitments, nullifiers, and
+  per-asset `ingress_total`, `egress_total`, and `live_total` match
+  `shielded.json` at `(H_audit, state_root)`.
+- **Required evidence:**
+  - Authenticated, gap-free block coverage from block 1 through `H_audit`
+    inclusive (with `chain_id` and `genesis_hash` matched against the
+    independent trusted source).
+  - Exact public accounting replay matching `shielded.orchard.output_commitments`,
+    `shielded.orchard.nullifiers`, and every asset's `(ingress_total,
+    egress_total, live_total)` in `shielded.json`.
+  - Complete unique opening coverage for every commitment in
+    `shielded.orchard.output_commitments`, independently authenticated
+    ownership/nullifier evidence for every privately spent note and every
+    unspent note (plus verified explicit joins for disclosed spends), exact
+    spent-nullifier set equality against `shielded.orchard.nullifiers`, and
+    exact per-asset unspent note sums equal to `live_total[A]` across the union
+    of assets.
+- **Independence from historical swap price compliance:**
+  - An unavailable historical swap pricing record (such as pre-pricing archive
+    swaps without `pricing_claim`) makes Verdict 1 price compliance
+    `inconclusive`, but does **not** block a `solvent` Verdict 2 when a
+    complete, independently authenticated note inventory matches every
+    commitment, nullifier, and per-asset `live_total[A]` at
+    `(H_audit, state_root)`.
+  - Conversely, a proven historical swap price discrepancy establishes a
+    **Verdict 1 `discrepancy`**, not insolvency by itself; Verdict 2 reports
+    `insolvent / discrepancy` only on a verified accounting, ownership,
+    conflicting-opening, commitment/nullifier, anchor-ordering, or unspent-sum
+    violation affecting `(H_audit, state_root)`.
+- **Outcomes (discrepancy takes precedence over gaps):**
+  - **`insolvent / discrepancy`:** Mandatory whenever **any** verified
+    accounting, conflicting-opening, ownership, commitment/nullifier,
+    anchor-ordering, or per-asset unspent-sum contradiction affects
+    `1..=H_audit` or `(H_audit, state_root)`—**even when other blocks or notes
+    are missing** (record both every verified discrepancy and every remaining
+    coverage gap).
+  - **`solvent`:** Only when zero solvency/accounting discrepancies exist,
+    missing blocks in `1..=H_audit` = 0, unexplained outputs = 0, unexplained
+    spends = 0, notes lacking required ownership/nullifier authentication = 0,
+    and every asset `A` in `Assets` balances `sum(unspent_notes[A]) ==
+    live_total[A]` at `(H_audit, block_tip_hash, state_root)`.
+  - **`inconclusive`:** Whenever no solvency discrepancy is proven, yet any
+    block in `1..=H_audit`, any on-chain output commitment's opening, or any
+    required ownership/nullifier evidence for a privately spent or unspent note
+    is missing. An individual wallet's notes establish only that wallet's own
+    coverage unless the combined verified note set satisfies the full gate
+    above.
 
 ## What public chain data can and cannot establish
 
 ### Checkable without wallet notes (from a verified full canonical export)
 
-Complete authenticated history (`blocks.json`, `batch_archive.json`,
-`receipts.json`, and `shielded.json` from `postfiat-node snapshot-export`, or
-an equivalent complete `NodeStore` reader) is enough to verify:
+Complete authenticated history (`genesis.json`, `blocks.json`,
+`batch_archive.json`, `receipts.json`, `shielded.json`, and `ledger.json` from
+`postfiat-node snapshot-export`, or an equivalent complete `NodeStore` reader)
+is enough to verify:
 
 - Every accepted shielded action conserves public pool accounting per asset `A`:
   - `asset_orchard_ingress_v1` (replay-only historical ingress) and
@@ -67,16 +142,22 @@ an equivalent complete `NodeStore` reader) is enough to verify:
     `asset_orchard_private_egress_v1`: `+amount` to `egress_total[A]` and
     `-amount` from `live_total[A]` (never below zero); records 1 unique
     `nullifier`.
-  - `shielded_swap_v1`: zero change to every asset's `live_total`; records 2
-    unique `nullifiers` and appends 2 unique `output_commitments`.
+  - `shielded_swap_v1`: zero change to every asset's `ingress_total`,
+    `egress_total`, and `live_total`; records 2 unique `nullifiers` and appends
+    2 unique `output_commitments`.
   - `asset_orchard_private_primary_issue_v1`: debits `settlement_asset_id` by
-    `settlement_value_atoms` and credits `native_nav_asset_id` by
-    `mint_amount_atoms`; records 1 unique `nullifier` and appends 1 unique
-    `output_commitment`.
+    `settlement_value_atoms` (`+settlement_value_atoms` to `egress_total`,
+    `-settlement_value_atoms` from `live_total`, never below zero) and credits
+    `native_nav_asset_id` by `mint_amount_atoms` (`+mint_amount_atoms` to
+    `ingress_total` and `+mint_amount_atoms` to `live_total`); records 1 unique
+    `nullifier` and appends 1 unique `output_commitment`.
   - `asset_orchard_private_primary_redeem_v1`: debits `native_nav_asset_id` by
-    `mint_amount_atoms` and **credits `settlement_asset_id` by
-    `settlement_value_atoms`**; records 1 unique `nullifier` and appends 1
-    unique `output_commitment`.
+    `mint_amount_atoms` (`+mint_amount_atoms` to `egress_total`,
+    `-mint_amount_atoms` from `live_total`, never below zero) and **credits
+    `settlement_asset_id` by `settlement_value_atoms`**
+    (`+settlement_value_atoms` to `ingress_total` and `+settlement_value_atoms`
+    to `live_total`); records 1 unique `nullifier` and appends 1 unique
+    `output_commitment`.
 - Rejected shielded actions emit zero nullifiers, zero output commitments, and
   zero balance changes.
 - Replaying all blocks `1..=H_audit` reproduces the exact ordered
@@ -91,35 +172,49 @@ pool-wide solvency:
 1. **Pre-`orchard_ingress_binding_v1` deposits (`asset_orchard_ingress_v2`
    without `commitment_opening`).** Public data records the burned
    `(asset_id, amount)` and an opaque `output_commitment`; it does not prove
-   that the note opens to that same asset and amount.
+   that the note opens to that same asset and amount (unless that individual
+   commitment is later spent by an accepted disclosed egress
+   `asset_orchard_egress_v1`, which opens only that specific note without
+   settling other notes).
 2. **Pre-`asset_orchard_sound_circuits_v1` proofs (`v4`/`v3` swaps and `v2`/`v1`
    private egress or `v2` private primary actions) and archive-allowlisted
-   batches.** Before `v5`/`v3` activation at block 2264, historical circuit
-   proofs (and on `postfiat-wan-devnet-2`, the 31 pre-pricing archive swaps at
-   heights 17–596 and 28 pre-repin private egresses at heights 82–597 replayed
-   without proof verification) do not by themselves establish per-asset
-   conservation or exact input/output values.
+   batches.** Before `v5`/`v3` activation (block 2264 on
+   `postfiat-wan-devnet-2`), historical circuit proofs (and on
+   `postfiat-wan-devnet-2`, the 31 pre-pricing archive swaps at heights 17–596
+   and 28 pre-repin private egresses at heights 82–597 replayed without proof
+   verification) do not by themselves establish per-asset conservation or exact
+   input/output values.
 3. **Full pool solvency.** Without verifying a unique opening and ownership
    check for every on-chain output commitment at `H_audit`, an observer cannot
    confirm that unspent note values sum to `live_total[A]` for every asset.
 
-> **Key model note:** `postfiat-node orchard-scan --view-key-file` applies only
-> to the legacy value-only Orchard pool. Asset-Orchard encrypts each `PFAOENC1`
-> output to a per-note incoming viewing key derived from that note's seed, and
-> wallets store `AssetOrchardWalletNote` JSON files locally. Full pool
-> settlement requires verified coverage of every relevant output commitment from
-> the participating holders. Participants do **not** need to hand spend-capable
-> secrets to a central auditor: each holder can run Step 3 locally against the
-> same verified snapshot and share only non-secret status reports and attested
-> ownership checks.
+> **Key model and confidentiality note:** `postfiat-node orchard-scan
+> --view-key-file` applies only to the legacy value-only Orchard pool.
+> Asset-Orchard encrypts each `PFAOENC1` output to a per-note incoming viewing
+> key derived from that note's seed, and wallets store `AssetOrchardWalletNote`
+> JSON files locally. Full pool settlement requires verified coverage of every
+> relevant output commitment from the participating holders. Participants do
+> **not** need to hand spend-capable secrets to a central auditor: each holder
+> can run Step 3 locally against the same verified snapshot and share status
+> reports and attested ownership checks only with the intended auditor over a
+> confidential channel. Although `AssetOrchardNoteStatusReport` omits signing
+> material, it still discloses `asset_id`, `amount`, the commitment-to-nullifier
+> link, spent state, and `note_file` (the local file path); treat those reports
+> as **confidential audit evidence** and never commit or paste them publicly.
 
 ## Prerequisites
 
 - An isolated, single-user offline machine for any step that reads wallet note
   files.
 - An immutable copy of a complete, unpruned read-replica or archive data
-  directory covering block 1 through at least block 2263 (and through
-  `H_audit`), never a live validator's directory.
+  directory covering block 1 through at least `H_PRE_CUTOVER` (`2263` on
+  `postfiat-wan-devnet-2`) and through `H_audit`, never a live validator's
+  directory.
+- An **independent trusted reference** for `EXPECTED_CHAIN_ID` and
+  `EXPECTED_GENESIS_HASH` (for example, the committed network genesis record,
+  release notes, or a verified out-of-band operator anchor)—because
+  `snapshot-manifest.json`, `verify-state.json`, and `history-status.json` all
+  derive `chain_id` and `genesis_hash` from the supplied store itself.
 - A `postfiat-node` binary built from `public/main` (`d5aaa8317` or later,
   post-`#482`, `#497`, and `#519`). Note: use global `postfiat-node --help` to
   inspect command syntax; individual `<subcommand> --help` is not supported and
@@ -136,17 +231,33 @@ directly on your only copy of the evidence store:
   recovery (`recover_ordered_commit_journal`) before verifying history and can
   mutate a pending journal in place.
 
-Freeze the original evidence first, record baseline hashes, run verification
-and canonical export against a separate working copy, and check every JSON
-`verified` field explicitly (the CLI prints JSON and exits 0 even if a report
-sets `"verified": false`):
+Freeze the original evidence first, record baseline hashes, require **fresh
+non-existent destinations** for `$AUDIT_WORK_DIR` and `$AUDIT_EXPORT_DIR` (on a
+retry into an existing `$AUDIT_WORK_DIR`, `cp -a "$AUDIT_ORIG_DIR"
+"$AUDIT_WORK_DIR"` would nest the original *inside* `$AUDIT_WORK_DIR`, leaving
+the previous store at its root), fail fast on every copy, verifier, or `jq`
+gate (`set -euo pipefail`), verify `chain_id` and `genesis_hash` against your
+independent trusted source, and check every JSON `verified` field explicitly
+(the CLI prints JSON and exits 0 even if a report sets `"verified": false`):
 
 ```bash
+set -euo pipefail
+
 export AUDIT_ORIG_DIR="/path/to/immutable-evidence-original"
-export AUDIT_WORK_DIR="/path/to/offline-audit-work"
-export AUDIT_EXPORT_DIR="/path/to/offline-audit-export"
+export AUDIT_WORK_DIR="/path/to/offline-audit-work-$(date -u +%Y%m%dT%H%M%SZ)"
+export AUDIT_EXPORT_DIR="/path/to/offline-audit-export-$(date -u +%Y%m%dT%H%M%SZ)"
 export AUDIT_META_DIR="/path/to/offline-audit-reports"
 
+# Network parameters: set from an independent trusted source (not from the store under audit).
+# On postfiat-wan-devnet-2, H_PRE_CUTOVER=2263 (blocks 2263/2264 activated #482/#497).
+export H_PRE_CUTOVER=2263
+export EXPECTED_CHAIN_ID="postfiat-wan-devnet-2"
+export EXPECTED_GENESIS_HASH="<trusted-96-hex-genesis-hash-from-external-source>"
+
+if [ -e "$AUDIT_WORK_DIR" ] || [ -e "$AUDIT_EXPORT_DIR" ]; then
+  echo "ERROR: AUDIT_WORK_DIR and AUDIT_EXPORT_DIR must be fresh non-existent paths" >&2
+  exit 1
+fi
 mkdir -p "$AUDIT_META_DIR"
 
 # 1. Freeze the original evidence directory and record baseline SHA-256 hashes.
@@ -154,7 +265,7 @@ chmod -R a-w "$AUDIT_ORIG_DIR"
 (cd "$AUDIT_ORIG_DIR" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) \
   > "$AUDIT_META_DIR/original-evidence.sha256"
 
-# 2. Copy to a separate working directory for journal recovery and verification.
+# 2. Copy to a fresh working directory for journal recovery and verification.
 cp -a "$AUDIT_ORIG_DIR" "$AUDIT_WORK_DIR"
 chmod -R u+w "$AUDIT_WORK_DIR"
 
@@ -166,12 +277,23 @@ postfiat-node verify-shielded --data-dir "$AUDIT_WORK_DIR" \
 postfiat-node history-status --data-dir "$AUDIT_WORK_DIR" \
   > "$AUDIT_META_DIR/history-status.json"
 
-# 4. Require verified == true on every report and gap-free coverage from block 1
-#    through at least 2263 (and up to H_audit == last_height).
-jq -e '.verified == true and .block_log.verified == true and .shielded.verified == true' \
+# 4. Require verified == true, trusted chain/genesis identity, and gap-free coverage
+#    from block 1 through at least H_PRE_CUTOVER (and up to H_audit == last_height).
+jq -e \
+  --arg chain "$EXPECTED_CHAIN_ID" \
+  --arg genesis "$EXPECTED_GENESIS_HASH" \
+  '.verified == true and .block_log.verified == true and .shielded.verified == true
+   and .chain_id == $chain and .genesis_hash == $genesis' \
   "$AUDIT_META_DIR/verify-state.json"
 jq -e '.verified == true' "$AUDIT_META_DIR/verify-shielded.json"
-jq -e '.block_log_verified == true and .local_block_range.first_height == 1 and .local_block_range.last_height >= 2263 and .local_block_range.count == .local_block_range.last_height' \
+jq -e \
+  --arg chain "$EXPECTED_CHAIN_ID" \
+  --arg genesis "$EXPECTED_GENESIS_HASH" \
+  --argjson h_pre "$H_PRE_CUTOVER" \
+  '.block_log_verified == true and .chain_id == $chain and .genesis_hash == $genesis
+   and .local_block_range.first_height == 1
+   and .local_block_range.last_height >= $h_pre
+   and .local_block_range.count == .local_block_range.last_height' \
   "$AUDIT_META_DIR/history-status.json"
 
 # 5. Export complete canonical JSON (merges any *.jsonl append logs and redb
@@ -182,14 +304,24 @@ postfiat-node snapshot-export \
   > "$AUDIT_META_DIR/snapshot-manifest.json"
 chmod -R a-w "$AUDIT_EXPORT_DIR"
 
-# 6. Confirm the frozen original evidence directory is unchanged.
+# 6. Confirm manifest identity matches both the trusted source and verify-state.json.
+jq -e -n \
+  --arg chain "$EXPECTED_CHAIN_ID" \
+  --arg genesis "$EXPECTED_GENESIS_HASH" \
+  --slurpfile m "$AUDIT_META_DIR/snapshot-manifest.json" \
+  --slurpfile v "$AUDIT_META_DIR/verify-state.json" \
+  '$m[0].chain_id == $chain and $m[0].genesis_hash == $genesis
+   and $m[0].block_height == $v[0].block_log.block_count
+   and $m[0].block_tip_hash == $v[0].block_log.tip_hash
+   and $m[0].state_root == $v[0].block_log.state_root'
+
+# 7. Confirm the frozen original evidence directory is unchanged.
 (cd "$AUDIT_ORIG_DIR" && sha256sum -c "$AUDIT_META_DIR/original-evidence.sha256")
 ```
 
-Record `chain_id`, `genesis_hash`, `block_height` (`H_audit`), `block_tip_hash`,
-and `state_root` from `$AUDIT_META_DIR/snapshot-manifest.json`, and confirm
-`block_height == block_log.block_count`, `block_tip_hash == block_log.tip_hash`,
-and `state_root == block_log.state_root` against `$AUDIT_META_DIR/verify-state.json`.
+Record `chain_id`, `genesis_hash` (together with the independent trusted source
+used to verify them), `block_height` (`H_audit`), `block_tip_hash`, and
+`state_root` from `$AUDIT_META_DIR/snapshot-manifest.json`.
 
 > **Why canonical export is required:** Reading raw `blocks.json`,
 > `batch_archive.json`, `receipts.json`, or `shielded.json` directly from a
@@ -200,25 +332,39 @@ and `state_root == block_log.state_root` against `$AUDIT_META_DIR/verify-state.j
 
 ## Step 2: Run the public conservation and history-binding check (no keys)
 
-Read `$AUDIT_EXPORT_DIR/blocks.json`, `$AUDIT_EXPORT_DIR/batch_archive.json`,
-`$AUDIT_EXPORT_DIR/receipts.json`, `$AUDIT_EXPORT_DIR/shielded.json`, and
-`$AUDIT_EXPORT_DIR/ledger.json` (canonical snapshot JSON has no `pftmac1:`
-integrity trailer):
+Read `$AUDIT_EXPORT_DIR/genesis.json`, `$AUDIT_EXPORT_DIR/blocks.json`,
+`$AUDIT_EXPORT_DIR/batch_archive.json`, `$AUDIT_EXPORT_DIR/receipts.json`,
+`$AUDIT_EXPORT_DIR/shielded.json`, and `$AUDIT_EXPORT_DIR/ledger.json`
+(canonical snapshot JSON has no `pftmac1:` integrity trailer):
 
 1. **Authenticate block continuity from genesis through `H_audit`.**
-   - Verify blocks cover every integer height `1..=H_audit` with no gaps and
-     exact parent-hash linkage (`block[h].header.parent_hash == block[h-1].block_hash`
-     for `h > 1`). If any block in `1..=2263` (or `1..=H_audit`) is missing,
-     stop and record **inconclusive**.
-   - Record explicitly whether any shielded block exists in `2260..=2263` (and
-     in `2264..=H_audit` if `H_audit > 2263`).
+   - Read the `blocks` array from `blocks.json` (`BlockLog`). Verify blocks
+     cover every integer height `1..=H_audit` with no gaps and exact
+     parent-hash linkage: `blocks[0].header.height == 1` with
+     `blocks[0].header.parent_hash == "genesis"`, and
+     `block[h].header.parent_hash == block[h-1].header.block_hash` for every
+     `h > 1` (both `parent_hash` and `block_hash` are fields under `header`).
+     If any block in `1..=H_PRE_CUTOVER` is missing, Verdict 1 cannot reach
+     `reconciled`; if any block in `1..=H_audit` is missing, Verdict 2 cannot
+     reach `solvent` (still record any verified discrepancy if one is found in
+     covered blocks).
+   - Record explicitly whether any shielded block exists in any audited empty
+     sub-range (for example, `2260..=2263` on `postfiat-wan-devnet-2`) and in
+     `(H_PRE_CUTOVER + 1)..=H_audit` if `H_audit > H_PRE_CUTOVER`.
 2. **Bind every shielded block to its exact archived batch and ordered receipts.**
+   - `batch_archive.json` (`SnapshotBatchArchive`) stores entries under
+     `batches` as `{ batch_kind, batch_id, payload_hash, payload_json }` (the
+     archive entry has no direct `actions` member).
    - For each block with `header.batch_kind == "shielded"`, locate the exact
-     archived batch in `batch_archive.json` matching `header.batch_id`.
-   - Bind each action at index `i` in `batch.actions` to its ordered receipt ID
-     in `block.receipt_ids[i]` and the corresponding receipt in `receipts.json`
-     (noting that `verify-blocks` already checks exact receipt-id sequence and
-     any consensus-allowlisted legacy receipt-id drift).
+     entry in `batch_archive.json` matching `entry.batch_kind == "shielded"`
+     and `entry.batch_id == block.header.batch_id`, JSON-parse
+     `entry.payload_json` as `ShieldedActionBatch`, and confirm
+     `batch.batch_id == block.header.batch_id`.
+   - Index each action at position `i` in the decoded `batch.actions` alongside
+     `block.receipt_ids[i]` and look up the matching receipt in `receipts.json`
+     (`receipt.tx_id == block.receipt_ids[i]`; note that `verify-blocks`
+     already checks exact receipt-ID sequence and any consensus-allowlisted
+     legacy receipt-ID drift).
 3. **Replay every accepted Asset-Orchard action from genesis (`0` balances)
    through `H_audit` in block/action order:**
    - **Rejected actions (`receipt.accepted == false`):** zero nullifiers, zero
@@ -233,24 +379,34 @@ integrity trailer):
      `asset_orchard_private_egress_v1`:** `+amount` to `egress_total[asset_id]`
      and `-amount` from `live_total[asset_id]` (must not underflow below 0);
      record `nullifier` (must be unique).
-   - **`shielded_swap_v1`:** parse `payload.swap_json` (note that the 31
-     allowlisted `postfiat-wan-devnet-2` pre-pricing archive swaps at heights
-     17–596 use `ArchivedAssetOrchardSwapReplayAction` without `pricing_claim`).
-     Zero change to every asset's `live_total`; record both `nullifiers` (must
-     be unique) and append both `output_commitments` (must be unique).
+   - **`shielded_swap_v1`:** parse `payload.swap_json` (note that on
+     `postfiat-wan-devnet-2`, the 31 allowlisted pre-pricing archive swaps at
+     heights 17–596 use `ArchivedAssetOrchardSwapReplayAction` without
+     `pricing_claim`). Zero change to every asset's `ingress_total`,
+     `egress_total`, and `live_total`; record both `nullifiers` (must be
+     unique) and append both `output_commitments` (must be unique).
    - **`asset_orchard_private_primary_issue_v1`:** resolve `settlement_asset_id`
      and `native_nav_asset_id` for `route_id`; debit `settlement_asset_id` by
-     `settlement_value_atoms` and credit `native_nav_asset_id` by
-     `mint_amount_atoms`; record the outer `nullifier` (must be unique) and
-     append `output_commitment` (must be unique). Do **not** add the inner
-     `output_validity_action.nullifier` to the spent nullifier set at creation.
-   - **`asset_orchard_private_primary_redeem_v1`:** resolve `settlement_asset_id`
-     and `native_nav_asset_id` for `route_id`; debit `native_nav_asset_id` by
-     `mint_amount_atoms` and credit `settlement_asset_id` by
-     `settlement_value_atoms`; record the outer `nullifier` (must be unique) and
-     append `output_commitment` (must be unique). Again, do **not** add the
-     inner `output_validity_action.nullifier` to the spent nullifier set at
+     `settlement_value_atoms` (**`+settlement_value_atoms` to
+     `egress_total[settlement_asset_id]`**, **`-settlement_value_atoms` from
+     `live_total[settlement_asset_id]`**, must not underflow) and credit
+     `native_nav_asset_id` by `mint_amount_atoms` (**`+mint_amount_atoms` to
+     `ingress_total[native_nav_asset_id]`** and **`+mint_amount_atoms` to
+     `live_total[native_nav_asset_id]`**); record the outer `nullifier` (must
+     be unique) and append `output_commitment` (must be unique). Do **not** add
+     the inner `output_validity_action.nullifier` to the spent nullifier set at
      creation.
+   - **`asset_orchard_private_primary_redeem_v1`:** resolve
+     `settlement_asset_id` and `native_nav_asset_id` for `route_id`; debit
+     `native_nav_asset_id` by `mint_amount_atoms` (**`+mint_amount_atoms` to
+     `egress_total[native_nav_asset_id]`**, **`-mint_amount_atoms` from
+     `live_total[native_nav_asset_id]`**, must not underflow) and credit
+     `settlement_asset_id` by `settlement_value_atoms`
+     (**`+settlement_value_atoms` to `ingress_total[settlement_asset_id]`** and
+     **`+settlement_value_atoms` to `live_total[settlement_asset_id]`**);
+     record the outer `nullifier` (must be unique) and append
+     `output_commitment` (must be unique). Again, do **not** add the inner
+     `output_validity_action.nullifier` to the spent nullifier set at creation.
 4. **Compare exact ordered outputs, exact sets, and exact balance maps against
    `$AUDIT_EXPORT_DIR/shielded.json` at `H_audit` (not merely counts):**
    - Exact ordered list equality for `shielded.orchard.output_commitments`.
@@ -288,7 +444,11 @@ never print them to stdout or logs, and never pass a seed on a command line.
 ### 3a. Run `asset-orchard-note-status` on every saved wallet note file
 
 ```bash
+set -euo pipefail
+umask 077
+
 mkdir -p "$AUDIT_META_DIR/note-status"
+chmod 700 "$AUDIT_META_DIR/note-status"
 shopt -s nullglob
 for note_file in "$NOTES_DIR"/*.json; do
   label="$(basename "$note_file" .json)"
@@ -299,8 +459,14 @@ for note_file in "$NOTES_DIR"/*.json; do
 done
 ```
 
-`asset-orchard-note-status` prints a non-secret `AssetOrchardNoteStatusReport`
-JSON (never printing `nk`, `rivk`, `spend_auth_signing_key`, or `rseed`).
+`asset-orchard-note-status` omits signing and viewing secrets (`nk`, `rivk`,
+`spend_auth_signing_key`, `rseed`), but its `AssetOrchardNoteStatusReport` JSON
+still discloses **confidential audit evidence**: `asset_id`, `amount`, the
+commitment-to-nullifier link (`output_commitment` and `nullifier`), `spent` /
+`spendable` state, and `note_file` (the local file path). Store status reports
+with `0700`/`0600` permissions, limit sharing strictly to the intended auditor
+(redacting `note_file` if not required), and **never commit or paste linked
+note status reports into public channels**.
 
 Note the schema field-name difference:
 
@@ -345,59 +511,94 @@ Therefore, before admitting any `AssetOrchardNoteStatusReport` into Step 4:
 
 ## Step 4: Reconcile notes against every action and establish solvency (non-circular)
 
-Deduplicate admitted `AssetOrchardNoteStatusReport` records by
-`output_commitment`. If two files claim the same `output_commitment` with any
-differing `asset_id`, `amount`, or `nullifier`, stop immediately and record a
+Maintain two explicitly distinct evidence levels per `output_commitment`:
+
+1. **Authenticated note record** (from Step 3a + Step 3b ownership consistency):
+   supplies `asset_id`, `amount`, `output_commitment`, authenticated
+   `nullifier`, `pool_output == true`, `spent`, and `spendable`. Required for
+   matching any **private spend** (swap, private egress, private primary) and
+   for classifying any note as **unspent** at `H_audit`.
+2. **Public amount opening only** (from an on-chain `asset_orchard_ingress_v1`
+   payload, whose `AssetOrchardIngressNote` omits `nk`, `rivk`, and
+   `spend_auth_signing_key`): establishes `(output_commitment, asset_id,
+   amount)` at deposit creation, but supplies **neither** an
+   `AssetOrchardNoteStatusReport`, **nor** a derived `nullifier`, **nor**
+   ownership/unspent classification. A later accepted **disclosed egress**
+   (`asset_orchard_egress_v1`) supplies `(output_commitment, nullifier, note, nk,
+   rivk, ak, alpha, rk, spend_authorization_signature)`, which verifies R6
+   ownership and the explicit commitment-to-nullifier spend join on chain
+   without requiring a saved wallet file.
+
+Deduplicate all admitted records and public openings by `output_commitment`. If
+two records or openings claim the same `output_commitment` with any differing
+`asset_id`, `amount`, or `nullifier`, stop immediately and record a
 **discrepancy**.
 
-### 4a. Require complete output coverage before claiming solvency
+### 4a. Check complete output coverage and evidence sufficiency
 
-Compare the unique verified `output_commitment` set (from Step 3 plus any
-on-chain opened `asset_orchard_ingress_v1` commitments) against the full
-on-chain `shielded.orchard.output_commitments` list at `H_audit`:
+Compare the unique set of commitments having verified openings (Step 3
+authenticated note records, plus any on-chain `asset_orchard_ingress_v1`
+openings and any on-chain `asset_orchard_egress_v1` disclosed-egress openings)
+against `shielded.orchard.output_commitments` at `H_audit`:
 
 - Every commitment in `shielded.orchard.output_commitments` must appear in the
-  unique verified set, and no verified record may refer to an absent commitment
+  unique opened set, and no verified record may refer to an absent commitment
   (exact set equality; zero unexplained outputs).
-- If any on-chain `output_commitment` is missing from your verified set, you may
-  still record per-action checks for the actions whose notes you do hold, but
-  you **must** record **inconclusive** for pool-wide historical reconciliation
-  and solvency.
+- An on-chain `asset_orchard_ingress_v1` opening alone counts **only as an
+  amount opening**: unless that commitment is matched to a verified explicit
+  disclosed egress (`asset_orchard_egress_v1`), you still require independently
+  authenticated nullifier and ownership evidence (a Step 3 record) to match a
+  private spend or classify it as unspent (`spendable == true`).
+- If any on-chain `output_commitment` lacks an opening—or lacks required
+  ownership/nullifier evidence for a private spend or unspent classification—you
+  may still check every covered action and report any verified discrepancy, but
+  you **must** record **inconclusive** for any verdict gate whose window
+  depends on that missing evidence (Verdict 1 if within `1..=H_PRE_CUTOVER`;
+  Verdict 2 for solvency at `H_audit`).
 
 ### 4b. Reconcile every accepted action in exact transaction order
 
 Walk all accepted Asset-Orchard actions from block 1 through `H_audit` in exact
 block/batch/action order, maintaining the set of created-so-far unspent
-commitments and the retained Merkle root history (`root_history`):
+commitments and the retained Merkle root history (`root_history`). Track
+discrepancies and gaps separately for `1..=H_PRE_CUTOVER` (Verdict 1) and
+`1..=H_audit` (Verdict 2):
 
 1. **Deposits (`asset_orchard_ingress_v1` and `asset_orchard_ingress_v2`).**
-   Locate the verified note record matching `payload.output_commitment` and
-   confirm `report.asset_id == payload.asset_id` and
-   `report.amount == payload.amount`. (For `asset_orchard_ingress_v2` with
-   `commitment_opening`, also confirm the opening matches.) Mark the commitment
-   created and unspent at this position.
+   Locate the verified opening or authenticated note record matching
+   `payload.output_commitment` and confirm `asset_id == payload.asset_id` and
+   `amount == payload.amount`. (For `asset_orchard_ingress_v1`, the payload's
+   own `note` supplies an amount opening only—record whether a Step 3
+   authenticated note record is also present and confirm exact agreement if so;
+   for `asset_orchard_ingress_v2` with `commitment_opening`, also confirm the
+   opening matches.) Mark the commitment created and unspent at this position.
 2. **Disclosed egress (`asset_orchard_egress_v1`).**
    Verify the explicit on-chain `(payload.output_commitment, payload.nullifier)`
    join directly: confirm `payload.output_commitment` was created earlier and is
    currently unspent, `payload.note.value == payload.amount`, its tag matches
-   `AssetTag(payload.asset_id)`, and `payload.nullifier` matches the derived
-   nullifier from `(pool_domain, payload.nk, payload.note.rho, payload.note.psi,
-   payload.output_commitment)`. If a wallet note report is also present, confirm
-   exact agreement. Mark the commitment spent under `payload.nullifier`.
+   `AssetTag(payload.asset_id)`, its R6 ownership equation holds
+   (`pk_d == [CommitIvk(ak, nk, rivk)] * g_d`), and `payload.nullifier` matches
+   the derived nullifier from `(pool_domain, payload.nk, payload.note.rho,
+   payload.note.psi, payload.output_commitment)`. If a Step 3 authenticated note
+   report is also present, confirm exact agreement. Mark the commitment spent
+   under `payload.nullifier`.
 3. **Private egress (`asset_orchard_private_egress_v1`, including allowlisted
-   pre-repin archive egresses at heights 82–597).**
-   Locate the unique earlier unspent verified note whose `report.nullifier ==
-   payload.nullifier` and whose commitment existed under `payload.anchor` (a
-   retained root at or before this action). Confirm
+   `postfiat-wan-devnet-2` pre-repin archive egresses at heights 82–597).**
+   Locate the unique earlier unspent **Step 3 authenticated note record** whose
+   `report.nullifier == payload.nullifier` and whose commitment existed under
+   `payload.anchor` (a retained root at or before this action). Confirm
    `report.asset_id == payload.asset_id` and `report.amount == payload.amount`.
-   Mark that commitment spent under `payload.nullifier`.
+   Mark that commitment spent under `payload.nullifier`. (An ingress-v1 amount
+   opening without Step 3 nullifier/ownership evidence cannot satisfy this
+   match; record the affected verdict as `inconclusive` unless a discrepancy is
+   otherwise proven.)
 4. **Swaps (`shielded_swap_v1`, both `AssetOrchardSwapAction` and allowlisted
-   pre-pricing archive swaps at heights 17–596).**
-   Parse `payload.swap_json`. Locate the two earlier unspent verified input
-   notes `in0` and `in1` matching `nullifiers[0]` and `nullifiers[1]` (both
-   created before and included under `anchor`), and locate the two verified
-   output notes `out0` and `out1` matching `output_commitments[0]` and
-   `output_commitments[1]`:
+   `postfiat-wan-devnet-2` pre-pricing archive swaps at heights 17–596).**
+   Parse `payload.swap_json`. Locate the two earlier unspent **Step 3
+   authenticated input note records** `in0` and `in1` matching `nullifiers[0]`
+   and `nullifiers[1]` (both created before and included under `anchor`), and
+   locate the two verified output records `out0` and `out1` matching
+   `output_commitments[0]` and `output_commitments[1]`:
    - **Exact two-note pair permutation (required for all swaps):** Confirm that
      the two output `(asset_id, amount)` pairs equal the two input pairs in the
      same order or swapped: either `((in0.asset_id, in0.amount), (in1.asset_id,
@@ -411,19 +612,28 @@ commitments and the retained Merkle root history (`root_history`):
      `AssetTag(in1.asset_id)` equals the public quote tag, and
      `in1.amount == floor(in0.amount * ratio_numerator / ratio_denominator)`
      under the swap's `pricing_claim`, and confirm `pricing_claim` matches the
-     applicable consensus price/band or FX-fix record at that block height.
+     applicable consensus price/band or FX-fix record at that block height. A
+     verified violation of this pricing check in `1..=H_PRE_CUTOVER` triggers a
+     **Verdict 1 discrepancy** (and any post-cutover violation is an immediate
+     consensus incident); by itself (if pair conservation and unspent sums
+     hold), a historical price discrepancy does not establish Verdict 2
+     insolvency.
    - **Pre-pricing archive swaps (no `pricing_claim` in `swap_json`):** The
      two-note pair permutation check still applies; record swap price
      compliance for those historical batches as **unavailable on chain** (or
      separately evidenced) and reflect that gap as **inconclusive** for
-     historical price compliance unless independent price evidence exists.
+     Verdict 1 historical price compliance unless independent price evidence
+     exists. This price-record gap does **not** block a `solvent` Verdict 2 when
+     the complete independently authenticated note inventory reconciles every
+     commitment, nullifier, and per-asset `live_total` at `(H_audit,
+     state_root)`.
    Mark `in0` and `in1` spent under `nullifiers[0..2]` and mark `out0` and
    `out1` created and unspent at this position.
 5. **Private primary issue and redeem (`asset_orchard_private_primary_issue_v1`
    and `asset_orchard_private_primary_redeem_v1`).**
-   Locate the unique earlier unspent verified input note matching the outer
-   `payload.nullifier` (under `payload.anchor`) and the verified output note
-   matching `payload.output_commitment`:
+   Locate the unique earlier unspent **Step 3 authenticated input note record**
+   matching the outer `payload.nullifier` (under `payload.anchor`) and the
+   verified output record matching `payload.output_commitment`:
    - For **issue**: confirm input note is `(settlement_asset_id,
      settlement_value_atoms)` and output note is `(native_nav_asset_id,
      mint_amount_atoms)`.
@@ -431,55 +641,79 @@ commitments and the retained Merkle root history (`root_history`):
      mint_amount_atoms)` and output note is `(settlement_asset_id,
      settlement_value_atoms)`.
    - Parse `payload.output_validity_action_json` and confirm the output note's
-     derived `report.nullifier` equals `output_validity_action.nullifier`.
-     (Remember: this published output nullifier is **not** a spent nullifier at
-     creation; it only enters `shielded.orchard.nullifiers` if that output note
-     is later spent.)
+     Step 3 derived `report.nullifier` (or a verified disclosed egress's
+     `payload.nullifier` for that commitment) equals
+     `output_validity_action.nullifier`. (Remember: this published output
+     nullifier is **not** a spent nullifier at creation; it only enters
+     `shielded.orchard.nullifiers` if that output note is later spent.)
    Mark the input commitment spent under the outer `payload.nullifier` and mark
    `payload.output_commitment` created and unspent at this position.
 
-### 4c. Complete nullifier reconciliation and non-circular solvency check
+### 4c. Complete nullifier reconciliation and non-circular solvency check (Verdict 2)
 
 1. **Exact nullifier match:** Confirm the set of all spent nullifiers matched
    in Step 4b equals `shielded.orchard.nullifiers` at `H_audit` (zero
    unexplained spends, zero unmatched on-chain nullifiers).
-2. **Union-of-assets unspent sum:** Let `U` be the set of unique verified notes
-   created in `1..=H_audit` that were never matched to any spend in Step 4b
-   (each must also have `report.spendable == true`). Let `Assets` be the union
-   of all `asset_id` values present in `U` and all `asset_id` values present in
+2. **Unspent authentication and union-of-assets sum:** Let `U` be the set of
+   unique commitments created in `1..=H_audit` that were never matched to any
+   spend in Step 4b. Every commitment in `U` **must** have a Step 3
+   authenticated note record with ownership consistency verified and
+   `report.spendable == true` (a public `asset_orchard_ingress_v1` amount
+   opening without Step 3 ownership/nullifier evidence cannot be classified as
+   unspent and makes Verdict 2 **inconclusive**). Let `Assets` be the union of
+   all `asset_id` values present in `U` and all `asset_id` values present in
    `shielded.orchard.asset_orchard_balances` (treating any asset absent from
    `asset_orchard_balances` as `live_total = 0`).
 3. **Per-asset solvency equality:** For every asset `A` in `Assets`, confirm:
    `sum(report.amount for report in U where report.asset_id == A) == live_total[A]`.
-4. **Zero unexplained items gate:** Report solvency at
-   `(H_audit, block_tip_hash, state_root)` **only** when unexplained outputs = 0,
-   unexplained spends = 0, missing blocks = 0, unverified ownership notes = 0,
-   and every asset in `Assets` balances exactly.
+4. **Verdict 2 gate:** Report **`solvent`** at
+   `(H_audit, block_tip_hash, state_root)` **only** when zero
+   solvency/accounting discrepancies exist, unexplained outputs = 0,
+   unexplained spends = 0, missing blocks in `1..=H_audit` = 0, notes lacking
+   required ownership/nullifier authentication = 0, and every asset in `Assets`
+   balances exactly. Report **`insolvent / discrepancy`** whenever any verified
+   solvency/accounting contradiction occurs (even alongside coverage gaps);
+   otherwise report **`inconclusive`** when any required evidence in
+   `1..=H_audit` is missing.
 
 ## Step 5: Record separate outcomes and clean up
 
-Record a non-secret audit summary containing no keys, seeds, raw wallet note
-files, or private openings:
+Record a public-safe aggregate audit summary containing **no** keys, seeds, raw
+wallet note files, private openings, or confidential per-note
+`AssetOrchardNoteStatusReport` JSON objects:
 
-- **Chain and archive identity:** `chain_id`, `genesis_hash`, baseline SHA-256
-  manifest hash of `$AUDIT_ORIG_DIR`, pre-cutover window checked (`1..=2263`
-  inclusive), and whether any shielded actions occurred in `2260..=2263`.
+- **Chain and archive identity:** `chain_id`, `genesis_hash`, the independent
+  trusted source used to verify them, baseline SHA-256 manifest hash of
+  `$AUDIT_ORIG_DIR`, pre-cutover window checked (`1..=H_PRE_CUTOVER` inclusive;
+  `1..=2263` on `postfiat-wan-devnet-2`), and whether any shielded actions
+  occurred in any audited empty sub-range (e.g., `2260..=2263` on
+  `postfiat-wan-devnet-2`).
 - **Solvency snapshot identity:** `H_audit`, `block_tip_hash`, `state_root`,
-  and intervening action coverage (`2264..=H_audit` if `H_audit > 2263`).
-- **Verdict 1 — Observed economic misuse (`1..=2263`):** `reconciled` ("no
-  unexplained economic discrepancy in the covered history"), `inconclusive`
-  (naming every missing block, unopened output commitment, unverified note, or
-  missing price record), or `discrepancy` (naming the exact height, batch ID,
-  and invariant violated).
+  and intervening action coverage (`(H_PRE_CUTOVER + 1)..=H_audit` if
+  `H_audit > H_PRE_CUTOVER`).
+- **Verdict 1 — Observed economic misuse (`1..=H_PRE_CUTOVER`):** `reconciled`
+  ("no unexplained economic discrepancy in the covered pre-cutover history"),
+  `inconclusive` (naming every missing block, unopened output commitment,
+  unauthenticated private spend, or unavailable price record in
+  `1..=H_PRE_CUTOVER`, distinguishing value/pair conservation from price
+  compliance when pre-pricing archive swaps lack `pricing_claim`), or
+  `discrepancy` (naming the exact height, batch ID, and invariant violated,
+  alongside any remaining coverage gaps).
 - **Verdict 2 — Pool solvency at `(H_audit, state_root)`:** `solvent` (with
   unique commitment count, spent nullifier count, unspent note count, and
-  per-asset `live_total` totals, zero unexplained outputs/spends),
-  `inconclusive` (naming missing coverage), or `insolvent / discrepancy`.
+  per-asset `live_total` totals, zero unexplained outputs/spends and zero
+  unauthenticated unspent/privately spent notes), `inconclusive` (naming every
+  missing block, unopened commitment, or unauthenticated note in
+  `1..=H_audit`), or `insolvent / discrepancy` (naming the exact height, batch
+  ID, or asset mismatch, alongside any remaining coverage gaps).
 
 If any check reports a **discrepancy**, stop, preserve `$AUDIT_ORIG_DIR` and
-`$AUDIT_EXPORT_DIR`, follow [incident-response.md](incident-response.md), and do
-not publish keys, seeds, or exploit details in public channels.
+`$AUDIT_EXPORT_DIR` (and keep confidential note-status reports offline under
+restricted `0700`/`0600` custody), follow
+[incident-response.md](incident-response.md), and do not publish keys, seeds,
+linked note reports, or exploit details in public channels.
 
-Remove temporary working copies and temporary note copies from `$NOTES_DIR`
-when finished (leaving `$AUDIT_ORIG_DIR` preserved if retained for incident
-response).
+Remove temporary working copies (`$AUDIT_WORK_DIR`), temporary note copies from
+`$NOTES_DIR`, and temporary confidential status reports from
+`$AUDIT_META_DIR/note-status` when finished (retaining only what is required
+under restricted offline custody if an incident investigation is opened).
