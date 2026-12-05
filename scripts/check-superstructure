@@ -1192,6 +1192,17 @@ def evaluate_component_assurance(cid, manifest, required, declared, records, gap
             f"records={len(records)} open={total_open} closed={closed_str}"
         )
 
+    latest_review = max(
+        records, key=lambda r: (r["date"] != "not recorded", r["date"], r["_file"]), default=None
+    )
+    if latest_review:
+        summary_line += (
+            f" latest={latest_review['date']}@{latest_review['reviewed_commit']}"
+            f" method={latest_review['method']}"
+        )
+    else:
+        summary_line += " latest=none"
+
     return {
         "declared": declared,
         "required": required,
@@ -1199,6 +1210,9 @@ def evaluate_component_assurance(cid, manifest, required, declared, records, gap
         "assured": assured,
         "methods": methods_status,
         "records": len(records),
+        "latest_review_date": latest_review["date"] if latest_review else None,
+        "latest_review_commit": latest_review["reviewed_commit"] if latest_review else None,
+        "latest_review_method": latest_review["method"] if latest_review else None,
         "findings_open": total_open,
         "findings_closed": findings_closed_json,
         "findings_closed_unrecorded": has_unrecorded_closed,

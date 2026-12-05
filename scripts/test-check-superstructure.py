@@ -80,6 +80,44 @@ def write_audit(tmp, name, content, comp="demo"):
 
 
 class CheckSuperstructureAssuranceTests(unittest.TestCase):
+    def review_record(self, date, method, commit, slug, finished="not recorded"):
+        return {
+            "_file": f"{date}-{method}-{slug}.toml", "date": date, "method": method,
+            "reviewed_commit": commit, "finished": finished, "result": "open",
+            "findings": {"open": {"blocker": 0, "should-fix": 0, "nit": 1}, "closed": {}},
+        }
+
+    def assert_latest_review(self, records, date, commit, method):
+        card = CS.evaluate_component_assurance("demo", {}, [], True, records, [], [])
+        self.assertEqual(card["latest_review_date"], date)
+        self.assertEqual(card["latest_review_commit"], commit)
+        self.assertEqual(card["latest_review_method"], method)
+        latest = f"{date}@{commit} method={method}" if date else "none"
+        self.assertTrue(card["summary_line"].endswith(f" latest={latest}"), card["summary_line"])
+
+    def test_latest_review_by_record_date_across_methods(self):
+        newest = self.review_record("2026-12-02", "code-review", "abc0002", "new")
+        later_finish = self.review_record(
+            "2026-12-01", "spec-fact-check", "abc0001", "old", "2026-12-03T00:00:00Z"
+        )
+        oldest = self.review_record("2026-11-30", "performance-audit", "abc0000", "first")
+        self.assert_latest_review([later_finish, newest, oldest], "2026-12-02", "abc0002", "code-review")
+
+    def test_latest_review_tie_uses_greatest_filename(self):
+        a = self.review_record("2026-12-02", "code-review", "abc0002", "alpha")
+        z = self.review_record("2026-12-02", "code-review", "abc0001", "zeta")
+        for records in ([a, z], [z, a]):
+            self.assert_latest_review(records, "2026-12-02", "abc0001", "code-review")
+
+    def test_latest_review_undated_record(self):
+        dated = self.review_record("2026-12-01", "code-review", "abc0001", "dated")
+        undated = self.review_record("not recorded", "replay", "abc0002", "undated")
+        self.assert_latest_review([dated, undated], "2026-12-01", "abc0001", "code-review")
+        self.assert_latest_review([undated], "not recorded", "abc0002", "replay")
+
+    def test_latest_review_no_records(self):
+        self.assert_latest_review([], None, None, None)
+
     def test_invalid_kpi_is_a_plain_checker_error(self):
         with tempfile.TemporaryDirectory() as tmp:
             init_repo(tmp)
