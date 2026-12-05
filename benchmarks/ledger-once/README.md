@@ -1,16 +1,18 @@
 # Whole-ledger work on a transactional block
 
-| Archived block 2,259, median of five paired runs per role | Main | Candidate | Reduction |
-|---|---:|---:|---:|
-| Voter local block time | 6.753 s | 2.779 s | 58.8% |
-| Proposer local block time | 7.207 s | 2.811 s | 61.0% |
-| Voter ledger decodes / state-root hashes / ledger encodes | 5 / 3 / 4 | 1 / 1 / 1 | |
-| Voter full fence passes (authenticated rows) | 6 (4,662) | 1 (777) | |
-| Proposer ledger decodes / state-root hashes / ledger encodes | 7 / 3 / 4 | 1 / 1 / 1 | |
-| Proposer full fence passes (authenticated rows) | 5 (3,885) | 1 (777) | |
-| Canonical ledger writes / FastPay sidecar publications per block | 1 / 1 | 1 / 1 | |
+Archived block 2,259. Each median uses five offline runs per role and revision. The previous pair used the signing guard at `ef63ee55c`. The new pair includes a fresh, authenticated ledger read before each signature.
 
-Timed on the same 32-vCPU AMD EPYC host with each measured process pinned to CPU 15. The one-minute system load at sample boundaries ranged from 7.63 to 21.99. Measurement order alternated across pairs. Each process started from a fresh copy of the same verified height-2,258 parent and applied the public height-2,259 certificate. Pruning a populated mempool, proposal or vote-target validation, signing storage guards, certificate verification, durable commit and the role's postcommit status were timed. Filesystem copying, network messages and generating validator signatures were outside the timer. The separate growth test signs proposals and votes. The start and end load averages for each run are in [the sample data](samples.csv).
+| Role | Previous main / PR median | New main | New PR | Reduction vs. main | New main reads / decodes | New PR reads / decodes |
+|---|---:|---:|---:|---:|---:|---:|
+| Voter | 4.065 / 1.783 s | 4.890 s | 2.533 s | 48.2% | 5 / 5 | 2 / 2 |
+| Proposer | 4.224 / 1.759 s | 4.715 s | 2.768 s | 41.3% | 7 / 7 | 3 / 3 |
+
+| Role | Main root hashes / anchor rows / compact encodes / ledger writes / sidecars | PR root hashes / anchor rows / compact encodes / ledger writes / sidecars |
+|---|---|---|
+| Voter | 3 / 4662 / 4 / 1 / 1 | 1 / 777 / 1 / 1 / 1 |
+| Proposer | 3 / 3885 / 4 / 1 / 1 | 1 / 777 / 1 / 1 / 1 |
+
+Each process ran on CPU 15 and applied the public certificate to a fresh copy of the same verified height-2,258 parent. Main and PR order alternated across pairs. The one-minute host load at sample boundaries ranged from 23.02 to 30.14. The timer includes mempool pruning, proposal or vote-target validation, the signing guards, certificate verification, durable commit and role-specific status. Network messages, fixture copying and signature generation are outside the timed interval. The separate growth test signs with fixture keys. Ledger reads count authenticated lookups of the whole stored ledger. Decodes count JSON deserializations. [Current raw samples](signing-guard-samples.csv) · [Original PR samples](samples.csv)
 
 ## Block path on main
 
@@ -33,9 +35,11 @@ The map covers a newly finalized block on the active transactional backend. The 
 
 ## Reuse and invalidation
 
-A decoded ledger and authenticated anchor lookups live with the redb handle. A hit requires the same authenticated metadata in the read transaction. A miss authenticates and decodes the record in that very transaction. Every comparison with an observed fence still checks its complete contents. A successful finalized commit installs the new ledger and anchors after two-phase durable commit. A failure before committing leaves the old entry intact. A redb commit error discards the cache because the durable outcome can be indeterminate. Other durable writes, including same-tip checkpoint backfills, discard the entry. A change to the speculative journal is observed on the next call and applied to a private ledger.
+Proposal, vote, precommit and timeout signing always read and authenticate the durable ledger on the activated transactional path. With a warm execution cache for the parent, signing also requires the two decoded ledgers to agree. An integrity failure, missing record or cache mismatch blocks signing before a vote lock.
 
-The validator releases the database between requests so the sibling RPC process can acquire it. On supported local Linux filesystems the storage backend can hand the reads to the next writer lease. While redb still owns the exclusive lock, after its final writes, the backend arms an inode watch and pins the file description. It releases the lock on close. On reopening it checks the file identity and integrity-key domain, reacquires the exclusive lock and checks the watch before opening redb. Another opener, a modification, replacement, attribute change, queue overflow, I/O error or unavailable watch makes the next lookup cold. The cross-request handoff is enabled on ext-family, XFS, Btrfs and tmpfs filesystems on Linux. Other filesystems and platforms keep reuse within a lease and reopen cold. Read-only handles remain independent. The handoff checks its creator's process ID so a forked child cannot reacquire that idle file description. Restart loses the process memory. A clean adjacent block may already have the committed ledger and its anchors in memory. Concurrent independent stores or proposals may evict the bounded slots and require fresh work.
+A decoded execution ledger and authenticated anchor lookups live with the redb handle. A hit requires the same authenticated metadata in the read transaction. A miss authenticates and decodes the record in that very transaction. Every comparison with an observed fence still checks its complete contents. A successful finalized commit installs the new ledger and anchors after two-phase durable commit. A failure before committing leaves the old entry intact. A redb commit error discards the cache because the durable outcome can be indeterminate. Other durable writes, including same-tip checkpoint backfills, discard the entry. A change to the speculative journal is observed on the next call and applied to a private ledger.
+
+The validator releases the database between requests so the sibling RPC process can acquire it. On supported local Linux filesystems the storage backend can hand the reads to the next writer lease. While redb still owns the exclusive lock, after its final writes, the backend arms an inode watch and pins the file description. It releases the lock on close. On reopening it checks the file identity and integrity-key domain, reacquires the exclusive lock and checks the watch before opening redb. An observed open, write, replacement or attribute change, a queue overflow, an I/O error or an unavailable watch makes the next lookup cold. The cross-request handoff is enabled on ext-family, XFS, Btrfs and tmpfs filesystems on Linux. Other filesystems and platforms keep reuse within a lease and reopen cold. Read-only handles remain independent. The handoff checks its creator's process ID so a forked child cannot reacquire that idle file description. Restart loses the process memory. A clean adjacent block may already have the committed ledger and its anchors in memory. Concurrent independent stores or proposals may evict the bounded slots and require fresh work.
 
 The root cache accepts only a locally executed value that passed the original size and state-root checks. A hit compares every input by value: genesis, governance, complete ledger, shielded and bridge states, and either the ordered batch list for V1 or the ordered-history commitment for V2. The PQ pool serializes and commits its head. Its runtime-only indexes and pending pages do not enter either computation. A failed proposal cannot install a peer-supplied root. Reusing a locally computed root leaves the proposal, certificate, vote-parent and expected-commit comparisons in their original paths.
 
@@ -45,6 +49,8 @@ Time still grows with ledger size. Reading, hashing, encoding and writing one wh
 
 ## Reproduction
 
+Run `cargo test --release --locked -p postfiat-node --lib signing_guard_refuses_` for the two warm-cache signing regressions. The test writer commits one fixture change at the same tip and keeps the lease open. Both proposal and vote creation must fail before a signed output is written.
+
 The growth test uses real proposal and vote signing and a real certificate in a fresh process per role. It exercises mempool pruning, batch selection for the proposer, local rebuilding, the signing guard, commit and postcommit status. Run `cargo test --release --locked -j 8 -p postfiat-node --lib block_work_is_constant_as_the_ledger_grows -- --nocapture`.
 
 The ignored `archived_block_role_profile` test takes a verified parent generation in `POSTFIAT_BLOCK_PROFILE_PARENT`, the public block, batch and certificate in `POSTFIAT_BLOCK_PROFILE_INPUT`, and `POSTFIAT_BLOCK_PROFILE_ROLE` equal to `voter` or `proposer`. Each run copies the parent, validates and executes the archived block, and checks its block hash, root and receipt IDs. Copying and preparing the input are outside the timed interval. The voter returns the full batch-service acknowledgement status. The proposer reads the commit summary. The timer includes the signing storage guards, certificate checks, immediate durable write and the respective status call. It excludes network time and creating signatures with validator keys. Run the release test binary on one CPU with `tests::block_ledger_work::archived_block_role_profile --exact --ignored --nocapture`.
@@ -53,7 +59,7 @@ The measured archive was `postfiat-wan-devnet-2-h2259-20261205T100900Z.tar`, SHA
 
 For a per-height differential, run the ignored `tests::block_ledger_work::archived_replay_rows` test with `--nocapture`, `POSTFIAT_BLOCK_PROFILE_TRACE=1` and `POSTFIAT_BLOCK_PROFILE_STORE` pointing at each revision's imported archive. This is the historical in-memory execution and root verifier. It bypasses the transactional block caches, prepared serialization, signing guards, durable commit and sidecar. Compare the ordered `REPLAY_ROW` records. These include the archived root, the computed primary root before compatibility fallback and the locally executed receipt IDs.
 
-The baseline measurement commit is `dd2c03de4`. It adds probes and the profile harness to main without changing the validator implementation. The count assertions fail on that commit. The implementation is `4fa85f9e4` plus indeterminate-commit handling in `327a0b825`. These commits use the same archive fixture and timed role paths. The original component measurements and stage inventory are in [PR #506](https://github.com/postfiatorg/postfiatl1v2/pull/506).
+The baseline measurement commit is `dd2c03de4`. It adds probes and the profile harness to main without changing the validator implementation. For the signing-guard measurements, both binaries also count authenticated ledger-table lookups separately from JSON decodes. The count assertions fail on that commit. The implementation is `4fa85f9e4` plus indeterminate-commit handling in `327a0b825`. These commits use the same archive fixture and timed role paths. The original component measurements and stage inventory are in [PR #506](https://github.com/postfiatorg/postfiatl1v2/pull/506).
 
 The independent replay comparison covered all 2,259 heights and 2,308 locally computed receipt IDs. Both revisions produced the same ordered rows, SHA-256 `ef0efbe70f46f4b1cb5000edbb1fcb995bd05a80ad4f7300f41fd78309d6b252`. Both take the existing historical root fallback at heights 66, 67 and 68 and the receipt-ID compatibility rule at height 377.
 
