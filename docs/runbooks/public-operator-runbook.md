@@ -208,11 +208,19 @@ its finality submits wait for the loop. The example unit is
 [`systemd/postfiat-validator-node.service.example`](https://github.com/postfiatorg/postfiatl1v2/blob/main/systemd/postfiat-validator-node.service.example).
 The controlled devnet's release predates it.
 
-**Transport connection limits.** The service admits 256 open connections, with
-up to 64 from one source IP address. It reads up to 16 frames and answers up
-to 16 requests concurrently. Each address may use eight places in each group.
-Idle connections use only the connection budget. Persistent vote streams and
-catch-up sessions reconnect when the service closes an idle connection.
+**Transport connection limits.** The service admits up to 256 open connections,
+reads up to 16 frames and answers up to 16 requests concurrently. It reserves
+240 connections, 14 frame reads and 14 request slots for source IPs resolved
+from the configured topology. Other addresses share 16 connections and two
+places in each group, with up to four connections and one place per address.
+Topology addresses receive a share based on how many validators use that IP.
+A shared NAT or loopback address uses one combined share. Idle connections
+use only the connection budget. Streams and catch-up sessions reconnect
+after an idle close.
+
+Outbound responses have a whole-frame deadline of at most 90 seconds.
+Configured read timeouts and vote-phase deadlines can shorten that budget.
+Certified batch delivery allows 90 seconds for its durable acknowledgement.
 
 A frame has 10 seconds from its first byte. An answer has 10 seconds from
 its first write and one second between write progress updates. A lower

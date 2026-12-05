@@ -595,6 +595,7 @@ mod validator_set_change_tests {
                     data_dir: self.dirs[index].clone(),
                 })
                 .expect("returning status"),
+                Default::default(),
             );
             let pulled = rpc_catch_up_follow(RpcCatchUpOptions {
                 data_dir: self.dirs[index].clone(),

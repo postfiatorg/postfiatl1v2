@@ -150,19 +150,21 @@ pub(super) fn validate_transport_envelope_auth(
     if auth.schema != TRANSPORT_AUTH_SCHEMA {
         return Err(format!(
             "transport auth schema `{}` is not supported",
-            auth.schema
+            transport_text(&auth.schema, TRANSPORT_KIND_BYTES)
         ));
     }
     if auth.signer != frame.from {
         return Err(format!(
             "transport auth signer `{}` does not match frame sender `{}`",
-            auth.signer, frame.from
+            transport_text(&auth.signer, TRANSPORT_KIND_BYTES),
+            transport_text(&frame.from, TRANSPORT_KIND_BYTES)
         ));
     }
     if auth.algorithm_id != ML_DSA_65_ALGORITHM {
         return Err(format!(
             "transport auth signer `{}` uses unsupported algorithm `{}`",
-            auth.signer, auth.algorithm_id
+            transport_text(&auth.signer, TRANSPORT_KIND_BYTES),
+            transport_text(&auth.algorithm_id, TRANSPORT_KIND_BYTES)
         ));
     }
     let registry = read_transport_validator_registry(data_dir)?;
@@ -172,7 +174,7 @@ pub(super) fn validate_transport_envelope_auth(
     {
         return Err(format!(
             "transport auth signer `{}` does not match validator registry",
-            auth.signer
+            transport_text(&auth.signer, TRANSPORT_KIND_BYTES)
         ));
     }
     let public_key = decode_transport_hex(
@@ -189,7 +191,7 @@ pub(super) fn validate_transport_envelope_auth(
     if !ml_dsa_65_verify_with_context(&public_key, &message, &signature, TRANSPORT_AUTH_CONTEXT) {
         return Err(format!(
             "transport auth signature mismatch for `{}`",
-            auth.signer
+            transport_text(&auth.signer, TRANSPORT_KIND_BYTES)
         ));
     }
     Ok(())
@@ -654,8 +656,17 @@ impl TransportLineReadError {
 pub(super) fn read_transport_line_detailed(
     stream: &TcpStream,
     context: &str,
+    deadline: Option<Instant>,
+    stop: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<String, TransportLineReadError> {
-    read_transport_line_from(stream, context)
+    let timeout = stream
+        .read_timeout()
+        .map_err(|error| TransportLineReadError::Other(format!("{context} failed: {error}")))?;
+    let reader = transport_runtime::standalone_transport_reader(stream, timeout, deadline, stop);
+    let result = read_transport_line_from(reader, context);
+    // Persistent callers start the next frame with their configured budget.
+    let _ = stream.set_read_timeout(timeout);
+    result
 }
 
 /// `read_transport_line_detailed` over any byte source, so a caller can bound
@@ -709,7 +720,8 @@ pub(super) fn read_transport_line_from<R: std::io::Read>(
 }
 
 pub(super) fn read_transport_line(stream: &TcpStream, context: &str) -> Result<String, String> {
-    read_transport_line_detailed(stream, context).map_err(TransportLineReadError::into_message)
+    read_transport_line_detailed(stream, context, None, None)
+        .map_err(TransportLineReadError::into_message)
 }
 
 pub(super) fn read_rpc_line<R: BufRead>(reader: &mut R, context: &str) -> Result<String, String> {
@@ -765,7 +777,7 @@ pub(super) fn write_transport_hello(
     stream: &mut TcpStream,
     hello: &TransportHello,
 ) -> Result<(), String> {
-    write_json_line(stream, hello)
+    write_json_line(&mut standalone_transport_writer(stream)?, hello)
 }
 
 pub(super) fn write_json_line<T: serde::Serialize>(
@@ -781,15 +793,22 @@ pub(super) fn write_transport_frame(
     stream: &mut impl std::io::Write,
     json: &str,
 ) -> Result<(), String> {
+    write_transport_frame_io(stream, json)
+        .map_err(|error| format!("transport write failed: {error}"))
+}
+
+pub(super) fn write_transport_frame_io(
+    stream: &mut impl std::io::Write,
+    json: &str,
+) -> std::io::Result<()> {
     if json.len() as u64 >= MAX_TRANSPORT_FRAME_BYTES {
-        return Err(format!(
-            "transport frame exceeded {MAX_TRANSPORT_FRAME_BYTES} bytes"
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("transport frame exceeded {MAX_TRANSPORT_FRAME_BYTES} bytes"),
         ));
     }
-    stream
-        .write_all(json.as_bytes())
-        .and_then(|_| stream.write_all(b"\n"))
-        .map_err(|error| format!("transport write failed: {error}"))
+    stream.write_all(json.as_bytes())?;
+    stream.write_all(b"\n")
 }
 
 pub(super) fn open_transport_event_log(path: &std::path::Path) -> Result<std::fs::File, String> {
@@ -874,10 +893,17 @@ pub(super) fn transport_validator_rejection(
     kind: &str,
     error: String,
 ) -> Result<TransportValidatorServeRejection, String> {
-    let state_after = status(NodeOptions {
+    let state_after = match status(NodeOptions {
         data_dir: data_dir.to_path_buf(),
-    })
-    .map_err(|error| format!("transport validator service rejection status failed: {error}"))?;
+    }) {
+        Ok(current) => current,
+        Err(error) if error.to_string().contains("storage_writer_busy") => local_status.clone(),
+        Err(error) => {
+            return Err(format!(
+                "transport validator service rejection status failed: {error}"
+            ))
+        }
+    };
     Ok(TransportValidatorServeRejection {
         schema: "postfiat-transport-validator-serve-rejection-v1".to_string(),
         node_id: local_status.node_id.clone(),
@@ -1220,7 +1246,12 @@ pub(super) fn validate_transport_batch_envelope(
     if envelope.frame.to.as_deref() != Some(local_status.node_id.as_str()) {
         return Err(format!(
             "transport batch target mismatch: expected `{}` got `{:?}`",
-            local_status.node_id, envelope.frame.to
+            local_status.node_id,
+            envelope
+                .frame
+                .to
+                .as_deref()
+                .map(|to| transport_text(to, TRANSPORT_KIND_BYTES))
         ));
     }
     if topology.peer(&envelope.frame.from).is_none() {
@@ -1265,7 +1296,7 @@ pub(super) fn validate_transport_batch_ack(
     if ack.schema != TRANSPORT_BATCH_ACK_SCHEMA {
         return Err(format!(
             "transport batch ack schema `{}` is not supported",
-            ack.schema
+            transport_text(&ack.schema, TRANSPORT_KIND_BYTES)
         ));
     }
     if ack.topology_id != topology.topology_id {
@@ -1351,7 +1382,12 @@ pub(super) fn validate_transport_block_vote_request(
     if envelope.frame.to.as_deref() != Some(local_status.node_id.as_str()) {
         return Err(format!(
             "transport block vote request target mismatch: expected `{}` got `{:?}`",
-            local_status.node_id, envelope.frame.to
+            local_status.node_id,
+            envelope
+                .frame
+                .to
+                .as_deref()
+                .map(|to| transport_text(to, TRANSPORT_KIND_BYTES))
         ));
     }
     if topology.peer(&envelope.frame.from).is_none() {
@@ -1703,7 +1739,8 @@ pub(super) fn default_transport_batch_kind() -> String {
 pub(super) fn validate_transport_batch_kind(batch_kind: &str) -> Result<(), String> {
     if !is_supported_transport_batch_kind(batch_kind) {
         return Err(format!(
-            "transport batch kind `{batch_kind}` is not supported"
+            "transport batch kind `{}` is not supported",
+            transport_text(batch_kind, TRANSPORT_KIND_BYTES)
         ));
     }
     Ok(())
@@ -1912,8 +1949,7 @@ pub(super) fn certified_delivery_response(
             .peer(target)
             .ok_or("unknown certified delivery peer")?;
         let address = socket_address(&target_peer.host, target_peer.rpc_port);
-        let mut stream =
-            connect_transport_stream(&address, 30_000, "legacy duplicate block lookup")?;
+        let stream = connect_transport_stream(&address, 30_000, "legacy duplicate block lookup")?;
         set_stream_timeout(&stream, 30_000)?;
         let id = &envelope.frame.message_id;
         let request = RpcRequest::new(
@@ -1921,7 +1957,7 @@ pub(super) fn certified_delivery_response(
             "blocks",
             serde_json::json!({"from_height":certified.block_height, "limit":1}),
         );
-        write_json_line(&mut stream, &request)?;
+        write_json_line(&mut standalone_transport_writer(&stream)?, &request)?;
         let line = read_transport_line(&stream, "legacy duplicate peer block")?;
         let response: RpcResponse = serde_json::from_str(&line).map_err(|e| e.to_string())?;
         response.validate_protocol().map_err(|e| e.to_string())?;
@@ -2285,8 +2321,13 @@ pub(super) fn connect_transport_stream(
     let connect_timeout_ms = timeout_ms.min(TRANSPORT_CONNECT_TIMEOUT_MAX_MS);
     let timeout = Duration::from_millis(connect_timeout_ms);
     let mut errors = Vec::with_capacity(addresses.len());
+    let deadline = Instant::now() + timeout;
     for address in addresses {
-        match TcpStream::connect_timeout(&address, timeout) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match TcpStream::connect_timeout(&address, remaining) {
             Ok(stream) => return Ok(stream),
             Err(error) => errors.push(format!("{address}: {error}")),
         }

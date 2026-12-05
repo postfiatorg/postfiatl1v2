@@ -262,6 +262,13 @@ impl RpcServeDeadlineStream {
         self.read_deadline = Instant::now() + self.read_budget;
     }
 
+    fn writer(&self) -> Result<TransportValidatorAnswerWriter<'_>, String> {
+        self.stream
+            .set_write_timeout(Some(self.per_read_timeout))
+            .map_err(|e| e.to_string())?;
+        standalone_transport_writer(&self.stream)
+    }
+
     fn tcp_stream_mut(&mut self) -> &mut TcpStream {
         &mut self.stream
     }
@@ -2062,8 +2069,10 @@ fn handle_rpc_serve_connection(
             );
         }
     }
-    let (response, written) =
-        write_rpc_serve_response(reader.get_mut().tcp_stream_mut(), response);
+    let (response, written) = match reader.get_ref().writer() {
+        Ok(mut writer) => write_rpc_serve_response(&mut writer, response),
+        Err(_) => (response, false),
+    };
     if !written {
         let _ = reader
             .get_mut()
@@ -2112,8 +2121,11 @@ fn send_rpc_serve_reply(
     reader: &mut BufReader<RpcServeDeadlineStream>,
     response: &RpcResponse,
 ) -> bool {
+    let written = reader
+        .get_ref()
+        .writer()
+        .is_ok_and(|mut writer| write_rpc_serve_line(&mut writer, response));
     let stream = reader.get_mut().tcp_stream_mut();
-    let written = write_rpc_serve_line(stream, response);
     if !written {
         let _ = stream.shutdown(std::net::Shutdown::Both);
     }
@@ -2122,7 +2134,7 @@ fn send_rpc_serve_reply(
 
 fn write_rpc_serve_line<W: Write>(stream: &mut W, response: &RpcResponse) -> bool {
     match serde_json::to_vec(response) {
-        Ok(mut line) if line.len() as u64 <= MAX_TRANSPORT_FRAME_BYTES => {
+        Ok(mut line) if (line.len() as u64) < MAX_TRANSPORT_FRAME_BYTES => {
             line.push(b'\n');
             stream.write_all(&line).and_then(|_| stream.flush()).is_ok()
         }
@@ -2156,7 +2168,7 @@ fn rpc_serve_connection_must_close(event: &RpcServeEventRecord) -> bool {
 /// line was written.
 fn write_rpc_serve_response<W: Write>(stream: &mut W, response: RpcResponse) -> (RpcResponse, bool) {
     let size = match serde_json::to_vec(&response) {
-        Ok(json) if json.len() as u64 <= MAX_TRANSPORT_FRAME_BYTES => {
+        Ok(json) if (json.len() as u64) < MAX_TRANSPORT_FRAME_BYTES => {
             let written = write_rpc_serve_line(stream, &response);
             return (response, written);
         }
@@ -5795,15 +5807,10 @@ fn rpc_catch_up_call<T: DeserializeOwned>(
             .map_err(|error| format!("rpc catch-up {method} failed: {error}"));
     }
     let request = RpcRequest::new(id, method, params);
-    let mut stream = TcpStream::connect((options.source_host.as_str(), options.source_rpc_port))
-        .map_err(|error| {
-            format!(
-                "rpc catch-up connect to {}:{} failed: {error}",
-                options.source_host, options.source_rpc_port
-            )
-        })?;
+    let address = socket_address(&options.source_host, options.source_rpc_port);
+    let stream = connect_transport_stream(&address, options.timeout_ms, "rpc catch-up connect")?;
     set_stream_timeout(&stream, options.timeout_ms)?;
-    write_json_line(&mut stream, &request)?;
+    write_json_line(&mut standalone_transport_writer(&stream)?, &request)?;
     let line = read_transport_line(&stream, "rpc catch-up response read")?;
     let response: RpcResponse = serde_json::from_str(&line)
         .map_err(|error| format!("rpc catch-up response parse failed: {error}"))?;
@@ -5813,7 +5820,7 @@ fn rpc_catch_up_call<T: DeserializeOwned>(
     if response.id != id {
         return Err(format!(
             "rpc catch-up response id `{}` did not match `{id}`",
-            response.id
+            transport_text(&response.id, TRANSPORT_KIND_BYTES)
         ));
     }
     response
@@ -5875,12 +5882,15 @@ fn rpc_serve_error_response(id: &str, code: &str, message: &str) -> RpcResponse 
     let public_message = rpc_serve_public_error_message(code, message);
     if public_message != message {
         // The caller gets the redacted text; operators need the cause in the service log.
-        eprintln!("ERROR rpc request {id} failed with {code}: {message}");
+        eprintln!(
+            "ERROR rpc request {id} failed with {code}: {}",
+            transport_text(message, TRANSPORT_DETAIL_BYTES)
+        );
     }
     error_response(
         id,
         code,
-        public_message,
+        transport_text(public_message, TRANSPORT_DETAIL_BYTES),
         vec![RpcEvent::new(
             "rpc_serve",
             code,
@@ -5944,7 +5954,7 @@ fn rpc_serve_event(
         request_index,
         peer_addr: peer_addr.to_string(),
         id,
-        method,
+        method: transport_text(&method, TRANSPORT_KIND_BYTES).to_owned(),
         ok: response.ok,
         handler_mode: None,
         handler_ms: None,

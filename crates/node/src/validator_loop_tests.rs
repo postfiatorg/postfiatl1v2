@@ -1983,10 +1983,7 @@ fn dos_hardening_unverified_cert_fair_queue_vote_eviction_and_artifact_pruning()
         node_id: "validator-0".to_string(),
         loop_dir: loop_dir.clone(),
         events: Arc::new(Mutex::new(None)),
-        workers: PeerWorkers {
-            senders: BTreeMap::new(),
-            handles: Vec::new(),
-        },
+        workers: PeerWorkers::default(),
         inbox: Arc::clone(&inbox),
         heartbeat_height: Arc::new(AtomicU64::new(1)),
         heartbeat_view: Arc::new(AtomicU64::new(0)),
@@ -3676,10 +3673,7 @@ fn prune_old_vote_request_artifacts_and_enter_height_keep_recent_and_inflight_fi
         node_id: "validator-0".to_string(),
         loop_dir,
         events: Arc::new(Mutex::new(None)),
-        workers: PeerWorkers {
-            senders: BTreeMap::new(),
-            handles: Vec::new(),
-        },
+        workers: PeerWorkers::default(),
         inbox,
         heartbeat_height: Arc::new(AtomicU64::new(1)),
         heartbeat_view: Arc::new(AtomicU64::new(0)),
@@ -4441,10 +4435,7 @@ fn propose_retains_inflight_entries_and_prunes_after_commit() {
             node_id: leader_h1.clone(),
             loop_dir,
             events: Arc::new(Mutex::new(None)),
-            workers: PeerWorkers {
-                senders: BTreeMap::new(),
-                handles: Vec::new(),
-            },
+            workers: PeerWorkers::default(),
             inbox,
             heartbeat_height: Arc::new(AtomicU64::new(1)),
             heartbeat_view: Arc::new(AtomicU64::new(0)),
@@ -4579,10 +4570,7 @@ fn propose_retains_inflight_entries_and_prunes_after_commit() {
             node_id: leader_h1,
             loop_dir,
             events: Arc::new(Mutex::new(None)),
-            workers: PeerWorkers {
-                senders: BTreeMap::new(),
-                handles: Vec::new(),
-            },
+            workers: PeerWorkers::default(),
             inbox,
             heartbeat_height: Arc::new(AtomicU64::new(1)),
             heartbeat_view: Arc::new(AtomicU64::new(0)),
@@ -4713,7 +4701,7 @@ fn enter_height_refreshes_carryover_pending_entries_to_next_height_leader() {
         events: Arc::new(Mutex::new(Some(events_file))),
         workers: PeerWorkers {
             senders,
-            handles: Vec::new(),
+            ..Default::default()
         },
         inbox,
         heartbeat_height: Arc::new(AtomicU64::new(1)),

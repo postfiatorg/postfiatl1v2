@@ -436,6 +436,7 @@ fn topic_for_schema(schema: &str) -> Option<&'static str> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn send_validator_loop_message(
     data_dir: &Path,
     topology: &NetworkTopology,
@@ -444,6 +445,7 @@ fn send_validator_loop_message(
     schema: &str,
     body_json: &str,
     timeout_ms: u64,
+    stopping: &std::sync::atomic::AtomicBool,
 ) -> Result<ValidatorLoopAck, String> {
     let topic = topic_for_schema(schema)
         .ok_or_else(|| format!("validator loop schema `{schema}` has no topic"))?;
@@ -469,14 +471,12 @@ fn send_validator_loop_message(
     };
     let envelope_json = serde_json::to_string(&envelope)
         .map_err(|error| format!("validator loop envelope serialization failed: {error}"))?;
-    let mut stream = connect_transport_stream(&address, timeout_ms, "validator loop dial")?;
+    let stream = connect_transport_stream(&address, timeout_ms, "validator loop dial")?;
     set_stream_timeout(&stream, timeout_ms)?;
-    stream
-        .write_all(envelope_json.as_bytes())
-        .and_then(|_| stream.write_all(b"\n"))
-        .and_then(|_| stream.flush())
-        .map_err(|error| format!("validator loop send to `{target}` failed: {error}"))?;
-    let line = read_transport_line(&stream, "validator loop ack read")?;
+    write_transport_frame(&mut standalone_transport_writer(&stream)?, &envelope_json)?;
+    let line =
+        read_transport_line_detailed(&stream, "validator loop ack read", None, Some(stopping))
+            .map_err(TransportLineReadError::into_message)?;
     let _ = stream.shutdown(std::net::Shutdown::Both);
     if let Ok(error) = serde_json::from_str::<serde_json::Value>(&line) {
         if error.get("schema").and_then(serde_json::Value::as_str)
@@ -1111,7 +1111,9 @@ enum PeerJob {
     Timeout(String),
 }
 
+#[derive(Default)]
 struct PeerWorkers {
+    stopping: Arc<std::sync::atomic::AtomicBool>,
     senders: BTreeMap<String, mpsc::SyncSender<PeerJob>>,
     handles: Vec<thread::JoinHandle<()>>,
 }
@@ -1125,6 +1127,7 @@ impl PeerWorkers {
         timeout_ms: u64,
         events: Arc<Mutex<Option<std::fs::File>>>,
     ) -> Self {
+        let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut senders = BTreeMap::new();
         let mut handles = Vec::new();
         for peer in peers {
@@ -1134,8 +1137,12 @@ impl PeerWorkers {
             let local = local_node_id.to_string();
             let target = peer.clone();
             let events = Arc::clone(&events);
+            let stopping = Arc::clone(&stopping);
             handles.push(thread::spawn(move || {
                 while let Ok(job) = receiver.recv() {
+                    if stopping.load(Ordering::Acquire) {
+                        break;
+                    }
                     let (schema, body, label) = match job {
                         PeerJob::Share(entries) => {
                             let count = entries.len();
@@ -1153,7 +1160,7 @@ impl PeerWorkers {
                         }
                     };
                     let result = send_validator_loop_message(
-                        &data_dir, &topology, &local, &target, schema, &body, timeout_ms,
+                        &data_dir, &topology, &local, &target, schema, &body, timeout_ms, &stopping,
                     );
                     if let Err(error) = result {
                         write_loop_event(
@@ -1167,7 +1174,11 @@ impl PeerWorkers {
             }));
             senders.insert(peer.clone(), sender);
         }
-        Self { senders, handles }
+        Self {
+            stopping,
+            senders,
+            handles,
+        }
     }
 
     fn send(&self, peer: &str, job: PeerJob) {
@@ -1203,6 +1214,7 @@ impl PeerWorkers {
     }
 
     fn stop(self) {
+        self.stopping.store(true, Ordering::Release);
         drop(self.senders);
         for handle in self.handles {
             let _ = handle.join();

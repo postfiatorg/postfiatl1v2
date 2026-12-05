@@ -1627,6 +1627,7 @@ mod quorum_delivery_six_validator_tests {
                     data_dir: fleet.data_dirs[peer].clone(),
                 })
                 .expect("peer status"),
+                Default::default(),
             )
         };
         let stop = Arc::new(AtomicBool::new(false));

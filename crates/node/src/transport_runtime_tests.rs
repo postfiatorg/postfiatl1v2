@@ -10,11 +10,11 @@ mod bounded_accept_tests {
         listener
             .set_nonblocking(true)
             .expect("make test listener nonblocking");
-        assert!(accept_transport_validator_connection(&listener)
+        assert!(accept_transport_validator_connection(&listener, &mut Default::default())
             .unwrap()
             .is_none());
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        assert!(accept_transport_validator_connection(&listener)
+        assert!(accept_transport_validator_connection(&listener, &mut Default::default())
             .unwrap()
             .is_some());
         drop(client);
@@ -512,6 +512,9 @@ mod request_slot_tests {
 
     /// Peers that each keep one connection open after one request, as the
     /// vote stream pool does: the request cap of the service before N13.
+    // The fixture has two validators at the same address.
+    const TRANSPORT_CONNECTIONS_PER_ADDRESS: usize = 64;
+    const TRANSPORT_REQUESTS_PER_ADDRESS: usize = 8;
     const HELD_CONNECTIONS: usize = 16;
     /// How long a request on one more connection may wait for its answer.
     const NEW_REQUEST_BOUND: Duration = Duration::from_secs(2);
@@ -725,6 +728,149 @@ mod request_slot_tests {
     }
 
     #[test]
+    fn transport_limits_topology_capacity() {
+        let known = transport_address_limits(1, 16);
+        let other = transport_address_limits(0, 16);
+        assert!(
+            other.group_connections + known.group_connections
+                <= TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS
+        );
+        assert!(other.group_slots + known.group_slots <= TRANSPORT_VALIDATOR_MAX_IN_FLIGHT);
+        assert!(other.group_slots < known.group_slots);
+        assert!(4 * known.address_connections < known.group_connections);
+        assert!(4 * known.address_slots < known.group_slots);
+        let shared = transport_address_limits(16, 16);
+        assert!(shared.address_connections > known.address_connections);
+        assert!(shared.address_slots > known.address_slots);
+    }
+
+    #[test]
+    fn transport_limits_outbound_phase_deadline() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        server.write_all(b"{}\n").unwrap();
+        assert!(matches!(
+            read_transport_line_detailed(&client, "response", Some(Instant::now()), None),
+            Err(TransportLineReadError::Other(_))
+        ));
+    }
+
+    #[test]
+    fn transport_limits_frame_wait_at_pass_end() {
+        let pass = OnceLock::new();
+        let end = Instant::now();
+        pass.set(end).unwrap();
+        let limit = end + Duration::from_millis(TRANSPORT_VALIDATOR_PASS_END_HARD_LIMIT_MS);
+        assert_eq!(
+            frame_permit_deadline(limit + Duration::from_secs(1), &pass),
+            limit
+        );
+    }
+
+    #[test]
+    fn transport_limits_outbound_worker_stop() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_peer, _) = listener.accept().unwrap();
+        let stop = AtomicBool::new(false);
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        thread::scope(|scope| {
+            let worker = scope
+                .spawn(|| read_transport_line_detailed(&client, "response", None, Some(&stop)));
+            stop.store(true, Ordering::Release);
+            let started = Instant::now();
+            assert!(worker.join().unwrap().is_err());
+            assert!(started.elapsed() < Duration::from_secs(2));
+        });
+        assert_eq!(client.read_timeout().unwrap(), Some(Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn transport_limits_frame_error_uses_cached_identity() {
+        let mut validator = ServedValidator::start("cached-frame", 1_000);
+        let mut socket = TcpStream::connect(&validator.address).unwrap();
+        validator
+            .exchange(&mut socket, Duration::from_secs(2))
+            .unwrap();
+        let moved = validator.root.join("saved-data");
+        std::fs::rename(&validator.data_dir, &moved).unwrap();
+        socket.write_all(&[0xff, b'\n']).unwrap();
+        assert!(read_transport_line(&socket, "frame end").is_err());
+        std::fs::rename(moved, &validator.data_dir).unwrap();
+        let mut next = TcpStream::connect(&validator.address).unwrap();
+        validator
+            .exchange(&mut next, Duration::from_secs(2))
+            .unwrap();
+        validator.shutdown.store(true, Ordering::Release);
+        let report = validator.serve.take().unwrap().join().unwrap().unwrap();
+        assert_eq!(report.rejected_count, 1);
+    }
+
+    #[test]
+    fn transport_limits_apply_notification_before_ack() {
+        let validator = ServedValidator::start("applied-ack", 1_000);
+        let mut ack: TransportBatchAck = serde_json::from_value(serde_json::json!({
+            "schema": "test", "topology_id": "test", "from": "a", "to": "b",
+            "message_id": "id", "payload_hash": "hash", "applied": true,
+            "receipt_count": 0, "accepted_count": 0, "rejected_count": 0,
+            "certificate_attached": true, "state": transport_hello(&validator.topology, &validator.local_status)
+        })).unwrap();
+        let mut notifications = Vec::new();
+        for already_applied in [false, true] {
+            ack.already_applied = already_applied;
+            let mut sink = &mut [][..];
+            assert!(
+                write_applied_transport_ack(&mut sink, &ack, |height| notifications.push(height))
+                    .is_err()
+            );
+        }
+        assert_eq!(notifications, [ack.state.block_height]);
+    }
+
+    #[test]
+    fn transport_limits_refusal_linger_on_idle_poll() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (served, _) = listener.accept().unwrap();
+        let expired = Instant::now() - Duration::from_millis(TRANSPORT_VALIDATOR_REFUSAL_LINGER_MS);
+        let mut pending = std::collections::VecDeque::from([(expired, served)]);
+        assert!(
+            accept_transport_validator_connection(&listener, &mut pending)
+                .unwrap()
+                .is_none()
+        );
+        assert!(pending.is_empty());
+        drop(client);
+    }
+
+    #[test]
+    fn transport_limits_store_deadline_is_per_request() {
+        let validator = ServedValidator::start("store-deadline", 2_000);
+        let mut peer = TcpStream::connect(&validator.address).unwrap();
+        validator
+            .exchange(&mut peer, Duration::from_secs(2))
+            .unwrap();
+        BUSY_REQUEST_DIRS
+            .lock()
+            .unwrap()
+            .insert(validator.data_dir.clone());
+        write_request(&mut peer, &validator.health_request());
+        let answer = read_transport_line(&peer, "store deadline").unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&answer).unwrap()["kind"],
+            "connection"
+        );
+        let mut next = TcpStream::connect(&validator.address).unwrap();
+        validator
+            .exchange(&mut next, Duration::from_secs(2))
+            .unwrap();
+    }
+
+    #[test]
     fn transport_limits_normal_write_deadline() {
         let start = Instant::now();
         let deadline = transport_write_deadline(start, start, Duration::from_secs(60), None);
@@ -742,12 +888,12 @@ mod request_slot_tests {
 
     #[test]
     fn transport_limits_address_share_and_frame_time() {
-        assert!(transport_address_at_limit(
-            TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS,
-            1
-        ));
-        assert!(transport_address_at_limit(64, 64));
-        assert!(!transport_address_at_limit(64, 1));
+        let limits = transport_address_limits(2, 2);
+        assert_eq!(
+            limits.address_connections,
+            TRANSPORT_CONNECTIONS_PER_ADDRESS
+        );
+        assert_eq!(limits.address_slots, TRANSPORT_REQUESTS_PER_ADDRESS);
         assert!(transport_frame_read_budget(60_000) <= Duration::from_secs(10));
     }
 
@@ -836,11 +982,13 @@ mod request_slot_tests {
         let permit = acquire_transport_permit_before(&slots, &stop, None)
             .unwrap()
             .unwrap();
-        assert!(
-            acquire_transport_permit_before(&slots, &stop, Some(Instant::now()))
-                .unwrap()
-                .is_none()
-        );
+        assert!(acquire_transport_permit_before(
+            &slots,
+            &stop,
+            Some((Instant::now(), &OnceLock::new()))
+        )
+        .unwrap()
+        .is_none());
         assert_eq!(*slots.0.lock().unwrap(), 0);
         drop(permit);
         assert_eq!(*slots.0.lock().unwrap(), 1);
@@ -1540,6 +1688,7 @@ mod request_slot_tests {
             "validator-1".to_string(),
             validator.local_status.node_id.clone(),
             validator.local_status.clone(),
+            Default::default(),
         );
         let read = || {
             crate::validator_catch_up::transport_catch_up_call(
