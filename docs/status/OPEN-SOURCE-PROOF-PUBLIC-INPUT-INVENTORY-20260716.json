@@ -106,7 +106,7 @@
     "tools/eth-l1-mainnet-fast-lane-p0/src/main.rs": "68996601ff8caf96364400c077af4be9a1b8f74dadb5f7fe88624efdf5a68229",
     "crates/ethereum-contracts/src/WETHBridgeVaultL1.sol": "7d6a25df0f73e832ea15d2743f110974648323fc574ff78e74f548a7d25eeb12",
     "crates/ethereum-contracts/src/PFTLFinalityVerifierV1.sol": "8e0139eeb4cb41030234c34293099bd8722d2ca53998b5be3b42906dafe60da7",
-    "crates/pft_lane_proofs/src/lib.rs": "61676a88311c0699e0ec35318e84ad5c7c9d073cc43ce0aa977d9d3f2beaaf1c",
+    "crates/pft_lane_proofs/src/lib.rs": "de212851a3c6ee33d7c7ed8e966184a553aa4e8e628d29a75d7285aaf6f83286",
     "crates/types/src/external_lane_export_proof_types.rs": "8cadf889856f3224317837a90ed481574e9a499ee8365d34bfa8cc6d8b32407a",
     "crates/types/src/external_lane_egress_types.rs": "fcfe3758c93f8c62bc673249bb2246df9d147d367ab34bd1daa6656221912274",
     "programs/pft-lane-export/src/main.rs": "40f142081eab3add4bc0aa3f015d27f1e1af41494c543689d3d8fa06b71a8214",
@@ -1311,7 +1311,7 @@
     },
     {
       "name": "PFT lane export egress",
-      "status": "guest identity committed from two matching reproducible builds; no proof generated and no verifier constructed with this key yet",
+      "status": "Committed guest identity comes from two matching builds. Current withdrawal source selects the vote format from the authenticated genesis. A release of that source requires an updated guest identity. No proof or verifier with that identity is recorded here.",
       "proof_system_id": "sp1-pft-lane-export-v1",
       "program_vkey": "0x0096009bba753dcb98d5dee9d1aba66532a6631833c146120b001caa3e02afbb",
       "elf_sha256": "05867f9de612723a2d58a548ce8de5b67c1342f9ec4251755c82a3c456d85d9b",
