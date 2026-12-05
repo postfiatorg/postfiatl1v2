@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "const": "postfiat.rpc-upgrade-diagnostic.v1"
+    },
+    "code": {
+      "enum": [
+        "compatible",
+        "capture_invalid",
+        "baseline_invalid",
+        "method_removed",
+        "probe_missing",
+        "params_changed",
+        "malformed_envelope",
+        "error_contract_changed",
+        "outcome_changed",
+        "result_contract_changed"
+      ]
+    },
+    "source": {
+      "enum": [
+        "baseline",
+        "candidate",
+        "comparison",
+        "inventory"
+      ]
+    },
+    "path": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema",
+    "code",
+    "source",
+    "path"
+  ],
+  "additionalProperties": false
+}
