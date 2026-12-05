@@ -1285,7 +1285,7 @@ fn admission_snapshot_checks_file_replacement_and_integrity() {
     let error = first
         .append(&net.store, |_| panic!("stale append"))
         .unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    assert!(postfiat_storage::is_admission_version_conflict(&error));
     let path = net.data_dir.join(postfiat_storage::MEMPOOL_FILE);
     let mut bytes = fs::read(&path).unwrap();
     bytes[0] ^= 1;
@@ -1401,17 +1401,36 @@ fn finality_receipt_checks_follow_legacy_appends_and_transactional_commits() {
 }
 
 #[test]
-fn admission_version_backoff_has_a_fixed_attempt_budget() {
-    for (kind, expected) in [
-        (io::ErrorKind::WouldBlock, 3),
-        (io::ErrorKind::InvalidInput, 1),
+fn admission_version_returns_storage_busy_on_first_attempt() {
+    for (kind, message) in [
+        (io::ErrorKind::WouldBlock, "storage_writer_busy"),
+        (io::ErrorKind::WouldBlock, "storage_legacy_jsonl_head_busy"),
+        (io::ErrorKind::WouldBlock, "pending file changed during read"),
+        (io::ErrorKind::InvalidInput, "invalid admission input"),
     ] {
         let mut attempts = 0;
         let result: io::Result<()> = retry_admission_version(|| {
             attempts += 1;
-            Err(io::Error::from(kind))
+            Err(io::Error::new(kind, message))
         });
-        assert_eq!(result.unwrap_err().kind(), kind);
-        assert_eq!(attempts, expected);
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), kind);
+        assert_eq!(error.to_string(), message);
+        assert_eq!(attempts, 1, "{message}");
     }
+}
+
+#[test]
+fn admission_version_backoff_has_a_fixed_attempt_budget() {
+    let mut attempts = 0;
+    let result: io::Result<()> = retry_admission_version(|| {
+        attempts += 1;
+        Err(postfiat_storage::admission_version_conflict(
+            "pending file changed during read",
+        ))
+    });
+    assert!(postfiat_storage::is_admission_version_conflict(
+        &result.unwrap_err()
+    ));
+    assert_eq!(attempts, 3);
 }

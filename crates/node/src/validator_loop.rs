@@ -827,7 +827,7 @@ fn admit_with_stale_retry_with_lease(
     loop {
         match admit() {
             Err(error)
-                if error.kind() == io::ErrorKind::WouldBlock
+                if postfiat_storage::is_admission_version_conflict(&error)
                     && attempt < STALE_ADMISSION_ATTEMPTS =>
             {
                 // A concurrent durable write invalidated the dry run. Reopen the
@@ -837,7 +837,8 @@ fn admit_with_stale_retry_with_lease(
                 thread::sleep(Duration::from_millis(STALE_ADMISSION_PAUSE_MS));
             }
             Err(error)
-                if error.to_string().contains("stale pending")
+                if error.kind() == io::ErrorKind::InvalidInput
+                    && error.to_string().contains("stale pending")
                     && attempt < STALE_ADMISSION_ATTEMPTS =>
             {
                 attempt += 1;

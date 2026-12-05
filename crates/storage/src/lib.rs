@@ -34,7 +34,10 @@ pub mod integrity;
 mod mempool_file;
 #[cfg(feature = "admission-work-counts")]
 pub use mempool_file::BEFORE_MEMPOOL_MUTATION;
-pub use mempool_file::{AdmissionMempoolFile, AdmissionReceiptFiles};
+pub use mempool_file::{
+    admission_version_conflict, is_admission_version_conflict, AdmissionMempoolFile,
+    AdmissionReceiptFiles,
+};
 pub mod ordered_history;
 pub mod pq_archive;
 pub mod pq_pool;

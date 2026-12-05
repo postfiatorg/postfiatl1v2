@@ -1,5 +1,26 @@
 use super::*;
 
+#[derive(Debug)]
+struct AdmissionVersionConflict(&'static str);
+
+impl std::fmt::Display for AdmissionVersionConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for AdmissionVersionConflict {}
+
+pub fn admission_version_conflict(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::WouldBlock, AdmissionVersionConflict(message))
+}
+
+pub fn is_admission_version_conflict(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|e| e.is::<AdmissionVersionConflict>())
+}
+
 /// An open version of the durable pending file. Holding the descriptor pins
 /// its inode across the atomic rename used by NodeStore writers. The version
 /// contract requires atomic replacement for complete file rewrites.
@@ -127,8 +148,7 @@ impl NodeStore {
         let body = self.verify_file_body(&path, "state file", raw)?;
         #[cfg(unix)]
         if opened.version != Some(file.metadata()?.into()) {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
+            return Err(admission_version_conflict(
                 "pending file changed during read",
             ));
         }

@@ -164,8 +164,7 @@ pub fn atomic_swap_fee_quote(
         {
             return Ok((before, genesis, ledger, mempool));
         }
-        Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
+        Err(postfiat_storage::admission_version_conflict(
             "atomic swap fee quote could not obtain a coherent ledger/mempool parent snapshot",
         ))
     })?;

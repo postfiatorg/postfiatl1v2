@@ -163,8 +163,7 @@ impl AdmissionSnapshot {
         #[cfg(not(unix))]
         let matches = *self.state == store.read_admission_mempool(&mut { current })?;
         if !matches {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
+            return Err(postfiat_storage::admission_version_conflict(
                 "pending file changed during admission; retry submission",
             ));
         }
@@ -311,11 +310,11 @@ pub fn warm_admission_quotes(data_dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Re-run an operation against the current admission inputs after contention.
+/// Re-run an operation against the current admission inputs after a snapshot version change.
 pub fn retry_admission_version<T>(mut run: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     for delay_ms in [2, 8] {
         match run() {
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            Err(error) if postfiat_storage::is_admission_version_conflict(&error) => {
                 std::thread::sleep(std::time::Duration::from_millis(delay_ms));
             }
             result => return result,

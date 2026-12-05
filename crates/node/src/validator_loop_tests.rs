@@ -3217,13 +3217,36 @@ fn sixteen_waiting_finality_submits_do_not_starve_sibling_redb_writer() {
 }
 
 #[test]
+fn stale_retry_returns_storage_busy_on_first_attempt() {
+    let root = fresh_temp_dir("storage-busy");
+    for message in [
+        "storage_writer_busy",
+        "storage_legacy_jsonl_head_busy: `stale pending/receipts.append.jsonl` stayed locked",
+        "pending file changed during admission; retry submission",
+    ] {
+        let mut attempts = 0;
+        let result = admit_with_stale_retry_with_lease(&root, &mut None, || {
+            attempts += 1;
+            Err(io::Error::new(io::ErrorKind::WouldBlock, message))
+        });
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(error.to_string(), message);
+        assert_eq!(attempts, 1, "{message}");
+    }
+    std::fs::remove_dir(root).unwrap();
+}
+
+#[test]
 fn admit_retries_a_changed_pending_version_without_pruning() {
     let root = std::env::temp_dir().join(format!("pending-retry-{}", std::process::id()));
     let mut attempts = 0;
     admit_with_stale_retry_with_lease(&root, &mut None, || {
         attempts += 1;
         if attempts == 1 {
-            Err(io::ErrorKind::WouldBlock.into())
+            Err(postfiat_storage::admission_version_conflict(
+                "pending file changed during admission; retry submission",
+            ))
         } else {
             Ok(())
         }
