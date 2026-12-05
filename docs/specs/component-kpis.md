@@ -1,12 +1,35 @@
-# Component KPIs
+# Component KPI operations reference
 
-On the component map, **Read replica delay · 805 s** turns the operations box red. A reader verified that the explorer saw a block over thirteen minutes ago and the replica still lacks it. On the same screen, **All-time gross deposits · 5,994 pfUSDC** is a neutral bridge statistic. The amount tells you how much came in over the life of the bridge. It cannot tell you whether the next deposit will clear.
+At 01:01 UTC on December 5, 2026, the explorer had indexed block 2264 and the public read replica was serving height 2259. The first block the replica still lacked was [2260](https://postfiat-explorer-api.fly.dev/api/explorer/v1/block/2260). The explorer had seen it 92,596 seconds before the replica check. That delay turned the **operations** box red. The **bridge** box showed 5,994.29 pfUSDC in neutral. The collector had just read that cumulative total, but the replica could report only deposits it already knew about.
 
-Each component manifest names its measurements. A scheduled collector reads their sources and writes one JSON file per run. The map uses the newest evidence to choose one line for each box, with a short history and details on hover.
+A component box combines a declared measurement with its newest evidence. **Red** requires fresh evidence at or beyond the bad bound. **Normal** means fresh evidence is at or beyond the good bound. **Amber** applies only to fresh values strictly between two bounds. **Neutral** represents informational measurements, incomplete evidence, failures, stale observations and unavailable sources. A newer unsuccessful observation replaces an older alert because the collector can no longer establish the current condition.
 
-- **Operate:** [Quick start](#quick-start), [diagnose an incident](#diagnose-an-incident), [rollout and retention](#publication-rollout-and-retention)
-- **Declare:** [Metric catalog](#metric-catalog), [manifest contract](#manifest-contract), [NAV evidence](#nav-eligibility-and-evidence)
-- **Implement:** [Batch and row contract](#batch-and-row-contract), [renderer contract](#renderer-contract), [source and reader contracts](#source-and-reader-contracts)
+The branch implements five readers. Three additional declarations intentionally have no reader. The figures and source contracts are implemented; the limits in the sign-off table remain proposed until approved.
+
+- **Operate** — [run the collector](#quick-start), [read the screen](#viewing-the-display) or [troubleshoot](#troubleshooting).
+- **Declare** — [review the sign-off table](#thresholds-awaiting-approval), [inspect declarations](#declared-metrics-and-sources) or [configure NAV expectations](#nav-eligibility-and-evidence).
+- **Implement** — [consume batches](#manifest-and-batch-contracts), [render current state](#renderer-algorithm) or [extend a reader](#reader-extension-and-tests).
+
+## Thresholds awaiting approval
+
+This is the single sign-off catalog. “Declared” means the value is present in the current manifest or collector contract. “Measurable” means the current reader can actively produce the evidence needed to apply it. Informational metrics still have freshness limits, but no good or bad health boundary.
+
+| Setting to approve | Proposed value | Rationale | Declared | Actively measurable |
+| --- | --- | --- | :---: | :---: |
+| Latest block signers health bounds | Informational | The certificate describes one block. On a transaction-driven chain it may be the latest certificate for a whole quiet day and cannot establish current validator liveness. | Yes | Yes |
+| All-time gross deposits health bounds | Informational | A cumulative total establishes volume, not current deposit-clearing health. Zero or a positive value is therefore neutral. | Yes | Yes |
+| Read replica delay | Normal through 599 s; red at 600 s | Allows short indexing lag while flagging a replica that is at least ten minutes behind. | Yes | Yes |
+| NAV epoch freshness | Normal at 1; red at 0 | The value is intentionally binary: 0 is established bad evidence; 1 requires both a fresh proof and confirmed prover availability. | Yes | Partly—0 is measurable; 1 is not currently establishable |
+| Contributor task creators health bounds | Informational | The count reports activity in an operator snapshot; zero is a valid measured result, not automatically a service failure. | Yes | Yes, when an aggregate is supplied |
+| FastSwap latency | Normal at or below 1,000 ms; red at or above 5,000 ms | Provisional response-time target and alert band for the latest completed swap, from submission to terminal confirmation. No paired timing data yet calibrates these values. | Yes | No source yet |
+| Solana deposit to credit | Normal at or below 300 s; red at or above 1,800 s | Provisional allowance and alert band from finalized deposit to matching spendable L1 credit; no paired timings yet calibrate these values. | Yes | No source yet |
+| Wallet installs health bounds | Informational | A cumulative installation counter describes adoption and should not determine runtime health. | Yes | No source yet |
+| Maximum observation age | 3,600 s for all metrics except wallet installs | At a 30-minute cadence, one hour tolerates one missed collection while preventing old evidence from appearing current. | Yes | Yes where a reader exists |
+| Wallet-install maximum age | 86,400 s | A daily limit fits a slow-moving cumulative adoption counter. | Yes | No source yet |
+| Accepted future observation skew | Up to 60 s | Permits small producer clock differences without accepting materially future-dated evidence. | Yes | Yes |
+| Explorer metadata age | At most 120 s | Prevents chain readers from treating an old explorer summary as current network evidence. | Yes | Yes |
+
+Threshold ties belong to their named bounds. An observation exactly at its maximum age is fresh. Future skew greater than 60 seconds is neutral. Socket timeouts, response-size caps, reader deadlines and the twelve-file rendering window are implementation safety limits rather than health thresholds.
 
 ## Quick start
 
@@ -17,188 +40,225 @@ scripts/check-superstructure
 scripts/collect-component-kpis --output ./kpi-history
 ```
 
-The collector creates the output directory. The first command validates declarations; the second publishes one immutable batch. Omitting `--activity-reading` causes **Contributor task creators** to fail; the remaining rows are still collected and published.
+The checker validates declarations. The collector creates the output directory and publishes one immutable batch; it does not schedule itself.
 
-For normal operation, run every 30 minutes from a scheduler using absolute command and persistent output paths. The collector never schedules itself.
-
-| Collector option | Contract |
-| --- | --- |
-| `--output PATH` | Required append-only history directory. |
-| `--activity-reading FILE` | Optional Tasks aggregate; omission fails only `command:activity-count`. |
-| `--timeout 1..60` | Whole-reader deadline in seconds; default `25`. |
-
-A completed run prints its UTC publication timestamp and row-status counts. An overlapping run prints `Collection already in progress.`, exits zero and publishes nothing.
-
-### Inspect the latest batch
+Inspect the three chain readings from the newest batch:
 
 ```sh
-latest=$(
-  find ./kpi-history -mindepth 2 -maxdepth 2 -type f \
-    -name '????-??-??T*.json' -print |
-  LC_ALL=C sort |
-  tail -n 1
-)
-test -n "$latest" && python3 -m json.tool "$latest"
+python3 - ./kpi-history <<'PY'
+import json
+import sys
+from pathlib import Path
+
+files = sorted(Path(sys.argv[1]).glob("????-??-??/????-??-??T*.json"))
+if not files:
+    raise SystemExit("No completed batch")
+for row in json.loads(files[-1].read_text()):
+    if row["component"] in {"consensus", "pfusdc-bridge", "release-and-ops"}:
+        print(row["name"], row["status"], row["value"], row.get("observed_at", "unknown time"), sep=" | ")
+PY
 ```
 
-Files are under `kpi-history/YYYY-MM-DD/`. Inspect each row’s `status`, `reason`, `observed_at`, `height` and optional `series`.
+Recorded output:
 
-To include Tasks:
+```text
+Latest block signers | ok | 83.33333333333333 | 2026-12-05T01:01:22.469Z
+All-time gross deposits | ok | 5994.286735 | 2026-12-05T01:01:26.126Z
+Read replica delay | ok | 92596 | 2026-12-05T01:01:28.071Z
+```
+
+`status: "ok"` means the collector obtained a valid finite measurement. It does **not** mean the value is healthy: the replica row is `ok` as data but red because 92,596 seconds crosses its bad bound. Informational signer and bridge values remain neutral even when their status is `ok`.
+
+The batch filename records publication time. `timestamp` records the collection attempt, `observed_at` records the sample or observation time, and a block’s own timestamp is source data. Do not substitute one for another.
+
+Schedule collection every 30 minutes using absolute command and persistent output paths. Monitor advancement of the newest completed filename, not merely exit status: an overlap-skipped run exits zero and publishes nothing.
+
+```cron
+*/30 * * * * /opt/postfiat/repo/scripts/collect-component-kpis --output /var/lib/postfiat/kpi-history --activity-reading /var/lib/postfiat/task-activity.json
+```
+
+Options are:
+
+- `--output PATH`: required append-only history directory.
+- `--activity-reading FILE`: optional Tasks aggregate.
+- `--timeout 1..60`: whole-reader deadline; default `25`.
+
+## Declared metrics and sources
+
+The eight current declarations are:
+
+| Component and manifest | Metric | Source |
+| --- | --- | --- |
+| [`consensus`](../../superstructure/consensus/component.toml) | Latest block signers | `rpc:tip-signers` |
+| [`pfusdc-bridge`](../../superstructure/pfusdc-bridge/component.toml) | All-time gross deposits | `rpc:vault-deposits` |
+| [`release-and-ops`](../../superstructure/release-and-ops/component.toml) | Read replica delay | `rpc:replica-delay` |
+| [`navcoin`](../../superstructure/navcoin/component.toml) | NAV epoch freshness | `rpc:live-nav-proof` |
+| [`tasks`](../../integrations/tasknode/superstructure/tasks/component.toml) | Contributor task creators | `command:activity-count` |
+| [`fastswap`](../../superstructure/fastswap/component.toml) | FastSwap latency | `no source yet` |
+| [`solana-bridge`](../../superstructure/solana-bridge/component.toml) | Deposit to credit | `no source yet` |
+| [`wallet`](../../superstructure/wallet/component.toml) | Wallet installs | `no source yet` |
+
+For signer participation, the collector reads the latest indexed height and then fetches that cross-checked block. It reports 100 × the number of distinct accepting signers divided by the number of validators in that block header (5 of 6 in the example). Gross deposits sum finalized canonical pfUSDC deposits, including deposits redeemed later, and divide atoms by 1,000,000. Tasks counts distinct repository-contributor accounts creating a task during the snapshot’s trailing 24 hours.
+
+For replica delay, read the explorer tip first. If the replica is at or above that height, delay is zero even on an idle chain. Otherwise verify the first missing block is cross-checked and its parent matches the replica tip hash. Measure whole seconds since the explorer first saw it. Failure to establish the link or observation time leaves the box neutral. The gross-deposits response has no height of its own.
+
+The collector pins:
+
+- Product: `postfiatl1v2`
+- Chain: `postfiat-wan-devnet-2`
+- RPC: `https://rpc.testnet.postfiat.org/l1v2/rpc`
+- Explorer: `https://postfiat-explorer-api.fly.dev/api/explorer/v1`
+- Canonical pfUSDC asset: `02c46a36eb0da3516b4d8affea8f4028ad3f36825a3e8f0e009ea9dbbbcfb3c233f6830bd5221fe2717fb6a1a7005d7b`
+
+Redirects are rejected.
+
+## Tasks input from an immutable snapshot
+
+Use the activity aggregate exported alongside the authorized Tasks snapshot. Only the aggregate crosses into the collector.
+
+To derive that aggregate from a stable snapshot:
+
+1. Record the snapshot file’s modification time as `S` and check that its size and modification time stay unchanged while reading it.
+2. Read repository-contributor membership from that same snapshot.
+3. Read task-creation records and their authoritative creation timestamps from that snapshot.
+4. Check that every task creator belongs to the matched contributor cohort and that every creation time is valid. A missing cohort, unknown creator or timestamp later than `S + 60 seconds` invalidates the snapshot.
+5. Count distinct account IDs among tasks created strictly after `S − 24 hours`. Times in `(S, S + 60 seconds]` are included under the skew allowance.
+6. Emit only `{"value": COUNT, "as_of_unix": S}`.
+
+Events exactly at `S − 24 hours` are excluded; events exactly at `S` are included. Malformed or out-of-cohort records invalidate the aggregate to prevent a misleading undercount. Reprocessing the same immutable snapshot and membership data must produce the same aggregate.
+
+The aggregate must be at most 1,024 bytes. `value` must be a nonnegative integer; `as_of_unix` must be Unix seconds. Up to 60 seconds of producer clock skew is accepted.
+
+Pass the producer’s file through a configurable path:
 
 ```sh
+OUT=/var/lib/postfiat/kpi-history
+ACTIVITY_READING=/var/lib/postfiat/snapshots/latest/task-activity.json
+
 scripts/collect-component-kpis \
-  --output ./kpi-history \
-  --activity-reading ./activity-reading.json \
+  --output "$OUT" \
+  --activity-reading "$ACTIVITY_READING" \
   --timeout 25
 ```
 
-The activity file is at most 1,024 bytes and contains only a nonnegative integer `value` and Unix-seconds `as_of_unix`. Its producer deduplicates repository-contributor accounts over `(snapshot time - 24 hours, snapshot time]`; up to 60 seconds of future source skew is accepted.
+Never write an estimated count into production history. Omitting the file fails only `command:activity-count`; other rows still publish.
 
-## Metric catalog
+## NAV eligibility and evidence
 
-These are proposed operating settings; linked declarations are authoritative. Maximum age is one hour except **Wallet installs**, whose declaration uses one day. A `no source yet` row has no active freshness clock.
+A net asset value (NAV) profile defines the permitted reserve-proof age in blocks. Only asset IDs listed in the declaration’s `expected_assets` are expected live; the current list is empty. An expected asset is eligible only when:
 
-| Component ID · exact metric name | Source | Measurement and result |
-| --- | --- | --- |
-| [`consensus`](../../superstructure/consensus/component.toml) · **Latest block signers** | `rpc:tip-signers` | Distinct accepting signers divided by validators in the same latest indexed block header. The summary height is followed by that exact block. Informational at every percentage, including after a day without transactions; it describes only that certificate. |
-| [`pfusdc-bridge`](../../superstructure/pfusdc-bridge/component.toml) · **All-time gross deposits** | `rpc:vault-deposits` | Sum of finalized canonical pfUSDC deposits on the replica, including subsequently redeemed deposits; 1,000,000 atoms per token. Informational at every value. The amount response has no height. |
-| [`release-and-ops`](../../superstructure/release-and-ops/component.toml) · **Read replica delay** | `rpc:replica-delay` | Compare explorer tip with the subsequently sampled replica. If behind, verify the first missing block extends the replica tip and has an explorer observation time. Whole seconds since that time: `0` when caught up or ahead; good through `599 s`; red at `600 s` or more. |
-| [`navcoin`](../../superstructure/navcoin/component.toml) · **NAV epoch freshness** | `rpc:live-nav-proof` | Per-asset finalized-proof freshness and prover availability. Good at `1`; red at `0`. A confirmed stale proof or unavailable prover gives `0`; `1` requires both a fresh proof and confirmed available prover. No permitted prover-availability feed exists, so the current adapter cannot produce `1`; fresh proof evidence is partial and neutral. |
-| [`tasks`](../../integrations/tasknode/superstructure/tasks/component.toml) · **Contributor task creators** | `command:activity-count` | Distinct repository-contributor accounts creating a task during the snapshot’s trailing 24 hours. Informational, including zero. |
-| [`fastswap`](../../superstructure/fastswap/component.toml) · **FastSwap latency** | `no source yet` | Latest completed swap from submission to terminal Confirm, milliseconds. Neutral until a source supplies both timestamps for one operation. Proposed good `≤1,000 ms`; bad `≥5,000 ms`; strictly intermediate measurements would be amber. |
-| [`solana-bridge`](../../superstructure/solana-bridge/component.toml) · **Deposit to credit** | `no source yet` | Finalized Solana deposit to matching spendable L1 credit, seconds. Neutral until one source supplies both timestamps. Proposed good `≤300 s`; bad `≥1,800 s`; strictly intermediate measurements would be amber. |
-| [`wallet`](../../superstructure/wallet/component.toml) · **Wallet installs** | `no source yet` | Cumulative installations. Informational; no installation counter exists. Maximum declared age is one day. |
+1. the profile is not halted;
+2. its finalized epoch is nonzero; and
+3. `max_snapshot_age_blocks` is nonzero.
 
-## Network and asset identifiers
+A zero setting disables the [node proof-age check](../../crates/execution/src/nav_sp1_verifier.rs). Expected but ineligible assets are reported but not evaluated or queried for proof packets.
 
-| Identity | Value |
-| --- | --- |
-| Root-superstructure product | `postfiatl1v2` |
-| Chain ID | `postfiat-wan-devnet-2` |
-| RPC destination | `https://rpc.testnet.postfiat.org/l1v2/rpc` |
-| Explorer base | `https://postfiat-explorer-api.fly.dev/api/explorer/v1` |
-| Canonical pfUSDC asset ID | `02c46a36eb0da3516b4d8affea8f4028ad3f36825a3e8f0e009ea9dbbbcfb3c233f6830bd5221fe2717fb6a1a7005d7b` |
+The reader emits rows for each expected asset and each discovered eligible but unexpected asset. When any asset is expected, it samples the explorer tip before reading replica status. For each expected, eligible profile on a caught-up replica it selects the finalized packet by epoch and hash. After the proof reads it checks that the profile remained unchanged and that the proof report height fell between the two replica samples. The age of the matched packet is:
 
-Redirects are not followed because they could expand the allowed destination set.
-
-## Diagnose an incident
-
-A replica-delay incident illustrates current-state supersession and history gaps:
-
-| Batch | Evidence | Current display |
-| --- | --- | --- |
-| 12:00 | Delay `805`, observed 12:00:00.800, status `ok` | Fresh and red because `805 ≥ 600`. |
-| 12:30 | `value: null`, status `failed`, reason `source read failed` | Neutral evidence gap immediately supersedes red; the plotted sample is a gap. |
-| 13:00 | Delay `0`, status `ok` | Fresh and normal; collection recovered. |
-
-If the 12:00 batch had been the last collection, it would remain red through 13:00:00.800. One millisecond later the same 805-second measurement would be stale and neutral.
-
-For NAV, `ASSET_ID` below denotes the exact 96-character lowercase hexadecimal ID from `expected_assets`, not literal output:
-
-```json
-{
-  "product": "postfiatl1v2", "component": "navcoin",
-  "name": "NAV epoch freshness", "source": "rpc:live-nav-proof",
-  "timestamp": "2026-12-04T12:00:00.900Z",
-  "observed_at": "2026-12-04T12:00:00.800Z",
-  "series": "ASSET_ID", "height": 2259,
-  "value": 0, "status": "ok",
-  "reason": "stale reserve proof"
-}
+```text
+proof age = report.current_height - packet.observation_not_after
 ```
 
-A later partial row with reason `prover availability unknown` supersedes this red row and becomes neutral; it does not convert absent evidence into health.
+The two clocks are independent:
 
-| Stored status | Meaning and action |
-| --- | --- |
-| `ok` | Finite measurement; zero is valid. Check freshness and thresholds. |
-| `partial` | Incomplete evidence or a profile outside live monitoring. Read `reason`; neutral. |
-| `failed` | Read, validation or deadline failure. Inspect `source` and `reason`; neutral. |
-| `no source yet` | Declared coverage without a reader or freshness clock; neutral. |
+- **Observation freshness** uses wall-clock seconds from `observed_at` to rendering time.
+- **Proof freshness** uses chain blocks from the packet’s observation bound to the report height.
 
-## Manifest contract
+A fresh wall-clock observation can therefore prove that a reserve packet is old. Proof age equal to the profile limit is acceptable but neutral because prover availability remains unknown. Age greater than the limit emits measured `0`, `status: "ok"`, `reason: "stale reserve proof"` and renders red. For example, at height 2260 with an eight-block limit, a packet ending at 2252 passes the age check; one ending at 2251 is stale. A value of 1 requires a permitted feed that confirms the service producing reserve proofs is available.
 
-Declarations are in `superstructure/<component>/component.toml` or `integrations/<product>/superstructure/<component>/component.toml`. Integration product and component IDs come from folder names. The checker requires the manifest ID to match the component folder and the title to be nonblank. A component may declare several measurements.
+The reader records the reason for each neutral exclusion or incomplete check: `no live expectation`, `no eligible live profiles`, `expected asset absent from replica`, `excluded: profile halted`, `excluded: no finalized epoch`, `excluded: proof age check disabled`, `replica behind explorer`, `finalized proof missing from bounded history`, `profile changed during observation`, `reserve proof read failed` or `prover availability unknown`.
+
+A per-asset failure includes `series` and replaces only that asset. A source-wide NAV failure omits `series` and supersedes every NAV asset.
+
+## Manifest and batch contracts
+
+Declarations live under `superstructure/<component>/component.toml` or `integrations/<product>/superstructure/<component>/component.toml`. Folder and manifest IDs must match.
+
+Each KPI requires a nonblank `name` unique within the component, nonblank `unit` and `measurement`, registered `source` or `no source yet`, and positive signed 64-bit `max_age_seconds`. It declares either distinct finite `good` and `bad` values or `informational = true`, never both. NAV `expected_assets` entries are distinct 96-character lowercase hexadecimal strings. Unknown fields fail validation.
 
 ```toml
 [[kpi]]
 name = "Read replica delay"
 unit = "s"
-measurement = "Age of the first block still missing at the public read replica."
+measurement = "Age of the first block still missing from the public read replica."
 source = "rpc:replica-delay"
 good = 599
 bad = 600
 max_age_seconds = 3600
 ```
 
-Each entry requires unique nonblank `name`; nonblank `unit`, `measurement` and `source`; and a positive signed 64-bit integer `max_age_seconds`. It must have either distinct finite numeric `good` and `bad`, or `informational = true` with neither bound. `rpc:live-nav-proof` additionally requires distinct 96-character lowercase hexadecimal `expected_assets`.
+Manifest text is never executed.
 
-Unknown fields, unregistered sources, duplicate names and invalid bounds fail validation. Use the source IDs in the catalog. The collector never executes manifest text.
+Every published file is one JSON array. Every row contains `product`, `component`, `name`, `source`, collection-attempt `timestamp`, `status`, and finite `value` or `null`. Numeric rows require `observed_at`. Partial and per-asset failed rows also require `observed_at`; per-asset rows require `series`. Optional fields are omitted rather than set to null.
 
-## NAV eligibility and evidence
+Statuses are:
 
-A profile is an active NAV configuration discovered from replica status. Eligible profiles are not halted, have a nonzero finalized epoch, and have a nonzero `max_snapshot_age_blocks`; the [node verifier](../../crates/execution/src/nav_sp1_verifier.rs) likewise applies its snapshot limit only when nonzero.
+- `ok`: valid finite measurement, including zero; health still depends on bounds.
+- `partial`: incomplete evidence, neutral, with `reason`.
+- `failed`: read, validation or deadline failure, neutral, with `reason`.
+- `no source yet`: declared but unread, neutral and without a freshness clock.
 
-| Condition | Emitted evidence |
+NAV measured zero may also contain `reason: "stale reserve proof"`. Thus reasons are present in JSON rows for every `partial` or `failed` result and for that established NAV failure state. The display exposes them in the hover details. Deadlines use `source deadline exceeded`; other source failures use `source read failed`.
+
+The example uses the currently declared proposed limits. The collector holds advisory `flock` on the open `<output>/.lock` descriptor. The kernel releases the lock when its holder exits, including after a crash. Publication syncs a hidden temporary file and atomically renames it to:
+
+```text
+YYYY-MM-DD/YYYY-MM-DDTHH-MM-SS.mmmZ-<implementation-generated-suffix>.json
+```
+
+## Viewing the display
+
+Open the product graph in the component map, locate the component box, and hover over its displayed KPI line. In the hover details:
+
+1. confirm the exact metric and source;
+2. compare `observed_at` with the freshness limit;
+3. inspect every supporting series or gap;
+4. read any reason attached to a neutral or NAV-zero row;
+5. compare a fresh numeric value with its declared bounds.
+
+The displayed line is selected from all current candidates; it is not necessarily the only reading. The documentation score shown elsewhere is separate from KPI state.
+
+## Renderer algorithm
+
+Read the twelve newest completed filenames across UTC directories. An unreadable file still occupies its slot. If the newest selected file is unreadable, inject a neutral gap for every declaration rather than retaining an older red state.
+
+Identity is `(product, component, name, source)`. The newest readable batch containing that identity exclusively determines its candidates. A rename or source change starts a new display history. Missing series in that batch are dropped rather than revived.
+
+Compute age without rounding: a delay of 805 s observed at 12:00:00.800 remains red through 13:00:00.800, then becomes stale and neutral unless superseded. For lower-is-better declarations, values at or below good are normal and at or above bad are red; reverse the inequalities when higher is better.
+
+Fresh finite bad values render red; intermediate values render amber; good values render normal. Informational values remain neutral with their value. Missing, failed, partial, stale, invalid, unreadable and `no source yet` evidence is neutral. Before comparison, a NAV asset removed from `expected_assets` becomes neutral immediately.
+
+Rank red first, amber second, neutral gaps third, and normal or informational readings fourth. Break ties by manifest order and then row order. Ranking selects the displayed line; it does not determine its color.
+
+## Reader extension and tests
+
+| Code source | Purpose |
 | --- | --- |
-| Empty `expected_assets` | Eligible profiles get partial `no live expectation`; if none exist, one partial `no eligible live profiles`. Neutral. |
-| Eligible profile not expected | Per-asset partial `no live expectation`. |
-| Expected asset absent from discovery | Partial `expected asset absent from replica`. Halted, never-finalized and age-disabled profiles are excluded entirely. |
-| Replica behind sampled explorer | Partial `replica behind explorer`. |
-| Matching finalized epoch or packet hash absent from bounded history | Partial `finalized proof missing from bounded history`. |
-| Profile changes, or report height falls outside replica heights sampled around the read | Partial `profile changed during observation`. |
-| Packet age exceeds limit | Measured `0`, reason `stale reserve proof`; red. |
-| Packet age equals or is below limit | Partial `prover availability unknown`; neutral. |
-| Individual packet read fails | Per-asset failed `reserve proof read failed`. |
-| Source-wide NAV read fails | Failed row without `series`; supersedes all prior NAV series. |
+| [Checker contract](../../scripts/component_kpis.py) | Registered source IDs and manifest validation |
+| [Collector](../../scripts/collect-component-kpis) | Reader dispatch, deadlines and publication |
+| [Checker tests](../../scripts/test-check-superstructure.py) | Declaration fixtures |
+| [Collector tests](../../scripts/test-component-kpis.py) | Reader, failure and publication fixtures |
 
-Packet age is `current_height - observation_not_after`. Another block arriving is acceptable when the active/finalized profile remains unchanged.
+Readers return fragments; the collector adds identity and attempt time. A concise Tasks reader is:
 
-## Batch and row contract
+```python
+def activity(path):
+    if path is None:
+        raise ValueError("activity aggregate missing")
+    with path.open("rb") as f:
+        raw = f.read(1025)
+    check(len(raw) <= 1024)
+    data = json.loads(raw)
+    return [sample(integer(data["value"]), instant(data["as_of_unix"]))]
+```
 
-The lock is `<output>/.lock`. Publication uses a hidden temporary file in the UTC date directory, then flushes, syncs and atomically renames it to `YYYY-MM-DDTHH-MM-SS.mmmZ-<implementation-generated-suffix>.json`.
+A successful return fragment is:
 
-Each file is one JSON array. Every row has string `product`, `component`, `name`, `source`, UTC collection-attempt `timestamp`, `status`, and either finite numeric `value` or `null`. Measured rows require `observed_at`; per-asset rows use `series`; chain observations may use `height`; partial and failed rows use `reason` as described above. JSON publication rejects non-finite numbers.
+```json
+{"value":7,"observed_at":"2026-12-05T01:00:00.000Z"}
+```
 
-Freshly queried totals and certificate shares use sampling time as `observed_at`, not the underlying deposit or block time. Snapshot counts retain the producer’s time.
-
-A reader returns one or more fragments:
-
-| Result | Required fragment |
-| --- | --- |
-| Measured | finite `value`, `observed_at`; optional `height`, `series`, `reason`; omitted `status` defaults to `ok` |
-| Unmeasured | `value: null`, explicit `status` and `reason`, except literal `no source yet`; partial evidence includes `observed_at` when observed |
-
-The collector adds identity fields and `timestamp`.
-
-## Renderer contract
-
-Read the twelve newest completed visible JSON files across UTC directories, ordered by filename; at 30-minute cadence this is about six hours. An unreadable file still occupies a position and supplies a display-only neutral gap.
-
-Match rows by `product`, `component`, `name` and `source`; renaming any identity starts new history. The newest matching batch supplies the current series set. A source-wide NAV failure supersedes prior asset series.
-
-Before applying thresholds, compute age in seconds from `observed_at`. At exactly `max_age_seconds` the observation is still fresh. Older data, an invalid timestamp or a source clock more than 60 seconds ahead gives a neutral line. Informational declarations and NAV assets removed from the live list remain neutral at every value.
-
-Thresholds apply only to fresh finite health values. Bounds are inclusive: when good is smaller, `value >= bad` is red and `value <= good` normal; when good is larger, `value <= bad` is red and `value >= good` normal. Only strictly intermediate values are amber. Current NAV and delay readers cannot produce amber.
-
-Display precedence within a component box is:
-
-1. measured red;
-2. measured amber;
-3. evidence gap: failed, partial, stale, missing, invalid or unreadable evidence;
-4. normal or informational reading.
-
-Break ties by declaration order, then row order. Plot oldest first; failed and partial samples are gaps. Tooltips include the full measurement, source, observation times and other candidates. A separate specification-score indicator does not determine KPI state.
-
-## Source and reader contracts
-
-RPC POST bodies are `{"version":"postfiat-local-rpc-v1","id":"kpi","method":"METHOD","params":{}}`; valid responses contain `{"ok":true,"id":"kpi","result":{}}`. Fixed methods are `status`, `vault_bridge_status` and `nav_reserve_proof_status`.
-
-Explorer uses `/summary` and `/block/<height>`. Responses require `ok: true`, valid indexed height, matching chain and summary height, and metadata age no greater than 120 seconds, calculated as elapsed time since `built_at` plus reported `status_age`.
-
-Each socket operation times out after six seconds; responses are capped at 8,000,000 bytes. A reader deadline emits `source deadline exceeded`; other source failures emit `source read failed`.
-
-To add a reader, register its literal source in [the checker contract](../../scripts/component_kpis.py), implement and dispatch it in [the collector](../../scripts/collect-component-kpis), and add successful-read and incomplete-evidence fixtures.
+Use fixture data only in tests, never as production activity:
 
 ```sh
 python3 scripts/test-check-superstructure.py -v
@@ -206,26 +266,19 @@ python3 scripts/test-component-kpis.py -v
 scripts/check-superstructure --json
 ```
 
-## Publication, rollout and retention
+Add successful, zero-value, malformed-input, incomplete-evidence, deadline and isolated-failure fixtures for a new reader. RPC uses the fixed `postfiat-local-rpc-v1` envelope and methods `status`, `vault_bridge_status` and `nav_reserve_proof_status`; explorer readers use `/summary` and `/block/<height>`. Explorer metadata age is elapsed time since `built_at` (floored at zero) plus reported `status_age`. Socket operations time out after six seconds, responses are capped at 8,000,000 bytes, and the outer reader deadline still applies.
 
-Published and overlap-skipped runs exit zero. Invalid declarations or publication/output errors exit nonzero. Reader failures do not block publication; storage failures publish no batch.
+## Troubleshooting
 
-| Symptom | Check |
+| Symptom | Action |
 | --- | --- |
-| No file; overlap message | Another process holds `<output>/.lock`; wait or diagnose it. |
-| No file; nonzero exit | Validate declarations, permissions, storage and scheduler paths. |
-| Neutral declaration | `no source yet`, missing, failed, partial, stale and invalid evidence are intentionally neutral. |
-| Tasks alone failed | Supply a valid `--activity-reading` file. |
-| NAV has no measurement | Check expectation, eligibility and bounded proof history; fresh proof remains partial. |
-| History disappeared | Check product, component ID, metric name and source for renames. |
-| State became neutral after red | Inspect the newest batch; newer failed or partial evidence supersedes immediately. |
-| History has gaps | Inspect failed/partial rows and unreadable files among the newest twelve. |
+| No filename advance, overlap message | Inspect the running process or scheduler; another invocation holds the descriptor lock. |
+| No filename advance, nonzero exit | Check declarations, permissions, storage and absolute paths. |
+| Tasks alone failed | Validate the authorized snapshot aggregate, its size, fields and timestamp. |
+| Red row has `status: ok` | The read succeeded; compare its fresh numeric value with the bad bound. |
+| Red became neutral | Inspect the newest batch; newer gaps supersede older evidence. |
+| NAV is neutral | Read the exact reason; fresh proof evidence alone cannot establish prover availability. |
+| History has gaps | Inspect failed, partial and unreadable rows among the newest twelve files. |
+| A NAV series disappeared | Check whether the newest valid batch omitted it or its identity changed. |
 
-At half-hour cadence, plan for 17,520 batches yearly. For a proposed 90-day local window, preview by file modification time:
-
-```sh
-find ./kpi-history -mindepth 2 -maxdepth 2 -type f \
-  -name '????-??-??T*.json' -mtime +90 -print
-```
-
-Review or archive the list before replacing `-print` with `-delete`. Run deletion only against the dedicated history directory. Retention changes available plot history; absent files do not become component failures.
+Published and overlap-skipped runs exit zero. Declaration and storage failures exit nonzero. Reader failures do not block publication; publication failures produce no batch. At a half-hour cadence, expect approximately 17,520 files per year. To preview a proposed 90-day retention window without deleting anything, run `find "$OUT" -mindepth 2 -maxdepth 2 -type f -name "????-??-??T*.json" -mtime +90 -print`. The collector does not prune history.
