@@ -1,0 +1,28 @@
+component = "networking"
+method = "spec-fact-check"
+date = "2026-12-02"
+title = "Source check of the networking spec in PR #442"
+reviewed_commit = "a678269d4fd98b1da58f8a4abc439102d75e4e98"
+reviewer = "claude-fable-5-2"
+reviewer_kind = "model"
+independent = true
+independence_note = "Gemini wrote the new spec. A Claude reader compared its claims with the sources in the December 2 review of the component PRs."
+brief_sha256 = "109f6f341078bc674624f34344a204dff97e77a5483aa959313477f3d94b5adb"
+started = "not recorded"
+finished = "not recorded"
+result = "passed"
+closed_by = ["2210d724b78d802bf2b90d9e2fccc2acfec80dcf", "35c3eb0bb170acdbc4c26d545a7ec3cd1027299e"]
+notes = "The reader sampled about 25 spec claims. Four spec nits concerned the model-only qualification, the theorem count breakdown, the frame-cap citation and the test paths. The second fixing commit corrected the breakdown. Counts cover the spec portion of the shared review."
+
+[scope]
+paths = ["docs/specs/networking-v1.md"]
+
+[findings.open]
+blocker = 0
+should-fix = 0
+nit = 0
+
+[findings.closed]
+blocker = 0
+should-fix = 0
+nit = 4

@@ -1,0 +1,28 @@
+component = "bridge-core"
+method = "spec-fact-check"
+date = "2026-12-02"
+title = "Source check of the bridge-core spec in PR #435"
+reviewed_commit = "976b561b79c63a9fdac596ce3f7170af52cac32a"
+reviewer = "claude-fable-5-2"
+reviewer_kind = "model"
+independent = true
+independence_note = "Gemini wrote the new spec. A Claude reader compared its claims with the sources in the December 2 review of the component PRs."
+brief_sha256 = "8e17f3a3a6b91f558bc5646776def11747552d9f3b7b2d29f8a5f7084e9ea4f6"
+started = "not recorded"
+finished = "not recorded"
+result = "passed"
+closed_by = ["e7592c8bf61676540e9648cce3e6873883986fda"]
+notes = "About 40 claims were compared with sources. The baseline, route-validator wording and CI command were corrected. The reader separately flagged cleanup of a cited deployment record. That nit remained at merge. Live deployment state was outside the check. Counts cover the spec portion of the shared review."
+
+[scope]
+paths = ["docs/specs/bridge-core-v1.md"]
+
+[findings.open]
+blocker = 0
+should-fix = 0
+nit = 1
+
+[findings.closed]
+blocker = 0
+should-fix = 2
+nit = 1

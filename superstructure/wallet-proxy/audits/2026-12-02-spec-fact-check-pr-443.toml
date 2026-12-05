@@ -1,0 +1,28 @@
+component = "wallet-proxy"
+method = "spec-fact-check"
+date = "2026-12-02"
+title = "Source check of the wallet-proxy spec in PR #443"
+reviewed_commit = "2b56f0903c71c1a37b96dfa346aaea1f934979e4"
+reviewer = "claude-fable-5-2"
+reviewer_kind = "model"
+independent = true
+independence_note = "Gemini wrote the new spec. A Claude reader compared its claims with the sources in the December 2 review of the component PRs."
+brief_sha256 = "109f6f341078bc674624f34344a204dff97e77a5483aa959313477f3d94b5adb"
+started = "not recorded"
+finished = "not recorded"
+result = "passed"
+closed_by = ["1d6183ca3a59a2c5df39a80e02e0c1f9ea00cd56"]
+notes = "The reader sampled about 35 spec claims. Rule 4 gained the completed-record retention limit. Gzip fallback, the bridge jobs GET route and the G-M4 scenario were outside the verified sample. Counts cover the spec portion of the shared review."
+
+[scope]
+paths = ["docs/specs/wallet-proxy-v1.md"]
+
+[findings.open]
+blocker = 0
+should-fix = 0
+nit = 0
+
+[findings.closed]
+blocker = 0
+should-fix = 0
+nit = 1
