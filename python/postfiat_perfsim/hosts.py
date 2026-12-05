@@ -82,6 +82,13 @@ class Host:
 
     # -- the same shell text on both kinds ----------------------------------
 
+    def service_owner_tag(self, name: str) -> str:
+        """Unique per-run, per-host, per-service ownership marker carried in the
+        service's environment so stop/recovery can prove a process belongs to
+        this exact run even after PID or session reuse."""
+
+        return f"{self.work_dir}:{name}"
+
     def spawn_script(self, name: str, argv: Sequence[str], *, env: dict[str, str] | None = None,
                      max_seconds: int | None = None) -> str:
         """The shell text that starts a detached service.
@@ -94,13 +101,16 @@ class Host:
         The pid of the session leader goes to `<work_dir>/<name>.pid`, and
         `<work_dir>/<name>.start` says who that process is: its pid, the time
         it started at (field 22 of `/proc/<pid>/stat`, fixed for the life of the
-        process) and the session it leads. A later `stop` signals it only while
-        all three still match: a pid handed on to another process is never
-        signalled. When the process does not become the leader of its own
+        process) and the session it leads. Every spawned process also inherits
+        `POSTFIAT_PERFSIM_OWNER=<work_dir>:<name>` in its environment. A later
+        `stop` verifies start time, session and ownership marker immediately
+        before every signal: a pid or session handed on to another process is
+        never signalled. When the process does not become the leader of its own
         session, no identity is written and the run fails at `spawn`.
         """
 
-        assignments = " ".join(f"{key}={shlex.quote(value)}" for key, value in (env or {}).items())
+        full_env = {"POSTFIAT_PERFSIM_OWNER": self.service_owner_tag(name), **(env or {})}
+        assignments = " ".join(f"{key}={shlex.quote(value)}" for key, value in full_env.items())
         command = " ".join(shlex.quote(part) for part in argv)
         if max_seconds:
             command = f"timeout -k 30 {int(max_seconds)} {command}"
@@ -112,71 +122,124 @@ class Host:
                 f"pid=$(cat {work}/{shlex.quote(name)}.pid)\n"
                 # up to five seconds for setsid to hand the process its own session
                 f"i=0; while [ $i -lt 100 ]; do "
-                f"sid=$(awk '{{print $6}}' /proc/$pid/stat 2>/dev/null); "
+                f"sid=$(awk '{{sub(/^.*\\) /, \"\"); print $4}}' /proc/$pid/stat 2>/dev/null); "
                 f"[ \"$sid\" = \"$pid\" ] && break; i=$((i+1)); sleep 0.05; done\n"
-                f"start=$(awk '{{print $22}}' /proc/$pid/stat 2>/dev/null)\n"
+                f"start=$(awk '{{sub(/^.*\\) /, \"\"); print $20}}' /proc/$pid/stat 2>/dev/null)\n"
                 f"printf '%s %s %s\\n' \"$pid\" \"${{start:-?}}\" \"${{sid:-?}}\" "
                 f"> {work}/{shlex.quote(name)}.start")
 
     def spawn(self, name: str, argv: Sequence[str], *, env: dict[str, str] | None = None,
-              max_seconds: int | None = None) -> None:
+              max_seconds: int | None = None) -> dict[str, Any]:
         """Start a detached service; its pid and identity go to `<work_dir>/<name>.*`.
         Fails when no session leader was recorded."""
 
         self.sh(self.spawn_script(name, argv, env=env, max_seconds=max_seconds), timeout=60.0)
         identity = self.identity(name)
         if identity is None:
-            self.sh(f"rm -f {shlex.quote(f'{self.work_dir}/{name}.pid')}", timeout=30.0, check=False)
+            self.sh(f"rm -f {shlex.quote(f'{self.work_dir}/{name}.pid')} "
+                    f"{shlex.quote(f'{self.work_dir}/{name}.start')}", timeout=30.0, check=False)
             raise HostError(f"{self.name}: the service `{name}` left no session leader to record: "
                             "it ended at once, or it did not get a session of its own. Nothing can "
                             f"tell it from another process later, so the run stops here; "
                             f"see {self.work_dir}/{name}.log")
+        return identity
 
-    def identity_script(self, name: str) -> str:
+    def _owner_check_fn(self, name: str) -> str:
+        """Bash helper `_perfsim_is_ours <pid>` that verifies immediately before
+        any signal that `<pid>` is a live member of this run's session `$sid`,
+        started at or after `$start` (and at exactly `$start` if it is `$pid`),
+        and carries this service's exact `POSTFIAT_PERFSIM_OWNER` env marker."""
+
+        owner = shlex.quote(self.service_owner_tag(name))
+        return (
+            f"owner={owner}; "
+            "_perfsim_has_owner() { "
+            "local _p=$1 _kv; [ -r \"/proc/$_p/environ\" ] || return 1; "
+            "while IFS= read -r -d '' _kv; do "
+            "[ \"$_kv\" = \"POSTFIAT_PERFSIM_OWNER=$owner\" ] && return 0; "
+            "done < \"/proc/$_p/environ\" 2>/dev/null; return 1; }; "
+            "_perfsim_is_ours() { "
+            "local _p=$1 _st _psid _pstart; "
+            "read _st _psid _pstart < <(awk '{sub(/^.*\\) /, \"\"); print $1, $4, $20}' \"/proc/$_p/stat\" 2>/dev/null); "
+            "[ -n \"$_pstart\" ] && [ \"$_st\" != Z ] && [ \"$_psid\" = \"$sid\" ] || return 1; "
+            "if [ \"$_p\" = \"$pid\" ]; then [ \"$_pstart\" = \"$start\" ] || return 1; "
+            "else [ \"$_pstart\" -ge \"$start\" ] 2>/dev/null || return 1; fi; "
+            "_perfsim_has_owner \"$_p\"; }"
+        )
+
+    def identity_script(self, name: str, *, allow_absent: bool = False) -> str:
         """Shell text that reads a service's identity file and prints one word
         for the process it named: `ours` while it is still that process and
         running, `gone` when no such process exists, `reused` when the pid now
         belongs to another process, `zombie` when it has ended and waits to be
         reaped, `unrecorded` when the file says nothing (no file, or no start
-        time). It leaves `pid`, `start` and `sid` set for what follows, and
-        exits with status 3 on `unrecorded`."""
+        time). It leaves `pid`, `start`, `sid` and `_perfsim_is_ours` set for
+        what follows, and exits with status 3 on `unrecorded` (unless
+        `allow_absent` is True and neither `.pid` nor `.start` exists, in which
+        case it prints `absent` for an unacknowledged spawn that never ran)."""
 
         pid_file = shlex.quote(f"{self.work_dir}/{name}.pid")
         id_file = shlex.quote(f"{self.work_dir}/{name}.start")
-        return (f"if [ ! -f {pid_file} ]; then echo unrecorded; exit 3; fi; "
+        absent_guard = (f"if [ ! -f {pid_file} ] && [ ! -f {id_file} ]; then echo absent; state=absent; "
+                        "else " if allow_absent else "")
+        absent_close = "; fi" if allow_absent else ""
+        body = (f"if [ ! -f {pid_file} ] || [ ! -f {id_file} ]; then echo unrecorded; exit 3; fi; "
                 f"read pid start sid 2>/dev/null < {id_file}; "
-                f"if [ -z \"$pid\" ] || [ -z \"$start\" ] || [ \"$start\" = \"?\" ] || [ -z \"$sid\" ]; "
-                f"then echo unrecorded; exit 3; fi; "
-                f"now=$(awk '{{print $22}}' /proc/$pid/stat 2>/dev/null); "
-                f"proc_state=$(awk '{{print $3}}' /proc/$pid/stat 2>/dev/null); "
-                f"if [ -z \"$now\" ]; then state=gone; elif [ \"$now\" != \"$start\" ]; then state=reused; "
-                f"elif [ \"$proc_state\" = Z ]; then state=zombie; else state=ours; fi; echo $state")
+                "case \"$pid:$start:$sid\" in *[!0-9:]*|\"\"|*::*) echo unrecorded; exit 3;; esac; "
+                "if [ -z \"$pid\" ] || [ -z \"$start\" ] || [ -z \"$sid\" ] || [ \"$pid\" != \"$sid\" ]; "
+                "then echo unrecorded; exit 3; fi; "
+                + self._owner_check_fn(name) + "; "
+                "read proc_state proc_sid now < <(awk '{sub(/^.*\\) /, \"\"); print $1, $4, $20}' \"/proc/$pid/stat\" 2>/dev/null); "
+                "if [ -z \"$now\" ]; then state=gone; "
+                "elif [ \"$now\" != \"$start\" ] || [ \"$proc_sid\" != \"$sid\" ]; then state=reused; "
+                "elif [ \"$proc_state\" = Z ]; then state=zombie; "
+                "elif _perfsim_has_owner \"$pid\"; then state=ours; "
+                "else state=reused; fi; echo $state")
+        return absent_guard + body + absent_close
 
-    def stop_script(self, name: str, signal_name: str = "TERM") -> str:
+    def stop_script(self, name: str, signal_name: str = "TERM", *, allow_absent: bool = False) -> str:
         """Signal the session of a service started by `spawn`.
 
-        Only the process the run recorded is signalled, and only while it is
-        still that process. A service that is gone, or whose pid was handed on
-        to another process, is left alone and the script succeeds. A service
-        whose identity was never recorded is not signalled: the script fails
-        with status 3, so nobody has to guess whether a bare pid is still ours.
-        With KILL the script then waits for the session to be empty and fails
-        (status 1) while a process of it is still there."""
+        Only processes provably owned by this exact run and service are
+        signalled, with start-time, session and ownership re-checked immediately
+        before every signal. A service whose pid was handed on to another
+        process (`reused`) exits 0 immediately without scanning or signalling
+        that session. A service whose identity was never recorded exits 3.
+        With KILL the script waits until no verified member of this service's
+        session remains and fails (status 1) if any survives."""
 
-        # After KILL: wait until no live process is left in the session. Members
-        # that outlived their leader are found by the session id and killed too;
-        # the pid is never used for that once another process owns it.
-        after_kill = ("left=1; i=0; while [ $i -lt 60 ]; do "
-                      f"left=$(ps -o pid=,stat= -s \"$sid\" 2>/dev/null | awk '$2 !~ /^Z/{{n++}} END{{print n+0}}'); "
-                      "[ \"$left\" = \"0\" ] && break; i=$((i+1)); "
-                      f"for p in $(ps -o pid=,stat= -s \"$sid\" 2>/dev/null | awk '$2 !~ /^Z/{{print $1}}'); do "
-                      "kill -KILL \"$p\" 2>/dev/null; done; sleep 0.2; done; "
-                      "if [ \"$left\" != \"0\" ]; then "
-                      "echo \"still running: $(ps -o pid=,args= -s \"$sid\" 2>/dev/null | head -n 5)\"; exit 1; fi")
-        return (self.identity_script(name) + "; if [ \"$state\" = unrecorded ]; then exit 3; fi; "
-                "if [ \"$state\" = ours ]; then "
-                f"kill -{signal_name} -- -\"$sid\" 2>/dev/null; kill -{signal_name} \"$pid\" 2>/dev/null; fi; "
-                + (after_kill if signal_name.upper() == "KILL" else "exit 0"))
+        sig = signal_name.upper()
+        # Re-check leader identity immediately before signalling its process group,
+        # and verify every remaining session member individually before signalling it.
+        signal_verified = (
+            "if [ \"$state\" = ours ] && _perfsim_is_ours \"$pid\"; then "
+            f"kill -{sig} -- -\"$sid\" 2>/dev/null; "
+            f"_perfsim_is_ours \"$pid\" && kill -{sig} \"$pid\" 2>/dev/null; fi; "
+            "for p in $(ps -o pid= -s \"$sid\" 2>/dev/null); do "
+            f"_perfsim_is_ours \"$p\" && kill -{sig} \"$p\" 2>/dev/null; done"
+        )
+        # After KILL: wait until no verified member of this service's session is left.
+        # Never scan or signal once the leader PID has been reused (`state=reused`
+        # already exited 0 above; inside the loop every candidate PID is verified
+        # by start time, session id and POSTFIAT_PERFSIM_OWNER before every kill).
+        after_kill = (
+            "left=1; i=0; while [ $i -lt 60 ]; do "
+            "survivors=\"\"; "
+            "for p in $(ps -o pid= -s \"$sid\" 2>/dev/null); do "
+            "_perfsim_is_ours \"$p\" && survivors=\"$survivors $p\"; done; "
+            "if [ -z \"$survivors\" ]; then left=0; break; fi; "
+            "i=$((i+1)); "
+            "for p in $survivors; do _perfsim_is_ours \"$p\" && kill -KILL \"$p\" 2>/dev/null; done; "
+            "sleep 0.2; done; "
+            "if [ \"$left\" != \"0\" ]; then "
+            "echo \"still running: $(ps -o pid=,args= -p $(echo $survivors | tr ' ' ',') 2>/dev/null | head -n 5)\"; "
+            "exit 1; fi"
+        )
+        return (self.identity_script(name, allow_absent=allow_absent)
+                + "; if [ \"$state\" = unrecorded ]; then exit 3; fi; "
+                "if [ \"$state\" = reused ] || [ \"$state\" = absent ]; then exit 0; fi; "
+                + signal_verified + "; "
+                + (after_kill if sig == "KILL" else "exit 0"))
 
     def stop(self, name: str, signal_name: str = "TERM") -> None:
         self.sh(self.stop_script(name, signal_name), timeout=60.0, check=False)
@@ -216,8 +279,8 @@ class Host:
             "printf 'machine_id_sha256=%s\\n' \"$(sha256sum /etc/machine-id 2>/dev/null | cut -c1-16)\"; "
             "printf 'clock_sync=%s\\n' \"$(timedatectl show -p NTPSynchronized --value 2>/dev/null || echo unknown)\"")
 
-    def read_facts(self) -> dict[str, Any]:
-        return parse_facts(self.sh(self.facts_script(), timeout=60.0, check=False))
+    def read_facts(self, *, check: bool = False) -> dict[str, Any]:
+        return parse_facts(self.sh(self.facts_script(), timeout=60.0, check=check))
 
     def clock_offset_ms(self, tries: int = 5) -> dict[str, Any]:
         """This host's clock against the client's, measured from the client.
@@ -259,38 +322,64 @@ class Host:
         tools = " ".join(REQUIRED_TOOLS)
         port_pattern = "|".join(f":{port}$" for port in ports)
         return (
-            "printf 'machine_id_sha256=%s\\n' \"$(sha256sum /etc/machine-id 2>/dev/null | cut -c1-16)\"; "
-            "if command -v ps >/dev/null 2>&1; then "
-            "printf 'node_processes=%s\\n' \"$(ps -eo comm= 2>/dev/null "
+            "if mid_out=$(sha256sum /etc/machine-id 2>/dev/null); then "
+            "printf 'machine_id_sha256=%s\\n' \"$(printf '%s' \"$mid_out\" | cut -c1-16)\"; "
+            "else printf 'machine_id_sha256=\\n'; fi; "
+            "if command -v ps >/dev/null 2>&1 && ps_out=$(ps -eo comm= 2>/dev/null); then "
+            "printf 'node_processes=%s\\n' \"$(printf '%s\\n' \"$ps_out\" "
             "| awk '$1==\"postfiat-node\"{n++} END{print n+0}')\"; "
             "else printf 'node_processes=unknown\\n'; fi; "
             f"missing=; for tool in {tools}; do command -v $tool >/dev/null 2>&1 || missing=\"$missing $tool\"; done; "
             "printf 'missing_tools=%s\\n' \"${missing:-none}\"; "
-            f"if [ -d {work} ] && [ -r {work} ] && [ -x {work} ]; then "
-            f"printf 'work_dir_entries=%s\\n' \"$(ls -A {work} 2>/dev/null | wc -l)\"; "
-            f"elif [ -d {work} ]; then printf 'work_dir_entries=unreadable\\n'; "
-            f"else printf 'work_dir_entries=absent\\n'; fi; "
+            f"if [ -e {work} ] || [ -L {work} ]; then "
+            f"if [ -d {work} ] && [ -r {work} ] && [ -x {work} ] && ls_out=$(ls -A {work} 2>/dev/null); then "
+            "if [ -z \"$ls_out\" ]; then printf 'work_dir_entries=0\\n'; "
+            "else printf 'work_dir_entries=%s\\n' \"$(printf '%s\\n' \"$ls_out\" | wc -l)\"; fi; "
+            "else printf 'work_dir_entries=unreadable\\n'; fi; "
+            "else printf 'work_dir_entries=absent\\n'; fi; "
             f"d=$(dirname {work}); while [ ! -d \"$d\" ]; do p=$(dirname \"$d\"); "
             "[ \"$p\" = \"$d\" ] && break; d=$p; done; "
             "printf 'disk_probe_dir=%s\\n' \"$d\"; "
-            "printf 'free_kb=%s\\n' \"$(df -Pk \"$d\" 2>/dev/null | awk 'NR==2{{print $4}}')\"; "
-            "if command -v ss >/dev/null 2>&1; then listing=$(ss -Hltn 2>/dev/null); ports_tool=ss; "
-            "elif command -v netstat >/dev/null 2>&1; then listing=$(netstat -ltn 2>/dev/null); ports_tool=netstat; "
-            "else listing=; ports_tool=none; fi; "
+            "if df_out=$(df -Pk \"$d\" 2>/dev/null); then "
+            "printf 'free_kb=%s\\n' \"$(printf '%s\\n' \"$df_out\" | awk 'NR==2{print $4}')\"; "
+            "else printf 'free_kb=unknown\\n'; fi; "
+            "ports_ok=0; listing=; "
+            "if command -v ss >/dev/null 2>&1; then ports_tool=ss; "
+            "if listing=$(ss -Hltn 2>/dev/null); then ports_ok=1; fi; "
+            "elif command -v netstat >/dev/null 2>&1; then ports_tool=netstat; "
+            "if listing=$(netstat -ltn 2>/dev/null); then ports_ok=1; fi; "
+            "else ports_tool=none; fi; "
             "printf 'ports_tool=%s\\n' \"$ports_tool\"; "
-            "if [ -n \"$listing\" ]; then "
-            f"printf 'ports_in_use=%s\\n' \"$(printf '%s\\n' \"$listing\" | awk '{{print $4}}' "
-            f"| grep -E -c '{port_pattern}')\"; else printf 'ports_in_use=unknown\\n'; fi"
+            "if [ \"$ports_ok\" = 1 ]; then "
+            f"pcount=$(printf '%s\\n' \"$listing\" | awk '{{print $4}}' | grep -E -c '{port_pattern}'; rc=$?; "
+            "[ $rc -le 1 ] || echo unknown); "
+            "case \"$pcount\" in ''|*[!0-9]*) printf 'ports_in_use=unknown\\n';; "
+            "*) printf 'ports_in_use=%s\\n' \"$pcount\";; esac; "
+            "else printf 'ports_in_use=unknown\\n'; fi"
         )
 
-    def remove_script(self) -> str:
-        """Delete this run's folder on the host, and its parent if that is now
-        empty. Fails (status 1) while the folder is still there."""
+    def remove_script(self, *, owner_token: str | None = None) -> str:
+        """Delete this run's folder on the host, and its parent ONLY if this
+        run created that parent (marked by `<work>/.perfsim-created-parent`)
+        and it is now empty. When `owner_token` is given (uncertain-creation
+        recovery), verify `<work>/.perfsim-owner` matches before touching
+        anything. Fails (status 1) while the folder is still there."""
 
         work = shlex.quote(self.work_dir)
-        return (f"rm -rf -- {work} 2>&1; if [ -e {work} ]; then "
-                f"echo \"not removed: {self.work_dir}\"; ls -la {work} 2>/dev/null | head -n 5; exit 1; fi; "
-                f"rmdir -- $(dirname {work}) 2>/dev/null; true")
+        owner_guard = ""
+        if owner_token is not None:
+            tok = shlex.quote(owner_token)
+            owner_guard = (
+                f"if [ ! -e {work} ]; then exit 0; fi; "
+                f"if [ ! -f {work}/.perfsim-owner ] || "
+                f"[ \"$(cat {work}/.perfsim-owner 2>/dev/null)\" != {tok} ]; then "
+                f"echo \"not owned by this run: {self.work_dir}\"; exit 4; fi; "
+            )
+        return (owner_guard
+                + f"rm_parent=0; [ -f {work}/.perfsim-created-parent ] && rm_parent=1; "
+                + f"rm -rf -- {work} 2>&1; if [ -e {work} ]; then "
+                + f"echo \"not removed: {self.work_dir}\"; ls -la {work} 2>/dev/null | head -n 5; exit 1; fi; "
+                + f"if [ \"$rm_parent\" = 1 ]; then rmdir -- $(dirname {work}) 2>/dev/null; fi; true")
 
     def state(self) -> dict[str, Any]:
         """What `stop RUN` needs to reach this host again from the run folder alone."""
@@ -401,7 +490,7 @@ class SshHost(Host):
         # -p keeps the file mode: a 0600 key file arrives as 0600.
         return ["scp", "-q", "-p", *self._options("-P"), source, destination]
 
-    def tunnel_argv(self, local_port: int, remote_port: int) -> list[str]:
+    def tunnel_argv(self, local_port: int | str, remote_port: int) -> list[str]:
         """A forward from this machine to the validator's RPC, which binds to
         the validator's own loopback only."""
 
@@ -618,24 +707,36 @@ def preflight_problems(hosts: Sequence[Host], facts: Sequence[dict[str, Any]], *
             problems.append(f"{host.name}: this is not the machine the inventory names "
                             f"(machine id hash {machine}, expected {expected})")
         running = fact.get("node_processes")
-        if running == "unknown":
-            problems.append(f"{host.name}: the postfiat-node processes there could not be counted (no ps)")
+        if running == "unknown" or (running is not None and (not isinstance(running, int) or running < 0)):
+            problems.append(f"{host.name}: the postfiat-node processes there could not be counted "
+                            f"({running})")
         elif isinstance(running, int) and running > 0:
             problems.append(f"{host.name}: {running} postfiat-node process(es) "
                             "already run there; the simulator only uses machines that run none")
         if fact.get("missing_tools") and fact["missing_tools"] != "none":
             problems.append(f"{host.name}: missing tools: {fact['missing_tools']}")
         entries = fact.get("work_dir_entries")
-        if isinstance(entries, int) and entries > 0:
-            problems.append(f"{host.name}: the run's folder {host.work_dir} is not empty")
-        elif entries == "unreadable":
-            problems.append(f"{host.name}: the run's folder {host.work_dir} cannot be read")
+        if entries is not None and entries != "absent":
+            if isinstance(entries, int) and entries > 0:
+                problems.append(f"{host.name}: the run's folder {host.work_dir} is not empty")
+            elif entries == 0:
+                problems.append(f"{host.name}: the run's folder {host.work_dir} already exists "
+                                "(empty); a run must create its folder exclusively")
+            elif entries == "unreadable":
+                problems.append(f"{host.name}: the run's folder {host.work_dir} cannot be read")
+            else:
+                problems.append(f"{host.name}: the run's folder {host.work_dir} probe returned "
+                                f"`{entries}` instead of absent")
         ports = fact.get("ports_in_use")
-        if ports == "unknown":
+        if ports == "unknown" or (ports is not None and (not isinstance(ports, int) or ports < 0)):
             problems.append(f"{host.name}: no tool there lists the listening ports (ss or netstat), "
                             "so the run's ports cannot be checked")
         elif isinstance(ports, int) and ports > 0:
             problems.append(f"{host.name}: a port the run needs is already in use")
-        if fact.get("free_kb") is not None and fact["free_kb"] < min_free_kb:
-            problems.append(f"{host.name}: {fact['free_kb']} KB free, {min_free_kb} needed")
+        free_kb = fact.get("free_kb")
+        if free_kb is not None:
+            if not isinstance(free_kb, int) or free_kb < 0:
+                problems.append(f"{host.name}: free disk space could not be read ({free_kb})")
+            elif free_kb < min_free_kb:
+                problems.append(f"{host.name}: {free_kb} KB free, {min_free_kb} needed")
     return problems

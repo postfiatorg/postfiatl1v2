@@ -216,6 +216,10 @@ def small_run(blocks=6, senders=1, long_run=False):
                         "confirmed_unix_ms": moment + 100, "ended_unix_ms": moment + 100,
                         "elapsed_ms": 1_000, "refusals": []})
     end_ms = 10_000 + blocks * 1_000
+    # Generate continuous samples (every 5 s, ending at end_ms) so longer synthetic
+    # runs do not have a multi-minute sampling hole.
+    sample_times = sorted({*range(9_000, end_ms, 5_000), end_ms})
+    span = max(1, end_ms - 9_000)
     return dict(
         validator_names=names,
         steps_raw=[{"step": "s", "type": "transfer", "load": "L0", "senders": senders,
@@ -223,8 +227,10 @@ def small_run(blocks=6, senders=1, long_run=False):
                     "started_unix_ms": 9_000, "ended_unix_ms": end_ms, "stopped_early": False,
                     "workload": workload({"transactions": blocks}, blocks, blocks)}],
         tx_records=records, loop_events=events, block_facts_list=facts,
-        samples={name: [sample(9_000, ticks=0, data_kb=1_000),
-                        sample(end_ms, ticks=100 * blocks, data_kb=1_000 + 400 * blocks)]
+        samples={name: [sample(t,
+                               ticks=int(round(100 * blocks * (t - 9_000) / span)),
+                               data_kb=1_000 + int(round(400 * blocks * (t - 9_000) / span)))
+                        for t in sample_times]
                  for name in names},
         end_state={"height": blocks, "heights": [blocks, blocks], "heights_equal": True,
                    "state_roots_equal": True, "distinct_state_roots": 1, "state_root": "r"},
@@ -272,7 +278,8 @@ def test_c1_fails_on_a_gap_of_a_view_timeout_plus_a_round_timeout():
                 event["unix_ms"] += 45_000
     inputs["steps_raw"][0]["ended_unix_ms"] += 45_000
     for name in inputs["validator_names"]:                 # the samplers ran on
-        inputs["samples"][name].append(sample(61_000, ticks=600, data_kb=3_400))
+        for t in range(21_000, 62_000, 5_000):
+            inputs["samples"][name].append(sample(t, ticks=600, data_kb=3_400))
     assert failed_checks(inputs) == ["C1"]
     assert detail(inputs, "C1")["violations"][0]["height"] == 4
     # The same gap for a block made at view 1 is inside 30 s + 60 s + 15 s.
@@ -306,7 +313,8 @@ def test_c1_fails_when_a_step_waits_for_its_first_block():
     inputs["steps_raw"][0].update(started_unix_ms=2_000, ended_unix_ms=65_000)
     inputs["steps_raw"][0]["workload"] = workload({"transactions": 1}, 1, 1)
     for name in inputs["validator_names"]:
-        inputs["samples"][name] = [sample(1_000, ticks=0), sample(65_000, ticks=200)]
+        inputs["samples"][name] = [sample(t, ticks=int(200 * (t - 1_000) / 64_000))
+                                   for t in range(1_000, 66_000, 5_000)]
     assert failed_checks(inputs) == ["C1"]
     assert detail(inputs, "C1")["violations"] == [
         {"step": "s", "gap_ms": 62_000, "view": 0, "allowed_ms": 45_000,
@@ -2715,7 +2723,7 @@ def test_preflight_script_is_read_only_and_reads_real_facts(tmp_path):
 
 
 def test_chain_preflight_asks_every_host_before_anything_is_copied():
-    recorder = Recorder(stdout="machine_id_sha256=same\nnode_processes=0\nwork_dir_entries=0\n"
+    recorder = Recorder(stdout="machine_id_sha256=same\nnode_processes=0\nwork_dir_entries=absent\n"
                                "free_kb=9000000\nports_in_use=0\nmissing_tools=none\n")
     chain, _ = machines_chain(runner=recorder)
     problems = chain.preflight(parallel=1)
@@ -2774,7 +2782,9 @@ def test_one_dead_machine_costs_its_own_clean_up_and_nothing_else(tmp_path):
     report_ = chain.clean_up(tmp_path, remove_remote=True)
     assert "still running" in report_["problems"][0]["error"]
     assert report_["hosts_not_cleaned"] == ["validator-0", "validator-1"]
-    assert {p["phase"] for p in report_["problems"]} == {"kill rpc", "kill node"}
+    assert {p["phase"] for p in report_["problems"]} == {"kill rpc", "kill node", "remove the run's folder"}
+    assert not any("rm -rf" in " ".join(c) for c in stubborn.commands)
+    assert chain.created == [True, True]
 
 
 def test_node_and_rpc_commands_for_a_machine():
@@ -2813,9 +2823,9 @@ def test_deploy_sends_binary_snapshot_topology_and_keys_and_no_client_secret(tmp
     # The run's folder is created, not entered: one that is already there is not this run's. And it
     # is closed to other users before the key file arrives.
     first = " ".join(recorder.commands[0])
-    assert ("mkdir -p -- /var/tmp/postfiat-perfsim/RUN && mkdir -m 0700 "
-            "/var/tmp/postfiat-perfsim/RUN/validator-0 && mkdir /var/tmp/postfiat-perfsim/RUN/validator-0/bin"
-            in first)
+    assert ("mkdir -m 0700 -- /var/tmp/postfiat-perfsim/RUN/validator-0 && "
+            "mkdir -- /var/tmp/postfiat-perfsim/RUN/validator-0/bin" in first)
+    assert ".perfsim-owner" in first and ".perfsim-created-parent" in first
     assert chain.created == [True, True, True]
     assert not any("faucet" in " ".join(c) or ".seed" in " ".join(c) for c in recorder.commands)
     # A folder that is there already: the run fails, and the folder is not this run's to remove.
@@ -2881,6 +2891,7 @@ class MachineScript:
         self.facts = {address: f"machine-{index}" for index, address in enumerate(ADDRESSES[:count])}
         self.preflight_lines = list(preflight)
         self.tunnels = []
+        self.tunnel_commands = []
         self.chains = []
 
     def __call__(self, argv, *, timeout, input_text=None):
@@ -2930,8 +2941,9 @@ class MachineScript:
                                     if other != index) + f"reach_done {self.count - 1}\n")
         return done()
 
-    def open_tunnel(self, _argv):
+    def open_tunnel(self, argv):
         """The client's end of a forward: a real process of this test's, so that ending it is real."""
+        self.tunnel_commands.append(list(argv))
         process = subprocess.Popen(["sleep", "300"], start_new_session=True)
         self.tunnels.append(process)
         return process
@@ -3080,7 +3092,8 @@ def normalize(argv, run_dir):
     the tip of block 1, the port of a forward) replaced by a placeholder, and
     with quoting aside: a placeholder is quoted where the value is not."""
     text = " ".join(shlex.quote(part) for part in argv).replace(str(run_dir), "runs/<run id>")
-    text = re.sub(r"\b[0-9a-f]{64,96}\b", "HASH", re.sub(r"127\.0\.0\.1:\d{5}:127\.0\.0\.1", "PORT", text))
+    text = re.sub(r"\b[0-9a-f]{64,96}\b", "HASH",
+                  re.sub(r"127\.0\.0\.1:(?:\d{5}|<free local port>):127\.0\.0\.1", "PORT", text))
     text = text.replace("<sha256>", "HASH").replace("<tip hash>", "HASH").replace("<state root>", "HASH")
     return text.replace("'", "").replace('"', "")
 
@@ -3104,6 +3117,11 @@ def test_the_plan_is_what_a_run_sends_in_the_order_it_sends_it(tmp_path, monkeyp
                    if repeat != "client"]
         assert squeeze([normalize(command, run.run_dir) for command in recorded]) == \
             squeeze([normalize(command, run.run_dir) for command in planned])
+        # The client-side forward command also matches what `plan` printed (with its port placeholder).
+        planned_forward = next(argv for title, argv, repeat in chain.plan(1, sha256_file(run.node_bin))
+                               if repeat == "client" and title.startswith("forward the RPC"))
+        executed_forward = next(argv for argv in script.tunnel_commands if f"bench@{ADDRESSES[1]}" in " ".join(argv))
+        assert normalize(executed_forward, run.run_dir) == normalize(planned_forward, run.run_dir)
         # The forwards the run opened on the client were closed, and nothing is left on a host.
         assert len(script.tunnels) == script.count and all(p.poll() is not None for p in script.tunnels)
         assert chain.tunnels == [] and chain.created == [False] * script.count
@@ -3254,6 +3272,8 @@ def test_state_file_is_enough_to_reach_every_host_again(tmp_path):
         assert sum("kill -KILL" in " ".join(c) for c in mine) == len(services)
         assert any("rm -rf -- /var/tmp/postfiat-perfsim/RUN/validator-" in " ".join(c)
                    for c in mine) is removed
+    # A successful `stop --remove-remote` clears ownership state; rewrite state to test a dead host.
+    (tmp_path / "run-state.json").write_text(json.dumps(state))
     dead = Recorder(dead={ADDRESSES[2]})
     problems = stop_run(tmp_path, runner=dead, log=lambda _m: None)
     assert {p["host"] for p in problems} == {"validator-2"}
@@ -3876,3 +3896,608 @@ def test_the_offer_signer_is_given_the_request_the_sender_sent(tmp_path, monkeyp
     assert sent[1][1] == "wallet-sign-asset-transaction" and "--quote-request" not in sent[1]
     sender._sign("transfer", response)
     assert sent[2][1] == "wallet-sign-transfer" and "--quote-request" not in sent[2]
+
+
+# =============================================================================
+# Review rv-521-3 fixes (each test below fails on commit 160f1ef78)
+# =============================================================================
+
+def test_compare_and_loader_reject_damaged_first_reference_with_empty_steps(tmp_path):
+    """Review rv-521-3, blocker 1a (finding 3): emptying only the first
+    reference's `steps` array while leaving template and C5 detail intact gave
+    PASS exit 0 against a threefold-slower candidate without comparing a single
+    time."""
+
+    ref1 = result_fixture(run_id="ref-1")
+    ref1["checks"].append({"id": "C5", "rule": "whole workload", "pass": True,
+                           "detail": {"steps": [{"step": "transfer-L0", "confirmed": 50,
+                                                 "attempted": 50, "complete": True}]}})
+    ref2 = scaled(result_fixture(run_id="ref-2"), 1.02)
+    ref2["checks"].append({"id": "C5", "rule": "whole workload", "pass": True,
+                           "detail": {"steps": [{"step": "transfer-L0", "confirmed": 50,
+                                                 "attempted": 50, "complete": True}]}})
+    slow = scaled(new_build("cand-slow"), 3.0)
+    slow["checks"].append({"id": "C5", "rule": "whole workload", "pass": True,
+                           "detail": {"steps": [{"step": "transfer-L0", "confirmed": 50,
+                                                 "attempted": 50, "complete": True}]}})
+    damaged = copy.deepcopy(ref1)
+    damaged["steps"] = []
+
+    # Loader refuses damaged reference before comparison starts.
+    problems = report.result_problems(damaged)
+    assert problems and any("lacks template step" in p for p in problems)
+    p_cand = tmp_path / "cand.json"
+    p_dmg = tmp_path / "dmg.json"
+    p_ref2 = tmp_path / "ref2.json"
+    p_cand.write_text(json.dumps(slow))
+    p_dmg.write_text(json.dumps(damaged))
+    p_ref2.write_text(json.dumps(ref2))
+    assert cli_main(["compare", str(p_cand), str(p_dmg), "--old-repeat", str(p_ref2)]) == 2
+
+    # Even direct `report.compare` refuses it: NOT COMPARABLE, never PASS.
+    out = report.compare(slow, [damaged, ref2])
+    assert out["verdict"] == "NOT COMPARABLE" and out["exit_code"] == 4
+    assert out["pass"] is False and out["times_judged_against_a_measured_spread"] is False
+    assert any("lacks template step" in r for r in out["not_comparable_because"])
+
+    # Also validate extra/unexpected step and incomplete reference coverage.
+    extra_step = copy.deepcopy(ref1)
+    extra_step["steps"].append({**ref1["steps"][0], "name": "invented-step"})
+    assert report.compare(slow, [extra_step, ref2])["verdict"] == "NOT COMPARABLE"
+    bad_cov = copy.deepcopy(ref1)
+    bad_cov["steps"][0]["workload"]["complete"] = False
+    assert report.compare(slow, [bad_cov, ref2])["verdict"] == "NOT COMPARABLE"
+
+
+def test_compare_refuses_candidate_used_as_its_own_reference():
+    """Review rv-521-3, blocker 1a (finding 3): an unchanged candidate could
+    serve as one of its own two references."""
+
+    r1 = result_fixture(run_id="same-1")
+    r2 = scaled(result_fixture(run_id="same-2"), 1.01)
+    out = report.compare(r2, [r1, copy.deepcopy(r2)])
+    assert out["verdict"] == "NOT COMPARABLE" and out["exit_code"] == 4
+    assert any("cannot be its own reference" in r for r in out["not_comparable_because"])
+    out_single = report.compare(r1, copy.deepcopy(r1))
+    assert out_single["verdict"] == "NOT COMPARABLE" and out_single["exit_code"] == 4
+
+
+def test_compare_never_passes_when_no_time_was_judged():
+    """Review rv-521-3, blocker 1a (finding 3): compare must never report PASS
+    unless times were actually judged against a measured spread."""
+
+    def strip_times(run):
+        step = run["steps"][0]
+        empty = {"count": 0, "min": None, "q1": None, "median": None, "q3": None,
+                 "p95": None, "p99": None, "max": None, "mean": None, "too_few_for": []}
+        step["time_to_confirm_s"] = dict(empty)
+        step["time_until_final_s"] = dict(empty)
+        step["blocks"]["gap_s"] = dict(empty)
+        step["blocks"]["make_block_s"] = dict(empty)
+        step["throughput_tps"] = None
+        return run
+
+    old = [strip_times(result_fixture(run_id="o1")), strip_times(result_fixture(run_id="o2"))]
+    cand = strip_times(new_build("cand"))
+    out = report.compare(cand, old)
+    assert out["times_judged_against_a_measured_spread"] is False
+    assert out["verdict"] == "NOT DECIDED" and out["exit_code"] == 3 and out["pass"] is False
+    assert "no time or rate was judged" in report.headline(out)
+
+
+def test_compare_handles_mixed_candidate_repeats_with_missing_p95_without_typeerror():
+    """Review rv-521-3, blocker 1a (finding 3): a mixed candidate repeat with
+    one present p95 and one legitimately unavailable p95 raised TypeError."""
+
+    old = two_references()
+    cand_full = new_build("c1")
+    cand_short = new_build("c2")
+    cand_short["steps"][0]["blocks"]["make_block_s"] = series(0.3, count=39)  # p95=None, too_few_for=['p95','p99']
+    out = report.compare([cand_full, cand_short], old)
+    assert out["verdict"] == "NOT DECIDED" and out["exit_code"] == 3
+    mk_p95 = row(out, "time to make a block, p95")
+    assert mk_p95["verdict"] == "not decided" and "too few observations" in (mk_p95["reason"] or "")
+
+    # A candidate repeat genuinely missing p95 (not `too_few_for` and not `withheld`) must FAIL, not crash.
+    cand_broken = new_build("c3")
+    cand_broken["steps"][0]["blocks"]["make_block_s"]["p95"] = None
+    cand_broken["steps"][0]["blocks"]["make_block_s"]["too_few_for"] = ["p99"]
+    out_missing = report.compare([cand_full, cand_broken], old)
+    assert out_missing["verdict"] == "FAIL" and out_missing["exit_code"] == 1
+    assert row(out_missing, "time to make a block, p95")["verdict"] == "missing"
+
+
+def test_run_against_publishes_result_with_comparison_in_one_write(tmp_path, monkeypatch):
+    """Review rv-521-3, KPI colors / open work 1: `run --against` must not first
+    publish raw PASS and then rewrite `result.json` with the comparison."""
+
+    import postfiat_perfsim.runner as runner_module
+
+    published_results = []
+    real_write_atomic = runner_module.write_atomic
+
+    def spy_write_atomic(path, text):
+        if Path(path).name == "result.json":
+            published_results.append(json.loads(text))
+        return real_write_atomic(path, text)
+
+    monkeypatch.setattr(runner_module, "write_atomic", spy_write_atomic)
+    base = result_fixture(run_id="ref-1")
+    ref2 = scaled(result_fixture(run_id="ref-2"), 1.02)
+    cand = new_build("cand-live", types_headline="2 of 3 transaction types measured")
+    run = fake_run(tmp_path, lambda _run: None)
+    run.against = [base, ref2]
+    run.build_result = lambda *_a, **_kw: copy.deepcopy(cand)
+    res = run.execute()
+    assert len(published_results) == 1
+    assert published_results[0]["comparison"]["verdict"] == "PASS"
+    assert published_results[0]["comparison"]["times_judged_against_a_measured_spread"] is True
+    assert published_results[0]["outcome"] == "PASS"
+    assert res["comparison"]["reference_run_ids"] == ["ref-1", "ref-2"]
+
+
+def test_stop_kill_never_signals_a_reused_session_or_its_children(tmp_path):
+    """Review rv-521-3, blocker 1b (finding 4): the KILL path scanned and
+    signalled the recorded session even after recognizing a reused PID, exposing
+    an unrelated session that now owns that PID."""
+
+    host = LocalHost(name="v", address="127.0.0.1", work_dir=str(tmp_path))
+    # Unrelated process that leads its OWN session and has a child in it.
+    other = subprocess.Popen(["sh", "-c", "sleep 300 & wait"], start_new_session=True)
+    try:
+        time.sleep(0.25)
+        other_start = starttime_of(other.pid)
+        other_members_before = subprocess.run(
+            ["ps", "-o", "pid=", "-s", str(other.pid)], capture_output=True, text=True
+        ).stdout.split()
+        assert len(other_members_before) >= 2
+        # Point svc.pid / svc.start at other.pid with an older start time (reused session!).
+        (tmp_path / "svc.pid").write_text(f"{other.pid}\n")
+        (tmp_path / "svc.start").write_text(f"{other.pid} {other_start - 10} {other.pid}\n")
+        assert host.alive("svc") is False
+        host.sh(host.stop_script("svc", "TERM"))
+        host.sh(host.stop_script("svc", "KILL"))
+        time.sleep(0.3)
+        assert other.poll() is None
+        other_members_after = subprocess.run(
+            ["ps", "-o", "pid=", "-s", str(other.pid)], capture_output=True, text=True
+        ).stdout.split()
+        assert set(other_members_before) <= set(other_members_after)
+    finally:
+        try:
+            os.killpg(other.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        other.wait()
+
+    # Case 2: unrelated session whose leader already exited (`state=gone`), leaving
+    # an unrelated child in session `orphan_sid` without POSTFIAT_PERFSIM_OWNER.
+    child_pid_file = tmp_path / "unrelated-child.pid"
+    launcher = subprocess.Popen(
+        ["sh", "-c", f"sleep 300 >/dev/null 2>&1 < /dev/null & echo $! > {shlex.quote(str(child_pid_file))}"],
+        start_new_session=True,
+    )
+    orphan_sid = launcher.pid
+    launcher.wait(timeout=5)
+    deadline = time.monotonic() + 5
+    while not child_pid_file.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    unrelated_child = int(child_pid_file.read_text().strip())
+    try:
+        (tmp_path / "svc.pid").write_text(f"{orphan_sid}\n")
+        (tmp_path / "svc.start").write_text(f"{orphan_sid} 1 {orphan_sid}\n")
+        host.sh(host.stop_script("svc", "KILL"))
+        time.sleep(0.2)
+        assert Path(f"/proc/{unrelated_child}/stat").exists()  # unrelated orphan untouched!
+    finally:
+        try:
+            os.kill(unrelated_child, signal.SIGKILL)
+        except OSError:
+            pass
+
+    # Case 3: OUR spawned service whose leader is SIGKILLed leaving OUR child in our session.
+    host.spawn("ours", ["sh", "-c", "sleep 300 & wait"], max_seconds=120)
+    time.sleep(0.3)
+    our_sid = int((tmp_path / "ours.pid").read_text().strip())
+    # Kill only the session leader (timeout); children keep POSTFIAT_PERFSIM_OWNER and our_sid.
+    os.kill(our_sid, signal.SIGKILL)
+    time.sleep(0.3)
+    host.sh(host.stop_script("ours", "KILL"))
+    remaining = subprocess.run(
+        ["ps", "-o", "pid=,stat=", "-s", str(our_sid)], capture_output=True, text=True
+    ).stdout
+    live_remaining = [line for line in remaining.splitlines() if line.split() and not line.split()[1].startswith("Z")]
+    assert live_remaining == []
+
+
+def test_recovery_waits_for_ssh_forward_and_checks_port(tmp_path):
+    """Review rv-521-3, blocker 1b (finding 4): recovery sent TERM to an SSH
+    forward without waiting, escalating to KILL, or checking the port."""
+
+    port = chain_module.free_port(31500, 32600)
+    # Process that binds `port` and ignores SIGTERM so recovery MUST wait, escalate
+    # to SIGKILL, and confirm the port is closed.
+    stubborn = subprocess.Popen([
+        sys.executable, "-c",
+        f"import signal, socket, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        f"s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); "
+        f"s.bind(('127.0.0.1', {port})); s.listen(1); print('READY', flush=True); time.sleep(300)",
+    ], stdout=subprocess.PIPE, text=True)
+    try:
+        assert stubborn.stdout.readline().strip() == "READY"
+        assert not chain_module.port_closed(port)
+        st = starttime_of(stubborn.pid)
+        state = {
+            "schema": "postfiat-performance-simulator-run-state-v2",
+            "chain_id": "test-chain",
+            "hosts": [],
+            "tunnels": [{"host": "validator-0", "local_port": port, "remote_port": 27650,
+                         "pid": stubborn.pid, "starttime": st}],
+        }
+        (tmp_path / "run-state.json").write_text(json.dumps(state))
+        # Shorten wait_s via monkeypatch? No, wait_s=10s is fine or test via close_tunnel_entry directly + stop_run.
+        orig_close = chain_module.close_tunnel_entry
+        problems = stop_run(tmp_path, log=lambda _m: None)
+        assert problems == []
+        assert stubborn.wait(timeout=5) is not None
+        assert chain_module.port_closed(port)
+        updated = json.loads((tmp_path / "run-state.json").read_text())
+        assert updated["tunnels"] == []
+        assert orig_close is chain_module.close_tunnel_entry
+    finally:
+        if stubborn.poll() is None:
+            stubborn.kill()
+            stubborn.wait()
+
+
+def test_cleanup_and_stop_preserve_recovery_evidence_on_stop_or_fetch_failure(tmp_path):
+    """Review rv-521-3, blocker 1b (finding 4): normal remote cleanup deleted
+    identity files and original logs even after a stop or fetch failure,
+    defeating retry; recovery with `--remove-remote` did the same on stop failure."""
+
+    # Case A: fetch failure during normal clean_up must NOT remove remote dir.
+    class FailFetch(Recorder):
+        def __call__(self, argv, *, timeout, input_text=None):
+            self.commands.append(list(argv))
+            if argv[0] == "scp" and "loop-events.jsonl" in " ".join(argv):
+                return subprocess.CompletedProcess(argv, 1, "", "scp lost connection")
+            return subprocess.CompletedProcess(argv, 0, "gone\n", "")
+
+    rec = FailFetch()
+    chain, _ = machines_chain(2, runner=rec)
+    chain.created = [True, True]
+    chain.started = [["node"], ["node"]]
+    chain.ran = [{"node"}, {"node"}]
+    rep = chain.clean_up(tmp_path / "out", remove_remote=True)
+    assert any(p["phase"] == "fetch loop-events.jsonl" for p in rep["problems"])
+    assert not any("rm -rf" in " ".join(c) for c in rec.commands)
+    assert chain.created == [True, True]
+
+    # Case B: stop_run with --remove-remote must NOT remove remote dir when kill fails.
+    class FailKill(Recorder):
+        def __call__(self, argv, *, timeout, input_text=None):
+            self.commands.append(list(argv))
+            if "kill -KILL" in " ".join(argv):
+                return subprocess.CompletedProcess(argv, 1, "", "still running")
+            return subprocess.CompletedProcess(argv, 0, "zombie\n", "")
+
+    fk = FailKill()
+    chain2, hosts2 = machines_chain(1, runner=fk)
+    chain2.created = [True]
+    chain2.started = [["node"]]
+    state_dir = tmp_path / "recover"
+    state_dir.mkdir()
+    (state_dir / "run-state.json").write_text(json.dumps(chain2.state()))
+    problems = stop_run(state_dir, remove_remote=True, runner=fk, log=lambda _m: None)
+    assert any(p["phase"] == "kill node" for p in problems)
+    assert any(p["phase"] == "remove" for p in problems)
+    assert not any("rm -rf" in " ".join(c) for c in fk.commands)
+    persisted = json.loads((state_dir / "run-state.json").read_text())
+    assert persisted["hosts"][0]["created"] is True
+    assert persisted["hosts"][0]["services"] == ["node"]
+
+
+def test_lost_acknowledgement_during_deploy_and_spawn_still_allows_safe_recovery(tmp_path):
+    """Review rv-521-3, open work 2: a lost SSH acknowledgement after remote
+    mkdir or spawn must still leave recovery able to clean up safely without
+    touching a stranger's folder."""
+
+    # Case A: mkdir transport drop (exit 255) marks created_uncertain + owner_token.
+    class DropMkdir(Recorder):
+        def __call__(self, argv, *, timeout, input_text=None):
+            self.commands.append(list(argv))
+            return subprocess.CompletedProcess(argv, 255, "", "Connection closed")
+
+    chain, _ = machines_chain(1, runner=DropMkdir())
+    chain.run_dir = tmp_path
+    with pytest.raises(HostError, match=r"command failed \(255\)"):
+        chain.deploy("ab" * 32, parallel=1)
+    assert chain.created == [False] and chain.created_uncertain == [True]
+    state = chain.state()
+    assert state["hosts"][0]["created_uncertain"] is True and state["owner_token"] == chain.chain_id
+
+    # Verify owner_token guard on a real filesystem: removes ours, refuses a stranger's.
+    ours = tmp_path / "uncertain" / "validator-0"
+    ours.mkdir(parents=True)
+    (ours / ".perfsim-owner").write_text("run-token-1\n")
+    h_ours = LocalHost(name="v", address="127.0.0.1", work_dir=str(ours))
+    h_ours.sh(h_ours.remove_script(owner_token="run-token-1"))
+    assert not ours.exists()
+
+    stranger = tmp_path / "stranger" / "validator-0"
+    stranger.mkdir(parents=True)
+    (stranger / "keep.txt").write_text("precious")
+    h_stranger = LocalHost(name="v", address="127.0.0.1", work_dir=str(stranger))
+    with pytest.raises(HostError, match=r"command failed \(4\)"):
+        h_stranger.sh(h_stranger.remove_script(owner_token="run-token-1"))
+    assert (stranger / "keep.txt").read_text() == "precious"
+
+    # Case B: lost ack during spawn leaves service recorded in state for recovery.
+    class DropAfterSpawn(Recorder):
+        def __call__(self, argv, *, timeout, input_text=None):
+            self.commands.append(list(argv))
+            text = " ".join(argv)
+            if ".start" in text and "cat " in text:
+                return subprocess.CompletedProcess(argv, 255, "", "Connection closed")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+    chain_s, _ = machines_chain(1, runner=DropAfterSpawn())
+    chain_s.created = [True]
+    with pytest.raises(HostError, match=r"command failed \(255\)"):
+        chain_s._spawn_service(0, "node", ["true"])
+    assert "node" in chain_s.started[0] and "node" in chain_s.spawn_uncertain[0]
+    # And stop_script with allow_absent=True exits 0 cleanly if spawn never reached the host.
+    empty_dir = tmp_path / "never-spawned"
+    empty_dir.mkdir()
+    h_empty = LocalHost(name="v", address="127.0.0.1", work_dir=str(empty_dir))
+    assert h_empty.sh(h_empty.stop_script("node", "KILL", allow_absent=True)).strip() == "absent"
+
+
+def test_remove_script_never_removes_preexisting_parent_and_stop_clears_state(tmp_path):
+    """Review rv-521-3, finding 1: cleanup called rmdir on the parent even when
+    the parent already existed, and successful `stop --remove-remote` left old
+    ownership flags in `run-state.json`."""
+
+    from postfiat_perfsim.hosts import SshHost
+
+    # Pre-existing empty parent must survive remove_script.
+    existing_parent = tmp_path / "preexisting-parent"
+    existing_parent.mkdir()
+    work_existing = existing_parent / "validator-0"
+    ssh_host = SshHost(name="validator-0", address=ADDRESSES[0], work_dir=str(work_existing))
+    chain = Chain(hosts=[ssh_host], node_bin=Path("/bin/true"), run_dir=tmp_path,
+                  chain_id="chain-parent-test", settings=NodeSettings(),
+                  p2p_base_port=26600, rpc_base_port=27650)
+    local_exec = LocalHost(name="validator-0", address="127.0.0.1", work_dir=str(work_existing))
+    local_exec.sh(chain.make_folder_script(0))
+    assert work_existing.is_dir() and not (work_existing / ".perfsim-created-parent").exists()
+    local_exec.sh(ssh_host.remove_script())
+    assert not work_existing.exists()
+    assert existing_parent.is_dir()  # pre-existing parent was NOT removed!
+
+    # Newly created parent IS removed once leaf is gone.
+    new_parent = tmp_path / "fresh-run-parent"
+    work_new = new_parent / "validator-0"
+    ssh_new = SshHost(name="validator-0", address=ADDRESSES[0], work_dir=str(work_new))
+    chain_new = Chain(hosts=[ssh_new], node_bin=Path("/bin/true"), run_dir=tmp_path,
+                      chain_id="chain-new-parent", settings=NodeSettings(),
+                      p2p_base_port=26600, rpc_base_port=27650)
+    local_new = LocalHost(name="validator-0", address="127.0.0.1", work_dir=str(work_new))
+    local_new.sh(chain_new.make_folder_script(0))
+    assert (work_new / ".perfsim-created-parent").exists()
+    local_new.sh(ssh_new.remove_script())
+    assert not work_new.exists() and not new_parent.exists()
+
+    # Successful `stop --remove-remote` clears ownership flags so a retry sends zero commands.
+    chain3, _ = machines_chain(2)
+    chain3.created = [True, True]
+    chain3.started = [["node"], ["rpc"]]
+    state_dir = tmp_path / "cleared-state"
+    state_dir.mkdir()
+    (state_dir / "run-state.json").write_text(json.dumps(chain3.state()))
+    rec1 = Recorder(stdout="gone\n")
+    assert stop_run(state_dir, remove_remote=True, runner=rec1, log=lambda _m: None) == []
+    saved = json.loads((state_dir / "run-state.json").read_text())
+    assert all(h["created"] is False and h["services"] == [] for h in saved["hosts"])
+    rec2 = Recorder(stdout="gone\n")
+    assert stop_run(state_dir, remove_remote=True, runner=rec2, log=lambda _m: None) == []
+    assert rec2.commands == []
+
+
+def test_preflight_refuses_failed_probes_and_existing_empty_work_dir(tmp_path):
+    """Review rv-521-3, finding 5: failed `ps` became zero through its pipeline,
+    failed `ss`/`df` could slip through or TypeError, and an existing empty
+    destination passed preflight."""
+
+    host = LocalHost(name="v", address="127.0.0.1", work_dir=str(tmp_path / "run" / "validator-0"))
+    script = host.preflight_script([26600, 27650])
+    # Simulate failing `ps`, failing `ss`/`netstat`, and failing `df`.
+    broken = parse_facts(host.sh(
+        "ps() { return 1; }; ss() { return 1; }; netstat() { return 1; }; df() { return 1; }; " + script
+    ))
+    assert broken["node_processes"] == "unknown"
+    assert broken["ports_in_use"] == "unknown"
+    assert broken["free_kb"] == "unknown"
+    problems = preflight_problems([host], [broken])
+    assert any("could not be counted" in p for p in problems)
+    assert any("ports cannot be checked" in p for p in problems)
+    assert any("free disk space could not be read" in p for p in problems)
+
+    # An existing empty destination folder must be refused at preflight.
+    _, hosts = machines_chain(1)
+    empty_problems = preflight_problems([hosts[0]], [fact("a", work_dir_entries=0)])
+    assert empty_problems and "already exists (empty)" in empty_problems[0]
+
+
+def test_machines_comparison_uses_preflight_machine_id_and_refuses_missing_ids():
+    """Review rv-521-3, finding 5: a failed post-deploy fact read left no
+    top-level machine ID while preflight's verified ID was nested, and two runs
+    lacking machine IDs compared as identical machines."""
+
+    def nested_only(ids):
+        return [{"name": f"validator-{i}",
+                 "machine": {"cpu_model": "c", "vcpus": 2,
+                             "preflight": {"machine_id_sha256": m}}}
+                for i, m in enumerate(ids)]
+
+    def no_ids():
+        return [{"name": f"validator-{i}", "machine": {"cpu_model": "c", "vcpus": 2}}
+                for i in range(2)]
+
+    old = [result_fixture(run_id=f"o{i}", mode="machines", validators=nested_only(["m1", "m2"]))
+           for i in (1, 2)]
+    same = report.compare(new_build(mode="machines", validators=nested_only(["m1", "m2"])), old)
+    assert same["verdict"] == "PASS"
+    diff = report.compare(new_build(mode="machines", validators=nested_only(["m1", "m9"])), old)
+    assert diff["verdict"] == "NOT COMPARABLE"
+
+    # Both runs missing machine IDs must NEVER compare as "same machines".
+    old_blank = [result_fixture(run_id=f"b{i}", mode="machines", validators=no_ids()) for i in (1, 2)]
+    cand_blank = new_build(mode="machines", validators=no_ids())
+    out = report.compare(cand_blank, old_blank)
+    assert out["verdict"] == "NOT COMPARABLE"
+    assert any("lacks a machine id" in r for r in out["not_comparable_because"])
+
+
+def test_c9_validates_against_configured_sample_interval_and_requires_usable_fields():
+    """Review rv-521-3, finding 6: keeping only first and last of 36 readings
+    passed all checks, keeping timestamp-only lines with no service/resource
+    fields also passed all checks, and C4 defaulted absent service status to up."""
+
+    # Case A: 35-second run at sample_interval_s=1 with only first & last sample kept.
+    sparse = small_run(blocks=35)
+    sparse["rules"] = {"sample_interval_s": 1.0}
+    for name in sparse["validator_names"]:
+        sparse["samples"][name] = [sparse["samples"][name][0], sparse["samples"][name][-1]]
+    assert failed_checks(sparse) == ["C9"]
+    assert any(item.get("problem") == "a hole between two samples"
+               for item in detail(sparse, "C9")["incomplete"])
+
+    # Case B: two timestamps with NO service or resource data.
+    bare = small_run(blocks=6)
+    bare["rules"] = {"sample_interval_s": 1.0}
+    for name in bare["validator_names"]:
+        bare["samples"][name] = [{"unix_ms": 9_000}, {"unix_ms": 16_000}]
+    out = metrics.evaluate(**bare)
+    failed = [c["id"] for c in out["checks"] if not c["pass"]]
+    assert "C4" in failed and "C9" in failed
+    assert out["validators"][0]["node_unknown_samples"] == 2
+    assert out["validators"][0]["rpc_unknown_samples"] == 2
+    assert out["validators"][0]["node_down_samples"] == 0  # unknown, not silently up or mislabelled down
+    assert out["memory_per_validator_mb"]["count"] == 0
+
+
+def test_unread_clock_produces_strict_json_null_with_reason_and_no_double_doubling():
+    """Review rv-521-3, finding 8: an unread end clock emitted numeric gap_s
+    with `clock_error_ms_at_most=Infinity` (rejected by strict JSON), and
+    long_run_numbers doubled an already doubled gap clock bound."""
+
+    raw = long_inputs()
+    unread_end = {
+        "validator-0": clock_reading(0.0),
+        "validator-1": {"start": {"offset_ms": 0.0, "uncertainty_ms": 5.0, "client_unix_ms": 9_000},
+                        "end": {"offset_ms": None, "uncertainty_ms": None, "client_unix_ms": None}},
+    }
+    out = metrics.evaluate(**raw, clocks=unread_end)
+    # Must serialize under strict JSON (allow_nan=False).
+    serialized = json.dumps(out, allow_nan=False)
+    assert "Infinity" not in serialized
+    gap = out["steps"][0]["blocks"]["gap_s"]
+    assert gap["median"] is None and gap["clock_error_ms_at_most"] is None and gap.get("withheld")
+    assert out["long_run"]["gap"]["verdict"] == "undecidable"
+    assert out["long_run"]["gap"]["first_quarter_median_ms"] is None
+
+    # No double-doubling: clock_error=40 ms -> gap_error=80 ms <= 100 ms (10% of 1,000 ms gap) -> holds!
+    within = {"validator-0": {"start": {"offset_ms": 0.0, "uncertainty_ms": 10.0, "client_unix_ms": 9_000},
+                              "end": {"offset_ms": 30.0, "uncertainty_ms": 10.0, "client_unix_ms": 700_000}},
+              "validator-1": clock_reading(0.0)}
+    out_ok = metrics.evaluate(**raw, clocks=within)
+    assert out_ok["clock_error_ms_at_most"] == 40.0
+    assert out_ok["steps"][0]["blocks"]["gap_s"]["clock_error_ms_at_most"] == 80.0
+    assert out_ok["long_run"]["gap"]["verdict"] == "holds"
+
+    # clock_error=60 ms -> gap_error=120 ms > 100 ms -> undecidable, citing 120 ms (not 240 ms).
+    over = {"validator-0": {"start": {"offset_ms": 0.0, "uncertainty_ms": 10.0, "client_unix_ms": 9_000},
+                            "end": {"offset_ms": 50.0, "uncertainty_ms": 10.0, "client_unix_ms": 700_000}},
+            "validator-1": clock_reading(0.0)}
+    out_over = metrics.evaluate(**raw, clocks=over)
+    assert out_over["long_run"]["gap"]["verdict"] == "undecidable"
+    assert "120 ms apart" in out_over["long_run"]["gap"]["undecidable_because"]
+
+
+def test_compare_propagates_clock_uncertainty_and_matches_run_against_on_undecidable_c1(tmp_path, monkeypatch):
+    """Review rv-521-3, finding 8: comparator ignored `clock_error_ms_at_most`,
+    and standalone `compare` returned FAIL on a valid candidate with only an
+    undecidable C1 while `run --against` returned NOT DECIDED."""
+
+    old = two_references()  # gap_s median = 0.5 s (o1) and 0.52 s (o2), limit ~14.2%
+    # Candidate with 150 ms clock error on a 0.5 s gap = 30% uncertainty (> limit!):
+    # unchanged 0% shift MUST be NOT DECIDED (never false PASS).
+    uncertain = new_build("c-unc")
+    uncertain["steps"][0]["blocks"]["gap_s"]["clock_error_ms_at_most"] = 150.0
+    out_unc = report.compare(uncertain, old)
+    gap_row = row(out_unc, "gap between blocks, median")
+    assert gap_row["verdict"] == "not decided" and gap_row["clock_uncertainty_pct"] == 30.0
+    assert out_unc["verdict"] == "NOT DECIDED" and report.WHY_CLOCK in out_unc["not_enough_evidence_by_kind"]
+
+    # A 20% shift inside 30% clock uncertainty MUST NOT falsely FAIL.
+    shifted = new_build("c-shift")
+    shifted["steps"][0]["blocks"]["gap_s"] = {**series(0.60), "clock_error_ms_at_most": 150.0}
+    out_shift = report.compare(shifted, old)
+    assert row(out_shift, "gap between blocks, median")["verdict"] == "not decided"
+    assert out_shift["verdict"] == "NOT DECIDED"
+
+    # A 60% slowdown (60% - 30% = 30% > limit) STILL fails cleanly.
+    really_slow = new_build("c-slow")
+    really_slow["steps"][0]["blocks"]["gap_s"] = {**series(0.80), "clock_error_ms_at_most": 150.0}
+    out_slow = report.compare(really_slow, old)
+    assert row(out_slow, "gap between blocks, median")["verdict"] == "worse"
+    assert out_slow["verdict"] == "FAIL"
+
+    # Candidate with ONLY an undecidable C1 (valid run, no failed decidable checks):
+    # BOTH standalone `compare` AND `run --against` must return NOT DECIDED (exit 3).
+    undec_c1 = new_build("c-undec-c1", **{
+        "pass": False, "outcome": "NOT DECIDED", "undecidable": ["C1"],
+        "checks": [{"id": "C1", "rule": "no stop", "pass": False, "undecidable": True,
+                    "reason": "clocks moved"}],
+    })
+    out_c1 = report.compare(undec_c1, old)
+    assert out_c1["verdict"] == "NOT DECIDED" and out_c1["exit_code"] == 3
+    p_cand = tmp_path / "undec_c1.json"
+    p_o1 = tmp_path / "o1.json"
+    p_o2 = tmp_path / "o2.json"
+    p_cand.write_text(json.dumps(undec_c1))
+    p_o1.write_text(json.dumps(old[0]))
+    p_o2.write_text(json.dumps(old[1]))
+    assert cli_main(["compare", str(p_cand), str(p_o1), "--old-repeat", str(p_o2)]) == 3
+    # Same candidate WITH a real regression fails in BOTH entry points (exit 1).
+    undec_c1_slow = scaled(copy.deepcopy(undec_c1), 3.0)
+    assert report.compare(undec_c1_slow, old)["verdict"] == "FAIL"
+
+
+def test_plan_uses_port_placeholder_for_ssh_forward():
+    """Review rv-521-3, finding 10: the printed forward hardcoded 31000 + 20*i
+    while execution dynamically searches for a free port."""
+
+    chain, _ = machines_chain(3)
+    lines = dict(chain.plan_lines(1))
+    forward_cmd = lines["forward the RPC to this machine (an ssh -N that stays open until the run ends)"]
+    assert "<free local port>" in forward_cmd
+    assert "31020" not in forward_cmd
+
+
+def test_local_6_template_is_structurally_able_to_reach_comparison_pass():
+    """Requirement 3 & 4: local-6 has enough observations in every step to reach
+    a valid comparison PASS, while keeping C6 limits unchanged."""
+
+    tpl = load_template("local-6")
+    for step in tpl["steps"]:
+        if step["senders"] == 1:
+            assert step.get("transactions", 0) >= 41, f"{step['name']} needs >= 41 tx for >= 40 gaps"
+        else:
+            assert step.get("blocks", 0) >= 41, f"{step['name']} needs >= 41 blocks for >= 40 gaps"
+    # C6 limits unchanged per requirement 4.
+    assert tpl["long_run"] == {
+        "min_blocks": 200, "max_rise_pct": 20,
+        "max_rise_pct_per_1000_blocks": 20, "max_more_failed_proposals": 2,
+    }

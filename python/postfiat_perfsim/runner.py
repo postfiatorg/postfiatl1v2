@@ -29,12 +29,12 @@ from postfiat_rpc.client import PostFiatRpcClient
 
 from . import SCHEMA_RESULT, SCHEMA_TEMPLATE
 from . import metrics
-from .chain import Chain, ChainError, NodeSettings, process_starttime as chain_process_starttime, \
-    reserve_base_port, sha256_file
+from .chain import Chain, ChainError, NodeSettings, close_tunnel_entry, \
+    process_starttime as chain_process_starttime, reserve_base_port, sha256_file
 from .driver import LoadError, run_closed_loop
 from .hosts import (Host, Inventory, LocalHost, default_runner, host_from_state, known_hosts_text,
                     ssh_hosts)
-from .report import expected_outcome, headline, types_headline
+from .report import compare, expected_outcome, headline, types_headline
 from .senders import ALL_KEYS, MEASURED_KEYS, STUBS, Context, fresh_address, make_type
 from .txkit import Binaries, Sender, load_key_wallet
 
@@ -469,6 +469,7 @@ class Run:
                  node_bin: Path, sdk_bin: Path, out_root: Path, inventory: Inventory | None = None,
                  label: str | None = None, keep_remote: bool = False, keep_data: bool = False,
                  allow_mismatch: bool = False, force_template: bool = False,
+                 against: list[dict[str, Any]] | None = None,
                  log: Callable[[str], None] | None = None,
                  chain_factory: Callable[["Run", list[Host]], Chain] | None = None,
                  steps_runner: Callable[["Run"], None] | None = None,
@@ -490,6 +491,8 @@ class Run:
         self.keep_remote = keep_remote
         self.keep_data = keep_data
         self.allow_mismatch = allow_mismatch
+        self.against = list(against) if against else None
+        self.comparison_report: dict[str, Any] | None = None
         self.extra_label = label
         self.log = log or (lambda message: print(message, flush=True))
         self.chain_factory = chain_factory
@@ -933,7 +936,12 @@ class Run:
                 self._ports.release()
             try:
                 result = self.build_result(started, node_sha, end_state, alive, error)
-                self.write(result)
+                comparison_report = None
+                if self.against and result.get("outcome") in ("PASS", "NOT DECIDED"):
+                    comparison_report = compare(result, self.against)
+                    self.comparison_report = comparison_report
+                    self._attach_comparison(result, comparison_report)
+                self.write(result, comparison=comparison_report)
             except BaseException as failure:  # noqa: BLE001 - a result file is always written
                 result = self.minimal_result(started, node_sha, error,
                                              f"{type(failure).__name__}: {failure}")
@@ -1064,7 +1072,8 @@ class Run:
             samples=collected["samples"], end_state=end_state, alive=alive,
             sequence_check=self.sequence_check, type_checks=self.type_checks,
             rules={"long_run": self.template.get("long_run", {}),
-                   "max_unconfirmed_pct": self.template.get("max_unconfirmed_pct", 1.0)},
+                   "max_unconfirmed_pct": self.template.get("max_unconfirmed_pct", 1.0),
+                   "sample_interval_s": chain.settings.sample_interval_s},
             expected_loop_starts=(self.storage_activation or {}).get("expected_loop_starts", 1),
             m2_withheld=m2_withheld,
             clocks=({entry["host"]: entry for entry in self.clocks} if self.mode == "machines" else None))
@@ -1110,12 +1119,14 @@ class Run:
 
         if not self.owns_dir:
             self.claim_run_dir()
-        write_atomic(self.run_dir / "result.json", json.dumps(result, indent=1, sort_keys=False) + "\n")
+        write_atomic(self.run_dir / "result.json",
+                     json.dumps(result, indent=1, sort_keys=False, allow_nan=False) + "\n")
         with open(self.run_dir / "tx.jsonl", "w") as handle:
             for record in self.tx_records:
-                handle.write(json.dumps(record, separators=(",", ":")) + "\n")
+                handle.write(json.dumps(record, separators=(",", ":"), allow_nan=False) + "\n")
         if comparison is not None:
-            write_atomic(self.run_dir / "comparison.json", json.dumps(comparison, indent=1) + "\n")
+            write_atomic(self.run_dir / "comparison.json",
+                         json.dumps(comparison, indent=1, allow_nan=False) + "\n")
         if summary:
             manifest_keys = ("schema", "run_id", "label", "types_headline", "mode", "counted",
                              "rehearsal", "rehearsal_reason", "interrupted", "outcome", "pass",
@@ -1128,7 +1139,8 @@ class Run:
                                     for v in result["validators"]]
             manifest["steps"] = [{"name": s["name"], "started_utc": utc(s["started_unix_ms"]),
                                   "ended_utc": utc(s["ended_unix_ms"])} for s in result["steps"]]
-            write_atomic(self.run_dir / "manifest.json", json.dumps(manifest, indent=1) + "\n")
+            write_atomic(self.run_dir / "manifest.json",
+                         json.dumps(manifest, indent=1, allow_nan=False) + "\n")
             write_atomic(self.run_dir / "summary.md", render_summary(result))
         outcome = result.get("outcome") or ("INTERRUPTED" if result.get("interrupted")
                                             else ("PASS" if result["pass"] else "FAIL"))
@@ -1144,18 +1156,16 @@ class Run:
                  f"RESULT {verdict}" + (f" (failed checks: {', '.join(failed)})" if failed else "")
                  + (f" ({result['error']})" if result.get("error") else ""))
 
-    def record_comparison(self, report: dict[str, Any]) -> dict[str, Any]:
-        """Put what the comparison said into the result file, the summary and the
-        manifest, so that whatever reads `result.json` sees the comparison and
-        not only the run's own checks."""
-
-        result = json.loads((self.run_dir / "result.json").read_text())
+    @staticmethod
+    def _attach_comparison(result: dict[str, Any], report: dict[str, Any]) -> None:
         result["comparison"] = {
             "verdict": report["verdict"], "exit_code": report["exit_code"],
             "headline": headline(report), "compared_utc": utc(),
             "reference_run_ids": report["old"], "new_run_ids": report["new"],
             "same_binary": report["same_binary"],
-            "regressions": [row for row in report["rows"] if row["verdict"] in ("worse", "missing") and row["decides"]],
+            "times_judged_against_a_measured_spread": report.get("times_judged_against_a_measured_spread"),
+            "regressions": [row for row in report["rows"]
+                            if row["verdict"] in ("worse", "missing", "different workload") and row["decides"]],
             "not_judged": [{"number": row["number"], "reason": row.get("reason")} for row in report["rows"]
                            if row["verdict"] == "not decided"],
             "rows_not_judged": report["not_decided"], "rows_worse": report["worse_that_decide"],
@@ -1166,6 +1176,14 @@ class Run:
         # The outcome is the stricter of the run's own result and the comparison (the one rule
         # `result_problems` holds a result file to when it is read back).
         result["outcome"] = expected_outcome(result)
+
+    def record_comparison(self, report: dict[str, Any]) -> dict[str, Any]:
+        """Put what the comparison said into the result file, the summary and the
+        manifest, so that whatever reads `result.json` sees the comparison and
+        not only the run's own checks."""
+
+        result = json.loads((self.run_dir / "result.json").read_text())
+        self._attach_comparison(result, report)
         self.write(result, comparison=report)
         return result
 
@@ -1177,45 +1195,88 @@ def stop_run(run_dir: Path, *, remove_remote: bool = False, runner=default_runne
     For a run whose simulator died without cleaning up (kill -9, power loss).
     Only what the state file says this run started is touched: a service is
     signalled only while it is still the process the run recorded (its pid, its
-    start time and its session are in the run's folder on the host), a folder
-    is removed only if the run made it, and a forward is ended only while its
-    pid still is the process the run started.
+    start time, its session and its owner marker are verified immediately before
+    every signal), a folder is removed only if the run made it AND every service
+    on that host has stopped cleanly, and a forward is ended by verified
+    identity, waited for, escalated to SIGKILL if needed and checked closed.
+    Updated ownership flags are persisted back to `run-state.json` on disk.
     """
 
-    state = json.loads((Path(run_dir) / "run-state.json").read_text())
+    state_path = Path(run_dir) / "run-state.json"
+    state = json.loads(state_path.read_text())
     if state.get("schema") != "postfiat-performance-simulator-run-state-v2":
         raise ValueError(
             f"{run_dir}/run-state.json was written before a run recorded what it started, so "
             "nothing can tell these services from any other process. Nothing is signalled; every "
             "service of a run ends by itself at its time limit.")
+
+    def save_state() -> None:
+        write_atomic(state_path, json.dumps(state, indent=1, allow_nan=False) + "\n")
+
     problems: list[dict[str, Any]] = []
+    owner_token = state.get("owner_token") or state.get("chain_id")
     for entry in state["hosts"]:
         host = host_from_state(entry, runner=runner)
-        for name in entry.get("services", []):
-            for signal_name in ("TERM", "KILL"):
-                try:
-                    host.sh(host.stop_script(name, signal_name), timeout=60.0)
-                except Exception as error:  # noqa: BLE001 - the other hosts are still stopped
-                    problems.append({"host": host.name, "phase": f"{signal_name.lower()} {name}",
-                                     "error": str(error)[:200]})
-                if signal_name == "TERM":
-                    deadline = time.monotonic() + 30.0
-                    while time.monotonic() < deadline and host.alive(name):
-                        time.sleep(0.3)
-        if remove_remote and host.kind != "local" and entry.get("created"):
+        uncertain_services = set(entry.get("services_uncertain") or ())
+        remaining_services: list[str] = []
+        host_stop_failed = False
+        for name in list(entry.get("services", [])):
+            allow_absent = name in uncertain_services
+            term_ok = True
             try:
-                host.sh(host.remove_script(), timeout=120.0)
+                host.sh(host.stop_script(name, "TERM", allow_absent=allow_absent), timeout=60.0)
+            except Exception as error:  # noqa: BLE001 - the other hosts are still stopped
+                term_ok = False
+                problems.append({"host": host.name, "phase": f"term {name}",
+                                 "error": str(error)[:200]})
+            deadline = time.monotonic() + 30.0
+            while term_ok and time.monotonic() < deadline and host.alive(name):
+                time.sleep(0.3)
+            try:
+                host.sh(host.stop_script(name, "KILL", allow_absent=allow_absent), timeout=60.0)
             except Exception as error:  # noqa: BLE001
-                problems.append({"host": host.name, "phase": "remove", "error": str(error)[:200]})
-            log(f"{host.name}: stopped and removed")
+                host_stop_failed = True
+                remaining_services.append(name)
+                problems.append({"host": host.name, "phase": f"kill {name}",
+                                 "error": str(error)[:200]})
+            else:
+                uncertain_services.discard(name)
+                if isinstance(entry.get("service_identities"), dict):
+                    entry["service_identities"].pop(name, None)
+        entry["services"] = remaining_services
+        if "services_uncertain" in entry:
+            entry["services_uncertain"] = sorted(uncertain_services)
+        save_state()
+        if remove_remote and host.kind != "local" and (entry.get("created") or entry.get("created_uncertain")):
+            if host_stop_failed or remaining_services:
+                problems.append({
+                    "host": host.name, "phase": "remove",
+                    "error": "skipped removal to preserve identity files because a service could not be stopped",
+                })
+                log(f"{host.name}: stop incomplete; remote folder preserved for retry")
+            else:
+                script = (host.remove_script() if entry.get("created")
+                          else host.remove_script(owner_token=owner_token))
+                try:
+                    host.sh(script, timeout=120.0)
+                except Exception as error:  # noqa: BLE001
+                    problems.append({"host": host.name, "phase": "remove", "error": str(error)[:200]})
+                    log(f"{host.name}: stopped (removal failed)")
+                else:
+                    entry["created"] = False
+                    if "created_uncertain" in entry:
+                        entry["created_uncertain"] = False
+                    save_state()
+                    log(f"{host.name}: stopped and removed")
         else:
             log(f"{host.name}: stopped")
-    for entry in state.get("tunnels", []):
-        pid, starttime = entry.get("pid"), entry.get("starttime")
-        if starttime is not None and chain_process_starttime(pid) == starttime:
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except OSError as error:
-                problems.append({"host": entry.get("host"), "phase": "close the RPC forward",
-                                 "error": str(error)[:200]})
+    remaining_tunnels: list[dict[str, Any]] = []
+    for entry in list(state.get("tunnels", [])):
+        problem = close_tunnel_entry(entry)
+        if problem is not None:
+            remaining_tunnels.append(entry)
+            problems.append({"host": entry.get("host"), "phase": "close the RPC forward",
+                             "error": problem})
+    state["tunnels"] = remaining_tunnels
+    save_state()
     return problems

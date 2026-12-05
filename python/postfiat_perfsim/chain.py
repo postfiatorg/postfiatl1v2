@@ -250,8 +250,71 @@ def process_starttime(pid: int) -> int | None:
         return None
 
 
+def process_alive_with_starttime(pid: int, starttime: int | None) -> bool:
+    """True only while `pid` exists, is not a zombie, and still has `starttime`."""
+
+    if pid is None or starttime is None:
+        return False
+    try:
+        with open(f"/proc/{int(pid)}/stat") as handle:
+            fields = handle.read().rsplit(") ", 1)[1].split()
+            return fields[0] != "Z" and int(fields[19]) == int(starttime)
+    except (OSError, ValueError, IndexError):
+        return False
+
+
 def port_closed(port: int) -> bool:
     return ports_free([port])
+
+
+def close_tunnel_entry(entry: dict[str, Any], *, process: Any = None,
+                       wait_s: float = 10.0) -> str | None:
+    """End one SSH forward by verified `(pid, starttime)` (checked immediately
+    before every signal), wait for exit, escalate to SIGKILL if needed, wait
+    again, and verify its local port is released. Shared by normal cleanup and
+    post-crash `stop_run` recovery."""
+
+    pid, starttime = entry.get("pid"), entry.get("starttime")
+    if process_alive_with_starttime(pid, starttime):
+        try:
+            if process is not None:
+                if process_alive_with_starttime(pid, starttime):
+                    process.terminate()
+                try:
+                    process.wait(timeout=wait_s)
+                except subprocess.TimeoutExpired:
+                    if process_alive_with_starttime(pid, starttime):
+                        process.kill()
+                    process.wait(timeout=10)
+            else:
+                # Re-verify identity immediately before SIGTERM.
+                if process_alive_with_starttime(pid, starttime):
+                    os.kill(pid, signal.SIGTERM)
+                deadline = time.monotonic() + wait_s
+                while process_alive_with_starttime(pid, starttime) and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                # Re-verify identity immediately before SIGKILL.
+                if process_alive_with_starttime(pid, starttime):
+                    os.kill(pid, signal.SIGKILL)
+                    kill_deadline = time.monotonic() + 5.0
+                    while process_alive_with_starttime(pid, starttime) and time.monotonic() < kill_deadline:
+                        time.sleep(0.1)
+        except ProcessLookupError:
+            pass
+        except OSError as error:
+            return f"{type(error).__name__}: {error}"[:200]
+        if process_alive_with_starttime(pid, starttime):
+            return f"forward pid {pid} is still running after SIGKILL"
+    if entry.get("local_port") and not port_closed(entry["local_port"]):
+        return f"127.0.0.1:{entry['local_port']} is still held after the forward was ended"
+    return None
+
+
+def _is_uncertain_transport_error(error: HostError) -> bool:
+    """True when a HostError reflects a lost acknowledgement (timeout, OSError,
+    or SSH transport exit 255) rather than a definitive remote refusal."""
+    text = str(error)
+    return ("command did not finish" in text) or ("command failed (255)" in text)
 
 
 # The order services are stopped in: the sampler first, then the RPC, which
@@ -280,7 +343,10 @@ class Chain:
     # whether it created the host's work folder, and which services it started
     # there and has not stopped yet.
     created: list[bool] = field(default_factory=list)
+    created_uncertain: list[bool] = field(default_factory=list)
     started: list[list[str]] = field(default_factory=list)
+    spawn_uncertain: list[set[str]] = field(default_factory=list)
+    identities: list[dict[str, dict[str, Any]]] = field(default_factory=list)
     ran: list[set[str]] = field(default_factory=list)          # per host: every service started there
     stop_problems: list[dict[str, Any]] = field(default_factory=list)
     # Called whenever `created` or `started` changes: the run rewrites `run-state.json`.
@@ -290,12 +356,28 @@ class Chain:
 
     def __post_init__(self) -> None:
         self.created = [False] * self.count
+        self.created_uncertain = [False] * self.count
         self.started = [[] for _ in self.hosts]
+        self.spawn_uncertain = [set() for _ in self.hosts]
+        self.identities = [{} for _ in self.hosts]
         self.ran = [set() for _ in self.hosts]
         self._tunnel_processes: dict[int, Any] = {}
 
-    def _note_started(self, index: int, name: str) -> None:
-        self.started[index].append(name)
+    def _note_starting(self, index: int, name: str) -> None:
+        """Record a service BEFORE issuing remote spawn so a lost
+        acknowledgement still leaves recovery able to stop it."""
+        if name not in self.started[index]:
+            self.started[index].append(name)
+        self.spawn_uncertain[index].add(name)
+        self.ran[index].add(name)
+        self._changed()
+
+    def _note_started(self, index: int, name: str, identity: dict[str, Any] | None = None) -> None:
+        if name not in self.started[index]:
+            self.started[index].append(name)
+        self.spawn_uncertain[index].discard(name)
+        if identity is not None:
+            self.identities[index][name] = identity
         self.ran[index].add(name)
         self._changed()
 
@@ -403,14 +485,25 @@ class Chain:
     def make_folder_script(self, index: int) -> str:
         """Create the host's work folder. On a machine it must not exist: a
         folder that is there is not this run's, empty or not, and the run fails
-        rather than write into it or ever remove it."""
+        rather than write into it or ever remove it.
+
+        Records `.perfsim-owner` (the run's unique chain id) inside the newly
+        created work folder, and records `.perfsim-created-parent` ONLY when
+        this run itself created the parent directory so cleanup never calls
+        `rmdir` on a pre-existing parent."""
 
         host = self.hosts[index]
         work = shlex.quote(host.work_dir)
         if host.kind == "local":
             return f"mkdir -p {work}/bin && chmod 0700 {work}"
         parent = shlex.quote(str(Path(host.work_dir).parent))
-        return (f"mkdir -p -- {parent} && mkdir -m 0700 {work} && mkdir {work}/bin")
+        owner = shlex.quote(self.chain_id)
+        return (
+            f"created_parent=0; if [ ! -d {parent} ]; then mkdir -p -- {parent} || exit 1; created_parent=1; fi; "
+            f"mkdir -m 0700 -- {work} && mkdir -- {work}/bin && "
+            f"printf '%s\\n' {owner} > {work}/.perfsim-owner && "
+            f"if [ \"$created_parent\" = 1 ]; then : > {work}/.perfsim-created-parent; fi"
+        )
 
     def clear_ready_script(self, index: int) -> str:
         work = shlex.quote(self.hosts[index].work_dir)
@@ -487,13 +580,24 @@ class Chain:
             facts = list(pool.map(ask, range(self.count)))
         for host, fact in zip(self.hosts, facts):
             host.facts["preflight"] = fact
+            if fact.get("machine_id_sha256"):
+                host.facts["machine_id_sha256"] = fact["machine_id_sha256"]
         return preflight_problems(self.hosts, facts)
 
     def _deploy_one(self, index: int, binary_sha256: str) -> None:
         host = self.hosts[index]
         # The folder is this run's from the moment this succeeds, and not before.
-        host.sh(self.make_folder_script(index), timeout=60.0)
+        # If the SSH transport drops without an acknowledgement, record
+        # `created_uncertain` so recovery checks `.perfsim-owner` before touching it.
+        try:
+            host.sh(self.make_folder_script(index), timeout=60.0)
+        except HostError as error:
+            if host.kind != "local" and _is_uncertain_transport_error(error):
+                self.created_uncertain[index] = True
+                self._changed()
+            raise
         self.created[index] = True
+        self.created_uncertain[index] = False
         self._changed()
         key_file = self.genesis_dir / "validator-0" / "validator_keys.json"
         if key_file.exists():
@@ -501,20 +605,38 @@ class Chain:
         for local, remote in self.deploy_files(index):
             host.put(local, remote)
         host.sh(self.prepare_script(index, binary_sha256), timeout=600.0)
-        host.facts.update(host.read_facts())
+        post_facts = host.read_facts(check=(host.kind != "local"))
+        preflight_id = host.facts.get("machine_id_sha256")
+        if preflight_id and post_facts.get("machine_id_sha256") and post_facts["machine_id_sha256"] != preflight_id:
+            raise ChainError(f"{host.name}: machine id changed between preflight ({preflight_id}) "
+                             f"and deploy ({post_facts['machine_id_sha256']})")
+        host.facts.update({k: v for k, v in post_facts.items() if v is not None})
 
     def deploy(self, binary_sha256: str, *, parallel: int = 8) -> None:
         with ThreadPoolExecutor(max_workers=parallel) as pool:
             list(pool.map(lambda index: self._deploy_one(index, binary_sha256), range(self.count)))
+
+    def _spawn_service(self, index: int, name: str, argv: Sequence[str], *,
+                       env: dict[str, str] | None = None) -> None:
+        host = self.hosts[index]
+        self._note_starting(index, name)
+        try:
+            identity = host.spawn(name, argv, env=env, max_seconds=self.service_limit_s)
+        except HostError as error:
+            if "left no session leader to record" in str(error):
+                # The host answered cleanly that nothing became a session leader
+                # and removed the stale pid/start files.
+                self._forget(host, name)
+            raise
+        self._note_started(index, name, identity)
 
     def _start_services(self, ready_timeout_s: float) -> None:
         for index, host in enumerate(self.hosts):
             host.sh(self.clear_ready_script(index), timeout=30.0)
         for name, argv_of in (("node", self.node_argv), ("rpc", self.rpc_argv)):
             for index, host in enumerate(self.hosts):
-                host.spawn(name, argv_of(index), env=self.node_env(index) if name == "node" else None,
-                           max_seconds=self.service_limit_s)
-                self._note_started(index, name)
+                self._spawn_service(index, name, argv_of(index),
+                                    env=self.node_env(index) if name == "node" else None)
         self._wait_ready(ready_timeout_s)
 
     def _wait_ready(self, ready_timeout_s: float) -> None:
@@ -533,8 +655,17 @@ class Chain:
 
     def _forget(self, host: Host, name: str) -> None:
         index = self.index_of(host)
+        changed = False
         if name in self.started[index]:
             self.started[index].remove(name)
+            changed = True
+        if name in self.spawn_uncertain[index]:
+            self.spawn_uncertain[index].discard(name)
+            changed = True
+        if name in self.identities[index]:
+            self.identities[index].pop(name, None)
+            changed = True
+        if changed:
             self._changed()
 
     def _stop_one(self, host: Host, names: Sequence[str], problems: list[dict[str, Any]],
@@ -543,9 +674,11 @@ class Chain:
         that nothing of their sessions is left. Every failure is recorded and
         none stops the work on this or another host."""
 
+        index = self.index_of(host)
         for name in names:
+            allow_absent = name in self.spawn_uncertain[index]
             try:
-                host.sh(host.stop_script(name, "TERM"), timeout=60.0)
+                host.sh(host.stop_script(name, "TERM", allow_absent=allow_absent), timeout=60.0)
             except HostError as error:
                 problems.append({"host": host.name, "phase": f"stop {name}", "error": str(error)[:200]})
         deadline = time.monotonic() + wait_s
@@ -553,8 +686,9 @@ class Chain:
             while time.monotonic() < deadline and host.alive(name):
                 time.sleep(0.3)
         for name in names:
+            allow_absent = name in self.spawn_uncertain[index]
             try:
-                host.sh(host.stop_script(name, "KILL"), timeout=60.0)
+                host.sh(host.stop_script(name, "KILL", allow_absent=allow_absent), timeout=60.0)
             except HostError as error:
                 problems.append({"host": host.name, "phase": f"kill {name}", "error": str(error)[:200]})
             else:
@@ -571,9 +705,8 @@ class Chain:
         self._open_endpoints()
 
     def start_samplers(self) -> None:
-        for index, host in enumerate(self.hosts):
-            host.spawn("sampler", self.sampler_argv(index), max_seconds=self.service_limit_s)
-            self._note_started(index, "sampler")
+        for index, _host in enumerate(self.hosts):
+            self._spawn_service(index, "sampler", self.sampler_argv(index))
 
     def stop_samplers(self) -> None:
         """Before the blocks are read back: that read is the tool's own load.
@@ -674,30 +807,10 @@ class Chain:
         """End one SSH forward of this run, and say so if its port is still held.
         The process is signalled only while it is still the one that was started."""
 
-        pid, starttime = entry.get("pid"), entry.get("starttime")
         process = self._tunnel_processes.pop(entry.get("local_port"), None)
-        if starttime is not None and process_starttime(pid) == starttime:
-            try:
-                if process is not None:
-                    process.terminate()
-                    try:
-                        process.wait(timeout=wait_s)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait(timeout=10)
-                else:
-                    # The run that started it is gone, and with it the one who could wait for it.
-                    os.kill(pid, signal.SIGTERM)
-                    deadline = time.monotonic() + wait_s
-                    while process_starttime(pid) == starttime and time.monotonic() < deadline:
-                        time.sleep(0.1)
-                    if process_starttime(pid) == starttime:
-                        os.kill(pid, signal.SIGKILL)
-                        time.sleep(0.2)
-            except OSError as error:
-                return f"{type(error).__name__}: {error}"[:200]
-        if entry.get("local_port") and not port_closed(entry["local_port"]):
-            return f"127.0.0.1:{entry['local_port']} is still held after the forward was ended"
+        problem = close_tunnel_entry(entry, process=process, wait_s=wait_s)
+        if problem is not None:
+            return problem
         self.tunnels.remove(entry)
         self._changed()
         return None
@@ -790,31 +903,54 @@ class Chain:
         def one(index: int) -> None:
             host = self.hosts[index]
             if not self.created[index]:
+                if self.created_uncertain[index] and remove_remote and host.kind != "local":
+                    try:
+                        host.sh(host.remove_script(owner_token=self.chain_id), timeout=120.0)
+                    except HostError as error:
+                        problems.append({"host": host.name, "phase": "remove the run's folder",
+                                         "error": str(error)[:200]})
+                    else:
+                        self.created_uncertain[index] = False
+                        self._changed()
                 return
+            prior_stop_problems = [p for p in self.stop_problems if p.get("host") == host.name]
+            new_stop_problems: list[dict[str, Any]] = []
             names = [name for name in STOP_ORDER if name in self.started[index]]
-            self._stop_one(host, names, problems, wait_s=20.0)
+            self._stop_one(host, names, new_stop_problems, wait_s=20.0)
+            problems.extend(new_stop_problems)
+            host_stop_problems = prior_stop_problems + new_stop_problems
             folder = destination / host.name
             folder.mkdir(parents=True, exist_ok=True)
+            host_fetch_problems: list[dict[str, Any]] = []
             for remote, name in self.collect_files(index):
                 try:
                     # A record that a service of this run wrote and that is not there is a loss.
                     wanted = (name == "loop-events.jsonl" and "node" in self.ran[index]) or (
                         name == "samples.jsonl" and "sampler" in self.ran[index])
                     if not host.get(remote, folder / name, timeout=300.0, check=False) and wanted:
-                        problems.append({"host": host.name, "phase": f"fetch {name}",
-                                         "error": "not fetched"})
+                        host_fetch_problems.append({"host": host.name, "phase": f"fetch {name}",
+                                                    "error": "not fetched"})
                 except Exception as error:  # noqa: BLE001 - one file never stops the rest
-                    problems.append({"host": host.name, "phase": f"fetch {name}",
-                                     "error": f"{type(error).__name__}: {error}"[:200]})
+                    host_fetch_problems.append({"host": host.name, "phase": f"fetch {name}",
+                                                "error": f"{type(error).__name__}: {error}"[:200]})
+            problems.extend(host_fetch_problems)
             if remove_remote and host.kind != "local":
-                try:
-                    host.sh(self.remove_script(host), timeout=120.0)
-                except HostError as error:
-                    problems.append({"host": host.name, "phase": "remove the run's folder",
-                                     "error": str(error)[:200]})
+                # Preserve recovery evidence (identity files and original logs) until
+                # both stop and fetch have succeeded cleanly on this host.
+                if host_stop_problems or host_fetch_problems or self.started[index]:
+                    problems.append({
+                        "host": host.name, "phase": "remove the run's folder",
+                        "error": "skipped to preserve identity files and logs after stop/fetch failure",
+                    })
                 else:
-                    self.created[index] = False
-                    self._changed()
+                    try:
+                        host.sh(self.remove_script(host), timeout=120.0)
+                    except HostError as error:
+                        problems.append({"host": host.name, "phase": "remove the run's folder",
+                                         "error": str(error)[:200]})
+                    else:
+                        self.created[index] = False
+                        self._changed()
 
         with ThreadPoolExecutor(max_workers=8) as pool:
             for index, future in enumerate([pool.submit(one, i) for i in range(self.count)]):
@@ -836,8 +972,12 @@ class Chain:
 
         return {"schema": "postfiat-performance-simulator-run-state-v2",
                 "chain_id": self.chain_id,
+                "owner_token": self.chain_id,
                 "hosts": [{**host.state(), "created": self.created[index],
-                           "services": list(self.started[index])}
+                           "created_uncertain": self.created_uncertain[index],
+                           "services": list(self.started[index]),
+                           "services_uncertain": sorted(self.spawn_uncertain[index]),
+                           "service_identities": dict(self.identities[index])}
                           for index, host in enumerate(self.hosts)],
                 "tunnels": [dict(entry) for entry in self.tunnels]}
 
@@ -896,7 +1036,7 @@ class Chain:
         start_both()
         if isinstance(host, SshHost):
             lines.append(("forward the RPC to this machine (an ssh -N that stays open until the run ends)",
-                          host.tunnel_argv(31000 + 20 * index, self.rpc_port(index)), "client"))
+                          host.tunnel_argv("<free local port>", self.rpc_port(index)), "client"))
         add("check that the other validators can be reached", self.reachability_script(index))
         if self.settings.storage == "transactional":
             stop(("rpc", "node"), {"rpc": "stop the RPC service for the store change (after block 1)",

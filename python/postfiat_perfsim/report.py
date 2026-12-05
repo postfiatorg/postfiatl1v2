@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+import math
 from typing import Any
 
 from .stats import nearest_rank, relative_spread_pct
@@ -40,6 +41,7 @@ WHY_NOISY = "earlier runs too far apart"
 WHY_SIZE = "a block that is not the same in every run"
 WHY_WITHHELD = "withheld in the new run"
 WHY_ABSENT = "absent from an earlier run"
+WHY_CLOCK = "clock uncertainty too large"
 
 # A row is judged when a verdict was reached on it. Rows that only list a value,
 # or that neither run measured, are not numbers "that could be judged": the
@@ -328,7 +330,104 @@ def dig(value: Any, path: tuple[str, ...]) -> Any:
 
 
 def is_number(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _template_step_names(result: dict[str, Any]) -> list[str] | None:
+    """The ordered step names declared by the result's embedded template.
+
+    Returns None only when `template.content` is absent. Returns [] when
+    `template.content` is present without a valid non-empty `steps` list.
+    """
+    template = result.get("template")
+    if not isinstance(template, dict) or "content" not in template:
+        return None
+    content = template.get("content")
+    if not isinstance(content, dict):
+        return []
+    steps = content.get("steps")
+    if not isinstance(steps, list) or not steps:
+        return []
+    names = []
+    for step in steps:
+        if not isinstance(step, dict) or not isinstance(step.get("name"), str) or not step["name"]:
+            return []
+        names.append(step["name"])
+    return names
+
+
+def _step_coverage_problems(run: dict[str, Any], expected_steps: list[str] | None, *,
+                            require_complete: bool, label: str = "") -> list[str]:
+    """Validate that a run's `steps` match the template step set and coverage."""
+    prefix = f"{label}: " if label else ""
+    problems: list[str] = []
+    steps = run.get("steps")
+    if not isinstance(steps, list):
+        return [f"{prefix}`steps` is missing"]
+    actual_names: list[str] = []
+    for step in steps:
+        if not isinstance(step, dict) or not isinstance(step.get("name"), str) or not step["name"]:
+            problems.append(f"{prefix}a step is not an object with a name")
+            continue
+        actual_names.append(step["name"])
+    if len(set(actual_names)) != len(actual_names):
+        dupes = sorted(name for name, count in Counter(actual_names).items() if count > 1)
+        problems.append(f"{prefix}lists step(s) more than once: {dupes}")
+    if expected_steps is not None:
+        if not expected_steps:
+            problems.append(f"{prefix}template step list is missing or empty")
+        else:
+            if len(set(expected_steps)) != len(expected_steps):
+                problems.append(f"{prefix}template lists a step name more than once")
+            extra = [name for name in actual_names if name not in expected_steps]
+            if extra:
+                problems.append(f"{prefix}contains step(s) not in the template: {extra}")
+            if require_complete:
+                missing = [name for name in expected_steps if name not in set(actual_names)]
+                if missing:
+                    problems.append(f"{prefix}lacks template step(s) {missing}")
+    elif require_complete and not actual_names:
+        problems.append(f"{prefix}has no steps")
+    if require_complete:
+        template_map = {
+            step.get("name"): step for step in (dig(run, ("template", "content", "steps")) or [])
+            if isinstance(step, dict)
+        }
+        for step in steps:
+            if not isinstance(step, dict) or not isinstance(step.get("name"), str):
+                continue
+            name = step["name"]
+            tx = step.get("transactions")
+            if not isinstance(tx, dict):
+                problems.append(f"{prefix}step {name}: its transaction counts are missing")
+                continue
+            attempted = tx.get("attempted")
+            confirmed = tx.get("confirmed")
+            if not isinstance(attempted, int) or not isinstance(confirmed, int) or attempted <= 0 or confirmed <= 0:
+                problems.append(f"{prefix}step {name}: has no confirmed transactions")
+            workload = step.get("workload")
+            if isinstance(workload, dict):
+                if workload.get("complete") is not True:
+                    problems.append(f"{prefix}step {name}: workload is not complete "
+                                    f"(ended by {workload.get('stop_reason')})")
+                if isinstance(workload.get("recorded"), int) and isinstance(attempted, int) \
+                        and workload["recorded"] != attempted:
+                    problems.append(f"{prefix}step {name}: recorded {workload['recorded']} != attempted {attempted}")
+                if isinstance(workload.get("claimed"), int) and isinstance(workload.get("recorded"), int) \
+                        and workload["claimed"] != workload["recorded"]:
+                    problems.append(f"{prefix}step {name}: claimed {workload['claimed']} != recorded {workload['recorded']}")
+            fixed = template_map.get(name, {}).get("transactions")
+            if not isinstance(fixed, int):
+                asked = dig(step, ("workload", "target", "transactions"))
+                fixed = asked if isinstance(asked, int) else None
+            if fixed is not None and isinstance(attempted, int) and attempted != fixed:
+                problems.append(f"{prefix}step {name}: {fixed} transactions are asked for; ran {attempted}")
+            blocks = step.get("blocks")
+            if isinstance(blocks, dict):
+                bcount = blocks.get("count")
+                if not isinstance(bcount, int) or bcount <= 0:
+                    problems.append(f"{prefix}step {name}: has no blocks recorded")
+    return problems
 
 
 def machines_of(result: dict[str, Any]) -> list[tuple[Any, Any, Any]]:
@@ -337,7 +436,9 @@ def machines_of(result: dict[str, Any]) -> list[tuple[Any, Any, Any]]:
     out = []
     for item in result.get("validators", []):
         machine = item.get("machine") or {}
-        out.append((machine.get("machine_id_sha256"), machine.get("cpu_model"), machine.get("vcpus")))
+        preflight = machine.get("preflight") or {}
+        machine_id = machine.get("machine_id_sha256") or preflight.get("machine_id_sha256")
+        out.append((machine_id, machine.get("cpu_model"), machine.get("vcpus")))
     return out
 
 
@@ -374,15 +475,25 @@ def comparability(new_runs: list[dict[str, Any]], old_runs: list[dict[str, Any]]
         values = {str(dig(run, path)) for run in everything}
         if len(values) > 1:
             reasons.append(f"{title} differs: {sorted(values)}")
-    # Repeats must be separate runs: one file given twice is one measurement, not two.
+    # Repeats must be separate runs, and a candidate cannot serve as its own reference.
+    side_keys: dict[str, set[tuple[Any, Any]]] = {"new": set(), "old": set()}
+    side_ids: dict[str, set[str]] = {"new": set(), "old": set()}
     for side, runs in (("new", new_runs), ("old", old_runs)):
-        seen: set[tuple[Any, Any]] = set()
         for run in runs:
-            key = (run.get("run_id"), run.get("started_utc"))
-            if key in seen:
-                reasons.append(f"the same run is given twice on the {side} side ({run.get('run_id')}): "
+            run_id = run.get("run_id")
+            key = (run_id, run.get("started_utc"))
+            if key in side_keys[side] or (isinstance(run_id, str) and run_id and run_id in side_ids[side]):
+                reasons.append(f"the same run is given twice on the {side} side ({run_id}): "
                                "repeats must be separate runs; of one file the spread is zero by construction")
-            seen.add(key)
+            side_keys[side].add(key)
+            if isinstance(run_id, str) and run_id:
+                side_ids[side].add(run_id)
+    for run in new_runs:
+        run_id = run.get("run_id")
+        key = (run_id, run.get("started_utc"))
+        if key in side_keys["old"] or (isinstance(run_id, str) and run_id and run_id in side_ids["old"]):
+            reasons.append(f"the new run {run_id} is also given as an earlier reference: "
+                           "a candidate cannot be its own reference")
     for side, runs in (("new", new_runs), ("old", old_runs)):
         binaries = {(dig(run, ("build", "node_binary_sha256")), dig(run, ("build", "sdk_binary_sha256")),
                      dig(run, ("build", "binary_reported_revision"))) for run in runs}
@@ -395,16 +506,28 @@ def comparability(new_runs: list[dict[str, Any]], old_runs: list[dict[str, Any]]
     for run in old_runs:
         if run.get("pass") is not True or run.get("interrupted"):
             reasons.append(f"the old run {run.get('run_id')} did not pass; a failed run is no reference")
-    # Every run must have run every step: a reference without one is no reference for the comparison.
-    names = [s["name"] for s in old_runs[0].get("steps", [])]
-    if len(set(names)) != len(names):
-        reasons.append(f"the old run {old_runs[0].get('run_id')} lists a step twice")
-    for run in old_runs[1:]:
-        missing = [name for name in names
-                   if name not in {s["name"] for s in run.get("steps", [])}]
-        if missing:
-            reasons.append(f"the old run {run.get('run_id')} lacks the step(s) {missing}; every "
-                           "earlier run must have run the same steps")
+    # Every reference must have the exact template step set and complete coverage;
+    # the candidate must not duplicate or invent steps outside the template.
+    template_step_sets = [names for names in (_template_step_names(run) for run in everything)
+                          if names is not None]
+    expected_steps: list[str] | None = None
+    if template_step_sets:
+        if any(not names for names in template_step_sets):
+            reasons.append("the embedded template step list is missing or empty")
+        elif len({tuple(names) for names in template_step_sets}) > 1:
+            reasons.append("the runs do not declare the same template steps")
+        else:
+            expected_steps = template_step_sets[0]
+    else:
+        reasons.append("no template step list is recorded in the results; step completeness cannot be verified")
+    for run in old_runs:
+        reasons.extend(_step_coverage_problems(
+            run, expected_steps, require_complete=True,
+            label=f"the old run {run.get('run_id')}"))
+    for run in new_runs:
+        reasons.extend(_step_coverage_problems(
+            run, expected_steps, require_complete=False,
+            label=f"the new run {run.get('run_id')}"))
     if everything and everything[0].get("mode") == "local":
         clients = {(dig(run, ("client", "machine_id_sha256")), dig(run, ("client", "cpu_model")),
                     dig(run, ("client", "vcpus"))) for run in everything}
@@ -413,8 +536,11 @@ def comparability(new_runs: list[dict[str, Any]], old_runs: list[dict[str, Any]]
         if len(ids) > 1 or len({c[1:] for c in clients}) > 1:
             reasons.append("the local runs were made on different machines")
     elif everything:
-        sets = {tuple(machines_of(run)) for run in everything}
-        if len(sets) > 1:
+        all_machines = [machines_of(run) for run in everything]
+        if any(not entries or any(not entry[0] for entry in entries) for entries in all_machines):
+            reasons.append("a MACHINES run lacks a machine id for one or more validators, so the "
+                           "machines cannot be shown to be the same")
+        elif len({tuple(entries) for entries in all_machines}) > 1:
             reasons.append("the runs did not use the same machines in the same order "
                            "(network-benchmark-v1 Section 5.2: only runs on the same mix are compared)")
     return reasons
@@ -490,7 +616,7 @@ def judge_size(name: str, old_runs, new_runs, step_of) -> dict[str, Any]:
         return row
     common = set.intersection(*(set(entries) for entries in tables))
     if not common:
-        row.update(verdict="not decided", reason=(
+        row.update(verdict=absent, reason=(
             "no vote tuple is common to every run, so no two of these blocks are the same block: "
             f"the new run(s) have {describe_votes(new_tables[0])}; "
             f"the earlier run(s) have {describe_votes(old_tables[0])}"))
@@ -528,7 +654,7 @@ def time_numbers(step: dict[str, Any]) -> list[tuple[str, Any, int]]:
     return out
 
 
-def reference_spread(old_runs) -> float | None:
+def reference_spread(old_runs, step_names: list[str] | None = None) -> float | None:
     """How far apart the earlier runs are, over all their time and rate numbers
     of 40 or more observations: the median, over those numbers, of the number's
     range between the earlier runs divided by the mean range of that many runs
@@ -537,7 +663,7 @@ def reference_spread(old_runs) -> float | None:
     if len(old_runs) < 2:
         return None
     readings = []
-    names = [s["name"] for s in old_runs[0].get("steps", [])]
+    names = step_names if step_names is not None else [s["name"] for s in old_runs[0].get("steps", [])]
     for name in names:
         tables = [dict((title, (value, count)) for title, value, count in time_numbers(
             next((s for s in run.get("steps", []) if s["name"] == name), {}) or {})) for run in old_runs]
@@ -551,6 +677,24 @@ def reference_spread(old_runs) -> float | None:
                 readings.append(spread / RANGE_OF_ONE_RUN.get(len(values), RANGE_OF_ONE_RUN[10]))
     readings.sort()
     return round(nearest_rank(readings, 50), 2) if readings else None
+
+
+def _series_clock_error_s(series_list: list[Any]) -> tuple[float | None, bool]:
+    """Maximum clock error (in seconds) recorded on a list of series dicts.
+
+    Returns (seconds, unknown): when any series carries `clock_error_ms_at_most`
+    as None or non-finite, returns (None, True).
+    """
+    worst_ms = 0.0
+    for entry in series_list:
+        if not isinstance(entry, dict) or "clock_error_ms_at_most" not in entry:
+            continue
+        bound = entry.get("clock_error_ms_at_most")
+        if not is_number(bound) or bound < 0:
+            return None, True
+        if bound > worst_ms:
+            worst_ms = float(bound)
+    return worst_ms / 1000.0, False
 
 
 def judge_time(title: str, path: tuple[str, ...], stat: str, direction: str, old_runs, new_runs,
@@ -567,7 +711,8 @@ def judge_time(title: str, path: tuple[str, ...], stat: str, direction: str, old
     number is never judged: its median is one or two observations, and between
     two runs of one code it moves as far as a regression would. A number the
     earlier runs have and the new one lacks is `missing` and fails; a number
-    withheld for a stated reason is not decided.
+    withheld for a stated reason or unavailable due to `too_few_for` is not decided.
+    Clock uncertainty (`clock_error_ms_at_most`) is carried into the decision.
     """
 
     kind = "rate" if stat == "rate" else "time"
@@ -577,6 +722,13 @@ def judge_time(title: str, path: tuple[str, ...], stat: str, direction: str, old
 
     def value(run, entry):
         return dig(step_of(run), ("throughput_tps",)) if kind == "rate" else (entry or {}).get(stat)
+
+    def missing_kind(entry) -> str:
+        if isinstance(entry, dict) and entry.get("withheld"):
+            return "withheld"
+        if isinstance(entry, dict) and stat in (entry.get("too_few_for") or []):
+            return "too_few"
+        return "missing"
 
     old_series = [series(run) for run in old_runs]
     new_series = [series(run) for run in new_runs]
@@ -588,20 +740,53 @@ def judge_time(title: str, path: tuple[str, ...], stat: str, direction: str, old
     old_has = [is_number(v) for v in old_values]
     new_has = [is_number(v) for v in new_values]
     if any(old_has) and not any(new_has):
-        withheld = [entry.get("withheld") for entry in new_series if isinstance(entry, dict) and entry.get("withheld")]
-        if withheld and all(isinstance(entry, dict) and entry.get("withheld") for entry in new_series):
+        kinds = [missing_kind(entry) for entry in new_series]
+        if "missing" in kinds:
+            row.update(verdict="missing", decides=True)      # never a pass
+        elif "withheld" in kinds:
+            withheld = [entry.get("withheld") for entry in new_series
+                        if isinstance(entry, dict) and entry.get("withheld")]
             row.update(verdict="not decided", reason=f"withheld in the new run: {withheld[0]}")
         else:
-            row.update(verdict="missing")      # never a pass
-            row["decides"] = True
+            row.update(verdict="not decided", reason=(
+                f"too few observations for a small change (the new run has too few observations "
+                f"for {stat}; {TIME_MIN_OBSERVATIONS} are needed)"))
         return row
     if not any(old_has):
-        if any(new_has):
+        old_withheld = [entry.get("withheld") for entry in old_series
+                        if isinstance(entry, dict) and entry.get("withheld")]
+        new_withheld = [entry.get("withheld") for entry in new_series
+                        if isinstance(entry, dict) and entry.get("withheld")]
+        if new_withheld:
+            row.update(verdict="not decided", reason=f"withheld in the new run: {new_withheld[0]}")
+        elif old_withheld:
+            row.update(verdict="not decided", reason=f"withheld in an earlier run: {old_withheld[0]}")
+        elif any(new_has):
             row.update(verdict="not decided", reason="the earlier runs do not have this number")
         return row
     if not all(old_has):
         # One earlier run has the number and another lacks it: not judged, and not a pass.
-        row.update(verdict="not decided", reason="an earlier run lacks this number")
+        old_withheld = [entry.get("withheld") for entry, has in zip(old_series, old_has)
+                        if not has and isinstance(entry, dict) and entry.get("withheld")]
+        if old_withheld:
+            row.update(verdict="not decided", reason=f"withheld in an earlier run: {old_withheld[0]}")
+        else:
+            row.update(verdict="not decided", reason="an earlier run lacks this number")
+        return row
+    if not all(new_has):
+        # Partial candidate repeats: handle cleanly without raising TypeError in nearest_rank.
+        missing_entries = [entry for entry, has in zip(new_series, new_has) if not has]
+        kinds = [missing_kind(entry) for entry in missing_entries]
+        if "missing" in kinds:
+            row.update(verdict="missing", decides=True, reason="a new run lacks this number")
+        elif "withheld" in kinds:
+            withheld = [entry.get("withheld") for entry in missing_entries
+                        if isinstance(entry, dict) and entry.get("withheld")]
+            row.update(verdict="not decided", reason=f"withheld in the new run: {withheld[0]}")
+        else:
+            row.update(verdict="not decided", reason=(
+                f"too few observations for a small change (a new run has too few observations "
+                f"for {stat}; {TIME_MIN_OBSERVATIONS} are needed)"))
         return row
     old = nearest_rank(old_values, 50)
     new = nearest_rank(new_values, 50)
@@ -621,6 +806,18 @@ def judge_time(title: str, path: tuple[str, ...], stat: str, direction: str, old
     limit = TIME_FLOOR_PCT if typical is None else max(TIME_FLOOR_PCT, TIME_SPREAD_FACTOR * typical)
     row.update(old=old, new=new, change_pct=change, spread_pct=spread, noise_pct=noise,
                limit_pct=round(limit, 2), observations=fewest)
+    # Carry clock uncertainty into the decision whenever a series depends on two clocks.
+    old_err_s, old_err_unknown = _series_clock_error_s(old_series)
+    new_err_s, new_err_unknown = _series_clock_error_s(new_series)
+    if old_err_unknown or new_err_unknown:
+        row.update(verdict="not decided",
+                   reason="clock uncertainty is unknown (a validator's clock could not be read)")
+        return row
+    clock_diff_s = (old_err_s or 0.0) + (new_err_s or 0.0)
+    clock_uncertainty_pct = (round(clock_diff_s / old * 100.0, 2)
+                             if clock_diff_s > 0 and old and old > 0 else 0.0)
+    if clock_uncertainty_pct > 0:
+        row["clock_uncertainty_pct"] = clock_uncertainty_pct
     if fewest < GROSS_MIN_OBSERVATIONS:
         row.update(verdict="not decided", reason=(
             f"never judged: it rests on {fewest} observations and needs {GROSS_MIN_OBSERVATIONS} "
@@ -634,6 +831,21 @@ def judge_time(title: str, path: tuple[str, ...], stat: str, direction: str, old
     if limit > TIME_RESOLVABLE_MAX_PCT:
         lacking.append(WHY_NOISY)
     if not lacking:
+        if clock_uncertainty_pct > 0:
+            if bad is not None and bad - clock_uncertainty_pct > limit:
+                row.update(judged=True, decides=True, verdict="worse",
+                           evidence="the measured spread of the earlier runs (beyond clock uncertainty)")
+            elif bad is not None and (-bad) - clock_uncertainty_pct > limit:
+                row.update(judged=True, decides=True, verdict="better",
+                           evidence="the measured spread of the earlier runs (beyond clock uncertainty)")
+            elif bad is not None and abs(change) + clock_uncertainty_pct <= limit:
+                row.update(judged=True, decides=True, verdict="same",
+                           evidence="the measured spread of the earlier runs (within clock uncertainty)")
+            else:
+                row.update(verdict="not decided", reason=(
+                    f"clock uncertainty (±{clock_uncertainty_pct} %) is too large for the "
+                    f"{round(limit, 2)} % limit"))
+            return row
         row.update(judged=True, decides=True, evidence="the measured spread of the earlier runs")
         row["verdict"] = ("same" if bad is None or abs(change) <= limit
                           else ("worse" if bad > 0 else "better"))
@@ -642,20 +854,22 @@ def judge_time(title: str, path: tuple[str, ...], stat: str, direction: str, old
     # is, and it is measured against the worst of the earlier runs: with earlier
     # runs far apart, the new run must be beyond the slowest of them, by twice.
     worst = min(old_values) if kind == "rate" else max(old_values)
-    beyond = None if not worst else (new - worst) / worst * 100.0
+    eff_worst = worst + (old_err_s or 0.0) if kind != "rate" else worst
+    eff_new = new - (new_err_s or 0.0) if kind != "rate" else new
+    beyond = None if not eff_worst else (eff_new - eff_worst) / eff_worst * 100.0
     if kind == "rate":
         gross = worst > 0 and new <= worst / (1.0 + GROSS_TIME_PCT / 100.0)
-        how = f"less than 1/{1.0 + GROSS_TIME_PCT / 100.0:g} of the fastest earlier rate"
+        how = f"at or below 1/{1.0 + GROSS_TIME_PCT / 100.0:g} of the lowest earlier rate"
     elif stat == "median":
-        # Not one observation of the new run as fast as the slowest earlier run's median.
         gross = (beyond is not None and beyond > GROSS_TIME_PCT
-                 and min(lower_quartile(entry) for entry in new_series) > worst)
-        how = ("more than twice as slow as the slowest earlier run, and not one observation of the "
-               "new run as fast as its median")
+                 and min(lower_quartile(entry) for entry in new_series) - (new_err_s or 0.0) > eff_worst)
+        how = ("more than twice as slow as the slowest earlier run, and the new run's lower "
+               "quartile slower than its median")
     else:
         medians = [(entry or {}).get("median") for entry in new_series]
         medians = [m for m in medians if is_number(m)]
-        gross = (beyond is not None and beyond > GROSS_TIME_PCT and bool(medians) and min(medians) > worst)
+        gross = (beyond is not None and beyond > GROSS_TIME_PCT and bool(medians)
+                 and min(medians) - (new_err_s or 0.0) > eff_worst)
         how = ("more than twice as high as the slowest earlier run's percentile, and the new run's "
                "median beyond it")
     if gross:
@@ -724,6 +938,10 @@ def judge_workload(name: str, old_runs, new_runs, step_of) -> dict[str, Any]:
     row = {"number": name, "kind": "workload", "old": old, "new": new, "change_pct": None,
            "limit_pct": None, "spread_pct": None, "verdict": "info", "decides": False,
            "reason": None, "judged": True}
+    if any(dig(step_of(run), ("workload", "complete")) is False for run in new_runs):
+        row.update(verdict="different workload", decides=True,
+                   reason="the new run did not complete the step's workload")
+        return row
     if any(not isinstance(count, int) for count in asked):
         row["reason"] = "the step has no fixed count of transactions"
         return row
@@ -750,11 +968,35 @@ def why_key(row: dict[str, Any]) -> str:
     reason = row.get("reason") or ""
     for key, text in ((WHY_UNJUDGED, "never judged"), (WHY_TOO_FEW, "too few observations"),
                       (WHY_NOISY, "earlier runs differ by"), (WHY_ONE_REFERENCE, "one earlier run"),
-                      (WHY_WITHHELD, "withheld in the new run"), (WHY_ABSENT, "do not have this number"),
-                      (WHY_ABSENT, "lacks this number")):
+                      (WHY_CLOCK, "clock uncertainty"),
+                      (WHY_WITHHELD, "withheld in the new run"), (WHY_ABSENT, "withheld in an earlier run"),
+                      (WHY_ABSENT, "do not have this number"), (WHY_ABSENT, "lacks this number")):
         if text in reason:
             return key
     return "other"
+
+
+def _candidate_check_state(run: dict[str, Any]) -> tuple[bool, list[str]]:
+    """Return (failed, undecidable_ids) for a candidate run's own checks.
+
+    A valid run whose only non-passing checks are marked `undecidable` (no
+    error, not interrupted, no failed decidable check) is undecided rather
+    than failed, matching `Run.outcome_of` and `run --against`.
+    """
+    if run.get("interrupted") or run.get("error"):
+        return True, []
+    checks = [c for c in run.get("checks") or [] if isinstance(c, dict)]
+    undecidable = [str(c.get("id")) for c in checks if c.get("undecidable")]
+    if not undecidable and run.get("undecidable"):
+        undecidable = [str(x) for x in run.get("undecidable") or []]
+    decidable_failed = any(not c.get("pass") and not c.get("undecidable") for c in checks)
+    if decidable_failed:
+        return True, undecidable
+    if undecidable or run.get("outcome") == "NOT DECIDED":
+        return False, undecidable
+    if run.get("pass") is not True:
+        return True, []
+    return False, []
 
 
 def compare(new: dict[str, Any] | list[dict[str, Any]], old: dict[str, Any] | list[dict[str, Any]]
@@ -785,9 +1027,22 @@ def compare(new: dict[str, Any] | list[dict[str, Any]], old: dict[str, Any] | li
     old_runs = old if isinstance(old, list) else [old]
     reasons = comparability(new_runs, old_runs)
     rows = []
-    step_names = [s["name"] for s in old_runs[0].get("steps", [])]
+    # Never trust the first reference's own `steps` list alone: read the canonical
+    # step list from the template, falling back to the union across references only
+    # if a non-comparable input omitted template content.
+    template_steps = next((names for names in (_template_step_names(run) for run in old_runs + new_runs)
+                           if names), None)
+    if template_steps:
+        step_names = list(template_steps)
+    else:
+        seen_names: list[str] = []
+        for run in old_runs + new_runs:
+            for s in run.get("steps", []):
+                if isinstance(s, dict) and s.get("name") and s["name"] not in seen_names:
+                    seen_names.append(s["name"])
+        step_names = seen_names
 
-    noise = None if reasons else reference_spread(old_runs)
+    noise = None if reasons else reference_spread(old_runs, step_names)
     for name in step_names:
         def step_of(run, name=name):
             return next((s for s in run.get("steps", []) if s["name"] == name), None)
@@ -830,15 +1085,22 @@ def compare(new: dict[str, Any] | list[dict[str, Any]], old: dict[str, Any] | li
     for title, key in (("failed proposals in the run", "failed_proposals"),
                        ("view changes in the run", "view_changes")):
         rows.append(judge_count(title, old_runs, new_runs, lambda run, key=key: dig(run, ("chain_end", key))))
-    new_passes = all(run.get("pass") is True and not run.get("interrupted") for run in new_runs)
+    candidate_states = [_candidate_check_state(run) for run in new_runs]
+    new_failed = any(failed for failed, _ in candidate_states)
+    new_undecidable = sorted({cid for _, ids in candidate_states for cid in ids})
+    new_undecided = not new_failed and (
+        bool(new_undecidable) or any(run.get("outcome") == "NOT DECIDED" for run in new_runs))
+    new_passes = not new_failed and not new_undecided
     regressions = [row for row in rows
                    if row["verdict"] in ("worse", "missing", "different workload") and row["decides"]]
     unjudged = [row for row in rows if row["verdict"] == "not decided"]
+    times_judged = not reasons and any(
+        row.get("judged") and row["kind"] in ("time", "rate") for row in rows)
     if reasons:
         verdict = "NOT COMPARABLE"
-    elif regressions or not new_passes:
+    elif regressions or new_failed:
         verdict = "FAIL"
-    elif unjudged:
+    elif unjudged or new_undecided or not times_judged:
         verdict = "NOT DECIDED"
     else:
         verdict = "PASS"
@@ -867,8 +1129,7 @@ def compare(new: dict[str, Any] | list[dict[str, Any]], old: dict[str, Any] | li
                        "time_resolvable_max_pct": TIME_RESOLVABLE_MAX_PCT,
                        "gross_min_observations": GROSS_MIN_OBSERVATIONS,
                        "gross_time_pct": GROSS_TIME_PCT},
-        "times_judged_against_a_measured_spread": not reasons and any(
-            row.get("judged") and row["kind"] in ("time", "rate") for row in rows),
+        "times_judged_against_a_measured_spread": times_judged,
         "rows": rows, "worse_that_decide": len(regressions), "not_decided": len(unjudged),
         "rows_judged": len(judged), "rows_listed": len(listed),
         "regressions": [dict(brief(row), evidence=row.get("evidence"), reason=row.get("reason"))
@@ -876,6 +1137,8 @@ def compare(new: dict[str, Any] | list[dict[str, Any]], old: dict[str, Any] | li
         "not_enough_evidence": [dict(brief(row), reason=row.get("reason")) for row in unjudged],
         "not_enough_evidence_by_kind": dict(sorted(Counter(why_key(row) for row in unjudged).items())),
         "new_passes": new_passes,
+        "new_failed": new_failed,
+        "new_undecidable": new_undecidable,
     }
 
 
@@ -884,7 +1147,7 @@ def headline(report: dict[str, Any]) -> str:
     if verdict == "NOT COMPARABLE":
         return "NOT COMPARABLE: " + "; ".join(report["not_comparable_because"])
     if verdict == "FAIL":
-        if not report["new_passes"]:
+        if report.get("new_failed", not report["new_passes"]):
             return "FAIL: the new run itself did not pass"
         return (f"FAIL: {report['worse_that_decide']} number(s) worse, missing or a different workload "
                 "(a regression)" + (f"; {report['not_decided']} could not be judged (not enough evidence)"
@@ -896,12 +1159,14 @@ def headline(report: dict[str, Any]) -> str:
         words = {WHY_UNJUDGED: ("is never judged", "are never judged"),
                  WHY_TOO_FEW: ("rests on fewer than", "rest on fewer than"),
                  WHY_NOISY: ("has earlier runs too far apart to see a small change",
-                            "have earlier runs too far apart to see a small change"),
+                             "have earlier runs too far apart to see a small change"),
                  WHY_ONE_REFERENCE: ("has one earlier run only", "have one earlier run only"),
                  WHY_SIZE: ("is the size of a block that not every run has",
-                           "are sizes of a block that not every run has"),
+                            "are sizes of a block that not every run has"),
+                 WHY_CLOCK: ("has clock uncertainty too large for its limit",
+                             "have clock uncertainty too large for their limits"),
                  WHY_WITHHELD: ("is withheld in the new run for a stated reason",
-                               "are withheld in the new run for a stated reason"),
+                                "are withheld in the new run for a stated reason"),
                  WHY_ABSENT: ("is absent from an earlier run", "are absent from an earlier run")}
         parts = []
         for key, count in kinds.items():
@@ -918,9 +1183,21 @@ def headline(report: dict[str, Any]) -> str:
                   f" ({report['rows_listed']} {'row' if report['rows_listed'] == 1 else 'rows'} "
                   "are listed only or not measured)")
         numbers = "number" if report["rows_judged"] == 1 else "numbers"
+        extras = []
+        if report.get("new_undecidable"):
+            extras.append("the new run had undecidable check(s): " + ", ".join(report["new_undecidable"]))
+        elif not report.get("new_passes") and not report.get("new_failed"):
+            extras.append("the new run's own outcome is NOT DECIDED")
+        if not report.get("times_judged_against_a_measured_spread") and not report.get("not_decided"):
+            extras.append("no time or rate was judged against a measured spread")
+        if report.get("not_decided"):
+            detail = f"and {report['not_decided']} could not be judged: " + "; ".join(parts)
+            if extras:
+                detail += "; " + "; ".join(extras)
+        else:
+            detail = "and " + "; ".join(extras) if extras else "and not enough evidence for PASS"
         return (f"NOT DECIDED (not enough evidence): no regression in the {report['rows_judged']} {numbers} "
-                f"judged{listed}, and {report['not_decided']} could not be judged: "
-                + "; ".join(parts) + ". This is not a pass, and not a regression.")
+                f"judged{listed}, {detail}. This is not a pass, and not a regression.")
     return "PASS: every number judged, times against the measured spread"
 
 
@@ -975,7 +1252,24 @@ def result_problems(result: Any) -> list[str]:
         return ["`steps` is missing"]
     template_steps = {step.get("name"): step for step in (dig(result, ("template", "content", "steps")) or [])
                       if isinstance(step, dict)}
+    expected_steps = _template_step_names(result)
     passed = result.get("pass") is True
+    actual_step_names = [s.get("name") for s in steps if isinstance(s, dict) and isinstance(s.get("name"), str)]
+    if len(set(actual_step_names)) != len(actual_step_names):
+        problems.append("`steps` lists a step more than once")
+    if expected_steps is not None:
+        if not expected_steps:
+            problems.append("the embedded template step list is missing or empty")
+        else:
+            extra = [name for name in actual_step_names if name not in expected_steps]
+            if extra:
+                problems.append(f"`steps` contains step(s) not in the template: {extra}")
+            if passed:
+                missing = [name for name in expected_steps if name not in set(actual_step_names)]
+                if missing:
+                    problems.append(f"a passing run lacks template step(s) {missing}")
+    elif passed and not actual_step_names:
+        problems.append("a passing run has no steps")
     for step in steps:
         if not isinstance(step, dict):
             problems.append("a step is not an object")
@@ -1021,6 +1315,11 @@ def result_problems(result: Any) -> list[str]:
             if fixed is not None and counts["attempted"] != fixed:
                 problems.append(f"step {name}: {fixed} transactions are asked for; this passing run "
                                 f"sent {counts['attempted']}")
+            blocks = step.get("blocks")
+            if isinstance(blocks, dict):
+                bcount = blocks.get("count")
+                if not isinstance(bcount, int) or bcount <= 0:
+                    problems.append(f"step {name}: a passing run recorded no blocks there")
     checks = result.get("checks")
     if not isinstance(checks, list) or not checks:
         problems.append("`checks` is missing")
@@ -1034,6 +1333,15 @@ def result_problems(result: Any) -> list[str]:
         if passed is False and result.get("error") is None and not result.get("interrupted") and not failed \
                 and isinstance(checks, list) and checks:
             problems.append("the file says FAIL while every check passed and it carries no error")
+        if passed:
+            c5 = next((c for c in checks if isinstance(c, dict) and c.get("id") == "C5"), None)
+            c5_steps = (c5.get("detail") or {}).get("steps") if isinstance(c5, dict) else None
+            if isinstance(c5_steps, list):
+                c5_names = [item.get("step") for item in c5_steps
+                            if isinstance(item, dict) and isinstance(item.get("step"), str)]
+                if c5_names and set(c5_names) != set(actual_step_names):
+                    problems.append(f"check C5 lists steps {sorted(set(c5_names))} where `steps` has "
+                                    f"{sorted(set(actual_step_names))}")
     # A run that was compared is held to its comparison: `outcome` is the stricter of the two.
     comparison = result.get("comparison")
     if comparison is not None and not isinstance(comparison, dict):
@@ -1042,6 +1350,8 @@ def result_problems(result: Any) -> list[str]:
         for key in ("verdict", "reference_run_ids", "headline"):
             if key not in comparison:
                 problems.append(f"its comparison does not record {key}")
+        if comparison.get("verdict") == "PASS" and comparison.get("times_judged_against_a_measured_spread") is False:
+            problems.append("its comparison says PASS without judging any time against a measured spread")
     if "outcome" in result and result["outcome"] != expected_outcome(result):
         problems.append(f"the file says outcome {result.get('outcome')} where its own checks and its "
                         f"comparison give {expected_outcome(result)}")

@@ -68,19 +68,22 @@ def cmd_run(args: argparse.Namespace) -> int:
     run = Run(template=template, mode=args.mode, validators=args.validators, node_bin=node_bin,
               sdk_bin=sdk_bin, out_root=Path(args.out), inventory=inventory, label=args.label,
               keep_remote=args.keep_remote, keep_data=args.keep_data,
-              allow_mismatch=args.allow_mismatch, force_template=args.force_template)
+              allow_mismatch=args.allow_mismatch, force_template=args.force_template,
+              against=against or None)
     if args.commit and not (run.build["commit"] or "").startswith(args.commit):
         raise SystemExit(f"the checkout is at {run.build['commit']}, not at {args.commit}")
     result = run.execute()
     code = run_exit_code(result)
-    if against and code == 0:
+    report = getattr(run, "comparison_report", None)
+    if against and report is None and code in (0, 3):
         report = compare(result, against)
         run.record_comparison(report)
+    if report is not None:
         sys.stdout.write(render_compare(report))
         print(f"COMPARE {headline(report)}")
         return report["exit_code"]
     if against:
-        # The run did not pass, so there is nothing to compare: say so, and point at the result.
+        # The run failed or was interrupted, so there is nothing to compare: say so, and point at the result.
         print(f"COMPARE not made: the run itself ended {result.get('outcome', 'FAIL')}; its result "
               f"is in {run.run_dir / 'result.json'}", file=sys.stderr)
     return code
@@ -95,7 +98,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
     new = [load_result(args.new)] + [load_result(p) for p in args.new_repeat or []]
     old = [load_result(args.old)] + [load_result(p) for p in args.old_repeat or []]
     report = compare(new, old)
-    sys.stdout.write(json.dumps(report, indent=1) + "\n" if args.json else render_compare(report))
+    sys.stdout.write(json.dumps(report, indent=1, allow_nan=False) + "\n" if args.json else render_compare(report))
     print(f"COMPARE {headline(report)}", file=sys.stderr)
     return report["exit_code"]
 

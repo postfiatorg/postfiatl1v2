@@ -1,7 +1,7 @@
 {
  "schema": "postfiat-performance-simulator-template-v1",
  "name": "local-6",
- "description": "Six validators as processes on one machine: the sample run and the quick check after a change. Smaller loads than default-25; a long run by block count.",
+ "description": "Six validators as processes on one machine: the default local check after a change. Every step produces at least 40 blocks, gaps and transactions so comparison PASS is reachable; includes the 600-block long run.",
  "validators": 6,
  "intended_mode": "local",
  "node": {
@@ -14,14 +14,14 @@
    "type": "transfer",
    "load": "L0",
    "senders": 1,
-   "transactions": 50
+   "transactions": 60
   },
   {
    "name": "transfer-L1",
    "type": "transfer",
    "load": "L1",
    "senders": 20,
-   "transactions": 400,
+   "blocks": 60,
    "max_seconds": 600
   },
   {
@@ -29,14 +29,14 @@
    "type": "order_book_swap",
    "load": "L0",
    "senders": 1,
-   "transactions": 30
+   "transactions": 60
   },
   {
    "name": "swap-L1",
    "type": "order_book_swap",
    "load": "L1",
    "senders": 10,
-   "transactions": 200,
+   "blocks": 60,
    "max_seconds": 600
   },
   {
@@ -44,7 +44,7 @@
    "type": "nav_reserve_submit",
    "load": "L0",
    "senders": 1,
-   "transactions": 10
+   "transactions": 60
   },
   {
    "name": "long-run",
