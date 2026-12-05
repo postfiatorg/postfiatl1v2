@@ -161,6 +161,7 @@ pub struct View {
     pub(crate) lease: Option<resources::Lease>,
     pub(crate) cache: Option<std::sync::Mutex<ReadCache>>,
     pub(crate) tree: tree::Tree,
+    pub(crate) bare: Hash,
     pub(crate) rows: u64,
     pub(crate) packed_bytes: u64,
     pub(crate) height: u64,
@@ -176,6 +177,7 @@ impl View {
             lease: None,
             cache: None,
             tree: self.tree.clone(),
+            bare: self.bare,
             rows: self.rows,
             packed_bytes: self.packed_bytes,
             height: self.height,
@@ -193,7 +195,13 @@ impl View {
         self.id
     }
     pub fn root(&self) -> Hash {
-        self.tree.digest()
+        self.bare
+    }
+    pub(crate) fn find(&self, key: &[u8], path: &Hash) -> Result<Option<tree::Row>> {
+        if self.tree.digest() != self.bare {
+            return Err(bad("view membership root"));
+        }
+        self.tree.find(key, path)
     }
     pub fn wrapped(&self) -> Hash {
         wrap(
@@ -223,7 +231,7 @@ impl View {
                 return Ok(v.as_ref().map(|(_, bytes)| bytes.clone()));
             }
         }
-        let row = self.tree.find(key, &digest::hash(3, &[key]))?;
+        let row = self.find(key, &digest::hash(3, &[key]))?;
         let value = row
             .as_ref()
             .map(|r| match &self.lease {

@@ -82,8 +82,8 @@ impl Row {
 const BUCKET: usize = 16;
 struct Slot {
     value: Hash,
-    end: u32,
-    key_end: u32,
+    end: u16,
+    key_end: u16,
 }
 pub(crate) struct Bucket {
     slots: Box<[Slot]>,
@@ -93,7 +93,6 @@ pub(crate) struct Bucket {
     children: [Hash; 2],
     keys: Box<[u8]>,
     file: Arc<File>,
-    digest: Hash,
 }
 impl Bucket {
     fn key(&self, i: usize) -> &[u8] {
@@ -104,14 +103,49 @@ impl Bucket {
         let start = if i == 0 {
             0
         } else {
-            self.slots[i - 1].end
+            u32::from(self.slots[i - 1].end)
                 + if self.framed {
                     8 + self.key(i).len() as u32
                 } else {
                     0
                 }
         };
-        (self.base + u64::from(start), self.slots[i].end - start)
+        (
+            self.base + u64::from(start),
+            u32::from(self.slots[i].end) - start,
+        )
+    }
+    fn contents(&self) -> Result<Vec<u8>> {
+        let len = usize::from(self.slots.last().unwrap().end);
+        let mut bytes = vec![0; len];
+        self.file.read_exact_at(&mut bytes, self.base)?;
+        Ok(bytes)
+    }
+    fn seal<'a>(&self, i: usize, buf: &'a [u8]) -> &'a [u8] {
+        let (offset, len) = self.location(i);
+        let start = (offset - self.base) as usize;
+        &buf[start..start + len as usize]
+    }
+    fn compare(&self, other: &Self, c: &Config) -> Result<()> {
+        if self.slots.len() != other.slots.len() {
+            return Err(bad("archive row count"));
+        }
+        let a = self.contents()?;
+        let b = other.contents()?;
+        for (i, (x, y)) in self.slots.iter().zip(&other.slots).enumerate() {
+            let first = self.seal(i, &a);
+            let second = other.seal(i, &b);
+            let key = self.key(i);
+            if key != other.key(i) || x.value != y.value || first != second {
+                return Err(bad("archive row mismatch"));
+            }
+            // Identical key and sealed octets authenticate both physical copies.
+            codec::verify_seal(c, key, first)?;
+            if hash(2, &[&first[49..]]) != x.value {
+                return Err(bad("archive value hash"));
+            }
+        }
+        Ok(())
     }
     fn row(&self, i: usize) -> Row {
         let s = &self.slots[i];
@@ -171,9 +205,7 @@ impl Bucket {
             |e| e.1,
             |l, r| hash(1, &[&l, &r]),
         )?;
-        if digest != self.children[side]
-            || hash(1, &[&self.children[0], &self.children[1]]) != self.digest
-        {
+        if digest != self.children[side] {
             return Err(bad("packed membership path"));
         }
         Ok(found)
@@ -271,7 +303,7 @@ impl Tree {
             Self::Empty => [0; 48],
             Self::Leaf(r) => r.digest,
             Self::Branch(n) => n.digest,
-            Self::Packed(b) => b.digest,
+            Self::Packed(b) => hash(1, &[&b.children[0], &b.children[1]]),
         }
     }
     fn pair(left: Self, right: Self) -> Self {
@@ -378,7 +410,7 @@ impl Tree {
             && rows
                 .last()
                 .and_then(|r| (r.offset + u64::from(r.len)).checked_sub(base))
-                .is_some_and(|span| u32::try_from(span).is_ok())
+                .is_some_and(|span| u16::try_from(span).is_ok())
             && rows.windows(2).all(|p| {
                 Arc::ptr_eq(&p[0].file, &p[1].file)
                     && p[1].offset.checked_sub(p[0].offset + u64::from(p[0].len))
@@ -392,8 +424,8 @@ impl Tree {
                 keys.extend_from_slice(&r.key);
                 slots.push(Slot {
                     value: r.value,
-                    end: (r.offset + u64::from(r.len) - base) as u32,
-                    key_end: keys.len() as u32,
+                    end: (r.offset + u64::from(r.len) - base) as u16,
+                    key_end: keys.len() as u16,
                 });
             }
             let split = rows.partition_point(|r| !bit(&r.path, d));
@@ -408,7 +440,6 @@ impl Tree {
                 )
             };
             let children = [fold(&rows[..split])?, fold(&rows[split..])?];
-            let digest = hash(1, &[&children[0], &children[1]]);
             return Ok(Self::Packed(Arc::new(Bucket {
                 file,
                 keys: keys.into(),
@@ -417,7 +448,6 @@ impl Tree {
                 framed,
                 split: split as u8,
                 children,
-                digest,
             })));
         }
         let m = rows.partition_point(|r| !bit(&r.path, d));
@@ -496,6 +526,7 @@ impl Tree {
         match (self, other) {
             (Self::Empty, Self::Empty) => Ok(()),
             (Self::Packed(a), Self::Packed(b)) if Arc::ptr_eq(a, b) => Ok(()),
+            (Self::Packed(a), Self::Packed(b)) => a.compare(b, c),
             (Self::Packed(a), b) => a
                 .expand(depth, &|bytes| c.memory(bytes).map(drop))?
                 .compare_rows(b, c, depth),

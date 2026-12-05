@@ -148,13 +148,7 @@ impl Pack {
         let input = file.try_clone()?;
         rustix::fs::fadvise(&input, 0, None, rustix::fs::Advice::Sequential)?;
         let mut index = tree::PackIndex::new(rows, &c)?;
-        let _pipeline = c.memory(
-            (6usize << 20).saturating_add(
-                c.record_budget
-                    .min(usize::try_from(rows_len).unwrap_or(usize::MAX))
-                    .saturating_mul(4),
-            ),
-        )?;
+        let _pipeline = c.memory(10 << 20)?;
         std::thread::scope(|scope| -> Result<()> {
             let (send, recv) = std::sync::mpsc::sync_channel(0);
             let config = &*c;
@@ -170,6 +164,7 @@ impl Pack {
                 let mut left = rows_len;
                 while count < rows {
                     let mut batch = Vec::new();
+                    let mut oversized = Vec::new();
                     let mut data = Vec::with_capacity(
                         (1 << 20).min(usize::try_from(left).unwrap_or(usize::MAX)),
                     );
@@ -178,7 +173,12 @@ impl Pack {
                         let mut read = || -> Result<std::ops::Range<usize>> {
                             let n = blob_length(&mut input, &mut left, config.record_budget)?;
                             let at = data.len();
-                            data.resize(codec::checked(at, n)?, 0);
+                            let end = codec::checked(at, n)?;
+                            if end > 2 << 20 && end > data.capacity() {
+                                oversized.push(config.memory(end.saturating_mul(3))?);
+                                data.reserve_exact(end - at);
+                            }
+                            data.resize(end, 0);
                             input.read_exact(&mut data[at..])?;
                             Ok(at..data.len())
                         };
@@ -188,7 +188,7 @@ impl Pack {
                         batch.push((k, pos, v));
                         count += 1;
                     }
-                    if send.send((batch, data)).is_err() {
+                    if send.send((batch, data, oversized)).is_err() {
                         return Ok(());
                     }
                 }
@@ -197,7 +197,7 @@ impl Pack {
                 }
                 Ok(())
             });
-            for (batch, data) in recv {
+            for (batch, data, _oversized) in recv {
                 let decoded = batch
                     .into_par_iter()
                     .map(|(k, pos, v)| {
@@ -230,6 +230,7 @@ impl Pack {
             view: View {
                 lease: None,
                 cache: None,
+                bare: root,
                 tree,
                 rows,
                 packed_bytes: rows_len,
@@ -252,13 +253,58 @@ pub(crate) struct Output<'a> {
     len: u64,
     c: &'a Config,
 }
+// Backpressure only the producer. At most two windows of new pack data
+// await kernel writeback. The final fsync still supplies S11 durability.
+const WRITEBACK_WINDOW: u64 = 8 << 20;
 struct ObservedFile<'a> {
     file: File,
+    written: u64,
     c: &'a Config,
+}
+impl ObservedFile<'_> {
+    fn writeback(&self, offset: u64, flags: u32) -> Result<()> {
+        use std::os::fd::AsRawFd;
+        let offset = i64::try_from(offset).map_err(|_| bad("writeback offset"))?;
+        loop {
+            // SAFETY: sync_file_range takes a live file descriptor and scalar offsets.
+            if unsafe {
+                libc::sync_file_range(
+                    self.file.as_raw_fd(),
+                    offset,
+                    WRITEBACK_WINDOW as i64,
+                    flags,
+                )
+            } == 0
+            {
+                return Ok(());
+            }
+            let error = std::io::Error::last_os_error();
+            match error.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::EINVAL) => {
+                    return self.file.sync_data()
+                }
+                _ => return Err(error),
+            }
+        }
+    }
 }
 impl Write for ObservedFile<'_> {
     fn write(&mut self, bytes: &[u8]) -> Result<usize> {
-        let n = self.file.write(bytes)?;
+        let remaining = (WRITEBACK_WINDOW - self.written % WRITEBACK_WINDOW) as usize;
+        let n = self.file.write(&bytes[..remaining.min(bytes.len())])?;
+        self.written += n as u64;
+        if n == remaining {
+            self.writeback(self.written - WRITEBACK_WINDOW, libc::SYNC_FILE_RANGE_WRITE)?;
+            if self.written >= 2 * WRITEBACK_WINDOW {
+                self.writeback(
+                    self.written - 2 * WRITEBACK_WINDOW,
+                    libc::SYNC_FILE_RANGE_WAIT_BEFORE
+                        | libc::SYNC_FILE_RANGE_WRITE
+                        | libc::SYNC_FILE_RANGE_WAIT_AFTER,
+                )?;
+            }
+        }
         self.c.event("buffered file write")?;
         Ok(n)
     }
@@ -273,6 +319,7 @@ impl<'a> Output<'a> {
                 1 << 20,
                 ObservedFile {
                     file: File::create_new(path)?,
+                    written: 0,
                     c,
                 },
             ),

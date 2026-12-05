@@ -173,7 +173,7 @@ pub(crate) fn stage(
             if let Some(cached) = cache.as_ref().and_then(|c| c.values.get(*k)) {
                 Ok((None, Some(cached)))
             } else {
-                Ok((parent.tree.find(k, path)?, None))
+                Ok((parent.find(k, path)?, None))
             }
         })
         .collect::<Result<Vec<_>>>()?;
@@ -341,6 +341,7 @@ pub(crate) fn stage(
     Ok(Staged {
         view: View {
             tree,
+            bare,
             rows,
             packed_bytes,
             height: b.height,

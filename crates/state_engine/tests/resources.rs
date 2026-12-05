@@ -225,3 +225,42 @@ fn submit_uses_one_stage_reservation() {
     let mut db = Engine::create(&tmp.path().join("s"), c, std::iter::empty(), tape, None).unwrap();
     db.apply(b"X").unwrap();
 }
+
+#[test]
+fn compact_root_reads_match_rows_across_relative_offset_widths() {
+    for value_len in [16, 8192, 65536] {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("s");
+        let mut rows: Vec<_> = (0..16u8).map(|k| (vec![k], vec![k; value_len])).collect();
+        rows.sort_by_key(|(k, _)| hash(3, &[k]));
+        let root = bare_root(rows.iter().map(|(k, v)| (k, v))).unwrap();
+        let c = Config::new(
+            Origin {
+                chain_id: b"T".to_vec(),
+                genesis_digest: [0; 48],
+                parent_id: [0; 48],
+                version: 1,
+                wrapped_root: wrap(b"T", &[0; 48], 1, &root).unwrap(),
+            },
+            Limits {
+                record: 1 << 20,
+                stage: 8 << 20,
+                resident: 256 << 20,
+                leases: 4,
+                disk_reserve: 0,
+            },
+            &(0..32).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let db =
+            Engine::create_sorted(&folder, c.clone(), rows.iter().cloned(), tape, None).unwrap();
+        drop(db);
+        let db = Engine::open(&folder, c, tape, None).unwrap();
+        let snapshot = db.view().unwrap();
+        assert_eq!(snapshot.root(), root);
+        for (k, v) in rows {
+            assert_eq!(snapshot.get(&k).unwrap(), Some(v));
+        }
+        assert_eq!(snapshot.get(b"absent").unwrap(), None);
+    }
+}

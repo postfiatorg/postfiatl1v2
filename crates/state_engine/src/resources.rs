@@ -54,7 +54,7 @@ impl Drop for Slot {
 pub(crate) struct Lease {
     usage: Arc<Usage>,
     _slot: Slot,
-    small_read: Mutex<Option<Memory>>,
+    small_read: Mutex<(usize, Option<Memory>)>,
     witness: Option<Arc<dyn Witness>>,
 }
 impl Lease {
@@ -63,10 +63,22 @@ impl Lease {
     pub fn read<T>(&self, bytes: usize, c: &Config, f: impl FnOnce() -> Result<T>) -> Result<T> {
         if bytes <= 4096 {
             if let Ok(mut credit) = self.small_read.try_lock() {
-                if credit.as_ref().is_none_or(|m| m.1 < bytes) {
-                    *credit = None;
-                    *credit = Some(c.memory(bytes)?);
+                if credit.0 < bytes {
+                    credit.1 = None;
+                    let chunk = bytes.saturating_mul(8).min(32 << 10);
+                    let reserved = c.memory(chunk).or_else(|e| {
+                        if chunk > bytes {
+                            c.memory(bytes)
+                        } else {
+                            Err(e)
+                        }
+                    })?;
+                    credit.0 = reserved.1;
+                    credit.1 = Some(reserved);
                 }
+                // Returned Vecs can outlive this call. Consume credit even if
+                // the caller retains every result, then resample before refill.
+                credit.0 -= bytes;
                 return f();
             }
         }

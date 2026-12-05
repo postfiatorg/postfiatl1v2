@@ -141,12 +141,29 @@ fn watch_prefix(dir: &Path) -> Result<File> {
 }
 pub fn run(dir: &Path, n: u64) -> Result<()> {
     let folder = dir.join("compaction");
-    let cfg = config(n);
+    let writer = std::thread::current().id();
+    let phases = std::sync::Arc::new(std::sync::Mutex::new([None; 4]));
+    let clock = phases.clone();
+    let cfg = config(n)
+        .with_read_threads(32.try_into().unwrap())?
+        .with_io_hook(move |name| {
+            if std::thread::current().id() == writer {
+                let slot = match name {
+                    "parent paths checked" => 0,
+                    "parent values checked" => 1,
+                    "journal append" => 2,
+                    "journal sync" => 3,
+                    _ => return Ok(()),
+                };
+                clock.lock().unwrap()[slot] = Some(Instant::now());
+            }
+            Ok(())
+        });
     let mut db = Engine::open(&folder, cfg.clone(), execute, None)?;
     let mut reference = Oracle::new(n);
     reference.check(&db.view()?)?;
     println!(
-        "entries,round,cut,archive_bytes,leased_readers,suffix_blocks,peak_queue,elapsed_s,root,peak_kib,archive_prefix_events,worst_commit_ms,install_ms"
+        "entries,round,cut,archive_bytes,leased_readers,suffix_blocks,peak_queue,elapsed_s,root,peak_kib,archive_prefix_events,worst_commit_ms,install_ms,worst_commit_values_ms,worst_commit_sync_ms"
     );
     for round in 0..2 {
         let mut mark = 0u64.to_be_bytes().to_vec();
@@ -161,6 +178,7 @@ pub fn run(dir: &Path, n: u64) -> Result<()> {
         let build = std::thread::spawn(move || cut_job.build());
         let mut suffix = 0;
         let mut worst = Duration::ZERO;
+        let mut slow_phases = [0.; 2];
         let mut peak = 0;
         loop {
             let offered = 1 + start.elapsed().as_millis() as u64 / 250;
@@ -181,7 +199,15 @@ pub fn run(dir: &Path, n: u64) -> Result<()> {
             }
             let commit = Instant::now();
             submit(&mut db, &tape)?;
-            worst = worst.max(commit.elapsed());
+            let duration = commit.elapsed();
+            if duration > worst {
+                worst = duration;
+                let [paths, values, append, sync] = phases.lock().unwrap().map(Option::unwrap);
+                slow_phases = [
+                    (values - paths).as_secs_f64() * 1000.,
+                    (sync - append).as_secs_f64() * 1000.,
+                ];
+            }
             reference.revision = (!delete).then_some(rev);
             suffix += 1;
             if build.is_finished() && suffix >= 2 {
@@ -218,10 +244,10 @@ pub fn run(dir: &Path, n: u64) -> Result<()> {
         db = Engine::open(&folder, cfg.clone(), execute, None)?;
         reference.check(&db.view()?)?;
         println!(
-            "{n},{round},{cut},{archive},{leases},{suffix},{peak},{:.3},{},{},{prefix_events},{:.3},{install_ms:.3}",
+            "{n},{round},{cut},{archive},{leases},{suffix},{peak},{:.3},{},{},{prefix_events},{:.3},{install_ms:.3},{:.3},{:.3}",
             elapsed.as_secs_f64(),
             hex::encode(db.view()?.root()),
-            super::measure::rss(),worst.as_secs_f64()*1000.
+            super::measure::rss(), worst.as_secs_f64()*1000., slow_phases[0], slow_phases[1]
         );
     }
     Ok(())

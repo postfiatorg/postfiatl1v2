@@ -155,15 +155,20 @@ fn sorted_origin(
     let mut index = tree::PackIndex::new(rows.size_hint().0 as u64, c)?;
     let mut count = 0;
     let mut pos = 0u64;
+    let _input = c.memory(2 << 20)?;
     loop {
         let mut input = Vec::new();
         let mut bytes = 0usize;
+        let mut _large_row = None;
         for (k, v) in rows.by_ref() {
             let n = codec::checked(codec::checked(k.len(), v.len())?, 57)?;
             if n > c.record_budget {
                 return Err(bad("genesis row budget"));
             }
             bytes = codec::checked(bytes, n)?;
+            if bytes > 1 << 20 {
+                _large_row = Some(c.memory(n)?);
+            }
             input.push((k, v));
             if bytes >= 1 << 20 || input.len() == 4096 {
                 break;
@@ -291,6 +296,7 @@ impl Engine {
         let view = View {
             lease: None,
             cache: None,
+            bare: tree.digest(),
             tree,
             rows: count,
             packed_bytes: rows_bytes,
@@ -1097,6 +1103,11 @@ fn compare_cut(replay: &View, cut: &View) -> Result<()> {
     {
         return Err(bad("replayed cut mismatch"));
     }
+    // At most 32 parallel comparisons, each with two 16-bit bucket spans.
+    let _buckets = cut.config.memory(
+        (4usize << 20)
+            .min(usize::try_from(cut.packed_bytes.saturating_mul(2)).unwrap_or(usize::MAX)),
+    )?;
     replay.tree.compare_rows(&cut.tree, &cut.config, 0)
 }
 fn verify_archive(
