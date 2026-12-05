@@ -32,6 +32,8 @@ pub mod backend_mode;
 pub mod fastswap_store;
 pub mod integrity;
 mod mempool_file;
+mod prepared_ledger;
+pub use prepared_ledger::PreparedLedger;
 #[cfg(feature = "admission-work-counts")]
 pub use mempool_file::BEFORE_MEMPOOL_MUTATION;
 pub use mempool_file::{
@@ -494,6 +496,19 @@ impl NodeStore {
                 .ok_or_else(|| missing_transactional_state("ledger"));
         }
         self.read_json(self.data_dir.join(LEDGER_FILE))
+    }
+
+    /// An immutable finalized base for block execution. Callers replay their
+    /// speculative journal on a private copy before modifying the ledger.
+    pub fn read_block_ledger(&self) -> io::Result<Arc<LedgerState>> {
+        if self.transactional_storage_active()? {
+            return self
+                .transactional_store()?
+                .shared_ledger()?
+                .ok_or_else(|| missing_transactional_state("ledger"));
+        }
+        self.read_json(self.data_dir.join(LEDGER_FILE))
+            .map(Arc::new)
     }
 
     pub fn write_shielded(&self, shielded: &ShieldedState) -> io::Result<()> {

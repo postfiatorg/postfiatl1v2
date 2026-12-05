@@ -45,6 +45,10 @@ fn select_transfer(dir: &Path, expected: &Path) {
 /// Start each measured role in a fresh validator process. In particular the
 /// voter cannot inherit the proposer's execution result or a redb handle.
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "cross-request read reuse requires a local Linux inode watch"
+)]
 fn block_work_is_constant_as_the_ledger_grows() {
     for accounts in [0, 128, 2048] {
         let (root, dirs, owner) = active_fastpay_fixture_with_accounts(accounts);
@@ -82,9 +86,38 @@ fn block_work_is_constant_as_the_ledger_grows() {
         }
         let batch = root.join("measured-batch.json");
         make_batch(&batch, postfiat_execution::ACCOUNT_RESERVE + 11);
-        active_fastpay_certify(source, &root, batch);
+        let (_, honest) = active_fastpay_certify(source, &root, batch.clone());
+        let voter_store = NodeStore::new(&dirs[1]);
+        let genesis = voter_store.read_genesis().unwrap();
+        let mut wrong_root = honest.clone();
+        wrong_root.signature = None;
+        wrong_root.state_root = "00".repeat(48);
+        let wrong_file = root.join("wrong-root.json");
+        write_block_proposal_file(&wrong_file, &wrong_root).unwrap();
+        assert!(crate::block_vote_target(
+            &voter_store,
+            &genesis,
+            Some(&batch),
+            Some(&wrong_file),
+            None,
+            Some(honest.block_height)
+        )
+        .is_err());
+        // A rejected peer root cannot enter the cache. Rebuilding the real
+        // proposal immediately afterwards must still validate.
+        crate::block_vote_target(
+            &voter_store,
+            &genesis,
+            Some(&batch),
+            Some(&root.join("proposal.json")),
+            None,
+            Some(honest.block_height),
+        )
+        .unwrap();
         let mut passed = true;
         for (role, dir) in [("voter", &dirs[1]), ("proposer", source)] {
+            let parent = NodeStore::new(dir);
+            let before = parent.read_block_ledger().unwrap();
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--ignored",
@@ -104,6 +137,19 @@ fn block_work_is_constant_as_the_ledger_grows() {
             );
             println!("{accounts} extra accounts, {role}: {details}");
             passed &= output.status.success();
+            if output.status.success() {
+                let after = parent.read_block_ledger().unwrap();
+                assert_ne!(*before, *after, "child committed a transfer");
+                assert_eq!(*after, parent.read_ledger().unwrap());
+                let stored = parent
+                    .transactional_store()
+                    .unwrap()
+                    .current_state_raw("ledger")
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(stored, serde_json::to_vec(after.as_ref()).unwrap());
+                crate::fastpay_recovery_node::assert_fastpay_sidecar_matches_ledger(dir, &after);
+            }
         }
         std::fs::remove_dir_all(root).unwrap();
         assert!(
@@ -356,4 +402,16 @@ fn archived_replay_rows() {
     assert!(std::env::var_os("POSTFIAT_BLOCK_PROFILE_TRACE").is_some());
     let data_dir = PathBuf::from(std::env::var_os("POSTFIAT_BLOCK_PROFILE_STORE").unwrap());
     assert!(verify_blocks(NodeOptions { data_dir }).unwrap().verified);
+}
+
+/// Seal a fresh offline copy before the normal transactional rebuild checks
+/// its predecessor root and publishes the benchmark generation.
+#[test]
+#[ignore = "used by benchmarks/ledger-once/prepare-parent.py"]
+fn seal_profile_parent() {
+    let dir = PathBuf::from(std::env::var_os("POSTFIAT_BLOCK_PROFILE_PARENT").unwrap());
+    NodeStore::try_new_for_legacy_migration(dir)
+        .unwrap()
+        .migrate_legacy_state()
+        .unwrap();
 }

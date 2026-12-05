@@ -107,7 +107,10 @@ pub(crate) fn require_unambiguous_storage_for_vote(
             ));
         }
     }
-    if transactional.ledger().map_err(vote_blocked)?.is_none()
+    if transactional
+        .shared_ledger()
+        .map_err(vote_blocked)?
+        .is_none()
         || transactional.governance().map_err(vote_blocked)?.is_none()
         || transactional.shielded().map_err(vote_blocked)?.is_none()
         || transactional.bridge().map_err(vote_blocked)?.is_none()

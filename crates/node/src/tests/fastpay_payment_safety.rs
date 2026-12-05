@@ -2922,8 +2922,12 @@ pub(super) fn active_fastpay_fixture() -> (
     active_fastpay_fixture_with_accounts(0)
 }
 
-pub(super) fn active_fastpay_fixture_with_accounts(extra_accounts: usize) -> (
-    PathBuf, Vec<PathBuf>, postfiat_crypto_provider::MlDsa65KeyPair,
+pub(super) fn active_fastpay_fixture_with_accounts(
+    extra_accounts: usize,
+) -> (
+    PathBuf,
+    Vec<PathBuf>,
+    postfiat_crypto_provider::MlDsa65KeyPair,
 ) {
     let root = unique_test_dir("postfiat-fastpay-active-storage");
     let data_dir = root.join("validator-0");
@@ -2943,7 +2947,10 @@ pub(super) fn active_fastpay_fixture_with_accounts(extra_accounts: usize) -> (
     for index in 0..extra_accounts {
         ledger.accounts.push(postfiat_types::Account {
             address: format!("pf{index:040x}"),
-            balance: 0, sequence: 0, public_key_hex: None, flags: 0,
+            balance: 0,
+            sequence: 0,
+            public_key_hex: None,
+            flags: 0,
         });
     }
     let mut keys = read_validator_key_file(&data_dir.join(VALIDATOR_KEYS_FILE)).unwrap();
