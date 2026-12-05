@@ -1,6 +1,7 @@
 //! Thread-local probes for the validator path regression.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct Counts {
+    pub ledger_reads: usize,
     pub decodes: usize,
     pub encodes: usize,
     pub sidecar_writes: usize,

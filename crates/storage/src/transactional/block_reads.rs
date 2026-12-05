@@ -44,6 +44,21 @@ impl TransactionalStore {
         })
     }
 
+    /// Check a freshly authenticated signing read against the execution cache
+    /// for this parent. A cold guard has no cached execution value to compare.
+    pub fn conflicts_with_cached_ledger(
+        &self,
+        parent: &TransactionalStoreMetaV1,
+        durable: &LedgerState,
+    ) -> bool {
+        let reads = self.block_reads.lock().unwrap_or_else(|e| e.into_inner());
+        reads
+            .as_ref()
+            .filter(|state| &state.meta == parent)
+            .and_then(|state| state.ledger.as_deref())
+            .is_some_and(|cached| cached != durable)
+    }
+
     /// Compare each supplied consensusless, confirmed ledger fence to its
     /// durable anchor. Also compare on hits: a local execution can change the
     /// decision or the evidence while retaining the same lock ID.

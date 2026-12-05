@@ -107,10 +107,16 @@ pub(crate) fn require_unambiguous_storage_for_vote(
             ));
         }
     }
-    if transactional
-        .shared_ledger()
-        .map_err(vote_blocked)?
-        .is_none()
+    let ledger = transactional.ledger().map_err(vote_blocked)?;
+    if ledger
+        .as_ref()
+        .is_some_and(|durable| transactional.conflicts_with_cached_ledger(&meta, durable))
+    {
+        return Err(vote_blocked(
+            "cached ledger differs from the authenticated vote parent ledger",
+        ));
+    }
+    if ledger.is_none()
         || transactional.governance().map_err(vote_blocked)?.is_none()
         || transactional.shielded().map_err(vote_blocked)?.is_none()
         || transactional.bridge().map_err(vote_blocked)?.is_none()

@@ -293,8 +293,11 @@ fn measure_role() {
     let counts = postfiat_storage::transactional::block_work_counts::take();
     let hashes = super::super::state_commitment::BLOCK_ROOT_HASHES.with(|count| count.get());
     println!("{role}: {counts:?}, roots={hashes}");
+    // One execution read plus one durable read per local signature.
+    let expected_reads = if role == "proposer" { 3 } else { 2 };
     assert_eq!(
         (
+            counts.ledger_reads,
             counts.decodes,
             hashes,
             counts.anchor_reads,
@@ -302,7 +305,7 @@ fn measure_role() {
             counts.writes,
             counts.sidecar_writes
         ),
-        (1, 1, 1, 1, 1, 1)
+        (expected_reads, expected_reads, 1, 1, 1, 1, 1)
     );
 }
 
@@ -460,7 +463,7 @@ fn archived_block_role_profile() {
             .collect::<Vec<_>>(),
         block.receipt_ids.iter().collect::<Vec<_>>()
     );
-    println!("ARCHIVE_PROFILE role={role} elapsed_ms={elapsed_ms:.3} prepare_ms={prepare_ms:.3} decodes={} root_hashes={hashes} anchor_reads={} encodes={} writes={} sidecars={}", counts.decodes, counts.anchor_reads, counts.encodes, counts.writes, counts.sidecar_writes);
+    println!("ARCHIVE_PROFILE role={role} elapsed_ms={elapsed_ms:.3} prepare_ms={prepare_ms:.3} ledger_reads={} decodes={} root_hashes={hashes} anchor_reads={} encodes={} writes={} sidecars={}", counts.ledger_reads, counts.decodes, counts.anchor_reads, counts.encodes, counts.writes, counts.sidecar_writes);
     drop(round_lease);
     std::fs::remove_dir_all(dir).unwrap();
 }

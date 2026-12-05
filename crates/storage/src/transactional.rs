@@ -32,8 +32,6 @@ use crate::{NodeStore, OrderedHistoryCommitment};
 mod block_reads;
 #[cfg(feature = "block-work-counts")]
 pub mod block_work_counts;
-#[cfg(feature = "test-ledger-faults")]
-pub mod test_ledger_faults;
 mod canonical_export;
 mod export;
 mod fastpay_index;
@@ -41,6 +39,8 @@ mod generation;
 #[cfg(target_os = "linux")]
 mod idle_reads;
 mod lease;
+#[cfg(feature = "test-ledger-faults")]
+pub mod test_ledger_faults;
 
 pub use canonical_export::CanonicalExportReceiptV1;
 pub use export::CanonicalHistoryIndexEntryV1;
@@ -4398,6 +4398,10 @@ fn read_authenticated<T: ReadableTable<&'static [u8], &'static [u8]>>(
     integrity_key: &IntegrityKey,
     counters: &WorkCounterState,
 ) -> StorageResult<Option<Vec<u8>>> {
+    #[cfg(feature = "block-work-counts")]
+    if table_name == CURRENT_STATE_TABLE && key == STATE_LEDGER.as_bytes() {
+        block_work_counts::increment(|c| &mut c.ledger_reads);
+    }
     #[cfg(feature = "block-work-counts")]
     if table_name == HISTORY_INDEXES_TABLE && key.starts_with(FASTPAY_ANCHOR_KEY_PREFIX) {
         block_work_counts::increment(|c| &mut c.anchor_reads);
