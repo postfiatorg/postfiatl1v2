@@ -1,0 +1,51 @@
+# run 1 (baseline, then profiled into profile/ -> blocks-run1.tsv, then status x3), core 15
+== before baseline 2026-12-04T09:25:56Z
+nproc 16
+Model name:                              AMD EPYC-Genoa Processor
+loadavg 7.28 5.72 3.34 5/477 3913060
+               total        used        free      shared  buff/cache   available
+Mem:           31326       15018        5191        6752       18318       16307
+== after baseline 2026-12-04T09:33:10Z
+nproc 16
+Model name:                              AMD EPYC-Genoa Processor
+loadavg 4.26 5.48 4.13 3/475 3933815
+               total        used        free      shared  buff/cache   available
+Mem:           31326       15489        7390        6752       15648       15836
+== before profiled 2026-12-04T09:33:11Z
+nproc 16
+Model name:                              AMD EPYC-Genoa Processor
+loadavg 4.26 5.48 4.13 3/475 3933823
+               total        used        free      shared  buff/cache   available
+Mem:           31326       15491        7387        6752       15649       15835
+== after profiled 2026-12-04T09:44:27Z
+nproc 16
+Model name:                              AMD EPYC-Genoa Processor
+loadavg 10.69 8.99 6.31 6/749 3966168
+               total        used        free      shared  buff/cache   available
+Mem:           31326       18510        7061        6752       12956       12815
+== end 2026-12-04T09:44:28Z
+nproc 16
+Model name:                              AMD EPYC-Genoa Processor
+loadavg 10.69 8.99 6.31 4/749 3966185
+               total        used        free      shared  buff/cache   available
+Mem:           31326       18531        6950        6752       13046       12794
+
+# run 2 (profiled only -> blocks.tsv, fields.tsv, tip.tsv), core 15
+== before profiled 2026-12-04T09:54:58Z
+nproc 16
+Model name:                              AMD EPYC-Genoa Processor
+loadavg 17.52 13.24 9.21 26/806 3998283
+               total        used        free      shared  buff/cache   available
+Mem:           31326       18671        5621        6752       14237       12655
+== after profiled 2026-12-04T10:06:53Z
+nproc 16
+Model name:                              AMD EPYC-Genoa Processor
+loadavg 6.71 9.76 10.20 10/499 4032396
+               total        used        free      shared  buff/cache   available
+Mem:           31326       15126       12995        6752       10406       16200
+== end 2026-12-04T10:06:53Z
+nproc 16
+Model name:                              AMD EPYC-Genoa Processor
+loadavg 6.71 9.76 10.20 11/499 4032428
+               total        used        free      shared  buff/cache   available
+Mem:           31326       15128       12993        6752       10406       16198

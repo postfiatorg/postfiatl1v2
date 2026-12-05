@@ -1,0 +1,20 @@
+table	entries	stored_bytes	metadata_bytes	fragmented_bytes	leaf_pages	branch_pages	tree_height
+batch_archive_v1	2259	41530690	339488	15867038	2259	113	4
+block_height_by_hash_v1	2259	457470	40732	255462	176	8	3
+blocks_by_height_v1	2259	446227220	109676	214954112	2259	40	3
+current_state_v1	6	51485496	284	20386732	6	1	2
+history_indexes_v1	1554	42166424	153610	9617246	958	51	4
+local_migrations_v1	1	39	12	4045	1	0	1
+meta_v1	1	1158	12	2926	1	0	1
+ordered_by_id_v1	2259	508320	43068	280100	194	9	3
+ordered_by_ordinal_v1	2259	483426	23172	21786	126	3	3
+pq_payment_bodies_v1	3	453798	316	336414	3	1	2
+receipts_by_id_v1	2305	1255059	80396	712545	480	20	3
+
+current_state_v1 key	value_bytes (1-byte version + 48-byte MAC + JSON)
+bridge	96
+governance	3684181
+ledger	47262455
+node_state	129
+shielded	514650
+validator_registry	23927
