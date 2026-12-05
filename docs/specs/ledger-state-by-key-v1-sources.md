@@ -114,7 +114,7 @@ Today's ledger is the 53 fields of `LedgerState` (`crates/types/src/market_nav_a
 | `pq_pool_*` | owner-defined records | committed PQ head, immutable pair pages and separate payment bodies | Rebuild and verify the full indexed pool and wallet artifacts (R40) |
 | `bridge_*` | per record | one small value | |
 
-Slice 2 fixes the exact key of every namespace and proves the conversion on the public snapshot of the live chain (R7).
+Before freezing codecs, specify the exact key of every namespace and verify the conversion against an archived public snapshot (R7).
 
 **The Orchard note tree is not replaced.** Its hash (Sinsemilla) and depth are fixed by the circuit (`crates/privacy_orchard/src/verify.rs:55`). Its frontier becomes one entry. Nullifiers and anchors become keyed entries, so "was this nullifier used" is one read and not a scan.
 
@@ -141,3 +141,7 @@ Slice 2 fixes the exact key of every namespace and proves the conversion on the 
 | Q17 | Storage owner approves single-writer operation and archive/recovery duties. | R13/R34/R35 concurrent reads, process kill and durable publication. |
 | Q18 | Lane owners approve signature projections and retention. | R20/R44 name each signed preimage, reader and challenge horizon. Split still-required attestations by signer. |
 | Q19 | Consensus and FastPay owners name the authority and evidence for restoring a signer. | A lost journal fences voting until R39 proves a complete reconstruction or drain. |
+
+## Operator verification
+
+The operator milestone exposes the same authenticated facts through an offline Python CLI and a running-node interface. For example, after restoring a snapshot, the operator needs the trusted checkpoint, verified tip and reason signing is fenced. The CLI must verify those values with the database offline. The live view reads them from the node’s single database owner. An unsigned status summary cannot authorize voting (R14, R28, R34, R39).
