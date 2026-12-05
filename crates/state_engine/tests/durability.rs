@@ -6,7 +6,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
 };
@@ -250,9 +250,17 @@ fn crash_child() {
         .unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let n = calls.clone();
-    let c = crash_origin().with_io_hook(move |_| {
+    let uncertain = Arc::new(AtomicBool::new(false));
+    let fault = uncertain.clone();
+    let events = Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
+    let trace = events.clone();
+    let c = crash_origin().with_io_hook(move |name| {
+        trace.lock().unwrap().insert(name);
         if n.fetch_add(1, Ordering::Relaxed) + 1 == step {
             std::process::exit(88)
+        }
+        if name == "journal sync" && fault.swap(false, Ordering::Relaxed) {
+            return Err(std::io::Error::other("uncertain sync response"));
         }
         Ok(())
     });
@@ -269,11 +277,18 @@ fn crash_child() {
     for e in [b"ABx", b"BAy"] {
         write_ack(&ack, db.apply(e).unwrap()).unwrap();
         let cut = db.begin_checkpoint(0).unwrap();
-        db.finish_checkpoint(cut.build().unwrap()).unwrap();
+        let mut built = cut.build().unwrap();
+        if e == b"ABx" {
+            drop(built);
+            built = db.begin_checkpoint(0).unwrap().build().unwrap();
+        }
+        db.finish_checkpoint(built).unwrap();
         db.collect().unwrap();
     }
+    uncertain.store(true, Ordering::Relaxed);
+    assert!(db.apply(b"AAz").is_err());
     drop(db);
-    // The independent acknowledgement at 2 must survive a torn later append.
+    // A complete unacknowledged third record and a partial fourth record.
     let mut last = OpenOptions::new()
         .append(true)
         .open(d.join("wal/0000000000000003"))
@@ -282,6 +297,18 @@ fn crash_child() {
     last.sync_all().unwrap();
     drop(last);
     drop(Engine::open(&d, c, roster, Some(w)).unwrap());
+    for name in [
+        "ancestry spool write",
+        "archive replay scratch write",
+        "reused archive sync",
+        "orphan comparison temp unlink",
+        "reused successor sync",
+        "recovery witness advance",
+        "tail truncate",
+        "truncate sync",
+    ] {
+        assert!(events.lock().unwrap().contains(name), "{name}");
+    }
     fs::write(
         d.parent().unwrap().join("steps"),
         calls.load(Ordering::Relaxed).to_string(),
@@ -320,6 +347,7 @@ fn process_exits_at_every_storage_transition() {
                 .unwrap()
                 .parse()
                 .unwrap();
+            eprintln!("Store crash boundaries exercised: {total}");
             assert!(total < 512);
         } else {
             assert_eq!(status.status.code(), Some(88))
@@ -344,12 +372,16 @@ fn process_exits_at_every_storage_transition() {
             0 => None,
             1 => Some(vec![b'x']),
             2 => Some(vec![b'y']),
+            3 => Some(vec![b'z']),
             _ => panic!("bad height"),
         };
         assert_eq!(view.get(b"row").unwrap(), expected);
         let mut rows = Rows::from([(b"seed-row".to_vec(), vec![0])]);
         let mut id = [0; 48];
-        for e in [b"ABx", b"BAy"].into_iter().take(view.height() as usize) {
+        for e in [b"ABx", b"BAy", b"AAz"]
+            .into_iter()
+            .take(view.height() as usize)
+        {
             rows.insert(b"row".to_vec(), vec![e[2]]);
             rows.insert(b"roster".to_vec(), vec![e[1]]);
             id = hash(7, &[&id, e]);
@@ -830,6 +862,7 @@ fn migration_interruptions_preserve_the_source_and_only_publish_a_verified_desti
                 .unwrap()
                 .parse()
                 .unwrap();
+            eprintln!("Migration crash boundaries exercised: {total}");
             assert!(total < 512);
         } else {
             assert_eq!(result.status.code(), Some(88), "{result:?}");

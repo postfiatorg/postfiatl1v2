@@ -224,6 +224,11 @@ impl Engine {
     ) -> Result<Self> {
         let lock = File::open(dir)?;
         lock.try_lock()?;
+        for name in ["gen", "wal", "archive"] {
+            if !fs::symlink_metadata(dir.join(name))?.is_dir() {
+                return Err(bad("invalid store directory"));
+            }
+        }
         let c = Arc::new(c);
         let genesis = pack::pointer(dir, "GENESIS")?;
         let current = pack::pointer(dir, "CURRENT")?;
@@ -330,7 +335,8 @@ impl Engine {
             for entry in fs::read_dir(dir.join("gen"))? {
                 let entry = entry?;
                 if let Some(name) = entry.file_name().to_str() {
-                    if name.len() == 64
+                    if entry.file_type()?.is_dir()
+                        && name.len() == 64
                         && name
                             .bytes()
                             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -744,7 +750,11 @@ impl Engine {
                 }
             };
             if path.try_exists()? {
-                let lease = File::open(path)?;
+                let flags = libc::O_NOFOLLOW | if is_dir { libc::O_DIRECTORY } else { 0 };
+                let lease = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(flags)
+                    .open(path)?;
                 match lease.try_lock() {
                     Ok(()) => (),
                     Err(std::fs::TryLockError::WouldBlock) => {
@@ -755,10 +765,10 @@ impl Engine {
                 }
                 if is_dir {
                     for name in ["rows", "manifest"] {
-                        let file = path.join(name);
-                        if file.try_exists()? {
-                            fs::remove_file(file)?;
-                            c.event("retired file unlink")?;
+                        match rustix::fs::unlinkat(&lease, name, rustix::fs::AtFlags::empty()) {
+                            Ok(()) => c.event("retired file unlink")?,
+                            Err(rustix::io::Errno::NOENT) => (),
+                            Err(e) => return Err(e.into()),
                         }
                     }
                     pack::sync_dir(path, c)?;
