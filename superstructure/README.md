@@ -99,6 +99,12 @@ Each review gets one TOML file under `superstructure/<component>/audits/`:
 
 Public audit records must never describe how to use an unfixed weakness to take or create value or break privacy. Unknown keys and hand-written `stale` fields are rejected as `ERROR`s. Staleness is derived fail-closed from `reviewed_commit` against `HEAD` per method (`spec-fact-check` diffs `[scope].paths` plus `[code].paths`; `constraint-soundness` diffs `[scope].paths` plus circuit directories; `model-proof` diffs `[scope].paths` plus `lean_package`; other methods diff `[scope].paths`). For `code-review`, component assurance requires non-empty `[code].paths`, one full-scope baseline covering `[code].paths`, and a fresh independent `code-review` covering every file changed since that baseline. An open record on a required method always blocks that method from passing, and any open record on a non-required method with `blocker > 0` or `should-fix > 0` blocks `assured`; a newer `failed` record whose `reviewed_commit` is an ancestor of `HEAD` also blocks assurance, while an unmerged `failed` record emits a warning (confirm not squash-merged); `spec-fact-check`, `code-review`, `constraint-soundness`, and `external-audit` require `independent = true` and a recorded reviewer. Every component without an explicit `[assurance]` table emits a `GAP` and cannot be `assured`. Run `scripts/check-superstructure --strict --component <id>` to enforce zero `GAP`s on specific components incrementally.
 
+### Checker output
+
+Each component’s assurance line gives the audit count (`records`) and finding totals (`open`, `closed`), followed by `latest=<date>@<reviewed_commit> method=<method>`. Across all methods and results, the greatest record `date` wins. Equal dates use the lexicographically greatest audit filename. With no records, the line ends in `latest=none`.
+
+In `--json`, each entry under `assurance` has `latest_review_date`, `latest_review_commit` and `latest_review_method`. All three are `null` for a component with no records.
+
 ## Rules
 
 1. A pull request that adds a component adds its folder here.
