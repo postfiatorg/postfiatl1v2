@@ -3,6 +3,7 @@
 use crate::*;
 use std::{
     fs,
+    os::fd::AsRawFd,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
@@ -19,9 +20,40 @@ impl Drop for Memory {
         *self.0.pending.lock().unwrap() -= self.1;
     }
 }
+// Each snapshot owns a distinct open file description and one byte-range lock.
+struct Slot {
+    file: fs::File,
+    index: i64,
+}
+impl Slot {
+    fn set(file: &fs::File, index: i64, kind: libc::c_int) -> Result<()> {
+        // SAFETY: the lock range is initialized and the file descriptor is live.
+        let mut range: libc::flock = unsafe { std::mem::zeroed() };
+        range.l_type = kind as _;
+        range.l_whence = libc::SEEK_SET as _;
+        range.l_start = index;
+        range.l_len = 1;
+        loop {
+            if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_SETLK, &range) } == 0 {
+                return Ok(());
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+}
+impl Drop for Slot {
+    fn drop(&mut self) {
+        // A child between fork and exec may still hold this file description.
+        // End the lock with the owning lease even while that descriptor exists.
+        let _ = Self::set(&self.file, self.index, libc::F_UNLCK);
+    }
+}
 pub(crate) struct Lease {
     usage: Arc<Usage>,
-    _slot: fs::File,
+    _slot: Slot,
     witness: Option<Arc<dyn Witness>>,
 }
 impl Lease {
@@ -63,7 +95,6 @@ impl Config {
         dir: &std::path::Path,
         witness: Option<Arc<dyn Witness>>,
     ) -> Result<Lease> {
-        use std::os::fd::AsRawFd;
         // GENESIS is a permanent inode. Independent open-file-description
         // locks bound snapshots across engine reopen, including another process.
         let slot = fs::OpenOptions::new()
@@ -71,21 +102,14 @@ impl Config {
             .write(true)
             .open(dir.join("GENESIS"))?;
         for index in 0..self.lease_limit {
-            // SAFETY: flock has no invalid zero representation. The kernel
-            // receives a fully initialized range and a live file descriptor.
-            let mut range: libc::flock = unsafe { std::mem::zeroed() };
-            range.l_type = libc::F_WRLCK as _;
-            range.l_whence = libc::SEEK_SET as _;
-            range.l_start = i64::try_from(index).map_err(|_| bad("lease index"))?;
-            range.l_len = 1;
-            if unsafe { libc::fcntl(slot.as_raw_fd(), libc::F_OFD_SETLK, &range) } < 0 {
-                let error = std::io::Error::last_os_error();
+            let index = i64::try_from(index).map_err(|_| bad("lease index"))?;
+            if let Err(error) = Slot::set(&slot, index, libc::F_WRLCK) {
                 if matches!(error.raw_os_error(), Some(libc::EAGAIN | libc::EACCES)) {
                     continue;
                 }
                 return Err(error);
             }
-
+            let slot = Slot { file: slot, index };
             self.usage
                 .leases
                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
@@ -102,5 +126,44 @@ impl Config {
     }
     pub fn reader_leases(&self) -> usize {
         self.usage.leases.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropping_a_lease_releases_its_slot_with_a_duplicated_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::File::create(dir.path().join("GENESIS")).unwrap();
+        let config = Config::new(
+            Origin {
+                chain_id: vec![1],
+                genesis_digest: [0; 48],
+                version: 1,
+                parent_id: [0; 48],
+                wrapped_root: [0; 48],
+            },
+            Limits {
+                record: 1024,
+                stage: 1024,
+                resident: 1 << 30,
+                leases: 1,
+                disk_reserve: 0,
+            },
+            &[0; 32],
+        )
+        .unwrap();
+        let lease = config.lease(dir.path(), None).unwrap();
+        // A process between fork and exec holds this same open file description.
+        let inherited = lease._slot.file.try_clone().unwrap();
+        assert!(config.lease(dir.path(), None).is_err());
+        drop(lease);
+        let replacement = config.lease(dir.path(), None).unwrap();
+        drop(inherited);
+        assert!(config.lease(dir.path(), None).is_err());
+        drop(replacement);
+        assert_eq!(config.reader_leases(), 0);
     }
 }
