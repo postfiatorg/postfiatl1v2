@@ -1,0 +1,10 @@
+Linux 6.8.0-55-generic
+rustc 1.95.0 (59807616e 2026-04-14)
+cargo 1.95.0 (f2d3ce0bd 2026-03-21)
+strace -- version 6.8
+32 logical CPUs, 16 AMD EPYC cores, two SMT threads per core
+All timed configurations: affinity 0,1,2,3 (two physical cores); candidate compute pool 4 threads, blocking read pool 16 threads.
+Shared ext4 attached volume. Linux reports 512-byte logical sectors, 4096-byte filesystem blocks, 4096-byte memory pages.
+System RAM KiB: 128797572
+Build profile: cargo --release --locked, default target CPU. Baseline redb 4.2.0, SHA3 0.11.0, SHA2 0.10.9.
+No host-wide cache flush. No exclusive CPU, memory or device reservation.
