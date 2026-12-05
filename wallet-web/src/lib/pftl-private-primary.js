@@ -174,13 +174,20 @@ export function signPftlPrivateIntent({ wasm, backupJson, intent, reviewedQuote,
   return signed;
 }
 
+function matchPrivateJob(response, intent) {
+  if (!intent.idempotency_key || !intent.quote_id || response?.swap?.idempotency_key !== intent.idempotency_key
+    || response.swap.quote_id !== intent.quote_id) throw new Error('Private NAVCoin job differs from the signed intent');
+  return response;
+}
+
 export async function submitPftlPrivateIntent(signedIntent, options = {}) {
   if (signedIntent?.schema !== SIGNED_INTENT_SCHEMA) throw new Error('A signed Private NAVCoin intent is required');
-  return requestJson('/api/pftl-private-swap/jobs', {
+  const response = await requestJson('/api/pftl-private-swap/jobs', {
     method: 'POST',
     body: { signed_intent: signedIntent },
     ...options,
   });
+  return matchPrivateJob(response, signedIntent.intent);
 }
 
 export async function loadPftlPrivateStatus(idempotencyKey, options = {}) {
@@ -223,7 +230,7 @@ export async function completePftlPrivateIntent(
     }
     if (signal?.aborted) throw new DOMException('Private NAVCoin polling aborted', 'AbortError');
     await abortableDelay(pollIntervalMs, signal);
-    response = await loadPftlPrivateStatus(signedIntent.intent.idempotency_key, options);
+    response = matchPrivateJob(await loadPftlPrivateStatus(signedIntent.intent.idempotency_key, options), signedIntent.intent);
     onStatus?.(response);
     state = response?.swap?.state;
   }
@@ -236,9 +243,7 @@ export async function completePftlPrivateIntent(
   // Status is deliberately public and omits note references. A same-intent replay
   // returns the committed output reference without creating another swap.
   const committed = await submitPftlPrivateIntent(signedIntent, options);
-  if (committed?.swap?.idempotency_key !== signedIntent.intent.idempotency_key
-    || committed.swap.quote_id !== signedIntent.intent.quote_id
-    || committed.swap.state !== 'COMMITTED') throw new Error('Committed Private NAVCoin replay was not stable');
+  if (committed.swap.state !== 'COMMITTED') throw new Error('Committed Private NAVCoin replay was not stable');
   return committed;
 }
 

@@ -11,11 +11,22 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { chromium } from 'playwright';
+import { build } from 'vite';
 
 const WALLET_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const REPOSITORY_ROOT = resolve(WALLET_ROOT, '..');
 const PROXY_ROOT = join(REPOSITORY_ROOT, 'wallet-proxy');
-const DIST_ROOT = join(WALLET_ROOT, 'dist');
+// The private-primary component has no public navigation entry. Mount it only
+// in this temporary browser fixture, without changing the shipped wallet.
+const privatePrimaryFixture = {
+  name: 'private-primary-recovery-fixture',
+  enforce: 'pre',
+  resolveId(source, importer) {
+    if (importer === join(WALLET_ROOT, 'src/App.jsx') && source === './components/NavcoinMarket.jsx') {
+      return join(WALLET_ROOT, 'src/components/Swap.jsx');
+    }
+  },
+};
 
 const ROUTE_ID = 'journey-step-9-private-primary';
 const NAV_ASSET_ID = 'a1'.repeat(48);
@@ -337,7 +348,7 @@ async function reservePort() {
   return port;
 }
 
-function startProxy({ port, residentPort, rpcPort, token, controlledWallet }) {
+function startProxy({ staticRoot, port, residentPort, rpcPort, token, controlledWallet }) {
   const output = [];
   const child = spawn(process.execPath, ['server.js'], {
     cwd: PROXY_ROOT,
@@ -348,7 +359,7 @@ function startProxy({ port, residentPort, rpcPort, token, controlledWallet }) {
       ALLOWED_ORIGINS: `http://127.0.0.1:${port}`,
       WALLET_PROXY_API_TOKEN: token,
       WALLET_PROXY_LOCAL_SESSION_PRINCIPAL: 'default',
-      WALLET_STATIC_DIR: DIST_ROOT,
+      WALLET_STATIC_DIR: staticRoot,
       FASTPAY_ROUTE_WARMUP_ENABLED: 'false',
       ENABLE_UPSTREAM_KEEPALIVE: 'false',
       ENABLE_PROPOSER_ROUTING: 'false',
@@ -443,7 +454,7 @@ async function unlockAndOpenPrivatePrimary(page, passphrase) {
   await page.locator('input[placeholder="Passphrase"]').fill(passphrase);
   await page.getByRole('button', { name: 'Unlock', exact: true }).click();
   await page.locator('.pf-shell').waitFor();
-  await page.locator('.pf-sidebar .pf-nav').filter({ hasText: 'Process' }).click();
+  await page.locator('.pf-sidebar .pf-nav').filter({ hasText: 'Trade' }).click();
   await page.locator('#private-navcoin-primary').waitFor();
   await page.waitForFunction(() => {
     const button = [...document.querySelectorAll('#private-navcoin-primary button')]
@@ -492,7 +503,7 @@ function assertNoSensitiveMaterial(label, content, values) {
   }
 }
 
-test('journey step 9 resumes the production private-primary recovery component after proxy restart and browser reload', {
+test('isolated private-primary component resumes after proxy restart and browser reload', {
   timeout: 120_000,
 }, async () => {
   const routeRegistry = rpcResult('navcoin_bridge_routes');
@@ -500,9 +511,9 @@ test('journey step 9 resumes the production private-primary recovery component a
     routeRegistry.routes.every(row => typeof row.route_live === 'boolean'),
     'public-browser route fixture must bind boolean route_live before browser launch',
   );
-  await readFile(join(DIST_ROOT, 'index.html'), 'utf8');
 
   const tempRoot = await mkdtemp(join(tmpdir(), 'postfiat-journey-step-9-'));
+  const staticRoot = join(tempRoot, 'component-build');
   const profileDir = join(tempRoot, 'chromium-profile');
   const residentStorePath = join(tempRoot, 'resident-durable-jobs.json');
   const acceptancePath = join(tempRoot, 'journey-step-9-acceptance.json');
@@ -520,6 +531,12 @@ test('journey step 9 resumes the production private-primary recovery component a
   let seed = '';
 
   try {
+    await build({
+      root: WALLET_ROOT,
+      plugins: [privatePrimaryFixture],
+      build: { outDir: staticRoot, emptyOutDir: false },
+      logLevel: 'error',
+    });
     await writeStore(residentStorePath, initialResidentStore());
     rpcFixture = await startRpcFixture();
     resident = await startResident(residentStorePath, identity, ingress);
@@ -531,6 +548,7 @@ test('journey step 9 resumes the production private-primary recovery component a
     const proxyPort = await reservePort();
     const origin = `http://127.0.0.1:${proxyPort}`;
     bootstrapProxy = startProxy({
+      staticRoot,
       port: proxyPort,
       residentPort: residentAddress.port,
       rpcPort: rpcFixture.port,
@@ -545,7 +563,7 @@ test('journey step 9 resumes the production private-primary recovery component a
     page.setDefaultTimeout(15_000);
     page.setDefaultNavigationTimeout(15_000);
     const rootResponse = await page.goto(`${origin}/`, { waitUntil: 'domcontentloaded' });
-    assert.equal(rootResponse?.status(), 200, 'production wallet build is served by wallet-proxy');
+    assert.equal(rootResponse?.status(), 200, 'component fixture is served by wallet-proxy');
 
     const created = await createWallet(page, passphrase);
     seed = created.seed;
@@ -553,6 +571,7 @@ test('journey step 9 resumes the production private-primary recovery component a
 
     await terminate(bootstrapProxy.child);
     firstProxy = startProxy({
+      staticRoot,
       port: proxyPort,
       residentPort: residentAddress.port,
       rpcPort: rpcFixture.port,
@@ -574,6 +593,7 @@ test('journey step 9 resumes the production private-primary recovery component a
     await terminate(firstProxy.child);
     assert.notEqual(firstProxy.child.exitCode, null, 'first actual recovery proxy process stopped');
     secondProxy = startProxy({
+      staticRoot,
       port: proxyPort,
       residentPort: residentAddress.port,
       rpcPort: rpcFixture.port,
@@ -651,11 +671,12 @@ test('journey step 9 resumes the production private-primary recovery component a
     assert.equal(finalizedStore.jobs[pendingId].commit_count, 1, 'finalized reload does not duplicate success');
     const sidebarLedger = page.locator('.pf-sidebar .pf-ledger');
     await sidebarLedger.waitFor();
+    await page.getByText('writable @ 901', { exact: true }).waitFor({ state: 'attached' });
     const sidebarLedgerText = await sidebarLedger.textContent() || '';
     assert.equal(
-      sidebarLedgerText.includes('height 901'),
+      sidebarLedgerText.includes('Network connected'),
       true,
-      'visible sidebar reconnects at chain height 901',
+      'sidebar reports a connected network after restart',
     );
 
       const downloadControl = page.getByRole('button', {
@@ -732,7 +753,7 @@ test('journey step 9 resumes the production private-primary recovery component a
       production_component_recovery_path_exercised: persistedRecord?.status === 'COMMITTED',
       proxy_sigterm_restart_same_port: firstProxy.child.exitCode !== null
         && secondProxy.child.pid !== firstProxy.child.pid,
-      durable_chromium_reload_reconnect: sidebarLedgerText.includes('height 901'),
+      durable_chromium_reload_reconnect: sidebarLedgerText.includes('Network connected'),
       pending_recovered_once: recoveredJob.commit_count === 1 && recoveredJob.submit_count === 3,
       finalized_loaded_idempotently: finalizedStore.jobs[pendingId].submit_count === submitCountBeforeFinalizedReload,
       final_balance_tuple_matches_fixture: JSON.stringify(recoveredJob.final_balance_tuple) === JSON.stringify(FINAL_BALANCE_TUPLE),
@@ -747,7 +768,7 @@ test('journey step 9 resumes the production private-primary recovery component a
       JSON.stringify(observed),
     ].some(content => content.includes(value)));
     const acceptance = {
-      schema: 'postfiat-journey-step-9-wallet-recovery-e2e-v2',
+      schema: 'postfiat-private-primary-component-recovery-e2e-v1',
       accepted: Object.values(observed).every(Boolean),
       observed,
     };

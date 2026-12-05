@@ -109,7 +109,7 @@ test('pending execution polls, then same-intent replays committed output referen
   const fetchImpl = async (path, options) => {
     calls.push(path);
     signals.push(options.signal);
-    if (calls.length === 1) return response(202, { ok: true, swap: { state: 'PUBLISHED' } });
+    if (calls.length === 1) return response(202, { ok: true, swap: { state: 'PUBLISHED', quote_id: intent.quote_id, idempotency_key: intent.idempotency_key } });
     if (calls.length === 2) return response(200, { ok: true, swap: { state: 'COMMITTED', quote_id: intent.quote_id, idempotency_key: intent.idempotency_key } });
     return response(200, { ok: true, swap: { state: 'COMMITTED', quote_id: intent.quote_id, idempotency_key: intent.idempotency_key }, output_note_refs: ['77'.repeat(32)] });
   };
@@ -214,4 +214,15 @@ test('shipped WASM signs only matching reviewed private-primary terms', async ()
     assert.throws(() => sign({ ...intent, [key]: intent[key] + 1 }, reviewedQuote), /differs from the reviewed quote/);
   }
   assert.throws(() => sign(intent, undefined), /reviewed quote/);
+});
+
+test('a committed response must identify the signed private intent before any status is displayed', async () => {
+  const intent = { idempotency_key: 'reviewed-private-swap', quote_id: quote.quote_id };
+  const signed = { schema: 'postfiat.pftl_swap.signed_intent.v1', intent };
+  const seen = [];
+  const fetchImpl = async () => response(200, { ok: true, swap: {
+    ...intent, quote_id: 'other-quote', state: 'COMMITTED',
+  } });
+  await assert.rejects(completePftlPrivateIntent(signed, { fetchImpl, onStatus: status => seen.push(status) }));
+  assert.deepEqual(seen, []);
 });
