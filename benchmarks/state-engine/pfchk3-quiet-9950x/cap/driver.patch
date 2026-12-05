@@ -1,0 +1,27 @@
+--- examples/growth/measure.rs
++++ examples/cap/measure.rs
+@@ -282,18 +282,13 @@
+         positions,
+         changed: HashMap::new(),
+     };
+-    let mut groups = vec![("mixed", 1000, 30), ("exact", 1000, 30), ("small", 10, 30)];
+-    if n == 21000000 || std::env::var_os("STATE_ENGINE_SMOKE").is_some() {
+-        groups.push(("distinct", 4100, 30));
+-    }
+-    if n == 21000000 {
+-        groups.push(("stress", 10000, 1));
+-    }
+-    if mode == "controls" {
+-        groups = vec![("scan-index", 1000, 1), ("scan-values", 1000, 1)];
+-    }
+     println!("entries,mode,cohort,block,requested,distinct,net,ms,physical_read,physical_write,pages,cached_before,cached_after,journal_bytes,expected_bytes,root,hashes,nodes,walked,syncs,logical_read,peak_kib,live_rows,interpret_ms,paths_ms,values_ms,encode_ms,tree_ms,append_ms,sync_ms,value_worker_read,overlapping_pages,queued_batches,value_phase_read");
+-    for (group, count, rounds) in groups {
++    // Supplementary capacity search. Each request runs the original block timer 30 times.
++    use std::io::BufRead;
++    for line in std::io::stdin().lock().lines() {
++        let count: usize = line?.parse().map_err(std::io::Error::other)?;
++        let group = "cap";
++        let rounds = 30;
+         for round in 0..rounds {
+             let height = engine.view()?.height() + 1;
+             let rev = n.div_ceil(200000) + 1 + height;

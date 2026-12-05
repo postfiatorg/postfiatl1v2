@@ -1,0 +1,14 @@
+Engine source: 58863bfb96c515646664bf1607269929ed12e584
+Toolchain: rustc 1.95.0 (59807616e 2026-04-14), x86_64-unknown-linux-gnu, LLVM 22.1.2
+Build: cargo build --release --locked -p postfiat-state-engine --features work-counts --example growth
+Linux: 6.8.0-149-generic, Ubuntu 24.04.5 LTS, page size 4096 bytes
+CPU: AMD Ryzen 9 9950X, 16 physical cores, 32 hardware threads, cpuset 0-31
+Cgroup CPU allowance: 3071999 us per 100000 us
+Memory: 131287508 KiB host, 129059782656 bytes cgroup limit
+Filesystem: 320 GiB container root overlay, XFS visible on nvme1n1p1
+Storage: WD_BLACK SN850X 2000GB, firmware 620361WD, write back, FUA 1
+I/O accounting: cgroup device 259:3 (nvme1n1)
+Ring setup: io_uring_setup returned EPERM, kernel.io_uring_disabled=0, Seccomp=2
+Workers: 8 Rayon compute threads, 32 engine value readers, no CPU pinning
+Synthetic fixtures were generated from the growth example on the rental.
+Growth release executable SHA-256: e5c572d567f83e47baf7831835ad4add64d7751087a9bb015f7dd02f58844f88
