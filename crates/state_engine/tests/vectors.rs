@@ -12,7 +12,7 @@ fn journal_vector_and_pinned_delete() {
     assert_eq!(pinned.get(b"a").unwrap(), Some(vec![]));
     assert_eq!(hex::encode(pinned.root()),"06015720c721b09e2591388ee58c5729a0780ad8b0f4a837f3a09d682529bf52aa25c7e6656f04638475c7845098b866");
     assert_eq!(
-        std::fs::read(dir.join("segment-00000000000000000001")).unwrap(),
+        std::fs::read(dir.join("wal/0000000000000001")).unwrap(),
         include_bytes!("fixtures/height-one.wal").as_slice()
     );
     db.apply(b"bv").unwrap();

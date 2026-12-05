@@ -3,12 +3,12 @@ use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
-    io::{self, BufReader, BufWriter, Read, Write},
+    io::{BufReader, BufWriter, Read, Write},
     path::Path,
     sync::Arc,
 };
 use tree::{Row, Tree};
-pub(crate) const MANIFEST_SIZE: usize = 6 + 48 + 8 + 48 + 4 + 48 + 48 + 8 + 8 + 32 + 8 + 32;
+const FIXED: usize = 6 + 48 + 8 + 48 + 4 + 48 + 48 + 8 + 8 + 32 + 32 + 1;
 pub(crate) type Sum = [u8; 32];
 pub(crate) fn sync_dir(dir: &Path, c: &Config) -> Result<()> {
     File::open(dir)?.sync_all()?;
@@ -48,14 +48,6 @@ pub(crate) fn read_blob(f: &mut impl Read, remaining: &mut u64, limit: usize) ->
     f.read_exact(&mut v)?;
     Ok(v)
 }
-pub(crate) fn file_sum(file: &File) -> Result<Sum> {
-    let mut h = Sha256::new();
-    let mut f = file.try_clone()?;
-    use std::io::Seek;
-    f.rewind()?;
-    io::copy(&mut f, &mut h)?;
-    Ok(h.finalize().into())
-}
 /// A shared directory lock survives engine reopen while any pinned view is alive.
 pub(crate) struct Generation {
     _lease: File,
@@ -69,22 +61,32 @@ impl Generation {
 }
 pub(crate) struct Pack {
     pub view: View,
-    pub archive: File,
-    pub archive_len: u64,
+    pub commitment: Sum,
+    pub tip_evidence: Option<Vec<u8>>,
 }
 impl Pack {
     pub fn open(dir: &Path, sum: Sum, c: Arc<Config>) -> Result<Self> {
-        let path = Arc::new(dir.join(hex::encode(sum)));
+        let path = Arc::new(dir.join("gen").join(hex::encode(sum)));
         let generation = Arc::new(Generation::new(&path)?);
-        let mut m = [0; MANIFEST_SIZE];
+        let mut m = Vec::new();
         let mut f = File::open(path.join("manifest"))?;
+        let n = usize::try_from(f.metadata()?.len()).map_err(|_| bad("manifest size"))?;
+        if n < FIXED || n - FIXED > c.record_budget.saturating_add(4) {
+            return Err(bad("manifest size"));
+        }
+        let _buffers = c.memory(
+            n.saturating_mul(2)
+                .saturating_add(c.record_budget.saturating_mul(2))
+                .saturating_add(6 << 20),
+        )?;
+        m.resize(n, 0);
         f.read_exact(&mut m)?;
         eof(&mut f)?;
-        if Sha256::digest(m).as_slice() != sum {
+        if Sha256::digest(&m).as_slice() != sum {
             return Err(bad("manifest digest"));
         }
         let mut s = m.as_slice();
-        if codec::take(&mut s, 6)? != b"PFCHK2" || codec::take(&mut s, 48)? != c.genesis {
+        if codec::take(&mut s, 6)? != b"PFCHK3" || codec::take(&mut s, 48)? != c.genesis {
             return Err(bad("manifest domain"));
         }
         fn field<const N: usize>(s: &mut &[u8]) -> Result<[u8; N]> {
@@ -98,23 +100,28 @@ impl Pack {
         let rows = u64::from_be_bytes(field(&mut s)?);
         let rows_len = u64::from_be_bytes(field(&mut s)?);
         let rows_sum: Sum = field(&mut s)?;
-        let archive_len = u64::from_be_bytes(field(&mut s)?);
-        let archive_sum: Sum = field(&mut s)?;
+        let commitment: Sum = field(&mut s)?;
+        let tip_evidence = match field::<1>(&mut s)? {
+            [0] if height == 0 && commitment == [0; 32] => None,
+            [1] if height > 0 => Some(codec::get_blob(&mut s)?.to_vec()),
+            _ => return Err(bad("cut evidence option")),
+        };
+        if !s.is_empty() {
+            return Err(bad("manifest trailer"));
+        }
         let file = Arc::new(File::open(path.join("rows"))?);
-        let archive = File::open(path.join("archive"))?;
-        if file.metadata()?.len() != rows_len
-            || archive.metadata()?.len() != archive_len
-            || file_sum(&archive)? != archive_sum
-            || rows > rows_len / 57
-        {
+        if file.metadata()?.len() != rows_len || rows > rows_len / 57 {
             return Err(bad("pack file bounds or digest"));
         }
         let mut input = BufReader::with_capacity(1 << 20, &*file);
         let mut left = rows_len;
-        let mut leaves = Vec::new();
+        let capacity = usize::try_from(rows).map_err(|_| bad("row count"))?;
+        let _pointers = c.memory(capacity.saturating_mul(16))?;
+        let mut leaves = Vec::with_capacity(capacity);
         let mut last = None;
         let mut h = Sha256::new();
         while (leaves.len() as u64) < rows {
+            let _batch = c.memory(4 << 20)?;
             let mut batch = Vec::new();
             let start = left;
             while (leaves.len() as u64) + (batch.len() as u64) < rows
@@ -157,17 +164,16 @@ impl Pack {
         if left != 0 || h.finalize().as_slice() != rows_sum {
             return Err(bad("rows checksum or length"));
         }
-        let tree = Tree::build(&leaves, 0)?;
+        let tree = Tree::build_budgeted(&leaves, &c)?;
         if tree.digest() != root || wrap(&c.chain, &c.genesis, version, &root)? != wrapped {
             return Err(bad("pack root"));
         }
-        if height == 0
-            && (id != c.parent || version != c.version || wrapped != c.expected || archive_len != 0)
-        {
+        if height == 0 && (id != c.parent || version != c.version || wrapped != c.expected) {
             return Err(bad("pinned origin"));
         }
         Ok(Self {
             view: View {
+                lease: None,
                 tree,
                 rows,
                 height,
@@ -177,8 +183,8 @@ impl Pack {
                 config: c,
                 generation,
             },
-            archive,
-            archive_len,
+            commitment,
+            tip_evidence,
         })
     }
 }
@@ -234,11 +240,12 @@ pub(crate) fn finish(
     tmp: tempfile::TempDir,
     v: &View,
     rows: (u64, Sum),
-    archive: (u64, Sum),
+    commitment: Sum,
+    evidence: Option<&[u8]>,
 ) -> Result<Sum> {
     let c = &v.config;
     let mut m = Vec::new();
-    m.extend(b"PFCHK2");
+    m.extend(b"PFCHK3");
     m.extend(c.genesis);
     m.extend(v.height.to_be_bytes());
     m.extend(v.id);
@@ -246,14 +253,17 @@ pub(crate) fn finish(
     m.extend(v.root());
     m.extend(v.wrapped());
     m.extend(v.rows.to_be_bytes());
-    for (n, s) in [rows, archive] {
-        m.extend(n.to_be_bytes());
-        m.extend(s)
+    m.extend(rows.0.to_be_bytes());
+    m.extend(rows.1);
+    m.extend(commitment);
+    m.push(u8::from(evidence.is_some()));
+    if let Some(e) = evidence {
+        codec::blob(&mut m, e)?;
     }
     let sum: Sum = Sha256::digest(&m).into();
     write_file(&tmp.path().join("manifest"), &m, c)?;
     sync_dir(tmp.path(), c)?;
-    let path = dir.join(hex::encode(sum));
+    let path = dir.join("gen").join(hex::encode(sum));
     match rustix::fs::renameat_with(
         rustix::fs::CWD,
         tmp.path(),
@@ -265,7 +275,7 @@ pub(crate) fn finish(
         Err(rustix::io::Errno::EXIST) => (), // Caller fully reopens and replays before installing CURRENT.
         Err(e) => return Err(e.into()),
     }
-    sync_dir(dir, c)?;
+    sync_dir(&dir.join("gen"), c)?;
     Ok(sum)
 }
 pub(crate) fn install(dir: &Path, sum: Sum, c: &Config) -> Result<()> {

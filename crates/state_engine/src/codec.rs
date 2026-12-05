@@ -86,6 +86,7 @@ pub(crate) fn stage(
     offset: u64,
 ) -> Result<(View, Vec<u8>)> {
     let c = &parent.config;
+    let _stage = c.memory(c.stage_budget)?;
     if b.height
         != parent
             .height
@@ -143,6 +144,7 @@ pub(crate) fn stage(
     if memory > c.stage_budget {
         return Err(bad("parent read budget"));
     }
+    c.event("parent paths checked")?;
     let read = || {
         keys.into_par_iter()
             .zip(found)
@@ -156,6 +158,7 @@ pub(crate) fn stage(
         Some(pool) => pool.install(read),
         None => read(),
     }?;
+    c.event("parent values checked")?;
     let mut count = 0usize;
     for (k, _, v, changed, old) in &ops {
         if *changed {
@@ -236,6 +239,7 @@ pub(crate) fn stage(
         };
         patch.push((path, node))
     }
+    c.event("record encoded")?;
     patch.sort_unstable_by_key(|x| x.0);
     let tree = parent.tree.patch(&patch, 0)?;
     let bare = tree.digest();
@@ -262,7 +266,7 @@ pub(crate) fn stage(
             id: b.id,
             version: b.version,
             prior,
-            ..parent.clone()
+            ..parent.snapshot()
         },
         out,
     ))

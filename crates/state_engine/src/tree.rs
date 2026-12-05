@@ -68,16 +68,17 @@ impl Tree {
         }
     }
     pub fn find(&self, key: &[u8], path: &Hash) -> Result<Option<&Row>> {
-        self.find_with(key, path, |k| hash(3, &[k]))
+        self.find_from(key, path, 0, |k| hash(3, &[k]))
     }
-    fn find_with(
+    fn find_from(
         &self,
         key: &[u8],
         path: &Hash,
+        mut depth: usize,
         key_path: impl Fn(&[u8]) -> Hash,
     ) -> Result<Option<&Row>> {
         let mut node = self;
-        let mut depth = 0;
+
         loop {
             #[cfg(feature = "work-counts")]
             crate::work::tick(&crate::work::NODES);
@@ -109,6 +110,28 @@ impl Tree {
                 }
             }
         }
+    }
+    pub fn build_budgeted(rows: &[Arc<Row>], c: &Config) -> Result<Self> {
+        // Each distinct prefix shared by adjacent sorted paths creates one branch.
+        // Successive adjacent pairs share exactly the shorter of their two prefixes.
+        let mut previous = 0;
+        let mut branches = 0usize;
+        for pair in rows.windows(2) {
+            let mut common = 0usize;
+            for (&a, &b) in pair[0].path.iter().zip(&pair[1].path) {
+                common += (a ^ b).leading_zeros() as usize;
+                if a != b {
+                    break;
+                }
+            }
+            let prefixes = common + 1;
+            branches = branches
+                .checked_add(prefixes.saturating_sub(previous))
+                .ok_or_else(|| bad("index size"))?;
+            previous = prefixes;
+        }
+        let _branches = c.memory(branches.saturating_mul(160))?;
+        Self::build(rows, 0)
     }
     pub fn build(rows: &[Arc<Row>], d: usize) -> Result<Self> {
         sorted_fold(
@@ -158,9 +181,50 @@ impl Tree {
         };
         Ok(Self::pair(a?, b?))
     }
+    /// Replace unchanged subtrees with their packed counterparts. For splits and
+    /// collapses, a singleton follows its path exactly as in the sparse fold.
+    pub fn rebase(cut: &Self, live: &Self, packed: &Self, d: usize) -> Result<Self> {
+        if cut.digest() == live.digest() {
+            return Ok(packed.clone());
+        }
+        if matches!(cut, Self::Empty) || matches!(live, Self::Empty) {
+            return Ok(live.clone());
+        }
+        match live {
+            Self::Leaf(row) => {
+                if let Some(clean) = packed.find_from(&row.key, &row.path, d, |k| hash(3, &[k]))? {
+                    if clean.value == row.value {
+                        return Ok(Self::Leaf(Arc::new(clean.clone())));
+                    }
+                }
+                Ok(live.clone())
+            }
+            Self::Branch(node) if d < 384 => {
+                fn child(tree: &Tree, d: usize, side: bool) -> &Tree {
+                    match tree {
+                        Tree::Branch(n) => &n.children[usize::from(side)],
+                        Tree::Leaf(r) if bit(&r.path, d) == side => tree,
+                        _ => &Tree::Empty,
+                    }
+                }
+                let subtree = |side| {
+                    Self::rebase(
+                        child(cut, d, side),
+                        &node.children[usize::from(side)],
+                        child(packed, d, side),
+                        d + 1,
+                    )
+                };
+                Ok(Self::pair(subtree(false)?, subtree(true)?))
+            }
+            _ => Err(bad("invalid rebase depth")),
+        }
+    }
     pub fn compare_rows(&self, other: &Self, c: &Config, depth: usize) -> Result<()> {
         match (self, other) {
             (Self::Empty, Self::Empty) => Ok(()),
+            (Self::Leaf(a), Self::Leaf(b)) if Arc::ptr_eq(a, b) => Ok(()),
+            (Self::Branch(a), Self::Branch(b)) if Arc::ptr_eq(a, b) => Ok(()),
             (Self::Leaf(a), Self::Leaf(b)) if a.key == b.key && a.read(c)? == b.read(c)? => Ok(()),
             (Self::Branch(a), Self::Branch(b)) => {
                 let left = || a.children[0].compare_rows(&b.children[0], c, depth + 1);
@@ -208,7 +272,9 @@ mod tests {
         let b = Arc::new(b);
         assert!(Tree::build(&[a.clone(), a.clone()], 0).is_err());
         let occupied = Tree::Leaf(a.clone());
-        assert!(occupied.find_with(b"other", &a.path, |_| a.path).is_err());
+        assert!(occupied
+            .find_from(b"other", &a.path, 0, |_| a.path)
+            .is_err());
         let tree = Tree::build(&[a.clone(), b.clone()], 0).unwrap();
         let mut root = hash(1, &[&a.digest, &b.digest]);
         for _ in 0..383 {

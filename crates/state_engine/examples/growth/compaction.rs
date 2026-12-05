@@ -100,21 +100,50 @@ impl Oracle {
         Ok(())
     }
 }
+// Watch each installed inode, including opens for rehash or copy during orphan reuse.
+fn watch_prefix(dir: &Path) -> Result<File> {
+    use std::os::fd::FromRawFd;
+    let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let events = unsafe { File::from_raw_fd(fd) };
+    for entry in fs::read_dir(dir)? {
+        let path = std::ffi::CString::new(entry?.path().as_os_str().as_encoded_bytes())?;
+        if unsafe {
+            libc::inotify_add_watch(
+                fd,
+                path.as_ptr(),
+                libc::IN_OPEN
+                    | libc::IN_ACCESS
+                    | libc::IN_MODIFY
+                    | libc::IN_DELETE_SELF
+                    | libc::IN_MOVE_SELF,
+            )
+        } < 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(events)
+}
 pub fn run(dir: &Path, n: u64) -> Result<()> {
     let folder = dir.join("compaction");
-    let mut db = Engine::open(&folder, config(n), execute, None)?;
+    let cfg = config(n);
+    let mut db = Engine::open(&folder, cfg.clone(), execute, None)?;
     let mut reference = Oracle::new(n);
     reference.check(&db.view()?)?;
     println!(
-        "entries,round,cut,archive_bytes,leased_readers,suffix_blocks,peak_queue,elapsed_s,root"
+        "entries,round,cut,archive_bytes,leased_readers,suffix_blocks,peak_queue,elapsed_s,root,peak_kib,archive_prefix_events"
     );
     for round in 0..2 {
         let mut mark = 0u64.to_be_bytes().to_vec();
         mark.push(1);
         mark.extend(wrap(b"T", &[0; 48], 1, &reference.root())?);
-        let (cut, _) = db.apply(&mark)?;
+        let (cut, _) = submit(&mut db, &mark)?;
         let reader = db.view()?;
         let old = reader.get(&key(0))?;
+        let mut events = watch_prefix(&folder.join("archive"))?;
         let cut_job = db.begin_checkpoint(128 << 20)?;
         let start = Instant::now();
         let build = std::thread::spawn(move || cut_job.build());
@@ -130,7 +159,7 @@ pub fn run(dir: &Path, n: u64) -> Result<()> {
             tape.push(if delete { 2 } else { 1 });
             tape.extend(0u64.to_be_bytes());
             tape.extend((size(0) as u16).to_be_bytes());
-            db.apply(&tape)?;
+            submit(&mut db, &tape)?;
             reference.revision = (!delete).then_some(rev);
             suffix += 1;
             if build.is_finished() && suffix >= 2 {
@@ -144,22 +173,31 @@ pub fn run(dir: &Path, n: u64) -> Result<()> {
                 .join()
                 .map_err(|_| std::io::Error::other("checkpoint worker panicked"))??,
         )?;
+        use std::io::Read;
+        let prefix_events = match events.read(&mut [0; 4096]) {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => 0,
+            other => other?,
+        };
+        let leases = cfg.reader_leases();
         let elapsed = start.elapsed();
         if reader.get(&key(0))? != old {
             return Err(std::io::Error::other("pinned reader changed"));
         }
-        let pack = folder.join(hex::encode(fs::read(folder.join("CURRENT"))?));
-        let archive = fs::metadata(pack.join("archive"))?.len();
+        let mut archive = 0;
+        for entry in fs::read_dir(folder.join("archive"))? {
+            archive += entry?.metadata()?.len();
+        }
         drop(reader);
         db.collect()?;
         reference.check(&db.view()?)?;
         drop(db);
-        db = Engine::open(&folder, config(n), execute, None)?;
+        db = Engine::open(&folder, cfg.clone(), execute, None)?;
         reference.check(&db.view()?)?;
         println!(
-            "{n},{round},{cut},{archive},1,{suffix},{peak},{:.3},{}",
+            "{n},{round},{cut},{archive},{leases},{suffix},{peak},{:.3},{},{},{prefix_events}",
             elapsed.as_secs_f64(),
-            hex::encode(db.view()?.root())
+            hex::encode(db.view()?.root()),
+            super::measure::rss()
         );
     }
     Ok(())

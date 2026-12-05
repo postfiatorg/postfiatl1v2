@@ -35,6 +35,8 @@ def violations(row):
     budget = 4 * (number("requested") + 100) * (number("entries").bit_length() + 6)
     if number("walked") or any(not 0 < number(metric) <= budget for metric in ("nodes", "hashes")):
         errors.append("foreground tree work")
+    if "peak_kib" in row and number("peak_kib") > (48 << 20):
+        errors.append("resident cap")
     if number("journal_bytes") != number("expected_bytes") or number("syncs") != 1:
         errors.append("journal bytes or sync count")
     if not number("pages") or number("cached_after") != number("pages"):
@@ -47,7 +49,7 @@ def violations(row):
     latency = float(row["ms"])
     if not math.isfinite(latency) or latency <= 0:
         errors.append("invalid duration")
-    if row["mode"] == "cold" and row["cohort"] == "mixed" and latency > 250:
+    if row["mode"] == "cold" and row["cohort"] != "stress" and latency > 250:
         errors.append("250 ms")
     return errors
 
@@ -97,18 +99,19 @@ def gate(out):
             if any(cold[field] != warm[field] for field in fields):
                 failures.append((entries, cold["block"], "cold/warm mismatch"))
         cuts = load_samples(out, entries, "compaction")
-        if len(cuts) != 2 or any(int(c["suffix_blocks"]) < 2 or int(c["leased_readers"]) != 1 for c in cuts):
+        if len(cuts) != 2 or any(int(c["suffix_blocks"]) < 2 or int(c["leased_readers"]) != 1 or int(c["peak_kib"]) > (48 << 20)
+                                 or int(c["archive_prefix_events"]) != 0 for c in cuts):
             failures.append((entries, "incomplete compaction qualification"))
 
     ratios = []
-    for group in ("mixed", "exact"):
+    for group in ("mixed", "exact", "small"):
         for metric, cap in (("ms", 2), ("physical_read", 1.25)):
             med = [
                 statistics.median(float(r[metric]) for r in by_mode[n, "cold"] if r["cohort"] == group)
                 for n in SIZES
             ]
             ratios.append((group, metric, med[1] / med[0], med[2] / med[1], med[2] / med[0]))
-            if group == "mixed" and med[2] / med[0] > cap:
+            if med[2] / med[0] > cap:
                 failures.append((group, metric, "size ratio", med[2] / med[0]))
     summary = out / "gate.json"
     summary.write_text(json.dumps(dict(ratios=ratios, failures=failures), indent=2) + "\n")
@@ -118,7 +121,7 @@ def gate(out):
 
 def run_mode(binary, fixture, n, mode, out, env):
     def clone(source, destination):
-        if Path(source).name.startswith("segment-"):
+        if Path(source).parent.name == "wal":
             return shutil.copyfile(source, destination)
         return os.link(source, destination)
 

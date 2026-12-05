@@ -14,6 +14,9 @@ pub struct Origin {
 pub struct Limits {
     pub record: usize,
     pub stage: usize,
+    pub resident: usize,
+    pub leases: usize,
+    pub disk_reserve: u64,
 }
 /// The attested origin and local limits. Budgets are in octets.
 #[derive(Clone)]
@@ -26,6 +29,11 @@ pub struct Config {
     pub(crate) mac: Hmac<Sha3_384>,
     pub(crate) record_budget: usize,
     pub(crate) stage_budget: usize,
+    pub(crate) resident_limit: usize,
+    pub(crate) lease_limit: usize,
+    pub(crate) disk_reserve: u64,
+    pub(crate) usage: Arc<resources::Usage>,
+    pub(crate) anchor: Option<Anchor>,
     pub(crate) hook: Option<Arc<IoHook>>,
     pub(crate) readers: Option<Arc<rayon::ThreadPool>>,
 }
@@ -42,8 +50,16 @@ impl Config {
         let Limits {
             record: record_budget,
             stage: stage_budget,
+            resident: resident_limit,
+            leases: lease_limit,
+            disk_reserve,
         } = limits;
-        u16::try_from(chain.len()).map_err(|_| bad("chain ID length"))?;
+        if !(1..=64).contains(&chain.len()) || seal_key.len() != 32 || record_budget < 220 {
+            return Err(bad("invalid chain ID, seal key or record limit"));
+        }
+        if lease_limit == 0 || stage_budget == 0 || resident_limit < stage_budget {
+            return Err(bad("invalid resource limits"));
+        }
         let mut mac = Hmac::<Sha3_384>::new_from_slice(seal_key).map_err(|_| bad("HMAC key"))?;
         mac.update(b"postfiat.transactional-store.value.v1\0\0\x08state_v1");
         Ok(Self {
@@ -55,9 +71,18 @@ impl Config {
             mac,
             record_budget,
             stage_budget,
+            resident_limit,
+            lease_limit,
+            disk_reserve,
+            usage: Arc::default(),
+            anchor: None,
             hook: None,
             readers: None,
         })
+    }
+    pub fn with_anchor(mut self, anchor: Anchor) -> Self {
+        self.anchor = Some(anchor);
+        self
     }
     /// Use a separate bounded pool for blocking authenticated value reads.
     pub fn with_read_threads(mut self, threads: std::num::NonZeroUsize) -> Result<Self> {
@@ -114,9 +139,9 @@ pub trait Witness: Send + Sync {
     fn current(&self) -> Result<Tip>;
     fn advance(&self, parent: Tip, child: Tip) -> Result<()>;
 }
-/// A pinned, immutable view. Clones share the root and keep its backing files leased.
-#[derive(Clone)]
+/// A pinned immutable view. Dropping the handle releases its reader lease.
 pub struct View {
+    pub(crate) lease: Option<resources::Lease>,
     pub(crate) tree: tree::Tree,
     pub(crate) rows: u64,
     pub(crate) height: u64,
@@ -127,6 +152,19 @@ pub struct View {
     pub(crate) generation: Arc<pack::Generation>,
 }
 impl View {
+    pub(crate) fn snapshot(&self) -> Self {
+        Self {
+            lease: None,
+            tree: self.tree.clone(),
+            rows: self.rows,
+            height: self.height,
+            id: self.id,
+            version: self.version,
+            prior: self.prior,
+            config: self.config.clone(),
+            generation: self.generation.clone(),
+        }
+    }
     pub fn height(&self) -> u64 {
         self.height
     }
@@ -165,4 +203,14 @@ impl View {
     pub fn visit(&self, mut f: impl FnMut(&[u8], &[u8]) -> Result<()>) -> Result<()> {
         self.tree.visit(&mut |r| f(&r.key, &r.read(&self.config)?))
     }
+}
+
+/// Provision outside the store after full archive verification.
+#[derive(Clone)]
+pub struct Anchor {
+    pub chain_id: Vec<u8>,
+    pub genesis_digest: Hash,
+    pub height: u64,
+    pub tip_id: Hash,
+    pub manifest: [u8; 32],
 }

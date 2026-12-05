@@ -22,7 +22,7 @@ fn io_count(k: &str) -> u64 {
         .parse()
         .unwrap()
 }
-fn rss() -> String {
+pub(super) fn rss() -> String {
     fs::read_to_string("/proc/self/status")
         .unwrap()
         .lines()
@@ -141,6 +141,11 @@ impl Trace {
                     if exact && size(id) != if j % 2 == 0 { 2000 } else { 840 } {
                         continue;
                     }
+                    if (exact || count == 10)
+                        && (pages(pos).count() != 1 || pages(pos).any(|p| locations.contains(&p)))
+                    {
+                        continue;
+                    }
                     if exact
                         && (self.changed.contains_key(&id)
                             || pages(pos).any(|p| locations.contains(&p)))
@@ -186,14 +191,28 @@ pub fn run(dir: &Path, n: u64, mode: &str) -> Result<()> {
     let folder = dir.join(mode);
     let current = hex::encode(fs::read(folder.join("CURRENT"))?);
     let files = [
-        File::open(folder.join(current).join("rows"))?,
-        File::open(folder.join("segment-00000000000000000001"))?,
+        File::open(folder.join("gen").join(current).join("rows"))?,
+        File::open(folder.join("wal/0000000000000001"))?,
     ];
     let syncs = Arc::new(AtomicU64::new(0));
     let ctr = syncs.clone();
+    let phases = Arc::new(std::sync::Mutex::new(Vec::with_capacity(8)));
+    let log = phases.clone();
     let config = config(n)
         .with_read_threads(32.try_into().unwrap())?
         .with_io_hook(move |s| {
+            if matches!(
+                s,
+                "interpreter finished"
+                    | "parent paths checked"
+                    | "parent values checked"
+                    | "record encoded"
+                    | "tree staged"
+                    | "journal append"
+                    | "journal sync"
+            ) {
+                log.lock().unwrap().push(Instant::now());
+            }
             if s == "journal sync" {
                 ctr.fetch_add(1, Ordering::Relaxed);
             }
@@ -243,7 +262,7 @@ pub fn run(dir: &Path, n: u64, mode: &str) -> Result<()> {
     if mode == "controls" {
         groups = vec![("scan-index", 1000, 1), ("scan-values", 1000, 1)];
     }
-    println!("entries,mode,cohort,block,requested,distinct,net,ms,physical_read,physical_write,pages,cached_before,cached_after,journal_bytes,expected_bytes,root,hashes,nodes,walked,syncs,logical_read,peak_kib,live_rows");
+    println!("entries,mode,cohort,block,requested,distinct,net,ms,physical_read,physical_write,pages,cached_before,cached_after,journal_bytes,expected_bytes,root,hashes,nodes,walked,syncs,logical_read,peak_kib,live_rows,interpret_ms,paths_ms,values_ms,encode_ms,tree_ms,append_ms,sync_ms");
     for (group, count, rounds) in groups {
         for round in 0..rounds {
             let height = engine.view()?.height() + 1;
@@ -280,8 +299,9 @@ pub fn run(dir: &Path, n: u64, mode: &str) -> Result<()> {
             let length0 = files[1].metadata()?.len();
             let clocks = work::counters();
             let sync0 = syncs.load(Ordering::Relaxed);
+            phases.lock().unwrap().clear();
             let start = Instant::now();
-            engine.apply(&tape)?;
+            submit(&mut engine, &tape)?;
             let ms = start.elapsed().as_secs_f64() * 1000.;
             let [hashes, nodes, walked] = std::array::from_fn(|i| work::counters()[i] - clocks[i]);
             let read = io_count("read_bytes:") - read;
@@ -303,9 +323,22 @@ pub fn run(dir: &Path, n: u64, mode: &str) -> Result<()> {
             let expected = cursor + 32 - length0;
             let journal = files[1].metadata()?.len() - length0;
             let view = engine.view()?;
+            let mut prev = start;
+            let times: Vec<_> = phases
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|&end| {
+                    let ms = end.duration_since(prev).as_secs_f64() * 1000.;
+                    prev = end;
+                    format!("{ms:.3}")
+                })
+                .collect();
+            assert_eq!(times.len(), 7);
+            let phases_csv = times.join(",");
             let nsync = syncs.load(Ordering::Relaxed) - sync0;
             let logical: usize = touched.iter().map(|p| p.2).sum();
-            println!("{n},{mode},{group},{round},{count},{distinct},{distinct},{ms:.3},{read},{written},{},{cached_before},{cached_after},{journal},{expected},{},{hashes},{nodes},{walked},{nsync},{logical},{},{}",needed.len(),hex::encode(view.root()),rss(),view.rows());
+            println!("{n},{mode},{group},{round},{count},{distinct},{distinct},{ms:.3},{read},{written},{},{cached_before},{cached_after},{journal},{expected},{},{hashes},{nodes},{walked},{nsync},{logical},{},{},{phases_csv}",needed.len(),hex::encode(view.root()),rss(),view.rows());
         }
     }
     Ok(())

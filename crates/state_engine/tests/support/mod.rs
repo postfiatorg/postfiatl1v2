@@ -48,6 +48,9 @@ pub fn config() -> Config {
             wrapped_root: wrap(b"T", &[0; 48], 1, &[0; 48]).unwrap(),
         },
         Limits {
+            resident: 48usize << 30,
+            leases: 16,
+            disk_reserve: 16 << 20,
             record: 1 << 20,
             stage: 8 << 20,
         },
@@ -72,4 +75,19 @@ pub fn tape(parent: &View, evidence: &[u8]) -> Result<Block> {
     }
     Ok(Block{height:parent.height()+1,parent:parent.id(),id:if due{[17;48]}else{hash(7,&[&parent.id(), evidence])},
        version:1,prior:parent.checkpoint(),due, signed_root:due.then(||hex::decode("342a900ce8fb1054020da7ab9696c4a0bfac00accff1536085e3f699815e4d3936ec93e55ca6ba5912b34b705fde4fbd").unwrap().try_into().unwrap()),receipts:vec![],changes:ops})
+}
+
+pub trait TapeSubmit {
+    fn apply(&mut self, e: &[u8]) -> Result<Tip>;
+}
+impl TapeSubmit for Engine {
+    fn apply(&mut self, e: &[u8]) -> Result<Tip> {
+        let p = self.view()?;
+        let id = if e == b"X" {
+            [17; 48]
+        } else {
+            hash(7, &[&p.id(), e])
+        };
+        self.submit(p.height() + 1, id, e)
+    }
 }

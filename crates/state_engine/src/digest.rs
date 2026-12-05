@@ -19,7 +19,10 @@ pub(crate) fn sealed_length(value_bytes: usize) -> Result<u32> {
 }
 /// Bind the bare tree root to the chain ID, genesis digest and active version.
 pub fn wrap(chain: &[u8], genesis: &Hash, version: u32, bare: &Hash) -> Result<Hash> {
-    let len = u16::try_from(chain.len()).map_err(|_| bad("chain ID length"))?;
+    if !(1..=64).contains(&chain.len()) {
+        return Err(bad("chain ID length"));
+    }
+    let len = chain.len() as u16;
     Ok(hash(
         4,
         &[

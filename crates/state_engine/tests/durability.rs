@@ -13,7 +13,7 @@ use std::{
 mod support;
 use support::*;
 fn wal(p: &Path) -> PathBuf {
-    p.join("segment-00000000000000000001")
+    p.join("wal/0000000000000001")
 }
 fn make(d: &Path, c: Config) -> Engine {
     Engine::create(d, c, std::iter::empty(), tape, None).unwrap()
@@ -100,6 +100,9 @@ fn record_limits_old_seal_and_surplus_changes() {
                 wrapped_root: wrap(b"T", &[0; 48], 1, &[0; 48]).unwrap(),
             },
             Limits {
+                resident: 48usize << 30,
+                leases: 16,
+                disk_reserve: 16 << 20,
                 record: budget,
                 stage: 1 << 20,
             },
@@ -109,8 +112,8 @@ fn record_limits_old_seal_and_surplus_changes() {
     };
     let mut engine = make(&d, cfg(377));
     engine.apply(b"X").unwrap();
-    assert!(engine.commit(1, [18; 48], b"X").is_err());
-    engine.commit(1, [17; 48], b"X").unwrap();
+    assert!(engine.submit(1, [18; 48], b"X").is_err());
+    engine.submit(1, [17; 48], b"X").unwrap();
     drop(engine);
     let mut small = make(&dir.path().join("small"), cfg(376));
     assert!(small.apply(b"X").is_err());
@@ -319,7 +322,7 @@ fn malformed_complete_length_cannot_hide_a_record() {
     assert_eq!(fs::metadata(wal(&d)).unwrap().len(), 377);
 }
 #[test]
-fn authentic_identity_retry_with_alternate_verified_envelope() {
+fn reject_stale_retry_with_alternate_verified_envelope() {
     fn verifier(p: &View, e: &[u8]) -> Result<Block> {
         match e {
             b"X" | b"alternate" => tape(p, b"X"),
@@ -332,15 +335,15 @@ fn authentic_identity_retry_with_alternate_verified_envelope() {
     db.apply(b"X").unwrap();
     db.apply(b"by").unwrap();
     let size = fs::metadata(wal(&d)).unwrap().len();
-    db.commit(1, [17; 48], b"alternate").unwrap();
-    assert!(db.commit(1, [17; 48], b"no").is_err());
+    assert!(db.submit(1, [17; 48], b"alternate").is_err());
+    assert!(db.submit(1, [17; 48], b"no").is_err());
     assert_eq!(fs::metadata(wal(&d)).unwrap().len(), size);
     assert_eq!(db.view().unwrap().height(), 2);
 }
 #[test]
 fn invalid_genesis_lengths_and_space_reserve() {
     assert!(wrap(&vec![0; 65536], &[0; 48], 1, &[0; 48]).is_err());
-    assert!(wrap(&vec![0; 65535], &[0; 48], 1, &[0; 48]).is_ok());
+    assert!(wrap(&[0; 64], &[0; 48], 1, &[0; 48]).is_ok());
     let tmp = tempfile::tempdir().unwrap();
     let d = tmp.path().join("s");
     assert!(Engine::create(

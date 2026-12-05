@@ -57,6 +57,9 @@ pub fn config(n: u64) -> Config {
             .unwrap(),
         },
         Limits {
+            resident: 48usize << 30,
+            leases: 16,
+            disk_reserve: 16 << 20,
             record: 64 << 20,
             stage: 1 << 30,
         },
@@ -114,4 +117,10 @@ pub fn execute(p: &View, tape: &[u8]) -> Result<Block> {
         receipts: vec![],
         changes,
     })
+}
+
+pub fn submit(db: &mut Engine, e: &[u8]) -> Result<Tip> {
+    let view = db.view()?;
+    let id = digest(7, &[view.id().as_slice(), e].concat());
+    db.submit(view.height() + 1, id, e)
 }
