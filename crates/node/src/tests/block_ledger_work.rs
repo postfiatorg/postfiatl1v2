@@ -2,6 +2,7 @@ use super::fastpay_payment_safety::{
     active_fastpay_certify, active_fastpay_fixture_with_accounts, active_fastpay_transfer,
 };
 use super::*;
+use postfiat_storage::transactional::test_ledger_faults::LedgerFault;
 
 // The voter batch-service ack reads full status. The local proposer returns
 // the read summary published by the commit.
@@ -544,4 +545,103 @@ fn archived_transactional_tail() {
             ids.join(",")
         );
     }
+}
+
+#[test]
+fn signing_guard_refuses_one_damaged_ledger_byte_behind_warm_cache() {
+    assert_signing_guard_refuses_ledger_fault(LedgerFault::OneDamagedByte);
+}
+
+#[test]
+fn signing_guard_refuses_replaced_ledger_behind_warm_cache() {
+    assert_signing_guard_refuses_ledger_fault(LedgerFault::DifferentBalance);
+}
+
+fn assert_signing_guard_refuses_ledger_fault(fault: LedgerFault) {
+    let (root, dirs, _) = super::fastpay_payment_safety::active_fastpay_fixture();
+    let dir = &dirs[0];
+    let store = NodeStore::new(dir);
+    assert!(store.transactional_storage_active().unwrap());
+    let db = store.transactional_store().unwrap();
+    let meta = db.meta().unwrap();
+    let batch = root.join("transfer.json");
+    create_transfer_batch(BatchTransferOptions {
+        data_dir: dir.clone(),
+        key_file: None,
+        to: "pf0123456789abcdef0123456789abcdef01234567".into(),
+        amount: postfiat_execution::ACCOUNT_RESERVE + 10,
+        batch_file: batch.clone(),
+    })
+    .unwrap();
+    let proposal_file = root.join("unsigned-proposal.json");
+    let options = BatchProposalOptions {
+        data_dir: dir.clone(),
+        verify_block_log: false,
+        batch_kind: None,
+        batch_file: batch.clone(),
+        proposal_file: proposal_file.clone(),
+        view: Some(0),
+        timeout_certificate_file: None,
+        key_file: None,
+        validator_id: None,
+    };
+    let unsigned = propose_batch(options.clone()).unwrap();
+    let cached = db.shared_ledger().unwrap().unwrap();
+    db.inject_fixture_ledger_fault(fault);
+    assert_eq!(db.meta().unwrap(), meta);
+    assert!(std::sync::Arc::ptr_eq(
+        &cached,
+        &db.shared_ledger().unwrap().unwrap()
+    ));
+    let reason = match fault {
+        LedgerFault::OneDamagedByte => {
+            assert_eq!(
+                db.ledger().unwrap_err().reason_code(),
+                "storage_integrity_failure"
+            );
+            "storage_integrity_failure"
+        }
+        LedgerFault::DifferentBalance => {
+            assert_eq!(
+                db.ledger().unwrap().unwrap().accounts[0].balance,
+                cached.accounts[0].balance + 1
+            );
+            "cached ledger differs"
+        }
+    };
+    let keys = dir.join(VALIDATOR_KEYS_FILE);
+    let signed_file = root.join("signed-proposal.json");
+    let proposed = propose_batch(BatchProposalOptions {
+        proposal_file: signed_file.clone(),
+        key_file: Some(keys.clone()),
+        validator_id: Some(unsigned.proposer.clone()),
+        ..options
+    });
+    let vote_file = root.join("signed-vote.json");
+    let voted = create_block_vote(BlockVoteOptions {
+        data_dir: dir.clone(),
+        verify_block_log: false,
+        key_file: keys,
+        validator_id: Some("validator-0".into()),
+        batch_file: Some(batch),
+        proposal_file: Some(proposal_file),
+        timeout_certificate_file: None,
+        block_height: Some(unsigned.block_height),
+        vote_file: vote_file.clone(),
+    });
+    let proposal_error = proposed.err().map(|e| e.to_string());
+    let vote_error = voted.err().map(|e| e.to_string());
+    for error in [&proposal_error, &vote_error] {
+        assert!(
+            error
+                .as_ref()
+                .is_some_and(|e| e.contains("storage_vote_blocked_ambiguous_local_state")
+                    && e.contains(reason)),
+            "proposal error {proposal_error:?}, vote error {vote_error:?}"
+        );
+    }
+    assert!(!signed_file.exists());
+    assert!(!vote_file.exists());
+    drop(db);
+    std::fs::remove_dir_all(root).unwrap();
 }

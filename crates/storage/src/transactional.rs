@@ -32,6 +32,8 @@ use crate::{NodeStore, OrderedHistoryCommitment};
 mod block_reads;
 #[cfg(feature = "block-work-counts")]
 pub mod block_work_counts;
+#[cfg(feature = "test-ledger-faults")]
+pub mod test_ledger_faults;
 mod canonical_export;
 mod export;
 mod fastpay_index;
