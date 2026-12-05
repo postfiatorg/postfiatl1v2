@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import base64
 import importlib.machinery
 import importlib.util
 import json
 from pathlib import Path
+import struct
 import tempfile
 import unittest
 
@@ -79,6 +81,33 @@ class BlockByteAccountTest(unittest.TestCase):
         certificate = report["votes"]["block certificate vote (BlockCertificateVote)"]
         self.assertEqual(certificate["public_key_decoded_bytes"], 0)
         self.assertEqual(report["transactions"]["payload_json_bytes"], 9)
+
+    def test_compact_vote_field_sizes_include_all_four_certificate_kinds(self):
+        module = load()
+        record = block(1)
+        header = record["header"]
+        commit = header["consensus_v2_commit"]
+        commit["timeout_certificate"] = qc("timeout", ["validator-0"])
+        certificates = (header["certificate"], commit["prepare_qc"], commit["precommit_qc"],
+                        commit["timeout_certificate"])
+        for kind, certificate in enumerate(certificates, 1):
+            del certificate["votes"]
+            certificate["quorum"] = 1
+            root = bytes(48)
+            if kind == 1:
+                certificate["registry_root"] = root.hex()
+            else:
+                certificate["domain"] = {"committee_root": root.hex()}
+            raw = struct.pack(">BB48sHHHBH", 1, kind, root, 1, 1, 0, 1, 3309) + bytes(3309)
+            certificate["vote_set"] = base64.b64encode(raw).decode()
+        report = module.account(record, None)
+        self.assertEqual(len(report["votes"]), 4)
+        for name, table in report["votes"].items():
+            self.assertIn("compact binary record", name)
+            self.assertEqual(table["bytes"], 3314)
+            self.assertEqual(table["signature_decoded_bytes"], 3309)
+            self.assertEqual(table["public_key_decoded_bytes"], 0)
+            self.assertEqual(sum(n for _, n in table["fields"]), table["bytes"])
 
     def test_reads_an_authenticated_jsonl_log_and_picks_the_height(self):
         module = load()

@@ -32,7 +32,9 @@ Printed:
 from __future__ import annotations
 
 import argparse
+import base64
 import json
+import struct
 import sys
 from pathlib import Path
 
@@ -176,17 +178,33 @@ def account(block: dict, batch: dict | None) -> dict:
     order = ("block certificate", "prepare_qc", "precommit_qc", "commit", "late votes", "header", "record")
     parts.sort(key=lambda part: next(i for i, prefix in enumerate(order) if part[0].startswith(prefix)))
 
-    votes = {}
-    cert_votes = header["certificate"].get("votes", [])
-    if cert_votes:
-        votes["block certificate vote (BlockCertificateVote)"] = cert_votes[0]
-    for name in ("prepare_qc", "precommit_qc"):
-        if commit.get(name, {}).get("votes"):
-            votes[f"{name} vote (ConsensusV2Vote)"] = commit[name]["votes"][0]
-    if (commit.get("timeout_certificate") or {}).get("votes"):
-        votes["timeout vote (ConsensusV2TimeoutVote)"] = commit["timeout_certificate"]["votes"][0]
     vote_tables = {}
-    for name, vote in votes.items():
+    certificate_kinds = (
+        ("block certificate", "BlockCertificateVote", header["certificate"], 1),
+        ("prepare_qc", "ConsensusV2Vote", commit.get("prepare_qc"), 2),
+        ("precommit_qc", "ConsensusV2Vote", commit.get("precommit_qc"), 3),
+        ("timeout", "ConsensusV2TimeoutVote", commit.get("timeout_certificate"), 4),
+    )
+    for label, vote_type, cert, kind in certificate_kinds:
+        if not cert:
+            continue
+        if "vote_set" in cert:
+            vote_member(cert, kind)
+            raw = base64.b64decode(cert["vote_set"], validate=True)
+            _, _, signature_length = struct.unpack_from(">HBH", raw, 54)
+            fields = [("signer_position", 2), ("scheme_tag", 1), ("signature_length", 2),
+                      ("signature", signature_length)]
+            vote_tables[f"{label} vote (compact binary record)"] = {
+                "bytes": sum(n for _, n in fields),
+                "signature_decoded_bytes": signature_length,
+                "public_key_decoded_bytes": 0,
+                "fields": fields,
+            }
+            continue
+        if not cert.get("votes"):
+            continue
+        vote = cert["votes"][0]
+        name = f"{label} vote ({vote_type})"
         rows = flatten(vote)
         if sum(n for _, n in rows) != size(vote):
             raise SystemExit(f"internal: {name} rows do not add up")
