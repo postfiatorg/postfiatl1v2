@@ -214,13 +214,20 @@ pub fn remove_rpc_read_summary_at_start_up(data_dir: &Path) -> io::Result<()> {
 /// is the one computed at the commit, so an error there is answered until the
 /// next block, where [`status`] computes it again at each call.
 pub fn status_from_rpc_read_summary(data_dir: &Path) -> io::Result<Option<(StatusReport, u64)>> {
+    summary_with_pending_count(data_dir, |s| Ok(s.read_mempool()?.len()))
+}
+
+fn summary_with_pending_count(
+    data_dir: &Path,
+    pending_count: impl FnOnce(&NodeStore) -> io::Result<usize>,
+) -> io::Result<Option<(StatusReport, u64)>> {
     let store = NodeStore::new(data_dir);
     let Some(summary) = current_rpc_read_summary(&store) else {
         return Ok(None);
     };
     let genesis = store.read_genesis()?;
     let state = store.read_node_state()?;
-    let mempool = store.read_mempool()?;
+    let mempool_pending = pending_count(&store)? as u64;
     let deployment_identity = deployment_runtime_identity_for_node(&state.node_id)?;
     let RpcReadSummaryV1 {
         meta,
@@ -255,7 +262,7 @@ pub fn status_from_rpc_read_summary(data_dir: &Path) -> io::Result<Option<(Statu
         block_tip_hash,
         state_root,
         block_tip_time_ms,
-        mempool_pending: mempool.len() as u64,
+        mempool_pending,
         storage,
         fastpay_committee,
     });
@@ -268,6 +275,16 @@ pub fn read_status(options: NodeOptions) -> io::Result<StatusReport> {
     match status_from_rpc_read_summary(&options.data_dir) {
         Ok(Some((report, _))) => Ok(report),
         Ok(None) | Err(_) => status(options),
+    }
+}
+
+/// The same parent and lag status used by other readers, with the authenticated
+/// pending count already maintained for admission and quotes.
+pub fn read_admission_status(options: NodeOptions) -> io::Result<StatusReport> {
+    let count = |s: &NodeStore| Ok(admission_snapshot(s)?.len());
+    match summary_with_pending_count(&options.data_dir, count) {
+        Ok(Some((report, _))) => Ok(report),
+        Ok(None) | Err(_) => crate::lifecycle_queries::status_with_pending_count(options, count),
     }
 }
 

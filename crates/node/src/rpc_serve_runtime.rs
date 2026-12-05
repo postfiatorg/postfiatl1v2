@@ -81,6 +81,11 @@ fn rpc_serve_drain(
             "rpc_replica_key_material_present: read-replica profiles refuse a data directory that holds `{VALIDATOR_KEYS_FILE}`"
         ));
     }
+    // Initialize the quote projection before publishing readiness. Admission
+    // and quotes retry transient storage errors through their normal paths.
+    if let Err(error) = postfiat_node::warm_admission_quotes(&options.data_dir) {
+        eprintln!("rpc serve pending quote view initialization: {error}");
+    }
     prepare_rpc_serve_spool_root(&options.spool_dir)?;
     probe_rpc_serve_spool_root(&options.spool_dir)?;
     let bind_address = socket_address(&options.bind_host, options.port);

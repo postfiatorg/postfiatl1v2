@@ -31,6 +31,13 @@ use serde::{Deserialize, Serialize};
 pub mod backend_mode;
 pub mod fastswap_store;
 pub mod integrity;
+mod mempool_file;
+#[cfg(feature = "admission-work-counts")]
+pub use mempool_file::BEFORE_MEMPOOL_MUTATION;
+pub use mempool_file::{
+    admission_version_conflict, is_admission_version_conflict, AdmissionMempoolFile,
+    AdmissionReceiptFiles,
+};
 pub mod ordered_history;
 pub mod pq_archive;
 pub mod pq_pool;
@@ -586,6 +593,10 @@ impl NodeStore {
     }
 
     pub fn lock_mempool_mutation(&self) -> io::Result<StorageMutationLock> {
+        #[cfg(feature = "admission-work-counts")]
+        if let Some(hook) = BEFORE_MEMPOOL_MUTATION.with(std::cell::Cell::take) {
+            hook();
+        }
         self.ensure_writable()?;
         acquire_mutation_lock(&self.data_dir, MEMPOOL_MUTATION_LOCK_FILE)
     }
@@ -627,6 +638,8 @@ impl NodeStore {
     }
 
     pub fn read_mempool(&self) -> io::Result<MempoolState> {
+        #[cfg(feature = "admission-work-counts")]
+        WORK_COUNT.with(|n| n.set(n.get() + 1));
         match self.read_json(self.data_dir.join(MEMPOOL_FILE)) {
             Ok(mempool) => Ok(mempool),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(MempoolState::empty()),
@@ -968,6 +981,10 @@ impl NodeStore {
     /// with the keyed trailer (migration window — see [`integrity`]).
     fn read_body_with_mac(&self, path: &Path, label: &str) -> io::Result<String> {
         let raw = read_text(path, label)?;
+        self.verify_file_body(path, label, raw)
+    }
+
+    fn verify_file_body(&self, path: &Path, label: &str, raw: String) -> io::Result<String> {
         match split_mac_trailer(&raw) {
             Some((body, tag_hex)) => {
                 let tag = from_hex(tag_hex).ok_or_else(|| {
@@ -1015,6 +1032,15 @@ impl NodeStore {
     }
 
     fn write_json<T: serde::Serialize + ?Sized>(&self, path: PathBuf, value: &T) -> io::Result<()> {
+        self.write_json_checked(path, value, |_| Ok(()))
+    }
+
+    fn write_json_checked<T: serde::Serialize + ?Sized>(
+        &self,
+        path: PathBuf,
+        value: &T,
+        check: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<()> {
         self.ensure_writable()?;
         let json = serde_json::to_string_pretty(value).map_err(invalid_data)?;
         let bytes = self.write_bounded_json_with_mac(
@@ -1022,7 +1048,7 @@ impl NodeStore {
             json.as_bytes(),
             state_file_max_bytes(&path),
         )?;
-        atomic_write(path, bytes)
+        atomic_write_checked(path, bytes, check)
     }
 
     fn read_json<T: serde::de::DeserializeOwned>(&self, path: PathBuf) -> io::Result<T> {
@@ -4651,4 +4677,12 @@ mod block_log_bound_tests {
             );
         }
     }
+}
+
+#[cfg(feature = "admission-work-counts")]
+std::thread_local! { static WORK_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(feature = "admission-work-counts")]
+pub fn take_mempool_reads() -> u64 {
+    WORK_COUNT.with(|n| n.replace(0))
 }

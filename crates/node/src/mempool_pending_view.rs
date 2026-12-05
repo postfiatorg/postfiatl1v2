@@ -15,7 +15,7 @@
 //! when every input that produced it is equal to the caller's input: the
 //! genesis, the base ledger, the block height, the execution compatibility,
 //! the Orchard balances the asset family ran with and the pending entries
-//! themselves, compared field by field. A block commit, a rollback, a pruned,
+//! themselves, by authenticated snapshot identity or field-by-field equality. A block commit, a rollback, a pruned,
 //! evicted or expired entry, or a mempool file written by another process all
 //! show up as a changed input, and the affected families are executed again
 //! through the ordinary executors. The view lives in process memory only, so
@@ -91,7 +91,7 @@ pub(super) trait PendingFamily: Clone + PartialEq + Sized {
     /// Runs the entry. `None` means the family does not execute at this
     /// height and the entry is skipped.
     fn run(&self, execution: &PendingExecution<'_>, ledger: &mut LedgerState) -> Option<Receipt>;
-    fn slot(view: &mut PendingView) -> &mut Option<FamilyCheckpoint<Self>>;
+    fn slot(view: &PendingView) -> &StageSlot<Self>;
 }
 
 impl PendingFamily for MempoolEntry {
@@ -111,8 +111,8 @@ impl PendingFamily for MempoolEntry {
             execution.compatibility,
         ))
     }
-    fn slot(view: &mut PendingView) -> &mut Option<FamilyCheckpoint<Self>> {
-        &mut view.transfers
+    fn slot(view: &PendingView) -> &StageSlot<Self> {
+        &view.transfers
     }
 }
 
@@ -133,8 +133,8 @@ impl PendingFamily for MempoolPaymentV2Entry {
             execution.compatibility,
         ))
     }
-    fn slot(view: &mut PendingView) -> &mut Option<FamilyCheckpoint<Self>> {
-        &mut view.payment_v2
+    fn slot(view: &PendingView) -> &StageSlot<Self> {
+        &view.payment_v2
     }
 }
 
@@ -156,8 +156,8 @@ impl PendingFamily for MempoolAssetTransactionEntry {
             execution.orchard_balances,
         ))
     }
-    fn slot(view: &mut PendingView) -> &mut Option<FamilyCheckpoint<Self>> {
-        &mut view.assets
+    fn slot(view: &PendingView) -> &StageSlot<Self> {
+        &view.assets
     }
 }
 
@@ -184,8 +184,8 @@ impl PendingFamily for MempoolAtomicSwapEntry {
             execution.compatibility,
         ))
     }
-    fn slot(view: &mut PendingView) -> &mut Option<FamilyCheckpoint<Self>> {
-        &mut view.atomic_swaps
+    fn slot(view: &PendingView) -> &StageSlot<Self> {
+        &view.atomic_swaps
     }
 }
 
@@ -206,8 +206,8 @@ impl PendingFamily for MempoolFastLanePrimaryEntry {
             execution.compatibility,
         ))
     }
-    fn slot(view: &mut PendingView) -> &mut Option<FamilyCheckpoint<Self>> {
-        &mut view.fastlane
+    fn slot(view: &PendingView) -> &StageSlot<Self> {
+        &view.fastlane
     }
 }
 
@@ -228,8 +228,8 @@ impl PendingFamily for MempoolEscrowTransactionEntry {
             execution.compatibility,
         ))
     }
-    fn slot(view: &mut PendingView) -> &mut Option<FamilyCheckpoint<Self>> {
-        &mut view.escrows
+    fn slot(view: &PendingView) -> &StageSlot<Self> {
+        &view.escrows
     }
 }
 
@@ -250,8 +250,8 @@ impl PendingFamily for MempoolNftTransactionEntry {
             execution.compatibility,
         ))
     }
-    fn slot(view: &mut PendingView) -> &mut Option<FamilyCheckpoint<Self>> {
-        &mut view.nfts
+    fn slot(view: &PendingView) -> &StageSlot<Self> {
+        &view.nfts
     }
 }
 
@@ -272,8 +272,8 @@ impl PendingFamily for MempoolOfferTransactionEntry {
             execution.compatibility,
         ))
     }
-    fn slot(view: &mut PendingView) -> &mut Option<FamilyCheckpoint<Self>> {
-        &mut view.offers
+    fn slot(view: &PendingView) -> &StageSlot<Self> {
+        &view.offers
     }
 }
 
@@ -284,48 +284,53 @@ pub(super) struct FamilyCheckpoint<E> {
     /// this exact ledger object, so a rebuilt earlier family invalidates it.
     input: Arc<LedgerState>,
     entries: Vec<E>,
+    orchard_balances: Vec<AssetOrchardAssetBalance>,
+    version: std::sync::Weak<MempoolState>,
     result: Result<Arc<LedgerState>, StalePending>,
 }
 
+type StageSlot<E> = Mutex<Option<FamilyCheckpoint<E>>>;
+
 /// The stored ledgers for one base ledger.
 pub(super) struct PendingView {
+    base: Arc<LedgerState>,
+    transfers: StageSlot<MempoolEntry>,
+    payment_v2: StageSlot<MempoolPaymentV2Entry>,
+    assets: StageSlot<MempoolAssetTransactionEntry>,
+    atomic_swaps: StageSlot<MempoolAtomicSwapEntry>,
+    fastlane: StageSlot<MempoolFastLanePrimaryEntry>,
+    escrows: StageSlot<MempoolEscrowTransactionEntry>,
+    nfts: StageSlot<MempoolNftTransactionEntry>,
+    offers: StageSlot<MempoolOfferTransactionEntry>,
+}
+
+impl PendingView {
+    fn new(base: Arc<LedgerState>) -> Self {
+        Self {
+            base,
+            transfers: Mutex::default(),
+            payment_v2: Mutex::default(),
+            assets: Mutex::default(),
+            atomic_swaps: Mutex::default(),
+            fastlane: Mutex::default(),
+            escrows: Mutex::default(),
+            nfts: Mutex::default(),
+            offers: Mutex::default(),
+        }
+    }
+}
+
+struct ViewSlot {
     genesis: Genesis,
     base: Arc<LedgerState>,
     block_height: u64,
     compatibility: AssetExecutionCompatibility,
-    /// The Orchard balances the stored asset checkpoint ran with.
-    orchard_balances: Vec<AssetOrchardAssetBalance>,
-    transfers: Option<FamilyCheckpoint<MempoolEntry>>,
-    payment_v2: Option<FamilyCheckpoint<MempoolPaymentV2Entry>>,
-    assets: Option<FamilyCheckpoint<MempoolAssetTransactionEntry>>,
-    atomic_swaps: Option<FamilyCheckpoint<MempoolAtomicSwapEntry>>,
-    fastlane: Option<FamilyCheckpoint<MempoolFastLanePrimaryEntry>>,
-    escrows: Option<FamilyCheckpoint<MempoolEscrowTransactionEntry>>,
-    nfts: Option<FamilyCheckpoint<MempoolNftTransactionEntry>>,
-    offers: Option<FamilyCheckpoint<MempoolOfferTransactionEntry>>,
+    checkpoints: Arc<PendingView>,
+    store_path: Option<PathBuf>,
     last_used: u64,
 }
 
-impl PendingView {
-    fn new(base: &LedgerState, execution: &PendingExecution<'_>) -> Self {
-        Self {
-            genesis: execution.genesis.clone(),
-            base: Arc::new(base.clone()),
-            block_height: execution.block_height,
-            compatibility: execution.compatibility,
-            orchard_balances: Vec::new(),
-            transfers: None,
-            payment_v2: None,
-            assets: None,
-            atomic_swaps: None,
-            fastlane: None,
-            escrows: None,
-            nfts: None,
-            offers: None,
-            last_used: 0,
-        }
-    }
-
+impl ViewSlot {
     fn matches(&self, base: &LedgerState, execution: &PendingExecution<'_>) -> bool {
         self.block_height == execution.block_height
             && self.compatibility == execution.compatibility
@@ -343,7 +348,7 @@ const MAX_PENDING_VIEWS: usize = 4;
 const MAX_PENDING_VIEWS: usize = 512;
 
 struct PendingViews {
-    views: Vec<PendingView>,
+    views: Vec<ViewSlot>,
     clock: u64,
 }
 
@@ -398,17 +403,34 @@ pub(super) fn run_entries<E: PendingFamily>(
 /// the same entries; executes only the new entries when the stored ones are a
 /// leading part of the current ones; executes the whole family otherwise.
 fn resolve_family<E: PendingFamily>(
-    view: &mut PendingView,
+    view: &PendingView,
     input: &Arc<LedgerState>,
     mempool: &MempoolState,
+    version: Option<&Arc<MempoolState>>,
     execution: &PendingExecution<'_>,
 ) -> Result<Arc<LedgerState>, StalePending> {
     let current = E::entries(mempool);
     let mut executed = 0;
     let mut start = Arc::clone(input);
-    if let Some(stored) = E::slot(view).as_ref() {
-        if Arc::ptr_eq(&stored.input, input) {
+    let mut slot = E::slot(view)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let balances = if E::STAGE == PendingStage::Assets {
+        execution.orchard_balances
+    } else {
+        &[]
+    };
+    if let Some(stored) = slot.as_mut() {
+        if Arc::ptr_eq(&stored.input, input) && stored.orchard_balances == balances {
+            if version.is_some_and(|current| stored.version.as_ptr() == Arc::as_ptr(current)) {
+                return stored.result.clone();
+            }
+            #[cfg(test)]
+            test_support::ENTRY_COMPARISONS.with(|n| n.set(n.get() + 1));
             if stored.entries.as_slice() == current {
+                if let Some(version) = version {
+                    stored.version = Arc::downgrade(version);
+                }
                 return stored.result.clone();
             }
             if let Ok(ledger) = &stored.result {
@@ -428,54 +450,58 @@ fn resolve_family<E: PendingFamily>(
         let mut ledger = (*start).clone();
         run_entries(remaining, execution, &mut ledger).map(|()| Arc::new(ledger))
     };
-    *E::slot(view) = Some(FamilyCheckpoint {
+    *slot = Some(FamilyCheckpoint {
         input: Arc::clone(input),
+        orchard_balances: balances.to_vec(),
         entries: current.to_vec(),
+        version: version.map(Arc::downgrade).unwrap_or_default(),
         result: result.clone(),
     });
     result
 }
 
 fn resolve_checkpoint(
-    view: &mut PendingView,
+    view: &PendingView,
     mempool: &MempoolState,
+    version: Option<&Arc<MempoolState>>,
     execution: &PendingExecution<'_>,
     upto: PendingStage,
 ) -> Result<Arc<LedgerState>, StalePending> {
     let base = Arc::clone(&view.base);
-    let mut ledger = resolve_family::<MempoolEntry>(view, &base, mempool, execution)?;
+    let mut ledger = resolve_family::<MempoolEntry>(view, &base, mempool, version, execution)?;
     if upto == PendingStage::Transfers {
         return Ok(ledger);
     }
-    ledger = resolve_family::<MempoolPaymentV2Entry>(view, &ledger, mempool, execution)?;
+    ledger = resolve_family::<MempoolPaymentV2Entry>(view, &ledger, mempool, version, execution)?;
     if upto == PendingStage::PaymentV2 {
         return Ok(ledger);
     }
-    if view.orchard_balances.as_slice() != execution.orchard_balances {
-        view.assets = None;
-        view.orchard_balances = execution.orchard_balances.to_vec();
-    }
-    ledger = resolve_family::<MempoolAssetTransactionEntry>(view, &ledger, mempool, execution)?;
+    ledger =
+        resolve_family::<MempoolAssetTransactionEntry>(view, &ledger, mempool, version, execution)?;
     if upto == PendingStage::Assets {
         return Ok(ledger);
     }
-    ledger = resolve_family::<MempoolAtomicSwapEntry>(view, &ledger, mempool, execution)?;
+    ledger = resolve_family::<MempoolAtomicSwapEntry>(view, &ledger, mempool, version, execution)?;
     if upto == PendingStage::AtomicSwaps {
         return Ok(ledger);
     }
-    ledger = resolve_family::<MempoolFastLanePrimaryEntry>(view, &ledger, mempool, execution)?;
+    ledger =
+        resolve_family::<MempoolFastLanePrimaryEntry>(view, &ledger, mempool, version, execution)?;
     if upto == PendingStage::FastLane {
         return Ok(ledger);
     }
-    ledger = resolve_family::<MempoolEscrowTransactionEntry>(view, &ledger, mempool, execution)?;
+    ledger = resolve_family::<MempoolEscrowTransactionEntry>(
+        view, &ledger, mempool, version, execution,
+    )?;
     if upto == PendingStage::Escrows {
         return Ok(ledger);
     }
-    ledger = resolve_family::<MempoolNftTransactionEntry>(view, &ledger, mempool, execution)?;
+    ledger =
+        resolve_family::<MempoolNftTransactionEntry>(view, &ledger, mempool, version, execution)?;
     if upto == PendingStage::Nfts {
         return Ok(ledger);
     }
-    resolve_family::<MempoolOfferTransactionEntry>(view, &ledger, mempool, execution)
+    resolve_family::<MempoolOfferTransactionEntry>(view, &ledger, mempool, version, execution)
 }
 
 /// The ledger after the pending families up to and including `upto`, executed
@@ -487,6 +513,27 @@ pub(super) fn pending_checkpoint(
     execution: &PendingExecution<'_>,
     upto: PendingStage,
 ) -> Result<Arc<LedgerState>, StalePending> {
+    pending_checkpoint_inner(base, mempool, execution, upto, None, None)
+}
+
+pub(super) fn snapshot_checkpoint(
+    path: &Path,
+    base: &LedgerState,
+    mempool: &Arc<MempoolState>,
+    execution: &PendingExecution<'_>,
+    upto: PendingStage,
+) -> Result<Arc<LedgerState>, StalePending> {
+    pending_checkpoint_inner(base, mempool, execution, upto, Some(mempool), Some(path))
+}
+
+fn pending_checkpoint_inner(
+    base: &LedgerState,
+    mempool: &MempoolState,
+    execution: &PendingExecution<'_>,
+    upto: PendingStage,
+    version: Option<&Arc<MempoolState>>,
+    path: Option<&Path>,
+) -> Result<Arc<LedgerState>, StalePending> {
     let execution = PendingExecution {
         genesis: execution.genesis,
         block_height: execution.block_height,
@@ -497,7 +544,7 @@ pub(super) fn pending_checkpoint(
     if test_support::view_disabled() {
         return test_support::checkpoint_from_scratch(base, mempool, &execution, upto);
     }
-    let result = {
+    let checkpoints = {
         let mut views = lock_pending_views();
         views.clock += 1;
         let clock = views.clock;
@@ -508,6 +555,13 @@ pub(super) fn pending_checkpoint(
         {
             Some(index) => index,
             None => {
+                if let Some(path) = path {
+                    views.views.retain(|v| {
+                        !(v.store_path.as_deref() == Some(path)
+                            && v.genesis == *execution.genesis
+                            && v.block_height < execution.block_height)
+                    });
+                }
                 if views.views.len() >= MAX_PENDING_VIEWS {
                     if let Some(oldest) = views
                         .views
@@ -519,31 +573,39 @@ pub(super) fn pending_checkpoint(
                         views.views.swap_remove(oldest);
                     }
                 }
-                views.views.push(PendingView::new(base, &execution));
+                let base = Arc::new(base.clone());
+                views.views.push(ViewSlot {
+                    store_path: path.map(Path::to_owned),
+                    checkpoints: Arc::new(PendingView::new(base.clone())),
+                    base,
+                    genesis: execution.genesis.clone(),
+                    block_height: execution.block_height,
+                    compatibility: execution.compatibility,
+                    last_used: clock,
+                });
                 views.views.len() - 1
             }
         };
         let view = &mut views.views[index];
+        if view.store_path.is_none() {
+            view.store_path = path.map(Path::to_owned);
+        }
         view.last_used = clock;
-        resolve_checkpoint(view, mempool, &execution, upto)
+        Arc::clone(&view.checkpoints)
     };
+    let result = resolve_checkpoint(&checkpoints, mempool, version, &execution, upto);
     #[cfg(test)]
     test_support::assert_matches_from_scratch(base, mempool, &execution, upto, &result);
     result
 }
 
-/// Records that `entry` was admitted to family `E` and that `after` is the
-/// ledger right after it executed on the checkpoint of `E` for
-/// `mempool_before`. The next call then finds the family's checkpoint current
-/// and does not execute the entry again.
-///
-/// The record is dropped unless the stored checkpoint of `E` is exactly the
-/// one for `mempool_before`, so a view that has moved on is left as it is and
-/// simply executes the entry when it next needs it.
+/// Extend the checkpoint only if its result is still the candidate's input.
 pub(super) fn record_admitted_entry<E: PendingFamily>(
     base: &LedgerState,
-    mempool_before: &MempoolState,
     execution: &PendingExecution<'_>,
+    before: &Arc<LedgerState>,
+    previous: &Arc<MempoolState>,
+    updated: &Arc<MempoolState>,
     entry: &E,
     after: LedgerState,
 ) {
@@ -551,92 +613,58 @@ pub(super) fn record_admitted_entry<E: PendingFamily>(
     if test_support::view_disabled() {
         return;
     }
-    let execution = PendingExecution {
-        genesis: execution.genesis,
-        block_height: execution.block_height,
-        compatibility: execution.compatibility,
-        orchard_balances: effective_orchard_balances(mempool_before, execution.orchard_balances),
-    };
-    let mut views = lock_pending_views();
-    let Some(view) = views
+    let view = lock_pending_views()
         .views
-        .iter_mut()
-        .find(|view| view.matches(base, &execution))
-    else {
-        return;
-    };
-    if E::STAGE >= PendingStage::Assets
-        && view.orchard_balances.as_slice() != execution.orchard_balances
-    {
-        return;
+        .iter()
+        .find(|s| s.matches(base, execution))
+        .map(|s| Arc::clone(&s.checkpoints));
+    let Some(view) = view else { return };
+    let mut slot = E::slot(&view)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(stored) = slot.as_mut() {
+        if stored
+            .result
+            .as_ref()
+            .is_ok_and(|ledger| Arc::ptr_eq(ledger, before))
+            && (stored.version.as_ptr() == Arc::as_ptr(previous)
+                || stored.entries.as_slice() == E::entries(previous))
+        {
+            stored.version = Arc::downgrade(updated);
+            stored.entries.push(entry.clone());
+            stored.result = Ok(Arc::new(after));
+        }
     }
-    if !earlier_families_current(view, mempool_before, E::STAGE) {
-        return;
-    }
-    let Some(stored) = E::slot(view).as_mut() else {
-        return;
-    };
-    if stored.result.is_err() || stored.entries.as_slice() != E::entries(mempool_before) {
-        return;
-    }
-    stored.entries.push(entry.clone());
-    stored.result = Ok(Arc::new(after));
-}
-
-/// True when the stored checkpoints of every family up to and including
-/// `stage` form an unbroken chain from the base ledger and every family before
-/// `stage` executed exactly the entries `mempool` holds.
-fn earlier_families_current(
-    view: &mut PendingView,
-    mempool: &MempoolState,
-    stage: PendingStage,
-) -> bool {
-    fn link<E: PendingFamily>(
-        view: &mut PendingView,
-        mempool: &MempoolState,
-        input: &mut Arc<LedgerState>,
-        stage: PendingStage,
-    ) -> bool {
-        let Some(stored) = E::slot(view).as_ref() else {
-            return false;
+    drop(slot);
+    // The append changed only E. Carry the identity of unchanged entries
+    // forward. Each lookup still checks its input ledger and Orchard balances.
+    fn advance<F: PendingFamily>(
+        view: &PendingView,
+        previous: &Arc<MempoolState>,
+        updated: &Arc<MempoolState>,
+        changed: PendingStage,
+    ) {
+        if F::STAGE == changed {
+            return;
+        }
+        let Ok(mut slot) = F::slot(view).try_lock() else {
+            return;
         };
-        if !Arc::ptr_eq(&stored.input, input) {
-            return false;
-        }
-        if E::STAGE == stage {
-            return true;
-        }
-        if stored.entries.as_slice() != E::entries(mempool) {
-            return false;
-        }
-        match &stored.result {
-            Ok(ledger) => {
-                *input = Arc::clone(ledger);
-                true
-            }
-            Err(_) => false,
+        if let Some(stored) = slot
+            .as_mut()
+            .filter(|c| c.version.as_ptr() == Arc::as_ptr(previous))
+        {
+            stored.version = Arc::downgrade(updated);
         }
     }
-    let mut input = Arc::clone(&view.base);
-    macro_rules! step {
-        ($family:ty) => {
-            if !link::<$family>(view, mempool, &mut input, stage) {
-                return false;
-            }
-            if <$family as PendingFamily>::STAGE == stage {
-                return true;
-            }
-        };
-    }
-    step!(MempoolEntry);
-    step!(MempoolPaymentV2Entry);
-    step!(MempoolAssetTransactionEntry);
-    step!(MempoolAtomicSwapEntry);
-    step!(MempoolFastLanePrimaryEntry);
-    step!(MempoolEscrowTransactionEntry);
-    step!(MempoolNftTransactionEntry);
-    step!(MempoolOfferTransactionEntry);
-    false
+    advance::<MempoolEntry>(&view, previous, updated, E::STAGE);
+    advance::<MempoolPaymentV2Entry>(&view, previous, updated, E::STAGE);
+    advance::<MempoolAssetTransactionEntry>(&view, previous, updated, E::STAGE);
+    advance::<MempoolAtomicSwapEntry>(&view, previous, updated, E::STAGE);
+    advance::<MempoolFastLanePrimaryEntry>(&view, previous, updated, E::STAGE);
+    advance::<MempoolEscrowTransactionEntry>(&view, previous, updated, E::STAGE);
+    advance::<MempoolNftTransactionEntry>(&view, previous, updated, E::STAGE);
+    advance::<MempoolOfferTransactionEntry>(&view, previous, updated, E::STAGE);
 }
 
 /// The executors admission runs, each behind a counter that exists only in
@@ -853,6 +881,8 @@ pub(super) mod test_support {
     use std::cell::Cell;
 
     thread_local! {
+        pub(in super::super) static BEFORE_NEXT_EXECUTOR: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+        pub(in super::super) static ENTRY_COMPARISONS: Cell<u64> = const { Cell::new(0) };
         static EXECUTOR_RUNS: Cell<u64> = const { Cell::new(0) };
         static PRECHECK_REFUSALS: Cell<u64> = const { Cell::new(0) };
         static COUNTING_PAUSED: Cell<bool> = const { Cell::new(false) };
@@ -861,6 +891,9 @@ pub(super) mod test_support {
     }
 
     pub(in super::super) fn count_executor_run() {
+        if let Some(hook) = BEFORE_NEXT_EXECUTOR.with(Cell::take) {
+            hook();
+        }
         if !COUNTING_PAUSED.with(Cell::get) {
             EXECUTOR_RUNS.with(|runs| runs.set(runs.get() + 1));
         }

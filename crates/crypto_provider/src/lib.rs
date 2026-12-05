@@ -127,6 +127,8 @@ pub fn ml_dsa_65_verify_with_context(
     signature: &[u8],
     context: &[u8],
 ) -> bool {
+    #[cfg(feature = "admission-work-counts")]
+    WORK_COUNT.with(|n| n.set(n.get() + 1));
     #[cfg(feature = "sp1-cycle-tracking")]
     sp1_zkvm::io::write(1, b"cycle-tracker-report-start:mldsa.verify.total\n");
     let verified = (|| {
@@ -618,4 +620,12 @@ mod tests {
         let decoded = hex_to_bytes(&encoded).expect("decode");
         assert_eq!(decoded, bytes);
     }
+}
+
+#[cfg(feature = "admission-work-counts")]
+std::thread_local! { static WORK_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(feature = "admission-work-counts")]
+pub fn take_signature_verifications() -> u64 {
+    WORK_COUNT.with(|n| n.replace(0))
 }

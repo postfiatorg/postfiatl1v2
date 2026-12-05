@@ -247,7 +247,7 @@ jobs:
           scripts/check-rust-ci-test-split --listing "$RUNNER_TEMP/test-list.txt"
       - name: cargo test
         run: |
-          cargo test --workspace --exclude postfiat-node --locked --no-fail-fast -- --skip pq_ \
+          cargo test --workspace --exclude postfiat-node --features postfiat-crypto-provider/admission-work-counts,postfiat-storage/admission-work-counts --locked --no-fail-fast -- --skip pq_ \
             --skip tests::fail_fast_dos_rejects_bad_sig_bad_pow_and_aborts_siblings
           cargo test --locked --manifest-path tools/tasknode-validator-binding/Cargo.toml
       - name: Fail-fast timing test of the PQ verifier, optimized and alone

@@ -1,4 +1,5 @@
 use super::*;
+use crate::mempool_pending_view::{PendingExecution, PendingStage};
 use zeroize::Zeroize;
 
 pub const DEFAULT_FAUCET_BALANCE: u64 = postfiat_types::GENESIS_NATIVE_SUPPLY_ATOMS;
@@ -1356,13 +1357,20 @@ pub fn recover_interrupted_ordered_commit(data_dir: &std::path::Path) -> io::Res
 }
 
 pub fn status(options: NodeOptions) -> io::Result<StatusReport> {
+    status_with_pending_count(options, |s| Ok(s.read_mempool()?.len()))
+}
+
+pub(super) fn status_with_pending_count(
+    options: NodeOptions,
+    pending_count: impl FnOnce(&NodeStore) -> io::Result<usize>,
+) -> io::Result<StatusReport> {
     let store = NodeStore::new(options.data_dir);
     let _store_lease = store.transactional_store_lease()?;
     recover_ordered_commit_journal(&store)?;
     let genesis = store.read_genesis()?;
     let state = store.read_node_state()?;
     let governance = store.read_governance()?;
-    let mempool = store.read_mempool()?;
+    let mempool_pending = pending_count(&store)? as u64;
     let ledger = store.read_ledger()?;
     let chain_tip = read_chain_tip_or_reconstruct_for_genesis(&store, &genesis)?;
     let block_height = chain_tip.height;
@@ -1484,7 +1492,7 @@ pub fn status(options: NodeOptions) -> io::Result<StatusReport> {
         block_tip_hash,
         state_root: chain_tip.state_root,
         block_tip_time_ms,
-        mempool_pending: mempool.len() as u64,
+        mempool_pending,
         storage,
         fastpay_committee: fastpay_committee_health_for_status(
             store.data_dir(),
@@ -2242,7 +2250,7 @@ pub fn transfer_fee_quote(options: TransferFeeQuoteOptions) -> io::Result<Transf
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
     let ledger = admission_base_ledger(&store)?;
-    let mempool = store.read_mempool()?;
+    let mempool = admission_snapshot(&store)?;
     let ledger_sender = ledger.account(&options.from).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
@@ -2257,7 +2265,7 @@ pub fn transfer_fee_quote(options: TransferFeeQuoteOptions) -> io::Result<Transf
                 "sequence must be nonzero",
             ));
         }
-        None => next_pending_sender_sequence(&mempool, &options.from, ledger_sender.sequence)?,
+        None => mempool.next_sequence(&options.from, ledger_sender.sequence)?,
     };
     let sender_sequence = ledger_sender.sequence;
     let memos = payment_v2_quote_memos(&options)?;
@@ -2266,20 +2274,23 @@ pub fn transfer_fee_quote(options: TransferFeeQuoteOptions) -> io::Result<Transf
     // for a memo payment the pending `payment_v2` entries as well).
     let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
     let asset_execution_compatibility = asset_execution_compatibility_from_store(&store)?;
-    let mut quote_ledger = ledger;
-    apply_pending_before_new_transfer(
-        &genesis,
-        &mut quote_ledger,
-        &mempool,
-        block_height,
-        asset_execution_compatibility,
-        if memos.is_empty() {
-            PendingPrefix::Transfer
-        } else {
-            PendingPrefix::PaymentV2
-        },
-        "mempool dry-run",
-    )?;
+    let stage = if memos.is_empty() {
+        PendingStage::Transfers
+    } else {
+        PendingStage::PaymentV2
+    };
+    let quote_ledger = mempool
+        .checkpoint(
+            &ledger,
+            &PendingExecution {
+                genesis: &genesis,
+                block_height,
+                compatibility: asset_execution_compatibility,
+                orchard_balances: &[],
+            },
+            stage,
+        )
+        .map_err(|stale| stale.into_error("mempool dry-run"))?;
     let sender = quote_ledger.account(&options.from).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
@@ -2289,7 +2300,7 @@ pub fn transfer_fee_quote(options: TransferFeeQuoteOptions) -> io::Result<Transf
             ),
         )
     })?;
-    let mempool_pending_for_sender = mempool_pending_count_for_sender(&mempool, &options.from);
+    let mempool_pending_for_sender = mempool.count(&options.from);
     let quote_transaction_kind = if memos.is_empty() {
         TRANSFER_TRANSACTION_KIND
     } else {
@@ -2440,7 +2451,7 @@ pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuot
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
     let ledger = admission_base_ledger(&store)?;
-    let mempool = store.read_mempool()?;
+    let mempool = admission_snapshot(&store)?;
     let source_not_found = || {
         io::Error::new(
             io::ErrorKind::NotFound,
@@ -2467,7 +2478,7 @@ pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuot
     let asset_execution_compatibility = asset_execution_compatibility_from_store(&store)?;
     // An export, and every kind once `asset_gate_v1` is active, is quoted on
     // the ledger asset admission executes it on
-    // (`apply_pending_before_new_asset_transaction`): the later families
+    // through the asset checkpoint. The later families
     // (atomic swaps, FastLane, escrow, NFT, offers) run after it, so a line
     // one of them creates does not lower the quote. An export's source's
     // existence, balance and sequence are read there too: a pending release
@@ -2475,33 +2486,37 @@ pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuot
     // keeps the ledger after the executable mempool.
     let admission_view =
         is_export || asset_execution_compatibility.asset_gate_v1_active(block_height);
-    let quote_ledger = if admission_view {
-        let shielded = store.read_shielded()?;
-        let orchard_balances = shielded
+    let orchard_balances = if admission_view {
+        store
+            .read_shielded()?
             .orchard
-            .as_ref()
-            .map_or(&[][..], |pool| pool.asset_orchard_balances.as_slice());
-        let mut export_ledger = ledger;
-        apply_pending_before_new_asset_transaction(
-            &genesis,
-            &mut export_ledger,
-            &mempool,
-            block_height,
-            asset_execution_compatibility,
-            orchard_balances,
-            "asset fee quote",
-        )?;
-        export_ledger
+            .map_or_else(Vec::new, |pool| pool.asset_orchard_balances)
     } else {
-        ledger_after_executable_mempool(
-            &genesis,
-            ledger,
-            &mempool,
-            block_height,
-            asset_execution_compatibility,
-            &crate::mempool_proposals::pending_asset_orchard_balances(&store, &mempool)?,
-        )?
+        crate::mempool_proposals::pending_asset_orchard_balances(&store, &mempool)?
     };
+    let stage = if admission_view {
+        PendingStage::Assets
+    } else {
+        PendingStage::Offers
+    };
+    let quote_ledger = mempool
+        .checkpoint(
+            &ledger,
+            &PendingExecution {
+                genesis: &genesis,
+                block_height,
+                compatibility: asset_execution_compatibility,
+                orchard_balances: &orchard_balances,
+            },
+            stage,
+        )
+        .map_err(|stale| {
+            if admission_view {
+                stale.into_error("asset fee quote")
+            } else {
+                stale.into_error_with_code("mempool dry-run")
+            }
+        })?;
     let sender = match quote_ledger.account(&options.source) {
         Some(sender) => sender,
         None if is_export => return Err(source_not_found()),
@@ -2526,13 +2541,9 @@ pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuot
                 "sequence must be nonzero",
             ));
         }
-        None => next_pending_sender_sequence(
-            &mempool,
-            &options.source,
-            base_sequence.unwrap_or(sender.sequence),
-        )?,
+        None => mempool.next_sequence(&options.source, base_sequence.unwrap_or(sender.sequence))?,
     };
-    let mempool_pending_for_sender = mempool_pending_count_for_sender(&mempool, &options.source);
+    let mempool_pending_for_sender = mempool.count(&options.source);
 
     let mut fee = MIN_TRANSFER_FEE;
     let (base_asset_fee, state_expansion_fee, minimum_fee, weight_bytes) = loop {
@@ -2576,7 +2587,8 @@ pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuot
     // `export_checked` cannot be true without it.
     let export_check = match &operation {
         AssetTransactionOperation::ExternalLaneExportV1(export) => Some(
-            mempool_admission_limit_refusal(&mempool, &options.source)
+            mempool
+                .limit_refusal(&options.source)
                 .map(|(_, code, message)| AssetOperationRefusal {
                     code: code.to_string(),
                     message,
@@ -2672,7 +2684,7 @@ pub fn escrow_fee_quote(options: EscrowFeeQuoteOptions) -> io::Result<EscrowFeeQ
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
     let ledger = admission_base_ledger(&store)?;
-    let mempool = store.read_mempool()?;
+    let mempool = admission_snapshot(&store)?;
     let ledger_sender = ledger.account(&options.source).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
@@ -2687,18 +2699,24 @@ pub fn escrow_fee_quote(options: EscrowFeeQuoteOptions) -> io::Result<EscrowFeeQ
                 "sequence must be nonzero",
             ));
         }
-        None => next_pending_sender_sequence(&mempool, &options.source, ledger_sender.sequence)?,
+        None => mempool.next_sequence(&options.source, ledger_sender.sequence)?,
     };
     let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
     let asset_execution_compatibility = asset_execution_compatibility_from_store(&store)?;
-    let quote_ledger = ledger_after_executable_mempool(
-        &genesis,
-        ledger,
-        &mempool,
-        block_height,
-        asset_execution_compatibility,
-        &crate::mempool_proposals::pending_asset_orchard_balances(&store, &mempool)?,
-    )?;
+    let quote_ledger = mempool
+        .checkpoint(
+            &ledger,
+            &PendingExecution {
+                genesis: &genesis,
+                block_height,
+                compatibility: asset_execution_compatibility,
+                orchard_balances: &crate::mempool_proposals::pending_asset_orchard_balances(
+                    &store, &mempool,
+                )?,
+            },
+            PendingStage::Offers,
+        )
+        .map_err(|stale| stale.into_error_with_code("mempool dry-run"))?;
     let sender = quote_ledger.account(&options.source).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
@@ -2708,7 +2726,7 @@ pub fn escrow_fee_quote(options: EscrowFeeQuoteOptions) -> io::Result<EscrowFeeQ
             ),
         )
     })?;
-    let mempool_pending_for_sender = mempool_pending_count_for_sender(&mempool, &options.source);
+    let mempool_pending_for_sender = mempool.count(&options.source);
 
     let mut fee = MIN_TRANSFER_FEE;
     let (base_escrow_fee, state_expansion_fee, minimum_fee, weight_bytes) = loop {
@@ -2798,7 +2816,7 @@ pub fn nft_fee_quote(options: NftFeeQuoteOptions) -> io::Result<NftFeeQuoteRepor
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
     let ledger = admission_base_ledger(&store)?;
-    let mempool = store.read_mempool()?;
+    let mempool = admission_snapshot(&store)?;
     let ledger_sender = ledger.account(&options.source).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
@@ -2813,18 +2831,24 @@ pub fn nft_fee_quote(options: NftFeeQuoteOptions) -> io::Result<NftFeeQuoteRepor
                 "sequence must be nonzero",
             ));
         }
-        None => next_pending_sender_sequence(&mempool, &options.source, ledger_sender.sequence)?,
+        None => mempool.next_sequence(&options.source, ledger_sender.sequence)?,
     };
     let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
     let asset_execution_compatibility = asset_execution_compatibility_from_store(&store)?;
-    let quote_ledger = ledger_after_executable_mempool(
-        &genesis,
-        ledger,
-        &mempool,
-        block_height,
-        asset_execution_compatibility,
-        &crate::mempool_proposals::pending_asset_orchard_balances(&store, &mempool)?,
-    )?;
+    let quote_ledger = mempool
+        .checkpoint(
+            &ledger,
+            &PendingExecution {
+                genesis: &genesis,
+                block_height,
+                compatibility: asset_execution_compatibility,
+                orchard_balances: &crate::mempool_proposals::pending_asset_orchard_balances(
+                    &store, &mempool,
+                )?,
+            },
+            PendingStage::Offers,
+        )
+        .map_err(|stale| stale.into_error_with_code("mempool dry-run"))?;
     let (operation, issuer_transfer_fee, issuer_transfer_fee_recipient) =
         normalize_nft_fee_quote_operation(&quote_ledger, operation)?;
     let sender = quote_ledger.account(&options.source).ok_or_else(|| {
@@ -2836,7 +2860,7 @@ pub fn nft_fee_quote(options: NftFeeQuoteOptions) -> io::Result<NftFeeQuoteRepor
             ),
         )
     })?;
-    let mempool_pending_for_sender = mempool_pending_count_for_sender(&mempool, &options.source);
+    let mempool_pending_for_sender = mempool.count(&options.source);
 
     let mut fee = MIN_TRANSFER_FEE;
     let (base_nft_fee, state_expansion_fee, minimum_fee, weight_bytes) = loop {
@@ -2949,7 +2973,7 @@ pub fn offer_fee_quote(options: OfferFeeQuoteOptions) -> io::Result<OfferFeeQuot
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
     let ledger = admission_base_ledger(&store)?;
-    let mempool = store.read_mempool()?;
+    let mempool = admission_snapshot(&store)?;
     let ledger_sender = ledger.account(&options.source).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
@@ -2964,18 +2988,24 @@ pub fn offer_fee_quote(options: OfferFeeQuoteOptions) -> io::Result<OfferFeeQuot
                 "sequence must be nonzero",
             ));
         }
-        None => next_pending_sender_sequence(&mempool, &options.source, ledger_sender.sequence)?,
+        None => mempool.next_sequence(&options.source, ledger_sender.sequence)?,
     };
     let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
     let asset_execution_compatibility = asset_execution_compatibility_from_store(&store)?;
-    let quote_ledger = ledger_after_executable_mempool(
-        &genesis,
-        ledger,
-        &mempool,
-        block_height,
-        asset_execution_compatibility,
-        &crate::mempool_proposals::pending_asset_orchard_balances(&store, &mempool)?,
-    )?;
+    let quote_ledger = mempool
+        .checkpoint(
+            &ledger,
+            &PendingExecution {
+                genesis: &genesis,
+                block_height,
+                compatibility: asset_execution_compatibility,
+                orchard_balances: &crate::mempool_proposals::pending_asset_orchard_balances(
+                    &store, &mempool,
+                )?,
+            },
+            PendingStage::Offers,
+        )
+        .map_err(|stale| stale.into_error_with_code("mempool dry-run"))?;
     let sender = quote_ledger.account(&options.source).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
@@ -2985,7 +3015,7 @@ pub fn offer_fee_quote(options: OfferFeeQuoteOptions) -> io::Result<OfferFeeQuot
             ),
         )
     })?;
-    let mempool_pending_for_sender = mempool_pending_count_for_sender(&mempool, &options.source);
+    let mempool_pending_for_sender = mempool.count(&options.source);
 
     let mut fee = MIN_TRANSFER_FEE;
     let (
