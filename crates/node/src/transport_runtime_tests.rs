@@ -5,24 +5,19 @@ mod bounded_accept_tests {
     use std::sync::mpsc;
 
     #[test]
-    fn validator_accept_loop_stops_after_shutdown_signal() {
+    fn validator_accept_poll_returns_to_the_service() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
         listener
             .set_nonblocking(true)
             .expect("make test listener nonblocking");
-        let shutdown_signal = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let signal_for_server = Arc::clone(&shutdown_signal);
-        let server = thread::spawn(move || {
-            accept_transport_validator_connection(&listener, &signal_for_server)
-        });
-
-        std::thread::sleep(Duration::from_millis(25));
-        shutdown_signal.store(true, Ordering::Release);
-        let accepted = server
-            .join()
-            .expect("validator accept thread panicked")
-            .expect("validator accept loop failed");
-        assert!(accepted.is_none(), "shutdown must end the accept loop");
+        assert!(accept_transport_validator_connection(&listener)
+            .unwrap()
+            .is_none());
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        assert!(accept_transport_validator_connection(&listener)
+            .unwrap()
+            .is_some());
+        drop(client);
     }
 
     // N2 regression: a stalled connection must not prevent a second
@@ -224,10 +219,12 @@ mod bounded_accept_tests {
 
         let mut retained = Vec::new();
         let mut retained_count = 0;
+        let mut retained_bytes = 0;
         let mut truncated = false;
         for value in 0..=TRANSPORT_VALIDATOR_RETAINED_SUMMARY_LIMIT {
             retain_transport_validator_summary(
                 &mut retained_count,
+                &mut retained_bytes,
                 &mut truncated,
                 &mut retained,
                 value,
@@ -621,8 +618,10 @@ mod request_slot_tests {
             let shutdown = Arc::new(AtomicBool::new(false));
             let serve_shutdown = Arc::clone(&shutdown);
             let serve_dir = data_dir.clone();
+            let fail_setup = FAIL_NEXT_SHUTDOWN_CLONE.with(|fail| fail.replace(false));
             let serve = thread::spawn(move || {
                 CONNECTION_THREAD_STACK_BYTES_FOR_TEST.with(|bytes| bytes.set(connection_stack_bytes));
+                FAIL_NEXT_SHUTDOWN_CLONE.with(|fail| fail.set(fail_setup));
                 transport_validator_serve_inner(
                     serve_dir.clone(),
                     topology_file,
@@ -644,7 +643,7 @@ mod request_slot_tests {
                         asset_orchard_private_egress_verifier_breakdown: None,
                     }),
                     false,
-                    Some(listener),
+                    &mut Some(listener),
                     &serve_shutdown,
                 )
             });
@@ -726,12 +725,178 @@ mod request_slot_tests {
     }
 
     #[test]
+    fn transport_limits_normal_write_deadline() {
+        let start = Instant::now();
+        let deadline = transport_write_deadline(start, start, Duration::from_secs(60), None);
+        assert!(deadline - start < Duration::from_millis(PEER_VOTE_PHASE_DEADLINE_MS));
+    }
+
+    #[test]
+    fn transport_limits_pass_uses_one_wait_deadline() {
+        let end = Instant::now();
+        let start = end + Duration::from_secs(12);
+        assert!(
+            transport_write_deadline(start, start, Duration::from_secs(60), Some(end)) <= start
+        );
+    }
+
+    #[test]
+    fn transport_limits_address_share_and_frame_time() {
+        assert!(transport_address_at_limit(
+            TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS,
+            1
+        ));
+        assert!(transport_address_at_limit(64, 64));
+        assert!(!transport_address_at_limit(64, 1));
+        assert!(transport_frame_read_budget(60_000) <= Duration::from_secs(10));
+    }
+
+    #[test]
+    fn transport_limits_schema() {
+        let schema = "a".repeat(129);
+        let value = serde_json::json!({ "schema": schema });
+        assert!(transport_envelope_schema(&value.to_string()).is_err());
+    }
+
+    #[test]
+    fn transport_limits_frame_terminator() {
+        let mut out = Vec::new();
+        let value = "a".repeat(MAX_TRANSPORT_FRAME_BYTES as usize - 2);
+        assert!(write_json_line(&mut out, &value).is_err());
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn transport_limits_release_store_before_write() {
+        struct Sink(Arc<()>);
+        impl Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                assert_eq!(Arc::strong_count(&self.0), 1);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let lease = Arc::new(());
+        let mut writer = WriteAfterStoreRelease {
+            socket: Sink(Arc::clone(&lease)),
+            lease: Some(lease),
+        };
+        writer.write_all(b"answer").unwrap();
+    }
+
+    #[test]
+    fn transport_limits_retained_summary_bytes() {
+        let mut count = 0;
+        let mut bytes = 0;
+        let mut truncated = false;
+        let mut retained = Vec::new();
+        for _ in 0..2 {
+            retain_transport_validator_summary(
+                &mut count,
+                &mut bytes,
+                &mut truncated,
+                &mut retained,
+                "a".repeat(1 << 19),
+            );
+        }
+        assert!(truncated);
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn transport_limits_utf8_rejection_fields() {
+        let validator = ServedValidator::start("rejection-fields", 1_000);
+        let text = "猫".repeat(400);
+        let rejection = transport_validator_rejection(
+            &validator.data_dir,
+            &validator.topology,
+            &validator.local_status,
+            1,
+            &text,
+            text.clone(),
+        )
+        .unwrap();
+        assert_eq!(rejection.kind, transport_text(&text, TRANSPORT_KIND_BYTES));
+        assert_eq!(
+            rejection.error,
+            transport_text(&text, TRANSPORT_DETAIL_BYTES)
+        );
+        let mut wire = Vec::new();
+        write_transport_validator_rejection_response(&mut wire, &rejection).unwrap();
+        assert!(wire.ends_with(b"\n"));
+        assert!(wire.len() as u64 <= MAX_TRANSPORT_FRAME_BYTES);
+    }
+
+    #[test]
+    fn transport_limits_frame_reservation_returns_on_drop() {
+        let slots = Arc::new((Mutex::new(1), Condvar::new()));
+        let stop = AtomicBool::new(false);
+        let permit = acquire_transport_permit_before(&slots, &stop, None)
+            .unwrap()
+            .unwrap();
+        assert!(
+            acquire_transport_permit_before(&slots, &stop, Some(Instant::now()))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(*slots.0.lock().unwrap(), 0);
+        drop(permit);
+        assert_eq!(*slots.0.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn transport_limits_empty_connection_summary() {
+        let mut validator = ServedValidator::start_with_budget("empty-summary", 1, 500);
+        drop(TcpStream::connect(&validator.address).unwrap());
+        let report = validator.serve.take().unwrap().join().unwrap().unwrap();
+        assert_eq!(report.connection_count, 1);
+        assert_eq!(report.rejected_count, 0);
+    }
+
+    #[test]
+    fn transport_limits_connection_setup_retry() {
+        FAIL_NEXT_SHUTDOWN_CLONE.with(|fail| fail.set(true));
+        let validator = ServedValidator::start("setup-retry", 1_000);
+        let first = TcpStream::connect(&validator.address).unwrap();
+        first
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let _ = (&first).read(&mut [0]);
+        let mut next = TcpStream::connect(&validator.address).expect("next connection");
+        validator
+            .exchange(&mut next, Duration::from_secs(2))
+            .expect("next answer");
+    }
+
+    #[test]
+    fn transport_limits_observe_worker_result_during_pass() {
+        let validator = ServedValidator::start("worker-result", 2_000);
+        let mut peer = TcpStream::connect(&validator.address).unwrap();
+        validator
+            .exchange(&mut peer, Duration::from_secs(2))
+            .unwrap();
+        std::fs::rename(&validator.data_dir, validator.root.join("moved")).unwrap();
+        write_request(&mut peer, "{}");
+        let end = Instant::now() + Duration::from_secs(2);
+        let service = validator.serve.as_ref().unwrap();
+        while !service.is_finished() && Instant::now() < end {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(service.is_finished());
+    }
+
+    #[test]
     #[ignore = "exercises 10,000 signed health requests; run in release mode"]
     fn ten_thousand_requests_return_every_slot() {
         let validator = ServedValidator::start("request-accounting", 30_000);
         // With one permit, a leak stalls the next request immediately and a
         // double release changes the final count. Use the production handler.
         let slots = TransportValidatorRequestSlots {
+            frame_slots: Arc::new((Mutex::new(1), Condvar::new())),
+            address_slots: Arc::new((Mutex::new(1), Condvar::new())),
+            address_frame_slots: Arc::new((Mutex::new(1), Condvar::new())),
             slots: Arc::new((Mutex::new(1), Condvar::new())),
             pass_ending: Arc::new(std::sync::OnceLock::new()),
             shutting_down: Arc::new(AtomicBool::new(false)),
@@ -1036,20 +1201,19 @@ mod request_slot_tests {
             identity_status: Some(validator.local_status.clone()),
             ..Default::default()
         }));
-        let event_writer = Arc::new(Mutex::new(None));
+        let mut first_refusal = None;
         let kept = refuse_transport_validator_connection(
             server_side,
             &validator.topology,
             &shared_state,
-            &event_writer,
+            &mut first_refusal,
             7,
             format!(
                 "transport validator service refused the connection: \
                  {TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS} connections open, the limit is \
                  {TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS}; connect again later"
             ),
-        )
-        .expect("refusal");
+        );
         assert!(kept.is_some(), "the refused stream lingers for its peer");
         client
             .set_read_timeout(Some(Duration::from_secs(2)))
@@ -1213,11 +1377,11 @@ mod request_slot_tests {
     fn connection_past_the_open_cap_is_refused_by_the_accept_loop() {
         raise_open_file_limit();
         let validator = ServedValidator::start("accept-cap", 15_000);
-        let requests: Vec<String> = (0..TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS)
+        let requests: Vec<String> = (0..TRANSPORT_CONNECTIONS_PER_ADDRESS)
             .map(|_| validator.health_request())
             .collect();
-        let mut open = Vec::with_capacity(TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS);
-        for _ in 0..TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS {
+        let mut open = Vec::with_capacity(TRANSPORT_CONNECTIONS_PER_ADDRESS);
+        for _ in 0..TRANSPORT_CONNECTIONS_PER_ADDRESS {
             open.push(TcpStream::connect(&validator.address).expect("connect peer"));
         }
         // The accept loop counts a connection once its thread runs.
@@ -1237,11 +1401,11 @@ mod request_slot_tests {
         let rejection: serde_json::Value = serde_json::from_str(&refused).expect("rejection json");
         assert_eq!(rejection["kind"], "connection", "{refused}");
         assert!(
-            open.len() >= TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS,
+            open.len() >= TRANSPORT_CONNECTIONS_PER_ADDRESS,
             "refused with {} connections open",
             open.len()
         );
-        // The first 256 connections are still served: all requests are sent
+        // The first admitted connections are still served: all requests are sent
         // before any answer is read, inside the 10 s idle close.
         for (stream, request) in open.iter_mut().zip(&requests) {
             stream
@@ -1270,12 +1434,12 @@ mod request_slot_tests {
         const REFUSED: usize = 10;
         let validator = ServedValidator::start_with_budget(
             "refusal-budget",
-            TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS + SLACK,
+            TRANSPORT_CONNECTIONS_PER_ADDRESS + SLACK,
             15_000,
         );
         let request = validator.health_request();
-        let mut open = Vec::with_capacity(TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS + SLACK);
-        for _ in 0..TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS {
+        let mut open = Vec::with_capacity(TRANSPORT_CONNECTIONS_PER_ADDRESS + SLACK);
+        for _ in 0..TRANSPORT_CONNECTIONS_PER_ADDRESS {
             open.push(TcpStream::connect(&validator.address).expect("connect peer"));
         }
         let mut refusals = 0;
@@ -1292,7 +1456,7 @@ mod request_slot_tests {
         }
         assert_eq!(refusals, REFUSED, "the connections past the cap were not all refused");
         assert!(
-            open.len() < TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS + SLACK,
+            open.len() < TRANSPORT_CONNECTIONS_PER_ADDRESS + SLACK,
             "{} connections were accepted",
             open.len()
         );
@@ -1460,7 +1624,7 @@ mod request_slot_tests {
         let blocked = BlockedEventLog::new("slot-wait");
         let validator = ServedValidator::start_with(
             "slot-wait",
-            HELD_CONNECTIONS + 1,
+            TRANSPORT_REQUESTS_PER_ADDRESS + 1,
             15_000,
             Some(blocked.path.clone()),
             None,
@@ -1470,8 +1634,8 @@ mod request_slot_tests {
         // the drain unblocks the handlers instead of hanging in `Drop`.
         let mut event_log = blocked;
         event_log.fill();
-        let mut busy = Vec::with_capacity(HELD_CONNECTIONS);
-        for peer in 0..HELD_CONNECTIONS {
+        let mut busy = Vec::with_capacity(TRANSPORT_REQUESTS_PER_ADDRESS);
+        for peer in 0..TRANSPORT_REQUESTS_PER_ADDRESS {
             let mut stream = TcpStream::connect(&validator.address).expect("connect busy peer");
             validator
                 .exchange(&mut stream, Duration::from_secs(10))
@@ -1505,7 +1669,7 @@ mod request_slot_tests {
         let blocked = BlockedEventLog::new("slot-wait-grace");
         let validator = ServedValidator::start_with(
             "slot-wait-grace",
-            HELD_CONNECTIONS + 1,
+            TRANSPORT_REQUESTS_PER_ADDRESS + 1,
             15_000,
             Some(blocked.path.clone()),
             None,
@@ -1515,8 +1679,8 @@ mod request_slot_tests {
         // the drain unblocks the handlers instead of hanging in `Drop`.
         let mut event_log = blocked;
         event_log.fill();
-        let mut busy = Vec::with_capacity(HELD_CONNECTIONS);
-        for peer in 0..HELD_CONNECTIONS {
+        let mut busy = Vec::with_capacity(TRANSPORT_REQUESTS_PER_ADDRESS);
+        for peer in 0..TRANSPORT_REQUESTS_PER_ADDRESS {
             let mut stream = TcpStream::connect(&validator.address).expect("connect busy peer");
             validator
                 .exchange(&mut stream, Duration::from_secs(10))
@@ -1612,7 +1776,7 @@ mod request_slot_tests {
         socket.connect(&address.into()).expect("connect peer");
         let mut slow: TcpStream = socket.into();
         write_request(&mut slow, &validator.health_request());
-        thread::sleep(Duration::from_millis(500));
+        thread::sleep(Duration::from_millis(100));
         // The second peer ends the pass and is answered, so its connection
         // closes at once: only a blocked answer write keeps the pass open.
         let mut second = TcpStream::connect(&validator.address).expect("connect second peer");
@@ -1620,7 +1784,7 @@ mod request_slot_tests {
             .exchange(&mut second, Duration::from_secs(5))
             .expect("second peer answered");
         let serve = validator.serve.take().expect("service thread");
-        thread::sleep(Duration::from_millis(500));
+        thread::sleep(Duration::from_millis(100));
         assert!(
             !serve.is_finished(),
             "the answer write did not block: the buffers are too large for this test"
@@ -1706,8 +1870,8 @@ mod request_slot_tests {
         raise_open_file_limit();
         let validator = ServedValidator::start("one-byte", 30_000);
         let request = validator.health_request();
-        let mut stopped = Vec::with_capacity(TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS + 8);
-        for _ in 0..TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS {
+        let mut stopped = Vec::with_capacity(TRANSPORT_CONNECTIONS_PER_ADDRESS + 8);
+        for _ in 0..TRANSPORT_CONNECTIONS_PER_ADDRESS {
             let mut stream = TcpStream::connect(&validator.address).expect("connect peer");
             stream.write_all(b"{").expect("first byte");
             stopped.push(stream);
@@ -1760,17 +1924,18 @@ mod request_slot_tests {
         );
         // Any worker can free the first place. Check each original peer
         // for EOF within the same overall deadline, in any completion order.
-        for stream in stopped
-            .iter_mut()
-            .take(TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS)
-        {
+        for stream in stopped.iter_mut().take(TRANSPORT_CONNECTIONS_PER_ADDRESS) {
             let remaining = Duration::from_secs(20)
                 .checked_sub(started.elapsed())
                 .expect("idle connections must close within the deadline");
             stream
                 .set_read_timeout(Some(remaining))
                 .expect("read timeout");
-            assert_eq!(stream.read(&mut [0]).expect("idle connection close"), 0);
+            match stream.read(&mut [0]) {
+                Ok(0) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+                result => panic!("expected a closed connection, got {result:?}"),
+            }
         }
     }
 
@@ -1968,8 +2133,8 @@ mod request_slot_tests {
         // the drain unblocks the handlers instead of hanging in `Drop`.
         let mut event_log = blocked;
         event_log.fill();
-        let mut busy = Vec::with_capacity(HELD_CONNECTIONS);
-        for peer in 0..HELD_CONNECTIONS {
+        let mut busy = Vec::with_capacity(TRANSPORT_REQUESTS_PER_ADDRESS);
+        for peer in 0..TRANSPORT_REQUESTS_PER_ADDRESS {
             let mut stream = TcpStream::connect(&validator.address).expect("connect busy peer");
             validator
                 .exchange(&mut stream, Duration::from_secs(10))

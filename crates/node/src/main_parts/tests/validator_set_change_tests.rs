@@ -241,7 +241,7 @@ mod validator_set_change_tests {
                             asset_orchard_private_egress_verifier_breakdown: None,
                         }),
                         false,
-                        Some(listener),
+                        &mut Some(listener),
                         &shutdown,
                     )
                 }));
@@ -580,7 +580,7 @@ mod validator_set_change_tests {
                             asset_orchard_private_egress_verifier_breakdown: None,
                         }),
                         false,
-                        Some(listener),
+                        &mut Some(listener),
                         &stop,
                     )
                 })

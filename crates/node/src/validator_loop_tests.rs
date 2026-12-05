@@ -201,7 +201,7 @@ impl LoopTestNet {
                     asset_orchard_private_egress_verifier_breakdown: None,
                 }),
                 true, // Use the catch-up worker that the validator service starts in production.
-                Some(listener),
+                &mut Some(listener),
                 &serve_shutdown,
             )
         });
@@ -2306,7 +2306,7 @@ fn voter_rejects_too_early_heartbeat_prepare_vote_and_allows_after_interval() {
                 asset_orchard_private_egress_verifier_breakdown: None,
             }),
             false,
-            Some(listener),
+            &mut Some(listener),
             &serve_shutdown,
         )
     });
@@ -2484,7 +2484,7 @@ fn signer_registration_stays_active_across_multiple_serve_passes() {
                     asset_orchard_private_egress_verifier_breakdown: None,
                 }),
                 false,
-                Some(port_holder),
+                &mut Some(port_holder),
                 &stop,
             )
         });
@@ -3842,7 +3842,7 @@ fn voter_refuses_oversized_fresh_batch_and_exempts_precommit_and_high_qc_repropo
                 asset_orchard_private_egress_verifier_breakdown: None,
             }),
             false,
-            Some(listener),
+            &mut Some(listener),
             &serve_shutdown,
         )
     });
@@ -4529,7 +4529,7 @@ fn propose_retains_inflight_entries_and_prunes_after_commit() {
                         asset_orchard_private_egress_verifier_breakdown: None,
                     }),
                     false,
-                    Some(listener),
+                    &mut Some(listener),
                     &stop,
                 )
             }));

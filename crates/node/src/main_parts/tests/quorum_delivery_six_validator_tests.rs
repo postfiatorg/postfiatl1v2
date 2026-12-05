@@ -350,7 +350,7 @@ mod quorum_delivery_six_validator_tests {
                     true,
                     Some(prewarmed()),
                     catch_up_on_start,
-                    Some(listener),
+                    &mut Some(listener),
                     &thread_shutdown,
                 )
             });

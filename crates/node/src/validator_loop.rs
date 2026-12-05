@@ -48,8 +48,7 @@ pub(crate) const DEFAULT_MAX_VIEW_TIMEOUT_MS: u64 = 300_000;
 const DEFAULT_LOOP_POLL_MS: u64 = 100;
 const DEFAULT_LOOP_ROUND_TIMEOUT_MS: u64 = 15_000;
 /// Connections one `transport-validator-serve` pass accepts before the node
-/// command starts the next pass (the serve keeps one join handle per
-/// connection).
+/// command starts the next pass on the same listener.
 const DEFAULT_NODE_SERVE_CONNECTIONS_PER_PASS: usize = 100_000;
 /// The heartbeat file is rewritten at least this often while the loop runs.
 const HEARTBEAT_FILE_REFRESH_MS: u64 = 1_000;
@@ -485,18 +484,23 @@ fn send_validator_loop_message(
         {
             return Err(format!(
                 "validator loop peer `{target}` refused: {}",
-                line.trim()
+                transport_text(line.trim(), TRANSPORT_DETAIL_BYTES)
             ));
         }
     }
-    let ack: ValidatorLoopAck = serde_json::from_str(&line)
+    let mut ack: ValidatorLoopAck = serde_json::from_str(&line)
         .map_err(|error| format!("validator loop ack parse failed: {error}"))?;
     if ack.from != target || ack.to != local_node_id {
         return Err(format!(
             "validator loop ack from `{}` is misaddressed",
-            ack.from
+            transport_text(&ack.from, TRANSPORT_KIND_BYTES)
         ));
     }
+    ack.detail.truncate(4);
+    for detail in &mut ack.detail {
+        *detail = transport_text(detail, TRANSPORT_DETAIL_BYTES).to_owned();
+    }
+    ack.message_id = transport_text(&ack.message_id, TRANSPORT_KIND_BYTES).to_owned();
     Ok(ack)
 }
 
@@ -615,12 +619,9 @@ pub(crate) fn handle_validator_loop_line(
         }
         other => return Err(format!("validator loop schema `{other}` is not supported")),
     }
-    let ack_json = serde_json::to_string(&ack)
-        .map_err(|error| format!("validator loop ack serialization failed: {error}"))?;
+    write_json_line(stream, &ack)?;
     stream
-        .write_all(ack_json.as_bytes())
-        .and_then(|_| stream.write_all(b"\n"))
-        .and_then(|_| stream.flush())
+        .flush()
         .map_err(|error| format!("validator loop ack write failed: {error}"))
 }
 
@@ -3126,6 +3127,7 @@ pub(crate) fn run_transport_validator_node_cli(flags: &[String]) -> Result<(), S
         signer_socket.as_deref(),
     )?;
     let shutdown = transport_runtime::transport_validator_shutdown_flag();
+    let mut pass_listener = None;
     let coordinated = run_coordinated_loop_and_serve(
         shutdown,
         move |shutdown| run_validator_loop(config, shutdown),
@@ -3142,8 +3144,7 @@ pub(crate) fn run_transport_validator_node_cli(flags: &[String]) -> Result<(), S
                 require_signed_proposal,
                 None,
                 catch_up_on_start,
-                #[cfg(test)]
-                None,
+                &mut pass_listener,
                 shutdown,
             )
             .map(|_| ())

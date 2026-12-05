@@ -208,22 +208,18 @@ its finality submits wait for the loop. The example unit is
 [`systemd/postfiat-validator-node.service.example`](https://github.com/postfiatorg/postfiatl1v2/blob/main/systemd/postfiat-validator-node.service.example).
 The controlled devnet's release predates it.
 
-**Transport connection limits.** Both commands answer at most 16 requests at
-once. A request takes its slot once it has fully arrived and holds it until
-its answer is written; an open connection waiting for or receiving its next
-request holds none. Peers keep connections
-open: a validator that has proposed keeps one to every peer for its vote
-requests (`POSTFIAT_TRANSPORT_PERSISTENT_VOTE_STREAMS`, on by default, `0`
-turns it off), and catch-up keeps one per source for a pass. The service closes
-a connection with no request for 10 s (or for `--timeout-ms`, if lower), and
-cuts a request that moves no byte for as long, so a connection that sends a
-byte and stops frees its place; `--timeout-ms` bounds the whole read of a
-request from its first byte and the whole answer write from its first write
-call. A peer whose stream was closed
-dials again before it sends, so its round sees no error. At most 256
-connections stay open (each takes two file descriptors); one more gets a
-`postfiat-transport-validator-serve-rejection-v1` line of kind `connection`
-and is closed, as is a connection for which the system refuses a thread.
+**Transport connection limits.** The service admits 256 open connections, with
+up to 64 from one source IP address. It reads up to 16 frames and answers up
+to 16 requests concurrently. Each address may use eight places in each group.
+Idle connections use only the connection budget. Persistent vote streams and
+catch-up sessions reconnect when the service closes an idle connection.
+
+A frame has 10 seconds from its first byte. An answer has 10 seconds from
+its first write and one second between write progress updates. A lower
+`--timeout-ms` shortens the I/O budget. The frame size limit includes its
+newline. The pass retains up to 1,024 summaries and 1 MiB of serialized
+summary data in total. Counts include all handled requests.
+
 Each open connection has a thread, and at a leader turn a validator runs 4 to
 6 outgoing request threads per peer (prepare, precommit, late prepare,
 late-vote relay, clock-field fetch, deliveries kept up to 90 s, the loop's
@@ -234,25 +230,13 @@ late-vote relay fails its attendance thread (that vote is not relayed), and
 the all-votes prepare and precommit requests, the own vote, the vote record,
 the deliveries and the loop's per-peer queue stop the process; so keep
 `TasksMax` well above the sum.
-`--max-connections` counts the connections a pass takes; refused ones do not
-count, and their rejection line is written with a 50 ms timeout so the accept
-loop does not wait on them. At the end of a pass, the service accepts no new
-connection until the next pass binds. A connection closes after its current
-answer, or within one 250 ms poll if idle between requests. During drain,
-a frame read gets at most 10 s and closes after 2 s without progress. A
-fully received request can wait for a slot and finish applying its batch.
-Its answer gets up to 10 s from the start of writing or the start of drain,
-whichever comes later. A write that stalls for 1 s during drain is cut.
-On a shutdown every stream is shut
-down at once; a request still waiting for a slot is refused as `connection`,
-and the refusal is recorded and logged but usually not delivered, as its
-stream is shut down in the same step. Before this change (N13 of
-3 December 2026) an open connection held its slot until its idle timeout, so
-at 16 validators and more the pooled vote streams alone took every slot and the
-chain stopped. A rolling upgrade of 16 or more validators still meets that fault
-on the validators not yet upgraded: upgrade all at once, or set
-`POSTFIAT_TRANSPORT_PERSISTENT_VOTE_STREAMS=0` on every validator for the
-rollout.
+`--max-connections` counts connections admitted during the pass. Admission
+refusals use an immediate best-effort response. The pass counts each refusal
+and logs the first example at drain. The validator node keeps its listener
+bound across passes. Fully read requests can finish validation and apply.
+All answer writes share the pass deadline for waiting on the socket. After
+that deadline, completed answers use immediate writes. Shutdown closes
+active streams and joins the workers.
 
 **First sync.** A joining node catches up from an existing RPC endpoint:
 

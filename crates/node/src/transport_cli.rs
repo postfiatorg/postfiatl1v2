@@ -652,6 +652,7 @@ struct TransportValidatorServeSharedState {
     accepted_health_count: u64,
     rejected_count: u64,
     retained_summary_count: usize,
+    retained_summary_bytes: usize,
     summaries_truncated: bool,
     batch_acks: Vec<TransportBatchAck>,
     block_vote_responses: Vec<TransportBlockVoteResponse>,
@@ -668,6 +669,7 @@ impl TransportValidatorServeSharedState {
         self.accepted_batch_count = self.accepted_batch_count.saturating_add(1);
         retain_transport_validator_summary(
             &mut self.retained_summary_count,
+            &mut self.retained_summary_bytes,
             &mut self.summaries_truncated,
             &mut self.batch_acks,
             value,
@@ -678,6 +680,7 @@ impl TransportValidatorServeSharedState {
         self.accepted_block_vote_count = self.accepted_block_vote_count.saturating_add(1);
         retain_transport_validator_summary(
             &mut self.retained_summary_count,
+            &mut self.retained_summary_bytes,
             &mut self.summaries_truncated,
             &mut self.block_vote_responses,
             value,
@@ -689,6 +692,7 @@ impl TransportValidatorServeSharedState {
             self.accepted_block_proposal_count.saturating_add(1);
         retain_transport_validator_summary(
             &mut self.retained_summary_count,
+            &mut self.retained_summary_bytes,
             &mut self.summaries_truncated,
             &mut self.block_proposal_responses,
             value,
@@ -699,6 +703,7 @@ impl TransportValidatorServeSharedState {
         self.accepted_health_count = self.accepted_health_count.saturating_add(1);
         retain_transport_validator_summary(
             &mut self.retained_summary_count,
+            &mut self.retained_summary_bytes,
             &mut self.summaries_truncated,
             &mut self.health_responses,
             value,
@@ -709,6 +714,7 @@ impl TransportValidatorServeSharedState {
         self.rejected_count = self.rejected_count.saturating_add(1);
         retain_transport_validator_summary(
             &mut self.retained_summary_count,
+            &mut self.retained_summary_bytes,
             &mut self.summaries_truncated,
             &mut self.rejected,
             value,
@@ -716,8 +722,27 @@ impl TransportValidatorServeSharedState {
     }
 }
 
-fn retain_transport_validator_summary<T>(
+const TRANSPORT_SUMMARY_BYTE_LIMIT: usize = 1 << 20;
+
+struct SummaryByteBudget(usize);
+
+impl std::io::Write for SummaryByteBudget {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_sub(bytes.len())
+            .ok_or(std::io::ErrorKind::FileTooLarge)?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn retain_transport_validator_summary<T: serde::Serialize>(
     retained_summary_count: &mut usize,
+    retained_bytes: &mut usize,
     summaries_truncated: &mut bool,
     target: &mut Vec<T>,
     value: T,
@@ -726,6 +751,12 @@ fn retain_transport_validator_summary<T>(
         *summaries_truncated = true;
         return;
     }
+    let mut budget = SummaryByteBudget(TRANSPORT_SUMMARY_BYTE_LIMIT - *retained_bytes);
+    if serde_json::to_writer(&mut budget, &value).is_err() {
+        *summaries_truncated = true;
+        return;
+    }
+    *retained_bytes = TRANSPORT_SUMMARY_BYTE_LIMIT - budget.0;
     target.push(value);
     *retained_summary_count = (*retained_summary_count).saturating_add(1);
 }
@@ -4109,11 +4140,17 @@ mod validator_serving_summary_property_tests {
     fn validator_serving_summary_property_caps_retention_on_replayed_rejections() {
         for requested in [0, 1, 16, 1_023, 1_024, 1_025, 2_048] {
             let mut count = 0;
+            let mut bytes = 0;
             let mut truncated = false;
             let mut retained = Vec::new();
             for index in 0..requested {
                 retain_transport_validator_summary(
-                    &mut count, &mut truncated, &mut retained, index);
+                    &mut count,
+                    &mut bytes,
+                    &mut truncated,
+                    &mut retained,
+                    index,
+                );
             }
             let expected = requested.min(TRANSPORT_VALIDATOR_RETAINED_SUMMARY_LIMIT);
             assert_eq!(count, expected);

@@ -169,7 +169,7 @@
                         asset_orchard_private_egress_verifier_breakdown: None,
                     }),
                     false,
-                    Some(listener),
+                    &mut Some(listener),
                     &stop,
                 )
             }));
@@ -588,7 +588,7 @@
                     asset_orchard_private_egress_verifier_breakdown: None,
                 }),
                 false,
-                Some(listener),
+                &mut Some(listener),
                 &serve_stop,
             );
         });

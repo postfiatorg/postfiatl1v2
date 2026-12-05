@@ -274,36 +274,24 @@ impl TransportCatchUpSession {
         let peer_address = socket_address(&peer.host, peer.p2p_port);
         for attempt in 0..40u64 {
             let mut request = self.signed_request(data_dir, method, &params)?;
-            let mut slot = self
+            let cached = self
                 .stream
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // A connection the source closed while idle is replaced before a
-            // request is written on it.
-            let reusable = slot.as_ref().is_some_and(|(stream, used)| {
-                *used < CATCH_UP_REQUESTS_PER_CONNECTION
-                    && !crate::transport_runtime::pooled_transport_stream_closed(stream)
-            });
-            if !reusable {
-                *slot = None;
-            }
-            let mut line = None;
-            if reusable {
-                let (stream, used) = slot.as_mut().expect("checked above");
-                *used += 1;
-                match Self::exchange_on(stream, &request) {
-                    Ok(answer) => line = Some(answer),
-                    Err(_) => {
-                        *slot = None;
-                        // Fresh nonce before reconnecting so a request already
-                        // received by the server before disconnect is not
-                        // refused as replayed.
-                        request = self.signed_request(data_dir, method, &params)?;
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            let mut answer = None;
+            if let Some((mut stream, used)) = cached {
+                if used < CATCH_UP_REQUESTS_PER_CONNECTION
+                    && !crate::transport_runtime::pooled_transport_stream_closed(&stream)
+                {
+                    match Self::exchange_on(&mut stream, &request) {
+                        Ok(line) => answer = Some((line, stream, used + 1)),
+                        Err(_) => request = self.signed_request(data_dir, method, &params)?,
                     }
                 }
             }
-            let line = match line {
-                Some(line) => line,
+            let (line, stream, used) = match answer {
+                Some(answer) => answer,
                 None => {
                     let mut stream = connect_transport_stream(
                         &peer_address,
@@ -312,56 +300,49 @@ impl TransportCatchUpSession {
                     )?;
                     set_stream_timeout(&stream, timeout_ms)?;
                     self.connections_opened.fetch_add(1, Ordering::Relaxed);
-                    let answer = Self::exchange_on(&mut stream, &request)?;
-                    *slot = Some((stream, 1));
-                    answer
+                    (Self::exchange_on(&mut stream, &request)?, stream, 1)
                 }
             };
-            drop(slot);
             self.requests_sent.fetch_add(1, Ordering::Relaxed);
-            let response: TransportCatchUpReadResponse = match serde_json::from_str(&line) {
-                Ok(response) => response,
-                Err(error) => {
-                    // A refusal (bad signature, say) closes the connection.
-                    *self
-                        .stream
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-                    return Err(format!(
+            let response: TransportCatchUpReadResponse =
+                serde_json::from_str(&line).map_err(|error| {
+                    format!(
                         "transport catch-up read response parse failed: {error}: {}",
-                        line.trim().chars().take(400).collect::<String>()
-                    ));
-                }
-            };
+                        transport_text(line.trim(), TRANSPORT_DETAIL_BYTES)
+                    )
+                })?;
             if response.schema != TRANSPORT_CATCH_UP_READ_RESPONSE_SCHEMA
                 || response.topology_id != self.topology.topology_id
                 || response.from != self.target
                 || response.request_message_id != request.frame.message_id
             {
-                *self
-                    .stream
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                 return Err(
                     "transport catch-up read response does not answer the request".to_string(),
                 );
             }
-            match (response.result, response.error) {
-                (Some(result), None) => return Ok(result),
-                (None, Some(error)) if error.starts_with(CATCH_UP_RATE_LIMITED) => {
-                    std::thread::sleep(Duration::from_millis((150 * (attempt + 1)).min(1_000)));
+            let outcome = match (response.result, response.error) {
+                (Some(result), None) => Ok(result),
+                (None, Some(error)) => {
+                    Err(transport_text(&error, TRANSPORT_DETAIL_BYTES).to_owned())
                 }
-                (None, Some(error)) => return Err(error),
                 _ => {
-                    *self
-                        .stream
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                     return Err(
                         "transport catch-up read response must carry a result or an error"
-                            .to_string(),
-                    );
+                            .to_owned(),
+                    )
                 }
+            };
+            self.stream
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get_or_insert((stream, used));
+            if outcome
+                .as_ref()
+                .is_err_and(|error| error.starts_with(CATCH_UP_RATE_LIMITED))
+            {
+                std::thread::sleep(Duration::from_millis((150 * (attempt + 1)).min(1_000)));
+            } else {
+                return outcome;
             }
         }
         Err(format!(
@@ -655,17 +636,19 @@ pub(super) fn transport_catch_up_read_answer(
     };
     match outcome {
         Ok(result) => response.result = Some(result),
-        Err(error) => response.error = Some(error),
+        Err(error) => {
+            response.error = Some(transport_text(&error, TRANSPORT_DETAIL_BYTES).to_owned())
+        }
     }
     let mut encoded = serde_json::to_string(&response).map_err(|error| {
         format!("transport catch-up read response serialization failed: {error}")
     })?;
-    if encoded.len() as u64 > MAX_TRANSPORT_FRAME_BYTES {
+    if encoded.len() as u64 >= MAX_TRANSPORT_FRAME_BYTES {
         // The caller halves its window on this code, as it does for rpc-serve.
         response.result = None;
         response.error = Some(format!(
             "rpc_response_too_large: catch-up `{}` answer of {} bytes exceeds {MAX_TRANSPORT_FRAME_BYTES}",
-            request.method,
+            transport_text(&request.method, TRANSPORT_KIND_BYTES),
             encoded.len()
         ));
         encoded = serde_json::to_string(&response).map_err(|error| {
