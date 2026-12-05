@@ -15,8 +15,8 @@ path = "docs/specs/ledger-state-by-key-v1.md"
 required = ["spec-fact-check", "code-review", "performance-audit"]
 
 [code]
-paths = []
-keywords = ["state_tree_prototype", "ledger-state-by-key"]   # source files that name one of these belong to this component
+paths = ["scripts/test-ledger-state-spec"]   # the engine crate (crates/state_engine) is claimed here once pull request 554 puts it on this branch
+keywords = ["state_tree_prototype", "ledger-state-by-key", "state_engine", "state-engine"]   # source files that name one of these belong to this component
 
 [[docs]]
 path = "docs/specs/ledger-rows-and-execution-v1.md"
