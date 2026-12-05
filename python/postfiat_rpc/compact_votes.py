@@ -5,7 +5,9 @@ import struct
 
 
 def compact_positions(certificate, kind, names, root):
-    """Decode the ML-DSA-65 certificate slots supported by v1 committees."""
+    """Decode a block, prepare, precommit, or timeout certificate."""
+    if kind not in (1, 2, 3, 4):
+        raise ValueError("unsupported compact quorum certificate kind")
     if "votes" in certificate or certificate["validators"] != names or names != sorted(set(names)):
         raise ValueError("compact certificate committee mismatch")
     text = certificate["vote_set"]

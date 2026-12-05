@@ -3,7 +3,7 @@ import struct
 
 import pytest
 
-from postfiat_rpc.compact_votes import accepting_voters, compact_voters
+from postfiat_rpc.compact_votes import accepting_voters, compact_positions, compact_voters
 
 
 def test_historical_committee_and_activation():
@@ -37,3 +37,12 @@ def test_historical_committee_and_activation():
             compact_voters(cert, 1, historical, 7)
     with pytest.raises(ValueError):
         compact_voters({**cert, "votes": []}, 1, registry, 7)
+
+
+@pytest.mark.parametrize("kind", [5, 255])
+def test_quorum_certificate_reader_refuses_other_slots(kind):
+    root = bytes(48)
+    raw = struct.pack(">BB48sHHHBH", 1, kind, root, 1, 1, 0, 1, 3309) + bytes(3309)
+    cert = {"validators": ["a"], "quorum": 1, "vote_set": base64.b64encode(raw).decode()}
+    with pytest.raises(ValueError, match="certificate kind"):
+        compact_positions(cert, kind, cert["validators"], root.hex())
