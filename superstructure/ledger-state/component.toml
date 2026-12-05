@@ -4,7 +4,7 @@ kind = "feature"
 core = true
 visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
-summary = "The new chain's state format: a block reads and writes only the entries it changes. Proposed v1 spec written; awaiting review and founder choices; nothing built in the node."
+summary = "The new chain's state format: a block reads and writes only the entries it changes. Proposed v1 spec revised after review and 5 Dec founder decisions; Choices 6 and 8 remain open; nothing built in the node."
 depends_on = ["execution-and-state", "consensus"]
 proof_not_applicable = "No design is approved yet, so there is nothing to model. A proof requirement is set when the design is accepted."
 
