@@ -1243,7 +1243,7 @@ pub(super) fn next_pending_sender_sequence(
     })
 }
 
-fn atomic_write_private_key_bytes(path: &Path, contents: &[u8]) -> io::Result<()> {
+pub(super) fn atomic_write_private_key_bytes(path: &Path, contents: &[u8]) -> io::Result<()> {
     #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
 
@@ -1658,6 +1658,22 @@ pub(super) fn validate_faucet_account(account: &Account) -> io::Result<()> {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "faucet account sequence must start at zero",
+        ));
+    }
+    #[cfg(feature = "new-devnet-accounts")]
+    if let Some(root) = &account.root_authority {
+        use postfiat_types::root_accounts::ChainHash;
+        let key = hex_to_bytes(&root.root_public_key_hex).map_err(invalid_data)?;
+        for hash in [ChainHash::Sha384, ChainHash::Sha3_384] {
+            if crate::lifecycle_queries::root_faucet_account(hash, &key, account.balance)?
+                == *account
+            {
+                return Ok(());
+            }
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid genesis root faucet account",
         ));
     }
     let Some(public_key_hex) = account

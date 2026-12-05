@@ -12,6 +12,7 @@ use std::{
 use zeroize::Zeroizing;
 
 const HELP: &str = "postfiat-root-account create CHAIN GENESIS_HEX VERSION ROOT_BACKUP
+postfiat-root-account export-root-public CHAIN GENESIS_HEX VERSION ROOT_BACKUP PUBLIC_ACCOUNT_FILE
 postfiat-root-account everyday EVERYDAY_BACKUP PUBLIC_KEY_FILE
 postfiat-root-account export-public EVERYDAY_BACKUP PUBLIC_KEY_FILE
 postfiat-root-account appoint CHAIN GENESIS_HEX VERSION ROOT_BACKUP PUBLIC_KEY_FILE FEE TX_FILE
@@ -100,10 +101,22 @@ fn run(args: &[String]) -> Result<(), String> {
                 .map_err(|_| "invalid everyday backup")?;
             create_file(public, &b.restore()?.public_key)
         }
-        [cmd @ ("appoint" | "replace"), chain, gen, ver, path, public, tail @ ..] => {
-            let d = domain(chain, gen, ver)?;
+        ["export-root-public", chain, gen, ver, path, output] => {
             let root: RootBackup = serde_json::from_slice(&bounded_read(path, 4096)?)
                 .map_err(|_| "invalid root backup")?;
+            let mut d = domain(chain, gen, ver)?;
+            d.chain_hash = root.chain_hash();
+            let account = serde_json::json!({"address":root.address.to_string(), "public_key_hex":bytes_to_hex(&root.public_key(&d)?)});
+            create_file(
+                output,
+                &serde_json::to_vec(&account).map_err(|_| "cannot encode public account")?,
+            )
+        }
+        [cmd @ ("appoint" | "replace"), chain, gen, ver, path, public, tail @ ..] => {
+            let mut d = domain(chain, gen, ver)?;
+            let root: RootBackup = serde_json::from_slice(&bounded_read(path, 4096)?)
+                .map_err(|_| "invalid root backup")?;
+            d.chain_hash = root.chain_hash();
             let pk = bounded_read(public, EVERYDAY.public_key_len())?;
             let (seq, epoch, fee, output, op) = match (*cmd, tail) {
                 ("appoint", [fee, out]) => {

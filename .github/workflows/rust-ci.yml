@@ -22,6 +22,8 @@ jobs:
         run: POSTFIAT_NODE_BIN=target/release/postfiat-node scripts/test-testnet-config-bundle
       - name: Test opt-in new-devnet account formats and offline signer
         run: cargo test --locked --release -p postfiat-rpc-sdk --features new-devnet-accounts --test root_accounts
+      - name: Execute the appointed account transaction inventory
+        run: scripts/test-appointed-account-kinds
 
   check:
     runs-on: ubuntu-latest

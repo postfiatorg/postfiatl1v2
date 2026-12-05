@@ -109,6 +109,12 @@ impl RootBackup {
             entropy: *entropy,
         })
     }
+    pub fn chain_hash(&self) -> ChainHash {
+        self.general_hash
+    }
+    pub fn public_key(&self, domain: &Domain) -> Result<Vec<u8>> {
+        Ok(self.restore(domain)?.public_key)
+    }
     fn restore(&self, domain: &Domain) -> Result<SignatureKeyPair> {
         if self.profile != 1
             || self.general_hash != domain.chain_hash

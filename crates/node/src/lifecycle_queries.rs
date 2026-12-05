@@ -732,7 +732,33 @@ fn preflight_faucet_key_output_path(data_dir: &Path, key_path: &Path) -> io::Res
     Ok(())
 }
 
-fn read_public_faucet_account_file(path: &Path, faucet_balance: u64) -> io::Result<Account> {
+#[cfg(feature = "new-devnet-accounts")]
+pub(super) fn root_faucet_account(
+    hash: postfiat_types::root_accounts::ChainHash,
+    public_key: &[u8],
+    balance: u64,
+) -> io::Result<Account> {
+    use postfiat_types::root_accounts::{RootAddress, EVERYDAY};
+    let root = public_key.try_into().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid faucet root public key length",
+        )
+    })?;
+    let mut account = Account::new(RootAddress::derive(hash, root).to_string(), balance, None);
+    account.root_authority = Some(postfiat_types::RootAuthority {
+        root_public_key_hex: bytes_to_hex(public_key),
+        everyday_scheme: EVERYDAY.algorithm_id().into(),
+        epoch: 0,
+    });
+    Ok(account)
+}
+
+fn read_public_faucet_account_file(
+    path: &Path,
+    faucet_balance: u64,
+    _genesis: &Genesis,
+) -> io::Result<Account> {
     let text = read_bounded_json_text_file(path, "faucet account file")?;
     let value: serde_json::Value = serde_json::from_str(&text).map_err(|error| {
         io::Error::new(
@@ -778,13 +804,27 @@ fn read_public_faucet_account_file(path: &Path, faucet_balance: u64) -> io::Resu
             format!("faucet account file public_key_hex has invalid hex: {error}"),
         )
     })?;
-    ml_dsa_65_validate_public_key(&public_key).map_err(|error| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("faucet account file public_key_hex is invalid ML-DSA-65: {error}"),
-        )
-    })?;
-    let derived_address = address_from_public_key(&public_key);
+    let legacy = || {
+        ml_dsa_65_validate_public_key(&public_key).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("faucet account file public_key_hex is invalid ML-DSA-65: {error}"),
+            )
+        })?;
+        Ok::<_, io::Error>(Account::new(
+            address_from_public_key(&public_key),
+            faucet_balance,
+            Some(bytes_to_hex(&public_key)),
+        ))
+    };
+    #[cfg(feature = "new-devnet-accounts")]
+    let account = match _genesis.root_account_hash {
+        Some(hash) => root_faucet_account(hash, &public_key, faucet_balance)?,
+        None => legacy()?,
+    };
+    #[cfg(not(feature = "new-devnet-accounts"))]
+    let account = legacy()?;
+    let derived_address = &account.address;
     if let Some(address_value) = object.get("address") {
         let address = address_value.as_str().ok_or_else(|| {
             io::Error::new(
@@ -801,15 +841,13 @@ fn read_public_faucet_account_file(path: &Path, faucet_balance: u64) -> io::Resu
             ));
         }
     }
-    Ok(Account::new(
-        derived_address,
-        faucet_balance,
-        Some(bytes_to_hex(&public_key)),
-    ))
+    Ok(account)
 }
 
 enum FaucetKeyWrite<'a> {
     None,
+    #[cfg(feature = "new-devnet-accounts")]
+    Root(&'a Path, &'a postfiat_rpc_sdk::root_accounts::RootBackup),
     OutsideDataDir(&'a Path, &'a DevKeyFile),
     LegacyTestFixture(&'a Path, &'a DevKeyFile),
 }
@@ -833,6 +871,11 @@ fn finish_init_with_genesis(
     write_faucet_account_file(&data_dir.join(FAUCET_ACCOUNT_FILE), &faucet_account)?;
     match faucet_key_write {
         FaucetKeyWrite::None => {}
+        #[cfg(feature = "new-devnet-accounts")]
+        FaucetKeyWrite::Root(path, backup) => {
+            let bytes = zeroize::Zeroizing::new(serde_json::to_vec(backup).map_err(invalid_data)?);
+            crate::storage_commit::atomic_write_private_key_bytes(path, &bytes)?;
+        }
         FaucetKeyWrite::OutsideDataDir(key_path, faucet_key) => {
             ensure_faucet_key_path_outside_data_dir(&data_dir, key_path)?;
             write_key_file(key_path, faucet_key)?;
@@ -881,6 +924,42 @@ fn finish_init_with_genesis(
     status(NodeOptions { data_dir })
 }
 
+#[cfg(feature = "new-devnet-accounts")]
+fn init_with_generated_root_faucet(
+    data_dir: PathBuf,
+    node_id: String,
+    genesis: Genesis,
+    balance: u64,
+    hash: postfiat_types::root_accounts::ChainHash,
+    path: &Path,
+) -> io::Result<StatusReport> {
+    use postfiat_rpc_sdk::root_accounts::{Domain, RootBackup};
+    let domain = Domain {
+        chain_id: genesis.chain_id.clone(),
+        chain_hash: hash,
+        genesis: hex_to_bytes(&genesis_hash(&genesis))
+            .map_err(invalid_data)?
+            .try_into()
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid genesis digest length")
+            })?,
+        protocol_version: genesis.protocol_version,
+    };
+    let backup =
+        RootBackup::generate(&domain).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let public = backup
+        .public_key(&domain)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let account = root_faucet_account(hash, &public, balance)?;
+    finish_init_with_genesis(
+        data_dir,
+        node_id,
+        genesis,
+        account,
+        FaucetKeyWrite::Root(path, &backup),
+    )
+}
+
 pub(super) fn init_with_genesis_and_faucet(
     data_dir: PathBuf,
     node_id: String,
@@ -895,6 +974,10 @@ pub(super) fn init_with_genesis_and_faucet(
         )),
         GenesisFaucetKeyTarget::WriteOutsideDataDir(key_path) => {
             preflight_faucet_key_output_path(&data_dir, &key_path)?;
+            #[cfg(feature = "new-devnet-accounts")]
+            if let Some(hash) = genesis.root_account_hash {
+                return init_with_generated_root_faucet(data_dir, node_id, genesis, faucet_balance, hash, &key_path);
+            }
             let mut faucet_key = create_dev_key_file()?;
             let faucet_account = Account::new(
                 faucet_key.address.clone(),
@@ -912,7 +995,7 @@ pub(super) fn init_with_genesis_and_faucet(
             result
         }
         GenesisFaucetKeyTarget::PublicAccountFile(account_path) => {
-            let faucet_account = read_public_faucet_account_file(&account_path, faucet_balance)?;
+            let faucet_account = read_public_faucet_account_file(&account_path, faucet_balance, &genesis)?;
             finish_init_with_genesis(
                 data_dir,
                 node_id,
@@ -930,6 +1013,18 @@ pub(super) fn init_with_genesis(
     genesis: Genesis,
 ) -> io::Result<StatusReport> {
     let faucet_balance = validate_genesis_for_init(&genesis)?;
+    #[cfg(feature = "new-devnet-accounts")]
+    if let Some(hash) = genesis.root_account_hash {
+        let path = data_dir.join(FAUCET_KEY_FILE);
+        return init_with_generated_root_faucet(
+            data_dir,
+            node_id,
+            genesis,
+            faucet_balance,
+            hash,
+            &path,
+        );
+    }
     let mut faucet_key = create_dev_key_file()?;
     let faucet_account = Account::new(
         faucet_key.address.clone(),
@@ -963,6 +1058,25 @@ pub(super) fn validate_genesis_faucet_balance(
     account: &Account,
     genesis: &Genesis,
 ) -> io::Result<()> {
+    #[cfg(feature = "new-devnet-accounts")]
+    match (genesis.root_account_hash, &account.root_authority) {
+        (None, None) => {}
+        (Some(hash), Some(root)) => {
+            let key = hex_to_bytes(&root.root_public_key_hex).map_err(invalid_data)?;
+            if root_faucet_account(hash, &key, account.balance)? != *account {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "faucet account does not match the genesis root hash",
+                ));
+            }
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "faucet account does not match the genesis account profile",
+            ))
+        }
+    }
     let expected = genesis
         .genesis_faucet_balance_atoms()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;

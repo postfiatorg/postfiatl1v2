@@ -22,7 +22,8 @@ pub(super) fn apply_control(
         &tx.unsigned.operation,
         AssetTransactionOperation::AppointEverydayKey(_)
     );
-    if first != current.is_none() || op.epoch != current.map_or(0, |a| a.epoch) {
+    let current_epoch = current.map_or(0, |a| a.epoch);
+    if first != (current_epoch == 0) || op.epoch != current_epoch {
         return Err((
             "bad_key_epoch",
             "control does not match current appointment".into(),

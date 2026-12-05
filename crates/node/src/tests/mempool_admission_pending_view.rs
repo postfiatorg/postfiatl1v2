@@ -1439,38 +1439,70 @@ fn admission_version_backoff_has_a_fixed_attempt_budget() {
 #[test]
 fn root_controls_use_the_existing_mempool_and_block_executor() {
     use postfiat_rpc_sdk::root_accounts::{sign_control, Domain, EverydayBackup, Operation, RootBackup};
-    use postfiat_types::root_accounts::ChainHash;
-
-    let mut net = init_net("root-account-admission");
-    net.genesis.root_account_hash = Some(ChainHash::Sha3_384);
-    net.store.write_genesis(&net.genesis).unwrap();
+    use postfiat_types::root_accounts::{ChainHash, EVERYDAY};
+    let parent = unique_test_dir("root-account-admission");
+    fs::create_dir_all(&parent).unwrap();
+    let data_dir = parent.join("node");
+    let mut genesis = Genesis::new("postfiat-local");
+    genesis.root_account_hash = Some(ChainHash::Sha3_384);
+    let genesis_file = parent.join("genesis.json");
+    fs::write(&genesis_file, serde_json::to_vec(&genesis).unwrap()).unwrap();
     let domain = Domain {
-        chain_hash: ChainHash::Sha3_384, chain_id: net.genesis.chain_id.clone(),
-        genesis: hex_to_bytes(&genesis_hash(&net.genesis)).unwrap().try_into().unwrap(),
-        protocol_version: net.genesis.protocol_version,
+        chain_hash: ChainHash::Sha3_384, chain_id: genesis.chain_id.clone(),
+        genesis: hex_to_bytes(&genesis_hash(&genesis)).unwrap().try_into().unwrap(),
+        protocol_version: genesis.protocol_version,
     };
-    let root = RootBackup::from_entropy(&domain, &[45; 32]).unwrap();
+    let backup_path = parent.join("fixture-faucet.json");
+    init_chain_from_genesis_file(InitFromGenesisFileOptions {
+        data_dir: data_dir.clone(), node_id: "validator-0".into(), genesis_file: genesis_file.clone(),
+    }, GenesisFaucetKeyTarget::WriteOutsideDataDir(backup_path.clone())).unwrap();
+    let root: RootBackup = serde_json::from_slice(&fs::read(backup_path).unwrap()).unwrap();
+    let public = parent.join("fixture-public.json");
+    fs::write(&public, serde_json::to_vec(&serde_json::json!({
+        "address":root.address.to_string(), "public_key_hex":bytes_to_hex(&root.public_key(&domain).unwrap())
+    })).unwrap()).unwrap();
+    let other_dir = parent.join("watch-only");
+    init_chain_from_genesis_file(InitFromGenesisFileOptions {
+        data_dir: other_dir.clone(), node_id: "validator-0".into(), genesis_file,
+    }, GenesisFaucetKeyTarget::PublicAccountFile(public)).unwrap();
+    let store = NodeStore::new(&data_dir);
+    assert_eq!(store.read_ledger().unwrap(), NodeStore::new(&other_dir).read_ledger().unwrap());
     let key_a = EverydayBackup::generate().unwrap().restore().unwrap();
-    let key_b = EverydayBackup::generate().unwrap().restore().unwrap();
-    let mut state = net.store.read_ledger().unwrap();
-    state.accounts[0].balance -= FUNDING;
-    state.accounts.push(Account::new(root.address.to_string(), FUNDING, None));
-    net.store.write_ledger(&state).unwrap();
+    let everyday = EverydayBackup::generate().unwrap();
+    let key_b = everyday.restore().unwrap();
     for (operation, sequence) in [(Operation::Appoint(key_a.public_key), 1), (Operation::Replace(key_b.public_key.clone()), 2)] {
         let json = String::from_utf8(sign_control(&root, &domain, operation, sequence, sequence - 1, 400).unwrap()).unwrap();
         let request = serde_json::json!({"id": "control", "method":"mempool_submit_signed_asset_transaction_finality","params":{"signed_asset_transaction_json": &json}});
         assert!(serde_json::to_vec(&request).unwrap().len() <= crate::rpc_http_edge::MAX_RPC_REQUEST_BYTES);
         submit_signed_asset_transaction_json_to_mempool(SignedAssetTransactionJsonSubmitOptions {
-            data_dir: net.data_dir.clone(), signed_asset_transaction_json: json,
+            data_dir: data_dir.clone(), signed_asset_transaction_json: json,
         }).unwrap();
     }
-    let (_, receipts) = include(&net, "appoint-and-rotate", 2);
-    assert_eq!(receipts.len(), 2);
+    let sender = root.address.to_string();
+    drop(root);
+    let recipient = postfiat_types::root_accounts::RootAddress([7; 32]).to_string();
+    let unsigned = UnsignedTransfer {
+        chain_id: genesis.chain_id.clone(), genesis_hash: genesis_hash(&genesis),
+        protocol_version: genesis.protocol_version, address_namespace: postfiat_types::ADDRESS_NAMESPACE.into(),
+        transaction_kind: postfiat_types::TRANSFER_TRANSACTION_KIND.into(), signature_algorithm_id: EVERYDAY.algorithm_id().into(),
+        from: sender.clone(), to: recipient.clone(), amount: FUNDING, fee: 400, sequence: 3,
+    };
+    let tx = SignedTransfer { signature_hex: bytes_to_hex(&everyday.sign(2, &unsigned.signing_bytes()).unwrap()),
+        unsigned, algorithm_id: EVERYDAY.algorithm_id().into(), public_key_hex: bytes_to_hex(&key_b.public_key) };
+    submit_signed_transfer_json_to_mempool(SignedTransferJsonSubmitOptions {
+        data_dir: data_dir.clone(), signed_transfer_json: serde_json::to_string(&tx).unwrap(),
+    }).unwrap();
+    let batch_file = parent.join("transactions.json");
+    create_mempool_batch(MempoolBatchOptions { data_dir: data_dir.clone(), batch_file: batch_file.clone(), max_transactions: 3 }).unwrap();
+    let receipts = apply_batch(ApplyBatchOptions { data_dir: data_dir.clone(), batch_file, certificate_file: None }).unwrap();
+    assert_eq!(receipts.len(), 3);
     assert!(receipts.iter().all(|r| r.accepted), "{receipts:?}");
-    let state = net.store.read_ledger().unwrap();
-    let account = state.account(&root.address.to_string()).unwrap();
+    let state = store.read_ledger().unwrap();
+    let account = state.account(&sender).unwrap();
     assert_eq!(account.public_key_hex.as_deref(), Some(bytes_to_hex(&key_b.public_key).as_str()));
     assert_eq!(account.root_authority.as_ref().unwrap().epoch, 2);
-    assert_eq!(account.sequence, 2);
-    fs::remove_dir_all(net.data_dir).unwrap();
+    assert_eq!(account.sequence, 3);
+    assert_eq!(state.account(&recipient).unwrap().balance, FUNDING);
+    assert!(verify_blocks(NodeOptions { data_dir }).unwrap().verified);
+    fs::remove_dir_all(parent).unwrap();
 }
