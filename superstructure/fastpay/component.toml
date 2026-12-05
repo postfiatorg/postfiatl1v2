@@ -31,6 +31,9 @@ path = "docs/specs/fastpay-storage-performance-v1.md"
 path = "docs/specs/fastpay-storage-conformance-cases.md"
 
 [[docs]]
+path = "docs/specs/fastpay-storage-reader-inventory.md"
+
+[[docs]]
 path = "docs/specs/fastpay-transactional-read-view-repair-20260925.md"
 
 [[docs]]
