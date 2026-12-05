@@ -206,36 +206,60 @@ impl Mirror {
 }
 
 macro_rules! schema {
-    (certificates { $($meta:literal + $cert:literal => $owner:ident,)* } $($kind:ident { $($tag:literal => $field:ident,)* })*) => {
-        pub const FIELDS: &[(u8,&str,&str)] = &[$(($meta,stringify!($owner),"certified vector"),($cert,concat!(stringify!($owner),".certificate"),"certificate"),)* $($(($tag,stringify!($field),stringify!($kind)),)*)*];
+    (
+        certificates { $($meta:literal + $cert:literal => $owner:ident,)* }
+        $($kind:ident { $($tag:literal => $field:ident,)* })*
+    ) => {
+        pub const FIELDS: &[(u8, &str, &str)] = &[
+            $(
+                ($meta, stringify!($owner), "certified vector"),
+                ($cert, concat!(stringify!($owner), ".certificate"), "certificate"),
+            )*
+            $($(($tag, stringify!($field), stringify!($kind)),)*)*
+        ];
+
         pub fn entries(ledger: &LedgerState) -> io::Result<Rows> {
             // No rest pattern: a new LedgerState field breaks this build.
             let LedgerState { $($owner,)* $($($field,)*)* } = ledger;
             let mut rows = Rows::new();
-            $($($field.all($tag,&mut rows)?;)*)*
-            $(certificates::all($owner,$meta,$cert,&mut rows)?;)*
+            $($($field.all($tag, &mut rows)?;)*)*
+            $(certificates::all($owner, $meta, $cert, &mut rows)?;)*
             Ok(rows)
         }
+
         pub fn decode(rows: &Rows) -> io::Result<LedgerState> {
             let mut ledger = LedgerState::empty();
-            for (k,v) in rows {
-                let (tag,suffix) = k.split_first().ok_or_else(||bad("empty ledger key"))?;
+            for (k, v) in rows {
+                let (tag, suffix) = k.split_first().ok_or_else(|| bad("empty ledger key"))?;
                 #[deny(unreachable_patterns)]
                 match tag {
-                    $($meta => certificates::restore(&mut ledger.$owner,suffix,v,$cert,rows)?,
-                      $cert => { if !rows.contains_key(&key($meta,suffix)) { return Err(bad("orphan ledger certificate")); } },)*
-                    $($($tag => ledger.$field.restore(suffix,v)?,)*)* _ => return Err(bad("unknown ledger field")) }
+                    $(
+                        $meta => certificates::restore(&mut ledger.$owner, suffix, v, $cert, rows)?,
+                        $cert => {
+                            if !rows.contains_key(&key($meta, suffix)) {
+                                return Err(bad("orphan ledger certificate"));
+                            }
+                        }
+                    )*
+                    $($($tag => ledger.$field.restore(suffix, v)?,)*)*
+                    _ => return Err(bad("unknown ledger field")),
+                }
             }
             Ok(ledger)
         }
+
         fn changes(ledger: &LedgerState, mirror: &Mirror) -> io::Result<Changes> {
             let mut delta = Changes::new();
-            $($(ledger.$field.changes($tag,mirror,&mut delta)?;)*)*
-            $(certificates::changes(&ledger.$owner,$meta,$cert,mirror,&mut delta)?;)*
+            $($(ledger.$field.changes($tag, mirror, &mut delta)?;)*)*
+            $(certificates::changes(&ledger.$owner, $meta, $cert, mirror, &mut delta)?;)*
             Ok(delta)
         }
-        fn arm(ledger: &mut LedgerState, epoch: &Arc<()>) { $(ledger.$owner.arm(epoch,$meta);)* $($(ledger.$field.arm_field(epoch,$tag);)*)* }
-    }
+
+        fn arm(ledger: &mut LedgerState, epoch: &Arc<()>) {
+            $(ledger.$owner.arm(epoch, $meta);)*
+            $($(ledger.$field.arm_field(epoch, $tag);)*)*
+        }
+    };
 }
 schema! {
     certificates {

@@ -20,11 +20,13 @@ A count of collection names does not bound the number of rows. For example, one 
 
 ## Replay and timing
 
-Use an imported, unpruned public archive through `POSTFIAT_LEDGER_ARCHIVE`. Put `TMPDIR` on a filesystem with room for both scratch databases. From the repository root run:
+The measured public snapshot has SHA-256 `4b8ebb30853f5a7bac00665510cbf517235a25c9d98e4588a0d1249e39144430`. Point `POSTFIAT_LEDGER_ARCHIVE` at its imported, unpruned store. Put `TMPDIR` on a filesystem with room for both scratch databases. Both measured binaries used Rust 1.95.0, the optimized test profile below, and ext4 on the same x86-64 AMD EPYC host. Other tests shared the host. From the repository root run
 
 ```sh
+export CARGO_INCREMENTAL=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0
+export CARGO_PROFILE_TEST_OPT_LEVEL=2 CARGO_PROFILE_DEV_OPT_LEVEL=2 RAYON_NUM_THREADS=4
 cargo test --locked -p postfiat-types --features keyed-ledger --test keyed_ledger
-cargo test --release --locked -p postfiat-node --lib --features keyed-ledger \
+cargo test --locked -p postfiat-node --lib --features keyed-ledger \
   keyed_ledger_replay::archived_ledger_rows -- --ignored --exact --nocapture > keyed.log
 ```
 
@@ -36,7 +38,7 @@ To collect independent measurements with main's original collection types, expor
 
 ```sh
 python3 benchmarks/ledger-engine/prepare-main.py "$MAIN_EXPORT"
-(cd "$MAIN_EXPORT" && cargo test --release --locked -p postfiat-node --lib \
+(cd "$MAIN_EXPORT" && cargo test --locked -p postfiat-node --lib \
   block_replay_wallet::measure_main_ledger_work -- --ignored --exact --nocapture) > main.log
 python3 benchmarks/ledger-engine/join-replay.py "$UNPACKED_SNAPSHOT" keyed.log main.log "$RESULTS"
 ```
@@ -44,3 +46,16 @@ python3 benchmarks/ledger-engine/join-replay.py "$UNPACKED_SNAPSHOT" keyed.log m
 Set `POSTFIAT_MAIN_LEDGER_SCRATCH` to a new directory path with an existing parent before the baseline run. Use the same Cargo profile, filesystem and CPU constraints for both binaries. These component timers exclude sidecar publication, other ledger reads for signing, network, and end-to-end validator latency.
 
 Regenerate the source inventory with `python3 benchmarks/ledger-engine/transaction-fields.py > benchmarks/ledger-engine/transaction-fields.csv` in a Python environment with `tree-sitter` and `tree-sitter-rust`. The generator checks dispatch coverage against the Rust enums.
+
+## Archived chain result
+
+Both replays verified all 2,259 blocks. Every authenticated engine entry and count matched the full mapping after every block. The final archived ledger contains 3,981 rows. Its bare SBK1 digest is `e8177fe238fdc89bb54d0aefd7a0205186a3e8f84151b0ceb8878800cbc66430c103373cfc0523ba372fed1a79a3dc62`.
+
+| Height | Changed rows | Diff + engine commit (ms) | Main ledger storage (ms) | Main primary state root (ms) | Main sum (ms) |
+|---:|---:|---:|---:|---:|---:|
+| 100 | 0 | 4.427 | 62.323 | 7.725 | 70.048 |
+| 1,000 | 3 | 12.597 | 108.271 | 39.509 | 147.780 |
+| 2,000 | 2 | 125.824 | 1,653.596 | 492.520 | 2,146.116 |
+| 2,259 | 2 | 9.065 | 1,393.439 | 497.290 | 1,890.729 |
+
+[All block measurements](blocks.csv) include the paired storage and root observations from the keyed binary. The [single-transaction measurements](isolated-transactions.csv) cover 2,090 blocks without pre-state effects. The largest isolated observation was 39 rows for `vault_bridge_bucket_impair` at height 792. Block 1,941 had the largest net block delta at 99 rows. The main sum adds ledger storage and primary multi-domain root time.
