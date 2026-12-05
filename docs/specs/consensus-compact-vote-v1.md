@@ -475,3 +475,7 @@ cargo test -p postfiat-node --lib a_chain_without_the_block_clock_makes_the_byte
 | Format (c) records are 4 bytes larger: the proposal's vote set is under the key `signature_set` that B8 names | 5, 8.3 |
 | A worked vote set whose root is the bytes `0x00` to `0x2f`, so the root's byte order shows; decode tests on bytes for the refusals tested only on values, the SLH-DSA tags, mixed tags, `n = 1,024` and non-canonical base64 | 4.5, 3.3 |
 | Confirming read of 3 December: one missed reader of votes added, the Task Node registry export, and the readers a search outside `crates/` for `precommit_qc`, `prepare_qc`, `consensus_v2_commit` and `votes` found; citations corrected; the committee at a height, the second apply branch, the proposal response and the vote schema named; C3 closed and C9 added | header, 3.2, 3.4, 4.6, 7, 8.1, 8.2, 10 |
+
+## Scope of the SBK1 binary profile
+
+For a successor genesis that selects the [SBK1 block format](block-and-vote-format-v1.md), §§4.1–4.5 here specify the inner CompactVoteSet only. That profile activates at height 1, verifies q through n distinct signers (one for a proposal), uses its versioned binary proposal, vote, timeout and late-vote messages and v3 certificate IDs, and omits the legacy BlockCertificate. B7/B9/B10/B13/B15, §4.6 and the legacy certificate vectors apply to the earlier enclosing dialect. Never select a dialect by trying both verifiers. Each reader derives it from the trusted chain and height.

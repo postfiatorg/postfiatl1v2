@@ -1,0 +1,17 @@
+id = "formal-proofs"
+title = "Formal proofs (Lean)"
+kind = "tooling"
+core = true
+visibility = "community"
+owner = ""            # Task Node handle or pf address of the person responsible
+summary = "PFSH02 Lean 4 Formal Proofs"
+depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
+tasks = ["task_fdb763f0fd35140dbd31907bdde4d55d"]
+proof_not_applicable = "Meta-component that owns the Lean 4 formal proof packages and toolchain pins themselves rather than a separate runtime protocol."
+
+[spec]
+path = "formal/lean/README.md"
+
+[code]
+paths = ["formal"]
+keywords = []   # source files that name one of these belong to this component

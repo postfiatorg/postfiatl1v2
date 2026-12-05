@@ -1,0 +1,59 @@
+import NavcoinReserveProofs.Overlay
+import NavcoinReserveProofs.Quorum
+import NavcoinReserveProofs.Bounds
+
+/-!
+# Axiom audit (`#print axioms`)
+
+Prints the axioms of every theorem in the package. Each may depend only on
+Lean's standard axioms (`propext`, `Classical.choice`, `Quot.sound`).
+-/
+
+namespace NavcoinReserveProofs.Verify
+
+-- Overlay
+#print axioms NavcoinReserveProofs.overlayTotal_zero_refused
+#print axioms NavcoinReserveProofs.overlayTotal_overflow_refused
+#print axioms NavcoinReserveProofs.overlayTotal_eq_some_iff
+#print axioms NavcoinReserveProofs.overlayTotal_bounds
+#print axioms NavcoinReserveProofs.packetProofNetAssets_refuses_excess
+#print axioms NavcoinReserveProofs.overlay_roundtrip_from_packet
+#print axioms NavcoinReserveProofs.packet_roundtrip_from_overlay
+#print axioms NavcoinReserveProofs.overlayTotal_strict_mono
+
+-- Quorum
+#print axioms NavcoinReserveProofs.quorumThreshold_zero_refused
+#print axioms NavcoinReserveProofs.faultTolerance_zero_refused
+#print axioms NavcoinReserveProofs.quorumThreshold_of_pos
+#print axioms NavcoinReserveProofs.quorumThresholdNat_le_size
+#print axioms NavcoinReserveProofs.quorumThresholdNat_gt_two_thirds
+#print axioms NavcoinReserveProofs.quorumThresholdNat_minimal
+#print axioms NavcoinReserveProofs.faultToleranceNat_lt_third
+#print axioms NavcoinReserveProofs.quorumThresholdNat_gt_faultTolerance
+#print axioms NavcoinReserveProofs.two_quorums_exceed_size_plus_faults
+#print axioms NavcoinReserveProofs.honest_members_reach_quorum
+#print axioms NavcoinReserveProofs.qcVoteCountAccepted_below_quorum_refused
+#print axioms NavcoinReserveProofs.qcVoteCountAccepted_iff
+#print axioms NavcoinReserveProofs.qcVoteCountAccepted_empty_committee_refused
+#print axioms NavcoinReserveProofs.countTrue_le_length
+#print axioms NavcoinReserveProofs.countTrue_add_le_length_add_both
+#print axioms NavcoinReserveProofs.countTrue_le_excluding_add
+#print axioms NavcoinReserveProofs.two_quorums_overlap_exceeds_faults
+#print axioms NavcoinReserveProofs.two_quorums_share_a_non_faulty_member
+
+-- Bounds
+#print axioms NavcoinReserveProofs.stepBoundsOk_iff
+#print axioms NavcoinReserveProofs.stepBoundsOk_rotation_needs_payload
+#print axioms NavcoinReserveProofs.allStepsOk_forall
+#print axioms NavcoinReserveProofs.witnessBoundsOk_bounds
+#print axioms NavcoinReserveProofs.witnessBoundsOk_refuses_long_ancestry
+#print axioms NavcoinReserveProofs.witnessBoundsOk_refuses_large_committee
+#print axioms NavcoinReserveProofs.witnessBoundsOk_refuses_empty_committee
+#print axioms NavcoinReserveProofs.witnessBoundsOk_blocks_le
+#print axioms NavcoinReserveProofs.stepCommitteeEntries_le
+#print axioms NavcoinReserveProofs.witnessBoundsOk_committee_entries_le
+#print axioms NavcoinReserveProofs.accepted_committee_quorum_range
+#print axioms NavcoinReserveProofs.spreadOk_iff
+#print axioms NavcoinReserveProofs.spreadOk_redeem_le_issue
+
+end NavcoinReserveProofs.Verify

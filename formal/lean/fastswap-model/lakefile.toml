@@ -1,0 +1,10 @@
+name = "fastswap_model"
+version = "0.1.0"
+defaultTargets = ["FastSwapModel", "fastswap_model_check"]
+
+[[lean_lib]]
+name = "FastSwapModel"
+
+[[lean_exe]]
+name = "fastswap_model_check"
+root = "Main"

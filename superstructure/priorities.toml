@@ -1,0 +1,113 @@
+# The ordered priority list for this repository. Rank is the order of the entries: the first entry is the top priority.
+# Each entry names the document that defines it, the components it changes, who owns it and the Task Node tasks that carry it.
+# `terms` are phrases; a commit, pull request or Task Node task whose title contains one is counted as work on this priority,
+# in any repository. Such links are shown as matched by title, not as declared.
+# SEEDED from big_milestone/pillars in pillar-number order. The order, owners and component links are the founder's to set.
+
+[[priority]]
+id = "new-chain"
+title = "The new chain: state by key, signature schemes, compact votes, 250 ms blocks"
+document = "docs/status/new-chain-work-state.md"
+owner = ""
+components = ["ledger-state", "execution-and-state", "signatures", "consensus", "navcoin"]
+tasks = ["task_a4da59a375067cc56a440b3b36175bff", "task_33d7eb43694e9894ab6bdc92dbba49d0", "task_cff8fa3e294f7c6b8f9f4ee181b13b6f", "task_b213d94063ab29b65cee8c6dd7cc64cf", "task_4b14803a9d2242db987c0c16739856f7", "task_4fe7ce0ffefa6987613a96695e11dad0", "task_fb9b718ad1bf6231e7ef898b02e92f96"]
+terms = ["ledger state by key", "state by key", "keyed ledger", "state tree", "new chain", "new-chain", "performance simulator", "validator scaling plan", "multi-scheme signature"]
+
+[[priority]]
+id = "network-p0s"
+title = "Network P0s: signature types, latency and jitter, bloat, performance"
+document = "big_milestone/pillars/12-network-p0s.md"
+owner = ""
+components = ["signatures", "consensus", "networking"]
+tasks = ["task_4c79cc272ab8235b9bee1d88ab0d0673", "task_d30c2707a24a6de556dde08c4e71bb5d", "task_62b88aa0812ae3ff491a96cb89643133", "task_33d7eb43694e9894ab6bdc92dbba49d0", "task_4b14803a9d2242db987c0c16739856f7", "task_b213d94063ab29b65cee8c6dd7cc64cf", "task_fad66cd82bf32724a8bb162c4869381f"]
+terms = ["network p0", "ml-dsa-87", "slh-dsa", "signature scheme", "cnsa", "vote bloat", "jitter", "pillar 12", "compact consensus vote", "compact vote", "block byte account", "transport request slot", "16 or more validators", "read summary written at each commit"]
+
+[[priority]]
+id = "hive-governance"
+title = "Hive Chat governance module"
+document = "big_milestone/pillars/01-hive-governance.md"
+owner = ""
+components = []
+tasks = []
+terms = ["hive-governance", "hive governance", "@governance", "governance gpu session", "governance metrics", "governance session", "pillar 1"]
+
+[[priority]]
+id = "message-protocol"
+title = "Message protocol"
+document = "big_milestone/pillars/02-message-protocol.md"
+owner = ""
+components = ["message-protocol"]
+tasks = []
+terms = ["message protocol", "message-protocol", "pf.msg", "pillar 2"]
+
+[[priority]]
+id = "validator-program"
+title = "Validator rewards program"
+document = "big_milestone/pillars/03-validator-program.md"
+owner = ""
+components = ["validator-service"]
+tasks = []
+terms = ["validator program", "validator rewards", "validator-program", "pillar 3"]
+
+[[priority]]
+id = "nft-system"
+title = "The NFT system"
+document = "big_milestone/pillars/04-nft-system.md"
+owner = ""
+components = ["nft"]
+tasks = []
+terms = ["nft", "pillar 4"]
+
+[[priority]]
+id = "local-task-node"
+title = "The Task Node local experience"
+document = "big_milestone/pillars/05-local-task-node.md"
+owner = ""
+components = ["pq-privacy"]
+tasks = []
+terms = ["local task node", "local experience", "pfsh03", "tasknode-apple", "pillar 5"]
+
+[[priority]]
+id = "hive-identity"
+title = "Hive Chat identity on chain"
+document = "big_milestone/pillars/06-hive-identity.md"
+owner = ""
+components = ["identity"]
+tasks = []
+terms = ["hive identity", "nostr", "nip-05", "pillar 6"]
+
+[[priority]]
+id = "navcoin-fees"
+title = "Optional deterministic fees for NAVCoins"
+document = "big_milestone/pillars/07-navcoin-fees.md"
+owner = ""
+components = ["navcoin"]
+tasks = []
+terms = ["navcoin fee", "nav fee", "navfeeschedule", "deterministic fee", "pillar 7"]
+
+[[priority]]
+id = "onchain-identity"
+title = "On-chain identity (DID, KYC and optional trust lines)"
+document = "big_milestone/pillars/08-onchain-identity.md"
+owner = ""
+components = ["identity"]
+tasks = []
+terms = ["on-chain identity", "onchain identity", "did:pftl", "identity_set", "trust line", "pillar 8"]
+
+[[priority]]
+id = "finance-hub"
+title = "Finance Hub"
+document = "big_milestone/pillars/09-finance-hub.md"
+owner = ""
+components = []
+tasks = []
+terms = ["finance hub", "finance-hub", "pillar 9"]
+
+[[priority]]
+id = "information-hive-mind"
+title = "Information Hive Mind"
+document = "big_milestone/pillars/10-information-hive-mind.md"
+owner = ""
+components = []
+tasks = []
+terms = ["information hive mind", "hive mind", "hive-mind", "pillar 10"]

@@ -1,0 +1,31 @@
+id = "release-and-ops"
+title = "Release, replay and fleet operations"
+kind = "tooling"
+core = true
+visibility = "community"
+owner = ""            # Task Node handle or pf address of the person responsible
+summary = "Release Process"
+depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
+proof_not_applicable = "Release scripts, runbooks, operational Python tooling, and deployment records rather than a consensus or ledger state machine."
+
+[spec]
+path = "docs/release-process.md"
+
+[code]
+paths = ["python", "scripts", "ops", "deployments"]
+keywords = []   # source files that name one of these belong to this component
+
+[[docs]]
+path = "docs/runbooks"
+
+[[docs]]
+path = "docs/specs/release-history-compatibility-20260916.md"
+
+[[kpi]]
+name = "Read replica delay"
+unit = "s"
+measurement = "Seconds since the explorer first saw the earliest block still missing at the public read replica. Zero when the replica has reached the indexed height."
+source = "rpc:replica-delay"
+good = 599
+bad = 600
+max_age_seconds = 3600

@@ -1,0 +1,10 @@
+name = "network_framing"
+version = "0.1.0"
+defaultTargets = ["NetworkFraming", "network_framing_check"]
+
+[[lean_lib]]
+name = "NetworkFraming"
+
+[[lean_exe]]
+name = "network_framing_check"
+root = "Main"
