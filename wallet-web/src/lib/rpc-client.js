@@ -572,6 +572,10 @@ export class RpcClient {
   }
 
   async status() { return this.call('status'); }
+  async privateReadiness(poolId = null) {
+    const params = poolId ? { pool_id: poolId } : {};
+    return this.call('private_readiness', params);
+  }
   async fee() { return this.call('fee'); }
   async account(address) { return this.call('account', { address }); }
   async accountTx(address, opts = {}) {
@@ -739,7 +743,10 @@ export class RpcClient {
     return this.call('mempool_submit_signed_escrow_transaction_finality', { signed_escrow_transaction_json: signedEscrowJson }, 30000);
   }
   async submitSignedOfferTransaction(signedOfferJson) {
-    return this.call('mempool_submit_signed_offer_transaction', { signed_offer_json: signedOfferJson }, 30000);
+    // The node reads the transaction from `signed_offer_transaction_json`
+    // (crates/node/src/rpc_dispatch.rs); `signed_offer_json` is not a param it
+    // knows, so nothing was ever submitted under that key.
+    return this.call('mempool_submit_signed_offer_transaction', { signed_offer_transaction_json: signedOfferJson }, 30000);
   }
   async submitFastlanePrimary(fastlanePrimaryJson) {
     return this.call('mempool_submit_fastlane_primary', { fastlane_primary_json: fastlanePrimaryJson }, 30000);

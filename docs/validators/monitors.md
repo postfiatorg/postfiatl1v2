@@ -57,7 +57,9 @@ cases:
 
 While a problem lasts it alerts again at most once an hour. On chains without
 heartbeat blocks, pass `--heartbeat-seconds 0` (or set
-`CHAIN_WATCH_HEARTBEAT_SECONDS=0`) to disable the stall-age check. You can also
+`CHAIN_WATCH_HEARTBEAT_SECONDS=0`) to disable the stall-age check. This
+includes `postfiat-wan-devnet-2`: its genesis sets no heartbeat height and its
+release has no block loop, so its height can rest for days. You can also
 pass `--rpc-endpoints` to probe TCP JSON-RPC directly and `--json` for
 structured output. Install steps are in
 [`ops/chain-watch/README.md`](https://github.com/postfiatorg/postfiatl1v2/blob/main/ops/chain-watch/README.md).

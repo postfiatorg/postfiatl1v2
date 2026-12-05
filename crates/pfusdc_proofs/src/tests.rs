@@ -16,8 +16,10 @@ use postfiat_types::*;
 
 use super::{
     registry_root, registry_update_authorization_signing_bytes, verify_checkpoint_witness_v1,
-    verify_egress_witness_v1,
+    verify_egress_witness_v1, verify_pftl_finality_segment, RegistryAuthorizationEpoch,
+    VerifiedPftlFinalityV1,
 };
+use RegistryAuthorizationEpoch::{ActivatedBelowProposal, BlockDomainEpoch};
 
 fn committee() -> (ConsensusV2ValidatorSet, Vec<MlDsa65KeyPair>) {
     let keys = (0..6)
@@ -776,8 +778,21 @@ fn writes_synthetic_segment_benchmark_witnesses_when_requested() {
     }
 }
 
-#[test]
-fn finalized_governance_block_proves_committee_rotation() {
+/// A hand-signed rotation. The old committee of six finalizes a governance
+/// block at consensus-v2 domain epoch 7 and authorizes the update with
+/// `authorization_epoch`; the new committee certifies the next block. With
+/// `damaged` set, that authorization's signature is zeroed.
+///
+/// This witness is built by hand. It serves the cases the chain cannot sign: a
+/// wrong number on the authorizations, another action beside the update, or a
+/// damaged signature under a payload the committee did finalize. The chain's
+/// own numbers and signatures are exercised by the node's
+/// `pftl_uniswap_export_rotation_tests` on a running network.
+fn hand_signed_rotation(
+    authorization_epoch: u64,
+    damaged: Option<usize>,
+    extra_action: bool,
+) -> PfUsdcEgressProofWitnessV1 {
     let mut witness = fixture();
     let (old_set, old_keys) = committee();
     let mut new_keys = (0..6)
@@ -850,7 +865,8 @@ fn finalized_governance_block_proves_committee_rotation() {
     update.signed_authorizations = update
         .votes
         .iter()
-        .map(|vote| {
+        .enumerate()
+        .map(|(position, vote)| {
             let index = old_set
                 .validators
                 .iter()
@@ -861,7 +877,7 @@ fn finalized_governance_block_proves_committee_rotation() {
                 validator: vote.validator.clone(),
                 vote_id: vote.vote_id.clone(),
                 old_registry_root: previous_root.clone(),
-                committee_epoch: 7,
+                committee_epoch: authorization_epoch,
                 proposal_slot: 9,
                 expires_at_height: 10,
                 algorithm_id: postfiat_crypto_provider::ML_DSA_65_ALGORITHM.to_string(),
@@ -869,22 +885,37 @@ fn finalized_governance_block_proves_committee_rotation() {
             };
             let message = registry_update_authorization_signing_bytes(&update, &authorization)
                 .expect("authorization bytes");
-            authorization.signature_hex = bytes_to_hex(
-                &ml_dsa_65_sign_with_context(
-                    &old_keys[index].private_key,
-                    &message,
-                    b"postfiat-l1-v2/governance-authorization/v2",
-                )
-                .expect("authorization signature"),
-            );
+            let signature = ml_dsa_65_sign_with_context(
+                &old_keys[index].private_key,
+                &message,
+                b"postfiat-l1-v2/governance-authorization/v2",
+            )
+            .expect("authorization signature");
+            authorization.signature_hex = bytes_to_hex(&signature);
+            if damaged == Some(position) {
+                authorization.signature_hex = "00".repeat(signature.len());
+            }
             authorization
         })
         .collect();
-    let batch = GovernanceActionBatch::with_registry_updates(
+    let mut batch = GovernanceActionBatch::with_registry_updates(
         "tier4-committee-rotation",
         Vec::new(),
         vec![update],
     );
+    if extra_action {
+        batch.storage_commitment_cancellations = vec![StorageCommitmentCancellationRecordV1 {
+            schema: "postfiat.storage_commitment_cancellation_record.v1".to_string(),
+            cancellation_id: "tier4-committee-rotation-cancellation".to_string(),
+            activation_id: "tier4-committee-rotation-activation".to_string(),
+            authorization_amendment_id: "tier4-committee-rotation-amendment".to_string(),
+            chain_id: witness.chain_id.clone(),
+            genesis_hash: witness.genesis_hash.clone(),
+            protocol_version: witness.protocol_version,
+            cancellation_height: 9,
+            reason: "hand-signed test".to_string(),
+        }];
+    }
     let payload_json = serde_json::to_string(&batch).expect("governance payload");
     let payload_preimage = serde_json::to_vec(&(
         witness.chain_id.as_str(),
@@ -955,11 +986,37 @@ fn finalized_governance_block_proves_committee_rotation() {
         next_committee: new_committee,
         next_committee_epoch: 8,
     }];
+    witness
+}
+
+fn verify_segment(
+    witness: &PfUsdcEgressProofWitnessV1,
+    authorization_epoch: RegistryAuthorizationEpoch,
+) -> Result<VerifiedPftlFinalityV1, String> {
+    verify_pftl_finality_segment(
+        &witness.chain_id,
+        &witness.genesis_hash,
+        witness.protocol_version,
+        &witness.prior_checkpoint_block_id,
+        &witness.finality_ancestry,
+        &witness.block,
+        witness.committee_epoch,
+        &witness.committee,
+        authorization_epoch,
+    )
+}
+
+/// The segment verifier the V1 entry points use keeps its rule: the
+/// authorization carries the block's own epoch, here 7 for a block at 7.
+#[test]
+fn finalized_governance_block_proves_committee_rotation() {
+    let mut witness = hand_signed_rotation(7, None, false);
     let values = verify_egress_witness_v1(&witness).expect("proved committee rotation");
-    assert_eq!(values.committee_root, new_set.committee_root);
+    let step = &witness.finality_ancestry[0];
+    assert_eq!(values.committee_root, committee_root(&step.next_committee));
     assert_eq!(
         values.committee_transition_commitment,
-        old_set.committee_root
+        committee_root(&step.committee)
     );
     if let Ok(path) = std::env::var("PFUSDC_EGRESS_FIXTURE_OUT") {
         std::fs::write(
@@ -973,6 +1030,75 @@ fn finalized_governance_block_proves_committee_rotation() {
         .governance_payload_json
         .push(' ');
     assert!(verify_egress_witness_v1(&witness).is_err());
+}
+
+fn committee_root(records: &[ValidatorRegistryEntry]) -> String {
+    ConsensusV2ValidatorSet::try_new(
+        records
+            .iter()
+            .map(|record| ConsensusV2Validator {
+                validator_id: record.node_id.clone(),
+                public_key_hex: record.public_key_hex.clone(),
+            })
+            .collect(),
+    )
+    .expect("validator set")
+    .committee_root
+}
+
+/// Under the chain's rule the authorizations of a block at domain epoch 7
+/// carry 6. A 7 there is refused, and under the first guests' rule a 6 is.
+#[test]
+fn chain_rule_takes_the_authorization_epoch_one_below_the_block() {
+    let chain_numbers = hand_signed_rotation(6, None, false);
+    verify_segment(&chain_numbers, ActivatedBelowProposal).expect("the chain's numbers");
+    let first_guest_numbers = hand_signed_rotation(7, None, false);
+    assert_eq!(
+        verify_segment(&first_guest_numbers, ActivatedBelowProposal).unwrap_err(),
+        "committee transition authorization binding mismatch"
+    );
+    assert_eq!(
+        verify_segment(&chain_numbers, BlockDomainEpoch).unwrap_err(),
+        "committee transition authorization binding mismatch"
+    );
+    verify_segment(&first_guest_numbers, BlockDomainEpoch).expect("the first guests' numbers");
+}
+
+/// The old committee finalized a payload whose authorization signature is
+/// damaged. Each rule refuses it on the authorization.
+#[test]
+fn damaged_authorization_signature_is_refused_under_a_final_payload() {
+    for damaged in [0, 4] {
+        assert_eq!(
+            verify_segment(
+                &hand_signed_rotation(6, Some(damaged), false),
+                ActivatedBelowProposal
+            )
+            .unwrap_err(),
+            "committee transition authorization signature is invalid"
+        );
+        assert_eq!(
+            verify_segment(
+                &hand_signed_rotation(7, Some(damaged), false),
+                BlockDomainEpoch
+            )
+            .unwrap_err(),
+            "committee transition authorization signature is invalid"
+        );
+    }
+}
+
+/// Under the chain's rule the transition block holds the one registry update
+/// and nothing else, including the later action lists.
+#[test]
+fn chain_rule_refuses_a_transition_block_with_another_action() {
+    let mixed = hand_signed_rotation(6, None, true);
+    assert_eq!(
+        verify_segment(&mixed, ActivatedBelowProposal).unwrap_err(),
+        "committee transition block must contain exactly one registry update"
+    );
+    verify_segment(&hand_signed_rotation(7, None, true), BlockDomainEpoch)
+        .expect("the first guests' rule does not read the later action lists");
 }
 
 /// Verify the certified block exported by the normal L1 execution path.

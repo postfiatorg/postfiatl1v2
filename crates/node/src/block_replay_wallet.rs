@@ -435,15 +435,24 @@ pub(super) fn verify_blocks_from_store(
                 format!("block {} hash mismatch", block.header.height),
             ));
         }
-        if BatchArchiveEntry::may_contain_pq(&block.header.batch_kind, &archive_entry.payload_json)
-        {
+        if block.header.batch_kind == "shielded" {
             let batch: ShieldedActionBatch = parse_archived_payload(block, archive_entry)?;
-            consensus_artifacts::check_pq_block(
+            reject_unset_orchard_ingress_binding_openings(
                 &genesis,
                 &certificate_governance,
-                block.header.height,
-                [&batch],
+                &batch,
             )?;
+            if BatchArchiveEntry::may_contain_pq(
+                &block.header.batch_kind,
+                &archive_entry.payload_json,
+            ) {
+                consensus_artifacts::check_pq_block(
+                    &genesis,
+                    &certificate_governance,
+                    block.header.height,
+                    [&batch],
+                )?;
+            }
         }
         verify_archived_payload(&genesis, block, archive_entry)?;
         update_governance_for_certificate_replay(
@@ -1730,16 +1739,32 @@ pub(super) fn validator_set_state_for_block(
     genesis: &Genesis,
     block_height: u64,
 ) -> io::Result<(GovernanceState, ValidatorRegistry)> {
+    validator_set_state_for_block_from(store, genesis, block_height, None)
+}
+
+/// [`validator_set_state_for_block`] starting from `committed_registry`
+/// instead of `validator_registry.json` when given: the registry a commit
+/// is writing, before the file mirrors it.
+pub(super) fn validator_set_state_for_block_from(
+    store: &NodeStore,
+    genesis: &Genesis,
+    block_height: u64,
+    committed_registry: Option<&ValidatorRegistry>,
+) -> io::Result<(GovernanceState, ValidatorRegistry)> {
     let mut governance = store.read_governance()?;
-    let due = activate_due_validator_registry_updates_for_commit(
+    let due = activate_due_validator_registry_updates_from(
         store,
         genesis,
         &mut governance,
         block_height,
+        committed_registry.cloned(),
     )?;
     let registry = match due.registry {
         Some(registry) => registry,
-        None => read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?,
+        None => match committed_registry {
+            Some(registry) => registry.clone(),
+            None => read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?,
+        },
     };
     Ok((governance, registry))
 }
@@ -1839,14 +1864,26 @@ pub(super) fn activate_due_validator_registry_updates_for_commit(
     governance: &mut GovernanceState,
     block_height: u64,
 ) -> io::Result<DueValidatorRegistryActivations> {
+    activate_due_validator_registry_updates_from(store, genesis, governance, block_height, None)
+}
+
+fn activate_due_validator_registry_updates_from(
+    store: &NodeStore,
+    genesis: &Genesis,
+    governance: &mut GovernanceState,
+    block_height: u64,
+    registry: Option<ValidatorRegistry>,
+) -> io::Result<DueValidatorRegistryActivations> {
     crate::solana_exit_governance::verify_checker_activation(
         genesis,
         governance,
         || store.read_ledger(),
         block_height,
     )?;
-    let mut registry =
-        read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
+    let mut registry = match registry {
+        Some(registry) => registry,
+        None => read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?,
+    };
     let applied_prefix_len = applied_validator_registry_update_prefix_len(
         &registry,
         &governance.validator_registry_updates,
@@ -3544,11 +3581,13 @@ pub(super) fn replay_archived_payload(
                     block.header.height,
                     true,
                     state.shielded.asset_orchard_balances(),
+                    Some(state.validator_registry),
                 ),
             )
         }
         "shielded" => {
             let batch: ShieldedActionBatch = parse_archived_payload(block, archive_entry)?;
+            reject_unset_orchard_ingress_binding_openings(genesis, state.governance, &batch)?;
             consensus_artifacts::check_pq_block(
                 genesis,
                 state.governance,
@@ -4094,7 +4133,7 @@ pub fn wallet_test_vector(options: WalletTestVectorOptions) -> io::Result<Wallet
         genesis_hash: genesis_hash_hex,
         protocol_version: genesis.protocol_version,
         account_index: backup.account_index,
-        key_role: backup.key_role,
+        key_role: backup.key_role.clone(),
         address: key_file.address,
         public_key_hex: key_file.public_key_hex,
         transfer_signing_bytes_hex: bytes_to_hex(&signing_bytes),

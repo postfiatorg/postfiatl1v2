@@ -1,0 +1,11 @@
+[package]
+name = "account-signatures-bench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+postfiat-crypto-provider = { path = "../../crates/crypto_provider" }
+fips205 = { version = "=0.5.0", default-features = false, features = ["default-rng", "slh-dsa-sha2-256s", "slh-dsa-shake-256s"] }

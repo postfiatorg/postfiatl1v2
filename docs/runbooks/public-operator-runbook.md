@@ -199,6 +199,14 @@ Multi-host topology files are generated with `postfiat-node topology` (or
 pair runs `transport-validator-serve` and `rpc-serve` against one data
 directory — see the generated units described in the
 [public RPC operator policy](public-rpc-operator-policy.md).
+On `main` since #374, `transport-validator-node` runs the same transport
+service plus a block loop: the validators share transactions, propose blocks
+and change view on their own timers, with no proxy starting rounds. It
+replaces `transport-validator-serve` on a validator that drives the chain
+(never both on one data directory); `rpc-serve` keeps running beside it, and
+its finality submits wait for the loop. The example unit is
+[`systemd/postfiat-validator-node.service.example`](https://github.com/postfiatorg/postfiatl1v2/blob/main/systemd/postfiat-validator-node.service.example).
+The controlled devnet's release predates it.
 
 **First sync.** A joining node catches up from an existing RPC endpoint:
 

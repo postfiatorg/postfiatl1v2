@@ -54,7 +54,7 @@ export const wallet_sign_nft_claim_envelope: (a: number, b: number, c: number, d
 export const wallet_sign_nft_metadata_envelope: (a: number, b: number, c: number, d: number, e: bigint) => [number, number, number];
 export const wallet_sign_nft_transaction: (a: number, b: number, c: number, d: number) => [number, number, number];
 export const wallet_sign_nft_transaction_fields: (a: number, b: number, c: number, d: number) => [number, number, number];
-export const wallet_sign_offer_transaction: (a: number, b: number, c: number, d: number) => [number, number, number];
+export const wallet_sign_offer_transaction: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
 export const wallet_sign_offer_transaction_fields: (a: number, b: number, c: number, d: number) => [number, number, number];
 export const wallet_sign_owned_deposit: (a: number, b: number, c: number, d: number) => [number, number, number];
 export const wallet_sign_owned_transfer: (a: number, b: number, c: number, d: number) => [number, number, number];

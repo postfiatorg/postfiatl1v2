@@ -1216,21 +1216,29 @@ export function wallet_sign_nft_transaction_fields(backup_json, fields_json) {
 }
 
 /**
- * Sign an offer transaction using a fee quote from the RPC server.
+ * Sign an offer transaction using a fee quote from the RPC server, only when
+ * the quote is for the request the caller sent.
  *
  * backup_json: WalletBackupFile as JSON string
  * quote_json: raw RPC response JSON string containing OfferFeeQuoteSummary
+ * request_json: the offer_fee_quote request the caller sent, as a JSON string.
+ *   It is a required argument, so the TypeScript declaration has it as a
+ *   required string. Without it nothing is signed: on its own a quote lets the
+ *   node choose the terms of an offer, and the offer a cancellation cancels.
  * Returns: SignedOfferTransaction as JS object
  * @param {string} backup_json
  * @param {string} quote_json
+ * @param {string} request_json
  * @returns {any}
  */
-export function wallet_sign_offer_transaction(backup_json, quote_json) {
+export function wallet_sign_offer_transaction(backup_json, quote_json, request_json) {
     const ptr0 = passStringToWasm0(backup_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
     const len0 = WASM_VECTOR_LEN;
     const ptr1 = passStringToWasm0(quote_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
     const len1 = WASM_VECTOR_LEN;
-    const ret = wasm.wallet_sign_offer_transaction(ptr0, len0, ptr1, len1);
+    const ptr2 = passStringToWasm0(request_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len2 = WASM_VECTOR_LEN;
+    const ret = wasm.wallet_sign_offer_transaction(ptr0, len0, ptr1, len1, ptr2, len2);
     if (ret[2]) {
         throw takeFromExternrefTable0(ret[1]);
     }
@@ -1635,6 +1643,10 @@ function __wbg_get_imports() {
             const ret = arg0.crypto;
             return ret;
         },
+        __wbg_defineProperty_d680f9c4ff344910: function() { return handleError(function (arg0, arg1, arg2) {
+            const ret = Reflect.defineProperty(arg0, arg1, arg2);
+            return ret;
+        }, arguments); },
         __wbg_getRandomValues_c44a50d8cfdaebeb: function() { return handleError(function (arg0, arg1) {
             arg0.getRandomValues(arg1);
         }, arguments); },
@@ -1662,10 +1674,6 @@ function __wbg_get_imports() {
             const ret = arg0.node;
             return ret;
         },
-        __wbg_parse_1c0d8a8656d7e016: function() { return handleError(function (arg0, arg1) {
-            const ret = JSON.parse(getStringFromWasm0(arg0, arg1));
-            return ret;
-        }, arguments); },
         __wbg_process_44c7a14e11e9f69e: function(arg0) {
             const ret = arg0.process;
             return ret;

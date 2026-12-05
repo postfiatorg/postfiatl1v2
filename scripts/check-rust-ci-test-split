@@ -142,6 +142,8 @@ def packages_and_targets(cargo_args: list[str], members: set[str]) -> tuple[list
                 else:
                     packages.append(name)
                 select_args += [arg, name]
+            elif arg == "--features":
+                select_args += [arg, next(args)]
             elif arg == "--lib":
                 targets.add(("lib",))
             elif arg in ("--bin", "--test"):

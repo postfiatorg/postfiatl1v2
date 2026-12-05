@@ -432,7 +432,7 @@
             asset_id: asset_id.clone(),
             amount: 17,
             fee: 0,
-            note_seed_hex: bytes_to_hex(&[23u8; 32]),
+            note_seed_hex: Some(bytes_to_hex(&[23u8; 32])),
             encrypted_output_hex: None,
             ingress_file: ingress_file.clone(),
             note_file: note_file.clone(),
@@ -462,16 +462,34 @@
         })
         .expect("create AssetOrchard ingress batch");
         let serialized_batch = serde_json::to_string(&batch).expect("serialize ingress batch");
-        for forbidden in ["\"note\"", "\"rho\"", "\"psi\"", "\"rcm\"", "\"value\""] {
+        for forbidden in [
+            "\"note\"",
+            "\"commitment_opening\"",
+            "\"diversifier\"",
+            "\"g_d\"",
+            "\"pk_d\"",
+            "\"rho\"",
+            "\"psi\"",
+            "\"rcm\"",
+            "\"nk\"",
+            "\"rivk\"",
+            "\"spend_auth_signing_key\"",
+            "\"rseed\"",
+            "\"value\"",
+        ] {
             assert!(
                 !serialized_batch.contains(forbidden),
-                "live AssetOrchard ingress leaked private note field {forbidden}: {serialized_batch}"
+                "pre-activation AssetOrchard ingress leaked field {forbidden}: {serialized_batch}"
             );
         }
-        assert!(matches!(
-            batch.actions.first(),
-            Some(ShieldedAction::AssetOrchardIngressV2(_))
-        ));
+        let Some(ShieldedAction::AssetOrchardIngressV2(ingress_payload)) = batch.actions.first()
+        else {
+            panic!("expected AssetOrchardIngressV2 batch action");
+        };
+        assert!(
+            ingress_payload.commitment_opening.is_none(),
+            "builder must omit commitment_opening while orchard_ingress_binding_v1_activation_height is unset"
+        );
 
         let receipts = apply_shielded_batch(ApplyBatchOptions {
             data_dir: data_dir.clone(),
@@ -731,6 +749,14 @@
 
         let store = NodeStore::new(&data_dir);
         let genesis = store.read_genesis().expect("genesis");
+        // Activate the sound v5/v3 AssetOrchard circuits from height 1 so this live
+        // round-trip exercises the newly proven v5 swap and v3 private-egress circuits.
+        let mut governance = store.read_governance().expect("governance");
+        governance.apply(pricing_enforcement_amendment(
+            GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
+            1,
+        ));
+        store.write_governance(&governance).expect("write governance");
         let faucet_key = read_transfer_key_file(&data_dir, None).expect("faucet key");
         let holder_a_key_file = data_dir.join("asset-holder-a.key.json");
         let holder_a_key = write_test_master_key(&holder_a_key_file, [41u8; 32]);
@@ -1020,7 +1046,7 @@
                 asset_id: asset_a.clone(),
                 amount: 1,
                 fee: 0,
-                note_seed_hex: bytes_to_hex(&[50u8; 32]),
+                note_seed_hex: Some(bytes_to_hex(&[50u8; 32])),
                 encrypted_output_hex: Some(bytes_to_hex(b"plaintext-label")),
                 ingress_file: data_dir.join("custom-ciphertext-ingress.json"),
                 note_file: data_dir.join("custom-ciphertext-note.json"),
@@ -1039,7 +1065,7 @@
             asset_id: asset_a.clone(),
             amount: 17,
             fee: 0,
-            note_seed_hex: ingress_a_note_seed.clone(),
+            note_seed_hex: Some(ingress_a_note_seed.clone()),
             encrypted_output_hex: None,
             ingress_file: ingress_a_file.clone(),
             note_file: note_a_file.clone(),
@@ -1170,7 +1196,7 @@
             asset_id: asset_b.clone(),
             amount: 34,
             fee: 0,
-            note_seed_hex: bytes_to_hex(&[52u8; 32]),
+            note_seed_hex: Some(bytes_to_hex(&[52u8; 32])),
             encrypted_output_hex: None,
             ingress_file: ingress_b_file.clone(),
             note_file: note_b_file.clone(),
@@ -1268,9 +1294,13 @@
         }
         let pricing_domain = orchard_authorizing_domain(&genesis, &parsed_action.pool_id)
             .expect("pricing authorizing domain");
-        let verified_pricing = verify_serialized_asset_orchard_swap_action(
+        let sound_circuits_active = sound_circuits_v1_state_for_next_block_in_data_dir(&data_dir)
+            .expect("sound circuits cutover state")
+            .2;
+        let verified_pricing = verify_serialized_asset_orchard_swap_action_with_cutover(
             &parsed_action,
             &pricing_domain,
+            sound_circuits_active,
         )
         .expect("verify pricing-bound action");
         asset_orchard_swap_pricing_plan(&pricing_ledger, &verified_pricing, 1)

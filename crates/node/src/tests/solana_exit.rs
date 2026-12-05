@@ -1954,6 +1954,7 @@ fn exit_review5_open_rejects_unreconciled_supply() {
         H + 1,
         false,
         &orchard,
+        None,
     )
     .remove(0);
     assert!(receipt.accepted, "{}", receipt.message);
@@ -2120,6 +2121,7 @@ fn exit_review6_registration_reconciles_public_and_orchard_claims() {
             H,
             false,
             balances,
+            None,
         )
         .remove(0)
     };

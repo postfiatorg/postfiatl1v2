@@ -25,7 +25,7 @@ const BETA = 'beta-private-actions-token-32-bytes-0002';
 const ORIGIN = 'https://wallet.example.test';
 const A666 = assets.A666.asset_id.value;
 const PFUSDC = assets.pfUSDC.asset_id.value;
-const positive = Object.fromEntries(vectors.positive.map((vector) => [vector.kind, vector]));
+const positive = Object.fromEntries(vectors.positive.map((vector) => [vector.name, vector]));
 const negative = Object.fromEntries(vectors.negative.map((vector) => [vector.name, vector]));
 const h96 = (byte) => byte.repeat(48);
 
@@ -63,6 +63,11 @@ function stub(validatorId) {
     const answer = (request) => {
         const p = request.params || {};
         // Shapes of crates/node/src/private_action_rpc.rs and private_action_admission.rs.
+        if (request.method === 'status') return { ok: true, result: {
+            ...DOMAIN, block_height: state.tip.height,
+            asset_orchard_sound_circuits_v1_activation_height: state.soundHeight ?? 1,
+            orchard_ingress_binding_v1_activation_height: state.bindingHeight === undefined ? state.tip.height + 2 : state.bindingHeight,
+        } };
         if (request.method === 'private_action_submit') {
             state.submits.push(p);
             const extra = Object.keys(p).find((key) => !SUBMIT_PARAMS.includes(key));
@@ -86,6 +91,10 @@ function stub(validatorId) {
                 state: 'queued', received_height: state.tip.height, dispatch_count: 0, outcome: null,
             };
             state.records.set(p.intent_id, record);
+            if (state.loseNextAdmissionReply) {
+                state.loseNextAdmissionReply = false;
+                return { ok: false, error: { code: 'rpc_internal' } };
+            }
             return { ok: true, result: { schema: NODE_RECORD_SCHEMA, existing: false, record } };
         }
         if (request.method === 'private_action_receipt') {
@@ -388,13 +397,22 @@ async function main() {
         const reformatted = negative.reformatted_text_same_action;
         await refused({ address: WALLET, intent_id: reformatted.recomputed_intent_id, action_json: reformatted.action_json }, 409, 'private_action_duplicate');
         // Legacy kinds and unknown fields at either level.
-        for (const name of ['legacy_asset_orchard_ingress_v1', 'legacy_asset_orchard_egress_v1', 'swap_json_unknown_field', 'action_unknown_field']) {
+        for (const name of [
+            'legacy_asset_orchard_ingress_v1',
+            'legacy_asset_orchard_egress_v1',
+            'swap_json_unknown_field',
+            'action_unknown_field',
+            'ingress_v2_null_commitment_opening',
+            'ingress_v2_commitment_opening_unknown_field',
+        ]) {
             const statusCode = 400;
             await refused(withIntent(negative[name].action_json), statusCode, {
                 legacy_asset_orchard_ingress_v1: 'private_action_legacy_refused',
                 legacy_asset_orchard_egress_v1: 'private_action_legacy_refused',
                 swap_json_unknown_field: 'private_swap_json_fields_refused',
                 action_unknown_field: 'private_action_unknown_fields',
+                ingress_v2_null_commitment_opening: 'private_action_malformed',
+                ingress_v2_commitment_opening_unknown_field: 'private_action_unknown_fields',
             }[name]);
         }
         // Oversized: the request and the action text.
@@ -452,6 +470,112 @@ async function main() {
             value.amount += amountDelta;
             return withIntent(JSON.stringify(value));
         };
+        for (const [i, code] of [
+            'asset_orchard_legacy_circuit_replay_only',
+            'asset_orchard_private_egress_legacy_circuit_replay_only',
+            'asset_orchard_ingress_v2_missing_commitment_opening',
+        ].entries()) {
+            a.state.submitError = b.state.submitError = code;
+            const intent = variant(100 + i);
+            for (let retry = 0; retry < 2; retry++) {
+                const rejected = await post(port, 'submit', intent);
+                assert.equal(rejected.statusCode, 409);
+                assert.equal(rejected.body.code, code);
+            }
+            for (const source of [a, b]) assert.equal(submitsFor(source, intent.intent_id).length, 1);
+        }
+        // Records saved before the upgrade classified these exact codes as retryable.
+        const legacyIntent = variant(100);
+        const legacyPath = path.join(storeDir, 'intents', legacyIntent.intent_id + '.json');
+        const legacy = JSON.parse(fs.readFileSync(legacyPath));
+        legacy.state = 'queued';
+        for (const view of Object.values(legacy.sources)) view.final = false;
+        fs.writeFileSync(legacyPath, JSON.stringify(legacy));
+        await refused(legacyIntent, 409, 'asset_orchard_legacy_circuit_replay_only');
+        for (const source of [a, b]) assert.equal(submitsFor(source, legacyIntent.intent_id).length, 1);
+        assert.equal(JSON.parse(fs.readFileSync(legacyPath)).state, 'rejected');
+
+        const partial = variant(150);
+        const permanent = 'asset_orchard_private_egress_legacy_circuit_replay_only';
+        a.state.submitError = permanent;
+        b.state.submitError = 'private_action_stale_tip';
+        assert.equal((await post(port, 'submit', partial)).body.state, 'queued');
+        b.state.submitError = permanent;
+        await refused(partial, 409, permanent);
+        assert.equal(submitsFor(a, partial.intent_id).length, 1);
+        assert.equal(submitsFor(b, partial.intent_id).length, 2);
+        a.state.submitError = b.state.submitError = null;
+        a.state.bindingHeight = b.state.bindingHeight = a.state.tip.height + 1;
+        const staleActions = [
+            [JSON.parse(variant(200).action_json), 'asset_orchard_private_egress_legacy_circuit_replay_only'],
+            [JSON.parse(positive.shielded_swap_v1.action_json), 'asset_orchard_legacy_circuit_replay_only'],
+            [JSON.parse(ingress.action_json), 'asset_orchard_ingress_v2_missing_commitment_opening'],
+        ];
+        staleActions[0][0].circuit_id = 'asset_orchard.private_egress.v2';
+        const staleSwap = JSON.parse(staleActions[1][0].swap_json);
+        staleSwap.circuit_id = 'asset_orchard.swap.pricing_bound.v4';
+        staleActions[1][0].swap_json = JSON.stringify(staleSwap);
+        staleActions[2][0].amount++;
+        for (const [action, code] of staleActions) {
+            const intent = withIntent(JSON.stringify(action));
+            await refused(intent, 409, code);
+            for (const source of [a, b]) assert.equal(submitsFor(source, intent.intent_id).length, 0);
+        }
+        // A retry after a lost admission reply must recover the pre-switch
+        // reservation even if the bytes could no longer be admitted today.
+        const recoveryAction = JSON.parse(ingress.action_json);
+        recoveryAction.amount += 99;
+        const recovery = withIntent(JSON.stringify(recoveryAction));
+        for (const source of [a, b]) {
+            source.state.bindingHeight = source.state.tip.height + 2;
+            source.state.loseNextAdmissionReply = true;
+        }
+        assert.equal((await post(port, 'submit', recovery)).body.state, 'queued');
+        for (const source of [a, b]) source.state.bindingHeight = source.state.tip.height + 1;
+        const recovered = await post(port, 'submit', recovery);
+        assert.equal(recovered.statusCode, 202);
+        assert.equal(recovered.body.state, 'queued');
+        const saved = intent => JSON.parse(fs.readFileSync(path.join(storeDir, 'intents', intent.intent_id + '.json')));
+        assert.deepEqual(saved(recovery).acknowledged_by.sort(), [a.validatorId, b.validatorId].sort());
+        for (const source of [a, b]) assert.equal(submitsFor(source, recovery.intent_id).length, 1);
+        // No local admission record when the identical batch was ordered elsewhere.
+        recoveryAction.amount++;
+        const external = withIntent(JSON.stringify(recoveryAction));
+        for (const source of [a, b]) {
+            source.state.bindingHeight = source.state.tip.height + 2;
+            source.state.submitError = 'rpc_internal';
+        }
+        await post(port, 'submit', external);
+        for (const source of [a, b]) {
+            source.state.bindingHeight = source.state.tip.height + 1;
+            source.state.submitError = 'private_action_duplicate';
+        }
+        await Promise.all([post(port, 'submit', external), post(port, 'receipt', external)]);
+        for (const source of [a, b]) {
+            assert.equal(submitsFor(source, external.intent_id).length, 2);
+            assert.deepEqual(saved(external).sources[source.validatorId], {final: false, code: 'private_action_duplicate'});
+            source.state.submitError = null;
+        }
+        a.state.bindingHeight = b.state.bindingHeight = null;
+        const opening = Object.fromEntries(['g_d','pk_d','rho','psi','rcm'].map(k => [k, '11'.repeat(32)]));
+        for (const [action, code] of [
+            [{...recoveryAction, commitment_opening: opening}, 'asset_orchard_ingress_v2_commitment_opening_not_active'],
+            [JSON.parse(positive.shielded_swap_v1.action_json), 'unsupported_asset_orchard_circuit'],
+            [{...recoveryAction, amount: recoveryAction.amount + 1}, 'private_action_status_invalid'],
+        ]) {
+            if (action.swap_json) {
+                a.state.soundHeight = b.state.soundHeight = a.state.tip.height + 2;
+                action.swap_json += ' '; // distinct intent with the post-switch circuit
+            }
+            if (code === 'private_action_status_invalid') a.state.bindingHeight = b.state.bindingHeight = -1;
+            const intent = withIntent(JSON.stringify(action));
+            await post(port, 'submit', intent);
+            assert.equal(saved(intent).code, code);
+            for (const source of [a,b]) assert.equal(submitsFor(source, intent.intent_id).length, 0);
+        }
+        a.state.soundHeight = b.state.soundHeight = 1;
+        delete a.state.bindingHeight;
+        delete b.state.bindingHeight;
         a.state.submitError = 'private_action_request_invalid';
         b.state.submitError = 'private_action_request_invalid';
         const invalid = variant(10);
@@ -717,6 +841,85 @@ async function main() {
             }
         }
         console.log('8 shared PQ payment vectors: WASM, gateway and Python agree');
+        // Bound ingress v2 with commitment_opening: verify gateway submit + receipt routing,
+        // distinct batch_id/action_hash from unbound ingress, upstream pre-activation refusal,
+        // and strict parse rejection of null/extra subfields.
+        const boundVector = positive.asset_orchard_ingress_v2_bound;
+        assert.ok(boundVector, 'vectors.json must define asset_orchard_ingress_v2_bound');
+        assert.notStrictEqual(boundVector.batch_id, ingress.batch_id);
+        assert.notStrictEqual(boundVector.action_hash, ingress.action_hash);
+        for (const s of [a, b]) {
+            const sentBound = submitsFor(s, boundVector.intent_id);
+            assert.strictEqual(sentBound.length, 1);
+            assert.strictEqual(sentBound[0].action_json, boundVector.action_json);
+            assert.ok(JSON.parse(sentBound[0].action_json).commitment_opening);
+        }
+        const boundReceipt = await post(port, 'receipt', body(boundVector));
+        assert.strictEqual(boundReceipt.statusCode, 200, JSON.stringify(boundReceipt.body));
+        assert.strictEqual(boundReceipt.body.intent_id, boundVector.intent_id);
+        assert.strictEqual(boundReceipt.body.batch_id, boundVector.batch_id);
+        assert.strictEqual(boundReceipt.body.state, 'queued');
+
+        const boundIngressObj = {
+            ...JSON.parse(ingress.action_json),
+            commitment_opening: {
+                g_d: '00000000ed302d991bf94c09fc98462200000000000000000000000000000040',
+                pk_d: '00000000ed302d991bf94c09fc98462200000000000000000000000000000040',
+                rho: '16' + '00'.repeat(31),
+                psi: '17' + '00'.repeat(31),
+                rcm: '18' + '00'.repeat(31),
+            },
+        };
+        const parsedBound = parsePublicAction(JSON.stringify(boundIngressObj));
+        assert.strictEqual(parsedBound.kind, 'asset_orchard_ingress_v2');
+        assert.strictEqual(parsedBound.canonical, JSON.stringify(boundIngressObj));
+        const boundSubmit = await post(port, 'submit', withIntent(parsedBound.canonical));
+        assert.strictEqual(boundSubmit.statusCode, 202, JSON.stringify(boundSubmit.body));
+        assert.strictEqual(boundSubmit.body.state, 'queued');
+        for (const s of [a, b]) {
+            const sent = submitsFor(s, boundSubmit.body.intent_id);
+            assert.strictEqual(sent.length, 1);
+            assert.strictEqual(sent[0].action_json, parsedBound.canonical);
+        }
+        // Non-final activation refusal (e.g. before ratification) keeps the record queued without
+        // reserving on validators; final upstream rejection marks the bound ingress rejected.
+        const boundNotActiveObj = {
+            ...boundIngressObj,
+            commitment_opening: { ...boundIngressObj.commitment_opening, rcm: '19' + '00'.repeat(31) },
+        };
+        const boundNotActiveReq = withIntent(parsePublicAction(JSON.stringify(boundNotActiveObj)).canonical);
+        a.state.submitError = 'asset_orchard_ingress_v2_commitment_opening_not_active';
+        b.state.submitError = 'asset_orchard_ingress_v2_commitment_opening_not_active';
+        const boundNotActiveResp = await post(port, 'submit', boundNotActiveReq);
+        assert.strictEqual(boundNotActiveResp.statusCode, 202, JSON.stringify(boundNotActiveResp.body));
+        assert.strictEqual(boundNotActiveResp.body.state, 'queued');
+        assert.strictEqual(a.state.records.has(boundNotActiveReq.intent_id), false);
+        assert.strictEqual(b.state.records.has(boundNotActiveReq.intent_id), false);
+
+        const boundRejectedObj = {
+            ...boundIngressObj,
+            commitment_opening: { ...boundIngressObj.commitment_opening, rcm: '1a' + '00'.repeat(31) },
+        };
+        const boundRejectedReq = withIntent(parsePublicAction(JSON.stringify(boundRejectedObj)).canonical);
+        a.state.submitError = 'private_action_rejected';
+        b.state.submitError = 'private_action_rejected';
+        const boundRejectedResp = await post(port, 'submit', boundRejectedReq);
+        a.state.submitError = null;
+        b.state.submitError = null;
+        assert.strictEqual(boundRejectedResp.statusCode, 202, JSON.stringify(boundRejectedResp.body));
+        assert.strictEqual(boundRejectedResp.body.state, 'rejected');
+        assert.throws(
+            () => parsePublicAction(JSON.stringify({ ...boundIngressObj, commitment_opening: null })),
+            (err) => err.code === 'private_action_malformed',
+        );
+        assert.throws(
+            () => parsePublicAction(JSON.stringify({
+                ...boundIngressObj,
+                commitment_opening: { ...boundIngressObj.commitment_opening, nk: '19' + '00'.repeat(31) },
+            })),
+            (err) => err.code === 'private_action_unknown_fields',
+        );
+
         // Disabled without a configured domain.
         const disabled = createPrivateActions({ env: {} });
         assert.strictEqual(disabled.enabled, false);

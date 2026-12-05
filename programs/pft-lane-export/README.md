@@ -8,10 +8,26 @@ It has its own key. The pfUSDC egress program (`programs/pfusdc-egress`) binds a
 
 `elf/pft-lane-export-program` and `program-info.json` are the program's identity:
 
-- ELF sha256: `455ab8772d27405c4aa64a2dd121d4a50a0354ec0f084a74d86fc0b25e54b22b`
-- Verifying key: `0x00c35a84d5c14ed39d0b7e6ecd540d0a685b129e5665e429615105e85cea83a4`
+- ELF sha256: `05867f9de612723a2d58a548ce8de5b67c1342f9ec4251755c82a3c456d85d9b`
+- Verifying key: `0x0096009bba753dcb98d5dee9d1aba66532a6631833c146120b001caa3e02afbb`
 
 `releases.json` records how they were produced, the latest release last:
+
+- **Main refresh (`6f5704560`):** `pft-lane-export-identity` runs [47498814629](https://github.com/postfiatorg/postfiatl1v2/actions/runs/47498814629) (`push`) and [47500554550](https://github.com/postfiatorg/postfiatl1v2/actions/runs/47500554550) (`workflow_dispatch`) at `6f5704560`. The guest source did not change; linked crate merge (#530) moved the ELF and key. All four clean-tree builds agreed byte-for-byte. No proof has been generated and no verifier pins any lane export key.
+
+- **Main refresh (`4f405fce3`):** `pft-lane-export-identity` runs [47476015626](https://github.com/postfiatorg/postfiatl1v2/actions/runs/47476015626) (`push`) and [47481189593](https://github.com/postfiatorg/postfiatl1v2/actions/runs/47481189593) (`workflow_dispatch`) at `4f405fce3`. The guest source did not change; linked crate merge (#528) moved the ELF while the verifying key stayed unchanged. All four clean-tree builds agreed byte-for-byte. No proof has been generated and no verifier pins any lane export key.
+
+- **Main refresh (`45d575c75`):** `pft-lane-export-identity` runs [47428033949](https://github.com/postfiatorg/postfiatl1v2/actions/runs/47428033949) (`push`) and [47431721946](https://github.com/postfiatorg/postfiatl1v2/actions/runs/47431721946) (`workflow_dispatch`) at `45d575c75`. The guest source did not change; linked crate merges (#514, #512, #517, #515) moved the ELF and key. All four clean-tree builds agreed byte-for-byte. No proof has been generated and no verifier pins any lane export key.
+
+- **Main refresh (`4bcc2aa46`):** `pft-lane-export-identity` runs [47318669091](https://github.com/postfiatorg/postfiatl1v2/actions/runs/47318669091) (`push`) and [47321915935](https://github.com/postfiatorg/postfiatl1v2/actions/runs/47321915935) (`workflow_dispatch`) at `4bcc2aa46`. The guest source did not change; linked crate merge (#490) moved the ELF and key. All four clean-tree builds agreed byte-for-byte. No proof has been generated and no verifier pins any lane export key.
+
+- **Main refresh (`e1bdf889e`):** `pft-lane-export-identity` runs [47205737460](https://github.com/postfiatorg/postfiatl1v2/actions/runs/47205737460) (`push`) and [47210077746](https://github.com/postfiatorg/postfiatl1v2/actions/runs/47210077746) (`workflow_dispatch`) at `e1bdf889e`. The guest source did not change; linked crate merge (#497) moved the ELF and key. All four clean-tree builds agreed byte-for-byte. No proof has been generated and no verifier pins any lane export key.
+
+- **Main refresh (`3ce49ad0a`):** `pft-lane-export-identity` runs [47052837201](https://github.com/postfiatorg/postfiatl1v2/actions/runs/47052837201) (`push`) and [47055203248](https://github.com/postfiatorg/postfiatl1v2/actions/runs/47055203248) (`workflow_dispatch`) at `3ce49ad0a`. The guest source did not change; linked crate merge (#482) moved the ELF and key. All four clean-tree builds agreed byte-for-byte. No proof has been generated and no verifier pins any lane export key.
+
+- **Main refresh (`5bcbf38ab`):** `pft-lane-export-identity` runs [46990551017](https://github.com/postfiatorg/postfiatl1v2/actions/runs/46990551017) (`push`) and [46993505353](https://github.com/postfiatorg/postfiatl1v2/actions/runs/46993505353) (`workflow_dispatch`) at `5bcbf38ab`. The guest source did not change; linked crate merge (#481) moved the ELF and key. All four clean-tree builds agreed byte-for-byte. No proof has been generated and no verifier pins any lane export key.
+
+- **Main refresh (`c3cf4670b`):** `pft-lane-export-identity` runs [46774983347](https://github.com/postfiatorg/postfiatl1v2/actions/runs/46774983347) (`push`) and [46775504232](https://github.com/postfiatorg/postfiatl1v2/actions/runs/46775504232) (`workflow_dispatch`) at `c3cf4670b`. The guest source did not change; linked crate merges (#367, #386, #365, #391, #366, #404, #374, #371) moved the ELF and key. All four clean-tree builds agreed byte-for-byte. No proof has been generated and no verifier pins any lane export key.
 
 - **Main refresh (`9119f856e`):** `pft-lane-export-identity` runs [46518384852](https://github.com/postfiatorg/postfiatl1v2/actions/runs/46518384852) (`push`) and [46532476471](https://github.com/postfiatorg/postfiatl1v2/actions/runs/46532476471) (`workflow_dispatch`) at `9119f856e`. The guest source did not change; linked crate merges (#280, #295, #368) moved the ELF and key. All four clean-tree builds agreed byte-for-byte. No proof has been generated and no verifier pins any lane export key.
 

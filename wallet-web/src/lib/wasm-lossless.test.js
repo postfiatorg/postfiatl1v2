@@ -1,0 +1,180 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+
+import * as wasm from '../wasm/postfiat_wallet_wasm.js';
+import { stringifyRpcJson } from './rpc-client.js';
+
+const wasmBytes = readFileSync(
+  new URL('../wasm/postfiat_wallet_wasm_bg.wasm', import.meta.url),
+);
+wasm.initSync({ module: wasmBytes });
+
+test('real WASM parse_rpc_response preserves >2^53 integers as exact BigInt without rounding', () => {
+  const responseJson =
+    '{"version":"1","id":"wasm-1","ok":true,"result":{' +
+    '"balance":100000000000000001,' +
+    '"neg":-9007199254740993,' +
+    '"safe":42,' +
+    '"max_safe":9007199254740991,' +
+    '"min_safe":-9007199254740991,' +
+    '"above_safe":9007199254740992,' +
+    '"below_safe":-9007199254740992,' +
+    '"u64_max":18446744073709551615,' +
+    '"nested":[{"amount":100000000000000000}]' +
+    '},"error":null,"events":[]}';
+
+  const parsed = wasm.parse_rpc_response(responseJson);
+
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.error, null);
+  assert.equal(typeof parsed.result.balance, 'bigint');
+  assert.equal(parsed.result.balance, 100000000000000001n);
+  assert.equal(typeof parsed.result.neg, 'bigint');
+  assert.equal(parsed.result.neg, -9007199254740993n);
+  assert.equal(typeof parsed.result.safe, 'number');
+  assert.equal(parsed.result.safe, 42);
+  assert.equal(typeof parsed.result.max_safe, 'number');
+  assert.equal(parsed.result.max_safe, 9007199254740991);
+  assert.equal(typeof parsed.result.min_safe, 'number');
+  assert.equal(parsed.result.min_safe, -9007199254740991);
+  assert.equal(typeof parsed.result.above_safe, 'bigint');
+  assert.equal(parsed.result.above_safe, 9007199254740992n);
+  assert.equal(typeof parsed.result.below_safe, 'bigint');
+  assert.equal(parsed.result.below_safe, -9007199254740992n);
+  assert.equal(typeof parsed.result.u64_max, 'bigint');
+  assert.equal(parsed.result.u64_max, 18446744073709551615n);
+  assert.equal(typeof parsed.result.nested[0].amount, 'bigint');
+  assert.equal(parsed.result.nested[0].amount, 100000000000000000n);
+});
+
+test('real WASM parse_rpc_response preserves error responses', () => {
+  const errorJson =
+    '{"version":"1","id":"wasm-2","ok":false,"result":null,' +
+    '"error":{"code":"bad_sequence","message":"mismatch"},"events":[]}';
+
+  const parsed = wasm.parse_rpc_response(errorJson);
+
+  assert.deepEqual(parsed, {
+    ok: false,
+    result: null,
+    error: {
+      code: 'bad_sequence',
+      message: 'mismatch',
+    },
+  });
+});
+
+test('real WASM parse_rpc_response defines __proto__ as an own data property without mutating prototype', () => {
+  const objectProtoJson =
+    '{"version":"1","id":"wasm-proto-1","ok":true,"result":{' +
+    '"__proto__":{"spoofed":123,"amount":999}' +
+    '},"error":null,"events":[]}';
+  const parsedObj = wasm.parse_rpc_response(objectProtoJson);
+
+  assert.equal(Object.getPrototypeOf(parsedObj.result), Object.prototype);
+  assert.equal(Object.hasOwn(parsedObj.result, '__proto__'), true);
+  assert.equal(parsedObj.result.spoofed, undefined);
+  assert.equal(parsedObj.result.amount, undefined);
+  const objDesc = Object.getOwnPropertyDescriptor(parsedObj.result, '__proto__');
+  assert.equal(objDesc.enumerable, true);
+  assert.equal(objDesc.writable, true);
+  assert.equal(objDesc.configurable, true);
+  assert.equal(objDesc.value.spoofed, 123);
+  assert.equal(objDesc.value.amount, 999);
+
+  const nullProtoJson =
+    '{"version":"1","id":"wasm-proto-2","ok":true,"result":{' +
+    '"__proto__":null' +
+    '},"error":null,"events":[]}';
+  const parsedNull = wasm.parse_rpc_response(nullProtoJson);
+
+  assert.equal(Object.getPrototypeOf(parsedNull.result), Object.prototype);
+  assert.equal(Object.hasOwn(parsedNull.result, '__proto__'), true);
+  assert.equal(Object.getOwnPropertyDescriptor(parsedNull.result, '__proto__').value, null);
+
+  const numProtoJson =
+    '{"version":"1","id":"wasm-proto-3","ok":true,"result":{' +
+    '"__proto__":123' +
+    '},"error":null,"events":[]}';
+  const parsedNum = wasm.parse_rpc_response(numProtoJson);
+
+  assert.equal(Object.getPrototypeOf(parsedNum.result), Object.prototype);
+  assert.equal(Object.hasOwn(parsedNum.result, '__proto__'), true);
+  assert.equal(Object.getOwnPropertyDescriptor(parsedNum.result, '__proto__').value, 123);
+});
+
+test('real WASM signing preserves exact 100B+ PFT BigInt amounts through quote parse and sign', () => {
+  const chainId = 'postfiat-mainnet-test';
+  const genesisHash = '11'.repeat(48);
+  const sender = wasm.wallet_keygen(chainId, '22'.repeat(32), 0);
+  const recipient = wasm.wallet_keygen(chainId, '33'.repeat(32), 0);
+  const exactAmount = 100000000000000001n;
+  const senderBalance = 200000000000000005n;
+  const remainingBalance = 100000000000000003n;
+
+  const quoteRpcJson =
+    '{"version":"1","id":"wasm-3","ok":true,"result":{' +
+    `"chain_id":"${chainId}",` +
+    `"genesis_hash":"${genesisHash}",` +
+    '"protocol_version":1,' +
+    `"from":"${sender.address}",` +
+    `"to":"${recipient.address}",` +
+    `"amount":${exactAmount.toString()},` +
+    '"sequence":1,' +
+    '"sequence_source":"account",' +
+    `"sender_balance":${senderBalance.toString()},` +
+    '"sender_sequence":1,' +
+    '"mempool_pending_for_sender":0,' +
+    '"recipient_exists":true,' +
+    '"will_create_recipient_account":false,' +
+    '"base_transfer_fee":1,' +
+    '"state_expansion_fee":0,' +
+    '"minimum_fee":1,' +
+    '"account_reserve":1000000,' +
+    '"transfer_account_creation_fee":0,' +
+    '"transfer_fee_byte_quantum":256,' +
+    '"transfer_fee_per_quantum":1,' +
+    '"transfer_weight_bytes":256,' +
+    `"sender_balance_after_amount_and_fee":${remainingBalance.toString()},` +
+    '"sender_meets_reserve_after_transfer":true,' +
+    `"recipient_balance_after_amount":${exactAmount.toString()},` +
+    '"recipient_meets_reserve_after_transfer":true' +
+    '},"error":null,"events":[]}';
+
+  const parsedQuote = wasm.parse_rpc_response(quoteRpcJson);
+  assert.equal(parsedQuote.ok, true);
+  assert.equal(parsedQuote.result.amount, exactAmount);
+  assert.equal(parsedQuote.result.sender_balance, senderBalance);
+  assert.equal(parsedQuote.result.sender_balance_after_amount_and_fee, remainingBalance);
+
+  const intentJson = stringifyRpcJson({
+    from: sender.address,
+    to: recipient.address,
+    amount: exactAmount,
+  });
+  const signedFromQuote = wasm.wallet_sign_transfer(
+    sender.backup_json,
+    stringifyRpcJson(parsedQuote.result),
+    intentJson,
+  );
+  assert.equal(typeof signedFromQuote.unsigned.amount, 'bigint');
+  assert.equal(signedFromQuote.unsigned.amount, exactAmount);
+  assert.equal(signedFromQuote.unsigned.from, sender.address);
+  assert.equal(signedFromQuote.unsigned.to, recipient.address);
+
+  const signedFromFields = wasm.wallet_sign_transfer_fields(
+    sender.backup_json,
+    stringifyRpcJson({
+      chain_id: chainId,
+      genesis_hash: genesisHash,
+      protocol_version: 1,
+      to: recipient.address,
+      amount: exactAmount,
+      fee: 1,
+      sequence: 1,
+    }),
+  );
+  assert.equal(typeof signedFromFields.unsigned.amount, 'bigint');
+  assert.equal(signedFromFields.unsigned.amount, exactAmount);
+});

@@ -38,7 +38,9 @@ function stub(validatorId) {
                 buffer = buffer.slice(index + 1);
                 const p = request.params || {};
                 let answer = { ok: false, error: { code: 'unknown_method' } };
-                if (request.method === 'private_action_submit') {
+                if (request.method === 'status') {
+                    answer = { ok: true, result: { ...DOMAIN, block_height: 1 } };
+                } else if (request.method === 'private_action_submit') {
                     const domain = { chain_id: p.chain_id, genesis_hash: p.genesis_hash, protocol_version: p.protocol_version };
                     const record = records.get(p.intent_id) || {
                         schema: 'postfiat.private_action_admission.record.v1', intent_id: p.intent_id,

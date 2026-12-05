@@ -56,6 +56,11 @@ fn rpc_serve_drain(
         data_dir: options.data_dir.clone(),
     })
     .map_err(|error| format!("rpc serve status failed: {error}"))?;
+    // The read summary is removed once here, unread (a database replaced in
+    // place keeps path, inode and tip); reads use the store until the next
+    // commit writes one. One that cannot be removed stops start-up.
+    postfiat_node::remove_rpc_read_summary_at_start_up(&options.data_dir)
+        .map_err(|error| format!("rpc serve read summary removal failed: {error}"))?;
     let reconciled_terminal_entries = reconcile_terminal_mempool_entries(&options.data_dir)
         .map_err(|error| format!("rpc serve terminal mempool reconciliation failed: {error}"))?;
     if reconciled_terminal_entries > 0 {
@@ -75,6 +80,11 @@ fn rpc_serve_drain(
         return Err(format!(
             "rpc_replica_key_material_present: read-replica profiles refuse a data directory that holds `{VALIDATOR_KEYS_FILE}`"
         ));
+    }
+    // Initialize the quote projection before publishing readiness. Admission
+    // and quotes retry transient storage errors through their normal paths.
+    if let Err(error) = postfiat_node::warm_admission_quotes(&options.data_dir) {
+        eprintln!("rpc serve pending quote view initialization: {error}");
     }
     prepare_rpc_serve_spool_root(&options.spool_dir)?;
     probe_rpc_serve_spool_root(&options.spool_dir)?;
