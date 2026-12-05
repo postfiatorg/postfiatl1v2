@@ -3309,18 +3309,20 @@ def submit_offer_transaction(
     """Quote, sign, and submit a ledger-native DEX offer transaction. The quote must be for exactly
     `operation` from the wallet with a fee at most `max_fee_atoms` (default
     `default_max_fee_atoms("offer", operation)`), or `QuoteRefusedError` is
-    raised before signing."""
+    raised before signing. The SDK signer is then given the request too, and
+    signs only a quote that is for it."""
 
     if not isinstance(operation, dict) or not operation.get("operation"):
         raise ValueError("operation must be a nonempty offer operation object")
     work_dir = _work_dir(work_dir)
     operation = dict(operation)
     max_fee_atoms = _resolve_max_fee_atoms(max_fee_atoms, "offer", operation)
+    quote_request_id = f"py-offer-quote-{secrets.token_hex(4)}"
     quote_response = client.offer_fee_quote_response(
         wallet.address,
         operation,
         sequence=sequence,
-        request_id=f"py-offer-quote-{secrets.token_hex(4)}",
+        request_id=quote_request_id,
     )
     check_signing_quote(
         quote_response,
@@ -3331,14 +3333,33 @@ def submit_offer_transaction(
         operation=operation,
     )
     quote_file = work_dir / f"offer-quote-{secrets.token_hex(8)}.response.json"
+    quote_request_file = work_dir / f"offer-quote-{secrets.token_hex(8)}.request.json"
     signed_file = work_dir / f"signed-{secrets.token_hex(8)}.offer-transaction.json"
     _write_json(quote_file, quote_response)
+    # The request that was sent, for the signer to compare the quote with.
+    quote_params: dict[str, object] = {
+        "source": wallet.address,
+        "operation_json": json.dumps(operation, separators=(",", ":")),
+    }
+    if sequence is not None:
+        quote_params["sequence"] = sequence
+    _write_json(
+        quote_request_file,
+        {
+            "version": "postfiat-local-rpc-v1",
+            "id": quote_request_id,
+            "method": "offer_fee_quote",
+            "params": quote_params,
+        },
+    )
     _run(
         [
             *_sdk_bin(),
             "wallet-sign-offer-transaction",
             "--backup-file",
             str(wallet.backup_file),
+            "--quote-request",
+            str(quote_request_file),
             "--quote-response",
             str(quote_file),
             "--output",
