@@ -328,7 +328,8 @@ def one_transaction_sizes(stored_blocks: dict[int, dict[str, Any]], heights: lis
 def step_numbers(step: dict[str, Any], records: list[dict[str, Any]], loop: dict[str, Any],
                  stored_blocks: dict[int, dict[str, Any]], heights: list[int], *,
                  max_unconfirmed_pct: float = 1.0, m2_withheld: str | None = None,
-                 gap_clock_error_ms: float | None = 0.0) -> dict[str, Any]:
+                 gap_clock_error_ms: float | None = 0.0,
+                 m2_clock_error_ms: float | None = 0.0) -> dict[str, Any]:
     """Every number of one load step, over the blocks bound to it (`heights`).
 
     The time to confirm is taken over every transaction that was attempted. A
@@ -394,6 +395,26 @@ def step_numbers(step: dict[str, Any], records: list[dict[str, Any]], loop: dict
         if gap_clock_error_ms > 0 and gap.get("count"):
             # Each gap is between two proposers' clocks: this is how far it may be off.
             gap["clock_error_ms_at_most"] = round(gap_clock_error_ms, 1)
+    if m2_withheld:
+        time_until_final = withheld(m2_withheld)
+        answer_return = withheld(m2_withheld)
+        if m2_clock_error_ms is None or not math.isfinite(m2_clock_error_ms):
+            time_until_final["clock_error_ms_at_most"] = None
+            answer_return["clock_error_ms_at_most"] = None
+    elif m2_clock_error_ms is None or not math.isfinite(m2_clock_error_ms):
+        reason = CLOCK_REASON.format(what="time until final (a validator's clock could not be read)")
+        time_until_final = withheld(reason)
+        time_until_final["clock_error_ms_at_most"] = None
+        answer_return = withheld(reason)
+        answer_return["clock_error_ms_at_most"] = None
+    else:
+        time_until_final = seconds(summarize(final_ms))
+        answer_return = seconds(summarize(return_ms))
+        if m2_clock_error_ms > 0:
+            if time_until_final.get("count"):
+                time_until_final["clock_error_ms_at_most"] = round(m2_clock_error_ms, 1)
+            if answer_return.get("count"):
+                answer_return["clock_error_ms_at_most"] = round(m2_clock_error_ms, 1)
     return {
         "name": step["step"],
         "type": step["type"],
@@ -420,10 +441,8 @@ def step_numbers(step: dict[str, Any], records: list[dict[str, Any]], loop: dict
         "time_to_confirm_s": seconds(summarize(all_ms)),
         "time_to_confirm_includes_unconfirmed": len(all_ms) - len(confirmed_ms),
         "time_to_confirm_confirmed_only_s": seconds(summarize(confirmed_ms)),
-        "time_until_final_s": (withheld(m2_withheld) if m2_withheld
-                               else seconds(summarize(final_ms))),              # M2
-        "answer_return_s": (withheld(m2_withheld) if m2_withheld
-                            else seconds(summarize(return_ms))),               # M1 - M2
+        "time_until_final_s": time_until_final,                                 # M2
+        "answer_return_s": answer_return,                                       # M1 - M2
         "client_before_submit_s": seconds(summarize(before_submit_ms)),
         "throughput_tps": round(len(confirmed) / duration_s, 3),                # M8
         "blocks": {
@@ -481,8 +500,31 @@ def _is_num(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
+def _sample_usable(sample: dict[str, Any]) -> bool:
+    """True only when a sample has a finite timestamp, positive data_kb,
+    explicit boolean service statuses for both services, and finite memory and
+    CPU readings for every service reported up."""
+    if not isinstance(sample, dict):
+        return False
+    if not _is_num(sample.get("unix_ms")):
+        return False
+    if not _is_num(sample.get("data_kb")) or sample["data_kb"] <= 0:
+        return False
+    for role in ("node", "rpc"):
+        up = _service_up(sample, role)
+        if up is None:
+            return False
+        if up is True:
+            info = sample[role]
+            if not (_is_num(info.get("rss_kb")) and info["rss_kb"] > 0
+                    and _is_num(info.get("hwm_kb")) and info["hwm_kb"] > 0
+                    and _is_num(info.get("cpu_ticks")) and info["cpu_ticks"] >= 0):
+                return False
+    return True
+
+
 def validator_numbers(name: str, samples: list[dict[str, Any]], block_times: Any,
-                      loop_starts: int) -> dict[str, Any]:
+                      loop_starts: int, *, clocks_decidable: bool = True) -> dict[str, Any]:
     """Memory, threads, CPU and data growth of one validator (M6 in part, M10).
 
     The memory peak of a service is the larger of two readings: the kernel's own
@@ -493,7 +535,9 @@ def validator_numbers(name: str, samples: list[dict[str, Any]], block_times: Any
     blocks made between that series' own first and last reading, not by the
     blocks of the whole run: the samplers start after the first blocks and stop
     before the last are read. `block_times` is the run's list of block times.
-    A plain number is accepted as the count of blocks.
+    A plain number is accepted as the count of blocks. When `clocks_decidable`
+    is False and `block_times` is a list of block timestamps, cross-clock
+    window block counts and rates are withheld (None).
     """
 
     def peak(role: str, key: str) -> int | None:
@@ -510,16 +554,24 @@ def validator_numbers(name: str, samples: list[dict[str, Any]], block_times: Any
                 if _service_up(s, role) is True and _is_num(s[role].get(key))
                 and _is_num(s.get("unix_ms"))]
 
+    cross_clock_blocked = (not clocks_decidable) and not isinstance(block_times, (int, float))
     node_peak, rpc_peak = memory("node"), memory("rpc")
     cpu, cpu_windows = {}, {}
     hz = next((s.get("clk_tck", 100) for s in samples if _is_num(s.get("clk_tck")) and s["clk_tck"] > 0), 100)
     for role in ("node", "rpc"):
         rows = readable(role, "cpu_ticks")
         if len(rows) >= 2:
-            # CPU seconds (the ticks over the clock ticks per second of that machine) per block of the window.
-            rate, window = _window_rate([(t, v / float(hz)) for t, v in rows], block_times)
-            cpu[role] = rate
-            cpu_windows[role] = window
+            if cross_clock_blocked:
+                cpu[role] = None
+                cpu_windows[role] = {
+                    "from_unix_ms": rows[0][0], "to_unix_ms": rows[-1][0], "blocks": None,
+                    "withheld": CLOCK_REASON.format(what=f"{role} CPU seconds per block"),
+                }
+            else:
+                # CPU seconds (the ticks over the clock ticks per second of that machine) per block of the window.
+                rate, window = _window_rate([(t, v / float(hz)) for t, v in rows], block_times)
+                cpu[role] = rate
+                cpu_windows[role] = window
         else:
             cpu[role] = None
     together = [s["node"]["rss_kb"] + s["rpc"]["rss_kb"] for s in samples
@@ -527,7 +579,17 @@ def validator_numbers(name: str, samples: list[dict[str, Any]], block_times: Any
                 and _is_num(s["node"].get("rss_kb")) and _is_num(s["rpc"].get("rss_kb"))]
     data = [(s["unix_ms"], s["data_kb"]) for s in samples
             if _is_num(s.get("data_kb")) and s["data_kb"] > 0 and _is_num(s.get("unix_ms"))]
-    growth, data_window = (_window_rate(data, block_times) if len(data) >= 2 else (None, None))
+    if len(data) >= 2:
+        if cross_clock_blocked:
+            growth = None
+            data_window = {
+                "from_unix_ms": data[0][0], "to_unix_ms": data[-1][0], "blocks": None,
+                "withheld": CLOCK_REASON.format(what="data folder growth per block"),
+            }
+        else:
+            growth, data_window = _window_rate(data, block_times)
+    else:
+        growth, data_window = None, None
     return {
         "name": name,
         "samples": len(samples),
@@ -797,9 +859,13 @@ def sample_coverage(name: str, series: list[dict[str, Any]], window_start: int, 
     surviving stream (otherwise deleting everything except the first and last
     reading inflates the estimated interval to the whole run)."""
 
-    times = [s["unix_ms"] for s in series if _is_num(s.get("unix_ms"))]
+    raw_times = [s["unix_ms"] for s in series if isinstance(s, dict) and _is_num(s.get("unix_ms"))]
+    if len(raw_times) >= 2 and min(b - a for a, b in zip(raw_times, raw_times[1:])) < 0:
+        return {"validator": name, "problem": "sample timestamps go backward"}
+    times = [s["unix_ms"] for s in series if _sample_usable(s)]
     if len(times) < 2:
-        return {"validator": name, "samples": len(series), "problem": "fewer than two samples carry a time"}
+        return {"validator": name, "samples": len(series), "usable_samples": len(times),
+                "problem": "fewer than two usable resource samples carry a time"}
     spacing = sorted(b - a for a, b in zip(times, times[1:]))
     if spacing[0] < 0:
         return {"validator": name, "problem": "sample timestamps go backward"}
@@ -914,12 +980,13 @@ def evaluate(*, validator_names: list[str], steps_raw: list[dict[str, Any]],
     steps_for_checks = [{**raw, "submitted": any(r.get("status") != "not_sent"
                                                  for r in by_step.get(raw["step"], []))}
                         for raw in steps_raw]
+    samples_decidable = clock_error is not None and clock_error <= SAMPLE_CLOCK_TOLERANCE_MS
     steps = []
     for raw in steps_raw:
         records = by_step.get(raw["step"], [])
         numbers = step_numbers(raw, records, loop, stored, binding[raw["step"]]["heights"],
                                max_unconfirmed_pct=max_unconfirmed, m2_withheld=m2_withheld,
-                               gap_clock_error_ms=gap_error)
+                               gap_clock_error_ms=gap_error, m2_clock_error_ms=clock_error)
         numbers.update({"benchmark_id": raw.get("benchmark_id"), "note": raw.get("note"),
                         "long_run": bool(raw.get("long_run")),
                         "stopped_early": bool(raw.get("stopped_early")),
@@ -933,7 +1000,8 @@ def evaluate(*, validator_names: list[str], steps_raw: list[dict[str, Any]],
     incomplete = []
     for name in validator_names:
         series = samples.get(name, [])
-        numbers = validator_numbers(name, series, block_times, loop["starts"].get(name, 0))
+        numbers = validator_numbers(name, series, block_times, loop["starts"].get(name, 0),
+                                    clocks_decidable=samples_decidable)
         validators.append(numbers)
         state = alive.get(name)
         reasons = []
@@ -958,6 +1026,9 @@ def evaluate(*, validator_names: list[str], steps_raw: list[dict[str, Any]],
         else:
             if numbers["node_unknown_samples"] or numbers["rpc_unknown_samples"]:
                 missing.append("service status in the resource samples")
+            unusable = sum(1 for s in series if not _sample_usable(s))
+            if unusable:
+                missing.append(f"{unusable} of {len(series)} samples lack usable memory/CPU/disk readings")
             if (numbers["memory_peak_kb"]["node"] is None
                     or numbers["memory_peak_kb"]["rpc"] is None
                     or numbers["memory_peak_kb"]["both_at_one_sample"] is None):
@@ -990,7 +1061,6 @@ def evaluate(*, validator_names: list[str], steps_raw: list[dict[str, Any]],
                 if problem:
                     incomplete.append(problem)
     long_step = next((s for s in steps_raw if s.get("long_run")), None)
-    samples_decidable = clock_error is not None and clock_error <= SAMPLE_CLOCK_TOLERANCE_MS
     long_run = None if long_step is None else long_run_numbers(
         long_step, loop, stored, binding[long_step["step"]]["heights"], samples,
         min_blocks=int(long_rule.get("min_blocks", 200)),

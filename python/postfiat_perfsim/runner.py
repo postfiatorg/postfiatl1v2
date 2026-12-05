@@ -14,6 +14,7 @@ import json
 import math
 import os
 import platform
+import secrets
 import shutil
 import signal
 import subprocess
@@ -29,8 +30,8 @@ from postfiat_rpc.client import PostFiatRpcClient
 
 from . import SCHEMA_RESULT, SCHEMA_TEMPLATE
 from . import metrics
-from .chain import Chain, ChainError, NodeSettings, close_tunnel_entry, \
-    process_starttime as chain_process_starttime, reserve_base_port, sha256_file
+from .chain import (Chain, ChainError, NodeSettings, SCHEMA_RUN_STATE, close_tunnel_entry,
+                    process_starttime as chain_process_starttime, reserve_base_port, sha256_file)
 from .driver import LoadError, run_closed_loop
 from .hosts import (Host, Inventory, LocalHost, default_runner, host_from_state, known_hosts_text,
                     ssh_hosts)
@@ -618,10 +619,12 @@ class Run:
         else:
             assert self.inventory is not None
             p2p, rpc = self.inventory.p2p_base_port, self.inventory.rpc_base_port
+        chain_id = f"postfiat-perfsim-{self.run_id.lower()}"
         return Chain(hosts=hosts, node_bin=self.node_bin, run_dir=self.run_dir,
-                     chain_id=f"postfiat-perfsim-{self.run_id.lower()}", settings=settings,
+                     chain_id=chain_id, settings=settings,
                      p2p_base_port=p2p, rpc_base_port=rpc,
-                     service_limit_s=service_limit_seconds(self.template))
+                     service_limit_s=service_limit_seconds(self.template),
+                     owner_token=f"{chain_id}:{secrets.token_hex(8)}")
 
     def write_state(self) -> None:
         """`stop RUN` works from this file alone, so it is whole at every moment."""
@@ -1082,8 +1085,8 @@ class Run:
                                if key != "p2p_address"}
         checks = numbers["checks"]
         if self.clean_up["problems"]:
-            checks.append({"id": "C10", "rule": "everything the run started was stopped and removed",
-                           "pass": not self.clean_up["hosts_not_cleaned"],
+            checks.append({"id": "C10", "rule": "everything the run started was stopped, collected and removed",
+                           "pass": False,
                            "detail": self.clean_up})
         result.update({
             "chain": {"chain_id": chain.chain_id, "genesis_hash": chain.genesis_hash,
@@ -1188,52 +1191,98 @@ class Run:
         return result
 
 
+def _valid_saved_service_identity(ident: Any, owner_token: str) -> bool:
+    if not isinstance(ident, dict):
+        return False
+    pid, start, sid = ident.get("pid"), ident.get("starttime"), ident.get("session")
+    boot_id, saved_tok = ident.get("boot_id"), ident.get("owner_token")
+    if not (isinstance(pid, int) and not isinstance(pid, bool) and pid > 0):
+        return False
+    if not (isinstance(start, int) and not isinstance(start, bool) and start >= 0):
+        return False
+    if sid != pid:
+        return False
+    if not isinstance(boot_id, str) or not boot_id.strip():
+        return False
+    if saved_tok is not None and saved_tok != owner_token:
+        return False
+    return True
+
+
 def stop_run(run_dir: Path, *, remove_remote: bool = False, runner=default_runner,
              log: Callable[[str], None] = print) -> list[dict[str, Any]]:
     """Stop every service of a run, from its folder alone (`run-state.json`).
 
     For a run whose simulator died without cleaning up (kill -9, power loss).
-    Only what the state file says this run started is touched: a service is
-    signalled only while it is still the process the run recorded (its pid, its
-    start time, its session and its owner marker are verified immediately before
-    every signal), a folder is removed only if the run made it AND every service
-    on that host has stopped cleanly, and a forward is ended by verified
-    identity, waited for, escalated to SIGKILL if needed and checked closed.
-    Updated ownership flags are persisted back to `run-state.json` on disk.
+    Every stop, signal, tunnel close and folder removal verifies the saved
+    identity tokens written when this run started the thing (`owner_token`,
+    `boot_id`, saved `(pid, starttime, session)`, `POSTFIAT_PERFSIM_OWNER`,
+    `POSTFIAT_PERFSIM_TUNNEL_OWNER`, and `.perfsim-owner`). A host is reported
+    `stopped` ONLY after confirming every tracked service is gone; otherwise
+    recovery reports failure, retains the service entry in `run-state.json`,
+    and preserves logs and remote folders.
     """
 
     state_path = Path(run_dir) / "run-state.json"
     state = json.loads(state_path.read_text())
-    if state.get("schema") != "postfiat-performance-simulator-run-state-v2":
+    if state.get("schema") != SCHEMA_RUN_STATE:
         raise ValueError(
-            f"{run_dir}/run-state.json was written before a run recorded what it started, so "
+            f"{run_dir}/run-state.json uses schema {state.get('schema')!r} (expected {SCHEMA_RUN_STATE}), "
+            "which was written before per-run identity tokens and boot IDs were saved, so "
             "nothing can tell these services from any other process. Nothing is signalled; every "
             "service of a run ends by itself at its time limit.")
+    owner_token = state.get("owner_token")
+    if not isinstance(owner_token, str) or not owner_token.strip():
+        raise ValueError(f"{run_dir}/run-state.json lacks a valid `owner_token`; refusing recovery")
 
     def save_state() -> None:
         write_atomic(state_path, json.dumps(state, indent=1, allow_nan=False) + "\n")
 
     problems: list[dict[str, Any]] = []
-    owner_token = state.get("owner_token") or state.get("chain_id")
     for entry in state["hosts"]:
-        host = host_from_state(entry, runner=runner)
+        host = host_from_state(entry, runner=runner, owner_token=owner_token)
         uncertain_services = set(entry.get("services_uncertain") or ())
+        identities = entry.get("service_identities")
+        if not isinstance(identities, dict):
+            identities = {}
         remaining_services: list[str] = []
         host_stop_failed = False
         for name in list(entry.get("services", [])):
             allow_absent = name in uncertain_services
+            saved_ident = identities.get(name)
+            if not allow_absent and not _valid_saved_service_identity(saved_ident, owner_token):
+                host_stop_failed = True
+                remaining_services.append(name)
+                problems.append({
+                    "host": host.name, "phase": f"stop {name}",
+                    "error": "missing or invalid saved service identity in run-state.json; refusing to trust path",
+                })
+                continue
+            expected_ident = saved_ident if _valid_saved_service_identity(saved_ident, owner_token) else None
             term_ok = True
+            refused = False
             try:
-                host.sh(host.stop_script(name, "TERM", allow_absent=allow_absent), timeout=60.0)
+                host.sh(host.stop_script(name, "TERM", allow_absent=allow_absent,
+                                         expected_identity=expected_ident, owner_token=owner_token),
+                        timeout=60.0)
             except Exception as error:  # noqa: BLE001 - the other hosts are still stopped
                 term_ok = False
-                problems.append({"host": host.name, "phase": f"term {name}",
-                                 "error": str(error)[:200]})
+                err_text = str(error)[:200]
+                problems.append({"host": host.name, "phase": f"term {name}", "error": err_text})
+                if "command failed (4)" in err_text or "command failed (5)" in err_text:
+                    refused = True
+            if refused:
+                host_stop_failed = True
+                remaining_services.append(name)
+                continue
             deadline = time.monotonic() + 30.0
-            while term_ok and time.monotonic() < deadline and host.alive(name):
+            while term_ok and time.monotonic() < deadline and host.alive(
+                    name, expected_identity=expected_ident, owner_token=owner_token):
                 time.sleep(0.3)
             try:
-                host.sh(host.stop_script(name, "KILL", allow_absent=allow_absent), timeout=60.0)
+                host.sh(host.stop_script(name, "KILL", allow_absent=allow_absent,
+                                         expected_identity=expected_ident, owner_token=owner_token),
+                        timeout=60.0)
             except Exception as error:  # noqa: BLE001
                 host_stop_failed = True
                 remaining_services.append(name)
@@ -1247,27 +1296,28 @@ def stop_run(run_dir: Path, *, remove_remote: bool = False, runner=default_runne
         if "services_uncertain" in entry:
             entry["services_uncertain"] = sorted(uncertain_services)
         save_state()
-        if remove_remote and host.kind != "local" and (entry.get("created") or entry.get("created_uncertain")):
-            if host_stop_failed or remaining_services:
+        if host_stop_failed or remaining_services:
+            if remove_remote and host.kind != "local" and (entry.get("created") or entry.get("created_uncertain")):
                 problems.append({
                     "host": host.name, "phase": "remove",
-                    "error": "skipped removal to preserve identity files because a service could not be stopped",
+                    "error": "skipped removal to preserve identity files and logs because a service could not be stopped",
                 })
-                log(f"{host.name}: stop incomplete; remote folder preserved for retry")
+                log(f"{host.name}: stop failed; remote folder and logs preserved for retry")
             else:
-                script = (host.remove_script() if entry.get("created")
-                          else host.remove_script(owner_token=owner_token))
-                try:
-                    host.sh(script, timeout=120.0)
-                except Exception as error:  # noqa: BLE001
-                    problems.append({"host": host.name, "phase": "remove", "error": str(error)[:200]})
-                    log(f"{host.name}: stopped (removal failed)")
-                else:
-                    entry["created"] = False
-                    if "created_uncertain" in entry:
-                        entry["created_uncertain"] = False
-                    save_state()
-                    log(f"{host.name}: stopped and removed")
+                log(f"{host.name}: stop failed; logs and state preserved for retry")
+        elif remove_remote and host.kind != "local" and (entry.get("created") or entry.get("created_uncertain")):
+            script = host.remove_script(owner_token=owner_token)
+            try:
+                host.sh(script, timeout=120.0)
+            except Exception as error:  # noqa: BLE001
+                problems.append({"host": host.name, "phase": "remove", "error": str(error)[:200]})
+                log(f"{host.name}: stop verified, removal failed; remote folder preserved")
+            else:
+                entry["created"] = False
+                if "created_uncertain" in entry:
+                    entry["created_uncertain"] = False
+                save_state()
+                log(f"{host.name}: stopped and removed")
         else:
             log(f"{host.name}: stopped")
     remaining_tunnels: list[dict[str, Any]] = []

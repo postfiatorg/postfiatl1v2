@@ -63,11 +63,12 @@ with `kill -9`, nothing can clean up; then
 scripts/performance-simulation stop runs/<run id>
 ```
 
-stops the run's services from its folder alone. It signals a service only
-while the process is still the one the run started (pid, start time, session
-and run-owner environment tag are all checked immediately before every signal),
-and it removes only folders created by the run (never removing a pre-existing
-parent folder or deleting evidence when stop or fetch failed). Left alone,
+stops the run's services from its folder alone. Every stop, signal, tunnel close,
+and folder removal checks the saved identity tokens written when the run started
+(`owner_token`, host `boot_id`, saved PID/start time/session, environment owner
+tags, and `.perfsim-owner`), and reports `stopped` only after confirming every
+service is gone; otherwise it reports failure, preserves state entries and logs,
+and never deletes a remote folder or pre-existing parent folder. Left alone,
 each service also ends by itself at a time limit set from the template.
 
 After a run the chain's keys and the wallet seeds are deleted from the run
@@ -130,10 +131,12 @@ has 10 transactions in its NAV step (from Network Benchmark v1), and
 how many numbers were judged, how many rows were only listed, and why each
 number that could not be judged was not.
 
-A number the earlier runs have and the new one lacks fails. A result file that
-disagrees with itself (counts that do not add up, a missing/extra template
-step, or a step that passed without running its whole workload) is refused
-when it is read.
+A number the earlier runs have and the new one lacks fails. Result loading is
+strict: every field comparison reads (build provenance, embedded template,
+checks, validators, memory summaries, workloads, counts, and series) is required
+and cross-checked on load; anything missing, duplicated, or inconsistent refuses
+with a non-zero exit (never PASS), and repeats must be distinct real runs
+(distinct `run_id`, `started_utc`, `chain.chain_id`, and `genesis_hash`).
 
 `run --against runs/<before 1> --against runs/<before 2>` makes the comparison
 at the end of the run, attaches `comparison` and the final `outcome` to
@@ -238,6 +241,6 @@ long diagnostics is committed beside them.
 PYTHONPATH=python python3 -m pytest python/tests/test_performance_simulator.py
 ```
 
-159 tests, about a minute. No test needs a chain or a remote machine; one
+172 tests, about a minute. No test needs a chain or a remote machine; one
 starts an sshd of its own on a loopback port to try a wrong host key against
 the real ssh client, and is skipped where the user cannot start one.

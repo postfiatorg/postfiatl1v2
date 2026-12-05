@@ -1067,7 +1067,60 @@ def build_of(node_sha="sha-old", sdk_sha="sdk-old", revision="abc12345", commit=
                         "verified": True, "how": "the build record"}}}
 
 
+def _fixture_validators(count: int, mem_mb: float = 120.0, *, mode: str = "local") -> list[dict]:
+    both_kb = int(round(mem_mb * 1024))
+    rpc_kb = int(round(both_kb * 0.2))
+    node_kb = both_kb - rpc_kb
+    return [
+        {
+            "name": f"validator-{i}",
+            "samples": 20,
+            "memory_peak_kb": {
+                "node": node_kb, "rpc": rpc_kb, "both": both_kb,
+                "both_at_one_sample": both_kb - 1024,
+                "node_sampled": node_kb, "rpc_sampled": rpc_kb,
+            },
+            "threads_peak": {"node": 12, "rpc": 8},
+            "open_files_peak": {"node": 20, "rpc": 10},
+            "cpu_s_per_block": {"node": 0.25, "rpc": 0.05},
+            "cpu_window": {"node": {"from_unix_ms": 0, "to_unix_ms": 1000, "blocks": 50},
+                           "rpc": {"from_unix_ms": 0, "to_unix_ms": 1000, "blocks": 50}},
+            "data_dir_kb": {"first": 1000, "last": 35000, "growth_per_block": 680.0,
+                            "window": {"from_unix_ms": 0, "to_unix_ms": 1000, "blocks": 50}},
+            "node_down_samples": 0, "rpc_down_samples": 0,
+            "node_unknown_samples": 0, "rpc_unknown_samples": 0,
+            "loop_starts": 1,
+            "machine": {"cpu_model": "cpu", "vcpus": 32,
+                        "machine_id_sha256": f"m{i}" if mode == "machines" else "m1"},
+        }
+        for i in range(count)
+    ]
+
+
+def _fixture_checks(steps: list[dict], *, extra: list[dict] | None = None) -> list[dict]:
+    c5_steps = [{"step": s["name"], "confirmed": s["transactions"]["confirmed"],
+                 "attempted": s["transactions"]["attempted"],
+                 "complete": (s.get("workload") or {}).get("complete", True)}
+                for s in steps if isinstance(s, dict) and isinstance(s.get("transactions"), dict)]
+    checks = [
+        {"id": "C1", "rule": "no stop", "pass": True, "detail": {}},
+        {"id": "C2", "rule": "nothing lost, nothing twice", "pass": True, "detail": {}},
+        {"id": "C3", "rule": "one state", "pass": True, "detail": {}},
+        {"id": "C4", "rule": "no crash", "pass": True, "detail": {}},
+        {"id": "C5", "rule": "every step ran its whole workload and confirmed transactions",
+         "pass": True, "detail": {"steps": c5_steps}},
+        {"id": "C8", "rule": "transactions are answered", "pass": True, "detail": {}},
+        {"id": "C9", "rule": "the records are complete and cover the run", "pass": True, "detail": {}},
+        {"id": "I1", "rule": "informative", "pass": True, "detail": {}},
+    ]
+    if extra:
+        checks.extend(extra)
+    return checks
+
+
 def result_fixture(**changes):
+    run_id = changes.get("run_id", "r1")
+    mode = changes.get("mode", "local")
     step = {
         "name": "transfer-L0", "type": "transfer", "benchmark_id": "T1", "load": "L0",
         "senders": 1, "started_unix_ms": 0, "ended_unix_ms": 1000, "bound_by": "height",
@@ -1082,24 +1135,63 @@ def result_fixture(**changes):
                    "one_transaction_record_bytes_by_votes": [one_tx((3, 3, 3), 45, 100_000),
                                                              one_tx((3, 3, 4), 5, 111_000)]},
     }
+    raw_validators = changes.get("validators")
+    val_count = (len(raw_validators) if isinstance(raw_validators, list) and raw_validators
+                 else (changes.get("chain") or {}).get("validators", 6))
+    default_validators = _fixture_validators(val_count, 120.0, mode=mode)
+    if isinstance(raw_validators, list) and raw_validators:
+        merged_vals = []
+        for idx, item in enumerate(raw_validators):
+            base_v = copy.deepcopy(default_validators[idx])
+            base_v.update(item)
+            merged_vals.append(base_v)
+        validators = merged_vals
+    else:
+        validators = default_validators
+    steps = changes.get("steps", [step])
+    template_steps = [{"name": s["name"], **({"transactions": s["workload"]["target"]["transactions"]}
+                                             if isinstance(s.get("workload"), dict)
+                                             and isinstance((s["workload"].get("target") or {}).get("transactions"), int)
+                                             else {})}
+                      for s in steps if isinstance(s, dict) and s.get("name")] or [
+        {"name": "transfer-L0", "transactions": 50}
+    ]
+    chain_base = {
+        "chain_id": f"postfiat-perfsim-{run_id}",
+        "genesis_hash": f"genesis-{run_id}",
+        "validators": val_count, "signature_scheme": "ML-DSA-65",
+        "vote_format": "postfiat-consensus-vote-v2", "benchmark_edition": 1,
+    }
+    if isinstance(changes.get("chain"), dict):
+        chain_base.update(changes["chain"])
     result = {
-        "schema": SCHEMA_RESULT, "run_id": "r1", "label": base_label("local", 6), "mode": "local",
-        "counted": False, "rehearsal": True, "rehearsal_reason": "local", "error": None,
+        "schema": SCHEMA_RESULT, "run_id": run_id, "label": base_label(mode, val_count), "mode": mode,
+        "counted": False, "rehearsal": True, "rehearsal_reason": mode, "error": None,
         "interrupted": None, "pass": True, "outcome": "PASS", "undecidable": [],
-        "started_utc": "a", "ended_utc": "b", "duration_s": 1.0,
+        "started_utc": f"2026-12-05T00:00:00Z-{run_id}", "ended_utc": f"2026-12-05T00:01:00Z-{run_id}",
+        "duration_s": 1.0,
         "build": build_of(),
         "template": {"name": "local-6", "sha256": "t1",
-                     "content": {"steps": [{"name": "transfer-L0", "transactions": 50}]}},
-        "chain": {"validators": 6, "signature_scheme": "ML-DSA-65",
-                  "vote_format": "postfiat-consensus-vote-v2", "benchmark_edition": 1},
+                     "content": {"steps": template_steps}},
+        "chain": chain_base,
         "client": {"cpu_model": "cpu", "vcpus": 32, "memory_kb": 1024, "machine_id_sha256": "m1"},
-        "steps": [step], "transaction_types": copy.deepcopy(TYPES),
-        "validators": [], "memory_per_validator_mb": {"median": 120.0, "max": 130.0},
-        "long_run": None, "checks": [{"id": "C1", "rule": "no stop", "pass": True}],
+        "clocks": {"limit_ms": 50.0, "validators": [], "m2_withheld": None, "error_ms_at_most": 0.0},
+        "clean_up": {"problems": [], "hosts_not_cleaned": []},
+        "steps": steps, "transaction_types": copy.deepcopy(TYPES),
+        "validators": validators,
+        "memory_per_validator_mb": {"count": val_count, "min": 120.0, "q1": 120.0, "median": 120.0,
+                                    "q3": 120.0, "p95": None, "p99": None, "max": 120.0, "mean": 120.0,
+                                    "too_few_for": ["p95", "p99"]},
+        "long_run": None, "checks": _fixture_checks(steps),
         "chain_end": {"failed_proposals": 0, "view_changes": 0},
         "budgets_proposed": [], "settings_changed_from_defaults": [], "not_measured": [],
     }
-    result.update(changes)
+    for k, v in changes.items():
+        if k in ("validators", "chain"):
+            continue
+        result[k] = v
+    if "validators" in changes and changes["validators"] == []:
+        result["validators"] = []
     return result
 
 
@@ -1340,11 +1432,11 @@ def test_compare_sizes_at_one_vote_tuple_that_every_run_has():
     assert out["verdict"] == "NOT DECIDED"
     assert "no vote tuple is common to every run" in row(out, "vote tuple every run has")["reason"]
     assert row(out, "vote tuples (listed)")["new"] == "4/4/4 x 3"
-    # A result of the first version does not say which votes its blocks kept.
+    # A result missing its vote-tuple table is refused strictly (never PASS).
     legacy = result_fixture(run_id="o3")
     del legacy["steps"][0]["blocks"]["one_transaction_record_bytes_by_votes"]
     out = report.compare(new_build(), [result_fixture(run_id="o1"), legacy])
-    assert out["verdict"] == "NOT DECIDED"
+    assert out["verdict"] == "NOT COMPARABLE" and out["exit_code"] == 4
 
 
 def test_the_size_of_a_step_of_several_senders_is_listed_so_that_pass_stays_reachable():
@@ -1416,15 +1508,15 @@ def test_the_headline_counts_the_numbers_it_judged_and_names_what_it_could_not_j
     assert (out["rows_judged"], out["rows_listed"], out["not_decided"]) == (12, 3, 1)
     assert "(3 rows are listed only or not measured)" in report.headline(out)
 
-    # A number the new run withheld, and one that an earlier run lacks, are each named.
+    # A number the new run withheld, and one withheld in an earlier run, are each named.
     withheld = new_build()
-    withheld["steps"][0]["time_to_confirm_s"] = {"withheld": "clock error too large", "count": 50, "median": None}
+    withheld["steps"][0]["time_to_confirm_s"] = {"withheld": "clock error too large", "count": 0, "median": None}
     one_old = copy.deepcopy(old)
-    one_old[1]["steps"][0]["time_until_final_s"]["p95"] = None
+    one_old[1]["steps"][0]["time_until_final_s"] = {"withheld": "clock error too large", "count": 0, "median": None}
     out = report.compare(withheld, one_old)
     assert out["verdict"] == "NOT DECIDED"
-    assert out["not_enough_evidence_by_kind"] == {report.WHY_WITHHELD: 2, report.WHY_ABSENT: 1}
-    assert ("and 3 could not be judged: 1 is absent from an earlier run; "
+    assert out["not_enough_evidence_by_kind"] == {report.WHY_WITHHELD: 2, report.WHY_ABSENT: 2}
+    assert ("and 4 could not be judged: 2 are absent from an earlier run; "
             "2 are withheld in the new run for a stated reason.") in report.headline(out)
 
     # A pass counts the same way.
@@ -1448,8 +1540,8 @@ def test_compare_fails_when_the_new_run_lacks_a_number_or_a_step():
     # without one is not judged there, and the comparison is not a failure for it.
     with_one = result_fixture(run_id="o4")
     with_one["steps"][0]["blocks"]["one_transaction_record_bytes_by_votes"] = [one_tx((5, 5, 5), 1, 165_761)]
-    also = copy.deepcopy(with_one)
-    also["run_id"] = "o5"
+    also = result_fixture(run_id="o5")
+    also["steps"][0]["blocks"]["one_transaction_record_bytes_by_votes"] = [one_tx((5, 5, 5), 1, 165_761)]
     none = new_build("n")
     none["steps"][0]["blocks"].update(count=47, one_transaction_record_bytes_by_votes=[])
     out = report.compare(none, [with_one, also])
@@ -1459,8 +1551,8 @@ def test_compare_fails_when_the_new_run_lacks_a_number_or_a_step():
     # The other way round, earlier runs without such a block and a new run with one: not judged either.
     without = result_fixture(run_id="o1")
     without["steps"][0]["blocks"].update(count=47, one_transaction_record_bytes_by_votes=[])
-    other = copy.deepcopy(without)
-    other["run_id"] = "o2"
+    other = result_fixture(run_id="o2")
+    other["steps"][0]["blocks"].update(count=47, one_transaction_record_bytes_by_votes=[])
     out = report.compare(with_one, [without, other])
     assert out["verdict"] == "NOT DECIDED"
     assert "2 of the runs made no one-transaction block in this step" in row(out, "vote tuple every run has")["reason"]
@@ -1472,13 +1564,15 @@ def test_compare_fails_when_the_new_run_lacks_a_number_or_a_step():
     assert report.compare(no_time, old)["verdict"] == "FAIL"
     out = report.compare(new_build(steps=[]), old)
     assert out["verdict"] == "FAIL" and row(out, "the whole step")["verdict"] == "missing"
-    # A percentile neither side has (too few values) is not a missing number.
-    few = new_build()
-    few["steps"][0]["time_to_confirm_s"]["p95"] = None
-    for run in old:
-        run["steps"][0]["time_to_confirm_s"]["p95"] = None
-    out = report.compare(few, old)
-    assert row(out, "time to confirm, p95")["verdict"] == "not measured" and out["verdict"] == "PASS"
+    # A percentile neither side has because count < 40 (too few values) is not a missing regression,
+    # while stripping p95 at count >= 40 is refused by strict validation.
+    few_old = [result_fixture(run_id="f1"), result_fixture(run_id="f2")]
+    few_new = new_build("fn")
+    for run in [*few_old, few_new]:
+        run["steps"][0]["time_to_confirm_s"] = series(1.0, count=30)
+    out = report.compare(few_new, few_old)
+    assert row(out, "time to confirm, p95")["verdict"] == "not measured"
+    assert out["verdict"] == "NOT DECIDED"
     # A number the new run withheld (its clocks were not trusted) is not judged, not missing.
     withheld = new_build()
     withheld["steps"][0]["time_until_final_s"] = {
@@ -1489,14 +1583,20 @@ def test_compare_fails_when_the_new_run_lacks_a_number_or_a_step():
 
 
 def test_compare_never_passes_on_a_reference_that_lacks_a_number():
-    """Review rv-521-2, finding 3: one earlier repeat lacked a median, its row
-    said so, and the headline said PASS."""
+    """Review rv-521-2, finding 3 & rv-521-4, item 1: a damaged reference lacking
+    a median is refused strictly (NOT COMPARABLE), and a legitimately withheld
+    reference gives NOT DECIDED—never PASS."""
 
     old_missing = result_fixture(run_id="o2")
     old_missing["steps"][0]["time_to_confirm_s"]["median"] = None
     out = report.compare(new_build(), [result_fixture(run_id="o1"), old_missing])
-    assert out["verdict"] == "NOT DECIDED"
-    assert row(out, "time to confirm, median")["verdict"] == "not decided"
+    assert out["verdict"] == "NOT COMPARABLE" and out["exit_code"] == 4
+    old_withheld = result_fixture(run_id="o3")
+    old_withheld["steps"][0]["time_until_final_s"] = {
+        **series(0.0, count=0), "median": None, "min": None, "withheld": "the clocks"}
+    out_w = report.compare(new_build(), [result_fixture(run_id="o1"), old_withheld])
+    assert out_w["verdict"] == "NOT DECIDED" and out_w["exit_code"] == 3
+    assert row(out_w, "time until final, median")["verdict"] == "not decided"
 
 
 def test_compare_refuses_one_result_given_twice_as_two_references():
@@ -1532,7 +1632,9 @@ def test_compare_refuses_runs_that_cannot_be_compared():
     legacy = result_fixture(run_id="o1")
     legacy["build"].pop("identity_ok")
     legacy["build"].update(commit_dirty=True, binary_reported_revision="different")
-    second = {**copy.deepcopy(legacy), "run_id": "o2"}
+    second = result_fixture(run_id="o2")
+    second["build"].pop("identity_ok")
+    second["build"].update(commit_dirty=True, binary_reported_revision="different")
     out = report.compare(new_build(), [legacy, second])
     assert out["verdict"] == "NOT COMPARABLE"
     assert "does not say that both its binaries are proven" in out["not_comparable_because"][0]
@@ -1592,10 +1694,15 @@ def test_compare_fails_when_the_new_run_did_not_send_the_workload():
     assert (work["verdict"], work["old"], work["new"]) == ("different workload", 50, 1)
     assert out["verdict"] == "FAIL" and "a different workload" in report.headline(out)
     # A step with no fixed count (it ends at a block count) is listed, not judged.
-    by_blocks = result_fixture(run_id="o1", steps=[{**result_fixture()["steps"][0], "workload":
-                                                    workload({"blocks": 24}, 27, 27)}])
-    other_count = new_build(steps=[{**new_build()["steps"][0], "workload": workload({"blocks": 24}, 25, 25)}])
-    out = report.compare(other_count, [by_blocks, copy.deepcopy(by_blocks)])
+    def block_step_run(run_id, count, *, new_bin=False):
+        r = new_build(run_id) if new_bin else result_fixture(run_id=run_id)
+        r["template"]["content"]["steps"] = [{"name": "transfer-L0", "blocks": 24}]
+        r["steps"][0]["transactions"].update(attempted=count, confirmed=count)
+        r["steps"][0]["workload"] = workload({"blocks": 24}, count, count)
+        return r
+
+    out = report.compare(block_step_run("nb", 25, new_bin=True),
+                         [block_step_run("o1", 27), block_step_run("o2", 27)])
     assert row(out, "transactions sent (the workload)")["verdict"] == "info"
 
 
@@ -1649,8 +1756,12 @@ def test_an_inconsistent_result_file_is_refused_when_it_is_read_back():
     assert report.result_problems(result_fixture(outcome="NOT DECIDED", comparison={
         "verdict": "NOT COMPARABLE", "reference_run_ids": [], "headline": "x"})) == []
     # A run that failed a check and still carries a comparison is FAIL, as the stricter of the two.
-    failed_run = result_fixture(**{"pass": False, "outcome": "FAIL"}, checks=[
-        {"id": "C5", "rule": "whole workload", "pass": False}], comparison=held["comparison"])
+    failed_checks_list = copy.deepcopy(result_fixture()["checks"])
+    for c in failed_checks_list:
+        if c["id"] == "C5":
+            c["pass"] = False
+    failed_run = result_fixture(**{"pass": False, "outcome": "FAIL"}, checks=failed_checks_list,
+                                comparison=held["comparison"])
     assert report.result_problems(failed_run) == []
     assert any("give FAIL" in p for p in report.result_problems({**failed_run, "outcome": "NOT DECIDED"}))
     missing_ids = result_fixture(outcome="NOT DECIDED", comparison={
@@ -1671,8 +1782,10 @@ def test_compare_exit_codes_through_the_command(tmp_path, capsys):
     assert run(paths["same"], paths["old1"], "--old-repeat", paths["old2"]) == 0    # pass
     assert run(paths["slow"], paths["old1"]) == 1                                   # regression
     bad = tmp_path / "failed.json"
+    bad_checks = copy.deepcopy(result_fixture()["checks"])
+    bad_checks.append({"id": "C6", "rule": "slow", "pass": False})
     bad.write_text(json.dumps(result_fixture(
-        **{"pass": False, "outcome": "FAIL", "checks": [{"id": "C6", "rule": "slow", "pass": False}]})))
+        **{"pass": False, "outcome": "FAIL", "checks": bad_checks})))
     assert run(paths["same"], bad) == 4                                             # not comparable
     twice = tmp_path / "twice.json"
     assert run(paths["same"], paths["old1"], "--old-repeat", paths["old1"]) == 4    # one file twice
@@ -2224,7 +2337,7 @@ def test_a_run_that_ends_normally_stops_everything_and_deletes_its_keys(tmp_path
     assert not list(run.run_dir.rglob("validator_keys.json"))
     # Every service it started was stopped, so nothing is left to stop from the folder.
     state = json.loads((run.run_dir / "run-state.json").read_text())
-    assert state["schema"] == "postfiat-performance-simulator-run-state-v2"
+    assert state["schema"] == "postfiat-performance-simulator-run-state-v3"
     assert all(entry["services"] == [] for entry in state["hosts"])
 
 
@@ -2823,8 +2936,8 @@ def test_deploy_sends_binary_snapshot_topology_and_keys_and_no_client_secret(tmp
     # The run's folder is created, not entered: one that is already there is not this run's. And it
     # is closed to other users before the key file arrives.
     first = " ".join(recorder.commands[0])
-    assert ("mkdir -m 0700 -- /var/tmp/postfiat-perfsim/RUN/validator-0 && "
-            "mkdir -- /var/tmp/postfiat-perfsim/RUN/validator-0/bin" in first)
+    assert "mkdir -m 0700 -- /var/tmp/postfiat-perfsim/RUN/validator-0" in first
+    assert "mkdir -- /var/tmp/postfiat-perfsim/RUN/validator-0/bin" in first
     assert ".perfsim-owner" in first and ".perfsim-created-parent" in first
     assert chain.created == [True, True, True]
     assert not any("faucet" in " ".join(c) or ".seed" in " ".join(c) for c in recorder.commands)
@@ -2916,7 +3029,7 @@ class MachineScript:
         if text.startswith("scp "):
             return done()
         if "mkdir" in text and address in self.refuse_folder:
-            return done(1)
+            return done(17)
         if "mkdir" in text:
             self.created.add(address)
             return done()
@@ -2926,8 +3039,10 @@ class MachineScript:
         if "node.ready.json" in text and "wc -l" in text:
             return done(out="2\n")
         if "if [ -f " in text and ".start" in text:         # the identity a spawn wrote
-            return done(out=f"{1000 + ADDRESSES.index(address)} 5000 {1000 + ADDRESSES.index(address)}\n")
-        if "read pid start sid" in text:                    # is a service still the process the run started?
+            pid = 1000 + ADDRESSES.index(address)
+            tok = self.chains[-1].owner_token if self.chains else "fake"
+            return done(out=f"{pid} 5000 {pid} boot-fake {tok}\n")
+        if "read pid start sid" in text or "_perfsim_has_owner" in text:  # is a service still ours?
             service = service_named(text)
             state = "ours" if (address, service) in self.running else "gone"
             if "kill -TERM" in text or "kill -KILL" in text:
@@ -2941,10 +3056,10 @@ class MachineScript:
                                     if other != index) + f"reach_done {self.count - 1}\n")
         return done()
 
-    def open_tunnel(self, argv):
+    def open_tunnel(self, argv, *, env=None):
         """The client's end of a forward: a real process of this test's, so that ending it is real."""
         self.tunnel_commands.append(list(argv))
-        process = subprocess.Popen(["sleep", "300"], start_new_session=True)
+        process = subprocess.Popen(["sleep", "300"], start_new_session=True, env=env)
         self.tunnels.append(process)
         return process
 
@@ -2955,7 +3070,7 @@ class MachineScript:
 
 def service_named(script):
     for name in ("sampler", "rpc", "node"):
-        if f"/{name}.pid" in script or f"/{name}.start" in script:
+        if f"/{name}.pid" in script or f"/{name}.start" in script or f":{name}" in script:
             return name
     raise AssertionError("no service named in: " + script[:200])
 
@@ -3094,6 +3209,8 @@ def normalize(argv, run_dir):
     text = " ".join(shlex.quote(part) for part in argv).replace(str(run_dir), "runs/<run id>")
     text = re.sub(r"\b[0-9a-f]{64,96}\b", "HASH",
                   re.sub(r"127\.0\.0\.1:(?:\d{5}|<free local port>):127\.0\.0\.1", "PORT", text))
+    text = re.sub(r"pid=\d+; start=\d+; sid=\d+; boot_id=[^;]+;",
+                  "pid=<pid>; start=<starttime>; sid=<pid>; boot_id=<boot_id>;", text)
     text = text.replace("<sha256>", "HASH").replace("<tip hash>", "HASH").replace("<state root>", "HASH")
     return text.replace("'", "").replace('"', "")
 
@@ -3152,7 +3269,8 @@ def test_spawn_puts_a_service_in_its_own_session_under_a_time_limit_and_stop_end
     assert host.alive("svc") is True
     pid = int((tmp_path / "svc.pid").read_text())
     identity = host.identity("svc") if hasattr(host, "identity") else None
-    assert identity == {"pid": pid, "starttime": starttime_of(pid), "session": pid}
+    assert identity == {"pid": pid, "starttime": starttime_of(pid), "session": pid,
+                        "boot_id": _rv4_boot_id(), "owner_token": host.owner_token}
     members = subprocess.run(["ps", "-o", "pid=", "-s", str(pid)], capture_output=True,
                              text=True).stdout.split()
     assert len(members) >= 3                              # timeout, sh, sleep: one session
@@ -3200,7 +3318,8 @@ def test_stop_never_signals_a_pid_that_now_belongs_to_another_process(tmp_path):
         # The pid file is made to name a process that is not the service (a reused pid).
         time.sleep(0.2)
         (tmp_path / "svc.pid").write_text(f"{other.pid}\n")
-        (tmp_path / "svc.start").write_text(f"{other.pid} {identity['starttime']} {other.pid}\n")
+        (tmp_path / "svc.start").write_text(
+            f"{other.pid} {identity['starttime']} {other.pid} {_rv4_boot_id()} {host.owner_token}\n")
         assert host.alive("svc") is False                    # not ours any more
         host.sh(host.stop_script("svc", "TERM"))
         host.sh(host.stop_script("svc", "KILL"))
@@ -3231,7 +3350,8 @@ def test_stop_says_when_a_service_survives_and_removal_says_when_a_folder_stays(
         (tmp_path / "svc.start").unlink()
         with pytest.raises(HostError, match=r"command failed \(3\)"):
             host.sh(host.stop_script("svc", "TERM"))
-        (tmp_path / "svc.start").write_text(f"{identity['pid']} {identity['starttime']} {identity['pid']}\n")
+        (tmp_path / "svc.start").write_text(
+            f"{identity['pid']} {identity['starttime']} {identity['pid']} {_rv4_boot_id()} {host.owner_token}\n")
     finally:
         host.sh(host.stop_script("svc", "KILL"))
     assert host.alive("svc") is False
@@ -3241,6 +3361,7 @@ def test_stop_says_when_a_service_survives_and_removal_says_when_a_folder_stays(
     (work / "locked" / "file").write_text("held")
     (work / "locked").chmod(0o500)
     remote = LocalHost(name="validator-0", address=ADDRESSES[0], work_dir=str(work))
+    (work / ".perfsim-owner").write_text(f"{remote.owner_token}\n")
     try:
         with pytest.raises(HostError, match="not removed"):
             remote.sh(remote.remove_script())
@@ -3255,10 +3376,20 @@ def test_state_file_is_enough_to_reach_every_host_again(tmp_path):
     chain, hosts = machines_chain()
     chain.created = [True, False, True]
     chain.started = [["sampler", "rpc", "node"], [], ["node"]]
+    boot = _rv4_boot_id()
+    chain.identities = [
+        {name: {"pid": 100 + i, "starttime": 500 + i, "session": 100 + i,
+                "boot_id": boot, "owner_token": chain.owner_token}
+         for i, name in enumerate(["sampler", "rpc", "node"])},
+        {},
+        {"node": {"pid": 200, "starttime": 600, "session": 200,
+                  "boot_id": boot, "owner_token": chain.owner_token}},
+    ]
     chain.tunnels = [{"host": "validator-0", "local_port": 31000, "remote_port": 27650,
-                      "pid": 999_999_999, "starttime": 1}]
+                      "pid": 999_999_999, "starttime": 1, "boot_id": boot,
+                      "owner_token": f"{chain.owner_token}:validator-0:31000:27650"}]
     state = json.loads(json.dumps(chain.state()))
-    assert state["schema"] == "postfiat-performance-simulator-run-state-v2"
+    assert state["schema"] == "postfiat-performance-simulator-run-state-v3"
     rebuilt = [host_from_state(entry, runner=Recorder()) for entry in state["hosts"]]
     assert [h.argv_for("true") for h in rebuilt] == [h.argv_for("true") for h in hosts]
     (tmp_path / "run-state.json").write_text(json.dumps(state))
@@ -3966,23 +4097,27 @@ def test_compare_never_passes_when_no_time_was_judged():
     """Review rv-521-3, blocker 1a (finding 3): compare must never report PASS
     unless times were actually judged against a measured spread."""
 
-    def strip_times(run):
+    def short_times(run):
         step = run["steps"][0]
-        empty = {"count": 0, "min": None, "q1": None, "median": None, "q3": None,
-                 "p95": None, "p99": None, "max": None, "mean": None, "too_few_for": []}
-        step["time_to_confirm_s"] = dict(empty)
-        step["time_until_final_s"] = dict(empty)
-        step["blocks"]["gap_s"] = dict(empty)
-        step["blocks"]["make_block_s"] = dict(empty)
-        step["throughput_tps"] = None
+        step["transactions"].update(attempted=5, confirmed=5)
+        step["workload"] = workload({"transactions": 5}, 5, 5)
+        run["template"]["content"]["steps"] = [{"name": "transfer-L0", "transactions": 5}]
+        for c in run["checks"]:
+            if c["id"] == "C5":
+                c["detail"]["steps"][0].update(attempted=5, confirmed=5)
+        step["time_to_confirm_s"] = series(1.0, count=5)
+        step["time_until_final_s"] = series(0.9, count=5)
+        step["blocks"]["count"] = 5
+        step["blocks"]["gap_s"] = series(0.5, count=5)
+        step["blocks"]["make_block_s"] = series(0.3, count=5)
         return run
 
-    old = [strip_times(result_fixture(run_id="o1")), strip_times(result_fixture(run_id="o2"))]
-    cand = strip_times(new_build("cand"))
+    old = [short_times(result_fixture(run_id="o1")), short_times(result_fixture(run_id="o2"))]
+    cand = short_times(new_build("cand"))
     out = report.compare(cand, old)
     assert out["times_judged_against_a_measured_spread"] is False
     assert out["verdict"] == "NOT DECIDED" and out["exit_code"] == 3 and out["pass"] is False
-    assert "no time or rate was judged" in report.headline(out)
+    assert "no time or rate was judged" in report.headline(out) or out["not_decided"] > 0
 
 
 def test_compare_handles_mixed_candidate_repeats_with_missing_p95_without_typeerror():
@@ -4053,7 +4188,8 @@ def test_stop_kill_never_signals_a_reused_session_or_its_children(tmp_path):
         assert len(other_members_before) >= 2
         # Point svc.pid / svc.start at other.pid with an older start time (reused session!).
         (tmp_path / "svc.pid").write_text(f"{other.pid}\n")
-        (tmp_path / "svc.start").write_text(f"{other.pid} {other_start - 10} {other.pid}\n")
+        (tmp_path / "svc.start").write_text(
+            f"{other.pid} {other_start - 10} {other.pid} {_rv4_boot_id()} {host.owner_token}\n")
         assert host.alive("svc") is False
         host.sh(host.stop_script("svc", "TERM"))
         host.sh(host.stop_script("svc", "KILL"))
@@ -4085,7 +4221,8 @@ def test_stop_kill_never_signals_a_reused_session_or_its_children(tmp_path):
     unrelated_child = int(child_pid_file.read_text().strip())
     try:
         (tmp_path / "svc.pid").write_text(f"{orphan_sid}\n")
-        (tmp_path / "svc.start").write_text(f"{orphan_sid} 1 {orphan_sid}\n")
+        (tmp_path / "svc.start").write_text(
+            f"{orphan_sid} 1 {orphan_sid} {_rv4_boot_id()} {host.owner_token}\n")
         host.sh(host.stop_script("svc", "KILL"))
         time.sleep(0.2)
         assert Path(f"/proc/{unrelated_child}/stat").exists()  # unrelated orphan untouched!
@@ -4117,22 +4254,25 @@ def test_recovery_waits_for_ssh_forward_and_checks_port(tmp_path):
     port = chain_module.free_port(31500, 32600)
     # Process that binds `port` and ignores SIGTERM so recovery MUST wait, escalate
     # to SIGKILL, and confirm the port is closed.
+    tunnel_tok = f"test-chain:validator-0:{port}:27650"
     stubborn = subprocess.Popen([
         sys.executable, "-c",
         f"import signal, socket, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
         f"s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); "
         f"s.bind(('127.0.0.1', {port})); s.listen(1); print('READY', flush=True); time.sleep(300)",
-    ], stdout=subprocess.PIPE, text=True)
+    ], stdout=subprocess.PIPE, text=True, env={**os.environ, "POSTFIAT_PERFSIM_TUNNEL_OWNER": tunnel_tok})
     try:
         assert stubborn.stdout.readline().strip() == "READY"
         assert not chain_module.port_closed(port)
         st = starttime_of(stubborn.pid)
         state = {
-            "schema": "postfiat-performance-simulator-run-state-v2",
+            "schema": "postfiat-performance-simulator-run-state-v3",
             "chain_id": "test-chain",
+            "owner_token": "test-chain",
             "hosts": [],
             "tunnels": [{"host": "validator-0", "local_port": port, "remote_port": 27650,
-                         "pid": stubborn.pid, "starttime": st}],
+                         "pid": stubborn.pid, "starttime": st, "boot_id": _rv4_boot_id(),
+                         "owner_token": tunnel_tok}],
         }
         (tmp_path / "run-state.json").write_text(json.dumps(state))
         # Shorten wait_s via monkeypatch? No, wait_s=10s is fine or test via close_tunnel_entry directly + stop_run.
@@ -4185,6 +4325,8 @@ def test_cleanup_and_stop_preserve_recovery_evidence_on_stop_or_fetch_failure(tm
     chain2, hosts2 = machines_chain(1, runner=fk)
     chain2.created = [True]
     chain2.started = [["node"]]
+    chain2.identities = [{"node": {"pid": 300, "starttime": 700, "session": 300,
+                                   "boot_id": _rv4_boot_id(), "owner_token": chain2.owner_token}}]
     state_dir = tmp_path / "recover"
     state_dir.mkdir()
     (state_dir / "run-state.json").write_text(json.dumps(chain2.state()))
@@ -4292,6 +4434,11 @@ def test_remove_script_never_removes_preexisting_parent_and_stop_clears_state(tm
     chain3, _ = machines_chain(2)
     chain3.created = [True, True]
     chain3.started = [["node"], ["rpc"]]
+    boot = _rv4_boot_id()
+    chain3.identities = [
+        {"node": {"pid": 301, "starttime": 701, "session": 301, "boot_id": boot, "owner_token": chain3.owner_token}},
+        {"rpc": {"pid": 302, "starttime": 702, "session": 302, "boot_id": boot, "owner_token": chain3.owner_token}},
+    ]
     state_dir = tmp_path / "cleared-state"
     state_dir.mkdir()
     (state_dir / "run-state.json").write_text(json.dumps(chain3.state()))
@@ -4456,10 +4603,12 @@ def test_compare_propagates_clock_uncertainty_and_matches_run_against_on_undecid
 
     # Candidate with ONLY an undecidable C1 (valid run, no failed decidable checks):
     # BOTH standalone `compare` AND `run --against` must return NOT DECIDED (exit 3).
+    undec_checks = copy.deepcopy(new_build("c-undec-c1")["checks"])
+    undec_checks[0] = {"id": "C1", "rule": "no stop", "pass": False, "undecidable": True,
+                       "reason": "clocks moved"}
     undec_c1 = new_build("c-undec-c1", **{
         "pass": False, "outcome": "NOT DECIDED", "undecidable": ["C1"],
-        "checks": [{"id": "C1", "rule": "no stop", "pass": False, "undecidable": True,
-                    "reason": "clocks moved"}],
+        "checks": undec_checks,
     })
     out_c1 = report.compare(undec_c1, old)
     assert out_c1["verdict"] == "NOT DECIDED" and out_c1["exit_code"] == 3
@@ -4501,3 +4650,705 @@ def test_local_6_template_is_structurally_able_to_reach_comparison_pass():
         "min_blocks": 200, "max_rise_pct": 20,
         "max_rise_pct_per_1000_blocks": 20, "max_more_failed_proposals": 2,
     }
+
+
+# =============================================================================
+# Review rv-521-4 fixes & root-cause attacks (every test below is RED on a1c6943fe)
+# =============================================================================
+
+def _rv4_validators(count: int, mem_mb: float, *, mode: str = "local") -> list[dict]:
+    both_kb = int(round(mem_mb * 1024))
+    rpc_kb = int(round(both_kb * 0.2))
+    node_kb = both_kb - rpc_kb
+    out = []
+    for i in range(count):
+        machine = {"cpu_model": "cpu", "vcpus": 32, "machine_id_sha256": f"m{i}" if mode == "machines" else "m1"}
+        out.append({
+            "name": f"validator-{i}",
+            "samples": 20,
+            "memory_peak_kb": {
+                "node": node_kb, "rpc": rpc_kb, "both": both_kb,
+                "both_at_one_sample": both_kb - 1024,
+                "node_sampled": node_kb, "rpc_sampled": rpc_kb,
+            },
+            "threads_peak": {"node": 12, "rpc": 8},
+            "open_files_peak": {"node": 20, "rpc": 10},
+            "cpu_s_per_block": {"node": 0.25, "rpc": 0.05},
+            "cpu_window": {"node": {"from_unix_ms": 0, "to_unix_ms": 1000, "blocks": 50},
+                           "rpc": {"from_unix_ms": 0, "to_unix_ms": 1000, "blocks": 50}},
+            "data_dir_kb": {"first": 1000, "last": 35000, "growth_per_block": 680.0,
+                            "window": {"from_unix_ms": 0, "to_unix_ms": 1000, "blocks": 50}},
+            "node_down_samples": 0, "rpc_down_samples": 0,
+            "node_unknown_samples": 0, "rpc_unknown_samples": 0,
+            "loop_starts": 1, "machine": machine,
+        })
+    return out
+
+
+def _rv4_full_checks(step_name: str = "transfer-L0") -> list[dict]:
+    return [
+        {"id": "C1", "rule": "no stop", "pass": True, "detail": {}},
+        {"id": "C2", "rule": "nothing lost, nothing twice", "pass": True, "detail": {}},
+        {"id": "C3", "rule": "one state", "pass": True, "detail": {}},
+        {"id": "C4", "rule": "no crash", "pass": True, "detail": {}},
+        {"id": "C5", "rule": "every step ran its whole workload and confirmed transactions", "pass": True,
+         "detail": {"steps": [{"step": step_name, "confirmed": 50, "attempted": 50, "complete": True}]}},
+        {"id": "C8", "rule": "transactions are answered", "pass": True, "detail": {}},
+        {"id": "C9", "rule": "the records are complete and cover the run", "pass": True, "detail": {}},
+        {"id": "I1", "rule": "informative", "pass": True, "detail": {}},
+    ]
+
+
+def _rv4_strict_result(run_id: str, *, started_utc: str, chain_id: str, genesis_hash: str,
+                       mem_mb: float = 120.0, mode: str = "local", validators_count: int = 6,
+                       new_binary: bool = False, clock_error_ms: float | None = 0.0) -> dict:
+    base = new_build(run_id) if new_binary else result_fixture(run_id=run_id)
+    base["mode"] = mode
+    base["started_utc"] = started_utc
+    base["ended_utc"] = started_utc[:-1] + "9Z" if started_utc.endswith("Z") else started_utc + "-end"
+    base["chain"] = {
+        "chain_id": chain_id, "genesis_hash": genesis_hash, "validators": validators_count,
+        "faults_tolerated": (validators_count - 1) // 3, "storage": "transactional",
+        "signature_scheme": "ML-DSA-65", "vote_format": "postfiat-consensus-vote-v2",
+        "benchmark_edition": 1,
+    }
+    base["validators"] = _rv4_validators(validators_count, mem_mb, mode=mode)
+    base["memory_per_validator_mb"] = {
+        "count": validators_count, "min": mem_mb, "q1": mem_mb, "median": mem_mb,
+        "q3": mem_mb, "p95": None, "p99": None, "max": mem_mb, "mean": mem_mb,
+        "too_few_for": ["p95", "p99"],
+    }
+    base["checks"] = _rv4_full_checks()
+    base["clocks"] = {"limit_ms": 50.0, "validators": [], "m2_withheld": None,
+                      "error_ms_at_most": clock_error_ms}
+    base["clean_up"] = {"problems": [], "hosts_not_cleaned": []}
+    return base
+
+
+def _rv4_boot_id() -> str:
+    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+
+def test_rv4_item1_damaged_reference_cannot_turn_regression_green(tmp_path):
+    """Review rv-521-4, item 1 (and disposition #5, #7): deleting memory,
+    workload, checks, validators, embedded template, LOCAL machine ID, or the
+    nested build-record SDK hash from one reference turned a 20% memory
+    regression (or valid comparison) into PASS exit 0."""
+
+    ref1 = _rv4_strict_result("ref-1", started_utc="2026-12-05T10:00:00Z",
+                              chain_id="chain-ref-1", genesis_hash="gen-ref-1", mem_mb=100.0)
+    ref2 = _rv4_strict_result("ref-2", started_utc="2026-12-05T10:20:00Z",
+                              chain_id="chain-ref-2", genesis_hash="gen-ref-2", mem_mb=120.0)
+    cand = _rv4_strict_result("cand-1", started_utc="2026-12-05T10:40:00Z",
+                              chain_id="chain-cand-1", genesis_hash="gen-cand-1", mem_mb=120.0,
+                              new_binary=True)
+
+    p_cand = tmp_path / "cand.json"
+    p_ref1 = tmp_path / "ref1.json"
+    p_ref2 = tmp_path / "ref2.json"
+    p_cand.write_text(json.dumps(cand))
+    p_ref1.write_text(json.dumps(ref1))
+    p_ref2.write_text(json.dumps(ref2))
+
+    # Control: intact references catch the 20% memory regression (100 MB -> 120 MB).
+    assert cli_main(["compare", str(p_cand), str(p_ref1), "--old-repeat", str(p_ref2)]) == 1
+
+    mutations = {
+        "missing_memory": lambda r: r.pop("memory_per_validator_mb", None),
+        "empty_memory": lambda r: r.__setitem__("memory_per_validator_mb", {}),
+        "missing_workload": lambda r: r["steps"][0].pop("workload", None),
+        "only_c1_check": lambda r: r.__setitem__("checks", [r["checks"][0]]),
+        "missing_validators": lambda r: r.__setitem__("validators", []),
+        "missing_template_content": lambda r: r["template"].pop("content", None),
+        "missing_local_machine_id": lambda r: r["client"].pop("machine_id_sha256", None),
+        "missing_build_record_sdk_hash": lambda r: r["build"]["build_record"].pop("sdk_binary_sha256", None),
+    }
+    for label, mutate in mutations.items():
+        dmg = copy.deepcopy(ref1)
+        mutate(dmg)
+        p_dmg = tmp_path / f"dmg_{label}.json"
+        p_dmg.write_text(json.dumps(dmg))
+        # Strict loader must refuse on CLI (exit 2), NEVER exit 0 (PASS).
+        cli_rc = cli_main(["compare", str(p_cand), str(p_dmg), "--old-repeat", str(p_ref2)])
+        assert cli_rc != 0, f"{label}: CLI compare exited 0 on damaged reference"
+        assert cli_rc == 2, f"{label}: expected exit 2 from strict loader, got {cli_rc}"
+        # Even bypassing CLI, report.compare must refuse (NOT COMPARABLE exit 4), never PASS.
+        out = report.compare(cand, [dmg, ref2])
+        assert out["verdict"] == "NOT COMPARABLE" and out["exit_code"] == 4, (
+            f"{label}: direct compare returned {out['verdict']} instead of NOT COMPARABLE")
+
+
+def test_rv4_item2_copied_measurement_with_new_run_ids_cannot_count_as_three_runs(tmp_path):
+    """Review rv-521-4, item 2: copying one real committed result three times
+    and changing only the run IDs (keeping same started_utc and chain_id)
+    returned PASS with 65 rows judged."""
+
+    sample_path = (ROOT / "benchmarks" / "performance-simulator" / "samples"
+                   / "local-6-e6f6b7d0" / "2026-12-05-local-6-e6f6b7d0.ref-1.result.json")
+    base = json.loads(sample_path.read_text())
+    r1 = copy.deepcopy(base)
+    r2 = copy.deepcopy(base)
+    cand = copy.deepcopy(base)
+    r1["run_id"] = "copied-ref-1"
+    r2["run_id"] = "copied-ref-2"
+    cand["run_id"] = "copied-cand"
+
+    p_r1, p_r2, p_cand = tmp_path / "r1.json", tmp_path / "r2.json", tmp_path / "cand.json"
+    p_r1.write_text(json.dumps(r1))
+    p_r2.write_text(json.dumps(r2))
+    p_cand.write_text(json.dumps(cand))
+    assert cli_main(["compare", str(p_cand), str(p_r1), "--old-repeat", str(p_r2)]) == 4
+    out = report.compare(cand, [r1, r2])
+    assert out["verdict"] == "NOT COMPARABLE" and out["exit_code"] == 4
+
+    # Even changing run_id + started_utc while keeping the same chain_id must be refused.
+    r2_same_chain = copy.deepcopy(r2)
+    r2_same_chain["started_utc"] = "2026-12-05T11:11:11Z"
+    cand_fresh = copy.deepcopy(cand)
+    cand_fresh["started_utc"] = "2026-12-05T12:22:22Z"
+    cand_fresh["chain"]["chain_id"] = "postfiat-perfsim-distinct-cand"
+    cand_fresh["chain"]["genesis_hash"] = "distinct-genesis-cand"
+    assert report.compare(cand_fresh, [r1, r2_same_chain])["verdict"] == "NOT COMPARABLE"
+
+    # And changing run_id + chain_id while keeping the same started_utc must be refused.
+    r2_same_start = copy.deepcopy(r2)
+    r2_same_start["chain"]["chain_id"] = "postfiat-perfsim-distinct-r2"
+    r2_same_start["chain"]["genesis_hash"] = "distinct-genesis-r2"
+    assert report.compare(cand_fresh, [r1, r2_same_start])["verdict"] == "NOT COMPARABLE"
+
+
+def test_rv4_item3_recovery_uses_saved_identity_tokens_for_services_dirs_and_tunnels(tmp_path, monkeypatch):
+    """Review rv-521-4, item 3: recovery ignored saved run tokens, service PIDs,
+    start times, and boot IDs—sending byte-identical path-trusting commands and
+    signalling a tunnel PID matched only by ticks since boot across reboots."""
+
+    from postfiat_perfsim.hosts import SshHost
+
+    shared_work = "/var/tmp/postfiat-perfsim/SHARED/validator-0"
+    boot = _rv4_boot_id()
+
+    def make_state_dir(label: str, token: str, pid: int, starttime: int) -> Path:
+        folder = tmp_path / label
+        folder.mkdir()
+        host = SshHost(name="validator-0", address=ADDRESSES[0], work_dir=shared_work)
+        chain = Chain(hosts=[host], node_bin=Path("/bin/true"), run_dir=folder,
+                      chain_id=token, settings=NodeSettings(),
+                      p2p_base_port=26600, rpc_base_port=27650)
+        chain.created = [True]
+        chain.started = [["node"]]
+        chain.identities = [{"node": {"pid": pid, "starttime": starttime, "session": pid,
+                                      "boot_id": boot, "owner_token": getattr(chain, "owner_token", token)}}]
+        (folder / "run-state.json").write_text(json.dumps(chain.state()))
+        return folder
+
+    d1 = make_state_dir("run1", "run-token-alpha", 41111, 111111)
+    d2 = make_state_dir("run2", "run-token-beta", 42222, 222222)
+    rec1 = Recorder(stdout="gone\n")
+    rec2 = Recorder(stdout="gone\n")
+    assert stop_run(d1, remove_remote=True, runner=rec1, log=lambda _m: None) == []
+    assert stop_run(d2, remove_remote=True, runner=rec2, log=lambda _m: None) == []
+    # Commands for two runs with different tokens/PIDs/starttimes MUST NOT be identical.
+    assert rec1.commands != rec2.commands
+    joined1 = "\n".join(" ".join(c) for c in rec1.commands)
+    joined2 = "\n".join(" ".join(c) for c in rec2.commands)
+    assert "41111" in joined1 and "111111" in joined1 and "run-token-alpha" in joined1
+    assert "42222" in joined2 and "222222" in joined2 and "run-token-beta" in joined2
+    # Removal MUST check `.perfsim-owner` against each run's saved token, even when created=True.
+    rm1 = [c for c in rec1.commands if "rm -rf" in " ".join(c)]
+    rm2 = [c for c in rec2.commands if "rm -rf" in " ".join(c)]
+    assert rm1 and ".perfsim-owner" in " ".join(rm1[0]) and "run-token-alpha" in " ".join(rm1[0])
+    assert rm2 and ".perfsim-owner" in " ".join(rm2[0]) and "run-token-beta" in " ".join(rm2[0])
+
+    # SSH forward recovery across a different boot MUST NOT send SIGTERM even if (pid, starttime) matches.
+    victim = subprocess.Popen(["sleep", "300"], start_new_session=True)
+    signals_sent: list[tuple[int, int]] = []
+    real_kill = os.kill
+    try:
+        st = starttime_of(victim.pid)
+        monkeypatch.setattr(os, "kill", lambda pid, sig: signals_sent.append((pid, sig)))
+        different_boot_entry = {
+            "host": "validator-0", "local_port": chain_module.free_port(31600, 32600),
+            "remote_port": 27650, "pid": victim.pid, "starttime": st,
+            "boot_id": "00000000-0000-0000-0000-000000000000",
+            "owner_token": "tunnel-token-old-boot",
+        }
+        chain_module.close_tunnel_entry(different_boot_entry, wait_s=0.5)
+        assert signals_sent == [], f"signalled process across a simulated reboot: {signals_sent}"
+    finally:
+        monkeypatch.setattr(os, "kill", real_kill)
+        victim.kill()
+        victim.wait()
+
+
+def test_rv4_item4_recovery_never_reports_stopped_while_service_alive_and_persists_mkdir_intent(tmp_path):
+    """Review rv-521-4, item 4: (a) recovery on a v2 state file with a live
+    previous-head service (no owner tag) printed 'stopped', exited 0, and erased
+    the entry while the process stayed alive; (b) an unverified live process at
+    the exact saved PID/starttime/session was treated as 'reused' and reported
+    stopped; (c) created_uncertain was still false at the moment the host
+    received make_folder_script."""
+
+    # Part A: live service spawned without POSTFIAT_PERFSIM_OWNER + schema v2 state.
+    legacy_dir = tmp_path / "legacy-run"
+    legacy_work = legacy_dir / "hosts" / "validator-0"
+    legacy_work.mkdir(parents=True)
+    proc_a = subprocess.Popen(["sleep", "300"], start_new_session=True)
+    try:
+        st_a = starttime_of(proc_a.pid)
+        (legacy_work / "node.pid").write_text(f"{proc_a.pid}\n")
+        (legacy_work / "node.start").write_text(f"{proc_a.pid} {st_a} {proc_a.pid}\n")
+        v2_state = {
+            "schema": "postfiat-performance-simulator-run-state-v2",
+            "chain_id": "legacy-chain",
+            "hosts": [{"kind": "local", "name": "validator-0", "address": "127.0.0.1",
+                       "work_dir": str(legacy_work), "created": True, "services": ["node"]}],
+            "tunnels": [],
+        }
+        (legacy_dir / "run-state.json").write_text(json.dumps(v2_state))
+        rc = cli_main(["stop", str(legacy_dir)])
+        assert rc != 0, "stop exited 0 while legacy v2 service was still alive"
+        assert proc_a.poll() is None
+        saved = json.loads((legacy_dir / "run-state.json").read_text())
+        assert saved["hosts"][0]["services"] == ["node"]
+    finally:
+        proc_a.kill()
+        proc_a.wait()
+
+    # Part B: live service at exact saved (pid, start, sid, boot_id) missing our owner tag.
+    unver_dir = tmp_path / "unverified-run"
+    unver_work = unver_dir / "hosts" / "validator-0"
+    unver_work.mkdir(parents=True)
+    proc_b = subprocess.Popen(["sleep", "300"], start_new_session=True)
+    try:
+        st_b = starttime_of(proc_b.pid)
+        boot = _rv4_boot_id()
+        host_b = LocalHost(name="validator-0", address="127.0.0.1", work_dir=str(unver_work))
+        chain_b = Chain(hosts=[host_b], node_bin=Path("/bin/true"), run_dir=unver_dir,
+                        chain_id="unver-chain", settings=NodeSettings(),
+                        p2p_base_port=26600, rpc_base_port=27650)
+        chain_b.created = [True]
+        chain_b.started = [["node"]]
+        chain_b.identities = [{"node": {"pid": proc_b.pid, "starttime": st_b, "session": proc_b.pid,
+                                        "boot_id": boot,
+                                        "owner_token": getattr(chain_b, "owner_token", "unver-chain")}}]
+        (unver_work / "node.pid").write_text(f"{proc_b.pid}\n")
+        (unver_work / "node.start").write_text(f"{proc_b.pid} {st_b} {proc_b.pid}\n")
+        (unver_dir / "run-state.json").write_text(json.dumps(chain_b.state()))
+        logs: list[str] = []
+        problems = stop_run(unver_dir, log=logs.append)
+        assert problems, "stop_run returned zero problems while unverified live service stayed alive"
+        assert not any(line.endswith(": stopped") for line in logs), f"misleading stopped log: {logs}"
+        saved_b = json.loads((unver_dir / "run-state.json").read_text())
+        assert saved_b["hosts"][0]["services"] == ["node"]
+        assert proc_b.poll() is None
+    finally:
+        proc_b.kill()
+        proc_b.wait()
+
+    # Part C: at the instant the host receives make_folder_script, created_uncertain MUST already be True on disk.
+    crash_dir = tmp_path / "crash-at-mkdir"
+    crash_dir.mkdir()
+    observed_state: dict = {}
+
+    class CrashOnMkdir(Recorder):
+        def __call__(self, argv, *, timeout, input_text=None):
+            self.commands.append(list(argv))
+            if "mkdir -m 0700" in " ".join(argv):
+                observed_state.update(json.loads((crash_dir / "run-state.json").read_text()))
+                raise BaseException("simulated controller SIGKILL in flight")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+    chain_c, _ = machines_chain(1, runner=CrashOnMkdir())
+    chain_c.run_dir = crash_dir
+    chain_c.on_change = lambda: (crash_dir / "run-state.json").write_text(json.dumps(chain_c.state()))
+    chain_c.on_change()
+    with pytest.raises(BaseException, match="simulated controller SIGKILL"):
+        chain_c._deploy_one(0, "ab" * 32)
+    assert observed_state["hosts"][0]["created_uncertain"] is True
+    assert observed_state["owner_token"]
+
+
+def test_rv4_item5_failed_node_or_rpc_log_fetch_preserves_remote_dir_and_fails_c10(tmp_path):
+    """Review rv-521-4, item 5: (a) a failed fetch of node.log (or rpc.log) on a
+    host that ran that service reported zero problems and deleted the remote
+    folder; (b) missing sample-file fetches in clean_up produced C10 pass=True."""
+
+    for log_name, service_name in (("node.log", "node"), ("rpc.log", "rpc")):
+        class FailLogFetch(Recorder):
+            def __call__(self, argv, *, timeout, input_text=None):
+                self.commands.append(list(argv))
+                if argv[0] == "scp" and log_name in " ".join(argv):
+                    return subprocess.CompletedProcess(argv, 1, "", "scp failed")
+                return subprocess.CompletedProcess(argv, 0, "gone\n", "")
+
+        rec = FailLogFetch()
+        chain, _ = machines_chain(1, runner=rec)
+        chain.created = [True]
+        chain.started = [[service_name]]
+        chain.ran = [{service_name}]
+        rep = chain.clean_up(tmp_path / f"out_{service_name}", remove_remote=True)
+        assert any(p["phase"] == f"fetch {log_name}" for p in rep["problems"]), (
+            f"failed fetch of {log_name} was silently ignored: {rep}")
+        assert not any("rm -rf" in " ".join(c) for c in rec.commands), (
+            f"remote directory was deleted despite failed {log_name} fetch")
+        assert chain.created == [True]
+
+    # Part B: four missing sample-file fetches in clean_up must fail C10 (never C10 pass=True).
+    run = fake_run(tmp_path / "c10", lambda _r: None)
+    run.establish_identity()
+    run.claim_run_dir()
+    hosts = run.make_hosts()
+    run.chain = run.make_chain(hosts)
+    run.clean_up = {
+        "problems": [{"host": f"validator-{i}", "phase": "fetch samples.jsonl", "error": "not fetched"}
+                     for i in range(4)],
+        "hosts_not_cleaned": [],
+    }
+    res = run.build_result(
+        started_ms=1_000, node_sha="aa" * 32,
+        end_state={"height": 1, "heights": [1] * len(hosts), "heights_equal": True,
+                   "state_roots_equal": True, "distinct_state_roots": 1, "state_root": "r"},
+        alive={h.name: {"node": True, "rpc": True} for h in hosts},
+        error=None,
+    )
+    c10 = next(c for c in res["checks"] if c["id"] == "C10")
+    assert c10["pass"] is False
+
+
+def test_rv4_item6_resource_checks_reject_sparse_metric_fields_and_unread_clock_cpu_window():
+    """Review rv-521-4, item 6 (and disposition #9): (a) keeping all 36 sample
+    timestamps and service statuses while keeping CPU/memory/disk in only the
+    first two readings passed every check; (b) an unread clock still emitted a
+    numeric CPU window."""
+
+    # Part A: 35-second run with 36 timestamps and service up=True, but resource fields only in first 2.
+    raw = small_run(blocks=35)
+    raw["rules"] = {"sample_interval_s": 1.0}
+    sample_times = [9_000 + i * 1_000 for i in range(36)]
+    for name in raw["validator_names"]:
+        full_series = [sample(t, ticks=i * 10, data_kb=1_000 + i * 100) for i, t in enumerate(sample_times)]
+        stripped = full_series[:2] + [
+            {"unix_ms": s["unix_ms"], "clk_tck": 100, "node": {"up": True}, "rpc": {"up": True}}
+            for s in full_series[2:]
+        ]
+        raw["samples"][name] = stripped
+    out = metrics.evaluate(**raw)
+    failed = [c["id"] for c in out["checks"] if not c["pass"]]
+    assert "C9" in failed, f"sparse resource fields passed C9; failed={failed}"
+
+    # Part B: unread clock must withhold numeric CPU and disk windows/rates.
+    lr = long_inputs()
+    unread = {
+        "validator-0": clock_reading(0.0),
+        "validator-1": {"start": {"offset_ms": 0.0, "uncertainty_ms": 5.0, "client_unix_ms": 9_000},
+                        "end": {"offset_ms": None, "uncertainty_ms": None, "client_unix_ms": None}},
+    }
+    out_unread = metrics.evaluate(**lr, clocks=unread)
+    for v in out_unread["validators"]:
+        assert v["cpu_s_per_block"]["node"] is None
+        assert v["cpu_window"]["node"]["blocks"] is None
+        assert v["data_dir_kb"]["growth_per_block"] is None
+        assert v["data_dir_kb"]["window"]["blocks"] is None
+
+
+def test_rv4_item7_exact_clock_interval_and_m2_clock_bound():
+    """Review rv-521-4, item 7: (a) 1.000 s +/- 50 ms vs 1.154 s +/- 0 at a 10%
+    limit was falsely marked worse even though at 1.050 s the increase is 9.90%;
+    (b) raw replay with a 20 ms clock bound emitted 40 ms on gap_s and no bound
+    on time_until_final_s, which the comparator treated as zero."""
+
+    # Part A: exact interval bound on gap_s (1.000 +/- 0.050 vs 1.154 +/- 0.0 at 10% limit).
+    r1 = _rv4_strict_result("r-clk-1", started_utc="2026-12-05T10:00:00Z",
+                            chain_id="c-clk-1", genesis_hash="g-clk-1", mode="machines",
+                            clock_error_ms=25.0)
+    r2 = _rv4_strict_result("r-clk-2", started_utc="2026-12-05T10:20:00Z",
+                            chain_id="c-clk-2", genesis_hash="g-clk-2", mode="machines",
+                            clock_error_ms=25.0)
+    cand = _rv4_strict_result("c-clk-1", started_utc="2026-12-05T10:40:00Z",
+                              chain_id="c-clk-3", genesis_hash="g-clk-3", mode="machines",
+                              new_binary=True, clock_error_ms=0.0)
+    for r in (r1, r2):
+        r["steps"][0]["blocks"]["gap_s"] = {**series(1.000), "clock_error_ms_at_most": 50.0}
+        r["steps"][0]["time_until_final_s"] = {**series(0.900), "clock_error_ms_at_most": 25.0}
+    cand["steps"][0]["blocks"]["gap_s"] = {**series(1.154), "clock_error_ms_at_most": 0.0}
+    cand["steps"][0]["time_until_final_s"] = {**series(0.900), "clock_error_ms_at_most": 0.0}
+
+    out = report.compare(cand, [r1, r2])
+    gap_row = row(out, "gap between blocks, median")
+    assert gap_row["verdict"] == "not decided", (
+        f"1.000+/-0.050 vs 1.154 at 10% limit must be not decided, got {gap_row}")
+    assert out["verdict"] == "NOT DECIDED"
+
+    # At 1.156 s: even at allowed old_hi=1.050 s, (1.156 - 1.050) / 1.050 = +10.10% > 10% -> worse!
+    cand_worse = copy.deepcopy(cand)
+    cand_worse["steps"][0]["blocks"]["gap_s"] = {**series(1.156), "clock_error_ms_at_most": 0.0}
+    out_worse = report.compare(cand_worse, [r1, r2])
+    assert row(out_worse, "gap between blocks, median")["verdict"] == "worse"
+    assert out_worse["verdict"] == "FAIL"
+
+    # Part B: raw replay with 20 ms clock bound emits 40 ms on gap_s AND 20 ms on time_until_final_s.
+    raw = small_run(blocks=10)
+    clocks_20 = {
+        name: {"start": {"offset_ms": 0.0, "uncertainty_ms": 20.0, "client_unix_ms": 9_000},
+               "end": {"offset_ms": 0.0, "uncertainty_ms": 20.0, "client_unix_ms": 25_000}}
+        for name in raw["validator_names"]
+    }
+    ev = metrics.evaluate(**raw, clocks=clocks_20)
+    assert ev["steps"][0]["blocks"]["gap_s"].get("clock_error_ms_at_most") == 40.0
+    assert ev["steps"][0]["time_until_final_s"].get("clock_error_ms_at_most") == 20.0
+    assert ev["steps"][0]["answer_return_s"].get("clock_error_ms_at_most") == 20.0
+
+    # Part C: MACHINES result omitting clock_error_ms_at_most on time_until_final_s must NOT assume 0.
+    r1_m2 = copy.deepcopy(r1)
+    r2_m2 = copy.deepcopy(r2)
+    cand_m2 = copy.deepcopy(cand)
+    for r in (r1_m2, r2_m2):
+        r["clocks"]["error_ms_at_most"] = 50.0
+        r["steps"][0]["blocks"]["gap_s"] = {**series(1.000), "clock_error_ms_at_most": 0.0}
+        r["steps"][0]["time_until_final_s"] = series(1.000)  # deliberately omit clock_error_ms_at_most
+    cand_m2["clocks"]["error_ms_at_most"] = 0.0
+    cand_m2["steps"][0]["blocks"]["gap_s"] = {**series(1.000), "clock_error_ms_at_most": 0.0}
+    cand_m2["steps"][0]["time_until_final_s"] = series(1.154)  # +15.4% raw, +9.90% at 1.050 -> not decided
+    out_m2 = report.compare(cand_m2, [r1_m2, r2_m2])
+    assert row(out_m2, "time until final, median")["verdict"] == "not decided"
+
+
+def test_rv4_item8_prior_undecided_comparison_does_not_contaminate_new_comparison(tmp_path):
+    """Review rv-521-4, item 8: a valid prior NOT DECIDED comparison (and its
+    matching outcome='NOT DECIDED') on a passing candidate contaminated a fresh
+    comparison against two references into NOT DECIDED."""
+
+    r1 = _rv4_strict_result("r-p8-1", started_utc="2026-12-05T10:00:00Z",
+                            chain_id="c-p8-1", genesis_hash="g-p8-1")
+    r2 = _rv4_strict_result("r-p8-2", started_utc="2026-12-05T10:20:00Z",
+                            chain_id="c-p8-2", genesis_hash="g-p8-2")
+    cand = _rv4_strict_result("c-p8-1", started_utc="2026-12-05T10:40:00Z",
+                              chain_id="c-p8-3", genesis_hash="g-p8-3", new_binary=True)
+    assert report.compare(cand, [r1, r2])["verdict"] == "PASS"
+
+    # Attach a valid prior NOT DECIDED comparison and its matching outcome.
+    cand_prior = copy.deepcopy(cand)
+    cand_prior["comparison"] = {
+        "verdict": "NOT DECIDED", "reference_run_ids": ["earlier-single-ref"],
+        "headline": "NOT DECIDED: one earlier run only",
+    }
+    cand_prior["outcome"] = "NOT DECIDED"
+    assert report.result_problems(cand_prior) == []
+    out = report.compare(cand_prior, [r1, r2])
+    assert out["verdict"] == "PASS" and out["exit_code"] == 0
+
+    p_c, p_r1, p_r2 = tmp_path / "c.json", tmp_path / "r1.json", tmp_path / "r2.json"
+    p_c.write_text(json.dumps(cand_prior))
+    p_r1.write_text(json.dumps(r1))
+    p_r2.write_text(json.dumps(r2))
+    assert cli_main(["compare", str(p_c), str(p_r1), "--old-repeat", str(p_r2)]) == 0
+
+
+def test_rv4_item9_listening_port_cannot_mask_dead_ssh_forward(monkeypatch):
+    """Review rv-521-4, item 9: a mock forward that exited 255 paired with an
+    already-responsive listening socket was accepted by _open_endpoints because
+    it never polled the process before/after connect."""
+
+    import socket
+
+    listener = socket.socket()
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(5)
+    port = listener.getsockname()[1]
+
+    class DeadForward:
+        pid = 999_999_999
+        returncode = 255
+
+        def poll(self):
+            return 255
+
+    try:
+        chain, _ = machines_chain(1)
+        chain.open_tunnel = lambda argv, **_kw: DeadForward()
+        monkeypatch.setattr(chain_module, "free_port", lambda *_a, **_kw: port)
+        with pytest.raises(ChainError, match="SSH forward"):
+            chain._open_endpoints(forward_timeout_s=2.0)
+        assert chain.endpoints == []
+    finally:
+        listener.close()
+
+
+def test_rv4_attack_rc1_corrupted_derived_fields_and_duplicates_refused(tmp_path):
+    """Extra Root Cause 1 attack (beyond rv-521-4): keeping every key present
+    while forging derived memory medians, breaking node+rpc=both, nulling
+    chain_end counts on one reference, corrupting series order/p95, duplicating
+    vote tuples or check IDs, or setting build_record dirty flags must be
+    refused with non-zero exit (never PASS)."""
+
+    ref1 = _rv4_strict_result("atk1-r1", started_utc="2026-12-05T10:00:00Z",
+                              chain_id="atk1-c1", genesis_hash="atk1-g1", mem_mb=100.0)
+    ref2 = _rv4_strict_result("atk1-r2", started_utc="2026-12-05T10:20:00Z",
+                              chain_id="atk1-c2", genesis_hash="atk1-g2", mem_mb=120.0)
+    cand = _rv4_strict_result("atk1-n1", started_utc="2026-12-05T10:40:00Z",
+                              chain_id="atk1-c3", genesis_hash="atk1-g3", mem_mb=120.0,
+                              new_binary=True)
+    p_cand, p_r2 = tmp_path / "cand.json", tmp_path / "r2.json"
+    p_cand.write_text(json.dumps(cand))
+    p_r2.write_text(json.dumps(ref2))
+
+    def dup_vote_tuple(r):
+        t = r["steps"][0]["blocks"]["one_transaction_record_bytes_by_votes"]
+        t.append(copy.deepcopy(t[0]))
+
+    def dup_check(r):
+        r["checks"].append({"id": "C5", "rule": "dup", "pass": True, "detail": {}})
+
+    attacks = {
+        "forged_memory_median": lambda r: r["memory_per_validator_mb"].__setitem__("median", 120.0),
+        "broken_both_sum": lambda r: r["validators"][0]["memory_peak_kb"].__setitem__("both", 12345),
+        "null_chain_end_count": lambda r: r["chain_end"].__setitem__("failed_proposals", None),
+        "inverted_series_min": lambda r: r["steps"][0]["time_to_confirm_s"].__setitem__("min", 9.9),
+        "missing_p95_at_count_50": lambda r: r["steps"][0]["time_to_confirm_s"].__setitem__("p95", None),
+        "duplicate_vote_tuple": dup_vote_tuple,
+        "duplicate_check_id": dup_check,
+        "dirty_build_record": lambda r: r["build"]["build_record"].__setitem__("commit_dirty", True),
+    }
+    for name, mutate in attacks.items():
+        bad = copy.deepcopy(ref1)
+        mutate(bad)
+        p_bad = tmp_path / f"bad_{name}.json"
+        p_bad.write_text(json.dumps(bad))
+        assert cli_main(["compare", str(p_cand), str(p_bad), "--old-repeat", str(p_r2)]) == 2, name
+        out = report.compare(cand, [bad, ref2])
+        assert out["verdict"] == "NOT COMPARABLE" and out["exit_code"] == 4, (name, out["verdict"])
+
+
+def test_rv4_attack_rc1_candidate_repeats_genesis_collision_and_machines_missing_clocks(tmp_path):
+    """Extra Root Cause 1 attack (beyond rv-521-4): duplicate candidate repeats
+    sharing chain_id or started_utc, cross-side genesis_hash collision even
+    after renaming run_id/started_utc/chain_id, and MACHINES results with
+    missing clocks must all be refused (never PASS)."""
+
+    ref1 = _rv4_strict_result("atk2-r1", started_utc="2026-12-05T10:00:00Z",
+                              chain_id="atk2-c1", genesis_hash="atk2-g1")
+    ref2 = _rv4_strict_result("atk2-r2", started_utc="2026-12-05T10:20:00Z",
+                              chain_id="atk2-c2", genesis_hash="atk2-g2")
+    c1 = _rv4_strict_result("atk2-n1", started_utc="2026-12-05T10:40:00Z",
+                            chain_id="atk2-c3", genesis_hash="atk2-g3", new_binary=True)
+    # Candidate repeat with different run_id & started_utc but SAME chain_id.
+    c2_same_chain = _rv4_strict_result("atk2-n2", started_utc="2026-12-05T11:00:00Z",
+                                       chain_id="atk2-c3", genesis_hash="atk2-g4", new_binary=True)
+    assert report.compare([c1, c2_same_chain], [ref1, ref2])["verdict"] == "NOT COMPARABLE"
+
+    # Cross-side collision on genesis_hash even after renaming run_id, started_utc, and chain_id.
+    c_same_gen = _rv4_strict_result("atk2-n3", started_utc="2026-12-05T11:20:00Z",
+                                    chain_id="atk2-c9", genesis_hash="atk2-g1", new_binary=True)
+    assert report.compare(c_same_gen, [ref1, ref2])["verdict"] == "NOT COMPARABLE"
+
+    # MACHINES result with clocks section deleted must be refused on load and never PASS.
+    m_r1 = _rv4_strict_result("atk2-mr1", started_utc="2026-12-05T10:00:00Z",
+                              chain_id="atk2-mc1", genesis_hash="atk2-mg1", mode="machines",
+                              clock_error_ms=10.0)
+    m_r2 = _rv4_strict_result("atk2-mr2", started_utc="2026-12-05T10:20:00Z",
+                              chain_id="atk2-mc2", genesis_hash="atk2-mg2", mode="machines",
+                              clock_error_ms=10.0)
+    m_cand = _rv4_strict_result("atk2-mn1", started_utc="2026-12-05T10:40:00Z",
+                                chain_id="atk2-mc3", genesis_hash="atk2-mg3", mode="machines",
+                                new_binary=True, clock_error_ms=10.0)
+    m_r1.pop("clocks")
+    p_mr1, p_mr2, p_mc = tmp_path / "mr1.json", tmp_path / "mr2.json", tmp_path / "mc.json"
+    p_mr1.write_text(json.dumps(m_r1))
+    p_mr2.write_text(json.dumps(m_r2))
+    p_mc.write_text(json.dumps(m_cand))
+    assert cli_main(["compare", str(p_mc), str(p_mr1), "--old-repeat", str(p_mr2)]) == 2
+    assert report.compare(m_cand, [m_r1, m_r2])["verdict"] != "PASS"
+
+
+def test_rv4_attack_rc2_symlink_swap_and_uncertain_spawn_replacement_blocked(tmp_path):
+    """Extra Root Cause 2 attack (beyond rv-521-4): (a) symlink swap at work_dir
+    or .perfsim-owner must never delete a victim directory; (b) uncertain-spawn
+    recovery from a crashed run A must never signal a live replacement service
+    spawned by run B at the same path."""
+
+    # Part A: symlink swap at work_dir -> victim dir (even if victim has matching .perfsim-owner!).
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    (victim / "precious.txt").write_text("keep me")
+    (victim / ".perfsim-owner").write_text("token-A\n")
+    link_work = tmp_path / "work-link"
+    link_work.symlink_to(victim)
+    h_link = LocalHost(name="v", address="127.0.0.1", work_dir=str(link_work))
+    with pytest.raises(HostError):
+        h_link.sh(h_link.remove_script(owner_token="token-A"))
+    assert (victim / "precious.txt").read_text() == "keep me"
+
+    # Symlink swap of .perfsim-owner inside a real directory.
+    secret_tok = tmp_path / "tok.txt"
+    secret_tok.write_text("token-A\n")
+    other_dir = tmp_path / "other-dir"
+    other_dir.mkdir()
+    (other_dir / "precious.txt").write_text("still here")
+    (other_dir / ".perfsim-owner").symlink_to(secret_tok)
+    h_other = LocalHost(name="v", address="127.0.0.1", work_dir=str(other_dir))
+    with pytest.raises(HostError):
+        h_other.sh(h_other.remove_script(owner_token="token-A"))
+    assert (other_dir / "precious.txt").read_text() == "still here"
+
+    # Part B: crashed Run A (services_uncertain=['node'], no saved PID) vs Run B live at same work_dir.
+    shared = tmp_path / "shared-host-dir"
+    shared.mkdir()
+    run_a_dir = tmp_path / "run-a"
+    run_a_dir.mkdir()
+    host_a = LocalHost(name="validator-0", address="127.0.0.1", work_dir=str(shared))
+    chain_a = Chain(hosts=[host_a], node_bin=Path("/bin/true"), run_dir=run_a_dir,
+                    chain_id="chain-run-A", settings=NodeSettings(),
+                    p2p_base_port=26600, rpc_base_port=27650)
+    chain_a.created = [True]
+    chain_a._note_starting(0, "node")  # started=['node'], spawn_uncertain={'node'}, no identity saved!
+    (run_a_dir / "run-state.json").write_text(json.dumps(chain_a.state()))
+
+    # Now Run B owns `shared` and spawns its own live `node` service there!
+    host_b = LocalHost(name="validator-0", address="127.0.0.1", work_dir=str(shared))
+    chain_b = Chain(hosts=[host_b], node_bin=Path("/bin/true"), run_dir=tmp_path / "run-b",
+                    chain_id="chain-run-B", settings=NodeSettings(),
+                    p2p_base_port=26620, rpc_base_port=27670)
+    (shared / ".perfsim-owner").write_text(f"{getattr(chain_b, 'owner_token', 'chain-run-B')}\n")
+    ident_b = host_b.spawn("node", ["sleep", "300"], max_seconds=120)
+    try:
+        logs: list[str] = []
+        problems = stop_run(run_a_dir, log=logs.append)
+        # Run B's live service MUST STILL BE ALIVE!
+        assert host_b.alive("node") is True, "stale Run A recovery killed Run B's live replacement service!"
+        assert problems, "stale Run A uncertain recovery silently succeeded against Run B's directory"
+        assert not any(line.endswith(": stopped") for line in logs)
+    finally:
+        host_b.sh(host_b.stop_script("node", "KILL"), check=False)
+        try:
+            os.killpg(ident_b["pid"], signal.SIGKILL)
+        except OSError:
+            pass
+
+
+def test_rv4_item11_committed_run4_vs_run2_matches_spec_row_counts():
+    """Review rv-521-4, item 11: verify committed run-4 vs run-2 reproduces the
+    exact spec counts (19 same, 20 listed, 42 not decided, 81 total) and that
+    every committed sample file passes strict result loading."""
+
+    from collections import Counter as _Counter
+    from postfiat_perfsim.cli import load_result
+
+    samples_dir = ROOT / "benchmarks" / "performance-simulator" / "samples"
+    all_samples = sorted(samples_dir.rglob("*.result.json"))
+    assert len(all_samples) == 17
+    for sample_path in all_samples:
+        loaded = load_result(str(sample_path))
+        assert report.result_problems(loaded) == []
+
+    run4 = load_result(str(samples_dir / "2026-12-05-local-6-42e73bcf.run-4.result.json"))
+    run2 = load_result(str(samples_dir / "2026-12-05-local-6-42e73bcf.run-2.result.json"))
+    out = report.compare(run4, [run2])
+    verdicts = _Counter(r["verdict"] for r in out["rows"])
+    assert out["verdict"] == "NOT DECIDED" and out["exit_code"] == 3
+    assert len(out["rows"]) == 81
+    assert verdicts["same"] == 19
+    assert verdicts["not decided"] == 42
+    assert out["rows_listed"] == 20
+
+

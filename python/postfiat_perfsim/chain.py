@@ -9,8 +9,10 @@ reach another chain.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
+import secrets
 import shlex
 import fcntl
 import signal
@@ -239,6 +241,30 @@ class NodeSettings:
         return changed
 
 
+SCHEMA_RUN_STATE = "postfiat-performance-simulator-run-state-v3"
+
+
+def current_boot_id() -> str | None:
+    """Unique UUID of this Linux boot, fixed until reboot."""
+
+    try:
+        value = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        return value or None
+    except OSError:
+        return None
+
+
+def process_has_env(pid: int, key: str, value: str) -> bool:
+    """True only when `/proc/<pid>/environ` is readable and carries `key=value`."""
+
+    target = f"{key}={value}".encode()
+    try:
+        raw = Path(f"/proc/{int(pid)}/environ").read_bytes()
+    except (OSError, ValueError):
+        return False
+    return target in raw.split(b"\x00")
+
+
 def process_starttime(pid: int) -> int | None:
     """When a process on this machine started: field 22 of its `/proc` stat,
     fixed for the life of the process. None when there is no such process."""
@@ -263,47 +289,99 @@ def process_alive_with_starttime(pid: int, starttime: int | None) -> bool:
         return False
 
 
+def tunnel_process_state(entry: dict[str, Any]) -> str:
+    """Verify a saved SSH forward entry against saved `boot_id`, `owner_token`,
+    and `(pid, starttime)`.
+
+    Returns:
+    - `rebooted`: host rebooted since the forward started (old forward is gone);
+    - `gone`: no live non-zombie process has `pid`;
+    - `reused`: `pid` now has a different `starttime` (kernel reassigned it);
+    - `ours`: exact `(boot_id, pid, starttime)` AND `POSTFIAT_PERFSIM_TUNNEL_OWNER` matches;
+    - `unverified`: live process matches `(boot_id, pid, starttime)` yet lacks a
+      verifiable `POSTFIAT_PERFSIM_TUNNEL_OWNER`, or entry lacks saved tokens.
+    """
+
+    pid = entry.get("pid")
+    starttime = entry.get("starttime")
+    boot_id = entry.get("boot_id")
+    owner_token = entry.get("owner_token")
+    if (pid is None or starttime is None
+            or not isinstance(boot_id, str) or not boot_id.strip()
+            or not isinstance(owner_token, str) or not owner_token.strip()):
+        return "unverified_missing_token"
+    cur_boot = current_boot_id()
+    if cur_boot is None:
+        return "unverified"
+    if cur_boot != boot_id:
+        return "rebooted"
+    try:
+        with open(f"/proc/{int(pid)}/stat") as handle:
+            fields = handle.read().rsplit(") ", 1)[1].split()
+    except (OSError, ValueError, IndexError):
+        return "gone"
+    if fields[0] == "Z":
+        return "gone"
+    try:
+        now_start = int(fields[19])
+    except (ValueError, IndexError):
+        return "unverified"
+    if now_start != int(starttime):
+        return "reused"
+    if process_has_env(int(pid), "POSTFIAT_PERFSIM_TUNNEL_OWNER", owner_token):
+        return "ours"
+    return "unverified"
+
+
 def port_closed(port: int) -> bool:
     return ports_free([port])
 
 
 def close_tunnel_entry(entry: dict[str, Any], *, process: Any = None,
                        wait_s: float = 10.0) -> str | None:
-    """End one SSH forward by verified `(pid, starttime)` (checked immediately
-    before every signal), wait for exit, escalate to SIGKILL if needed, wait
-    again, and verify its local port is released. Shared by normal cleanup and
-    post-crash `stop_run` recovery."""
+    """End one SSH forward by verified `(boot_id, owner_token, pid, starttime)`
+    (re-checked immediately before every signal), wait for exit, escalate to
+    SIGKILL if needed, wait again, and verify its local port is released.
+    Shared by normal cleanup and post-crash `stop_run` recovery."""
 
-    pid, starttime = entry.get("pid"), entry.get("starttime")
-    if process_alive_with_starttime(pid, starttime):
+    state = tunnel_process_state(entry)
+    pid = entry.get("pid")
+    if state == "rebooted":
+        return None
+    if state == "unverified_missing_token":
+        return (f"forward entry for pid {pid} lacks saved boot_id or owner_token; "
+                "refusing to signal an unverified process")
+    if state == "unverified":
+        return (f"forward pid {pid} could not be verified as owned by this run; "
+                "refusing to signal")
+    if state == "ours":
         try:
             if process is not None:
-                if process_alive_with_starttime(pid, starttime):
+                if tunnel_process_state(entry) == "ours":
                     process.terminate()
                 try:
                     process.wait(timeout=wait_s)
                 except subprocess.TimeoutExpired:
-                    if process_alive_with_starttime(pid, starttime):
+                    if tunnel_process_state(entry) == "ours":
                         process.kill()
                     process.wait(timeout=10)
             else:
-                # Re-verify identity immediately before SIGTERM.
-                if process_alive_with_starttime(pid, starttime):
-                    os.kill(pid, signal.SIGTERM)
+                if tunnel_process_state(entry) == "ours":
+                    os.kill(int(pid), signal.SIGTERM)
                 deadline = time.monotonic() + wait_s
-                while process_alive_with_starttime(pid, starttime) and time.monotonic() < deadline:
-                    time.sleep(0.1)
-                # Re-verify identity immediately before SIGKILL.
-                if process_alive_with_starttime(pid, starttime):
-                    os.kill(pid, signal.SIGKILL)
+                while tunnel_process_state(entry) in ("ours", "unverified") and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                if tunnel_process_state(entry) == "ours":
+                    os.kill(int(pid), signal.SIGKILL)
                     kill_deadline = time.monotonic() + 5.0
-                    while process_alive_with_starttime(pid, starttime) and time.monotonic() < kill_deadline:
-                        time.sleep(0.1)
+                    while tunnel_process_state(entry) in ("ours", "unverified") and time.monotonic() < kill_deadline:
+                        time.sleep(0.05)
         except ProcessLookupError:
             pass
         except OSError as error:
             return f"{type(error).__name__}: {error}"[:200]
-        if process_alive_with_starttime(pid, starttime):
+        final_state = tunnel_process_state(entry)
+        if final_state in ("ours", "unverified"):
             return f"forward pid {pid} is still running after SIGKILL"
     if entry.get("local_port") and not port_closed(entry["local_port"]):
         return f"127.0.0.1:{entry['local_port']} is still held after the forward was ended"
@@ -335,6 +413,7 @@ class Chain:
     binary_revision: str | None = None
     build_profile: str | None = None
     service_limit_s: int | None = None
+    owner_token: str = ""
     # The SSH forwards to the validators' RPCs, by host, local port, remote port
     # and the identity of the client process that holds them.
     tunnels: list[dict[str, Any]] = field(default_factory=list)
@@ -352,9 +431,13 @@ class Chain:
     # Called whenever `created` or `started` changes: the run rewrites `run-state.json`.
     on_change: Callable[[], None] | None = None
     # How an SSH forward is started; the real `ssh` unless a test puts a fake here.
-    open_tunnel: Callable[[Sequence[str]], Any] | None = None
+    open_tunnel: Callable[..., Any] | None = None
 
     def __post_init__(self) -> None:
+        if not self.owner_token:
+            self.owner_token = self.chain_id or secrets.token_hex(12)
+        for host in self.hosts:
+            host.owner_token = self.owner_token
         self.created = [False] * self.count
         self.created_uncertain = [False] * self.count
         self.started = [[] for _ in self.hosts]
@@ -487,22 +570,25 @@ class Chain:
         folder that is there is not this run's, empty or not, and the run fails
         rather than write into it or ever remove it.
 
-        Records `.perfsim-owner` (the run's unique chain id) inside the newly
+        Records `.perfsim-owner` (the run's unique owner token) inside the newly
         created work folder, and records `.perfsim-created-parent` ONLY when
         this run itself created the parent directory so cleanup never calls
-        `rmdir` on a pre-existing parent."""
+        `rmdir` on a pre-existing parent. Exits 17 on SSH only when `mkdir`
+        definitively refused before creating the folder."""
 
         host = self.hosts[index]
         work = shlex.quote(host.work_dir)
+        owner = shlex.quote(self.owner_token)
         if host.kind == "local":
-            return f"mkdir -p {work}/bin && chmod 0700 {work}"
+            return (f"mkdir -p {work}/bin && chmod 0700 {work} && "
+                    f"printf '%s\\n' {owner} > {work}/.perfsim-owner")
         parent = shlex.quote(str(Path(host.work_dir).parent))
-        owner = shlex.quote(self.chain_id)
         return (
-            f"created_parent=0; if [ ! -d {parent} ]; then mkdir -p -- {parent} || exit 1; created_parent=1; fi; "
-            f"mkdir -m 0700 -- {work} && mkdir -- {work}/bin && "
+            f"created_parent=0; if [ ! -d {parent} ]; then mkdir -p -- {parent} || exit 17; created_parent=1; fi; "
+            f"mkdir -m 0700 -- {work} || exit 17; "
             f"printf '%s\\n' {owner} > {work}/.perfsim-owner && "
-            f"if [ \"$created_parent\" = 1 ]; then : > {work}/.perfsim-created-parent; fi"
+            f"if [ \"$created_parent\" = 1 ]; then : > {work}/.perfsim-created-parent; fi && "
+            f"mkdir -- {work}/bin"
         )
 
     def clear_ready_script(self, index: int) -> str:
@@ -586,14 +672,18 @@ class Chain:
 
     def _deploy_one(self, index: int, binary_sha256: str) -> None:
         host = self.hosts[index]
-        # The folder is this run's from the moment this succeeds, and not before.
-        # If the SSH transport drops without an acknowledgement, record
-        # `created_uncertain` so recovery checks `.perfsim-owner` before touching it.
+        # Persist `created_uncertain` BEFORE issuing the remote mkdir so even an
+        # in-flight controller SIGKILL leaves recovery able to verify `.perfsim-owner`
+        # and clean up any folder this run created without touching another run's.
+        if host.kind != "local":
+            self.created_uncertain[index] = True
+            self._changed()
         try:
             host.sh(self.make_folder_script(index), timeout=60.0)
         except HostError as error:
-            if host.kind != "local" and _is_uncertain_transport_error(error):
-                self.created_uncertain[index] = True
+            if host.kind != "local" and "command failed (17)" in str(error):
+                # Definitive pre-creation refusal: nothing was created by this run.
+                self.created_uncertain[index] = False
                 self._changed()
             raise
         self.created[index] = True
@@ -646,7 +736,10 @@ class Chain:
                 out = host.sh(self.ready_count_script(index), timeout=30.0, check=False)
                 if out.strip() == "2":
                     break
-                if not host.alive("node") or not host.alive("rpc"):
+                if (not host.alive("node", expected_identity=self.identities[index].get("node"),
+                                   owner_token=self.owner_token)
+                        or not host.alive("rpc", expected_identity=self.identities[index].get("rpc"),
+                                          owner_token=self.owner_token)):
                     raise ChainError(f"{host.name}: a service stopped before it was ready; "
                                      f"see {host.work_dir}/node.log and rpc.log")
                 if time.monotonic() > deadline:
@@ -677,18 +770,26 @@ class Chain:
         index = self.index_of(host)
         for name in names:
             allow_absent = name in self.spawn_uncertain[index]
+            expected = self.identities[index].get(name)
             try:
-                host.sh(host.stop_script(name, "TERM", allow_absent=allow_absent), timeout=60.0)
+                host.sh(host.stop_script(name, "TERM", allow_absent=allow_absent,
+                                         expected_identity=expected, owner_token=self.owner_token),
+                        timeout=60.0)
             except HostError as error:
                 problems.append({"host": host.name, "phase": f"stop {name}", "error": str(error)[:200]})
         deadline = time.monotonic() + wait_s
         for name in names:
-            while time.monotonic() < deadline and host.alive(name):
+            expected = self.identities[index].get(name)
+            while time.monotonic() < deadline and host.alive(name, expected_identity=expected,
+                                                             owner_token=self.owner_token):
                 time.sleep(0.3)
         for name in names:
             allow_absent = name in self.spawn_uncertain[index]
+            expected = self.identities[index].get(name)
             try:
-                host.sh(host.stop_script(name, "KILL", allow_absent=allow_absent), timeout=60.0)
+                host.sh(host.stop_script(name, "KILL", allow_absent=allow_absent,
+                                         expected_identity=expected, owner_token=self.owner_token),
+                        timeout=60.0)
             except HostError as error:
                 problems.append({"host": host.name, "phase": f"kill {name}", "error": str(error)[:200]})
             else:
@@ -768,11 +869,19 @@ class Chain:
                 "expected_loop_starts": 2}
 
     def _start_tunnel(self, argv: Sequence[str], host: Host, local_port: int, remote_port: int) -> Any:
-        opener = self.open_tunnel or (lambda command: subprocess.Popen(
-            command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
-        process = opener(argv)
+        tunnel_token = f"{self.owner_token}:{host.name}:{local_port}:{remote_port}"
+        tunnel_env = {**os.environ, "POSTFIAT_PERFSIM_TUNNEL_OWNER": tunnel_token}
+        if self.open_tunnel is None:
+            process = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                       env=tunnel_env)
+        else:
+            params = inspect.signature(self.open_tunnel).parameters
+            accepts_env = "env" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            process = self.open_tunnel(argv, env=tunnel_env) if accepts_env else self.open_tunnel(argv)
         entry = {"host": host.name, "local_port": local_port, "remote_port": remote_port,
-                 "pid": process.pid, "starttime": process_starttime(process.pid)}
+                 "pid": process.pid, "starttime": process_starttime(process.pid),
+                 "boot_id": current_boot_id(), "owner_token": tunnel_token}
         self.tunnels.append(entry)
         self._tunnel_processes[local_port] = process
         self._changed()
@@ -785,17 +894,27 @@ class Chain:
                 local_port = free_port(31000 + 20 * index)
                 process = self._start_tunnel(host.tunnel_argv(local_port, self.rpc_port(index)),
                                              host, local_port, self.rpc_port(index))
-                self._endpoints.append(f"127.0.0.1:{local_port}")
-                # The forward is used only once it accepts a connection.
+                # The forward is accepted ONLY while its own ssh process is still
+                # alive (polled both before and after connect) and accepts connections.
                 deadline = time.monotonic() + forward_timeout_s
                 while True:
+                    rc = process.poll()
+                    if rc is not None:
+                        raise ChainError(f"{host.name}: the SSH forward to its RPC exited ({rc})")
                     try:
                         socket.create_connection(("127.0.0.1", local_port), timeout=2.0).close()
-                        break
                     except OSError:
                         if time.monotonic() > deadline or process.poll() is not None:
                             raise ChainError(f"{host.name}: the SSH forward to its RPC did not come up")
                         time.sleep(0.3)
+                        continue
+                    rc_after = process.poll()
+                    if rc_after is not None:
+                        raise ChainError(
+                            f"{host.name}: the SSH forward to its RPC exited ({rc_after}) while "
+                            f"127.0.0.1:{local_port} was answered by another listener")
+                    self._endpoints.append(f"127.0.0.1:{local_port}")
+                    break
             else:
                 self._endpoints.append(f"127.0.0.1:{self.rpc_port(index)}")
 
@@ -871,8 +990,15 @@ class Chain:
             return [pair for pairs in pool.map(ask, range(self.count)) for pair in pairs]
 
     def services_alive(self) -> dict[str, dict[str, bool]]:
-        return {host.name: {"node": host.alive("node"), "rpc": host.alive("rpc")}
-                for host in self.hosts}
+        return {
+            host.name: {
+                "node": host.alive("node", expected_identity=self.identities[index].get("node"),
+                                   owner_token=self.owner_token),
+                "rpc": host.alive("rpc", expected_identity=self.identities[index].get("rpc"),
+                                  owner_token=self.owner_token),
+            }
+            for index, host in enumerate(self.hosts)
+        }
 
     def collect_files(self, index: int) -> list[tuple[str, str]]:
         host = self.hosts[index]
@@ -883,7 +1009,7 @@ class Chain:
                 (f"{host.work_dir}/rpc.log", "rpc.log")]
 
     def remove_script(self, host: Host) -> str:
-        return host.remove_script()
+        return host.remove_script(owner_token=self.owner_token)
 
     def clean_up(self, destination: Path, *, remove_remote: bool) -> dict[str, Any]:
         """Stop everything this run started, fetch its records, remove the
@@ -905,7 +1031,7 @@ class Chain:
             if not self.created[index]:
                 if self.created_uncertain[index] and remove_remote and host.kind != "local":
                     try:
-                        host.sh(host.remove_script(owner_token=self.chain_id), timeout=120.0)
+                        host.sh(host.remove_script(owner_token=self.owner_token), timeout=120.0)
                     except HostError as error:
                         problems.append({"host": host.name, "phase": "remove the run's folder",
                                          "error": str(error)[:200]})
@@ -922,11 +1048,17 @@ class Chain:
             folder = destination / host.name
             folder.mkdir(parents=True, exist_ok=True)
             host_fetch_problems: list[dict[str, Any]] = []
+            service_for_file = {
+                "loop-events.jsonl": "node",
+                "node.log": "node",
+                "rpc.log": "rpc",
+                "samples.jsonl": "sampler",
+            }
             for remote, name in self.collect_files(index):
                 try:
-                    # A record that a service of this run wrote and that is not there is a loss.
-                    wanted = (name == "loop-events.jsonl" and "node" in self.ran[index]) or (
-                        name == "samples.jsonl" and "sampler" in self.ran[index])
+                    # Every log and record produced by a service that ran on this
+                    # host must be collected before the remote directory is removed.
+                    wanted = service_for_file.get(name) in self.ran[index]
                     if not host.get(remote, folder / name, timeout=300.0, check=False) and wanted:
                         host_fetch_problems.append({"host": host.name, "phase": f"fetch {name}",
                                                     "error": "not fetched"})
@@ -970,9 +1102,9 @@ class Chain:
         services it started there and has not stopped (only those are
         signalled), and the forwards it opened on the client."""
 
-        return {"schema": "postfiat-performance-simulator-run-state-v2",
+        return {"schema": SCHEMA_RUN_STATE,
                 "chain_id": self.chain_id,
-                "owner_token": self.chain_id,
+                "owner_token": self.owner_token,
                 "hosts": [{**host.state(), "created": self.created[index],
                            "created_uncertain": self.created_uncertain[index],
                            "services": list(self.started[index]),
@@ -1001,16 +1133,20 @@ class Chain:
         def add(title: str, script: str, repeat: str = "") -> None:
             lines.append((title, host.argv_for(script), repeat))
 
+        placeholder = {"pid": "<pid>", "starttime": "<starttime>", "session": "<pid>",
+                       "boot_id": "<boot_id>", "owner_token": self.owner_token}
+
         def stop(names: Sequence[str], titles: dict[str, str], wait_s: float) -> None:
             """TERM to each, a poll on each, KILL on each: the order `_stop_one` sends them."""
             for name in names:
-                add(f"{titles[name]} (TERM)", host.stop_script(name, "TERM"))
+                add(f"{titles[name]} (TERM)", host.stop_script(
+                    name, "TERM", expected_identity=placeholder, owner_token=self.owner_token))
             for name in names:
                 add(f"poll until the {name} service has ended (every 0.3 s, at most {wait_s:.0f} s)",
-                    host.identity_script(name))
+                    host.identity_script(name, expected_identity=placeholder, owner_token=self.owner_token))
             for name in names:
                 add(f"kill the {name} service if it is still there, and check that nothing of it is left",
-                    host.stop_script(name, "KILL"))
+                    host.stop_script(name, "KILL", expected_identity=placeholder, owner_token=self.owner_token))
 
         def start_both() -> None:
             add("clear the ready files", self.clear_ready_script(index))
@@ -1051,9 +1187,9 @@ class Chain:
         add("read which process the sampler is (its pid, start time and session)",
             host.identity_read_script("sampler"))
         add("ask whether the validator service is still the process the run started",
-            host.identity_script("node"))
+            host.identity_script("node", expected_identity=placeholder, owner_token=self.owner_token))
         add("ask whether the RPC service is still the process the run started",
-            host.identity_script("rpc"))
+            host.identity_script("rpc", expected_identity=placeholder, owner_token=self.owner_token))
         add("read the clock at the end of the run (five times; the shortest round trip is kept)",
             "date +%s%N", "repeated")
         stop(("sampler",), {"sampler": "stop the sampler (before the blocks are read back)"}, 5)

@@ -6,7 +6,17 @@ from collections import Counter
 import math
 from typing import Any
 
-from .stats import nearest_rank, relative_spread_pct
+from . import SCHEMA_RESULT
+from .stats import P95_MIN_COUNT, nearest_rank, relative_spread_pct
+
+SCHEMA_BUILD_RECORD = "postfiat-performance-simulator-build-record-v1"
+CORE_REQUIRED_CHECKS = ("C1", "C2", "C3", "C4", "C5", "C8", "C9")
+UNIQUE_CHECK_IDS = frozenset({"C1", "C2", "C3", "C4", "C5", "C6", "C8", "C9", "C10", "I1"})
+CROSS_CLOCK_FACTORS: dict[tuple[str, ...], float] = {
+    ("blocks", "gap_s"): 2.0,
+    ("time_until_final_s",): 1.0,
+    ("answer_return_s",): 1.0,
+}
 
 # Tolerances per kind of number, each justified by what two runs of the same
 # code were measured to differ by (performance-simulator-v1, Section 11).
@@ -333,6 +343,103 @@ def is_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_nonempty_str(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _series_problems(series: Any, label: str, *, require_present: bool = False) -> list[str]:
+    """Validate one summary-statistic series object read by comparison."""
+    if not isinstance(series, dict):
+        return [f"{label} is missing or not an object"]
+    problems: list[str] = []
+    count = series.get("count")
+    if not _is_int(count) or count < 0:
+        return [f"{label}: `count` is missing or not a non-negative integer"]
+    if "too_few_for" in series:
+        too_few = series.get("too_few_for")
+        if not isinstance(too_few, list) or not all(isinstance(x, str) for x in too_few):
+            problems.append(f"{label}: `too_few_for` must be a list of strings")
+        elif len(set(too_few)) != len(too_few):
+            problems.append(f"{label}: `too_few_for` lists a percentile more than once")
+    else:
+        too_few = []
+    if "clock_error_ms_at_most" in series and series["clock_error_ms_at_most"] is not None:
+        bound = series["clock_error_ms_at_most"]
+        if not is_number(bound) or bound < 0:
+            problems.append(f"{label}: `clock_error_ms_at_most` must be null or a non-negative number")
+    withheld_reason = series.get("withheld")
+    if withheld_reason is not None:
+        if not _is_nonempty_str(withheld_reason):
+            problems.append(f"{label}: `withheld` must be a non-empty reason string")
+        if series.get("median") is not None:
+            problems.append(f"{label}: withheld series must not carry a numeric median")
+        return problems
+    if require_present and count == 0:
+        problems.append(f"{label}: has no observations")
+        return problems
+    if count == 0:
+        if series.get("median") is not None:
+            problems.append(f"{label}: count is 0 yet median is {series.get('median')}")
+        return problems
+    stat_values: dict[str, float] = {}
+    for key in ("min", "q1", "median", "q3", "max", "mean"):
+        val = series.get(key)
+        if not is_number(val):
+            problems.append(f"{label}: `{key}` is missing or not a finite number")
+        else:
+            stat_values[key] = float(val)
+    if len(stat_values) == 6:
+        ordered = (stat_values["min"], stat_values["q1"], stat_values["median"],
+                   stat_values["q3"], stat_values["max"])
+        if any(a > b + 1e-9 for a, b in zip(ordered, ordered[1:])):
+            problems.append(f"{label}: summary quantiles are out of order ({ordered})")
+    p95 = series.get("p95")
+    if count >= P95_MIN_COUNT:
+        if not is_number(p95):
+            problems.append(f"{label}: `p95` is required when count is {count} (>= {P95_MIN_COUNT})")
+        elif "median" in stat_values and "max" in stat_values:
+            if float(p95) < stat_values["median"] - 1e-9 or float(p95) > stat_values["max"] + 1e-9:
+                problems.append(f"{label}: `p95` ({p95}) lies outside [median, max]")
+        if isinstance(too_few, list) and "p95" in too_few:
+            problems.append(f"{label}: `too_few_for` names p95 even though count is {count}")
+    else:
+        if p95 is not None:
+            problems.append(f"{label}: `p95` must be null when count is {count} (< {P95_MIN_COUNT})")
+        if isinstance(too_few, list) and "p95" not in too_few:
+            problems.append(f"{label}: `too_few_for` must list p95 when count is {count} (< {P95_MIN_COUNT})")
+    return problems
+
+
+def _vote_entries_problems(entries: Any, label: str) -> list[str]:
+    if not isinstance(entries, list):
+        return [f"{label}: `one_transaction_record_bytes_by_votes` is missing or not a list"]
+    problems: list[str] = []
+    seen: set[tuple[int, ...]] = set()
+    for idx, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            problems.append(f"{label}: vote size entry {idx} is not an object")
+            continue
+        votes = entry.get("votes")
+        if not isinstance(votes, list) or len(votes) != 3 or not all(_is_int(v) and v >= 0 for v in votes):
+            problems.append(f"{label}: vote size entry {idx} has invalid `votes`")
+            continue
+        key = tuple(votes)
+        if key in seen:
+            problems.append(f"{label}: duplicate vote tuple {list(key)}")
+        seen.add(key)
+        blocks = entry.get("blocks")
+        median_bytes = entry.get("median_bytes")
+        if not _is_int(blocks) or blocks <= 0:
+            problems.append(f"{label}: vote tuple {list(key)} has invalid `blocks` count")
+        if not is_number(median_bytes) or median_bytes <= 0:
+            problems.append(f"{label}: vote tuple {list(key)} has invalid `median_bytes`")
+    return problems
+
+
 def _template_step_names(result: dict[str, Any]) -> list[str] | None:
     """The ordered step names declared by the result's embedded template.
 
@@ -350,7 +457,7 @@ def _template_step_names(result: dict[str, Any]) -> list[str] | None:
         return []
     names = []
     for step in steps:
-        if not isinstance(step, dict) or not isinstance(step.get("name"), str) or not step["name"]:
+        if not isinstance(step, dict) or not _is_nonempty_str(step.get("name")):
             return []
         names.append(step["name"])
     return names
@@ -366,7 +473,7 @@ def _step_coverage_problems(run: dict[str, Any], expected_steps: list[str] | Non
         return [f"{prefix}`steps` is missing"]
     actual_names: list[str] = []
     for step in steps:
-        if not isinstance(step, dict) or not isinstance(step.get("name"), str) or not step["name"]:
+        if not isinstance(step, dict) or not _is_nonempty_str(step.get("name")):
             problems.append(f"{prefix}a step is not an object with a name")
             continue
         actual_names.append(step["name"])
@@ -388,44 +495,47 @@ def _step_coverage_problems(run: dict[str, Any], expected_steps: list[str] | Non
                     problems.append(f"{prefix}lacks template step(s) {missing}")
     elif require_complete and not actual_names:
         problems.append(f"{prefix}has no steps")
-    if require_complete:
-        template_map = {
-            step.get("name"): step for step in (dig(run, ("template", "content", "steps")) or [])
-            if isinstance(step, dict)
-        }
-        for step in steps:
-            if not isinstance(step, dict) or not isinstance(step.get("name"), str):
-                continue
-            name = step["name"]
-            tx = step.get("transactions")
-            if not isinstance(tx, dict):
-                problems.append(f"{prefix}step {name}: its transaction counts are missing")
-                continue
-            attempted = tx.get("attempted")
-            confirmed = tx.get("confirmed")
-            if not isinstance(attempted, int) or not isinstance(confirmed, int) or attempted <= 0 or confirmed <= 0:
+    template_map = {
+        step.get("name"): step for step in (dig(run, ("template", "content", "steps")) or [])
+        if isinstance(step, dict)
+    }
+    for step in steps:
+        if not isinstance(step, dict) or not _is_nonempty_str(step.get("name")):
+            continue
+        name = step["name"]
+        workload = step.get("workload")
+        if not isinstance(workload, dict):
+            problems.append(f"{prefix}step {name}: `workload` is missing")
+        tx = step.get("transactions")
+        if not isinstance(tx, dict):
+            problems.append(f"{prefix}step {name}: its transaction counts are missing")
+            continue
+        attempted = tx.get("attempted")
+        confirmed = tx.get("confirmed")
+        if require_complete:
+            if not _is_int(attempted) or not _is_int(confirmed) or attempted <= 0 or confirmed <= 0:
                 problems.append(f"{prefix}step {name}: has no confirmed transactions")
-            workload = step.get("workload")
             if isinstance(workload, dict):
                 if workload.get("complete") is not True:
                     problems.append(f"{prefix}step {name}: workload is not complete "
                                     f"(ended by {workload.get('stop_reason')})")
-                if isinstance(workload.get("recorded"), int) and isinstance(attempted, int) \
-                        and workload["recorded"] != attempted:
-                    problems.append(f"{prefix}step {name}: recorded {workload['recorded']} != attempted {attempted}")
-                if isinstance(workload.get("claimed"), int) and isinstance(workload.get("recorded"), int) \
-                        and workload["claimed"] != workload["recorded"]:
-                    problems.append(f"{prefix}step {name}: claimed {workload['claimed']} != recorded {workload['recorded']}")
+                if not _is_int(workload.get("recorded")) or (_is_int(attempted) and workload["recorded"] != attempted):
+                    problems.append(f"{prefix}step {name}: recorded {workload.get('recorded')} != attempted {attempted}")
+                if not _is_int(workload.get("claimed")) or (_is_int(workload.get("recorded"))
+                                                            and workload["claimed"] != workload["recorded"]):
+                    problems.append(f"{prefix}step {name}: claimed {workload.get('claimed')} != recorded {workload.get('recorded')}")
             fixed = template_map.get(name, {}).get("transactions")
-            if not isinstance(fixed, int):
+            if not _is_int(fixed):
                 asked = dig(step, ("workload", "target", "transactions"))
-                fixed = asked if isinstance(asked, int) else None
-            if fixed is not None and isinstance(attempted, int) and attempted != fixed:
+                fixed = asked if _is_int(asked) else None
+            if fixed is not None and _is_int(attempted) and attempted != fixed:
                 problems.append(f"{prefix}step {name}: {fixed} transactions are asked for; ran {attempted}")
             blocks = step.get("blocks")
-            if isinstance(blocks, dict):
+            if not isinstance(blocks, dict):
+                problems.append(f"{prefix}step {name}: `blocks` is missing")
+            else:
                 bcount = blocks.get("count")
-                if not isinstance(bcount, int) or bcount <= 0:
+                if not _is_int(bcount) or bcount <= 0:
                     problems.append(f"{prefix}step {name}: has no blocks recorded")
     return problems
 
@@ -435,8 +545,16 @@ def machines_of(result: dict[str, Any]) -> list[tuple[Any, Any, Any]]:
 
     out = []
     for item in result.get("validators", []):
+        if not isinstance(item, dict):
+            out.append((None, None, None))
+            continue
         machine = item.get("machine") or {}
+        if not isinstance(machine, dict):
+            out.append((None, None, None))
+            continue
         preflight = machine.get("preflight") or {}
+        if not isinstance(preflight, dict):
+            preflight = {}
         machine_id = machine.get("machine_id_sha256") or preflight.get("machine_id_sha256")
         out.append((machine_id, machine.get("cpu_model"), machine.get("vcpus")))
     return out
@@ -444,56 +562,177 @@ def machines_of(result: dict[str, Any]) -> list[tuple[Any, Any, Any]]:
 
 def identity_problem(run: dict[str, Any]) -> str | None:
     """Why a result does not prove which build made it. None when it does: both
-    binaries verified against a clean checkout."""
+    binaries verified against a clean checkout and a complete build record."""
 
-    build = run.get("build") or {}
+    build = run.get("build")
     name = run.get("run_id")
+    if not isinstance(build, dict):
+        return f"run {name} has no build record"
     if build.get("identity_ok") is not True:
         if build.get("identity_ok") is False:
             return (f"run {name} was made with a binary that is not its checkout's build; its "
                     "numbers have no known source")
         return (f"run {name} does not say that both its binaries are proven to be its checkout's "
                 "build (an older simulator wrote it, or the flag is missing)")
-    if build.get("commit_dirty"):
+    if build.get("commit_dirty") is not False:
         return f"run {name} was made from a checkout with uncommitted changes"
     revision, commit = build.get("binary_reported_revision"), build.get("commit")
-    if not revision or not commit or not commit.startswith(revision):
+    if not _is_nonempty_str(revision) or not _is_nonempty_str(commit) or not commit.startswith(revision):
         return f"run {name} names a binary revision that is not its checkout's commit"
-    binaries = build.get("binaries") or {}
-    for binary in ("node", "sdk"):
-        if (binaries.get(binary) or {}).get("verified") is not True:
+    node_sha = build.get("node_binary_sha256")
+    sdk_sha = build.get("sdk_binary_sha256")
+    if not _is_nonempty_str(node_sha) or not _is_nonempty_str(sdk_sha):
+        return f"run {name} is missing node or sdk binary SHA-256"
+    binaries = build.get("binaries")
+    if not isinstance(binaries, dict):
+        return f"run {name} does not prove where its binaries came from (no binaries table)"
+    for binary, expected_sha in (("node", node_sha), ("sdk", sdk_sha)):
+        entry = binaries.get(binary)
+        if not isinstance(entry, dict) or entry.get("verified") is not True:
             return (f"run {name} does not prove where its {binary} binary came from "
                     "(no verified build record)")
+        if not _is_nonempty_str(entry.get("sha256")) or entry.get("sha256") != expected_sha:
+            return (f"run {name} has a missing or mismatched nested {binary} binary SHA-256")
+    if binaries["node"].get("reported_revision") != revision:
+        return f"run {name} has mismatched nested node reported_revision"
+    record = build.get("build_record")
+    if not isinstance(record, dict):
+        return f"run {name} does not include its serialized build_record"
+    if record.get("schema") != SCHEMA_BUILD_RECORD:
+        return f"run {name} has an invalid build_record schema"
+    if record.get("commit") != commit:
+        return f"run {name} build_record commit does not match build commit"
+    if record.get("commit_dirty") is not False:
+        return f"run {name} build_record says the binaries were built from a dirty checkout"
+    if record.get("checkout_changed_during_the_build") is not False:
+        return f"run {name} build_record says the checkout changed during the build"
+    for binary, expected_sha in (("node", node_sha), ("sdk", sdk_sha)):
+        rec_sha = record.get(f"{binary}_binary_sha256")
+        if not _is_nonempty_str(rec_sha) or rec_sha != expected_sha:
+            return (f"run {name} build_record is missing or disagrees on {binary}_binary_sha256")
     return None
 
 
+def _validators_and_memory_problems(result: dict[str, Any], *, require_memory_present: bool,
+                                    prefix: str = "") -> list[str]:
+    """Validate `validators` and `memory_per_validator_mb` and their agreement."""
+    problems: list[str] = []
+    declared_validators = dig(result, ("chain", "validators"))
+    validators = result.get("validators")
+    if not isinstance(validators, list):
+        return [f"{prefix}`validators` is missing"]
+    if _is_int(declared_validators) and len(validators) != declared_validators:
+        problems.append(f"{prefix}`validators` has {len(validators)} entries where chain declares {declared_validators}")
+    seen_names: set[str] = set()
+    validator_mems_mb: list[float] = []
+    for idx, item in enumerate(validators):
+        if not isinstance(item, dict) or not _is_nonempty_str(item.get("name")):
+            problems.append(f"{prefix}validator {idx} is not an object with a name")
+            continue
+        vname = item["name"]
+        if vname in seen_names:
+            problems.append(f"{prefix}validator `{vname}` is listed more than once")
+        seen_names.add(vname)
+        peak = item.get("memory_peak_kb")
+        if not isinstance(peak, dict):
+            problems.append(f"{prefix}validator `{vname}` lacks `memory_peak_kb`")
+            continue
+        node_kb, rpc_kb, both_kb = peak.get("node"), peak.get("rpc"), peak.get("both")
+        sim_kb = peak.get("both_at_one_sample")
+        if is_number(node_kb) and is_number(rpc_kb) and is_number(both_kb):
+            if abs(float(both_kb) - (float(node_kb) + float(rpc_kb))) > 1e-6:
+                problems.append(f"{prefix}validator `{vname}` memory_peak_kb.both ({both_kb}) "
+                                f"!= node ({node_kb}) + rpc ({rpc_kb})")
+        if is_number(both_kb) and float(both_kb) > 0:
+            validator_mems_mb.append(float(both_kb) / 1024.0)
+        elif require_memory_present:
+            problems.append(f"{prefix}validator `{vname}` lacks positive memory_peak_kb.both")
+        if require_memory_present:
+            if not (is_number(node_kb) and float(node_kb) > 0 and is_number(rpc_kb) and float(rpc_kb) > 0):
+                problems.append(f"{prefix}validator `{vname}` lacks positive node/rpc memory peaks")
+            if not (is_number(sim_kb) and float(sim_kb) > 0):
+                problems.append(f"{prefix}validator `{vname}` lacks positive simultaneous memory peak")
+    memory = result.get("memory_per_validator_mb")
+    if not isinstance(memory, dict):
+        problems.append(f"{prefix}`memory_per_validator_mb` is missing")
+        return problems
+    mem_median = memory.get("median")
+    mem_max = memory.get("max")
+    mem_count = memory.get("count")
+    if require_memory_present:
+        if not is_number(mem_median) or float(mem_median) <= 0:
+            problems.append(f"{prefix}`memory_per_validator_mb.median` is missing or not positive")
+        if not is_number(mem_max) or float(mem_max) <= 0:
+            problems.append(f"{prefix}`memory_per_validator_mb.max` is missing or not positive")
+    if mem_count is not None:
+        if not _is_int(mem_count) or mem_count < 0:
+            problems.append(f"{prefix}`memory_per_validator_mb.count` is not a non-negative integer")
+        elif validator_mems_mb and mem_count != len(validator_mems_mb):
+            problems.append(f"{prefix}`memory_per_validator_mb.count` ({mem_count}) != "
+                            f"validators with memory ({len(validator_mems_mb)})")
+    if validator_mems_mb and is_number(mem_median):
+        expected_med = round(nearest_rank(validator_mems_mb, 50), 1)
+        if abs(float(mem_median) - expected_med) > 0.15:
+            problems.append(f"{prefix}`memory_per_validator_mb.median` ({mem_median}) disagrees "
+                            f"with validators' peaks ({expected_med})")
+    if validator_mems_mb and is_number(mem_max):
+        expected_max = round(max(validator_mems_mb), 1)
+        if abs(float(mem_max) - expected_max) > 0.15:
+            problems.append(f"{prefix}`memory_per_validator_mb.max` ({mem_max}) disagrees "
+                            f"with validators' peaks ({expected_max})")
+    return problems
+
+
 def comparability(new_runs: list[dict[str, Any]], old_runs: list[dict[str, Any]]) -> list[str]:
-    reasons = []
+    reasons: list[str] = []
     everything = new_runs + old_runs
     for title, path in (("mode", ("mode",)), ("template", ("template", "sha256")),
                         ("validators", ("chain", "validators"))):
         values = {str(dig(run, path)) for run in everything}
         if len(values) > 1:
             reasons.append(f"{title} differs: {sorted(values)}")
-    # Repeats must be separate runs, and a candidate cannot serve as its own reference.
-    side_keys: dict[str, set[tuple[Any, Any]]] = {"new": set(), "old": set()}
-    side_ids: dict[str, set[str]] = {"new": set(), "old": set()}
+    # Every run must identify a real, distinct execution: distinct run_id,
+    # distinct started_utc, distinct chain_id, and (when present) distinct genesis_hash.
+    seen_side: dict[str, dict[str, set[str]]] = {
+        side: {"run_id": set(), "started_utc": set(), "chain_id": set(), "genesis_hash": set()}
+        for side in ("new", "old")
+    }
     for side, runs in (("new", new_runs), ("old", old_runs)):
         for run in runs:
             run_id = run.get("run_id")
-            key = (run_id, run.get("started_utc"))
-            if key in side_keys[side] or (isinstance(run_id, str) and run_id and run_id in side_ids[side]):
-                reasons.append(f"the same run is given twice on the {side} side ({run_id}): "
-                               "repeats must be separate runs; of one file the spread is zero by construction")
-            side_keys[side].add(key)
-            if isinstance(run_id, str) and run_id:
-                side_ids[side].add(run_id)
+            started_utc = run.get("started_utc")
+            chain_id = dig(run, ("chain", "chain_id"))
+            genesis_hash = dig(run, ("chain", "genesis_hash"))
+            if not _is_nonempty_str(run_id):
+                reasons.append(f"a run on the {side} side lacks `run_id`")
+            if not _is_nonempty_str(started_utc):
+                reasons.append(f"the {side} run {run_id} lacks `started_utc`")
+            if not _is_nonempty_str(chain_id):
+                reasons.append(f"the {side} run {run_id} lacks `chain.chain_id`")
+            checks_fields = [("run_id", run_id), ("started_utc", started_utc), ("chain_id", chain_id)]
+            if _is_nonempty_str(genesis_hash):
+                checks_fields.append(("genesis_hash", genesis_hash))
+            dup_same = [k for k, v in checks_fields if _is_nonempty_str(v) and v in seen_side[side][k]]
+            if dup_same:
+                reasons.append(
+                    f"the same run is given twice on the {side} side ({run_id}; shared {', '.join(dup_same)}): "
+                    "repeats must be distinct real runs; of one file the spread is zero by construction")
+            for k, v in checks_fields:
+                if _is_nonempty_str(v):
+                    seen_side[side][k].add(v)
     for run in new_runs:
         run_id = run.get("run_id")
-        key = (run_id, run.get("started_utc"))
-        if key in side_keys["old"] or (isinstance(run_id, str) and run_id and run_id in side_ids["old"]):
-            reasons.append(f"the new run {run_id} is also given as an earlier reference: "
-                           "a candidate cannot be its own reference")
+        started_utc = run.get("started_utc")
+        chain_id = dig(run, ("chain", "chain_id"))
+        genesis_hash = dig(run, ("chain", "genesis_hash"))
+        checks_fields = [("run_id", run_id), ("started_utc", started_utc), ("chain_id", chain_id)]
+        if _is_nonempty_str(genesis_hash):
+            checks_fields.append(("genesis_hash", genesis_hash))
+        dup_cross = [k for k, v in checks_fields if _is_nonempty_str(v) and v in seen_side["old"][k]]
+        if dup_cross:
+            reasons.append(
+                f"the new run {run_id} is also given as an earlier reference (shared {', '.join(dup_cross)}): "
+                "a candidate cannot be its own reference")
     for side, runs in (("new", new_runs), ("old", old_runs)):
         binaries = {(dig(run, ("build", "node_binary_sha256")), dig(run, ("build", "sdk_binary_sha256")),
                      dig(run, ("build", "binary_reported_revision"))) for run in runs}
@@ -506,20 +745,24 @@ def comparability(new_runs: list[dict[str, Any]], old_runs: list[dict[str, Any]]
     for run in old_runs:
         if run.get("pass") is not True or run.get("interrupted"):
             reasons.append(f"the old run {run.get('run_id')} did not pass; a failed run is no reference")
-    # Every reference must have the exact template step set and complete coverage;
-    # the candidate must not duplicate or invent steps outside the template.
-    template_step_sets = [names for names in (_template_step_names(run) for run in everything)
-                          if names is not None]
+        # Every reference must be a strict, complete, self-consistent result record.
+        for prob in result_problems(run):
+            reasons.append(f"the old run {run.get('run_id')}: {prob}")
+    # Every run (new AND old) MUST embed its template step list and agree on it.
     expected_steps: list[str] | None = None
+    template_step_sets: list[list[str]] = []
+    for side_label, runs in (("old", old_runs), ("new", new_runs)):
+        for run in runs:
+            names = _template_step_names(run)
+            if names is None or not names:
+                reasons.append(f"the {side_label} run {run.get('run_id')}: embedded template step list is missing or empty")
+            else:
+                template_step_sets.append(names)
     if template_step_sets:
-        if any(not names for names in template_step_sets):
-            reasons.append("the embedded template step list is missing or empty")
-        elif len({tuple(names) for names in template_step_sets}) > 1:
+        if len({tuple(names) for names in template_step_sets}) > 1:
             reasons.append("the runs do not declare the same template steps")
         else:
             expected_steps = template_step_sets[0]
-    else:
-        reasons.append("no template step list is recorded in the results; step completeness cannot be verified")
     for run in old_runs:
         reasons.extend(_step_coverage_problems(
             run, expected_steps, require_complete=True,
@@ -528,16 +771,42 @@ def comparability(new_runs: list[dict[str, Any]], old_runs: list[dict[str, Any]]
         reasons.extend(_step_coverage_problems(
             run, expected_steps, require_complete=False,
             label=f"the new run {run.get('run_id')}"))
+        # Structural integrity on candidate: never let missing checks, missing/forged
+        # validators/memory summaries, or missing MACHINES clocks masquerade as PASS.
+        if not run.get("error") and not run.get("interrupted"):
+            checks = run.get("checks")
+            if not isinstance(checks, list) or not checks:
+                reasons.append(f"the new run {run.get('run_id')}: `checks` is missing")
+            else:
+                check_ids = [c.get("id") for c in checks if isinstance(c, dict) and _is_nonempty_str(c.get("id"))]
+                missing_checks = [cid for cid in CORE_REQUIRED_CHECKS if cid not in set(check_ids)]
+                if missing_checks:
+                    reasons.append(f"the new run {run.get('run_id')}: missing required check(s) {missing_checks}")
+                dupes = sorted(cid for cid, cnt in Counter(check_ids).items() if cnt > 1 and cid in UNIQUE_CHECK_IDS)
+                if dupes:
+                    reasons.append(f"the new run {run.get('run_id')}: duplicate check(s) {dupes}")
+            reasons.extend(_validators_and_memory_problems(
+                run, require_memory_present=False, prefix=f"the new run {run.get('run_id')}: "))
+            if run.get("mode") == "machines":
+                clocks = run.get("clocks")
+                if not isinstance(clocks, dict) or "error_ms_at_most" not in clocks:
+                    reasons.append(f"the new run {run.get('run_id')}: MACHINES run lacks `clocks.error_ms_at_most`")
     if everything and everything[0].get("mode") == "local":
-        clients = {(dig(run, ("client", "machine_id_sha256")), dig(run, ("client", "cpu_model")),
-                    dig(run, ("client", "vcpus"))) for run in everything}
-        # A result made before the machine id was recorded has None there.
-        ids = {c[0] for c in clients if c[0]}
-        if len(ids) > 1 or len({c[1:] for c in clients}) > 1:
+        clients = [(run.get("run_id"), dig(run, ("client", "machine_id_sha256")),
+                    dig(run, ("client", "cpu_model")), dig(run, ("client", "vcpus")))
+                   for run in everything]
+        missing_local = [rid for rid, mid, cpu, vcpus in clients
+                         if not _is_nonempty_str(mid) or not _is_nonempty_str(cpu) or not _is_int(vcpus) or vcpus <= 0]
+        if missing_local:
+            reasons.append(f"LOCAL run(s) {missing_local} lack client machine identity (`machine_id_sha256`, `cpu_model`, `vcpus`)")
+        elif len({(mid, cpu, vcpus) for _rid, mid, cpu, vcpus in clients}) > 1:
             reasons.append("the local runs were made on different machines")
     elif everything:
         all_machines = [machines_of(run) for run in everything]
-        if any(not entries or any(not entry[0] for entry in entries) for entries in all_machines):
+        declared = dig(everything[0], ("chain", "validators"))
+        if any(not entries or (_is_int(declared) and len(entries) != declared)
+               or any(not _is_nonempty_str(entry[0]) for entry in entries)
+               for entries in all_machines):
             reasons.append("a MACHINES run lacks a machine id for one or more validators, so the "
                            "machines cannot be shown to be the same")
         elif len({tuple(entries) for entries in all_machines}) > 1:
@@ -546,12 +815,16 @@ def comparability(new_runs: list[dict[str, Any]], old_runs: list[dict[str, Any]]
     return reasons
 
 
-def side_value(runs: list[dict[str, Any]], getter) -> tuple[Any, list[Any]]:
-    """The value of one number on one side: the median of its runs, and each run's value."""
+def side_value(runs: list[dict[str, Any]], getter, *, allow_partial: bool = False) -> tuple[Any, list[Any]]:
+    """The value of one number on one side: the median of its runs, and each run's value.
+
+    By default strict: if ANY run on that side lacks a finite number, returns
+    `(None, values)` rather than silently computing a median over the survivors.
+    """
 
     values = [getter(run) for run in runs]
     present = [v for v in values if is_number(v)]
-    if not present:
+    if not present or (not allow_partial and len(present) != len(values)):
         return None, values
     return nearest_rank(present, 50), values
 
@@ -679,21 +952,41 @@ def reference_spread(old_runs, step_names: list[str] | None = None) -> float | N
     return round(nearest_rank(readings, 50), 2) if readings else None
 
 
-def _series_clock_error_s(series_list: list[Any]) -> tuple[float | None, bool]:
-    """Maximum clock error (in seconds) recorded on a list of series dicts.
+def _series_clock_error_s(runs: list[dict[str, Any]], series_list: list[Any],
+                          path: tuple[str, ...]) -> tuple[float | None, bool]:
+    """Maximum clock error (in seconds) for a list of series dicts and runs.
 
-    Returns (seconds, unknown): when any series carries `clock_error_ms_at_most`
-    as None or non-finite, returns (None, True).
+    For cross-clock series (`time_until_final_s`: 1x validator clock error,
+    `blocks.gap_s`: 2x), a missing per-series `clock_error_ms_at_most` is never
+    assumed to be zero: it falls back to `factor * run["clocks"]["error_ms_at_most"]`,
+    and returns `(None, True)` (unknown) if that bound is missing or null on a
+    MACHINES run (or explicitly null on any run).
     """
+    factor = CROSS_CLOCK_FACTORS.get(path, 0.0)
     worst_ms = 0.0
-    for entry in series_list:
-        if not isinstance(entry, dict) or "clock_error_ms_at_most" not in entry:
-            continue
-        bound = entry.get("clock_error_ms_at_most")
-        if not is_number(bound) or bound < 0:
-            return None, True
-        if bound > worst_ms:
-            worst_ms = float(bound)
+    for run, entry in zip(runs, series_list):
+        explicit_present = isinstance(entry, dict) and "clock_error_ms_at_most" in entry
+        explicit_ms: float | None = None
+        if explicit_present:
+            bound = entry.get("clock_error_ms_at_most")
+            if not is_number(bound) or bound < 0:
+                return None, True
+            explicit_ms = float(bound)
+            if explicit_ms > worst_ms:
+                worst_ms = explicit_ms
+        if factor > 0.0:
+            clocks = run.get("clocks") if isinstance(run, dict) else None
+            if isinstance(clocks, dict) and "error_ms_at_most" in clocks:
+                run_bound = clocks.get("error_ms_at_most")
+                if run_bound is None or not is_number(run_bound) or run_bound < 0:
+                    if not explicit_present or run.get("mode") == "machines":
+                        return None, True
+                else:
+                    derived = factor * float(run_bound)
+                    if derived > worst_ms:
+                        worst_ms = derived
+            elif not explicit_present and isinstance(run, dict) and run.get("mode") == "machines":
+                return None, True
     return worst_ms / 1000.0, False
 
 
@@ -807,8 +1100,8 @@ def judge_time(title: str, path: tuple[str, ...], stat: str, direction: str, old
     row.update(old=old, new=new, change_pct=change, spread_pct=spread, noise_pct=noise,
                limit_pct=round(limit, 2), observations=fewest)
     # Carry clock uncertainty into the decision whenever a series depends on two clocks.
-    old_err_s, old_err_unknown = _series_clock_error_s(old_series)
-    new_err_s, new_err_unknown = _series_clock_error_s(new_series)
+    old_err_s, old_err_unknown = _series_clock_error_s(old_runs, old_series, path)
+    new_err_s, new_err_unknown = _series_clock_error_s(new_runs, new_series, path)
     if old_err_unknown or new_err_unknown:
         row.update(verdict="not decided",
                    reason="clock uncertainty is unknown (a validator's clock could not be read)")
@@ -831,14 +1124,35 @@ def judge_time(title: str, path: tuple[str, ...], stat: str, direction: str, old
     if limit > TIME_RESOLVABLE_MAX_PCT:
         lacking.append(WHY_NOISY)
     if not lacking:
-        if clock_uncertainty_pct > 0:
-            if bad is not None and bad - clock_uncertainty_pct > limit:
+        if (old_err_s or 0.0) > 0 or (new_err_s or 0.0) > 0:
+            # Exact interval decision over old_true in [old - old_err_s, old + old_err_s]
+            # and new_true in [new - new_err_s, new + new_err_s]: a verdict holds only
+            # when EVERY allowed pair (old_true, new_true) satisfies it.
+            limit_ratio = round(limit, 2) / 100.0
+            old_lo = old - (old_err_s or 0.0)
+            old_hi = old + (old_err_s or 0.0)
+            new_lo = new - (new_err_s or 0.0)
+            new_hi = new + (new_err_s or 0.0)
+            eps = 1e-12
+            if direction == "lower":
+                proven_worse = old_hi > 0 and new_lo > old_hi * (1.0 + limit_ratio) + eps
+                proven_better = old_lo > 0 and new_hi < old_lo * (1.0 - limit_ratio) - eps
+                proven_same = (old_lo > 0
+                               and new_hi <= old_lo * (1.0 + limit_ratio) + eps
+                               and new_lo >= old_hi * (1.0 - limit_ratio) - eps)
+            else:
+                proven_worse = old_lo > 0 and new_hi < old_lo * (1.0 - limit_ratio) - eps
+                proven_better = old_hi > 0 and new_lo > old_hi * (1.0 + limit_ratio) + eps
+                proven_same = (old_lo > 0
+                               and new_hi <= old_lo * (1.0 + limit_ratio) + eps
+                               and new_lo >= old_hi * (1.0 - limit_ratio) - eps)
+            if proven_worse:
                 row.update(judged=True, decides=True, verdict="worse",
                            evidence="the measured spread of the earlier runs (beyond clock uncertainty)")
-            elif bad is not None and (-bad) - clock_uncertainty_pct > limit:
+            elif proven_better:
                 row.update(judged=True, decides=True, verdict="better",
                            evidence="the measured spread of the earlier runs (beyond clock uncertainty)")
-            elif bad is not None and abs(change) + clock_uncertainty_pct <= limit:
+            elif proven_same:
                 row.update(judged=True, decides=True, verdict="same",
                            evidence="the measured spread of the earlier runs (within clock uncertainty)")
             else:
@@ -888,16 +1202,21 @@ def judge_time(title: str, path: tuple[str, ...], stat: str, direction: str, old
 def judge_memory(name: str, old_runs, new_runs, getter) -> dict[str, Any]:
     old, old_values = side_value(old_runs, getter)
     new, new_values = side_value(new_runs, getter)
+    old_has = [is_number(v) for v in old_values]
+    new_has = [is_number(v) for v in new_values]
     row = {"number": name, "kind": "memory", "old": old, "new": new, "change_pct": None,
            "limit_pct": MEMORY_TOLERANCE_PCT, "spread_pct": None, "verdict": "not measured",
            "decides": False, "reason": None, "judged": False}
-    if old is None and new is None:
+    if not any(old_has) and not any(new_has):
         return row
-    if new is None:
-        row.update(verdict="missing", decides=True)       # the earlier run had it: never a pass
+    if any(old_has) and not all(new_has):
+        row.update(verdict="missing", decides=True,
+                   reason=None if not any(new_has) else "a new run lacks this number")
         return row
-    if old is None:
-        row.update(verdict="not decided", reason="the earlier runs do not have this number")
+    if not all(old_has):
+        row.update(verdict="not decided",
+                   reason=("the earlier runs do not have this number" if not any(old_has)
+                           else "an earlier run lacks this number"))
         return row
     change = round((new - old) / old * 100.0, 2) if old else (0.0 if new == old else None)
     row.update(change_pct=change, judged=True, decides=True)
@@ -910,14 +1229,19 @@ def judge_count(name: str, old_runs, new_runs, getter) -> dict[str, Any]:
     """Something that should be none (failed proposals, view changes, transactions
     not confirmed): from none to some is a regression; a rise from some is listed."""
 
-    old, _old_values = side_value(old_runs, getter)
-    new, _new_values = side_value(new_runs, getter)
+    old, old_values = side_value(old_runs, getter)
+    new, new_values = side_value(new_runs, getter)
+    old_has = [is_number(v) for v in old_values]
+    new_has = [is_number(v) for v in new_values]
     row = {"number": name, "kind": "count", "old": old, "new": new, "change_pct": None,
            "limit_pct": None, "spread_pct": None, "verdict": "not measured", "decides": False,
            "reason": None, "judged": True}
-    if old is None or new is None:
-        row.update(verdict="not decided" if (old is not None or new is not None) else "not measured",
-                   reason=None if (old is not None and new is not None) else "a run does not give this count")
+    if not any(old_has) and not any(new_has):
+        return row
+    if not all(old_has) or not all(new_has):
+        row.update(verdict="not decided", judged=False,
+                   reason=("an earlier run lacks this number" if not all(old_has)
+                           else "a run does not give this count"))
         return row
     row["verdict"] = "worse" if (old == 0 and new > 0) else ("same" if new <= old else "more")
     row["decides"] = row["verdict"] == "worse"
@@ -934,16 +1258,25 @@ def judge_workload(name: str, old_runs, new_runs, step_of) -> dict[str, Any]:
 
     old, old_values = side_value(old_runs, sent)
     new, new_values = side_value(new_runs, sent)
+    workloads = [dig(step_of(run), ("workload",)) for run in old_runs + new_runs]
     asked = [dig(step_of(run), ("workload", "target", "transactions")) for run in old_runs + new_runs]
     row = {"number": name, "kind": "workload", "old": old, "new": new, "change_pct": None,
            "limit_pct": None, "spread_pct": None, "verdict": "info", "decides": False,
            "reason": None, "judged": True}
+    if any(not isinstance(w, dict) for w in workloads):
+        row.update(verdict="not decided", decides=False, judged=False,
+                   reason="a run lacks workload metadata for this step")
+        return row
     if any(dig(step_of(run), ("workload", "complete")) is False for run in new_runs):
         row.update(verdict="different workload", decides=True,
                    reason="the new run did not complete the step's workload")
         return row
-    if any(not isinstance(count, int) for count in asked):
+    if any(not _is_int(count) for count in asked):
         row["reason"] = "the step has no fixed count of transactions"
+        return row
+    if not all(is_number(v) for v in old_values + new_values):
+        row.update(verdict="different workload", decides=True,
+                   reason="a run lacks its transaction count for this step")
         return row
     sent_values = [v for v in old_values + new_values if is_number(v)]
     if len(set(sent_values)) > 1 or (sent_values and sent_values[0] != asked[0]):
@@ -977,11 +1310,11 @@ def why_key(row: dict[str, Any]) -> str:
 
 
 def _candidate_check_state(run: dict[str, Any]) -> tuple[bool, list[str]]:
-    """Return (failed, undecidable_ids) for a candidate run's own checks.
+    """Return (failed, undecidable_ids) for a candidate run's own checks only.
 
-    A valid run whose only non-passing checks are marked `undecidable` (no
-    error, not interrupted, no failed decidable check) is undecided rather
-    than failed, matching `Run.outcome_of` and `run --against`.
+    A prior comparison (and the combined `outcome` derived from it) never
+    contaminates a fresh comparison: only the run's own checks, error,
+    interrupted flag, and `pass` flag decide its own health.
     """
     if run.get("interrupted") or run.get("error"):
         return True, []
@@ -992,7 +1325,7 @@ def _candidate_check_state(run: dict[str, Any]) -> tuple[bool, list[str]]:
     decidable_failed = any(not c.get("pass") and not c.get("undecidable") for c in checks)
     if decidable_failed:
         return True, undecidable
-    if undecidable or run.get("outcome") == "NOT DECIDED":
+    if undecidable:
         return False, undecidable
     if run.get("pass") is not True:
         return True, []
@@ -1068,9 +1401,11 @@ def compare(new: dict[str, Any] | list[dict[str, Any]], old: dict[str, Any] | li
         rows.append({"number": f"{name}: one-transaction block at the fewest votes, bytes (listed; "
                                 "the size that decides is the row above)", "kind": "info",
                      "old": side_value(old_runs, lambda run: dig(
-                         step_of(run), ("blocks", "one_transaction_fewest_votes_record_bytes")))[0],
+                         step_of(run), ("blocks", "one_transaction_fewest_votes_record_bytes")),
+                         allow_partial=True)[0],
                      "new": side_value(new_runs, lambda run: dig(
-                         step_of(run), ("blocks", "one_transaction_fewest_votes_record_bytes")))[0],
+                         step_of(run), ("blocks", "one_transaction_fewest_votes_record_bytes")),
+                         allow_partial=True)[0],
                      "change_pct": None, "limit_pct": None, "spread_pct": None,
                      "verdict": "info", "decides": False, "reason": None})
         rows.append({"number": f"{name}: one-transaction block vote tuples (listed)", "kind": "info",
@@ -1088,8 +1423,7 @@ def compare(new: dict[str, Any] | list[dict[str, Any]], old: dict[str, Any] | li
     candidate_states = [_candidate_check_state(run) for run in new_runs]
     new_failed = any(failed for failed, _ in candidate_states)
     new_undecidable = sorted({cid for _, ids in candidate_states for cid in ids})
-    new_undecided = not new_failed and (
-        bool(new_undecidable) or any(run.get("outcome") == "NOT DECIDED" for run in new_runs))
+    new_undecided = not new_failed and bool(new_undecidable)
     new_passes = not new_failed and not new_undecided
     regressions = [row for row in rows
                    if row["verdict"] in ("worse", "missing", "different workload") and row["decides"]]
@@ -1240,47 +1574,148 @@ def render_compare(report: dict[str, Any]) -> str:
 # -- reading a result file back -------------------------------------------------
 
 def result_problems(result: Any) -> list[str]:
-    """Where a result file disagrees with itself. A file that says it passed
-    while its own counts, checks or workload say otherwise is no result, and a
-    comparison must not read a number out of it as if it were."""
+    """Strict validation of a result file. Every field that comparison or
+    summary relies on is required and checked for internal consistency when the
+    file is loaded; anything missing, duplicated, or contradictory is refused."""
 
     if not isinstance(result, dict):
         return ["not a JSON object"]
-    problems = []
-    steps = result.get("steps")
-    if not isinstance(steps, list):
-        return ["`steps` is missing"]
+    problems: list[str] = []
+    if result.get("schema") != SCHEMA_RESULT:
+        problems.append(f"`schema` must be {SCHEMA_RESULT}")
+    if not _is_nonempty_str(result.get("run_id")):
+        problems.append("`run_id` is missing")
+    mode = result.get("mode")
+    if mode not in ("local", "machines"):
+        problems.append("`mode` must be `local` or `machines`")
+    if not _is_nonempty_str(result.get("started_utc")):
+        problems.append("`started_utc` is missing")
+    if not _is_nonempty_str(result.get("ended_utc")):
+        problems.append("`ended_utc` is missing")
+    if not isinstance(result.get("pass"), bool):
+        problems.append("`pass` must be a boolean")
+    passed = result.get("pass") is True
+    if result.get("error") is not None and not isinstance(result.get("error"), str):
+        problems.append("`error` must be null or a string")
+    if result.get("interrupted") is not None and not isinstance(result.get("interrupted"), str):
+        problems.append("`interrupted` must be null or a string")
+
+    # Template (always required, including embedded `content.steps`).
+    template = result.get("template")
+    if not isinstance(template, dict):
+        problems.append("`template` is missing")
+    else:
+        if not _is_nonempty_str(template.get("name")):
+            problems.append("`template.name` is missing")
+        if not _is_nonempty_str(template.get("sha256")):
+            problems.append("`template.sha256` is missing")
+    expected_steps = _template_step_names(result)
+    if expected_steps is None or not expected_steps:
+        problems.append("the embedded template step list is missing or empty")
+    elif len(set(expected_steps)) != len(expected_steps):
+        problems.append("the embedded template lists a step name more than once")
     template_steps = {step.get("name"): step for step in (dig(result, ("template", "content", "steps")) or [])
                       if isinstance(step, dict)}
-    expected_steps = _template_step_names(result)
-    passed = result.get("pass") is True
-    actual_step_names = [s.get("name") for s in steps if isinstance(s, dict) and isinstance(s.get("name"), str)]
+    has_long_run_step = any(bool(step.get("long_run")) for step in template_steps.values())
+
+    # Chain section.
+    chain = result.get("chain")
+    if not isinstance(chain, dict):
+        problems.append("`chain` is missing")
+    else:
+        validators_count = chain.get("validators")
+        if not _is_int(validators_count) or validators_count < 1:
+            problems.append("`chain.validators` must be a positive integer")
+
+    # Build provenance: whenever the file claims `identity_ok == True`, every nested
+    # binary hash and serialized build_record field must be present and consistent.
+    build = result.get("build")
+    if not isinstance(build, dict):
+        problems.append("`build` is missing")
+    elif build.get("identity_ok") is True:
+        id_prob = identity_problem(result)
+        if id_prob:
+            problems.append(id_prob)
+
+    steps = result.get("steps")
+    if not isinstance(steps, list):
+        problems.append("`steps` is missing")
+        return problems
+    checks_raw = result.get("checks")
+    early_abort = (
+        not passed
+        and bool(result.get("error") or result.get("interrupted"))
+        and not steps
+        and isinstance(checks_raw, list) and not checks_raw
+        and isinstance(result.get("validators"), list) and not result.get("validators")
+    )
+
+    if not early_abort:
+        if isinstance(chain, dict) and not _is_nonempty_str(chain.get("chain_id")):
+            problems.append("`chain.chain_id` is missing")
+        client = result.get("client")
+        if not isinstance(client, dict):
+            problems.append("`client` is missing")
+        elif mode == "local":
+            if not _is_nonempty_str(client.get("machine_id_sha256")):
+                problems.append("LOCAL result lacks `client.machine_id_sha256`")
+            if not _is_nonempty_str(client.get("cpu_model")):
+                problems.append("LOCAL result lacks `client.cpu_model`")
+            if not _is_int(client.get("vcpus")) or client["vcpus"] <= 0:
+                problems.append("LOCAL result lacks positive `client.vcpus`")
+        if mode == "machines":
+            clocks = result.get("clocks")
+            if not isinstance(clocks, dict) or "error_ms_at_most" not in clocks:
+                problems.append("MACHINES result lacks `clocks.error_ms_at_most`")
+            elif clocks["error_ms_at_most"] is not None and (
+                    not is_number(clocks["error_ms_at_most"]) or clocks["error_ms_at_most"] < 0):
+                problems.append("`clocks.error_ms_at_most` must be null or a non-negative number")
+            for idx, v in enumerate(result.get("validators") or []):
+                if isinstance(v, dict):
+                    machine = v.get("machine") if isinstance(v.get("machine"), dict) else {}
+                    preflight = machine.get("preflight") if isinstance(machine.get("preflight"), dict) else {}
+                    mid = machine.get("machine_id_sha256") or preflight.get("machine_id_sha256")
+                    if not _is_nonempty_str(mid):
+                        problems.append(f"MACHINES validator {idx} lacks `machine_id_sha256`")
+        problems.extend(_validators_and_memory_problems(result, require_memory_present=passed))
+        chain_end = result.get("chain_end")
+        if not isinstance(chain_end, dict):
+            problems.append("`chain_end` is missing")
+        else:
+            for key in ("failed_proposals", "view_changes"):
+                if not _is_int(chain_end.get(key)) or chain_end[key] < 0:
+                    problems.append(f"`chain_end.{key}` is missing or not a non-negative integer")
+
+    actual_step_names = [s.get("name") for s in steps if isinstance(s, dict) and _is_nonempty_str(s.get("name"))]
     if len(set(actual_step_names)) != len(actual_step_names):
         problems.append("`steps` lists a step more than once")
-    if expected_steps is not None:
-        if not expected_steps:
-            problems.append("the embedded template step list is missing or empty")
-        else:
-            extra = [name for name in actual_step_names if name not in expected_steps]
-            if extra:
-                problems.append(f"`steps` contains step(s) not in the template: {extra}")
-            if passed:
-                missing = [name for name in expected_steps if name not in set(actual_step_names)]
-                if missing:
-                    problems.append(f"a passing run lacks template step(s) {missing}")
+    if expected_steps:
+        extra = [name for name in actual_step_names if name not in expected_steps]
+        if extra:
+            problems.append(f"`steps` contains step(s) not in the template: {extra}")
+        if passed:
+            missing = [name for name in expected_steps if name not in set(actual_step_names)]
+            if missing:
+                problems.append(f"a passing run lacks template step(s) {missing}")
     elif passed and not actual_step_names:
         problems.append("a passing run has no steps")
+
     for step in steps:
         if not isinstance(step, dict):
             problems.append("a step is not an object")
             continue
         name = step.get("name")
+        if not _is_nonempty_str(name):
+            problems.append("a step lacks a name")
+            continue
+        if not _is_int(step.get("senders")) or step["senders"] <= 0:
+            problems.append(f"step {name}: `senders` must be a positive integer")
         tx = step.get("transactions")
         if not isinstance(tx, dict):
             problems.append(f"step {name}: its transaction counts are missing")
             continue
         counts = {key: tx.get(key) for key in ("attempted", "confirmed", "unconfirmed", "refused", "abandoned", "not_sent")}
-        if not all(isinstance(value, int) for value in counts.values()):
+        if not all(_is_int(value) and value >= 0 for value in counts.values()):
             problems.append(f"step {name}: its transaction counts are missing or not numbers")
             continue
         if counts["confirmed"] + counts["unconfirmed"] != counts["attempted"] or \
@@ -1294,13 +1729,46 @@ def result_problems(result: Any) -> list[str]:
             problems.append(f"step {name}: not confirmed {tx['unconfirmed_pct']} %, counted "
                             f"{counts['unconfirmed'] / counts['attempted'] * 100.0:.3f} %")
         workload = step.get("workload")
-        if isinstance(workload, dict) and isinstance(workload.get("recorded"), int) \
-                and workload["recorded"] != counts["attempted"]:
-            problems.append(f"step {name}: {counts['attempted']} transactions are counted; its workload "
-                            f"records {workload['recorded']}")
+        if not isinstance(workload, dict):
+            problems.append(f"step {name}: `workload` is missing")
+        else:
+            if not isinstance(workload.get("target"), dict):
+                problems.append(f"step {name}: `workload.target` is missing")
+            if not isinstance(workload.get("complete"), bool):
+                problems.append(f"step {name}: `workload.complete` must be a boolean")
+            if not _is_int(workload.get("recorded")) or workload["recorded"] < 0:
+                problems.append(f"step {name}: `workload.recorded` is missing")
+            elif workload["recorded"] != counts["attempted"]:
+                problems.append(f"step {name}: {counts['attempted']} transactions are counted; its workload "
+                                f"records {workload['recorded']}")
+            if not _is_int(workload.get("claimed")) or workload["claimed"] < 0:
+                problems.append(f"step {name}: `workload.claimed` is missing")
+            elif passed and _is_int(workload.get("recorded")) and workload["claimed"] != workload["recorded"]:
+                problems.append(f"step {name}: claimed {workload['claimed']} != recorded {workload['recorded']}")
+        if counts["confirmed"] > 0 and (not is_number(step.get("throughput_tps")) or step["throughput_tps"] < 0):
+            problems.append(f"step {name}: `throughput_tps` is missing or not a non-negative number")
+        problems.extend(_series_problems(step.get("time_to_confirm_s"), f"step {name}.time_to_confirm_s",
+                                         require_present=passed))
+        problems.extend(_series_problems(step.get("time_until_final_s"), f"step {name}.time_until_final_s",
+                                         require_present=False))
+        blocks = step.get("blocks")
+        if not isinstance(blocks, dict):
+            problems.append(f"step {name}: `blocks` is missing")
+        else:
+            bcount = blocks.get("count")
+            if not _is_int(bcount) or bcount < 0:
+                problems.append(f"step {name}: `blocks.count` is missing")
+            elif passed and bcount <= 0:
+                problems.append(f"step {name}: a passing run recorded no blocks there")
+            problems.extend(_series_problems(blocks.get("gap_s"), f"step {name}.blocks.gap_s",
+                                             require_present=False))
+            problems.extend(_series_problems(blocks.get("make_block_s"), f"step {name}.blocks.make_block_s",
+                                             require_present=passed))
+            problems.extend(_vote_entries_problems(blocks.get("one_transaction_record_bytes_by_votes"),
+                                                   f"step {name}.blocks"))
         asked = dig(step, ("workload", "target", "transactions"))
         fixed = template_steps.get(name, {}).get("transactions")
-        fixed = fixed if isinstance(fixed, int) else (asked if isinstance(asked, int) else None)
+        fixed = fixed if _is_int(fixed) else (asked if _is_int(asked) else None)
         if passed:
             limit = tx.get("unconfirmed_limit_pct")
             if counts["attempted"] == 0 or counts["confirmed"] == 0:
@@ -1315,16 +1783,29 @@ def result_problems(result: Any) -> list[str]:
             if fixed is not None and counts["attempted"] != fixed:
                 problems.append(f"step {name}: {fixed} transactions are asked for; this passing run "
                                 f"sent {counts['attempted']}")
-            blocks = step.get("blocks")
-            if isinstance(blocks, dict):
-                bcount = blocks.get("count")
-                if not isinstance(bcount, int) or bcount <= 0:
-                    problems.append(f"step {name}: a passing run recorded no blocks there")
-    checks = result.get("checks")
-    if not isinstance(checks, list) or not checks:
+
+    checks = checks_raw
+    if not isinstance(checks, list) or (not early_abort and not checks):
         problems.append("`checks` is missing")
         checks = []
-    else:
+    elif checks:
+        check_ids: list[str] = []
+        for idx, c in enumerate(checks):
+            if not isinstance(c, dict) or not _is_nonempty_str(c.get("id")) or not isinstance(c.get("pass"), bool):
+                problems.append(f"check {idx} is malformed (requires string `id` and boolean `pass`)")
+                continue
+            check_ids.append(c["id"])
+            if c.get("undecidable") and c["pass"] is True:
+                problems.append(f"check {c['id']} is marked both undecidable and pass=True")
+        dupes = sorted(cid for cid, cnt in Counter(check_ids).items() if cnt > 1 and cid in UNIQUE_CHECK_IDS)
+        if dupes:
+            problems.append(f"`checks` lists check(s) more than once: {dupes}")
+        if not early_abort:
+            missing_checks = [cid for cid in CORE_REQUIRED_CHECKS if cid not in set(check_ids)]
+            if missing_checks:
+                problems.append(f"`checks` is missing required check(s) {missing_checks}")
+            if (has_long_run_step or result.get("long_run") is not None) and "C6" not in set(check_ids):
+                problems.append("`checks` is missing C6 for a template with a long_run step")
         failed = [c.get("id") for c in checks if isinstance(c, dict) and not c.get("pass")]
         if passed and (failed or result.get("error") or result.get("interrupted")):
             problems.append("the file says PASS while " + (
@@ -1342,6 +1823,16 @@ def result_problems(result: Any) -> list[str]:
                 if c5_names and set(c5_names) != set(actual_step_names):
                     problems.append(f"check C5 lists steps {sorted(set(c5_names))} where `steps` has "
                                     f"{sorted(set(actual_step_names))}")
+            if has_long_run_step:
+                lr = result.get("long_run")
+                if not isinstance(lr, dict) or lr.get("verdict") != "holds":
+                    problems.append("a passing long-run result must record `long_run.verdict == 'holds'`")
+        clean_up = result.get("clean_up")
+        if isinstance(clean_up, dict) and clean_up.get("problems"):
+            c10 = next((c for c in checks if isinstance(c, dict) and c.get("id") == "C10"), None)
+            if c10 is None or c10.get("pass") is not False:
+                problems.append("`clean_up.problems` is non-empty without a failing C10 check")
+
     # A run that was compared is held to its comparison: `outcome` is the stricter of the two.
     comparison = result.get("comparison")
     if comparison is not None and not isinstance(comparison, dict):

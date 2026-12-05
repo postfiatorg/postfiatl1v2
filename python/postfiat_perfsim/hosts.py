@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import secrets
 import shlex
 import shutil
 import subprocess
@@ -45,6 +46,7 @@ class Host:
     bind_address: str = "127.0.0.1"
     facts: dict[str, Any] = field(default_factory=dict)
     runner: Runner = default_runner
+    owner_token: str = field(default_factory=lambda: secrets.token_hex(12))
 
     kind = "abstract"
 
@@ -82,12 +84,15 @@ class Host:
 
     # -- the same shell text on both kinds ----------------------------------
 
-    def service_owner_tag(self, name: str) -> str:
+    def service_owner_tag(self, name: str, *, owner_token: str | None = None) -> str:
         """Unique per-run, per-host, per-service ownership marker carried in the
         service's environment so stop/recovery can prove a process belongs to
-        this exact run even after PID or session reuse."""
+        this exact run even after path reuse, PID reuse, or session reuse."""
 
-        return f"{self.work_dir}:{name}"
+        token = owner_token if owner_token is not None else self.owner_token
+        if not isinstance(token, str) or not token.strip():
+            raise HostError(f"{self.name}: refusing to identify service `{name}` without an owner_token")
+        return f"{token}:{self.work_dir}:{name}"
 
     def spawn_script(self, name: str, argv: Sequence[str], *, env: dict[str, str] | None = None,
                      max_seconds: int | None = None) -> str:
@@ -101,20 +106,25 @@ class Host:
         The pid of the session leader goes to `<work_dir>/<name>.pid`, and
         `<work_dir>/<name>.start` says who that process is: its pid, the time
         it started at (field 22 of `/proc/<pid>/stat`, fixed for the life of the
-        process) and the session it leads. Every spawned process also inherits
-        `POSTFIAT_PERFSIM_OWNER=<work_dir>:<name>` in its environment. A later
-        `stop` verifies start time, session and ownership marker immediately
-        before every signal: a pid or session handed on to another process is
-        never signalled. When the process does not become the leader of its own
-        session, no identity is written and the run fails at `spawn`.
+        process), the session it leads, the host's `/proc/sys/kernel/random/boot_id`,
+        and this run's `owner_token`. Every spawned process also inherits
+        `POSTFIAT_PERFSIM_OWNER=<owner_token>:<work_dir>:<name>` in its environment.
+        A later `stop` verifies boot_id, start time, session and ownership marker
+        immediately before every signal: a pid, session or path handed on to
+        another process is never signalled. When the process does not become the
+        leader of its own session, no identity is written and the run fails at `spawn`.
         """
 
-        full_env = {"POSTFIAT_PERFSIM_OWNER": self.service_owner_tag(name), **(env or {})}
+        token = self.owner_token
+        if not isinstance(token, str) or not token.strip():
+            raise HostError(f"{self.name}: refusing to spawn `{name}` without an owner_token")
+        full_env = {"POSTFIAT_PERFSIM_OWNER": self.service_owner_tag(name, owner_token=token), **(env or {})}
         assignments = " ".join(f"{key}={shlex.quote(value)}" for key, value in full_env.items())
         command = " ".join(shlex.quote(part) for part in argv)
         if max_seconds:
             command = f"timeout -k 30 {int(max_seconds)} {command}"
         work = shlex.quote(self.work_dir)
+        tok = shlex.quote(token)
         # `;` and not `&&`: the background job must be the service alone, with
         # its own redirections, or a waiting shell keeps the caller's pipes open.
         return (f"cd {work} || exit 1; {assignments} setsid nohup {command} "
@@ -125,7 +135,8 @@ class Host:
                 f"sid=$(awk '{{sub(/^.*\\) /, \"\"); print $4}}' /proc/$pid/stat 2>/dev/null); "
                 f"[ \"$sid\" = \"$pid\" ] && break; i=$((i+1)); sleep 0.05; done\n"
                 f"start=$(awk '{{sub(/^.*\\) /, \"\"); print $20}}' /proc/$pid/stat 2>/dev/null)\n"
-                f"printf '%s %s %s\\n' \"$pid\" \"${{start:-?}}\" \"${{sid:-?}}\" "
+                f"boot_id=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)\n"
+                f"printf '%s %s %s %s %s\\n' \"$pid\" \"${{start:-?}}\" \"${{sid:-?}}\" \"${{boot_id:-?}}\" {tok} "
                 f"> {work}/{shlex.quote(name)}.start")
 
     def spawn(self, name: str, argv: Sequence[str], *, env: dict[str, str] | None = None,
@@ -144,13 +155,14 @@ class Host:
                             f"see {self.work_dir}/{name}.log")
         return identity
 
-    def _owner_check_fn(self, name: str) -> str:
+    def _owner_check_fn(self, name: str, *, owner_token: str | None = None) -> str:
         """Bash helper `_perfsim_is_ours <pid>` that verifies immediately before
-        any signal that `<pid>` is a live member of this run's session `$sid`,
-        started at or after `$start` (and at exactly `$start` if it is `$pid`),
-        and carries this service's exact `POSTFIAT_PERFSIM_OWNER` env marker."""
+        any signal that the host has not rebooted (`$cur_boot = $boot_id`), and
+        that `<pid>` is a live member of this run's session `$sid`, started at
+        or after `$start` (and at exactly `$start` if it is `$pid`), and carries
+        this run+service's exact `POSTFIAT_PERFSIM_OWNER` env marker."""
 
-        owner = shlex.quote(self.service_owner_tag(name))
+        owner = shlex.quote(self.service_owner_tag(name, owner_token=owner_token))
         return (
             f"owner={owner}; "
             "_perfsim_has_owner() { "
@@ -159,7 +171,9 @@ class Host:
             "[ \"$_kv\" = \"POSTFIAT_PERFSIM_OWNER=$owner\" ] && return 0; "
             "done < \"/proc/$_p/environ\" 2>/dev/null; return 1; }; "
             "_perfsim_is_ours() { "
-            "local _p=$1 _st _psid _pstart; "
+            "local _p=$1 _st _psid _pstart _cb; "
+            "_cb=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null); "
+            "[ -n \"$_cb\" ] && [ \"$_cb\" = \"$boot_id\" ] || return 1; "
             "read _st _psid _pstart < <(awk '{sub(/^.*\\) /, \"\"); print $1, $4, $20}' \"/proc/$_p/stat\" 2>/dev/null); "
             "[ -n \"$_pstart\" ] && [ \"$_st\" != Z ] && [ \"$_psid\" = \"$sid\" ] || return 1; "
             "if [ \"$_p\" = \"$pid\" ]; then [ \"$_pstart\" = \"$start\" ] || return 1; "
@@ -167,50 +181,103 @@ class Host:
             "_perfsim_has_owner \"$_p\"; }"
         )
 
-    def identity_script(self, name: str, *, allow_absent: bool = False) -> str:
-        """Shell text that reads a service's identity file and prints one word
-        for the process it named: `ours` while it is still that process and
-        running, `gone` when no such process exists, `reused` when the pid now
-        belongs to another process, `zombie` when it has ended and waits to be
-        reaped, `unrecorded` when the file says nothing (no file, or no start
-        time). It leaves `pid`, `start`, `sid` and `_perfsim_is_ours` set for
-        what follows, and exits with status 3 on `unrecorded` (unless
-        `allow_absent` is True and neither `.pid` nor `.start` exists, in which
-        case it prints `absent` for an unacknowledged spawn that never ran)."""
+    def identity_script(self, name: str, *, allow_absent: bool = False,
+                        expected_identity: dict[str, Any] | None = None,
+                        owner_token: str | None = None) -> str:
+        """Shell text that checks a service's process identity against saved
+        run tokens and prints one word:
+        - `ours`: still our exact process (boot_id, pid, starttime, session, and
+          `POSTFIAT_PERFSIM_OWNER` all match) and running;
+        - `gone`: no live process has that pid;
+        - `rebooted`: host `boot_id` changed since launch (old process is gone);
+        - `reused`: pid now belongs to a different process (starttime or session differs);
+        - `zombie`: our process ended and waits to be reaped;
+        - `unverified`: a live process matches the exact saved `(boot_id, pid, starttime, sid)`
+          yet lacks a verifiable `POSTFIAT_PERFSIM_OWNER` marker (exits 5; never called stopped!);
+        - `wrong_owner`: `<work_dir>` or `<name>.start` belongs to another run (exits 4);
+        - `unrecorded`: no valid identity on record (exits 3);
+        - `absent`: when `allow_absent` is True, our run's folder has no `.pid`/`.start`.
 
+        When `expected_identity` is provided (from `Chain.identities` or
+        `run-state.json`), the saved `(pid, starttime, session, boot_id, owner_token)`
+        are bound directly without trusting whatever `.start` file currently sits
+        at `<work_dir>`."""
+
+        token = owner_token if owner_token is not None else self.owner_token
+        if not isinstance(token, str) or not token.strip():
+            raise HostError(f"{self.name}: refusing identity check for `{name}` without an owner_token")
+        tok = shlex.quote(token)
+        probe_tail = (
+            self._owner_check_fn(name, owner_token=token) + "; "
+            "cur_boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null); "
+            "if [ -z \"$cur_boot\" ]; then state=unverified; echo unverified; exit 5; fi; "
+            "if [ \"$cur_boot\" != \"$boot_id\" ]; then state=rebooted; echo rebooted; "
+            "else "
+            "read proc_state proc_sid now < <(awk '{sub(/^.*\\) /, \"\"); print $1, $4, $20}' \"/proc/$pid/stat\" 2>/dev/null); "
+            "if [ -z \"$now\" ]; then state=gone; "
+            "elif [ \"$now\" != \"$start\" ] || [ \"$proc_sid\" != \"$sid\" ]; then state=reused; "
+            "elif [ \"$proc_state\" = Z ]; then state=zombie; "
+            "elif _perfsim_has_owner \"$pid\"; then state=ours; "
+            "else state=unverified; fi; echo $state; fi"
+        )
+        if expected_identity is not None:
+            saved_tok = expected_identity.get("owner_token")
+            if saved_tok is not None and saved_tok != token:
+                raise HostError(f"{self.name}: saved identity token for `{name}` does not match run owner_token")
+            pid = expected_identity.get("pid")
+            start = expected_identity.get("starttime")
+            sid = expected_identity.get("session")
+            boot_id = expected_identity.get("boot_id")
+            if pid is None or start is None or sid is None or not isinstance(boot_id, str) or not boot_id.strip():
+                raise HostError(f"{self.name}: saved identity for `{name}` is incomplete: {expected_identity}")
+            if str(pid) != str(sid):
+                raise HostError(f"{self.name}: saved identity for `{name}` is not a session leader: {expected_identity}")
+            bind = (
+                f"pid={shlex.quote(str(pid))}; start={shlex.quote(str(start))}; "
+                f"sid={shlex.quote(str(sid))}; boot_id={shlex.quote(boot_id)}; "
+            )
+            return bind + probe_tail
+
+        work = shlex.quote(self.work_dir)
         pid_file = shlex.quote(f"{self.work_dir}/{name}.pid")
         id_file = shlex.quote(f"{self.work_dir}/{name}.start")
-        absent_guard = (f"if [ ! -f {pid_file} ] && [ ! -f {id_file} ]; then echo absent; state=absent; "
-                        "else " if allow_absent else "")
+        owner_file = shlex.quote(f"{self.work_dir}/.perfsim-owner")
+        dir_owner_guard = (
+            f"if [ -L {work} ]; then echo wrong_owner; exit 4; fi; "
+            f"if [ -e {owner_file} ] || [ -L {owner_file} ]; then "
+            f"if [ -L {owner_file} ] || [ ! -f {owner_file} ] || "
+            f"[ \"$(cat {owner_file} 2>/dev/null)\" != {tok} ]; then echo wrong_owner; exit 4; fi; fi; "
+        )
+        absent_guard = (f"if [ ! -e {work} ] || ( [ ! -f {pid_file} ] && [ ! -f {id_file} ] ); "
+                        "then echo absent; state=absent; else " if allow_absent else "")
         absent_close = "; fi" if allow_absent else ""
-        body = (f"if [ ! -f {pid_file} ] || [ ! -f {id_file} ]; then echo unrecorded; exit 3; fi; "
-                f"read pid start sid 2>/dev/null < {id_file}; "
+        body = (f"if [ ! -f {pid_file} ] || [ ! -f {id_file} ] || [ -L {id_file} ]; then echo unrecorded; exit 3; fi; "
+                f"read pid start sid boot_id file_tok 2>/dev/null < {id_file}; "
                 "case \"$pid:$start:$sid\" in *[!0-9:]*|\"\"|*::*) echo unrecorded; exit 3;; esac; "
-                "if [ -z \"$pid\" ] || [ -z \"$start\" ] || [ -z \"$sid\" ] || [ \"$pid\" != \"$sid\" ]; "
+                "if [ -z \"$pid\" ] || [ -z \"$start\" ] || [ -z \"$sid\" ] || [ \"$pid\" != \"$sid\" ] "
+                "|| [ -z \"$boot_id\" ] || [ \"$boot_id\" = \"?\" ]; "
                 "then echo unrecorded; exit 3; fi; "
-                + self._owner_check_fn(name) + "; "
-                "read proc_state proc_sid now < <(awk '{sub(/^.*\\) /, \"\"); print $1, $4, $20}' \"/proc/$pid/stat\" 2>/dev/null); "
-                "if [ -z \"$now\" ]; then state=gone; "
-                "elif [ \"$now\" != \"$start\" ] || [ \"$proc_sid\" != \"$sid\" ]; then state=reused; "
-                "elif [ \"$proc_state\" = Z ]; then state=zombie; "
-                "elif _perfsim_has_owner \"$pid\"; then state=ours; "
-                "else state=reused; fi; echo $state")
-        return absent_guard + body + absent_close
+                f"if [ \"$file_tok\" != {tok} ]; then echo wrong_owner; exit 4; fi; "
+                + probe_tail)
+        return dir_owner_guard + absent_guard + body + absent_close
 
-    def stop_script(self, name: str, signal_name: str = "TERM", *, allow_absent: bool = False) -> str:
+    def stop_script(self, name: str, signal_name: str = "TERM", *, allow_absent: bool = False,
+                    expected_identity: dict[str, Any] | None = None,
+                    owner_token: str | None = None) -> str:
         """Signal the session of a service started by `spawn`.
 
         Only processes provably owned by this exact run and service are
-        signalled, with start-time, session and ownership re-checked immediately
-        before every signal. A service whose pid was handed on to another
-        process (`reused`) exits 0 immediately without scanning or signalling
-        that session. A service whose identity was never recorded exits 3.
-        With KILL the script waits until no verified member of this service's
-        session remains and fails (status 1) if any survives."""
+        signalled, with boot_id, start-time, session and ownership re-checked
+        immediately before every signal. A service whose pid was genuinely
+        reassigned (`reused`) or whose host rebooted (`rebooted`) exits 0
+        immediately without scanning or signalling. A live process at the exact
+        saved `(boot_id, pid, starttime, sid)` without a verifiable owner marker
+        exits 5 (`unverified`) without signalling and NEVER claims stopped.
+        Wrong owner exits 4; unrecorded exits 3. With KILL the script waits
+        until no verified member of this service's session remains and fails
+        (status 1) if any survives."""
 
         sig = signal_name.upper()
-        # Re-check leader identity immediately before signalling its process group,
-        # and verify every remaining session member individually before signalling it.
         signal_verified = (
             "if [ \"$state\" = ours ] && _perfsim_is_ours \"$pid\"; then "
             f"kill -{sig} -- -\"$sid\" 2>/dev/null; "
@@ -218,10 +285,6 @@ class Host:
             "for p in $(ps -o pid= -s \"$sid\" 2>/dev/null); do "
             f"_perfsim_is_ours \"$p\" && kill -{sig} \"$p\" 2>/dev/null; done"
         )
-        # After KILL: wait until no verified member of this service's session is left.
-        # Never scan or signal once the leader PID has been reused (`state=reused`
-        # already exited 0 above; inside the loop every candidate PID is verified
-        # by start time, session id and POSTFIAT_PERFSIM_OWNER before every kill).
         after_kill = (
             "left=1; i=0; while [ $i -lt 60 ]; do "
             "survivors=\"\"; "
@@ -235,20 +298,29 @@ class Host:
             "echo \"still running: $(ps -o pid=,args= -p $(echo $survivors | tr ' ' ',') 2>/dev/null | head -n 5)\"; "
             "exit 1; fi"
         )
-        return (self.identity_script(name, allow_absent=allow_absent)
+        return (self.identity_script(name, allow_absent=allow_absent,
+                                     expected_identity=expected_identity, owner_token=owner_token)
                 + "; if [ \"$state\" = unrecorded ]; then exit 3; fi; "
-                "if [ \"$state\" = reused ] || [ \"$state\" = absent ]; then exit 0; fi; "
+                "if [ \"$state\" = wrong_owner ]; then exit 4; fi; "
+                "if [ \"$state\" = unverified ]; then exit 5; fi; "
+                "if [ \"$state\" = reused ] || [ \"$state\" = absent ] || [ \"$state\" = rebooted ]; then exit 0; fi; "
                 + signal_verified + "; "
                 + (after_kill if sig == "KILL" else "exit 0"))
 
-    def stop(self, name: str, signal_name: str = "TERM") -> None:
-        self.sh(self.stop_script(name, signal_name), timeout=60.0, check=False)
+    def stop(self, name: str, signal_name: str = "TERM", *,
+             expected_identity: dict[str, Any] | None = None,
+             owner_token: str | None = None) -> None:
+        self.sh(self.stop_script(name, signal_name, expected_identity=expected_identity,
+                                 owner_token=owner_token), timeout=60.0, check=False)
 
-    def alive(self, name: str) -> bool:
-        """Is the service the run recorded still that process and running? A pid
-        that was reused, a process that is gone and a zombie are all `down`."""
+    def alive(self, name: str, *, expected_identity: dict[str, Any] | None = None,
+              owner_token: str | None = None) -> bool:
+        """Is the service the run recorded still that exact process and running?
+        A pid that was reused, a rebooted host, a gone process, a zombie, or an
+        unverified process are all `False`."""
 
-        out = self.sh(self.identity_script(name), timeout=30.0, check=False)
+        out = self.sh(self.identity_script(name, expected_identity=expected_identity,
+                                           owner_token=owner_token), timeout=30.0, check=False)
         return out.strip() == "ours"
 
     def identity_read_script(self, name: str) -> str:
@@ -259,14 +331,18 @@ class Host:
         return f"if [ -f {record} ]; then cat {record}; else echo none; fi"
 
     def identity(self, name: str) -> dict[str, Any] | None:
-        """The recorded identity of a service: pid, start time and the session
-        it leads, or None when none was written (no file, or the process did
-        not become the leader of its own session)."""
+        """The recorded identity of a service: pid, start time, session it
+        leads, host boot_id, and run owner_token; or None when none was written
+        or the token does not match this host's owner_token."""
 
         out = self.sh(self.identity_read_script(name), timeout=30.0).split()
-        if len(out) != 3 or not all(part.isdigit() for part in out) or out[0] != out[2]:
+        if len(out) != 5 or not all(part.isdigit() for part in out[:3]) or out[0] != out[2]:
             return None
-        return {"pid": int(out[0]), "starttime": int(out[1]), "session": int(out[2])}
+        boot_id, file_tok = out[3], out[4]
+        if not boot_id or boot_id == "?" or file_tok != self.owner_token:
+            return None
+        return {"pid": int(out[0]), "starttime": int(out[1]), "session": int(out[2]),
+                "boot_id": boot_id, "owner_token": file_tok}
 
     def facts_script(self) -> str:
         """CPU model, cores, memory, kernel, a hash of the machine id and whether
@@ -361,23 +437,35 @@ class Host:
     def remove_script(self, *, owner_token: str | None = None) -> str:
         """Delete this run's folder on the host, and its parent ONLY if this
         run created that parent (marked by `<work>/.perfsim-created-parent`)
-        and it is now empty. When `owner_token` is given (uncertain-creation
-        recovery), verify `<work>/.perfsim-owner` matches before touching
-        anything. Fails (status 1) while the folder is still there."""
+        and it is now empty. ALWAYS verifies `<work>` is a real directory (never
+        a symlink) whose non-symlink `<work>/.perfsim-owner` matches the saved
+        `owner_token` before touching anything. Fails (status 1) while the
+        folder is still there."""
 
+        token = owner_token if owner_token is not None else self.owner_token
+        if not isinstance(token, str) or not token.strip():
+            raise HostError(f"{self.name}: refusing to build remove_script without an owner_token")
         work = shlex.quote(self.work_dir)
-        owner_guard = ""
-        if owner_token is not None:
-            tok = shlex.quote(owner_token)
-            owner_guard = (
-                f"if [ ! -e {work} ]; then exit 0; fi; "
-                f"if [ ! -f {work}/.perfsim-owner ] || "
-                f"[ \"$(cat {work}/.perfsim-owner 2>/dev/null)\" != {tok} ]; then "
-                f"echo \"not owned by this run: {self.work_dir}\"; exit 4; fi; "
-            )
+        tok = shlex.quote(token)
+        owner_guard = (
+            f"if [ ! -e {work} ] && [ ! -L {work} ]; then exit 0; fi; "
+            f"if [ -L {work} ] || [ ! -d {work} ]; then "
+            f"echo \"refusing non-directory or symlink: {self.work_dir}\"; exit 4; fi; "
+            f"if [ -L {work}/.perfsim-owner ] || [ ! -f {work}/.perfsim-owner ] || "
+            f"[ \"$(cat {work}/.perfsim-owner 2>/dev/null)\" != {tok} ]; then "
+            f"echo \"not owned by this run: {self.work_dir}\"; exit 4; fi; "
+        )
         return (owner_guard
-                + f"rm_parent=0; [ -f {work}/.perfsim-created-parent ] && rm_parent=1; "
-                + f"rm -rf -- {work} 2>&1; if [ -e {work} ]; then "
+                + f"rm_parent=0; [ ! -L {work}/.perfsim-created-parent ] && [ -f {work}/.perfsim-created-parent ] && rm_parent=1; "
+                + f"shopt -s dotglob nullglob; "
+                + f"for _e in {work}/*; do _b=${{_e##*/}}; "
+                + "[ \"$_b\" = .perfsim-owner ] || [ \"$_b\" = .perfsim-created-parent ] && continue; "
+                + "rm -rf -- \"$_e\" 2>&1; done; "
+                + f"_left=0; for _e in {work}/*; do _b=${{_e##*/}}; "
+                + "[ \"$_b\" = .perfsim-owner ] || [ \"$_b\" = .perfsim-created-parent ] && continue; "
+                + "_left=1; break; done; "
+                + f"if [ \"$_left\" = 0 ]; then rm -rf -- {work} 2>&1; fi; "
+                + f"if [ -e {work} ] || [ -L {work} ]; then "
                 + f"echo \"not removed: {self.work_dir}\"; ls -la {work} 2>/dev/null | head -n 5; exit 1; fi; "
                 + f"if [ \"$rm_parent\" = 1 ]; then rmdir -- $(dirname {work}) 2>/dev/null; fi; true")
 
@@ -385,7 +473,7 @@ class Host:
         """What `stop RUN` needs to reach this host again from the run folder alone."""
 
         return {"kind": self.kind, "name": self.name, "address": self.address,
-                "work_dir": self.work_dir}
+                "work_dir": self.work_dir, "owner_token": self.owner_token}
 
 
 NUMBER_FACTS = ("vcpus", "memory_kb", "node_processes", "work_dir_entries", "free_kb", "ports_in_use")
@@ -527,17 +615,20 @@ class SshHost(Host):
         return out
 
 
-def host_from_state(state: dict[str, Any], *, runner: Runner = default_runner) -> Host:
+def host_from_state(state: dict[str, Any], *, runner: Runner = default_runner,
+                    owner_token: str | None = None) -> Host:
     """Rebuild a host from the `run-state.json` of a run folder."""
 
+    token = owner_token if owner_token is not None else state.get("owner_token")
+    extra: dict[str, Any] = {"owner_token": token} if isinstance(token, str) and token.strip() else {}
     if state["kind"] == "local":
         return LocalHost(name=state["name"], address=state["address"], work_dir=state["work_dir"],
-                         runner=runner)
+                         runner=runner, **extra)
     return SshHost(name=state["name"], address=state["address"], work_dir=state["work_dir"],
                    runner=runner, user=state.get("user", "root"), port=int(state.get("port", 22)),
                    identity_file=state.get("identity_file"),
                    ssh_options=tuple(state.get("ssh_options", ())),
-                   known_hosts_file=state.get("known_hosts_file"))
+                   known_hosts_file=state.get("known_hosts_file"), **extra)
 
 
 # ---------------------------------------------------------------------------
