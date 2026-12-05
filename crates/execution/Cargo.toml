@@ -11,6 +11,7 @@ publish = false
 path = "src/lib.rs"
 
 [features]
+new-devnet-accounts = ["postfiat-types/new-devnet-accounts"]
 experimental-slh = ["postfiat-crypto-provider/experimental-slh"]
 
 [dependencies]

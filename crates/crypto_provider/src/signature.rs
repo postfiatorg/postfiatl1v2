@@ -11,13 +11,15 @@
 //! and 3). The pre-hash mode, HashML-DSA, is not reachable from this module.
 //!
 //! Both SLH-DSA-256s candidates are available for offline evaluation with
-//! `experimental-slh`. No release enables that feature. Building a primitive
+//! `experimental-slh`. The opt-in devnet account profile builds SHA2-256s alone. Building a primitive
 //! does not add it to the chain's default allowlist.
 
-#[cfg(feature = "experimental-slh")]
+#[cfg(feature = "slh-sha2")]
 mod slh;
+#[cfg(feature = "slh-sha2")]
+use fips205::slh_dsa_sha2_256s as sha2_256s;
 #[cfg(feature = "experimental-slh")]
-use fips205::{slh_dsa_sha2_256s as sha2_256s, slh_dsa_shake_256s as shake_256s};
+use fips205::slh_dsa_shake_256s as shake_256s;
 
 use fips204::traits::{KeyGen, SerDes, Signer, Verifier};
 use fips204::{ml_dsa_65, ml_dsa_87};
@@ -145,7 +147,8 @@ impl SignatureScheme {
     pub const fn is_built(self) -> bool {
         match self {
             Self::MlDsa65 | Self::MlDsa87 => true,
-            Self::SlhDsaSha2_256s | Self::SlhDsaShake256s => cfg!(feature = "experimental-slh"),
+            Self::SlhDsaSha2_256s => cfg!(feature = "slh-sha2"),
+            Self::SlhDsaShake256s => cfg!(feature = "experimental-slh"),
         }
     }
 
@@ -480,7 +483,7 @@ pub fn verify(
             ml_dsa_65_verify_with_context(public_key, message, signature, context)
         }
         SignatureScheme::MlDsa87 => ml_dsa_87_verify(public_key, message, signature, context)?,
-        #[cfg(feature = "experimental-slh")]
+        #[cfg(feature = "slh-sha2")]
         SignatureScheme::SlhDsaSha2_256s => {
             slh::verify::<sha2_256s::PublicKey>(scheme, public_key, context, message, signature)?
         }
@@ -489,7 +492,7 @@ pub fn verify(
             slh::verify::<shake_256s::PublicKey>(scheme, public_key, context, message, signature)?
         }
         #[cfg(not(feature = "experimental-slh"))]
-        SignatureScheme::SlhDsaSha2_256s | SignatureScheme::SlhDsaShake256s => {
+        _ => {
             return Err(SignatureError::SchemeNotBuilt { scheme });
         }
     };
@@ -574,12 +577,7 @@ pub fn validate_public_key(
         SignatureScheme::MlDsa65 => ml_dsa_65_validate_public_key_inner(public_key),
         SignatureScheme::MlDsa87 => ml_dsa_87_validate_public_key_inner(public_key),
         // FIPS 205 PK.seed || PK.root has no restrictions beyond its exact length.
-        #[cfg(feature = "experimental-slh")]
         SignatureScheme::SlhDsaSha2_256s | SignatureScheme::SlhDsaShake256s => Ok(()),
-        #[cfg(not(feature = "experimental-slh"))]
-        SignatureScheme::SlhDsaSha2_256s | SignatureScheme::SlhDsaShake256s => {
-            Err(SignatureError::SchemeNotBuilt { scheme })
-        }
     }
 }
 
@@ -674,7 +672,7 @@ fn sign_inner(
     match scheme {
         SignatureScheme::MlDsa65 => ml_dsa_65_sign_inner(private_key, context, message, seed),
         SignatureScheme::MlDsa87 => ml_dsa_87_sign_inner(private_key, context, message, seed),
-        #[cfg(feature = "experimental-slh")]
+        #[cfg(feature = "slh-sha2")]
         SignatureScheme::SlhDsaSha2_256s => {
             slh::sign::<sha2_256s::PrivateKey>(scheme, private_key, context, message, seed)
         }
@@ -683,9 +681,7 @@ fn sign_inner(
             slh::sign::<shake_256s::PrivateKey>(scheme, private_key, context, message, seed)
         }
         #[cfg(not(feature = "experimental-slh"))]
-        SignatureScheme::SlhDsaSha2_256s | SignatureScheme::SlhDsaShake256s => {
-            Err(SignatureError::SchemeNotBuilt { scheme })
-        }
+        _ => Err(SignatureError::SchemeNotBuilt { scheme }),
     }
 }
 
@@ -718,14 +714,12 @@ pub fn keygen(scheme: SignatureScheme) -> Result<SignatureKeyPair, SignatureErro
     match scheme {
         SignatureScheme::MlDsa65 => ml_dsa_65_keygen_inner(),
         SignatureScheme::MlDsa87 => ml_dsa_87_keygen_inner(),
-        #[cfg(feature = "experimental-slh")]
+        #[cfg(feature = "slh-sha2")]
         SignatureScheme::SlhDsaSha2_256s => slh::keygen::<sha2_256s::KG>(scheme),
         #[cfg(feature = "experimental-slh")]
         SignatureScheme::SlhDsaShake256s => slh::keygen::<shake_256s::KG>(scheme),
         #[cfg(not(feature = "experimental-slh"))]
-        SignatureScheme::SlhDsaSha2_256s | SignatureScheme::SlhDsaShake256s => {
-            Err(SignatureError::SchemeNotBuilt { scheme })
-        }
+        _ => Err(SignatureError::SchemeNotBuilt { scheme }),
     }
 }
 
@@ -758,12 +752,31 @@ pub fn keygen_from_seed(
     match scheme {
         SignatureScheme::MlDsa65 => Ok(ml_dsa_65_keygen_from_seed_inner(seed)),
         SignatureScheme::MlDsa87 => Ok(ml_dsa_87_keygen_from_seed_inner(seed)),
-        #[cfg(feature = "experimental-slh")]
-        SignatureScheme::SlhDsaSha2_256s | SignatureScheme::SlhDsaShake256s => Err(SignatureError::KeyGenerationFailed {scheme, reason:"SLH-DSA key generation needs three independent seeds; wallet derivation is unspecified"}),
-        #[cfg(not(feature = "experimental-slh"))]
+        _ if !scheme.is_built() => Err(SignatureError::SchemeNotBuilt { scheme }),
         SignatureScheme::SlhDsaSha2_256s | SignatureScheme::SlhDsaShake256s => {
-            Err(SignatureError::SchemeNotBuilt { scheme })
+            Err(SignatureError::KeyGenerationFailed {
+                scheme,
+                reason: "SLH-DSA key generation needs three 32-byte seed inputs",
+            })
         }
+    }
+}
+
+/// Restore a SHA2-256s account root from the three FIPS 205 inputs in order.
+#[cfg(feature = "slh-sha2")]
+#[inline(never)]
+pub fn root_key_from_seeds(seeds: &[u8; 96]) -> SignatureKeyPair {
+    use fips205::traits::{KeyGen, SerDes};
+    let (pk, sk) = sha2_256s::KG::keygen_from_seed::<32>(
+        seeds[..32].try_into().expect("SK.seed"),
+        seeds[32..64].try_into().expect("SK.prf"),
+        seeds[64..].try_into().expect("PK.seed"),
+    );
+    let secret = Zeroizing::new(sk.into_bytes());
+    SignatureKeyPair {
+        scheme: SignatureScheme::SlhDsaSha2_256s,
+        public_key: pk.into_bytes().to_vec(),
+        private_key: Zeroizing::new(secret.to_vec()),
     }
 }
 

@@ -3433,13 +3433,17 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "flate2",
+ "getrandom 0.2.17",
+ "hkdf",
  "postfiat-bridge",
  "postfiat-crypto-provider",
  "postfiat-execution",
  "postfiat-types",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "sha3 0.11.0",
+ "tempfile",
  "zeroize",
 ]
 
