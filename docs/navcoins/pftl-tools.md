@@ -173,7 +173,7 @@ export CARGO_BUILD_JOBS=4 RAYON_NUM_THREADS=4
 python3 scripts/navcoin-verify-export.py --output /tmp/navcoin-export.json
 ```
 
-To reproduce the program identity independently, build the ELF in an empty target directory with the same pinned image. The following commands print its SHA-256 and derive the SP1 verification key for comparison with the [recorded program identity](../../programs/pftl-uniswap-receipt-v2/program-info.json).
+To reproduce the program identity independently, build the ELF in an empty target directory with the same pinned image. The following commands print its SHA-256 and derive the SP1 verification key for comparison with `programs/pftl-uniswap-receipt-v2/program-info.json`.
 
 ```sh
 programs/pftl-uniswap-receipt-v2/build.sh
