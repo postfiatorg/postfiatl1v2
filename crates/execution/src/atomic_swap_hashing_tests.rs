@@ -196,11 +196,12 @@ fn atomic_swap_tx_id_covers_every_envelope_and_authorization_field() {
 
 #[test]
 fn atomic_swap_both_parties_sign_the_identical_whole_trade_preimage() {
+    crate::tests::pin_historical_fixture();
     let key_0 = postfiat_crypto_provider::ml_dsa_65_keygen_from_seed(&[0x31; 32]);
     let key_1 = postfiat_crypto_provider::ml_dsa_65_keygen_from_seed(&[0x32; 32]);
     let mut transaction = atomic_swap_hash_fixture();
-    transaction.unsigned.leg_0.owner = address_from_public_key(&key_0.public_key);
-    transaction.unsigned.leg_0.recipient = address_from_public_key(&key_1.public_key);
+    transaction.unsigned.leg_0.owner = fixture_address(&key_0.public_key);
+    transaction.unsigned.leg_0.recipient = fixture_address(&key_1.public_key);
     transaction.unsigned.leg_1.owner = transaction.unsigned.leg_0.recipient.clone();
     transaction.unsigned.leg_1.recipient = transaction.unsigned.leg_0.owner.clone();
     transaction.authorization_0.owner = transaction.unsigned.leg_0.owner.clone();

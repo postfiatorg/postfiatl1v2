@@ -523,6 +523,7 @@ mod tests {
         });
         ledger.fastpay_recovery_committees.push(committee);
         ledger.owned_objects.push(OwnedObject {
+            owner_address: None,
             id: input_id.to_string(),
             version: 1,
             owner_pubkey_hex,
@@ -571,6 +572,7 @@ mod tests {
         };
         let address = address_from_public_key(&owner.public_key);
         let mut ledger = LedgerState::new(vec![Account {
+            root_authority: None,
             address: address.clone(),
             balance: 100,
             sequence: 0,
@@ -634,6 +636,7 @@ mod tests {
         let owner = ml_dsa_65_keygen_from_seed(&[51; 32]);
         let address = address_from_public_key(&owner.public_key);
         let mut ledger = LedgerState::new(vec![Account {
+            root_authority: None,
             address: address.clone(),
             balance: 100,
             sequence: 0,
@@ -704,6 +707,7 @@ mod tests {
         let owner = ml_dsa_65_keygen_from_seed(&[54; 32]);
         let address = address_from_public_key(&owner.public_key);
         let mut ledger = LedgerState::new(vec![Account {
+            root_authority: None,
             address: address.clone(),
             balance: 100,
             sequence: 0,
@@ -712,6 +716,7 @@ mod tests {
         }]);
         ledger.owned_objects = vec![
             OwnedObject {
+                owner_address: None,
                 id: "occupied-object".to_string(),
                 version: 1,
                 owner_pubkey_hex: "occupied-owner".to_string(),
@@ -770,6 +775,7 @@ mod tests {
         let owner = ml_dsa_65_keygen_from_seed(&[61; 32]);
         let address = address_from_public_key(&owner.public_key);
         let base = LedgerState::new(vec![Account {
+            root_authority: None,
             address: address.clone(),
             balance: 100,
             sequence: 0,

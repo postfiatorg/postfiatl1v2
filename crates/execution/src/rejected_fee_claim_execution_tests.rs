@@ -71,14 +71,14 @@ struct FeeClaimFixture {
 
 /// Sender with an unbound key (first spend binds it) and a funded recipient.
 fn fee_claim_fixture(sender_balance: u64) -> FeeClaimFixture {
-    let genesis = Genesis::new("postfiat-local");
+    let genesis = fixture_genesis("postfiat-local");
     let sender_key = seeded_key(7);
     let recipient_key = seeded_key(8);
-    let sender = address_from_public_key(&sender_key.public_key);
-    let recipient = address_from_public_key(&recipient_key.public_key);
+    let sender = fixture_address(&sender_key.public_key);
+    let recipient = fixture_address(&recipient_key.public_key);
     let ledger = LedgerState::new(vec![
-        Account::new(sender.clone(), sender_balance, None),
-        Account::new(
+        fixture_account(sender.clone(), sender_balance, None),
+        fixture_account(
             recipient.clone(),
             1_000,
             Some(bytes_to_hex(&recipient_key.public_key)),
@@ -295,7 +295,7 @@ fn post_activation_authentication_sequence_and_fee_failures_are_never_charged() 
         1,
         1,
     );
-    let other_chain = Genesis::new("postfiat-other");
+    let other_chain = fixture_genesis("postfiat-other");
     let wrong_chain = signed_transfer_with_minimum_fee(
         &other_chain,
         &fixture.sender_key,
@@ -331,7 +331,7 @@ fn post_activation_authentication_sequence_and_fee_failures_are_never_charged() 
         Some(bytes_to_hex(&seeded_key(10).public_key));
     let before = bound_ledger.clone();
     let receipt = transfer_in_block(&fixture.genesis, &mut bound_ledger, &valid, FEE_CLAIM_HEIGHT, rules);
-    assert_eq!(receipt.code, "sender_key_mismatch");
+    assert_eq!(receipt.code, if root_fixture_enabled() { "sender_mismatch" } else { "sender_key_mismatch" });
     assert_eq!(bound_ledger, before);
 
     // Fee affordability: the sender cannot pay the fee and keep the reserve.
@@ -525,7 +525,12 @@ fn asset_escrow_nft_offer_and_atomic_swap_effect_rejections_claim_fees() {
     let mut ledger = atomic.ledger.clone();
     let refusal = execute_atomic_swap_transaction_with_compatibility(
         &atomic.genesis, &mut ledger, &foreign, FEE_CLAIM_HEIGHT, rules);
-    assert_receipt_reason(&refusal, "unsupported_signature_algorithm", "unsupported algorithm `unknown`");
+    if root_fixture_enabled() {
+        // The unknown scheme cannot encode a root-sized owner address.
+        assert_eq!(refusal.code, "bad_atomic_swap_envelope");
+    } else {
+        assert_receipt_reason(&refusal, "unsupported_signature_algorithm", "unsupported algorithm `unknown`");
+    }
     assert_eq!(ledger, atomic.ledger);
 
     let mut wrong_envelope = atomic.transaction.clone();
@@ -751,10 +756,10 @@ fn require_memo_rejects_memo_less_payments_and_accepts_memo_payments() {
 fn require_memo_covers_issued_asset_payments_through_issued_payment_v2() {
     let fixture = fee_claim_fixture(1_000);
     let issuer_key = seeded_key(11);
-    let issuer = address_from_public_key(&issuer_key.public_key);
+    let issuer = fixture_address(&issuer_key.public_key);
     let rules = memo_and_fee_claim_rules(FEE_CLAIM_HEIGHT);
     let mut ledger = fixture.ledger.clone();
-    ledger.accounts.push(Account::new(
+    ledger.accounts.push(fixture_account(
         issuer.clone(),
         1_000,
         Some(bytes_to_hex(&issuer_key.public_key)),
@@ -836,7 +841,7 @@ fn require_memo_covers_issued_asset_payments_through_issued_payment_v2() {
     // issued_payment_v2 is part of the require-memo feature and is disabled
     // (and never fee-claimed) before that gate.
     let mut scratch = fixture.ledger.clone();
-    scratch.accounts.push(Account::new(
+    scratch.accounts.push(fixture_account(
         issuer.clone(),
         1_000,
         Some(bytes_to_hex(&issuer_key.public_key)),
@@ -884,6 +889,7 @@ fn fee_claim_exclusions_cover_expiry_and_disabled_features_only() {
 
 #[test]
 fn legacy_payment_scheme_errors_preserve_receipt_text_and_ledger() {
+    crate::tests::pin_historical_fixture();
     let fixture = fee_claim_fixture(1_000);
     let rules = fee_claim_rules(Some(FEE_CLAIM_HEIGHT));
     let valid = signed_payment_v2_with_minimum_fee(
@@ -944,6 +950,7 @@ fn assert_receipt_reason(receipt: &Receipt, code: &str, message: &str) {
 
 #[test]
 fn legacy_fee_claim_refuses_authenticated_ml_dsa_87_payment() {
+    crate::tests::pin_historical_fixture();
     use postfiat_crypto_provider::{signature, SignatureScheme, TX_SIGNATURE_CONTEXT};
     let scheme = SignatureScheme::MlDsa87;
     let key = signature::keygen_from_seed(scheme, &[7; 32]).unwrap();
@@ -958,7 +965,7 @@ fn legacy_fee_claim_refuses_authenticated_ml_dsa_87_payment() {
     );
     payment.unsigned.signature_algorithm_id = scheme.algorithm_id().into();
     payment.algorithm_id = scheme.algorithm_id().into();
-    payment.unsigned.from = address_from_public_key(&key.public_key);
+    payment.unsigned.from = fixture_address(&key.public_key);
     payment.public_key_hex = bytes_to_hex(&key.public_key);
     payment.unsigned.fee = 100;
     let bytes = payment.unsigned.signing_bytes();
@@ -967,8 +974,8 @@ fn legacy_fee_claim_refuses_authenticated_ml_dsa_87_payment() {
     payment.signature_hex = bytes_to_hex(&sig);
     let u = &payment.unsigned;
     let original = LedgerState::new(vec![
-        Account::new(&u.from, 1_000, Some(payment.public_key_hex.clone())),
-        Account::new(&u.to, 1_000, None),
+        fixture_account(&u.from, 1_000, Some(payment.public_key_hex.clone())),
+        fixture_account(&u.to, 1_000, None),
     ]);
     let mut ledger = original.clone();
     let rules = fee_claim_rules(Some(FEE_CLAIM_HEIGHT));

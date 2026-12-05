@@ -157,6 +157,7 @@ fn train_a_fastpay_fee_quote_and_bridge_hold_read_rpcs() {
     let mut ledger = LedgerState::empty();
     for i in 0..3 {
         ledger.owned_objects.push(OwnedObject {
+            owner_address: None,
             id: format!("obj-{i}"),
             owner_pubkey_hex: owner_pub.clone(),
             asset: "PFT".to_string(),
@@ -672,6 +673,7 @@ fn train_a_state_commitment_commits_new_maps_only_when_non_empty() {
     let asset_id = issued_asset_id(&genesis.chain_id, &issuer, "CMT", 1).unwrap();
 
     let mut base_ledger = LedgerState::new(vec![Account {
+        root_authority: None,
         address: issuer.clone(),
         balance: 1_000_000,
         sequence: 0,

@@ -270,6 +270,9 @@ pub enum FastObjectOriginV1 {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FastAssetObjectV1 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    pub owner_address: Option<String>,
     pub key: FastObjectKeyV1,
     pub owner_pubkey: Vec<u8>,
     pub asset_id: FastAssetIdV1,
@@ -592,6 +595,9 @@ pub struct SignedOwnedDepositV1 {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FastLaneDepositReceiptV1 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    pub owner_address: Option<String>,
     pub deposit_id: FastSwapDepositIdV1,
     pub accepted: bool,
     pub code: String,
@@ -614,6 +620,9 @@ impl FastLaneDepositReceiptV1 {
         encoder.fixed(&self.asset_rule_hash.0)?;
         encoder.u64(self.amount_atoms);
         encoder.key(self.initial_object_key)?;
+        if let Some(owner) = &self.owner_address {
+            encoder.string(owner)?;
+        }
         Ok(encoder.finish())
     }
 }
@@ -2272,6 +2281,11 @@ fn encode_object(
     encoder.fixed(&object.asset_id.0)?;
     encoder.fixed(&object.asset_rule_hash.0)?;
     encoder.u64(object.amount_atoms);
+    // 0 and 1 are the historical control-state tags. This prefix is self-delimiting.
+    if let Some(owner) = &object.owner_address {
+        encoder.u8(2);
+        encoder.string(owner)?;
+    }
     match object.control_state {
         FastAssetControlStateV1::Spendable => encoder.u8(0),
         FastAssetControlStateV1::Frozen {

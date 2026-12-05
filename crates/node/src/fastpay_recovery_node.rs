@@ -3461,6 +3461,7 @@ mod burn5_recovery_tests {
         let keypair = ml_dsa_65_keygen_from_seed(&[71_u8; 32]);
         let owner = bytes_to_hex(&keypair.public_key);
         let object = postfiat_types::OwnedObject {
+            owner_address: None,
             id: "11".repeat(48),
             version: 0,
             owner_pubkey_hex: owner.clone(),

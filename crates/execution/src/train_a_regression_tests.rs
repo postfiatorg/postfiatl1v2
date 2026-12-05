@@ -1,6 +1,10 @@
+use crate::tests::{
+    execute_asset_transaction_with_compatibility, execute_offer_transaction_with_compatibility,
+    fixture_account, fixture_address, fixture_algorithm, fixture_profile, fixture_public,
+    fixture_sign,
+};
 use postfiat_crypto_provider::{
-    address_from_public_key, bytes_to_hex, ml_dsa_65_keygen_from_seed, ml_dsa_65_sign,
-    ml_dsa_65_sign_with_context, MlDsa65KeyPair, ML_DSA_65_ALGORITHM,
+    bytes_to_hex, ml_dsa_65_keygen_from_seed, ml_dsa_65_sign_with_context, MlDsa65KeyPair,
 };
 use postfiat_types::{
     asset_bridge_hold_key, escrow_id, fastpay_transfer_lock_id_v1, issued_asset_id, nft_id,
@@ -21,7 +25,7 @@ use postfiat_types::{
     ASSET_CLAWBACK_TRANSACTION_KIND, ASSET_CREATE_TRANSACTION_KIND,
     BRIDGE_HOLD_CLAIM_TRANSACTION_KIND, BRIDGE_HOLD_RETURN_TRANSACTION_KIND,
     ESCROW_CREATE_TRANSACTION_KIND, FASTLANE_CONTROL_CONTEXT_V1, FASTLANE_DEPOSIT_CONTEXT_V1,
-    FASTPAY_ORDER_RECOVERY_SCHEMA_V1, FASTPAY_RECOVERY_POLICY_SCHEMA_V1, FASTSWAP_ML_DSA_65,
+    FASTPAY_ORDER_RECOVERY_SCHEMA_V1, FASTPAY_RECOVERY_POLICY_SCHEMA_V1,
     FASTSWAP_SCHEMA_VERSION_V1, ISSUED_PAYMENT_TRANSACTION_KIND, MAX_CLAWBACK_LOCKED_TARGETS,
     MAX_OFFER_PRUNE_BATCH, MAX_OWNED_OBJECTS_PER_ACCOUNT_SOFT_CAP, NFT_BURN_TRANSACTION_KIND,
     NFT_COLLECTION_FLAG_BURN_LOCKED, NFT_COLLECTION_FLAG_TRANSFER_LOCKED, NFT_FLAG_ISSUER_BURNABLE,
@@ -39,10 +43,10 @@ use crate::fastswap_control::{
 };
 use crate::{
     credit_issued_asset_from_shielded_pool_with_compatibility, ensure_owned_object_capacity_v2,
-    ensure_shielded_entry_allowed_with_compatibility, execute_asset_transaction_with_compatibility,
+    ensure_shielded_entry_allowed_with_compatibility,
     execute_escrow_transaction_with_compatibility, execute_nft_transaction_with_compatibility,
-    execute_offer_transaction_with_compatibility, fastpay_minimum_fee_atoms, genesis_hash,
-    issued_asset_supply, migrate_nfts_to_keyed_state_if_needed, owned_transfer_v3_signing_bytes,
+    fastpay_minimum_fee_atoms, genesis_hash, issued_asset_supply,
+    migrate_nfts_to_keyed_state_if_needed, owned_transfer_v3_signing_bytes,
     route_bridge_credit_to_hold, validate_owned_transfer_v3_admission_with_fee_v1,
     AssetExecutionCompatibility, OwnedTransferError, NATIVE_PFT_ESCROW_ASSET_ID,
     OWNED_NATIVE_ASSET, OWNED_TRANSFER_CONTEXT_V3, TRUSTLINE_STATE_EXPANSION_FEE,
@@ -56,8 +60,8 @@ struct TestKey {
 
 fn test_key(seed_byte: u8) -> TestKey {
     let keypair = ml_dsa_65_keygen_from_seed(&[seed_byte; 32]);
-    let address = address_from_public_key(&keypair.public_key);
-    let public_key_hex = bytes_to_hex(&keypair.public_key);
+    let address = fixture_address(&keypair.public_key);
+    let public_key_hex = fixture_public(&keypair);
     TestKey {
         address,
         public_key_hex,
@@ -66,17 +70,18 @@ fn test_key(seed_byte: u8) -> TestKey {
 }
 
 fn test_genesis() -> Genesis {
-    Genesis::new_with_validator_count("postfiat-train-a-test", 1)
+    fixture_profile(Genesis::new_with_validator_count(
+        "postfiat-train-a-test",
+        1,
+    ))
 }
 
 fn funded_account(key: &TestKey, balance: u64) -> Account {
-    Account {
-        address: key.address.clone(),
+    fixture_account(
+        key.address.clone(),
         balance,
-        sequence: 0,
-        public_key_hex: Some(key.public_key_hex.clone()),
-        flags: 0,
-    }
+        Some(key.public_key_hex.clone()),
+    )
 }
 
 fn find_line<'a>(ledger: &'a LedgerState, account: &str, asset_id: &str) -> Option<&'a TrustLine> {
@@ -100,17 +105,17 @@ fn sign_asset_tx(
         protocol_version: genesis.protocol_version,
         address_namespace: ADDRESS_NAMESPACE.to_string(),
         transaction_kind: kind.to_string(),
-        signature_algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        signature_algorithm_id: fixture_algorithm().into(),
         source: signer.address.clone(),
         fee,
         sequence,
         operation,
     };
-    let signature = ml_dsa_65_sign(&signer.keypair.private_key, &unsigned.signing_bytes())
-        .expect("sign asset tx");
+    let signature =
+        fixture_sign(&signer.keypair, &unsigned.signing_bytes()).expect("sign asset tx");
     SignedAssetTransaction {
         unsigned,
-        algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        algorithm_id: fixture_algorithm().into(),
         public_key_hex: signer.public_key_hex.clone(),
         signature_hex: bytes_to_hex(&signature),
     }
@@ -130,17 +135,17 @@ fn sign_escrow_tx(
         protocol_version: genesis.protocol_version,
         address_namespace: ADDRESS_NAMESPACE.to_string(),
         transaction_kind: kind.to_string(),
-        signature_algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        signature_algorithm_id: fixture_algorithm().into(),
         source: signer.address.clone(),
         fee,
         sequence,
         operation,
     };
-    let signature = ml_dsa_65_sign(&signer.keypair.private_key, &unsigned.signing_bytes())
-        .expect("sign escrow tx");
+    let signature =
+        fixture_sign(&signer.keypair, &unsigned.signing_bytes()).expect("sign escrow tx");
     SignedEscrowTransaction {
         unsigned,
-        algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        algorithm_id: fixture_algorithm().into(),
         public_key_hex: signer.public_key_hex.clone(),
         signature_hex: bytes_to_hex(&signature),
     }
@@ -160,17 +165,16 @@ fn sign_nft_tx(
         protocol_version: genesis.protocol_version,
         address_namespace: ADDRESS_NAMESPACE.to_string(),
         transaction_kind: kind.to_string(),
-        signature_algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        signature_algorithm_id: fixture_algorithm().into(),
         source: signer.address.clone(),
         fee,
         sequence,
         operation,
     };
-    let signature = ml_dsa_65_sign(&signer.keypair.private_key, &unsigned.signing_bytes())
-        .expect("sign nft tx");
+    let signature = fixture_sign(&signer.keypair, &unsigned.signing_bytes()).expect("sign nft tx");
     SignedNftTransaction {
         unsigned,
-        algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        algorithm_id: fixture_algorithm().into(),
         public_key_hex: signer.public_key_hex.clone(),
         signature_hex: bytes_to_hex(&signature),
     }
@@ -190,17 +194,17 @@ fn sign_offer_tx(
         protocol_version: genesis.protocol_version,
         address_namespace: ADDRESS_NAMESPACE.to_string(),
         transaction_kind: kind.to_string(),
-        signature_algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        signature_algorithm_id: fixture_algorithm().into(),
         source: signer.address.clone(),
         fee,
         sequence,
         operation,
     };
-    let signature = ml_dsa_65_sign(&signer.keypair.private_key, &unsigned.signing_bytes())
-        .expect("sign offer tx");
+    let signature =
+        fixture_sign(&signer.keypair, &unsigned.signing_bytes()).expect("sign offer tx");
     SignedOfferTransaction {
         unsigned,
-        algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        algorithm_id: fixture_algorithm().into(),
         public_key_hex: signer.public_key_hex.clone(),
         signature_hex: bytes_to_hex(&signature),
     }
@@ -1282,7 +1286,7 @@ fn fastlane_permit_fixture(revoked_at_height: u64) -> FastLanePermitFixture {
     let mut permit = FastHolderPermitV1 {
         permit_id: postfiat_types::FastHolderPermitIdV1([0; 48]),
         asset_id: fast_asset_id,
-        owner_pubkey: holder.keypair.public_key.clone(),
+        owner_pubkey: postfiat_crypto_provider::hex_to_bytes(&holder.public_key_hex).unwrap(),
         valid_from_height: 1,
         valid_through_height: 1_000,
         consensus_receipt_digest: FastSwapOpaqueHashV1([9; 48]),
@@ -1321,25 +1325,26 @@ fn fastlane_permit_fixture(revoked_at_height: u64) -> FastLanePermitFixture {
     let deposit = postfiat_types::FastLaneDepositV1 {
         domain: chain_domain.clone(),
         source_address: holder.address.clone(),
-        source_pubkey: holder.keypair.public_key.clone(),
+        source_pubkey: postfiat_crypto_provider::hex_to_bytes(&holder.public_key_hex).unwrap(),
         sequence: ledger.account(&holder.address).unwrap().sequence + 1,
         nonce: [1; 32],
         asset_id: fast_asset_id,
         asset_rule_hash: rule.rule_hash().unwrap(),
         amount_atoms: 100,
         fee_pft: 100,
-        destination_owner_pubkey: holder.keypair.public_key.clone(),
+        destination_owner_pubkey: postfiat_crypto_provider::hex_to_bytes(&holder.public_key_hex)
+            .unwrap(),
         destination_holder_permit_id: Some(permit.permit_id),
     };
-    let dep_sig = ml_dsa_65_sign_with_context(
-        &holder.keypair.private_key,
-        &deposit.signing_bytes().unwrap(),
+    let dep_sig = crate::tests::fixture_context_sign(
+        &holder.keypair,
         FASTLANE_DEPOSIT_CONTEXT_V1,
-    )
-    .unwrap();
+        &deposit.signing_bytes().unwrap(),
+        true,
+    );
     let signed_deposit = SignedFastLaneDepositV1 {
         deposit,
-        algorithm_id: FASTSWAP_ML_DSA_65.to_string(),
+        algorithm_id: fixture_algorithm().into(),
         signature: dep_sig,
     };
     FastLanePermitFixture {
@@ -1504,25 +1509,26 @@ fn fastlane_deposit_checks_the_destination_through_the_asset_gate() {
     let deposit = postfiat_types::FastLaneDepositV1 {
         domain: chain_domain.clone(),
         source_address: source.address.clone(),
-        source_pubkey: source.keypair.public_key.clone(),
+        source_pubkey: postfiat_crypto_provider::hex_to_bytes(&source.public_key_hex).unwrap(),
         sequence: ledger.account(&source.address).unwrap().sequence + 1,
         nonce: [2; 32],
         asset_id: rule.asset_id,
         asset_rule_hash: rule.rule_hash().unwrap(),
         amount_atoms: 100,
         fee_pft: 100,
-        destination_owner_pubkey: holder.keypair.public_key.clone(),
+        destination_owner_pubkey: postfiat_crypto_provider::hex_to_bytes(&holder.public_key_hex)
+            .unwrap(),
         destination_holder_permit_id: Some(permit.permit_id),
     };
-    let signature = ml_dsa_65_sign_with_context(
-        &source.keypair.private_key,
-        &deposit.signing_bytes().unwrap(),
+    let signature = crate::tests::fixture_context_sign(
+        &source.keypair,
         FASTLANE_DEPOSIT_CONTEXT_V1,
-    )
-    .unwrap();
+        &deposit.signing_bytes().unwrap(),
+        true,
+    );
     let signed = SignedFastLaneDepositV1 {
         deposit,
-        algorithm_id: FASTSWAP_ML_DSA_65.to_string(),
+        algorithm_id: fixture_algorithm().into(),
         signature,
     };
     // Before the gate the old rules apply: the permit alone decides.
@@ -1764,6 +1770,7 @@ fn pillar2_fastpay_fee_v1_formula_admission_and_account_soft_cap() {
     let mut ledger = LedgerState::empty();
     for i in 0..MAX_OWNED_OBJECTS_PER_ACCOUNT_SOFT_CAP {
         ledger.owned_objects.push(OwnedObject {
+            owner_address: None,
             id: format!("obj-{i:05}"),
             owner_pubkey_hex: owner.public_key_hex.clone(),
             asset: OWNED_NATIVE_ASSET.to_string(),
@@ -1792,7 +1799,7 @@ fn pillar2_fastpay_fee_v1_formula_admission_and_account_soft_cap() {
         1,
         1,
         100,
-        vec![("val-0".to_string(), val.public_key_hex.clone())],
+        vec![("val-0".to_string(), bytes_to_hex(&val.keypair.public_key))],
     )
     .expect("committee");
     let domain = committee.certificate_domain();
@@ -1802,8 +1809,9 @@ fn pillar2_fastpay_fee_v1_formula_admission_and_account_soft_cap() {
         max_validity_blocks: 50,
         max_recovery_blocks: 50,
     };
-    let mut single_ledger = LedgerState::empty();
+    let mut single_ledger = LedgerState::new(vec![funded_account(&owner, 1000)]);
     single_ledger.owned_objects.push(OwnedObject {
+        owner_address: None,
         id: "owned-1".to_string(),
         owner_pubkey_hex: owner.public_key_hex.clone(),
         asset: OWNED_NATIVE_ASSET.to_string(),
@@ -1835,12 +1843,12 @@ fn pillar2_fastpay_fee_v1_formula_admission_and_account_soft_cap() {
     };
     order.recovery.lock_id = fastpay_transfer_lock_id_v1(&order);
     let signing = owned_transfer_v3_signing_bytes(&order);
-    let sig = ml_dsa_65_sign_with_context(
-        &owner.keypair.private_key,
-        &signing,
+    let sig = crate::tests::fixture_context_sign(
+        &owner.keypair,
         OWNED_TRANSFER_CONTEXT_V3,
-    )
-    .unwrap();
+        &signing,
+        false,
+    );
     let signed = SignedOwnedTransferOrderV3 {
         order,
         owner_pubkey_hex: owner.public_key_hex.clone(),

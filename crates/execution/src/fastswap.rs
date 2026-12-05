@@ -126,8 +126,8 @@ fn validate_fastswap_admission_inner(
         validate_fastswap_ledger_asset_gate(ledger, signed, finalized_height)?;
     }
     validate_reciprocal(signed)?;
-    validate_authorization(signed, 0)?;
-    validate_authorization(signed, 1)?;
+    validate_authorization(state, signed, 0)?;
+    validate_authorization(state, signed, 1)?;
 
     let swap_id = signed.swap_id()?;
     let intent_id = signed.intent.intent_id()?;
@@ -377,6 +377,7 @@ fn validate_fastswap_ledger_asset_gate(
 }
 
 fn validate_authorization(
+    state: &FastLaneStateV1,
     signed: &SignedFastSwapIntentV1,
     role: u8,
 ) -> Result<(), FastSwapAdmissionError> {
@@ -385,6 +386,28 @@ fn validate_authorization(
     } else {
         (&signed.intent.party_1, &signed.authorization_1)
     };
+    #[cfg(feature = "new-devnet-accounts")]
+    if authorization.algorithm_id == postfiat_types::root_accounts::EVERYDAY.algorithm_id() {
+        if authorization.role != role
+            || authorization.public_key != party.owner_pubkey
+            || !crate::fastswap_bridge::inputs_name_owner(
+                state,
+                party.asset_inputs.iter().chain(&party.fee_inputs),
+                &party.owner_address,
+            )
+        {
+            return Err(FastSwapAdmissionError::OwnerAddressMismatch(role));
+        }
+        return postfiat_crypto_provider::signature::verify(
+            postfiat_types::root_accounts::EVERYDAY,
+            &authorization.public_key,
+            FASTSWAP_INTENT_CONTEXT_V1,
+            &signed.intent.canonical_bytes()?,
+            &authorization.signature,
+        )
+        .map_err(|_| FastSwapAdmissionError::AuthorizationInvalid(role));
+    }
+    let _ = state;
     if authorization.role != role
         || authorization.algorithm_id != FASTSWAP_ML_DSA_65
         || authorization.public_key != party.owner_pubkey
@@ -507,7 +530,7 @@ fn create_party_outputs(
 ) -> Result<(), FastSwapAdmissionError> {
     push_output(
         swap_id,
-        recipient.owner_pubkey.clone(),
+        recipient,
         offered_by.offered_asset_id,
         offered_by.offered_asset_rule_hash,
         offered_by.offered_amount,
@@ -518,7 +541,7 @@ fn create_party_outputs(
     if offered_by.asset_change > 0 {
         push_output(
             swap_id,
-            offered_by.owner_pubkey.clone(),
+            offered_by,
             offered_by.offered_asset_id,
             offered_by.offered_asset_rule_hash,
             offered_by.asset_change,
@@ -530,7 +553,7 @@ fn create_party_outputs(
     if offered_by.fee_change > 0 {
         push_output(
             swap_id,
-            offered_by.owner_pubkey.clone(),
+            offered_by,
             FastAssetIdV1::native_pft(),
             postfiat_types::FastAssetRuleHashV1::ZERO,
             offered_by.fee_change,
@@ -545,7 +568,7 @@ fn create_party_outputs(
 #[allow(clippy::too_many_arguments)]
 fn push_output(
     swap_id: FastSwapIdV1,
-    owner_pubkey: Vec<u8>,
+    party: &FastSwapPartyV1,
     asset_id: FastAssetIdV1,
     asset_rule_hash: postfiat_types::FastAssetRuleHashV1,
     amount_atoms: u64,
@@ -556,6 +579,7 @@ fn push_output(
     if amount_atoms == 0 {
         return Err(FastSwapAdmissionError::AssetConservation);
     }
+    let owner_pubkey = party.owner_pubkey.clone();
     let index = *output_index;
     *output_index = output_index
         .checked_add(1)
@@ -574,6 +598,10 @@ fn push_output(
         .try_into()
         .map_err(|_| FastSwapAdmissionError::AmountOverflow)?;
     created.push(FastAssetObjectV1 {
+        owner_address: postfiat_types::root_accounts::RootAddress::is_canonical(
+            &party.owner_address,
+        )
+        .then(|| party.owner_address.clone()),
         key: FastObjectKeyV1 {
             object_id: FastObjectIdV1(object_id),
             version: 1,
@@ -653,6 +681,7 @@ mod tests {
         amount: u64,
     ) -> FastAssetObjectV1 {
         FastAssetObjectV1 {
+            owner_address: None,
             key: FastObjectKeyV1 {
                 object_id: FastObjectIdV1([id; 32]),
                 version: 1,

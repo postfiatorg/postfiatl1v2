@@ -807,6 +807,7 @@ mod rpc_serve_request_tests {
             .expect("build RPC recovery committee"),
         );
         ledger.owned_objects.push(postfiat_types::OwnedObject {
+            owner_address: None,
             id: "fastpay-v3-rpc-input".to_string(),
             version: 7,
             owner_pubkey_hex: owner_pubkey_hex.clone(),

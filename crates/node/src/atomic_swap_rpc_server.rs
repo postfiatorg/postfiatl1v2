@@ -2,6 +2,7 @@
 /// any mempool lock or finality round is taken. Unparseable payloads fall
 /// through so the normal path reports the parse error.
 fn rpc_serve_destination_address_rejection(
+    data_dir: &std::path::Path,
     request: &RpcRequest,
 ) -> Option<(&'static str, String)> {
     fn parse<T: serde::de::DeserializeOwned>(
@@ -10,17 +11,27 @@ fn rpc_serve_destination_address_rejection(
     ) -> Option<T> {
         serde_json::from_str(params.get(key)?.as_str()?).ok()
     }
+    let reject = |fields: &[(&'static str, &str)]| {
+        #[cfg(feature = "new-devnet-accounts")]
+        if fields.iter().any(|(_, address)| postfiat_types::root_accounts::RootAddress::is_canonical(address)) {
+            if let Ok(genesis) = NodeStore::new(data_dir).read_genesis() {
+                return postfiat_execution::destination_address_rejection_for_genesis(&genesis, fields);
+            }
+        }
+        let _ = data_dir;
+        postfiat_execution::destination_address_rejection(fields)
+    };
     let params = request.params.as_object()?;
     match request.method.as_str() {
         "mempool_submit_signed_transfer" | "mempool_submit_signed_transfer_finality" => {
             let signed: postfiat_types::SignedTransfer = parse(params, "signed_transfer_json")?;
-            postfiat_execution::destination_address_rejection(
+            reject(
                 &postfiat_execution::transfer_destination_addresses(&signed),
             )
         }
         "mempool_submit_signed_payment_v2" | "mempool_submit_signed_payment_v2_finality" => {
             let signed: postfiat_types::SignedPaymentV2 = parse(params, "signed_payment_v2_json")?;
-            postfiat_execution::destination_address_rejection(
+            reject(
                 &postfiat_execution::payment_v2_destination_addresses(&signed),
             )
         }
@@ -28,7 +39,7 @@ fn rpc_serve_destination_address_rejection(
         | "mempool_submit_signed_asset_transaction_finality" => {
             let signed: postfiat_types::SignedAssetTransaction =
                 parse(params, "signed_asset_transaction_json")?;
-            postfiat_execution::destination_address_rejection(
+            reject(
                 &postfiat_execution::asset_transaction_destination_addresses(&signed),
             )
         }
@@ -36,14 +47,14 @@ fn rpc_serve_destination_address_rejection(
         | "mempool_submit_signed_escrow_transaction_finality" => {
             let signed: postfiat_types::SignedEscrowTransaction =
                 parse(params, "signed_escrow_transaction_json")?;
-            postfiat_execution::destination_address_rejection(
+            reject(
                 &postfiat_execution::escrow_transaction_destination_addresses(&signed),
             )
         }
         "mempool_submit_signed_nft_transaction" => {
             let signed: postfiat_types::SignedNftTransaction =
                 parse(params, "signed_nft_transaction_json")?;
-            postfiat_execution::destination_address_rejection(
+            reject(
                 &postfiat_execution::nft_transaction_destination_addresses(&signed),
             )
         }
@@ -56,7 +67,7 @@ fn run_serialized_rpc_mempool_submit(
     request: &RpcRequest,
     context: &RpcServeConnectionContext,
 ) -> RpcResponse {
-    if let Some((code, message)) = rpc_serve_destination_address_rejection(request) {
+    if let Some((code, message)) = rpc_serve_destination_address_rejection(&context.data_dir, request) {
         return rpc_serve_error_response(&request.id, code, &message);
     }
     if request.method == "shield_batch_finality" && public_finality_contains_pq(request) {

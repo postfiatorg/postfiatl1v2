@@ -114,6 +114,23 @@ pub fn validate_fastlane_exit(
     })
 }
 
+#[cfg(feature = "new-devnet-accounts")]
+pub(super) fn inputs_name_owner<'a>(
+    state: &FastLaneStateV1,
+    inputs: impl Iterator<Item = &'a FastObjectKeyV1>,
+    owner: &str,
+) -> bool {
+    let mut inputs = inputs.peekable();
+    inputs.peek().is_some()
+        && inputs.all(|key| {
+            state
+                .objects
+                .get(key)
+                .and_then(|o| o.owner_address.as_deref())
+                == Some(owner)
+        })
+}
+
 pub fn validate_fastlane_exit_authorization(
     state: &FastLaneStateV1,
     signed: &SignedFastLaneExitIntentV1,
@@ -128,7 +145,23 @@ pub fn validate_fastlane_exit_authorization(
     let canonical = intent
         .canonical_bytes()
         .map_err(|_| FastLaneBridgeError::Codec)?;
-    if signed.algorithm_id != FASTSWAP_ML_DSA_65
+    let authenticated_owner = cfg!(feature = "new-devnet-accounts")
+        && signed.algorithm_id == postfiat_types::root_accounts::EVERYDAY.algorithm_id();
+    if authenticated_owner {
+        #[cfg(feature = "new-devnet-accounts")]
+        if !inputs_name_owner(state, intent.inputs.iter(), &intent.owner_address)
+            || postfiat_crypto_provider::signature::verify(
+                postfiat_types::root_accounts::EVERYDAY,
+                &intent.owner_pubkey,
+                FASTLANE_EXIT_CONTEXT_V1,
+                &canonical,
+                &signed.signature,
+            )
+            .is_err()
+        {
+            return Err(FastLaneBridgeError::InvalidSignature);
+        }
+    } else if signed.algorithm_id != FASTSWAP_ML_DSA_65
         || address_from_public_key(&intent.owner_pubkey) != intent.owner_address
         || !ml_dsa_65_verify_with_context(
             &intent.owner_pubkey,
@@ -393,20 +426,38 @@ pub fn execute_fastlane_deposit_with_compatibility(
     if deposit.amount_atoms == 0 || deposit.fee_pft == 0 {
         return Err(FastLaneBridgeError::ZeroAmount);
     }
-    if signed.algorithm_id != FASTSWAP_ML_DSA_65
-        || !ml_dsa_65_verify_with_context(
+    if cfg!(feature = "new-devnet-accounts")
+        && postfiat_types::root_accounts::RootAddress::is_canonical(&deposit.source_address)
+    {
+        if !crate::verify_lane_account(
+            ledger,
+            &deposit.source_address,
+            &signed.algorithm_id,
             &deposit.source_pubkey,
+            FASTLANE_DEPOSIT_CONTEXT_V1,
             &deposit
                 .signing_bytes()
                 .map_err(|_| FastLaneBridgeError::Codec)?,
             &signed.signature,
-            FASTLANE_DEPOSIT_CONTEXT_V1,
-        )
-    {
-        return Err(FastLaneBridgeError::InvalidSignature);
-    }
-    if address_from_public_key(&deposit.source_pubkey) != deposit.source_address {
-        return Err(FastLaneBridgeError::SourceKeyMismatch);
+        ) {
+            return Err(FastLaneBridgeError::InvalidSignature);
+        }
+    } else {
+        if signed.algorithm_id != FASTSWAP_ML_DSA_65
+            || !ml_dsa_65_verify_with_context(
+                &deposit.source_pubkey,
+                &deposit
+                    .signing_bytes()
+                    .map_err(|_| FastLaneBridgeError::Codec)?,
+                &signed.signature,
+                FASTLANE_DEPOSIT_CONTEXT_V1,
+            )
+        {
+            return Err(FastLaneBridgeError::InvalidSignature);
+        }
+        if address_from_public_key(&deposit.source_pubkey) != deposit.source_address {
+            return Err(FastLaneBridgeError::SourceKeyMismatch);
+        }
     }
     if rule.asset_id != deposit.asset_id
         || rule.rule_hash().map_err(|_| FastLaneBridgeError::Codec)? != deposit.asset_rule_hash
@@ -453,7 +504,9 @@ pub fn execute_fastlane_deposit_with_compatibility(
         let asset = ledger
             .asset_definition(&bytes_to_hex(&deposit.asset_id.0))
             .ok_or(FastLaneBridgeError::AssetDefinitionMismatch)?;
-        let destination = address_from_public_key(&deposit.destination_owner_pubkey);
+        let destination =
+            crate::appointed_object_owner(ledger, &bytes_to_hex(&deposit.destination_owner_pubkey))
+                .unwrap_or_else(|| address_from_public_key(&deposit.destination_owner_pubkey));
         if !matches!(
             crate::asset_gate(
                 ledger,
@@ -553,6 +606,10 @@ pub fn execute_fastlane_deposit_with_compatibility(
     )?;
     let initial_object_key = initial_deposit_object_key(deposit_id, deposit)?;
     let receipt = FastLaneDepositReceiptV1 {
+        owner_address: crate::appointed_object_owner(
+            ledger,
+            &bytes_to_hex(&deposit.destination_owner_pubkey),
+        ),
         deposit_id,
         accepted: true,
         code: "fastlane_deposit_applied".to_owned(),
@@ -576,7 +633,8 @@ pub fn import_finalized_fastlane_deposit(
     }
     if state.imported_deposits.contains(&receipt.deposit_id) {
         if let Some(existing) = state.objects.get(&receipt.initial_object_key) {
-            if existing.asset_id != receipt.asset_id
+            if existing.owner_address != receipt.owner_address
+                || existing.asset_id != receipt.asset_id
                 || existing.asset_rule_hash != receipt.asset_rule_hash
                 || existing.amount_atoms != receipt.amount_atoms
                 || existing.owner_pubkey != receipt.destination_owner_pubkey
@@ -603,6 +661,7 @@ pub fn import_finalized_fastlane_deposit(
     state.objects.insert(
         receipt.initial_object_key,
         FastAssetObjectV1 {
+            owner_address: receipt.owner_address.clone(),
             key: receipt.initial_object_key,
             owner_pubkey: receipt.destination_owner_pubkey.clone(),
             asset_id: receipt.asset_id,
@@ -866,6 +925,7 @@ mod tests {
         line.authorized = true;
         let mut ledger = LedgerState::new_with_assets(
             vec![Account {
+                root_authority: None,
                 address: owner_address.clone(),
                 balance: 100,
                 sequence: 0,
@@ -968,6 +1028,7 @@ mod tests {
         };
         let address = address_from_public_key(&owner.public_key);
         let mut ledger = LedgerState::new(vec![Account {
+            root_authority: None,
             address: address.clone(),
             balance: 5,
             sequence: 0,
@@ -1028,6 +1089,7 @@ mod tests {
         fast_state.objects.insert(
             key,
             FastAssetObjectV1 {
+                owner_address: None,
                 key,
                 owner_pubkey: owner.public_key.clone(),
                 asset_id: native,
@@ -1040,6 +1102,7 @@ mod tests {
             },
         );
         let mut ledger = LedgerState::new(vec![Account {
+            root_authority: None,
             address: owner_address.clone(),
             balance: 5,
             sequence: 0,
@@ -1163,6 +1226,7 @@ mod tests {
         fast_state.objects.insert(
             key,
             FastAssetObjectV1 {
+                owner_address: None,
                 key,
                 owner_pubkey: owner.public_key.clone(),
                 asset_id: native,

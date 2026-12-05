@@ -58,10 +58,10 @@
 
     #[test]
     fn transfer_recipient_format_is_unchanged_before_activation_and_rejected_after() {
-        let genesis = Genesis::new("postfiat-local");
+        let genesis = fixture_genesis("postfiat-local");
         let key_pair = ml_dsa_65_keygen_from_seed(&[11u8; 32]);
-        let from = address_from_public_key(&key_pair.public_key);
-        let ledger = LedgerState::new(vec![Account::new(
+        let from = fixture_address(&key_pair.public_key);
+        let ledger = LedgerState::new(vec![fixture_account(
             from.clone(),
             1_000,
             Some(bytes_to_hex(&key_pair.public_key)),
@@ -126,7 +126,7 @@
             assert_eq!(again, rejected);
         }
 
-        let recipient = address_from_public_key(&ml_dsa_65_keygen_from_seed(&[12u8; 32]).public_key);
+        let recipient = fixture_address(&ml_dsa_65_keygen_from_seed(&[12u8; 32]).public_key);
         let valid = signed_transfer_with_minimum_fee(&genesis, &key_pair, recipient.clone(), 25, 1);
         let mut active_ledger = ledger.clone();
         let accepted = execute_transfer_with_compatibility(
@@ -142,10 +142,10 @@
 
     #[test]
     fn payment_v2_recipient_format_is_unchanged_before_activation_and_rejected_after() {
-        let genesis = Genesis::new("postfiat-local");
+        let genesis = fixture_genesis("postfiat-local");
         let key_pair = ml_dsa_65_keygen_from_seed(&[13u8; 32]);
-        let from = address_from_public_key(&key_pair.public_key);
-        let ledger = LedgerState::new(vec![Account::new(
+        let from = fixture_address(&key_pair.public_key);
+        let ledger = LedgerState::new(vec![fixture_account(
             from,
             1_000,
             Some(bytes_to_hex(&key_pair.public_key)),
@@ -196,10 +196,10 @@
 
     #[test]
     fn issued_payment_recipient_format_is_unchanged_before_activation_and_rejected_after() {
-        let genesis = Genesis::new("postfiat-local");
+        let genesis = fixture_genesis("postfiat-local");
         let issuer_key = ml_dsa_65_keygen_from_seed(&[14u8; 32]);
-        let issuer = address_from_public_key(&issuer_key.public_key);
-        let mut ledger = LedgerState::new(vec![Account::new(
+        let issuer = fixture_address(&issuer_key.public_key);
+        let mut ledger = LedgerState::new(vec![fixture_account(
             issuer.clone(),
             1_000,
             Some(bytes_to_hex(&issuer_key.public_key)),
@@ -284,10 +284,10 @@
 
     #[test]
     fn escrow_and_nft_destinations_follow_the_recipient_format_rule() {
-        let genesis = Genesis::new("postfiat-local");
+        let genesis = fixture_genesis("postfiat-local");
         let key_pair = ml_dsa_65_keygen_from_seed(&[15u8; 32]);
-        let owner = address_from_public_key(&key_pair.public_key);
-        let ledger = LedgerState::new(vec![Account::new(
+        let owner = fixture_address(&key_pair.public_key);
+        let ledger = LedgerState::new(vec![fixture_account(
             owner.clone(),
             1_000,
             Some(bytes_to_hex(&key_pair.public_key)),

@@ -348,6 +348,10 @@ pub const NFT_COLLECTION_ALLOWED_FLAGS: u32 =
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Genesis {
+    /// Opt in at genesis. An older build refuses this genesis as an unknown field.
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_account_hash: Option<crate::root_accounts::ChainHash>,
     pub chain_id: String,
     pub protocol_version: u32,
     pub validator_count: u32,
@@ -490,6 +494,7 @@ impl Genesis {
             orchard_ingress_binding_v1_activation_height: None,
             heartbeat_block_activation_height: None,
             block_clock_activation_height: None,
+            root_account_hash: None,
             late_vote_window_ms: None,
         }
     }
@@ -515,6 +520,7 @@ impl Genesis {
             orchard_ingress_binding_v1_activation_height: None,
             heartbeat_block_activation_height: None,
             block_clock_activation_height: None,
+            root_account_hash: None,
             late_vote_window_ms: None,
         }
     }
@@ -540,6 +546,10 @@ impl Genesis {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        #[cfg(not(feature = "new-devnet-accounts"))]
+        if self.root_account_hash.is_some() {
+            return Err("root accounts require the new-devnet-accounts feature".into());
+        }
         validate_chain_id(&self.chain_id)?;
         if self.protocol_version == 0 {
             return Err("genesis protocol_version must be nonzero".to_string());
@@ -1216,4 +1226,20 @@ impl BatchArchiveEntry {
         .map_err(|e| e.to_string())?;
         Ok(())
     }
+}
+
+fn account_envelope_schemes(_algorithm: &str) -> postfiat_crypto_provider::AllowedSchemes {
+    #[cfg(feature = "new-devnet-accounts")]
+    for scheme in [root_accounts::EVERYDAY, root_accounts::ROOT] {
+        if _algorithm == scheme.algorithm_id() {
+            return postfiat_crypto_provider::AllowedSchemes::new(scheme, &[]).expect("built account scheme");
+        }
+    }
+    postfiat_crypto_provider::AllowedSchemes::default()
+}
+fn account_public_key_hex_cap(algorithm: &str) -> usize {
+    transfer_public_key_hex_cap(&account_envelope_schemes(algorithm))
+}
+fn account_signature_hex_cap(algorithm: &str) -> usize {
+    transfer_signature_hex_cap(&account_envelope_schemes(algorithm))
 }

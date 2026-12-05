@@ -117,6 +117,23 @@ pub fn destination_address_rejection(
     })
 }
 
+/// Validate recipients against the address profile pinned in genesis.
+pub fn destination_address_rejection_for_genesis(
+    genesis: &Genesis,
+    fields: &[(&'static str, &str)],
+) -> Option<(&'static str, String)> {
+    if genesis.root_account_hash.is_none() {
+        return destination_address_rejection(fields);
+    }
+    fields.iter().find_map(|&(name, value)| {
+        if postfiat_types::root_accounts::RootAddress::is_canonical(value) {
+            None
+        } else {
+            destination_address_rejection(&[(name, value)])
+        }
+    })
+}
+
 /// Bounded, printable excerpt of an untrusted field for error messages.
 fn destination_address_excerpt(value: &str) -> String {
     const MAX_CHARS: usize = 64;
@@ -145,9 +162,9 @@ pub fn execute_escrow_transaction_with_compatibility(
     block_height: u64,
     compatibility: AssetExecutionCompatibility,
 ) -> Receipt {
-    if compatibility.recipient_format_active(block_height) && transaction.validate().is_ok() {
+    if compatibility.recipient_format_active(block_height) && transaction.validate_with_allowed_schemes(&account_schemes(genesis, false)).is_ok() {
         if let Some((code, message)) =
-            destination_address_rejection(&escrow_transaction_destination_addresses(transaction))
+            destination_address_rejection_for_genesis(genesis, &escrow_transaction_destination_addresses(transaction))
         {
             return Receipt::rejected(escrow_transaction_tx_id(transaction), code, message);
         }
@@ -163,9 +180,9 @@ pub fn execute_nft_transaction_with_compatibility(
     block_height: u64,
     compatibility: AssetExecutionCompatibility,
 ) -> Receipt {
-    if compatibility.recipient_format_active(block_height) && transaction.validate().is_ok() {
+    if compatibility.recipient_format_active(block_height) && transaction.validate_with_allowed_schemes(&account_schemes(genesis, false)).is_ok() {
         if let Some((code, message)) =
-            destination_address_rejection(&nft_transaction_destination_addresses(transaction))
+            destination_address_rejection_for_genesis(genesis, &nft_transaction_destination_addresses(transaction))
         {
             return Receipt::rejected(nft_transaction_tx_id(transaction), code, message);
         }

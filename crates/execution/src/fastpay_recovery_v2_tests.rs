@@ -76,6 +76,7 @@ mod recovery_v2 {
         .expect("bootstrap recovery");
         let alice = party(11);
         ledger.owned_objects.push(postfiat_types::OwnedObject {
+            owner_address: None,
             id: OBJECT.to_string(),
             version: 1,
             owner_pubkey_hex: alice.1.clone(),

@@ -1694,6 +1694,14 @@ fn apply_asset_operation(
                 compatibility,
             )
         }
+        AssetTransactionOperation::AppointEverydayKey(op) | AssetTransactionOperation::ReplaceEverydayKey(op) => {
+            #[cfg(feature = "new-devnet-accounts")]
+            if genesis.root_account_hash.is_some() {
+                return root_accounts::apply_control(ledger, transaction, op);
+            }
+            let _ = op;
+            Err(("root_profile_inactive", "root account profile is inactive".into()))
+        }
         AssetTransactionOperation::AccountSet(operation) => {
             if transaction.unsigned.transaction_kind != postfiat_types::ACCOUNT_SET_TRANSACTION_KIND
             {

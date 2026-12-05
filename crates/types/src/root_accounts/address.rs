@@ -35,6 +35,15 @@ impl ChainHash {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RootAddress(pub [u8; 32]);
 impl RootAddress {
+    pub fn is_canonical(value: &str) -> bool {
+        value.strip_prefix("pf").is_some_and(|digits| {
+            digits.len() == 64
+                && digits
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+    }
+
     pub fn derive(hash: ChainHash, public: &[u8; 64]) -> Self {
         let digest = hash.digest(&[
             b"postfiat.address.v2\0",

@@ -1,3 +1,4 @@
+use crate::tests::{fixture_address, fixture_algorithm, fixture_account, fixture_genesis, fixture_public, fixture_sign, execute_asset_transaction_with_unverified_pftl_uniswap_fixture};
 use super::*;
 use postfiat_crypto_provider::*;
 use postfiat_types::*;
@@ -24,15 +25,15 @@ fn facility_fixture_for_issuer(
     MlDsa65KeyPair,
     PftlUniswapPrimaryRedeemOperation,
 ) {
-    let genesis = Genesis::new("burn6-swap-settlement");
+    let genesis = fixture_genesis("burn6-swap-settlement");
     let key = ml_dsa_65_keygen_from_seed(&[0x63; 32]);
-    let owner = address_from_public_key(&key.public_key);
+    let owner = fixture_address(&key.public_key);
     let issuer = fixture_issuer.to_string();
     let native = AssetDefinition::new(&genesis.chain_id, &issuer, "NAV", 1, 6).unwrap();
     let family = AssetDefinition::new(&genesis.chain_id, &issuer, "USD", 1, 6).unwrap();
     let mut ledger = LedgerState::new(vec![
-        Account::new(owner.clone(), 100_000, Some(bytes_to_hex(&key.public_key))),
-        Account::new(issuer.clone(), 100_000, None),
+        fixture_account(owner.clone(), 100_000, Some(bytes_to_hex(&key.public_key))),
+        fixture_account(issuer.clone(), 100_000, None),
     ]);
     ledger
         .asset_definitions
@@ -215,24 +216,24 @@ fn signed_asset_transaction(
     sequence: u64,
     operation: AssetTransactionOperation,
 ) -> SignedAssetTransaction {
-    let public_key_hex = bytes_to_hex(&key_pair.public_key);
+    let public_key_hex = fixture_public(key_pair);
     let unsigned = UnsignedAssetTransaction {
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
         address_namespace: ADDRESS_NAMESPACE.to_string(),
         transaction_kind: transaction_kind.to_string(),
-        signature_algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
-        source: address_from_public_key(&key_pair.public_key),
+        signature_algorithm_id: fixture_algorithm().into(),
+        source: fixture_address(&key_pair.public_key),
         fee,
         sequence,
         operation,
     };
-    let signature = ml_dsa_65_sign(&key_pair.private_key, &unsigned.signing_bytes())
+    let signature = fixture_sign(key_pair, &unsigned.signing_bytes())
         .expect("sign asset transaction");
     SignedAssetTransaction {
         unsigned,
-        algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        algorithm_id: fixture_algorithm().into(),
         public_key_hex,
         signature_hex: bytes_to_hex(&signature),
     }
@@ -273,24 +274,24 @@ fn signed_offer_transaction(
     sequence: u64,
     operation: OfferTransactionOperation,
 ) -> SignedOfferTransaction {
-    let public_key_hex = bytes_to_hex(&key_pair.public_key);
+    let public_key_hex = fixture_public(key_pair);
     let unsigned = UnsignedOfferTransaction {
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
         address_namespace: ADDRESS_NAMESPACE.to_string(),
         transaction_kind: transaction_kind.to_string(),
-        signature_algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
-        source: address_from_public_key(&key_pair.public_key),
+        signature_algorithm_id: fixture_algorithm().into(),
+        source: fixture_address(&key_pair.public_key),
         fee,
         sequence,
         operation,
     };
-    let signature = ml_dsa_65_sign(&key_pair.private_key, &unsigned.signing_bytes())
+    let signature = fixture_sign(key_pair, &unsigned.signing_bytes())
         .expect("sign offer transaction");
     SignedOfferTransaction {
         unsigned,
-        algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        algorithm_id: fixture_algorithm().into(),
         public_key_hex,
         signature_hex: bytes_to_hex(&signature),
     }
@@ -337,7 +338,7 @@ fn submit_asset(
     kind: &str,
     operation: AssetTransactionOperation,
 ) -> Receipt {
-    let owner = address_from_public_key(&key.public_key);
+    let owner = fixture_address(&key.public_key);
     let tx = signed_asset_transaction_with_minimum_fee(
         genesis,
         ledger,
@@ -370,8 +371,8 @@ fn market_buy_then_redeem(partial: bool) {
     add_dormant_route(&mut ledger);
 
     let bob_key = ml_dsa_65_keygen_from_seed(&[0x64; 32]);
-    let bob = address_from_public_key(&bob_key.public_key);
-    ledger.accounts.push(Account::new(
+    let bob = fixture_address(&bob_key.public_key);
+    ledger.accounts.push(fixture_account(
         bob.clone(),
         100_000,
         Some(bytes_to_hex(&bob_key.public_key)),
@@ -564,8 +565,8 @@ fn enable_facility(
 
 fn management_account(ledger: &mut LedgerState, payout: &str) -> String {
     let key = ml_dsa_65_keygen_from_seed(&[0x65; 32]);
-    let address = address_from_public_key(&key.public_key);
-    ledger.accounts.push(Account::new(
+    let address = fixture_address(&key.public_key);
+    ledger.accounts.push(fixture_account(
         address.clone(),
         100_000,
         Some(bytes_to_hex(&key.public_key)),
@@ -861,7 +862,7 @@ fn b23_redeem_1000_pays_both_source() {
 #[test]
 fn b23_live_route_mint_then_redeem() {
     let issuer_key = ml_dsa_65_keygen_from_seed(&[0x67; 32]);
-    let issuer = address_from_public_key(&issuer_key.public_key);
+    let issuer = fixture_address(&issuer_key.public_key);
     let (genesis, mut ledger, key, mut redeem) = facility_fixture_for_issuer(false, &issuer);
     let owner = redeem.owner.clone();
     enable_facility(&mut ledger, &mut redeem, &owner);
@@ -1103,7 +1104,7 @@ fn b23_zero_fee_and_rounding_conserve_reserve() {
         );
         assert_eq!(
             ledger
-                .trustline_for_account_asset(&address_from_public_key(&key.public_key), &payout)
+                .trustline_for_account_asset(&fixture_address(&key.public_key), &payout)
                 .unwrap()
                 .balance
                 - before,
@@ -1120,7 +1121,7 @@ fn b23_zero_fee_and_rounding_conserve_reserve() {
 fn b23_mint_preserves_legacy_and_no_route_accounting() {
     for no_route in [false, true] {
         let issuer_key = ml_dsa_65_keygen_from_seed(&[0x68; 32]);
-        let issuer = address_from_public_key(&issuer_key.public_key);
+        let issuer = fixture_address(&issuer_key.public_key);
         let (genesis, mut ledger, _, redeem) = facility_fixture_for_issuer(false, &issuer);
         let nav = ledger.pftl_uniswap_routes[0].native_nav_asset_id.clone();
         if no_route {

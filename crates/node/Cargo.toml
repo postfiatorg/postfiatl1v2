@@ -85,6 +85,7 @@ rand = "0.8.6"
 pft-binius-shielded = { path = "../../tools/pft-binius-shielded-pq/rust-prover", features = ["prover"] }
 
 [features]
+new-devnet-accounts = ["postfiat-rpc-sdk/new-devnet-accounts"]
 pq-wallet = ["dep:postfiat-privacy-binius-wallet"]
 pq-wallet-browser-test = ["pq-wallet"]
 

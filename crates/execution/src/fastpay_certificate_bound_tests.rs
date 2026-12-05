@@ -128,6 +128,7 @@ fn assert_certificate_bound(unwrap: bool) {
     };
     let mut ledger = LedgerState::empty();
     ledger.owned_objects.push(OwnedObject {
+        owner_address: None,
         id: "bound-input".into(),
         version: 1,
         owner_pubkey_hex: owner.clone(),

@@ -264,17 +264,21 @@ pub fn verify_owned_certificate(
     validator_pks: &[(String, String)],
     expected_domain: &postfiat_types::OwnedCertificateDomain,
 ) -> Option<usize> {
+    verify_owned_certificate_with_owner_profile(cert, validator_pks, expected_domain, false)
+}
+
+pub fn verify_owned_certificate_with_owner_profile(
+    cert: &postfiat_types::OwnedTransferCertificate,
+    validator_pks: &[(String, String)],
+    expected_domain: &postfiat_types::OwnedCertificateDomain,
+    allow_everyday: bool,
+) -> Option<usize> {
     if &cert.order.domain != expected_domain || !valid_owned_certificate_domain(expected_domain) {
         return None;
     }
     let bytes = owned_transfer_signing_bytes(&cert.order);
-    let owner_pk = postfiat_crypto_provider::hex_to_bytes(&cert.owner_pubkey_hex).ok()?;
-    let owner_sig = postfiat_crypto_provider::hex_to_bytes(&cert.owner_signature_hex).ok()?;
-    if !postfiat_crypto_provider::ml_dsa_65_verify_with_context(
-        &owner_pk,
-        &bytes,
-        &owner_sig,
-        OWNED_TRANSFER_CONTEXT,
+    if !verify_owned_owner_authorization(
+        &cert.owner_pubkey_hex, &cert.owner_signature_hex, &bytes, OWNED_TRANSFER_CONTEXT, allow_everyday,
     ) {
         return None;
     }
@@ -307,17 +311,21 @@ pub fn verify_owned_unwrap_certificate(
     validator_pks: &[(String, String)],
     expected_domain: &postfiat_types::OwnedCertificateDomain,
 ) -> Option<usize> {
+    verify_owned_unwrap_certificate_with_owner_profile(cert, validator_pks, expected_domain, false)
+}
+
+pub fn verify_owned_unwrap_certificate_with_owner_profile(
+    cert: &postfiat_types::OwnedUnwrapCertificate,
+    validator_pks: &[(String, String)],
+    expected_domain: &postfiat_types::OwnedCertificateDomain,
+    allow_everyday: bool,
+) -> Option<usize> {
     if &cert.order.domain != expected_domain || !valid_owned_certificate_domain(expected_domain) {
         return None;
     }
     let bytes = owned_unwrap_signing_bytes(&cert.order);
-    let owner_pk = postfiat_crypto_provider::hex_to_bytes(&cert.owner_pubkey_hex).ok()?;
-    let owner_sig = postfiat_crypto_provider::hex_to_bytes(&cert.owner_signature_hex).ok()?;
-    if !postfiat_crypto_provider::ml_dsa_65_verify_with_context(
-        &owner_pk,
-        &bytes,
-        &owner_sig,
-        OWNED_UNWRAP_CONTEXT,
+    if !verify_owned_owner_authorization(
+        &cert.owner_pubkey_hex, &cert.owner_signature_hex, &bytes, OWNED_UNWRAP_CONTEXT, allow_everyday,
     ) {
         return None;
     }
@@ -358,7 +366,7 @@ pub fn validate_owned_transfer_admission(
         &signed.owner_pubkey_hex,
         &signed.owner_signature_hex,
         &signing_bytes,
-        OWNED_TRANSFER_CONTEXT,
+        OWNED_TRANSFER_CONTEXT, object_owner_profile(ledger, &signed.owner_pubkey_hex),
     ) {
         return Err(OwnedTransferError::OwnerAuthFailed);
     }
@@ -380,18 +388,25 @@ pub fn validate_owned_unwrap_admission(
         &signed.owner_pubkey_hex,
         &signed.owner_signature_hex,
         &signing_bytes,
-        OWNED_UNWRAP_CONTEXT,
+        OWNED_UNWRAP_CONTEXT, object_owner_profile(ledger, &signed.owner_pubkey_hex),
     ) {
         return Err(OwnedTransferError::OwnerAuthFailed);
     }
     prepare_owned_unwrap(ledger, &signed.order, &signed.owner_pubkey_hex).map(|_| ())
 }
 
-fn verify_owned_owner_authorization(
+pub(crate) fn object_owner_profile(ledger: &LedgerState, owner: &str) -> bool {
+    cfg!(feature = "new-devnet-accounts")
+        && owner.len() == postfiat_types::root_accounts::EVERYDAY.public_key_len() * 2
+        && ledger.accounts.iter().any(|a| a.root_authority.is_some())
+}
+
+pub(crate) fn verify_owned_owner_authorization(
     owner_pubkey_hex: &str,
     owner_signature_hex: &str,
     signing_bytes: &[u8],
     context: &[u8],
+    allow_everyday: bool,
 ) -> bool {
     let (Ok(owner_pk), Ok(owner_sig)) = (
         postfiat_crypto_provider::hex_to_bytes(owner_pubkey_hex),
@@ -399,6 +414,9 @@ fn verify_owned_owner_authorization(
     ) else {
         return false;
     };
+    if cfg!(feature = "new-devnet-accounts") && allow_everyday && owner_pk.len() == postfiat_types::root_accounts::EVERYDAY.public_key_len() {
+        return postfiat_crypto_provider::signature::verify(postfiat_types::root_accounts::EVERYDAY, &owner_pk, context, signing_bytes, &owner_sig).is_ok();
+    }
     postfiat_crypto_provider::ml_dsa_65_verify_with_context(
         &owner_pk,
         signing_bytes,
@@ -420,7 +438,7 @@ pub fn apply_owned_certificate(
     if &cert.order.domain != expected_domain || !valid_owned_certificate_domain(expected_domain) {
         return Err(OwnedTransferError::InvalidDomain);
     }
-    let valid_votes = verify_owned_certificate(cert, validator_pks, expected_domain)
+    let valid_votes = verify_owned_certificate_with_owner_profile(cert, validator_pks, expected_domain, object_owner_profile(ledger, &cert.owner_pubkey_hex))
         .ok_or(OwnedTransferError::OwnerAuthFailed)?;
     if valid_votes < quorum {
         return Err(OwnedTransferError::InsufficientQuorum {
@@ -443,7 +461,7 @@ pub fn apply_owned_unwrap_certificate(
     if &cert.order.domain != expected_domain || !valid_owned_certificate_domain(expected_domain) {
         return Err(OwnedTransferError::InvalidDomain);
     }
-    let valid_votes = verify_owned_unwrap_certificate(cert, validator_pks, expected_domain)
+    let valid_votes = verify_owned_unwrap_certificate_with_owner_profile(cert, validator_pks, expected_domain, object_owner_profile(ledger, &cert.owner_pubkey_hex))
         .ok_or(OwnedTransferError::OwnerAuthFailed)?;
     if valid_votes < quorum {
         return Err(OwnedTransferError::InsufficientQuorum {
@@ -495,12 +513,29 @@ pub(crate) fn apply_owned_transfer_with_cap_v2(
         ledger.owned_objects.swap_remove(idx);
     }
     // Mint outputs at fresh content-addressed ids.
-    let created = owned_transfer_output_objects(owner_pubkey_hex, order.nonce, &order.outputs);
+    let mut created = owned_transfer_output_objects(owner_pubkey_hex, order.nonce, &order.outputs);
+    for output in &mut created {
+        output.owner_address = appointed_object_owner(ledger, &output.owner_pubkey_hex);
+    }
     ledger.owned_objects.extend(created.iter().cloned());
     Ok(OwnedTransferOutcome {
         consumed: order.inputs.len(),
         created,
     })
+}
+
+/// A key-only output identifies an account only if the appointment is unique.
+/// An unregistered or shared key has no recoverable address in the signed order.
+fn appointed_object_owner(ledger: &LedgerState, key: &str) -> Option<String> {
+    #[cfg(feature = "new-devnet-accounts")]
+    if key.len() == postfiat_types::root_accounts::EVERYDAY.public_key_len() * 2 {
+        let mut owners = ledger.accounts.iter().filter(|a|
+            a.root_authority.is_some() && a.public_key_hex.as_deref() == Some(key));
+        let address = &owners.next()?.address;
+        return owners.next().is_none().then(|| address.clone());
+    }
+    let _ = (ledger, key);
+    None
 }
 
 fn prepare_owned_transfer(
@@ -670,6 +705,10 @@ pub(crate) fn apply_owned_unwrap_with_cap_v2(
             return Err(OwnedTransferError::DuplicateOutput);
         }
         Some(postfiat_types::OwnedObject {
+            owner_address: consume_indices.first().and_then(|idx| {
+                let address = ledger.owned_objects[*idx].owner_address.as_ref()?;
+                consume_indices.iter().all(|idx| ledger.owned_objects[*idx].owner_address.as_ref() == Some(address)).then(|| address.clone())
+            }),
             id,
             version: 1,
             owner_pubkey_hex: owner_pubkey_hex.to_string(),
@@ -794,6 +833,7 @@ pub fn owned_transfer_output_objects(
         .iter()
         .enumerate()
         .map(|(index, spec)| postfiat_types::OwnedObject {
+            owner_address: None,
             id: owned_output_id(owner, nonce, index, spec),
             version: 1,
             owner_pubkey_hex: spec.owner_pubkey_hex.clone(),
@@ -851,6 +891,7 @@ pub fn wrap_to_owned(
         account.balance -= amount;
     }
     let obj = postfiat_types::OwnedObject {
+        owner_address: appointed_object_owner(ledger, &owner_pubkey_hex),
         id: object_id,
         version: 1,
         owner_pubkey_hex,
@@ -894,24 +935,31 @@ pub fn apply_owned_deposit(
     if deposit.valid_through_height < finalized_height {
         return Err(OwnedTransferError::Expired);
     }
-    if signed.algorithm_id != postfiat_crypto_provider::ML_DSA_65_ALGORITHM
-        || !postfiat_crypto_provider::ml_dsa_65_verify_with_context(
-            &deposit.source_pubkey,
-            &deposit
-                .signing_bytes()
-                .map_err(|_| OwnedTransferError::InvalidDomain)?,
-            &signed.signature,
-            postfiat_types::OWNED_DEPOSIT_CONTEXT_V1,
-        )
-    {
-        return Err(OwnedTransferError::OwnerAuthFailed);
-    }
-    if postfiat_crypto_provider::address_from_public_key(&deposit.source_pubkey)
-        != deposit.source_address
-        || deposit.destination_owner_pubkey.len()
-            != postfiat_crypto_provider::ML_DSA_65_PUBLIC_KEY_BYTES
-    {
-        return Err(OwnedTransferError::OwnerAuthFailed);
+    if cfg!(feature = "new-devnet-accounts") && postfiat_types::root_accounts::RootAddress::is_canonical(&deposit.source_address) {
+        if !crate::verify_lane_account(ledger, &deposit.source_address, &signed.algorithm_id, &deposit.source_pubkey,
+        postfiat_types::OWNED_DEPOSIT_CONTEXT_V1, &deposit.signing_bytes().map_err(|_| OwnedTransferError::InvalidDomain)?, &signed.signature) || deposit.destination_owner_pubkey.len() != postfiat_types::root_accounts::EVERYDAY.public_key_len() {
+            return Err(OwnedTransferError::OwnerAuthFailed);
+        }
+    } else {
+        if signed.algorithm_id != postfiat_crypto_provider::ML_DSA_65_ALGORITHM
+            || !postfiat_crypto_provider::ml_dsa_65_verify_with_context(
+                &deposit.source_pubkey,
+                &deposit
+                    .signing_bytes()
+                    .map_err(|_| OwnedTransferError::InvalidDomain)?,
+                &signed.signature,
+                postfiat_types::OWNED_DEPOSIT_CONTEXT_V1,
+            )
+        {
+            return Err(OwnedTransferError::OwnerAuthFailed);
+        }
+        if postfiat_crypto_provider::address_from_public_key(&deposit.source_pubkey)
+            != deposit.source_address
+            || deposit.destination_owner_pubkey.len()
+                != postfiat_crypto_provider::ML_DSA_65_PUBLIC_KEY_BYTES
+        {
+            return Err(OwnedTransferError::OwnerAuthFailed);
+        }
     }
     let object_id = owned_deposit_object_id(deposit)?;
     if ledger
@@ -951,6 +999,7 @@ pub fn apply_owned_deposit(
         account.public_key_hex = Some(source_pubkey_hex);
     }
     let object = postfiat_types::OwnedObject {
+        owner_address: appointed_object_owner(&next, &postfiat_crypto_provider::bytes_to_hex(&deposit.destination_owner_pubkey)),
         id: object_id,
         version: 1,
         owner_pubkey_hex: postfiat_crypto_provider::bytes_to_hex(
@@ -1014,6 +1063,7 @@ mod owned_transfer_tests {
 
     fn object(id: &str, owner: &str, value: u64, asset: &str) -> postfiat_types::OwnedObject {
         postfiat_types::OwnedObject {
+            owner_address: None,
             id: id.into(),
             version: 1,
             owner_pubkey_hex: owner.into(),
@@ -1160,6 +1210,7 @@ mod owned_transfer_tests {
     fn wrap_and_unwrap_bridge_is_value_conserving() {
         let mut ledger = LedgerState::empty();
         ledger.accounts.push(postfiat_types::Account {
+            root_authority: None,
             address: "alice".into(),
             balance: 100,
             sequence: 0,
@@ -1182,6 +1233,7 @@ mod owned_transfer_tests {
     fn wrap_rejects_non_native_asset_without_mutation() {
         let mut ledger = LedgerState::empty();
         ledger.accounts.push(postfiat_types::Account {
+            root_authority: None,
             address: "alice".into(),
             balance: 100,
             sequence: 0,
@@ -1204,6 +1256,7 @@ mod owned_transfer_tests {
     fn wrap_rejects_duplicate_object_id_without_mutation() {
         let mut ledger = LedgerState::empty();
         ledger.accounts.push(postfiat_types::Account {
+            root_authority: None,
             address: "alice".into(),
             balance: 100,
             sequence: 0,
@@ -1250,6 +1303,7 @@ mod owned_transfer_tests {
     fn unwrap_overflow_rejects_without_consuming_input() {
         let mut ledger = LedgerState::empty();
         ledger.accounts.push(postfiat_types::Account {
+            root_authority: None,
             address: "recipient".into(),
             balance: u64::MAX,
             sequence: 0,
@@ -1273,6 +1327,7 @@ mod owned_transfer_tests {
     fn certified_unwrap_rejects_non_native_asset_and_overflow_without_mutation() {
         let mut ledger = LedgerState::empty();
         ledger.accounts.push(postfiat_types::Account {
+            root_authority: None,
             address: "recipient".into(),
             balance: u64::MAX,
             sequence: 0,
@@ -1319,6 +1374,7 @@ mod owned_transfer_tests {
     fn wrap_rejects_insufficient_balance_and_unwrap_rejects_non_owner() {
         let mut ledger = LedgerState::empty();
         ledger.accounts.push(postfiat_types::Account {
+            root_authority: None,
             address: "alice".into(),
             balance: 10,
             sequence: 0,
@@ -1350,6 +1406,7 @@ mod owned_transfer_tests {
         let owner_kp = postfiat_crypto_provider::ml_dsa_65_keygen().expect("owner keygen");
         let owner_pk_hex = postfiat_crypto_provider::bytes_to_hex(&owner_kp.public_key);
         ledger.owned_objects.push(postfiat_types::OwnedObject {
+            owner_address: None,
             id: "obj".into(),
             version: 1,
             owner_pubkey_hex: owner_pk_hex.clone(),
@@ -1417,6 +1474,7 @@ mod owned_transfer_tests {
         let owner_pk_hex = postfiat_crypto_provider::bytes_to_hex(&owner_kp.public_key);
         for index in 0..20 {
             ledger.owned_objects.push(postfiat_types::OwnedObject {
+                owner_address: None,
                 id: format!("obj-{index}"),
                 version: 1,
                 owner_pubkey_hex: owner_pk_hex.clone(),
@@ -1485,6 +1543,7 @@ mod owned_transfer_tests {
         let owner_kp = postfiat_crypto_provider::ml_dsa_65_keygen().expect("owner keygen");
         let owner_pk_hex = postfiat_crypto_provider::bytes_to_hex(&owner_kp.public_key);
         ledger.owned_objects.push(postfiat_types::OwnedObject {
+            owner_address: None,
             id: "obj".into(),
             version: 1,
             owner_pubkey_hex: owner_pk_hex.clone(),
@@ -1551,6 +1610,7 @@ mod owned_transfer_tests {
         let owner_kp = postfiat_crypto_provider::ml_dsa_65_keygen().expect("owner keygen");
         let owner_pk_hex = postfiat_crypto_provider::bytes_to_hex(&owner_kp.public_key);
         let mint = |id: &str| postfiat_types::OwnedObject {
+            owner_address: None,
             id: id.into(), version: 1, owner_pubkey_hex: owner_pk_hex.clone(), value: 100, asset: "PFT".into(),
         };
         let order_over = |input_id: &str, nonce: u64| postfiat_types::OwnedTransferOrder {
@@ -1602,7 +1662,7 @@ mod owned_transfer_tests {
     fn foreign_domain_certificate_is_rejected_without_state_mutation() {
         let owner = postfiat_crypto_provider::ml_dsa_65_keygen().expect("owner keygen");
         let validator = postfiat_crypto_provider::ml_dsa_65_keygen().expect("validator keygen");
-        let owner_pubkey_hex = postfiat_crypto_provider::bytes_to_hex(&owner.public_key);
+        let owner_pubkey_hex = crate::tests::fixture_public(&owner);
         let order = postfiat_types::OwnedTransferOrder {
             domain: domain(),
             inputs: vec![postfiat_types::OwnedObjectRef {
@@ -1619,12 +1679,7 @@ mod owned_transfer_tests {
             memos: Vec::new(),
         };
         let signing_bytes = owned_transfer_signing_bytes(&order);
-        let owner_signature = postfiat_crypto_provider::ml_dsa_65_sign_with_context(
-            &owner.private_key,
-            &signing_bytes,
-            OWNED_TRANSFER_CONTEXT,
-        )
-        .expect("owner sign");
+        let owner_signature = crate::tests::fixture_context_sign(&owner, OWNED_TRANSFER_CONTEXT, &signing_bytes, false);
         let vote_signature = postfiat_crypto_provider::ml_dsa_65_sign_with_context(
             &validator.private_key,
             &signing_bytes,
@@ -1646,7 +1701,8 @@ mod owned_transfer_tests {
         )];
         let mut expected_domain = domain();
         expected_domain.chain_id = "postfiat-other-chain".to_string();
-        let mut ledger = LedgerState::empty();
+        let address = crate::tests::fixture_address(&owner.public_key);
+        let mut ledger = LedgerState::new(vec![crate::tests::fixture_account(&address, 1000, Some(owner_pubkey_hex.clone()))]);
         ledger.owned_objects.push(object(
             "domain-object",
             &owner_pubkey_hex,
@@ -1661,6 +1717,12 @@ mod owned_transfer_tests {
             OwnedTransferError::InvalidDomain
         );
         assert_eq!(ledger, before);
+        let result = apply_owned_certificate(&mut ledger, &cert, &validator_pks, &domain(), 1).unwrap();
+        assert_eq!(result.created[0].owner_pubkey_hex, owner_pubkey_hex);
+        if crate::tests::root_fixture_enabled() {
+            assert_eq!(result.created[0].owner_address.as_deref(), Some(address.as_str()));
+            eprintln!("PROFILE_RECEIPT\towned_transfer\ttrue\taccepted\tverified owner and unchanged validator vote");
+        }
     }
 
     #[test]
@@ -1898,6 +1960,7 @@ mod owned_transfer_tests {
             )
         };
         let mint = |id: &str| postfiat_types::OwnedObject {
+            owner_address: None,
             id: id.into(),
             version: 1,
             owner_pubkey_hex: owner_pk_hex.clone(),

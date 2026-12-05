@@ -126,6 +126,13 @@ pub fn validate_fast_asset_control(
         return Err(FastAssetControlError::OutputCollision);
     }
     let output = postfiat_types::FastAssetObjectV1 {
+        owner_address: if signed.command.action == FastAssetControlActionV1::Clawback {
+            (input.owner_address.is_some()
+                && postfiat_types::root_accounts::RootAddress::is_canonical(&rule.issuer_address))
+            .then(|| rule.issuer_address.clone())
+        } else {
+            input.owner_address.clone()
+        },
         key: output_key,
         owner_pubkey: if signed.command.action == FastAssetControlActionV1::Clawback {
             signed.command.issuer_control_pubkey.clone()

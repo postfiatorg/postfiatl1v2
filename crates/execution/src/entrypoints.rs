@@ -174,13 +174,137 @@ struct OfferFillPlan {
     taker_sends_amount: u64,
 }
 
+fn account_schemes(_genesis: &Genesis, _root_control: bool) -> AllowedSchemes {
+    #[cfg(feature = "new-devnet-accounts")]
+    if _genesis.root_account_hash.is_some() {
+        let scheme = if _root_control {
+            postfiat_types::root_accounts::ROOT
+        } else {
+            postfiat_types::root_accounts::EVERYDAY
+        };
+        return AllowedSchemes::new(scheme, &[]).expect("profile scheme is built");
+    }
+    AllowedSchemes::default()
+}
+
+#[derive(Clone, Copy)]
+enum AccountAuthError {
+    SenderMismatch,
+    BadSignature,
+}
+impl AccountAuthError {
+    fn receipt(self, id: String, mismatch: &'static str) -> Receipt {
+        match self {
+            Self::SenderMismatch => Receipt::rejected(id, "sender_mismatch", mismatch),
+            Self::BadSignature => {
+                Receipt::rejected(id, "bad_signature", "signature verification failed")
+            }
+        }
+    }
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+fn verify_appointed_key(
+    account: &postfiat_types::Account,
+    public_key: &[u8],
+    domain: &[u8],
+    message: &[u8],
+    signature: &[u8],
+) -> Result<(), AccountAuthError> {
+    use postfiat_types::root_accounts::{everyday_lane_context, EVERYDAY};
+    let appointment = account
+        .root_authority
+        .as_ref()
+        .ok_or(AccountAuthError::SenderMismatch)?;
+    if appointment.epoch == 0
+        || appointment.everyday_scheme != EVERYDAY.algorithm_id()
+        || account.public_key_hex.as_deref() != Some(bytes_to_hex(public_key).as_str())
+    {
+        return Err(AccountAuthError::SenderMismatch);
+    }
+    verify_signature(
+        EVERYDAY,
+        public_key,
+        &everyday_lane_context(domain, appointment.epoch),
+        message,
+        signature,
+    )
+    .map_err(|_| AccountAuthError::BadSignature)
+}
+
+/// The primary lane supplies its existing application domain in addition to the appointment epoch.
+fn verify_lane_account(
+    ledger: &LedgerState,
+    sender: &str,
+    algorithm: &str,
+    public_key: &[u8],
+    domain: &[u8],
+    message: &[u8],
+    signature: &[u8],
+) -> bool {
+    #[cfg(feature = "new-devnet-accounts")]
+    return algorithm == postfiat_types::root_accounts::EVERYDAY.algorithm_id()
+        && ledger.account(sender).is_some_and(|a| {
+            verify_appointed_key(a, public_key, domain, message, signature).is_ok()
+        });
+    #[cfg(not(feature = "new-devnet-accounts"))]
+    {
+        let _ = (
+            ledger, sender, algorithm, public_key, domain, message, signature,
+        );
+        false
+    }
+}
+
+/// Authenticate an existing transaction preimage against the authority selected in genesis.
 fn verify_account_signature(
+    genesis: &Genesis,
+    ledger: &LedgerState,
+    sender: &str,
     scheme: SignatureScheme,
     public_key: &[u8],
     signing_bytes: &[u8],
     signature: &[u8],
-) -> bool {
-    verify_signature(scheme, public_key, TX_SIGNATURE_CONTEXT, signing_bytes, signature).is_ok()
+) -> Result<(), AccountAuthError> {
+    use AccountAuthError::{BadSignature, SenderMismatch};
+    #[cfg(feature = "new-devnet-accounts")]
+    if let Some(hash) = genesis.root_account_hash {
+        use postfiat_types::root_accounts::{RootAddress, EVERYDAY, ROOT};
+        let account = ledger.account(sender).ok_or(SenderMismatch)?;
+        if scheme == EVERYDAY {
+            return verify_appointed_key(account, public_key, &[], signing_bytes, signature);
+        }
+        let root = public_key.try_into().map_err(|_| SenderMismatch)?;
+        if scheme != ROOT
+            || RootAddress::derive(hash, root).to_string() != sender
+            || account
+                .root_authority
+                .as_ref()
+                .is_some_and(|a| a.root_public_key_hex != bytes_to_hex(public_key))
+        {
+            return Err(SenderMismatch);
+        }
+        return verify_signature(
+            scheme,
+            public_key,
+            TX_SIGNATURE_CONTEXT,
+            signing_bytes,
+            signature,
+        )
+        .map_err(|_| BadSignature);
+    }
+    let _ = (genesis, ledger);
+    if address_from_public_key(public_key) != sender {
+        return Err(SenderMismatch);
+    }
+    verify_signature(
+        scheme,
+        public_key,
+        TX_SIGNATURE_CONTEXT,
+        signing_bytes,
+        signature,
+    )
+    .map_err(|_| BadSignature)
 }
 
 pub fn execute_transfer(
@@ -188,7 +312,7 @@ pub fn execute_transfer(
     ledger: &mut LedgerState,
     transfer: &SignedTransfer,
 ) -> Receipt {
-    execute_transfer_checked(genesis, ledger, transfer, None, &AllowedSchemes::default())
+    execute_transfer_checked(genesis, ledger, transfer, None, &account_schemes(genesis, false))
 }
 
 /// Executes a `transparent_transfer` under an explicit [`AllowedSchemes`] set.
@@ -201,6 +325,10 @@ pub fn execute_transfer_with_allowed_schemes(
     transfer: &SignedTransfer,
     allowed_schemes: &AllowedSchemes,
 ) -> Receipt {
+    #[cfg(feature = "new-devnet-accounts")]
+    if genesis.root_account_hash.is_some() {
+        return execute_transfer(genesis, ledger, transfer);
+    }
     execute_transfer_checked(genesis, ledger, transfer, None, allowed_schemes)
 }
 
@@ -215,12 +343,12 @@ pub fn execute_transfer_with_compatibility(
     block_height: u64,
     compatibility: AssetExecutionCompatibility,
 ) -> Receipt {
-    let allowed_schemes = AllowedSchemes::default();
+    let allowed_schemes = account_schemes(genesis, false);
     if compatibility.recipient_format_active(block_height)
         && transfer.validate_with_allowed_schemes(&allowed_schemes).is_ok()
     {
         if let Some((code, message)) =
-            destination_address_rejection(&transfer_destination_addresses(transfer))
+            destination_address_rejection_for_genesis(genesis, &transfer_destination_addresses(transfer))
         {
             return Receipt::rejected(transfer_tx_id(transfer), code, message);
         }
@@ -352,19 +480,9 @@ fn execute_transfer_checked(
         }
     };
 
-    let derived_from = address_from_public_key(&public_key);
-    if derived_from != transfer.unsigned.from {
-        return Receipt::rejected(
-            tx_id,
-            "sender_mismatch",
-            "sender address does not match public key",
-        );
-    }
-
-    if !verify_account_signature(
-        scheme, &public_key, &transfer.unsigned.signing_bytes(), &signature,
-    ) {
-        return Receipt::rejected(tx_id, "bad_signature", "signature verification failed");
+    if let Err(error) = verify_account_signature(genesis, ledger, &transfer.unsigned.from,
+        scheme, &public_key, &transfer.unsigned.signing_bytes(), &signature) {
+        return error.receipt(tx_id, "sender address does not match public key");
     }
 
     let Some(sender) = ledger.account(&transfer.unsigned.from) else {
@@ -530,9 +648,9 @@ pub fn execute_payment_v2_with_compatibility(
     block_height: u64,
     compatibility: AssetExecutionCompatibility,
 ) -> Receipt {
-    if compatibility.recipient_format_active(block_height) && payment.validate().is_ok() {
+    if compatibility.recipient_format_active(block_height) && payment.validate_with_allowed_schemes(&account_schemes(genesis, false)).is_ok() {
         if let Some((code, message)) =
-            destination_address_rejection(&payment_v2_destination_addresses(payment))
+            destination_address_rejection_for_genesis(genesis, &payment_v2_destination_addresses(payment))
         {
             return Receipt::rejected(payment_v2_tx_id(payment), code, message);
         }
@@ -548,7 +666,7 @@ fn execute_payment_v2_checked(
 ) -> Receipt {
     let tx_id = payment_v2_tx_id(payment);
 
-    if let Err(error) = payment.validate() {
+    if let Err(error) = payment.validate_with_allowed_schemes(&account_schemes(genesis, false)) {
         return Receipt::rejected(tx_id, "bad_payment_envelope", error);
     }
 
@@ -608,7 +726,7 @@ fn execute_payment_v2_checked(
         );
     }
 
-    let scheme = match AllowedSchemes::default().parse(&payment.unsigned.signature_algorithm_id) {
+    let scheme = match account_schemes(genesis, false).parse(&payment.unsigned.signature_algorithm_id) {
         Ok(scheme) => scheme,
         Err(error) => return Receipt::rejected(tx_id, error.code(), error.to_string()),
     };
@@ -651,19 +769,9 @@ fn execute_payment_v2_checked(
         }
     };
 
-    let derived_from = address_from_public_key(&public_key);
-    if derived_from != payment.unsigned.from {
-        return Receipt::rejected(
-            tx_id,
-            "sender_mismatch",
-            "sender address does not match public key",
-        );
-    }
-
-    if !verify_account_signature(
-        scheme, &public_key, &payment.unsigned.signing_bytes(), &signature,
-    ) {
-        return Receipt::rejected(tx_id, "bad_signature", "signature verification failed");
+    if let Err(error) = verify_account_signature(genesis, ledger, &payment.unsigned.from,
+        scheme, &public_key, &payment.unsigned.signing_bytes(), &signature) {
+        return error.receipt(tx_id, "sender address does not match public key");
     }
 
     let Some(sender) = ledger.account(&payment.unsigned.from) else {
@@ -1003,8 +1111,8 @@ fn execute_asset_transaction_with_checked_preimage(
     let allow_legacy_vault_bridge_consume_supply_operator =
         !compatibility.bridge_verification_rules_active(block_height);
     if let Err(error) = transaction
-        .validate_with_legacy_vault_bridge_consume_supply_operator(
-            allow_legacy_vault_bridge_consume_supply_operator,
+        .validate_for_account_schemes(
+            allow_legacy_vault_bridge_consume_supply_operator, &account_schemes(genesis, transaction.unsigned.operation.is_root_control()),
         )
     {
         let code = match &transaction.unsigned.operation {
@@ -1025,7 +1133,7 @@ fn execute_asset_transaction_with_checked_preimage(
 
     if compatibility.recipient_format_active(block_height) {
         if let Some((code, message)) =
-            destination_address_rejection(&asset_transaction_destination_addresses(transaction))
+            destination_address_rejection_for_genesis(genesis, &asset_transaction_destination_addresses(transaction))
         {
             return Receipt::rejected(tx_id, code, message);
         }
@@ -1076,7 +1184,7 @@ fn execute_asset_transaction_with_checked_preimage(
         );
     }
 
-    let scheme = match AllowedSchemes::default().parse(&transaction.unsigned.signature_algorithm_id) {
+    let scheme = match account_schemes(genesis, transaction.unsigned.operation.is_root_control()).parse(&transaction.unsigned.signature_algorithm_id) {
         Ok(scheme) => scheme,
         Err(error) => return Receipt::rejected(tx_id, error.code(), error.to_string()),
     };
@@ -1098,17 +1206,9 @@ fn execute_asset_transaction_with_checked_preimage(
         Err(error) => return Receipt::rejected(tx_id, "bad_signature", error.to_string()),
     };
 
-    let derived_source = address_from_public_key(&public_key);
-    if derived_source != transaction.unsigned.source {
-        return Receipt::rejected(
-            tx_id,
-            "sender_mismatch",
-            "asset transaction source does not match public key",
-        );
-    }
-
-    if !verify_account_signature(scheme, &public_key, signing_bytes, &signature) {
-        return Receipt::rejected(tx_id, "bad_signature", "signature verification failed");
+    if let Err(error) = verify_account_signature(genesis, ledger, &transaction.unsigned.source,
+        scheme, &public_key, signing_bytes, &signature) {
+        return error.receipt(tx_id, "asset transaction source does not match public key");
     }
 
     let Some(source) = ledger.account(&transaction.unsigned.source) else {
@@ -1116,7 +1216,7 @@ fn execute_asset_transaction_with_checked_preimage(
     };
 
     if let Some(source_public_key_hex) = source.public_key_hex.as_deref() {
-        if source_public_key_hex != transaction.public_key_hex.as_str() {
+        if !transaction.unsigned.operation.is_root_control() && source_public_key_hex != transaction.public_key_hex.as_str() {
             return Receipt::rejected(
                 tx_id,
                 "sender_key_mismatch",
@@ -1155,25 +1255,6 @@ fn execute_asset_transaction_with_checked_preimage(
         block_height,
         compatibility,
     );
-    settle_asset_transaction(genesis, ledger, transaction, block_height, compatibility,
-        tx_id, minimum_fee, state_expansion_fee,
-        orchard_balances, paired_orchard_credit,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn settle_asset_transaction(
-    genesis: &Genesis,
-    ledger: &mut LedgerState,
-    transaction: &SignedAssetTransaction,
-    block_height: u64,
-    compatibility: AssetExecutionCompatibility,
-    tx_id: String,
-    minimum_fee: u64,
-    state_expansion_fee: u64,
-    orchard_balances: &[AssetOrchardAssetBalance],
-    paired_orchard_credit: u64,
-) -> Receipt {
     if transaction.unsigned.fee < minimum_fee {
         return Receipt::rejected(
             tx_id,
@@ -1189,9 +1270,6 @@ fn settle_asset_transaction(
         );
     }
 
-    let Some(source) = ledger.account(&transaction.unsigned.source) else {
-        return Receipt::rejected(tx_id, "missing_sender", "source account does not exist");
-    };
     if source.balance < transaction.unsigned.fee {
         return Receipt::rejected(
             tx_id,
@@ -1224,7 +1302,7 @@ fn settle_asset_transaction(
         source.public_key_hex = Some(transaction.public_key_hex.clone());
     }
     source.balance = source_after_fee;
-    source.sequence = transaction.unsigned.sequence;
+    source.sequence = expected_sequence;
 
     let mut bridge_hold_events = Vec::new();
     if let Err((code, message)) = apply_asset_operation(
@@ -1423,7 +1501,7 @@ pub fn execute_atomic_swap_transaction_with_compatibility(
             ),
         );
     }
-    let scheme = match AllowedSchemes::default().parse(&transaction.unsigned.signature_algorithm_id) {
+    let scheme = match account_schemes(genesis, false).parse(&transaction.unsigned.signature_algorithm_id) {
         Ok(scheme) => scheme,
         Err(error) => return Receipt::rejected(tx_id, error.code(), error.to_string()),
     };
@@ -1468,7 +1546,7 @@ pub fn execute_atomic_swap_transaction_with_compatibility(
     };
     let signing_bytes = transaction.unsigned.signing_bytes();
     let prepared_0 = match prepare_atomic_swap_owner(
-        ledger,
+        genesis, ledger,
         &transaction.unsigned.leg_0,
         &transaction.authorization_0,
         scheme,
@@ -1479,7 +1557,7 @@ pub fn execute_atomic_swap_transaction_with_compatibility(
         Err((code, message)) => return reject(code, message),
     };
     let prepared_1 = match prepare_atomic_swap_owner(
-        ledger,
+        genesis, ledger,
         &transaction.unsigned.leg_1,
         &transaction.authorization_1,
         scheme,
@@ -1564,6 +1642,7 @@ pub fn execute_atomic_swap_transaction_with_compatibility(
 }
 
 fn prepare_atomic_swap_owner(
+    genesis: &Genesis,
     ledger: &LedgerState,
     leg: &AtomicSwapLeg,
     authorization: &AtomicSwapAuthorization,
@@ -1581,18 +1660,11 @@ fn prepare_atomic_swap_owner(
         .map_err(|error| ("bad_public_key", error.to_string()))?;
     let signature = hex_to_bytes(&authorization.signature_hex)
         .map_err(|error| ("bad_signature", error.to_string()))?;
-    if address_from_public_key(&public_key) != leg.owner {
-        return Err((
-            "sender_mismatch",
-            format!("atomic swap authorization does not match owner `{}`", leg.owner),
-        ));
-    }
-    if !verify_account_signature(scheme, &public_key, signing_bytes, &signature) {
-        return Err((
-            "bad_signature",
-            format!("atomic swap signature verification failed for `{}`", leg.owner),
-        ));
-    }
+    verify_account_signature(genesis, ledger, &leg.owner, scheme, &public_key, signing_bytes, &signature)
+        .map_err(|error| match error {
+            AccountAuthError::SenderMismatch => ("sender_mismatch", format!("atomic swap authorization does not match owner `{}`", leg.owner)),
+            AccountAuthError::BadSignature => ("bad_signature", format!("atomic swap signature verification failed for `{}`", leg.owner)),
+        })?;
     let account = ledger.account(&leg.owner).ok_or_else(|| {
         (
             "missing_sender",
@@ -1800,7 +1872,7 @@ fn execute_escrow_transaction_inner(
 ) -> Receipt {
     let tx_id = escrow_transaction_tx_id(transaction);
 
-    if let Err(error) = transaction.validate() {
+    if let Err(error) = transaction.validate_with_allowed_schemes(&account_schemes(genesis, false)) {
         return Receipt::rejected(tx_id, "bad_escrow_transaction_envelope", error);
     }
 
@@ -1849,7 +1921,7 @@ fn execute_escrow_transaction_inner(
         );
     }
 
-    let scheme = match AllowedSchemes::default().parse(&transaction.unsigned.signature_algorithm_id) {
+    let scheme = match account_schemes(genesis, false).parse(&transaction.unsigned.signature_algorithm_id) {
         Ok(scheme) => scheme,
         Err(error) => return Receipt::rejected(tx_id, error.code(), error.to_string()),
     };
@@ -1871,19 +1943,9 @@ fn execute_escrow_transaction_inner(
         Err(error) => return Receipt::rejected(tx_id, "bad_signature", error.to_string()),
     };
 
-    let derived_source = address_from_public_key(&public_key);
-    if derived_source != transaction.unsigned.source {
-        return Receipt::rejected(
-            tx_id,
-            "sender_mismatch",
-            "escrow transaction source does not match public key",
-        );
-    }
-
-    if !verify_account_signature(
-        scheme, &public_key, &transaction.unsigned.signing_bytes(), &signature,
-    ) {
-        return Receipt::rejected(tx_id, "bad_signature", "signature verification failed");
+    if let Err(error) = verify_account_signature(genesis, ledger, &transaction.unsigned.source,
+        scheme, &public_key, &transaction.unsigned.signing_bytes(), &signature) {
+        return error.receipt(tx_id, "escrow transaction source does not match public key");
     }
 
     let Some(source) = ledger.account(&transaction.unsigned.source) else {
@@ -1920,22 +1982,6 @@ fn execute_escrow_transaction_inner(
 
     let state_expansion_fee = escrow_transaction_state_expansion_fee(ledger, transaction);
     let minimum_fee = minimum_escrow_transaction_fee_for_ledger(ledger, transaction);
-    settle_escrow_transaction(genesis, ledger, transaction, block_height, compatibility,
-        tx_id, minimum_fee, state_expansion_fee,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn settle_escrow_transaction(
-    genesis: &Genesis,
-    ledger: &mut LedgerState,
-    transaction: &SignedEscrowTransaction,
-    block_height: u64,
-    compatibility: AssetExecutionCompatibility,
-    tx_id: String,
-    minimum_fee: u64,
-    state_expansion_fee: u64,
-) -> Receipt {
     if transaction.unsigned.fee < minimum_fee {
         return Receipt::rejected(
             tx_id,
@@ -1951,9 +1997,6 @@ fn settle_escrow_transaction(
         );
     }
 
-    let Some(source) = ledger.account(&transaction.unsigned.source) else {
-        return Receipt::rejected(tx_id, "missing_sender", "source account does not exist");
-    };
     if source.balance < transaction.unsigned.fee {
         return Receipt::rejected(
             tx_id,
@@ -1986,7 +2029,7 @@ fn settle_escrow_transaction(
         source.public_key_hex = Some(transaction.public_key_hex.clone());
     }
     source.balance = source_after_fee;
-    source.sequence = transaction.unsigned.sequence;
+    source.sequence = expected_sequence;
 
     if let Err((code, message)) = apply_escrow_operation(
         genesis,
@@ -2058,7 +2101,7 @@ fn execute_nft_transaction_inner(
 ) -> Receipt {
     let tx_id = nft_transaction_tx_id(transaction);
 
-    if let Err(error) = transaction.validate() {
+    if let Err(error) = transaction.validate_with_allowed_schemes(&account_schemes(genesis, false)) {
         return Receipt::rejected(tx_id, "bad_nft_transaction_envelope", error);
     }
 
@@ -2107,7 +2150,7 @@ fn execute_nft_transaction_inner(
         );
     }
 
-    let scheme = match AllowedSchemes::default().parse(&transaction.unsigned.signature_algorithm_id) {
+    let scheme = match account_schemes(genesis, false).parse(&transaction.unsigned.signature_algorithm_id) {
         Ok(scheme) => scheme,
         Err(error) => return Receipt::rejected(tx_id, error.code(), error.to_string()),
     };
@@ -2129,19 +2172,9 @@ fn execute_nft_transaction_inner(
         Err(error) => return Receipt::rejected(tx_id, "bad_signature", error.to_string()),
     };
 
-    let derived_source = address_from_public_key(&public_key);
-    if derived_source != transaction.unsigned.source {
-        return Receipt::rejected(
-            tx_id,
-            "sender_mismatch",
-            "nft transaction source does not match public key",
-        );
-    }
-
-    if !verify_account_signature(
-        scheme, &public_key, &transaction.unsigned.signing_bytes(), &signature,
-    ) {
-        return Receipt::rejected(tx_id, "bad_signature", "signature verification failed");
+    if let Err(error) = verify_account_signature(genesis, ledger, &transaction.unsigned.source,
+        scheme, &public_key, &transaction.unsigned.signing_bytes(), &signature) {
+        return error.receipt(tx_id, "nft transaction source does not match public key");
     }
 
     let Some(source) = ledger.account(&transaction.unsigned.source) else {
@@ -2178,22 +2211,6 @@ fn execute_nft_transaction_inner(
 
     let state_expansion_fee = nft_transaction_state_expansion_fee(ledger, transaction);
     let minimum_fee = minimum_nft_transaction_fee_for_ledger(ledger, transaction);
-    settle_nft_transaction(genesis, ledger, transaction, block_height, compatibility,
-        tx_id, minimum_fee, state_expansion_fee,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn settle_nft_transaction(
-    genesis: &Genesis,
-    ledger: &mut LedgerState,
-    transaction: &SignedNftTransaction,
-    block_height: u64,
-    compatibility: AssetExecutionCompatibility,
-    tx_id: String,
-    minimum_fee: u64,
-    state_expansion_fee: u64,
-) -> Receipt {
     if transaction.unsigned.fee < minimum_fee {
         return Receipt::rejected(
             tx_id,
@@ -2209,9 +2226,6 @@ fn settle_nft_transaction(
         );
     }
 
-    let Some(source) = ledger.account(&transaction.unsigned.source) else {
-        return Receipt::rejected(tx_id, "missing_sender", "source account does not exist");
-    };
     if source.balance < transaction.unsigned.fee {
         return Receipt::rejected(
             tx_id,
@@ -2244,7 +2258,7 @@ fn settle_nft_transaction(
         source.public_key_hex = Some(transaction.public_key_hex.clone());
     }
     source.balance = source_after_fee;
-    source.sequence = transaction.unsigned.sequence;
+    source.sequence = expected_sequence;
 
     if let Err((code, message)) = apply_nft_operation(
         genesis,
@@ -2320,7 +2334,7 @@ pub fn execute_offer_transaction_with_compatibility(
 ) -> Receipt {
     let tx_id = offer_transaction_tx_id(transaction);
 
-    if let Err(error) = transaction.validate() {
+    if let Err(error) = transaction.validate_with_allowed_schemes(&account_schemes(genesis, false)) {
         let code = match &transaction.unsigned.operation {
             OfferTransactionOperation::OfferPruneIneligible(op)
                 if op.offer_ids.is_empty()
@@ -2378,7 +2392,7 @@ pub fn execute_offer_transaction_with_compatibility(
         );
     }
 
-    let scheme = match AllowedSchemes::default().parse(&transaction.unsigned.signature_algorithm_id) {
+    let scheme = match account_schemes(genesis, false).parse(&transaction.unsigned.signature_algorithm_id) {
         Ok(scheme) => scheme,
         Err(error) => return Receipt::rejected(tx_id, error.code(), error.to_string()),
     };
@@ -2400,19 +2414,9 @@ pub fn execute_offer_transaction_with_compatibility(
         Err(error) => return Receipt::rejected(tx_id, "bad_signature", error.to_string()),
     };
 
-    let derived_source = address_from_public_key(&public_key);
-    if derived_source != transaction.unsigned.source {
-        return Receipt::rejected(
-            tx_id,
-            "sender_mismatch",
-            "offer transaction source does not match public key",
-        );
-    }
-
-    if !verify_account_signature(
-        scheme, &public_key, &transaction.unsigned.signing_bytes(), &signature,
-    ) {
-        return Receipt::rejected(tx_id, "bad_signature", "signature verification failed");
+    if let Err(error) = verify_account_signature(genesis, ledger, &transaction.unsigned.source,
+        scheme, &public_key, &transaction.unsigned.signing_bytes(), &signature) {
+        return error.receipt(tx_id, "offer transaction source does not match public key");
     }
 
     let Some(source) = ledger.account(&transaction.unsigned.source) else {
@@ -2450,22 +2454,6 @@ pub fn execute_offer_transaction_with_compatibility(
     let state_expansion_fee =
         offer_transaction_state_expansion_fee(ledger, transaction, block_height);
     let minimum_fee = minimum_offer_transaction_fee_for_ledger(ledger, transaction, block_height);
-    settle_offer_transaction(genesis, ledger, transaction, block_height, compatibility,
-        tx_id, minimum_fee, state_expansion_fee,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn settle_offer_transaction(
-    genesis: &Genesis,
-    ledger: &mut LedgerState,
-    transaction: &SignedOfferTransaction,
-    block_height: u64,
-    compatibility: AssetExecutionCompatibility,
-    tx_id: String,
-    minimum_fee: u64,
-    state_expansion_fee: u64,
-) -> Receipt {
     if transaction.unsigned.fee < minimum_fee {
         return Receipt::rejected(
             tx_id,
@@ -2481,9 +2469,6 @@ fn settle_offer_transaction(
         );
     }
 
-    let Some(source) = ledger.account(&transaction.unsigned.source) else {
-        return Receipt::rejected(tx_id, "missing_sender", "source account does not exist");
-    };
     if source.balance < transaction.unsigned.fee {
         return Receipt::rejected(
             tx_id,
@@ -2516,7 +2501,7 @@ fn settle_offer_transaction(
         source.public_key_hex = Some(transaction.public_key_hex.clone());
     }
     source.balance = source_after_fee;
-    source.sequence = transaction.unsigned.sequence;
+    source.sequence = expected_sequence;
 
     let offer_outcome = match apply_offer_operation(
         genesis,

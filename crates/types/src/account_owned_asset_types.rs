@@ -10,11 +10,22 @@ pub struct Account {
     pub balance: u64,
     pub sequence: u64,
     pub public_key_hex: Option<String>,
+    /// The appointed everyday key occupies the existing public_key_hex field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    pub root_authority: Option<RootAuthority>,
     /// Owner-set account flags. Zero is omitted from JSON and from the
     /// canonical state commitment, so every pre-existing account encodes
     /// byte-for-byte as before.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub flags: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RootAuthority {
+    pub root_public_key_hex: String,
+    pub everyday_scheme: String,
+    pub epoch: u64,
 }
 
 /// A FastPay-style owned-value object (UTXO): single owner, single-consumption
@@ -25,7 +36,11 @@ pub struct OwnedObject {
     /// Hex of the 32-byte object id.
     pub id: String,
     pub version: u64,
-    /// Hex of the ML-DSA-65 public key authorized to spend this object.
+    /// Root-derived address of the known owner at creation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    pub owner_address: Option<String>,
+    /// Hex of the public key authorized to spend this object.
     pub owner_pubkey_hex: String,
     pub value: u64,
     pub asset: String,
@@ -441,6 +456,7 @@ impl Account {
             balance,
             sequence: 0,
             public_key_hex,
+            root_authority: None,
             flags: 0,
         }
     }

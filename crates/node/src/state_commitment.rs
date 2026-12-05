@@ -2033,6 +2033,7 @@ fn assert_ledger_state_commitment_inventory_complete(ledger: &LedgerState) {
 // reviewed. Nested canonical encoders retain their own field-level tests.
 fn assert_genesis_commitment_inventory_complete(genesis: &Genesis) {
     let Genesis {
+        root_account_hash: _, // Committed by genesis_hash.
         chain_id: _,
         protocol_version: _,
         validator_count: _,
@@ -2254,6 +2255,19 @@ pub(super) fn append_account(bytes: &mut Vec<u8>, prefix: &str, account: &Accoun
     // Flags are committed only when nonzero, so every account that never ran
     // `account_set` (all accounts before require-memo activation) encodes
     // byte-for-byte as before and historical state roots are unchanged.
+    if let Some(authority) = &account.root_authority {
+        append_canonical_str(
+            bytes,
+            &format!("{prefix}.root_public_key_hex"),
+            &authority.root_public_key_hex,
+        );
+        append_canonical_str(
+            bytes,
+            &format!("{prefix}.everyday_scheme"),
+            &authority.everyday_scheme,
+        );
+        append_canonical_u64(bytes, &format!("{prefix}.key_epoch"), authority.epoch);
+    }
     if account.flags != 0 {
         append_canonical_u32(bytes, &format!("{prefix}.flags"), account.flags);
     }
@@ -4723,6 +4737,9 @@ pub(super) fn append_owned_object(bytes: &mut Vec<u8>, prefix: &str, object: &Ow
         &format!("{prefix}.owner_pubkey_hex"),
         &object.owner_pubkey_hex,
     );
+    if let Some(address) = &object.owner_address {
+        append_canonical_str(bytes, &format!("{prefix}.owner_address"), address);
+    }
     append_canonical_u64(bytes, &format!("{prefix}.value"), object.value);
     append_canonical_str(bytes, &format!("{prefix}.asset"), &object.asset);
 }

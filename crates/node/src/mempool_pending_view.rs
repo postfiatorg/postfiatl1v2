@@ -830,12 +830,19 @@ pub(super) fn precheck_signer_account<'a>(
 ) -> Result<&'a Account, (&'static str, String)> {
     let (noun, missing) = match role {
         SignerRole::Sender => ("sender", "sender account does not exist"),
-        SignerRole::Source => ("source", "source account does not exist"),
+        SignerRole::Source | SignerRole::Root => ("source", "source account does not exist"),
     };
     let Some(account) = ledger.account(address) else {
         return Err(("missing_sender", missing.to_string()));
     };
-    if let Some(account_public_key_hex) = account.public_key_hex.as_deref() {
+    let bound = match role {
+        SignerRole::Root => account
+            .root_authority
+            .as_ref()
+            .map(|a| a.root_public_key_hex.as_str()),
+        _ => account.public_key_hex.as_deref(),
+    };
+    if let Some(account_public_key_hex) = bound {
         if account_public_key_hex != public_key_hex {
             return Err((
                 "sender_key_mismatch",
@@ -858,6 +865,7 @@ pub(super) fn precheck_signer_account<'a>(
 /// The word the executors use for the signing account in their messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SignerRole {
+    Root,
     /// Plain transfers and `payment_v2`.
     Sender,
     /// Asset, escrow, NFT and offer transactions.

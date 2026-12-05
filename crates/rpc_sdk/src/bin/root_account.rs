@@ -1,7 +1,9 @@
 //! Offline signer with separate root and everyday backups.
 use postfiat_crypto_provider::{bytes_to_hex, hex_to_bytes};
-use postfiat_rpc_sdk::root_accounts::{sign_control, EverydayBackup, RootBackup};
-use postfiat_types::root_accounts::{ChainHash, Domain, Operation, EVERYDAY};
+use postfiat_rpc_sdk::root_accounts::{
+    sign_control, Domain, EverydayBackup, Operation, RootBackup,
+};
+use postfiat_types::root_accounts::{ChainHash, EVERYDAY};
 use serde::Serialize;
 use std::{
     io::{Read, Write},
@@ -13,7 +15,7 @@ const HELP: &str = "postfiat-root-account create CHAIN GENESIS_HEX VERSION ROOT_
 postfiat-root-account everyday EVERYDAY_BACKUP PUBLIC_KEY_FILE
 postfiat-root-account export-public EVERYDAY_BACKUP PUBLIC_KEY_FILE
 postfiat-root-account appoint CHAIN GENESIS_HEX VERSION ROOT_BACKUP PUBLIC_KEY_FILE FEE TX_FILE
-postfiat-root-account replace CHAIN GENESIS_HEX VERSION ROOT_BACKUP PUBLIC_KEY_FILE ROOT_SEQUENCE KEY_EPOCH FEE TX_FILE
+postfiat-root-account replace CHAIN GENESIS_HEX VERSION ROOT_BACKUP PUBLIC_KEY_FILE ACCOUNT_SEQUENCE KEY_EPOCH FEE TX_FILE
 
 create uses SHA3-384. Keep ROOT_BACKUP offline. Run everyday on the everyday device
 and transfer only PUBLIC_KEY_FILE. Store the two unencrypted backups separately.

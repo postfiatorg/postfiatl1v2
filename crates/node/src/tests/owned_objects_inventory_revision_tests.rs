@@ -277,6 +277,7 @@ fn owned_inventory_revision_on_every_page_and_on_the_non_transactional_store() {
     let mut ledger = store.read_ledger().unwrap();
     for index in 0..3u64 {
         ledger.owned_objects.push(postfiat_types::OwnedObject {
+            owner_address: None,
             id: format!("{index:064x}"),
             version: 1,
             owner_pubkey_hex: owner_hex.clone(),

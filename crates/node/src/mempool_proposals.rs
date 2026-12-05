@@ -198,15 +198,40 @@ pub fn recipient_address_error_code(message: &str) -> Option<&'static str> {
 /// that applies immediately on upgrade; block execution applies the same rule
 /// only from the governed recipient-format activation height.
 pub(super) fn ensure_destination_addresses_admissible(
+    genesis: &Genesis,
     fields: &[(&'static str, &str)],
 ) -> io::Result<()> {
-    match destination_address_rejection(fields) {
+    match postfiat_execution::destination_address_rejection_for_genesis(genesis, fields) {
         Some((code, message)) => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("{code}: {message}"),
         )),
         None => Ok(()),
     }
+}
+
+/// Keep the historical format error before storage access. Root recipients require
+/// the genesis profile to distinguish them from invalid historical addresses.
+pub(super) fn admission_genesis_for_destinations(
+    store: &NodeStore,
+    fields: &[(&'static str, &str)],
+) -> io::Result<Genesis> {
+    #[cfg(feature = "new-devnet-accounts")]
+    if fields
+        .iter()
+        .any(|(_, value)| postfiat_types::root_accounts::RootAddress::is_canonical(value))
+    {
+        let genesis = store.read_genesis()?;
+        ensure_destination_addresses_admissible(&genesis, fields)?;
+        return Ok(genesis);
+    }
+    if let Some((code, message)) = postfiat_execution::destination_address_rejection(fields) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{code}: {message}"),
+        ));
+    }
+    store.read_genesis()
 }
 
 fn admit_signed_transfer_to_mempool(
@@ -216,9 +241,9 @@ fn admit_signed_transfer_to_mempool(
     signed
         .validate()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-    ensure_destination_addresses_admissible(&transfer_destination_addresses(&signed))?;
     let store = NodeStore::new(data_dir);
-    let genesis = store.read_genesis()?;
+    let genesis =
+        admission_genesis_for_destinations(&store, &transfer_destination_addresses(&signed))?;
     if signed.unsigned.chain_id != genesis.chain_id
         || signed.unsigned.genesis_hash != genesis_hash(&genesis)
         || signed.unsigned.protocol_version != genesis.protocol_version
@@ -347,9 +372,9 @@ fn admit_signed_payment_v2_to_mempool(
     signed
         .validate()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-    ensure_destination_addresses_admissible(&payment_v2_destination_addresses(&signed))?;
     let store = NodeStore::new(data_dir);
-    let genesis = store.read_genesis()?;
+    let genesis =
+        admission_genesis_for_destinations(&store, &payment_v2_destination_addresses(&signed))?;
     if signed.unsigned.chain_id != genesis.chain_id
         || signed.unsigned.genesis_hash != genesis_hash(&genesis)
         || signed.unsigned.protocol_version != genesis.protocol_version
@@ -476,7 +501,10 @@ fn admit_signed_asset_transaction_to_mempool(
             !asset_execution_compatibility.bridge_verification_rules_active(block_height),
         )
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-    ensure_destination_addresses_admissible(&asset_transaction_destination_addresses(&signed))?;
+    ensure_destination_addresses_admissible(
+        &genesis,
+        &asset_transaction_destination_addresses(&signed),
+    )?;
     if signed.unsigned.chain_id != genesis.chain_id
         || signed.unsigned.genesis_hash != genesis_hash(&genesis)
         || signed.unsigned.protocol_version != genesis.protocol_version
@@ -892,9 +920,11 @@ fn admit_signed_escrow_transaction_to_mempool(
     signed
         .validate()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-    ensure_destination_addresses_admissible(&escrow_transaction_destination_addresses(&signed))?;
     let store = NodeStore::new(data_dir);
-    let genesis = store.read_genesis()?;
+    let genesis = admission_genesis_for_destinations(
+        &store,
+        &escrow_transaction_destination_addresses(&signed),
+    )?;
     if signed.unsigned.chain_id != genesis.chain_id
         || signed.unsigned.genesis_hash != genesis_hash(&genesis)
         || signed.unsigned.protocol_version != genesis.protocol_version
@@ -1020,9 +1050,11 @@ fn admit_signed_nft_transaction_to_mempool(
     signed
         .validate()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-    ensure_destination_addresses_admissible(&nft_transaction_destination_addresses(&signed))?;
     let store = NodeStore::new(data_dir);
-    let genesis = store.read_genesis()?;
+    let genesis = admission_genesis_for_destinations(
+        &store,
+        &nft_transaction_destination_addresses(&signed),
+    )?;
     if signed.unsigned.chain_id != genesis.chain_id
         || signed.unsigned.genesis_hash != genesis_hash(&genesis)
         || signed.unsigned.protocol_version != genesis.protocol_version
@@ -1302,7 +1334,11 @@ fn precheck_asset_transaction(
         &signed.unsigned.source,
         &signed.public_key_hex,
         signed.unsigned.sequence,
-        SignerRole::Source,
+        if signed.unsigned.operation.is_root_control() {
+            SignerRole::Root
+        } else {
+            SignerRole::Source
+        },
     )?;
     let minimum_fee =
         postfiat_execution::minimum_asset_transaction_fee_for_ledger_with_compatibility(

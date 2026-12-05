@@ -1429,7 +1429,8 @@ fn apply_record(
             }
             if state.imported_deposits.contains(&receipt.deposit_id) {
                 if let Some(existing) = state.objects.get(&receipt.initial_object_key) {
-                    if existing.owner_pubkey != receipt.destination_owner_pubkey
+                    if existing.owner_address != receipt.owner_address
+                        || existing.owner_pubkey != receipt.destination_owner_pubkey
                         || existing.asset_id != receipt.asset_id
                         || existing.asset_rule_hash != receipt.asset_rule_hash
                         || existing.amount_atoms != receipt.amount_atoms
@@ -1453,6 +1454,7 @@ fn apply_record(
             state.objects.insert(
                 receipt.initial_object_key,
                 FastAssetObjectV1 {
+                    owner_address: receipt.owner_address.clone(),
                     key: receipt.initial_object_key,
                     owner_pubkey: receipt.destination_owner_pubkey.clone(),
                     asset_id: receipt.asset_id,
@@ -1903,6 +1905,7 @@ mod tests {
             quorum: 5,
         };
         let object = FastAssetObjectV1 {
+            owner_address: None,
             key: FastObjectKeyV1 {
                 object_id: FastObjectIdV1([3; 32]),
                 version: 1,

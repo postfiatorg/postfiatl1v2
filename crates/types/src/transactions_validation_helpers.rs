@@ -430,6 +430,14 @@ fn validate_lower_hex_len(field: &str, value: &str, len: usize) -> Result<(), St
     Ok(())
 }
 
+fn validate_signer_address(algorithm: &str, field: &str, value: &str) -> Result<(), String> {
+    if cfg!(feature = "new-devnet-accounts") && algorithm == root_accounts::EVERYDAY.algorithm_id()
+        && root_accounts::RootAddress::is_canonical(value) {
+        return Ok(());
+    }
+    validate_postfiat_address(field, value)
+}
+
 fn validate_postfiat_address(field: &str, value: &str) -> Result<(), String> {
     let Some(payload) = value.strip_prefix("pf") else {
         return Err(format!("{field} must start with `pf`"));

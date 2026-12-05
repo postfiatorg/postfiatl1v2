@@ -4,12 +4,35 @@ use postfiat_crypto_provider::{
     bytes_to_hex,
     signature::{self, SignatureKeyPair},
 };
-use postfiat_types::root_accounts::{
-    self as codec, ChainHash, Domain, Intent, Operation, Result, RootAddress, EVERYDAY,
-};
+use postfiat_types::root_accounts::{ChainHash, Result, RootAddress, EVERYDAY, ROOT};
 use serde::{Deserialize, Serialize};
 use sha2::Sha384;
 use zeroize::{Zeroize, Zeroizing};
+
+#[derive(Debug, Clone)]
+pub struct Domain {
+    pub chain_id: String,
+    pub chain_hash: ChainHash,
+    pub genesis: [u8; 48],
+    pub protocol_version: u32,
+}
+impl Domain {
+    pub fn validate(&self) -> Result<()> {
+        if self.protocol_version == 0
+            || self.chain_id.is_empty()
+            || self.chain_id.len() > 64
+            || self.chain_id.bytes().any(|b| b.is_ascii_control())
+        {
+            return Err("invalid chain domain");
+        }
+        Ok(())
+    }
+}
+
+pub enum Operation {
+    Appoint(Vec<u8>),
+    Replace(Vec<u8>),
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -154,26 +177,68 @@ pub fn sign_control(
     epoch: u64,
     fee: u64,
 ) -> Result<Vec<u8>> {
-    match &op {
-        Operation::Appoint(_) if sequence == 1 && epoch == 0 => (),
-        Operation::Replace(_) if fee != 0 => {
-            return Err("pinned replacement encoding requires a zero signed fee")
-        }
-        Operation::Replace(_) if epoch > 0 && epoch < u64::MAX && sequence > epoch => (),
-        _ => return Err("invalid control or counters"),
-    }
-    codec::sign(
-        domain,
-        Intent {
-            sender: backup.address,
-            sequence,
-            epoch,
-            fee,
-        },
-        &op,
-        &backup.restore(domain)?,
+    use postfiat_types::{
+        AssetTransactionOperation, EverydayKeyAppointment, SignedAssetTransaction,
+        UnsignedAssetTransaction, ADDRESS_NAMESPACE,
+    };
+    let (key, first) = match &op {
+        Operation::Appoint(key) if epoch == 0 => (key, true),
+        Operation::Replace(key) if epoch > 0 && epoch < u64::MAX => (key, false),
+        _ => return Err("invalid key epoch"),
+    };
+    signature::validate_public_key(EVERYDAY, key).map_err(|_| "invalid everyday key")?;
+    let appointment = EverydayKeyAppointment {
+        account: backup.address.to_string(),
+        epoch,
+        everyday_public_key_hex: bytes_to_hex(key),
+    };
+    let operation = if first {
+        AssetTransactionOperation::AppointEverydayKey(appointment)
+    } else {
+        AssetTransactionOperation::ReplaceEverydayKey(appointment)
+    };
+    let unsigned = UnsignedAssetTransaction {
+        chain_id: domain.chain_id.clone(),
+        genesis_hash: bytes_to_hex(&domain.genesis),
+        protocol_version: domain.protocol_version,
+        address_namespace: ADDRESS_NAMESPACE.into(),
+        transaction_kind: operation.transaction_kind().into(),
+        signature_algorithm_id: ROOT.algorithm_id().into(),
+        source: backup.address.to_string(),
+        fee,
+        sequence,
+        operation,
+    };
+    unsigned.validate().map_err(|_| "invalid root control")?;
+    let root = backup.restore(domain)?;
+    let sig = signature::sign(
+        ROOT,
+        &root.private_key,
+        postfiat_crypto_provider::TX_SIGNATURE_CONTEXT,
+        &unsigned.signing_bytes(),
     )
+    .map_err(|_| "cannot sign root control")?;
+    serde_json::to_vec(&SignedAssetTransaction {
+        unsigned,
+        algorithm_id: ROOT.algorithm_id().into(),
+        public_key_hex: bytes_to_hex(&root.public_key),
+        signature_hex: bytes_to_hex(&sig),
+    })
+    .map_err(|_| "cannot encode root control")
 }
+impl EverydayBackup {
+    /// Sign the existing transaction preimage at the account's current appointment.
+    pub fn sign(&self, epoch: u64, preimage: &[u8]) -> Result<Vec<u8>> {
+        if epoch == 0 {
+            return Err("missing everyday appointment");
+        }
+        let key = self.restore()?;
+        let context = postfiat_types::root_accounts::everyday_context(epoch);
+        signature::sign(EVERYDAY, &key.private_key, &context, preimage)
+            .map_err(|_| "cannot sign transaction")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

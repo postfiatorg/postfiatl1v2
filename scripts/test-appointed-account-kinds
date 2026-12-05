@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+"""Execute the existing account fixtures and reconcile receipts with the protocol inventory."""
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+TYPES = ROOT / "crates/types/src"
+source = "\n".join(path.read_text() for path in TYPES.rglob("*.rs"))
+kinds = set(re.findall(r'pub const \w*TRANSACTION_KIND\w*:\s*&str\s*=\s*"([^"]+)"', source))
+variants = source.split("pub enum AssetTransactionOperation {", 1)[1].split("\n}", 1)[0]
+controls = {"appoint_everyday_key", "replace_everyday_key"}
+assets = set(re.findall(r'#\[serde\(rename = "([^"]+)"\)\]', variants)) - controls
+rows = {kind: {} for kind in kinds | assets}
+# Each exception records a concrete rejection after account authentication.
+# A missing receipt, a new kind, or a signature failure cannot satisfy the gate.
+business_refusals = {
+    "vault_bridge_fast_ingress_lifecycle": {"pfusdc_fast_ingress_mint_missing"},
+}
+checks = [
+    ("postfiat-execution", {"PFT_TEST_ROOT_ACCOUNTS": "1"}, []),
+    ("postfiat-execution", {"PFT_TEST_REPLAY_ACCOUNT_FIXTURES": "1"}, []),
+    ("postfiat-node", {}, ["solana_deposit_from_an_appointed_everyday_key"]),
+]
+failed = False
+for package, extra, filters in checks:
+    env = os.environ.copy()
+    for variable in ("PFT_TEST_ROOT_ACCOUNTS", "PFT_TEST_REPLAY_ACCOUNT_FIXTURES"):
+        env.pop(variable, None)
+    env.update(extra)
+    # Rust's test output writes test names and diagnostics on separate streams.
+    cmd = ["cargo", "test", "--locked", "--release", "-p", package, "--features",
+           "new-devnet-accounts", "--lib", *filters, "--", "--nocapture"]
+    result = subprocess.run(cmd, cwd=ROOT, env=env, text=True, capture_output=True)
+    if result.returncode:
+        failed = True
+        print(result.stdout + result.stderr, file=sys.stderr)
+    for line in result.stderr.splitlines():
+        match = re.search(r"PROFILE_(?:RECEIPT|PROBE)\t([^\t]+)\t(true|false)\t([^\t]+)\t(.+)", line)
+        if match:
+            kind, accepted, code, message = match.groups()
+            if kind in rows:
+                rows[kind][code] = (accepted == "true", message)
+for kind, receipts in sorted(rows.items()):
+    accepted = next((code for code, (ok, _) in receipts.items() if ok), None)
+    reason = sorted(business_refusals.get(kind, set()).intersection(receipts))
+    if accepted:
+        print(f"{kind}\taccepted")
+    elif reason:
+        print(f"{kind}\t{reason[0]}\t{receipts[reason[0]][1]}")
+    else:
+        failed = True
+        print(f"{kind}\tUNVERIFIED\t{receipts or 'no execution receipt'}")
+print(f"{len(kinds)} kind constants, {len(assets)} ordinary asset variants")
+sys.exit(int(failed))
