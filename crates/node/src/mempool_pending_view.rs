@@ -425,6 +425,8 @@ fn resolve_family<E: PendingFamily>(
             if version.is_some_and(|current| stored.version.as_ptr() == Arc::as_ptr(current)) {
                 return stored.result.clone();
             }
+            #[cfg(test)]
+            test_support::ENTRY_COMPARISONS.with(|n| n.set(n.get() + 1));
             if stored.entries.as_slice() == current {
                 if let Some(version) = version {
                     stored.version = Arc::downgrade(version);
@@ -880,6 +882,7 @@ pub(super) mod test_support {
 
     thread_local! {
         pub(in super::super) static BEFORE_NEXT_EXECUTOR: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+        pub(in super::super) static ENTRY_COMPARISONS: Cell<u64> = const { Cell::new(0) };
         static EXECUTOR_RUNS: Cell<u64> = const { Cell::new(0) };
         static PRECHECK_REFUSALS: Cell<u64> = const { Cell::new(0) };
         static COUNTING_PAUSED: Cell<bool> = const { Cell::new(false) };

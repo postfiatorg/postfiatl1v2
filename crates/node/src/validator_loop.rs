@@ -3236,7 +3236,18 @@ mod admission_route_tests {
         assert!(status.ok, "{:?}", status.error);
         server.join().unwrap();
         counts();
-        postfiat_node::warm_admission_quotes(dir).unwrap();
+        let owner = &entry.transfer.unsigned.from;
+        let request = RpcRequest::new(
+            "first-quote",
+            "offer_fee_quote",
+            serde_json::json!({
+                "source": owner,
+                "operation_json": serde_json::json!({"operation":"offer_cancel", "offer_id":"cd".repeat(48), "owner":owner}).to_string(),
+            }),
+        );
+        let response = crate::run_admission_rpc(&request, context);
+        assert!(response.ok, "{:?}", response.error);
+        assert_eq!(response.result.unwrap()["mempool_pending_for_sender"], 1);
         assert_eq!(counts(), (0, 0), "startup checkpoint");
 
         context.rpc_profile = crate::RpcServeProfile::PrivateReplica;

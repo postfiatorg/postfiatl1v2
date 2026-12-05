@@ -580,16 +580,31 @@ fn mixed_admission_work_by_pending_count() {
             .contains("bad_sequence"));
         assert_eq!(counts(), (0, 0));
         let mut invalid = swap.clone();
-        flip_signature(&mut invalid.authorization_0.signature_hex);
+        flip_signature(&mut invalid.authorization_1.signature_hex);
         let error = submit_swap(&invalid).unwrap_err();
         assert!(error.to_string().contains("signature"), "{error}");
         let (verified, reads) = counts();
-        assert!((1..=2).contains(&verified));
+        assert_eq!(verified, 2);
         assert_eq!(reads, 0);
         submit_escrow(&net, &good).unwrap();
         assert_eq!(counts(), (1, 0));
         let snapshot = admission_snapshot(&net.store).unwrap();
         assert_eq!(snapshot.pending_escrow_transactions.len(), 1);
+        view_test::ENTRY_COMPARISONS.with(|n| n.set(0));
+        let execution = crate::mempool_pending_view::PendingExecution {
+            genesis: &net.genesis,
+            block_height: next_block_height_from_chain_tip(&net.store, &net.genesis).unwrap(),
+            compatibility: asset_execution_compatibility_from_store(&net.store).unwrap(),
+            orchard_balances: &[],
+        };
+        snapshot
+            .checkpoint(
+                &ledger,
+                &execution,
+                crate::mempool_pending_view::PendingStage::Escrows,
+            )
+            .unwrap();
+        assert_eq!(view_test::ENTRY_COMPARISONS.with(|n| n.get()), 0);
         assert_eq!(counts(), (0, 0));
         net.store.write_mempool(&state).unwrap();
         prepare_finality_admission(&net.data_dir).unwrap();
