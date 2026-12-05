@@ -238,10 +238,20 @@ def nav(expected):
                 if asset in monitored and (latest.get(asset) != profiles[asset] or
                                            not state["block_height"] <= row["height"] <= end["block_height"]):
                     rows[i] = partial("profile changed during observation", series=asset, height=end["block_height"])
-        discovered = {p["asset_id"] for p in state["active_nav_profiles"]}
+        discovered = {p["asset_id"]: p for p in state["active_nav_profiles"]}
         for asset in expected:
-            if asset not in discovered:
-                rows.append(partial("expected asset absent from replica", series=asset, height=state["block_height"]))
+            if asset in profiles:
+                continue
+            profile = discovered.get(asset)
+            if profile is None:
+                reason = "expected asset absent from replica"
+            elif profile["halted"]:
+                reason = "excluded: profile halted"
+            elif profile["finalized_epoch"] == 0:
+                reason = "excluded: no finalized epoch"
+            else:
+                reason = "excluded: proof age check disabled"
+            rows.append(partial(reason, series=asset, height=state["block_height"]))
         return rows or [partial("no eligible live profiles")]
     finally:
         connection.close()

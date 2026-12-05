@@ -105,7 +105,12 @@ class SourceTests(unittest.TestCase):
             self.assertEqual(rows[1]["height"],21)
             self.assertEqual(rows[2]["reason"],"prover availability unknown")
         with patch.object(c,"replica",return_value=state), patch.object(c,"explorer_tip",return_value=21), patch.object(c,"rpc") as read:
-            self.assertEqual(c.nav(assets)[0]["reason"],"replica behind explorer")
+            rows = c.nav(assets)
+            self.assertEqual(rows[0]["reason"],"replica behind explorer")
+            self.assertEqual([r["reason"] for r in rows[-3:]],
+                             ["excluded: profile halted","excluded: no finalized epoch",
+                              "excluded: proof age check disabled"])
+            self.assertTrue(all(r["status"] == "partial" and r["value"] is None for r in rows))
             read.assert_not_called()
 
     def test_nav_with_changed_finalization_missing_history_and_absent_asset(self):

@@ -100,6 +100,16 @@ class CheckSuperstructureAssuranceTests(unittest.TestCase):
             self.assertTrue(any("integrations/external" in err and "kpi" in err for err in report["errors"]))
             self.assertTrue(any("title is required" in err for err in report["errors"]))
 
+    def test_integration_without_kpis_is_valid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            init_repo(tmp)
+            folder = os.path.join(tmp, "integrations", "example", "superstructure", "demo")
+            os.makedirs(folder)
+            with open(os.path.join(folder, "component.toml"), "w") as f:
+                f.write('id = "demo"\ntitle = "Demo"\n')
+            rc, report = run_checker(tmp)
+            self.assertEqual(rc, 0, report["errors"])
+
     def test_valid_passed_record_marks_component_assured(self):
         with tempfile.TemporaryDirectory() as tmp:
             c1 = init_repo(tmp)
