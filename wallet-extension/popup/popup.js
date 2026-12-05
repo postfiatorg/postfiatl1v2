@@ -560,7 +560,8 @@ document.getElementById('importBackupFile').addEventListener('change', async (e)
   const error = document.getElementById('backupError');
   error.textContent = '';
   try {
-    const data = JSON.parse(await file.text());
+    const text = await file.text();
+    const data = JSON.parse(text);
     // Validate structure — reject if missing required fields
     if (!data.blob || typeof data.blob !== 'object' ||
         !data.blob.salt || !data.blob.iv || !data.blob.ciphertext ||

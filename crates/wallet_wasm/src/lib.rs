@@ -54,7 +54,9 @@ fn check_wallet_fee(fee: u64) -> Result<(), String> {
 }
 
 fn check_quoted_wallet_fee(response: &RpcResponse) -> Result<(), String> {
-    let fee = response.result.as_ref()
+    let fee = response
+        .result
+        .as_ref()
         .and_then(|result| result.get("minimum_fee"))
         .and_then(serde_json::Value::as_u64)
         .ok_or("Missing or invalid minimum_fee")?;
