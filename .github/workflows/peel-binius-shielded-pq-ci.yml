@@ -15,6 +15,12 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  # A newer push to the same pull request cancels that pull request's older first-attempt runs.
+  # Every other run (main, manual, scheduled, and any rerun) has its own group and is never cancelled.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt == 1 && format('pr-{0}', github.event.number) || format('run-{0}-{1}', github.run_id, github.run_attempt) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
+
 jobs:
   verify-and-bench:
     runs-on: ubuntu-latest
