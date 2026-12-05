@@ -8,12 +8,13 @@ import { RpcClient } from '../wallet-web/src/lib/rpc-client.js';
 import { SwapServer } from '../wallet-web/src/lib/swap-server.js';
 import { reviewTerminalQuote } from './wallet-terminal-quote-review.mjs';
 import { TxBuilder } from '../wallet-web/src/lib/tx-builder.js';
-import { submitNavswapPreparedAssetAction, verifyNavswapPreparedAssetAction } from '../wallet-web/src/lib/navswap-actions.js';
-import { A651_ASSET_ID, PFUSDC_ASSET_ID } from '../wallet-web/src/lib/utils.js';
+import { normalizePreparedActionList, submitNavswapPreparedAssetAction, verifyNavswapPreparedAssetAction } from '../wallet-web/src/lib/navswap-actions.js';
+import { PFUSDC_ASSET_ID } from '../wallet-web/src/lib/utils.js';
 import * as wasm from '../wallet-web/src/wasm/postfiat_wallet_wasm.js';
 
 globalThis.WebSocket = WebSocket;
 
+const A651_ASSET_ID = 'dcddbf56e7e15f7893d0038e8e0e6089d5a41418dead75353aabb8c016cf626beeb93bc802929f29883c078d910f59d5';
 const DEFAULT_PROXY = 'http://127.0.0.1:8080';
 const DEFAULT_RPC = 'ws://127.0.0.1:8080/rpc';
 const DEFAULT_CHAIN_ID = 'postfiat-wan-devnet';
@@ -562,7 +563,7 @@ async function main() {
       throw new Error(executionReadiness.next_steps?.[0] || 'NAVSwap route is not ready to submit wallet-owned actions');
     }
 
-    const requests = quote.prepared_action_batch.actions;
+    const requests = normalizePreparedActionList(quote.prepared_action_batch);
     if (!Array.isArray(requests) || !requests.length) throw new Error('Expected a nonempty prepared action batch');
     const verified = requests.map(request => verifyNavswapPreparedAssetAction(request, wallet.address));
     const submissions = [];

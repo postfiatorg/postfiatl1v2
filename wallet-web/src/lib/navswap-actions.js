@@ -680,7 +680,7 @@ export async function submitNavswapPreparedAssetAction({
   };
 }
 
-function normalizePreparedActionList(requests) {
+export function normalizePreparedActionList(requests) {
   if (Array.isArray(requests)) return requests;
   if (requests?.actions && Array.isArray(requests.actions)) return requests.actions;
   if (requests?.prepared_actions && Array.isArray(requests.prepared_actions)) return requests.prepared_actions;
