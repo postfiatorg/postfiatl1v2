@@ -390,14 +390,28 @@ impl TransactionalStore {
             };
             // An archive rebuild has the tip ledger, so a rejected request
             // may name a lock that will only be confirmed in a later block.
-            if archive_ledger.is_some()
-                && !confirmed
-                && table
-                    .get(certificate_key(lock)?.as_slice())
-                    .map_err(database_error)?
-                    .is_none()
-            {
-                continue;
+            if archive_ledger.is_some() && !confirmed {
+                let historical = match fence.origin {
+                    FastPayFenceOriginV1::OrderedRecovery => fence.decided_at_height <= height,
+                    // A direct fence's signed decision height can precede its
+                    // block. Use the certified block witness or an earlier anchor.
+                    FastPayFenceOriginV1::Consensusless => {
+                        commit
+                            .block
+                            .fastpay_pre_state_effects
+                            .iter()
+                            .any(|f| &f.lock_id == lock)
+                            || tx
+                                .open_table(HISTORY_INDEXES)
+                                .map_err(database_error)?
+                                .get(fastpay_anchor_key(lock)?.as_slice())
+                                .map_err(database_error)?
+                                .is_some()
+                    }
+                };
+                if !historical {
+                    continue;
+                }
             }
             shadow(check(&table, fence, &self.integrity_key, &self.counters))?;
         }

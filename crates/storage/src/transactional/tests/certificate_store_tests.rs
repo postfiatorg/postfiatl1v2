@@ -155,6 +155,41 @@ fn ordered_certificate_commits_with_its_fence_and_survives_retry() {
             .unwrap(),
         None
     );
+    // A later rejected recovery may see a fence in the verified archive tip.
+    // Its historical confirmation must be independent of the shadow row.
+    let later = ChainTipState {
+        height: 2,
+        ..tip.clone()
+    };
+    let rejected =
+        [receipt(&receipts[0].tx_id, false).with_code("fastpay_recovery_decision_rejected")];
+    let rejected_commit = CommitFinalizedBlock {
+        new_tip: &later,
+        receipts: &rejected,
+        ..commit
+    };
+    let tx = store.begin_durable_write().unwrap();
+    assert!(store
+        .stage_fastpay_certificates(&tx, &rejected_commit, ShadowCheck::Archive(&ledger), false)
+        .is_err());
+    let mut future = ledger.clone();
+    future.fastpay_version_fences[0].decided_at_height = 3;
+    store
+        .stage_fastpay_certificates(&tx, &rejected_commit, ShadowCheck::Archive(&future), false)
+        .unwrap();
+    let mut direct = ledger.clone();
+    direct.fastpay_version_fences[0].origin = postfiat_types::FastPayFenceOriginV1::Consensusless;
+    store
+        .stage_fastpay_certificates(&tx, &rejected_commit, ShadowCheck::Archive(&direct), false)
+        .unwrap();
+    let mut anchor_block = block.clone();
+    anchor_block.fastpay_pre_state_effects = direct.fastpay_version_fences.clone();
+    fastpay_index::write_block_anchors(&tx, &anchor_block, &store.integrity_key, &store.counters)
+        .unwrap();
+    assert!(store
+        .stage_fastpay_certificates(&tx, &rejected_commit, ShadowCheck::Archive(&direct), false)
+        .is_err());
+    drop(tx);
     // Simulate a database last written by a pre-shadow binary. Only the
     // migration rebuild may recover this record from the certified ledger.
     let tx = store.begin_durable_write().unwrap();
