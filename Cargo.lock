@@ -3444,6 +3444,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "postfiat-state-engine"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "hmac",
+ "libc",
+ "proptest",
+ "rayon",
+ "rustix",
+ "sha2 0.10.9",
+ "sha3 0.10.9",
+ "tempfile",
+]
+
+[[package]]
 name = "postfiat-storage"
 version = "0.1.0"
 dependencies = [
