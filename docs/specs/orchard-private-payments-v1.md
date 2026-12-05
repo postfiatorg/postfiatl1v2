@@ -1,467 +1,1136 @@
-# Orchard Private Payments Specification v1
+# Orchard private payments specification v1.1
 
-**Status:** Describes the code as it is. It is not a design target. Where the code does not enforce something, this document says so.
-**Version scope:** `postfiatl1v2` `public/main` commit `d5aaa8317` (including PR [#482](https://github.com/postfiatorg/postfiatl1v2/pull/482) at `3ce49ad0a`, PR [#497](https://github.com/postfiatorg/postfiatl1v2/pull/497) at `e1bdf889e`, and PR [#519](https://github.com/postfiatorg/postfiatl1v2/pull/519) client hardening at `d5aaa8317`). Every function, test, constant and error code named here was read at `d5aaa8317`. Last changes to the core consensus files on `public/main`: `crates/privacy_orchard` at `e1bdf889e`, `crates/privacy` at `11839c14f`, `crates/node/src/orchard_state_application.rs`, `crates/node/src/orchard_policy_actions.rs`, `crates/node/src/execution_actions.rs` and `crates/types/src/shielded_bridge_governance.rs` at `e1bdf889e`; client hardening files summarized in Section 9.1 at `d5aaa8317`. The Lean package `formal/lean/debug-shielded-pool` is at `ab3c88c2d` on `superstructure/manifests`.
-**Component:** `orchard` (`superstructure/orchard/component.toml`)
-**Code:** `crates/privacy_orchard` (circuits, note format, verifiers), `crates/privacy` (debug pool), and the chain side in `crates/node/src/orchard_state_application.rs`, `crates/node/src/orchard_policy_actions.rs`, `crates/node/src/execution_actions.rs`, `crates/types/src/shielded_bridge_governance.rs`.
-**Lean model:** `formal/lean/debug-shielded-pool` (Lean 4.20.0, 13 pinned theorem statements). It models the debug test pool only. **No rule of the Orchard or Asset-Orchard pool has a Lean proof.**
-**Live status:** On 3 December 2026 on `postfiat-wan-devnet-2`, `orchard_ingress_binding_v1` (#482) took effect at block 2263 and `asset_orchard_sound_circuits_v1` (#497) took effect at block 2264 (recorded in `docs/handoffs/2026-12-04___claude__orchard_fixes_in_force_on_the_live_chain_and_validators_on_train_a_r10.md`). `docs/status/network-status.md` records that public submission of shielded actions to the Orchard pool was off on every validator of `postfiat-wan-devnet-2` at the 23 November 2026 handoff.
-**Replaces:** `docs/specs/asset-orchard-swap-circuit-design-v2.md` as the spec of this component. Section 12 lists where that document and the code disagree.
+Asset-Orchard turns a public asset burn into a note. Each note commits to one asset, one amount and its owner’s spending authority. The chain stores the commitment and encrypted output. A spend publishes a nullifier, a value the node accepts only once. A swap exchanges two whole notes. A primary issue or redemption exchanges one settlement or NAVCoin note for the other.
 
-## 1. What this component does
-
-The component holds value in notes. A note is a hidden record of one asset and one amount, owned by whoever holds its keys. The chain stores a commitment to each note in a Merkle tree and a nullifier for each spent note. It never stores a complete wallet note (which carries `spend_auth_signing_key` and `rseed`), though bound ingress v2 publishes the five-field `commitment_opening`, historical ingress v1 published the full note opening (`AssetOrchardIngressNote`), and disclosed egress publishes the opening together with `nk`, `rivk`, `ak`, `alpha`, `rk` and the spend signature (Section 7).
-
-Three pools live in this code:
-
-| Pool | What it is | Reachable in the code |
+| Action | What the node checks | What commits together |
 | --- | --- | --- |
-| **Asset-Orchard** (`asset-orchard-v1`) | Notes that carry an asset tag and a value. Two Halo2 circuits written in this repository: a two-note swap and a one-note spend. | Yes. This is the pool this spec is about. Whether a network accepts public submissions is a separate question: see Live status above. |
-| **Value-only Orchard** | Bundles of the upstream `orchard` crate, version 0.14.0, verified with its own circuit. Notes carry a value and no asset. | Yes, through the batch executor (`orchard_action_v1`, `orchard_deposit_v1`, `orchard_withdraw_v1`). Summarized in Section 8. |
-| **Debug pool** (`crates/privacy`) | Cleartext notes with a mock proof system. No privacy. | Mint and spend: archive replay only. Never on `postfiat-wan-devnet-2`. Section 9. |
+| Deposit (R19–R20) | Signed public burn, asset, amount, opening at H and fresh commitment | Burn, new note and credit to that asset’s pool balance |
+| Swap (R3–R18) | Proof generation at S, two owners’ signatures, governed price, anchor, fresh nullifiers and outputs | Two spent notes and two new notes; per-asset balances stay the same |
+| Private withdrawal (R13, R15, R17, R20–R22) | One-note proof at S, signature, bound recipient and amount, governed policy and available balance | Spent note, pool debit and public credit |
+| Disclosed withdrawal (R15, R20, R22–R23) | Published opening, signature, recorded note, governed policy from H and available balance | Spent note, pool debit and public credit |
+| Primary issue or redemption (R13, R15–R17, R20, R24) | Two one-note proofs at S, signed route, epochs, policy, price, expiry and certified output | Input spend, new output, both pool balances and public-ledger effects |
 
-One chain state has one Orchard pool record (`ShieldedState.orchard`). Its pool id is set by the first accepted action. A later action that names another pool id is refused with `pool_id_mismatch`.
+A failed action commits none of its effects. In an atomic batch, a failure rolls back the entire batch. All five paths are subject to the pause rule (R25).
 
-In the Asset-Orchard pool the batch executor runs five kinds of action. The public submission path (`private_action_submit`) admits only the first three:
+This specification describes the implementation pinned at commit [`cd480946c5ea48a96d1ca20aafbcfe77341dc210`](https://github.com/postfiatorg/postfiatl1v2/tree/cd480946c5ea48a96d1ca20aafbcfe77341dc210). Code and test references below point into that tree. The map and debug formal package live on the manifest branch.
 
-1. **Ingress.** Burn a public issued asset and add one note commitment.
-2. **Swap.** Spend two notes and create two notes that carry the same two (asset, value) pairs, at a public price ratio.
-3. **Private egress.** Spend one note and credit its asset and amount to a public account, without showing the note.
-4. **Private primary issue or redeem.** Spend one note against a NAVCoin primary market and receive one new note.
-5. **Disclosed egress.** Like private egress, but the note opening (`AssetOrchardIngressNote`), `nk`, `rivk`, `ak`, `alpha`, `rk` and spend signature are shown (without `spend_auth_signing_key`, `rseed` or wallet note seed).
+## Which rules are in force
 
-There is no general private transfer. The swap is the only action that spends hidden notes and creates hidden notes of the same value, and it always moves two notes. A note cannot be split or merged, and no action gives change.
+The repository records that `postfiat-wan-devnet-2` activated the deposit-opening and disclosed-withdrawal policy rule (H) at block **2263** and the corrected proof circuits (S) at block **2264** on 3 December 2026. The 4 December handoff identifies validator release `train-a-r10` on six validators and records replay through block 2259 plus a separate rehearsal. No live deposit, swap or private withdrawal under the new rules is recorded there or in a later receipt identified in the pinned tree. It predates #519 and therefore does not establish deployment of those client changes.
 
-### 1.1 Limits of the guarantees, stated first
+[Devnet-2 rollout and exercise record](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/docs/handoffs/2026-12-04___claude__orchard_fixes_in_force_on_the_live_chain_and_validators_on_train_a_r10.md#L26)
 
-1. **No Lean proof covers this pool.** The circuits, the pool accounting, the nullifier set and the value balance rest on Rust tests and on the soundness of Halo2, Sinsemilla, Poseidon and RedPallas. The Lean package covers a different, cleartext pool (Section 11).
-2. **No external cryptographic audit of the two circuits is recorded in this repository.** The old spec made external review a condition of public-network use. Internal soundness review found and fixed two under-constrained circuit gates (`q_range` and `q_accumulate`) and added Pallas 255-bit canonicity (`q_pallas_canonical`) in PR [#497](https://github.com/postfiatorg/postfiatl1v2/pull/497), verified by independent code review and release-mode real-proof tests, and no third-party external audit is recorded in this repository.
-3. **Ingress commitment binding (G1, closed from activation height).** PR [#482](https://github.com/postfiatorg/postfiatl1v2/pull/482) merged and took effect on `postfiat-wan-devnet-2` at block 2263 (`orchard_ingress_binding_v1_activation_height`). While the activation height is unset, supplying `commitment_opening` is refused (`asset_orchard_ingress_v2_commitment_opening_not_active`). Once scheduled and before activation, any attached `commitment_opening` is verified on chain. From the activation height onward, every `AssetOrchardIngressV2` must carry the five-field `commitment_opening` (`g_d`, `pk_d`, `rho`, `psi`, `rcm`) and consensus recomputes the Sinsemilla note commitment against the burned `asset_id` and `amount`, refusing missing, invalid or mismatching openings (`asset_orchard_ingress_v2_missing_commitment_opening`, `asset_orchard_ingress_v2_invalid_commitment_opening`, `asset_orchard_ingress_v2_commitment_mismatch`). Earlier blocks without `commitment_opening` replay under their historical rules. A matching accepted disclosed egress (`asset_orchard_egress_v1`, R23) can publicly establish that individual note's opening and its `(asset_id, amount)` on chain (without settling other notes); auditing other unopened pre-activation deposits still requires wallet note seeds or saved wallet note files. Publishing `commitment_opening` opens the deposit commitment on chain; it does not publish a complete wallet note (`nk`, `rivk`, `spend_auth_signing_key`, `rseed` and `diversifier` remain hidden; Section 7). On `postfiat-wan-devnet-2` at block 2,259 the pool held 20 pfUSDC, 1.100080 a651 and 210 atoms of PNOK.
-4. **A swap built by the reference builder links its inputs and output order (G2, high).** The action carries `accounting_inputs`, and `build_asset_orchard_swap_action` fills them in input order with `[input_0.output_commitment, input_1.output_commitment]` (base, then quote) while always building output 0 with input 1's `(asset, value)` and output 1 with input 0's `(asset, value)` (`asset_orchard.rs:2261–2277`, `asset_orchard_action_builders.rs:2027–2046`). An observer who knows the base input's public entry amount (or both spent notes' public entry amounts) can link each reference-builder swap to the notes it consumed and determine both swap amounts (`value_1 = floor(value_0 · numerator / denominator)`) and which output carries which asset and value. Knowing only the quote input's public entry amount links the quote input and output 0's amount, but need not uniquely determine the integer base amount under floor rounding (when `numerator < denominator`, multiple consecutive base values floor to the same quote) unless the observer also knows the base note's entry amount. The chain does not check that `accounting_inputs` correspond to the spent notes, though the host validates their 32-byte hex encoding, within-set uniqueness, affine value-commitment points, and sum conservation (R18, G3).
-5. **A swap publishes its asset pair and its price.** The two asset tags, the ratio, the pricing mode, the band, the NAV epoch and the reserve packet hash are public. The proof itself hides the amounts, owners, and output-to-input order; for reference-builder swaps, public-entry linkability (limit 4) can still expose amounts and output order.
-6. **A third-party note builder can spend every note it builds (G12, high).** The only note builder in this crate derives a note's spend signing key, `nk`, `rivk` and `rseed` from one 32-byte seed, and `encrypt_asset_orchard_wallet_note` puts the complete `AssetOrchardWalletNote` (including `spend_auth_signing_key`) inside the ciphertext (`asset_orchard.rs:566–578,657–685,764–781`). A recipient who builds their own note keeps sole control of its seed, and a recipient given a saved `AssetOrchardWalletNote` file over a trusted channel does not need to decrypt on-chain ciphertext; however, whenever another party builds a note for a recipient, that builder retains spending material and on-chain ciphertext recovery requires sharing the note seed with the builder. `build_asset_orchard_swap_action` also takes both input notes with their spend keys (`asset_orchard_action_builders.rs:1974–2005`). This crate has no path where a third party builds a note to a recipient-only address, and no protocol in which two parties prove one swap without sharing keys. The circuits themselves accept any `g_d` and `pk_d`; the limit is in the builder and the decryptor.
-7. **Amounts are hidden only among public amounts (assuming authentic inputs).** Every note is created by an ingress or a primary action, whose amount is public, or by a swap, whose outputs preserve the values of the notes actually spent. The cutover at blocks 2263–2264 did not re-open commitments already in the tree (`orchard_state_application.rs:1038–1105`), so a post-cutover note's value equals an earlier public entry amount only when its provenance is post-cutover or its historical pre-cutover inputs were authentic.
-8. **A note made by a private primary action shows its nullifier when it is made (G13, medium).** The proof that the new note has the right asset and amount is a proof of the one-note circuit, whose public rows include the note's nullifier. When that note is later spent (in a swap, private egress, or another primary action), the same nullifier appears, linking the spend back to the creating primary action, whose `subscriber` and `ethereum_recipient` fields (reused as `owner` and `settlement_recipient` on redemption; `asset_orchard_action_builders.rs:1590–1627`) are public.
-9. **The chain never decrypts a ciphertext.** A malformed or undecryptable ciphertext prevents ciphertext-based recovery from chain data; a legitimate holder who already has the saved wallet note (or its opening and spend keys) can still spend it. It does not create value.
-10. **Every past tree root stays valid as an anchor.** `root_history` is never pruned (G15).
+The pinned repository records no H or S for another deployed chain, including mainnet. Local fixtures set their own heights. On 23 November all six validators had public shielded submission disabled. [Network status record](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/docs/status/network-status.md#L245)
 
-### 1.2 Out of scope
+## Repairs merged to main and where the spec states them
 
-- The post-quantum shielded pool (`PFT-PQ-SHIELDED-POOL-V1`, action `pq_payment_v1`). It shares the batch executor, the enclosing `ShieldedState` record (`pq_pool_v1` beside `orchard`, `crates/types/src/shielded_bridge_governance.rs:319–332`), and the public private-action admission surface: intent-ID and deduplication-hash computation, action decoding and pool dispatch, submission validation, and durable admission/receipt machinery (`crates/node/src/private_action_admission.rs:189–215,226–250,777–847,1028–1045`). Its proof system, note state and accounting are separate and out of scope here.
-- NAVCoin primary market arithmetic, route state and reserve accounting. See `docs/specs/navcoin-vault-v1.md`. This spec covers only the note side of a private primary action.
-- FX fix packets and reservations, beyond the checks a negotiated swap makes.
-- The egress disclosure schema: `docs/specs/asset-orchard-private-egress-disclosure-schema-v1.md`.
-- The full wallet-proxy, admission-journal and RPC specification: `docs/specs/user-proven-shielded-actions-spec-20261029.md`. Section 9.1 summarizes the current `#519` client source behavior across activation heights.
-- Wallet key storage and zeroization: `docs/orchard-secret-zeroization-followups.md`.
-- Fees inside the shielded circuits. The proof `fee` field of every Asset-Orchard swap, private egress and private primary action must be `0`. The transparent `burn_transaction` inside `asset_orchard_ingress_v2` remains subject to normal asset-transaction minimum and state-expansion fees (`crates/execution/src/entrypoints.rs:1152–1167`, `crates/node/src/orchard_state_application.rs:1537–1542`).
+Before H, a deposit could enter without a checked link between the burn and its new note. Before S, two circuit gates lacked constraints between consecutive accumulator rows. H binds new deposits to public value. S enforces the intended range and commitment checks on new proofs. Earlier notes remain in the tree. The register covers 20 November through 5 December 2026.
 
-## 2. Rules
+<details markdown="1">
+<summary>Show changes, rules, activation heights, source lines and tests</summary>
 
-Symbols. `Fp` is the Pallas base field. `PoseidonHash2(name, fields)` absorbs `[ConstField(name), len(fields)] ‖ fields` into a width-3, rate-2 `P128Pow5T3` sponge whose capacity element starts at 0 and whose last block is padded with a single 0 when the input count is odd, and returns the two rate elements; `PoseidonHash1` is the first. `ConstField(name) = HashToPallasBase("postfiat.asset_orchard.const.v1", name)`. An asset tag is a pair of 128-bit limbs `(lo, hi)`.
+| Change | What the rule requires | Activation | Code on main | Test or record |
+| --- | --- | --- | --- | --- |
+| [#482](https://github.com/postfiatorg/postfiatl1v2/pull/482) | R19. Recompute the deposit commitment from the burned asset and amount. R29. Build new deposits with fresh note material. | H = 2263. Seed generation is independent. | `orchard_policy_actions.rs:3606,1051` | `asset_orchard_ingress_binding_tests.rs:276,1968` |
+| [#482](https://github.com/postfiatorg/postfiatl1v2/pull/482) | R22–R23. Apply governed exit policy to disclosed withdrawals. | H = 2263 | `execution_actions.rs:4855,4904` | `asset_orchard_ingress_binding_tests.rs:873` |
+| [#497](https://github.com/postfiatorg/postfiatl1v2/pull/497) | R3, R7–R8. Bind each range and message-piece accumulator across rows. Enforce field canonicity and zero fee/padding cells. | S = 2264 | `asset_orchard_circuit.rs:1179,1200` · `asset_orchard_sinsemilla.rs:103` | `asset_orchard_soundness_review_tests.rs:186,880,1290,1370` |
+| [#497](https://github.com/postfiatorg/postfiatl1v2/pull/497) | R13, R21, R24. Select v5 swaps and v3 one-note proofs by including height. Check both primary proofs. | S = 2264 | `verify.rs:836,1174` | `asset_orchard_sound_circuits_cutover_tests.rs:447,1685` |
+| [#482](https://github.com/postfiatorg/postfiatl1v2/pull/482) · [#489](https://github.com/postfiatorg/postfiatl1v2/pull/489) · [#497](https://github.com/postfiatorg/postfiatl1v2/pull/497) | R30. Accept only a still-future height. Replay the previous governance state when checking supersessions and rollbacks. | H and S separately | `core_chain.rs:458` · `shielded_bridge_governance.rs:1957` · `execution_actions.rs:3843` | `asset_orchard_ingress_binding_tests.rs:1101` · `asset_orchard_sound_circuits_cutover_tests.rs:2668` · `governance_amendment_replay_tests.rs:611` |
+| [#491](https://github.com/postfiatorg/postfiatl1v2/pull/491) · [#497](https://github.com/postfiatorg/postfiatl1v2/pull/497) | R31. The status summary agrees with the store. Prepare keys for the generation due next. | Tip for status. Next block for proving. | `rpc_read_summary.rs:254` · `asset_orchard_local_service.rs:654` | `rpc_read_summary_commit_tests.rs:654,711` · `asset_orchard_sound_circuits_cutover_tests.rs:1510` |
+| [#519](https://github.com/postfiatorg/postfiatl1v2/pull/519) | R32. Validate all proofs in local atomic batches. Rebind cached deposits, discard stale proof responses and preserve earlier note files. | Next block under H and S | `shielded_batch_actions.rs:271,337` · `asset_orchard_local_service.rs:1546` | `asset_orchard_sound_circuits_cutover_tests.rs:372` · `pftl_swapd.rs:3888` |
+| [#519](https://github.com/postfiatorg/postfiatl1v2/pull/519) | R33. After re-proving, only the certified primary output can be spendable or egressed. Recover from the durable prepared batch. | Client rule. No new height. | `pftl_swapd.rs:1063,1198` | `pftl_swapd.rs:3441,3446,3451` |
+| [#519](https://github.com/postfiatorg/postfiatl1v2/pull/519) | R34–R35. Reconcile ambiguous receipts. Validate local prover readiness and SDK file inputs against the applicable generation. | Next block under H and S | `private-actions.js:240,537` · `navswap-shielded.js:1110` (client retry) · `rpc_sdk/src/main.rs:645` | `test_private_actions.js` · `shielded-navswap.test.js:385` · `rpc_sdk/src/main.rs:4285` |
+| [#519](https://github.com/postfiatorg/postfiatl1v2/pull/519) | R36. Verify the vendored manifest and lockfile. Honor the master and component prewarm switches. | Build and startup. No height. | verify-vendored-halo2:34,60 · `transport_cli.rs:746` | test-verify-vendored-halo2 · `transport_cli.rs:821` |
+| [#501](https://github.com/postfiatorg/postfiatl1v2/pull/501) | R13, R19. Record when the two rules became binding. No new consensus behavior. | H = 2263. S = 2264. | `orchard_policy_actions.rs:3606` · `verify.rs:836` | [Rollout record](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/docs/handoffs/2026-12-04___claude__orchard_fixes_in_force_on_the_live_chain_and_validators_on_train_a_r10.md#L26). Rehearsal only for the three actions. |
+| [#245](https://github.com/postfiatorg/postfiatl1v2/pull/245) · [#290](https://github.com/postfiatorg/postfiatl1v2/pull/290) · [#424](https://github.com/postfiatorg/postfiatl1v2/pull/424) | R37. Public reads, remote batch creation and submission have distinct permissions. A live block loop refuses new private submissions. | Runtime switches. No height. | `rpc_cli.rs:2618` · `private_action_rpc.rs:155,328` | test-rpc-method-inventory · `private_action_rpc.rs:733` |
+| [21 Nov main-branch integration](https://github.com/postfiatorg/postfiatl1v2/commit/90c02da76) · [#374](https://github.com/postfiatorg/postfiatl1v2/pull/374) · [#522](https://github.com/postfiatorg/postfiatl1v2/pull/522) · [#528](https://github.com/postfiatorg/postfiatl1v2/pull/528) | R38. Include Orchard family balances in applicable bridge claims and carry them into pending-ledger simulation. | `orchard_aware_bridge_claim_activation_height`. No new cache gate. | `nav_vault_asset_execution.rs:2856` · `admission_snapshot.rs:305` | `archive_bridge_supply.rs:8` · `mempool_admission_pending_view.rs:701` |
+| [#212](https://github.com/postfiatorg/postfiatl1v2/pull/212) · [#217](https://github.com/postfiatorg/postfiatl1v2/pull/217) · [#223](https://github.com/postfiatorg/postfiatl1v2/pull/223) · [#234](https://github.com/postfiatorg/postfiatl1v2/pull/234) · [#236](https://github.com/postfiatorg/postfiatl1v2/pull/236) | R20, R24, R38. Check Solana backing across the primary transition. Use second-release accounting at its own height. | 1841 and 1890 on matching devnet-2 genesis | `types/src/solana_exit.rs:20,52` · `orchard_state_application.rs:2131` | `tests/solana_exit.rs:1877,2237` |
+| [#295](https://github.com/postfiatorg/postfiatl1v2/pull/295) · [#368](https://github.com/postfiatorg/postfiatl1v2/pull/368) | R39. Apply issued-asset eligibility on entry and exit. Floor the private redemption base value under the new rounding rule. | `asset_gate_v1_activation_height` and `navcoin_vault_safety_v1_activation_height` | `issued_asset_ledger_helpers.rs:791,844` · `nav_vault_asset_execution.rs:5631` | `train_a_regression_tests.rs:282` · `test-navcoin-private-redeem-output.py:26` |
+| [21 Nov main-branch integration](https://github.com/postfiatorg/postfiatl1v2/commit/90c02da76) | R41. Require public redemption on opted-in B23 facilities. R37. Check local proposer status before dispatch. | Route opt-in and runtime status | `nav_vault_asset_execution.rs:5568` · `private_action_rpc.rs:387` | `b23_facility_revision3_tests.rs:397`. No separate proposer test identified. |
+| [#280](https://github.com/postfiatorg/postfiatl1v2/pull/280) · [#299](https://github.com/postfiatorg/postfiatl1v2/pull/299) | R40. Keep the post-quantum (PQ) pool separate. Migration uses two approved transfers through a public account. #280 also adds a value-only proving benchmark. | No new Orchard height | `orchard_policy_actions.rs:3321` · `pq_browser.py:100` | `pq_browser_merge.rs:7` · `orchard_proving_and_batch_budget.rs:54` (benchmark only) |
+| [#204](https://github.com/postfiatorg/postfiatl1v2/pull/204) · [#304](https://github.com/postfiatorg/postfiatl1v2/pull/304) | Record secret-buffer limits and split out the Orchard node CI job. These changes add no payment rule. | Documentation and CI | `asset_orchard_note_encryption.rs:39` · `rust-ci.yml:134` | `orchard-secret-zeroization-followups.md` · `rust-ci.yml:172` |
+| [Pool report](https://github.com/postfiatorg/postfiatl1v2/commit/2eeae67c1) · [Submission record](https://github.com/postfiatorg/postfiatl1v2/commit/17a4221a3) · [#247](https://github.com/postfiatorg/postfiatl1v2/pull/247) | Document public counters, privacy limits and the November admission switch. | Dated observation | `orchard_state_application.rs:1270` | `network-status.md:244`. No new test. |
 
-| # | Rule | Enforced by |
-| --- | --- | --- |
-| R1 | **Asset tag.** `digest = SHA3-384("postfiat.asset_orchard.asset_tag.v1" ‖ u32le(len) ‖ asset_id)`; `lo`, `hi` are bytes 0..16 and 16..32, little-endian. The tag `(0, 0)` is refused with `zero_asset_tag`. | host |
-| R2 | **Pool domain.** `pool_domain = HashToPallasBase("postfiat.asset_orchard.pool_domain.v1", len‖chain_id ‖ genesis_hash[32] ‖ u32le(protocol_version) ‖ len‖pool_id ‖ u16le(note_version))`, where `genesis_hash[32]` is `asset_orchard_domain_genesis_hash` (`SHA3-256("postfiat.asset_orchard.chain_genesis_32.v1" ‖ u32le(48) ‖ genesis_hash_48)`) applied to the 48-byte chain genesis digest (`verify.rs:787–810`). An action whose `pool_domain` differs from the node's own value is refused with `asset_orchard_pool_domain_mismatch` (swap) or the egress or primary variant of that code. | host |
-| R3 | **Note commitment.** `cmx` is the x-coordinate of `SinsemillaCommit["postfiat.asset_orchard.note_commit.v1"](message, rcm)`. The message is 1597 bits: `pool_domain` (255), `tag.lo` (128), `tag.hi` (128), `g_d` (256), `pk_d` (256), `value` (64), `rho` (255), `psi` (255). The host refuses a zero value (`zero_note_value`), an identity point and a zero `rcm` (`zero_rcm`). From `asset_orchard_sound_circuits_v1_activation_height` (`v5`/`v3` circuits), the message-piece accumulator (`q_accumulate`) chains across consecutive rows (`Rotation::cur()` to `Rotation::next()`) from `acc_0 = 0`, bit-range decompositions (`q_range`) chain across consecutive rows from `acc_0 = 0` to `acc_n = target`, and 255-bit decompositions enforce Pallas field canonicity (`q_pallas_canonical`). | host and both circuits |
-| R4 | **Nullifier.** `nf = PoseidonHash1("postfiat.asset_orchard.nullifier.v1", [ConstField("asset_orchard_note_version_1"), pool_domain, nk, rho, psi, cmx])`. | host and both circuits |
-| R5 | **Membership.** Each spent note's `cmx` has a depth-32 Merkle path to the public `anchor`. | both circuits |
-| R6 | **Spend authority.** For each spent note: `rk = ak + [alpha]·SpendAuthG` equals the public key; `pk_d = [CommitIvk(ak, nk, rivk)]·g_d`; the `nk` here is the `nk` of R4. | both circuits |
-| R7 | **Swap conservation.** The two output triples `(tag.lo, tag.hi, value)` equal the two input triples, in the same order or swapped. One private bit selects the order for all three fields. Every value is non-zero and below `2^64`. Every tag limb is below `2^128` and no tag is `(0, 0)`. In `v5` (from `asset_orchard_sound_circuits_v1_activation_height`), every range bound is enforced by the chained `q_range` accumulator. | swap circuit |
-| R8 | **Swap price.** Input 0 carries the public base tag. Input 1 carries the public quote tag. `value_1 = floor(value_0 · numerator / denominator)`. A proof exists only when `value_0, value_1 ∈ [1, 2^64 − 1]` and the two rounding witnesses `r = value_0 · numerator − value_1 · denominator` and `denominator − r − 1` are both below `2^32` (enforced by the chained `q_range` accumulator in `v5`). For an otherwise valid `(value_0, value_1)` pair, both rounding bounds hold whenever `denominator ≤ 2^32`, never hold when `denominator > 2^33 − 1`, and depend on `r` in between; an arbitrary ratio and `value_0` need not yield a nonzero representable `value_1`. | swap circuit |
-| R9 | **Output rho.** `rho_out[j] = PoseidonHash1("postfiat.asset_orchard.output_rho.v1", [pool_domain, anchor, nf_0, nf_1, rk_0.x, rk_0.y, rk_1.x, rk_1.y, j])`. | swap circuit |
-| R10 | **Distinct fields and zero fee.** `nf_0 ≠ nf_1`, `cmx_out[0] ≠ cmx_out[1]`, and the fee instance is 0. The host refuses the same conditions with `duplicate_nullifier`, `duplicate_output_commitment`, `unsupported_asset_orchard_fee`. | swap circuit and host |
-| R11 | **Action binding.** The circuit recomputes `H_action = PoseidonHash2("postfiat.asset_orchard.h_action.v1", 32 fields)` from the public instance and constrains it to instance rows 26 and 27. The host recomputes it and refuses a different `swap_binding_hash` with `asset_orchard_swap_binding_mismatch`. | swap circuit and host |
-| R12 | **Spend signatures.** Each `rk` verifies a RedPallas signature over `H_sig = SHA3-256(preimage)`. The preimage covers the domain, the recorded circuit id, every public field, the raw ciphertext bytes, the accounting records and `swap_binding_hash`. Failure: `asset_orchard_spend_authorization_failed`. | host |
-| R13 | **Pinned verifying key.** Controlled by `asset_orchard_sound_circuits_v1_activation_height` (`H`), execution mode (`archive_replay`) and action family (`verify.rs:836–955,1253–1297`). At and after `H` (live, catch-up and archive replay), swaps accept only `v5`, private egress accepts only `v3`, and private primary accepts only `v3` for both proofs. Below `H` (or while unset): ordinary execution accepts swap `v4`, private egress `v2`, and private primary `v2` (both proofs); archive replay additionally admits swap `v3` and private egress `v1`, while private primary still accepts `v2` only (no `v1` replay generation). Refusal stage depends on action family and ID: for swaps (`v4`/`v3`) and private egress (`v2`/`v1`), legacy IDs pass shape validation and fail at the VK-policy check (`asset_orchard_legacy_circuit_replay_only`, `asset_orchard_private_egress_legacy_circuit_replay_only`). For private primary, outer `v1` is never recognized by shape validation (`asset_orchard.rs:126–153,1812`) and fails shape validation with `unsupported_asset_orchard_private_primary_issue_circuit` before VK policy (wrapped by the executor's payload validator as `*_bad_payload`, `orchard_policy_actions.rs:3958–3961`, `execution_actions.rs:5065–5078,5122–5135`); mismatched outer/inner IDs at/after `H` also fail shape validation (`asset_orchard_private_primary_issue_output_circuit_mismatch`, wrapped as `*_bad_payload`), whereas matching outer/inner `v2` at/after `H` reaches VK policy (`asset_orchard_private_egress_legacy_circuit_replay_only`). Unrecognized or premature circuit IDs fail shape validation or VK policy (`unsupported_asset_orchard_circuit`, `unsupported_asset_orchard_private_egress_circuit`, `unsupported_asset_orchard_private_primary_issue_circuit`, `unsupported_asset_orchard_private_primary_issue_verifier`). In chain execution, private-egress and private-primary apply paths surface `asset_orchard_private_egress_legacy_circuit_replay_only` only when `sound_circuits_active` is true, wrapping other verifier failures as `asset_orchard_private_egress_bad_payload` or `asset_orchard_private_primary_issue_bad_proof` (`orchard_state_application.rs:1726–1736,2002–2009`); the two legacy verifier codes are not universal RPC or receipt results. Each verifying key is built and hash-checked against embedded pinned artifacts once when cached (`OnceLock`); before each proof check the verifier checks the cached key's **metadata** against the release pin (`metadata().validate_release_pin()`) without rehashing the full key artifact. | host and chain |
-| R14 | **Price policy.** The public ratio must lie within the governed band of a consensus price under checked `u128` arithmetic (`asset_orchard_pricing_overflow` on overflow): `abs(n_c·d_p − n_p·d_c) · 10000 ≤ n_p·d_c · band_bps`. Epoch, reserve packet hash, band and both tags must equal the policy's. Codes in Section 4.3. | chain |
-| R15 | **No double spend.** A nullifier already in the pool, or repeated inside an action, is refused with `duplicate_nullifier`. Nullifiers are only ever appended. | chain |
-| R16 | **No repeated commitment.** An output commitment already in the pool is refused with `duplicate_output_commitment`. | chain |
-| R17 | **Retained anchor.** The anchor must equal a root in `root_history`. On a pool with no history it must equal the current root, or the empty root when the pool has no outputs. Otherwise `unretained_orchard_anchor`. | chain |
-| R18 | **Accounting records add up.** The host validates two input and two output records: 32-byte lowercase-hex commitment encodings, within-set commitment uniqueness (`duplicate_asset_orchard_accounting_commitment`), valid affine value-commitment points (`invalid_asset_orchard_accounting_value_commitment`), each output record naming its proof output commitment (`asset_orchard_accounting_output_commitment_mismatch`), and equality of input and output value-commitment sums (`asset_orchard_accounting_not_conserved`). Input commitment references are not checked for correspondence to the spent notes (G3). | host and chain |
-| R19 | **Ingress.** A signed `asset_burn` of exactly `amount` of `asset_id` by its owner executes, and in the same step the commitment and ciphertext (`PFAOENC1`) are appended and the asset's `ingress_total` and `live_total` rise by `amount`. From `orchard_ingress_binding_v1_activation_height` (`#482`), the payload must include `commitment_opening` (`g_d`, `pk_d`, `rho`, `psi`, `rcm`); consensus checks canonical non-identity points (`g_d`, `pk_d`), canonical base fields (`rho`, `psi`), canonical nonzero scalar (`rcm`), and recomputes the Sinsemilla note commitment under `pool_domain`, `AssetTag(asset_id)` and `amount` (`asset_orchard_ingress_v2_missing_commitment_opening`, `asset_orchard_ingress_v2_invalid_commitment_opening`, `asset_orchard_ingress_v2_commitment_mismatch`). While the activation height is unset, supplying `commitment_opening` is refused (`asset_orchard_ingress_v2_commitment_opening_not_active`). Between ratification and activation (`height < H`), `commitment_opening` is optional and verified when supplied. Pre-activation deposits without an opening replay unchanged. | chain |
-| R20 | **Per-asset balance.** The pool keeps `ingress_total`, `egress_total` and `live_total` for each asset. A credit (an ingress, or the note created by a primary action) raises `ingress_total` and `live_total`. A debit (an egress, or the note spent by a primary action) is refused with `asset_orchard_accounting_underflow` unless `live_total ≥ amount`; on success it raises `egress_total` and lowers `live_total`. A swap changes none of them. So for every asset, `live_total = ingress_total − egress_total ≥ 0`. | chain |
-| R21 | **Private egress.** A one-note proof (`asset_orchard.private_egress.v3` from `asset_orchard_sound_circuits_v1_activation_height`, `v2` before; `v1` archive-replay-only below activation) shows R3 to R6 for a note whose tag and value are the public `asset_tag` and `amount`. The tag must equal the tag of the public `asset_id`. `exit_binding_hash` must equal the Poseidon hash of proof constants including the **recorded** `circuit_id`, chain domain (`chain_id`, `genesis_hash`, `protocol_version`, `pool_domain`), recipient, asset, amount, fee, policy and disclosure hash (`asset_orchard.rs:2967–2990`). Then R17, R15, the trial public-account credit, and R20 pool debit apply in that order, with both state changes provisional until committed together (`orchard_state_application.rs:1769,1787,1805,1844–1866`; governed R22 runs first in `execute_asset_orchard_private_egress_action`, Section 4.3). | one-note circuit, host, chain |
-| R22 | **Governed egress policy.** A governance policy record for an asset applies from its effective height inclusive (`height ≥ effective_height`): an egress must name that record's `policy_id` and disclosure hash (`asset_orchard_egress_policy_mismatch`). At and after the registry's global activation height (`height ≥ activation_height`, inclusive), an egress of an asset with no effective record is refused (`asset_orchard_egress_policy_not_governed`). From `orchard_ingress_binding_v1_activation_height` (`#482`), disclosed egress (R23) also runs this check and is refused whenever an effective record or global activation applies (closing G14). | chain |
-| R23 | **Disclosed egress.** The payload shows the note opening, `nk`, `rivk`, `ak` and `alpha`. From `orchard_ingress_binding_v1_activation_height`, R22 runs first. The node recomputes `cmx`, the nullifier, `pk_d` and `rk` and checks one signature. The commitment must be a typed pool output (`missing_output_commitment`). Then R15, the trial public-account credit, and R20 pool debit apply in that order, with both state changes provisional until committed together (`orchard_state_application.rs:1577–1643`). No Merkle proof is used. | host, chain |
-| R24 | **Private primary action.** One proof of the one-note circuit (`v3` from `asset_orchard_sound_circuits_v1_activation_height`, `v2` before) spends the paying note at its public tag and amount. A second proof of the same circuit (same required version) shows that the new note's commitment opens to the public output tag and amount: its anchor must be the root of a tree that holds only that commitment. That second proof publishes the new note's nullifier (limit 8). R17, R15 and R16 apply to the spent note and the new commitment (`orchard_state_application.rs:2028–2058`). R20 debits the paid asset and credits the received asset. The route transition of the primary market runs in the same step. | one-note circuit, host, chain |
-| R25 | **Pause.** In `execute_shielded_batch` (`execution_actions.rs:4127–4160`), an atomic batch (`batch.atomic == true`) submitted before `shielded_atomic_batch_activation_height` fails **first** with `shielded_atomic_batch_not_active` before reaching the pause check. Once `execute_shielded_batch_actions` runs (`execution_actions.rs:4241–4259`), while governance has `orchard_pool_paused` set, every action of a shielded batch is refused with `orchard_pool_paused`; only an atomic batch (`batch.atomic == true`) of only `pq_payment_v1` actions is exempt. | chain |
-| R26 | **Replay-only kinds.** Cleartext `mint` and `spend` are refused live with `legacy_cleartext_shielded_action_disabled`. Ingress v1 is refused live with `asset_orchard_ingress_v1_privacy_disabled`. The transcript-only swap is refused always with `shielded_swap_proof_verifier_unimplemented`. | chain, host |
-| R27 | **Debug pool: a note is spent once.** A spend or migration of a note whose nullifier exists is refused (`duplicate_nullifier`, `spent_note`). | `crates/privacy` |
-| R28 | **Debug pool: value is conserved.** A mint adds one note of the minted value. A spend replaces one note by a recipient note and, if needed, a change note with the same total. | `crates/privacy` |
+</details>
 
-### 2.1 Rule-to-evidence table
+## Terms
 
-Circuit tests are in `crates/privacy_orchard/src/asset_orchard_circuit_tests.rs` and `crates/privacy_orchard/src/asset_orchard_soundness_review_tests.rs`. Host tests are in the `tests` modules of `asset_orchard.rs`, `asset_orchard_sinsemilla.rs` and `verify.rs`. Chain unit tests are in `crates/node/src/tests/` (including `asset_orchard_ingress_binding_tests.rs` and `asset_orchard_sound_circuits_cutover_tests.rs`), except `six_validators_refuse_pricing_rule_and_stale_anchor_swaps`, which is in `crates/node/src/main_parts/tests/` and is compiled into the `postfiat-node` binary. The ingress accepted-path test is the integration test `crates/node/tests/private_actions_gateway.rs`. The Lean column is exact: "none" means no theorem exists.
+- **NAVCoin:** the issued asset of a governed net-asset-value route.
+- **Ingress:** a public asset burn that creates a private note.
+- **Egress:** a private or disclosed note withdrawal to a public account.
+- **Primary:** a NAVCoin issue or redemption action that spends one note and proves one new note.
+- **Route:** the governed configuration for a NAVCoin issue or redemption.
+- **Epoch:** a numbered governance or pricing period.
+- **Reserve packet:** the governed data packet supporting an at-NAV price.
+- **Band:** the maximum permitted difference, in basis points, between a claimed and governed price.
+- **FX fix:** a recorded negotiated rate with an asset pair, validity window and fill limit.
+- **Atomic batch:** a certified group whose state changes either all commit or all fail.
+- **B23:** a NAVCoin facility that records a management credit on public redemption.
+- **PQ:** the separate post-quantum payment pool.
+- **Turnstile:** public-value accounting for value entering or leaving the upstream Orchard pool.
+- **Recorded circuit ID:** the generation-specific identifier signed by an action.
+- **Proof-context label:** a stable circuit label inside the public instance. It can remain unchanged across proof generations.
+- **H:** `orchard_ingress_binding_v1_activation_height`.
+- **S:** `asset_orchard_sound_circuits_v1_activation_height`.
 
-**Tests marked † carry `#[ignore]`.** A plain `cargo test` skips them. This table marks 13 distinct `#[ignore]` tests (the `postfiat-privacy-orchard --lib` test binary alone lists 20 `#[ignore]` tests, plus the `postfiat-node` binary test). Of the marked tests in `postfiat-privacy-orchard`, `asset_note_commitment_gadget_matches_host_commitment` is a **gadget-level `MockProver` test** (`asset_orchard_sinsemilla.rs:1001–1016`, instantiating `AssetNoteCommitmentTestCircuit` with message pieces and a blinding only; it does not exercise Merkle membership or spend authority); `swap_circuit_*` and `private_egress_mock_prover_binds_note_to_public_exit_instance` are **full-circuit `MockProver` tests** exercising note commitments, Merkle paths and spend authority; and `swap_consensus_verifier_accepts_real_proof_and_rejects_forged_nonconservation`, `private_primary_issue_builder_proves_exact_output_and_verifies_both_proofs` and `private_primary_redeem_builder_proves_exact_output_and_verifies_both_proofs` generate and verify **native Halo2 proofs**. They run with `--release` and `-- --ignored`. No workflow under `.github/workflows` names them or runs this package with `--ignored` (G17). The default tests include the `conservation_core_*` and `pricing_binding_*` swap-circuit tests, the 15 soundness tests in module `soundness_review_tests` (`asset_orchard_soundness_review_tests.rs`), and the chain cutover and ingress-binding suites.
+## Activation and version selection
 
-| Rule | Rust function | Rust test | Lean theorem |
-| --- | --- | --- | --- |
-| R1 | `AssetTag::derive`, `AssetTag::validate` | `asset_tag_uses_first_256_bits_and_rejects_noncanonical_text` | none |
-| R2 | `pool_domain`, `validate_domain_binding` | `pool_domain_binds_chain_genesis_protocol_pool_and_note_version`, `asset_orchard_action_rejects_tampered_binding_and_wrong_domain` | none |
-| R3 | `AssetNoteOpening::cmx`, `asset_note_message_bits`, `synthesize_note_commitment`, `q_accumulate`, `q_range`, `q_pallas_canonical` | `asset_note_commitment_binds_pool_asset_value_and_points`, `claim_b_message_piece_accumulator_rejects_forged_and_accepts_honest`, `claim_b_sinsemilla_note_commit_and_commit_ivk_reject_forged_and_accept_honest`, `pallas_255bit_canonicity_accepts_canonical_and_rejects_non_canonical_and_tampers`, `fee_rows_and_note_padding_are_constant_constrained_to_zero`, `asset_note_commitment_gadget_matches_host_commitment`†, `swap_circuit_recomputes_input_and_output_note_commitments`†, `swap_circuit_rejects_tampered_output_note_commitment`† | none |
-| R4 | `asset_derive_nullifier`, `synthesize_asset_nullifier` | `asset_nullifier_and_output_rho_are_domain_separated`, `swap_circuit_rejects_tampered_input_nullifier`† | none |
-| R5 | `synthesize_input_merkle_anchor` | `swap_circuit_rejects_wrong_merkle_anchor`†, `swap_circuit_rejects_wrong_merkle_path`† | none |
-| R6 | `synthesize_input_spend_authority`, `synthesize_orchard_commit_ivk` | `swap_circuit_rejects_tampered_randomized_verification_key`†, `swap_circuit_rejects_wrong_spend_authority_relation`† | none |
-| R7 | gates `asset-orchard private pair conservation`, `asset-orchard nonzero private values`, `asset-orchard nonzero private asset tags`, `asset-orchard bit range accumulator` | `conservation_core_accepts_pairwise_private_swap`, `conservation_core_rejects_forged_nonconserving_swap`, `conservation_core_rejects_split_private_swap_selectors`, `conservation_core_rejects_zero_value_witness`, `conservation_core_rejects_zero_asset_tag_witness`, `claim_a_range_check_rejects_out_of_range_and_accepts_honest_under_production_cs`, `claim_a_decomposition_and_packed_subpiece_reject_forged_and_accept_honest`, `gate_test_q_conservation_refuses_every_single_cell_tamper`, `gate_test_q_value_nonzero_refuses_every_single_cell_tamper`, `gate_test_q_asset_tag_nonzero_refuses_zero_tags_and_bad_inverses`, `swap_consensus_verifier_accepts_real_proof_and_rejects_forged_nonconservation`† | none |
-| R8 | gate `asset-orchard private pricing claim binding`, `pricing_rounding_witness` | `pricing_binding_accepts_deterministic_floor_rounding`, `pricing_binding_rejects_forged_ratio_for_private_amounts`, `pricing_binding_rejects_non_floor_rounded_private_value`, `pricing_binding_rejects_private_asset_order_under_constraint`, `claim_a_pricing_binding_rejects_off_price_and_single_cell_tampers_and_accepts_honest` | none |
-| R9 | `asset_output_rho`, `synthesize_asset_output_rho` | `asset_nullifier_and_output_rho_are_domain_separated`, `production_helpers_encoded_note_point_and_output_rho_reject_tampered_witnesses` | none |
-| R10 | gate `asset-orchard distinct public state fields`; `AssetOrchardSwapAction::validate` | `conservation_core_rejects_duplicate_public_nullifiers_and_outputs`, `conservation_core_rejects_nonzero_fee_public_instance`, `gate_test_q_public_distinct_refuses_equal_values_and_single_cell_tampers`, `asset_orchard_action_rejects_duplicate_public_state_fields` | none |
-| R11 | `synthesize_h_action_binding`, `h_action`, `swap_binding_hash` | `conservation_core_rejects_forged_action_context`, `h_action_and_swap_binding_hash_are_consistent` | none |
-| R12 | `h_sig`, `verify_spend_authorizations` | `h_sig_binds_raw_ciphertext_and_binding_hash`, `asset_orchard_spend_authorizations_verify_and_bind_h_sig` | none |
-| R13 | `validate_asset_orchard_swap_vk_policy`, `validate_release_pin`, `AssetOrchardSwapVerifyingKey::cached` | `legacy_vk_ids_are_archive_only_at_the_verifier_policy_boundary`, `swap_embedded_vk_artifact_loads_and_matches_release_pin`, `swap_vk_artifact_tamper_fails_closed`, `current_and_replay_vk_identities_are_distinct_and_exactly_pinned`, `asset_orchard_sound_circuits_activation_gates_swap_egress_and_primary_live_and_replay_identically`, `builders_batch_wrappers_and_real_proof_differential_switch_at_cutover_height`, `asset_orchard_sound_circuits_v1_governance_ratifies_strictly_future_and_one_way` | none |
-| R14 | `validate_asset_orchard_pricing_policy`, `asset_orchard_swap_pricing_plan_with_enforcement` | `pricing_policy_is_provenance_neutral_and_fails_closed_on_band_epoch_packet`, `six_validators_refuse_pricing_rule_and_stale_anchor_swaps`†, `negotiated_asset_orchard_swap_consumes_exact_fx_fix_reservation_once` | none |
-| R15 | `apply_verified_asset_orchard_swap_action_to_state` (`orchard_state_application.rs:994–1000,1038–1049`), `apply_asset_orchard_egress_action_to_state` (`1591–1600`), `apply_asset_orchard_private_egress_action_to_state` (`1787–1797`), `apply_asset_orchard_private_primary_action_to_state` (`2037–2045`), and value-only `apply_verified_orchard_action_to_shielded_state_with_exit_policy_and_deposit_credit` (`54–65,91–102`) | disclosed egress: `asset_orchard_ingress_and_disclosed_egress_round_trip_issued_asset` (`asset_orchard_issued_tests.rs:671–681`). Value-only path: `orchard_action_gate_verifies_applies_and_rejects_duplicate_nullifiers` (`helpers_orchard_transfer_escrow.rs:3471–3479`). Asset-Orchard swap, private egress and private primary replay against state: no `#[test]` found. `conformance_shielded_batch` (`shielded_batch_actions.rs:770–785,980,1073–1102`) contains a duplicate-nullifier scenario that repeats a private-primary nullifying action inside an atomic batch and expects `duplicate_nullifier`, but that scenario is not run by `cargo test` (`asset_orchard_ingress_binding_tests.rs:2460–2483` calls `conformance_shielded_batch` only to check an earlier ingress-opening refusal) | none. The debug-pool theorems of R27 are about another pool |
-| R16 | Asset-Orchard output-creating apply branches: `apply_verified_asset_orchard_swap_action_to_state` (`orchard_state_application.rs:1001–1017,1050–1070`), `apply_asset_orchard_ingress_action_to_state` (`1438–1455`), `apply_asset_orchard_private_primary_action_to_state` (`2046–2058`); value-only: `apply_verified_orchard_action_to_shielded_state_with_exit_policy_and_deposit_credit` (`66–77,103–123`). (The two egress functions create no output.) | none (no state-level `#[test]` reaches the pool `duplicate_output_commitment` branch with fresh nullifiers; `orchard_action_gate_verifies_applies_and_rejects_duplicate_nullifiers` resubmits the same value-only action and returns early at `duplicate_nullifier`, `orchard_state_application.rs:91–102`. Intra-action duplicate outputs are tested under R10.) | none |
-| R17 | `orchard_anchor_is_retained_for_apply` | `six_validators_refuse_pricing_rule_and_stale_anchor_swaps`†, `orchard_action_gate_verifies_applies_and_rejects_duplicate_nullifiers` | none |
-| R18 | `validate_accounting_records`, `validate_asset_orchard_swap_accounting` | `asset_orchard_swap_accounting_rejects_per_asset_total_change_even_if_verified`, `asset_orchard_swap_accounting_accepts_conserving_verified_swap` | none |
-| R19 | `validate_asset_orchard_ingress_v2_payload`, `validate_asset_orchard_ingress_v2_commitment_binding`, `apply_asset_orchard_ingress_action_to_state` | `crates/node/tests/private_actions_gateway.rs`, `asset_orchard_ingress_v2_binding_enforced_after_activation_and_replays_before`, `orchard_ingress_binding_v1_governance_ratifies_strictly_future_and_one_way`, `orchard_ingress_binding_v1_rollout_decoupling_admission_window_replay_and_seed_freshness` | none |
-| R20 | `credit_asset_orchard_balance`, `debit_asset_orchard_balance`, `apply_asset_orchard_private_primary_action_to_state` | `debit_asset_orchard_balance_enforces_per_asset_accounting_and_underflow` | none |
-| R21 | `AssetOrchardPrivateEgressCircuit`, `verify_serialized_asset_orchard_private_egress_action_for_execution` | `private_egress_mock_prover_binds_note_to_public_exit_instance`†, `production_private_egress_full_witness_negative_mock_prover_cases`, `private_egress_embedded_vk_artifact_loads_and_matches_release_pin`, `private_egress_action_serialization_does_not_disclose_note_opening`, `asset_orchard_sound_circuits_activation_gates_swap_egress_and_primary_live_and_replay_identically` | none |
-| R22 | `asset_orchard_egress_policy_refusal`, `asset_orchard_egress_policy_refusal_for_fields` | `asset_orchard_egress_policy_is_enforced_from_the_record_effective_height`, `asset_orchard_egress_without_a_record_is_refused_after_the_global_activation`, `asset_orchard_disclosed_egress_runs_governed_policy_check_after_activation` | none |
-| R23 | `verify_asset_orchard_disclosed_egress` | `disclosed_egress_authorization_verifies_and_binds_recipient`, `asset_orchard_ingress_and_disclosed_egress_round_trip_issued_asset`, `asset_orchard_disclosed_egress_runs_governed_policy_check_after_activation` | none |
-| R24 | `verify_serialized_asset_orchard_private_primary_issue_action_with_cutover` (shared by issue and redeem via `action.is_private_primary_redeem()`), `validate_asset_orchard_private_primary_redeem_payload_for_cutover` | `private_primary_issue_builder_proves_exact_output_and_verifies_both_proofs`†, `private_primary_redeem_builder_proves_exact_output_and_verifies_both_proofs`†, `private_primary_issue_requires_exact_output_value_asset_and_domain`, `asset_orchard_sound_circuits_activation_gates_swap_egress_and_primary_live_and_replay_identically` | none |
-| R25 | `execute_shielded_batch` (`execution_actions.rs:4127–4160`), `execute_shielded_batch_actions` (`4241–4259`) | `governance_pause_rejects_all_shielded_actions_before_mutation` | none |
-| R26 | `execute_shielded_batch_actions`, `verify_serialized_shielded_swap_action` | `legacy_cleartext_shielded_actions_are_historical_replay_only`, `wan_devnet_invalid_asset_orchard_swap_proof_is_rejected_and_valid_swap_still_applies`, `shielded_swap_verifier_fails_closed_before_transcript_checks` | none |
-| R27 | `spend_debug_note_for_chain`, `migrate_debug_note` | `mint_scan_disclose_and_spend` | `spendNote_rejects_reuse_reachable`, `migrateNote_rejects_reuse_reachable`, `step_nullifiers_mono`, `reachable_nullifiers_mono` |
-| R28 | `mint_debug_note_with_creator_for_chain`, `spend_debug_note_for_chain` | `mint_scan_disclose_and_spend`, `rejects_bad_values` | `mintNote_preserves_wf_and_adds_value`, `spendNote_preserves_wf_and_conserves_value`, `step_preserves_wf`, `reachable_preserves_wf` |
+An activation at height N applies starting with block N. Replay uses the action’s original including height.
 
-## 3. Notes
+H and S are independent:
 
-A note opening is `(diversifier, g_d, pk_d, asset_tag, value, rho, psi, rcm)`. The diversifier is 11 bytes and is not part of the commitment. The asset id is not part of the commitment either; only its tag is.
+- **H** makes an ingress-v2 opening mandatory and enables the governed-policy check for disclosed withdrawals.
+- **S** selects the corrected swap and one-note proof generations.
+- Neither activation reopens or revalues notes already accepted into the tree.
 
-- `psi = HashToPallasBase("postfiat.asset_orchard.rseed.psi.v1", rseed ‖ FieldEnc(rho))` and `rcm = HashToPallasScalarNonzero("postfiat.asset_orchard.rseed.rcm.v1", rseed ‖ FieldEnc(rho))`. Neither circuit checks this derivation. It is a wallet convention.
-- **Tree.** Commitments are leaves of a depth-32 tree hashed with the upstream Orchard Merkle hash (Sinsemilla, `MERKLE_CRH_PERSONALIZATION`). The node computes roots with the upstream `MerkleHashOrchard` type. The empty root is `orchard::Anchor::empty_tree()`. Value-only and Asset-Orchard commitments would share this one tree, but one chain state holds one pool id.
-- **Keys are per note.** `build_asset_orchard_wallet_note` derives `nk`, `rivk`, the spend signing key, `g_d`, the diversifier and `rseed` from one 32-byte note seed. There is no long-lived recipient address: a party building its own note keeps sole control of that seed, whereas when a third party builds a note for a recipient, on-chain ciphertext recovery requires sharing the seed with that builder (and out-of-band delivery of a saved `AssetOrchardWalletNote` file still leaves the builder with a copy; limit 6). `g_d` is `hash_to_curve("postfiat.asset_orchard.wallet_note.g_d.v1")(seed)`. It is not Orchard's `DiversifyHash(d)`, and no code checks a relation between `g_d` and the diversifier.
-- **Ciphertext.** `encrypt_asset_orchard_wallet_note` writes `"PFAOENC1" ‖ epk[32] ‖ nonce[12] ‖ ChaCha20-Poly1305(plaintext)`, with `epk = [esk]·g_d` and a key derived from `[esk]·pk_d`. The plaintext is the JSON of the whole wallet note, including `nk`, `rivk`, the spend signing key and `rseed`. The limit is 4096 bytes. The recipient decrypts with the note seed, so the recipient must already hold the seed.
-- **What the chain checks about a ciphertext:** lowercase-hex encoding and byte length (≤ 4096 bytes), on ingress v2 its 8-byte `PFAOENC1` prefix (`orchard_policy_actions.rs:3573–3584`; ingress v1 does not check that prefix, `orchard_policy_actions.rs:3505–3509`), and on swaps and private primary its binding hash (`encrypted_output_hash` / `H_sig` / `primary_binding_hash`). The chain never decrypts or authenticates ciphertext contents.
+### Deposit opening at H
 
-## 4. The swap
-
-### 4.1 Public instance
-
-The swap proof is checked against 28 field elements built by the node from the parsed action. An action cannot supply its own instance.
-
-| Rows | Content |
+| H state and including height | Opening requirement |
 | --- | --- |
-| 0, 1 | `pool_domain`, `anchor` |
-| 2, 3 | the two nullifiers |
-| 4 to 7 | `rk_0.x`, `rk_0.y`, `rk_1.x`, `rk_1.y` |
-| 8, 9 | the two output commitments |
-| 10 to 15 | three 128-bit limbs of `SHA3-384("postfiat.asset_orchard.encrypted_output_hash.v1" ‖ u8(j) ‖ u32le(len) ‖ ciphertext_j)` for each output; range-checked to 128 bits in the circuit |
-| 16 | fee; the circuit assigns zero |
-| 17 to 20 | base tag `lo`, `hi`; quote tag `lo`, `hi` |
-| 21, 22 | ratio numerator, ratio denominator (each a `u64`) |
-| 23 to 25 | three limbs of the pricing claim commitment: `SHA3-384("postfiat.asset_orchard.pricing_claim.v1" ‖ u64le(nav_epoch) ‖ reserve_packet_hash[48] ‖ u64le(numerator) ‖ u64le(denominator) ‖ u32le(len) ‖ mode ‖ u16le(band_bps) ‖ four u128le tag limbs)` (`asset_orchard.rs:1144–1169`) |
-| 26, 27 | `H_action` |
+| H unset | An attached opening is refused. |
+| H set, height < H | The opening may be omitted. If supplied, it must verify. |
+| Height ≥ H | The opening must be present and verify. |
 
-`H_action` hashes 32 fields: five constants (proof system, circuit, schema, pool, note version), rows 0 to 25, and `ConstField("pricing_claim_version:1")`. In `H_action`, the fixed proof-context circuit constant stays frozen at `circuit:asset_orchard.swap.pricing_bound.v3` across `v3`, `v4` and `v5` (and `circuit:asset_orchard.private_egress.v1` across `v1`, `v2` and `v3`; `asset_orchard.rs:2849–2857`) so the public-instance `H_action` layout stays compatible across circuit generations. By contrast, the recorded `circuit_id` is hashed into private egress `exit_binding_hash` (together with chain domain fields; `asset_orchard.rs:2967–2990`), into each spend signature `H_sig` (R12), and into complete serialized action and batch hashes; layout compatibility does not make complete action, signature, exit-binding or batch hashes identical across generations.
+### Proof generation at S
 
-All three circuit generations name the same statement and public-instance layout; their pinned layout, parameter and Poseidon hashes are equal. Admissibility depends on block height relative to `asset_orchard_sound_circuits_v1_activation_height` (`H`), `archive_replay` mode, and action family (`verify.rs:836–955,1253–1297`):
+The private-primary entry applies to both its input-spend and output-validity proofs.
 
-| Action family | Below `H` (or unset), ordinary execution | Below `H` (or unset), archive replay | At and after `H` (live, catch-up and archive replay) |
+| Including height and execution mode | Swap | Private withdrawal | Private primary |
 | --- | --- | --- | --- |
-| Swap (`shielded_swap_v1`) | `v4` | `v4`, `v3` | `v5` only (`v4` and `v3` refused) |
-| Private egress (`asset_orchard_private_egress_v1`) | `v2` | `v2`, `v1` | `v3` only (`v2` and `v1` refused) |
-| Private primary issue/redeem (both outer and inner proofs) | `v2` | `v2` only (no `v1` replay generation) | `v3` only for both proofs (`v2` and `v1` refused) |
+| S unset or height < S, ordinary execution | v4 | v2 | v2 + v2 |
+| S unset or height < S, archive replay | v3 or v4 | v1 or v2 | v2 + v2 |
+| Height ≥ S, ordinary execution, catch-up or replay | v5 | v3 | v3 + v3 |
 
-- `v3` (swap) / `v1` (private egress): pre-`Pow5Chip` Poseidon (before commit `3218ec53f`). Archive-replay-only below `H` for swap and private egress; never accepted for private primary; refused on every path at and after `H`.
-- `v4` (swap) / `v2` (one-note): `Pow5Chip` Poseidon before PR `#497`. Accepted below `H` (ordinary execution and archive replay); refused on every path—including archive replay—at and after `H`.
-- `v5` (swap) / `v3` (one-note): `Pow5Chip` Poseidon with the PR `#497` gate fixes (`q_range` chained across consecutive rows with `acc_0 = 0` and `acc_n = target`, `q_accumulate` chained across consecutive rows with `acc_0 = 0`, `q_pallas_canonical` 255-bit Pallas field canonicity with a 130-bit lookup range check, and constant-constrained zero fee and note-padding cells). Required at and after `H` (for both proofs on private primary); refused below `H`.
+On the recorded devnet-2 schedule, a wallet at tip 2262 builds for block 2263. Its deposit requires an opening, while its swap still uses v4. At tip 2263 it builds for block 2264 and must use swap v5. A cached private-primary response for the older generation is not reusable.
 
-### 4.2 What the proof shows, and what it does not
+“MUST” and “MUST NOT” describe acceptance boundaries. A cited test is representative local evidence, not live-chain evidence. A dagger marks a test that requires an explicit ignored-test run.
 
-The circuit `AssetOrchardSwapConservationCircuit` has `k = 15`. Its proof shows R3 to R11 for two inputs and two outputs. Because of R7 and R8 together, a swap is always: one note of the base asset with value `v`, one note of the quote asset with value `floor(v · n / d)`, and two new notes with the same two (asset, value) pairs. The circuit cannot split, merge or make change. In `v5` (and `v3` for the one-note circuit), every 255-bit field decomposition also enforces Pallas field canonicity (`< p`) via `q_pallas_canonical` and `PallasLookupRangeCheckConfig::copy_check(_, 13, true)` (closing G5; historical `v4`/`v2` replay proofs below the cutover height did not include this check).
+## Constructing notes and identifiers
 
-Not shown by the proof:
+### R1 — Asset tag
 
-- That an output `g_d` or `pk_d` is a point on the curve. Outputs enter the commitment as bits only. A malformed recipient makes the note unspendable; it does not change its value.
-- That `g_d` comes from the diversifier.
-- That `psi` and `rcm` come from an `rseed`.
-- Anything about the accounting records or the ciphertext contents.
+A node MUST compute the asset tag with the asset-tag encoding under “Asset tag”. It MUST reject a zero limb pair and noncanonical asset text.
 
-### 4.3 What the chain checks, in order
+- **Code:** [`asset_orchard.rs:2136`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard.rs#L2136)
+- **Test:** [`asset_tag_uses_first_256_bits_and_rejects_noncanonical_text`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard.rs#L5137)
 
-`execute_shielded_swap_action` runs these steps (`crates/node/src/execution_actions.rs:5312–5374`, `crates/privacy_orchard/src/verify.rs:1018–1072`). The first failure returns a rejected receipt and changes nothing.
+### R2 — Pool domain
 
-1. **Blank-JSON check, size bound and parsing.** First refuse blank `payload.swap_json` (`payload.swap_json.trim().is_empty()`) with `empty_shielded_swap` (`execution_actions.rs:5312–5318`). Next refuse `payload.swap_json` exceeding `MAX_LOCAL_JSON_FILE_BYTES` (8 MiB) with `shielded_swap_too_large`. Parse as `AssetOrchardSwapAction`; on success, derive `OrchardAuthorizingDomain` (`invalid_shielded_swap_domain` on failure) and call `verify_serialized_asset_orchard_swap_action_for_execution`. If `AssetOrchardSwapAction` parsing fails: when the archived pre-pricing exception (Section 9) applies, parse as `ArchivedAssetOrchardSwapReplayAction` (`invalid_archived_pre_pricing_swap_json` on failure) and apply via `apply_archived_wan_devnet2_pre_pricing_swap` (`execution_actions.rs:5391–5421`); outside that archive exception, parse as a legacy transcript-only `ShieldedSwapAction` (`invalid_shielded_swap_json` on parse failure), derive `OrchardAuthorizingDomain` (`invalid_shielded_swap_domain` on failure), and only then call `verify_serialized_shielded_swap_action` (R26, `shielded_swap_proof_verifier_unimplemented`, `execution_actions.rs:5423–5452`).
-2. **Shape validation, domain consistency and VK policy.** Inside the verifier, `action.validate_for_sound_circuits(sound_circuits_active)` runs first: it checks version 1, schema `postfiat-asset-orchard-swap-action-v2`, pool, proof system, a recognized circuit id (`v3` and `v4` remain recognized by shape validation even when `sound_circuits_active` is true; `v5` is recognized only when `sound_circuits_active` is true, else `unsupported_asset_orchard_circuit`), fee 0, two of each list, proof at most 1,048,576 bytes, each ciphertext at most 4096 bytes, canonical field and point encodings, R10, R18 and R11. A malformed action fails here before VK policy. Next, `domain.validate()`, pool/proof-system matching, and `validate_asset_orchard_swap_vk_policy(&action.circuit_id, vk_policy)` run **before** domain binding and spend signatures.
-3. **Domain binding, spend signatures, key lookup and proof check.** R2 (`validate_domain_binding`), then R12 (`verify_spend_authorizations`). Next, assemble the 28 public-instance rows, decode proof bytes, look up the cached verifying key (`cached()` or `cached_for_archive_replay`), verify the cached key's metadata pin (`metadata().validate_release_pin()`), and verify the Halo2 proof.
-4. **R14.** Two modes exist:
-   - **At NAV** (`at_nav`, `at_nav_with_band`). The base tag must match exactly one NAV asset and the quote tag exactly one registered asset. The policy ratio is `nav_per_unit / 100,000,000` (`NAV_USD_E8_UNIT`; `1,000,000` below height 608). The band is the NAV proof profile's tolerance. Codes: `asset_orchard_pricing_nav_asset_mismatch`, `asset_orchard_pricing_quote_asset_mismatch`, `asset_orchard_pricing_profile_missing`, `asset_orchard_pricing_not_finalized`, `asset_orchard_pricing_band_invalid`, `asset_orchard_pricing_halted`, `asset_orchard_pricing_epoch_mismatch`, `asset_orchard_pricing_packet_mismatch`, `asset_orchard_pricing_band_mismatch`, `asset_orchard_pricing_overflow`, `asset_orchard_pricing_off_band`.
-   - **Negotiated.** The reserve packet hash must name exactly one FX fix that accepts the block height (unpaused, within `[valid_from_height, expires_at_height]`, and `fill_count < max_fills`), with zero fee, and exactly one active reservation bound to this action's `swap_binding_hash`. An accepted swap fills that reservation once. This branch also runs the shared `validate_asset_orchard_pricing_policy` check against the FX fix policy (`execution_actions.rs:5355–5369,5531–5621`, `crates/types/src/fx_fix_types.rs:207–225`, `verify.rs:439–509`). Reachable receipt codes are `asset_orchard_fx_fix_*` (`packet_mismatch`, `state_invalid`, `not_active`, `fee_unsupported`, `base_asset_invalid`, `quote_asset_invalid`, `asset_mismatch`, `reservation_mismatch`, `reservation_invalid`) and the reachable shared `asset_orchard_pricing_*` codes (`asset_orchard_pricing_epoch_mismatch`, `asset_orchard_pricing_band_mismatch`, `asset_orchard_pricing_pair_mismatch`, `asset_orchard_pricing_overflow`, `asset_orchard_pricing_off_band`); paused or fully filled fixes fail earlier with `asset_orchard_fx_fix_not_active` (`helpers_orchard_transfer_escrow.rs:2735–2737`), and missing or non-unique packet matches fail earlier with `asset_orchard_fx_fix_packet_mismatch`.
-   - From the governed height `asset_orchard_pricing_enforcement_activation_height`, an at-NAV claim must also pair the NAV asset with the settlement asset of one of its routes (`asset_orchard_pricing_pair_not_governed`), use mode `at_nav_with_band` (`asset_orchard_pricing_mode_mismatch`), and name the latest finalized epoch within the governed age (`asset_orchard_pricing_nav_stale`).
-5. R15, R16, R17. Then append the two nullifiers, the two commitments, the two ciphertexts and the new root. If the append or the state check fails, the pool is restored.
+An action MUST bind chain ID, the 32-byte genesis adapter, protocol version, pool ID and note version. Both text fields use four-byte little-endian length prefixes. The action domain MUST equal the node’s local domain.
 
-Other executors follow their own check order and receipt wrapping:
+- **Code:** [`asset_orchard.rs:2322`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard.rs#L2322); [`verify.rs:787`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/verify.rs#L787)
+- **Test:** [`pool_domain_binds_chain_genesis_protocol_pool_and_note_version`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard.rs#L5154)
 
-- **Private egress (`execute_asset_orchard_private_egress_action`, `execution_actions.rs:4973–5025`):** runs governed egress policy (R22, `asset_orchard_egress_policy_refusal`) **first**, then payload validation (`validate_asset_orchard_private_egress_payload_for_cutover`, wrapping failures in `asset_orchard_private_egress_bad_payload`), then `apply_asset_orchard_private_egress_action_to_state` (which surfaces `asset_orchard_private_egress_legacy_circuit_replay_only` only when `sound_circuits_active` is true and wraps other verifier errors as `asset_orchard_private_egress_bad_payload`, `orchard_state_application.rs:1726–1736`).
-- **Private primary issue (`execute_asset_orchard_private_primary_issue_action`, `execution_actions.rs:5039–5099`):** checks shielded entry eligibility first when the named route exists (`ensure_shielded_entry_allowed_with_compatibility`), then runs payload validation (`validate_asset_orchard_private_primary_issue_payload_for_cutover`, wrapping shape/payload failures—including outer `v1` `unsupported_asset_orchard_private_primary_issue_circuit` and post-cutover inner/outer mismatch `asset_orchard_private_primary_issue_output_circuit_mismatch`—in `asset_orchard_private_primary_issue_bad_payload`, `orchard_policy_actions.rs:3958–3961`), then applies and verifies both proofs.
-- **Private primary redeem (`execute_asset_orchard_private_primary_redeem_action`, `execution_actions.rs:5115–5155`):** runs payload validation (`validate_asset_orchard_private_primary_redeem_payload_for_cutover`, wrapping shape/payload failures in `asset_orchard_private_primary_redeem_bad_payload`) first, then applies and verifies both proofs. Both private-primary apply paths surface `asset_orchard_private_egress_legacy_circuit_replay_only` only when `sound_circuits_active` is true and wrap other verifier errors in `asset_orchard_private_primary_issue_bad_proof` (`orchard_state_application.rs:2002–2009`). Private primary also defines `unsupported_asset_orchard_private_primary_issue_circuit` and `unsupported_asset_orchard_private_primary_issue_verifier`. Accordingly, the legacy verifier codes in R13 are verifier-stage results, not universal RPC or receipt codes.
+### R3 — Note commitment
 
-## 5. Entering and leaving
+A note commitment MUST use Sinsemilla under `postfiat.asset_orchard.note_commit.v1` with blinding `rcm`. Its x-coordinate is `cmx`.
 
-**Ingress (`asset_orchard_ingress_v2`).** R19. The payload is the signed burn, pool id, asset id, amount, commitment, ciphertext, and optional five-field `commitment_opening` (`g_d`, `pk_d`, `rho`, `psi`, `rcm`). `validate_asset_orchard_ingress_v2_payload` (`orchard_policy_actions.rs:3542–3603`) checks `burn_transaction.validate()` (transaction shape and field bounds; `transactions_mempool_receipts.rs:4671–4695`), `pool_id`, hex formats, the `PFAOENC1` prefix, operation kind (`asset_burn`), and `source == owner`, `burn.asset_id == payload.asset_id` and `burn.amount == payload.amount`; it does not verify the account signature. Commitment-opening enforcement has three distinct states (`execution_actions.rs:4798–4838`): (a) **unset** (`orchard_ingress_binding_v1_activation_height` is `None`), where supplying `commitment_opening` is refused (`asset_orchard_ingress_v2_commitment_opening_not_active`) and deposits without an opening are accepted without this check; (b) **scheduled** (`Some(H)`, `height < H`), where any attached `commitment_opening` is verified immediately (and is public on chain) while deposits without an opening still pass without this check; and (c) **active** (`Some(H)`, `height ≥ H`), where `validate_asset_orchard_ingress_v2_commitment_binding` requires `commitment_opening`, validates canonical non-identity points (`g_d`, `pk_d`), canonical base fields (`rho`, `psi`) and nonzero scalar (`rcm`), and recomputes the Sinsemilla note commitment from `pool_domain`, `AssetTag(asset_id)` and `amount`. Only older deposits without an attached opening replay without the commitment-binding check. `apply_asset_orchard_ingress_action_to_state` (`orchard_state_application.rs:1473–1542`) refuses a commitment already in the pool, checks that the source account may move this asset into the pool (`ensure_shielded_entry_allowed_with_compatibility`, outside this spec), executes the burn on a trial ledger via `execute_asset_orchard_ingress_burn` (which verifies the account signature via `verify_account_signature`, sender key, sequence and transparent asset-transaction fee policy; `entrypoints.rs:963–988,1110,1152–1167`), and commits both states together. Ingress v1 carried the full note opening (`AssetOrchardIngressNote`) and checked `cmx`; it is replay-only (R26).
-
-**Private egress (`asset_orchard_private_egress_v1`).** R21, R22. The one-note circuit (`asset_orchard.private_egress.v3` from `asset_orchard_sound_circuits_v1_activation_height`, `v2` before) shares the swap circuit's configuration and has its own key. Its 13 public rows are `pool_domain`, `anchor`, nullifier, `rk.x`, `rk.y`, tag `lo`, tag `hi`, amount, fee, two limbs of `exit_binding_hash`, and its own `H_action`. The note commitment is built in-circuit from the public tag and amount rows, so the proof opens a note of exactly that asset and value. The public account is credited by `credit_issued_asset_from_shielded_pool_with_compatibility`.
-
-**Disclosed egress (`asset_orchard_egress_v1`).** R23. The batch executor still runs it. The private-action admission path refuses it. It publishes the note's `nk` and `rivk`. From `orchard_ingress_binding_v1_activation_height` (`#482`), `execute_asset_orchard_egress_action` runs the governed egress policy check of R22 (`asset_orchard_egress_policy_refusal_for_fields`, closing G14), refusing any asset with an active policy record or any ungoverned asset once global policy enforcement is active.
-
-**Private primary issue and redeem.** R24. An issue spends a settlement-asset note of `settlement_value_atoms` and creates a NAV-asset note of `mint_amount_atoms`; a redeem is the reverse. Both the outer proof and the inner `output_validity_action` proof require `asset_orchard.private_egress.v3` from `asset_orchard_sound_circuits_v1_activation_height` (`v2` before). `primary_binding_hash` binds route, policy, pricing epoch, amounts, expiry, the new commitment and its ciphertext. The amounts and both assets are public. `apply_asset_orchard_private_primary_action_to_state` (`orchard_state_application.rs:1941–2174`) verifies both proofs, checks R17, R15 and R16, runs the route transition on a copy of the ledger, debits the paid asset and credits the received asset (R20), appends the nullifier, the commitment, the ciphertext and the new root, runs the Solana exit accounting check when active, and checks global issued-supply caps (`verify_global_issued_asset_supply_caps`, or its bounded archive-replay supply variant on allowlisted `postfiat-wan-devnet-2` batches, where proof, policy, nullifier and state checks remain active). The primary market rules are in the NAVCoin vault spec.
-
-## 6. Value conservation: what holds it
-
-| Boundary | Mechanism | Strength |
-| --- | --- | --- |
-| Inside a swap | R7 in the `v5` proof (from `asset_orchard_sound_circuits_v1_activation_height`) | Per asset, exact, under the soundness of the `v5` circuit (`q_range`, `q_accumulate`, `q_pallas_canonical` fixed in `#497`) |
-| Swap accounting records | R18 | Self-consistency of prover-chosen points. Adds nothing to R7 (G3) |
-| Ingress | R19 (`commitment_opening` from `orchard_ingress_binding_v1_activation_height`) | From activation (`#482`), exact: consensus recomputes the Sinsemilla note commitment from the burned `(asset_id, amount)` and opening. While scheduled (`height < H`), any attached opening is also verified; only earlier deposits without an opening replay without this check |
-| Private egress, private primary | R21, R24 (`v3` proof from `asset_orchard_sound_circuits_v1_activation_height`): tag and amount are public inputs | Exact for the note spent and for the note a primary action creates, under `v3` circuit soundness |
-| Whole pool, per asset | R20 (`debit_asset_orchard_balance`) | `live_total ≥ 0`; directly unit-tested by `debit_asset_orchard_balance_enforces_per_asset_accounting_and_underflow` |
-
-At and after both activation heights (blocks 2263 and 2264 on `postfiat-wan-devnet-2`), every new deposit commitment is checked against its burned asset and amount, and every swap, private egress and private primary proof must use the fixed `v5`/`v3` circuits. For pre-activation history (blocks before those heights), public chain data enforces R20 (`live_total ≥ 0` per asset) and any matching accepted disclosed egress (`asset_orchard_egress_v1`) or historical ingress v1 publicly establishes that individual note's opening and `(asset_id, amount)`; settling other unopened notes and full pool solvency requires offline reconciliation using the participating wallets' note seeds or saved wallet note files.
-
-## 7. What is public and what is hidden
-
-| Action | Public | Hidden |
-| --- | --- | --- |
-| Ingress v2 (without `commitment_opening`; unset or scheduled pre-activation) | source account, asset, amount, commitment, ciphertext | the note's opening, keys and randomness (known to the depositor) |
-| Ingress v2 (with `commitment_opening`; scheduled pre-activation or active from `#482`) | source account, asset, amount, commitment, ciphertext, and `commitment_opening` (`g_d`, `pk_d`, `rho`, `psi`, `rcm`; already public if supplied in the scheduled window before activation) | `nk`, `rivk`, `spend_auth_signing_key`, `rseed`, `diversifier`; an observer without `nk` cannot compute the spend nullifier or link `(g_d, pk_d)` to `rk`, while a holder of `nk` can derive the spend nullifier directly from the public opening |
-| Swap (proof / wire format) | anchor, two nullifiers, two `rk`, two new commitments, two ciphertexts, base and quote tags, ratio, mode, band, NAV epoch, reserve packet hash, accounting records, proof, signatures | hidden by the proof: both amounts, both owners, both recipients, which output carries which input's `(asset, value)` |
-| Swap built by the reference builder | also: the spent commitments in `accounting_inputs` in input order `[base, quote]` (G2) and fixed swapped output order (output 0 = quote, output 1 = base; `asset_orchard_action_builders.rs:2027–2046`) | owners and recipients; knowing the base note's public entry amount (or both spent notes' entry amounts) determines both swap amounts and output order, whereas knowing only the quote note's entry amount links output 0's amount but need not uniquely determine the integer base amount under floor rounding |
-| Private egress | recipient account, asset, amount, policy id, disclosure hash, anchor, nullifier, `rk` | which note was spent (unless its nullifier was already published at creation by a private primary action, G13), its owner |
-| Disclosed egress | recipient account, asset, amount, output commitment, nullifier, note opening (`AssetOrchardIngressNote`), `nk`, `rivk`, `ak`, `alpha`, `rk`, spend signature | `spend_auth_signing_key`, `rseed` and wallet note seed (not serialized in the action; however `nk` and `rivk` are public and the note is spent) |
-| Private primary | route, `subscriber` and `ethereum_recipient` (reused as `owner` and `settlement_recipient` on redemption), both assets, both amounts, nullifier of the paying note, new commitment, nullifier and `rk` of the new note (G13) | which note paid (unless its nullifier was already published at creation, G13) |
-
-An asset tag is a public function of a public asset id. Anyone can map a tag back to a registered asset.
-
-"Hidden" amounts are hidden only within the set of public entry amounts when inputs are authentic (limit 7). With G2 and the reference builder's fixed swapped output order (`output 0 = input 1`, `output 1 = input 0`), an observer who knows the base input's public entry amount (or both inputs' public entry amounts) can follow both values and output assignment through each swap built by the reference builder; knowing only a quote input's entry amount fixes the quote leg and narrows (but under floor rounding need not uniquely fix) the base leg.
-
-The value commitment in an accounting record is `[value]·G_tag + [b]·H`, with `G_tag = hash_to_curve(tag)`. For both inputs and the first output (`output_blindings[0]`), `b` is derived from `(role, index, output_commitment, rseed)`; the final output blinding is set to `input_blinding_total − output_blinding_total` so the blindings cancel out (`asset_orchard.rs:2238–2260,2295–2311`). It hides the value from anyone who does not know `b`.
-
-## 8. The value-only Orchard path
-
-`orchard_action_v1`, `orchard_deposit_v1` and `orchard_withdraw_v1` carry a serialized bundle of the upstream `orchard` crate. `verify_authorized_bundle` refuses more than 8 actions (`too_many_actions`), then checks the upstream proof (`proof_verification_failed`), the binding signature (`binding_signature_invalid`) and each spend signature (`spend_signature_invalid`) over a chain-bound sighash. `apply_verified_orchard_action_to_shielded_state_with_exit_policy_and_deposit_credit` applies R15, R16 and R17 (`orchard_state_application.rs:91–138`). A bundle with a negative value balance is a deposit of `-value_balance`; the common turnstile budget check (`orchard_state_application.rs:140–185`) adds `deposit_budget_credit` to previously recorded turnstile deposits and migrations and refuses with `turnstile_insufficient_deposit` unless that combined budget covers the pool's already-consumed deposits plus this deposit (or `turnstile_accounting_invalid` if `consumed > budget_total`). A plain `orchard_action_v1` bundle passes `deposit_budget_credit = 0` (`orchard_state_application.rs:1–36`), so previously recorded turnstile deposits and migrations must cover it. By contrast, the funded `orchard_deposit_v1` envelope (`apply_verified_orchard_deposit_action_to_state`, `orchard_state_application.rs:723–823`) validates and executes `funding_transfer` on a trial ledger, burns `payload.amount + payload.fee` from the fee collector sink, passes `payload.amount` as `deposit_budget_credit`, and records the new turnstile deposit event after successful apply (`750–812`); a first valid funded deposit therefore needs no earlier deposit or migration.
-
-Value conservation inside a bundle is the upstream circuit's value-commitment and binding-signature scheme. This spec does not restate it. The deposit, withdraw and fee paths (`orchard_deposit_*`, `orchard_withdraw_*`, `orchard_fee_*` codes) are not specified rule by rule here (G8).
-
-## 9. Activation, switches and limits
-
-- **Pause.** R25. One governance flag (`orchard_pool_paused`) refuses every shielded batch except an atomic batch (`batch.atomic == true`) of only `pq_payment_v1` actions (`execution_actions.rs:4241–4259`); an atomic batch before `shielded_atomic_batch_activation_height` fails earlier with `shielded_atomic_batch_not_active` (`execution_actions.rs:4141–4160`).
-- **Debug pool chains.** Live `mint` and `spend` check the archive-replay guard first and return `legacy_cleartext_shielded_action_disabled` on every chain, including disallowed chains (`crates/node/src/execution_actions.rs:4300–4310,4336–4346`). During archive replay, `debug_proofs_enabled_for_chain` allows five chain ids: `postfiat-local`, `postfiat-test`, `postfiat-vector-test`, `postfiat-wallet-sign-transfer`, `postfiat-wan-devnet`; any other chain returns `debug_shielded_pool_disabled`. `migrate` does not require archive replay and returns `debug_shielded_pool_disabled` on disallowed chains (`execution_actions.rs:4371–4384`).
-- **Archive replay.** Below `asset_orchard_sound_circuits_v1_activation_height`, archive replay admits `asset_orchard.swap.pricing_bound.v4` and `v3`, `asset_orchard.private_egress.v2` and `v1`, and private primary `v2` only for both proofs (no `v1` private-primary replay generation). At and after `asset_orchard_sound_circuits_v1_activation_height`, `sound_circuits_active` takes precedence over `archive_replay`, so `v4`/`v3` swaps and `v2`/`v1` private egress/primary proofs are refused on live, catch-up and archive replay paths alike. Separately, `asset_orchard_ingress_v1` is admitted whenever `archive_replay` is true and refused live with `asset_orchard_ingress_v1_privacy_disabled` (`execution_actions.rs:4428–4449`); its replay guard has no sound-circuit height condition. Below `orchard_ingress_binding_v1_activation_height`, ingress v2 without `commitment_opening` replays without the commitment-binding check (any opening attached during the scheduled window is still verified). Separate from circuit-generation replay: on `postfiat-wan-devnet-2` only, two fixed allowlists matched on exact `(chain_id, height, batch_id)` tuples are applied **without proof verification** during archive replay (`crates/node/src/block_replay_wallet.rs:666–729,921–945`, `execution_actions.rs:5159–5186,5391–5400`, `orchard_state_application.rs:1693–1715`): 31 pre-pricing swaps (`WAN_DEVNET2_PRE_PRICING_SWAP_BATCHES`, heights 17–**596**) and 28 pre-repin private egresses (`WAN_DEVNET2_PRE_REPIN_PRIVATE_EGRESS_BATCHES`, heights 82–**597**). (A separate historical list ending at 527 governs a different, non-Orchard rule.) For allowlisted Orchard batches, replay checks shape, nullifier and commitment freshness and the anchor, and relies on the archived block certificate.
-- **Governed heights.** `asset_orchard_pricing_enforcement_activation_height` (Section 4.3), the egress policy registry (R22), `orchard_ingress_binding_v1_activation_height` (R19 and G14; one-way, strictly future, earlier-only, also configurable in `genesis.json` for new chains; live at block 2263 on `postfiat-wan-devnet-2`, see `docs/runbooks/orchard-ingress-binding-v1-activation.md`), and `asset_orchard_sound_circuits_v1_activation_height` (R13; one-way, strictly future, earlier-only; live at block 2264 on `postfiat-wan-devnet-2`, see `docs/runbooks/asset-orchard-sound-circuits-v1-activation.md`). Height 608 switches the at-NAV denominator.
-- **Public admission.** `private_action_submit` admits three Asset-Orchard kinds only: `asset_orchard_ingress_v2`, `shielded_swap_v1`, `asset_orchard_private_egress_v1` (`crates/node/src/private_action_admission.rs:230–250`).
-
-### 9.1 Current client source behavior (`#519`, at `d5aaa8317`)
-
-The following describes client source behavior at `public/main` commit `d5aaa8317` (PR [#519](https://github.com/postfiatorg/postfiatl1v2/pull/519)); it makes no claim about which client binary is deployed in production:
-
-- **Local atomic batch assembly (`crates/node/src/shielded_batch_actions.rs:311–375`, `crates/node/src/bin/asset_orchard_local_service.rs:1546–1615,2468`).** `assemble_shielded_atomic_batch_for_height` checks ingress `commitment_opening` rules and validates active outer and inner circuit IDs for the next block height before assembling a local atomic batch.
-- **Swap daemon cache reconciliation (`crates/node/src/shielded_batch_actions.rs:271–309`, `crates/node/src/bin/pftl_swapd.rs:1342,1470–1508`).** `reconcile_cached_issue_ingress` attaches and verifies `commitment_opening` on cached ingress batches once `orchard_ingress_binding_v1_activation_height` is scheduled; `load_cached_primary_response` checks that cached private-primary prover responses match the active circuit generation (`private_primary_response_matches_generation`).
-- **Gateway preflight, readiness and refusals (`wallet-proxy/private-actions.js:50–55,240–264,493–495,537–575`, `wallet-proxy/navswap-shielded.js:1150–1168`, `wallet-web/src/lib/shielded-navswap.js:696–737`).** `orchardPreflight` checks ingress `commitment_opening` **presence** (required when active, refused while unset) and swap/egress circuit IDs for the next block height; consensus node validation (`validate_asset_orchard_ingress_v2_commitment_binding`) recomputes the commitment. Agreed permanent Orchard refusals (`asset_orchard_legacy_circuit_replay_only`, `asset_orchard_private_egress_legacy_circuit_replay_only`, `asset_orchard_ingress_v2_missing_commitment_opening`) return HTTP 409. Prover readiness combines trusted RPC chain status with local prover `sound_circuits` state; an omitted generation report is tolerated only when activation is confirmed unset, and refused when a governed cutover height is set.
-- **RPC SDK (`crates/rpc_sdk/src/main.rs:637–675`).** `--swap-file` inputs are read and validated locally before sending the request.
-
-| Limit | Value | Constant |
-| --- | --- | --- |
-| Circuit size | `k = 15` for both circuits | `ASSET_ORCHARD_SWAP_V1_K` |
-| Merkle depth | 32 | `ASSET_ORCHARD_MERKLE_DEPTH` |
-| Swap public instance | 28 rows | `ASSET_ORCHARD_PUBLIC_INSTANCE_LEN` |
-| One-note public instance | 13 rows | `ASSET_ORCHARD_PRIVATE_EGRESS_PUBLIC_INSTANCE_LEN` |
-| Proof bytes | at most 1,048,576 | `ASSET_ORCHARD_PROOF_MAX_BYTES` |
-| Ciphertext bytes | at most 4096 | `ASSET_ORCHARD_ENCRYPTED_OUTPUT_MAX_BYTES` |
-| Asset id bytes | at most 128 | `ASSET_ORCHARD_MAX_ASSET_ID_BYTES` |
-| Swap JSON | at most 8 MiB | `MAX_LOCAL_JSON_FILE_BYTES` |
-| Note value | 1 to `2^64 − 1` | `ASSET_ORCHARD_VALUE_BITS` |
-| Pricing band | at most 10,000 bps | `AssetOrchardPricingClaim::validate` |
-| Price denominator | rounding bounds always hold for `denominator ≤ 2^32` on an otherwise valid `(value_0, value_1)` pair; never above `2^33 − 1` (R8) | `ASSET_ORCHARD_PRICING_ROUNDING_BITS` |
-| Value-only bundle | at most 8 actions | `DEFAULT_MAX_ORCHARD_ACTIONS` |
-| Retained anchors | unbounded; one record per change of the tree root | `root_history` |
-
-The proving parameters are an embedded 2,097,220-byte artifact checked against a pinned hash. The backend is Halo2 with the inner-product commitment over Vesta (`halo2_proofs` 0.3.2). It has no trusted setup.
-
-## 10. Worked examples
-
-**A swap at NAV.** NAV per unit is 1.01234567, so the policy ratio is `101,234,567 / 100,000,000`. The claim uses the same ratio. Alice's base note holds 1,000,000 atoms.
+The message order and widths are:
 
 ```text
-value_1   = floor(1,000,000 · 101,234,567 / 100,000,000) = 1,012,345
-remainder = 101,234,567,000,000 − 101,234,500,000,000    = 67,000,000
-slack     = 100,000,000 − 67,000,000 − 1                 = 32,999,999
+pool_domain: 255
+asset_tag.lo: 128
+asset_tag.hi: 128
+g_d: 256
+pk_d: 256
+value: 64
+rho: 255
+psi: 255
 ```
 
-Both witnesses are below `2^32 = 4,294,967,296`, so R8 holds. A quote note of 1,012,346 atoms has no valid proof (`pricing_binding_rejects_non_floor_rounded_private_value` tests this shape). After the swap one new note holds 1,000,000 of the base asset and the other holds 1,012,345 of the quote asset.
+The host MUST reject zero value, zero blinding and identity points. From S, the circuit MUST bind consecutive bit and message-piece accumulator rows, require the first sum to be zero, and require each 255-bit field encoding to be below the Pallas modulus.
 
-**The band.** Policy `101,234,567 / 100,000,000`. Claim `101,500,000 / 100,000,000`.
+- **Code:** [`asset_orchard.rs:3920`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard.rs#L3920); [`asset_orchard_sinsemilla.rs:103`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard_sinsemilla.rs#L103); [`asset_orchard_circuit.rs:1179`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard_circuit.rs#L1179)
+- **Test:** [`asset_note_commitment_binds_pool_asset_value_and_points`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard.rs#L5256)
+
+The reference wallet derives note randomness from a 32-byte seed. For `psi` and `rcm` the message is `rseed || field_enc(rho)`. Hash it to a base element under `postfiat.asset_orchard.rseed.psi.v1` and to a nonzero scalar under `postfiat.asset_orchard.rseed.rcm.v1`. Scalar hashing follows the pool-domain counter scheme with the raw domain `postfiat.hash_to_pallas_scalar.v1` and accepts the first canonical nonzero scalar. The wallet derives `rseed` as the first 32 bytes of SHA3-512 over raw ASCII `postfiat.asset_orchard.derive_bytes.v1`, `L("postfiat.asset_orchard.wallet_note.rseed.v1")` and `L(seed)`. See `asset_orchard.rs:709,839,2374,2384`.
+
+### R4 — Nullifier
+
+A spend MUST publish the first Poseidon output under `postfiat.asset_orchard.nullifier.v1` over:
 
 ```text
-|n_c·d_p − n_p·d_c| · 10000 = 26,543,300,000,000 · 10000 = 2.65433 · 10^17
-n_p·d_c · band_bps (50)     = 5.06172835 · 10^17    accepted (26.2 bps off)
-n_p·d_c · band_bps (25)     = 2.530864175 · 10^17   asset_orchard_pricing_off_band
+note_version_constant,
+pool_domain,
+nk,
+rho,
+psi,
+cmx
 ```
 
-**The exit bound (pool-counter arithmetic, R20).** As a `live_total` counter calculation: two credits of 1,000 atoms of one asset give `ingress_total = live_total = 2,000`. A debit of 1,500 leaves `live_total = 500`, `egress_total = 1,500`; a further debit of 600 is refused with `asset_orchard_accounting_underflow`. (Under R21, two newly deposited 1,000-atom notes alone cannot supply a valid one-note withdrawal of 1,500 because notes cannot be merged or split; this calculation illustrates `debit_asset_orchard_balance` counter arithmetic only.)
+The same note therefore has the same nullifier in every attempted spend.
 
-**Ingress commitment check (R19).** From `orchard_ingress_binding_v1_activation_height` (block 2263 on `postfiat-wan-devnet-2`), the node requires `commitment_opening` on every `asset_orchard_ingress_v2` action and recomputes the Sinsemilla note commitment against the signed burn's `asset_id` and `amount`. Missing, invalid and mismatching openings are refused with `asset_orchard_ingress_v2_missing_commitment_opening`, `asset_orchard_ingress_v2_invalid_commitment_opening` and `asset_orchard_ingress_v2_commitment_mismatch`. Earlier blocks without `commitment_opening` replay under their historical rules (`asset_orchard_ingress_v2_binding_enforced_after_activation_and_replays_before`).
+- **Code:** [`asset_orchard.rs:2426`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard.rs#L2426)
+- **Test:** [`asset_nullifier_and_output_rho_are_domain_separated`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard.rs#L5217)
 
-## 11. What the Lean package establishes
+## Proving and authorizing a swap
 
-`formal/lean/debug-shielded-pool` is a hand-written model of the three debug-pool functions in `crates/privacy/src/lib.rs`: `mint_debug_note_with_creator_for_chain`, `spend_debug_note_for_chain`, `migrate_debug_note`. It has no `sorry`, no `admit`, no `native_decide` and no added axiom. `lean-check.toml` pins the fingerprint of 13 theorem statements: 10 public theorems and 3 private helper lemmas.
+### R5 — Membership
 
-It proves, about the model:
+Each input MUST provide a depth-32 Orchard Merkle path from its commitment to the public anchor.
 
-- `empty_pool_wf`, `step_preserves_wf`, `reachable_preserves_wf`: from the empty pool, after any sequence of mints, spends and migrations, note ids are unique and no note has value zero.
-- `mintNote_preserves_wf_and_adds_value`: a mint raises the unspent total by exactly the minted value.
-- `spendNote_preserves_wf_and_conserves_value`: a spend leaves the unspent total unchanged.
-- `migrateNote_preserves_wf_and_drops_value`: a migration lowers the unspent total by the note's value.
-- `step_nullifiers_mono`, `reachable_nullifiers_mono`: the nullifier list only grows.
-- `spendNote_rejects_reuse_reachable`, `migrateNote_rejects_reuse_reachable`: once a note is spent or migrated, every later spend or migration of it fails.
+- **Code:** [`asset_orchard_circuit.rs:2040`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard_circuit.rs#L2040)
+- **Test:** [`swap_circuit_rejects_wrong_merkle_path`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard_circuit_tests.rs#L1454) †
 
-### 11.1 What it does not show
+### R6 — Spend authority
 
-| # | Limit | Consequence |
+Each input MUST satisfy:
+
+```text
+rk = ak + [alpha]SpendAuthG
+pk_d = [CommitIvk(ak, nk, rivk)]g_d
+```
+
+The nullifier key MUST be the key used by R4. The node MUST verify the R12 signature under `rk`.
+
+- **Code:** [`asset_orchard_circuit.rs:1869`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard_circuit.rs#L1869)
+- **Test:** [`swap_circuit_rejects_wrong_spend_authority_relation`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard_circuit_tests.rs#L1530) †
+
+### R7 — Whole-note conservation
+
+One private selector bit chooses the order of the two outputs. Each output MUST preserve one complete input triple: both asset-tag limbs and its value.
+
+Values MUST be in `[1, 2⁶⁴−1]`. Each tag limb MUST fit 128 bits, and the limb pair MUST be nonzero. From S, swap v5 MUST bind those range checks.
+
+- **Code:** [`asset_orchard_circuit.rs:1101`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard_circuit.rs#L1101)
+- **Test:** [`conservation_core_rejects_split_private_swap_selectors`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard_circuit_tests.rs#L1044)
+
+### R8 — Floor-rounded price
+
+In base–quote order:
+
+```text
+q = floor(b × n / d)
+r = b × n − q × d
+```
+
+The circuit MUST require:
+
+- the R7 value bounds;
+- `r` to fit an unsigned 32-bit integer;
+- `d − r − 1` to fit an unsigned 32-bit integer.
+
+For a representable pair, the remainder constraint always holds when `d ≤ 2³²`, depends on `r` above that, and cannot hold when `d > 2³³−1`.
+
+- **Code:** [`asset_orchard_circuit.rs:1224`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard_circuit.rs#L1224); [`asset_orchard_circuit.rs:2411`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard_circuit.rs#L2411)
+- **Test:** [`pricing_binding_accepts_deterministic_floor_rounding`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard_circuit_tests.rs#L878)
+
+### R9 — Output randomness
+
+For output index `j`, derive `rho` from the first Poseidon output under `postfiat.asset_orchard.output_rho.v1` over:
+
+```text
+pool_domain,
+anchor,
+nullifier[0],
+nullifier[1],
+rk[0].x,
+rk[0].y,
+rk[1].x,
+rk[1].y,
+j
+```
+
+- **Code:** [`asset_orchard.rs:2498`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard.rs#L2498)
+- **Test:** [`production_helpers_encoded_note_point_and_output_rho_reject_tampered_witnesses`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard_soundness_review_tests.rs#L2729)
+
+### R10 — Distinctness and fee
+
+A swap MUST have:
+
+- distinct input nullifiers;
+- distinct output commitments;
+- a zero proof fee.
+
+Both host and circuit MUST check these conditions. Public ingress fees remain ordinary public transaction fees.
+
+- **Code:** [`asset_orchard_circuit.rs:1214`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard_circuit.rs#L1214); [`asset_orchard.rs:1300`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard.rs#L1300)
+- **Test:** [`conservation_core_rejects_duplicate_public_nullifiers_and_outputs`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard_circuit_tests.rs#L1163)
+
+### R11 — Action binding
+
+The circuit MUST bind the two Poseidon outputs of the 32-field action-hash sequence to instance rows 26 and 27. The host MUST recompute and compare the same hash.
+
+- **Code:** [`asset_orchard_circuit.rs:2240`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard_circuit.rs#L2240); [`asset_orchard.rs:2703`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard.rs#L2703)
+- **Test:** [`h_action_and_swap_binding_hash_are_consistent`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard.rs#L5276)
+
+### R12 — Spend signatures
+
+Both randomized verification keys MUST verify RedPallas signatures over the swap SHA3-256 signature hash. The preimage MUST follow “Swap spend signature” under “Signature preimages” and bind the recorded circuit ID, domain, public data, raw ciphertexts, accounting records and swap binding.
+
+- **Code:** [`asset_orchard.rs:1442`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard.rs#L1442); [`asset_orchard.rs:3273`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard.rs#L3273)
+- **Test:** [`asset_orchard_spend_authorizations_verify_and_bind_h_sig`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard.rs#L5379)
+
+### R13 — Verifying-key generation
+
+The node MUST select the proof generation from the S table for the action’s including height and execution mode. It MUST load the pinned verifying-key artifact and validate cached metadata before verification.
+
+A primary action MUST use the required generation for both proofs. A correctly encoded proof for another generation MUST be rejected.
+
+- **Code:** [`verify.rs:836`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/verify.rs#L836); [`verify.rs:1174`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/verify.rs#L1174)
+- **Test:** [`asset_orchard_sound_circuits_activation_gates_swap_egress_and_primary_live_and_replay_identically`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/tests/asset_orchard_sound_circuits_cutover_tests.rs#L447)
+
+### R14 — Governed price
+
+The claim MUST match the governed asset pair, epoch, reserve packet and band. For claimed ratio `n/d`, governed ratio `N/D` and band `band_bps`, require checked unsigned-128-bit evaluation of:
+
+```text
+abs(nD − Nd) × 10,000 ≤ Nd × band_bps
+```
+
+The action MUST also satisfy either the at-NAV or negotiated-price policy described below.
+
+- **Code:** [`verify.rs:427`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/verify.rs#L427); [`execution_actions.rs:5511`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/execution_actions.rs#L5511)
+- **Test:** [`pricing_policy_is_provenance_neutral_and_fails_closed_on_band_epoch_packet`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/verify.rs#L3488)
+
+### R15 — No double spend
+
+The node MUST reject a nullifier already recorded in the pool or repeated within the action. It MUST append nullifiers only if the complete state transition succeeds.
+
+- **Code:** [`orchard_state_application.rs:994,1038`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/orchard_state_application.rs#L994); [`orchard_state_application.rs:1591`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/orchard_state_application.rs#L1591); [`orchard_state_application.rs:1787`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/orchard_state_application.rs#L1787); [`orchard_state_application.rs:2037`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/orchard_state_application.rs#L2037)
+- **Test:** [`asset_orchard_ingress_and_disclosed_egress_round_trip_issued_asset`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/tests/asset_orchard_issued_tests.rs#L290)
+- **Evidence limit:** the cited test reaches disclosed egress but does not cover duplicate-nullifier replay for every spend path.
+
+### R16 — Fresh output commitments
+
+Every new output commitment MUST be absent from the pool. Private and disclosed egress create no note. R10 separately checks duplicate outputs within one swap.
+
+- **Code:** [`orchard_state_application.rs:1001,1050`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/orchard_state_application.rs#L1001); [`orchard_state_application.rs:1438`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/orchard_state_application.rs#L1438); [`orchard_state_application.rs:2046`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/orchard_state_application.rs#L2046)
+- **Test evidence:** no direct state-level regression using fresh nullifiers was identified.
+
+### R17 — Retained anchor
+
+The anchor MUST be in the pool’s retained-root history. If no history exists, use the current root, or the empty root when the pool has no outputs. The implementation does not prune this history.
+
+- **Code:** [`orchard_state_application.rs:2245`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/orchard_state_application.rs#L2245)
+- **Test:** [`six_validators_refuse_pricing_rule_and_stale_anchor_swaps`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/main_parts/tests/private_action_pricing_six_validator_tests.rs#L93) †
+
+### R18 — Public accounting records
+
+Each of the two input and two output records MUST contain:
+
+- a 32-byte lowercase-hex output commitment;
+- a valid value-commitment point.
+
+References MUST be distinct within the input set and within the output set. Output references MUST match the proof outputs. Input and output value-commitment point sums MUST agree.
+
+R7 proves private value conservation. These records do **not** authenticate the claimed input references.
+
+- **Code:** [`asset_orchard.rs:1532`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard.rs#L1532); [`orchard_state_application.rs:1139`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/orchard_state_application.rs#L1139)
+- **Test:** [`asset_orchard_swap_accounting_rejects_per_asset_total_change_even_if_verified`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/tests/helpers_orchard_transfer_escrow.rs#L2569)
+
+## Applying deposits, withdrawals and primary actions
+
+### R19 — Bound deposit
+
+A signed public burn MUST spend exactly the declared asset and amount. The same transition MUST append the commitment and ciphertext and credit the pool balance.
+
+Ingress v2 follows the H table. Its opening contains:
+
+```text
+g_d, pk_d, rho, psi, rcm
+```
+
+`g_d` and `pk_d` MUST be canonical nonidentity points. `rho` and `psi` MUST be canonical field elements. `rcm` MUST be a nonzero scalar. The node MUST recompute the commitment using the local pool domain, the burned asset’s R1 tag and the burned amount.
+
+- **Code:** [`orchard_policy_actions.rs:3542`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/orchard_policy_actions.rs#L3542); [`orchard_policy_actions.rs:3606`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/orchard_policy_actions.rs#L3606); [`orchard_state_application.rs:1401`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/orchard_state_application.rs#L1401)
+- **Test:** [`asset_orchard_ingress_v2_binding_enforced_after_activation_and_replays_before`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/tests/asset_orchard_ingress_binding_tests.rs#L276)
+
+### R20 — Per-asset balance
+
+For each asset:
+
+- ingress and primary output increase `ingress_total` and `live_total`;
+- egress and primary input increase `egress_total` and decrease `live_total`;
+- a swap does not change these counters;
+- an underfunded debit MUST fail.
+
+The invariant is:
+
+```text
+live_total = ingress_total − egress_total
+```
+
+- **Code:** [`orchard_state_application.rs:1270`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/orchard_state_application.rs#L1270); [`orchard_state_application.rs:1316`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/orchard_state_application.rs#L1316)
+- **Test:** [`debit_asset_orchard_balance_enforces_per_asset_accounting_and_underflow`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/tests/asset_orchard_ingress_binding_tests.rs#L1726)
+
+### R21 — Private withdrawal
+
+A private withdrawal MUST:
+
+1. prove R3–R6 for one note;
+2. expose the asset tag and amount;
+3. bind the tag to the public asset ID;
+4. bind the domain, recorded circuit ID, recipient, amount, fee, policy and disclosure hash;
+5. satisfy R22;
+6. use a retained anchor and fresh nullifier;
+7. commit the public credit and pool debit atomically.
+
+Its public instance is the 13-row one-note instance. Its spend signature uses the private-withdrawal preimage under “Signature preimages”.
+
+- **Code:** [`verify.rs:1143`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/verify.rs#L1143); [`asset_orchard.rs:2953`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard.rs#L2953); [`orchard_state_application.rs:1650`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/orchard_state_application.rs#L1650)
+- **Test:** [`production_private_egress_full_witness_negative_mock_prover_cases`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard_soundness_review_tests.rs#L2934)
+
+### R22 — Withdrawal policy
+
+All ordinary ownership, signature, nullifier, balance and state checks apply regardless of this policy table.
+
+| Withdrawal form | Effective asset policy record? | Global registry active? | Including height | Policy result |
+| --- | ---: | ---: | ---: | --- |
+| Private | Yes | Either | Any | Require exact policy ID and disclosure hash. |
+| Private | No | Yes | Any | Refuse. |
+| Private | No | No | Any | No policy refusal. |
+| Disclosed | Yes | Either | H unset or height < H | Skip the governed-policy check. |
+| Disclosed | Yes | Either | Height ≥ H | Refuse because disclosed egress carries no policy ID or disclosure hash. |
+| Disclosed | No | Yes | H unset or height < H | Skip the governed-policy check. |
+| Disclosed | No | Yes | Height ≥ H | Refuse. |
+| Disclosed | No | No | Any | No policy refusal. |
+
+“Effective” means the record’s effective height has been reached.
+
+- **Code:** [`execution_actions.rs:4855`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/execution_actions.rs#L4855); [`execution_actions.rs:4904`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/execution_actions.rs#L4904)
+- **Tests:** [`asset_orchard_egress_policy_is_enforced_from_the_record_effective_height`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/tests/asset_orchard_egress_policy_tests.rs#L96) (asset policy) and [`asset_orchard_disclosed_egress_runs_governed_policy_check_after_activation`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/tests/asset_orchard_ingress_binding_tests.rs#L873) (H)
+
+### R23 — Disclosed withdrawal
+
+A disclosed withdrawal MUST recompute the commitment, nullifier, diversified key and randomized verification key from the disclosed note data. It MUST verify the spend signature, locate the typed output in the pool, and apply R15, R20 and the R22 decision table.
+
+This path proves ownership by opening the note. It uses no Merkle proof.
+
+- **Code:** [`asset_orchard.rs:3726`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard.rs#L3726); [`orchard_state_application.rs:1545`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/orchard_state_application.rs#L1545)
+- **Test:** [`disclosed_egress_authorization_verifies_and_binds_recipient`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard.rs#L5406)
+
+### R24 — Private primary issue or redemption
+
+A private primary action MUST contain two one-note proofs:
+
+1. an input proof for the paying note at its public tag and amount;
+2. an output-validity proof for the new note at its public tag and amount, under a one-leaf anchor containing that commitment.
+
+The signed action MUST bind the route, policy, epochs, amounts, expiry, output commitment, ciphertext and output-validity action. The route transition, spent nullifier, new output, both asset balances, and applicable bridge and global-supply checks MUST commit atomically.
+
+- **Code:** [`verify.rs:1174`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/verify.rs#L1174); [`orchard_state_application.rs:1941`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/orchard_state_application.rs#L1941)
+- **Test:** [`private_primary_issue_builder_proves_exact_output_and_verifies_both_proofs`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard_circuit_tests.rs#L289) †
+
+### R25 — Pause
+
+Before atomic-batch activation, an atomic batch MUST fail at the activation check; pause evaluation is not reached.
+
+After atomic-batch activation, `orchard_pool_paused` MUST refuse every shielded batch except an atomic batch containing only PQ payments. No rejected batch may mutate state.
+
+- **Code:** [`execution_actions.rs:4127`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/execution_actions.rs#L4127); [`execution_actions.rs:4241`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/execution_actions.rs#L4241)
+- **Test:** [`governance_pause_rejects_all_shielded_actions_before_mutation`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/tests/helpers_orchard_transfer_escrow.rs#L4359)
+
+### R26 — Historical actions
+
+Cleartext mint and spend and Asset-Orchard ingress v1 are replay-only. The transcript-only swap verifier MUST always refuse new submissions. Exact devnet replay exceptions are limited to the qualified historical lists below.
+
+- **Code:** [`execution_actions.rs:4300`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/execution_actions.rs#L4300); [`execution_actions.rs:4428`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/execution_actions.rs#L4428); [`verify.rs:1519`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/verify.rs#L1519)
+- **Test:** [`legacy_cleartext_shielded_actions_are_historical_replay_only`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/tests/helpers_orchard_transfer_escrow.rs#L4465)
+
+### R27 — Debug-pool one-time spend
+
+A debug note whose nullifier is recorded MUST NOT be spent or migrated again.
+
+- **Code:** [`privacy/src/lib.rs:198`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy/src/lib.rs#L198); [`privacy/src/lib.rs:299`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy/src/lib.rs#L299)
+- **Test:** [`mint_scan_disclose_and_spend`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy/src/lib.rs#L772)
+
+### R28 — Debug-pool value conservation
+
+Debug mint adds one note. Debug spend replaces it with a recipient note and optional change of equal total value. Migration removes that note’s value from the debug pool.
+
+- **Code:** [`privacy/src/lib.rs:114`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy/src/lib.rs#L114); [`privacy/src/lib.rs:198`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy/src/lib.rs#L198); [`privacy/src/lib.rs:299`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy/src/lib.rs#L299)
+- **Test:** [`rejects_bad_values`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy/src/lib.rs#L851)
+
+## Building, retrying and submitting actions
+
+### R29 — Fresh deposit material
+
+Without an explicit note seed, the deposit builder MUST generate a fresh seed. With H unset it MUST omit the opening. Once H is known, it MUST include the opening even if the next block is below H; consensus accepts it in that window only when it verifies.
+
+A retry of the same deposit MUST preserve its burn and note.
+
+- **Code:** [`orchard_policy_actions.rs:1051,3606`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/orchard_policy_actions.rs#L1051)
+- **Test:** [`asset_orchard_ingress_binding_tests.rs:276,1968`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/tests/asset_orchard_ingress_binding_tests.rs#L276)
+
+### R30 — Scheduling H and S
+
+An amendment for H or S MUST specify a positive height later than the amendment block. A paused amendment is invalid.
+
+Governance may move a schedule to an earlier but still-future block. It MUST NOT move it later, remove it, or disable an activated rule. For H, use the earlier of the genesis setting and governed height when both exist. S comes from governance. Replay MUST evaluate supersessions and rollbacks against the governance state at the amendment.
+
+- **Code:** [`core_chain.rs:458`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/types/src/core_chain.rs#L458); [`shielded_bridge_governance.rs:1957`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/types/src/shielded_bridge_governance.rs#L1957); [`execution_actions.rs:3843`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/execution_actions.rs#L3843)
+- **Tests:** [`asset_orchard_ingress_binding_tests.rs:1101`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/tests/asset_orchard_ingress_binding_tests.rs#L1101); [`asset_orchard_sound_circuits_cutover_tests.rs:2668`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/tests/asset_orchard_sound_circuits_cutover_tests.rs#L2668); [`governance_amendment_replay_tests.rs:611`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/tests/governance_amendment_replay_tests.rs#L611)
+
+### R31 — Boundary reporting and key readiness
+
+Status reports whether H and S are active at the committed tip. Readiness reports which rules and proof generations apply to the next block.
+
+The status summary MUST agree with a direct store read. If an older summary lacks the circuit-height field, use the store. A local prover may prepare next-generation keys while serving the old generation and MUST retire old keys at cutover.
+
+- **Code:** [`rpc_read_summary.rs:254`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/rpc_read_summary.rs#L254); [`asset_orchard_local_service.rs:654`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/bin/asset_orchard_local_service.rs#L654)
+- **Tests:** [`rpc_read_summary_commit_tests.rs:654,711`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/tests/rpc_read_summary_commit_tests.rs#L654); [`asset_orchard_sound_circuits_cutover_tests.rs:1510`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/tests/asset_orchard_sound_circuits_cutover_tests.rs#L1510)
+
+### R32 — Batch assembly and retry
+
+Both local atomic builders MUST validate, for the intended height:
+
+- ingress opening requirements;
+- swap circuit ID;
+- private-egress circuit ID;
+- inner and outer private-primary circuit IDs.
+
+If a cached deposit now needs an opening, the builder MUST recover it from the retained original note, verify it and rebuild the batch ID. A cached primary response MUST match the required generation. Re-proving MUST preserve earlier note paths.
+
+Before replacing a stale cached swap, the client MUST reconcile inclusion and explicitly finalize the old attempt. It may treat the old attempt as absent only after confirming that outcome.
+
+- **Code:** [`shielded_batch_actions.rs:271,337`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/shielded_batch_actions.rs#L271); [`asset_orchard_local_service.rs:1546`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/bin/asset_orchard_local_service.rs#L1546)
+- **Tests:** [`asset_orchard_sound_circuits_cutover_tests.rs:372`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/tests/asset_orchard_sound_circuits_cutover_tests.rs#L372); [`pftl_swapd.rs:3888`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/bin/pftl_swapd.rs#L3888)
+
+### R33 — Certified output selection
+
+After certification, the wallet MUST match the primary output commitment in the certified batch to its note index. Only that output may become spendable, or be marked egressed when the same batch contains its private exit.
+
+The wallet MUST discard outputs from superseded attempts. If it cannot identify the certified output, reconciliation MUST stop. Recovery MUST use the durable prepared batch. A prover response alone never makes a note spendable.
+
+- **Code:** [`pftl_swapd.rs:1063,1198`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/bin/pftl_swapd.rs#L1063)
+- **Tests:** [`pftl_swapd.rs:3441,3446,3451`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/bin/pftl_swapd.rs#L3441)
+
+### R34 — Permanent gateway refusals
+
+Before dispatch, the gateway MUST check required opening presence and circuit generation. Consensus remains responsible for checking opening contents.
+
+If every configured source returns the same permanent Orchard refusal, return HTTP 409. Permanent codes are:
+
+```text
+asset_orchard_legacy_circuit_replay_only
+asset_orchard_private_egress_legacy_circuit_replay_only
+asset_orchard_ingress_v2_missing_commitment_opening
+```
+
+On retry, the client MUST check the receipt before classifying a request as stale. If a source reports an unknown or abandoned reservation, resend the originally reserved bytes so a node can check peer-confirmed inclusion.
+
+- **Code:** [`private-actions.js:240,537`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/wallet-proxy/private-actions.js#L240); [`navswap-shielded.js:1110`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/wallet-proxy/navswap-shielded.js#L1110) (client retry)
+- **Tests:** [`test_private_actions.js`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/wallet-proxy/test_private_actions.js); [`shielded-navswap.test.js:385`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/wallet-web/src/lib/shielded-navswap.test.js#L385)
+
+### R35 — Prover readiness
+
+The client MUST compare the local prover’s schedule and active-at-next-height result with trusted RPC state. Different tips are acceptable only when both select the same generation for their respective next blocks and have the same effective S.
+
+An upgraded prover MUST report valid IDs for swap, private egress and private primary and report no readiness error. A legacy prover may omit generation metadata only when trusted status confirms S is unset. Missing chain status means readiness is unverified.
+
+The RPC SDK MUST validate a swap file locally against its height inputs before sending the original path to the server.
+
+- **Code:** [`shielded-navswap.js:695,701`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/wallet-web/src/lib/shielded-navswap.js#L695) (browser readiness) and [`rpc_sdk/src/main.rs:645`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/rpc_sdk/src/main.rs#L645)
+- **Tests:** [`shielded-navswap.test.js:385`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/wallet-web/src/lib/shielded-navswap.test.js#L385) (browser) and [`rpc_sdk/src/main.rs:4285`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/rpc_sdk/src/main.rs#L4285) (SDK)
+
+### R36 — Dependency and startup checks
+
+The build check MUST compare the vendored Halo2 file inventory and patch with pinned upstream code. It MUST also check the packaged Cargo manifest and lockfile.
+
+Verifier prewarming is optional. Disabling the master switch skips both keys even when component switches are enabled. When the master switch is enabled, each component switch controls its own key.
+
+- **Code:** [`verify-vendored-halo2:34,60`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/scripts/verify-vendored-halo2#L34); [`transport_cli.rs:746`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/transport_cli.rs#L746)
+- **Tests:** `test-verify-vendored-halo2`; [`transport_cli.rs:821`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/transport_cli.rs#L821)
+
+### R37 — RPC permissions
+
+The public admission method accepts ingress v2, swap and private egress. Disclosed egress and private-primary actions use the batch executor. Remote batch creation requires a separate permission.
+
+A live validator block loop MUST refuse `private_action_submit` before reserving anything, including submissions through the local RPC CLI. Receipt reads remain available when enabled. For a reserved action, the round service MUST verify local proposer status before dispatch.
+
+- **Code:** [`rpc_cli.rs:2618`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/rpc_cli.rs#L2618); [`private_action_rpc.rs:155,328,387`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/private_action_rpc.rs#L155)
+- **Tests:** `test-rpc-method-inventory`; [`private_action_rpc.rs:733`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/private_action_rpc.rs#L733)
+- **Evidence limit:** no separate proposer-status regression was identified.
+
+## Applying public-ledger constraints
+
+### R38 — Bridge supply
+
+From `orchard_aware_bridge_claim_activation_height`, the applicable bridge-claim supply check MUST add the issued family’s live Orchard balances to public supply before counting the new claim. Pending-transaction admission and fee quotes MUST retain this input when reusing the pending ledger.
+
+For the matching devnet-2 chain and genesis, Solana exit accounting on private-primary transitions begins at height 1841. Its second accounting release begins at 1890. Test overrides do not schedule other chains.
+
+- **Code:** [`nav_vault_asset_execution.rs:2856`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/execution/src/nav_vault_asset_execution.rs#L2856); [`admission_snapshot.rs:305`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/admission_snapshot.rs#L305); [`types/src/solana_exit.rs:20,52`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/types/src/solana_exit.rs#L20); [`orchard_state_application.rs:2131`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/orchard_state_application.rs#L2131)
+- **Tests:** [`archive_bridge_supply.rs:8`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/tests/archive_bridge_supply.rs#L8); [`mempool_admission_pending_view.rs:701`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/tests/mempool_admission_pending_view.rs#L701); [`tests/solana_exit.rs:1877,2237`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/tests/solana_exit.rs#L1877)
+
+### R39 — Issued-asset entry, exit and rounding
+
+From `asset_gate_v1_activation_height`, issued-asset rules MUST check the sender on shielded entry and govern credit to the public recipient on exit. Entry MUST NOT use a return-only exception.
+
+For private NAVCoin redemption, `navcoin_vault_safety_v1_activation_height` changes base-value rounding from ceiling to floor. The later redemption multiplier still rounds down. The quote helper MUST refuse an inclusion window that crosses the rounding change.
+
+These heights do not select an Orchard proof generation.
+
+- **Code:** [`issued_asset_ledger_helpers.rs:791,844`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/execution/src/issued_asset_ledger_helpers.rs#L791); [`nav_vault_asset_execution.rs:5631`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/execution/src/nav_vault_asset_execution.rs#L5631)
+- **Tests:** [`train_a_regression_tests.rs:282`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/execution/src/train_a_regression_tests.rs#L282); [`test-navcoin-private-redeem-output.py:26`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/scripts/test-navcoin-private-redeem-output.py#L26)
+
+### R40 — PQ pool separation
+
+The PQ pool has a separate domain and ledger. An Orchard action MUST NOT select the PQ pool ID.
+
+Supported migration consists of two approved transfers: withdraw Orchard value to a public account, then deposit it into PQ. The public intermediate leg is visible.
+
+- **Code:** [`orchard_policy_actions.rs:3321`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/orchard_policy_actions.rs#L3321); [`pq_browser.py:100`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/python/postfiat_rpc/pq_browser.py#L100)
+- **Tests:** [`pq_browser_merge.rs:7`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/tests/pq_browser_merge.rs#L7); [`orchard_proving_and_batch_budget.rs:54`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/examples/orchard_proving_and_batch_budget.rs#L54) is a benchmark only.
+
+### R41 — B23 facility redemption
+
+A route opted into a B23 facility MUST refuse private redemption with:
+
+```text
+pftl_uniswap_private_redemption_disabled
+```
+
+Redemption must use the facility’s public path so the management credit can be recorded. A route not opted into B23 follows its governed issue and redemption policy.
+
+- **Code:** [`nav_vault_asset_execution.rs:5568`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/execution/src/nav_vault_asset_execution.rs#L5568)
+- **Test:** [`b23_facility_revision3_tests.rs:397`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/execution/src/b23_facility_revision3_tests.rs#L397)
+
+## At-NAV pricing
+
+The base asset must match one NAV asset and the quote must match one registered settlement asset. The policy ratio is NAV per unit divided by 100,000,000, or by 1,000,000 before height 608.
+
+From the governed pricing-enforcement height:
+
+- the settlement asset must match the route;
+- the mode must be `at_nav_with_band`;
+- the finalized epoch must satisfy the governed age limit;
+- R14 must pass.
+
+## Negotiated pricing
+
+The packet must identify one FX fix that:
+
+- matches the asset pair;
+- is active, unpaused and unexpired;
+- has spare fill capacity;
+- charges zero fee;
+- has an active reservation for this swap binding.
+
+An accepted swap consumes the reservation once. R14 still applies.
+
+## Worked swap
+
+For:
+
+```text
+base amount b = 1,000,000
+price n/d = 101,234,567 / 100,000,000
+```
+
+the required quote is:
+
+```text
+q = 1,012,345
+r = 67,000,000
+d − r − 1 = 32,999,999
+```
+
+Both remainder terms fit 32 bits. A quote amount of 1,012,346 fails R8.
+
+Against the governed ratio `101,234,567 / 100,000,000`, a claim of `101,500,000 / 100,000,000` differs by about 26.2 basis points. It passes a 50-basis-point band and fails a 25-basis-point band.
+
+## Worked balance transition
+
+An accepted ingress of 1,000 atoms raises that asset’s `live_total` by 1,000. Withdrawing the whole note lowers `live_total` by 1,000 and credits the public recipient.
+
+A debit of 1,001 against a live balance of 1,000 fails R20. Another note worth 1,001 cannot be justified by the 1,000-atom ingress. No rounding or change output repairs the mismatch.
+
+## Public information
+
+| Action | Public record | Direct consequence |
 | --- | --- | --- |
-| L1 | **It does not model Orchard or Asset-Orchard.** No `OrchardPoolState`, no Orchard nullifier set, no value balance, no circuit, no commitment, no Merkle tree. | R1 to R26 have no Lean evidence. The theorem names resemble R15 and R7; they are about a different pool with cleartext notes. |
-| L2 | Nothing ties the model to the Rust: no extraction, no differential test. | A change to `crates/privacy/src/lib.rs` does not change the model. |
-| L3 | The model's mint cannot fail after it adds the note. The Rust mint pushes the note and then records a turnstile event, and returns an error if that event is a duplicate. | The partial-failure state is not covered. |
-| L4 | The unspent total is summed across all assets. | No theorem keeps each asset's total separate. |
-| L5 | Note ids are counting numbers. The SHA3-384 ids, the chain gate, owner and asset-id validation and `u64` overflow are left out. | Those rest on the Rust tests. |
-| L6 | The pool it models is reachable live only for `migrate`, only on five test chain ids, and not at all on `postfiat-wan-devnet-2`. | The proofs say nothing about a network that carries value. |
+| Ingress | Sender, asset, amount, commitment and ciphertext; bound ingress also exposes `g_d, pk_d, rho, psi, rcm`. | The opening links that note commitment to the public burn. It omits the spend key, nullifier key and note seed. |
+| Swap | Pair, ratio, mode, band, epoch, packet, nullifiers, randomized keys, accounting records, commitments and ciphertexts. | Amounts remain private unless inferred externally. The reference builder names inputs in base–quote order and places the quote output first. A known base amount determines both values. |
+| Private egress | Recipient, asset, amount, nullifier, randomized key, anchor, policy ID and disclosure hash. | The opening remains private. Reuse of a nullifier already exposed by a primary output links the actions. |
+| Disclosed egress | Opening, commitment, recipient, asset, amount, nullifier, `nk`, `rivk`, `ak`, `alpha`, `rk` and signature. | Anyone can verify the opened note. The action does not publish the spend signing key or seed. |
+| Primary issue or redemption | Route, accounts, both assets and amounts, paying nullifier and new commitment. | The output-validity proof exposes the new note’s nullifier and randomized key, making its later spend linkable. |
 
-## 12. Where the old spec and the code disagree
+The reference wallet derives spending material from one 32-byte seed. A party that constructs a note knows its spending material unless custody is separately controlled. The swap builder receives both input notes and their spend keys.
 
-`docs/specs/asset-orchard-swap-circuit-design-v2.md` (dated 2026-06-19) describes an earlier design. Each row is tracked by the open item named.
+The chain validates ciphertext envelopes and action bindings but does not decrypt ciphertexts. A saved valid wallet note is sufficient to spend even if its on-chain ciphertext cannot be recovered. Proof verification does not establish successful encryption, ciphertext availability, exclusive seed custody, recipient control of address bits, or builder deletion of secret material.
 
-| # | Old spec | Code at `d5aaa8317` | Item |
-| --- | --- | --- | --- |
-| D1 | Circuit id `asset_orchard.swap.v1`, schema `...-swap-action-v1` | `asset_orchard.swap.pricing_bound.v5` at and after `asset_orchard_sound_circuits_v1_activation_height` (refused below); below activation, `v4` is accepted on ordinary execution and archive replay while `v3` is archive-replay-only; both `v4` and `v3` are refused at and after activation even during archive replay; schema `...-swap-action-v2` | G9 |
-| D2 | 19 public rows; `H_action` over 22 fields | 28 rows; 32 fields; adds tags, ratio and claim commitment | G9 |
-| D3 | "Price is never consensus-visible"; asset tags hidden | Pair, ratio, mode, band, epoch and packet hash are public (Section 7) | G9 |
-| D4 | NAV-band policy inside the circuit is a non-goal; same-asset swaps are valid | R8 binds tags and floor-rounded ratio in the circuit; R14 applies a band on chain | G9 |
-| D5 | Action has no accounting or pricing fields | `accounting_inputs`, `accounting_outputs`, `pricing_claim`; the sighash covers the accounting records | G2, G3 |
-| D6 | Circuit MUST prove `g_d = OrchardDiversifyHash(d)` | Not proved, and `g_d` is not derived that way (Section 3) | G4 |
-| D7 | Circuit MUST check that output `pk_d` is a valid subgroup point | Not checked for outputs (Section 4.2) | G4 |
-| D8 | `H_action` binds the action's circuit id | It binds the frozen `v3` string across `v3`, `v4` and `v5` (Section 4.1) | G9 |
-| D9 | Target `k = 20`, 360k to 740k rows, proof 20 to 80 KiB | `k = 15`. Private-primary release real-proof tests measure ~12.5s warm proofs (~340s cold with `keygen_pk`) | G9 |
-| D10 | Release MUST pin a Sinsemilla generator hash, an Orchard key-derivation hash and an activation height | Pinned: instance layout, parameters, key hash, key fingerprint, Poseidon parameters, note message layout, Merkle parameters. The three named pins do not exist | G16 |
-| D11 | Edge actions MUST check `AssetTag(asset_id)` and use the note commitment | Ingress v1 did. Ingress v2 now checks both via `commitment_opening` from `orchard_ingress_binding_v1_activation_height` (R19) | G1 (closed) |
-| D12 | The only egress is disclosed | Private egress and private primary actions exist; disclosed egress still executes and now runs R22 from `orchard_ingress_binding_v1_activation_height` | G9, G14 (closed) |
-| D13 | No public-network use before independent cryptographic review | Internal soundness review fixed two gates and canonicity (`#497`), but no third-party external audit is recorded | G10 |
-| D14 | Section 18 requires 54 tests, by description | This spec maps rules to named tests (Section 2.1). It does not certify the 54 | G6 |
-| D15 | Section 16: `ShieldDisclose` must support asset-typed outputs | Not verified for this spec | G8 |
+Source references:
 
-## 13. Open items
+- [Output order](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard_action_builders.rs#L2027)
+- [Input references](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard.rs#L2261)
+- [Note derivation](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard.rs#L657)
+- [Encryption and temporary buffers](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard_note_encryption.rs#L39)
 
-No owner is assigned to any item. Severity is this spec's reading of the consequence. **High**: value can be lost, or a whole class of action loses its privacy, on a path that the public submission route admits; or the evidence for the whole pool is missing. **Medium**: a missing check or test with no known loss, or a disclosure on a path that is not publicly admitted. **Low**: documentation, state growth, or replay only. Items closed in `#482` and `#497` remain in the table with their status recorded so numbering stays stable.
+## Security assumptions
 
-| # | Item | Severity | Status / Next step |
-| --- | --- | --- | --- |
-| G1 | Ingress v2 appended a commitment without tying it to the burned asset and amount (`crates/node/src/orchard_policy_actions.rs:3542-3695`, `crates/node/src/orchard_state_application.rs:1401-1543`). | closed (was high) | **Closed in PR #482 (`3ce49ad0a`), active at block 2263 on `postfiat-wan-devnet-2`.** While unset, supplying `commitment_opening` is refused; once scheduled (`height < H`), any attached opening is verified on chain; from `orchard_ingress_binding_v1_activation_height` onward, deposits must carry the five-field `commitment_opening` (`g_d`, `pk_d`, `rho`, `psi`, `rcm`) and consensus recomputes the Sinsemilla commitment against the burned `(asset_id, amount)`. Older deposits without an opening replay under their historical rules: a matching accepted disclosed egress can publicly establish that individual note's opening and `(asset_id, amount)` without settling other notes, while auditing other unopened pre-activation deposits requires wallet note seeds or saved note files. |
-| G2 | The swap builder publishes the spent notes' commitments in `accounting_inputs` (`crates/privacy_orchard/src/asset_orchard.rs:2261-2277`, `asset_orchard_action_builders.rs:2547-2576`). | high | Stop naming the spent commitment in the input records, or remove the records (G3). |
-| G3 | Accounting records are not bound to the notes by the proof or by the chain. | medium | Decide: bind them in the circuit, or remove them. |
-| G4 | The circuit does not prove `g_d` from the diversifier and does not constrain output points to the curve (D6, D7). | medium | Decide and document, or add the constraints under a new circuit id. |
-| G5 | 255-bit decompositions carried no canonicity check (`asset_orchard_circuit.rs:1200-1212, 2498-2533`). | closed (was medium) | **Closed in PR #497 (`e1bdf889e`), active at block 2264 on `postfiat-wan-devnet-2`.** `v5`/`v3` circuits enforce Pallas field canonicity (`< p`) via `q_pallas_canonical` and a 130-bit lookup range check, tested by `pallas_255bit_canonicity_accepts_canonical_and_rejects_non_canonical_and_tampers`. Pre-cutover `v4`/`v2` replay proofs remain without it. |
-| G6 | Missing state-level `#[test]` coverage: Asset-Orchard swap, private egress and private primary nullifier replay against state (R15), and pool-level repeated output commitment with fresh nullifiers on both Asset-Orchard and value-only paths (R16). (R20 `asset_orchard_accounting_underflow` was closed by `#482`; R9 wrong output `rho` in the circuit was closed by `#497`.) | medium (was high for R20) | Add state-level `#[test]` coverage for Asset-Orchard swap, private egress and private primary duplicate-nullifier replay (R15) and for repeated pool output commitment with fresh nullifiers (R16). |
-| G7 | `build_asset_orchard_swap_action` needs both parties' input notes and spend keys. | medium | A two-party proving protocol, or a written statement that swaps run through one trusted builder. |
-| G8 | The value-only deposit, withdraw and fee paths and `ShieldDisclose` are not specified here. | low | Extend this spec or write a second one. |
-| G9 | The old spec is out of date on D1 to D4, D8, D9 and D12. | low | Mark it superseded. |
-| G10 | No Lean model of either circuit or of the pool accounting, and no recorded third-party external audit (limits 1 and 2, D13). | high | Commission an external audit. A Lean model of the pool accounting (R15 to R20) is the tractable first formal step. |
-| G11 | Two archived-batch lists on `postfiat-wan-devnet-2` (pre-pricing swaps heights 17–596, pre-repin private egresses heights 82–597) replay without proof verification (Section 9). Low because the lists are fixed in the source, match exact `(chain_id, height, batch_id)` tuples on one chain id, and apply only during archive replay. | low | None planned. |
-| G12 | When a third party builds a note, note keys come from a seed chosen by that builder and the ciphertext carries the spend key (limit 6), so the recipient lacks sole control over third-party-built notes (self-built notes remain under the builder's own control). | high | Recipient-generated keys and an address, and a ciphertext without spend secrets. |
-| G13 | The output proof of a private primary action publishes the new note's nullifier and `rk` (`asset_orchard_action_builders.rs:1783-1880`). | medium | A circuit variant for output validity with no nullifier row. |
-| G14 | Disclosed egress ran without the governed egress policy check (`execute_asset_orchard_egress_action`, `crates/node/src/execution_actions.rs:4855-4880`). | closed (was medium) | **Closed in PR #482 (`3ce49ad0a`), active at block 2263 on `postfiat-wan-devnet-2`.** `execute_asset_orchard_egress_action` now runs `asset_orchard_egress_policy_refusal_for_fields`, tested by `asset_orchard_disclosed_egress_runs_governed_policy_check_after_activation`. |
-| G15 | `root_history` grows by one record each time the tree root changes and is never pruned. An anchor never expires. | low | Decide a retention window. |
-| G16 | The pins named in D10 (Sinsemilla generators, key-derivation parameters, activation height) do not exist. This spec did not check whether the pinned key hash already covers the first two. | low | Check what the key hash covers; add the pins that are still missing. |
-| G17 | Thirteen distinct tests in the Rule-to-evidence table carry `#[ignore]` (Section 2.1, marked †; the `postfiat-privacy-orchard --lib` test binary alone lists 20 `#[ignore]` tests, plus the `postfiat-node` binary test). They supply the gadget-level `MockProver` note-commitment test (`asset_note_commitment_gadget_matches_host_commitment`), some of the full-circuit `MockProver` evidence for R3 to R6 and R21 (the swap full-circuit cases and the ignored private-egress binding test, whereas the default-run `production_private_egress_full_witness_negative_mock_prover_cases` also runs a full-witness private-egress `MockProver`), native Halo2 proof verification for R7 and R24, and the six-validator pricing and stale-anchor refusals. No CI workflow runs them. (Default tests cover the `#497` gate soundness checks, the default private-egress full-witness `MockProver` cases, and the `#482`/`#497` cutover suites.) | medium | Add a release-mode CI job that runs them. |
+Consensus independently verifies submitted actions even when a wallet, prover or gateway supplies incorrect data. The value rules depend on:
 
-## 14. How to check this spec
+- soundness of the pinned Halo2 circuits;
+- collision resistance of the specified hashes and commitments;
+- unforgeability of RedPallas signatures;
+- correct execution of the atomic state transitions.
 
-Verification spans **two distinct checkouts** because `formal/lean/debug-shielded-pool` lives on the `superstructure/manifests` stack (and is absent on `public/main` at `d5aaa8317`), whereas the `#482` ingress-binding, `#497` soundness/cutover, and `#519` client suites live on `public/main` at `d5aaa8317` (running those Rust test filters on `superstructure/manifests` exits 0 with 0 matching tests).
+A proof alone never authorizes a state change. The node must also validate shape, domain, circuit generation, signatures, policy, anchor, nullifiers, commitments, balances and public-ledger effects.
 
-### 14.1 Lean debug-pool checks (run from the `superstructure/manifests` stack checkout)
+Public counters bound withdrawals for each asset. They do not prove the total value of unopened historical notes. The repository contains no determination that the earlier circuit defect was or was not used.
 
-```bash
-# Package-specific Lean check: the debug pool only (formal/lean/debug-shielded-pool exists on superstructure/manifests, not public/main d5aaa8317)
-(cd formal/lean/debug-shielded-pool && lake build --wfail && lake exe debug_shielded_pool_check)
-# Repository-wide Lean check: discovers and checks every non-excluded Lean package under formal/lean from the repository root
-python3 scripts/check-lean-formal-proofs
+No recorded third-party circuit audit or production Orchard refinement proof is part of this evidence. State-level regression coverage remains incomplete for R15 and R16.
+
+## Pre-activation notes
+
+Later activation does not reopen commitments already in the tree. An accepted ingress v1 or matching disclosed egress may establish the amount of that specific note. Reproducing counters and Merkle roots cannot determine the value of another unopened historical note. Private reconciliation requires saved notes or equivalent openings.
+
+## Qualified archive replay
+
+Two devnet-2 allowlists identify exact certified historical batches by chain ID, height and batch ID:
+
+- 31 pre-pricing swaps at heights 17–596;
+- 28 pre-repin private withdrawals at heights 82–597.
+
+Replay applies historical state checks and relies on the existing certificate for proof validity. These exceptions grant no authority to new submissions.
+
+- [Historical swap and egress lists](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/block_replay_wallet.rs#L666)
+- [Exact-match conditions](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/block_replay_wallet.rs#L921)
+
+## Upstream Orchard and debug pool
+
+Upstream value-only Orchard bundles contain at most eight actions. Their verifier checks the proof, binding signature and spend signatures.
+
+The turnstile records public value entering or leaving that pool. A bare deposit uses earlier turnstile funding. A funded deposit burns its own public funding and supplies its budget in the same state transition.
+
+The debug pool contains cleartext notes. Debug mint and spend are archive-only on allowed test chains. Debug migration also requires an allowed chain. Devnet-2 is not on that list.
+
+- [Upstream verifier](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/verify.rs#L1886)
+- [Turnstile budget](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/orchard_state_application.rs#L140)
+- [Funded deposit](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/orchard_state_application.rs#L723)
+- [Debug chain gate](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/proofs/src/lib.rs#L186)
+
+## Formal-model boundary
+
+The debug Lean package contains 13 theorem statements for a hand-written debug-pool model. It covers one-time spending, monotonically recorded nullifiers, well-formed note IDs and aggregate conservation across debug spend, mint and migration.
+
+It does not model per-asset sums, Rust partial-failure behavior, fixed-width overflow, cryptographic hashes or production Orchard. It has no refinement proof connecting the model to the Rust implementation.
+
+## Common encodings
+
+Unless stated otherwise:
+
+- integers use fixed-width little-endian encoding;
+- field elements and compressed nonidentity Pallas points use 32 bytes;
+- `L(x)` means `u32_le(byte_length(x)) || x`;
+- JSON hex fields are decoded only where the preimage calls for bytes; accounting references remain length-prefixed text;
+- a ciphertext is an opaque encoded byte string to consensus and is limited to 4,096 bytes;
+- a proof is limited to 1 MiB.
+
+### Asset tag
+
+R1 computes:
+
+```text
+SHA3-384(
+    ASCII("postfiat.asset_orchard.asset_tag.v1") ||
+    u32_le(len(asset_id_bytes)) ||
+    asset_id_bytes
+)
 ```
 
-### 14.2 Rust, script and source-reading checks (run from `public/main` at `d5aaa8317`)
+Bytes 0–15 and 16–31 are interpreted as little-endian 128-bit limbs. The pair must not be zero.
 
-```bash
-# Vendored Halo2 provenance and pinned verifying keys
-./scripts/verify-vendored-halo2
-./scripts/verify-orchard-vks
+Complete example for asset ID `a651`:
 
-# Host rules, both test modules: R1 to R4, R10 to R14, R23, R26
-cargo test -p postfiat-privacy-orchard --lib asset_orchard::tests
-cargo test -p postfiat-privacy-orchard --lib verify::tests
-
-# Swap circuit without note witnesses and PR #497 soundness gate tests (default tests): R3, R7 to R11, R21
-cargo test -p postfiat-privacy-orchard --lib conservation_core
-cargo test -p postfiat-privacy-orchard --lib pricing_binding
-cargo test -p postfiat-privacy-orchard --lib soundness_review_tests
-
-# Pinned keys and artifacts (default tests): R13
-cargo test -p postfiat-privacy-orchard --lib vk_
-
-# Gadget-level MockProver (asset_note_commitment_gadget), full-circuit MockProver, and native proofs.
-# These tests are #[ignore]; run them in release: R3 to R7, R21, R24
-cargo test --release -p postfiat-privacy-orchard --lib -- --ignored \
-  swap_circuit private_egress_mock_prover asset_note_commitment_gadget \
-  swap_consensus_verifier private_primary_issue_builder private_primary_redeem_builder
-
-# Debug pool: R27, R28
-cargo test -p postfiat-privacy --lib
-
-# Chain rules, ingress binding (#482), and sound circuits cutover (#497): R13 to R26
-# (asset_orchard_ingress_binding_tests.rs is include!d directly into tests, so select its 5 tests by name)
-cargo test -p postfiat-node --lib -- \
-  asset_orchard_ingress_v2_binding_enforced_after_activation_and_replays_before \
-  asset_orchard_disclosed_egress_runs_governed_policy_check_after_activation \
-  orchard_ingress_binding_v1_governance_ratifies_strictly_future_and_one_way \
-  debit_asset_orchard_balance_enforces_per_asset_accounting_and_underflow \
-  orchard_ingress_binding_v1_rollout_decoupling_admission_window_replay_and_seed_freshness
-cargo test -p postfiat-node --lib asset_orchard_sound_circuits_cutover_tests
-cargo test -p postfiat-node --lib asset_orchard
-cargo test -p postfiat-node --lib orchard_action_gate_verifies_applies_and_rejects_duplicate_nullifiers
-cargo test -p postfiat-node --lib governance_pause_rejects_all_shielded_actions_before_mutation
-cargo test -p postfiat-node --lib legacy_cleartext_shielded_actions_are_historical_replay_only
-cargo test --release -p postfiat-node --bin postfiat-node -- --ignored six_validators_refuse_pricing_rule_and_stale_anchor_swaps
-
-# Ingress accepted path (an integration test, not --lib): R19
-cargo test -p postfiat-node --test private_actions_gateway
-
-# Findings and fixes by reading, every cited location on public/main (d5aaa8317)
-sed -n 3542,3695p crates/node/src/orchard_policy_actions.rs                    # G1 (#482): ingress v2 payload and commitment_opening checks
-sed -n 1401,1543p crates/node/src/orchard_state_application.rs                 # G1 (#482): ingress state application
-sed -n 2255,2278p crates/privacy_orchard/src/asset_orchard.rs                  # G2: input records
-sed -n 2547,2576p crates/privacy_orchard/src/asset_orchard_action_builders.rs  # G2: swap builder
-sed -n 1179,1212p crates/privacy_orchard/src/asset_orchard_circuit.rs          # #497 / G5: q_range and q_pallas_canonical gates
-sed -n 2498,2540p crates/privacy_orchard/src/asset_orchard_circuit.rs          # #497 / G5: Pallas canonicity helper
-sed -n 92,125p    crates/privacy_orchard/src/asset_orchard_sinsemilla.rs       # #497: q_accumulate chained message-piece gate
-sed -n 1783,1880p crates/privacy_orchard/src/asset_orchard_action_builders.rs  # G13: private primary output_validity_action
-sed -n 4855,4885p crates/node/src/execution_actions.rs                         # G14 (#482): disclosed egress governed policy check
+```text
+asset bytes:       61 36 35 31
+length prefix:     04 00 00 00
+SHA3-384 digest:   2a1b2c06b83e0e5de291d9e2ebc1189f
+                   a3891a7c89864eb455ea4891a9523986
+                   aa29c106d90668f25c20679c0afc6e14
+tag.lo numeric:    9f18c1ebe2d991e25d0e3eb8062c1b2a
+tag.hi numeric:    863952a99148ea55b44e86897c1a89a3
 ```
 
-What was run for this spec:
-- On 2 December 2026 at `ad33891d7`: the two Lean commands (both passed); the host, default circuit, pinned-key and debug-pool commands (all passed: 27, 12, 11, 6, 15 and 5 tests); and the `--ignored` release command for `postfiat-privacy-orchard` (12 passed).
-- On 4 December 2026 at `bdf79d75d` (closeout update for `#482` and `#497`): `./scripts/verify-vendored-halo2` (passed); and both release-mode real-proof private primary tests (`private_primary_issue_builder_proves_exact_output_and_verifies_both_proofs` and `private_primary_redeem_builder_proves_exact_output_and_verifies_both_proofs`, both passed under `v3`).
-- On 5 December 2026 at `d5aaa8317` (review-fix updates): every cited Rust and JavaScript location, error code, executor/verifier order, archive allowlist, and test filter was verified directly against `public/main` (`d5aaa8317`); every Section 14.2 Cargo filter was checked with `--list` on `d5aaa8317`; and repository documentation, link, strict MkDocs, secret-scan and superstructure checks were run. Rust test bodies and Lean builds were not re-run for these documentation-only revisions.
+### Pool domain
 
-## 15. History
+The 32-byte genesis adapter is:
 
-| Date | Change | Reference |
-| --- | --- | --- |
-| 2026-06-19 | The swap circuit design is written. | `docs/specs/asset-orchard-swap-circuit-design-v2.md` |
-| 2026-07-12 | The circuit's Poseidon is replaced by the `Pow5Chip`. The older keys become replay-only. | `3218ec53f` |
-| 2026-07-17 | `crates/privacy` reaches its current form. | `11839c14f` |
-| 2026-11-26 | Pre-fix snapshot of `crates/privacy_orchard`. | `b121df606` |
-| 2026-12-02 | The Lean package is renamed to `debug-shielded-pool` and states that it does not cover Orchard. | `ab3c88c2d` |
-| 2026-12-02 | This spec is written from the code. It replaces the design document as the spec of the `orchard` component. | this document, v1 (`b398c820a`) |
-| 2026-12-03 | Deposit commitment check (`commitment_opening`) and disclosed-egress policy check (G14) merge behind `orchard_ingress_binding_v1_activation_height`; live from block 2263 on `postfiat-wan-devnet-2`. | PR `#482` (`3ce49ad0a`) |
-| 2026-12-03 | Two under-constrained circuit gates (`q_range`, `q_accumulate`) and Pallas 255-bit canonicity (G5) are fixed behind `asset_orchard_sound_circuits_v1_activation_height` (swap `v5`, private egress `v3`); live from block 2264 on `postfiat-wan-devnet-2`. | PR `#497` (`e1bdf889e`) |
-| 2026-12-04 | Client hardening across activation heights (local atomic assembly, `pftl_swapd` cache reconciliation, gateway preflight/readiness/409, SDK swap validation) merges on `public/main`. | PR `#519` (`d5aaa8317`) |
-| 2026-12-05 | Review-fix updates aligned with `public/main` (`d5aaa8317`): removed historical ingress-gap worked wording; corrected replay matrix, ingress-v1 replay scope, archive allowlist maxima (596/597), executor/verifier check order, fallback/negotiated/pause receipts, value-only funded deposit credit, R15/R16/G6 evidence boundaries, deposit/privacy/accounting/shared-surface qualifiers, gadget-vs-full-circuit test labels, two-checkout Section 14 instructions (including repository-wide Lean script scope), and `#519` client note. | this update |
+```text
+SHA3-256(
+    ASCII("postfiat.asset_orchard.chain_genesis_32.v1") ||
+    u32_le(48) ||
+    raw_genesis_hash_48
+)
+```
+
+The pool-domain input is:
+
+```text
+L(chain_id) ||
+genesis32 ||
+u32_le(protocol_version) ||
+L(pool_id) ||
+u16_le(note_version)
+```
+
+Call this input `msg`. Set `dst` to the ASCII bytes of `postfiat.asset_orchard.pool_domain.v1`. Starting at counter 0, compute SHA3-512 over the raw ASCII domain `postfiat.hash_to_pallas_base.v1`, then `L(dst) || L(msg) || u32_le(counter)`. Read the first 32 digest bytes as a little-endian integer. Return the first candidate below the Pallas base modulus `40000000000000000000000000000000224698fc094cf91b992d30ed00000001`. See `asset_orchard.rs:4143,4187`.
+
+For chain `postfiat-local`, 48 zero genesis bytes, pool `asset-orchard-v1` and both versions set to 1, the expected bytes are:
+
+```text
+genesis32   eed43546cd054af866d57e471c65f9710595f80869d17a346d6d03d0b0489d29
+pool domain bbdc6b5c57a0c2c71d2d9fe6ea448cf01f561847e909ebb5d2f1a49eb7d4cf34
+counter     1
+```
+
+### Poseidon convention
+
+Use P128Pow5T3 over the Pallas base field, width 3 and rate 2, starting from zero. Absorb:
+
+1. the field encoding of the hash name;
+2. the field count;
+3. the fields in order.
+
+Pad an odd final rate block with one zero. The name constant is:
+
+```text
+HashToPallasBase("postfiat.asset_orchard.const.v1", name)
+```
+
+R4 uses `asset_orchard_note_version_1`. R11 uses `postfiat.asset_orchard.h_action.v1` and takes both rate outputs.
+
+## Binding hashes and key derivation
+
+### Shared primitives and literals
+
+Use the length prefix, field encoding and SHA3-512 counter defined under “Pool domain”. Use FIPS SHA-3 for all SHA3 hashes.
+
+`const_field(name) = HashToPallasBase("postfiat.asset_orchard.const.v1", ASCII(name))`.
+`text_to_field(label,text) = HashToPallasBase(label, UTF8(text))`.
+`bytes_to_field(label,bytes) = HashToPallasBase(label, bytes)`.
+
+`Poseidon2` returns both fields under the Poseidon convention above.
+
+Exact identifiers are:
+
+| Kind | Literal |
+| --- | --- |
+| Pool | `asset-orchard-v1` |
+| Proof system | `postfiat.privacy.asset-orchard-halo2.v1` |
+| Swap schema | `postfiat-asset-orchard-swap-action-v2` |
+| Disclosed-egress schema | `postfiat-asset-orchard-disclosed-egress-v1` |
+| Private-egress schema | `postfiat-asset-orchard-private-egress-action-v1` |
+| Primary issue schema | `postfiat-asset-orchard-private-primary-issue-action-v1` |
+| Primary redemption schema | `postfiat-asset-orchard-private-primary-redeem-action-v1` |
+| Swap circuit IDs | `asset_orchard.swap.pricing_bound.v3`, `.v4`, `.v5` |
+| Private-egress and primary circuit IDs | `asset_orchard.private_egress.v1`, `.v2`, `.v3` |
+
+The frozen proof-binding IDs are swap `.v3` and private-egress `.v1`, independently of the generation-specific recorded circuit ID signed by the action.
+
+### Ciphertext and pricing commitments
+
+For output index `i ∈ {0,1}`:
+
+```text
+digest = SHA3-384(
+  ASCII("postfiat.asset_orchard.encrypted_output_hash.v1") ||
+  u8(i) || L(raw_ciphertext)
+)
+```
+
+The three fields are the little-endian `u128` values of `digest[0..16]`, `digest[16..32]`, and `digest[32..48]`.
+
+The pricing-claim digest is:
+
+```text
+SHA3-384(
+  ASCII("postfiat.asset_orchard.pricing_claim.v1") ||
+  u64_le(nav_epoch) ||
+  raw_48_bytes(reserve_packet_hash) ||
+  u64_le(ratio_numerator) ||
+  u64_le(ratio_denominator) ||
+  L(UTF8(mode)) ||
+  u16_le(band_bps) ||
+  u128_le(base_asset_tag_lo) ||
+  u128_le(base_asset_tag_hi) ||
+  u128_le(quote_asset_tag_lo) ||
+  u128_le(quote_asset_tag_hi)
+)
+```
+
+Its three fields are consecutive little-endian 128-bit digest limbs. Epoch and ratio terms are nonzero; `mode` is `at_nav`, `at_nav_with_band`, or `negotiated`; `band_bps ≤ 10000`.
+
+### Swap and private-egress action bindings
+
+The swap action sequence is, in order:
+
+```text
+const_field("proof_system:postfiat.privacy.asset-orchard-halo2.v1")
+const_field("circuit:asset_orchard.swap.pricing_bound.v3")
+const_field("schema:postfiat-asset-orchard-swap-action-v2")
+const_field("pool:asset-orchard-v1")
+const_field("note_version:1")
+swap_instance[0] ... swap_instance[25]
+const_field("pricing_claim_version:1")
+```
+
+Apply `Poseidon2("postfiat.asset_orchard.h_action.v1", sequence)`. The two outputs occupy swap rows 26–27. The 64-byte swap-binding hash is `field_enc(output[0]) || field_enc(output[1])`.
+
+The private-egress action-context sequence is:
+
+```text
+const_field("proof_system:postfiat.privacy.asset-orchard-halo2.v1")
+const_field("circuit:asset_orchard.private_egress.v1")
+const_field("schema:postfiat-asset-orchard-private-egress-action-v1")
+const_field("pool:asset-orchard-v1")
+const_field("note_version:1")
+one_note_instance[0] ... one_note_instance[10]
+```
+
+Apply `Poseidon2("postfiat.asset_orchard.private_egress.h_action.v1", sequence)`. Its outputs are one-note rows 11–12; their concatenated field encodings form the 64-byte private-egress action-binding hash.
+
+The private-egress exit-binding sequence is:
+
+```text
+const_field("proof_system:postfiat.privacy.asset-orchard-halo2.v1")
+const_field("circuit:" || supported_recorded_circuit_id)
+const_field("schema:postfiat-asset-orchard-private-egress-action-v1")
+const_field("pool:" || pool_id)
+const_field("note_version:1")
+text_to_field("private_egress.chain_id", chain_id)
+bytes_to_field("private_egress.genesis_hash", genesis32)
+Base(protocol_version)
+pool_domain
+text_to_field("private_egress.to", recipient)
+text_to_field("private_egress.asset_id", asset_id)
+Base(amount)
+Base(fee)
+text_to_field("private_egress.policy_id", policy_id)
+text_to_field("private_egress.disclosure_hash", disclosure_hash)
+```
+
+Apply `Poseidon2("postfiat.asset_orchard.private_egress.exit_binding.v1", sequence)`. Concatenate its two field encodings to obtain the 64-byte exit-binding hash used in rows 9–10 and the private-withdrawal signature.
+
+### Private-primary output action and binding
+
+`output_validity_action` is compact `serde_json::to_vec` output with this exact field order:
+
+```text
+version
+schema
+pool_id
+proof_system_id
+circuit_id
+pool_domain
+anchor
+nullifier
+randomized_verification_key
+asset_tag_lo
+asset_tag_hi
+amount
+fee
+exit_binding_hash
+proof
+spend_authorization_signature
+```
+
+Consensus serializes the parsed action in declaration order without whitespace for this hash. The outer transport JSON may have different formatting. Each value uses its declared Rust serde representation; `asset_tag_lo` and `asset_tag_hi` use the hexadecimal `u128` serializer. The resulting complete JSON byte string, not a parsed or normalized object, is bound below and included length-prefixed in the signature preimage.
+
+The primary binding contains these fields in exact order:
+
+```text
+1  const_field("proof_system:postfiat.privacy.asset-orchard-halo2.v1")
+2  const_field("circuit:" || recorded_circuit_id)
+3  const_field("schema:" || primary_schema)
+4  const_field("pool:" || pool_id)
+5  const_field("note_version:1")
+6  text_to_field("private_primary_issue.chain_id", chain_id)
+7  bytes_to_field("private_primary_issue.genesis_hash", genesis32)
+8  Base(protocol_version)
+9  pool_domain
+10 text_to_field("private_primary_issue.route_id", route_id)
+11 text_to_field("private_primary_issue.settlement_asset_id", settlement_asset_id)
+12 text_to_field("private_primary_issue.native_nav_asset_id", native_nav_asset_id)
+13 text_to_field("private_primary_issue.subscriber", subscriber)
+14 text_to_field("private_primary_issue.ethereum_recipient", ethereum_recipient)
+15 bytes_to_field("private_primary_issue.reservation_id", raw_48_bytes(reservation_id))
+16 bytes_to_field("private_primary_issue.subscription_nonce", raw_32_bytes(subscription_nonce))
+17 Base(route_epoch)
+18 Base(policy_epoch)
+19 bytes_to_field("private_primary_issue.policy_hash", raw_48_bytes(policy_hash))
+20 Base(pricing_nav_epoch)
+21 bytes_to_field("private_primary_issue.pricing_reserve_packet_hash",
+                  raw_48_bytes(pricing_reserve_packet_hash))
+22 Base(mint_amount_atoms)
+23 Base(settlement_value_atoms)
+24 Base(expires_at_height)
+25 output_commitment
+26 encrypted_output_hash[0]
+27 encrypted_output_hash[1]
+28 encrypted_output_hash[2]
+29 Base(settlement_asset_tag_lo)
+30 Base(settlement_asset_tag_hi)
+31 Base(native_nav_asset_tag_lo)
+32 Base(native_nav_asset_tag_hi)
+33 bytes_to_field("private_primary_issue.output_validity_action",
+                  compact_output_validity_action_json)
+```
+
+Compute the three ciphertext limbs at output index 0. Use `Poseidon2("postfiat.asset_orchard.private_primary_issue.binding.v1", fields)` for issue and `Poseidon2("postfiat.asset_orchard.private_primary_redeem.binding.v1", fields)` for redemption. The 64-byte expected binding is the two output field encodings in order.
+
+### Disclosed-withdrawal authorization
+
+The disclosed signature preimage is:
+
+```text
+ASCII("postfiat.asset_orchard.disclosed_egress.sighash.v1") ||
+u16_le(1) ||
+L("postfiat-asset-orchard-disclosed-egress-v1") ||
+L(chain_id) || genesis32 || u32_le(protocol_version) ||
+L(pool_id) || pool_domain ||
+L(recipient) || L(asset_id) || u64_le(amount) ||
+output_commitment || nullifier ||
+compressed_ak || scalar_enc(alpha) || compressed_rk
+```
+
+Hash once with SHA3-256 and verify under `rk`.
+
+### CommitIvk and accounting commitments
+
+For nonidentity `ak`, let `ak_x` be its affine x-coordinate. Orchard `CommitIvk` is Sinsemilla `CommitDomain("z.cash:Orchard-CommitIvk").short_commit` over the first 255 little-endian bits of `ak_x`, followed by the first 255 little-endian bits of `nk`, with blinding scalar `rivk`. The result is `ivk`, and:
+
+```text
+pk_d = [ivk]g_d
+```
+
+For accounting tag `tag`, amount `v > 0`, and scalar blinding `r`:
+
+```text
+G_tag = PallasHashToCurve(
+  "postfiat.asset_orchard.swap_accounting.value_commitment_g.v1",
+  u128_le(tag.lo) || u128_le(tag.hi)
+)
+H = PallasHashToCurve(
+  "postfiat.asset_orchard.swap_accounting.value_commitment_h.v1",
+  ASCII("H")
+)
+ValueCommitment = [v]G_tag + [r]H
+```
+
+
+### Public interoperability example
+
+These are encoding inputs. They do not describe a payment. Use the Orchard SpendAuth generator for all public points, pool domain 1, anchor 2, nullifiers 3 and 4, output commitments 5 and 6, and the single-byte ciphertexts ASCII A and B. Use the tag limbs (1, 2) and (3, 4), a unit price, epoch 1, a zero 48-byte reserve packet, mode `at_nav`, band 0 and fee 0. Amount and blinding for the value commitment are both 1. For CommitIvk use `ak = SpendAuthG`, `nk = rivk = 1`.
+
+For the one-note example, use the first key, tag and nullifier with amount 1. For its exit binding, use chain `postfiat-local`, an all-zero 32-byte genesis adapter, protocol version 1, the v1 pool ID and v3 egress ID, recipient `alice`, asset `a651`, policy `default` and a disclosure hash of 96 ASCII zeros. The tag and asset ID are independent inputs to these individual functions. Compare the following lowercase hex bytes. Each long binding line is two consecutive field encodings.
+
+```text
+Pricing SHA3-384  ee55fbf5ad0c872f6dd49aba1e31d79b8a94c61d168a5843a94d324d828a10094a02fbebdbdf06ec60f2e144e47118dd
+Swap binding      612a4fb5222f79ba8750e126325827e260e02229c4479409c915192071fc1d2ba23f128cd99c5af170de1c4e72c85a62608fb1a67ac80ea5dbc4cfabc6b4502f
+Exit binding      bc6115dc743109a38d067e5dc7e28e3af01574c4d3ff78f3ca8219a0eab21f044fed4ed56213e88f1798a9f0b1237674bf7eae8536b5fa328587dd4b3cf24e33
+One-note context  231c8d801fcebd1521ac969562809e8851f049a373982da41a5b770cb779b21ffe5b19caa87c6b99c2334219bbeb83fcb411398d83e36b80854a647196813626
+Value commitment  1765db33559daf1dc818539992e572e729a214856bf2478cadb5c059435c7386
+CommitIvk         9e2eae8b486e60a89e10fb4af2dc72be8c277c533afd93da8c66858ae0e57710
+```
+
+## Public proof instances
+
+Both production circuits use Halo2 with `k = 15`.
+
+### Swap instance: 28 rows
+
+| Rows | Bound fields |
+| --- | --- |
+| 0–1 | Pool domain; anchor |
+| 2–7 | Two nullifiers; then x and y for each randomized verification key |
+| 8–15 | Two output commitments; then three 128-bit ciphertext-hash limbs for each output |
+| 16–22 | Zero fee; two limbs for each public asset tag; price numerator; price denominator |
+| 23–25 | Three pricing-claim-hash limbs |
+| 26–27 | Two action-hash elements |
+
+The R11 action hash absorbs exactly 32 fields: five proof-context constants, rows 0–25, and the pricing-claim version constant. The host and circuit must construct the same sequence. See `asset_orchard.rs:2774,4021`.
+
+### One-note instance: 13 rows
+
+| Row | Bound field |
+| --- | --- |
+| 0 | Pool domain |
+| 1 | Anchor |
+| 2 | Nullifier |
+| 3 | Randomized verification key x-coordinate |
+| 4 | Randomized verification key y-coordinate |
+| 5 | Public asset-tag low limb |
+| 6 | Public asset-tag high limb |
+| 7 | Public amount |
+| 8 | Fee |
+| 9 | Exit-binding hash element 0 |
+| 10 | Exit-binding hash element 1 |
+| 11 | Action-context element 0 |
+| 12 | Action-context element 1 |
+
+Current implementation: `asset_orchard.rs:2679`.
+
+The proof-context label remains stable where the public row shape is unchanged. Swap v5 retains `circuit:asset_orchard.swap.pricing_bound.v3`. Private-withdrawal v3 retains `circuit:asset_orchard.private_egress.v1`. The signed recorded circuit ID remains generation-specific.
+
+## Signature preimages
+
+### Swap spend signature
+
+Hash the following concatenation once with SHA3-256:
+
+1. Raw ASCII `postfiat.asset_orchard.swap.sighash.v1`, `u16_le(1)`, `L(chain_id)`, `genesis32`, `u32_le(protocol_version)`.
+2. `L(pool_id)`, `L(proof_system_id)`, `L(recorded_circuit_id)`, `L(action_schema)`.
+3. Pool domain, anchor, both nullifiers, both compressed randomized keys, both output commitments.
+4. `L(first_raw_ciphertext)`, `L(second_raw_ciphertext)`.
+5. Two input accounting records, then two output accounting records. Each record is `L(output_commitment_hex_text) || L(value_commitment_hex_text)`.
+6. Raw 64-byte swap-binding hash and `u64_le(fee)`. The fee must be zero.
+
+Current implementation: `asset_orchard.rs:3273`.
+
+### Private-withdrawal spend signature
+
+Hash the following concatenation once with SHA3-256:
+
+1. Raw ASCII `postfiat.asset_orchard.private_egress.sighash.v1`.
+2. `u16_le(1)`.
+3. `L(ASSET_ORCHARD_PRIVATE_EGRESS_ACTION_SCHEMA_V1)`.
+4. `L(chain_id)`, `genesis32`, `u32_le(protocol_version)`.
+5. `L(pool_id)`, `L(ASSET_ORCHARD_PROOF_SYSTEM_ID_V1)`, `L(supported recorded circuit ID)`.
+6. Pool domain, anchor.
+7. `L(recipient)`, `L(asset_id)`, `u64_le(amount)`, `u64_le(fee)`.
+8. `L(policy_id)`, `L(disclosure_hash)`.
+9. Nullifier and compressed randomized verification key.
+10. `u128_le(asset_tag_lo)`, `u128_le(asset_tag_hi)`.
+11. Raw exit-binding hash.
+
+Verify under the public randomized verification key. See `asset_orchard.rs:3366`.
+
+### Private-primary spend signature
+
+Use the ASCII domain `postfiat.asset_orchard.private_primary_redeem.sighash.v1` for redemption or `postfiat.asset_orchard.private_primary_issue.sighash.v1` for issue. Hash this concatenation once with SHA3-256:
+
+1. Selected domain and `u16_le(1)`.
+2. `L(action_schema)`, `L(chain_id)`, `genesis32`, `u32_le(protocol_version)`.
+3. `L(pool_id)`, `L(proof_system_id)`, `L(recorded_circuit_id)`.
+4. Pool domain, anchor, nullifier and compressed randomized verification key.
+5. `L(route_id)`, `L(settlement_asset_id)`, `L(native_nav_asset_id)`.
+6. `L(subscriber)`, `L(ethereum_recipient)`, `L(reservation_id)`, `L(subscription_nonce)`.
+7. `u64_le(route_epoch)`, `u64_le(policy_epoch)`, `L(policy_hash)`.
+8. `u64_le(pricing_nav_epoch)`, `L(pricing_reserve_packet_hash)`.
+9. `u64_le(mint_amount_atoms)`, `u64_le(settlement_value_atoms)`, `u64_le(expires_at_height)`.
+10. Output commitment.
+11. `L(encrypted_output)`, `L(output_validity_action)`.
+12. Settlement asset-tag low and high limbs, then native NAV asset-tag low and high limbs, each as little-endian 128-bit integers.
+13. Raw expected binding.
+
+The encrypted output contributes decoded bytes. The output-validity action contributes its compact Rust `serde_json::to_vec` serialization, including the defined field order. See `asset_orchard.rs:3425`.
+
+## Evidence for this revision
+
+Use the named main commit for implementation tests. The specification branch `superstructure/manifests` contains the component checker and the debug Lean package. Earlier code on that branch can return success from a Cargo filter with **zero matching tests**. Check the reported count.
+
+| Evidence | Where to check it |
+| --- | --- |
+| Deposit and disclosed-exit boundary | `cargo test -p postfiat-node --lib asset_orchard_ingress_v2_binding_enforced_after_activation_and_replays_before` and `cargo test -p postfiat-node --lib asset_orchard_disclosed_egress_runs_governed_policy_check_after_activation` |
+| Gate constraints and cutover | `cargo test -p postfiat-privacy-orchard --lib soundness_review_tests` and `cargo test --release -p postfiat-node --lib asset_orchard_sound_circuits_cutover_tests` |
+| Full primary proof, explicitly enabled | `cargo test --release -p postfiat-privacy-orchard --lib private_primary_issue_builder_proves_exact_output_and_verifies_both_proofs -- --ignored` |
+| Wallet readiness and the two activation boundaries | `node --test wallet-web/src/lib/shielded-navswap.test.js` |
+| Map structure and checker tests | `scripts/check-superstructure` and `python3 scripts/test-check-superstructure.py` |
+
+Five selected node tests exercised deposit binding, disclosed withdrawal policy, atomic circuit selection, replay version selection and status parity. All 15 focused circuit-constraint tests passed. A release-mode private primary issue produced and verified both proofs. The 16 key-pin checks, 19 browser tests, gateway admission regression, vendor-provenance regression and 56 checker tests passed. These are local results. No live action or archived-chain replay was run for this revision.
+
+**Independent review, 5 December 2026.** The checker reports **0 of 3** required reviews passed. The spec fact-check and constraint-soundness review have no passing record. The recorded code review is marked non-independent. There is no recorded third-party circuit audit or Lean proof for Asset-Orchard. The debug model and writing score do not fill those review slots. [Component requirements](https://github.com/postfiatorg/postfiatl1v2/blob/af17ad9ed0fa93aa0eab924961e39a2cd2fb7103/superstructure/orchard/component.toml)
