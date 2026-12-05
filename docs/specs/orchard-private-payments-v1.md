@@ -1,16 +1,12 @@
-# Orchard Private Payments Conformance Specification v1.1
+# Orchard private payments v1.1
 
 A user can deposit public value into Asset-Orchard, swap two private whole notes, withdraw privately or by disclosing a note, and privately issue or redeem a NAVCoin where the route permits it. A swap works without splitting either note: one private selector exchanges the two complete asset-and-value pairs. Because both outputs preserve whole input values, no value remains for a proof fee; the proof fee is therefore exactly zero.
-
-Deposits reveal the asset, amount, sender and commitment. A bound deposit also exposes its diversified address points `g_d` and `pk_d` in the opening. Private withdrawals reveal the recipient, asset and amount. Disclosed withdrawals additionally reveal the note opening and authorization data. A swap proof hides both amounts. At the public price, a known base amount fixes the quote. A known quote can correspond to several base amounts because the calculation rounds down. Private-primary actions reveal both assets and amounts, and their output-validity proof exposes the new note’s nullifier.
-
-## Scope and assurance
 
 This specification governs Asset-Orchard consensus verification, state transitions, reference-client behavior, governance scheduling, Remote Procedure Call (RPC) permissions and related public-ledger checks. Implementation and test references use main revision `cd480946c5ea48a96d1ca20aafbcfe77341dc210`.
 
 The recorded activation applies only where chain governance sets the required heights. Earlier deposits and proofs were accepted under weaker checks; activation does not reopen them, and this specification does not assert that any earlier note is invalid. Per-asset balances cap aggregate withdrawals but cannot prove that every historical note is individually backed. If the older notes promise more than the pool holds, even a valid note may be left without funds for redemption. No audit opening all pre-cutover devnet-2 notes is recorded. The height-1900 pool report counted 177 outputs and 165 nullifiers. It did not establish the value of each note. [Pool observation](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/docs/privacy/overview.md#L62)
 
-The cryptographic claims remain conditional on correct circuits, signatures, hashes, keys and atomic state application. The Orchard component records **0 of 3 required reviews passed**. Its code review is non-independent. The spec fact-check and circuit-soundness review have no passing record. [Manifest-branch requirements](https://github.com/postfiatorg/postfiatl1v2/blob/af17ad9ed0fa93aa0eab924961e39a2cd2fb7103/superstructure/orchard/component.toml)
+These verification rules assume correct circuits, signatures, hashes, keys and atomic state application. The Orchard component records **0 of 3 required reviews passed**. Its code review is non-independent. The spec fact-check and circuit-soundness review have no passing record. [Manifest-branch requirements](https://github.com/postfiatorg/postfiatl1v2/blob/af17ad9ed0fa93aa0eab924961e39a2cd2fb7103/superstructure/orchard/component.toml)
 
 ## Which rules are in force
 
@@ -18,11 +14,19 @@ On 3 December 2026 all six `postfiat-wan-devnet-2` validators ran the `train-a-r
 
 No H or S is recorded for another deployed chain, including mainnet. Fixtures choose their own heights. Public submission was off on all six validators on 23 November. That RPC permission is independent of the December consensus activations. [Network status][source-2]
 
-## Concepts and reading map
+## Notes and actions
 
 A **note** commits to one canonical asset identifier, one amount in `[1, 2⁶⁴−1]`, an owner and note randomness. Its commitment is stored with an opaque ciphertext. A spend proves membership under a retained Merkle-tree root, called an **anchor**, and publishes a deterministic **nullifier** that may be accepted only once. A **NAVCoin** is issued against governed net asset value; its **settlement asset** pays for issue and is returned on redemption. A **primary action** performs that issue or redemption. A **reserve packet** supports pricing for an epoch, a **band** is an allowed basis-point deviation, and an **FX fix** is a governed negotiated rate with validity and fill limits. **B23** is a facility requiring public redemption. The **post-quantum (PQ) pool**, upstream Orchard pool, cleartext debug pool and Asset-Orchard are separate ledgers; the upstream **turnstile** counts public value entering or leaving upstream Orchard.
 
-For a node, start with the activation tables and the rules for its action. For a wallet, also use R29–R37 and the wallet format. Reviewers can go directly from each row in the repair index to its rule, code and regression. A dagger (†) marks a test that runs only when explicitly enabled.
+| Action | Public consensus data | Remains hidden | Linkability | Governing rules |
+| --- | --- | --- | --- | --- |
+| Deposit | Burn sender, asset, amount, output commitment and ciphertext; a bound deposit also publishes `g_d`, `pk_d`, `rho`, `psi` and `rcm` | Spending keys, `nk`, `rivk`, note seed and nullifier | Reused address points can link bound deposits. The commitment is linked to the public burn | R19, R20, R29 |
+| Swap | Domain, anchor, nullifiers, randomized keys, output commitments and ciphertexts, accounting commitments, asset-tag limbs, price ratio and pricing claim | Note openings, proof witnesses and amounts in isolation | Nullifiers link repeated attempts. A known base amount fixes the quote. Floor rounding can leave several possible base amounts for a known quote | R7–R18 |
+| Private withdrawal | Recipient, asset, amount, policy data, nullifier, randomized key and proof statement | Note opening, owner keys and Merkle path | The public exit is linked to its nullifier, but the spent commitment is not opened | R15, R17, R20–R22 |
+| Disclosed withdrawal | Recipient, asset, amount, note opening, nullifier and authorization data | Spend signing key and note seed | The note is opened; reused keys or address material can link other actions | R15, R20, R22–R23 |
+| Private-primary issue or redemption | Route, parties, both assets and quantities, epochs, policy and pricing references, spent nullifier, output commitment and ciphertext, output-validity statement and binding | Input-note opening, spending keys and output-note opening | The published output nullifier links the new note to its later spend | R13, R15–R17, R20, R24, R38–R41 |
+
+The numbered rules name the responsible actor. “Must” states a requirement. For a node, start with the activation tables and the rules for its action. For a wallet, also use R29–R37 and the wallet format. Reviewers can go directly from each row in the repair index to its rule, code and regression. A dagger (†) marks a test that runs only when explicitly enabled.
 
 ## Repairs merged to main and where the spec states them
 
@@ -264,6 +268,16 @@ A claim of `101,500,000/100,000,000` against `101,234,567/100,000,000` differs b
 
 [`verify.rs:1174`][source-91] · [`orchard_state_application.rs:1941`][source-121] · [`private_primary_issue_builder_proves_exact_output_and_verifies_both_proofs`][source-122] †
 
+**Primary-market calculation (R24, R39).** Let `m` be NAV atoms, `P` the finalized NAV per unit, and `A = 10^native_precision`. Start with `N = m × P` and `D = A`. If both asset valuation units have known but different scales, multiply `N` by the settlement scale and `D` by the NAV scale. A `usd_1eK` unit has scale `10^K`. For `usdc` or `micro_usd` use `10^settlement_precision`. Unrecognized units leave the starting ratio unchanged. Arithmetic is checked and the result must fit a `u64`.
+
+| Operation | NAV principal `V` | Exact settlement atoms in the action |
+| --- | --- | --- |
+| Issue | `ceil(N/D)` | `ceil(V × issue_multiplier_bps / 10000)` |
+| Redeem before vault safety | `ceil(N/D)` | `floor(V × redeem_multiplier_bps / 10000)` |
+| Redeem from vault safety | `floor(N/D)` | `floor(V × redeem_multiplier_bps / 10000)` |
+
+For example, if `N/D = 100.2`, the issue multiplier is 10,100 bps and the redemption multiplier is 9,900 bps, issue costs 103 atoms. Redemption returns 99 atoms before vault safety and 99 after. The reserve principal changes from 101 to 100 at the cutover. With both multipliers at 10,000 bps the same input pays out 101 before and 100 after. Redemption requires sufficient subscription-funded principal for `V`. Route, policy, price, capacity, nonce, expiry and B23 checks still apply. [Scale conversion](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/execution/src/nav_vault_asset_execution.rs#L249) · [Issue](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/execution/src/nav_vault_asset_execution.rs#L5443) · [Redemption](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/execution/src/nav_vault_asset_execution.rs#L5631)
+
 <a id="rule-r25"></a>
 
 **R25. Pause handling.** *Consensus node.* For a non-atomic batch, apply the pause check at every height. For an atomic batch, first require an assigned `shielded_atomic_batch_activation_height` and an including height at or above it. Then, for either batch form, reject if `orchard_pool_paused` is true unless the batch is atomic and every action is a PQ payment. A refusal leaves state unchanged.
@@ -374,7 +388,7 @@ A claim of `101,500,000/100,000,000` against `101,234,567/100,000,000` differs b
 
 ## Information and guarantee boundaries
 
-The node checks the ciphertext size and its binding to the action. It does not decrypt them or prove recipient recovery, exclusive custody or deletion by a builder. The reference builder may know both parties’ note and spending material. A saved valid wallet note can remain spendable even if its on-chain ciphertext is unavailable.
+The node checks the ciphertext size and its binding to the action. It does not decrypt notes or prove recipient recovery, exclusive custody or deletion by a builder. The reference builder may know both parties’ note and spending material. A saved valid wallet note can remain spendable even if its on-chain ciphertext is unavailable.
 
 A disclosed withdrawal publishes `nk`, `rivk`, `ak`, `alpha`, `rk`, the opening and signature, but not the spend signing key or seed. Linkability depends on whether keys are reused; the reference wallet derives a note’s material from its 32-byte seed. A primary output’s published nullifier links its later spend. Public accounting records enforce point-sum consistency but do not independently authenticate private input references.
 
@@ -384,7 +398,32 @@ The debug Lean model proves limited one-time-spend and aggregate-conservation pr
 
 ## Wire specification
 
-Use these encodings for cross-implementation checks. The [reference wallet format](orchard-private-payments-v1-wire.md) defines note plaintext, encryption and recovery.
+Use these encodings for cross-implementation checks. The [reference wallet format](orchard-private-payments-v1-wallet-format.md) defines note plaintext, encryption and recovery.
+
+### Action encoding
+
+A batch tags each action with a JSON `kind`. Deposit uses `asset_orchard_ingress_v2`. A swap uses `shielded_swap_v1` and a string named `swap_json` containing the serialized swap proof action. Disclosed and private withdrawals use `asset_orchard_egress_v1` and `asset_orchard_private_egress_v1`. Primary actions use `asset_orchard_private_primary_issue_v1` or `asset_orchard_private_primary_redeem_v1`. [Batch variants](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/types/src/shielded_bridge_governance.rs#L696)
+
+The table gives the complete member list for each record. `version` and `band_bps` are unsigned 16-bit JSON integers. Other fields in the integer column are unsigned 64-bit JSON integers. Tag limbs are strings of exactly 32 hexadecimal digits. The transport decoder accepts either case for these digits; the canonical serializer emits lowercase. Other fixed-byte cryptographic values use their own validated hex encodings. Transport member order does not affect the signed bytes. The typed primary output action is reserialized in declaration order as specified below.
+
+| Record | JSON integers | Tag limbs | Other JSON strings | Objects and arrays |
+| --- | --- | --- | --- | --- |
+| Deposit payload | `amount` | — | `pool_id`, `asset_id`, `output_commitment`, `encrypted_output` | `burn_transaction`, `commitment_opening` |
+| Deposit opening | — | — | `g_d`, `pk_d`, `rho`, `psi`, `rcm` | — |
+| Swap proof action | `version`, `fee` | — | `schema`, `pool_id`, `proof_system_id`, `circuit_id`, `pool_domain`, `anchor`, `swap_binding_hash`, `proof` | `nullifiers`, `randomized_verification_keys`, `output_commitments`, `encrypted_outputs`, `accounting_inputs`, `accounting_outputs`, `pricing_claim`, `spend_authorization_signatures` |
+| Accounting record | — | — | `output_commitment`, `value_commitment` | — |
+| Pricing claim | `nav_epoch`, `ratio_numerator`, `ratio_denominator`, `band_bps` | `base_asset_tag_lo`, `base_asset_tag_hi`, `quote_asset_tag_lo`, `quote_asset_tag_hi` | `reserve_packet_hash`, `mode` | — |
+| Disclosed withdrawal | `amount` | — | `pool_id`, `to`, `asset_id`, `output_commitment`, `nullifier`, `nk`, `rivk`, `spend_auth_verification_key`, `spend_auth_randomizer`, `randomized_verification_key`, `spend_authorization_signature` | `note` |
+| Disclosed note | `value` | `asset_tag_lo`, `asset_tag_hi` | `diversifier`, `g_d`, `pk_d`, `rho`, `psi`, `rcm` | — |
+| Private withdrawal | `version`, `amount`, `fee` | `asset_tag_lo`, `asset_tag_hi` | `schema`, `pool_id`, `to`, `asset_id`, `policy_id`, `disclosure_hash`, `proof_system_id`, `circuit_id`, `pool_domain`, `anchor`, `nullifier`, `randomized_verification_key`, `exit_binding_hash`, `proof`, `spend_authorization_signature` | — |
+| One-note proof action | `version`, `amount`, `fee` | `asset_tag_lo`, `asset_tag_hi` | `schema`, `pool_id`, `proof_system_id`, `circuit_id`, `pool_domain`, `anchor`, `nullifier`, `randomized_verification_key`, `exit_binding_hash`, `proof`, `spend_authorization_signature` | — |
+| Primary issue or redemption | `version`, `route_epoch`, `policy_epoch`, `pricing_nav_epoch`, `mint_amount_atoms`, `settlement_value_atoms`, `expires_at_height` | `settlement_asset_tag_lo`, `settlement_asset_tag_hi`, `native_nav_asset_tag_lo`, `native_nav_asset_tag_hi` | `schema`, `pool_id`, `route_id`, `subscriber`, `ethereum_recipient`, `reservation_id`, `subscription_nonce`, `policy_hash`, `pricing_reserve_packet_hash`, `output_commitment`, `encrypted_output`, `output_validity_action_json`, `proof_system_id`, `circuit_id`, `pool_domain`, `anchor`, `nullifier`, `randomized_verification_key`, `primary_binding_hash`, `proof`, `spend_authorization_signature` | — |
+
+For a swap, each vector of input or output data has two entries in its prescribed order. The four accounting records are two inputs followed by two outputs in the signature. The signed burn contains `unsigned`, `algorithm_id`, `public_key_hex` and `signature_hex`. The burn is verified under the public-asset transaction rules. The deposit builder omits an absent opening. An outer primary payload carries `output_validity_action_json` as JSON text inside a string. Consensus parses the one-note proof action and signs its compact typed encoding. [Signed burn](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/types/src/transactions_mempool_receipts.rs#L4664) · [Hex-limb decoder](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard.rs#L228)
+
+### Proof system and parameter selection
+
+Asset-Orchard uses the vendored Halo2 0.3.2 verifier over Vesta, with Pasta curves 0.5.1, Orchard 0.14.0, Sinsemilla 0.1.0 and RedDSA 0.5.1. The native verifier uses `SingleVerifier` and `Blake2bRead<vesta::Affine, Challenge255<_>>`. Both production circuits use the pinned K=15 parameters. For a post-S action load the matching active swap or private-egress verifying-key assembly. Historical key files are selected only by R13. [Dependency versions](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/Cargo.lock) · [Swap verifier](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard_action_builders.rs#L331) · [One-note verifier](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard_action_builders.rs#L1003) · [Pinned artifacts](https://github.com/postfiatorg/postfiatl1v2/tree/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/artifacts)
 
 ## Common encodings
 
@@ -713,6 +752,18 @@ H = PallasHashToCurve(
   ASCII("H")
 )
 ValueCommitment = [v]G_tag + [r]H
+```
+
+### Complete public swap vector
+
+The fixture exchanges 10 `a651` atoms for 20 `pfUSDC` atoms at `2/1`. Both input commitments are in its two-leaf tree. With no fee or change, the outputs carry the full 20- and 10-atom values to their new owners. The R8 remainder and slack are both zero. Here the base amount fixes the quote amount exactly.
+
+The pinned builder created two notes, encrypted the outputs, proved the v5 swap and signed its digest. A second process read back the saved action, verified its proof and both signatures, and rebuilt all 28 public rows. A separate Python encoder reproduced the signature digest, the two ciphertext digests, the pricing digest and the corresponding instance rows. The fixture specifies the isolated chain domain, all public fields, actual proof, signatures and each expected row. Reproving may change randomized bytes. An independent verifier must accept the stored bytes and reproduce the stated digest. No validator or ledger accepted this local example. [Public swap and expected rows](fixtures/orchard-swap-v5-public.json)
+
+```text
+signature digest   e419793977e5726e5b1de4b5f83d06478b827111192f1e17769dc1cbb9fbc881
+instance row 0     6dae7f9cc03d6203629fb864db02a6d6bb3116b6f1f300eaf29d5cc8f88f530b
+instance row 27    70c1de289304771a4dc9cee5d4c339bee198cb9e9702ec9104e74ca22dabfd22
 ```
 
 ### Public interoperability example
