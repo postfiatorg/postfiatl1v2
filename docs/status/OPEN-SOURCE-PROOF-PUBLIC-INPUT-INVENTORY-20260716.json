@@ -1314,7 +1314,7 @@
       "status": "guest identity committed from two matching reproducible builds; no proof generated and no verifier constructed with this key yet",
       "proof_system_id": "sp1-pft-lane-export-v1",
       "program_vkey": "0x00dbea750fa75b0101625b7ab5c8949a14f3227a2eee3da68f6c46c9882c4fe7",
-      "elf_sha256": "6738a844605fe17aa027370778f2f57ca0098fdf17f547972059f0ab157bbdfb",
+      "elf_sha256": "39a7df4e60d4146b40a62570fa02ae95e1f823f4929c10c281a4b6c81b485941",
       "program": "programs/pft-lane-export",
       "withdrawal_public_values_schema": "postfiat.pfusdc.egress_public_values.v1",
       "checkpoint_public_values_schema": "postfiat.pfusdc.checkpoint_public_values.v1",
