@@ -151,6 +151,7 @@ fn unix_ms_now() -> u64 {
 pub(super) type TransportCatchUpSource = Arc<TransportCatchUpSession>;
 
 pub(super) struct TransportCatchUpSession {
+    stop: Arc<std::sync::atomic::AtomicBool>,
     topology: NetworkTopology,
     local_node_id: String,
     target: String,
@@ -179,8 +180,10 @@ impl TransportCatchUpSession {
         local_node_id: String,
         target: String,
         local_template: StatusReport,
+        stop: Arc<std::sync::atomic::AtomicBool>,
     ) -> TransportCatchUpSource {
         Arc::new(Self {
+            stop,
             topology,
             local_node_id,
             target,
@@ -247,14 +250,26 @@ impl TransportCatchUpSession {
     }
 
     fn exchange_on(
+        &self,
         stream: &mut TcpStream,
         request: &TransportCatchUpReadRequest,
+        timeout_ms: u64,
     ) -> Result<String, String> {
-        write_json_line(stream, request)?;
+        if self.stop.load(Ordering::Acquire) {
+            return Err("transport catch-up stopped".to_string());
+        }
+        set_stream_timeout(stream, timeout_ms)?;
+        write_json_line(&mut standalone_transport_writer(stream)?, request)?;
         stream
             .flush()
             .map_err(|error| format!("transport catch-up read flush failed: {error}"))?;
-        read_transport_line(stream, "transport catch-up read response")
+        read_transport_line_detailed(
+            stream,
+            "transport catch-up read response",
+            None,
+            Some(&self.stop),
+        )
+        .map_err(TransportLineReadError::into_message)
     }
 
     /// One read, on the session's connection (opened once, reused).
@@ -273,92 +288,83 @@ impl TransportCatchUpSession {
         })?;
         let peer_address = socket_address(&peer.host, peer.p2p_port);
         for attempt in 0..40u64 {
+            if self.stop.load(Ordering::Acquire) {
+                return Err("transport catch-up stopped".to_string());
+            }
             let mut request = self.signed_request(data_dir, method, &params)?;
-            let mut slot = self
+            let cached = self
                 .stream
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let reusable = slot
-                .as_ref()
-                .is_some_and(|(_, used)| *used < CATCH_UP_REQUESTS_PER_CONNECTION);
-            if !reusable {
-                *slot = None;
-            }
-            let mut line = None;
-            if reusable {
-                let (stream, used) = slot.as_mut().expect("checked above");
-                *used += 1;
-                match Self::exchange_on(stream, &request) {
-                    Ok(answer) => line = Some(answer),
-                    Err(_) => {
-                        *slot = None;
-                        // Fresh nonce before reconnecting so a request already
-                        // received by the server before disconnect is not
-                        // refused as replayed.
-                        request = self.signed_request(data_dir, method, &params)?;
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            let mut answer = None;
+            if let Some((mut stream, used)) = cached {
+                if used < CATCH_UP_REQUESTS_PER_CONNECTION
+                    && !crate::transport_runtime::pooled_transport_stream_closed(&stream)
+                {
+                    match self.exchange_on(&mut stream, &request, timeout_ms) {
+                        Ok(line) => answer = Some((line, stream, used + 1)),
+                        Err(error) if self.stop.load(Ordering::Acquire) => return Err(error),
+                        Err(_) => request = self.signed_request(data_dir, method, &params)?,
                     }
                 }
             }
-            let line = match line {
-                Some(line) => line,
+            let (line, stream, used) = match answer {
+                Some(answer) => answer,
                 None => {
                     let mut stream = connect_transport_stream(
                         &peer_address,
                         timeout_ms,
                         "transport catch-up read dial",
                     )?;
-                    set_stream_timeout(&stream, timeout_ms)?;
                     self.connections_opened.fetch_add(1, Ordering::Relaxed);
-                    let answer = Self::exchange_on(&mut stream, &request)?;
-                    *slot = Some((stream, 1));
-                    answer
+                    (
+                        self.exchange_on(&mut stream, &request, timeout_ms)?,
+                        stream,
+                        1,
+                    )
                 }
             };
-            drop(slot);
             self.requests_sent.fetch_add(1, Ordering::Relaxed);
-            let response: TransportCatchUpReadResponse = match serde_json::from_str(&line) {
-                Ok(response) => response,
-                Err(error) => {
-                    // A refusal (bad signature, say) closes the connection.
-                    *self
-                        .stream
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-                    return Err(format!(
+            let response: TransportCatchUpReadResponse =
+                serde_json::from_str(&line).map_err(|error| {
+                    format!(
                         "transport catch-up read response parse failed: {error}: {}",
-                        line.trim().chars().take(400).collect::<String>()
-                    ));
-                }
-            };
+                        transport_text(line.trim(), TRANSPORT_DETAIL_BYTES)
+                    )
+                })?;
             if response.schema != TRANSPORT_CATCH_UP_READ_RESPONSE_SCHEMA
                 || response.topology_id != self.topology.topology_id
                 || response.from != self.target
                 || response.request_message_id != request.frame.message_id
             {
-                *self
-                    .stream
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                 return Err(
                     "transport catch-up read response does not answer the request".to_string(),
                 );
             }
-            match (response.result, response.error) {
-                (Some(result), None) => return Ok(result),
-                (None, Some(error)) if error.starts_with(CATCH_UP_RATE_LIMITED) => {
-                    std::thread::sleep(Duration::from_millis((150 * (attempt + 1)).min(1_000)));
+            let outcome = match (response.result, response.error) {
+                (Some(result), None) => Ok(result),
+                (None, Some(error)) => {
+                    Err(transport_text(&error, TRANSPORT_DETAIL_BYTES).to_owned())
                 }
-                (None, Some(error)) => return Err(error),
                 _ => {
-                    *self
-                        .stream
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                     return Err(
                         "transport catch-up read response must carry a result or an error"
-                            .to_string(),
-                    );
+                            .to_owned(),
+                    )
                 }
+            };
+            self.stream
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get_or_insert((stream, used));
+            if outcome
+                .as_ref()
+                .is_err_and(|error| error.starts_with(CATCH_UP_RATE_LIMITED))
+            {
+                std::thread::sleep(Duration::from_millis((150 * (attempt + 1)).min(1_000)));
+            } else {
+                return outcome;
             }
         }
         Err(format!(
@@ -652,17 +658,19 @@ pub(super) fn transport_catch_up_read_answer(
     };
     match outcome {
         Ok(result) => response.result = Some(result),
-        Err(error) => response.error = Some(error),
+        Err(error) => {
+            response.error = Some(transport_text(&error, TRANSPORT_DETAIL_BYTES).to_owned())
+        }
     }
     let mut encoded = serde_json::to_string(&response).map_err(|error| {
         format!("transport catch-up read response serialization failed: {error}")
     })?;
-    if encoded.len() as u64 > MAX_TRANSPORT_FRAME_BYTES {
+    if encoded.len() as u64 >= MAX_TRANSPORT_FRAME_BYTES {
         // The caller halves its window on this code, as it does for rpc-serve.
         response.result = None;
         response.error = Some(format!(
             "rpc_response_too_large: catch-up `{}` answer of {} bytes exceeds {MAX_TRANSPORT_FRAME_BYTES}",
-            request.method,
+            transport_text(&request.method, TRANSPORT_KIND_BYTES),
             encoded.len()
         ));
         encoded = serde_json::to_string(&response).map_err(|error| {
@@ -990,6 +998,7 @@ impl Drop for CatchUpInProgressGuard {
     }
 }
 pub(super) struct ValidatorCatchUpWorker {
+    handle: Option<std::thread::JoinHandle<()>>,
     stop: Arc<std::sync::atomic::AtomicBool>,
     signal: Arc<ValidatorCatchUpSignal>,
 }
@@ -1013,7 +1022,7 @@ impl ValidatorCatchUpWorker {
         let thread_stop = Arc::clone(&stop);
         let thread_signal = Arc::clone(&signal);
         let timeout_ms = timeout_ms.clamp(1, VALIDATOR_CATCH_UP_TIMEOUT_MAX_MS);
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name(format!(
                 "validator-catch-up-{}",
                 transport_artifact_component(&local_node_id)
@@ -1076,6 +1085,7 @@ impl ValidatorCatchUpWorker {
                             &work_root,
                             timeout_ms,
                             &thread_signal,
+                            &thread_stop,
                         ) {
                             Ok(pass) => {
                                 if !pass.errors.is_empty() {
@@ -1098,7 +1108,11 @@ impl ValidatorCatchUpWorker {
                 }
             })
             .map_err(|error| format!("validator catch-up thread spawn failed: {error}"))?;
-        Ok(Self { stop, signal })
+        Ok(Self {
+            stop,
+            signal,
+            handle: Some(handle),
+        })
     }
 }
 
@@ -1106,6 +1120,9 @@ impl Drop for ValidatorCatchUpWorker {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         self.signal.wake.notify_all();
+        if let Some(worker) = self.handle.take() {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -1129,6 +1146,7 @@ fn validator_pull_catch_up_pass(
     work_root: &Path,
     timeout_ms: u64,
     signal: &ValidatorCatchUpSignal,
+    stop: &Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<ValidatorCatchUpPass, String> {
     static WORK_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let local_template = status(NodeOptions {
@@ -1162,6 +1180,7 @@ fn validator_pull_catch_up_pass(
                     local_node_id.to_string(),
                     peer.clone(),
                     local_template.clone(),
+                    Arc::clone(stop),
                 ),
             )
         })
@@ -1173,6 +1192,9 @@ fn validator_pull_catch_up_pass(
     let mut peer_heights = BTreeMap::<String, u64>::new();
     let mut next = signal.rotation.fetch_add(1, Ordering::Relaxed) as usize;
     while done.len() < peers.len() {
+        if stop.load(Ordering::Acquire) {
+            return Ok(pass);
+        }
         let candidates = peers
             .iter()
             .filter(|peer| !done.contains(*peer))
@@ -1228,7 +1250,10 @@ fn validator_pull_catch_up_pass(
                 } else {
                     non_pruned_error_peers.insert(peer.clone());
                 }
-                pass.errors.push(format!("from `{peer}`: {error}"));
+                pass.errors.push(format!(
+                    "from `{peer}`: {}",
+                    transport_text(&error, TRANSPORT_DETAIL_BYTES)
+                ));
                 done.insert(peer);
             }
         }
@@ -1629,6 +1654,7 @@ mod stranded_population_tests {
             &root.join("work"),
             5_000,
             &signal,
+            &Default::default(),
         );
         for peer in peers {
             peer.join().expect("peer");
@@ -1811,6 +1837,7 @@ mod stranded_population_tests {
             &root.join("work-1"),
             5_000,
             &signal,
+            &Default::default(),
         )
         .expect("pass 1");
         for peer in peers_pass1 {
@@ -1856,6 +1883,7 @@ mod stranded_population_tests {
             &root.join("work-2"),
             5_000,
             &signal,
+            &Default::default(),
         )
         .expect("pass 2");
         peer_pass2.join().expect("peer");

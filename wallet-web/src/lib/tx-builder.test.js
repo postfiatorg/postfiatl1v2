@@ -1,12 +1,14 @@
+import { snapshotQuote } from './quote-review.js';
+import { CHAIN_ID, GENESIS_HASH } from './utils.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { TxBuilder, buildTrustSetOperation } from './tx-builder.js';
+import { TxBuilder, buildTrustSetOperation, encodePaymentMemoFields } from './tx-builder.js';
 import { OWNED_OBJECTS_MAX_RESTARTS, fetchOwnedObjectsSnapshot, parseRpcJson } from './rpc-client.js';
 
 const quote = {
-  chain_id: 'postfiat-wan-devnet',
-  genesis_hash: 'a'.repeat(96),
+  chain_id: CHAIN_ID,
+  genesis_hash: GENESIS_HASH,
   protocol_version: 1,
   from: 'pf-from',
   to: 'pf-to',
@@ -61,6 +63,7 @@ test('sendTransfer without memos uses the existing v1 transfer path', async () =
   const calls = [];
   const signedTransfer = { signed: 'v1' };
   const wasm = {
+    wallet_transaction_id: () => 'tx-v1',
     wallet_sign_transfer(backupJson, quoteJson, intentJson) {
       calls.push([
         'wallet_sign_transfer',
@@ -91,10 +94,10 @@ test('sendTransfer without memos uses the existing v1 transfer path', async () =
   const builder = new TxBuilder(rpc, () => wasm);
   builder.pollReceipt = async (txId, timeoutMs) => {
     calls.push(['pollReceipt', txId, timeoutMs]);
-    return { accepted: true, tx_id: txId };
+    return { accepted: true, code: 'accepted', tx_id: txId };
   };
 
-  const result = await builder.sendTransfer('backup-json', 'pf-from', 'pf-to', 1000);
+  const result = await builder.sendTransfer('backup-json', 'pf-from', 'pf-to', 1000, undefined, snapshotQuote(await builder.quoteTransfer('pf-from', 'pf-to', 1000)));
 
   assert.equal(result.txId, 'tx-v1');
   assert.deepEqual(calls, [
@@ -124,7 +127,7 @@ test('sendTransfer rejects an RPC quote that substitutes the reviewed intent', a
   }));
 
   await assert.rejects(
-    () => builder.sendTransfer('backup-json', 'pf-from', 'pf-to', 1000),
+    async () => builder.sendTransfer('backup-json', 'pf-from', 'pf-to', 1000, undefined, snapshotQuote(await builder.quoteTransfer('pf-from', 'pf-to', 1000))),
     /does not match the reviewed sender, recipient, and amount/,
   );
 });
@@ -133,6 +136,7 @@ test('depositToFastPay signs locally and requires the exact accepted receipt cod
   const calls = [];
   const sourcePubkeyHex = 'ab'.repeat(1952);
   const wasm = {
+    wallet_transaction_id: () => 'owned-deposit-tx',
     wallet_sign_owned_deposit(backupJson, depositJson) {
       calls.push(['wallet_sign_owned_deposit', backupJson, JSON.parse(depositJson)]);
       return { operation: { OwnedDeposit: { signed: 'local-only' } } };
@@ -171,7 +175,7 @@ test('depositToFastPay signs locally and requires the exact accepted receipt cod
     'backup-json',
     'pf-source',
     sourcePubkeyHex,
-    1.25,
+    1.25, snapshotQuote(await builder.quoteDeposit('pf-source', sourcePubkeyHex, 1.25)),
   );
 
   assert.equal(result.receipt.code, 'owned_deposit_applied');
@@ -211,20 +215,22 @@ test('depositToFastPay never treats rejected or unknown receipt code as success'
     },
   };
   const builder = new TxBuilder(rpc, () => ({
+    wallet_transaction_id: () => 'rejected-deposit',
     wallet_sign_owned_deposit() { return { signed: true }; },
   }));
   builder.pollReceipt = async () => ({ accepted: false, code: 'owned_deposit_rejected' });
 
   await assert.rejects(
-    () => builder.depositToFastPay('backup-json', 'pf-source', sourcePubkeyHex, 1),
+    async () => builder.depositToFastPay('backup-json', 'pf-source', sourcePubkeyHex, 1, snapshotQuote(await builder.quoteDeposit('pf-source', sourcePubkeyHex, 1))),
     /requires accepted receipt code owned_deposit_applied/,
   );
 });
 
 test('sendTransfer returns inline finality receipt without polling', async () => {
   const signedTransfer = { signed: 'v1' };
-  const receipt = { accepted: true, tx_id: 'tx-v1' };
+  const receipt = { accepted: true, code: 'accepted', tx_id: 'tx-v1' };
   const wasm = {
+    wallet_transaction_id: () => 'tx-v1',
     wallet_sign_transfer() {
       return signedTransfer;
     },
@@ -251,7 +257,7 @@ test('sendTransfer returns inline finality receipt without polling', async () =>
     throw new Error('pollReceipt should not be called when inline finality includes the receipt');
   };
 
-  const result = await builder.sendTransfer('backup-json', 'pf-from', 'pf-to', 1000);
+  const result = await builder.sendTransfer('backup-json', 'pf-from', 'pf-to', 1000, undefined, snapshotQuote(await builder.quoteTransfer('pf-from', 'pf-to', 1000)));
 
   assert.deepEqual(result.receipt, receipt);
 });
@@ -260,6 +266,7 @@ test('sendTransfer can reuse reviewed quote without a second quote RPC', async (
   const calls = [];
   const signedTransfer = { signed: 'v1' };
   const wasm = {
+    wallet_transaction_id: () => 'tx-v1',
     wallet_sign_transfer(backupJson, quoteJson, intentJson) {
       calls.push([
         'wallet_sign_transfer',
@@ -281,7 +288,7 @@ test('sendTransfer can reuse reviewed quote without a second quote RPC', async (
         result: {
           tx_id: 'tx-v1',
           finality: {
-            local_hot_finality: [{ receipt: { accepted: true, tx_id: 'tx-v1' } }],
+            local_hot_finality: [{ receipt: { accepted: true, code: 'accepted', tx_id: 'tx-v1' } }],
           },
         },
       };
@@ -295,7 +302,7 @@ test('sendTransfer can reuse reviewed quote without a second quote RPC', async (
     'pf-to',
     1000,
     undefined,
-    quote,
+    snapshotQuote(quote),
   );
 
   assert.equal(result.txId, 'tx-v1');
@@ -313,6 +320,7 @@ test('sendTransfer with any memo uses payment v2 signing and finality submit', a
   const calls = [];
   const signedPaymentV2 = { signed: 'v2' };
   const wasm = {
+    wallet_transaction_id: () => 'tx-v2',
     wallet_sign_transfer() {
       throw new Error('wallet_sign_transfer should not be called');
     },
@@ -341,7 +349,7 @@ test('sendTransfer with any memo uses payment v2 signing and finality submit', a
   const builder = new TxBuilder(rpc, () => wasm);
   builder.pollReceipt = async (txId, timeoutMs) => {
     calls.push(['pollReceipt', txId, timeoutMs]);
-    return { accepted: true, tx_id: txId };
+    return { accepted: true, code: 'accepted', tx_id: txId };
   };
 
   const result = await builder.sendTransfer(
@@ -349,7 +357,7 @@ test('sendTransfer with any memo uses payment v2 signing and finality submit', a
     'pf-from',
     'pf-to',
     1000,
-    { memo_type: '', memo_format: '', memo_data: 'test-memo-ghash' },
+    { memo_type: '', memo_format: '', memo_data: 'test-memo-ghash' }, snapshotQuote(await builder.quoteTransfer('pf-from', 'pf-to', 1000, encodePaymentMemoFields({ memo_type: '', memo_format: '', memo_data: 'test-memo-ghash' }))),
   );
 
   const encodedMemos = {
@@ -379,8 +387,9 @@ test('sendTransfer with any memo uses payment v2 signing and finality submit', a
 
 test('sendTransfer with memo returns inline payment v2 finality receipt without polling', async () => {
   const signedPaymentV2 = { signed: 'v2' };
-  const receipt = { accepted: true, tx_id: 'tx-v2' };
+  const receipt = { accepted: true, code: 'accepted', tx_id: 'tx-v2' };
   const wasm = {
+    wallet_transaction_id: () => 'tx-v2',
     wallet_sign_payment_v2() {
       return signedPaymentV2;
     },
@@ -412,7 +421,7 @@ test('sendTransfer with memo returns inline payment v2 finality receipt without 
     'pf-from',
     'pf-to',
     1000,
-    { memo_data: 'memo' },
+    { memo_data: 'memo' }, snapshotQuote(await builder.quoteTransfer('pf-from', 'pf-to', 1000, encodePaymentMemoFields({ memo_data: 'memo' }))),
   );
 
   assert.equal(result.paymentV2, true);
@@ -425,6 +434,7 @@ test('sendTransfer with memo can reuse reviewed quote without a second quote RPC
   const memoInput = { memo_type: '', memo_format: '', memo_data: 'memo' };
   const memoFields = { memo_type: '', memo_format: '', memo_data: '6d656d6f' };
   const wasm = {
+    wallet_transaction_id: () => 'tx-v2',
     wallet_sign_payment_v2(backupJson, fieldsJson) {
       calls.push(['wallet_sign_payment_v2', backupJson, JSON.parse(fieldsJson)]);
       return signedPaymentV2;
@@ -441,7 +451,7 @@ test('sendTransfer with memo can reuse reviewed quote without a second quote RPC
         result: {
           tx_id: 'tx-v2',
           finality: {
-            local_hot_finality: [{ receipt: { accepted: true, tx_id: 'tx-v2' } }],
+            local_hot_finality: [{ receipt: { accepted: true, code: 'accepted', tx_id: 'tx-v2' } }],
           },
         },
       };
@@ -455,7 +465,7 @@ test('sendTransfer with memo can reuse reviewed quote without a second quote RPC
     'pf-to',
     1000,
     memoInput,
-    quote,
+    snapshotQuote(quote),
   );
 
   assert.equal(result.txId, 'tx-v2');
@@ -498,6 +508,7 @@ test('sendAssetTransfer signs reviewed asset operation and submits with finality
   };
   const signedAsset = { signed: 'asset' };
   const wasm = {
+    wallet_transaction_id: () => 'tx-asset',
     wallet_sign_asset_transaction_fields(backupJson, fieldsJson) {
       calls.push(['wallet_sign_asset_transaction_fields', backupJson, JSON.parse(fieldsJson)]);
       return signedAsset;
@@ -517,7 +528,7 @@ test('sendAssetTransfer signs reviewed asset operation and submits with finality
           finality: {
             tx_id: 'tx-asset',
             confirmed: true,
-            receipt: { accepted: true, tx_id: 'tx-asset', certified: true },
+            receipt: { accepted: true, code: 'accepted', tx_id: 'tx-asset', certified: true },
           },
         },
       };
@@ -526,10 +537,10 @@ test('sendAssetTransfer signs reviewed asset operation and submits with finality
   const builder = new TxBuilder(rpc, () => wasm);
   builder.pollReceipt = async (txId, timeoutMs) => {
     calls.push(['pollReceipt', txId, timeoutMs]);
-    return { accepted: true, tx_id: txId };
+    return { accepted: true, code: 'accepted', tx_id: txId };
   };
 
-  const result = await builder.sendAssetTransfer('backup-json', 'pf-from', { operation });
+  const result = await builder.sendAssetTransfer('backup-json', 'pf-from', { reviewedQuote: snapshotQuote(await builder.quoteAsset('pf-from', operation)), operation });
 
   assert.equal(result.txId, 'tx-asset');
   assert.deepEqual(calls, [
@@ -545,7 +556,7 @@ test('sendAssetTransfer signs reviewed asset operation and submits with finality
     }],
     ['submitSignedAssetTransactionFinality', signedAsset],
   ]);
-  assert.deepEqual(result.receipt, { accepted: true, tx_id: 'tx-asset', certified: true });
+  assert.deepEqual(result.receipt, { accepted: true, code: 'accepted', tx_id: 'tx-asset', certified: true });
 });
 
 test('signAssetTransaction signs a reviewed asset operation without submitting', async () => {
@@ -586,7 +597,7 @@ test('signAssetTransaction signs a reviewed asset operation without submitting',
   };
   const builder = new TxBuilder(rpc, () => wasm);
 
-  const result = await builder.signAssetTransaction('backup-json', 'pf-from', { operation });
+  const result = await builder.signAssetTransaction('backup-json', 'pf-from', { reviewedQuote: snapshotQuote(await builder.quoteAsset('pf-from', operation)), operation });
 
   assert.equal(result.signed, signedAsset);
   assert.equal(result.signedJson, JSON.stringify(signedAsset));
@@ -619,6 +630,7 @@ test('sendAssetTransfer accepts quoted numeric operation fields returned as stri
   };
   const signedAsset = { signed: 'asset' };
   const wasm = {
+    wallet_transaction_id: () => 'tx-asset',
     wallet_sign_asset_transaction_fields(backupJson, fieldsJson) {
       calls.push(['wallet_sign_asset_transaction_fields', backupJson, JSON.parse(fieldsJson)]);
       return signedAsset;
@@ -647,9 +659,9 @@ test('sendAssetTransfer accepts quoted numeric operation fields returned as stri
     },
   };
   const builder = new TxBuilder(rpc, () => wasm);
-  builder.pollReceipt = async (txId) => ({ accepted: true, tx_id: txId });
+  builder.pollReceipt = async (txId) => ({ accepted: true, code: 'accepted', tx_id: txId });
 
-  await builder.sendAssetTransfer('backup-json', 'pf-from', { operation: reviewedOperation });
+  await builder.sendAssetTransfer('backup-json', 'pf-from', { reviewedQuote: snapshotQuote(await builder.quoteAsset('pf-from', reviewedOperation)), operation: reviewedOperation });
 
   assert.deepEqual(calls, [
     ['assetFeeQuote', 'pf-from', reviewedOperation],
@@ -705,7 +717,7 @@ test('sendAssetTransfer rejects source substitution before signing', async () =>
   const builder = new TxBuilder(rpc, () => wasm);
 
   await assert.rejects(
-    () => builder.sendAssetTransfer('backup-json', 'pf-from', { operation }),
+    async () => builder.sendAssetTransfer('backup-json', 'pf-from', { reviewedQuote: snapshotQuote(await builder.quoteAsset('pf-from', operation)), operation }),
     /source does not match/,
   );
   assert.deepEqual(calls, ['assetFeeQuote']);
@@ -756,7 +768,7 @@ test('sendAssetTransfer rejects operation substitution before signing', async ()
   const builder = new TxBuilder(rpc, () => wasm);
 
   await assert.rejects(
-    () => builder.sendAssetTransfer('backup-json', 'pf-from', { operation: reviewedOperation }),
+    async () => builder.sendAssetTransfer('backup-json', 'pf-from', { reviewedQuote: snapshotQuote(await builder.quoteAsset('pf-from', reviewedOperation)), operation: reviewedOperation }),
     /operation does not match/,
   );
   assert.deepEqual(calls, ['assetFeeQuote']);
@@ -786,6 +798,7 @@ test('sendEscrowTransaction signs reviewed escrow operation and submits', async 
   };
   const signedEscrow = { signed: 'escrow' };
   const wasm = {
+    wallet_transaction_id: () => 'tx-escrow',
     wallet_sign_escrow_transaction_fields(backupJson, fieldsJson) {
       calls.push(['wallet_sign_escrow_transaction_fields', backupJson, JSON.parse(fieldsJson)]);
       return signedEscrow;
@@ -804,13 +817,13 @@ test('sendEscrowTransaction signs reviewed escrow operation and submits', async 
   const builder = new TxBuilder(rpc, () => wasm);
   builder.pollReceipt = async (txId, timeoutMs) => {
     calls.push(['pollReceipt', txId, timeoutMs]);
-    return { accepted: true, tx_id: txId };
+    return { accepted: true, code: 'accepted', tx_id: txId };
   };
 
   const result = await builder.sendEscrowTransaction(
     'backup-json',
     'pf-from',
-    { operation },
+    { reviewedQuote: snapshotQuote((await rpc.escrowFeeQuote('pf-from', JSON.stringify(operation), 9)).result), operation },
     { sequence: 9 },
   );
 
@@ -853,8 +866,9 @@ test('sendEscrowTransaction prefers certified escrow finality submit', async () 
     sender_meets_reserve_after_fee: true,
   };
   const signedEscrow = { signed: 'escrow' };
-  const finalityReceipt = { accepted: true, confirmed: true, tx_id: 'tx-escrow' };
+  const finalityReceipt = { accepted: true, code: 'accepted', confirmed: true, tx_id: 'tx-escrow' };
   const wasm = {
+    wallet_transaction_id: () => 'tx-escrow',
     wallet_sign_escrow_transaction_fields(backupJson, fieldsJson) {
       calls.push(['wallet_sign_escrow_transaction_fields', backupJson, JSON.parse(fieldsJson)]);
       return signedEscrow;
@@ -887,7 +901,7 @@ test('sendEscrowTransaction prefers certified escrow finality submit', async () 
   const result = await builder.sendEscrowTransaction(
     'backup-json',
     'pf-from',
-    { operation },
+    { reviewedQuote: snapshotQuote((await rpc.escrowFeeQuote('pf-from', JSON.stringify(operation), 9)).result), operation },
     { sequence: 9 },
   );
 
@@ -933,7 +947,7 @@ test('sendEscrowTransaction rejects insufficient fee reserve before signing', as
   const builder = new TxBuilder(rpc, () => wasm);
 
   await assert.rejects(
-    () => builder.sendEscrowTransaction('backup-json', 'pf-from', {
+    async () => builder.sendEscrowTransaction('backup-json', 'pf-from', { reviewedQuote: snapshotQuote((await rpc.escrowFeeQuote('pf-from', JSON.stringify({ operation: 'escrow_cancel', escrow_id: 'escrow-1', owner: 'pf-from' }))).result),
       operation: { operation: 'escrow_cancel', escrow_id: 'escrow-1', owner: 'pf-from' },
     }),
     /Insufficient balance for escrow transaction fee and locked amount/,
@@ -987,7 +1001,7 @@ test('sendEscrowTransaction rejects operation substitution before signing', asyn
   const builder = new TxBuilder(rpc, () => wasm);
 
   await assert.rejects(
-    () => builder.sendEscrowTransaction('backup-json', 'pf-from', {
+    async () => builder.sendEscrowTransaction('backup-json', 'pf-from', { reviewedQuote: snapshotQuote((await rpc.escrowFeeQuote('pf-from', JSON.stringify(reviewedOperation), 9)).result),
       operation: reviewedOperation,
     }, { sequence: 9 }),
     /operation does not match/,
@@ -1032,7 +1046,7 @@ test('sendEscrowTransaction rejects sequence substitution before signing', async
   const builder = new TxBuilder(rpc, () => wasm);
 
   await assert.rejects(
-    () => builder.sendEscrowTransaction('backup-json', 'pf-from', { operation }, { sequence: 9 }),
+    async () => builder.sendEscrowTransaction('backup-json', 'pf-from', { reviewedQuote: snapshotQuote((await rpc.escrowFeeQuote('pf-from', JSON.stringify(operation), 9)).result), operation }, { sequence: 9 }),
     /sequence does not match/,
   );
   assert.deepEqual(calls, ['escrowFeeQuote']);
@@ -1064,7 +1078,15 @@ test('sendOfferTransaction rejects a reserve missed after the native sell lock b
   const builder = new TxBuilder(rpc, () => wasm);
 
   await assert.rejects(
-    () => builder.sendOfferTransaction('backup-json', 'pf-from', {
+    async () => builder.sendOfferTransaction('backup-json', 'pf-from', { reviewedQuote: snapshotQuote((await rpc.offerFeeQuote('pf-from', JSON.stringify({
+        operation: 'offer_create',
+        owner: 'pf-from',
+        taker_gets_asset_id: 'PFT',
+        taker_gets_amount: 1000,
+        taker_pays_asset_id: 'asset-1',
+        taker_pays_amount: 10,
+        expiration_height: 0,
+      }))).result),
       operation: {
         operation: 'offer_create',
         owner: 'pf-from',
@@ -1099,14 +1121,14 @@ test('sendOwnedTransfer refuses missing certificate domain before signing or mut
   const builder = new TxBuilder(rpc, () => wasm);
 
   await assert.rejects(
-    () => builder.sendOwnedTransfer(
+    async () => builder.sendOwnedTransfer(
       'backup-json',
       'owner-pk',
       [{ id: 'object-1', version: 1, value: 2_000_001, asset: 'PFT' }],
       'recipient-pk',
       1,
       0.000001,
-      [{ node_id: 'validator-0' }],
+      [{ node_id: 'validator-0' }], snapshotQuote(await builder.quoteOwned('owned_transfer', 'recipient-pk', 1, 0.000001, 'owner-pk')),
     ),
     /FastPay certificate domain is unavailable/,
   );
@@ -1183,7 +1205,7 @@ test('sendOwnedTransfer v3 requires a cryptographic quorum of durable apply ackn
     'recipient-pk',
     1,
     0.000001,
-    FASTPAY_V3_VALIDATORS,
+    FASTPAY_V3_VALIDATORS, snapshotQuote(await builder.quoteOwned('owned_transfer', 'recipient-pk', 1, 0.000001, 'owner-pk')),
   );
 
   assert.equal(result.status, 'finalized');
@@ -1241,14 +1263,14 @@ test('sendOwnedTransfer v3 reports recovery pending instead of success below aut
   };
   const builder = new TxBuilder(rpc, () => wasm);
   await assert.rejects(
-    () => builder.sendOwnedTransfer(
+    async () => builder.sendOwnedTransfer(
       'backup-json',
       'owner-pk',
       [{ id: 'object-v3', version: 1, value: 2_000_001, asset: 'PFT' }],
       'recipient-pk',
       1,
       0.000001,
-      FASTPAY_V3_VALIDATORS,
+      FASTPAY_V3_VALIDATORS, snapshotQuote(await builder.quoteOwned('owned_transfer', 'recipient-pk', 1, 0.000001, 'owner-pk')),
     ),
     error => error?.code === 'fastpay_recovery_pending'
       && error?.recovery?.certificate?.order?.recovery?.lock_id === lockId,
@@ -1301,7 +1323,7 @@ test('recoverFastPay reveals a retained quorum certificate and gates on its acce
       return { ok: true, result: { tx_id: 'reveal-tx' } };
     },
   };
-  const builder = new TxBuilder(rpc, async () => ({}));
+  const builder = new TxBuilder(rpc, async () => ({ wallet_transaction_id: () => 'reveal-tx' }));
   builder.pollReceipt = async txId => ({
     tx_id: txId,
     accepted: true,
@@ -1352,10 +1374,10 @@ test('recoverFastPay orders bounded cancellation for a partial lock and never ac
       return { ok: true, result: { tx_id: 'decision-tx' } };
     },
   };
-  const builder = new TxBuilder(rpc, async () => ({}));
+  const builder = new TxBuilder(rpc, async () => ({ wallet_transaction_id: () => 'decision-tx' }));
   builder.pollReceipt = async () => ({ accepted: null, code: 'unknown' });
   await assert.rejects(
-    () => builder.recoverFastPay({ signed_order: signedOrder }),
+    async () => builder.recoverFastPay({ signed_order: signedOrder }),
     error => error?.code === 'fastpay_recovery_pending',
   );
   assert.equal(submitted.operation.kind, 'fast_pay_recovery_decision');
@@ -1405,7 +1427,7 @@ test('sendOwnedTransfer collects FastPay quorum without waiting for slow validat
     'recipient-pk',
     1,
     0.000001,
-    validators,
+    validators, snapshotQuote(await builder.quoteOwned('owned_transfer', 'recipient-pk', 1, 0.000001, 'owner-pk')),
   );
 
   assert.equal(result.votes.length, 5);
@@ -1462,14 +1484,14 @@ test('sendOwnedTransfer rejects fewer than FastPay quorum votes', async () => {
   const builder = new TxBuilder(rpc, () => wasm);
 
   await assert.rejects(
-    () => builder.sendOwnedTransfer(
+    async () => builder.sendOwnedTransfer(
       'backup-json',
       'owner-pk',
       [{ id: 'object-1', version: 1, value: 2_000_001, asset: 'PFT' }],
       'recipient-pk',
       1,
       0.000001,
-      validators,
+      validators, snapshotQuote(await builder.quoteOwned('owned_transfer', 'recipient-pk', 1, 0.000001, 'owner-pk')),
     ),
     /FastPay collected 4 validator votes, need 5/,
   );
@@ -1528,7 +1550,7 @@ test('sendOwnedTransfer retries another owned object when validators refuse a st
     'recipient-pk',
     1,
     0.000001,
-    validators,
+    validators, snapshotQuote(await builder.quoteOwned('owned_transfer', 'recipient-pk', 1, 0.000001, 'owner-pk')),
   );
 
   assert.equal(result.input.id, 'fresh-object');
@@ -1586,7 +1608,7 @@ test('sendOwnedTransfer signs locally and never sends the wallet backup to the p
     'recipient-pk',
     1,
     0.000001,
-    validators,
+    validators, snapshotQuote(await builder.quoteOwned('owned_transfer', 'recipient-pk', 1, 0.000001, 'owner-pk')),
   );
 
   assert.equal(localSignerBackup, 'backup-json');
@@ -1645,7 +1667,7 @@ test('unwrapOwnedTransfer signs amount-based unwrap and applies quorum certifica
     'pf-account',
     1.5,
     0,
-    validators,
+    validators, snapshotQuote(await builder.quoteOwned('unwrap', 'pf-account', 1.5, 0)),
   );
 
   assert.equal(result.input.id, 'small-object');
@@ -1724,7 +1746,7 @@ test('unwrapOwnedTransfer signs locally and never sends the wallet backup to the
     'pf-account',
     1,
     0,
-    validators,
+    validators, snapshotQuote(await builder.quoteOwned('unwrap', 'pf-account', 1, 0)),
   );
   assert.equal(localSignerBackup, 'backup-json');
   assert.equal(result.cert.owner_signature_hex, 'local-unwrap-owner-sig');
@@ -1785,7 +1807,7 @@ test('unwrapOwnedTransfer combines fragmented FastPay objects for standard unwra
     'pf-account',
     1.95,
     0,
-    validators,
+    validators, snapshotQuote(await builder.quoteOwned('unwrap', 'pf-account', 1.95, 0)),
   );
 
   assert.equal(result.inputs.length, 20);
@@ -1851,7 +1873,7 @@ test('unwrapOwnedTransfer v3 combines objects and requires authenticated apply q
     'pf-destination',
     1,
     0,
-    FASTPAY_V3_VALIDATORS,
+    FASTPAY_V3_VALIDATORS, snapshotQuote(await builder.quoteOwned('unwrap', 'pf-destination', 1, 0)),
   );
   assert.equal(result.status, 'finalized');
   assert.equal(result.inputs.length, 2);
@@ -1862,6 +1884,7 @@ test('publishPublicKey signs a 1-atom self-transfer through the Account-lane fin
   const calls = [];
   const signedTransfer = { signed: 'v1', public_key_hex: 'wallet-pk-hex' };
   const wasm = {
+    wallet_transaction_id: () => 'tx-publish',
     wallet_sign_transfer(backupJson, quoteJson, intentJson) {
       calls.push([
         'wallet_sign_transfer',
@@ -1876,8 +1899,8 @@ test('publishPublicKey signs a 1-atom self-transfer through the Account-lane fin
     },
   };
   const quote = {
-    chain_id: 'postfiat-wan-devnet',
-    genesis_hash: 'a'.repeat(96),
+    chain_id: CHAIN_ID,
+    genesis_hash: GENESIS_HASH,
     protocol_version: 1,
     from: 'pf-self',
     to: 'pf-self',
@@ -1901,7 +1924,7 @@ test('publishPublicKey signs a 1-atom self-transfer through the Account-lane fin
   };
 
   const builder = new TxBuilder(rpc, () => wasm);
-  const result = await builder.publishPublicKey('backup-json', 'pf-self');
+  const result = await builder.publishPublicKey('backup-json', 'pf-self', snapshotQuote(await builder.quoteTransfer('pf-self', 'pf-self', 1)));
 
   assert.equal(result.txId, 'tx-publish');
   assert.equal(result.receipt.accepted, true);
@@ -1920,22 +1943,24 @@ test('publishPublicKey signs a 1-atom self-transfer through the Account-lane fin
 test('publishPublicKey rejects when the wallet is not unlocked', async () => {
   const builder = new TxBuilder({}, () => ({}));
   await assert.rejects(
-    () => builder.publishPublicKey(null, 'pf-self'),
+    async () => builder.publishPublicKey(null, 'pf-self'),
     /Wallet not unlocked/,
   );
   await assert.rejects(
-    () => builder.publishPublicKey('backup-json', ''),
+    async () => builder.publishPublicKey('backup-json', ''),
     /Wallet address is missing/,
   );
 });
 
 test('publishPublicKey fails closed unless the final receipt has the explicit accepted code', async () => {
-  const wasm = { wallet_sign_transfer() { return { signed: 'v1' }; } };
+  const wasm = {
+    wallet_transaction_id: () => 'tx-ambiguous', wallet_sign_transfer() { return { signed: 'v1' }; } };
   const rpc = {
     async transferFeeQuote() {
       return {
         ok: true,
         result: {
+          ...quote,
           from: 'pf-self',
           to: 'pf-self',
           amount: 1,
@@ -1960,7 +1985,7 @@ test('publishPublicKey fails closed unless the final receipt has the explicit ac
   const builder = new TxBuilder(rpc, () => wasm);
 
   await assert.rejects(
-    () => builder.publishPublicKey('backup-json', 'pf-self'),
+    async () => builder.publishPublicKey('backup-json', 'pf-self', snapshotQuote(await builder.quoteTransfer('pf-self', 'pf-self', 1))),
     /explicit accepted receipt code/,
   );
 });
@@ -1987,10 +2012,11 @@ test('ensurePublicKeyPublished publishes (1-atom self-transfer) when not yet pub
   const calls = [];
   const signedTransfer = { signed: 'v1', public_key_hex: 'pk' };
   const wasm = {
+    wallet_transaction_id: () => 'tx',
     wallet_sign_transfer() { calls.push('wallet_sign_transfer'); return signedTransfer; },
   };
   const quote = {
-    chain_id: 'postfiat-wan-devnet', genesis_hash: 'a'.repeat(96), protocol_version: 1,
+    chain_id: CHAIN_ID, genesis_hash: GENESIS_HASH, protocol_version: 1,
     from: 'pf-self', to: 'pf-self', amount: 1,
     minimum_fee: 1, sequence: 0, sender_meets_reserve_after_transfer: true,
   };
@@ -2006,7 +2032,7 @@ test('ensurePublicKeyPublished publishes (1-atom self-transfer) when not yet pub
   };
   const builder = new TxBuilder(rpc, () => wasm);
 
-  const out = await builder.ensurePublicKeyPublished('backup-json', 'pf-self', null);
+  const out = await builder.ensurePublicKeyPublished('backup-json', 'pf-self', null, snapshotQuote(await builder.quoteTransfer('pf-self', 'pf-self', 1)));
 
   assert.equal(out.published, true);
   assert.ok(out.result); // publish ran
@@ -2018,15 +2044,17 @@ test('ensurePublicKeyPublished publishes (1-atom self-transfer) when not yet pub
 });
 
 test('ensurePublicKeyPublished throws if the publish self-transfer is rejected', async () => {
-  const wasm = { wallet_sign_transfer() { return {}; } };
+  const wasm = {
+    wallet_transaction_id: () => 'tx', wallet_sign_transfer() { return {}; } };
   const rpc = {
     async transferFeeQuote() {
       return {
         ok: true,
         result: {
+          ...quote,
           from: 'pf-self', to: 'pf-self', amount: 1,
           sender_meets_reserve_after_transfer: true, minimum_fee: 1,
-          sequence: 0, chain_id: 'c', genesis_hash: 'g', protocol_version: 1,
+          sequence: 0, chain_id: CHAIN_ID, genesis_hash: GENESIS_HASH, protocol_version: 1,
         },
       };
     },
@@ -2036,7 +2064,7 @@ test('ensurePublicKeyPublished throws if the publish self-transfer is rejected',
   };
   const builder = new TxBuilder(rpc, () => wasm);
   await assert.rejects(
-    () => builder.ensurePublicKeyPublished('backup-json', 'pf-self', false),
+    async () => builder.ensurePublicKeyPublished('backup-json', 'pf-self', false, snapshotQuote(await builder.quoteTransfer('pf-self', 'pf-self', 1))),
     /explicit accepted receipt code/,
   );
 });
@@ -2160,8 +2188,9 @@ test('an unwrap that needs an object from a later page selects it', async () => 
     },
   };
   const validators = Array.from({ length: 6 }, (_, index) => ({ node_id: `validator-${index}` }));
-  const result = await new TxBuilder(rpc, () => wasm).unwrapOwnedTransfer(
-    'backup-json', 'owner-pk', snapshot.objects, 'pf-account', 1.95, 0, validators,
+  const builder = new TxBuilder(rpc, () => wasm);
+  const result = await builder.unwrapOwnedTransfer(
+    'backup-json', 'owner-pk', snapshot.objects, 'pf-account', 1.95, 0, validators, snapshotQuote(await builder.quoteOwned('unwrap', 'pf-account', 1.95, 0)),
   );
   assert.deepEqual(result.order.inputs, [{ id: 'big', version: 2 }]);
 });
@@ -2207,6 +2236,7 @@ test('100B PFT account and FastPay operations stay exact above Number.MAX_SAFE_I
 
   // 1. depositToFastPay on a 100B PFT account depositing 99,999,999,999.999998 PFT.
   const depositWasm = {
+    wallet_transaction_id: () => 'tx-100b-deposit',
     wallet_sign_owned_deposit(_backupJson, depositJson) {
       signedDepositJson = depositJson;
       return { signed: true };
@@ -2236,7 +2266,7 @@ test('100B PFT account and FastPay operations stay exact above Number.MAX_SAFE_I
     'backup-json',
     'pf-whale',
     sourcePubkeyHex,
-    '99999999999.999998',
+    '99999999999.999998', snapshotQuote(await depositBuilder.quoteDeposit('pf-whale', sourcePubkeyHex, '99999999999.999998')),
   );
   assert.equal(depositRes.deposit.amount_atoms, 99_999_999_999_999_998n);
   assert.equal(parseRpcJson(signedDepositJson).amount_atoms, '99999999999999998');
@@ -2245,6 +2275,7 @@ test('100B PFT account and FastPay operations stay exact above Number.MAX_SAFE_I
   let signedTransferQuoteJson = null;
   let signedTransferIntentJson = null;
   const transferWasm = {
+    wallet_transaction_id: () => 'tx-100b-transfer',
     wallet_sign_transfer(_backupJson, quoteJson, intentJson) {
       signedTransferQuoteJson = quoteJson;
       signedTransferIntentJson = intentJson;
@@ -2266,12 +2297,12 @@ test('100B PFT account and FastPay operations stay exact above Number.MAX_SAFE_I
     async submitSignedTransferFinality() {
       return {
         ok: true,
-        result: { tx_id: 'tx-100b-transfer', finality: { receipt: { accepted: true, tx_id: 'tx-100b-transfer' } } },
+        result: { tx_id: 'tx-100b-transfer', finality: { receipt: { accepted: true, code: 'accepted', tx_id: 'tx-100b-transfer' } } },
       };
     },
   };
   const transferBuilder = new TxBuilder(transferRpc, () => transferWasm);
-  await transferBuilder.sendTransfer('backup-json', 'pf-from', 'pf-to', 99_999_999_999_999_999n);
+  await transferBuilder.sendTransfer('backup-json', 'pf-from', 'pf-to', 99_999_999_999_999_999n, undefined, snapshotQuote(await transferBuilder.quoteTransfer('pf-from', 'pf-to', 99_999_999_999_999_999n)));
   assert.match(signedTransferQuoteJson, /"amount":99999999999999999/);
   assert.match(signedTransferQuoteJson, /"sender_balance":100000000000000000/);
   assert.match(signedTransferIntentJson, /"amount":99999999999999999/);
@@ -2355,7 +2386,7 @@ test('100B PFT account and FastPay operations stay exact above Number.MAX_SAFE_I
     recipientPubkeyHex,
     '50000000000',
     '0.000001',
-    FASTPAY_V3_VALIDATORS,
+    FASTPAY_V3_VALIDATORS, snapshotQuote(await v3Builder.quoteOwned('owned_transfer', recipientPubkeyHex, '50000000000', '0.000001', sourcePubkeyHex)),
   );
   const parsedTransferOrder = parseRpcJson(signedV3TransferOrderJson);
   assert.equal(parsedTransferOrder.outputs[0].value, '50000000000000000');
@@ -2369,7 +2400,7 @@ test('100B PFT account and FastPay operations stay exact above Number.MAX_SAFE_I
     'pf-whale',
     '99999999999.999999',
     0,
-    FASTPAY_V3_VALIDATORS,
+    FASTPAY_V3_VALIDATORS, snapshotQuote(await v3Builder.quoteOwned('unwrap', 'pf-whale', '99999999999.999999', 0)),
   );
   const parsedUnwrapOrder = parseRpcJson(signedV3UnwrapOrderJson);
   assert.equal(parsedUnwrapOrder.amount, '99999999999999999');
@@ -2385,6 +2416,7 @@ test('sendAssetTransfer handles BigInt amounts (small and 100B-scale) without JS
     },
   };
   const wasm = {
+    wallet_transaction_id: () => 'tx-asset-100b',
     wallet_sign_asset_transaction_fields(_backupJson, fieldsJson) {
       seen.signFieldsJson = fieldsJson;
       return {
@@ -2422,15 +2454,52 @@ test('sendAssetTransfer handles BigInt amounts (small and 100B-scale) without JS
         ok: true,
         result: {
           tx_id: 'tx-asset-100b',
-          finality: { receipt: { accepted: true, confirmed: true, tx_id: 'tx-asset-100b' } },
+          finality: { receipt: { accepted: true, code: 'accepted', confirmed: true, tx_id: 'tx-asset-100b' } },
         },
       };
     },
   };
   const builder = new TxBuilder(rpc, () => wasm);
-  const result = await builder.sendAssetTransfer('backup-json', 'pf-from', { operation });
+  const result = await builder.sendAssetTransfer('backup-json', 'pf-from', { reviewedQuote: snapshotQuote(await builder.quoteAsset('pf-from', operation)), operation });
   assert.equal(result.txId, 'tx-asset-100b');
   assert.match(seen.quoteOperationJson, /"amount":99999999999999999/);
   assert.match(seen.signFieldsJson, /"amount":99999999999999999/);
   assert.match(seen.submitSignedJson, /"amount":99999999999999999/);
+});
+
+test('asset Confirm signs the reviewed fee and sequence with zero quote calls', async () => {
+  const operation = { operation: 'issued_payment', amount: 123, to: 'pf-to' };
+  const reviewedQuote = { ...quote, source: 'pf-from', operation, minimum_fee: 1, sequence: 9 };
+  const builder = new TxBuilder({ assetFeeQuote() { assert.fail('second quote'); } }, () => ({
+    wallet_sign_asset_transaction_fields: (_backup, json) => JSON.parse(json),
+  }));
+  const { signed } = await builder.signAssetTransaction('fixture', 'pf-from', { operation, reviewedQuote: snapshotQuote(reviewedQuote) });
+  assert.equal(signed.fee, 1);
+  assert.equal(signed.sequence, 9);
+  assert.deepEqual(signed.operation, operation);
+});
+
+test('Send polls when inline finality lacks a matching receipt', async () => {
+  for (const finality of [{ confirmed: true, tx_id: 'tx' }, { block: { header: { certificate: {} } } },
+    { receipt: { accepted: true, code: 'accepted', tx_id: 'other' } }]) {
+    const builder = new TxBuilder({
+      submitSignedTransferFinality: async () => ({ ok: true, result: { tx_id: 'tx', round_ok: true, finality } }),
+    }, () => ({ wallet_transaction_id: () => 'tx', wallet_sign_transfer: () => ({}) }));
+    builder.pollReceipt = async () => ({ accepted: null });
+    const result = await builder.sendTransfer('fixture', 'pf-from', 'pf-to', 1000, undefined, snapshotQuote(quote));
+    assert.equal(result.receipt.accepted, null);
+  }
+});
+
+test('Send accepts only an accepted receipt for the locally identified signed transaction', async () => {
+  const builder = new TxBuilder({}, () => ({ wallet_transaction_id: () => 'local-id' }));
+  const receipt = { tx_id: 'local-id', accepted: true, code: 'accepted' };
+  const result = { signed: {}, txId: 'local-id', receipt };
+  for (const change of [{ code: 'other' }, { tx_id: 'other' }, { accepted: false }]) {
+    assert.equal(await builder.hasAcceptedReceipt('transfer', { ...result, receipt: { ...receipt, ...change } }), false);
+  }
+  assert.equal(await builder.hasAcceptedReceipt('transfer', {
+    ...result, txId: 'other', receipt: { ...receipt, tx_id: 'other' },
+  }), false);
+  assert.equal(await builder.hasAcceptedReceipt('transfer', result), true);
 });

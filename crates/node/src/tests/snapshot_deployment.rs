@@ -3231,12 +3231,15 @@ fn deployment_validator_unit_stage_is_canonical_and_non_overwriting() {
                 "AmbientCapabilities=",
                 "LimitNOFILE=65536",
                 "LimitCORE=0",
-                "TasksMax=1024",
                 "UMask=0077",
             ] {
                 assert!(unit.contains(directive), "missing {directive}");
             }
         }
+        // The transport service runs up to 256 connection threads and 4 to 6
+        // outgoing request threads per peer: 914 at 100 validators.
+        assert!(rpc_unit.contains("TasksMax=1024"));
+        assert!(transport_unit.contains("TasksMax=4096"));
         assert!(transport_environment.contains("POSTFIAT_PREWARM_ASSET_ORCHARD_SWAP_VERIFIER=1"));
         assert!(transport_environment
             .contains("POSTFIAT_PREWARM_ASSET_ORCHARD_PRIVATE_EGRESS_VERIFIER=1"));

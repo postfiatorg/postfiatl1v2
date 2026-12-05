@@ -12,8 +12,8 @@ export function validateNewPassphrase(passphrase) {
   }
 }
 
-function vaultIterations(blob) {
-  const iterations = blob?.iterations ?? LEGACY_PBKDF2_ITERATIONS;
+export function vaultIterations(blob) {
+  const iterations = Object.hasOwn(blob, 'iterations') ? blob.iterations : LEGACY_PBKDF2_ITERATIONS;
   if (![LEGACY_PBKDF2_ITERATIONS, PBKDF2_ITERATIONS].includes(iterations)) {
     throw new Error('Unsupported encrypted vault KDF parameters');
   }
@@ -65,21 +65,23 @@ export class KeyStore {
     const keyMaterial = await crypto.subtle.importKey(
       'raw', enc.encode(passphrase), 'PBKDF2', false, ['deriveKey']
     );
-    const key = await crypto.subtle.deriveKey(
-      { name: 'PBKDF2', salt, iterations, hash: 'SHA-256' },
-      keyMaterial,
-      { name: 'AES-GCM', length: 256 },
-      false,
-      ['decrypt']
-    );
+    async function decryptWith(count) {
+      const key = await crypto.subtle.deriveKey(
+        { name: 'PBKDF2', salt, iterations: count, hash: 'SHA-256' },
+        keyMaterial, { name: 'AES-GCM', length: 256 }, false, ['decrypt']
+      );
+      const plaintext = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ciphertext);
+      return new TextDecoder().decode(plaintext);
+    }
 
-    const plaintext = await crypto.subtle.decrypt(
-      { name: 'AES-GCM', iv },
-      key,
-      ciphertext
-    );
-
-    return new TextDecoder().decode(plaintext);
+    try {
+      return await decryptWith(iterations);
+    } catch (error) {
+      // Earlier imports stripped the count from some current-format vaults.
+      // Only an absent field is ambiguous. AES-GCM authenticates each attempt.
+      if (Object.hasOwn(blob, 'iterations') || error.name !== 'OperationError') throw error;
+      return decryptWith(PBKDF2_ITERATIONS);
+    }
   }
 
   async saveWallet(blob, metadata) {

@@ -1,3 +1,4 @@
+import { snapshotQuote } from '../lib/quote-review.js';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowRight, Check, Loader2, Lock, RefreshCw, ShieldCheck } from 'lucide-react';
 
@@ -270,7 +271,7 @@ export default function PftlPrivatePrimary({
         inputReference,
         idempotencyKey,
       });
-      const signedIntent = signPftlPrivateIntent({ wasm: getWasm(), backupJson, intent });
+      const signedIntent = signPftlPrivateIntent({ wasm: getWasm(), backupJson, intent, reviewedQuote: snapshotQuote(quote) });
       const record = {
         idempotency_key: idempotencyKey,
         direction,

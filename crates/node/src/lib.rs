@@ -393,6 +393,7 @@ pub use storage_backend_config::*;
 mod storage_migration;
 pub use storage_migration::*;
 mod batch_snapshot;
+mod block_state_work;
 mod lifecycle_checkpoint;
 pub use lifecycle_checkpoint::*;
 mod external_lane_export_proof;

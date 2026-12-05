@@ -4,6 +4,10 @@ const BRIDGE_ROUTE_ID = 'ethereum-mainnet-usdc-v1';
 const BRIDGE_SOURCE_CHAIN_ID = 1;
 const TERMINAL_JOB_STATUSES = new Set(['accepted', 'failed']);
 
+export function bridgeJobCompleted(job) {
+  return job?.status === 'accepted' && job.receipt_code === 'ACCEPTED';
+}
+
 async function bridgeJson(url, options = {}) {
   const response = await fetch(url, options);
   const payload = await response.json().catch(() => ({}));
@@ -115,7 +119,7 @@ export async function waitForBridgeJob(
     );
     onStatus?.(result);
     if (TERMINAL_JOB_STATUSES.has(result.status)) {
-      if (result.status === 'accepted' && result.receipt_code === 'ACCEPTED') return result;
+      if (bridgeJobCompleted(result)) return result;
       const error = new Error(result.message || 'The proof-backed PFTL claim failed.');
       error.payload = result;
       throw error;

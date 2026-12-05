@@ -208,6 +208,44 @@ its finality submits wait for the loop. The example unit is
 [`systemd/postfiat-validator-node.service.example`](https://github.com/postfiatorg/postfiatl1v2/blob/main/systemd/postfiat-validator-node.service.example).
 The controlled devnet's release predates it.
 
+**Transport connection limits.** The service admits up to 256 open connections,
+reads up to 16 frames and answers up to 16 requests concurrently. It reserves
+240 connections, 14 frame reads and 14 request slots for source IPs resolved
+from the configured topology. Other addresses share 16 connections and two
+places in each group, with up to four connections and one place per address.
+Topology addresses receive a share based on how many validators use that IP.
+A shared NAT or loopback address uses one combined share. Idle connections
+use only the connection budget. Streams and catch-up sessions reconnect
+after an idle close.
+
+Outbound responses have a whole-frame deadline of at most 90 seconds.
+Configured read timeouts and vote-phase deadlines can shorten that budget.
+Certified batch delivery allows 90 seconds for its durable acknowledgement.
+
+A frame has 10 seconds from its first byte. An answer has 10 seconds from
+its first write and one second between write progress updates. A lower
+`--timeout-ms` shortens the I/O budget. The frame size limit includes its
+newline. The pass retains up to 1,024 summaries and 1 MiB of serialized
+summary data in total. Counts include all handled requests.
+
+Each open connection has a thread, and at a leader turn a validator runs 4 to
+6 outgoing request threads per peer (prepare, precommit, late prepare,
+late-vote relay, clock-field fetch, deliveries kept up to 90 s, the loop's
+per-peer queue), plus about 64 others: 256 + 6 x 24 + 64 = 464 at 25
+validators, 256 + 6 x 99 + 64 = 914 at 100. The example units set
+`TasksMax=4096`. Known limit: where the system refuses a thread, the
+late-vote relay fails its attendance thread (that vote is not relayed), and
+the all-votes prepare and precommit requests, the own vote, the vote record,
+the deliveries and the loop's per-peer queue stop the process; so keep
+`TasksMax` well above the sum.
+`--max-connections` counts connections admitted during the pass. Admission
+refusals use an immediate best-effort response. The pass counts each refusal
+and logs the first example at drain. The validator node keeps its listener
+bound across passes. Fully read requests can finish validation and apply.
+All answer writes share the pass deadline for waiting on the socket. After
+that deadline, completed answers use immediate writes. Shutdown closes
+active streams and joins the workers.
+
 **First sync.** A joining node catches up from an existing RPC endpoint:
 
 ```bash

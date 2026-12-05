@@ -104,7 +104,7 @@ mod transport_batch_payload_tests {
                         asset_orchard_private_egress_verifier_breakdown: None,
                     }),
                     false,
-                    Some(listener),
+                    &mut Some(listener),
                     &shutdown_requested,
                 )
             }));
@@ -1307,7 +1307,7 @@ mod transport_batch_payload_tests {
                     asset_orchard_private_egress_verifier_breakdown: None,
                 }),
                 false,
-                Some(listener),
+                &mut Some(listener),
                 &shutdown_requested,
             )
         })
@@ -2223,7 +2223,7 @@ mod transport_batch_payload_tests {
                         asset_orchard_private_egress_verifier_breakdown: None,
                     }),
                     false,
-                    Some(listener),
+                    &mut Some(listener),
                     &stop,
                 )
             }));
@@ -2446,7 +2446,7 @@ mod transport_batch_payload_tests {
                         asset_orchard_private_egress_verifier_breakdown: None,
                     }),
                     false,
-                    Some(listener),
+                    &mut Some(listener),
                     &stop,
                 )
             }));
@@ -2879,6 +2879,9 @@ mod transport_batch_payload_tests {
         /// Answer with the validator's permanent refusal: it already voted for
         /// a conflicting proposal at this height.
         RefuseConflicting,
+        /// Answer with a `connection` rejection: the validator's service did
+        /// not take the connection (at its open-connection cap).
+        RefuseConnection,
         /// Hold the request this long before the validator sees it (a peer
         /// still busy with the phase), then forward it.
         Hold(Duration),
@@ -2963,7 +2966,9 @@ mod transport_batch_payload_tests {
                                 std::thread::sleep(hold);
                                 return;
                             }
-                            ProxyVote::Refuse | ProxyVote::RefuseConflicting => {
+                            ProxyVote::Refuse
+                            | ProxyVote::RefuseConflicting
+                            | ProxyVote::RefuseConnection => {
                                 request["block_height"] = serde_json::json!(1_000_000u64);
                                 line = format!("{request}\n");
                                 upstream_stream = None;
@@ -3009,6 +3014,15 @@ mod transport_batch_payload_tests {
                             }
                             response = format!("{reply}\n");
                         }
+                        if matches!(action, ProxyVote::RefuseConnection) {
+                            let mut reply: serde_json::Value =
+                                serde_json::from_str(&response).expect("rejection json");
+                            reply["kind"] = serde_json::json!("connection");
+                            reply["error"] = serde_json::json!(
+                                "transport validator service refused the connection: 256 connections open, the limit is 256; connect again later"
+                            );
+                            response = format!("{reply}\n");
+                        }
                         if matches!(action, ProxyVote::RefuseConflicting) {
                             let mut reply: serde_json::Value =
                                 serde_json::from_str(&response).expect("rejection json");
@@ -3024,7 +3038,10 @@ mod transport_batch_payload_tests {
                         if client_writer.write_all(response.as_bytes()).is_err() {
                             return;
                         }
-                        if matches!(action, ProxyVote::Refuse | ProxyVote::RefuseConflicting) {
+                        if matches!(
+                            action,
+                            ProxyVote::Refuse | ProxyVote::RefuseConflicting | ProxyVote::RefuseConnection
+                        ) {
                             return;
                         }
                     }
@@ -3251,7 +3268,7 @@ mod transport_batch_payload_tests {
                     asset_orchard_private_egress_verifier_breakdown: None,
                 }),
                 false,
-                Some(listener),
+                &mut Some(listener),
                 &shutdown_requested,
             )
         });
@@ -3392,7 +3409,12 @@ mod transport_batch_payload_tests {
         let mempool_mutation_lock = std::sync::Arc::new(Mutex::new(()));
         let lock = std::sync::Arc::clone(&mempool_mutation_lock);
         let round_start = Instant::now();
+        // A test that makes outgoing request threads fail asks it here.
+        let client_threads = crate::transport_runtime::CLIENT_THREADS_LEFT_FOR_TEST
+            .with(std::cell::Cell::get);
         let round: RoundHandle = std::thread::spawn(move || {
+            crate::transport_runtime::CLIENT_THREADS_LEFT_FOR_TEST
+                .with(|left| left.set(client_threads));
             let _mutation_guard = lock.try_lock().expect("mempool mutation lock free");
             transport_peer_certified_batch_round(options)
         });
@@ -3453,6 +3475,90 @@ mod transport_batch_payload_tests {
         );
         assert!(elapsed >= Duration::from_secs(19), "phase ended early: {elapsed:?}");
         assert!(!fixture.artifact_dir.join("block-certificate.json").exists());
+        clear_transport_vote_stream_pool_for_test(&fixture.topology_file).expect("close persistent streams");
+    }
+
+    /// Six validators, quorum 5, every peer silent: the system refuses three
+    /// of the five prepare request threads. With two answers at most still
+    /// possible the round sees the quorum out of reach at once, instead of
+    /// waiting for the phase deadline.
+    #[test]
+    fn vote_requests_without_a_thread_end_the_round_early() {
+        let _guard = CONSENSUS_V2_TRANSPORT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let silent = ProxyVote::Silent;
+        let fixture = vote_phase_round_fixture(
+            "vote-no-thread",
+            &(1..=5).map(|index| (index, silent, silent)).collect::<Vec<_>>(),
+        );
+        crate::transport_runtime::CLIENT_THREADS_LEFT_FOR_TEST
+            .with(|left| left.set(Some(2)));
+        let (result, elapsed, _) = run_vote_phase_round(
+            &fixture,
+            UNIT_TIMEOUT_MS,
+            UNIT_SEND_RETRIES,
+            UNIT_RETRY_BACKOFF_MS,
+            true,
+            Duration::from_secs(30),
+        );
+        crate::transport_runtime::CLIENT_THREADS_LEFT_FOR_TEST.with(|left| left.set(None));
+        let error = result
+            .expect("round still running")
+            .expect_err("no peer voted");
+        eprintln!("no-thread round: elapsed={elapsed:?} error={error}");
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "the round waited {elapsed:?} for vote requests that never started: {error}"
+        );
+        clear_transport_vote_stream_pool_for_test(&fixture.topology_file).expect("close persistent streams");
+    }
+
+    /// A `connection` rejection (the peer's service at its open-connection
+    /// cap) in the early-quorum prepare phase: the real retry loop asks again
+    /// past the retry budget, at least 1 s apart, until the phase deadline.
+    #[test]
+    fn connection_refused_prepare_votes_are_asked_apart_until_the_phase_deadline() {
+        let _guard = CONSENSUS_V2_TRANSPORT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        const SEND_RETRIES: usize = 2;
+        let forward = ProxyVote::Forward(Duration::ZERO);
+        let fixture = vote_phase_round_fixture(
+            "vote-connection-refusal",
+            &[
+                (1, ProxyVote::RefuseConnection, forward),
+                (2, ProxyVote::RefuseConnection, forward),
+            ],
+        );
+        let (result, elapsed, lock_free) = run_vote_phase_round(
+            &fixture,
+            UNIT_TIMEOUT_MS,
+            SEND_RETRIES,
+            UNIT_RETRY_BACKOFF_MS,
+            true,
+            Duration::from_secs(30),
+        );
+        let refused = fixture
+            .proxied
+            .iter()
+            .map(|(index, _)| fixture.requests(*index, 0))
+            .collect::<Vec<_>>();
+        eprintln!("connection refusal: elapsed={elapsed:?} prepare_requests={refused:?}");
+        let error = result
+            .expect("round still running")
+            .expect_err("two refused peers leave the round below quorum");
+        assert!(lock_free);
+        assert!(
+            refused.iter().all(|requests| *requests > SEND_RETRIES + 1),
+            "a connection refusal used the retry budget: {refused:?} {error}"
+        );
+        let at_most = elapsed.as_secs() as usize + 1;
+        assert!(
+            refused.iter().all(|requests| *requests <= at_most),
+            "a connection refusal was asked again within 1 s: {refused:?} in {elapsed:?}"
+        );
+        assert!(elapsed >= Duration::from_secs(19), "phase ended early: {elapsed:?}");
         clear_transport_vote_stream_pool_for_test(&fixture.topology_file).expect("close persistent streams");
     }
 
@@ -5629,7 +5735,7 @@ mod transport_batch_payload_tests {
                         asset_orchard_private_egress_verifier_breakdown: None,
                     }),
                     false,
-                    Some(listener),
+                    &mut Some(listener),
                     &shutdown_requested,
                 )
             });

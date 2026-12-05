@@ -109,24 +109,6 @@ jobs:
           cargo test -p postfiat-node --locked -- --exact --test-threads=1 \
             transport_batch_payload_tests::a_peer_refusing_past_the_retry_budget_is_asked_until_the_deadline_and_the_round_certifies \
             transport_batch_payload_tests::a_prepare_answered_8s_late_does_not_delay_an_early_quorum_round
-      - name: Validator set changes on a real-transport network, alone
-        # Remove, admit, suspend and restore, and rotate a key on a running
-        # consensus v2 network, and pull one catch-up window across a key
-        # rotation, a removal and an admission; their rounds have wall-clock
-        # timeouts, so the module's tests run one at a time.
-        if: ${{ !cancelled() }}
-        run: |
-          cargo test --locked -p postfiat-node --bin postfiat-node -- --ignored --test-threads=1 \
-            validator_set_change_tests::
-      - name: Chain-signed committee rotations in the export guest, alone on a real-transport network
-        # Rotate keys on a running consensus v2 network through the node's own
-        # governance commands, export the checkpoints with the node's exporter,
-        # and check that the V2 export guest accepts what the chain signed. The
-        # rounds have wall-clock timeouts, so the test runs by itself.
-        if: ${{ !cancelled() }}
-        run: |
-          cargo test --locked -p postfiat-node --bin postfiat-node -- --ignored --test-threads=1 --nocapture \
-            pftl_uniswap_export_rotation_tests::
       - name: Warn when the job comes close to its time limit
         # A warning only: this step never fails the job.
         if: always()
@@ -207,6 +189,24 @@ jobs:
         run: |
           cargo test --release --locked -p postfiat-node --bin postfiat-node \
             validator_loop::tests -- --include-ignored --test-threads=1 --nocapture
+      - name: Validator set changes on a real-transport network, alone
+        # Remove, admit, suspend and restore, and rotate a key on a running
+        # consensus v2 network, and pull one catch-up window across a key
+        # rotation, a removal and an admission; their rounds have wall-clock
+        # timeouts, so the module's tests run one at a time.
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test --release --locked -p postfiat-node --bin postfiat-node -- --ignored --test-threads=1 \
+            validator_set_change_tests::
+      - name: Chain-signed committee rotations in the export guest, alone on a real-transport network
+        # Rotate keys on a running consensus v2 network through the node's own
+        # governance commands, export the checkpoints with the node's exporter,
+        # and check that the V2 export guest accepts what the chain signed. The
+        # rounds have wall-clock timeouts, so the test runs by itself.
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test --release --locked -p postfiat-node --bin postfiat-node -- --ignored --test-threads=1 --nocapture \
+            pftl_uniswap_export_rotation_tests::
       - name: Warn when the job comes close to its time limit
         if: always()
         continue-on-error: true
@@ -258,7 +258,7 @@ jobs:
           scripts/check-rust-ci-test-split --listing "$RUNNER_TEMP/test-list.txt"
       - name: cargo test
         run: |
-          cargo test --workspace --exclude postfiat-node --features postfiat-crypto-provider/admission-work-counts,postfiat-storage/admission-work-counts --locked --no-fail-fast -- --skip pq_ \
+          cargo test --workspace --exclude postfiat-node --features postfiat-crypto-provider/admission-work-counts,postfiat-storage/admission-work-counts,postfiat-storage/block-work-counts,postfiat-storage/test-ledger-faults --locked --no-fail-fast -- --skip pq_ \
             --skip tests::fail_fast_dos_rejects_bad_sig_bad_pow_and_aborts_siblings
           cargo test --locked --manifest-path tools/tasknode-validator-binding/Cargo.toml
       - name: Fail-fast timing test of the PQ verifier, optimized and alone

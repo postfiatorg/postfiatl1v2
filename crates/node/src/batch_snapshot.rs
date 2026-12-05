@@ -41,32 +41,7 @@ pub(super) fn build_block_proposal_from_state<T: Serialize>(
         .map(|receipt| receipt.tx_id.clone())
         .collect::<Vec<_>>();
     validate_unique_receipt_ids(&receipt_ids, "block proposal")?;
-    postfiat_storage::validate_state_file_value_size("replicated ledger state", plan.ledger)?;
-    postfiat_storage::validate_state_file_value_size(
-        "replicated governance state",
-        plan.governance,
-    )?;
-    postfiat_storage::validate_state_file_value_size("replicated shielded state", plan.shielded)?;
-    postfiat_storage::validate_state_file_value_size("replicated bridge state", plan.bridge)?;
-
-    let state_root = match plan.ordered_history {
-        Some(ordered_history) => replicated_state_root_v2(
-            plan.genesis,
-            plan.governance,
-            plan.ledger,
-            ordered_history,
-            plan.shielded,
-            plan.bridge,
-        )?,
-        None => replicated_state_root(
-            plan.genesis,
-            plan.governance,
-            plan.ledger,
-            plan.ordered_batches,
-            plan.shielded,
-            plan.bridge,
-        )?,
-    };
+    let state_root = crate::block_state_work::proposal_root(&plan)?;
     let payload_json = serde_json::to_string(plan.payload).map_err(invalid_data)?;
     let payload_hash =
         batch_archive_payload_hash(plan.genesis, plan.batch_kind, plan.batch_id, &payload_json)?;
@@ -2601,7 +2576,7 @@ fn deployment_key_file_transport_unit(
 ) -> String {
     let ready_file = data_dir.join("readiness/transport-validator.ready.json");
     format!(
-        "[Unit]\nDescription=PostFiat L1 validator {validator_id}\nAfter=network-online.target\nWants=network-online.target\nStartLimitIntervalSec=300\nStartLimitBurst=5\n\n[Service]\nType=simple\nUser=postfiat\nGroup=postfiat\nEnvironmentFile={release_config_dir}/{validator_id}.transport.env\nExecStartPre=/usr/bin/rm -f {ready_file}\nExecStartPre={verify_command}\nExecStart={binary_path} transport-validator-serve --unsafe-devnet-file-signer --unsafe-devnet-json-storage --data-dir {data_dir} --topology {release_config_dir}/topology.json --key-file {data_dir}/validator_keys.json --vote-dir {data_dir}/transport_votes --bind-host {bind_host} --max-connections 10000 --timeout-ms 900000 --event-log {log_dir}/transport-validator-events.ndjson\nNoNewPrivileges=true\nPrivateTmp=true\nProtectSystem=strict\nProtectHome=true\nProtectControlGroups=true\nProtectKernelTunables=true\nProtectKernelModules=true\nProtectKernelLogs=true\nRestrictSUIDSGID=true\nLockPersonality=true\nRestrictRealtime=true\nSystemCallArchitectures=native\nCapabilityBoundingSet=\nAmbientCapabilities=\nReadWritePaths={data_dir} {log_dir}\nUMask=0077\nLimitNOFILE=65536\nLimitCORE=0\nTasksMax=1024\nKillMode=control-group\nRestart=on-failure\nRestartSec=5\nTimeoutStopSec=30\nStandardOutput=append:{log_dir}/stdout.log\nStandardError=append:{log_dir}/stderr.log\n\n[Install]\nWantedBy=multi-user.target\n",
+        "[Unit]\nDescription=PostFiat L1 validator {validator_id}\nAfter=network-online.target\nWants=network-online.target\nStartLimitIntervalSec=300\nStartLimitBurst=5\n\n[Service]\nType=simple\nUser=postfiat\nGroup=postfiat\nEnvironmentFile={release_config_dir}/{validator_id}.transport.env\nExecStartPre=/usr/bin/rm -f {ready_file}\nExecStartPre={verify_command}\nExecStart={binary_path} transport-validator-serve --unsafe-devnet-file-signer --unsafe-devnet-json-storage --data-dir {data_dir} --topology {release_config_dir}/topology.json --key-file {data_dir}/validator_keys.json --vote-dir {data_dir}/transport_votes --bind-host {bind_host} --max-connections 10000 --timeout-ms 900000 --event-log {log_dir}/transport-validator-events.ndjson\nNoNewPrivileges=true\nPrivateTmp=true\nProtectSystem=strict\nProtectHome=true\nProtectControlGroups=true\nProtectKernelTunables=true\nProtectKernelModules=true\nProtectKernelLogs=true\nRestrictSUIDSGID=true\nLockPersonality=true\nRestrictRealtime=true\nSystemCallArchitectures=native\nCapabilityBoundingSet=\nAmbientCapabilities=\nReadWritePaths={data_dir} {log_dir}\nUMask=0077\nLimitNOFILE=65536\nLimitCORE=0\nTasksMax=4096\nKillMode=control-group\nRestart=on-failure\nRestartSec=5\nTimeoutStopSec=30\nStandardOutput=append:{log_dir}/stdout.log\nStandardError=append:{log_dir}/stderr.log\n\n[Install]\nWantedBy=multi-user.target\n",
         release_config_dir = release_config_dir.display(),
         ready_file = ready_file.display(),
         verify_command = deployment_manifest_verify_command(

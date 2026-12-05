@@ -11,7 +11,10 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+unicode-normalization = "0.1"
+bip39 = { version = "2.2", default-features = false, features = ["zeroize"] }
 postfiat-crypto-provider = { path = "../crypto_provider" }
+postfiat-execution = { path = "../execution" }
 postfiat-rpc-sdk = { path = "../rpc_sdk" }
 postfiat-types = { path = "../types" }
 wasm-bindgen = "0.2"
@@ -27,6 +30,5 @@ zeroize = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 postfiat-node = { path = "../node" }
-postfiat-execution = { path = "../execution" }
 postfiat-storage = { path = "../storage" }
 tempfile = "3"
