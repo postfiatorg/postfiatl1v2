@@ -1,0 +1,287 @@
+{
+ "schema": "postfiat-performance-simulator-round-phases-tables-v1",
+ "made_by": "benchmarks/performance-simulator/tools/round-phases --blocks 200 --from-height 401 --to-height 2000",
+ "table_schema": "postfiat-performance-simulator-round-phases-v1",
+ "runs": [
+  {
+   "run_id": "20261205T054226Z-local-6-b1fba588",
+   "result": "result.json",
+   "schema": "postfiat-performance-simulator-round-phases-v1",
+   "blocks": 200,
+   "first_height": 401,
+   "last_height": 2000,
+   "rounds": 1600,
+   "phases": [
+    "certificate_ms",
+    "certified_sends_ms",
+    "consensus_v2_precommit_votes_ms",
+    "local_apply_ms",
+    "outbox_resume_ms",
+    "proposal_ms",
+    "vote_requests_ms"
+   ],
+   "windows": [
+    {
+     "from_height": 401,
+     "to_height": 600,
+     "rounds": 200,
+     "median_ms": {
+      "round_ms": 836.5,
+      "certificate_ms": 240.860542,
+      "certified_sends_ms": 0.474883,
+      "consensus_v2_precommit_votes_ms": 143.7883235,
+      "local_apply_ms": 76.91486499999999,
+      "outbox_resume_ms": 52.540433,
+      "proposal_ms": 91.16901750000001,
+      "vote_requests_ms": 145.0430715
+     }
+    },
+    {
+     "from_height": 601,
+     "to_height": 800,
+     "rounds": 200,
+     "median_ms": {
+      "round_ms": 802.0,
+      "certificate_ms": 228.814013,
+      "certified_sends_ms": 0.488232,
+      "consensus_v2_precommit_votes_ms": 136.272378,
+      "local_apply_ms": 78.1936465,
+      "outbox_resume_ms": 55.535456,
+      "proposal_ms": 89.368439,
+      "vote_requests_ms": 143.2122475
+     }
+    },
+    {
+     "from_height": 801,
+     "to_height": 1000,
+     "rounds": 200,
+     "median_ms": {
+      "round_ms": 806.0,
+      "certificate_ms": 218.474172,
+      "certified_sends_ms": 0.385313,
+      "consensus_v2_precommit_votes_ms": 129.479403,
+      "local_apply_ms": 74.5622045,
+      "outbox_resume_ms": 59.157596,
+      "proposal_ms": 87.74290549999999,
+      "vote_requests_ms": 138.32532550000002
+     }
+    },
+    {
+     "from_height": 1001,
+     "to_height": 1200,
+     "rounds": 200,
+     "median_ms": {
+      "round_ms": 809.5,
+      "certificate_ms": 224.003085,
+      "certified_sends_ms": 0.35108649999999997,
+      "consensus_v2_precommit_votes_ms": 134.58432399999998,
+      "local_apply_ms": 74.6982845,
+      "outbox_resume_ms": 60.339510000000004,
+      "proposal_ms": 86.2442485,
+      "vote_requests_ms": 138.10864199999997
+     }
+    },
+    {
+     "from_height": 1201,
+     "to_height": 1400,
+     "rounds": 200,
+     "median_ms": {
+      "round_ms": 893.5,
+      "certificate_ms": 212.5377235,
+      "certified_sends_ms": 0.3621685,
+      "consensus_v2_precommit_votes_ms": 127.762274,
+      "local_apply_ms": 80.6232745,
+      "outbox_resume_ms": 139.474692,
+      "proposal_ms": 84.49662149999999,
+      "vote_requests_ms": 139.56982
+     }
+    },
+    {
+     "from_height": 1401,
+     "to_height": 1600,
+     "rounds": 200,
+     "median_ms": {
+      "round_ms": 928.0,
+      "certificate_ms": 231.8125505,
+      "certified_sends_ms": 0.38321000000000005,
+      "consensus_v2_precommit_votes_ms": 141.9119045,
+      "local_apply_ms": 83.46918500000001,
+      "outbox_resume_ms": 140.5192905,
+      "proposal_ms": 93.735304,
+      "vote_requests_ms": 146.084906
+     }
+    },
+    {
+     "from_height": 1601,
+     "to_height": 1800,
+     "rounds": 200,
+     "median_ms": {
+      "round_ms": 921.0,
+      "certificate_ms": 213.114219,
+      "certified_sends_ms": 0.3477365,
+      "consensus_v2_precommit_votes_ms": 129.8521095,
+      "local_apply_ms": 81.54678100000001,
+      "outbox_resume_ms": 144.08937200000003,
+      "proposal_ms": 92.899044,
+      "vote_requests_ms": 143.28260649999999
+     }
+    },
+    {
+     "from_height": 1801,
+     "to_height": 2000,
+     "rounds": 200,
+     "median_ms": {
+      "round_ms": 923.5,
+      "certificate_ms": 219.17947600000002,
+      "certified_sends_ms": 0.37557850000000004,
+      "consensus_v2_precommit_votes_ms": 131.86963250000002,
+      "local_apply_ms": 86.9328625,
+      "outbox_resume_ms": 150.02736599999997,
+      "proposal_ms": 95.27761849999999,
+      "vote_requests_ms": 144.442316
+     }
+    }
+   ]
+  },
+  {
+   "run_id": "20261205T063422Z-local-6-b1fba588",
+   "result": "result.json",
+   "schema": "postfiat-performance-simulator-round-phases-v1",
+   "blocks": 200,
+   "first_height": 401,
+   "last_height": 2000,
+   "rounds": 1600,
+   "phases": [
+    "certificate_ms",
+    "certified_sends_ms",
+    "consensus_v2_precommit_votes_ms",
+    "local_apply_ms",
+    "outbox_resume_ms",
+    "proposal_ms",
+    "vote_requests_ms"
+   ],
+   "windows": [
+    {
+     "from_height": 401,
+     "to_height": 600,
+     "rounds": 200,
+     "median_ms": {
+      "round_ms": 737.5,
+      "certificate_ms": 208.4939115,
+      "certified_sends_ms": 0.36664450000000004,
+      "consensus_v2_precommit_votes_ms": 121.853758,
+      "local_apply_ms": 65.56533250000001,
+      "outbox_resume_ms": 50.778863,
+      "proposal_ms": 76.708482,
+      "vote_requests_ms": 128.7487485
+     }
+    },
+    {
+     "from_height": 601,
+     "to_height": 800,
+     "rounds": 200,
+     "median_ms": {
+      "round_ms": 743.5,
+      "certificate_ms": 209.3876745,
+      "certified_sends_ms": 0.36591399999999996,
+      "consensus_v2_precommit_votes_ms": 120.7363725,
+      "local_apply_ms": 66.2166915,
+      "outbox_resume_ms": 52.526055,
+      "proposal_ms": 79.2905675,
+      "vote_requests_ms": 132.31471399999998
+     }
+    },
+    {
+     "from_height": 801,
+     "to_height": 1000,
+     "rounds": 200,
+     "median_ms": {
+      "round_ms": 803.5,
+      "certificate_ms": 234.1243705,
+      "certified_sends_ms": 0.458644,
+      "consensus_v2_precommit_votes_ms": 137.37084199999998,
+      "local_apply_ms": 71.8521025,
+      "outbox_resume_ms": 58.340410000000006,
+      "proposal_ms": 87.7401255,
+      "vote_requests_ms": 139.6190555
+     }
+    },
+    {
+     "from_height": 1001,
+     "to_height": 1200,
+     "rounds": 200,
+     "median_ms": {
+      "round_ms": 816.0,
+      "certificate_ms": 238.70892500000002,
+      "certified_sends_ms": 0.4686585,
+      "consensus_v2_precommit_votes_ms": 138.719781,
+      "local_apply_ms": 72.14658850000001,
+      "outbox_resume_ms": 62.6839925,
+      "proposal_ms": 86.511488,
+      "vote_requests_ms": 138.979901
+     }
+    },
+    {
+     "from_height": 1201,
+     "to_height": 1400,
+     "rounds": 200,
+     "median_ms": {
+      "round_ms": 879.5,
+      "certificate_ms": 226.64560699999998,
+      "certified_sends_ms": 0.42686599999999997,
+      "consensus_v2_precommit_votes_ms": 137.82833399999998,
+      "local_apply_ms": 70.66423,
+      "outbox_resume_ms": 145.405954,
+      "proposal_ms": 88.1565915,
+      "vote_requests_ms": 136.0831005
+     }
+    },
+    {
+     "from_height": 1401,
+     "to_height": 1600,
+     "rounds": 200,
+     "median_ms": {
+      "round_ms": 865.0,
+      "certificate_ms": 193.8181115,
+      "certified_sends_ms": 0.3587085,
+      "consensus_v2_precommit_votes_ms": 112.632723,
+      "local_apply_ms": 68.4444505,
+      "outbox_resume_ms": 152.3680395,
+      "proposal_ms": 74.158829,
+      "vote_requests_ms": 122.0568845
+     }
+    },
+    {
+     "from_height": 1601,
+     "to_height": 1800,
+     "rounds": 200,
+     "median_ms": {
+      "round_ms": 877.5,
+      "certificate_ms": 214.49436599999999,
+      "certified_sends_ms": 0.3712565,
+      "consensus_v2_precommit_votes_ms": 125.4299895,
+      "local_apply_ms": 66.626563,
+      "outbox_resume_ms": 156.446526,
+      "proposal_ms": 75.9190365,
+      "vote_requests_ms": 129.9905555
+     }
+    },
+    {
+     "from_height": 1801,
+     "to_height": 2000,
+     "rounds": 200,
+     "median_ms": {
+      "round_ms": 900.0,
+      "certificate_ms": 226.7689625,
+      "certified_sends_ms": 0.414261,
+      "consensus_v2_precommit_votes_ms": 135.4005045,
+      "local_apply_ms": 69.27559400000001,
+      "outbox_resume_ms": 156.8555915,
+      "proposal_ms": 86.06734800000001,
+      "vote_requests_ms": 135.0736665
+     }
+    }
+   ]
+  }
+ ]
+}

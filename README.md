@@ -123,6 +123,22 @@ scripts/devnet-status
 scripts/devnet-down       # deletes devnet/local
 ```
 
+Performance simulation (a new chain of six validators on this machine, loaded
+and measured; one result file per run):
+
+```bash
+scripts/performance-simulation run --build
+scripts/performance-simulation compare runs/<new run> runs/<earlier run> --old-repeat runs/<second earlier run>
+```
+
+A second person repeats a run by checking out the commit the result names and
+running the same line. A time is judged only against two earlier runs on the
+same machine; with one, `compare` says NOT DECIDED, never PASS. The templates
+(25 validators by default on machines), the transaction types it sends and the
+ones it cannot send yet are in
+[benchmarks/performance-simulator/README.md](benchmarks/performance-simulator/README.md);
+the spec is [docs/specs/performance-simulator-v1.md](docs/specs/performance-simulator-v1.md).
+
 The full test and gate commands (Rust, Python, wallet, contracts, docs) are in
 [CONTRIBUTING.md](CONTRIBUTING.md).
 

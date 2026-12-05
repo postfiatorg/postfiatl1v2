@@ -1,0 +1,2079 @@
+{
+ "schema": "postfiat-performance-simulator-result-v1",
+ "run_id": "20261205T062532Z-local-4-8ca52426",
+ "label": "LOCAL run: 4 validators as processes on one machine. Not the 25-machine baseline; compare only with local runs on the same machine.",
+ "types_headline": "3 of 8 transaction types measured (5 stubbed: fast_payment, governance, solana_bridge_in, solana_bridge_out, private_payment; nav_reserve_submit without proof check)",
+ "mode": "local",
+ "counted": false,
+ "rehearsal": true,
+ "rehearsal_reason": "a LOCAL run never counts: every validator shares one machine and loopback",
+ "error": null,
+ "interrupted": null,
+ "signals_received": [],
+ "started_utc": "2026-12-05T06:25:31Z",
+ "ended_utc": "2026-12-05T06:27:10Z",
+ "duration_s": 99.0,
+ "build": {
+  "commit": "8ca52426c56592a846e3f0b6e0fd03907da91c2b",
+  "commit_dirty": false,
+  "branch": "HEAD",
+  "node_binary_sha256": "e77ef9c89e416e147f4cb577097eb1bbded501c523d898b771d2dd7512f6df57",
+  "sdk_binary_sha256": "088bc0398d9c0f5738c241f41dc82762c9713dc5a03e932c6cd2a068995b4b25",
+  "binary_reported_revision": "8ca52426",
+  "build_profile": "release",
+  "identity_ok": true,
+  "identity_problems": [],
+  "mismatch_allowed": false,
+  "build_record": {
+   "branch": "HEAD",
+   "built_unix_ms": 1796451931812,
+   "checkout_changed_during_the_build": false,
+   "commit": "8ca52426c56592a846e3f0b6e0fd03907da91c2b",
+   "commit_dirty": false,
+   "node_binary_sha256": "e77ef9c89e416e147f4cb577097eb1bbded501c523d898b771d2dd7512f6df57",
+   "schema": "postfiat-performance-simulator-build-record-v1",
+   "sdk_binary_sha256": "088bc0398d9c0f5738c241f41dc82762c9713dc5a03e932c6cd2a068995b4b25"
+  },
+  "binaries": {
+   "node": {
+    "path": "/mnt/HC_Volume_106212907/stakehub-hyperliquid/l1-targets/perfsim-fix-2-target/release/postfiat-node",
+    "sha256": "e77ef9c89e416e147f4cb577097eb1bbded501c523d898b771d2dd7512f6df57",
+    "reported_revision": "8ca52426",
+    "reported_profile": "release",
+    "verified": true,
+    "how": "named by the build record of `performance-simulation run --build` from this checkout, clean"
+   },
+   "sdk": {
+    "path": "/mnt/HC_Volume_106212907/stakehub-hyperliquid/l1-targets/perfsim-fix-2-target/release/postfiat-rpc-sdk",
+    "sha256": "088bc0398d9c0f5738c241f41dc82762c9713dc5a03e932c6cd2a068995b4b25",
+    "reported_revision": null,
+    "verified": true,
+    "how": "named by the build record of `performance-simulation run --build` from this checkout, clean"
+   }
+  }
+ },
+ "template": {
+  "name": "local-4-smoke",
+  "sha256": "8513b2dd5c2486a0d02f7fb0835d9056dad9c385c308b0b7377ec13a39ce5a0e",
+  "content": {
+   "schema": "postfiat-performance-simulator-template-v1",
+   "name": "local-4-smoke",
+   "description": "Four validators on one machine, a few transactions of each type: checks that the simulator itself works. Too short for any number to be read, so it has no long-run check.",
+   "validators": 4,
+   "intended_mode": "local",
+   "node": {
+    "sample_interval_s": 1
+   },
+   "tx_deadline_seconds": 120,
+   "steps": [
+    {
+     "name": "transfer-L0",
+     "type": "transfer",
+     "load": "L0",
+     "senders": 1,
+     "transactions": 5
+    },
+    {
+     "name": "transfer-many",
+     "type": "transfer",
+     "load": null,
+     "senders": 4,
+     "transactions": 16,
+     "max_seconds": 300
+    },
+    {
+     "name": "swap-L0",
+     "type": "order_book_swap",
+     "load": "L0",
+     "senders": 2,
+     "transactions": 6
+    },
+    {
+     "name": "nav-L0",
+     "type": "nav_reserve_submit",
+     "load": "L0",
+     "senders": 1,
+     "transactions": 3
+    },
+    {
+     "name": "transfer-fresh",
+     "type": "transfer",
+     "load": null,
+     "senders": 2,
+     "blocks": 24,
+     "max_seconds": 300,
+     "options": {
+      "recipient": "fresh"
+     }
+    }
+   ],
+   "max_unconfirmed_pct": 1.0,
+   "warm_up_transactions": 5
+  }
+ },
+ "client": {
+  "cpu_model": "AMD EPYC Processor",
+  "vcpus": 32,
+  "memory_kb": 128797572,
+  "kernel": "6.8.0-55-generic",
+  "machine_id_sha256": "5b6a44fc0f855f0e",
+  "clock_sync": "yes",
+  "python": "3.12.3",
+  "load_average_at_start": [
+   5.62,
+   8.13,
+   10.0
+  ],
+  "load_average_at_end": [
+   4.54,
+   7.07,
+   9.44
+  ]
+ },
+ "transaction_types": {
+  "transfer": {
+   "benchmark_id": "T1",
+   "title": "Normal payment (transfer)",
+   "status": "measured",
+   "note": "each sender pays one address of its own, created by its first transfer"
+  },
+  "order_book_swap": {
+   "benchmark_id": "T3",
+   "title": "Order-book swap (offer_create that crosses a resting offer)",
+   "status": "measured",
+   "note": "two issued assets with trust lines; one fill per transaction"
+  },
+  "nav_reserve_submit": {
+   "benchmark_id": "T5",
+   "title": "NAVCoin reserve proof (nav_reserve_submit, ledger-transparent profile)",
+   "status": "measured_without_proof_check",
+   "note": "ledger-transparent profile: the chain checks the reserve accounts' balances, not an SP1 proof; the proof check and the proving time are not in these numbers"
+  },
+  "fast_payment": {
+   "benchmark_id": "T2",
+   "title": "Fast payment (owned-object payment outside blocks)",
+   "status": "stubbed",
+   "reason": "needs an active fast payment recovery committee, which only a governance batch sets up; on a chain whose validators run the block loop, the loop proposes transparent batches only (network-benchmark-v1, Section 4.2), so the committee cannot be created",
+   "needs": "repair R6 of network-benchmark-v1 (the loop proposes governance batches), then a sender built on `send_fastpay` (`python/postfiat_rpc/wallet.py`)"
+  },
+  "governance": {
+   "benchmark_id": "T4",
+   "title": "Governance (consensus changes: a governance batch)",
+   "status": "stubbed",
+   "reason": "a governance batch has no RPC and is carried by a certified round with `--batch-kind governance`; on a chain whose validators run the block loop, the loop proposes transparent batches only (network-benchmark-v1, Section 4.2), and a hand-started round collides with the loop",
+   "needs": "repair R6 of network-benchmark-v1"
+  },
+  "solana_bridge_in": {
+   "benchmark_id": "T6",
+   "title": "Solana bridge in (solana_bridge_proof_v1)",
+   "status": "stubbed",
+   "reason": "each credit needs a real deposit in a Solana vault and an SP1 Groth16 proof made on a GPU prover (186 s each), checked against a route that a governance batch activates",
+   "needs": "repair R6 for the route, then proofs recorded before the run"
+  },
+  "solana_bridge_out": {
+   "benchmark_id": "T6",
+   "title": "Solana bridge out (vault_bridge_burn_to_redeem)",
+   "status": "stubbed",
+   "reason": "the burn needs an active Solana route and a credited balance; the route is activated by governance; on a chain whose validators run the block loop, the loop proposes transparent batches only (network-benchmark-v1, Section 4.2)",
+   "needs": "repair R6 for the route, and the inbound leg for a balance to burn"
+  },
+  "private_payment": {
+   "benchmark_id": "T7",
+   "title": "Private payment (Orchard shielded action)",
+   "status": "stubbed",
+   "reason": "while the block loop runs, the RPC refuses `private_action_submit` and `shield_batch_finality`, and the loop proposes no shielded batch",
+   "needs": "repair R6 (its shielded half changes the Orchard path and is agreed with the owner first), then actions proven before the run"
+  }
+ },
+ "clean_up": {
+  "problems": [],
+  "hosts_not_cleaned": []
+ },
+ "not_measured": [
+  {
+   "measure": "M5 data sent",
+   "reason": "needs per-peer packet counters on each validator; on one machine every byte crosses loopback"
+  },
+  {
+   "measure": "M7 vote spread",
+   "reason": "the proposer's round files are pruned by the loop and are not copied by version 1"
+  },
+  {
+   "measure": "M11 recovery and worst cases W1 to W5 and W7",
+   "reason": "version 1 switches no validator off; the long run (W6) is the one worst case it runs"
+  },
+  {
+   "measure": "the wallet proxy's part of M1",
+   "reason": "senders talk straight to a validator's RPC; no wallet proxy is started"
+  },
+  {
+   "measure": "loads L2 to L5",
+   "reason": "the templates run L0, L1 and the long run"
+  },
+  {
+   "measure": "capacity (M8's highest rate within budget)",
+   "reason": "every load here is a closed loop, so transactions per second is senders divided by the time to confirm, not what the chain can carry; capacity needs the open-loop load L3"
+  },
+  {
+   "measure": "fast-payment state in the long run",
+   "reason": "no fast payment is sent, so the long-run verdict does not cover the measured cause of the live slowdown (#506)"
+  }
+ ],
+ "chain": {
+  "chain_id": "postfiat-perfsim-20261205t062532z-local-4-8ca52426",
+  "genesis_hash": "63fd4eea46c5702cea33b18dec222284cc976c32301b204475aa1527460c176b38879c1a12e1003af091c2c2ad80e280",
+  "validators": 4,
+  "faults_tolerated": 1,
+  "storage": "transactional",
+  "storage_activation": {
+   "activated_at_height": 2,
+   "backend": "redb",
+   "expected_loop_starts": 2
+  },
+  "service_limit_s": 5100,
+  "protocol_version": 1,
+  "signature_scheme": "ML-DSA-65",
+  "signature_algorithms": {
+   "ML-DSA-65": 778
+  },
+  "vote_format": "postfiat-consensus-vote-v2",
+  "vote_schemas": {
+   "postfiat-consensus-vote-v2": 520
+  },
+  "commit_format": "postfiat-consensus-commit-v2",
+  "benchmark_edition": 1,
+  "formats_read_from": "the votes of the blocks this run made; nothing is assumed"
+ },
+ "settings_changed_from_defaults": [
+  {
+   "setting": "rpc_submit_per_peer",
+   "value": 1000000,
+   "default": 16,
+   "reason": "R4 of network-benchmark-v1: at the default the load is refused at the RPC, not measured"
+  },
+  {
+   "setting": "rpc_submit_total",
+   "value": 1000000,
+   "default": 64,
+   "reason": "R4 of network-benchmark-v1: at the default the load is refused at the RPC, not measured"
+  },
+  {
+   "setting": "signer",
+   "value": "--unsafe-devnet-file-signer with one shared key file",
+   "default": "a separate signer service per validator (--finality-signer-socket)",
+   "reason": "version 1 of the simulator starts no signer service; the signing work is done in the validator process"
+  },
+  {
+   "setting": "storage activation",
+   "value": "block 1 on the JSON files, the transactional (redb) store from block 2",
+   "default": "a live validator's store is transactional throughout",
+   "reason": "a new chain made by `init-consensus-v2` starts on the JSON files; the run rebuilds each validator's store after block 1"
+  },
+  {
+   "setting": "rpc max-requests",
+   "value": 1000000,
+   "default": "100 (100000 in the example unit)",
+   "reason": "the RPC service must outlive the run; it stops after this many requests"
+  }
+ ],
+ "clocks": {
+  "limit_ms": 50.0,
+  "validators": [
+   {
+    "host": "validator-0",
+    "start": {
+     "offset_ms": 0.0,
+     "uncertainty_ms": 0.0,
+     "round_trip_ms": 0.0,
+     "client_unix_ms": 1796451944731
+    },
+    "end": {
+     "offset_ms": 0.0,
+     "uncertainty_ms": 0.0,
+     "round_trip_ms": 0.0,
+     "client_unix_ms": 1796452028877
+    }
+   },
+   {
+    "host": "validator-1",
+    "start": {
+     "offset_ms": 0.0,
+     "uncertainty_ms": 0.0,
+     "round_trip_ms": 0.0,
+     "client_unix_ms": 1796451944731
+    },
+    "end": {
+     "offset_ms": 0.0,
+     "uncertainty_ms": 0.0,
+     "round_trip_ms": 0.0,
+     "client_unix_ms": 1796452028877
+    }
+   },
+   {
+    "host": "validator-2",
+    "start": {
+     "offset_ms": 0.0,
+     "uncertainty_ms": 0.0,
+     "round_trip_ms": 0.0,
+     "client_unix_ms": 1796451944731
+    },
+    "end": {
+     "offset_ms": 0.0,
+     "uncertainty_ms": 0.0,
+     "round_trip_ms": 0.0,
+     "client_unix_ms": 1796452028877
+    }
+   },
+   {
+    "host": "validator-3",
+    "start": {
+     "offset_ms": 0.0,
+     "uncertainty_ms": 0.0,
+     "round_trip_ms": 0.0,
+     "client_unix_ms": 1796451944731
+    },
+    "end": {
+     "offset_ms": 0.0,
+     "uncertainty_ms": 0.0,
+     "round_trip_ms": 0.0,
+     "client_unix_ms": 1796452028877
+    }
+   }
+  ],
+  "m2_withheld": null,
+  "error_ms_at_most": 0.0
+ },
+ "steps": [
+  {
+   "name": "transfer-L0",
+   "type": "transfer",
+   "load": "L0",
+   "senders": 1,
+   "started_unix_ms": 1796451946659,
+   "ended_unix_ms": 1796451951662,
+   "duration_s": 5.003,
+   "transactions": {
+    "attempted": 5,
+    "confirmed": 5,
+    "refused": 0,
+    "abandoned": 0,
+    "not_sent": 0,
+    "unconfirmed": 0,
+    "unconfirmed_pct": 0.0,
+    "unconfirmed_limit_pct": 0.0,
+    "retried_at_least_once": 0,
+    "refusals_by_code": {},
+    "unconfirmed_by_code": {}
+   },
+   "time_to_confirm_s": {
+    "count": 5,
+    "min": 0.687,
+    "q1": 0.982,
+    "median": 1.006,
+    "q3": 1.022,
+    "p95": null,
+    "p99": null,
+    "max": 1.079,
+    "mean": 0.955,
+    "too_few_for": [
+     "p95",
+     "p99"
+    ]
+   },
+   "time_to_confirm_includes_unconfirmed": 0,
+   "time_to_confirm_confirmed_only_s": {
+    "count": 5,
+    "min": 0.687,
+    "q1": 0.982,
+    "median": 1.006,
+    "q3": 1.022,
+    "p95": null,
+    "p99": null,
+    "max": 1.079,
+    "mean": 0.955,
+    "too_few_for": [
+     "p95",
+     "p99"
+    ]
+   },
+   "time_until_final_s": {
+    "count": 5,
+    "min": 0.678,
+    "q1": 0.802,
+    "median": 0.822,
+    "q3": 0.84,
+    "p95": null,
+    "p99": null,
+    "max": 0.911,
+    "mean": 0.811,
+    "too_few_for": [
+     "p95",
+     "p99"
+    ]
+   },
+   "answer_return_s": {
+    "count": 5,
+    "min": 0.009,
+    "q1": 0.16,
+    "median": 0.166,
+    "q3": 0.167,
+    "p95": null,
+    "p99": null,
+    "max": 0.22,
+    "mean": 0.144,
+    "too_few_for": [
+     "p95",
+     "p99"
+    ]
+   },
+   "client_before_submit_s": {
+    "count": 5,
+    "min": 0.078,
+    "q1": 0.081,
+    "median": 0.084,
+    "q3": 0.087,
+    "p95": null,
+    "p99": null,
+    "max": 0.103,
+    "mean": 0.087,
+    "too_few_for": [
+     "p95",
+     "p99"
+    ]
+   },
+   "throughput_tps": 0.999,
+   "blocks": {
+    "count": 5,
+    "first_height": 9,
+    "last_height": 13,
+    "transactions_per_block": {
+     "count": 5,
+     "min": 1.0,
+     "q1": 1.0,
+     "median": 1.0,
+     "q3": 1.0,
+     "p95": null,
+     "p99": null,
+     "max": 1.0,
+     "mean": 1.0,
+     "too_few_for": [
+      "p95",
+      "p99"
+     ]
+    },
+    "gap_s": {
+     "count": 4,
+     "min": 0.845,
+     "q1": 0.845,
+     "median": 0.849,
+     "q3": 0.962,
+     "p95": null,
+     "p99": null,
+     "max": 1.131,
+     "mean": 0.947,
+     "too_few_for": [
+      "p95",
+      "p99"
+     ]
+    },
+    "make_block_s": {
+     "count": 5,
+     "min": 0.479,
+     "q1": 0.492,
+     "median": 0.511,
+     "q3": 0.55,
+     "p95": null,
+     "p99": null,
+     "max": 0.57,
+     "mean": 0.52,
+     "too_few_for": [
+      "p95",
+      "p99"
+     ]
+    },
+    "phase_median_ms": {
+     "outbox_resume_ms": 29.544,
+     "proposal_ms": 54.797,
+     "vote_requests_ms": 109.305,
+     "certificate_ms": 166.305,
+     "consensus_v2_precommit_votes_ms": 105.202,
+     "local_apply_ms": 58.989,
+     "certified_sends_ms": 0.306
+    },
+    "record_bytes": {
+     "count": 5,
+     "min": 105390.0,
+     "q1": 105409.0,
+     "median": 105409.0,
+     "q3": 105409.0,
+     "p95": null,
+     "p99": null,
+     "max": 117012.0,
+     "mean": 107726.0,
+     "too_few_for": [
+      "p95",
+      "p99"
+     ]
+    },
+    "one_transaction_record_bytes": 105409.0,
+    "one_transaction_fewest_votes_record_bytes": 105409,
+    "fewest_votes": {
+     "certificate": 3,
+     "prepare": 3,
+     "precommit": 3
+    },
+    "one_transaction_record_bytes_by_votes": [
+     {
+      "votes": [
+       3,
+       3,
+       3
+      ],
+      "blocks": 4,
+      "median_bytes": 105409,
+      "min_bytes": 105390,
+      "max_bytes": 105409
+     },
+     {
+      "votes": [
+       3,
+       3,
+       4
+      ],
+      "blocks": 1,
+      "median_bytes": 117012,
+      "min_bytes": 117012,
+      "max_bytes": 117012
+     }
+    ],
+    "failed_proposals": 0,
+    "view_changes": 0
+   },
+   "benchmark_id": "T1",
+   "note": "each sender pays one address of its own, created by its first transfer",
+   "long_run": false,
+   "stopped_early": false,
+   "bound_by": "height",
+   "workload": {
+    "target": {
+     "transactions": 5
+    },
+    "claimed": 5,
+    "recorded": 5,
+    "stop_reason": "senders_stopped",
+    "worker_errors": 0,
+    "complete": true
+   },
+   "block_target": null
+  },
+  {
+   "name": "transfer-many",
+   "type": "transfer",
+   "load": null,
+   "senders": 4,
+   "started_unix_ms": 1796451957895,
+   "ended_unix_ms": 1796451965901,
+   "duration_s": 8.006,
+   "transactions": {
+    "attempted": 16,
+    "confirmed": 16,
+    "refused": 0,
+    "abandoned": 0,
+    "not_sent": 0,
+    "unconfirmed": 0,
+    "unconfirmed_pct": 0.0,
+    "unconfirmed_limit_pct": 1.0,
+    "retried_at_least_once": 2,
+    "refusals_by_code": {
+     "rpc_transfer_fee_quote_failed": 2
+    },
+    "unconfirmed_by_code": {}
+   },
+   "time_to_confirm_s": {
+    "count": 16,
+    "min": 0.87,
+    "q1": 1.203,
+    "median": 1.716,
+    "q3": 2.196,
+    "p95": null,
+    "p99": null,
+    "max": 3.916,
+    "mean": 1.911,
+    "too_few_for": [
+     "p95",
+     "p99"
+    ]
+   },
+   "time_to_confirm_includes_unconfirmed": 0,
+   "time_to_confirm_confirmed_only_s": {
+    "count": 16,
+    "min": 0.87,
+    "q1": 1.203,
+    "median": 1.716,
+    "q3": 2.196,
+    "p95": null,
+    "p99": null,
+    "max": 3.916,
+    "mean": 1.911,
+    "too_few_for": [
+     "p95",
+     "p99"
+    ]
+   },
+   "time_until_final_s": {
+    "count": 16,
+    "min": 0.839,
+    "q1": 1.033,
+    "median": 1.511,
+    "q3": 1.654,
+    "p95": null,
+    "p99": null,
+    "max": 1.828,
+    "mean": 1.423,
+    "too_few_for": [
+     "p95",
+     "p99"
+    ]
+   },
+   "answer_return_s": {
+    "count": 16,
+    "min": 0.019,
+    "q1": 0.085,
+    "median": 0.118,
+    "q3": 0.693,
+    "p95": null,
+    "p99": null,
+    "max": 2.219,
+    "mean": 0.489,
+    "too_few_for": [
+     "p95",
+     "p99"
+    ]
+   },
+   "client_before_submit_s": {
+    "count": 14,
+    "min": 0.089,
+    "q1": 0.106,
+    "median": 0.109,
+    "q3": 0.124,
+    "p95": null,
+    "p99": null,
+    "max": 0.128,
+    "mean": 0.113,
+    "too_few_for": [
+     "p95",
+     "p99"
+    ]
+   },
+   "throughput_tps": 1.999,
+   "blocks": {
+    "count": 9,
+    "first_height": 18,
+    "last_height": 26,
+    "transactions_per_block": {
+     "count": 9,
+     "min": 1.0,
+     "q1": 1.0,
+     "median": 1.0,
+     "q3": 3.0,
+     "p95": null,
+     "p99": null,
+     "max": 3.0,
+     "mean": 1.778,
+     "too_few_for": [
+      "p95",
+      "p99"
+     ]
+    },
+    "gap_s": {
+     "count": 8,
+     "min": 0.716,
+     "q1": 0.797,
+     "median": 0.815,
+     "q3": 0.858,
+     "p95": null,
+     "p99": null,
+     "max": 1.088,
+     "mean": 0.854,
+     "too_few_for": [
+      "p95",
+      "p99"
+     ]
+    },
+    "make_block_s": {
+     "count": 9,
+     "min": 0.482,
+     "q1": 0.551,
+     "median": 0.56,
+     "q3": 0.586,
+     "p95": null,
+     "p99": null,
+     "max": 0.755,
+     "mean": 0.576,
+     "too_few_for": [
+      "p95",
+      "p99"
+     ]
+    },
+    "phase_median_ms": {
+     "outbox_resume_ms": 30.138,
+     "proposal_ms": 77.311,
+     "vote_requests_ms": 105.665,
+     "certificate_ms": 183.306,
+     "consensus_v2_precommit_votes_ms": 107.963,
+     "local_apply_ms": 56.621,
+     "certified_sends_ms": 0.339
+    },
+    "record_bytes": {
+     "count": 9,
+     "min": 105409.0,
+     "q1": 105409.0,
+     "median": 105409.0,
+     "q3": 105607.0,
+     "p95": null,
+     "p99": null,
+     "max": 124138.0,
+     "mean": 107545.0,
+     "too_few_for": [
+      "p95",
+      "p99"
+     ]
+    },
+    "one_transaction_record_bytes": 105409.0,
+    "one_transaction_fewest_votes_record_bytes": 105409,
+    "fewest_votes": {
+     "certificate": 3,
+     "prepare": 3,
+     "precommit": 3
+    },
+    "one_transaction_record_bytes_by_votes": [
+     {
+      "votes": [
+       3,
+       3,
+       3
+      ],
+      "blocks": 5,
+      "median_bytes": 105409,
+      "min_bytes": 105409,
+      "max_bytes": 105409
+     }
+    ],
+    "failed_proposals": 0,
+    "view_changes": 0
+   },
+   "benchmark_id": "T1",
+   "note": "each sender pays one address of its own, created by its first transfer",
+   "long_run": false,
+   "stopped_early": false,
+   "bound_by": "height",
+   "workload": {
+    "target": {
+     "transactions": 16,
+     "max_seconds": 300
+    },
+    "claimed": 16,
+    "recorded": 16,
+    "stop_reason": "senders_stopped",
+    "worker_errors": 0,
+    "complete": true
+   },
+   "block_target": null
+  },
+  {
+   "name": "swap-L0",
+   "type": "order_book_swap",
+   "load": "L0",
+   "senders": 2,
+   "started_unix_ms": 1796451984350,
+   "ended_unix_ms": 1796451990103,
+   "duration_s": 5.753,
+   "transactions": {
+    "attempted": 6,
+    "confirmed": 6,
+    "refused": 0,
+    "abandoned": 0,
+    "not_sent": 0,
+    "unconfirmed": 0,
+    "unconfirmed_pct": 0.0,
+    "unconfirmed_limit_pct": 1.0,
+    "retried_at_least_once": 0,
+    "refusals_by_code": {},
+    "unconfirmed_by_code": {}
+   },
+   "time_to_confirm_s": {
+    "count": 6,
+    "min": 1.088,
+    "q1": 1.412,
+    "median": 1.535,
+    "q3": 1.753,
+    "p95": null,
+    "p99": null,
+    "max": 2.266,
+    "mean": 1.606,
+    "too_few_for": [
+     "p95",
+     "p99"
+    ]
+   },
+   "time_to_confirm_includes_unconfirmed": 0,
+   "time_to_confirm_confirmed_only_s": {
+    "count": 6,
+    "min": 1.088,
+    "q1": 1.412,
+    "median": 1.535,
+    "q3": 1.753,
+    "p95": null,
+    "p99": null,
+    "max": 2.266,
+    "mean": 1.606,
+    "too_few_for": [
+     "p95",
+     "p99"
+    ]
+   },
+   "time_until_final_s": {
+    "count": 6,
+    "min": 0.842,
+    "q1": 1.389,
+    "median": 1.396,
+    "q3": 1.53,
+    "p95": null,
+    "p99": null,
+    "max": 1.652,
+    "mean": 1.38,
+    "too_few_for": [
+     "p95",
+     "p99"
+    ]
+   },
+   "answer_return_s": {
+    "count": 6,
+    "min": 0.016,
+    "q1": 0.1,
+    "median": 0.115,
+    "q3": 0.246,
+    "p95": null,
+    "p99": null,
+    "max": 0.736,
+    "mean": 0.227,
+    "too_few_for": [
+     "p95",
+     "p99"
+    ]
+   },
+   "client_before_submit_s": {
+    "count": 6,
+    "min": 0.094,
+    "q1": 0.095,
+    "median": 0.116,
+    "q3": 0.169,
+    "p95": null,
+    "p99": null,
+    "max": 0.251,
+    "mean": 0.141,
+    "too_few_for": [
+     "p95",
+     "p99"
+    ]
+   },
+   "throughput_tps": 1.043,
+   "blocks": {
+    "count": 6,
+    "first_height": 43,
+    "last_height": 48,
+    "transactions_per_block": {
+     "count": 6,
+     "min": 1.0,
+     "q1": 1.0,
+     "median": 1.0,
+     "q3": 1.0,
+     "p95": null,
+     "p99": null,
+     "max": 1.0,
+     "mean": 1.0,
+     "too_few_for": [
+      "p95",
+      "p99"
+     ]
+    },
+    "gap_s": {
+     "count": 5,
+     "min": 0.657,
+     "q1": 0.81,
+     "median": 0.829,
+     "q3": 0.832,
+     "p95": null,
+     "p99": null,
+     "max": 0.847,
+     "mean": 0.795,
+     "too_few_for": [
+      "p95",
+      "p99"
+     ]
+    },
+    "make_block_s": {
+     "count": 6,
+     "min": 0.5,
+     "q1": 0.523,
+     "median": 0.555,
+     "q3": 0.566,
+     "p95": null,
+     "p99": null,
+     "max": 0.629,
+     "mean": 0.556,
+     "too_few_for": [
+      "p95",
+      "p99"
+     ]
+    },
+    "phase_median_ms": {
+     "outbox_resume_ms": 27.94,
+     "proposal_ms": 73.177,
+     "vote_requests_ms": 107.386,
+     "certificate_ms": 181.671,
+     "consensus_v2_precommit_votes_ms": 107.794,
+     "local_apply_ms": 53.885,
+     "certified_sends_ms": 0.352
+    },
+    "record_bytes": {
+     "count": 6,
+     "min": 105409.0,
+     "q1": 105409.0,
+     "median": 105409.0,
+     "q3": 105409.0,
+     "p95": null,
+     "p99": null,
+     "max": 117012.0,
+     "mean": 107343.0,
+     "too_few_for": [
+      "p95",
+      "p99"
+     ]
+    },
+    "one_transaction_record_bytes": 105409.0,
+    "one_transaction_fewest_votes_record_bytes": 105409,
+    "fewest_votes": {
+     "certificate": 3,
+     "prepare": 3,
+     "precommit": 3
+    },
+    "one_transaction_record_bytes_by_votes": [
+     {
+      "votes": [
+       3,
+       3,
+       3
+      ],
+      "blocks": 5,
+      "median_bytes": 105409,
+      "min_bytes": 105409,
+      "max_bytes": 105409
+     },
+     {
+      "votes": [
+       3,
+       3,
+       4
+      ],
+      "blocks": 1,
+      "median_bytes": 117012,
+      "min_bytes": 117012,
+      "max_bytes": 117012
+     }
+    ],
+    "failed_proposals": 0,
+    "view_changes": 0
+   },
+   "benchmark_id": "T3",
+   "note": "two issued assets with trust lines; one fill per transaction",
+   "long_run": false,
+   "stopped_early": false,
+   "bound_by": "height",
+   "workload": {
+    "target": {
+     "transactions": 6
+    },
+    "claimed": 6,
+    "recorded": 6,
+    "stop_reason": "senders_stopped",
+    "worker_errors": 0,
+    "complete": true
+   },
+   "block_target": null
+  },
+  {
+   "name": "nav-L0",
+   "type": "nav_reserve_submit",
+   "load": "L0",
+   "senders": 1,
+   "started_unix_ms": 1796451997834,
+   "ended_unix_ms": 1796452001086,
+   "duration_s": 3.252,
+   "transactions": {
+    "attempted": 3,
+    "confirmed": 3,
+    "refused": 0,
+    "abandoned": 0,
+    "not_sent": 0,
+    "unconfirmed": 0,
+    "unconfirmed_pct": 0.0,
+    "unconfirmed_limit_pct": 0.0,
+    "retried_at_least_once": 1,
+    "refusals_by_code": {
+     "rpc_error": 1
+    },
+    "unconfirmed_by_code": {}
+   },
+   "time_to_confirm_s": {
+    "count": 3,
+    "min": 0.909,
+    "q1": 0.909,
+    "median": 0.915,
+    "q3": 1.319,
+    "p95": null,
+    "p99": null,
+    "max": 1.319,
+    "mean": 1.048,
+    "too_few_for": [
+     "p95",
+     "p99"
+    ]
+   },
+   "time_to_confirm_includes_unconfirmed": 0,
+   "time_to_confirm_confirmed_only_s": {
+    "count": 3,
+    "min": 0.909,
+    "q1": 0.909,
+    "median": 0.915,
+    "q3": 1.319,
+    "p95": null,
+    "p99": null,
+    "max": 1.319,
+    "mean": 1.048,
+    "too_few_for": [
+     "p95",
+     "p99"
+    ]
+   },
+   "time_until_final_s": {
+    "count": 3,
+    "min": 0.785,
+    "q1": 0.785,
+    "median": 0.856,
+    "q3": 1.086,
+    "p95": null,
+    "p99": null,
+    "max": 1.086,
+    "mean": 0.909,
+    "too_few_for": [
+     "p95",
+     "p99"
+    ]
+   },
+   "answer_return_s": {
+    "count": 3,
+    "min": 0.058,
+    "q1": 0.058,
+    "median": 0.124,
+    "q3": 0.233,
+    "p95": null,
+    "p99": null,
+    "max": 0.233,
+    "mean": 0.138,
+    "too_few_for": [
+     "p95",
+     "p99"
+    ]
+   },
+   "client_before_submit_s": {
+    "count": 2,
+    "min": 0.064,
+    "q1": 0.064,
+    "median": 0.064,
+    "q3": 0.069,
+    "p95": null,
+    "p99": null,
+    "max": 0.069,
+    "mean": 0.067,
+    "too_few_for": [
+     "p95",
+     "p99"
+    ]
+   },
+   "throughput_tps": 0.923,
+   "blocks": {
+    "count": 3,
+    "first_height": 54,
+    "last_height": 56,
+    "transactions_per_block": {
+     "count": 3,
+     "min": 1.0,
+     "q1": 1.0,
+     "median": 1.0,
+     "q3": 1.0,
+     "p95": null,
+     "p99": null,
+     "max": 1.0,
+     "mean": 1.0,
+     "too_few_for": [
+      "p95",
+      "p99"
+     ]
+    },
+    "gap_s": {
+     "count": 2,
+     "min": 1.09,
+     "q1": 1.09,
+     "median": 1.09,
+     "q3": 1.21,
+     "p95": null,
+     "p99": null,
+     "max": 1.21,
+     "mean": 1.15,
+     "too_few_for": [
+      "p95",
+      "p99"
+     ]
+    },
+    "make_block_s": {
+     "count": 3,
+     "min": 0.466,
+     "q1": 0.466,
+     "median": 0.522,
+     "q3": 0.583,
+     "p95": null,
+     "p99": null,
+     "max": 0.583,
+     "mean": 0.524,
+     "too_few_for": [
+      "p95",
+      "p99"
+     ]
+    },
+    "phase_median_ms": {
+     "outbox_resume_ms": 31.172,
+     "proposal_ms": 44.926,
+     "vote_requests_ms": 102.308,
+     "certificate_ms": 187.533,
+     "consensus_v2_precommit_votes_ms": 110.168,
+     "local_apply_ms": 55.519,
+     "certified_sends_ms": 0.333
+    },
+    "record_bytes": {
+     "count": 3,
+     "min": 105409.0,
+     "q1": 105409.0,
+     "median": 105409.0,
+     "q3": 105409.0,
+     "p95": null,
+     "p99": null,
+     "max": 105409.0,
+     "mean": 105409.0,
+     "too_few_for": [
+      "p95",
+      "p99"
+     ]
+    },
+    "one_transaction_record_bytes": 105409.0,
+    "one_transaction_fewest_votes_record_bytes": 105409,
+    "fewest_votes": {
+     "certificate": 3,
+     "prepare": 3,
+     "precommit": 3
+    },
+    "one_transaction_record_bytes_by_votes": [
+     {
+      "votes": [
+       3,
+       3,
+       3
+      ],
+      "blocks": 3,
+      "median_bytes": 105409,
+      "min_bytes": 105409,
+      "max_bytes": 105409
+     }
+    ],
+    "failed_proposals": 0,
+    "view_changes": 0
+   },
+   "benchmark_id": "T5",
+   "note": "ledger-transparent profile: the chain checks the reserve accounts' balances, not an SP1 proof; the proof check and the proving time are not in these numbers",
+   "long_run": false,
+   "stopped_early": false,
+   "bound_by": "height",
+   "workload": {
+    "target": {
+     "transactions": 3
+    },
+    "claimed": 3,
+    "recorded": 3,
+    "stop_reason": "senders_stopped",
+    "worker_errors": 0,
+    "complete": true
+   },
+   "block_target": null
+  },
+  {
+   "name": "transfer-fresh",
+   "type": "transfer",
+   "load": null,
+   "senders": 2,
+   "started_unix_ms": 1796452005178,
+   "ended_unix_ms": 1796452027711,
+   "duration_s": 22.533,
+   "transactions": {
+    "attempted": 26,
+    "confirmed": 26,
+    "refused": 0,
+    "abandoned": 0,
+    "not_sent": 0,
+    "unconfirmed": 0,
+    "unconfirmed_pct": 0.0,
+    "unconfirmed_limit_pct": 1.0,
+    "retried_at_least_once": 7,
+    "refusals_by_code": {
+     "rpc_transfer_fee_quote_failed": 7
+    },
+    "unconfirmed_by_code": {}
+   },
+   "time_to_confirm_s": {
+    "count": 26,
+    "min": 0.86,
+    "q1": 1.116,
+    "median": 1.581,
+    "q3": 1.895,
+    "p95": null,
+    "p99": null,
+    "max": 4.551,
+    "mean": 1.705,
+    "too_few_for": [
+     "p95",
+     "p99"
+    ]
+   },
+   "time_to_confirm_includes_unconfirmed": 0,
+   "time_to_confirm_confirmed_only_s": {
+    "count": 26,
+    "min": 0.86,
+    "q1": 1.116,
+    "median": 1.581,
+    "q3": 1.895,
+    "p95": null,
+    "p99": null,
+    "max": 4.551,
+    "mean": 1.705,
+    "too_few_for": [
+     "p95",
+     "p99"
+    ]
+   },
+   "time_until_final_s": {
+    "count": 26,
+    "min": 0.837,
+    "q1": 0.915,
+    "median": 1.438,
+    "q3": 1.533,
+    "p95": null,
+    "p99": null,
+    "max": 2.876,
+    "mean": 1.437,
+    "too_few_for": [
+     "p95",
+     "p99"
+    ]
+   },
+   "answer_return_s": {
+    "count": 26,
+    "min": 0.012,
+    "q1": 0.084,
+    "median": 0.122,
+    "q3": 0.163,
+    "p95": null,
+    "p99": null,
+    "max": 3.08,
+    "mean": 0.267,
+    "too_few_for": [
+     "p95",
+     "p99"
+    ]
+   },
+   "client_before_submit_s": {
+    "count": 19,
+    "min": 0.021,
+    "q1": 0.083,
+    "median": 0.101,
+    "q3": 0.108,
+    "p95": null,
+    "p99": null,
+    "max": 0.131,
+    "mean": 0.095,
+    "too_few_for": [
+     "p95",
+     "p99"
+    ]
+   },
+   "throughput_tps": 1.154,
+   "blocks": {
+    "count": 26,
+    "first_height": 59,
+    "last_height": 84,
+    "transactions_per_block": {
+     "count": 26,
+     "min": 1.0,
+     "q1": 1.0,
+     "median": 1.0,
+     "q3": 1.0,
+     "p95": null,
+     "p99": null,
+     "max": 1.0,
+     "mean": 1.0,
+     "too_few_for": [
+      "p95",
+      "p99"
+     ]
+    },
+    "gap_s": {
+     "count": 25,
+     "min": 0.63,
+     "q1": 0.764,
+     "median": 0.808,
+     "q3": 0.971,
+     "p95": null,
+     "p99": null,
+     "max": 1.187,
+     "mean": 0.861,
+     "too_few_for": [
+      "p95",
+      "p99"
+     ]
+    },
+    "make_block_s": {
+     "count": 26,
+     "min": 0.499,
+     "q1": 0.527,
+     "median": 0.568,
+     "q3": 0.602,
+     "p95": null,
+     "p99": null,
+     "max": 0.641,
+     "mean": 0.57,
+     "too_few_for": [
+      "p95",
+      "p99"
+     ]
+    },
+    "phase_median_ms": {
+     "outbox_resume_ms": 35.091,
+     "proposal_ms": 74.473,
+     "vote_requests_ms": 110.428,
+     "certificate_ms": 180.273,
+     "consensus_v2_precommit_votes_ms": 106.132,
+     "local_apply_ms": 56.926,
+     "certified_sends_ms": 0.332
+    },
+    "record_bytes": {
+     "count": 26,
+     "min": 105409.0,
+     "q1": 105409.0,
+     "median": 105409.0,
+     "q3": 105409.0,
+     "p95": null,
+     "p99": null,
+     "max": 123940.0,
+     "mean": 107993.0,
+     "too_few_for": [
+      "p95",
+      "p99"
+     ]
+    },
+    "one_transaction_record_bytes": 105409.0,
+    "one_transaction_fewest_votes_record_bytes": 105409,
+    "fewest_votes": {
+     "certificate": 3,
+     "prepare": 3,
+     "precommit": 3
+    },
+    "one_transaction_record_bytes_by_votes": [
+     {
+      "votes": [
+       3,
+       3,
+       3
+      ],
+      "blocks": 22,
+      "median_bytes": 105409,
+      "min_bytes": 105409,
+      "max_bytes": 105409
+     },
+     {
+      "votes": [
+       3,
+       3,
+       4
+      ],
+      "blocks": 1,
+      "median_bytes": 117012,
+      "min_bytes": 117012,
+      "max_bytes": 117012
+     },
+     {
+      "votes": [
+       4,
+       4,
+       3
+      ],
+      "blocks": 3,
+      "median_bytes": 123940,
+      "min_bytes": 123940,
+      "max_bytes": 123940
+     }
+    ],
+    "failed_proposals": 0,
+    "view_changes": 0
+   },
+   "benchmark_id": "T1",
+   "note": "each transfer pays a new address, so the ledger grows by one account per transfer",
+   "long_run": false,
+   "stopped_early": false,
+   "bound_by": "height",
+   "workload": {
+    "target": {
+     "blocks": 24,
+     "max_seconds": 300
+    },
+    "claimed": 26,
+    "recorded": 26,
+    "stop_reason": "block_target",
+    "worker_errors": 0,
+    "complete": true
+   },
+   "block_target": {
+    "start_height": 58,
+    "target_height": 82,
+    "last_height_seen": 82,
+    "polls": 22,
+    "failed_polls": 0,
+    "last_error": null
+   }
+  }
+ ],
+ "long_run": null,
+ "validators": [
+  {
+   "name": "validator-0",
+   "samples": 65,
+   "memory_peak_kb": {
+    "node": 101056,
+    "rpc": 30740,
+    "both": 131796,
+    "both_at_one_sample": 131344,
+    "node_sampled": 101056,
+    "rpc_sampled": 30740
+   },
+   "threads_peak": {
+    "node": 16,
+    "rpc": 5
+   },
+   "open_files_peak": {
+    "node": 24,
+    "rpc": 8
+   },
+   "cpu_s_per_block": {
+    "node": 0.1879,
+    "rpc": 0.0227
+   },
+   "cpu_window": {
+    "node": {
+     "from_unix_ms": 1796451944741,
+     "to_unix_ms": 1796452028383,
+     "blocks": 77
+    },
+    "rpc": {
+     "from_unix_ms": 1796451944741,
+     "to_unix_ms": 1796452028383,
+     "blocks": 77
+    }
+   },
+   "data_dir_kb": {
+    "first": 3816,
+    "last": 37108,
+    "growth_per_block": 432.36,
+    "window": {
+     "from_unix_ms": 1796451944741,
+     "to_unix_ms": 1796452028383,
+     "blocks": 77
+    }
+   },
+   "node_down_samples": 0,
+   "rpc_down_samples": 0,
+   "loop_starts": 2,
+   "machine": {
+    "cpu_model": "AMD EPYC Processor",
+    "vcpus": 32,
+    "memory_kb": 128797572,
+    "kernel": "6.8.0-55-generic",
+    "machine_id_sha256": "5b6a44fc0f855f0e",
+    "clock_sync": "yes"
+   }
+  },
+  {
+   "name": "validator-1",
+   "samples": 65,
+   "memory_peak_kb": {
+    "node": 99020,
+    "rpc": 40936,
+    "both": 139956,
+    "both_at_one_sample": 131188,
+    "node_sampled": 98984,
+    "rpc_sampled": 40936
+   },
+   "threads_peak": {
+    "node": 16,
+    "rpc": 5
+   },
+   "open_files_peak": {
+    "node": 23,
+    "rpc": 8
+   },
+   "cpu_s_per_block": {
+    "node": 0.1888,
+    "rpc": 0.013
+   },
+   "cpu_window": {
+    "node": {
+     "from_unix_ms": 1796451944764,
+     "to_unix_ms": 1796452028424,
+     "blocks": 77
+    },
+    "rpc": {
+     "from_unix_ms": 1796451944764,
+     "to_unix_ms": 1796452028424,
+     "blocks": 77
+    }
+   },
+   "data_dir_kb": {
+    "first": 4252,
+    "last": 37008,
+    "growth_per_block": 425.4,
+    "window": {
+     "from_unix_ms": 1796451944764,
+     "to_unix_ms": 1796452028424,
+     "blocks": 77
+    }
+   },
+   "node_down_samples": 0,
+   "rpc_down_samples": 0,
+   "loop_starts": 2,
+   "machine": {
+    "cpu_model": "AMD EPYC Processor",
+    "vcpus": 32,
+    "memory_kb": 128797572,
+    "kernel": "6.8.0-55-generic",
+    "machine_id_sha256": "5b6a44fc0f855f0e",
+    "clock_sync": "yes"
+   }
+  },
+  {
+   "name": "validator-2",
+   "samples": 65,
+   "memory_peak_kb": {
+    "node": 98500,
+    "rpc": 23960,
+    "both": 122460,
+    "both_at_one_sample": 121684,
+    "node_sampled": 98116,
+    "rpc_sampled": 23808
+   },
+   "threads_peak": {
+    "node": 16,
+    "rpc": 2
+   },
+   "open_files_peak": {
+    "node": 23,
+    "rpc": 7
+   },
+   "cpu_s_per_block": {
+    "node": 0.1862,
+    "rpc": 0.006
+   },
+   "cpu_window": {
+    "node": {
+     "from_unix_ms": 1796451944787,
+     "to_unix_ms": 1796452028481,
+     "blocks": 77
+    },
+    "rpc": {
+     "from_unix_ms": 1796451944787,
+     "to_unix_ms": 1796452028481,
+     "blocks": 77
+    }
+   },
+   "data_dir_kb": {
+    "first": 4252,
+    "last": 37124,
+    "growth_per_block": 426.91,
+    "window": {
+     "from_unix_ms": 1796451944787,
+     "to_unix_ms": 1796452028481,
+     "blocks": 77
+    }
+   },
+   "node_down_samples": 0,
+   "rpc_down_samples": 0,
+   "loop_starts": 2,
+   "machine": {
+    "cpu_model": "AMD EPYC Processor",
+    "vcpus": 32,
+    "memory_kb": 128797572,
+    "kernel": "6.8.0-55-generic",
+    "machine_id_sha256": "5b6a44fc0f855f0e",
+    "clock_sync": "yes"
+   }
+  },
+  {
+   "name": "validator-3",
+   "samples": 65,
+   "memory_peak_kb": {
+    "node": 97816,
+    "rpc": 23820,
+    "both": 121636,
+    "both_at_one_sample": 120612,
+    "node_sampled": 97304,
+    "rpc_sampled": 23716
+   },
+   "threads_peak": {
+    "node": 16,
+    "rpc": 2
+   },
+   "open_files_peak": {
+    "node": 23,
+    "rpc": 6
+   },
+   "cpu_s_per_block": {
+    "node": 0.1869,
+    "rpc": 0.0058
+   },
+   "cpu_window": {
+    "node": {
+     "from_unix_ms": 1796451944811,
+     "to_unix_ms": 1796452028474,
+     "blocks": 77
+    },
+    "rpc": {
+     "from_unix_ms": 1796451944811,
+     "to_unix_ms": 1796452028474,
+     "blocks": 77
+    }
+   },
+   "data_dir_kb": {
+    "first": 4296,
+    "last": 36960,
+    "growth_per_block": 424.21,
+    "window": {
+     "from_unix_ms": 1796451944811,
+     "to_unix_ms": 1796452028474,
+     "blocks": 77
+    }
+   },
+   "node_down_samples": 0,
+   "rpc_down_samples": 0,
+   "loop_starts": 2,
+   "machine": {
+    "cpu_model": "AMD EPYC Processor",
+    "vcpus": 32,
+    "memory_kb": 128797572,
+    "kernel": "6.8.0-55-generic",
+    "machine_id_sha256": "5b6a44fc0f855f0e",
+    "clock_sync": "yes"
+   }
+  }
+ ],
+ "memory_per_validator_mb": {
+  "count": 4,
+  "min": 118.8,
+  "q1": 118.8,
+  "median": 119.6,
+  "q3": 128.7,
+  "p95": null,
+  "p99": null,
+  "max": 136.7,
+  "mean": 125.9,
+  "too_few_for": [
+   "p95",
+   "p99"
+  ]
+ },
+ "chain_end": {
+  "heights": [
+   84,
+   84,
+   84,
+   84
+  ],
+  "heights_equal": true,
+  "state_roots_equal": true,
+  "distinct_state_roots": 1,
+  "height": 84,
+  "state_root": "f5e7eca242816f93066e316b1a3c7162bae90142c56790dfc89aa13c09b4545b3528702e81fb8aabb3e096034e0ba69e",
+  "blocks_made": 84,
+  "failed_proposals": 0,
+  "view_changes": 0
+ },
+ "checks": [
+  {
+   "id": "C1",
+   "rule": "no stop",
+   "pass": true,
+   "detail": {
+    "worst_gap": {
+     "height": 55,
+     "gap_ms": 1210,
+     "view": 0,
+     "allowed_ms": 45000
+    },
+    "violations": []
+   }
+  },
+  {
+   "id": "C2",
+   "rule": "nothing lost, nothing twice",
+   "pass": true,
+   "detail": {
+    "confirmed_twice": [],
+    "confirmed_but_not_on_chain": [],
+    "confirmed_at_another_height": [],
+    "confirmed_without_an_id": 0,
+    "confirmed_twice_by_the_driver": [],
+    "on_chain_but_unseen_by_the_driver": 0,
+    "senders_out_of_step": [],
+    "senders_whose_sequence_could_not_be_read": 0,
+    "blocks_read": 84,
+    "sequence_cross_check": [
+     {
+      "step": "transfer-L0",
+      "senders": [
+       {
+        "sender": "pf9f6468e6b836e88155e107391e52acd6eb0ef1fb",
+        "confirmed": 5,
+        "sequence_before": 0,
+        "sequence_after": 5,
+        "sequence_advance": 5,
+        "matches": true
+       }
+      ],
+      "unread": 0,
+      "confirmed_by_driver": 5,
+      "sequence_advance_on_chain": 5,
+      "unseen_on_chain": 0,
+      "missing_on_chain": 0,
+      "senders_out_of_step": []
+     },
+     {
+      "step": "transfer-many",
+      "senders": [
+       {
+        "sender": "pff79efcd89b3bb61828f49f87d47c4d92c5794442",
+        "confirmed": 4,
+        "sequence_before": 0,
+        "sequence_after": 4,
+        "sequence_advance": 4,
+        "matches": true
+       },
+       {
+        "sender": "pfa3947974eb7720beb779dc658b63a0b4820309c3",
+        "confirmed": 2,
+        "sequence_before": 0,
+        "sequence_after": 2,
+        "sequence_advance": 2,
+        "matches": true
+       },
+       {
+        "sender": "pfbefc1b129d84675a4ae94d7535eee8feb1ab5e09",
+        "confirmed": 5,
+        "sequence_before": 0,
+        "sequence_after": 5,
+        "sequence_advance": 5,
+        "matches": true
+       },
+       {
+        "sender": "pfd9e0656e4cd5f694b31828320da582b58f41342b",
+        "confirmed": 5,
+        "sequence_before": 0,
+        "sequence_after": 5,
+        "sequence_advance": 5,
+        "matches": true
+       }
+      ],
+      "unread": 0,
+      "confirmed_by_driver": 16,
+      "sequence_advance_on_chain": 16,
+      "unseen_on_chain": 0,
+      "missing_on_chain": 0,
+      "senders_out_of_step": []
+     },
+     {
+      "step": "swap-L0",
+      "senders": [
+       {
+        "sender": "pf8579806395acd69fc442686b2e0b675ee59e6ba9",
+        "confirmed": 3,
+        "sequence_before": 2,
+        "sequence_after": 5,
+        "sequence_advance": 3,
+        "matches": true
+       },
+       {
+        "sender": "pf03dddde5c87c070e13adbfb1cd60719c43cb8412",
+        "confirmed": 3,
+        "sequence_before": 2,
+        "sequence_after": 5,
+        "sequence_advance": 3,
+        "matches": true
+       }
+      ],
+      "unread": 0,
+      "confirmed_by_driver": 6,
+      "sequence_advance_on_chain": 6,
+      "unseen_on_chain": 0,
+      "missing_on_chain": 0,
+      "senders_out_of_step": []
+     },
+     {
+      "step": "nav-L0",
+      "senders": [
+       {
+        "sender": "pf87b8a572463e68b791a156efec4a093ac08d0c66",
+        "confirmed": 3,
+        "sequence_before": 3,
+        "sequence_after": 6,
+        "sequence_advance": 3,
+        "matches": true
+       }
+      ],
+      "unread": 0,
+      "confirmed_by_driver": 3,
+      "sequence_advance_on_chain": 3,
+      "unseen_on_chain": 0,
+      "missing_on_chain": 0,
+      "senders_out_of_step": []
+     },
+     {
+      "step": "transfer-fresh",
+      "senders": [
+       {
+        "sender": "pfb6ae33e480005ce874904a2ba7545c06f2631038",
+        "confirmed": 13,
+        "sequence_before": 0,
+        "sequence_after": 13,
+        "sequence_advance": 13,
+        "matches": true
+       },
+       {
+        "sender": "pf06ab8b1a315b9a1538bb343ee1867da70ebf7fc9",
+        "confirmed": 13,
+        "sequence_before": 0,
+        "sequence_after": 13,
+        "sequence_advance": 13,
+        "matches": true
+       }
+      ],
+      "unread": 0,
+      "confirmed_by_driver": 26,
+      "sequence_advance_on_chain": 26,
+      "unseen_on_chain": 0,
+      "missing_on_chain": 0,
+      "senders_out_of_step": []
+     }
+    ]
+   }
+  },
+  {
+   "id": "C3",
+   "rule": "one state",
+   "pass": true,
+   "detail": {
+    "heights": [
+     84,
+     84,
+     84,
+     84
+    ],
+    "distinct_state_roots": 1
+   }
+  },
+  {
+   "id": "C4",
+   "rule": "no crash",
+   "pass": true,
+   "detail": {
+    "stopped_or_restarted": []
+   }
+  },
+  {
+   "id": "C5",
+   "rule": "every step ran its whole workload and confirmed transactions",
+   "pass": true,
+   "detail": {
+    "steps": [
+     {
+      "step": "transfer-L0",
+      "confirmed": 5,
+      "attempted": 5,
+      "target": {
+       "transactions": 5
+      },
+      "claimed": 5,
+      "recorded": 5,
+      "stop_reason": "senders_stopped",
+      "worker_errors": 0,
+      "complete": true
+     },
+     {
+      "step": "transfer-many",
+      "confirmed": 16,
+      "attempted": 16,
+      "target": {
+       "transactions": 16,
+       "max_seconds": 300
+      },
+      "claimed": 16,
+      "recorded": 16,
+      "stop_reason": "senders_stopped",
+      "worker_errors": 0,
+      "complete": true
+     },
+     {
+      "step": "swap-L0",
+      "confirmed": 6,
+      "attempted": 6,
+      "target": {
+       "transactions": 6
+      },
+      "claimed": 6,
+      "recorded": 6,
+      "stop_reason": "senders_stopped",
+      "worker_errors": 0,
+      "complete": true
+     },
+     {
+      "step": "nav-L0",
+      "confirmed": 3,
+      "attempted": 3,
+      "target": {
+       "transactions": 3
+      },
+      "claimed": 3,
+      "recorded": 3,
+      "stop_reason": "senders_stopped",
+      "worker_errors": 0,
+      "complete": true
+     },
+     {
+      "step": "transfer-fresh",
+      "confirmed": 26,
+      "attempted": 26,
+      "target": {
+       "blocks": 24,
+       "max_seconds": 300
+      },
+      "claimed": 26,
+      "recorded": 26,
+      "stop_reason": "block_target",
+      "worker_errors": 0,
+      "complete": true
+     }
+    ]
+   }
+  },
+  {
+   "id": "C7",
+   "rule": "swap-L0: the resting offer was filled by exactly the confirmed amount",
+   "pass": true,
+   "detail": {
+    "resting_offer_filled": 6000,
+    "expected_filled": 6000
+   }
+  },
+  {
+   "id": "C8",
+   "rule": "transactions are answered: refused, abandoned and unsent ones stay within the step's limit (none under one sender)",
+   "pass": true,
+   "detail": {
+    "steps_over_the_limit": []
+   }
+  },
+  {
+   "id": "C9",
+   "rule": "the records are complete and cover the run: every validator's event log and samples, a block event for every block, samples over the whole time the steps ran, and every block",
+   "pass": true,
+   "detail": {
+    "incomplete": []
+   }
+  },
+  {
+   "id": "I1",
+   "rule": "informative: failed proposals and view changes in the whole run (compare decides on them)",
+   "pass": true,
+   "detail": {
+    "failed_proposals": 0,
+    "view_changes": 0,
+    "tick_errors": 0
+   }
+  }
+ ],
+ "budgets_proposed": [
+  {
+   "id": "B1",
+   "budget": "a transfer confirms within 6 s at the 95th percentile (proposed to be read under L1)",
+   "limit": 6.0,
+   "unit": "s",
+   "measured": null,
+   "measured_under": "L0",
+   "measured_at_validators": 4,
+   "holds": null,
+   "gating": false,
+   "note": "measured straight at the validator RPC, not through the wallet proxy; NOT under L1: the template has no L1 transfer step"
+  },
+  {
+   "id": "B2",
+   "budget": "time to make a block under 1.5 s at the 95th percentile",
+   "limit": 1.5,
+   "unit": "s",
+   "measured": null,
+   "measured_under": "L0",
+   "measured_at_validators": 4,
+   "holds": null,
+   "gating": false,
+   "note": null
+  },
+  {
+   "id": "B3",
+   "budget": "a block with one transfer under 250 KB (set for the new formats)",
+   "limit": 250000,
+   "unit": "bytes",
+   "measured": 105409,
+   "measured_under": "L0",
+   "measured_at_validators": 4,
+   "holds": true,
+   "gating": false,
+   "note": "today's formats; the block with the fewest votes kept (the quorum in each set)"
+  },
+  {
+   "id": "B4",
+   "budget": "a validator sends under 350 GB a month at one block every 3 s",
+   "limit": 350,
+   "unit": "GB per month",
+   "measured": null,
+   "measured_under": null,
+   "measured_at_validators": 4,
+   "holds": null,
+   "gating": false,
+   "note": "bytes sent (M5) are not measured by version 1 of the simulator"
+  }
+ ],
+ "pass": true,
+ "outcome": "PASS",
+ "undecidable": []
+}

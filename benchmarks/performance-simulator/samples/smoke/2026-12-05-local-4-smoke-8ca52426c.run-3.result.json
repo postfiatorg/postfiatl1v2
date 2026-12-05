@@ -1,0 +1,3252 @@
+{
+ "schema": "postfiat-performance-simulator-result-v1",
+ "run_id": "20261205T062853Z-local-4-8ca52426",
+ "label": "LOCAL run: 4 validators as processes on one machine. Not the 25-machine baseline; compare only with local runs on the same machine.",
+ "types_headline": "3 of 8 transaction types measured (5 stubbed: fast_payment, governance, solana_bridge_in, solana_bridge_out, private_payment; nav_reserve_submit without proof check)",
+ "mode": "local",
+ "counted": false,
+ "rehearsal": true,
+ "rehearsal_reason": "a LOCAL run never counts: every validator shares one machine and loopback",
+ "error": null,
+ "interrupted": null,
+ "signals_received": [],
+ "started_utc": "2026-12-05T06:28:53Z",
+ "ended_utc": "2026-12-05T06:30:28Z",
+ "duration_s": 95.5,
+ "build": {
+  "commit": "8ca52426c56592a846e3f0b6e0fd03907da91c2b",
+  "commit_dirty": false,
+  "branch": "HEAD",
+  "node_binary_sha256": "e77ef9c89e416e147f4cb577097eb1bbded501c523d898b771d2dd7512f6df57",
+  "sdk_binary_sha256": "088bc0398d9c0f5738c241f41dc82762c9713dc5a03e932c6cd2a068995b4b25",
+  "binary_reported_revision": "8ca52426",
+  "build_profile": "release",
+  "identity_ok": true,
+  "identity_problems": [],
+  "mismatch_allowed": false,
+  "build_record": {
+   "branch": "HEAD",
+   "built_unix_ms": 1796451931812,
+   "checkout_changed_during_the_build": false,
+   "commit": "8ca52426c56592a846e3f0b6e0fd03907da91c2b",
+   "commit_dirty": false,
+   "node_binary_sha256": "e77ef9c89e416e147f4cb577097eb1bbded501c523d898b771d2dd7512f6df57",
+   "schema": "postfiat-performance-simulator-build-record-v1",
+   "sdk_binary_sha256": "088bc0398d9c0f5738c241f41dc82762c9713dc5a03e932c6cd2a068995b4b25"
+  },
+  "binaries": {
+   "node": {
+    "path": "/mnt/HC_Volume_106212907/stakehub-hyperliquid/l1-targets/perfsim-fix-2-target/release/postfiat-node",
+    "sha256": "e77ef9c89e416e147f4cb577097eb1bbded501c523d898b771d2dd7512f6df57",
+    "reported_revision": "8ca52426",
+    "reported_profile": "release",
+    "verified": true,
+    "how": "named by the build record of `performance-simulation run --build` from this checkout, clean"
+   },
+   "sdk": {
+    "path": "/mnt/HC_Volume_106212907/stakehub-hyperliquid/l1-targets/perfsim-fix-2-target/release/postfiat-rpc-sdk",
+    "sha256": "088bc0398d9c0f5738c241f41dc82762c9713dc5a03e932c6cd2a068995b4b25",
+    "reported_revision": null,
+    "verified": true,
+    "how": "named by the build record of `performance-simulation run --build` from this checkout, clean"
+   }
+  }
+ },
+ "template": {
+  "name": "local-4-smoke",
+  "sha256": "8513b2dd5c2486a0d02f7fb0835d9056dad9c385c308b0b7377ec13a39ce5a0e",
+  "content": {
+   "schema": "postfiat-performance-simulator-template-v1",
+   "name": "local-4-smoke",
+   "description": "Four validators on one machine, a few transactions of each type: checks that the simulator itself works. Too short for any number to be read, so it has no long-run check.",
+   "validators": 4,
+   "intended_mode": "local",
+   "node": {
+    "sample_interval_s": 1
+   },
+   "tx_deadline_seconds": 120,
+   "steps": [
+    {
+     "name": "transfer-L0",
+     "type": "transfer",
+     "load": "L0",
+     "senders": 1,
+     "transactions": 5
+    },
+    {
+     "name": "transfer-many",
+     "type": "transfer",
+     "load": null,
+     "senders": 4,
+     "transactions": 16,
+     "max_seconds": 300
+    },
+    {
+     "name": "swap-L0",
+     "type": "order_book_swap",
+     "load": "L0",
+     "senders": 2,
+     "transactions": 6
+    },
+    {
+     "name": "nav-L0",
+     "type": "nav_reserve_submit",
+     "load": "L0",
+     "senders": 1,
+     "transactions": 3
+    },
+    {
+     "name": "transfer-fresh",
+     "type": "transfer",
+     "load": null,
+     "senders": 2,
+     "blocks": 24,
+     "max_seconds": 300,
+     "options": {
+      "recipient": "fresh"
+     }
+    }
+   ],
+   "max_unconfirmed_pct": 1.0,
+   "warm_up_transactions": 5
+  }
+ },
+ "client": {
+  "cpu_model": "AMD EPYC Processor",
+  "vcpus": 32,
+  "memory_kb": 128797572,
+  "kernel": "6.8.0-55-generic",
+  "machine_id_sha256": "5b6a44fc0f855f0e",
+  "clock_sync": "yes",
+  "python": "3.12.3",
+  "load_average_at_start": [
+   5.45,
+   6.7,
+   9.05
+  ],
+  "load_average_at_end": [
+   8.88,
+   7.19,
+   8.98
+  ]
+ },
+ "transaction_types": {
+  "transfer": {
+   "benchmark_id": "T1",
+   "title": "Normal payment (transfer)",
+   "status": "measured",
+   "note": "each sender pays one address of its own, created by its first transfer"
+  },
+  "order_book_swap": {
+   "benchmark_id": "T3",
+   "title": "Order-book swap (offer_create that crosses a resting offer)",
+   "status": "measured",
+   "note": "two issued assets with trust lines; one fill per transaction"
+  },
+  "nav_reserve_submit": {
+   "benchmark_id": "T5",
+   "title": "NAVCoin reserve proof (nav_reserve_submit, ledger-transparent profile)",
+   "status": "measured_without_proof_check",
+   "note": "ledger-transparent profile: the chain checks the reserve accounts' balances, not an SP1 proof; the proof check and the proving time are not in these numbers"
+  },
+  "fast_payment": {
+   "benchmark_id": "T2",
+   "title": "Fast payment (owned-object payment outside blocks)",
+   "status": "stubbed",
+   "reason": "needs an active fast payment recovery committee, which only a governance batch sets up; on a chain whose validators run the block loop, the loop proposes transparent batches only (network-benchmark-v1, Section 4.2), so the committee cannot be created",
+   "needs": "repair R6 of network-benchmark-v1 (the loop proposes governance batches), then a sender built on `send_fastpay` (`python/postfiat_rpc/wallet.py`)"
+  },
+  "governance": {
+   "benchmark_id": "T4",
+   "title": "Governance (consensus changes: a governance batch)",
+   "status": "stubbed",
+   "reason": "a governance batch has no RPC and is carried by a certified round with `--batch-kind governance`; on a chain whose validators run the block loop, the loop proposes transparent batches only (network-benchmark-v1, Section 4.2), and a hand-started round collides with the loop",
+   "needs": "repair R6 of network-benchmark-v1"
+  },
+  "solana_bridge_in": {
+   "benchmark_id": "T6",
+   "title": "Solana bridge in (solana_bridge_proof_v1)",
+   "status": "stubbed",
+   "reason": "each credit needs a real deposit in a Solana vault and an SP1 Groth16 proof made on a GPU prover (186 s each), checked against a route that a governance batch activates",
+   "needs": "repair R6 for the route, then proofs recorded before the run"
+  },
+  "solana_bridge_out": {
+   "benchmark_id": "T6",
+   "title": "Solana bridge out (vault_bridge_burn_to_redeem)",
+   "status": "stubbed",
+   "reason": "the burn needs an active Solana route and a credited balance; the route is activated by governance; on a chain whose validators run the block loop, the loop proposes transparent batches only (network-benchmark-v1, Section 4.2)",
+   "needs": "repair R6 for the route, and the inbound leg for a balance to burn"
+  },
+  "private_payment": {
+   "benchmark_id": "T7",
+   "title": "Private payment (Orchard shielded action)",
+   "status": "stubbed",
+   "reason": "while the block loop runs, the RPC refuses `private_action_submit` and `shield_batch_finality`, and the loop proposes no shielded batch",
+   "needs": "repair R6 (its shielded half changes the Orchard path and is agreed with the owner first), then actions proven before the run"
+  }
+ },
+ "clean_up": {
+  "problems": [],
+  "hosts_not_cleaned": []
+ },
+ "not_measured": [
+  {
+   "measure": "M5 data sent",
+   "reason": "needs per-peer packet counters on each validator; on one machine every byte crosses loopback"
+  },
+  {
+   "measure": "M7 vote spread",
+   "reason": "the proposer's round files are pruned by the loop and are not copied by version 1"
+  },
+  {
+   "measure": "M11 recovery and worst cases W1 to W5 and W7",
+   "reason": "version 1 switches no validator off; the long run (W6) is the one worst case it runs"
+  },
+  {
+   "measure": "the wallet proxy's part of M1",
+   "reason": "senders talk straight to a validator's RPC; no wallet proxy is started"
+  },
+  {
+   "measure": "loads L2 to L5",
+   "reason": "the templates run L0, L1 and the long run"
+  },
+  {
+   "measure": "capacity (M8's highest rate within budget)",
+   "reason": "every load here is a closed loop, so transactions per second is senders divided by the time to confirm, not what the chain can carry; capacity needs the open-loop load L3"
+  },
+  {
+   "measure": "fast-payment state in the long run",
+   "reason": "no fast payment is sent, so the long-run verdict does not cover the measured cause of the live slowdown (#506)"
+  }
+ ],
+ "chain": {
+  "chain_id": "postfiat-perfsim-20261205t062853z-local-4-8ca52426",
+  "genesis_hash": "0c09f0a65b94415cad17dc47aabd9ddb758c9bf2c57bb1c63c924d9fbb1dcb64682692debae74bb11e0e2d6e607049e7",
+  "validators": 4,
+  "faults_tolerated": 1,
+  "storage": "transactional",
+  "storage_activation": {
+   "activated_at_height": 2,
+   "backend": "redb",
+   "expected_loop_starts": 2
+  },
+  "service_limit_s": 5100,
+  "protocol_version": 1,
+  "signature_scheme": "ML-DSA-65",
+  "signature_algorithms": {
+   "ML-DSA-65": 772
+  },
+  "vote_format": "postfiat-consensus-vote-v2",
+  "vote_schemas": {
+   "postfiat-consensus-vote-v2": 517
+  },
+  "commit_format": "postfiat-consensus-commit-v2",
+  "benchmark_edition": 1,
+  "formats_read_from": "the votes of the blocks this run made; nothing is assumed"
+ },
+ "settings_changed_from_defaults": [
+  {
+   "setting": "rpc_submit_per_peer",
+   "value": 1000000,
+   "default": 16,
+   "reason": "R4 of network-benchmark-v1: at the default the load is refused at the RPC, not measured"
+  },
+  {
+   "setting": "rpc_submit_total",
+   "value": 1000000,
+   "default": 64,
+   "reason": "R4 of network-benchmark-v1: at the default the load is refused at the RPC, not measured"
+  },
+  {
+   "setting": "signer",
+   "value": "--unsafe-devnet-file-signer with one shared key file",
+   "default": "a separate signer service per validator (--finality-signer-socket)",
+   "reason": "version 1 of the simulator starts no signer service; the signing work is done in the validator process"
+  },
+  {
+   "setting": "storage activation",
+   "value": "block 1 on the JSON files, the transactional (redb) store from block 2",
+   "default": "a live validator's store is transactional throughout",
+   "reason": "a new chain made by `init-consensus-v2` starts on the JSON files; the run rebuilds each validator's store after block 1"
+  },
+  {
+   "setting": "rpc max-requests",
+   "value": 1000000,
+   "default": "100 (100000 in the example unit)",
+   "reason": "the RPC service must outlive the run; it stops after this many requests"
+  }
+ ],
+ "clocks": {
+  "limit_ms": 50.0,
+  "validators": [
+   {
+    "host": "validator-0",
+    "start": {
+     "offset_ms": 0.0,
+     "uncertainty_ms": 0.0,
+     "round_trip_ms": 0.0,
+     "client_unix_ms": 1796452145940
+    },
+    "end": {
+     "offset_ms": 0.0,
+     "uncertainty_ms": 0.0,
+     "round_trip_ms": 0.0,
+     "client_unix_ms": 1796452226996
+    }
+   },
+   {
+    "host": "validator-1",
+    "start": {
+     "offset_ms": 0.0,
+     "uncertainty_ms": 0.0,
+     "round_trip_ms": 0.0,
+     "client_unix_ms": 1796452145940
+    },
+    "end": {
+     "offset_ms": 0.0,
+     "uncertainty_ms": 0.0,
+     "round_trip_ms": 0.0,
+     "client_unix_ms": 1796452226996
+    }
+   },
+   {
+    "host": "validator-2",
+    "start": {
+     "offset_ms": 0.0,
+     "uncertainty_ms": 0.0,
+     "round_trip_ms": 0.0,
+     "client_unix_ms": 1796452145940
+    },
+    "end": {
+     "offset_ms": 0.0,
+     "uncertainty_ms": 0.0,
+     "round_trip_ms": 0.0,
+     "client_unix_ms": 1796452226996
+    }
+   },
+   {
+    "host": "validator-3",
+    "start": {
+     "offset_ms": 0.0,
+     "uncertainty_ms": 0.0,
+     "round_trip_ms": 0.0,
+     "client_unix_ms": 1796452145940
+    },
+    "end": {
+     "offset_ms": 0.0,
+     "uncertainty_ms": 0.0,
+     "round_trip_ms": 0.0,
+     "client_unix_ms": 1796452226996
+    }
+   }
+  ],
+  "m2_withheld": null,
+  "error_ms_at_most": 0.0
+ },
+ "steps": [
+  {
+   "name": "transfer-L0",
+   "type": "transfer",
+   "load": "L0",
+   "senders": 1,
+   "started_unix_ms": 1796452147866,
+   "ended_unix_ms": 1796452153120,
+   "duration_s": 5.254,
+   "transactions": {
+    "attempted": 5,
+    "confirmed": 5,
+    "refused": 0,
+    "abandoned": 0,
+    "not_sent": 0,
+    "unconfirmed": 0,
+    "unconfirmed_pct": 0.0,
+    "unconfirmed_limit_pct": 0.0,
+    "retried_at_least_once": 0,
+    "refusals_by_code": {},
+    "unconfirmed_by_code": {}
+   },
+   "time_to_confirm_s": {
+    "count": 5,
+    "min": 0.924,
+    "q1": 1.01,
+    "median": 1.02,
+    "q3": 1.081,
+    "p95": null,
+    "p99": null,
+    "max": 1.175,
+    "mean": 1.042,
+    "too_few_for": [
+     "p95",
+     "p99"
+    ]
+   },
+   "time_to_confirm_includes_unconfirmed": 0,
+   "time_to_confirm_confirmed_only_s": {
+    "count": 5,
+    "min": 0.924,
+    "q1": 1.01,
+    "median": 1.02,
+    "q3": 1.081,
+    "p95": null,
+    "p99": null,
+    "max": 1.175,
+    "mean": 1.042,
+    "too_few_for": [
+     "p95",
+     "p99"
+    ]
+   },
+   "time_until_final_s": {
+    "count": 5,
+    "min": 0.84,
+    "q1": 0.859,
+    "median": 0.862,
+    "q3": 0.917,
+    "p95": null,
+    "p99": null,
+    "max": 0.955,
+    "mean": 0.887,
+    "too_few_for": [
+     "p95",
+     "p99"
+    ]
+   },
+   "answer_return_s": {
+    "count": 5,
+    "min": 0.084,
+    "q1": 0.103,
+    "median": 0.148,
+    "q3": 0.22,
+    "p95": null,
+    "p99": null,
+    "max": 0.222,
+    "mean": 0.155,
+    "too_few_for": [
+     "p95",
+     "p99"
+    ]
+   },
+   "client_before_submit_s": {
+    "count": 5,
+    "min": 0.074,
+    "q1": 0.075,
+    "median": 0.083,
+    "q3": 0.088,
+    "p95": null,
+    "p99": null,
+    "max": 0.229,
+    "mean": 0.11,
+    "too_few_for": [
+     "p95",
+     "p99"
+    ]
+   },
+   "throughput_tps": 0.952,
+   "blocks": {
+    "count": 5,
+    "first_height": 9,
+    "last_height": 13,
+    "transactions_per_block": {
+     "count": 5,
+     "min": 1.0,
+     "q1": 1.0,
+     "median": 1.0,
+     "q3": 1.0,
+     "p95": null,
+     "p99": null,
+     "max": 1.0,
+     "mean": 1.0,
+     "too_few_for": [
+      "p95",
+      "p99"
+     ]
+    },
+    "gap_s": {
+     "count": 4,
+     "min": 0.943,
+     "q1": 0.943,
+     "median": 1.007,
+     "q3": 1.039,
+     "p95": null,
+     "p99": null,
+     "max": 1.139,
+     "mean": 1.032,
+     "too_few_for": [
+      "p95",
+      "p99"
+     ]
+    },
+    "make_block_s": {
+     "count": 5,
+     "min": 0.481,
+     "q1": 0.49,
+     "median": 0.57,
+     "q3": 0.576,
+     "p95": null,
+     "p99": null,
+     "max": 0.594,
+     "mean": 0.542,
+     "too_few_for": [
+      "p95",
+      "p99"
+     ]
+    },
+    "phase_median_ms": {
+     "outbox_resume_ms": 33.075,
+     "proposal_ms": 59.556,
+     "vote_requests_ms": 92.721,
+     "certificate_ms": 195.966,
+     "consensus_v2_precommit_votes_ms": 112.365,
+     "local_apply_ms": 58.49,
+     "certified_sends_ms": 0.298
+    },
+    "record_bytes": {
+     "count": 5,
+     "min": 105390.0,
+     "q1": 105409.0,
+     "median": 117012.0,
+     "q3": 123940.0,
+     "p95": null,
+     "p99": null,
+     "max": 123940.0,
+     "mean": 115138.0,
+     "too_few_for": [
+      "p95",
+      "p99"
+     ]
+    },
+    "one_transaction_record_bytes": 117012.0,
+    "one_transaction_fewest_votes_record_bytes": 105390,
+    "fewest_votes": {
+     "certificate": 3,
+     "prepare": 3,
+     "precommit": 3
+    },
+    "one_transaction_record_bytes_by_votes": [
+     {
+      "votes": [
+       3,
+       3,
+       3
+      ],
+      "blocks": 2,
+      "median_bytes": 105390,
+      "min_bytes": 105390,
+      "max_bytes": 105409
+     },
+     {
+      "votes": [
+       3,
+       3,
+       4
+      ],
+      "blocks": 1,
+      "median_bytes": 117012,
+      "min_bytes": 117012,
+      "max_bytes": 117012
+     },
+     {
+      "votes": [
+       4,
+       4,
+       3
+      ],
+      "blocks": 2,
+      "median_bytes": 123940,
+      "min_bytes": 123940,
+      "max_bytes": 123940
+     }
+    ],
+    "failed_proposals": 0,
+    "view_changes": 0
+   },
+   "benchmark_id": "T1",
+   "note": "each sender pays one address of its own, created by its first transfer",
+   "long_run": false,
+   "stopped_early": false,
+   "bound_by": "height",
+   "workload": {
+    "target": {
+     "transactions": 5
+    },
+    "claimed": 5,
+    "recorded": 5,
+    "stop_reason": "senders_stopped",
+    "worker_errors": 0,
+    "complete": true
+   },
+   "block_target": null
+  },
+  {
+   "name": "transfer-many",
+   "type": "transfer",
+   "load": null,
+   "senders": 4,
+   "started_unix_ms": 1796452159272,
+   "ended_unix_ms": 1796452166527,
+   "duration_s": 7.255,
+   "transactions": {
+    "attempted": 16,
+    "confirmed": 16,
+    "refused": 0,
+    "abandoned": 0,
+    "not_sent": 0,
+    "unconfirmed": 0,
+    "unconfirmed_pct": 0.0,
+    "unconfirmed_limit_pct": 1.0,
+    "retried_at_least_once": 0,
+    "refusals_by_code": {},
+    "unconfirmed_by_code": {}
+   },
+   "time_to_confirm_s": {
+    "count": 16,
+    "min": 0.892,
+    "q1": 1.414,
+    "median": 1.572,
+    "q3": 1.69,
+    "p95": null,
+    "p99": null,
+    "max": 2.419,
+    "mean": 1.59,
+    "too_few_for": [
+     "p95",
+     "p99"
+    ]
+   },
+   "time_to_confirm_includes_unconfirmed": 0,
+   "time_to_confirm_confirmed_only_s": {
+    "count": 16,
+    "min": 0.892,
+    "q1": 1.414,
+    "median": 1.572,
+    "q3": 1.69,
+    "p95": null,
+    "p99": null,
+    "max": 2.419,
+    "mean": 1.59,
+    "too_few_for": [
+     "p95",
+     "p99"
+    ]
+   },
+   "time_until_final_s": {
+    "count": 16,
+    "min": 0.8,
+    "q1": 1.343,
+    "median": 1.469,
+    "q3": 1.496,
+    "p95": null,
+    "p99": null,
+    "max": 1.551,
+    "mean": 1.411,
+    "too_few_for": [
+     "p95",
+     "p99"
+    ]
+   },
+   "answer_return_s": {
+    "count": 16,
+    "min": 0.042,
+    "q1": 0.092,
+    "median": 0.107,
+    "q3": 0.194,
+    "p95": null,
+    "p99": null,
+    "max": 0.868,
+    "mean": 0.179,
+    "too_few_for": [
+     "p95",
+     "p99"
+    ]
+   },
+   "client_before_submit_s": {
+    "count": 16,
+    "min": 0.085,
+    "q1": 0.093,
+    "median": 0.099,
+    "q3": 0.112,
+    "p95": null,
+    "p99": null,
+    "max": 0.44,
+    "mean": 0.123,
+    "too_few_for": [
+     "p95",
+     "p99"
+    ]
+   },
+   "throughput_tps": 2.205,
+   "blocks": {
+    "count": 9,
+    "first_height": 18,
+    "last_height": 26,
+    "transactions_per_block": {
+     "count": 9,
+     "min": 1.0,
+     "q1": 1.0,
+     "median": 2.0,
+     "q3": 2.0,
+     "p95": null,
+     "p99": null,
+     "max": 3.0,
+     "mean": 1.778,
+     "too_few_for": [
+      "p95",
+      "p99"
+     ]
+    },
+    "gap_s": {
+     "count": 8,
+     "min": 0.72,
+     "q1": 0.75,
+     "median": 0.767,
+     "q3": 0.824,
+     "p95": null,
+     "p99": null,
+     "max": 0.838,
+     "mean": 0.784,
+     "too_few_for": [
+      "p95",
+      "p99"
+     ]
+    },
+    "make_block_s": {
+     "count": 9,
+     "min": 0.504,
+     "q1": 0.546,
+     "median": 0.555,
+     "q3": 0.558,
+     "p95": null,
+     "p99": null,
+     "max": 0.576,
+     "mean": 0.547,
+     "too_few_for": [
+      "p95",
+      "p99"
+     ]
+    },
+    "phase_median_ms": {
+     "outbox_resume_ms": 31.277,
+     "proposal_ms": 67.059,
+     "vote_requests_ms": 100.29,
+     "certificate_ms": 178.24,
+     "consensus_v2_precommit_votes_ms": 100.882,
+     "local_apply_ms": 57.409,
+     "certified_sends_ms": 0.34
+    },
+    "record_bytes": {
+     "count": 9,
+     "min": 105409.0,
+     "q1": 105508.0,
+     "median": 105508.0,
+     "q3": 105607.0,
+     "p95": null,
+     "p99": null,
+     "max": 117111.0,
+     "mean": 108064.0,
+     "too_few_for": [
+      "p95",
+      "p99"
+     ]
+    },
+    "one_transaction_record_bytes": 105409.0,
+    "one_transaction_fewest_votes_record_bytes": 105409,
+    "fewest_votes": {
+     "certificate": 3,
+     "prepare": 3,
+     "precommit": 3
+    },
+    "one_transaction_record_bytes_by_votes": [
+     {
+      "votes": [
+       3,
+       3,
+       3
+      ],
+      "blocks": 2,
+      "median_bytes": 105409,
+      "min_bytes": 105409,
+      "max_bytes": 105409
+     },
+     {
+      "votes": [
+       3,
+       3,
+       4
+      ],
+      "blocks": 1,
+      "median_bytes": 117012,
+      "min_bytes": 117012,
+      "max_bytes": 117012
+     }
+    ],
+    "failed_proposals": 0,
+    "view_changes": 0
+   },
+   "benchmark_id": "T1",
+   "note": "each sender pays one address of its own, created by its first transfer",
+   "long_run": false,
+   "stopped_early": false,
+   "bound_by": "height",
+   "workload": {
+    "target": {
+     "transactions": 16,
+     "max_seconds": 300
+    },
+    "claimed": 16,
+    "recorded": 16,
+    "stop_reason": "senders_stopped",
+    "worker_errors": 0,
+    "complete": true
+   },
+   "block_target": null
+  },
+  {
+   "name": "swap-L0",
+   "type": "order_book_swap",
+   "load": "L0",
+   "senders": 2,
+   "started_unix_ms": 1796452184419,
+   "ended_unix_ms": 1796452189673,
+   "duration_s": 5.254,
+   "transactions": {
+    "attempted": 6,
+    "confirmed": 6,
+    "refused": 0,
+    "abandoned": 0,
+    "not_sent": 0,
+    "unconfirmed": 0,
+    "unconfirmed_pct": 0.0,
+    "unconfirmed_limit_pct": 1.0,
+    "retried_at_least_once": 0,
+    "refusals_by_code": {},
+    "unconfirmed_by_code": {}
+   },
+   "time_to_confirm_s": {
+    "count": 6,
+    "min": 1.047,
+    "q1": 1.451,
+    "median": 1.526,
+    "q3": 1.931,
+    "p95": null,
+    "p99": null,
+    "max": 2.056,
+    "mean": 1.615,
+    "too_few_for": [
+     "p95",
+     "p99"
+    ]
+   },
+   "time_to_confirm_includes_unconfirmed": 0,
+   "time_to_confirm_confirmed_only_s": {
+    "count": 6,
+    "min": 1.047,
+    "q1": 1.451,
+    "median": 1.526,
+    "q3": 1.931,
+    "p95": null,
+    "p99": null,
+    "max": 2.056,
+    "mean": 1.615,
+    "too_few_for": [
+     "p95",
+     "p99"
+    ]
+   },
+   "time_until_final_s": {
+    "count": 6,
+    "min": 0.904,
+    "q1": 1.252,
+    "median": 1.456,
+    "q3": 1.676,
+    "p95": null,
+    "p99": null,
+    "max": 1.761,
+    "mean": 1.445,
+    "too_few_for": [
+     "p95",
+     "p99"
+    ]
+   },
+   "answer_return_s": {
+    "count": 6,
+    "min": 0.004,
+    "q1": 0.07,
+    "median": 0.143,
+    "q3": 0.199,
+    "p95": null,
+    "p99": null,
+    "max": 0.436,
+    "mean": 0.17,
+    "too_few_for": [
+     "p95",
+     "p99"
+    ]
+   },
+   "client_before_submit_s": {
+    "count": 6,
+    "min": 0.099,
+    "q1": 0.103,
+    "median": 0.105,
+    "q3": 0.147,
+    "p95": null,
+    "p99": null,
+    "max": 0.464,
+    "mean": 0.172,
+    "too_few_for": [
+     "p95",
+     "p99"
+    ]
+   },
+   "throughput_tps": 1.142,
+   "blocks": {
+    "count": 6,
+    "first_height": 43,
+    "last_height": 48,
+    "transactions_per_block": {
+     "count": 6,
+     "min": 1.0,
+     "q1": 1.0,
+     "median": 1.0,
+     "q3": 1.0,
+     "p95": null,
+     "p99": null,
+     "max": 1.0,
+     "mean": 1.0,
+     "too_few_for": [
+      "p95",
+      "p99"
+     ]
+    },
+    "gap_s": {
+     "count": 5,
+     "min": 0.654,
+     "q1": 0.772,
+     "median": 0.797,
+     "q3": 0.827,
+     "p95": null,
+     "p99": null,
+     "max": 1.034,
+     "mean": 0.817,
+     "too_few_for": [
+      "p95",
+      "p99"
+     ]
+    },
+    "make_block_s": {
+     "count": 6,
+     "min": 0.488,
+     "q1": 0.498,
+     "median": 0.553,
+     "q3": 0.58,
+     "p95": null,
+     "p99": null,
+     "max": 0.583,
+     "mean": 0.543,
+     "too_few_for": [
+      "p95",
+      "p99"
+     ]
+    },
+    "phase_median_ms": {
+     "outbox_resume_ms": 30.927,
+     "proposal_ms": 60.808,
+     "vote_requests_ms": 94.097,
+     "certificate_ms": 174.197,
+     "consensus_v2_precommit_votes_ms": 98.812,
+     "local_apply_ms": 59.882,
+     "certified_sends_ms": 0.336
+    },
+    "record_bytes": {
+     "count": 6,
+     "min": 105409.0,
+     "q1": 105409.0,
+     "median": 105409.0,
+     "q3": 105409.0,
+     "p95": null,
+     "p99": null,
+     "max": 117012.0,
+     "mean": 107343.0,
+     "too_few_for": [
+      "p95",
+      "p99"
+     ]
+    },
+    "one_transaction_record_bytes": 105409.0,
+    "one_transaction_fewest_votes_record_bytes": 105409,
+    "fewest_votes": {
+     "certificate": 3,
+     "prepare": 3,
+     "precommit": 3
+    },
+    "one_transaction_record_bytes_by_votes": [
+     {
+      "votes": [
+       3,
+       3,
+       3
+      ],
+      "blocks": 5,
+      "median_bytes": 105409,
+      "min_bytes": 105409,
+      "max_bytes": 105409
+     },
+     {
+      "votes": [
+       3,
+       3,
+       4
+      ],
+      "blocks": 1,
+      "median_bytes": 117012,
+      "min_bytes": 117012,
+      "max_bytes": 117012
+     }
+    ],
+    "failed_proposals": 0,
+    "view_changes": 0
+   },
+   "benchmark_id": "T3",
+   "note": "two issued assets with trust lines; one fill per transaction",
+   "long_run": false,
+   "stopped_early": false,
+   "bound_by": "height",
+   "workload": {
+    "target": {
+     "transactions": 6
+    },
+    "claimed": 6,
+    "recorded": 6,
+    "stop_reason": "senders_stopped",
+    "worker_errors": 0,
+    "complete": true
+   },
+   "block_target": null
+  },
+  {
+   "name": "nav-L0",
+   "type": "nav_reserve_submit",
+   "load": "L0",
+   "senders": 1,
+   "started_unix_ms": 1796452197564,
+   "ended_unix_ms": 1796452201316,
+   "duration_s": 3.752,
+   "transactions": {
+    "attempted": 3,
+    "confirmed": 3,
+    "refused": 0,
+    "abandoned": 0,
+    "not_sent": 0,
+    "unconfirmed": 0,
+    "unconfirmed_pct": 0.0,
+    "unconfirmed_limit_pct": 0.0,
+    "retried_at_least_once": 2,
+    "refusals_by_code": {
+     "rpc_error": 2
+    },
+    "unconfirmed_by_code": {}
+   },
+   "time_to_confirm_s": {
+    "count": 3,
+    "min": 1.071,
+    "q1": 1.071,
+    "median": 1.142,
+    "q3": 1.339,
+    "p95": null,
+    "p99": null,
+    "max": 1.339,
+    "mean": 1.184,
+    "too_few_for": [
+     "p95",
+     "p99"
+    ]
+   },
+   "time_to_confirm_includes_unconfirmed": 0,
+   "time_to_confirm_confirmed_only_s": {
+    "count": 3,
+    "min": 1.071,
+    "q1": 1.071,
+    "median": 1.142,
+    "q3": 1.339,
+    "p95": null,
+    "p99": null,
+    "max": 1.339,
+    "mean": 1.184,
+    "too_few_for": [
+     "p95",
+     "p99"
+    ]
+   },
+   "time_until_final_s": {
+    "count": 3,
+    "min": 0.982,
+    "q1": 0.982,
+    "median": 1.052,
+    "q3": 1.247,
+    "p95": null,
+    "p99": null,
+    "max": 1.247,
+    "mean": 1.094,
+    "too_few_for": [
+     "p95",
+     "p99"
+    ]
+   },
+   "answer_return_s": {
+    "count": 3,
+    "min": 0.019,
+    "q1": 0.019,
+    "median": 0.092,
+    "q3": 0.16,
+    "p95": null,
+    "p99": null,
+    "max": 0.16,
+    "mean": 0.09,
+    "too_few_for": [
+     "p95",
+     "p99"
+    ]
+   },
+   "client_before_submit_s": {
+    "count": 1,
+    "min": 0.085,
+    "q1": 0.085,
+    "median": 0.085,
+    "q3": 0.085,
+    "p95": null,
+    "p99": null,
+    "max": 0.085,
+    "mean": 0.085,
+    "too_few_for": [
+     "p95",
+     "p99"
+    ]
+   },
+   "throughput_tps": 0.8,
+   "blocks": {
+    "count": 3,
+    "first_height": 54,
+    "last_height": 56,
+    "transactions_per_block": {
+     "count": 3,
+     "min": 1.0,
+     "q1": 1.0,
+     "median": 1.0,
+     "q3": 1.0,
+     "p95": null,
+     "p99": null,
+     "max": 1.0,
+     "mean": 1.0,
+     "too_few_for": [
+      "p95",
+      "p99"
+     ]
+    },
+    "gap_s": {
+     "count": 2,
+     "min": 1.144,
+     "q1": 1.144,
+     "median": 1.144,
+     "q3": 1.407,
+     "p95": null,
+     "p99": null,
+     "max": 1.407,
+     "mean": 1.276,
+     "too_few_for": [
+      "p95",
+      "p99"
+     ]
+    },
+    "make_block_s": {
+     "count": 3,
+     "min": 0.525,
+     "q1": 0.525,
+     "median": 0.532,
+     "q3": 0.678,
+     "p95": null,
+     "p99": null,
+     "max": 0.678,
+     "mean": 0.578,
+     "too_few_for": [
+      "p95",
+      "p99"
+     ]
+    },
+    "phase_median_ms": {
+     "outbox_resume_ms": 31.394,
+     "proposal_ms": 61.671,
+     "vote_requests_ms": 104.123,
+     "certificate_ms": 177.247,
+     "consensus_v2_precommit_votes_ms": 90.135,
+     "local_apply_ms": 59.277,
+     "certified_sends_ms": 0.31
+    },
+    "record_bytes": {
+     "count": 3,
+     "min": 105409.0,
+     "q1": 105409.0,
+     "median": 117012.0,
+     "q3": 123940.0,
+     "p95": null,
+     "p99": null,
+     "max": 123940.0,
+     "mean": 115454.0,
+     "too_few_for": [
+      "p95",
+      "p99"
+     ]
+    },
+    "one_transaction_record_bytes": 117012.0,
+    "one_transaction_fewest_votes_record_bytes": 105409,
+    "fewest_votes": {
+     "certificate": 3,
+     "prepare": 3,
+     "precommit": 3
+    },
+    "one_transaction_record_bytes_by_votes": [
+     {
+      "votes": [
+       3,
+       3,
+       3
+      ],
+      "blocks": 1,
+      "median_bytes": 105409,
+      "min_bytes": 105409,
+      "max_bytes": 105409
+     },
+     {
+      "votes": [
+       3,
+       3,
+       4
+      ],
+      "blocks": 1,
+      "median_bytes": 117012,
+      "min_bytes": 117012,
+      "max_bytes": 117012
+     },
+     {
+      "votes": [
+       4,
+       4,
+       3
+      ],
+      "blocks": 1,
+      "median_bytes": 123940,
+      "min_bytes": 123940,
+      "max_bytes": 123940
+     }
+    ],
+    "failed_proposals": 0,
+    "view_changes": 0
+   },
+   "benchmark_id": "T5",
+   "note": "ledger-transparent profile: the chain checks the reserve accounts' balances, not an SP1 proof; the proof check and the proving time are not in these numbers",
+   "long_run": false,
+   "stopped_early": false,
+   "bound_by": "height",
+   "workload": {
+    "target": {
+     "transactions": 3
+    },
+    "claimed": 3,
+    "recorded": 3,
+    "stop_reason": "senders_stopped",
+    "worker_errors": 0,
+    "complete": true
+   },
+   "block_target": null
+  },
+  {
+   "name": "transfer-fresh",
+   "type": "transfer",
+   "load": null,
+   "senders": 2,
+   "started_unix_ms": 1796452205352,
+   "ended_unix_ms": 1796452225865,
+   "duration_s": 20.513,
+   "transactions": {
+    "attempted": 26,
+    "confirmed": 26,
+    "refused": 0,
+    "abandoned": 0,
+    "not_sent": 0,
+    "unconfirmed": 0,
+    "unconfirmed_pct": 0.0,
+    "unconfirmed_limit_pct": 1.0,
+    "retried_at_least_once": 1,
+    "refusals_by_code": {
+     "rpc_transfer_fee_quote_failed": 1
+    },
+    "unconfirmed_by_code": {}
+   },
+   "time_to_confirm_s": {
+    "count": 26,
+    "min": 0.753,
+    "q1": 1.397,
+    "median": 1.564,
+    "q3": 1.857,
+    "p95": null,
+    "p99": null,
+    "max": 2.445,
+    "mean": 1.573,
+    "too_few_for": [
+     "p95",
+     "p99"
+    ]
+   },
+   "time_to_confirm_includes_unconfirmed": 0,
+   "time_to_confirm_confirmed_only_s": {
+    "count": 26,
+    "min": 0.753,
+    "q1": 1.397,
+    "median": 1.564,
+    "q3": 1.857,
+    "p95": null,
+    "p99": null,
+    "max": 2.445,
+    "mean": 1.573,
+    "too_few_for": [
+     "p95",
+     "p99"
+    ]
+   },
+   "time_until_final_s": {
+    "count": 26,
+    "min": 0.701,
+    "q1": 1.025,
+    "median": 1.292,
+    "q3": 1.485,
+    "p95": null,
+    "p99": null,
+    "max": 1.977,
+    "mean": 1.263,
+    "too_few_for": [
+     "p95",
+     "p99"
+    ]
+   },
+   "answer_return_s": {
+    "count": 26,
+    "min": 0.005,
+    "q1": 0.121,
+    "median": 0.166,
+    "q3": 0.339,
+    "p95": null,
+    "p99": null,
+    "max": 1.579,
+    "mean": 0.31,
+    "too_few_for": [
+     "p95",
+     "p99"
+    ]
+   },
+   "client_before_submit_s": {
+    "count": 25,
+    "min": 0.069,
+    "q1": 0.09,
+    "median": 0.102,
+    "q3": 0.11,
+    "p95": null,
+    "p99": null,
+    "max": 0.701,
+    "mean": 0.125,
+    "too_few_for": [
+     "p95",
+     "p99"
+    ]
+   },
+   "throughput_tps": 1.267,
+   "blocks": {
+    "count": 25,
+    "first_height": 59,
+    "last_height": 83,
+    "transactions_per_block": {
+     "count": 25,
+     "min": 1.0,
+     "q1": 1.0,
+     "median": 1.0,
+     "q3": 1.0,
+     "p95": null,
+     "p99": null,
+     "max": 2.0,
+     "mean": 1.04,
+     "too_few_for": [
+      "p95",
+      "p99"
+     ]
+    },
+    "gap_s": {
+     "count": 24,
+     "min": 0.584,
+     "q1": 0.66,
+     "median": 0.738,
+     "q3": 0.876,
+     "p95": null,
+     "p99": null,
+     "max": 1.241,
+     "mean": 0.795,
+     "too_few_for": [
+      "p95",
+      "p99"
+     ]
+    },
+    "make_block_s": {
+     "count": 25,
+     "min": 0.418,
+     "q1": 0.453,
+     "median": 0.5,
+     "q3": 0.527,
+     "p95": null,
+     "p99": null,
+     "max": 0.986,
+     "mean": 0.525,
+     "too_few_for": [
+      "p95",
+      "p99"
+     ]
+    },
+    "phase_median_ms": {
+     "outbox_resume_ms": 32.164,
+     "proposal_ms": 47.564,
+     "vote_requests_ms": 83.221,
+     "certificate_ms": 141.943,
+     "consensus_v2_precommit_votes_ms": 71.869,
+     "local_apply_ms": 57.034,
+     "certified_sends_ms": 0.199
+    },
+    "record_bytes": {
+     "count": 25,
+     "min": 105409.0,
+     "q1": 105409.0,
+     "median": 105409.0,
+     "q3": 105409.0,
+     "p95": null,
+     "p99": null,
+     "max": 123940.0,
+     "mean": 107547.0,
+     "too_few_for": [
+      "p95",
+      "p99"
+     ]
+    },
+    "one_transaction_record_bytes": 105409.0,
+    "one_transaction_fewest_votes_record_bytes": 105409,
+    "fewest_votes": {
+     "certificate": 3,
+     "prepare": 3,
+     "precommit": 3
+    },
+    "one_transaction_record_bytes_by_votes": [
+     {
+      "votes": [
+       3,
+       3,
+       3
+      ],
+      "blocks": 20,
+      "median_bytes": 105409,
+      "min_bytes": 105409,
+      "max_bytes": 105409
+     },
+     {
+      "votes": [
+       3,
+       3,
+       4
+      ],
+      "blocks": 3,
+      "median_bytes": 117012,
+      "min_bytes": 117012,
+      "max_bytes": 117012
+     },
+     {
+      "votes": [
+       4,
+       4,
+       3
+      ],
+      "blocks": 1,
+      "median_bytes": 123940,
+      "min_bytes": 123940,
+      "max_bytes": 123940
+     }
+    ],
+    "failed_proposals": 0,
+    "view_changes": 0
+   },
+   "benchmark_id": "T1",
+   "note": "each transfer pays a new address, so the ledger grows by one account per transfer",
+   "long_run": false,
+   "stopped_early": false,
+   "bound_by": "height",
+   "workload": {
+    "target": {
+     "blocks": 24,
+     "max_seconds": 300
+    },
+    "claimed": 26,
+    "recorded": 26,
+    "stop_reason": "block_target",
+    "worker_errors": 0,
+    "complete": true
+   },
+   "block_target": {
+    "start_height": 58,
+    "target_height": 82,
+    "last_height_seen": 82,
+    "polls": 20,
+    "failed_polls": 0,
+    "last_error": null
+   }
+  }
+ ],
+ "long_run": null,
+ "validators": [
+  {
+   "name": "validator-0",
+   "samples": 63,
+   "memory_peak_kb": {
+    "node": 97848,
+    "rpc": 31964,
+    "both": 129812,
+    "both_at_one_sample": 128604,
+    "node_sampled": 97152,
+    "rpc_sampled": 31964
+   },
+   "threads_peak": {
+    "node": 16,
+    "rpc": 3
+   },
+   "open_files_peak": {
+    "node": 22,
+    "rpc": 7
+   },
+   "cpu_s_per_block": {
+    "node": 0.1501,
+    "rpc": 0.0204
+   },
+   "cpu_window": {
+    "node": {
+     "from_unix_ms": 1796452145953,
+     "to_unix_ms": 1796452226396,
+     "blocks": 76
+    },
+    "rpc": {
+     "from_unix_ms": 1796452145953,
+     "to_unix_ms": 1796452226396,
+     "blocks": 76
+    }
+   },
+   "data_dir_kb": {
+    "first": 3836,
+    "last": 36320,
+    "growth_per_block": 427.42,
+    "window": {
+     "from_unix_ms": 1796452145953,
+     "to_unix_ms": 1796452226396,
+     "blocks": 76
+    }
+   },
+   "node_down_samples": 0,
+   "rpc_down_samples": 0,
+   "loop_starts": 2,
+   "machine": {
+    "cpu_model": "AMD EPYC Processor",
+    "vcpus": 32,
+    "memory_kb": 128797572,
+    "kernel": "6.8.0-55-generic",
+    "machine_id_sha256": "5b6a44fc0f855f0e",
+    "clock_sync": "yes"
+   }
+  },
+  {
+   "name": "validator-1",
+   "samples": 63,
+   "memory_peak_kb": {
+    "node": 97052,
+    "rpc": 28768,
+    "both": 125820,
+    "both_at_one_sample": 125032,
+    "node_sampled": 96796,
+    "rpc_sampled": 28768
+   },
+   "threads_peak": {
+    "node": 15,
+    "rpc": 2
+   },
+   "open_files_peak": {
+    "node": 22,
+    "rpc": 6
+   },
+   "cpu_s_per_block": {
+    "node": 0.1532,
+    "rpc": 0.0136
+   },
+   "cpu_window": {
+    "node": {
+     "from_unix_ms": 1796452145974,
+     "to_unix_ms": 1796452226391,
+     "blocks": 76
+    },
+    "rpc": {
+     "from_unix_ms": 1796452145974,
+     "to_unix_ms": 1796452226391,
+     "blocks": 76
+    }
+   },
+   "data_dir_kb": {
+    "first": 4360,
+    "last": 36864,
+    "growth_per_block": 427.68,
+    "window": {
+     "from_unix_ms": 1796452145974,
+     "to_unix_ms": 1796452226391,
+     "blocks": 76
+    }
+   },
+   "node_down_samples": 0,
+   "rpc_down_samples": 0,
+   "loop_starts": 2,
+   "machine": {
+    "cpu_model": "AMD EPYC Processor",
+    "vcpus": 32,
+    "memory_kb": 128797572,
+    "kernel": "6.8.0-55-generic",
+    "machine_id_sha256": "5b6a44fc0f855f0e",
+    "clock_sync": "yes"
+   }
+  },
+  {
+   "name": "validator-2",
+   "samples": 63,
+   "memory_peak_kb": {
+    "node": 98216,
+    "rpc": 23296,
+    "both": 121512,
+    "both_at_one_sample": 121444,
+    "node_sampled": 98216,
+    "rpc_sampled": 23228
+   },
+   "threads_peak": {
+    "node": 16,
+    "rpc": 2
+   },
+   "open_files_peak": {
+    "node": 22,
+    "rpc": 7
+   },
+   "cpu_s_per_block": {
+    "node": 0.1524,
+    "rpc": 0.0051
+   },
+   "cpu_window": {
+    "node": {
+     "from_unix_ms": 1796452145998,
+     "to_unix_ms": 1796452226387,
+     "blocks": 76
+    },
+    "rpc": {
+     "from_unix_ms": 1796452145998,
+     "to_unix_ms": 1796452226387,
+     "blocks": 76
+    }
+   },
+   "data_dir_kb": {
+    "first": 4360,
+    "last": 36912,
+    "growth_per_block": 428.32,
+    "window": {
+     "from_unix_ms": 1796452145998,
+     "to_unix_ms": 1796452226387,
+     "blocks": 76
+    }
+   },
+   "node_down_samples": 0,
+   "rpc_down_samples": 0,
+   "loop_starts": 2,
+   "machine": {
+    "cpu_model": "AMD EPYC Processor",
+    "vcpus": 32,
+    "memory_kb": 128797572,
+    "kernel": "6.8.0-55-generic",
+    "machine_id_sha256": "5b6a44fc0f855f0e",
+    "clock_sync": "yes"
+   }
+  },
+  {
+   "name": "validator-3",
+   "samples": 63,
+   "memory_peak_kb": {
+    "node": 97932,
+    "rpc": 24320,
+    "both": 122252,
+    "both_at_one_sample": 121468,
+    "node_sampled": 97512,
+    "rpc_sampled": 24248
+   },
+   "threads_peak": {
+    "node": 16,
+    "rpc": 2
+   },
+   "open_files_peak": {
+    "node": 22,
+    "rpc": 6
+   },
+   "cpu_s_per_block": {
+    "node": 0.1597,
+    "rpc": 0.005
+   },
+   "cpu_window": {
+    "node": {
+     "from_unix_ms": 1796452146021,
+     "to_unix_ms": 1796452226352,
+     "blocks": 76
+    },
+    "rpc": {
+     "from_unix_ms": 1796452146021,
+     "to_unix_ms": 1796452226352,
+     "blocks": 76
+    }
+   },
+   "data_dir_kb": {
+    "first": 4420,
+    "last": 36824,
+    "growth_per_block": 426.37,
+    "window": {
+     "from_unix_ms": 1796452146021,
+     "to_unix_ms": 1796452226352,
+     "blocks": 76
+    }
+   },
+   "node_down_samples": 0,
+   "rpc_down_samples": 0,
+   "loop_starts": 2,
+   "machine": {
+    "cpu_model": "AMD EPYC Processor",
+    "vcpus": 32,
+    "memory_kb": 128797572,
+    "kernel": "6.8.0-55-generic",
+    "machine_id_sha256": "5b6a44fc0f855f0e",
+    "clock_sync": "yes"
+   }
+  }
+ ],
+ "memory_per_validator_mb": {
+  "count": 4,
+  "min": 118.7,
+  "q1": 118.7,
+  "median": 119.4,
+  "q3": 122.9,
+  "p95": null,
+  "p99": null,
+  "max": 126.8,
+  "mean": 121.9,
+  "too_few_for": [
+   "p95",
+   "p99"
+  ]
+ },
+ "chain_end": {
+  "heights": [
+   83,
+   83,
+   83,
+   83
+  ],
+  "heights_equal": true,
+  "state_roots_equal": true,
+  "distinct_state_roots": 1,
+  "height": 83,
+  "state_root": "b2b3173a0943c053d681d72fb5f2a3db386e1da799e1af28bb0178843c79c17cadf68f944b6deee803266167197a3e92",
+  "blocks_made": 83,
+  "failed_proposals": 0,
+  "view_changes": 0
+ },
+ "checks": [
+  {
+   "id": "C1",
+   "rule": "no stop",
+   "pass": true,
+   "detail": {
+    "worst_gap": {
+     "height": 55,
+     "gap_ms": 1407,
+     "view": 0,
+     "allowed_ms": 45000
+    },
+    "violations": []
+   }
+  },
+  {
+   "id": "C2",
+   "rule": "nothing lost, nothing twice",
+   "pass": true,
+   "detail": {
+    "confirmed_twice": [],
+    "confirmed_but_not_on_chain": [],
+    "confirmed_at_another_height": [],
+    "confirmed_without_an_id": 0,
+    "confirmed_twice_by_the_driver": [],
+    "on_chain_but_unseen_by_the_driver": 0,
+    "senders_out_of_step": [],
+    "senders_whose_sequence_could_not_be_read": 0,
+    "blocks_read": 83,
+    "sequence_cross_check": [
+     {
+      "step": "transfer-L0",
+      "senders": [
+       {
+        "sender": "pf0e8f79438d69c01a5c9e30bba2172281e4b172d3",
+        "confirmed": 5,
+        "sequence_before": 0,
+        "sequence_after": 5,
+        "sequence_advance": 5,
+        "matches": true
+       }
+      ],
+      "unread": 0,
+      "confirmed_by_driver": 5,
+      "sequence_advance_on_chain": 5,
+      "unseen_on_chain": 0,
+      "missing_on_chain": 0,
+      "senders_out_of_step": []
+     },
+     {
+      "step": "transfer-many",
+      "senders": [
+       {
+        "sender": "pf301024d15671ff5bb8090b59440ad61fd070c902",
+        "confirmed": 3,
+        "sequence_before": 0,
+        "sequence_after": 3,
+        "sequence_advance": 3,
+        "matches": true
+       },
+       {
+        "sender": "pf7520605a4773bee9f62173b00cc5d0f96a3a6526",
+        "confirmed": 4,
+        "sequence_before": 0,
+        "sequence_after": 4,
+        "sequence_advance": 4,
+        "matches": true
+       },
+       {
+        "sender": "pf8c8980ae696de3bb5a217f57801595e336e4481b",
+        "confirmed": 5,
+        "sequence_before": 0,
+        "sequence_after": 5,
+        "sequence_advance": 5,
+        "matches": true
+       },
+       {
+        "sender": "pf5e58ac0b660f4bb0f91fc0a5789dbdcb8291ae33",
+        "confirmed": 4,
+        "sequence_before": 0,
+        "sequence_after": 4,
+        "sequence_advance": 4,
+        "matches": true
+       }
+      ],
+      "unread": 0,
+      "confirmed_by_driver": 16,
+      "sequence_advance_on_chain": 16,
+      "unseen_on_chain": 0,
+      "missing_on_chain": 0,
+      "senders_out_of_step": []
+     },
+     {
+      "step": "swap-L0",
+      "senders": [
+       {
+        "sender": "pff89c6638e4186a8164025f275d7ccc12901ea5a6",
+        "confirmed": 3,
+        "sequence_before": 2,
+        "sequence_after": 5,
+        "sequence_advance": 3,
+        "matches": true
+       },
+       {
+        "sender": "pffdae053be0c86a7f5d5d3a7a4c8dc37879d8d3a5",
+        "confirmed": 3,
+        "sequence_before": 2,
+        "sequence_after": 5,
+        "sequence_advance": 3,
+        "matches": true
+       }
+      ],
+      "unread": 0,
+      "confirmed_by_driver": 6,
+      "sequence_advance_on_chain": 6,
+      "unseen_on_chain": 0,
+      "missing_on_chain": 0,
+      "senders_out_of_step": []
+     },
+     {
+      "step": "nav-L0",
+      "senders": [
+       {
+        "sender": "pfe2a0185e84e1e7a869e8e3dc832c73f829d55e9f",
+        "confirmed": 3,
+        "sequence_before": 3,
+        "sequence_after": 6,
+        "sequence_advance": 3,
+        "matches": true
+       }
+      ],
+      "unread": 0,
+      "confirmed_by_driver": 3,
+      "sequence_advance_on_chain": 3,
+      "unseen_on_chain": 0,
+      "missing_on_chain": 0,
+      "senders_out_of_step": []
+     },
+     {
+      "step": "transfer-fresh",
+      "senders": [
+       {
+        "sender": "pf8b01da7b04d65a51b09eb4b913bb424648a20c45",
+        "confirmed": 12,
+        "sequence_before": 0,
+        "sequence_after": 12,
+        "sequence_advance": 12,
+        "matches": true
+       },
+       {
+        "sender": "pf54da47d342ba793e2f1bc5788aaf20d7941a9f62",
+        "confirmed": 14,
+        "sequence_before": 0,
+        "sequence_after": 14,
+        "sequence_advance": 14,
+        "matches": true
+       }
+      ],
+      "unread": 0,
+      "confirmed_by_driver": 26,
+      "sequence_advance_on_chain": 26,
+      "unseen_on_chain": 0,
+      "missing_on_chain": 0,
+      "senders_out_of_step": []
+     }
+    ]
+   }
+  },
+  {
+   "id": "C3",
+   "rule": "one state",
+   "pass": true,
+   "detail": {
+    "heights": [
+     83,
+     83,
+     83,
+     83
+    ],
+    "distinct_state_roots": 1
+   }
+  },
+  {
+   "id": "C4",
+   "rule": "no crash",
+   "pass": true,
+   "detail": {
+    "stopped_or_restarted": []
+   }
+  },
+  {
+   "id": "C5",
+   "rule": "every step ran its whole workload and confirmed transactions",
+   "pass": true,
+   "detail": {
+    "steps": [
+     {
+      "step": "transfer-L0",
+      "confirmed": 5,
+      "attempted": 5,
+      "target": {
+       "transactions": 5
+      },
+      "claimed": 5,
+      "recorded": 5,
+      "stop_reason": "senders_stopped",
+      "worker_errors": 0,
+      "complete": true
+     },
+     {
+      "step": "transfer-many",
+      "confirmed": 16,
+      "attempted": 16,
+      "target": {
+       "transactions": 16,
+       "max_seconds": 300
+      },
+      "claimed": 16,
+      "recorded": 16,
+      "stop_reason": "senders_stopped",
+      "worker_errors": 0,
+      "complete": true
+     },
+     {
+      "step": "swap-L0",
+      "confirmed": 6,
+      "attempted": 6,
+      "target": {
+       "transactions": 6
+      },
+      "claimed": 6,
+      "recorded": 6,
+      "stop_reason": "senders_stopped",
+      "worker_errors": 0,
+      "complete": true
+     },
+     {
+      "step": "nav-L0",
+      "confirmed": 3,
+      "attempted": 3,
+      "target": {
+       "transactions": 3
+      },
+      "claimed": 3,
+      "recorded": 3,
+      "stop_reason": "senders_stopped",
+      "worker_errors": 0,
+      "complete": true
+     },
+     {
+      "step": "transfer-fresh",
+      "confirmed": 26,
+      "attempted": 26,
+      "target": {
+       "blocks": 24,
+       "max_seconds": 300
+      },
+      "claimed": 26,
+      "recorded": 26,
+      "stop_reason": "block_target",
+      "worker_errors": 0,
+      "complete": true
+     }
+    ]
+   }
+  },
+  {
+   "id": "C7",
+   "rule": "swap-L0: the resting offer was filled by exactly the confirmed amount",
+   "pass": true,
+   "detail": {
+    "resting_offer_filled": 6000,
+    "expected_filled": 6000
+   }
+  },
+  {
+   "id": "C8",
+   "rule": "transactions are answered: refused, abandoned and unsent ones stay within the step's limit (none under one sender)",
+   "pass": true,
+   "detail": {
+    "steps_over_the_limit": []
+   }
+  },
+  {
+   "id": "C9",
+   "rule": "the records are complete and cover the run: every validator's event log and samples, a block event for every block, samples over the whole time the steps ran, and every block",
+   "pass": true,
+   "detail": {
+    "incomplete": []
+   }
+  },
+  {
+   "id": "I1",
+   "rule": "informative: failed proposals and view changes in the whole run (compare decides on them)",
+   "pass": true,
+   "detail": {
+    "failed_proposals": 0,
+    "view_changes": 0,
+    "tick_errors": 0
+   }
+  }
+ ],
+ "budgets_proposed": [
+  {
+   "id": "B1",
+   "budget": "a transfer confirms within 6 s at the 95th percentile (proposed to be read under L1)",
+   "limit": 6.0,
+   "unit": "s",
+   "measured": null,
+   "measured_under": "L0",
+   "measured_at_validators": 4,
+   "holds": null,
+   "gating": false,
+   "note": "measured straight at the validator RPC, not through the wallet proxy; NOT under L1: the template has no L1 transfer step"
+  },
+  {
+   "id": "B2",
+   "budget": "time to make a block under 1.5 s at the 95th percentile",
+   "limit": 1.5,
+   "unit": "s",
+   "measured": null,
+   "measured_under": "L0",
+   "measured_at_validators": 4,
+   "holds": null,
+   "gating": false,
+   "note": null
+  },
+  {
+   "id": "B3",
+   "budget": "a block with one transfer under 250 KB (set for the new formats)",
+   "limit": 250000,
+   "unit": "bytes",
+   "measured": 105390,
+   "measured_under": "L0",
+   "measured_at_validators": 4,
+   "holds": true,
+   "gating": false,
+   "note": "today's formats; the block with the fewest votes kept (the quorum in each set)"
+  },
+  {
+   "id": "B4",
+   "budget": "a validator sends under 350 GB a month at one block every 3 s",
+   "limit": 350,
+   "unit": "GB per month",
+   "measured": null,
+   "measured_under": null,
+   "measured_at_validators": 4,
+   "holds": null,
+   "gating": false,
+   "note": "bytes sent (M5) are not measured by version 1 of the simulator"
+  }
+ ],
+ "pass": true,
+ "outcome": "NOT DECIDED",
+ "undecidable": [],
+ "comparison": {
+  "verdict": "NOT DECIDED",
+  "exit_code": 3,
+  "headline": "NOT DECIDED (not enough evidence): no regression in the 17 numbers judged (26 rows are listed only or not measured), and 25 could not be judged: 17 are never judged (fewer than 10 observations); 8 rest on fewer than 40 observations. This is not a pass, and not a regression.",
+  "compared_utc": "2026-12-05T06:30:29Z",
+  "reference_run_ids": [
+   "20261205T062532Z-local-4-8ca52426",
+   "20261205T062712Z-local-4-8ca52426"
+  ],
+  "new_run_ids": [
+   "20261205T062853Z-local-4-8ca52426"
+  ],
+  "same_binary": true,
+  "regressions": [],
+  "not_judged": [
+   {
+    "number": "transfer-L0: time to confirm, median s",
+    "reason": "never judged: it rests on 5 observations and needs 10 for any judgement at all (its median is one or two observations)"
+   },
+   {
+    "number": "transfer-L0: time until final, median s",
+    "reason": "never judged: it rests on 5 observations and needs 10 for any judgement at all (its median is one or two observations)"
+   },
+   {
+    "number": "transfer-L0: gap between blocks, median s",
+    "reason": "never judged: it rests on 4 observations and needs 10 for any judgement at all (its median is one or two observations)"
+   },
+   {
+    "number": "transfer-L0: time to make a block, median s",
+    "reason": "never judged: it rests on 5 observations and needs 10 for any judgement at all (its median is one or two observations)"
+   },
+   {
+    "number": "transfer-L0: transactions per second",
+    "reason": "never judged: it rests on 5 observations and needs 10 for any judgement at all (its median is one or two observations)"
+   },
+   {
+    "number": "transfer-many: time to confirm, median s",
+    "reason": "too few observations for a small change (it rests on 16; 40 are needed); here only a gross change is called a regression"
+   },
+   {
+    "number": "transfer-many: time until final, median s",
+    "reason": "too few observations for a small change (it rests on 16; 40 are needed); here only a gross change is called a regression"
+   },
+   {
+    "number": "transfer-many: gap between blocks, median s",
+    "reason": "never judged: it rests on 8 observations and needs 10 for any judgement at all (its median is one or two observations)"
+   },
+   {
+    "number": "transfer-many: time to make a block, median s",
+    "reason": "never judged: it rests on 9 observations and needs 10 for any judgement at all (its median is one or two observations)"
+   },
+   {
+    "number": "transfer-many: transactions per second",
+    "reason": "too few observations for a small change (it rests on 16; 40 are needed); here only a gross change is called a regression"
+   },
+   {
+    "number": "swap-L0: time to confirm, median s",
+    "reason": "never judged: it rests on 6 observations and needs 10 for any judgement at all (its median is one or two observations)"
+   },
+   {
+    "number": "swap-L0: time until final, median s",
+    "reason": "never judged: it rests on 6 observations and needs 10 for any judgement at all (its median is one or two observations)"
+   },
+   {
+    "number": "swap-L0: gap between blocks, median s",
+    "reason": "never judged: it rests on 5 observations and needs 10 for any judgement at all (its median is one or two observations)"
+   },
+   {
+    "number": "swap-L0: time to make a block, median s",
+    "reason": "never judged: it rests on 6 observations and needs 10 for any judgement at all (its median is one or two observations)"
+   },
+   {
+    "number": "swap-L0: transactions per second",
+    "reason": "never judged: it rests on 6 observations and needs 10 for any judgement at all (its median is one or two observations)"
+   },
+   {
+    "number": "nav-L0: time to confirm, median s",
+    "reason": "never judged: it rests on 3 observations and needs 10 for any judgement at all (its median is one or two observations)"
+   },
+   {
+    "number": "nav-L0: time until final, median s",
+    "reason": "never judged: it rests on 3 observations and needs 10 for any judgement at all (its median is one or two observations)"
+   },
+   {
+    "number": "nav-L0: gap between blocks, median s",
+    "reason": "never judged: it rests on 2 observations and needs 10 for any judgement at all (its median is one or two observations)"
+   },
+   {
+    "number": "nav-L0: time to make a block, median s",
+    "reason": "never judged: it rests on 3 observations and needs 10 for any judgement at all (its median is one or two observations)"
+   },
+   {
+    "number": "nav-L0: transactions per second",
+    "reason": "never judged: it rests on 3 observations and needs 10 for any judgement at all (its median is one or two observations)"
+   },
+   {
+    "number": "transfer-fresh: time to confirm, median s",
+    "reason": "too few observations for a small change (it rests on 26; 40 are needed); here only a gross change is called a regression"
+   },
+   {
+    "number": "transfer-fresh: time until final, median s",
+    "reason": "too few observations for a small change (it rests on 26; 40 are needed); here only a gross change is called a regression"
+   },
+   {
+    "number": "transfer-fresh: gap between blocks, median s",
+    "reason": "too few observations for a small change (it rests on 24; 40 are needed); here only a gross change is called a regression"
+   },
+   {
+    "number": "transfer-fresh: time to make a block, median s",
+    "reason": "too few observations for a small change (it rests on 25; 40 are needed); here only a gross change is called a regression"
+   },
+   {
+    "number": "transfer-fresh: transactions per second",
+    "reason": "too few observations for a small change (it rests on 26; 40 are needed); here only a gross change is called a regression"
+   }
+  ],
+  "rows_not_judged": 25,
+  "rows_worse": 0,
+  "rows_judged": 17,
+  "rows_listed": 26,
+  "not_judged_by_kind": {
+   "fewer than ten observations": 17,
+   "too few observations": 8
+  },
+  "rows": [
+   {
+    "number": "transfer-L0: transactions sent (the workload)",
+    "kind": "workload",
+    "old": 5,
+    "new": 5,
+    "change_pct": null,
+    "limit_pct": null,
+    "spread_pct": null,
+    "verdict": "same",
+    "decides": false,
+    "reason": null,
+    "judged": true
+   },
+   {
+    "number": "transfer-L0: time to confirm, median s",
+    "kind": "time",
+    "old": 0.939,
+    "new": 1.02,
+    "change_pct": 8.63,
+    "limit_pct": 25.32,
+    "spread_pct": 7.14,
+    "verdict": "not decided",
+    "decides": false,
+    "reason": "never judged: it rests on 5 observations and needs 10 for any judgement at all (its median is one or two observations)",
+    "observations": 5,
+    "judged": false,
+    "evidence": null,
+    "noise_pct": null
+   },
+   {
+    "number": "transfer-L0: time to confirm, p95 s",
+    "kind": "time",
+    "old": null,
+    "new": null,
+    "change_pct": null,
+    "limit_pct": null,
+    "spread_pct": null,
+    "verdict": "not measured",
+    "decides": false,
+    "reason": null,
+    "observations": null,
+    "judged": false,
+    "evidence": null
+   },
+   {
+    "number": "transfer-L0: time until final, median s",
+    "kind": "time",
+    "old": 0.822,
+    "new": 0.862,
+    "change_pct": 4.87,
+    "limit_pct": 10.0,
+    "spread_pct": 0.24,
+    "verdict": "not decided",
+    "decides": false,
+    "reason": "never judged: it rests on 5 observations and needs 10 for any judgement at all (its median is one or two observations)",
+    "observations": 5,
+    "judged": false,
+    "evidence": null,
+    "noise_pct": null
+   },
+   {
+    "number": "transfer-L0: time until final, p95 s",
+    "kind": "time",
+    "old": null,
+    "new": null,
+    "change_pct": null,
+    "limit_pct": null,
+    "spread_pct": null,
+    "verdict": "not measured",
+    "decides": false,
+    "reason": null,
+    "observations": null,
+    "judged": false,
+    "evidence": null
+   },
+   {
+    "number": "transfer-L0: gap between blocks, median s",
+    "kind": "time",
+    "old": 0.849,
+    "new": 1.007,
+    "change_pct": 18.61,
+    "limit_pct": 17.55,
+    "spread_pct": 4.95,
+    "verdict": "not decided",
+    "decides": false,
+    "reason": "never judged: it rests on 4 observations and needs 10 for any judgement at all (its median is one or two observations)",
+    "observations": 4,
+    "judged": false,
+    "evidence": null,
+    "noise_pct": null
+   },
+   {
+    "number": "transfer-L0: time to make a block, median s",
+    "kind": "time",
+    "old": 0.511,
+    "new": 0.57,
+    "change_pct": 11.55,
+    "limit_pct": 11.81,
+    "spread_pct": 3.33,
+    "verdict": "not decided",
+    "decides": false,
+    "reason": "never judged: it rests on 5 observations and needs 10 for any judgement at all (its median is one or two observations)",
+    "observations": 5,
+    "judged": false,
+    "evidence": null,
+    "noise_pct": null
+   },
+   {
+    "number": "transfer-L0: time to make a block, p95 s",
+    "kind": "time",
+    "old": null,
+    "new": null,
+    "change_pct": null,
+    "limit_pct": null,
+    "spread_pct": null,
+    "verdict": "not measured",
+    "decides": false,
+    "reason": null,
+    "observations": null,
+    "judged": false,
+    "evidence": null
+   },
+   {
+    "number": "transfer-L0: transactions per second",
+    "kind": "rate",
+    "old": 0.999,
+    "new": 0.952,
+    "change_pct": -4.7,
+    "limit_pct": 10.0,
+    "spread_pct": 0.1,
+    "verdict": "not decided",
+    "decides": false,
+    "reason": "never judged: it rests on 5 observations and needs 10 for any judgement at all (its median is one or two observations)",
+    "observations": 5,
+    "judged": false,
+    "evidence": null,
+    "noise_pct": null
+   },
+   {
+    "number": "transfer-L0: one-transaction block at votes 3/3/3, bytes",
+    "kind": "size",
+    "old": 105409,
+    "new": 105390,
+    "change_pct": -0.02,
+    "limit_pct": 1.0,
+    "spread_pct": null,
+    "verdict": "same",
+    "decides": true,
+    "reason": null,
+    "votes": [
+     3,
+     3,
+     3
+    ],
+    "judged": true
+   },
+   {
+    "number": "transfer-L0: one-transaction block at the fewest votes, bytes (listed; the size that decides is the row above)",
+    "kind": "info",
+    "old": 105409,
+    "new": 105390,
+    "change_pct": null,
+    "limit_pct": null,
+    "spread_pct": null,
+    "verdict": "info",
+    "decides": false,
+    "reason": null
+   },
+   {
+    "number": "transfer-L0: one-transaction block vote tuples (listed)",
+    "kind": "info",
+    "old": "3/3/3 x 4, 3/3/4 x 1",
+    "new": "3/3/3 x 2, 3/3/4 x 1, 4/4/3 x 2",
+    "change_pct": null,
+    "limit_pct": null,
+    "spread_pct": null,
+    "verdict": "info",
+    "decides": false,
+    "reason": null
+   },
+   {
+    "number": "transfer-L0: transactions not confirmed",
+    "kind": "count",
+    "old": 0,
+    "new": 0,
+    "change_pct": null,
+    "limit_pct": null,
+    "spread_pct": null,
+    "verdict": "same",
+    "decides": false,
+    "reason": null,
+    "judged": true
+   },
+   {
+    "number": "transfer-many: transactions sent (the workload)",
+    "kind": "workload",
+    "old": 16,
+    "new": 16,
+    "change_pct": null,
+    "limit_pct": null,
+    "spread_pct": null,
+    "verdict": "same",
+    "decides": false,
+    "reason": null,
+    "judged": true
+   },
+   {
+    "number": "transfer-many: time to confirm, median s",
+    "kind": "time",
+    "old": 1.565,
+    "new": 1.572,
+    "change_pct": 0.45,
+    "limit_pct": 34.22,
+    "spread_pct": 9.65,
+    "verdict": "not decided",
+    "decides": false,
+    "reason": "too few observations for a small change (it rests on 16; 40 are needed); here only a gross change is called a regression",
+    "observations": 16,
+    "judged": false,
+    "evidence": null,
+    "noise_pct": null
+   },
+   {
+    "number": "transfer-many: time to confirm, p95 s",
+    "kind": "time",
+    "old": null,
+    "new": null,
+    "change_pct": null,
+    "limit_pct": null,
+    "spread_pct": null,
+    "verdict": "not measured",
+    "decides": false,
+    "reason": null,
+    "observations": null,
+    "judged": false,
+    "evidence": null
+   },
+   {
+    "number": "transfer-many: time until final, median s",
+    "kind": "time",
+    "old": 1.428,
+    "new": 1.469,
+    "change_pct": 2.87,
+    "limit_pct": 20.6,
+    "spread_pct": 5.81,
+    "verdict": "not decided",
+    "decides": false,
+    "reason": "too few observations for a small change (it rests on 16; 40 are needed); here only a gross change is called a regression",
+    "observations": 16,
+    "judged": false,
+    "evidence": null,
+    "noise_pct": null
+   },
+   {
+    "number": "transfer-many: time until final, p95 s",
+    "kind": "time",
+    "old": null,
+    "new": null,
+    "change_pct": null,
+    "limit_pct": null,
+    "spread_pct": null,
+    "verdict": "not measured",
+    "decides": false,
+    "reason": null,
+    "observations": null,
+    "judged": false,
+    "evidence": null
+   },
+   {
+    "number": "transfer-many: gap between blocks, median s",
+    "kind": "time",
+    "old": 0.791,
+    "new": 0.767,
+    "change_pct": -3.03,
+    "limit_pct": 10.74,
+    "spread_pct": 3.03,
+    "verdict": "not decided",
+    "decides": false,
+    "reason": "never judged: it rests on 8 observations and needs 10 for any judgement at all (its median is one or two observations)",
+    "observations": 8,
+    "judged": false,
+    "evidence": null,
+    "noise_pct": null
+   },
+   {
+    "number": "transfer-many: time to make a block, median s",
+    "kind": "time",
+    "old": 0.56,
+    "new": 0.555,
+    "change_pct": -0.89,
+    "limit_pct": 10.0,
+    "spread_pct": 0.18,
+    "verdict": "not decided",
+    "decides": false,
+    "reason": "never judged: it rests on 9 observations and needs 10 for any judgement at all (its median is one or two observations)",
+    "observations": 9,
+    "judged": false,
+    "evidence": null,
+    "noise_pct": null
+   },
+   {
+    "number": "transfer-many: time to make a block, p95 s",
+    "kind": "time",
+    "old": null,
+    "new": null,
+    "change_pct": null,
+    "limit_pct": null,
+    "spread_pct": null,
+    "verdict": "not measured",
+    "decides": false,
+    "reason": null,
+    "observations": null,
+    "judged": false,
+    "evidence": null
+   },
+   {
+    "number": "transfer-many: transactions per second",
+    "kind": "rate",
+    "old": 1.999,
+    "new": 2.205,
+    "change_pct": 10.31,
+    "limit_pct": 36.56,
+    "spread_pct": 10.31,
+    "verdict": "not decided",
+    "decides": false,
+    "reason": "too few observations for a small change (it rests on 16; 40 are needed); here only a gross change is called a regression",
+    "observations": 16,
+    "judged": false,
+    "evidence": null,
+    "noise_pct": null
+   },
+   {
+    "number": "transfer-many: one-transaction block at votes 3/3/3, bytes",
+    "kind": "size",
+    "old": 105409,
+    "new": 105409,
+    "change_pct": 0.0,
+    "limit_pct": 1.0,
+    "spread_pct": null,
+    "verdict": "same",
+    "decides": true,
+    "reason": null,
+    "votes": [
+     3,
+     3,
+     3
+    ],
+    "judged": true
+   },
+   {
+    "number": "transfer-many: one-transaction block at the fewest votes, bytes (listed; the size that decides is the row above)",
+    "kind": "info",
+    "old": 105409,
+    "new": 105409,
+    "change_pct": null,
+    "limit_pct": null,
+    "spread_pct": null,
+    "verdict": "info",
+    "decides": false,
+    "reason": null
+   },
+   {
+    "number": "transfer-many: one-transaction block vote tuples (listed)",
+    "kind": "info",
+    "old": "3/3/3 x 5",
+    "new": "3/3/3 x 2, 3/3/4 x 1",
+    "change_pct": null,
+    "limit_pct": null,
+    "spread_pct": null,
+    "verdict": "info",
+    "decides": false,
+    "reason": null
+   },
+   {
+    "number": "transfer-many: transactions not confirmed",
+    "kind": "count",
+    "old": 0,
+    "new": 0,
+    "change_pct": null,
+    "limit_pct": null,
+    "spread_pct": null,
+    "verdict": "same",
+    "decides": false,
+    "reason": null,
+    "judged": true
+   },
+   {
+    "number": "swap-L0: transactions sent (the workload)",
+    "kind": "workload",
+    "old": 6,
+    "new": 6,
+    "change_pct": null,
+    "limit_pct": null,
+    "spread_pct": null,
+    "verdict": "same",
+    "decides": false,
+    "reason": null,
+    "judged": true
+   },
+   {
+    "number": "swap-L0: time to confirm, median s",
+    "kind": "time",
+    "old": 1.535,
+    "new": 1.526,
+    "change_pct": -0.59,
+    "limit_pct": 64.68,
+    "spread_pct": 18.24,
+    "verdict": "not decided",
+    "decides": false,
+    "reason": "never judged: it rests on 6 observations and needs 10 for any judgement at all (its median is one or two observations)",
+    "observations": 6,
+    "judged": false,
+    "evidence": null,
+    "noise_pct": null
+   },
+   {
+    "number": "swap-L0: time to confirm, p95 s",
+    "kind": "time",
+    "old": null,
+    "new": null,
+    "change_pct": null,
+    "limit_pct": null,
+    "spread_pct": null,
+    "verdict": "not measured",
+    "decides": false,
+    "reason": null,
+    "observations": null,
+    "judged": false,
+    "evidence": null
+   },
+   {
+    "number": "swap-L0: time until final, median s",
+    "kind": "time",
+    "old": 1.396,
+    "new": 1.456,
+    "change_pct": 4.3,
+    "limit_pct": 74.68,
+    "spread_pct": 21.06,
+    "verdict": "not decided",
+    "decides": false,
+    "reason": "never judged: it rests on 6 observations and needs 10 for any judgement at all (its median is one or two observations)",
+    "observations": 6,
+    "judged": false,
+    "evidence": null,
+    "noise_pct": null
+   },
+   {
+    "number": "swap-L0: time until final, p95 s",
+    "kind": "time",
+    "old": null,
+    "new": null,
+    "change_pct": null,
+    "limit_pct": null,
+    "spread_pct": null,
+    "verdict": "not measured",
+    "decides": false,
+    "reason": null,
+    "observations": null,
+    "judged": false,
+    "evidence": null
+   },
+   {
+    "number": "swap-L0: gap between blocks, median s",
+    "kind": "time",
+    "old": 0.829,
+    "new": 0.797,
+    "change_pct": -3.86,
+    "limit_pct": 52.62,
+    "spread_pct": 14.84,
+    "verdict": "not decided",
+    "decides": false,
+    "reason": "never judged: it rests on 5 observations and needs 10 for any judgement at all (its median is one or two observations)",
+    "observations": 5,
+    "judged": false,
+    "evidence": null,
+    "noise_pct": null
+   },
+   {
+    "number": "swap-L0: time to make a block, median s",
+    "kind": "time",
+    "old": 0.549,
+    "new": 0.553,
+    "change_pct": 0.73,
+    "limit_pct": 10.0,
+    "spread_pct": 1.09,
+    "verdict": "not decided",
+    "decides": false,
+    "reason": "never judged: it rests on 6 observations and needs 10 for any judgement at all (its median is one or two observations)",
+    "observations": 6,
+    "judged": false,
+    "evidence": null,
+    "noise_pct": null
+   },
+   {
+    "number": "swap-L0: time to make a block, p95 s",
+    "kind": "time",
+    "old": null,
+    "new": null,
+    "change_pct": null,
+    "limit_pct": null,
+    "spread_pct": null,
+    "verdict": "not measured",
+    "decides": false,
+    "reason": null,
+    "observations": null,
+    "judged": false,
+    "evidence": null
+   },
+   {
+    "number": "swap-L0: transactions per second",
+    "kind": "rate",
+    "old": 0.999,
+    "new": 1.142,
+    "change_pct": 14.31,
+    "limit_pct": 15.6,
+    "spread_pct": 4.4,
+    "verdict": "not decided",
+    "decides": false,
+    "reason": "never judged: it rests on 6 observations and needs 10 for any judgement at all (its median is one or two observations)",
+    "observations": 6,
+    "judged": false,
+    "evidence": null,
+    "noise_pct": null
+   },
+   {
+    "number": "swap-L0: one-transaction block at votes 3/3/3, bytes",
+    "kind": "size",
+    "old": 105409,
+    "new": 105409,
+    "change_pct": 0.0,
+    "limit_pct": 1.0,
+    "spread_pct": null,
+    "verdict": "same",
+    "decides": true,
+    "reason": null,
+    "votes": [
+     3,
+     3,
+     3
+    ],
+    "judged": true
+   },
+   {
+    "number": "swap-L0: one-transaction block at the fewest votes, bytes (listed; the size that decides is the row above)",
+    "kind": "info",
+    "old": 105409,
+    "new": 105409,
+    "change_pct": null,
+    "limit_pct": null,
+    "spread_pct": null,
+    "verdict": "info",
+    "decides": false,
+    "reason": null
+   },
+   {
+    "number": "swap-L0: one-transaction block vote tuples (listed)",
+    "kind": "info",
+    "old": "3/3/3 x 5, 3/3/4 x 1",
+    "new": "3/3/3 x 5, 3/3/4 x 1",
+    "change_pct": null,
+    "limit_pct": null,
+    "spread_pct": null,
+    "verdict": "info",
+    "decides": false,
+    "reason": null
+   },
+   {
+    "number": "swap-L0: transactions not confirmed",
+    "kind": "count",
+    "old": 0,
+    "new": 0,
+    "change_pct": null,
+    "limit_pct": null,
+    "spread_pct": null,
+    "verdict": "same",
+    "decides": false,
+    "reason": null,
+    "judged": true
+   },
+   {
+    "number": "nav-L0: transactions sent (the workload)",
+    "kind": "workload",
+    "old": 3,
+    "new": 3,
+    "change_pct": null,
+    "limit_pct": null,
+    "spread_pct": null,
+    "verdict": "same",
+    "decides": false,
+    "reason": null,
+    "judged": true
+   },
+   {
+    "number": "nav-L0: time to confirm, median s",
+    "kind": "time",
+    "old": 0.915,
+    "new": 1.142,
+    "change_pct": 24.81,
+    "limit_pct": 60.07,
+    "spread_pct": 16.94,
+    "verdict": "not decided",
+    "decides": false,
+    "reason": "never judged: it rests on 3 observations and needs 10 for any judgement at all (its median is one or two observations)",
+    "observations": 3,
+    "judged": false,
+    "evidence": null,
+    "noise_pct": null
+   },
+   {
+    "number": "nav-L0: time to confirm, p95 s",
+    "kind": "time",
+    "old": null,
+    "new": null,
+    "change_pct": null,
+    "limit_pct": null,
+    "spread_pct": null,
+    "verdict": "not measured",
+    "decides": false,
+    "reason": null,
+    "observations": null,
+    "judged": false,
+    "evidence": null
+   },
+   {
+    "number": "nav-L0: time until final, median s",
+    "kind": "time",
+    "old": 0.828,
+    "new": 1.052,
+    "change_pct": 27.05,
+    "limit_pct": 11.99,
+    "spread_pct": 3.38,
+    "verdict": "not decided",
+    "decides": false,
+    "reason": "never judged: it rests on 3 observations and needs 10 for any judgement at all (its median is one or two observations)",
+    "observations": 3,
+    "judged": false,
+    "evidence": null,
+    "noise_pct": null
+   },
+   {
+    "number": "nav-L0: time until final, p95 s",
+    "kind": "time",
+    "old": null,
+    "new": null,
+    "change_pct": null,
+    "limit_pct": null,
+    "spread_pct": null,
+    "verdict": "not measured",
+    "decides": false,
+    "reason": null,
+    "observations": null,
+    "judged": false,
+    "evidence": null
+   },
+   {
+    "number": "nav-L0: gap between blocks, median s",
+    "kind": "time",
+    "old": 0.942,
+    "new": 1.144,
+    "change_pct": 21.44,
+    "limit_pct": 55.71,
+    "spread_pct": 15.71,
+    "verdict": "not decided",
+    "decides": false,
+    "reason": "never judged: it rests on 2 observations and needs 10 for any judgement at all (its median is one or two observations)",
+    "observations": 2,
+    "judged": false,
+    "evidence": null,
+    "noise_pct": null
+   },
+   {
+    "number": "nav-L0: time to make a block, median s",
+    "kind": "time",
+    "old": 0.483,
+    "new": 0.532,
+    "change_pct": 10.14,
+    "limit_pct": 28.62,
+    "spread_pct": 8.07,
+    "verdict": "not decided",
+    "decides": false,
+    "reason": "never judged: it rests on 3 observations and needs 10 for any judgement at all (its median is one or two observations)",
+    "observations": 3,
+    "judged": false,
+    "evidence": null,
+    "noise_pct": null
+   },
+   {
+    "number": "nav-L0: time to make a block, p95 s",
+    "kind": "time",
+    "old": null,
+    "new": null,
+    "change_pct": null,
+    "limit_pct": null,
+    "spread_pct": null,
+    "verdict": "not measured",
+    "decides": false,
+    "reason": null,
+    "observations": null,
+    "judged": false,
+    "evidence": null
+   },
+   {
+    "number": "nav-L0: transactions per second",
+    "kind": "rate",
+    "old": 0.857,
+    "new": 0.8,
+    "change_pct": -6.65,
+    "limit_pct": 27.3,
+    "spread_pct": 7.7,
+    "verdict": "not decided",
+    "decides": false,
+    "reason": "never judged: it rests on 3 observations and needs 10 for any judgement at all (its median is one or two observations)",
+    "observations": 3,
+    "judged": false,
+    "evidence": null,
+    "noise_pct": null
+   },
+   {
+    "number": "nav-L0: one-transaction block at votes 3/3/3, bytes",
+    "kind": "size",
+    "old": 105409,
+    "new": 105409,
+    "change_pct": 0.0,
+    "limit_pct": 1.0,
+    "spread_pct": null,
+    "verdict": "same",
+    "decides": true,
+    "reason": null,
+    "votes": [
+     3,
+     3,
+     3
+    ],
+    "judged": true
+   },
+   {
+    "number": "nav-L0: one-transaction block at the fewest votes, bytes (listed; the size that decides is the row above)",
+    "kind": "info",
+    "old": 105409,
+    "new": 105409,
+    "change_pct": null,
+    "limit_pct": null,
+    "spread_pct": null,
+    "verdict": "info",
+    "decides": false,
+    "reason": null
+   },
+   {
+    "number": "nav-L0: one-transaction block vote tuples (listed)",
+    "kind": "info",
+    "old": "3/3/3 x 3",
+    "new": "3/3/3 x 1, 3/3/4 x 1, 4/4/3 x 1",
+    "change_pct": null,
+    "limit_pct": null,
+    "spread_pct": null,
+    "verdict": "info",
+    "decides": false,
+    "reason": null
+   },
+   {
+    "number": "nav-L0: transactions not confirmed",
+    "kind": "count",
+    "old": 0,
+    "new": 0,
+    "change_pct": null,
+    "limit_pct": null,
+    "spread_pct": null,
+    "verdict": "same",
+    "decides": false,
+    "reason": null,
+    "judged": true
+   },
+   {
+    "number": "transfer-fresh: transactions sent (the workload)",
+    "kind": "workload",
+    "old": 26,
+    "new": 26,
+    "change_pct": null,
+    "limit_pct": null,
+    "spread_pct": null,
+    "verdict": "info",
+    "decides": false,
+    "reason": "the step has no fixed count of transactions",
+    "judged": true
+   },
+   {
+    "number": "transfer-fresh: time to confirm, median s",
+    "kind": "time",
+    "old": 1.581,
+    "new": 1.564,
+    "change_pct": -1.08,
+    "limit_pct": 16.81,
+    "spread_pct": 4.74,
+    "verdict": "not decided",
+    "decides": false,
+    "reason": "too few observations for a small change (it rests on 26; 40 are needed); here only a gross change is called a regression",
+    "observations": 26,
+    "judged": false,
+    "evidence": null,
+    "noise_pct": null
+   },
+   {
+    "number": "transfer-fresh: time to confirm, p95 s",
+    "kind": "time",
+    "old": null,
+    "new": null,
+    "change_pct": null,
+    "limit_pct": null,
+    "spread_pct": null,
+    "verdict": "not measured",
+    "decides": false,
+    "reason": null,
+    "observations": null,
+    "judged": false,
+    "evidence": null
+   },
+   {
+    "number": "transfer-fresh: time until final, median s",
+    "kind": "time",
+    "old": 1.438,
+    "new": 1.292,
+    "change_pct": -10.15,
+    "limit_pct": 10.0,
+    "spread_pct": 0.14,
+    "verdict": "not decided",
+    "decides": false,
+    "reason": "too few observations for a small change (it rests on 26; 40 are needed); here only a gross change is called a regression",
+    "observations": 26,
+    "judged": false,
+    "evidence": null,
+    "noise_pct": null
+   },
+   {
+    "number": "transfer-fresh: time until final, p95 s",
+    "kind": "time",
+    "old": null,
+    "new": null,
+    "change_pct": null,
+    "limit_pct": null,
+    "spread_pct": null,
+    "verdict": "not measured",
+    "decides": false,
+    "reason": null,
+    "observations": null,
+    "judged": false,
+    "evidence": null
+   },
+   {
+    "number": "transfer-fresh: gap between blocks, median s",
+    "kind": "time",
+    "old": 0.805,
+    "new": 0.738,
+    "change_pct": -8.32,
+    "limit_pct": 10.0,
+    "spread_pct": 0.37,
+    "verdict": "not decided",
+    "decides": false,
+    "reason": "too few observations for a small change (it rests on 24; 40 are needed); here only a gross change is called a regression",
+    "observations": 24,
+    "judged": false,
+    "evidence": null,
+    "noise_pct": null
+   },
+   {
+    "number": "transfer-fresh: time to make a block, median s",
+    "kind": "time",
+    "old": 0.562,
+    "new": 0.5,
+    "change_pct": -11.03,
+    "limit_pct": 10.0,
+    "spread_pct": 1.07,
+    "verdict": "not decided",
+    "decides": false,
+    "reason": "too few observations for a small change (it rests on 25; 40 are needed); here only a gross change is called a regression",
+    "observations": 25,
+    "judged": false,
+    "evidence": null,
+    "noise_pct": null
+   },
+   {
+    "number": "transfer-fresh: time to make a block, p95 s",
+    "kind": "time",
+    "old": null,
+    "new": null,
+    "change_pct": null,
+    "limit_pct": null,
+    "spread_pct": null,
+    "verdict": "not measured",
+    "decides": false,
+    "reason": null,
+    "observations": null,
+    "judged": false,
+    "evidence": null
+   },
+   {
+    "number": "transfer-fresh: transactions per second",
+    "kind": "rate",
+    "old": 1.154,
+    "new": 1.267,
+    "change_pct": 9.79,
+    "limit_pct": 10.0,
+    "spread_pct": 2.25,
+    "verdict": "not decided",
+    "decides": false,
+    "reason": "too few observations for a small change (it rests on 26; 40 are needed); here only a gross change is called a regression",
+    "observations": 26,
+    "judged": false,
+    "evidence": null,
+    "noise_pct": null
+   },
+   {
+    "number": "transfer-fresh: one-transaction block at votes 3/3/3, bytes",
+    "kind": "size",
+    "old": 105409,
+    "new": 105409,
+    "change_pct": 0.0,
+    "limit_pct": 1.0,
+    "spread_pct": null,
+    "verdict": "same",
+    "decides": true,
+    "reason": null,
+    "votes": [
+     3,
+     3,
+     3
+    ],
+    "judged": true
+   },
+   {
+    "number": "transfer-fresh: one-transaction block at the fewest votes, bytes (listed; the size that decides is the row above)",
+    "kind": "info",
+    "old": 105409,
+    "new": 105409,
+    "change_pct": null,
+    "limit_pct": null,
+    "spread_pct": null,
+    "verdict": "info",
+    "decides": false,
+    "reason": null
+   },
+   {
+    "number": "transfer-fresh: one-transaction block vote tuples (listed)",
+    "kind": "info",
+    "old": "3/3/3 x 22, 3/3/4 x 1, 4/4/3 x 3",
+    "new": "3/3/3 x 20, 3/3/4 x 3, 4/4/3 x 1",
+    "change_pct": null,
+    "limit_pct": null,
+    "spread_pct": null,
+    "verdict": "info",
+    "decides": false,
+    "reason": null
+   },
+   {
+    "number": "transfer-fresh: transactions not confirmed",
+    "kind": "count",
+    "old": 0,
+    "new": 0,
+    "change_pct": null,
+    "limit_pct": null,
+    "spread_pct": null,
+    "verdict": "same",
+    "decides": false,
+    "reason": null,
+    "judged": true
+   },
+   {
+    "number": "memory per validator, median MB",
+    "kind": "memory",
+    "old": 119.6,
+    "new": 119.4,
+    "change_pct": -0.17,
+    "limit_pct": 5.0,
+    "spread_pct": null,
+    "verdict": "same",
+    "decides": true,
+    "reason": null,
+    "judged": true
+   },
+   {
+    "number": "failed proposals in the run",
+    "kind": "count",
+    "old": 0,
+    "new": 0,
+    "change_pct": null,
+    "limit_pct": null,
+    "spread_pct": null,
+    "verdict": "same",
+    "decides": false,
+    "reason": null,
+    "judged": true
+   },
+   {
+    "number": "view changes in the run",
+    "kind": "count",
+    "old": 0,
+    "new": 0,
+    "change_pct": null,
+    "limit_pct": null,
+    "spread_pct": null,
+    "verdict": "same",
+    "decides": false,
+    "reason": null,
+    "judged": true
+   }
+  ]
+ }
+}

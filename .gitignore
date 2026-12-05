@@ -70,3 +70,6 @@ crates/wallet_wasm/target/
 crates/wallet_wasm/pkg/
 crates/node/data/
 .venv-ops/
+
+# Run folders of scripts/performance-simulation (test-chain keys inside; never commit).
+/runs/
