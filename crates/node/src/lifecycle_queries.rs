@@ -4344,7 +4344,7 @@ pub fn owned_objects(options: OwnedObjectsOptions) -> io::Result<OwnedObjectsRep
         )
     })?;
     let legacy_key = || {
-        ml_dsa_validate_public_key(&owner_public_key).map_err(|error| {
+        ml_dsa_65_validate_public_key(&owner_public_key).map_err(|error| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("owner_public_key_hex is not a valid ML-DSA-65 public key: {error}"),
