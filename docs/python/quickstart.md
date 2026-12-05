@@ -2,6 +2,18 @@
 
 The Python client is under `python/postfiat_rpc`.
 
+## Discover read-only methods
+
+From the repository root, list the canonical public reads and their CLI coverage:
+
+```bash
+PYTHONPATH=python python -m postfiat_rpc --list-read-only
+```
+
+The command reads the checked-in RPC inventory offline. Each tab-separated row
+shows a method, its status, and either its CLI invocation flag or the reason for
+a gap. Use `--help` to inspect the available parameters before running a query.
+
 ## Use From The Repo
 
 ```bash

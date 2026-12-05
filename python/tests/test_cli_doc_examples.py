@@ -72,7 +72,10 @@ class CliDocExampleTests(unittest.TestCase):
             for argv in commands:
                 with self.subTest(doc=relative, argv=argv):
                     args = self.parse(relative, build_parser().parse_args, argv)
-                    self.assertEqual(parse_endpoint_ref(args.endpoint)[1].port, VALIDATOR_RPC_PORT)
+                    if args.list_read_only:
+                        self.assertIsNone(args.endpoint)
+                    else:
+                        self.assertEqual(parse_endpoint_ref(args.endpoint)[1].port, VALIDATOR_RPC_PORT)
 
     def test_documented_pft_token_commands_parse(self) -> None:
         relative = "docs/rpc/examples.md"
