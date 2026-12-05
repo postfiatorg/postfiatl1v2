@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import * as evm from '../lib/evm.js';
-import { formatAmountInput, formatBalance, formatAssetBalance, shortenAssetId, truncateMiddle, pftToAtoms } from '../lib/utils.js';
+import { formatAmountInput, formatBalance, formatAssetBalance, validAssetPrecision, shortenAssetId, truncateMiddle, pftToAtoms } from '../lib/utils.js';
 import { displayAssetSymbol, navcoinMarketForAsset } from '../lib/navcoin-markets.js';
 import {
   FASTPAY_OWNED_OBJECT_LOOKUP_LIMIT,
@@ -485,9 +485,8 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
   };
   const getAssetBalance = (asset) => asset?.balance ?? asset?.amount ?? 0;
   const getAssetBalanceLabel = (asset) => {
-    const id = asset?.asset_id || asset?.id;
     const code = getAssetCode(asset);
-    return `${formatAssetBalance(id, getAssetBalance(asset))} ${code}`;
+    return `${formatAssetBalance(asset.precision, getAssetBalance(asset))} ${code}`;
   };
   const settlementAssets = [...new Map(markets.map(market => [market.settlementAssetId, market])).values()];
   const settlementAssetIds = new Set(settlementAssets.map(market => market.settlementAssetId));
@@ -496,7 +495,7 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
       const asset = assets.find(item => (item.asset_id || item.id) === market.settlementAssetId);
       return [
         normalizeCode(market.settlementSymbol),
-        `${formatAssetBalance(market.settlementAssetId, getAssetBalance(asset))} ${normalizeCode(market.settlementSymbol)}`,
+        `${formatAssetBalance(asset?.precision ?? market.settlementDecimals, getAssetBalance(asset))} ${normalizeCode(market.settlementSymbol)}`,
         asset ? 'Settlement asset on PFTL' : 'Settlement asset on PFTL · no balance',
       ];
     }),
@@ -552,10 +551,12 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
   const pftlPortfolioUsdE8 = assets.reduce((total, asset) => {
     const assetId = asset.asset_id || asset.id;
     const balanceAtoms = BigInt(String(getAssetBalance(asset)));
-    if (String(asset.code || '').toUpperCase() === 'PFUSDC') return total + balanceAtoms * 100n;
+    if (!validAssetPrecision(asset.precision)) return total;
+    const scale = 10n ** BigInt(asset.precision);
+    if (String(asset.code || '').toUpperCase() === 'PFUSDC') return total + balanceAtoms * 100_000_000n / scale;
     const market = navcoinMarketForAsset(markets, assetId);
     const nav = market ? navByAssetId[assetId] : null;
-    return nav ? total + (balanceAtoms * BigInt(nav)) / (10n ** BigInt(market.decimals)) : total;
+    return nav ? total + (balanceAtoms * BigInt(nav)) / scale : total;
   }, 0n);
   const ethereumPortfolioUsdE8 = ethereumStatus === 'ready'
     ? ethereumUsdc * 100n + markets.reduce((total, market) => {
@@ -566,6 +567,7 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
     : 0n;
   const knownPortfolioUsdE8 = pftlPortfolioUsdE8 + ethereumPortfolioUsdE8;
   const pricedAssetIds = new Set(assets.filter(asset => {
+    if (!validAssetPrecision(asset.precision)) return false;
     const assetId = asset.asset_id || asset.id;
     return String(asset.code || '').toUpperCase() === 'PFUSDC'
       || Boolean(navcoinMarketForAsset(markets, assetId) && navByAssetId[assetId]);
@@ -658,7 +660,7 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
         <div className="pf-tile">
           <div className="pf-eyebrow" style={{ fontSize: 10 }}>Stable balance</div>
           <div style={{ fontSize: 22, fontWeight: 700, letterSpacing: '-0.02em' }}>
-            {stableAsset ? formatAssetBalance(stableAsset.asset_id || stableAsset.id, getAssetBalance(stableAsset)) : '0'}{' '}
+            {stableAsset ? formatAssetBalance(stableAsset.precision, getAssetBalance(stableAsset)) : '0'}{' '}
             <span style={{ fontSize: 14, color: 'var(--muted)' }}>pfUSDC</span>
           </div>
           <div style={{ fontSize: 11.5, color: 'var(--dim)' }}>Spendable on PFTL</div>
@@ -666,7 +668,7 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
         <div className="pf-tile">
           <div className="pf-eyebrow" style={{ fontSize: 10 }}>NAV asset</div>
           <div style={{ fontSize: 22, fontWeight: 700, letterSpacing: '-0.02em' }}>
-            {navAsset ? formatAssetBalance(navAsset.asset_id || navAsset.id, getAssetBalance(navAsset)) : '0'}{' '}
+            {navAsset ? formatAssetBalance(navAsset.precision, getAssetBalance(navAsset)) : '0'}{' '}
             <span style={{ fontSize: 14, color: 'var(--muted)' }}>A666</span>
           </div>
           <div style={{ fontSize: 11.5, color: 'var(--dim)' }}>{markets.length ? 'Verified NAV market available' : 'Market details unavailable'}</div>

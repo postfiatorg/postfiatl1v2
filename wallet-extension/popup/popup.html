@@ -53,6 +53,7 @@
       </label>
       <button class="btn btn-primary" id="createBtn">Create Wallet</button>
       <button class="btn btn-secondary" id="importBtn" style="margin-top:4px;">Import Wallet</button>
+      <button class="btn btn-secondary" id="restoreBackupBtn">Import Backup File</button>
       <div id="seedDisplay" class="hidden" style="margin-top:12px;padding:8px;background:#1a1a1a;border:1px solid #333;border-radius:6px;">
         <div class="label">Your Master Seed (SAVE THIS!)</div>
         <div class="value" id="seedText" style="font-family:monospace;font-size:10px;word-break:break-all;color:#fbbf24;"></div>
@@ -65,8 +66,7 @@
   <div id="lockedView" class="hidden">
     <div class="section">
       <p style="font-size:13px;margin-bottom:8px;">Wallet locked. Enter passphrase to unlock.</p>
-      <div class="label">Address</div>
-      <div class="value address" id="lockedAddress">...</div>
+      <button class="btn btn-secondary" id="restoreLockedBtn">Import Backup File</button>
       <input class="input" id="unlockPass" type="password" placeholder="Passphrase" style="margin-top:8px;" />
       <button class="btn btn-primary" id="unlockBtn">Unlock</button>
       <p class="error" id="unlockError"></p>
@@ -77,6 +77,8 @@
     <div class="section">
       <div class="label">Address</div>
       <div class="value address" id="walletAddress" title="Click to copy">...</div>
+      <div class="label">Signing network</div>
+      <div id="walletNetwork"></div>
       <div class="label" style="margin-top:8px;">Balance</div>
       <div class="balance"><span id="walletBalance">0</span> <span class="unit">PFT</span></div>
     </div>
@@ -129,12 +131,13 @@
       <button class="btn btn-secondary" id="exportBackupBtn">Export Backup</button>
       <button class="btn btn-secondary" id="importBackupBtn" style="margin-top:4px;">Import Backup</button>
       <button class="btn btn-danger" id="removeWalletBtn" style="margin-top:4px;">Remove Wallet</button>
-      <input type="file" id="importBackupFile" accept=".json" class="hidden" />
       <p class="error" id="settingsError"></p>
       <p class="success" id="settingsSuccess"></p>
     </div>
   </div>
 
+  <input type="file" id="importBackupFile" accept=".json" class="hidden" />
+  <p class="error" id="backupError" role="alert"></p>
   <script type="module" src="popup.js"></script>
 </body>
 </html>

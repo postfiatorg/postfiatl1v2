@@ -1,3 +1,5 @@
+import { formatNavcoinUnits, parseNavcoinUnits } from './navcoin-primary-route.js';
+
 // Utility functions for address validation, formatting, etc.
 
 // Only the canonical lowercase form is accepted: callers use the value as-is
@@ -45,9 +47,23 @@ export function formatAmountInput(raw, decimals = 6) {
   return fraction ? `${sign}${abs / scale}.${fraction}` : `${sign}${abs / scale}`;
 }
 
-export function formatAssetBalance(assetId, raw) {
-  if (raw === null || raw === undefined) return '0';
-  return formatBalance(raw);
+export function validAssetPrecision(precision) {
+  return Number.isInteger(precision) && precision >= 0 && precision <= 18;
+}
+
+export function formatAssetBalance(precision, raw) {
+  if (!validAssetPrecision(precision)) return `${raw ?? 0} atoms`;
+  return formatNavcoinUnits(raw ?? 0, precision);
+}
+
+export function parseIssuedAssetAmount(input, precision) {
+  if (!validAssetPrecision(precision)) throw new Error('Asset precision is unavailable');
+  const decimal = input.trim().replace(/^0+(?=\d)/, '').replace(/^\./, '0.');
+  const atoms = parseNavcoinUnits(decimal, precision);
+  if (atoms === null || atoms > 0xffff_ffff_ffff_ffffn) {
+    throw new Error(`Enter a positive asset amount with at most ${precision} decimal places within the u64 range`);
+  }
+  return atoms;
 }
 
 // Parse a decimal PFT input (string, number, or bigint) into exact BigInt atoms

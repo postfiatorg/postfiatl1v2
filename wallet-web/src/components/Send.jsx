@@ -1,5 +1,5 @@
 import React, { useState, useCallback, useEffect, useMemo, useRef } from 'react';
-import { atomsToPft, isValidAddress, formatBalance, formatAssetBalance, pftToAtoms, shortenAssetId } from '../lib/utils.js';
+import { atomsToPft, isValidAddress, formatBalance, formatAssetBalance, parseIssuedAssetAmount, pftToAtoms, shortenAssetId } from '../lib/utils.js';
 import { displayAssetSymbol } from '../lib/navcoin-markets.js';
 import { buildTrustSetOperation, encodePaymentMemoFields, hasMemoFields, PAYMENT_MEMO_LIMITS } from '../lib/tx-builder.js';
 import {
@@ -313,9 +313,6 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
     }
 
     if (!isValidAddress(to)) { setError('Invalid recipient address'); return; }
-    const parsed = pftToAtoms(amt);
-    if (!parsed || parsed <= 0n) { setError('Amount must be a positive number'); return; }
-
     let memoFields;
     let memoInput;
     if (lane === 'account') {
@@ -333,15 +330,19 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
     setBusy(true);
     try {
       if (lane === 'asset') {
-        if (!selectedAsset) { setError('Select an asset'); return; }
+        const asset = assets.find(row => (row.asset_id || row.id) === selectedAsset);
+        if (!asset) throw new Error('Select an asset');
+        const amount = parseIssuedAssetAmount(amt, asset.precision);
         const operation = {
-          issued_payment: { asset_id: selectedAsset, destination: to, amount: parsed },
+          operation: 'issued_payment', from: address, to, issuer: asset.issuer, asset_id: selectedAsset, amount,
         };
         const operationJson = stringifyRpcJson(operation);
         const quoteResp = await rpc.assetFeeQuote(address, operationJson);
         if (!quoteResp.ok) { setError('Quote failed: ' + (quoteResp.error?.message || 'unknown')); return; }
-        setQuote({ ...quoteResp.result, _isAsset: true, _operation: operation });
+        setQuote({ ...quoteResp.result, _isAsset: true, _operation: operation, _precision: asset.precision });
       } else {
+        const parsed = pftToAtoms(amt);
+        if (parsed <= 0n) throw new Error('Amount must be a positive number');
         const resp = await rpc.transferFeeQuote(address, to, parsed, memoFields);
         if (!resp.ok) { setError('Quote failed: ' + (resp.error?.message || 'unknown')); return; }
         setQuote({
@@ -548,7 +549,7 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
                   <option value="">Select asset…</option>
                   {assets.map((asset, i) => (
                     <option key={i} value={asset.asset_id || asset.id}>
-                      {getAssetCode(asset)} — {formatAssetBalance(asset.asset_id || asset.id, asset.balance || asset.amount)}
+                      {getAssetCode(asset)} — {formatAssetBalance(asset.precision, asset.balance ?? asset.amount)}
                     </option>
                   ))}
                 </select>
@@ -725,8 +726,11 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
               </>
             ) : (
               <>
-                <div className="pf-row"><span className="pf-rk">You send</span><span className="pf-rv">{amt} {quote._isAsset ? getAssetCode(selectedAsset) : 'PFT'}</span></div>
+                <div className="pf-row"><span className="pf-rk">You send</span><span className="pf-rv">{quote._isAsset
+                  ? `${formatAssetBalance(quote._precision, quote._operation.amount)} ${getAssetCode(quote._operation.asset_id)}`
+                  : `${amt} PFT`}</span></div>
                 <div className="pf-row"><span className="pf-rk">Network fee</span><span className="pf-rv">{formatBalance(quote.minimum_fee)} PFT</span></div>
+                {quote._isAsset && <div className="pf-row"><span className="pf-rk">Recipient</span><span className="pf-rv">{quote._operation.to}</span></div>}
                 {!quote._isAsset && quote.sender_balance_after_amount_and_fee !== undefined && (
                   <div className="pf-row"><span className="pf-rk">Balance after</span><span className="pf-rv">{formatBalance(quote.sender_balance_after_amount_and_fee)} PFT</span></div>
                 )}

@@ -11,6 +11,7 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+bip39 = { version = "2.2", default-features = false, features = ["zeroize"] }
 postfiat-crypto-provider = { path = "../crypto_provider" }
 postfiat-rpc-sdk = { path = "../rpc_sdk" }
 postfiat-types = { path = "../types" }

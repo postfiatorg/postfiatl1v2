@@ -1,5 +1,5 @@
 import { RpcClient } from '../lib/rpc-client.js';
-import { MIN_PASSPHRASE_LENGTH, keystore } from '../lib/keystore.js';
+import { MIN_PASSPHRASE_LENGTH, keystore, vaultIterations } from '../lib/keystore.js';
 import { assertTransferQuoteMatchesIntent } from '../lib/tx-builder.js';
 import { displayAddress, parseAddress } from '../lib/address.js';
 import {
@@ -14,7 +14,8 @@ let rpc = null;
 let wasmReady = false;
 let currentBackup = null;
 let walletAddress = null;
-let chainId = 'postfiat-wan-devnet';
+const CURRENT_CHAIN_ID = 'postfiat-wan-devnet-2';
+const LEGACY_CHAIN_ID = 'postfiat-wan-devnet';
 
 // Pending seed is kept in module scope (not window global) so it doesn't
 // persist after popup close. Cleared on lock and after wallet creation.
@@ -47,8 +48,6 @@ async function init() {
   if (!wallet) {
     showView('noWallet');
   } else {
-    walletAddress = wallet.metadata?.address;
-    document.getElementById('lockedAddress').textContent = walletAddress ? displayAddress(walletAddress) : '...';
     showView('locked');
   }
 
@@ -76,7 +75,6 @@ async function init() {
     const status = await rpc.status();
     if (status.ok) {
       document.getElementById('chainStatus').textContent = 'H:' + status.result.block_height;
-      chainId = status.result.chain_id;
     } else {
       document.getElementById('chainStatus').textContent = 'offline';
       document.getElementById('chainStatus').classList.add('offline');
@@ -102,7 +100,10 @@ function showView(name) {
   document.getElementById(name + 'View').classList.remove('hidden');
 }
 
-function showWalletView() {
+function showWalletView(domain) {
+  document.getElementById('walletNetwork').textContent = domain === CURRENT_CHAIN_ID
+    ? domain
+    : domain + ' (this address signs on its original network only)';
   showView('wallet');
   // Show the checksummed form; the canonical lowercase form is what is
   // stored, copied and signed.
@@ -137,11 +138,12 @@ document.getElementById('createBtn').addEventListener('click', async () => {
     alert(`Passphrase must be at least ${MIN_PASSPHRASE_LENGTH} characters`);
     return;
   }
+  await initWasm();
   const savedCheck = document.getElementById('seedSavedCheck');
   if (!savedCheck.checked) {
     // Show seed first, require checkbox
     const seed = wasmMod.random_master_seed();
-    const result = wasmMod.wallet_keygen(chainId, seed, 0);
+    const result = wasmMod.wallet_keygen(CURRENT_CHAIN_ID, seed, 0);
     document.getElementById('seedText').textContent = seed;
     document.getElementById('newWalletAddress').textContent = displayAddress(result.address);
     document.getElementById('seedDisplay').classList.remove('hidden');
@@ -155,17 +157,17 @@ document.getElementById('createBtn').addEventListener('click', async () => {
   if (pendingSeed) {
     seed = pendingSeed;
     backupJson = pendingBackupJson;
-    address = wasmMod.wallet_address_from_seed(chainId, seed, 0);
+    address = wasmMod.wallet_address_from_seed(CURRENT_CHAIN_ID, seed, 0);
   } else {
     // User checked box without seeing seed — generate fresh
     seed = wasmMod.random_master_seed();
-    const result = wasmMod.wallet_keygen(chainId, seed, 0);
+    const result = wasmMod.wallet_keygen(CURRENT_CHAIN_ID, seed, 0);
     backupJson = result.backup_json;
     address = result.address;
   }
 
   const blob = await keystore.encrypt(seed, pass);
-  await keystore.saveWallet(blob, { address, accountIndex: 0, chainId });
+  await keystore.saveWallet(blob, { address, accountIndex: 0, chainId: CURRENT_CHAIN_ID });
 
   currentBackup = backupJson;
   walletAddress = address;
@@ -180,7 +182,7 @@ document.getElementById('createBtn').addEventListener('click', async () => {
   document.getElementById('seedDisplay').classList.add('hidden');
   document.getElementById('seedSavedCheck').checked = false;
   document.getElementById('createPassphrase').value = '';
-  showWalletView();
+  showWalletView(CURRENT_CHAIN_ID);
 });
 
 // --- Import wallet ---
@@ -201,10 +203,11 @@ document.getElementById('importBtn').addEventListener('click', async () => {
     alert(`Passphrase must be at least ${MIN_PASSPHRASE_LENGTH} characters`);
     return;
   }
-  const result = wasmMod.wallet_keygen(chainId, seed, 0);
+  await initWasm();
+  const result = wasmMod.wallet_keygen(CURRENT_CHAIN_ID, seed, 0);
 
   const blob = await keystore.encrypt(seed, pass);
-  await keystore.saveWallet(blob, { address: result.address, accountIndex: 0, chainId });
+  await keystore.saveWallet(blob, { address: result.address, accountIndex: 0, chainId: CURRENT_CHAIN_ID });
 
   currentBackup = result.backup_json;
   walletAddress = result.address;
@@ -215,8 +218,24 @@ document.getElementById('importBtn').addEventListener('click', async () => {
   document.getElementById('importSeed').value = '';
   document.getElementById('createPassphrase').value = '';
   alert('Wallet imported!\nAddress: ' + displayAddress(result.address));
-  showWalletView();
+  showWalletView(CURRENT_CHAIN_ID);
 });
+
+// Earlier popups could save RPC's new chain ID after deriving on the old
+// default. An address match proves which domain that vault actually used.
+function deriveStoredWallet(seed, metadata) {
+  const index = metadata?.accountIndex ?? 0;
+  if (!Number.isSafeInteger(index) || index < 0 || index > 0xffffffff) {
+    throw new Error('Invalid stored account index');
+  }
+  const domains = new Set([metadata?.chainId, LEGACY_CHAIN_ID, CURRENT_CHAIN_ID]);
+  for (const domain of domains) {
+    if (!domain) continue;
+    const result = wasmMod.wallet_keygen(domain, seed, index);
+    if (result.address === metadata?.address) return { domain, result };
+  }
+  throw new Error('Address mismatch — check your backup');
+}
 
 // --- Unlock ---
 document.getElementById('unlockBtn').addEventListener('click', async () => {
@@ -232,17 +251,19 @@ document.getElementById('unlockBtn').addEventListener('click', async () => {
   }
   try {
     const seed = await keystore.decrypt(wallet.blob, pass);
-    const result = wasmMod.wallet_keygen(chainId, seed, 0);
+    await initWasm();
+    const { domain, result } = deriveStoredWallet(seed, wallet.metadata);
     currentBackup = result.backup_json;
-    walletAddress = wallet.metadata?.address || result.address;
+    walletAddress = result.address;
     // Only send address — not seed or backup
     chrome.runtime.sendMessage({ type: 'unlock', address: walletAddress });
     // Clear passphrase from input
     document.getElementById('unlockPass').value = '';
     document.getElementById('unlockError').textContent = '';
-    showWalletView();
+    showWalletView(domain);
   } catch (e) {
-    document.getElementById('unlockError').textContent = 'Wrong passphrase';
+    document.getElementById('unlockError').textContent = e.name === 'OperationError'
+      ? 'Wrong passphrase or damaged backup' : (e.message || String(e));
   }
 });
 
@@ -527,29 +548,33 @@ document.getElementById('exportBackupBtn').addEventListener('click', async () =>
 });
 
 // --- Import Backup ---
-document.getElementById('importBackupBtn').addEventListener('click', () => {
-  document.getElementById('importBackupFile').click();
-});
+for (const id of ['importBackupBtn', 'restoreBackupBtn', 'restoreLockedBtn']) {
+  document.getElementById(id).addEventListener('click', () => {
+    document.getElementById('importBackupFile').click();
+  });
+}
 
 document.getElementById('importBackupFile').addEventListener('change', async (e) => {
   const file = e.target.files[0];
   if (!file) return;
-  const text = await file.text();
+  const error = document.getElementById('backupError');
+  error.textContent = '';
   try {
-    const data = JSON.parse(text);
+    const data = JSON.parse(await file.text());
     // Validate structure — reject if missing required fields
     if (!data.blob || typeof data.blob !== 'object' ||
         !data.blob.salt || !data.blob.iv || !data.blob.ciphertext ||
         !data.metadata || typeof data.metadata !== 'object' ||
         !data.metadata.address || typeof data.metadata.address !== 'string') {
-      document.getElementById('settingsError').textContent = 'Invalid backup file format';
+      error.textContent = 'Invalid backup file format';
       return;
     }
     // Validate address format
     if (!/^pf[0-9a-f]{40}$/.test(data.metadata.address)) {
-      document.getElementById('settingsError').textContent = 'Invalid address in backup';
+      error.textContent = 'Invalid address in backup';
       return;
     }
+    const iterations = vaultIterations(data.blob);
     // Warn if a wallet already exists
     const existing = await keystore.loadWallet();
     if (existing && !confirm('A wallet already exists. Importing will replace it. Continue?')) {
@@ -559,27 +584,27 @@ document.getElementById('importBackupFile').addEventListener('change', async (e)
     const cleanBlob = {
       salt: data.blob.salt,
       iv: data.blob.iv,
-      ciphertext: data.blob.ciphertext
+      ciphertext: data.blob.ciphertext,
+      ...(Object.hasOwn(data.blob, 'iterations') ? { iterations } : {}),
     };
     const cleanMeta = {
       address: data.metadata.address,
       accountIndex: typeof data.metadata.accountIndex === 'number' ? data.metadata.accountIndex : 0,
-      chainId: typeof data.metadata.chainId === 'string' ? data.metadata.chainId : 'postfiat-wan-devnet'
+      ...(typeof data.metadata.chainId === 'string' ? { chainId: data.metadata.chainId } : {})
     };
     await keystore.saveWallet(cleanBlob, cleanMeta);
-    document.getElementById('settingsSuccess').textContent = 'Backup imported! Address: ' + displayAddress(cleanMeta.address);
+    document.getElementById('unlockError').textContent = '';
     document.getElementById('settingsError').textContent = '';
-    walletAddress = cleanMeta.address;
-    document.getElementById('lockedAddress').textContent = displayAddress(walletAddress);
+    walletAddress = null;
     // Lock the wallet — user must unlock with their passphrase to use it
     clearSensitiveMemory();
     chrome.runtime.sendMessage({ type: 'lock' });
     showView('locked');
   } catch (err) {
-    document.getElementById('settingsError').textContent = 'Import failed: ' + err.message;
+    error.textContent = 'Import failed: ' + err.message;
+  } finally {
+    e.target.value = '';
   }
-  // Reset file input so same file can be re-selected
-  e.target.value = '';
 });
 
 // --- Remove Wallet ---
@@ -591,7 +616,6 @@ document.getElementById('removeWalletBtn').addEventListener('click', async () =>
   chrome.runtime.sendMessage({ type: 'lock' });
   clearSensitiveMemory();
   walletAddress = null;
-  document.getElementById('lockedAddress').textContent = '...';
   document.getElementById('settingsSuccess').textContent = 'Wallet removed';
   // Clear settings view state
   document.getElementById('settingsView').classList.add('hidden');

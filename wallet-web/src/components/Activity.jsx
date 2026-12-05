@@ -6,7 +6,7 @@ import { loadNavcoinExportJobs } from '../lib/navcoin-export-relay.js';
 import { displayAssetSymbol } from '../lib/navcoin-markets.js';
 import { loadNavcoinReturnJobs } from '../lib/navcoin-return-relay.js';
 import { loadPfusdcWithdrawalJobs } from '../lib/pfusdc-withdrawal.js';
-import { PFUSDC_ASSET_ID, truncateMiddle } from '../lib/utils.js';
+import { PFUSDC_ASSET_ID, formatAssetBalance, truncateMiddle } from '../lib/utils.js';
 
 function responseRows(response) {
   if (response?.ok !== true || !response.result) return [];
@@ -54,8 +54,10 @@ export function describeAccountActivity(row, address, markets = [], redemptions 
   const symbol = displayAssetSymbol(markets, inferredAssetId, inferredAssetId === PFUSDC_ASSET_ID ? 'pfUSDC' : 'Issued asset');
   const decimals = market && inferredAssetId === market.navAssetId
     ? market.decimals : market && inferredAssetId === market.settlementAssetId
-      ? market.settlementDecimals : 6;
-  const amount = formatAtoms(row?.amount, decimals);
+      ? market.settlementDecimals : row?.precision;
+  const amount = inferredAssetId
+    ? formatAssetBalance(decimals, row?.amount)
+    : formatAtoms(row?.amount);
   const accepted = row?.accepted === true;
   const failed = row?.accepted === false;
   let title = sent ? 'Sent PFT' : 'Received PFT';

@@ -46,6 +46,16 @@ Browser Extension (Chrome MV3)
    - **SAVE YOUR SEED** — it's your only recovery method
    - Check "I have saved my seed" and click Create again
 
+## Wallet network and backup restore
+
+New wallets and raw seed imports use `postfiat-wan-devnet-2`, including offline.
+Import Backup File restores an encrypted wallet with its original passphrase.
+On unlock, the extension verifies the stored address against the decrypted seed
+and shows the signing network. A wallet created on `postfiat-wan-devnet` keeps
+its original address and signs only on that network. Importing the same raw
+seed into a separate profile derives its current-network address. Balances
+stay with their original network and address.
+
 ## Cryptographic Parameters
 
 | Parameter | Value |

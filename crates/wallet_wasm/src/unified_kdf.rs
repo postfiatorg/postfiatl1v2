@@ -149,6 +149,8 @@ pub fn bip39_seed64_from_nfkd(
         return Err("BIP-39 passphrase exceeds maximum length".to_string());
     }
     let password = Zeroizing::new(words.join(" ").to_lowercase());
+    bip39::Mnemonic::parse_in_normalized(bip39::Language::English, &password)
+        .map_err(|e| format!("Invalid English BIP-39 mnemonic: {e}"))?;
     let mut salt = Zeroizing::new(Vec::with_capacity(8 + passphrase_nfkd.len()));
     salt.extend_from_slice(b"mnemonic");
     salt.extend_from_slice(passphrase_nfkd.as_bytes());

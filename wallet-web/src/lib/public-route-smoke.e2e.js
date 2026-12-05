@@ -310,7 +310,7 @@ async function assertSequencedQuoteThroughProxy(port, operation) {
   }
 }
 
-test('fresh self-custody wallet adds pfUSDC with a holder-signed trust_set', {
+test('fresh self-custody wallet adds a trustline and sends a two-decimal issued asset', {
   timeout: 120_000,
 }, async () => {
   await readFile(join(DIST_ROOT, 'index.html'), 'utf8');
@@ -430,7 +430,7 @@ test('fresh self-custody wallet adds pfUSDC with a holder-signed trust_set', {
     await page.getByRole('button', { name: 'Review send' }).click();
     await page.getByRole('button', { name: 'Confirm and Sign' }).waitFor();
     const op = captures.quotes.at(-1).operation;
-    assert.equal((op.issued_payment || op).amount, 123, 'W4 quote uses the selected precision');
+    assert.equal(op.amount, 123, 'W4 quote uses the selected precision');
     await page.getByRole('button', { name: 'Confirm and Sign' }).click();
     await page.getByText(/Transaction accepted/).waitFor();
     const payment = JSON.parse(captures.submissions.at(-1)).unsigned;

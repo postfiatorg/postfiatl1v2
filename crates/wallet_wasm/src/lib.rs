@@ -41,6 +41,26 @@ const PFTL_SWAP_INTENT_SCHEMA_V1: &str = "postfiat.pftl_swap.intent.v1";
 const PFTL_SWAP_SIGNED_INTENT_SCHEMA_V1: &str = "postfiat.pftl_swap.signed_intent.v1";
 const PFTL_SWAP_INTENT_SIGNATURE_CONTEXT_V1: &[u8] = b"postfiat.pftl_swap.intent.v1";
 
+// Local wallet policy, in native PFT atoms. An RPC quote cannot raise this limit.
+const DEFAULT_MAX_SIGNED_FEE_ATOMS: u64 = 100_000;
+
+fn check_wallet_fee(fee: u64) -> Result<(), String> {
+    if fee > DEFAULT_MAX_SIGNED_FEE_ATOMS {
+        return Err(format!(
+            "Fee exceeds wallet limit of {DEFAULT_MAX_SIGNED_FEE_ATOMS} atoms (quoted {fee})"
+        ));
+    }
+    Ok(())
+}
+
+fn check_quoted_wallet_fee(response: &RpcResponse) -> Result<(), String> {
+    let fee = response.result.as_ref()
+        .and_then(|result| result.get("minimum_fee"))
+        .and_then(serde_json::Value::as_u64)
+        .ok_or("Missing or invalid minimum_fee")?;
+    check_wallet_fee(fee)
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BrowserTransferIntent {
@@ -369,6 +389,7 @@ pub fn wallet_sign_transfer(
             "transfer quote does not match the reviewed sender, recipient, and amount",
         ));
     }
+    check_wallet_fee(quote.minimum_fee).map_err(|e| js_sys::Error::new(&e))?;
     let signed = wallet_sign_transfer_from_fields(
         &backup,
         WalletSignTransferFields {
@@ -401,6 +422,7 @@ pub fn wallet_sign_transfer_fields(
     let fields: WalletSignTransferFields = serde_json::from_str(fields_json)
         .map_err(|e| JsValue::from_str(&format!("fields parse: {e}")))?;
 
+    check_wallet_fee(fields.fee).map_err(|e| js_sys::Error::new(&e))?;
     let signed = wallet_sign_transfer_from_fields(&backup, fields)
         .map_err(|e| JsValue::from_str(&e.to_string()))?;
 
@@ -419,6 +441,7 @@ pub fn wallet_sign_payment_v2(backup_json: &str, fields_json: &str) -> Result<Js
     let fields: WalletSignPaymentV2Fields = serde_json::from_str(fields_json)
         .map_err(|e| JsValue::from_str(&format!("fields parse: {e}")))?;
 
+    check_wallet_fee(fields.fee).map_err(|e| js_sys::Error::new(&e))?;
     let signed = wallet_sign_payment_v2_from_fields(&backup, fields)
         .map_err(|e| JsValue::from_str(&e.to_string()))?;
 
@@ -456,6 +479,7 @@ pub fn wallet_sign_asset_transaction(
     let quote_response: RpcResponse = serde_json::from_str(quote_json)
         .map_err(|e| JsValue::from_str(&format!("quote parse: {e}")))?;
 
+    check_quoted_wallet_fee(&quote_response).map_err(|e| js_sys::Error::new(&e))?;
     let signed = wallet_sign_asset_transaction_from_quote(&backup, &quote_response)
         .map_err(|e| JsValue::from_str(&e.to_string()))?;
 
@@ -477,6 +501,7 @@ pub fn wallet_sign_asset_transaction_fields(
     let fields: WalletSignAssetTransactionFields = serde_json::from_str(fields_json)
         .map_err(|e| JsValue::from_str(&format!("fields parse: {e}")))?;
 
+    check_wallet_fee(fields.fee).map_err(|e| js_sys::Error::new(&e))?;
     let signed = wallet_sign_asset_transaction_from_fields(&backup, fields)
         .map_err(|e| JsValue::from_str(&e.to_string()))?;
 
@@ -498,6 +523,7 @@ pub fn wallet_sign_escrow_transaction(
     let quote_response: RpcResponse = serde_json::from_str(quote_json)
         .map_err(|e| JsValue::from_str(&format!("quote parse: {e}")))?;
 
+    check_quoted_wallet_fee(&quote_response).map_err(|e| js_sys::Error::new(&e))?;
     let signed = wallet_sign_escrow_transaction_from_quote(&backup, &quote_response)
         .map_err(|e| JsValue::from_str(&e.to_string()))?;
 
@@ -519,6 +545,7 @@ pub fn wallet_sign_escrow_transaction_fields(
     let fields: WalletSignEscrowTransactionFields = serde_json::from_str(fields_json)
         .map_err(|e| JsValue::from_str(&format!("fields parse: {e}")))?;
 
+    check_wallet_fee(fields.fee).map_err(|e| js_sys::Error::new(&e))?;
     let signed = wallet_sign_escrow_transaction_from_fields(&backup, fields)
         .map_err(|e| JsValue::from_str(&e.to_string()))?;
 
@@ -542,7 +569,7 @@ pub fn wallet_sign_offer_transaction(
     request_json: &str,
 ) -> Result<JsValue, JsValue> {
     let envelope = b23_signing::sign_offer_quote_for_browser(backup_json, quote_json, request_json)
-        .map_err(|error| JsValue::from_str(&error))?;
+        .map_err(|error| js_sys::Error::new(&error))?;
     to_json_js_value(&envelope)
 }
 
@@ -559,7 +586,7 @@ pub fn wallet_sign_offer_transaction_fields(
     let backup: WalletBackupFile = serde_json::from_str(backup_json)
         .map_err(|e| JsValue::from_str(&format!("backup parse: {e}")))?;
     let envelope = b23_signing::sign_offer_fields_for_browser(&backup, fields_json)
-        .map_err(|e| JsValue::from_str(&e))?;
+        .map_err(|e| js_sys::Error::new(&e))?;
     to_json_js_value(&envelope)
 }
 
@@ -1289,7 +1316,7 @@ pub fn wallet_sign_nft_transaction(
     let quote_response: RpcResponse = serde_json::from_str(quote_json)
         .map_err(|e| JsValue::from_str(&format!("nft quote parse: {e}")))?;
     let signed = nft_signing::sign_nft_transaction_quote(&backup, &quote_response)
-        .map_err(|e| JsValue::from_str(&e))?;
+        .map_err(|e| js_sys::Error::new(&e))?;
     to_json_js_value(&signed)
 }
 
@@ -1304,7 +1331,7 @@ pub fn wallet_sign_nft_transaction_fields(
         serde_json::from_str(fields_json)
             .map_err(|e| JsValue::from_str(&format!("nft fields parse: {e}")))?;
     let signed = nft_signing::sign_nft_transaction_fields(&backup, fields)
-        .map_err(|e| JsValue::from_str(&e))?;
+        .map_err(|e| js_sys::Error::new(&e))?;
     to_json_js_value(&signed)
 }
 

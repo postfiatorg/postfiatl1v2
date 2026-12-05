@@ -4,6 +4,7 @@ import test from 'node:test';
 
 import * as wasm from '../wasm/postfiat_wallet_wasm.js';
 import { stringifyRpcJson } from './rpc-client.js';
+import { TxBuilder } from './tx-builder.js';
 
 const wasmBytes = readFileSync(
   new URL('../wasm/postfiat_wallet_wasm_bg.wasm', import.meta.url),
@@ -104,7 +105,7 @@ test('real WASM parse_rpc_response defines __proto__ as an own data property wit
   assert.equal(Object.getOwnPropertyDescriptor(parsedNum.result, '__proto__').value, 123);
 });
 
-test('real WASM signing preserves exact 100B+ PFT BigInt amounts through quote parse and sign', () => {
+function transferFixture() {
   const chainId = 'postfiat-mainnet-test';
   const genesisHash = '11'.repeat(48);
   const sender = wasm.wallet_keygen(chainId, '22'.repeat(32), 0);
@@ -143,6 +144,11 @@ test('real WASM signing preserves exact 100B+ PFT BigInt amounts through quote p
     '},"error":null,"events":[]}';
 
   const parsedQuote = wasm.parse_rpc_response(quoteRpcJson);
+  return { chainId, genesisHash, sender, recipient, exactAmount, senderBalance, remainingBalance, parsedQuote };
+}
+
+test('real WASM signing preserves exact 100B+ PFT BigInt amounts through quote parse and sign', () => {
+  const { chainId, genesisHash, sender, recipient, exactAmount, senderBalance, remainingBalance, parsedQuote } = transferFixture();
   assert.equal(parsedQuote.ok, true);
   assert.equal(parsedQuote.result.amount, exactAmount);
   assert.equal(parsedQuote.result.sender_balance, senderBalance);
@@ -153,17 +159,6 @@ test('real WASM signing preserves exact 100B+ PFT BigInt amounts through quote p
     to: recipient.address,
     amount: exactAmount,
   });
-  for (const fee of [100_001n, 18_446_744_073_709_551_615n]) {
-    assert.throws(
-      () => wasm.wallet_sign_transfer(sender.backup_json,
-        stringifyRpcJson({ ...parsedQuote.result, minimum_fee: fee }), intentJson),
-      /fee exceeds wallet limit/i,
-    );
-  }
-  const atLimit = wasm.wallet_sign_transfer(sender.backup_json,
-    stringifyRpcJson({ ...parsedQuote.result, minimum_fee: 100_000 }), intentJson);
-  assert.equal(atLimit.unsigned.fee, 100_000);
-
   const signedFromQuote = wasm.wallet_sign_transfer(
     sender.backup_json,
     stringifyRpcJson(parsedQuote.result),
@@ -190,6 +185,21 @@ test('real WASM signing preserves exact 100B+ PFT BigInt amounts through quote p
   assert.equal(signedFromFields.unsigned.amount, exactAmount);
 });
 
+test('W5 transfer signing caps the exact fee, including public-key publication', async () => {
+  const { sender, parsedQuote } = transferFixture();
+  const quote = { ...parsedQuote.result, to: sender.address, amount: 1 };
+  const intent = stringifyRpcJson({ from: sender.address, to: sender.address, amount: 1 });
+  for (const fee of [100_001n, 18_446_744_073_709_551_615n]) {
+    quote.minimum_fee = fee;
+    assert.throws(() => wasm.wallet_sign_transfer(sender.backup_json, stringifyRpcJson(quote), intent),
+      /fee exceeds wallet limit/i);
+  }
+  const builder = new TxBuilder({ transferFeeQuote: async () => ({ ok: true, result: quote }) }, () => wasm);
+  await assert.rejects(builder.publishPublicKey(sender.backup_json, sender.address), /fee exceeds wallet limit/i);
+  quote.minimum_fee = 100_000;
+  assert.equal(wasm.wallet_sign_transfer(sender.backup_json, stringifyRpcJson(quote), intent).unsigned.fee, 100_000);
+});
+
 for (const [reason, finalWord] of [['word list', 'notabipword'], ['checksum', 'abandon']]) {
   test('W7 shipped WASM rejects an invalid BIP-39 ' + reason, () => {
     const words = 'abandon '.repeat(11) + finalWord;
@@ -198,3 +208,23 @@ for (const [reason, finalWord] of [['word list', 'notabipword'], ['checksum', 'a
     }
   });
 }
+
+test('W5 the same fee cap covers memo payments and the quoted operation signers', () => {
+  const chain_id = 'postfiat-wan-devnet-2';
+  const { address, backup_json } = wasm.wallet_keygen(chain_id, '22'.repeat(32), 0);
+  const fields = { chain_id, genesis_hash: '11'.repeat(48), protocol_version: 1,
+    sequence: 1, fee: 100001, source: address, to: address, amount: 1 };
+  const id = 'ab'.repeat(48);
+  const cases = [
+    [wasm.wallet_sign_transfer_fields, {}],
+    [wasm.wallet_sign_payment_v2, { memos: [] }],
+    [wasm.wallet_sign_asset_transaction_fields, { operation: 'issued_payment', asset_id: id, from: address, to: address, issuer: address, amount: 1 }],
+    [wasm.wallet_sign_escrow_transaction_fields, { operation: 'escrow_cancel', escrow_id: id, owner: address }],
+    [wasm.wallet_sign_offer_transaction_fields, { operation: 'offer_cancel', offer_id: id, owner: address }],
+    [wasm.wallet_sign_nft_transaction_fields, { operation: 'nft_burn', nft_id: id, owner: address }],
+  ];
+  for (const [sign, operation] of cases) {
+    const payload = operation.operation ? { ...fields, operation } : { ...fields, ...operation };
+    assert.throws(() => sign(backup_json, JSON.stringify(payload)), /fee exceeds wallet limit/i, sign.name);
+  }
+});

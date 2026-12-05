@@ -66,3 +66,16 @@ test('W4 issued balances use the asset precision', () => {
   assert.equal(utils.formatAssetBalance(18, 1n), '0.000000000000000001');
   assert.equal(utils.formatAssetBalance(undefined, 100n), '100 atoms');
 });
+
+test('issued sends use exact positive u64 amounts at the declared precision', () => {
+  assert.equal(utils.parseIssuedAssetAmount('1', 2), 100n);
+  assert.equal(utils.parseIssuedAssetAmount('.5', 2), 50n);
+  assert.equal(utils.parseIssuedAssetAmount('01', 0), 1n);
+  assert.equal(utils.parseIssuedAssetAmount('18.446744073709551615', 18), 2n ** 64n - 1n);
+  for (const precision of [undefined, null, '2', -1, 19]) {
+    assert.throws(() => utils.parseIssuedAssetAmount('1', precision), /precision/);
+  }
+  for (const amount of ['0', '0.001', '184467440737095516.16']) {
+    assert.throws(() => utils.parseIssuedAssetAmount(amount, 2), /positive asset amount/);
+  }
+});
