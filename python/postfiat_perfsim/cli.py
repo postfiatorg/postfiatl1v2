@@ -10,20 +10,37 @@ from pathlib import Path
 
 from . import SCHEMA_RESULT
 from .hosts import known_hosts_text, load_inventory, ssh_hosts
-from .report import compare, headline, render_compare, render_summary
+from .report import compare, headline, render_compare, render_summary, result_problems
 from .runner import (DEFAULT_TEMPLATE, REPO_ROOT, TEMPLATE_DIR, Run, build_binaries,
                      default_binary, load_template, service_limit_seconds, stop_run)
 from .senders import STUBS
 
 
 def load_result(path: str) -> dict:
+    """A result file, read back and checked against itself. One that disagrees
+    with its own counts, checks or workload is refused: a comparison must not
+    read a number out of it as if it were a result."""
+
     target = Path(path)
     if target.is_dir():
         target = target / "result.json"
     result = json.loads(target.read_text())
-    if result.get("schema") != SCHEMA_RESULT:
+    if not isinstance(result, dict) or result.get("schema") != SCHEMA_RESULT:
         raise SystemExit(f"{target} is not a {SCHEMA_RESULT} file")
+    problems = result_problems(result)
+    if problems:
+        raise ValueError(f"{target} is not a consistent result file and cannot be compared: "
+                         + "; ".join(problems))
     return result
+
+
+def run_exit_code(result: dict) -> int:
+    """0 PASS, 1 FAIL, 3 NOT DECIDED (a check could not be decided), 130 after an interrupt."""
+    if result.get("interrupted"):
+        return 130
+    if result.get("outcome") in (None, "PASS", "FAIL"):
+        return 0 if result.get("pass") is True and not result.get("error") else 1
+    return 3
 
 
 def cmd_run(args: argparse.Namespace) -> int:
@@ -36,12 +53,17 @@ def cmd_run(args: argparse.Namespace) -> int:
     sdk_bin = Path(args.sdk_bin) if args.sdk_bin else node_bin.parent / "postfiat-rpc-sdk"
     if not node_bin.is_file() or not sdk_bin.is_file():
         raise SystemExit(
-            f"missing {node_bin} or {sdk_bin}.\nBuild them with `--build`, or run\n"
+            f"missing {node_bin} or {sdk_bin}.\n"
+            "Build them with `--build`. That is also the only way a run can show that the SDK "
+            "is this checkout's build: the SDK reports no revision of its own, so binaries built "
+            "by hand need --allow-mismatch and their results cannot be compared.\n"
             "  cargo build --locked --release -p postfiat-node -p postfiat-rpc-sdk\n"
             "and pass --bin when CARGO_TARGET_DIR is not set.")
     inventory = load_inventory(Path(args.inventory)) if args.inventory else None
     if args.mode == "machines" and inventory is None:
         raise SystemExit("--mode machines needs --inventory FILE")
+    # The earlier runs are read and checked before anything starts: a reference
+    # that is not a consistent result stops the run here, not after twenty minutes.
     against = [load_result(path) for path in args.against or []]
     run = Run(template=template, mode=args.mode, validators=args.validators, node_bin=node_bin,
               sdk_bin=sdk_bin, out_root=Path(args.out), inventory=inventory, label=args.label,
@@ -50,16 +72,18 @@ def cmd_run(args: argparse.Namespace) -> int:
     if args.commit and not (run.build["commit"] or "").startswith(args.commit):
         raise SystemExit(f"the checkout is at {run.build['commit']}, not at {args.commit}")
     result = run.execute()
-    if result.get("interrupted"):
-        return 130
-    if not result["pass"]:
-        return 1
-    if against:
+    code = run_exit_code(result)
+    if against and code == 0:
         report = compare(result, against)
+        run.record_comparison(report)
         sys.stdout.write(render_compare(report))
         print(f"COMPARE {headline(report)}")
         return report["exit_code"]
-    return 0
+    if against:
+        # The run did not pass, so there is nothing to compare: say so, and point at the result.
+        print(f"COMPARE not made: the run itself ended {result.get('outcome', 'FAIL')}; its result "
+              f"is in {run.run_dir / 'result.json'}", file=sys.stderr)
+    return code
 
 
 def cmd_summary(args: argparse.Namespace) -> int:
@@ -99,7 +123,8 @@ def cmd_templates(args: argparse.Namespace) -> int:
 
 
 def cmd_plan(args: argparse.Namespace) -> int:
-    """Print every command MACHINES mode would send to each host. Contacts no machine."""
+    """Print every command MACHINES mode would send to each host, in the order
+    it sends them. Contacts no machine."""
 
     from .chain import Chain, NodeSettings
 
@@ -145,13 +170,15 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--out", default=str(REPO_ROOT / "runs"), help="where run folders go (default: runs/)")
     run.add_argument("--commit", help="refuse to run unless the checkout is at this commit")
     run.add_argument("--allow-mismatch", action="store_true",
-                     help="run although the binary is not the checkout's build (another revision, "
-                          "or uncommitted changes); the result says so in its first line")
+                     help="run although the binaries are not proven to be the checkout's build "
+                          "(another revision, uncommitted changes, or no build record from --build); "
+                          "the result says so in its first line and cannot be compared")
     run.add_argument("--force-template", action="store_true",
                      help="run a template in a mode it was not made for")
     run.add_argument("--against", action="append", metavar="RESULT",
-                     help="after a passing run, compare it with this earlier result; repeat the "
-                          "flag for repeated earlier runs, which let times be judged")
+                     help="after a passing run, compare it with this earlier result (a run folder "
+                          "or a result.json); repeat the flag for separate earlier runs. The "
+                          "verdict and the run ids are written into the run's result.json")
     run.add_argument("--label", help="text added after the fixed first line of the result")
     run.add_argument("--keep-remote", action="store_true",
                      help="MACHINES mode: leave the run's folder on the machines")
@@ -165,15 +192,17 @@ def main(argv: list[str] | None = None) -> int:
 
     comp = sub.add_parser(
         "compare", help="compare a run with an earlier one, number by number",
-        description="Exit codes: 0 PASS, 1 FAIL, 3 NOT DECIDED (a time was not judged: give "
-                    "repeated earlier runs), 4 NOT COMPARABLE.")
+        description="Exit codes: 0 PASS, 1 FAIL (a regression, or the new run itself did not "
+                    "pass), 3 NOT DECIDED (no regression, but not enough evidence to judge every "
+                    "number), 4 NOT COMPARABLE.")
     comp.add_argument("new")
     comp.add_argument("old")
     comp.add_argument("--new-repeat", action="append", metavar="RESULT",
                       help="another run of the new binary")
     comp.add_argument("--old-repeat", action="append", metavar="RESULT",
-                      help="another run of the old binary on the same machine; with at least "
-                           "one, times are judged against the measured spread")
+                      help="a separate run of the old binary on the same machine; with at least "
+                           "one, a time that rests on enough observations and whose earlier runs "
+                           "agree closely enough is judged against their measured spread")
     comp.add_argument("--json", action="store_true")
     comp.set_defaults(handler=cmd_compare)
 

@@ -29,11 +29,11 @@ def nearest_rank(values: Sequence[float], pct: float) -> float | None:
 
 
 def summarize(values: Sequence[float], *, digits: int = 3) -> dict[str, Any]:
-    """count, min, median, p95, p99, max and mean. None for each when empty;
-    p95 is None under 40 values and p99 under 200."""
+    """count, min, the two quartiles, median, p95, p99, max and mean. None for
+    each when empty; p95 is None under 40 values and p99 under 200."""
 
-    empty = {"count": 0, "min": None, "median": None, "p95": None, "p99": None,
-             "max": None, "mean": None, "too_few_for": []}
+    empty = {"count": 0, "min": None, "q1": None, "median": None, "q3": None, "p95": None,
+             "p99": None, "max": None, "mean": None, "too_few_for": []}
     if not values:
         return empty
 
@@ -46,7 +46,9 @@ def summarize(values: Sequence[float], *, digits: int = 3) -> dict[str, Any]:
     return {
         "count": count,
         "min": rounded(min(values)),
+        "q1": rounded(nearest_rank(values, 25)),
         "median": rounded(nearest_rank(values, 50)),
+        "q3": rounded(nearest_rank(values, 75)),
         "p95": None if "p95" in too_few else rounded(nearest_rank(values, 95)),
         "p99": None if "p99" in too_few else rounded(nearest_rank(values, 99)),
         "max": rounded(max(values)),

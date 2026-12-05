@@ -2,19 +2,31 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from typing import Any
 
 from .stats import nearest_rank, relative_spread_pct
 
 # Tolerances per kind of number, each justified by what two runs of the same
 # code were measured to differ by (performance-simulator-v1, Section 11).
-SIZE_TOLERANCE_PCT = 1.0      # blocks with the fewest votes repeat to the byte or within 0.1 %
+SIZE_TOLERANCE_PCT = 1.0      # blocks with the same votes repeat to the byte or within 0.1 %
 MEMORY_TOLERANCE_PCT = 5.0    # memory per validator repeated within 2 %
 TIME_FLOOR_PCT = 10.0         # a time decides at twice the measured spread, never under this
 TIME_SPREAD_FACTOR = 2.0
-GROSS_TIME_PCT = 100.0        # with no repeats, only a median time twice as slow fails
+# When is a time judged at all? Only where the comparison can see a change of
+# the size its limit names. The number must rest on enough observations in
+# every run, and the earlier runs must agree closely enough. Where they do
+# not, a small change is "not enough evidence": never FAIL and never PASS.
+# Only a gross change is called a regression there.
+TIME_MIN_OBSERVATIONS = 40         # the count from which a 95th percentile is given
+TIME_RESOLVABLE_MAX_PCT = 50.0     # a limit wider than this sees no change under it
+GROSS_TIME_PCT = 100.0             # twice as slow
 
 EXIT = {"PASS": 0, "FAIL": 1, "NOT DECIDED": 3, "NOT COMPARABLE": 4}
+
+WHY_TOO_FEW = "too few observations"
+WHY_ONE_REFERENCE = "one earlier run"
+WHY_NOISY = "earlier runs too far apart"
 
 
 def fmt(value: Any, unit: str = "") -> str:
@@ -66,42 +78,80 @@ def types_headline(types: dict[str, Any]) -> str:
 
 
 def identity_line(build: dict[str, Any]) -> str:
+    binaries = build.get("binaries") or {}
+    node, sdk = binaries.get("node") or {}, binaries.get("sdk") or {}
     line = (f"binary revision `{build.get('binary_reported_revision')}`, sha256 "
             f"`{build.get('node_binary_sha256')}`; checkout `{build.get('commit')}`"
-            f"{' with uncommitted changes' if build.get('commit_dirty') else ''}")
+            f"{' with uncommitted changes' if build.get('commit_dirty') else ''}; SDK sha256 "
+            f"`{build.get('sdk_binary_sha256')}`"
+            + (" (both binaries named by the build record of `run --build`)"
+               if node.get("verified") and sdk.get("verified") else
+               " (NOT both proven to be this checkout's build)"))
     if build.get("identity_ok") is False:
-        return "**THE BINARY IS NOT THE CHECKOUT'S BUILD** (" + "; ".join(
-            build.get("identity_problems") or ["mismatch"]) + "): " + line
+        return ("**THE BINARY IS NOT SHOWN TO BE THE CHECKOUT'S BUILD** (" + "; ".join(
+            build.get("identity_problems") or ["mismatch"]) + "): " + line)
+    if build.get("identity_ok") is not True:
+        return "**THE RESULT DOES NOT SAY THAT ITS BINARIES ARE THE CHECKOUT'S BUILD**: " + line
     return line
 
 
-def render_summary(result: dict[str, Any]) -> str:
-    build = result["build"]
-    verdict = "PASS" if result["pass"] else "FAIL"
+def outcome_of(result: dict[str, Any]) -> str:
+    """PASS, FAIL, NOT DECIDED or INTERRUPTED, as the run and its comparison stand.
+
+    `outcome` is what a gate should read. It is in the file when the simulator
+    wrote one; for a file without it the run's own flags are read: a run that
+    passed its checks and was compared is held to the comparison too.
+    """
+
     if result.get("interrupted"):
-        verdict = "INTERRUPTED (FAIL)"
+        return "INTERRUPTED"
+    if result.get("outcome"):
+        return result["outcome"]
+    if result.get("pass") is not True:
+        return "FAIL"
+    comparison = result.get("comparison") or {}
+    return comparison.get("verdict", "PASS")
+
+
+def render_summary(result: dict[str, Any]) -> str:
+    build = result.get("build") or {}
+    outcome = outcome_of(result)
+    comparison = result.get("comparison")
     lines = [
-        f"# Performance simulation {result['run_id']}",
+        f"# Performance simulation {result.get('run_id')}",
         "",
-        f"**{result['label']}**",
+        f"**{result.get('label')}**",
         "",
-        f"- Result: **{verdict}**"
-        + (f" (run error: {result['error']})" if result.get("error") else ""),
-        f"- {result.get('types_headline') or types_headline(result['transaction_types'])}",
-        f"- Counted: {fmt(result['counted'])}"
+        f"- Result: **{outcome}** (the run's own checks: {'PASS' if result.get('pass') else 'FAIL'})"
+        + (f" (run error: {result['error']})" if result.get("error") else "")
+        + (f" (undecidable, neither passed nor failed: {', '.join(result['undecidable'])})"
+           if result.get("undecidable") else ""),
+    ]
+    if comparison:
+        lines.append(f"- Comparison with {len(comparison.get('reference_run_ids') or [])} earlier run(s) "
+                     f"({', '.join(map(str, comparison.get('reference_run_ids') or []))}): "
+                     f"**{comparison.get('verdict')}**. {comparison.get('headline')}")
+    lines += [
+        f"- {result.get('types_headline') or types_headline(result.get('transaction_types') or {})}",
+        f"- Counted: {fmt(result.get('counted'))}"
         + (f" (rehearsal: {result['rehearsal_reason']})" if result.get("rehearsal") else ""),
         f"- Build: {identity_line(build)}",
-        f"- Template: `{result['template']['name']}`; validators: {result['chain']['validators']}; "
-        f"mode: {result['mode']}; signatures: {result['chain']['signature_scheme']}",
-        f"- Client machine: {result['client'].get('cpu_model')}, {result['client'].get('vcpus')} "
-        f"CPUs, {fmt((result['client'].get('memory_kb') or 0) // 1024)} MB; load average at "
-        f"start {result['client'].get('load_average_at_start')}, at end "
-        f"{result['client'].get('load_average_at_end')}",
-        f"- From {result['started_utc']} to {result['ended_utc']} ({fmt(result['duration_s'])} s)",
+        f"- Template: `{(result.get('template') or {}).get('name')}`; validators: "
+        f"{(result.get('chain') or {}).get('validators')}; mode: {result.get('mode')}; signatures: "
+        f"{(result.get('chain') or {}).get('signature_scheme')} (read from the blocks' votes; "
+        f"benchmark edition {(result.get('chain') or {}).get('benchmark_edition')})",
+        f"- Client machine: {result.get('client', {}).get('cpu_model')}, "
+        f"{result.get('client', {}).get('vcpus')} CPUs, "
+        f"{fmt((result.get('client', {}).get('memory_kb') or 0) // 1024)} MB; load average at "
+        f"start {result.get('client', {}).get('load_average_at_start')}, at end "
+        f"{result.get('client', {}).get('load_average_at_end')}",
+        f"- From {result.get('started_utc')} to {result.get('ended_utc')} ({fmt(result.get('duration_s'))} s)",
     ]
-    failed = [c for c in result["checks"] if not c["pass"]]
+    failed = [c for c in result.get("checks", []) if not c["pass"]]
     if failed:
-        lines.append("- Failed checks: " + "; ".join(f"{c['id']} {c['rule']}" for c in failed))
+        lines.append("- Failed checks: " + "; ".join(
+            f"{c['id']} {c['rule']}" + (" (undecidable: " + str(c.get("reason")) + ")"
+                                        if c.get("undecidable") else "") for c in failed))
     if result.get("clean_up", {}).get("problems"):
         lines.append("- **Clean-up was not complete:** " + "; ".join(
             f"{p['host']} {p['phase']}: {p['error']}" for p in result["clean_up"]["problems"][:10]))
@@ -117,36 +167,49 @@ def render_summary(result: dict[str, Any]) -> str:
         "senders divided by the time to confirm, not capacity; under many senders a stall is "
         "seen once per sender, so the percentiles understate it.",
         "",
-        "| Step | Type | Senders | Confirmed of sent | Not confirmed | Time to confirm (M1) | Time until final (M2) | Per second (M8) | Blocks | Gap between blocks | Time to make a block | One-transfer block at the fewest votes, bytes |",
-        "| --- | --- | ---: | ---: | ---: | --- | --- | ---: | ---: | --- | --- | ---: |",
+        "| Step | Type | Senders | Workload | Confirmed of sent | Not confirmed | Time to confirm (M1) | Time until final (M2) | Per second (M8) | Blocks | Gap between blocks | Time to make a block | One-transaction block at the fewest votes, bytes |",
+        "| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
-    for step in result["steps"]:
+    for step in result.get("steps", []):
         tx, blocks = step["transactions"], step["blocks"]
+        workload = step.get("workload") or {}
         lines.append(
-            f"| {step['name']} | {step['benchmark_id']} {step['type']} | {step['senders']} | "
+            f"| {step['name']} | {step.get('benchmark_id')} {step['type']} | {step['senders']} | "
+            f"{workload_text(workload)} | "
             f"{tx['confirmed']} of {tx['attempted']} | {tx.get('unconfirmed', 0)} | "
             f"{triple(step['time_to_confirm_s'])} | "
-            f"{triple(step['time_until_final_s'])} | {fmt(step['throughput_tps'])} | "
+            f"{triple(step['time_until_final_s'])} | "
+            f"{fmt(step['throughput_tps'])} | "
             f"{blocks['count']} | {triple(blocks['gap_s'])} | {triple(blocks['make_block_s'])} | "
             f"{fmt(blocks.get('one_transaction_fewest_votes_record_bytes'))} |")
     lines += ["", "## Transaction types", "",
               "| Id | Type | State | Note |", "| --- | --- | --- | --- |"]
-    for key, info in result["transaction_types"].items():
+    for key, info in (result.get("transaction_types") or {}).items():
         note = info.get("reason") or info.get("note") or ""
         lines.append(f"| {info['benchmark_id']} | {key} | {info['status']} | {note} |")
-    memory = result["memory_per_validator_mb"]
+    memory = result.get("memory_per_validator_mb") or {}
+    simultaneous = [v["memory_peak_kb"]["both_at_one_sample"] / 1024.0 for v in result.get("validators", [])
+                    if (v.get("memory_peak_kb") or {}).get("both_at_one_sample")]
     lines += ["", "## Validators", "",
-              f"Memory per validator (the two services' peaks added): median "
-              f"{fmt(memory.get('median'))} MB, largest {fmt(memory.get('max'))} MB.", "",
-              "| Validator | Memory peak, node MB | Memory peak, RPC MB | Threads peak, node | CPU s per block, node | Data folder growth per block, KB |",
-              "| --- | ---: | ---: | ---: | ---: | ---: |"]
-    for item in result["validators"]:
+              f"Memory per validator: the two services' peaks added, each at its own moment (not a "
+              f"simultaneous peak): median {fmt(memory.get('median'))} MB, largest {fmt(memory.get('max'))} MB. "
+              + (f"Both services at one and the same sample: largest "
+                 f"{fmt(max(simultaneous)) if simultaneous else None} MB." if simultaneous else ""),
+              "",
+              "| Validator | Memory peak, node MB | Memory peak, RPC MB | Both at one sample, MB | Threads peak, node | CPU s per block, node | Data folder growth per block, KB |",
+              "| --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
+    for item in result.get("validators", []):
         peak = item["memory_peak_kb"]
         lines.append(
             f"| {item['name']} | {fmt(round(peak['node'] / 1024, 1) if peak['node'] else None)} | "
             f"{fmt(round(peak['rpc'] / 1024, 1) if peak['rpc'] else None)} | "
+            f"{fmt(round(peak['both_at_one_sample'] / 1024, 1) if peak.get('both_at_one_sample') else None)} | "
             f"{fmt(item['threads_peak']['node'])} | {fmt(item['cpu_s_per_block']['node'])} | "
             f"{fmt(item['data_dir_kb']['growth_per_block'])} |")
+    lines.append("")
+    lines.append("CPU per block and data growth are each divided by the blocks made between the "
+                 "validator's own first and last sample (`validators[].cpu_window` and "
+                 "`data_dir_kb.window` say which).")
     long_run = result.get("long_run")
     lines += ["", "## Long run", ""]
     if long_run is None:
@@ -160,54 +223,80 @@ def render_summary(result: dict[str, Any]) -> str:
                 f"{fmt(item['first_quarter_median_ms'])} ms, last quarter "
                 f"{fmt(item['last_quarter_median_ms'])} ms, change {fmt(item['rise_pct'])} %; "
                 f"trend {fmt(item.get('trend_pct_per_1000_blocks'))} % per 1,000 blocks "
-                f"(p {fmt(item.get('trend_p'))}); `{item['verdict']}`")
+                f"(p {fmt(item.get('trend_p'))}); `{item['verdict']}`"
+                + (f" ({item.get('undecidable_because')})" if item.get("undecidable_because") else ""))
         failed_p = long_run.get("failed_proposals", {})
         growth = long_run.get("data_folder_growth", {})
         lines.append(f"- Failed proposals: {failed_p.get('first_half')} in the first half, "
                      f"{failed_p.get('second_half')} in the second.")
         lines.append(f"- Data folder growth per block: {fmt(growth.get('first_quarter_kb_per_block'))} KB "
-                     f"in the first quarter, {fmt(growth.get('last_quarter_kb_per_block'))} KB in the last.")
+                     f"in the first quarter, {fmt(growth.get('last_quarter_kb_per_block'))} in the last."
+                     + (f" Withheld: {growth.get('withheld')}" if growth.get("withheld") else ""))
         lines.append(f"- Verdict (any of the three series, or more failed proposals): "
                      f"**{long_run['verdict']}**"
                      + (f" ({', '.join(long_run.get('rising', []))})" if long_run.get("rising") else ""))
         lines.append(f"- {long_run.get('scope_note', '')}")
     lines += ["", "## Checks", "", "| Id | Rule | Pass |", "| --- | --- | --- |"]
-    for check in result["checks"]:
-        lines.append(f"| {check['id']} | {check['rule']} | {fmt(check['pass'])} |")
+    for check in result.get("checks", []):
+        lines.append(f"| {check['id']} | {check['rule']} | "
+                     f"{'undecidable' if check.get('undecidable') else fmt(check['pass'])} |")
     lines += ["", "## Proposed budgets (not gating)", "",
               "| Id | Budget | Measured | Under | Holds | Note |", "| --- | --- | --- | --- | --- | --- |"]
-    for budget in result["budgets_proposed"]:
+    for budget in result.get("budgets_proposed", []):
         lines.append(f"| {budget['id']} | {budget['budget']} | "
                      f"{fmt(budget['measured'])} {budget['unit'] if budget['measured'] is not None else ''} | "
                      f"{budget.get('measured_under') or ''} | "
                      f"{fmt(budget['holds']) if budget['holds'] is not None else 'not measured'} | "
                      f"{budget['note'] or ''} |")
     lines += ["", "## Settings changed from the node's defaults", ""]
-    for item in result["settings_changed_from_defaults"]:
+    for item in result.get("settings_changed_from_defaults", []):
         lines.append(f"- `{item['setting']}` = {item['value']} (default: {item['default']}): {item['reason']}")
     lines += ["", "## Not measured", ""]
-    for item in result["not_measured"]:
+    for item in result.get("not_measured", []):
         lines.append(f"- {item['measure']}: {item['reason']}")
+    if comparison and comparison.get("rows"):
+        lines += ["", "## Comparison, number by number", "",
+                  "| Number | Old | New | Change % | Limit % | Verdict | Why not judged |",
+                  "| --- | ---: | ---: | ---: | ---: | --- | --- |"]
+        for row in comparison["rows"]:
+            lines.append(f"| {row['number']} | {fmt(row.get('old'))} | {fmt(row.get('new'))} | "
+                         f"{fmt(row.get('change_pct')) if row.get('change_pct') is not None else ''} | "
+                         f"{fmt(row.get('limit_pct')) if row.get('limit_pct') is not None else ''} | "
+                         f"{row['verdict']} | {row.get('reason') or ''} |")
     return "\n".join(lines) + "\n"
 
 
-# name, path into a step, direction ("lower" or "higher" is better), kind.
-#   size: decides at SIZE_TOLERANCE_PCT.   time: decides against a measured spread.
-#   info: listed, never decides (it depends on how many votes or transactions a
-#         block happened to hold, not on the code).
+def workload_text(workload: dict[str, Any]) -> str:
+    """What the step was asked to do and whether it did: `16 of 16 sent` or
+    `24 blocks, ended by the time limit`."""
+
+    if not workload:
+        return "not recorded"
+    target = workload.get("target") or {}
+    if isinstance(target.get("transactions"), int):
+        return f"{target['transactions']} sent" if workload.get("complete") else (
+            f"{workload.get('recorded', '?')} of {target['transactions']} sent, incomplete")
+    if isinstance(target.get("blocks"), int):
+        return (f"{target['blocks']} blocks" if workload.get("complete") else
+                f"{target['blocks']} blocks asked, ended by {workload.get('stop_reason')}")
+    return (f"{target.get('max_seconds')} s" if workload.get("complete") else
+            f"incomplete ({workload.get('stop_reason')})")
+
+
+# -- comparing runs -------------------------------------------------------------
+
+# What is compared in every step: a number's name, the series it is read from
+# and which of its statistics (a median or a 95th percentile).
 COMPARED = [
-    ("time to confirm, median s", ("time_to_confirm_s", "median"), "lower", "time"),
-    ("time to confirm, p95 s", ("time_to_confirm_s", "p95"), "lower", "time"),
-    ("time until final, median s", ("time_until_final_s", "median"), "lower", "time"),
-    ("time until final, p95 s", ("time_until_final_s", "p95"), "lower", "time"),
-    ("transactions per second", ("throughput_tps",), "higher", "time"),
-    ("gap between blocks, median s", ("blocks", "gap_s", "median"), "lower", "time"),
-    ("time to make a block, median s", ("blocks", "make_block_s", "median"), "lower", "time"),
-    ("time to make a block, p95 s", ("blocks", "make_block_s", "p95"), "lower", "time"),
-    ("one-transaction block at the fewest votes, bytes",
-     ("blocks", "one_transaction_fewest_votes_record_bytes"), "lower", "size"),
-    ("block record, median bytes", ("blocks", "record_bytes", "median"), "lower", "info"),
+    ("time to confirm, median s", ("time_to_confirm_s",), "median"),
+    ("time to confirm, p95 s", ("time_to_confirm_s",), "p95"),
+    ("time until final, median s", ("time_until_final_s",), "median"),
+    ("time until final, p95 s", ("time_until_final_s",), "p95"),
+    ("gap between blocks, median s", ("blocks", "gap_s"), "median"),
+    ("time to make a block, median s", ("blocks", "make_block_s"), "median"),
+    ("time to make a block, p95 s", ("blocks", "make_block_s"), "p95"),
 ]
+RATE = "transactions per second"     # higher is better; its observations are the confirmations
 
 
 def dig(value: Any, path: tuple[str, ...]) -> Any:
@@ -216,6 +305,10 @@ def dig(value: Any, path: tuple[str, ...]) -> Any:
             return None
         value = value.get(key)
     return value
+
+
+def is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
 def machines_of(result: dict[str, Any]) -> list[tuple[Any, Any, Any]]:
@@ -228,34 +321,78 @@ def machines_of(result: dict[str, Any]) -> list[tuple[Any, Any, Any]]:
     return out
 
 
+def identity_problem(run: dict[str, Any]) -> str | None:
+    """Why a result does not prove which build made it. None when it does: both
+    binaries verified against a clean checkout."""
+
+    build = run.get("build") or {}
+    name = run.get("run_id")
+    if build.get("identity_ok") is not True:
+        if build.get("identity_ok") is False:
+            return (f"run {name} was made with a binary that is not its checkout's build; its "
+                    "numbers have no known source")
+        return (f"run {name} does not say that both its binaries are proven to be its checkout's "
+                "build (an older simulator wrote it, or the flag is missing)")
+    if build.get("commit_dirty"):
+        return f"run {name} was made from a checkout with uncommitted changes"
+    revision, commit = build.get("binary_reported_revision"), build.get("commit")
+    if not revision or not commit or not commit.startswith(revision):
+        return f"run {name} names a binary revision that is not its checkout's commit"
+    binaries = build.get("binaries") or {}
+    for binary in ("node", "sdk"):
+        if (binaries.get(binary) or {}).get("verified") is not True:
+            return (f"run {name} does not prove where its {binary} binary came from "
+                    "(no verified build record)")
+    return None
+
+
 def comparability(new_runs: list[dict[str, Any]], old_runs: list[dict[str, Any]]) -> list[str]:
     reasons = []
-    first = new_runs[0]
     everything = new_runs + old_runs
     for title, path in (("mode", ("mode",)), ("template", ("template", "sha256")),
                         ("validators", ("chain", "validators"))):
         values = {str(dig(run, path)) for run in everything}
         if len(values) > 1:
             reasons.append(f"{title} differs: {sorted(values)}")
+    # Repeats must be separate runs: one file given twice is one measurement, not two.
     for side, runs in (("new", new_runs), ("old", old_runs)):
-        shas = {dig(run, ("build", "node_binary_sha256")) for run in runs}
-        if len(shas) > 1:
-            reasons.append(f"the {side} runs were not all made with one binary")
+        seen: set[tuple[Any, Any]] = set()
+        for run in runs:
+            key = (run.get("run_id"), run.get("started_utc"))
+            if key in seen:
+                reasons.append(f"the same run is given twice on the {side} side ({run.get('run_id')}): "
+                               "repeats must be separate runs; of one file the spread is zero by construction")
+            seen.add(key)
+    for side, runs in (("new", new_runs), ("old", old_runs)):
+        binaries = {(dig(run, ("build", "node_binary_sha256")), dig(run, ("build", "sdk_binary_sha256")),
+                     dig(run, ("build", "binary_reported_revision"))) for run in runs}
+        if len(binaries) > 1:
+            reasons.append(f"the {side} runs were not all made with the same two binaries")
     for run in everything:
-        if dig(run, ("build", "identity_ok")) is False:
-            reasons.append(f"run {run.get('run_id')} was made with a binary that is not its "
-                           "checkout's build; its numbers have no known source")
+        problem = identity_problem(run)
+        if problem:
+            reasons.append(problem)
     for run in old_runs:
-        if not run.get("pass") or run.get("interrupted"):
+        if run.get("pass") is not True or run.get("interrupted"):
             reasons.append(f"the old run {run.get('run_id')} did not pass; a failed run is no reference")
-    if first.get("mode") == "local":
+    # Every run must have run every step: a reference without one is no reference for the comparison.
+    names = [s["name"] for s in old_runs[0].get("steps", [])]
+    if len(set(names)) != len(names):
+        reasons.append(f"the old run {old_runs[0].get('run_id')} lists a step twice")
+    for run in old_runs[1:]:
+        missing = [name for name in names
+                   if name not in {s["name"] for s in run.get("steps", [])}]
+        if missing:
+            reasons.append(f"the old run {run.get('run_id')} lacks the step(s) {missing}; every "
+                           "earlier run must have run the same steps")
+    if everything and everything[0].get("mode") == "local":
         clients = {(dig(run, ("client", "machine_id_sha256")), dig(run, ("client", "cpu_model")),
                     dig(run, ("client", "vcpus"))) for run in everything}
         # A result made before the machine id was recorded has None there.
         ids = {c[0] for c in clients if c[0]}
         if len(ids) > 1 or len({c[1:] for c in clients}) > 1:
             reasons.append("the local runs were made on different machines")
-    else:
+    elif everything:
         sets = {tuple(machines_of(run)) for run in everything}
         if len(sets) > 1:
             reasons.append("the runs did not use the same machines in the same order "
@@ -267,78 +404,278 @@ def side_value(runs: list[dict[str, Any]], getter) -> tuple[Any, list[Any]]:
     """The value of one number on one side: the median of its runs, and each run's value."""
 
     values = [getter(run) for run in runs]
-    present = [v for v in values if isinstance(v, (int, float))]
-    if len(present) != len(values) or not present:
-        return (None if not present or len(present) != len(values) else present[0]), values
+    present = [v for v in values if is_number(v)]
+    if not present:
+        return None, values
     return nearest_rank(present, 50), values
 
 
-def judge(name: str, kind: str, direction: str, old_runs, new_runs, getter) -> dict[str, Any]:
-    old, old_values = side_value(old_runs, getter)
-    new, new_values = side_value(new_runs, getter)
-    row = {"number": name, "kind": kind, "old": old, "new": new, "change_pct": None,
-           "limit_pct": None, "spread_pct": None, "verdict": "not measured", "decides": False}
-    old_has = any(isinstance(v, (int, float)) for v in old_values)
-    if old is None and not old_has:
-        row["verdict"] = "not measured" if new is None else "new"
-        return row
-    if new is None:
-        # The earlier run had this number and the new one does not: never a pass.
+def describe_votes(entries: dict[tuple[int, ...], dict[str, Any]]) -> str:
+    if not entries:
+        return "no one-transaction block"
+    return ", ".join(f"{'/'.join(map(str, votes))} x {entry['blocks']}"
+                     for votes, entry in sorted(entries.items()))
+
+
+def vote_tables(runs, step_of) -> list[dict[tuple[int, ...], dict[str, Any]]]:
+    return [{tuple(entry["votes"]): entry for entry in
+             (dig(step_of(run), ("blocks", "one_transaction_record_bytes_by_votes")) or [])}
+            for run in runs]
+
+
+def judge_size(name: str, old_runs, new_runs, step_of) -> dict[str, Any]:
+    """The size of a one-transaction block, compared where it repeats: at one
+    vote tuple (the votes each of the three vote sets kept) that every run has.
+
+    A run's own smallest block may have kept other votes than another run's,
+    and then the two are not the same block: the first smoke comparison failed
+    a run of unchanged code on 11 % more bytes that were one more vote."""
+
+    new_tables, old_tables = vote_tables(new_runs, step_of), vote_tables(old_runs, step_of)
+    tables = new_tables + old_tables
+    row = {"number": name, "kind": "size", "old": None, "new": None, "change_pct": None,
+           "limit_pct": SIZE_TOLERANCE_PCT, "spread_pct": None, "verdict": "not measured",
+           "decides": False, "reason": None, "votes": None, "judged": False}
+    if any(old_tables) and not any(new_tables):
+        # The earlier runs have such blocks and the new one has none: never a pass.
         row.update(verdict="missing", decides=True)
         return row
+    if not tables or not all(tables):
+        row.update(verdict="not decided", reason=(
+            "a run does not list its one-transaction blocks by votes (an older simulator wrote it), "
+            "so no two of these blocks are known to be the same block"))
+        return row
+    common = set.intersection(*(set(entries) for entries in tables))
+    if not common:
+        row.update(verdict="not decided", reason=(
+            "no vote tuple is common to every run, so no two of these blocks are the same block: "
+            f"the new run(s) have {describe_votes(new_tables[0])}; "
+            f"the earlier run(s) have {describe_votes(old_tables[0])}"))
+        return row
+    # The tuple the earlier runs hold most of; ties go to the fewer votes.
+    votes = max(common, key=lambda v: (sum(t[v]["blocks"] for t in old_tables), -sum(v), tuple(-x for x in v)))
+    old, _old_values = side_value(old_runs, lambda run: vote_tables([run], step_of)[0][votes]["median_bytes"])
+    new, _new_values = side_value(new_runs, lambda run: vote_tables([run], step_of)[0][votes]["median_bytes"])
+    change = round((new - old) / old * 100.0, 2) if old else None
+    row.update(old=old, new=new, change_pct=change, votes=list(votes), decides=True, judged=True)
+    row["verdict"] = ("same" if change is None or abs(change) <= SIZE_TOLERANCE_PCT
+                      else ("worse" if change > 0 else "better"))
+    return row
+
+
+def lower_quartile(series: dict[str, Any] | None) -> float:
+    """The lower quartile of a series, or its minimum where a result has none."""
+
+    series = series or {}
+    if is_number(series.get("q1")):
+        return series["q1"]
+    return series["min"] if is_number(series.get("min")) else float("inf")
+
+
+def judge_time(title: str, path: tuple[str, ...], stat: str, direction: str, old_runs, new_runs,
+               step_of) -> dict[str, Any]:
+    """A median, a 95th percentile or the rate of one step.
+
+    Decided by a limit only with enough evidence: two or more separate earlier
+    runs, the number resting on at least `TIME_MIN_OBSERVATIONS` observations in
+    every run, and earlier runs close enough that the limit is
+    `TIME_RESOLVABLE_MAX_PCT` or less. The spread is the earlier runs' own: the
+    new run cannot widen the limit it is judged by. Without that evidence the
+    row is `not decided` and the comparison says so; only a gross change is a
+    regression. A number the earlier runs have and the new one lacks is
+    `missing` and fails; a number withheld for a stated reason is not decided.
+    """
+
+    kind = "rate" if stat == "rate" else "time"
+
+    def series(run):
+        return dig(step_of(run), path)
+
+    def value(run, entry):
+        return dig(step_of(run), ("throughput_tps",)) if kind == "rate" else (entry or {}).get(stat)
+
+    old_series = [series(run) for run in old_runs]
+    new_series = [series(run) for run in new_runs]
+    old_values = [value(run, entry) for run, entry in zip(old_runs, old_series)]
+    new_values = [value(run, entry) for run, entry in zip(new_runs, new_series)]
+    row = {"number": title, "kind": kind, "old": None, "new": None, "change_pct": None,
+           "limit_pct": None, "spread_pct": None, "verdict": "not measured", "decides": False,
+           "reason": None, "observations": None, "judged": False, "evidence": None}
+    old_has = [is_number(v) for v in old_values]
+    new_has = [is_number(v) for v in new_values]
+    if any(old_has) and not any(new_has):
+        withheld = [entry.get("withheld") for entry in new_series if isinstance(entry, dict) and entry.get("withheld")]
+        if withheld and all(isinstance(entry, dict) and entry.get("withheld") for entry in new_series):
+            row.update(verdict="not decided", reason=f"withheld in the new run: {withheld[0]}")
+        else:
+            row.update(verdict="missing")      # never a pass
+            row["decides"] = True
+        return row
+    if not any(old_has):
+        if any(new_has):
+            row.update(verdict="not decided", reason="the earlier runs do not have this number")
+        return row
+    if not all(old_has):
+        # One earlier run has the number and another lacks it: not judged, and not a pass.
+        row.update(verdict="not decided", reason="an earlier run lacks this number")
+        return row
+    old = nearest_rank(old_values, 50)
+    new = nearest_rank(new_values, 50)
+    change = round((new - old) / old * 100.0, 2) if old else (0.0 if new == old else None)
+    bad = None if change is None else (change if direction == "lower" else -change)
+    if kind == "rate":
+        observations = [int((entry or {}).get("confirmed") or 0) for entry in old_series + new_series]
+    else:
+        observations = [int((entry or {}).get("count") or 0) for entry in old_series + new_series]
+    fewest = min(observations)
+    spread = relative_spread_pct(old_values)
+    limit = TIME_FLOOR_PCT if spread is None else max(TIME_FLOOR_PCT, TIME_SPREAD_FACTOR * spread)
+    row.update(old=old, new=new, change_pct=change, spread_pct=spread, limit_pct=round(limit, 2),
+               observations=fewest)
+    lacking = []
+    if len(old_runs) < 2:
+        lacking.append(WHY_ONE_REFERENCE)
+    if fewest < TIME_MIN_OBSERVATIONS:
+        lacking.append(WHY_TOO_FEW)
+    if limit > TIME_RESOLVABLE_MAX_PCT:
+        lacking.append(WHY_NOISY)
+    if not lacking:
+        row.update(judged=True, decides=True, evidence="the measured spread of the earlier runs")
+        row["verdict"] = ("same" if bad is None or abs(change) <= limit
+                          else ("worse" if bad > 0 else "better"))
+        return row
+    # Not enough evidence for a small change. A gross one is still called what it
+    # is, and it is measured against the worst of the earlier runs: with earlier
+    # runs far apart, the new run must be beyond the slowest of them, by twice.
+    worst = min(old_values) if kind == "rate" else max(old_values)
+    beyond = None if not worst else (new - worst) / worst * 100.0
+    if kind == "rate":
+        gross = worst > 0 and new <= worst / (1.0 + GROSS_TIME_PCT / 100.0) and fewest >= TIME_MIN_OBSERVATIONS
+        how = f"less than 1/{1.0 + GROSS_TIME_PCT / 100.0:g} of the fastest earlier rate"
+    elif stat == "median":
+        # Not one observation of the new run as fast as the slowest earlier run's median.
+        gross = (beyond is not None and beyond > GROSS_TIME_PCT
+                 and min(lower_quartile(entry) for entry in new_series) > worst)
+        how = ("more than twice as slow as the slowest earlier run, and not one observation of the "
+               "new run as fast as its median")
+    else:
+        medians = [(entry or {}).get("median") for entry in new_series]
+        medians = [m for m in medians if is_number(m)]
+        gross = (beyond is not None and beyond > GROSS_TIME_PCT and bool(medians) and min(medians) > worst)
+        how = ("more than twice as high as the slowest earlier run's percentile, and the new run's "
+               "median beyond it")
+    if gross:
+        row.update(verdict="worse", decides=True, evidence="a gross change: " + how)
+        return row
+    why = {WHY_ONE_REFERENCE: "one earlier run, so the spread of this number between runs is not known",
+           WHY_TOO_FEW: f"too few observations (it rests on {fewest}; {TIME_MIN_OBSERVATIONS} are needed)",
+           WHY_NOISY: f"the earlier runs differ by {spread} %, so a change under {limit:.0f} % cannot be seen here"}
+    row.update(verdict="not decided", reason="; ".join(why[name] for name in lacking)
+               + "; here only a gross change is called a regression")
+    return row
+
+
+def judge_memory(name: str, old_runs, new_runs, getter) -> dict[str, Any]:
+    old, old_values = side_value(old_runs, getter)
+    new, new_values = side_value(new_runs, getter)
+    row = {"number": name, "kind": "memory", "old": old, "new": new, "change_pct": None,
+           "limit_pct": MEMORY_TOLERANCE_PCT, "spread_pct": None, "verdict": "not measured",
+           "decides": False, "reason": None, "judged": False}
+    if old is None and new is None:
+        return row
+    if new is None:
+        row.update(verdict="missing", decides=True)       # the earlier run had it: never a pass
+        return row
     if old is None:
-        row.update(verdict="missing in an old run", decides=False)
+        row.update(verdict="not decided", reason="the earlier runs do not have this number")
         return row
     change = round((new - old) / old * 100.0, 2) if old else (0.0 if new == old else None)
-    row["change_pct"] = change
-    bad = None if change is None else (change if direction == "lower" else -change)
-    if kind == "info":
-        row["verdict"] = "info"
-        return row
-    if kind in ("size", "memory"):
-        limit = SIZE_TOLERANCE_PCT if kind == "size" else MEMORY_TOLERANCE_PCT
-        row.update(limit_pct=limit, decides=True)
-        row["verdict"] = "same" if bad is None or abs(change) <= limit else ("worse" if bad > 0 else "better")
-        return row
-    if kind == "count":
-        row["decides"] = True
-        row["verdict"] = "worse" if (old == 0 and new > 0) else ("same" if new <= old else "more")
-        return row
-    # A time or a rate.
-    spreads = [s for s in (relative_spread_pct([v for v in old_values if isinstance(v, (int, float))]),
-                           relative_spread_pct([v for v in new_values if isinstance(v, (int, float))]))
-               if s is not None]
-    if len(old_runs) >= 2 and spreads:
-        spread = max(spreads)
-        limit = max(TIME_FLOOR_PCT, TIME_SPREAD_FACTOR * spread)
-        row.update(spread_pct=spread, limit_pct=round(limit, 2), decides=True)
-        row["verdict"] = "same" if bad is None or abs(change) <= limit else ("worse" if bad > 0 else "better")
-        return row
-    # No repeated runs: the spread of this number is unknown.
-    row["limit_pct"] = GROSS_TIME_PCT
-    if bad is not None and bad > GROSS_TIME_PCT and "median" in name:
-        row.update(verdict="worse", decides=True)
-    else:
-        row["verdict"] = "not decided"
+    row.update(change_pct=change, judged=True, decides=True)
+    row["verdict"] = ("same" if change is None or abs(change) <= MEMORY_TOLERANCE_PCT
+                      else ("worse" if change > 0 else "better"))
     return row
+
+
+def judge_count(name: str, old_runs, new_runs, getter) -> dict[str, Any]:
+    """Something that should be none (failed proposals, view changes, transactions
+    not confirmed): from none to some is a regression; a rise from some is listed."""
+
+    old, _old_values = side_value(old_runs, getter)
+    new, _new_values = side_value(new_runs, getter)
+    row = {"number": name, "kind": "count", "old": old, "new": new, "change_pct": None,
+           "limit_pct": None, "spread_pct": None, "verdict": "not measured", "decides": False,
+           "reason": None, "judged": True}
+    if old is None or new is None:
+        row.update(verdict="not decided" if (old is not None or new is not None) else "not measured",
+                   reason=None if (old is not None and new is not None) else "a run does not give this count")
+        return row
+    row["verdict"] = "worse" if (old == 0 and new > 0) else ("same" if new <= old else "more")
+    row["decides"] = row["verdict"] == "worse"
+    return row
+
+
+def judge_workload(name: str, old_runs, new_runs, step_of) -> dict[str, Any]:
+    """A step with a fixed number of transactions must have sent it in every
+    run. Otherwise the runs measured different work, and no time of the step
+    means the same thing in them."""
+
+    def sent(run):
+        return dig(step_of(run), ("transactions", "attempted"))
+
+    old, old_values = side_value(old_runs, sent)
+    new, new_values = side_value(new_runs, sent)
+    asked = [dig(step_of(run), ("workload", "target", "transactions")) for run in old_runs + new_runs]
+    row = {"number": name, "kind": "workload", "old": old, "new": new, "change_pct": None,
+           "limit_pct": None, "spread_pct": None, "verdict": "info", "decides": False,
+           "reason": None, "judged": True}
+    if any(not isinstance(count, int) for count in asked):
+        row["reason"] = "the step has no fixed count of transactions"
+        return row
+    sent_values = [v for v in old_values + new_values if is_number(v)]
+    if len(set(sent_values)) > 1 or (sent_values and sent_values[0] != asked[0]):
+        row.update(verdict="different workload", decides=True,
+                   reason=f"{asked[0]} transactions are asked for; the runs sent {sorted(set(sent_values))}")
+    else:
+        row.update(verdict="same")
+    return row
+
+
+def brief(row: dict[str, Any]) -> dict[str, Any]:
+    return {"number": row["number"], "old": row.get("old"), "new": row.get("new"),
+            "change_pct": row.get("change_pct"), "limit_pct": row.get("limit_pct"),
+            "verdict": row["verdict"]}
+
+
+def why_key(row: dict[str, Any]) -> str:
+    reason = row.get("reason") or ""
+    for key, text in ((WHY_TOO_FEW, "too few observations"), (WHY_NOISY, "earlier runs differ by"),
+                      (WHY_ONE_REFERENCE, "one earlier run")):
+        if text in reason:
+            return key
+    return "other"
 
 
 def compare(new: dict[str, Any] | list[dict[str, Any]], old: dict[str, Any] | list[dict[str, Any]]
             ) -> dict[str, Any]:
     """The new run or runs against the old run or runs, number by number.
 
-    Verdicts: `PASS`, `FAIL`, `NOT DECIDED`, `NOT COMPARABLE`. A comparison is
-    never PASS while a time was left unjudged.
+    Verdicts: `PASS`, `FAIL`, `NOT DECIDED`, `NOT COMPARABLE`.
 
-    - Sizes decide at 1 %, taken on one-transaction blocks with the fewest votes.
+    - FAIL: a regression, a number missing on the new side, a different
+      workload, or a new run that did not itself pass.
+    - NOT DECIDED: no regression, and at least one number could not be judged.
+      That is "not enough evidence": neither a pass nor a failure, and the
+      report lists which numbers and why (`not_enough_evidence`).
+    - PASS: every number was judged and none is worse.
+    - NOT COMPARABLE: the runs cannot be compared at all (mode, template,
+      machines, a failed or unproven reference, one file given twice).
+
+    - Sizes decide at 1 %, at one vote tuple that every run has.
     - Memory per validator decides at 5 %.
-    - Failed proposals and view changes decide when they go from none to some.
-    - A time or rate decides only against a measured spread: at least two old
-      runs. Its limit is twice the spread of that number between the repeats,
-      and at least 10 %. With one run on each side a time is `not decided`,
-      except a median more than twice as slow, which fails.
-    - A number the old run has and the new run lacks fails. A failed, interrupted
-      or wrongly built run on either side makes the comparison NOT COMPARABLE.
+    - Failed proposals, view changes and transactions not confirmed decide when
+      they go from none to some.
+    - A time or a rate is judged by a limit only with enough evidence (see
+      `judge_time`); elsewhere only a gross change is a regression.
     """
 
     new_runs = new if isinstance(new, list) else [new]
@@ -349,50 +686,87 @@ def compare(new: dict[str, Any] | list[dict[str, Any]], old: dict[str, Any] | li
     for name in step_names:
         def step_of(run, name=name):
             return next((s for s in run.get("steps", []) if s["name"] == name), None)
+
         if any(step_of(run) is None for run in new_runs):
             rows.append({"number": f"{name}: the whole step", "kind": "step", "old": "present",
                          "new": None, "change_pct": None, "limit_pct": None, "spread_pct": None,
-                         "verdict": "missing", "decides": True})
+                         "verdict": "missing", "decides": True, "reason": None})
             continue
-        for title, path, direction, kind in COMPARED:
-            rows.append(judge(f"{name}: {title}", kind, direction, old_runs, new_runs,
-                              lambda run, path=path: dig(step_of(run), path)))
-    rows.append(judge("memory per validator, median MB", "memory", "lower", old_runs, new_runs,
-                      lambda run: dig(run, ("memory_per_validator_mb", "median"))))
+        rows.append(judge_workload(f"{name}: transactions sent (the workload)", old_runs, new_runs, step_of))
+        for title, path, stat in COMPARED:
+            rows.append(judge_time(f"{name}: {title}", path, stat, "lower", old_runs, new_runs, step_of))
+        rows.append(judge_time(f"{name}: {RATE}", ("transactions",), "rate", "higher", old_runs,
+                               new_runs, step_of))
+        size = judge_size(f"{name}: one-transaction block at a vote tuple every run has, bytes",
+                          old_runs, new_runs, step_of)
+        if size.get("votes"):
+            size["number"] = (f"{name}: one-transaction block at votes "
+                              f"{'/'.join(map(str, size['votes']))}, bytes")
+        rows.append(size)
+        new_tables, old_tables = vote_tables(new_runs, step_of), vote_tables(old_runs, step_of)
+        rows.append({"number": f"{name}: one-transaction block at the fewest votes, bytes (listed; "
+                                "the size that decides is the row above)", "kind": "info",
+                     "old": side_value(old_runs, lambda run: dig(
+                         step_of(run), ("blocks", "one_transaction_fewest_votes_record_bytes")))[0],
+                     "new": side_value(new_runs, lambda run: dig(
+                         step_of(run), ("blocks", "one_transaction_fewest_votes_record_bytes")))[0],
+                     "change_pct": None, "limit_pct": None, "spread_pct": None,
+                     "verdict": "info", "decides": False, "reason": None})
+        rows.append({"number": f"{name}: one-transaction block vote tuples (listed)", "kind": "info",
+                     "old": describe_votes(old_tables[0]) if all(old_tables) else None,
+                     "new": describe_votes(new_tables[0]) if all(new_tables) else None,
+                     "change_pct": None, "limit_pct": None, "spread_pct": None,
+                     "verdict": "info", "decides": False, "reason": None})
+        rows.append(judge_count(f"{name}: transactions not confirmed", old_runs, new_runs,
+                                lambda run: dig(step_of(run), ("transactions", "unconfirmed"))))
+    rows.append(judge_memory("memory per validator, median MB", old_runs, new_runs,
+                             lambda run: dig(run, ("memory_per_validator_mb", "median"))))
     for title, key in (("failed proposals in the run", "failed_proposals"),
                        ("view changes in the run", "view_changes")):
-        rows.append(judge(title, "count", "lower", old_runs, new_runs,
-                          lambda run, key=key: dig(run, ("chain_end", key))))
-    new_passes = all(run.get("pass") and not run.get("interrupted") for run in new_runs)
-    worse = [row for row in rows if row["verdict"] in ("worse", "missing")]
-    deciding = [row for row in worse if row["decides"]]
-    undecided = [row for row in rows if row["verdict"] == "not decided"]
+        rows.append(judge_count(title, old_runs, new_runs, lambda run, key=key: dig(run, ("chain_end", key))))
+    new_passes = all(run.get("pass") is True and not run.get("interrupted") for run in new_runs)
+    regressions = [row for row in rows
+                   if row["verdict"] in ("worse", "missing", "different workload") and row["decides"]]
+    unjudged = [row for row in rows if row["verdict"] == "not decided"]
     if reasons:
         verdict = "NOT COMPARABLE"
-    elif deciding or not new_passes:
+    elif regressions or not new_passes:
         verdict = "FAIL"
-    elif undecided:
+    elif unjudged:
         verdict = "NOT DECIDED"
     else:
         verdict = "PASS"
-    shas = {dig(run, ("build", "node_binary_sha256")) for run in new_runs + old_runs}
+    binaries = {(dig(run, ("build", "node_binary_sha256")), dig(run, ("build", "sdk_binary_sha256")))
+                for run in new_runs + old_runs}
+    listed = sum(1 for row in rows if row["verdict"] in ("not measured", "info", "same", "more", "better", "new")
+                 or row.get("judged"))
     return {
         "verdict": verdict, "exit_code": EXIT[verdict], "pass": verdict == "PASS",
         "comparable": not reasons, "not_comparable_because": reasons,
-        "same_binary": len(shas) == 1,
+        "same_binary": len(binaries) == 1,
         "new": [run.get("run_id") for run in new_runs],
         "old": [run.get("run_id") for run in old_runs],
         "new_binary": dig(new_runs[0], ("build", "node_binary_sha256")),
         "old_binary": dig(old_runs[0], ("build", "node_binary_sha256")),
         "new_revision": dig(new_runs[0], ("build", "binary_reported_revision")),
         "old_revision": dig(old_runs[0], ("build", "binary_reported_revision")),
+        "new_signature_scheme": dig(new_runs[0], ("chain", "signature_scheme")),
+        "old_signature_scheme": dig(old_runs[0], ("chain", "signature_scheme")),
         "label": new_runs[0].get("label"),
-        "types_headline": types_headline(new_runs[0].get("transaction_types", {})),
+        "types_headline": types_headline(new_runs[0].get("transaction_types") or {}),
         "tolerances": {"size_pct": SIZE_TOLERANCE_PCT, "memory_pct": MEMORY_TOLERANCE_PCT,
                        "time_floor_pct": TIME_FLOOR_PCT, "time_spread_factor": TIME_SPREAD_FACTOR,
+                       "time_min_observations": TIME_MIN_OBSERVATIONS,
+                       "time_resolvable_max_pct": TIME_RESOLVABLE_MAX_PCT,
                        "gross_time_pct": GROSS_TIME_PCT},
-        "times_judged_against_a_measured_spread": len(old_runs) >= 2,
-        "rows": rows, "worse_that_decide": len(deciding), "not_decided": len(undecided),
+        "times_judged_against_a_measured_spread": not reasons and any(
+            row.get("judged") and row["kind"] in ("time", "rate") for row in rows),
+        "rows": rows, "worse_that_decide": len(regressions), "not_decided": len(unjudged),
+        "rows_judged": listed,
+        "regressions": [dict(brief(row), evidence=row.get("evidence"), reason=row.get("reason"))
+                        for row in regressions],
+        "not_enough_evidence": [dict(brief(row), reason=row.get("reason")) for row in unjudged],
+        "not_enough_evidence_by_kind": dict(sorted(Counter(why_key(row) for row in unjudged).items())),
         "new_passes": new_passes,
     }
 
@@ -404,37 +778,136 @@ def headline(report: dict[str, Any]) -> str:
     if verdict == "FAIL":
         if not report["new_passes"]:
             return "FAIL: the new run itself did not pass"
-        return f"FAIL: {report['worse_that_decide']} number(s) worse or missing"
+        return (f"FAIL: {report['worse_that_decide']} number(s) worse, missing or a different workload "
+                "(a regression)" + (f"; {report['not_decided']} could not be judged (not enough evidence)"
+                                    if report["not_decided"] else ""))
     if verdict == "NOT DECIDED":
-        return (f"NOT DECIDED: sizes, memory and counts hold, but {report['not_decided']} time and "
-                "rate numbers were not judged, because the earlier side has one run and so no "
-                "measured spread. Give at least two earlier runs of the same binary on the same "
-                "machine (`--old-repeat`). This is not a pass.")
+        kinds = report.get("not_enough_evidence_by_kind") or {}
+        parts = [f"{count} rest on fewer than {TIME_MIN_OBSERVATIONS} observations" if key == WHY_TOO_FEW
+                 else f"{count} have earlier runs too far apart to see a small change" if key == WHY_NOISY
+                 else f"{count} have one earlier run only" if key == WHY_ONE_REFERENCE else f"{count} ({key})"
+                 for key, count in kinds.items()]
+        return (f"NOT DECIDED (not enough evidence): no regression in the {report['rows_judged']} numbers "
+                f"that could be judged, and {report['not_decided']} could not be judged: "
+                + "; ".join(parts) + ". This is not a pass, and not a regression.")
     return "PASS: every number judged, times against the measured spread"
 
 
 def render_compare(report: dict[str, Any]) -> str:
-    lines = [f"# {', '.join(report['new'])} against {', '.join(report['old'])}", "",
+    lines = [f"# {', '.join(map(str, report['new']))} against {', '.join(map(str, report['old']))}", "",
              f"**{report['label']}**", "",
              f"- Result: **{headline(report)}**",
              f"- {report['types_headline']}",
              f"- Binaries: new `{report['new_revision']}` sha256 `{report['new_binary']}`; "
              f"old `{report['old_revision']}` sha256 `{report['old_binary']}`"]
+    if report.get("new_signature_scheme") or report.get("old_signature_scheme"):
+        lines.append(f"- Signatures the chain used (read from the blocks' votes): new "
+                     f"{report.get('new_signature_scheme')}, old {report.get('old_signature_scheme')}")
     if report["same_binary"]:
         lines.append("- **Both sides ran the same binary.** Every difference below is the "
                      "spread between runs, not the effect of a change.")
     tol = report["tolerances"]
-    lines += [f"- Limits: sizes {fmt(tol['size_pct'])} %, memory {fmt(tol['memory_pct'])} %, a time "
-              f"{fmt(tol['time_spread_factor'])} times its measured spread and at least "
-              f"{fmt(tol['time_floor_pct'])} %; with no repeats only a median more than "
-              f"{fmt(tol['gross_time_pct'])} % worse fails",
+    lines += [f"- Limits: sizes {fmt(tol['size_pct'])} % at one vote tuple every run has; memory "
+              f"{fmt(tol['memory_pct'])} %; a time {fmt(tol['time_spread_factor'])} times the spread "
+              f"between the earlier runs and at least {fmt(tol['time_floor_pct'])} %, judged only where "
+              f"the number rests on {tol['time_min_observations']} or more observations in every run and "
+              f"that limit is {fmt(tol['time_resolvable_max_pct'])} % or less; elsewhere a change is "
+              f"a regression only when gross (more than {fmt(tol['gross_time_pct'])} % worse)",
               "",
-              "| Number | Old | New | Change % | Spread % | Limit % | Verdict | Decides |",
-              "| --- | ---: | ---: | ---: | ---: | ---: | --- | --- |"]
+              "| Number | Old | New | Change % | Spread % | Limit % | Verdict | Decides | Why not judged |",
+              "| --- | ---: | ---: | ---: | ---: | ---: | --- | --- | --- |"]
     for row in report["rows"]:
-        lines.append(f"| {row['number']} | {fmt(row['old'])} | {fmt(row['new'])} | "
-                     f"{fmt(row['change_pct']) if row['change_pct'] is not None else ''} | "
-                     f"{fmt(row['spread_pct']) if row['spread_pct'] is not None else ''} | "
-                     f"{fmt(row['limit_pct']) if row['limit_pct'] is not None else ''} | "
-                     f"{row['verdict']} | {fmt(row['decides'])} |")
+        verdict = row["verdict"] + (f" ({row['evidence']})" if row.get("evidence") and row["decides"] else "")
+        lines.append(f"| {row['number']} | {fmt(row.get('old'))} | {fmt(row.get('new'))} | "
+                     f"{fmt(row['change_pct']) if row.get('change_pct') is not None else ''} | "
+                     f"{fmt(row['spread_pct']) if row.get('spread_pct') is not None else ''} | "
+                     f"{fmt(row['limit_pct']) if row.get('limit_pct') is not None else ''} | "
+                     f"{verdict} | {fmt(row['decides'])} | {row.get('reason') or ''} |")
     return "\n".join(lines) + "\n"
+
+
+# -- reading a result file back -------------------------------------------------
+
+def result_problems(result: Any) -> list[str]:
+    """Where a result file disagrees with itself. A file that says it passed
+    while its own counts, checks or workload say otherwise is no result, and a
+    comparison must not read a number out of it as if it were."""
+
+    if not isinstance(result, dict):
+        return ["not a JSON object"]
+    problems = []
+    steps = result.get("steps")
+    if not isinstance(steps, list):
+        return ["`steps` is missing"]
+    template_steps = {step.get("name"): step for step in (dig(result, ("template", "content", "steps")) or [])
+                      if isinstance(step, dict)}
+    passed = result.get("pass") is True
+    for step in steps:
+        if not isinstance(step, dict):
+            problems.append("a step is not an object")
+            continue
+        name = step.get("name")
+        tx = step.get("transactions")
+        if not isinstance(tx, dict):
+            problems.append(f"step {name}: its transaction counts are missing")
+            continue
+        counts = {key: tx.get(key) for key in ("attempted", "confirmed", "unconfirmed", "refused", "abandoned", "not_sent")}
+        if not all(isinstance(value, int) for value in counts.values()):
+            problems.append(f"step {name}: its transaction counts are missing or not numbers")
+            continue
+        if counts["confirmed"] + counts["unconfirmed"] != counts["attempted"] or \
+                counts["unconfirmed"] != counts["refused"] + counts["abandoned"] + counts["not_sent"]:
+            problems.append(f"step {name}: {counts['attempted']} attempted is not {counts['confirmed']} "
+                            "confirmed plus the refused, abandoned and unsent ones "
+                            f"({counts['refused']} + {counts['abandoned']} + {counts['not_sent']} = "
+                            f"{counts['unconfirmed']} not confirmed)")
+        if counts["attempted"] and is_number(tx.get("unconfirmed_pct")) and abs(
+                tx["unconfirmed_pct"] - counts["unconfirmed"] / counts["attempted"] * 100.0) > 0.01:
+            problems.append(f"step {name}: not confirmed {tx['unconfirmed_pct']} %, counted "
+                            f"{counts['unconfirmed'] / counts['attempted'] * 100.0:.3f} %")
+        workload = step.get("workload")
+        if isinstance(workload, dict) and isinstance(workload.get("recorded"), int) \
+                and workload["recorded"] != counts["attempted"]:
+            problems.append(f"step {name}: {counts['attempted']} transactions are counted; its workload "
+                            f"records {workload['recorded']}")
+        asked = dig(step, ("workload", "target", "transactions"))
+        fixed = template_steps.get(name, {}).get("transactions")
+        fixed = fixed if isinstance(fixed, int) else (asked if isinstance(asked, int) else None)
+        if passed:
+            limit = tx.get("unconfirmed_limit_pct")
+            if counts["attempted"] == 0 or counts["confirmed"] == 0:
+                problems.append(f"step {name}: a passing run confirmed nothing there")
+            if is_number(limit) and counts["attempted"] and \
+                    counts["unconfirmed"] / counts["attempted"] * 100.0 > limit + 1e-9:
+                problems.append(f"step {name}: a passing run with {counts['unconfirmed']} of "
+                                f"{counts['attempted']} not confirmed, over its limit of {limit} %")
+            if isinstance(workload, dict) and workload.get("complete") is not True:
+                problems.append(f"step {name}: a passing run whose workload is not complete "
+                                f"(ended by {workload.get('stop_reason')})")
+            if fixed is not None and counts["attempted"] != fixed:
+                problems.append(f"step {name}: {fixed} transactions are asked for; this passing run "
+                                f"sent {counts['attempted']}")
+    comparison = result.get("comparison")
+    if isinstance(comparison, dict) and "verdict" in comparison:
+        # A run that was compared is held to its comparison: the outcome says the stricter of the two.
+        held = {"FAIL": "FAIL", "NOT DECIDED": "NOT DECIDED", "NOT COMPARABLE": "NOT DECIDED"}.get(
+            comparison["verdict"], result.get("outcome"))
+        if result.get("outcome") != held:
+            problems.append(f"the file says outcome {result.get('outcome')} and its comparison "
+                            f"{comparison['verdict']}: the outcome must say {held}")
+        for key in ("reference_run_ids", "headline"):
+            if key not in comparison:
+                problems.append(f"its comparison does not record {key}")
+    checks = result.get("checks")
+    if not isinstance(checks, list) or not checks:
+        problems.append("`checks` is missing")
+    else:
+        failed = [c.get("id") for c in checks if isinstance(c, dict) and not c.get("pass")]
+        if passed and (failed or result.get("error") or result.get("interrupted")):
+            problems.append("the file says PASS while " + (
+                f"check {', '.join(map(str, failed))} failed" if failed
+                else "it carries an error or was interrupted"))
+        if passed is False and result.get("error") is None and not result.get("interrupted") and not failed \
+                and isinstance(checks, list) and checks:
+            problems.append("the file says FAIL while every check passed and it carries no error")
+    return problems

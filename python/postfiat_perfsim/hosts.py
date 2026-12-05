@@ -8,6 +8,7 @@ covered by unit tests with a recording runner.
 from __future__ import annotations
 
 import json
+import re
 import shlex
 import shutil
 import subprocess
@@ -17,6 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from . import SCHEMA_INVENTORY
+from .txkit import now_ms
 
 Runner = Callable[..., subprocess.CompletedProcess]
 REQUIRED_TOOLS = ("bash", "setsid", "nohup", "timeout", "tar", "sha256sum", "install", "ps",
@@ -66,9 +68,10 @@ class Host:
                                 f"{type(error).__name__}\n  script: {script[:300]}") from error
             return ""
         if check and result.returncode != 0:
+            # What the host said is the reason: on stderr, or on stdout when a script of the run's reports.
+            said = ((result.stderr or "").strip()[-800:] + "\n" + (result.stdout or "").strip()[-400:]).strip()
             raise HostError(
-                f"{self.name}: command failed ({result.returncode}): "
-                f"{(result.stderr or '').strip()[-800:]}\n  script: {script[:400]}")
+                f"{self.name}: command failed ({result.returncode}): {said}\n  script: {script[:400]}")
         return result.stdout or ""
 
     def put(self, local: Path, remote: str, *, timeout: float = 900.0) -> None:
@@ -87,6 +90,14 @@ class Host:
         it with its children. With `max_seconds` it runs under `timeout`: if the
         simulator dies without stopping it (a kill -9, a lost machine), the
         service still ends on its own.
+
+        The pid of the session leader goes to `<work_dir>/<name>.pid`, and
+        `<work_dir>/<name>.start` says who that process is: its pid, the time
+        it started at (field 22 of `/proc/<pid>/stat`, fixed for the life of the
+        process) and the session it leads. A later `stop` signals it only while
+        all three still match: a pid handed on to another process is never
+        signalled. When the process does not become the leader of its own
+        session, no identity is written and the run fails at `spawn`.
         """
 
         assignments = " ".join(f"{key}={shlex.quote(value)}" for key, value in (env or {}).items())
@@ -97,42 +108,116 @@ class Host:
         # `;` and not `&&`: the background job must be the service alone, with
         # its own redirections, or a waiting shell keeps the caller's pipes open.
         return (f"cd {work} || exit 1; {assignments} setsid nohup {command} "
-                f"> {shlex.quote(name)}.log 2>&1 < /dev/null & echo $! > {work}/{shlex.quote(name)}.pid")
+                f"> {shlex.quote(name)}.log 2>&1 < /dev/null & echo $! > {work}/{shlex.quote(name)}.pid\n"
+                f"pid=$(cat {work}/{shlex.quote(name)}.pid)\n"
+                # up to five seconds for setsid to hand the process its own session
+                f"i=0; while [ $i -lt 100 ]; do "
+                f"sid=$(awk '{{print $6}}' /proc/$pid/stat 2>/dev/null); "
+                f"[ \"$sid\" = \"$pid\" ] && break; i=$((i+1)); sleep 0.05; done\n"
+                f"start=$(awk '{{print $22}}' /proc/$pid/stat 2>/dev/null)\n"
+                f"printf '%s %s %s\\n' \"$pid\" \"${{start:-?}}\" \"${{sid:-?}}\" "
+                f"> {work}/{shlex.quote(name)}.start")
 
     def spawn(self, name: str, argv: Sequence[str], *, env: dict[str, str] | None = None,
               max_seconds: int | None = None) -> None:
-        """Start a detached service; its pid goes to `<work_dir>/<name>.pid`."""
+        """Start a detached service; its pid and identity go to `<work_dir>/<name>.*`.
+        Fails when no session leader was recorded."""
 
         self.sh(self.spawn_script(name, argv, env=env, max_seconds=max_seconds), timeout=60.0)
+        identity = self.identity(name)
+        if identity is None:
+            self.sh(f"rm -f {shlex.quote(f'{self.work_dir}/{name}.pid')}", timeout=30.0, check=False)
+            raise HostError(f"{self.name}: the service `{name}` left no session leader to record: "
+                            "it ended at once, or it did not get a session of its own. Nothing can "
+                            f"tell it from another process later, so the run stops here; "
+                            f"see {self.work_dir}/{name}.log")
 
-    def stop_script(self, name: str, signal_name: str = "TERM") -> str:
-        """Signal the whole session of a service started by `spawn`; never fails."""
+    def identity_script(self, name: str) -> str:
+        """Shell text that reads a service's identity file and prints one word
+        for the process it named: `ours` while it is still that process and
+        running, `gone` when no such process exists, `reused` when the pid now
+        belongs to another process, `zombie` when it has ended and waits to be
+        reaped, `unrecorded` when the file says nothing (no file, or no start
+        time). It leaves `pid`, `start` and `sid` set for what follows, and
+        exits with status 3 on `unrecorded`."""
 
         pid_file = shlex.quote(f"{self.work_dir}/{name}.pid")
-        return (f"if [ -f {pid_file} ]; then pid=$(cat {pid_file}); "
-                f"kill -{signal_name} -- -$pid 2>/dev/null || kill -{signal_name} $pid 2>/dev/null; fi; true")
+        id_file = shlex.quote(f"{self.work_dir}/{name}.start")
+        return (f"if [ ! -f {pid_file} ]; then echo unrecorded; exit 3; fi; "
+                f"read pid start sid 2>/dev/null < {id_file}; "
+                f"if [ -z \"$pid\" ] || [ -z \"$start\" ] || [ \"$start\" = \"?\" ] || [ -z \"$sid\" ]; "
+                f"then echo unrecorded; exit 3; fi; "
+                f"now=$(awk '{{print $22}}' /proc/$pid/stat 2>/dev/null); "
+                f"proc_state=$(awk '{{print $3}}' /proc/$pid/stat 2>/dev/null); "
+                f"if [ -z \"$now\" ]; then state=gone; elif [ \"$now\" != \"$start\" ]; then state=reused; "
+                f"elif [ \"$proc_state\" = Z ]; then state=zombie; else state=ours; fi; echo $state")
+
+    def stop_script(self, name: str, signal_name: str = "TERM") -> str:
+        """Signal the session of a service started by `spawn`.
+
+        Only the process the run recorded is signalled, and only while it is
+        still that process. A service that is gone, or whose pid was handed on
+        to another process, is left alone and the script succeeds. A service
+        whose identity was never recorded is not signalled: the script fails
+        with status 3, so nobody has to guess whether a bare pid is still ours.
+        With KILL the script then waits for the session to be empty and fails
+        (status 1) while a process of it is still there."""
+
+        # After KILL: wait until no live process is left in the session. Members
+        # that outlived their leader are found by the session id and killed too;
+        # the pid is never used for that once another process owns it.
+        after_kill = ("left=1; i=0; while [ $i -lt 60 ]; do "
+                      f"left=$(ps -o pid=,stat= -s \"$sid\" 2>/dev/null | awk '$2 !~ /^Z/{{n++}} END{{print n+0}}'); "
+                      "[ \"$left\" = \"0\" ] && break; i=$((i+1)); "
+                      f"for p in $(ps -o pid=,stat= -s \"$sid\" 2>/dev/null | awk '$2 !~ /^Z/{{print $1}}'); do "
+                      "kill -KILL \"$p\" 2>/dev/null; done; sleep 0.2; done; "
+                      "if [ \"$left\" != \"0\" ]; then "
+                      "echo \"still running: $(ps -o pid=,args= -s \"$sid\" 2>/dev/null | head -n 5)\"; exit 1; fi")
+        return (self.identity_script(name) + "; if [ \"$state\" = unrecorded ]; then exit 3; fi; "
+                "if [ \"$state\" = ours ]; then "
+                f"kill -{signal_name} -- -\"$sid\" 2>/dev/null; kill -{signal_name} \"$pid\" 2>/dev/null; fi; "
+                + (after_kill if signal_name.upper() == "KILL" else "exit 0"))
 
     def stop(self, name: str, signal_name: str = "TERM") -> None:
         self.sh(self.stop_script(name, signal_name), timeout=60.0, check=False)
 
     def alive(self, name: str) -> bool:
-        pid_file = shlex.quote(f"{self.work_dir}/{name}.pid")
-        out = self.sh(f"kill -0 $(cat {pid_file} 2>/dev/null) 2>/dev/null && echo up || echo down",
-                      timeout=30.0, check=False)
-        return out.strip() == "up"
+        """Is the service the run recorded still that process and running? A pid
+        that was reused, a process that is gone and a zombie are all `down`."""
 
-    def read_facts(self) -> dict[str, Any]:
-        """CPU model, cores, memory, kernel and a hash of the machine id."""
+        out = self.sh(self.identity_script(name), timeout=30.0, check=False)
+        return out.strip() == "ours"
 
-        out = self.sh(
+    def identity_read_script(self, name: str) -> str:
+        """Reads a service's identity file. A command of its own that always
+        answers when the host does (`none` when the file is not there), so a
+        host that cannot be reached is an error and not "no identity"."""
+        record = shlex.quote(f"{self.work_dir}/{name}.start")
+        return f"if [ -f {record} ]; then cat {record}; else echo none; fi"
+
+    def identity(self, name: str) -> dict[str, Any] | None:
+        """The recorded identity of a service: pid, start time and the session
+        it leads, or None when none was written (no file, or the process did
+        not become the leader of its own session)."""
+
+        out = self.sh(self.identity_read_script(name), timeout=30.0).split()
+        if len(out) != 3 or not all(part.isdigit() for part in out) or out[0] != out[2]:
+            return None
+        return {"pid": int(out[0]), "starttime": int(out[1]), "session": int(out[2])}
+
+    def facts_script(self) -> str:
+        """CPU model, cores, memory, kernel, a hash of the machine id and whether
+        the clock is synchronised. Read-only."""
+        return (
             "printf 'cpu_model=%s\\n' \"$(awk -F: '/model name/{print $2; exit}' /proc/cpuinfo | sed 's/^ *//')\"; "
             "printf 'vcpus=%s\\n' \"$(nproc)\"; "
             "printf 'memory_kb=%s\\n' \"$(awk '/^MemTotal:/{print $2}' /proc/meminfo)\"; "
             "printf 'kernel=%s\\n' \"$(uname -r)\"; "
             "printf 'machine_id_sha256=%s\\n' \"$(sha256sum /etc/machine-id 2>/dev/null | cut -c1-16)\"; "
-            "printf 'clock_sync=%s\\n' \"$(timedatectl show -p NTPSynchronized --value 2>/dev/null || echo unknown)\"",
-            timeout=60.0, check=False)
-        return parse_facts(out)
+            "printf 'clock_sync=%s\\n' \"$(timedatectl show -p NTPSynchronized --value 2>/dev/null || echo unknown)\"")
+
+    def read_facts(self) -> dict[str, Any]:
+        return parse_facts(self.sh(self.facts_script(), timeout=60.0, check=False))
 
     def clock_offset_ms(self, tries: int = 5) -> dict[str, Any]:
         """This host's clock against the client's, measured from the client.
@@ -154,31 +239,58 @@ class Host:
             offset = (int(out) - (before + after) / 2.0) / 1e6
             if best is None or round_trip < best["round_trip_ms"]:
                 best = {"offset_ms": round(offset, 1), "uncertainty_ms": round(round_trip / 2.0, 1),
-                        "round_trip_ms": round(round_trip, 1)}
-        return best or {"offset_ms": None, "uncertainty_ms": None, "round_trip_ms": None}
+                        "round_trip_ms": round(round_trip, 1),
+                        # The client's time at the reading: what a later correction needs.
+                        "client_unix_ms": int((before + after) / 2e6)}
+        return best or {"offset_ms": None, "uncertainty_ms": None, "round_trip_ms": None,
+                        "client_unix_ms": None}
 
     def preflight_script(self, ports: Sequence[int]) -> str:
-        """Facts a host must show before anything is copied to it. Read-only."""
+        """Facts a host must show before anything is copied to it. Read-only.
+
+        Every probe answers with a value or says that it could not. A count
+        needs its tool: the node processes are counted with `ps`, and the
+        listening ports with `ss` or `netstat`; when neither is there the
+        answer is `unknown`, which is a refusal and not a clean host. Free disk
+        is read on the nearest folder that exists above the run's folder, which
+        does not exist yet at the first run."""
 
         work = shlex.quote(self.work_dir)
         tools = " ".join(REQUIRED_TOOLS)
         port_pattern = "|".join(f":{port}$" for port in ports)
         return (
             "printf 'machine_id_sha256=%s\\n' \"$(sha256sum /etc/machine-id 2>/dev/null | cut -c1-16)\"; "
-            "printf 'node_processes=%s\\n' \"$(pgrep -c -x postfiat-node 2>/dev/null; true)\"; "
+            "if command -v ps >/dev/null 2>&1; then "
+            "printf 'node_processes=%s\\n' \"$(ps -eo comm= 2>/dev/null "
+            "| awk '$1==\"postfiat-node\"{n++} END{print n+0}')\"; "
+            "else printf 'node_processes=unknown\\n'; fi; "
             f"missing=; for tool in {tools}; do command -v $tool >/dev/null 2>&1 || missing=\"$missing $tool\"; done; "
-            "printf 'missing_tools=%s\\n' \"$missing\"; "
+            "printf 'missing_tools=%s\\n' \"${missing:-none}\"; "
+            f"if [ -d {work} ] && [ -r {work} ] && [ -x {work} ]; then "
             f"printf 'work_dir_entries=%s\\n' \"$(ls -A {work} 2>/dev/null | wc -l)\"; "
-            f"printf 'free_kb=%s\\n' \"$(df -Pk $(dirname {work}) 2>/dev/null | awk 'NR==2{{print $4}}')\"; "
-            "printf 'ports_in_use=%s\\n' \"$( (ss -Hltn 2>/dev/null || netstat -ltn 2>/dev/null) "
-            f"| awk '{{print $4}}' | grep -E -c '{port_pattern}')\""
+            f"elif [ -d {work} ]; then printf 'work_dir_entries=unreadable\\n'; "
+            f"else printf 'work_dir_entries=absent\\n'; fi; "
+            f"d=$(dirname {work}); while [ ! -d \"$d\" ]; do p=$(dirname \"$d\"); "
+            "[ \"$p\" = \"$d\" ] && break; d=$p; done; "
+            "printf 'disk_probe_dir=%s\\n' \"$d\"; "
+            "printf 'free_kb=%s\\n' \"$(df -Pk \"$d\" 2>/dev/null | awk 'NR==2{{print $4}}')\"; "
+            "if command -v ss >/dev/null 2>&1; then listing=$(ss -Hltn 2>/dev/null); ports_tool=ss; "
+            "elif command -v netstat >/dev/null 2>&1; then listing=$(netstat -ltn 2>/dev/null); ports_tool=netstat; "
+            "else listing=; ports_tool=none; fi; "
+            "printf 'ports_tool=%s\\n' \"$ports_tool\"; "
+            "if [ -n \"$listing\" ]; then "
+            f"printf 'ports_in_use=%s\\n' \"$(printf '%s\\n' \"$listing\" | awk '{{print $4}}' "
+            f"| grep -E -c '{port_pattern}')\"; else printf 'ports_in_use=unknown\\n'; fi"
         )
 
     def remove_script(self) -> str:
-        """Delete this run's folder on the host, and its parent if that is now empty."""
+        """Delete this run's folder on the host, and its parent if that is now
+        empty. Fails (status 1) while the folder is still there."""
 
         work = shlex.quote(self.work_dir)
-        return f"rm -rf -- {work}; rmdir -- $(dirname {work}) 2>/dev/null; true"
+        return (f"rm -rf -- {work} 2>&1; if [ -e {work} ]; then "
+                f"echo \"not removed: {self.work_dir}\"; ls -la {work} 2>/dev/null | head -n 5; exit 1; fi; "
+                f"rmdir -- $(dirname {work}) 2>/dev/null; true")
 
     def state(self) -> dict[str, Any]:
         """What `stop RUN` needs to reach this host again from the run folder alone."""
@@ -187,16 +299,23 @@ class Host:
                 "work_dir": self.work_dir}
 
 
+NUMBER_FACTS = ("vcpus", "memory_kb", "node_processes", "work_dir_entries", "free_kb", "ports_in_use")
+# A preflight answer that is missing, or not a number where a number is
+# expected, is not a clean answer: each of these must have been read.
+REQUIRED_PREFLIGHT_FACTS = ("machine_id_sha256", "node_processes", "missing_tools",
+                            "work_dir_entries", "free_kb", "ports_in_use")
+
+
 def parse_facts(text: str) -> dict[str, Any]:
     facts: dict[str, Any] = {}
-    numbers = ("vcpus", "memory_kb", "node_processes", "work_dir_entries", "free_kb", "ports_in_use")
     for line in text.splitlines():
         key, sep, value = line.partition("=")
         if not sep:
             continue
         value = value.strip()
-        if key in numbers:
-            facts[key] = int(value) if value.isdigit() else None
+        if key in NUMBER_FACTS:
+            # A probe that could not answer names the word it printed (`unknown`, `unreadable`).
+            facts[key] = int(value) if value.lstrip("-").isdigit() else (value or None)
         else:
             facts[key] = value or None
     return facts
@@ -224,7 +343,7 @@ class LocalHost(Host):
         return True
 
     def clock_offset_ms(self, tries: int = 1) -> dict[str, Any]:
-        return {"offset_ms": 0.0, "uncertainty_ms": 0.0, "round_trip_ms": 0.0}
+        return {"offset_ms": 0.0, "uncertainty_ms": 0.0, "round_trip_ms": 0.0, "client_unix_ms": now_ms()}
 
 
 @dataclass
@@ -244,8 +363,23 @@ class SshHost(Host):
     ssh_options: tuple[str, ...] = ()
     known_hosts_file: str | None = None
 
+    # Options every client (ssh, scp and a forward) gets, before the
+    # inventory's own. The pinned file of the run is the only place a host key
+    # is trusted: the system-wide and the user's known-hosts files, and every
+    # ssh config file, are left out, and no connection made outside this run is
+    # reused, since a reused connection was checked when it was made, not now.
+    PINNING_OPTIONS = ("-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+                       "-o", "GlobalKnownHostsFile=/dev/null",
+                       "-o", "ControlMaster=no", "-o", "ControlPath=none",
+                       "-o", "ControlPersist=no")
+    # What an inventory may not set: each would add a source of trust or a
+    # reused connection beside the pin.
+    FORBIDDEN_OPTIONS = ("stricthostkeychecking", "userknownhostsfile", "globalknownhostsfile",
+                         "knownhostscommand", "hostkeyalias", "controlmaster", "controlpath",
+                         "controlpersist", "verifyhostkeydns")
+
     def _options(self, port_flag: str) -> list[str]:
-        options = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+        options = ["-F", "/dev/null", *self.PINNING_OPTIONS,
                    "-o", f"UserKnownHostsFile={self.known_hosts_file or '/dev/null'}",
                    "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15",
                    "-o", "ServerAliveCountMax=3"]
@@ -368,6 +502,7 @@ def parse_inventory(data: Any) -> Inventory:
     for index, host in enumerate(hosts):
         if not isinstance(host, dict):
             raise InventoryError(f"host {index} must be an object")
+        entry_address_default = host.get("address", "")   # the peer address validators dial, when not given
         unknown = set(host) - INVENTORY_HOST_KEYS
         if unknown:
             raise InventoryError(f"host {index}: unknown keys {sorted(unknown)}")
@@ -379,6 +514,11 @@ def parse_inventory(data: Any) -> Inventory:
                        "without the host name: `ssh-ed25519 AAAA…`)" if key == "host_key" else ""))
         if any(ch.isspace() or ch in "'\"`$;|&<>" for ch in host["name"] + host["address"]):
             raise InventoryError(f"host {index}: name and address must not hold shell characters")
+        peer = host.get("p2p_address", entry_address_default)
+        if not isinstance(peer, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.:_-]*", peer):
+            # It goes into a shell command on every other host: a host name or an address, nothing else.
+            raise InventoryError(f"host {index}: `p2p_address` must be a host name or an IP address "
+                                 "(letters, digits, dots, colons, hyphens and underscores only)")
         parts = host["host_key"].split()
         if len(parts) != 2 or parts[0] not in HOST_KEY_TYPES or not parts[1].replace(
                 "+", "").replace("/", "").replace("=", "").isalnum():
@@ -394,9 +534,13 @@ def parse_inventory(data: Any) -> Inventory:
     if not isinstance(ssh, dict) or set(ssh) - {"user", "port", "identity_file", "options"}:
         raise InventoryError("`ssh` may hold user, port, identity_file and options only")
     for option in ssh.get("options", ()):
-        if option.split("=")[0].strip().lower() in ("stricthostkeychecking", "userknownhostsfile"):
-            raise InventoryError("host keys are pinned from `host_key`; do not set "
-                                 "StrictHostKeyChecking or UserKnownHostsFile in `ssh.options`")
+        if not isinstance(option, str) or "=" not in option:
+            raise InventoryError("`ssh.options` are `Name=value` strings")
+        keyword = option.split("=")[0].strip().lower()
+        if keyword in SshHost.FORBIDDEN_OPTIONS:
+            raise InventoryError(
+                f"`{option}` is not allowed in `ssh.options`: host keys are trusted from `host_key` "
+                "alone and connections are not reused (the simulator sets these itself)")
     remote_dir = data.get("remote_dir", "/var/tmp/postfiat-perfsim")
     if not isinstance(remote_dir, str) or not remote_dir.startswith("/") or remote_dir in ("/", "/var", "/home"):
         raise InventoryError("`remote_dir` must be an absolute folder of its own")
@@ -448,14 +592,22 @@ def preflight_problems(hosts: Sequence[Host], facts: Sequence[dict[str, Any]], *
                        min_free_kb: int = 2_000_000) -> list[str]:
     """Why a set of hosts may not be used. Empty when every host is a distinct,
     reachable, empty machine with what a run needs, and the machine the
-    inventory expects."""
+    inventory expects.
+
+    Every probe must have answered. A fact that is missing, or that says it
+    could not be read, is a refusal: a host on which nothing could be read is
+    not a clean host."""
 
     problems = []
     seen: dict[str, str] = {}
     for host, fact in zip(hosts, facts):
-        if not fact or not fact.get("machine_id_sha256"):
+        if not isinstance(fact, dict) or not fact.get("machine_id_sha256"):
             problems.append(f"{host.name} ({host.address}): not reachable, or it has no machine id")
             continue
+        unread = [name for name in REQUIRED_PREFLIGHT_FACTS if fact.get(name) is None]
+        if unread:
+            problems.append(f"{host.name}: the preflight could not read {', '.join(unread)} "
+                            "(a probe that did not answer is not a clean answer)")
         machine = fact["machine_id_sha256"]
         if machine in seen:
             problems.append(f"{host.name} and {seen[machine]} are the same machine "
@@ -465,14 +617,24 @@ def preflight_problems(hosts: Sequence[Host], facts: Sequence[dict[str, Any]], *
         if expected and expected != machine:
             problems.append(f"{host.name}: this is not the machine the inventory names "
                             f"(machine id hash {machine}, expected {expected})")
-        if fact.get("node_processes"):
-            problems.append(f"{host.name}: {fact['node_processes']} postfiat-node process(es) "
+        running = fact.get("node_processes")
+        if running == "unknown":
+            problems.append(f"{host.name}: the postfiat-node processes there could not be counted (no ps)")
+        elif isinstance(running, int) and running > 0:
+            problems.append(f"{host.name}: {running} postfiat-node process(es) "
                             "already run there; the simulator only uses machines that run none")
-        if fact.get("missing_tools"):
+        if fact.get("missing_tools") and fact["missing_tools"] != "none":
             problems.append(f"{host.name}: missing tools: {fact['missing_tools']}")
-        if fact.get("work_dir_entries"):
+        entries = fact.get("work_dir_entries")
+        if isinstance(entries, int) and entries > 0:
             problems.append(f"{host.name}: the run's folder {host.work_dir} is not empty")
-        if fact.get("ports_in_use"):
+        elif entries == "unreadable":
+            problems.append(f"{host.name}: the run's folder {host.work_dir} cannot be read")
+        ports = fact.get("ports_in_use")
+        if ports == "unknown":
+            problems.append(f"{host.name}: no tool there lists the listening ports (ss or netstat), "
+                            "so the run's ports cannot be checked")
+        elif isinstance(ports, int) and ports > 0:
             problems.append(f"{host.name}: a port the run needs is already in use")
         if fact.get("free_kb") is not None and fact["free_kb"] < min_free_kb:
             problems.append(f"{host.name}: {fact['free_kb']} KB free, {min_free_kb} needed")

@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shlex
 import fcntl
+import signal
 import socket
 import subprocess
 import tarfile
@@ -237,6 +239,26 @@ class NodeSettings:
         return changed
 
 
+def process_starttime(pid: int) -> int | None:
+    """When a process on this machine started: field 22 of its `/proc` stat,
+    fixed for the life of the process. None when there is no such process."""
+
+    try:
+        with open(f"/proc/{int(pid)}/stat") as handle:
+            return int(handle.read().rsplit(") ", 1)[1].split()[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def port_closed(port: int) -> bool:
+    return ports_free([port])
+
+
+# The order services are stopped in: the sampler first, then the RPC, which
+# reads the data folder, then the validator that writes it.
+STOP_ORDER = ("sampler", "rpc", "node")
+
+
 @dataclass
 class Chain:
     hosts: Sequence[Host]
@@ -250,9 +272,32 @@ class Chain:
     binary_revision: str | None = None
     build_profile: str | None = None
     service_limit_s: int | None = None
-    tunnels: list[subprocess.Popen] = field(default_factory=list)
+    # The SSH forwards to the validators' RPCs, by host, local port, remote port
+    # and the identity of the client process that holds them.
+    tunnels: list[dict[str, Any]] = field(default_factory=list)
     _endpoints: list[str] = field(default_factory=list)
-    _started: bool = False
+    # What this run made itself, per host, and nothing else is ever touched:
+    # whether it created the host's work folder, and which services it started
+    # there and has not stopped yet.
+    created: list[bool] = field(default_factory=list)
+    started: list[list[str]] = field(default_factory=list)
+    ran: list[set[str]] = field(default_factory=list)          # per host: every service started there
+    stop_problems: list[dict[str, Any]] = field(default_factory=list)
+    # Called whenever `created` or `started` changes: the run rewrites `run-state.json`.
+    on_change: Callable[[], None] | None = None
+    # How an SSH forward is started; the real `ssh` unless a test puts a fake here.
+    open_tunnel: Callable[[Sequence[str]], Any] | None = None
+
+    def __post_init__(self) -> None:
+        self.created = [False] * self.count
+        self.started = [[] for _ in self.hosts]
+        self.ran = [set() for _ in self.hosts]
+        self._tunnel_processes: dict[int, Any] = {}
+
+    def _note_started(self, index: int, name: str) -> None:
+        self.started[index].append(name)
+        self.ran[index].add(name)
+        self._changed()
 
     # -- paths ------------------------------------------------------------
 
@@ -279,6 +324,13 @@ class Chain:
 
     def rpc_port(self, index: int) -> int:
         return self.rpc_base_port + index
+
+    def index_of(self, host: Host) -> int:
+        return next(i for i, mine in enumerate(self.hosts) if mine is host)
+
+    def _changed(self) -> None:
+        if self.on_change is not None:
+            self.on_change()
 
     # -- commands (pure: unit-tested) -------------------------------------
 
@@ -348,6 +400,26 @@ class Chain:
         ]
         return "; ".join(lines)
 
+    def make_folder_script(self, index: int) -> str:
+        """Create the host's work folder. On a machine it must not exist: a
+        folder that is there is not this run's, empty or not, and the run fails
+        rather than write into it or ever remove it."""
+
+        host = self.hosts[index]
+        work = shlex.quote(host.work_dir)
+        if host.kind == "local":
+            return f"mkdir -p {work}/bin && chmod 0700 {work}"
+        parent = shlex.quote(str(Path(host.work_dir).parent))
+        return (f"mkdir -p -- {parent} && mkdir -m 0700 {work} && mkdir {work}/bin")
+
+    def clear_ready_script(self, index: int) -> str:
+        work = shlex.quote(self.hosts[index].work_dir)
+        return f"rm -f {work}/node.ready.json {work}/rpc.ready.json"
+
+    def ready_count_script(self, index: int) -> str:
+        work = shlex.quote(self.hosts[index].work_dir)
+        return f"ls {work}/node.ready.json {work}/rpc.ready.json 2>/dev/null | wc -l"
+
     # -- life cycle -------------------------------------------------------
 
     def _local(self, *args: str, timeout: float = 900.0) -> str:
@@ -374,6 +446,7 @@ class Chain:
         self.genesis_hash = report.get("genesis_hash")
         self.binary_revision = report.get("build_git_revision")
         self.build_profile = report.get("build_profile")
+        self.protocol_version = report.get("protocol_version")
         self._local("snapshot-export", "--data-dir", str(seed), "--snapshot-dir",
                     str(self.genesis_dir / "snapshot"))
         with tarfile.open(self.genesis_dir / "snapshot.tar.gz", "w:gz") as archive:
@@ -402,7 +475,8 @@ class Chain:
 
     def preflight(self, *, parallel: int = 8) -> list[str]:
         """MACHINES mode, before anything is copied: is every host a distinct,
-        reachable, empty machine with the tools a run needs? Read-only."""
+        reachable, empty machine with the tools a run needs? Read-only: no
+        command of it writes anything on a host."""
 
         def ask(index: int) -> dict[str, Any]:
             host = self.hosts[index]
@@ -417,9 +491,10 @@ class Chain:
 
     def _deploy_one(self, index: int, binary_sha256: str) -> None:
         host = self.hosts[index]
-        # 0700: the folder holds the chain's key file.
-        host.sh(f"mkdir -p {shlex.quote(host.work_dir)}/bin && chmod 0700 {shlex.quote(host.work_dir)}",
-                timeout=60.0)
+        # The folder is this run's from the moment this succeeds, and not before.
+        host.sh(self.make_folder_script(index), timeout=60.0)
+        self.created[index] = True
+        self._changed()
         key_file = self.genesis_dir / "validator-0" / "validator_keys.json"
         if key_file.exists():
             key_file.chmod(0o600)   # the copy keeps the mode, so it is never readable on the way
@@ -432,13 +507,21 @@ class Chain:
         with ThreadPoolExecutor(max_workers=parallel) as pool:
             list(pool.map(lambda index: self._deploy_one(index, binary_sha256), range(self.count)))
 
+    def _start_services(self, ready_timeout_s: float) -> None:
+        for index, host in enumerate(self.hosts):
+            host.sh(self.clear_ready_script(index), timeout=30.0)
+        for name, argv_of in (("node", self.node_argv), ("rpc", self.rpc_argv)):
+            for index, host in enumerate(self.hosts):
+                host.spawn(name, argv_of(index), env=self.node_env(index) if name == "node" else None,
+                           max_seconds=self.service_limit_s)
+                self._note_started(index, name)
+        self._wait_ready(ready_timeout_s)
+
     def _wait_ready(self, ready_timeout_s: float) -> None:
         deadline = time.monotonic() + ready_timeout_s
-        for host in self.hosts:
-            work = shlex.quote(host.work_dir)
+        for index, host in enumerate(self.hosts):
             while True:
-                out = host.sh(f"ls {work}/node.ready.json {work}/rpc.ready.json 2>/dev/null | wc -l",
-                              timeout=30.0, check=False)
+                out = host.sh(self.ready_count_script(index), timeout=30.0, check=False)
                 if out.strip() == "2":
                     break
                 if not host.alive("node") or not host.alive("rpc"):
@@ -448,38 +531,36 @@ class Chain:
                     raise ChainError(f"{host.name} was not ready after {ready_timeout_s:.0f} s")
                 time.sleep(0.5)
 
-    def _start_services(self, ready_timeout_s: float) -> None:
-        for host in self.hosts:
-            work = shlex.quote(host.work_dir)
-            host.sh(f"rm -f {work}/node.ready.json {work}/rpc.ready.json", timeout=30.0)
-        self._started = True
-        for index, host in enumerate(self.hosts):
-            host.spawn("node", self.node_argv(index), env=self.node_env(index),
-                       max_seconds=self.service_limit_s)
-        for index, host in enumerate(self.hosts):
-            host.spawn("rpc", self.rpc_argv(index), max_seconds=self.service_limit_s)
-        self._wait_ready(ready_timeout_s)
+    def _forget(self, host: Host, name: str) -> None:
+        index = self.index_of(host)
+        if name in self.started[index]:
+            self.started[index].remove(name)
+            self._changed()
 
     def _stop_one(self, host: Host, names: Sequence[str], problems: list[dict[str, Any]],
                   wait_s: float = 30.0) -> None:
-        """Stop the named services of one host: TERM, wait, KILL. Every failure
-        is recorded and none stops the work on this or another host."""
+        """Stop the named services of one host: TERM, wait, KILL, and a check
+        that nothing of their sessions is left. Every failure is recorded and
+        none stops the work on this or another host."""
 
         for name in names:
             try:
-                host.sh(host.stop_script(name, "TERM"), timeout=30.0)
+                host.sh(host.stop_script(name, "TERM"), timeout=60.0)
             except HostError as error:
                 problems.append({"host": host.name, "phase": f"stop {name}", "error": str(error)[:200]})
         deadline = time.monotonic() + wait_s
         for name in names:
             while time.monotonic() < deadline and host.alive(name):
                 time.sleep(0.3)
+        for name in names:
             try:
-                host.sh(host.stop_script(name, "KILL"), timeout=30.0)
+                host.sh(host.stop_script(name, "KILL"), timeout=60.0)
             except HostError as error:
                 problems.append({"host": host.name, "phase": f"kill {name}", "error": str(error)[:200]})
+            else:
+                self._forget(host, name)   # verified gone: `stop RUN` has nothing left to do there
 
-    def _stop_services(self, names: Sequence[str] = ("rpc", "node")) -> list[dict[str, Any]]:
+    def _stop_services(self, names: Sequence[str] = STOP_ORDER[1:]) -> list[dict[str, Any]]:
         problems: list[dict[str, Any]] = []
         with ThreadPoolExecutor(max_workers=8) as pool:
             list(pool.map(lambda host: self._stop_one(host, names, problems), self.hosts))
@@ -492,12 +573,15 @@ class Chain:
     def start_samplers(self) -> None:
         for index, host in enumerate(self.hosts):
             host.spawn("sampler", self.sampler_argv(index), max_seconds=self.service_limit_s)
+            self._note_started(index, "sampler")
 
     def stop_samplers(self) -> None:
-        """Before the blocks are read back: that read is the tool's own load."""
+        """Before the blocks are read back: that read is the tool's own load.
+        What could not be stopped is kept for the result (check C10)."""
 
-        for host in self.hosts:
-            host.stop("sampler")
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(lambda host: self._stop_one(host, ("sampler",), self.stop_problems, wait_s=5.0),
+                          self.hosts))
 
     def rebuild_script(self, index: int, tip_hash: str, state_root: str) -> str:
         host = self.hosts[index]
@@ -550,14 +634,24 @@ class Chain:
         return {"activated_at_height": 2, "backend": (states[0].get("storage") or {}).get("backend"),
                 "expected_loop_starts": 2}
 
+    def _start_tunnel(self, argv: Sequence[str], host: Host, local_port: int, remote_port: int) -> Any:
+        opener = self.open_tunnel or (lambda command: subprocess.Popen(
+            command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        process = opener(argv)
+        entry = {"host": host.name, "local_port": local_port, "remote_port": remote_port,
+                 "pid": process.pid, "starttime": process_starttime(process.pid)}
+        self.tunnels.append(entry)
+        self._tunnel_processes[local_port] = process
+        self._changed()
+        return process
+
     def _open_endpoints(self, *, forward_timeout_s: float = 30.0) -> None:
         self._endpoints = []
         for index, host in enumerate(self.hosts):
             if isinstance(host, SshHost):
                 local_port = free_port(31000 + 20 * index)
-                self.tunnels.append(subprocess.Popen(
-                    host.tunnel_argv(local_port, self.rpc_port(index)),
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+                process = self._start_tunnel(host.tunnel_argv(local_port, self.rpc_port(index)),
+                                             host, local_port, self.rpc_port(index))
                 self._endpoints.append(f"127.0.0.1:{local_port}")
                 # The forward is used only once it accepts a connection.
                 deadline = time.monotonic() + forward_timeout_s
@@ -566,7 +660,7 @@ class Chain:
                         socket.create_connection(("127.0.0.1", local_port), timeout=2.0).close()
                         break
                     except OSError:
-                        if time.monotonic() > deadline or self.tunnels[-1].poll() is not None:
+                        if time.monotonic() > deadline or process.poll() is not None:
                             raise ChainError(f"{host.name}: the SSH forward to its RPC did not come up")
                         time.sleep(0.3)
             else:
@@ -576,23 +670,89 @@ class Chain:
     def endpoints(self) -> list[str]:
         return list(self._endpoints)
 
+    def close_tunnel(self, entry: dict[str, Any], *, wait_s: float = 10.0) -> str | None:
+        """End one SSH forward of this run, and say so if its port is still held.
+        The process is signalled only while it is still the one that was started."""
+
+        pid, starttime = entry.get("pid"), entry.get("starttime")
+        process = self._tunnel_processes.pop(entry.get("local_port"), None)
+        if starttime is not None and process_starttime(pid) == starttime:
+            try:
+                if process is not None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=wait_s)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=10)
+                else:
+                    # The run that started it is gone, and with it the one who could wait for it.
+                    os.kill(pid, signal.SIGTERM)
+                    deadline = time.monotonic() + wait_s
+                    while process_starttime(pid) == starttime and time.monotonic() < deadline:
+                        time.sleep(0.1)
+                    if process_starttime(pid) == starttime:
+                        os.kill(pid, signal.SIGKILL)
+                        time.sleep(0.2)
+            except OSError as error:
+                return f"{type(error).__name__}: {error}"[:200]
+        if entry.get("local_port") and not port_closed(entry["local_port"]):
+            return f"127.0.0.1:{entry['local_port']} is still held after the forward was ended"
+        self.tunnels.remove(entry)
+        self._changed()
+        return None
+
+    def close_tunnels(self, problems: list[dict[str, Any]]) -> None:
+        for entry in list(self.tunnels):
+            problem = self.close_tunnel(entry)
+            if problem:
+                problems.append({"host": entry["host"], "phase": "close the RPC forward", "error": problem})
+
     def reachability_script(self, index: int) -> str:
-        """From one validator, can every other validator's p2p port be reached?"""
+        """From one validator, can every other validator's p2p port be reached?
+        Every pair gets a line that says `ok` or `FAIL`, and the last line says
+        the check is done: an answer that lacks any of them is no answer."""
 
         checks = []
         for other, host in enumerate(self.hosts):
             if other == index:
                 continue
             address = host.facts.get("p2p_address", host.address)
-            checks.append(f"timeout 5 bash -c '</dev/tcp/{address}/{self.p2p_port(other)}' "
-                          f"2>/dev/null || echo unreachable={host.name}")
-        return "; ".join(checks) + "; true"
+            checks.append(f"if timeout 5 bash -c '</dev/tcp/{address}/{self.p2p_port(other)}' "
+                          f"2>/dev/null; then echo 'reach {host.name} ok'; "
+                          f"else echo 'reach {host.name} FAIL'; fi")
+        return "; ".join(checks) + f"; echo reach_done {self.count - 1}"
+
+    def reachability_answer(self, index: int, out: str) -> list[str]:
+        """The unreachable validators named by one host's answer. A missing or
+        incomplete answer is an error, never an empty list."""
+
+        host = self.hosts[index]
+        others = [other.name for other in self.hosts if other is not host]
+        answered: dict[str, str] = {}
+        done = 0
+        for line in out.splitlines():
+            parts = line.split()
+            if parts[:1] == ["reach_done"]:
+                done = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else -1
+            elif parts[:1] == ["reach"] and len(parts) == 3:
+                answered[parts[1]] = parts[2]
+        if done != len(others) or set(answered) != set(others):
+            raise ChainError(f"{host.name}: the reachability check did not answer for every other "
+                             f"validator ({len(answered)} of {len(others)} answered, "
+                             f"{'complete' if done == len(others) else 'incomplete'}); an unanswered "
+                             "check is not a pass")
+        return [f"{host.name} cannot reach {name}" for name in others if answered[name] != "ok"]
 
     def unreachable_pairs(self) -> list[str]:
         def ask(index: int) -> list[str]:
-            out = self.hosts[index].sh(self.reachability_script(index), timeout=120.0, check=False)
-            return [f"{self.hosts[index].name} cannot reach {line.split('=', 1)[1]}"
-                    for line in out.splitlines() if line.startswith("unreachable=")]
+            host = self.hosts[index]
+            try:
+                out = host.sh(self.reachability_script(index), timeout=120.0)
+            except HostError as error:
+                raise ChainError(f"{host.name} could not be asked whether it reaches the others: "
+                                 f"{error}") from error
+            return self.reachability_answer(index, out)
 
         with ThreadPoolExecutor(max_workers=8) as pool:
             return [pair for pairs in pool.map(ask, range(self.count)) for pair in pairs]
@@ -613,31 +773,34 @@ class Chain:
         return host.remove_script()
 
     def clean_up(self, destination: Path, *, remove_remote: bool) -> dict[str, Any]:
-        """Stop everything this run started, fetch its records, remove its
-        remote folders. Each host and each phase is guarded on its own: a host
-        that hangs or is gone costs its own records and nothing else.
+        """Stop everything this run started, fetch its records, remove the
+        folders this run made. Each host and each phase is guarded on its own: a
+        host that hangs or is gone costs its own records and nothing else.
+
+        A host on which this run made nothing is not contacted at all: a run
+        that was refused before its deploy neither fetches from a folder that is
+        not its own nor removes it.
 
         Returns what could not be done, per host and phase.
         """
 
-        problems: list[dict[str, Any]] = []
-        for tunnel in self.tunnels:
-            try:
-                tunnel.terminate()
-            except OSError:
-                pass
-        self.tunnels.clear()
+        problems: list[dict[str, Any]] = list(self.stop_problems)
+        self.close_tunnels(problems)
 
         def one(index: int) -> None:
             host = self.hosts[index]
-            if self._started:
-                self._stop_one(host, ("sampler", "rpc", "node"), problems, wait_s=20.0)
+            if not self.created[index]:
+                return
+            names = [name for name in STOP_ORDER if name in self.started[index]]
+            self._stop_one(host, names, problems, wait_s=20.0)
             folder = destination / host.name
             folder.mkdir(parents=True, exist_ok=True)
             for remote, name in self.collect_files(index):
                 try:
-                    if not host.get(remote, folder / name, timeout=300.0, check=False) \
-                            and name in ("loop-events.jsonl", "samples.jsonl") and self._started:
+                    # A record that a service of this run wrote and that is not there is a loss.
+                    wanted = (name == "loop-events.jsonl" and "node" in self.ran[index]) or (
+                        name == "samples.jsonl" and "sampler" in self.ran[index])
+                    if not host.get(remote, folder / name, timeout=300.0, check=False) and wanted:
                         problems.append({"host": host.name, "phase": f"fetch {name}",
                                          "error": "not fetched"})
                 except Exception as error:  # noqa: BLE001 - one file never stops the rest
@@ -649,6 +812,9 @@ class Chain:
                 except HostError as error:
                     problems.append({"host": host.name, "phase": "remove the run's folder",
                                      "error": str(error)[:200]})
+                else:
+                    self.created[index] = False
+                    self._changed()
 
         with ThreadPoolExecutor(max_workers=8) as pool:
             for index, future in enumerate([pool.submit(one, i) for i in range(self.count)]):
@@ -658,57 +824,116 @@ class Chain:
                     problems.append({"host": self.hosts[index].name, "phase": "clean-up",
                                      "error": f"{type(error).__name__}: {error}"[:200]})
         not_cleaned = sorted({p["host"] for p in problems
-                              if p["phase"].startswith(("stop", "kill", "remove", "clean-up"))})
+                              if p["phase"].startswith(("stop", "kill", "remove", "clean-up", "close"))})
         return {"problems": problems, "hosts_not_cleaned": not_cleaned}
 
     def state(self) -> dict[str, Any]:
-        """What `stop RUN` needs, written to the run folder before anything starts."""
+        """What `stop RUN` needs, written to the run folder before anything
+        starts and again whenever it changes: how to reach each host, whether
+        this run made the host's folder (only then may it be removed), which
+        services it started there and has not stopped (only those are
+        signalled), and the forwards it opened on the client."""
 
-        return {"schema": "postfiat-performance-simulator-run-state-v1",
+        return {"schema": "postfiat-performance-simulator-run-state-v2",
                 "chain_id": self.chain_id,
-                "hosts": [host.state() for host in self.hosts],
-                "services": ["sampler", "rpc", "node"]}
+                "hosts": [{**host.state(), "created": self.created[index],
+                           "services": list(self.started[index])}
+                          for index, host in enumerate(self.hosts)],
+                "tunnels": [dict(entry) for entry in self.tunnels]}
 
-    def plan_lines(self, index: int, binary_sha256: str = "<sha256>") -> list[tuple[str, str]]:
-        """Every command a run sends to one validator's machine, in order."""
+    # -- the plan: what a run sends to one host, in the order it sends it ----
+
+    def plan(self, index: int, binary_sha256: str = "<sha256>", ready_timeout_s: float = 900.0
+             ) -> list[tuple[str, list[str], str]]:
+        """Every command a run sends to one validator's machine, in the order
+        `Run.execute` sends it, each with what it is.
+
+        Each line is made by the builder the life cycle itself uses, so the two
+        cannot drift apart. A poll is one line that says how often and how long
+        it repeats (the third item of the line is then `repeated`); a line with
+        `client` is done on the client, not on the host. A value in `<...>` is
+        known only while the run goes.
+        """
 
         host = self.hosts[index]
-        quote = lambda argv: " ".join(shlex.quote(part) for part in argv)  # noqa: E731
-        lines = [("preflight (read-only)", quote(host.argv_for(host.preflight_script(
-                     [self.p2p_port(index), self.rpc_port(index)])))),
-                 ("make the run's folder", quote(host.argv_for(
-                     f"mkdir -p {shlex.quote(host.work_dir)}/bin && chmod 0700 {shlex.quote(host.work_dir)}")))]
+        lines: list[tuple[str, list[str], str]] = []
+
+        def add(title: str, script: str, repeat: str = "") -> None:
+            lines.append((title, host.argv_for(script), repeat))
+
+        def stop(names: Sequence[str], titles: dict[str, str], wait_s: float) -> None:
+            """TERM to each, a poll on each, KILL on each: the order `_stop_one` sends them."""
+            for name in names:
+                add(f"{titles[name]} (TERM)", host.stop_script(name, "TERM"))
+            for name in names:
+                add(f"poll until the {name} service has ended (every 0.3 s, at most {wait_s:.0f} s)",
+                    host.identity_script(name))
+            for name in names:
+                add(f"kill the {name} service if it is still there, and check that nothing of it is left",
+                    host.stop_script(name, "KILL"))
+
+        def start_both() -> None:
+            add("clear the ready files", self.clear_ready_script(index))
+            for name, title in (("node", "start the validator service"), ("rpc", "start the RPC service")):
+                add(title, host.spawn_script(
+                    name, self.node_argv(index) if name == "node" else self.rpc_argv(index),
+                    env=self.node_env(index) if name == "node" else None, max_seconds=self.service_limit_s))
+                add(f"read which process the {name} service is (its pid, start time and session)",
+                    host.identity_read_script(name))
+            add(f"poll until both ready files exist (every 0.5 s, at most {ready_timeout_s:.0f} s)",
+                self.ready_count_script(index), "repeated")
+
+        add("preflight (read-only)", host.preflight_script([self.p2p_port(index), self.rpc_port(index)]))
+        add("make the run's folder (it must not exist there yet)", self.make_folder_script(index))
         for local, remote in self.deploy_files(index):
             if isinstance(host, SshHost):
                 lines.append((f"copy {Path(local).name}",
-                              quote(host.scp_argv(str(local), f"{host.target}:{remote}"))))
+                              host.scp_argv(str(local), f"{host.target}:{remote}"), ""))
             else:
-                lines.append((f"copy {Path(local).name}", f"cp {local} {remote}"))
-        lines.append(("check the binary, import the snapshot",
-                      quote(host.argv_for(self.prepare_script(index, binary_sha256)))))
-        lines.append(("start the validator service", quote(host.argv_for(host.spawn_script(
-            "node", self.node_argv(index), env=self.node_env(index),
-            max_seconds=self.service_limit_s)))))
-        lines.append(("start the RPC service", quote(host.argv_for(host.spawn_script(
-            "rpc", self.rpc_argv(index), max_seconds=self.service_limit_s)))))
-        if self.settings.storage == "transactional":
-            lines.append(("after block 1, services stopped: rebuild the store",
-                          quote(host.argv_for(self.rebuild_script(index, "<tip hash>", "<state root>")))))
-        lines.append(("start the sampler", quote(host.argv_for(host.spawn_script(
-            "sampler", self.sampler_argv(index), max_seconds=self.service_limit_s)))))
-        lines.append(("check the other validators can be reached",
-                      quote(host.argv_for(self.reachability_script(index)))))
+                lines.append((f"copy {Path(local).name}", ["cp", str(local), remote], ""))
+        add("check the binary, import the snapshot", self.prepare_script(index, binary_sha256))
+        add("read the host's facts (CPU, memory, machine id)", host.facts_script())
+        start_both()
         if isinstance(host, SshHost):
-            lines.append(("forward the RPC to this machine",
-                          quote(host.tunnel_argv(31000 + 20 * index, self.rpc_port(index)))))
-        for name in ("sampler", "rpc", "node"):
-            lines.append((f"stop {name}", quote(host.argv_for(host.stop_script(name, "TERM")))))
-            lines.append((f"kill {name} if it is still there",
-                          quote(host.argv_for(host.stop_script(name, "KILL")))))
-        for remote, name in self.collect_files(index):
-            if isinstance(host, SshHost):
-                lines.append((f"fetch {name}", quote(host.scp_argv(
-                    f"{host.target}:{remote}", f"runs/<run id>/validators/{host.name}/{name}"))))
-        if host.kind != "local":
-            lines.append(("remove the run's folder", quote(host.argv_for(self.remove_script(host)))))
+            lines.append(("forward the RPC to this machine (an ssh -N that stays open until the run ends)",
+                          host.tunnel_argv(31000 + 20 * index, self.rpc_port(index)), "client"))
+        add("check that the other validators can be reached", self.reachability_script(index))
+        if self.settings.storage == "transactional":
+            stop(("rpc", "node"), {"rpc": "stop the RPC service for the store change (after block 1)",
+                                   "node": "stop the validator service for the store change (after block 1)"}, 30)
+            add("rebuild the store at the tip of block 1",
+                self.rebuild_script(index, "<tip hash>", "<state root>"))
+            start_both()
+        add("read the clock at the start of the run (five times; the shortest round trip is kept)",
+            "date +%s%N", "repeated")
+        add("start the sampler", host.spawn_script(
+            "sampler", self.sampler_argv(index), max_seconds=self.service_limit_s))
+        add("read which process the sampler is (its pid, start time and session)",
+            host.identity_read_script("sampler"))
+        add("ask whether the validator service is still the process the run started",
+            host.identity_script("node"))
+        add("ask whether the RPC service is still the process the run started",
+            host.identity_script("rpc"))
+        add("read the clock at the end of the run (five times; the shortest round trip is kept)",
+            "date +%s%N", "repeated")
+        stop(("sampler",), {"sampler": "stop the sampler (before the blocks are read back)"}, 5)
+        if isinstance(host, SshHost):
+            lines.append(("close the RPC forward: the ssh -N of this run, found again by its pid and "
+                          "start time", ["kill", "<pid of the forward>"], "client"))
+        stop(("rpc", "node"), {"rpc": "stop the RPC service", "node": "stop the validator service"}, 20)
+        if isinstance(host, SshHost):
+            for remote, name in self.collect_files(index):
+                lines.append((f"fetch {name}", host.scp_argv(
+                    f"{host.target}:{remote}", f"runs/<run id>/validators/{host.name}/{name}"), ""))
+        add("remove the run's folder", self.remove_script(host))
         return lines
+
+    def plan_lines(self, index: int, binary_sha256: str = "<sha256>") -> list[tuple[str, str]]:
+        """The plan of one host as `plan` prints it: (what it is, the command)."""
+
+        out = []
+        for title, argv, repeat in self.plan(index, binary_sha256):
+            note = (" [repeated until it has its answer]" if repeat == "repeated" else
+                    (" [on the client]" if repeat == "client" else ""))
+            out.append((title, " ".join(shlex.quote(part) for part in argv) + note))
+        return out

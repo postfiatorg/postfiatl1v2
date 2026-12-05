@@ -73,6 +73,9 @@ class SendRecord:
     # From the first try to the confirmation, or to the moment the sender gave
     # up, on the monotonic clock: a step of the wall clock is not in it.
     elapsed_ms: int | None = None
+    # Set by the driver on the record it makes for a claim whose sender broke
+    # off: what happened. None on every record a sender wrote itself.
+    detail: str | None = None
 
     def to_json(self) -> dict[str, Any]:
         out = dict(self.__dict__)

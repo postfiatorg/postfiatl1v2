@@ -6,26 +6,41 @@ collected: each test changes one raw record and asserts which check fails.
 Clean-up is tested by running `Run.execute` over real processes and killing the
 command. Every command MACHINES mode sends is checked through a recording
 runner; MACHINES mode itself was never run against real machines.
+
+The second review of the pull request (rv-521-2) found tests that passed while
+the thing they stood for was broken: a step with its records gone, a log with
+no block events, one result file given twice as two references, a plan that did
+not match what a run sends. Each of those now has a test that changes the one
+thing and asserts what must follow.
 """
 
 from __future__ import annotations
 
 import copy
+import datetime as dt
 import json
 import os
+import re
+import shlex
+import shutil
 import signal
 import subprocess
 import sys
 import textwrap
 import time
+import types
 from pathlib import Path
 
 import pytest
 
 from postfiat_perfsim import SCHEMA_INVENTORY, SCHEMA_RESULT, SCHEMA_TEMPLATE, metrics, report
 from postfiat_perfsim import chain as chain_module
+from postfiat_perfsim import runner as runner_module
+# Only names the first version had are imported here: a test of something the
+# second review added imports what it needs itself, so that the whole file can
+# also be run against the old code, where each such test then fails on its own.
 from postfiat_perfsim.chain import (Chain, ChainError, NodeSettings, SAMPLER_SH, PORT_RANGE,
-                                    reserve_base_port)
+                                    reserve_base_port, sha256_file)
 from postfiat_perfsim.cli import main as cli_main
 from postfiat_perfsim.driver import run_closed_loop
 from postfiat_perfsim.hosts import (HostError, InventoryError, LocalHost, host_from_state,
@@ -67,6 +82,14 @@ def test_summarize_gives_no_percentile_of_too_few_values():
     assert summarize([])["median"] is None and summarize([])["count"] == 0
 
 
+def test_summarize_gives_the_two_quartiles():
+    """The lower quartile is what tells a whole run that got slower from one
+    that happens to be slower at its median (compare's gross rule)."""
+    ten = summarize([float(v) for v in range(1, 11)])
+    assert (ten["q1"], ten["median"], ten["q3"]) == (3.0, 5.0, 8.0)
+    assert summarize([])["q1"] is None
+
+
 def test_slopes_and_trend_test():
     assert linear_slope([1, 2, 3, 4], [10, 12, 14, 16]) == pytest.approx(2.0)
     assert linear_slope([2, 2, 2], [1, 2, 3]) is None
@@ -75,6 +98,9 @@ def test_slopes_and_trend_test():
     assert mann_kendall_rising_p(list(range(20, 0, -1))) > 0.99
     assert mann_kendall_rising_p([1, 2, 3]) is None
     assert relative_spread_pct([100.0, 110.0]) == 10.0 and relative_spread_pct([5.0]) is None
+
+
+HEIGHTS = list(range(1, 601))
 
 
 HEIGHTS = list(range(1, 601))
@@ -115,7 +141,6 @@ def test_long_run_needs_enough_blocks():
     out = long_run_check(HEIGHTS[:50], [300.0 + 10 * h for h in HEIGHTS[:50]], min_blocks=200)
     assert out["verdict"] == "too_few_blocks" and out["rise_pct"] is not None
 
-
 # -- a small run, as raw records, for metrics.evaluate ------------------------
 
 def block_event(height, unix_ms, round_ms=300, transactions=1, view=0, apply_ms=20.0):
@@ -124,12 +149,20 @@ def block_event(height, unix_ms, round_ms=300, transactions=1, view=0, apply_ms=
             "round_timings_ms": {"local_apply_ms": apply_ms, "proposal_ms": 30.0}}
 
 
-def stored(height, receipts, votes=(3, 3, 3), pad=0):
+VOTE_FORMAT = "postfiat-consensus-vote-v2"       # the schema a vote carries in a block's quorum certificates
+
+
+def stored(height, receipts, votes=(3, 3, 3), pad=0, algorithm="ML-DSA-65"):
     record = {
         "header": {"height": height, "receipt_count": len(receipts), "proposer": "validator-0",
-                   "view": 0, "certificate": {"votes": [{"v": "x" * 10}] * votes[0]},
-                   "consensus_v2_commit": {"prepare_qc": {"votes": [{"v": "x" * 10}] * votes[1]},
-                                           "precommit_qc": {"votes": [{"v": "x" * 10}] * votes[2]}},
+                   "view": 0,
+                   "certificate": {"votes": [{"v": "x" * 10, "algorithm_id": algorithm}] * votes[0]},
+                   "consensus_v2_commit": {
+                       "schema": "postfiat-consensus-commit-v2",
+                       "prepare_qc": {"votes": [
+                           {"v": "x" * 10, "algorithm_id": algorithm, "schema": VOTE_FORMAT}] * votes[1]},
+                       "precommit_qc": {"votes": [
+                           {"v": "x" * 10, "algorithm_id": algorithm, "schema": VOTE_FORMAT}] * votes[2]}},
                    "pad": "p" * pad},
         "receipt_ids": list(receipts)}
     return metrics.block_facts(record)
@@ -142,6 +175,27 @@ def sample(unix_ms, node_rss=100_000, rpc_rss=20_000, ticks=0, data_kb=1_000, no
                  "cpu_ticks": ticks, "fds": 9} if up else {"up": False})
     return {"unix_ms": unix_ms, "clk_tck": 100, "data_kb": data_kb,
             "node": service(node_up, node_rss, node_hwm), "rpc": service(rpc_up, rpc_rss, rpc_hwm)}
+
+
+SENDER = "pf" + "1" * 40
+
+
+def workload(target, claimed, recorded, *, complete=True, stop_reason="transactions_sent"):
+    """What the driver wrote down while a step ran: what was asked, what was
+    claimed by a sender, what was recorded, and how the step ended."""
+    return {"target": target, "claimed": claimed, "recorded": recorded, "complete": complete,
+            "stop_reason": stop_reason, "worker_errors": 0}
+
+
+def cross_check(step, confirmed, before, after):
+    """The sequence cross-check of a step as a run writes it. `confirmed` is
+    the count for one sender. The old code, which knew only the step's total,
+    gets its own form of the same check: so that a test of something else runs
+    against it and fails on that, not on the fixture."""
+    try:
+        return sequence_cross_check(step, [{"sender": SENDER, "confirmed": confirmed}], before, after)
+    except TypeError:                                   # the first version: one total for the step
+        return sequence_cross_check(step, confirmed, before, after)
 
 
 def small_run(blocks=6, senders=1, long_run=False):
@@ -157,7 +211,8 @@ def small_run(blocks=6, senders=1, long_run=False):
         tx_id = f"tx{height:04d}"
         facts.append(stored(height, [tx_id]))
         records.append({"step": "s", "status": "confirmed", "tx_id": tx_id, "height": height,
-                        "first_try_unix_ms": moment - 900, "submit_unix_ms": moment - 850,
+                        "sender": SENDER, "first_try_unix_ms": moment - 900,
+                        "submit_unix_ms": moment - 850,
                         "confirmed_unix_ms": moment + 100, "ended_unix_ms": moment + 100,
                         "elapsed_ms": 1_000, "refusals": []})
     end_ms = 10_000 + blocks * 1_000
@@ -165,15 +220,16 @@ def small_run(blocks=6, senders=1, long_run=False):
         validator_names=names,
         steps_raw=[{"step": "s", "type": "transfer", "load": "L0", "senders": senders,
                     "benchmark_id": "T1", "note": "n", "long_run": long_run,
-                    "started_unix_ms": 9_000, "ended_unix_ms": end_ms, "stopped_early": False}],
+                    "started_unix_ms": 9_000, "ended_unix_ms": end_ms, "stopped_early": False,
+                    "workload": workload({"transactions": blocks}, blocks, blocks)}],
         tx_records=records, loop_events=events, block_facts_list=facts,
         samples={name: [sample(9_000, ticks=0, data_kb=1_000),
                         sample(end_ms, ticks=100 * blocks, data_kb=1_000 + 400 * blocks)]
                  for name in names},
         end_state={"height": blocks, "heights": [blocks, blocks], "heights_equal": True,
-                   "state_roots_equal": True, "distinct_state_roots": 1},
+                   "state_roots_equal": True, "distinct_state_roots": 1, "state_root": "r"},
         alive={name: {"node": True, "rpc": True} for name in names},
-        sequence_check=[sequence_cross_check("s", blocks, [0], [blocks])],
+        sequence_check=[cross_check("s", blocks, [0], [blocks])],
         type_checks=[], rules={}, expected_loop_starts=1)
 
 
@@ -192,14 +248,18 @@ def test_the_small_run_passes_every_check_and_its_numbers_are_right():
     step = out["steps"][0]
     assert step["transactions"]["confirmed"] == 6 and step["transactions"]["unconfirmed"] == 0
     assert step["time_to_confirm_s"]["median"] == 1.0
+    assert step["time_to_confirm_s"]["q1"] == 1.0 and step["time_to_confirm_s"]["q3"] == 1.0
     assert step["time_until_final_s"]["median"] == 0.9 and step["answer_return_s"]["median"] == 0.1
     assert step["client_before_submit_s"]["median"] == 0.05
     assert step["blocks"]["count"] == 6 and step["blocks"]["gap_s"]["median"] == 1.0
     assert step["throughput_tps"] == pytest.approx(6 / 7.0, abs=1e-3)
+    assert step["bound_by"] == "height" and step["workload"]["complete"] is True
     validator = out["validators"][0]
     assert validator["cpu_s_per_block"]["node"] == pytest.approx(1.0)
     assert validator["data_dir_kb"]["growth_per_block"] == 400.0
+    assert validator["cpu_window"]["node"]["blocks"] == 6     # the blocks of the samples' own window
     assert out["memory_per_validator_mb"]["median"] == pytest.approx(120_000 / 1024, abs=0.1)
+    assert validator["memory_peak_kb"]["both_at_one_sample"] == 120_000
 
 
 # C1 ----------------------------------------------------------------------------
@@ -211,6 +271,8 @@ def test_c1_fails_on_a_gap_of_a_view_timeout_plus_a_round_timeout():
             if event.get("event") == "block" and event["height"] >= 4:
                 event["unix_ms"] += 45_000
     inputs["steps_raw"][0]["ended_unix_ms"] += 45_000
+    for name in inputs["validator_names"]:                 # the samplers ran on
+        inputs["samples"][name].append(sample(61_000, ticks=600, data_kb=3_400))
     assert failed_checks(inputs) == ["C1"]
     assert detail(inputs, "C1")["violations"][0]["height"] == 4
     # The same gap for a block made at view 1 is inside 30 s + 60 s + 15 s.
@@ -226,6 +288,41 @@ def test_c1_fails_when_the_chain_stops_for_good_inside_a_step():
     inputs["steps_raw"][0]["ended_unix_ms"] += 60_000    # no block for the last minute
     assert "C1" in failed_checks(inputs)
     assert detail(inputs, "C1")["violations"][0]["no_block_until_the_step_ended"] is True
+
+
+def test_c1_fails_when_a_step_waits_for_its_first_block():
+    """Review rv-521-2, finding 6: a 62-second wait from the start of a step to
+    its first block gave no violation, because the gap that led to that block
+    began before the step (its block 1 came at t = 1 s, the step began at 2 s
+    and its first block at 64 s)."""
+
+    inputs = small_run(blocks=2)
+    for name in inputs["loop_events"]:
+        for event in inputs["loop_events"][name]:
+            if event.get("event") == "block":
+                event["unix_ms"] = 1_000 if event["height"] == 1 else 64_000
+    # Block 1 is a set-up block before the step; the step's one transaction is in block 2.
+    inputs["tx_records"][0]["step"] = "setup"
+    inputs["steps_raw"][0].update(started_unix_ms=2_000, ended_unix_ms=65_000)
+    inputs["steps_raw"][0]["workload"] = workload({"transactions": 1}, 1, 1)
+    for name in inputs["validator_names"]:
+        inputs["samples"][name] = [sample(1_000, ticks=0), sample(65_000, ticks=200)]
+    assert failed_checks(inputs) == ["C1"]
+    assert detail(inputs, "C1")["violations"] == [
+        {"step": "s", "gap_ms": 62_000, "view": 0, "allowed_ms": 45_000,
+         "no_block_at_the_start_of_the_step": True}]
+
+
+def test_c1_expects_no_block_in_a_step_where_nothing_was_submitted():
+    """A sender that cannot sign submits nothing, so no block is due: that step
+    fails C5 and C8, and C1 says nothing about it."""
+
+    inputs = abandon(small_run(blocks=20), range(20), code="local_sign_failed")
+    for record in inputs["tx_records"]:
+        record["status"] = "not_sent"
+    inputs["steps_raw"][0]["ended_unix_ms"] += 120_000
+    assert "C1" not in failed_checks(inputs)
+    assert {"C5", "C8"} <= set(failed_checks(inputs))
 
 
 # C2 ----------------------------------------------------------------------------
@@ -261,11 +358,44 @@ def test_c2_fails_when_the_chain_holds_more_of_a_sender_than_the_driver_saw():
 def test_c2_fails_when_a_senders_sequence_could_not_be_read():
     """An unread sender is not skipped: the cross-check did not happen for it."""
 
-    check = sequence_cross_check("s", 6, [0, None], [6, 3])
-    assert check["senders_unread"] == 1
+    check = sequence_cross_check("s", [{"sender": "a", "confirmed": 6}, {"sender": "b", "confirmed": 3}],
+                                 [0, None], [6, 3])
+    assert check["unread"] == 1
     inputs = small_run()
     inputs["sequence_check"] = [check]
     assert failed_checks(inputs) == ["C2"]
+
+
+def test_c2_fails_when_one_sender_is_a_transaction_short_however_the_sum_turns_out():
+    """Review rv-521-2, finding 6: the sequence advances were summed over the
+    senders, so a sender that was a transaction short passed behind another that
+    was one ahead. Each sender is checked on its own."""
+
+    balanced = sequence_cross_check("s", [{"sender": "a", "confirmed": 5}, {"sender": "b", "confirmed": 5}],
+                                    [0, 0], [4, 6])          # the sum is right; a is one short
+    assert balanced["sequence_advance_on_chain"] == 10 == balanced["confirmed_by_driver"]
+    assert [row["sender"] for row in balanced["senders_out_of_step"]] == ["a", "b"]
+    inputs = small_run()
+    inputs["sequence_check"] = [balanced]
+    assert failed_checks(inputs) == ["C2"]
+    assert [row["sender"] for row in detail(inputs, "C2")["senders_out_of_step"]] == ["a", "b"]
+    short = sequence_cross_check("s", [{"sender": "a", "confirmed": 6}], [0], [5])
+    assert short["missing_on_chain"] == 1
+    inputs = small_run()
+    inputs["sequence_check"] = [short]
+    assert failed_checks(inputs) == ["C2"]
+
+
+def test_c2_fails_when_the_driver_counts_one_transaction_twice():
+    """Review rv-521-2, finding 6: seven confirmed driver records over six
+    distinct receipts, one record repeated, passed every check."""
+
+    inputs = small_run()
+    inputs["tx_records"].append({**inputs["tx_records"][0], "elapsed_ms": 1_100})
+    inputs["sequence_check"] = [cross_check("s", 7, [0], [6])]
+    inputs["steps_raw"][0]["workload"] = workload({"transactions": 7}, 7, 7)
+    assert failed_checks(inputs) == ["C2"]
+    assert detail(inputs, "C2")["confirmed_twice_by_the_driver"] == ["tx0001"]
 
 
 # C3, C4 --------------------------------------------------------------------------
@@ -277,6 +407,27 @@ def test_c3_fails_on_two_state_roots_or_two_heights():
     heights = small_run()
     heights["end_state"].update(heights_equal=False, heights=[6, 5])
     assert failed_checks(heights) == ["C3"]
+
+
+def test_c3_does_not_call_one_state_of_equal_heights_with_no_state_root():
+    """Review rv-521-2, finding 6: every validator at one height and no root at
+    all was `state_roots_equal`. Fed through the function the run uses."""
+
+    from postfiat_perfsim.runner import end_state_of
+
+    good = end_state_of([{"block_height": 7, "state_root": "r"}, {"block_height": 7, "state_root": "r"}])
+    assert good["state_roots_equal"] is True and good["state_root"] == "r"
+    for states in ([{"block_height": 7, "state_root": None}, {"block_height": 7}],
+                   [{"block_height": 7}, {"block_height": 7, "state_root": "r"}],
+                   [{"block_height": 7, "state_root": "r"}, {"block_height": 7, "state_root": "r"},
+                    {"block_height": 7}],
+                   [{"block_height": 7, "state_root": ""}, {"block_height": 7, "state_root": ""}],
+                   []):
+        state = end_state_of(states)
+        assert state["state_roots_equal"] is False and state["state_root"] is None, states
+    inputs = small_run()
+    inputs["end_state"] = end_state_of([{"block_height": 6, "state_root": None}, {"block_height": 6}])
+    assert failed_checks(inputs) == ["C3"]
 
 
 def test_c4_fails_when_either_service_was_found_down_or_started_again():
@@ -300,6 +451,8 @@ def test_c4_fails_when_either_service_was_found_down_or_started_again():
 # C5, C8: transactions that did not confirm --------------------------------------
 
 def abandon(inputs, indexes, code="rpc_fee_quote_failed", elapsed=180_000):
+    """Mark records as abandoned. They stay records: a sender gave each one up
+    after sending it, so the claim keeps its record and the count is whole."""
     for index in indexes:
         record = inputs["tx_records"][index]
         record.update(status="abandoned", code=code, tx_id=None, height=None,
@@ -307,7 +460,8 @@ def abandon(inputs, indexes, code="rpc_fee_quote_failed", elapsed=180_000):
                       ended_unix_ms=record["first_try_unix_ms"] + elapsed,
                       refusals=[{"code": code}])
     confirmed = sum(1 for r in inputs["tx_records"] if r["status"] == "confirmed")
-    inputs["sequence_check"] = [sequence_cross_check("s", confirmed, [0], [confirmed])]
+    # What landed on the chain is what was confirmed: an abandoned one never did.
+    inputs["sequence_check"] = [cross_check("s", confirmed, [0], [confirmed])]
     kept = {r["tx_id"] for r in inputs["tx_records"] if r["status"] == "confirmed"}
     inputs["block_facts_list"] = [
         stored(f["height"], [t for t in f["receipt_ids"] if t in kept] or [f"setup{f['height']}"])
@@ -328,7 +482,7 @@ def test_c8_fails_when_transactions_are_abandoned_and_they_enter_the_percentiles
     assert step["time_to_confirm_s"]["median"] == 180.0       # the give-up time, not 1 s
     assert step["time_to_confirm_includes_unconfirmed"] == 19
     assert step["time_to_confirm_confirmed_only_s"]["count"] == 1
-    over = detail(inputs, "C8")["steps_over_their_limit"][0]
+    over = detail(inputs, "C8")["steps_over_the_limit"][0]
     assert (over["unconfirmed"], over["attempted"], over["limit_pct"]) == (19, 20, 0.0)
 
 
@@ -355,6 +509,65 @@ def test_c8_counts_refused_and_unsent_transactions_too():
 def test_c5_fails_when_a_step_confirmed_nothing():
     inputs = abandon(small_run(), range(6))
     assert set(failed_checks(inputs)) == {"C5", "C8"}
+
+
+def test_c5_fails_when_the_records_of_a_step_go_missing_after_it_ran():
+    """Review rv-521-2, blocker 2: 15 of the 16 records of a step taken away,
+    with everything else made to agree, and every run check passed. A step is
+    complete only while every send its driver claimed still has its record."""
+
+    inputs = small_run(blocks=16)
+    inputs["tx_records"] = inputs["tx_records"][:1]
+    # The chain and the sequence are made to agree with one transaction, as they
+    # would be if 15 sends had never been recorded.
+    inputs["block_facts_list"] = [inputs["block_facts_list"][0]] + [
+        stored(height, [f"setup{height}"]) for height in range(2, 7)]
+    inputs["sequence_check"] = [cross_check("s", 1, [0], [1])]
+    inputs["end_state"].update(height=6, heights=[6, 6])
+    assert failed_checks(inputs) == ["C5"]
+    step = metrics.evaluate(**inputs)["steps"][0]
+    assert step["transactions"]["attempted"] == 1 and step["workload"]["complete"] is False
+    assert (step["workload"]["claimed"], step["workload"]["recorded"]) == (16, 1)
+    assert "15 of its 16 claimed sends left no record" in step["workload"]["why"]
+    assert detail(inputs, "C5")["steps"][0]["complete"] is False
+
+
+def test_c5_fails_when_a_fixed_count_was_not_all_claimed():
+    inputs = small_run(blocks=16)
+    inputs["steps_raw"][0]["workload"] = workload({"transactions": 16}, 12, 12)
+    assert failed_checks(inputs) == ["C5"]
+    assert "16 transactions were asked for, 12 were claimed" in \
+        metrics.evaluate(**inputs)["steps"][0]["workload"]["why"]
+
+
+def test_c5_fails_when_a_block_or_time_step_ended_before_its_target():
+    """Review rv-521-2, blocker 2: a step limited by time needs its own rule for
+    having been done. It is done when its block target or its time limit ended
+    it, and not when its senders simply stopped."""
+
+    for target, reason in (({"blocks": 24, "max_seconds": 300}, "time_limit"),
+                           ({"max_seconds": 60}, "senders_stopped"),
+                           ({"transactions": 16, "max_seconds": 300}, "senders_stopped"),
+                           ({"blocks": 24}, "senders_stopped")):
+        inputs = small_run()
+        inputs["steps_raw"][0]["workload"] = workload(target, 6, 6, complete=False, stop_reason=reason)
+        assert failed_checks(inputs) == ["C5"], (target, reason)
+    for target, reason in (({"blocks": 24, "max_seconds": 300}, "block_target"),
+                           ({"max_seconds": 60}, "time_limit")):
+        inputs = small_run()
+        inputs["steps_raw"][0]["workload"] = workload(target, 6, 6, complete=True, stop_reason=reason)
+        assert failed_checks(inputs) == [], (target, reason)
+
+
+def test_c5_does_not_pass_a_step_whose_workload_is_not_on_record():
+    """A result of the first version says nowhere how much work a step was
+    asked for. That is not known to be complete, and is not passed."""
+
+    inputs = small_run()
+    del inputs["steps_raw"][0]["workload"]
+    assert failed_checks(inputs) == ["C5"]
+
+
 
 
 # C6: the long run ---------------------------------------------------------------
@@ -439,6 +652,7 @@ def test_c6_fails_on_too_few_blocks():
     assert detail(inputs, "C6")["verdict"] == "too_few_blocks"
 
 
+
 # C7, C9 --------------------------------------------------------------------------
 
 def test_c7_carries_a_types_own_check():
@@ -468,6 +682,67 @@ def test_c9_fails_when_records_are_missing():
     assert {"C3", "C9"} <= set(failed_checks(no_end))
 
 
+def test_c9_fails_when_the_block_events_are_gone_but_the_logs_are_not_empty():
+    """Review rv-521-2, finding 6: with every block event removed and each log
+    keeping only its start event, six transfers passed every check, with zero
+    observations behind the time until final. A log that is not empty is not a
+    log that covers the run."""
+
+    inputs = small_run()
+    for name in inputs["loop_events"]:
+        inputs["loop_events"][name] = [{"event": "started"}]
+    assert failed_checks(inputs) == ["C9"]
+    assert detail(inputs, "C9")["incomplete"] == [
+        {"blocks_without_a_block_event": 6, "first_height": 1, "last_height": 6}]
+    assert metrics.evaluate(**inputs)["steps"][0]["time_until_final_s"]["count"] == 0
+
+
+def test_c9_fails_when_an_event_log_is_cut_short_or_lacks_its_start_event():
+    cut = small_run()
+    cut["loop_events"]["validator-1"] = [e for e in cut["loop_events"]["validator-1"]
+                                         if e.get("height") != 5]       # block 5 is validator-1's
+    assert failed_checks(cut) == ["C9"]
+    assert detail(cut, "C9")["incomplete"] == [
+        {"blocks_without_a_block_event": 1, "first_height": 5, "last_height": 5}]
+    no_start = small_run()
+    no_start["loop_events"]["validator-0"] = [e for e in no_start["loop_events"]["validator-0"]
+                                              if e.get("event") != "started"]
+    assert failed_checks(no_start) == ["C9"]
+    assert detail(no_start, "C9")["incomplete"] == [
+        {"validator": "validator-0", "missing": ["the block loop's start event"]}]
+
+
+def test_c9_fails_when_the_samples_do_not_cover_the_time_the_steps_ran():
+    """Review rv-521-2, finding 6: C9 looked for lists that were not empty, not
+    for samples over the whole run."""
+
+    def sampled(blocks, times):
+        inputs = small_run(blocks=blocks)
+        for name in inputs["validator_names"]:
+            inputs["samples"][name] = [sample(t, ticks=index, data_kb=1_000 + index)
+                                       for index, t in enumerate(times)]
+        return inputs
+
+    every_second = list(range(9_000, 31_000, 1_000))
+    assert failed_checks(sampled(20, every_second)) == []
+    # The sampler of validator-1 began eight seconds late.
+    late = sampled(20, every_second)
+    late["samples"]["validator-1"] = [s for s in late["samples"]["validator-1"] if s["unix_ms"] >= 17_000]
+    assert failed_checks(late) == ["C9"]
+    assert detail(late, "C9")["incomplete"] == [
+        {"validator": "validator-1", "problem": "the samples begin after the first step started",
+         "late_by_ms": 8_000}]
+    # It ended eighteen seconds before the last step ended.
+    early = sampled(20, every_second)
+    early["samples"]["validator-1"] = [s for s in early["samples"]["validator-1"] if s["unix_ms"] <= 12_000]
+    assert failed_checks(early) == ["C9"]
+    assert detail(early, "C9")["incomplete"][0]["early_by_ms"] == 18_000
+    # A hole of forty seconds between two samples.
+    holed = sampled(120, every_second + [30_000 + 40_000 + i * 1_000 for i in range(81)])
+    assert failed_checks(holed) == ["C9"]
+    assert detail(holed, "C9")["incomplete"][0]["largest_gap_ms"] == 40_000
+
+
 # other numbers --------------------------------------------------------------------
 
 def test_block_size_is_taken_at_the_fewest_votes():
@@ -485,6 +760,20 @@ def test_block_size_is_taken_at_the_fewest_votes():
     assert stored(2, ["a"], votes=(4, 4, 4))["votes_total"] == 12
 
 
+def test_block_sizes_are_listed_by_the_votes_each_block_kept():
+    """Review rv-521-2, finding 3: each run chose its own smallest block, and
+    two such blocks are not the same block when they kept different votes. A
+    result lists its one-transaction blocks by their vote tuple."""
+
+    inputs = small_run()
+    inputs["block_facts_list"][1] = stored(2, ["tx0002"], votes=(3, 3, 4), pad=5_000)
+    table = metrics.evaluate(**inputs)["steps"][0]["blocks"]["one_transaction_record_bytes_by_votes"]
+    assert [(entry["votes"], entry["blocks"]) for entry in table] == [([3, 3, 3], 5), ([3, 3, 4], 1)]
+    assert table[0]["median_bytes"] == table[0]["min_bytes"] == table[0]["max_bytes"] == \
+        stored(1, ["tx0001"])["record_bytes"]
+    assert table[1]["median_bytes"] == stored(2, ["tx0002"], votes=(3, 3, 4), pad=5_000)["record_bytes"]
+
+
 def test_memory_peak_uses_the_high_water_mark_of_both_services():
     inputs = small_run()
     inputs["samples"]["validator-0"] = [sample(9_000, node_rss=100_000, rpc_rss=20_000),
@@ -493,6 +782,43 @@ def test_memory_peak_uses_the_high_water_mark_of_both_services():
     peak = metrics.evaluate(**inputs)["validators"][0]["memory_peak_kb"]
     assert peak["node"] == 180_000 and peak["rpc"] == 70_000 and peak["both"] == 250_000
     assert peak["node_sampled"] == 100_000 and peak["rpc_sampled"] == 25_000
+    # `both` adds two peaks taken at different moments; this is both at one sample.
+    assert peak["both_at_one_sample"] == 120_000
+
+
+def test_cpu_and_data_rates_are_divided_by_the_blocks_of_their_own_window():
+    """Review rv-521-2, finding 9: a validator's samples spanned 860 blocks while
+    the divisor was the 867 blocks of the whole run."""
+
+    inputs = small_run(blocks=10)
+    for name in inputs["validator_names"]:
+        # sampled from half a second after block 2 until half a second after block 8
+        inputs["samples"][name] = [sample(12_500, ticks=1_000, data_kb=10_000),
+                                   sample(18_500, ticks=3_000, data_kb=14_000)]
+    validator = metrics.evaluate(**inputs)["validators"][0]
+    assert validator["cpu_window"]["node"]["blocks"] == 6         # blocks 3 to 8, six of the ten
+    assert validator["cpu_s_per_block"]["node"] == pytest.approx(20 / 6, abs=1e-4)   # 2 000 ticks = 20 s
+    assert validator["data_dir_kb"]["window"]["blocks"] == 6
+    assert validator["data_dir_kb"]["growth_per_block"] == pytest.approx(4_000 / 6, abs=0.01)
+
+
+def test_data_growth_by_quarter_divides_by_the_blocks_between_its_own_samples():
+    """Review rv-521-2, finding 9: the quarter's growth was divided by a whole
+    quarter's blocks, though its samples cover a few blocks fewer."""
+
+    heights = list(range(1, 101))
+    moment = {height: 10_000 + height * 1_000 for height in heights}
+    blocks = {height: {"unix_ms": moment[height], "round_ms": 5.0, "transactions": 1}
+              for height in heights}
+    # One sample a second from half a second after block 15 on, a kilobyte more each time.
+    series = [{"unix_ms": 25_500 + index * 1_000, "data_kb": 1_000 + index} for index in range(71)]
+    growth = metrics.data_growth_by_quarter(heights, blocks, {"v": series}, sorted(moment.values()))
+    # First quarter: samples from 25.5 s to 34.5 s, ten of them, 9 KB apart in all; blocks 16 to 24
+    # lie between the first and the last. One kilobyte per sample is one kilobyte per block.
+    # (Divided by the quarter's 25 blocks, as before, it came out as 0.36.)
+    assert growth["first_quarter_kb_per_block"] == 1.0
+    # Last quarter: samples from 84.5 s to 95.5 s, 11 KB apart; blocks 75 to 85.
+    assert growth["last_quarter_kb_per_block"] == 1.0
 
 
 def test_m2_is_withheld_when_clocks_are_not_known_to_agree():
@@ -512,6 +838,91 @@ def test_m2_is_withheld_when_clocks_are_not_known_to_agree():
     assert step["time_to_confirm_s"]["median"] == 1.0     # one clock only: still given
 
 
+def test_validator_times_are_put_on_the_clients_clock():
+    """Review rv-521-2, finding 8: step windows, gaps, C1, C6 and the disk
+    windows met the wall times of different machines. Each validator's times are
+    first brought to the client's clock from the two readings of the run."""
+
+    reading = {"start": {"offset_ms": 200.0, "uncertainty_ms": 5.0, "client_unix_ms": 1_000},
+               "end": {"offset_ms": 400.0, "uncertainty_ms": 5.0, "client_unix_ms": 101_000}}
+    assert metrics.to_client_time(1_200, reading) == 1_000        # at the first reading: 200 ms ahead
+    assert metrics.to_client_time(101_400, reading) == 101_000    # at the last: 400 ms ahead
+    assert metrics.to_client_time(51_300, reading) == 51_000      # half way: 300 ms ahead
+    assert metrics.to_client_time(5, None) == 5
+    # After the correction a time may still be off by the reading's uncertainty and by the whole
+    # distance the offset moved: it need not have moved in a straight line.
+    assert metrics.clock_bound_ms(reading) == 205.0
+    assert metrics.clock_bound_ms({"start": {"offset_ms": None}, "end": {}}) is None
+
+
+def clock_reading(offset, moved=0.0, client_start=9_000, client_end=700_000):
+    return {"start": {"offset_ms": offset, "uncertainty_ms": 10.0, "client_unix_ms": client_start},
+            "end": {"offset_ms": offset + moved, "uncertainty_ms": 10.0, "client_unix_ms": client_end}}
+
+
+def test_a_validator_whose_clock_runs_ahead_is_corrected_and_the_checks_pass():
+    raw = long_inputs()
+    for event in raw["loop_events"]["validator-0"]:
+        if "unix_ms" in event:
+            event["unix_ms"] += 10_000                     # its clock is 10 s ahead of the client's
+    for row in raw["samples"]["validator-0"]:
+        row["unix_ms"] += 10_000
+    clocks = {"validator-0": clock_reading(10_000.0), "validator-1": clock_reading(0.0)}
+    out = metrics.evaluate(**raw, clocks=clocks)
+    assert failed_checks({**raw, "clocks": clocks}) == []
+    assert out["clock_error_ms_at_most"] == 10.0
+    assert out["steps"][0]["blocks"]["gap_s"]["clock_error_ms_at_most"] == 20.0
+
+
+def test_checks_that_rest_on_two_machines_clocks_are_undecidable_when_they_moved():
+    """A verdict that needs the clocks is `undecidable`, never passed on a
+    guess: C6's gap when the offset moved by more than a tenth of the gap, C1
+    and C6 when a reading is missing. What one machine measures alone is still
+    decided."""
+
+    raw = long_inputs()
+    for event in raw["loop_events"]["validator-0"]:
+        if "unix_ms" in event:
+            event["unix_ms"] += 10_000
+    for row in raw["samples"]["validator-0"]:
+        row["unix_ms"] += 10_000
+    moved = {"validator-0": clock_reading(10_000.0, moved=400.0), "validator-1": clock_reading(0.0)}
+    out = metrics.evaluate(**raw, clocks=moved)
+    long_run = out["long_run"]
+    assert long_run["gap"]["verdict"] == "undecidable" and long_run["verdict"] == "undecidable"
+    assert "gap between blocks" in long_run["gap"]["undecidable_because"]
+    assert long_run["make_block"]["verdict"] == long_run["apply"]["verdict"] == "holds"
+    c6 = next(c for c in out["checks"] if c["id"] == "C6")
+    assert (c6["pass"], c6["undecidable"]) == (False, True)
+    # Gaps of a second against limits of 45 s: a few hundred milliseconds cannot turn them.
+    assert [c["id"] for c in out["checks"] if not c["pass"]] == ["C6"]
+
+    unknown = {"validator-0": clock_reading(10_000.0),
+               "validator-1": {"start": {"offset_ms": None}, "end": {"offset_ms": 0.0}}}
+    out = metrics.evaluate(**raw, clocks=unknown)
+    failed = [c for c in out["checks"] if not c["pass"]]
+    assert {c["id"] for c in failed if c.get("undecidable")} == {"C1", "C6"}
+    assert out["clock_error_ms_at_most"] is None
+    assert out["long_run"]["data_folder_growth"]["withheld"]
+    assert out["long_run"]["make_block"]["verdict"] == "holds"
+    # The run says so too: neither passed nor failed, and a gate gets a third exit code.
+    from postfiat_perfsim.runner import end_state_of  # noqa: F401 - the old code has that name only from here on
+    result = {"pass": False, "error": None, "interrupted": None, "checks": out["checks"]}
+    outcome, undecidable = Run.outcome_of(result)
+    assert (outcome, undecidable) == ("NOT DECIDED", ["C1", "C6"])
+
+
+def test_the_long_run_series_gives_null_where_no_apply_time_was_reported():
+    """Review rv-521-2, finding 6: a missing apply time came out as 0 in the
+    series a KPI view reads."""
+    inputs = long_inputs()
+    first = next(e for e in inputs["loop_events"]["validator-0"] if e.get("event") == "block")
+    del first["round_timings_ms"]["local_apply_ms"]
+    series = metrics.evaluate(**inputs)["long_run"]["series"]
+    assert series["apply_ms"][series["height"].index(first["height"])] is None
+    assert 0 not in series["apply_ms"]
+
+
 def test_budgets_say_which_load_they_were_read_under_and_never_gate():
     steps = [{"type": "transfer", "load": "L0", "time_to_confirm_s": {"p95": 1.0},
               "blocks": {"make_block_s": {"p95": 0.4},
@@ -527,7 +938,37 @@ def test_budgets_say_which_load_they_were_read_under_and_never_gate():
     assert not any(b["gating"] for b in budgets.values())
 
 
-# -- the result file: summary and comparison ----------------------------------
+def test_the_signature_scheme_is_read_from_the_votes_and_not_assumed():
+    """Review rv-521-2, finding 7: the scheme and the edition were two literals,
+    so a new signature type would have been reported under the old name."""
+    from postfiat_perfsim.runner import chain_formats
+
+    def blocks(algorithm, count=3):
+        return [stored(height, ["t"], algorithm=algorithm) for height in range(1, count + 1)]
+
+    old = chain_formats(blocks("ML-DSA-65"))
+    assert (old["signature_scheme"], old["benchmark_edition"], old["vote_format"]) == (
+        "ML-DSA-65", 1, VOTE_FORMAT)
+    assert old["commit_format"] == "postfiat-consensus-commit-v2"
+    assert old["vote_schemas"] == {VOTE_FORMAT: 18}           # six votes a block, three blocks
+    # A vote of a quorum certificate names its algorithm inside its signature: that is read too.
+    facts = stored(1, ["t"], algorithm="ML-DSA-87")
+    certificate = facts["signature_algorithms"]
+    assert certificate == {"ML-DSA-87": 9}
+    new = chain_formats(blocks("ML-DSA-87"))
+    assert (new["signature_scheme"], new["benchmark_edition"]) == ("ML-DSA-87", 2)
+    mixed = chain_formats(blocks("ML-DSA-65", 2) + blocks("ML-DSA-87", 1))
+    # Every block holds nine votes, and each vote names its algorithm.
+    assert mixed["signature_scheme"] == "mixed: ML-DSA-65 (18), ML-DSA-87 (9)"
+    assert mixed["signature_algorithms"] == {"ML-DSA-65": 18, "ML-DSA-87": 9}
+    assert mixed["benchmark_edition"] is None
+    assert chain_formats([])["signature_scheme"] is None
+    unknown = chain_formats(blocks("SLH-DSA-SHA2-128s"))
+    assert unknown["signature_scheme"] == "SLH-DSA-SHA2-128s" and unknown["benchmark_edition"] is None
+
+
+
+# -- the result file: summary, comparison, reading it back -----------------------
 
 TYPES = {
     "transfer": {"benchmark_id": "T1", "status": "measured", "note": "n"},
@@ -536,28 +977,65 @@ TYPES = {
 }
 
 
+def series(median, count=50, **changes):
+    """A summary of `count` observations around `median`: half of them a fifth
+    below it, half a fifth above, a tail to twice the median."""
+    out = {"count": count, "min": round(median * 0.5, 3), "q1": round(median * 0.8, 3),
+           "median": median, "q3": round(median * 1.2, 3),
+           "p95": round(median * 1.5, 3) if count >= 40 else None, "p99": None,
+           "max": round(median * 2.0, 3), "mean": median,
+           "too_few_for": ["p99"] if count >= 40 else ["p95", "p99"]}
+    out.update(changes)
+    return out
+
+
+def one_tx(votes, blocks, size):
+    return {"votes": list(votes), "blocks": blocks, "median_bytes": size,
+            "min_bytes": size, "max_bytes": size}
+
+
+def build_of(node_sha="sha-old", sdk_sha="sdk-old", revision="abc12345", commit="abc12345ffff"):
+    """What a result records about its build once `--build` has proven both binaries."""
+    return {"commit": commit, "commit_dirty": False, "branch": "b",
+            "node_binary_sha256": node_sha, "sdk_binary_sha256": sdk_sha,
+            "binary_reported_revision": revision, "build_profile": "release",
+            "identity_ok": True, "identity_problems": [], "mismatch_allowed": False,
+            "build_record": {"schema": "postfiat-performance-simulator-build-record-v1",
+                             "commit": commit, "commit_dirty": False,
+                             "checkout_changed_during_the_build": False,
+                             "node_binary_sha256": node_sha, "sdk_binary_sha256": sdk_sha},
+            "binaries": {
+                "node": {"path": "n", "sha256": node_sha, "reported_revision": revision,
+                         "reported_profile": "release", "verified": True, "how": "the build record"},
+                "sdk": {"path": "s", "sha256": sdk_sha, "reported_revision": None,
+                        "verified": True, "how": "the build record"}}}
+
+
 def result_fixture(**changes):
-    def summary(median, p95):
-        return {"count": 50, "median": median, "p95": p95, "p99": None, "max": p95,
-                "too_few_for": ["p99"]}
     step = {
         "name": "transfer-L0", "type": "transfer", "benchmark_id": "T1", "load": "L0",
-        "senders": 1, "started_unix_ms": 0, "ended_unix_ms": 1000,
-        "transactions": {"attempted": 50, "confirmed": 50, "unconfirmed": 0},
-        "time_to_confirm_s": summary(1.0, 2.0), "time_until_final_s": summary(0.9, 1.9),
+        "senders": 1, "started_unix_ms": 0, "ended_unix_ms": 1000, "bound_by": "height",
         "throughput_tps": 5.0,
-        "blocks": {"count": 50, "gap_s": summary(0.5, 0.6), "make_block_s": summary(0.3, 0.4),
-                   "record_bytes": {"median": 100_000},
-                   "one_transaction_fewest_votes_record_bytes": 100_000},
+        "transactions": {"attempted": 50, "confirmed": 50, "refused": 0, "abandoned": 0,
+                         "not_sent": 0, "unconfirmed": 0, "unconfirmed_pct": 0.0,
+                         "unconfirmed_limit_pct": 0.0},
+        "workload": workload({"transactions": 50}, 50, 50),
+        "time_to_confirm_s": series(1.0), "time_until_final_s": series(0.9),
+        "blocks": {"count": 50, "gap_s": series(0.5), "make_block_s": series(0.3),
+                   "one_transaction_fewest_votes_record_bytes": 100_000,
+                   "one_transaction_record_bytes_by_votes": [one_tx((3, 3, 3), 45, 100_000),
+                                                             one_tx((3, 3, 4), 5, 111_000)]},
     }
     result = {
         "schema": SCHEMA_RESULT, "run_id": "r1", "label": base_label("local", 6), "mode": "local",
         "counted": False, "rehearsal": True, "rehearsal_reason": "local", "error": None,
-        "interrupted": None, "pass": True, "started_utc": "a", "ended_utc": "b", "duration_s": 1.0,
-        "build": {"commit": "abc", "commit_dirty": False, "node_binary_sha256": "sha-old",
-                  "binary_reported_revision": "abc", "identity_ok": True},
-        "template": {"name": "local-6", "sha256": "t1"},
-        "chain": {"validators": 6, "signature_scheme": "ML-DSA-65"},
+        "interrupted": None, "pass": True, "outcome": "PASS", "undecidable": [],
+        "started_utc": "a", "ended_utc": "b", "duration_s": 1.0,
+        "build": build_of(),
+        "template": {"name": "local-6", "sha256": "t1",
+                     "content": {"steps": [{"name": "transfer-L0", "transactions": 50}]}},
+        "chain": {"validators": 6, "signature_scheme": "ML-DSA-65",
+                  "vote_format": "postfiat-consensus-vote-v2", "benchmark_edition": 1},
         "client": {"cpu_model": "cpu", "vcpus": 32, "memory_kb": 1024, "machine_id_sha256": "m1"},
         "steps": [step], "transaction_types": copy.deepcopy(TYPES),
         "validators": [], "memory_per_validator_mb": {"median": 120.0, "max": 130.0},
@@ -573,19 +1051,21 @@ def new_build(run_id="r2", **changes):
     """A run of another binary than `result_fixture()`."""
 
     result = result_fixture(run_id=run_id, **changes)
-    result["build"] = {**result["build"], "node_binary_sha256": "sha-new",
-                       "binary_reported_revision": "def"}
+    result["build"] = build_of("sha-new", "sdk-new", "def56789", "def56789abc")
     return result
 
 
 def scaled(result, factor):
+    """The same run with every time `factor` times as long."""
     for step in result["steps"]:
         for key in ("time_to_confirm_s", "time_until_final_s"):
-            for field in ("median", "p95"):
-                step[key][field] = round(step[key][field] * factor, 3)
+            for field in ("min", "q1", "median", "q3", "p95", "max", "mean"):
+                if step[key].get(field) is not None:
+                    step[key][field] = round(step[key][field] * factor, 3)
         for key in ("gap_s", "make_block_s"):
-            for field in ("median", "p95"):
-                step["blocks"][key][field] = round(step["blocks"][key][field] * factor, 3)
+            for field in ("min", "q1", "median", "q3", "p95", "max", "mean"):
+                if step["blocks"][key].get(field) is not None:
+                    step["blocks"][key][field] = round(step["blocks"][key][field] * factor, 3)
         step["throughput_tps"] = round(step["throughput_tps"] / factor, 3)
     return result
 
@@ -594,74 +1074,159 @@ def row(out, text):
     return next(r for r in out["rows"] if text in r["number"])
 
 
+def two_references():
+    return [result_fixture(run_id="o1"), scaled(result_fixture(run_id="o2"), 1.04)]   # 4 % apart
+
+
 def test_compare_a_chain_three_times_slower_fails():
     """Review finding B1: with one run on each side this was PASS."""
-
     out = report.compare(scaled(new_build(), 3.0), result_fixture())
     assert out["verdict"] == "FAIL" and out["exit_code"] == 1 and out["pass"] is False
-    assert row(out, "time to confirm, median")["verdict"] == "worse"
-    assert row(out, "time to confirm, median")["decides"] is True
+    median = row(out, "time to confirm, median")
+    assert median["verdict"] == "worse" and median["decides"] is True
+    assert "twice as slow" in median["evidence"]
+    assert row(out, "time to confirm, p95")["verdict"] == "worse"
+    assert row(out, "transactions per second")["verdict"] == "worse"       # a rate too
+    assert row(out, "time to make a block, median")["verdict"] == "worse"
 
 
-def test_compare_never_says_pass_while_a_time_is_unjudged():
-    """One run on each side: the spread of a time is unknown. A time 30 % worse
-    is not a failure, and the comparison is not a pass either."""
+def test_compare_with_one_reference_is_never_a_pass_and_fails_only_on_a_gross_change():
+    """One run on each side: the spread of a time is unknown. A time 30 % or
+    90 % worse is not a failure, and the comparison is not a pass either."""
 
-    for factor in (1.0, 1.3):
+    for factor in (1.0, 1.3, 1.9):
         out = report.compare(scaled(new_build(), factor), result_fixture())
         assert out["verdict"] == "NOT DECIDED" and out["exit_code"] == 3 and out["pass"] is False
-        assert row(out, "time to confirm, median")["verdict"] == "not decided"
+        median = row(out, "time to confirm, median")
+        assert median["verdict"] == "not decided" and median["decides"] is False
+        assert "one earlier run" in median["reason"]
+        assert "NOT DECIDED (not enough evidence)" in report.headline(out)
         assert "This is not a pass" in report.headline(out)
         assert "NOT DECIDED" in report.render_compare(out)
+    # What needs no spread is judged all the same.
+    assert row(out, "votes 3/3/3")["verdict"] == "same"
+    assert row(out, "memory per validator")["verdict"] == "same"
 
 
-def test_compare_judges_times_against_the_measured_spread_of_repeated_runs():
-    old = [result_fixture(run_id="o1"), scaled(result_fixture(run_id="o2"), 1.04)]   # 4 % apart
+def test_compare_judges_a_time_by_the_measured_spread_once_there_is_enough_evidence():
+    old = two_references()
     same = report.compare(scaled(new_build(), 1.05), old)
     assert same["verdict"] == "PASS" and same["exit_code"] == 0
     assert same["times_judged_against_a_measured_spread"] is True
     median = row(same, "time to confirm, median")
-    assert median["decides"] is True and median["limit_pct"] == 10.0 and median["spread_pct"] == 4.0
+    assert (median["decides"], median["limit_pct"], median["spread_pct"], median["observations"]) == (
+        True, 10.0, 4.0, 50)
     slower = report.compare(scaled(new_build(), 1.3), old)
     assert slower["verdict"] == "FAIL"
     assert row(slower, "time to confirm, median")["verdict"] == "worse"
-    # A noisy number gets a limit of twice its spread: 30 % is then inside it.
-    noisy = [result_fixture(run_id="o1"), scaled(result_fixture(run_id="o2"), 1.25)]
+    assert slower["regressions"][0]["number"].endswith("time to confirm, median s")
+    assert "1 number(s) worse" in report.headline(slower) or report.headline(slower).startswith("FAIL:")
+    # A number whose earlier runs are 20 % apart gets a limit of 40 %: 30 % is inside it.
+    noisy = [result_fixture(run_id="o1"), scaled(result_fixture(run_id="o2"), 1.2)]
     inside = report.compare(scaled(new_build(), 1.3), noisy)
-    assert row(inside, "time to confirm, median")["limit_pct"] > 40
+    assert row(inside, "time to confirm, median")["limit_pct"] == 40.0
     assert inside["verdict"] == "PASS"
+    # 30 % apart: the limit would be 60 %, and a limit that wide sees nothing. That is not
+    # enough evidence, and it is called so; only a gross change is a regression there.
+    too_noisy = [result_fixture(run_id="o1"), scaled(result_fixture(run_id="o2"), 1.3)]
+    undecided = report.compare(scaled(new_build(), 1.3), too_noisy)
+    assert undecided["verdict"] == "NOT DECIDED" and undecided["regressions"] == []
+    assert undecided["not_enough_evidence_by_kind"] == {"earlier runs too far apart": undecided["not_decided"]}
+    assert undecided["not_decided"] == 8 and "too far apart" in report.headline(undecided)
+    assert report.compare(scaled(new_build(), 3.0), too_noisy)["verdict"] == "FAIL"
     faster = report.compare(scaled(new_build(), 0.5), old)
     assert faster["verdict"] == "PASS" and row(faster, "transactions per second")["verdict"] == "better"
 
 
-def test_compare_sizes_decide_at_one_percent_and_memory_at_five():
-    """Review finding S1: 9 % bigger blocks and 9 % more memory were PASS."""
+def test_the_new_run_cannot_widen_the_limit_it_is_judged_by():
+    """Review rv-521-2, finding 3: the candidate's own spread widened its
+    acceptance limit. The limit comes from the earlier runs alone."""
+
+    new_runs = [scaled(new_build("n1"), 1.3), scaled(new_build("n2"), 1.9)]   # 37.5 % apart
+    out = report.compare(new_runs, two_references())
+    median = row(out, "time to confirm, median")
+    assert (median["limit_pct"], median["verdict"]) == (10.0, "worse")
+    assert out["verdict"] == "FAIL"
+
+
+def test_compare_does_not_fail_a_run_of_unchanged_code_on_a_step_too_short_to_judge():
+    """The third smoke run of rv-521-2, on the same binary as its two
+    references, was called slower on four numbers that rest on 4 to 16
+    observations. A number that rests on so few is not judged: the answer is
+    that there is not enough evidence, and never a regression."""
+
+    def smoke(run_id, gap, round_ms, confirm):
+        out = result_fixture(run_id=run_id)
+        step = out["steps"][0]
+        step["time_to_confirm_s"] = series(confirm, count=5)
+        step["time_until_final_s"] = series(confirm - 0.1, count=5)
+        step["blocks"].update(count=5, gap_s=series(gap, count=4), make_block_s=series(round_ms, count=5))
+        return out
+
+    old = [smoke("run1", 0.711, 0.467, 0.807), smoke("run2", 0.710, 0.443, 0.780)]
+    third = smoke("run3", 0.790, 0.415, 0.804)
+    out = report.compare(third, old)
+    assert (out["verdict"], out["exit_code"], out["regressions"]) == ("NOT DECIDED", 3, [])
+    gap = row(out, "gap between blocks, median")
+    assert (gap["old"], gap["new"], gap["change_pct"], gap["limit_pct"]) == (0.710, 0.790, 11.27, 10.0)
+    assert gap["verdict"] == "not decided" and "too few observations" in gap["reason"]
+    assert out["not_enough_evidence_by_kind"] == {"too few observations": out["not_decided"]}
+    assert "rest on fewer than 40 observations" in report.headline(out)
+    # Two references that are far apart do not make a verdict either.
+    far = [smoke("run1", 0.538, 0.322, 0.612), smoke("run2", 0.905, 0.381, 1.026)]
+    out = report.compare(smoke("run3", 0.549, 0.393, 1.156), far)
+    confirm = row(out, "time to confirm, median")
+    assert (confirm["spread_pct"], confirm["verdict"]) == (67.65, "not decided")
+    assert "differ by 67.65 %" in confirm["reason"] and out["verdict"] == "NOT DECIDED"
+
+
+def test_compare_sizes_at_one_vote_tuple_that_every_run_has():
+    """Review rv-521-2, finding 3: each run chose its own smallest block. The
+    third smoke run's had one more precommit vote than its references', and its
+    11 % more bytes were called a performance regression."""
 
     old = [result_fixture(run_id="o1"), result_fixture(run_id="o2")]
+    for run in old:
+        run["steps"][0]["blocks"]["one_transaction_record_bytes_by_votes"] = [
+            one_tx((3, 3, 3), 8, 105_409), one_tx((3, 3, 4), 1, 117_012)]
+    third = new_build()
+    third["steps"][0]["blocks"].update(
+        one_transaction_fewest_votes_record_bytes=117_012,
+        one_transaction_record_bytes_by_votes=[one_tx((3, 3, 4), 3, 117_012)])
+    out = report.compare(third, old)
+    assert out["verdict"] == "PASS" and out["regressions"] == []
+    size = row(out, "votes 3/3/4")
+    assert (size["old"], size["new"], size["verdict"], size["decides"]) == (117_012, 117_012, "same", True)
+
     bigger = new_build()
-    bigger["steps"][0]["blocks"]["one_transaction_fewest_votes_record_bytes"] = 101_500
+    bigger["steps"][0]["blocks"]["one_transaction_record_bytes_by_votes"] = [one_tx((3, 3, 4), 3, 118_707)]
     out = report.compare(bigger, old)
-    assert out["verdict"] == "FAIL" and row(out, "fewest votes")["limit_pct"] == 1.0
+    assert row(out, "votes 3/3/4")["change_pct"] == 1.45 and out["verdict"] == "FAIL"
     barely = new_build()
-    barely["steps"][0]["blocks"]["one_transaction_fewest_votes_record_bytes"] = 100_900
+    barely["steps"][0]["blocks"]["one_transaction_record_bytes_by_votes"] = [one_tx((3, 3, 4), 3, 118_067)]
     assert report.compare(barely, old)["verdict"] == "PASS"
-    assert report.compare(new_build(memory_per_validator_mb={"median": 127.0}), old)["verdict"] == "FAIL"
-    assert report.compare(new_build(memory_per_validator_mb={"median": 125.0}), old)["verdict"] == "PASS"
-    # The median block depends on the votes and transactions blocks happened to hold: listed only.
-    vote_noise = new_build()
-    vote_noise["steps"][0]["blocks"]["record_bytes"]["median"] = 111_000
-    out = report.compare(vote_noise, old)
-    assert out["verdict"] == "PASS" and row(out, "block record, median")["verdict"] == "info"
+    # No tuple in common: the blocks are not the same block, and that is no pass and no regression.
+    other = new_build()
+    other["steps"][0]["blocks"]["one_transaction_record_bytes_by_votes"] = [one_tx((4, 4, 4), 3, 130_000)]
+    out = report.compare(other, old)
+    assert out["verdict"] == "NOT DECIDED"
+    assert "no vote tuple is common to every run" in row(out, "vote tuple every run has")["reason"]
+    assert row(out, "vote tuples (listed)")["new"] == "4/4/4 x 3"
+    # A result of the first version does not say which votes its blocks kept.
+    legacy = result_fixture(run_id="o3")
+    del legacy["steps"][0]["blocks"]["one_transaction_record_bytes_by_votes"]
+    out = report.compare(new_build(), [result_fixture(run_id="o1"), legacy])
+    assert out["verdict"] == "NOT DECIDED"
 
 
 def test_compare_fails_when_the_new_run_lacks_a_number_or_a_step():
     """Review finding S2: a run with its sizes and five steps missing was PASS."""
 
-    old = [result_fixture(run_id="o1"), result_fixture(run_id="o2")]
+    old = two_references()
     no_size = new_build()
-    no_size["steps"][0]["blocks"]["one_transaction_fewest_votes_record_bytes"] = None
+    no_size["steps"][0]["blocks"]["one_transaction_record_bytes_by_votes"] = []
     out = report.compare(no_size, old)
-    assert out["verdict"] == "FAIL" and row(out, "fewest votes")["verdict"] == "missing"
+    assert out["verdict"] == "FAIL" and row(out, "vote tuple every run has")["verdict"] == "missing"
     assert report.compare(new_build(memory_per_validator_mb={}), old)["verdict"] == "FAIL"
     no_time = new_build()
     no_time["steps"][0]["time_to_confirm_s"]["median"] = None
@@ -669,14 +1234,42 @@ def test_compare_fails_when_the_new_run_lacks_a_number_or_a_step():
     out = report.compare(new_build(steps=[]), old)
     assert out["verdict"] == "FAIL" and row(out, "the whole step")["verdict"] == "missing"
     # A percentile neither side has (too few values) is not a missing number.
-    assert row(report.compare(new_build(), old), "time to confirm, p95")["verdict"] != "missing"
-    both_none_old = [result_fixture(run_id="o1"), result_fixture(run_id="o2")]
-    for item in both_none_old:
-        item["steps"][0]["time_to_confirm_s"]["p95"] = None
     few = new_build()
     few["steps"][0]["time_to_confirm_s"]["p95"] = None
-    out = report.compare(few, both_none_old)
+    for run in old:
+        run["steps"][0]["time_to_confirm_s"]["p95"] = None
+    out = report.compare(few, old)
     assert row(out, "time to confirm, p95")["verdict"] == "not measured" and out["verdict"] == "PASS"
+    # A number the new run withheld (its clocks were not trusted) is not judged, not missing.
+    withheld = new_build()
+    withheld["steps"][0]["time_until_final_s"] = {
+        **series(0.0, count=0), "median": None, "min": None, "withheld": "the clocks"}
+    out = report.compare(withheld, old)
+    assert row(out, "time until final, median")["verdict"] == "not decided"
+    assert out["verdict"] == "NOT DECIDED"
+
+
+def test_compare_never_passes_on_a_reference_that_lacks_a_number():
+    """Review rv-521-2, finding 3: one earlier repeat lacked a median, its row
+    said so, and the headline said PASS."""
+
+    old_missing = result_fixture(run_id="o2")
+    old_missing["steps"][0]["time_to_confirm_s"]["median"] = None
+    out = report.compare(new_build(), [result_fixture(run_id="o1"), old_missing])
+    assert out["verdict"] == "NOT DECIDED"
+    assert row(out, "time to confirm, median")["verdict"] == "not decided"
+
+
+def test_compare_refuses_one_result_given_twice_as_two_references():
+    """Review rv-521-2, finding 3: the identical old file counted as two
+    independent measurements, and gave PASS and a measured spread."""
+
+    old = result_fixture()
+    out = report.compare(new_build(), [old, copy.deepcopy(old)])
+    assert out["verdict"] == "NOT COMPARABLE" and out["exit_code"] == 4
+    assert "given twice" in out["not_comparable_because"][0]
+    assert out["times_judged_against_a_measured_spread"] is False
+    assert report.compare([new_build("n1"), new_build("n1")], old)["verdict"] == "NOT COMPARABLE"
 
 
 def test_compare_refuses_runs_that_cannot_be_compared():
@@ -688,18 +1281,33 @@ def test_compare_refuses_runs_that_cannot_be_compared():
         out = report.compare(new_build(**change), old)
         assert out["verdict"] == "NOT COMPARABLE" and out["exit_code"] == 4, change
     # A failed or interrupted old run is no reference.
-    for change in ({"pass": False}, {"interrupted": "SIGTERM"}):
+    for change in ({"pass": False, "checks": [{"id": "C6", "rule": "slow", "pass": False}]},
+                   {"interrupted": "SIGTERM"}):
         out = report.compare(new_build(), result_fixture(**change))
         assert out["verdict"] == "NOT COMPARABLE" and "no reference" in out["not_comparable_because"][0]
-    # A run whose binary was not its checkout's build has no known source.
+    # A run whose binaries were not proven to be its checkout's build has no known source.
     stale = new_build()
     stale["build"]["identity_ok"] = False
     assert report.compare(stale, old)["verdict"] == "NOT COMPARABLE"
-    # Repeats must be repeats of one binary.
+    # A result that never said so (an older simulator: a dirty flag, another revision, no flag) is no proof.
+    legacy = result_fixture(run_id="o1")
+    legacy["build"].pop("identity_ok")
+    legacy["build"].update(commit_dirty=True, binary_reported_revision="different")
+    second = {**copy.deepcopy(legacy), "run_id": "o2"}
+    out = report.compare(new_build(), [legacy, second])
+    assert out["verdict"] == "NOT COMPARABLE"
+    assert "does not say that both its binaries are proven" in out["not_comparable_because"][0]
+    unproven_sdk = result_fixture()
+    unproven_sdk["build"]["binaries"]["sdk"]["verified"] = False
+    assert report.compare(new_build(), unproven_sdk)["verdict"] == "NOT COMPARABLE"
+    # Repeats must be repeats of one pair of binaries.
     mixed = report.compare(new_build(), [result_fixture(), new_build(run_id="o2")])
-    assert "not all made with one binary" in mixed["not_comparable_because"][0]
-    # A new run that failed its own checks fails the comparison.
-    out = report.compare(new_build(**{"pass": False}), [result_fixture(), result_fixture(run_id="o2")])
+    assert "not all made with the same two binaries" in mixed["not_comparable_because"][0]
+    # A reference that lacks a step cannot stand for the comparison; a new run that lacks one fails.
+    reference_without = result_fixture(run_id="o2", steps=[])
+    assert report.compare(new_build(), [old, reference_without])["verdict"] == "NOT COMPARABLE"
+    # A new run that failed a check fails the comparison.
+    out = report.compare(new_build(**{"pass": False}), two_references())
     assert out["verdict"] == "FAIL" and "did not pass" in report.headline(out)
 
 
@@ -715,12 +1323,41 @@ def test_compare_in_machines_mode_needs_the_same_machines():
     assert other["verdict"] == "NOT COMPARABLE" and "same machines" in other["not_comparable_because"][0]
 
 
-def test_compare_failed_proposals_decide_when_they_appear():
-    old = [result_fixture(run_id="o1"), result_fixture(run_id="o2")]
+def test_compare_failed_proposals_and_unconfirmed_transactions_decide_when_they_appear():
+    old = two_references()
     out = report.compare(new_build(chain_end={"failed_proposals": 3, "view_changes": 0}), old)
     assert out["verdict"] == "FAIL" and row(out, "failed proposals")["verdict"] == "worse"
     out = report.compare(new_build(chain_end={"failed_proposals": 0, "view_changes": 1}), old)
     assert out["verdict"] == "FAIL" and row(out, "view changes")["verdict"] == "worse"
+    # Transaction completion is judged too: none not confirmed before, two now.
+    unconfirmed = new_build()
+    unconfirmed["steps"][0]["transactions"].update(confirmed=48, abandoned=2, unconfirmed=2,
+                                                   unconfirmed_pct=4.0)
+    out = report.compare(unconfirmed, old)
+    assert out["verdict"] == "FAIL"
+    assert row(out, "transactions not confirmed")["verdict"] == "worse"
+
+
+def test_compare_fails_when_the_new_run_did_not_send_the_workload():
+    """Review rv-521-2, blocker 2: one transaction sent where fifty were asked
+    for compared as the fastest of runs. A step with a fixed count must have
+    sent it in every run."""
+
+    short = new_build()
+    step = short["steps"][0]
+    step["transactions"].update(attempted=1, confirmed=1)
+    step["workload"] = workload({"transactions": 50}, 1, 1, complete=False, stop_reason="senders_stopped")
+    out = report.compare(short, two_references())
+    assert out["verdict"] == "FAIL"
+    work = row(out, "transactions sent (the workload)")
+    assert (work["verdict"], work["old"], work["new"]) == ("different workload", 50, 1)
+    assert out["verdict"] == "FAIL" and "a different workload" in report.headline(out)
+    # A step with no fixed count (it ends at a block count) is listed, not judged.
+    by_blocks = result_fixture(run_id="o1", steps=[{**result_fixture()["steps"][0], "workload":
+                                                    workload({"blocks": 24}, 27, 27)}])
+    other_count = new_build(steps=[{**new_build()["steps"][0], "workload": workload({"blocks": 24}, 25, 25)}])
+    out = report.compare(other_count, [by_blocks, copy.deepcopy(by_blocks)])
+    assert row(out, "transactions sent (the workload)")["verdict"] == "info"
 
 
 def test_compare_says_when_both_sides_ran_the_same_binary_and_carries_the_headlines():
@@ -732,9 +1369,45 @@ def test_compare_says_when_both_sides_ran_the_same_binary_and_carries_the_headli
     assert "2 of 3 transaction types measured" in text           # the stubs, in the headline
     assert "1 stubbed: fast_payment" in text and "nav_reserve_submit without proof check" in text
     assert report.compare(new_build(), result_fixture())["same_binary"] is False
+    # The signature scheme is read from each run's blocks, not assumed to be the old one.
+    new_scheme = new_build(chain={"validators": 6, "signature_scheme": "ML-DSA-87"})
+    out = report.compare(new_scheme, result_fixture())
+    assert (out["new_signature_scheme"], out["old_signature_scheme"]) == ("ML-DSA-87", "ML-DSA-65")
+    assert "new ML-DSA-87, old ML-DSA-65" in report.render_compare(out)
 
 
-def test_compare_exit_codes_through_the_command(tmp_path):
+def test_an_inconsistent_result_file_is_refused_when_it_is_read_back():
+    """Review rv-521-2, blocker 2: counts changed in a copy of a real result,
+    its pass flag left as it was, compared as NOT DECIDED with no regression,
+    and against two references even as PASS."""
+
+    assert report.result_problems(result_fixture()) == []
+    counts = result_fixture()
+    counts["steps"][0]["transactions"].update(confirmed=1, abandoned=49, unconfirmed=49,
+                                              unconfirmed_pct=98.0)
+    assert any("over its limit" in problem for problem in report.result_problems(counts))
+    truncated = result_fixture()
+    step = truncated["steps"][0]
+    step["transactions"].update(attempted=1, confirmed=1)
+    step["workload"] = workload({"transactions": 50}, 1, 1, complete=False, stop_reason="senders_stopped")
+    problems = report.result_problems(truncated)
+    assert any("50 transactions are asked for; this passing run sent 1" in p for p in problems)
+    assert any("workload is not complete" in p for p in problems)
+    sums = result_fixture()
+    sums["steps"][0]["transactions"].update(refused=1)          # 50 confirmed + 1 refused = 51?
+    assert any("is not 50 confirmed plus" in p for p in report.result_problems(sums))
+    assert report.result_problems(result_fixture(
+        **{"pass": False, "checks": [{"id": "C1", "rule": "no stop", "pass": True}]}))
+    assert any("says PASS while check C5 failed" in p for p in report.result_problems(
+        result_fixture(checks=[{"id": "C5", "rule": "x", "pass": False}])))
+    # A run that was compared is held to its comparison.
+    compared = result_fixture(comparison={"verdict": "FAIL", "reference_run_ids": ["o1"], "headline": "x"})
+    assert any("the outcome must say FAIL" in p for p in report.result_problems(compared))
+    assert report.result_problems({**compared, "outcome": "FAIL"}) == []
+    assert report.result_problems({"schema": SCHEMA_RESULT}) and report.result_problems("x")
+
+
+def test_compare_exit_codes_through_the_command(tmp_path, capsys):
     paths = {}
     for name, result in (("old1", result_fixture(run_id="o1")),
                          ("old2", scaled(result_fixture(run_id="o2"), 1.02)),
@@ -742,29 +1415,141 @@ def test_compare_exit_codes_through_the_command(tmp_path):
         paths[name] = tmp_path / f"{name}.json"
         paths[name].write_text(json.dumps(result))
     run = lambda *args: cli_main(["compare", *map(str, args)])   # noqa: E731
-    assert run(paths["same"], paths["old1"]) == 3                                   # not decided
+    assert run(paths["same"], paths["old1"]) == 3                                   # not enough evidence
     assert run(paths["same"], paths["old1"], "--old-repeat", paths["old2"]) == 0    # pass
-    assert run(paths["slow"], paths["old1"]) == 1                                   # fail
+    assert run(paths["slow"], paths["old1"]) == 1                                   # regression
     bad = tmp_path / "failed.json"
-    bad.write_text(json.dumps(result_fixture(**{"pass": False})))
+    bad.write_text(json.dumps(result_fixture(
+        **{"pass": False, "checks": [{"id": "C6", "rule": "slow", "pass": False}]})))
     assert run(paths["same"], bad) == 4                                             # not comparable
+    twice = tmp_path / "twice.json"
+    assert run(paths["same"], paths["old1"], "--old-repeat", paths["old1"]) == 4    # one file twice
+    # A file that disagrees with itself is no result: refused before any number is read.
+    tampered = tmp_path / "tampered.json"
+    tampered.write_text(json.dumps(counts_of(result_fixture())))
+    assert run(paths["same"], tampered) == 2
+    assert "not a consistent result file" in capsys.readouterr().err
+
+
+def counts_of(result):
+    result["steps"][0]["transactions"].update(confirmed=1, abandoned=15, unconfirmed=15,
+                                              unconfirmed_pct=30.0)
+    return result
+
+
+def test_run_against_writes_the_comparison_into_the_result_file(tmp_path, monkeypatch):
+    """Review rv-521-2, finding 3: `run --against` wrote the ordinary result
+    first and only printed the comparison, so a dashboard reading `result.json`
+    .pass` could miss a failing comparison."""
+
+    from postfiat_perfsim import cli as cli_module
+
+    seen = {}
+
+    class StubRun:
+        run_dir = tmp_path
+
+        def __init__(self, **kwargs):
+            seen["binaries"] = kwargs["node_bin"], kwargs["sdk_bin"]
+
+        def execute(self):
+            return copy.deepcopy(seen["result"])
+
+        def record_comparison(self, out):
+            seen["recorded"] = out
+
+    monkeypatch.setattr(cli_module, "Run", StubRun)
+    (tmp_path / "bin").mkdir()
+    shutil.copy2("/bin/true", tmp_path / "bin" / "postfiat-node")
+    shutil.copy2("/bin/true", tmp_path / "bin" / "postfiat-rpc-sdk")
+    old = tmp_path / "old.json"
+    old.write_text(json.dumps(result_fixture()))
+    command = ["run", "--template", "local-4-smoke", "--bin", str(tmp_path / "bin" / "postfiat-node"),
+               "--sdk-bin", str(tmp_path / "bin" / "postfiat-rpc-sdk"), "--out", str(tmp_path),
+               "--against", str(old)]
+    seen["result"] = scaled(new_build("after"), 3.0)
+    monkeypatch.setattr("sys.stdout", open(os.devnull, "w"))
+    assert cli_main(command) == 1                         # a regression: the comparison's exit code
+    assert seen["recorded"]["verdict"] == "FAIL" and seen["recorded"]["old"] == ["r1"]
+    seen["result"] = new_build("after")
+    assert cli_main(command) == 3                         # one reference: not enough evidence
+    assert seen["recorded"]["verdict"] == "NOT DECIDED"
+    del seen["recorded"]
+    seen["result"] = new_build("after", **{"pass": False, "outcome": "FAIL", "error": "boom"})
+    assert cli_main(command) == 1                         # the run failed: nothing is compared
+    assert "recorded" not in seen
+    seen["result"] = new_build("after", **{"pass": False, "outcome": "NOT DECIDED", "undecidable": ["C6"]})
+    assert cli_main(command) == 3                         # a check could not be decided
+    # A reference that is not a consistent result stops the run before it starts.
+    seen["result"] = new_build("after")
+    bad = tmp_path / "bad.json"
+    bad.write_text(json.dumps(counts_of(result_fixture())))
+    seen.pop("binaries")
+    assert cli_main([*command[:-1], str(bad)]) == 2
+    assert "binaries" not in seen
+
+
+def test_record_comparison_rewrites_the_result_the_summary_and_the_manifest(tmp_path):
+    """What `run --against` leaves in the run folder: the comparison's verdict
+    and the ids of the runs it was compared with, inside `result.json` itself."""
+    run = fake_run(tmp_path, lambda _run: None)
+    run.execute()
+    after = new_build("after")
+    run.record_comparison(report.compare(scaled(after, 3.0), result_fixture()))
+    result = json.loads((run.run_dir / "result.json").read_text())
+    comparison = result["comparison"]
+    assert (comparison["verdict"], comparison["exit_code"], comparison["reference_run_ids"]) == (
+        "FAIL", 1, ["r1"])
+    assert comparison["regressions"] and "regression" in comparison["headline"]
+    assert result["outcome"] == "FAIL"                 # the run itself failed too: no block was made
+    assert json.loads((run.run_dir / "comparison.json").read_text())["verdict"] == "FAIL"
+    summary = (run.run_dir / "summary.md").read_text()
+    assert "Comparison with 1 earlier run(s) (r1): **FAIL**" in summary
+    assert "| transfer-L0: time to confirm, median s | 1 | 3 | 200 | 10 | worse |" in summary
+    manifest = json.loads((run.run_dir / "manifest.json").read_text())
+    assert manifest["comparison"]["verdict"] == "FAIL" and "rows" not in manifest["comparison"]
+    assert manifest["outcome"] == "FAIL"
 
 
 def test_summary_headline_carries_label_types_identity_and_too_few():
     text = report.render_summary(result_fixture())
     assert "**LOCAL run: 6 validators" in text and "Not the 25-machine baseline" in text
-    assert "- Result: **PASS**" in text
+    assert "- Result: **PASS** (the run's own checks: PASS)" in text
     assert "- 2 of 3 transaction types measured (1 stubbed: fast_payment; nav_reserve_submit without proof check)" in text
-    assert "binary revision `abc`, sha256 `sha-old`" in text
-    assert "| 1 / 2 / too few / 2 s |" in text
+    assert "binary revision `abc12345`, sha256 `sha-old`" in text
+    assert "both binaries named by the build record" in text
+    assert "signatures: ML-DSA-65 (read from the blocks' votes; benchmark edition 1)" in text
+    assert "| 1 / 1.5 / too few / 2 s |" in text
+    assert "| 50 sent |" in text
     assert "not capacity" in text and "the sender's pace" in text
+    assert "not a simultaneous peak" in text
     stale = result_fixture()
     stale["build"].update(identity_ok=False, identity_problems=["the binary was built from x"])
-    assert "**THE BINARY IS NOT THE CHECKOUT'S BUILD** (the binary was built from x)" in \
-        report.render_summary(stale)
+    assert ("**THE BINARY IS NOT SHOWN TO BE THE CHECKOUT'S BUILD** (the binary was built from x)"
+            in report.render_summary(stale))
     stopped = report.render_summary(result_fixture(interrupted="SIGTERM", **{"pass": False}))
-    assert "**INTERRUPTED (FAIL)**" in stopped
+    assert "- Result: **INTERRUPTED**" in stopped
+    undecided = report.render_summary(result_fixture(**{
+        "pass": False, "outcome": "NOT DECIDED", "undecidable": ["C1"],
+        "checks": [{"id": "C1", "rule": "no stop", "pass": False, "undecidable": True,
+                    "reason": "the clocks"}]}))
+    assert ("- Result: **NOT DECIDED** (the run's own checks: FAIL) (undecidable, neither passed nor "
+            "failed: C1)") in undecided
+    assert "| C1 | no stop | undecidable |" in undecided
+    # A result of the first version that was compared is held to its comparison.
+    assert report.outcome_of({"pass": True, "comparison": {"verdict": "NOT DECIDED"}}) == "NOT DECIDED"
+    assert report.outcome_of({"pass": True, "comparison": {"verdict": "FAIL"}}) == "FAIL"
+    assert report.outcome_of({"pass": True}) == "PASS" and report.outcome_of({"pass": False}) == "FAIL"
 
+
+def test_summary_shows_the_comparison_that_was_recorded_with_the_run():
+    out = report.compare(scaled(new_build("r2"), 3.0), result_fixture())
+    result = result_fixture(run_id="r2", outcome="FAIL", comparison={
+        "verdict": "FAIL", "reference_run_ids": ["r1"], "headline": report.headline(out), "rows": out["rows"]})
+    text = report.render_summary(result)
+    assert "- Result: **FAIL** (the run's own checks: PASS)" in text
+    assert "Comparison with 1 earlier run(s) (r1): **FAIL**" in text
+    assert "## Comparison, number by number" in text
 
 # -- templates and the mode guard ---------------------------------------------
 
@@ -849,7 +1634,91 @@ def test_budgets_for_senders_and_the_service_limit():
     assert service_limit_seconds(template(node={"max_run_seconds": 77})) == 77
 
 
-# -- the binary's identity and the label ----------------------------------------
+
+def test_a_bare_run_takes_the_local_template_and_the_run_holds_its_own_ports(tmp_path, monkeypatch):
+    """Review rv-521-2 (tests that overstate their coverage): the template a
+    bare `run` selects was never captured, and the port test compared an import
+    with itself."""
+
+    from postfiat_perfsim import cli as cli_module
+
+    seen = {}
+
+    class Captured(Exception):
+        pass
+
+    def capture(**kwargs):
+        seen.update(kwargs)
+        raise Captured()
+
+    monkeypatch.setattr(cli_module, "Run", capture)
+    (tmp_path / "bin").mkdir()
+    shutil.copy2("/bin/true", tmp_path / "bin" / "postfiat-node")
+    shutil.copy2("/bin/true", tmp_path / "bin" / "postfiat-rpc-sdk")
+    for mode, template in (("local", "local-6"), ("machines", "default-25")):
+        extra = ["--inventory", str(write_inventory(tmp_path))] if mode == "machines" else []
+        with pytest.raises(Captured):
+            cli_main(["run", "--mode", mode, "--bin", str(tmp_path / "bin" / "postfiat-node"),
+                      "--sdk-bin", str(tmp_path / "bin" / "postfiat-rpc-sdk"), *extra])
+        assert seen["template"]["name"] == template and seen["mode"] == mode, mode
+
+    # A LOCAL run reserves a port range when its chain is made, and holds it until it ends.
+    node, sdk = fake_build(tmp_path / "binaries")
+    runs = [make_run(tmp_path / f"run{index}") for index in (1, 2)]
+    for run in runs:
+        run.establish_identity()
+        run.claim_run_dir()
+    chains = [run.make_chain(run.make_hosts()) for run in runs]
+    try:
+        bases = [chain.p2p_base_port for chain in chains]
+        assert bases[0] != bases[1]
+        assert all(PORT_RANGE[0] <= base and base + 1000 + 4 < 32768 for base in bases)
+        for chain, run in zip(chains, runs):
+            assert chain.rpc_port(3) == chain.p2p_base_port + 1003
+            assert run.run_dir.name.endswith("-local-4-abc12345")
+    finally:
+        for run in runs:
+            run._ports.release()
+    assert runs[0].run_dir != runs[1].run_dir            # two runs, two folders
+
+
+def write_inventory(folder):
+    path = folder / "hosts.json"
+    path.write_text(json.dumps(inventory(25)))
+    return path
+
+
+# -- the binaries' identity and the label ----------------------------------------
+
+def fake_build(folder, *, commit="abc12345ffff", **record_changes):
+    """Two stand-in binaries (both `sleep`) and the record that `--build` leaves
+    beside them: the checkout it built from and the two files' SHA-256."""
+    folder.mkdir(parents=True, exist_ok=True)
+    shutil.copy2("/bin/sleep", folder / "postfiat-node")
+    shutil.copy2("/bin/sleep", folder / "postfiat-rpc-sdk")
+    record = {"schema": "postfiat-performance-simulator-build-record-v1", "commit": commit,
+              "commit_dirty": False, "branch": "b",
+              "checkout_changed_during_the_build": False,
+              "node_binary_sha256": sha256_file(folder / "postfiat-node"),
+              "sdk_binary_sha256": sha256_file(folder / "postfiat-rpc-sdk"), "built_unix_ms": 1}
+    record.update(record_changes)
+    (folder / "postfiat-perfsim-build.json").write_text(json.dumps(record))
+    return folder / "postfiat-node", folder / "postfiat-rpc-sdk"
+
+
+def make_run(tmp_path, *, revision=None, commit="abc12345ffff", dirty=False, record=True, **kwargs):
+    """A LOCAL run over the stand-in binaries. `revision` is what the node says
+    it was built from, `commit` what the checkout is at."""
+    binaries = tmp_path / "binaries"
+    node, sdk = fake_build(binaries, **{"commit": commit, **kwargs.pop("record_changes", {})})
+    if not record:
+        (binaries / "postfiat-perfsim-build.json").unlink()
+    return Run(template=load_template("local-4-smoke"), mode="local", validators=None,
+               node_bin=node, sdk_bin=sdk, out_root=tmp_path,
+               identity_probe=lambda _bin: {"revision": revision or commit[:8], "profile": "release"},
+               build_info=lambda: {"commit": commit, "commit_dirty": dirty, "branch": "b"},
+               log=lambda _message: None, **kwargs)
+
 
 def test_identity_problems_name_a_stale_binary_and_a_dirty_checkout():
     """Review finding B2."""
@@ -864,22 +1733,21 @@ def test_identity_problems_name_a_stale_binary_and_a_dirty_checkout():
     assert "no git commit" in identity_problems({"commit": None, "commit_dirty": False}, "abc")[0]
 
 
-def make_run(tmp_path, *, revision="abc12345", commit="abc12345ffff", dirty=False, **kwargs):
-    return Run(template=load_template("local-4-smoke"), mode="local", validators=None,
-               node_bin=Path("/bin/sleep"), sdk_bin=Path("/bin/sleep"), out_root=tmp_path,
-               identity_probe=lambda _bin: {"revision": revision, "profile": "release"},
-               build_info=lambda: {"commit": commit, "commit_dirty": dirty, "branch": "b"},
-               log=lambda _message: None, **kwargs)
-
-
 def test_a_run_is_named_after_the_binary_and_refuses_a_binary_that_is_not_the_checkouts(tmp_path):
     good = make_run(tmp_path)
     good.establish_identity()
+    good.claim_run_dir()
     assert good.run_id.endswith("-local-4-abc12345") and good.identity["identity_ok"] is True
+    assert good.owns_dir is True and good.run_dir.is_dir()
+    assert good.identity["binaries"]["node"]["verified"] is True
+    assert good.identity["binaries"]["sdk"]["verified"] is True
+    assert good.identity["build_record"]["commit"] == "abc12345ffff"
+    assert good.build["node_binary_sha256"] == good.identity["binaries"]["node"]["sha256"]
     stale = make_run(tmp_path, revision="0ld0ld00")
     with pytest.raises(IdentityError, match="built from 0ld0ld00"):
         stale.establish_identity()
     assert stale.run_id.endswith("-0ld0ld00")           # named after what would have run
+    assert stale.owns_dir is False                      # and it owns no folder yet
     dirty = make_run(tmp_path, dirty=True)
     with pytest.raises(IdentityError, match="uncommitted changes"):
         dirty.establish_identity()
@@ -893,11 +1761,93 @@ def test_a_run_is_named_after_the_binary_and_refuses_a_binary_that_is_not_the_ch
 def test_a_refused_run_starts_nothing_and_still_writes_a_result_that_says_why(tmp_path):
     run = make_run(tmp_path, revision="0ld0ld00")
     result = run.execute()
-    assert result["pass"] is False and "IdentityError" in result["error"]
+    assert result["pass"] is False and result["outcome"] == "FAIL" and "IdentityError" in result["error"]
     assert result["build"]["identity_ok"] is False
     assert result["build"]["binary_reported_revision"] == "0ld0ld00"
     assert json.loads((run.run_dir / "result.json").read_text())["label"].startswith("THE BINARY IS NOT")
     assert not (run.run_dir / "hosts").exists() and not (run.run_dir / "run-state.json").exists()
+    assert sorted(path.name for path in run.run_dir.iterdir()) == [
+        "manifest.json", "result.json", "summary.md", "tx.jsonl"]
+
+
+def test_the_sdk_must_be_proven_by_a_build_record(tmp_path):
+    """Review rv-521-2, finding 7: the node reports the revision it was built
+    from, but the SDK, which signs the asset and offer transactions, reports
+    nothing, and its hash was recorded without a word about where it came from.
+    Only the record `--build` writes proves it; binaries built by hand need
+    --allow-mismatch, and their results cannot be compared."""
+
+    hand_built = make_run(tmp_path, record=False)
+    with pytest.raises(IdentityError, match="no build record"):
+        hand_built.establish_identity()
+    assert hand_built.identity["identity_problems"] == [
+        "the binaries have no build record beside them (they were built by hand, or by an older "
+        "simulator), so the SDK cannot be shown to be the checkout's build: it reports no revision "
+        "of its own"]
+    assert hand_built.identity["binaries"]["sdk"]["verified"] is False
+    allowed = make_run(tmp_path / "allowed", record=False, allow_mismatch=True)
+    allowed.establish_identity()
+    assert allowed.identity["identity_ok"] is False and allowed.identity["mismatch_allowed"] is True
+
+
+def test_a_binary_built_again_by_something_else_is_not_the_one_the_record_names(tmp_path):
+    run = make_run(tmp_path, record_changes={"sdk_binary_sha256": "0" * 64})
+    with pytest.raises(IdentityError, match="sdk binary at .* is not the one the build record names"):
+        run.establish_identity()
+    assert run.identity["binaries"]["sdk"]["verified"] is False
+
+
+def test_binaries_built_from_a_modified_checkout_are_refused_after_the_checkout_is_restored(tmp_path):
+    """Review rv-521-2, finding 7: the revision is the commit baked into the node
+    at build time. A binary built from a modified checkout of that commit passed
+    as soon as the checkout was clean again."""
+
+    modified = make_run(tmp_path, record_changes={"commit_dirty": True})
+    assert modified.build["commit_dirty"] is False and modified.build["commit"].startswith("abc12345")
+    with pytest.raises(IdentityError, match="built from a checkout with uncommitted changes"):
+        modified.establish_identity()
+    moving = make_run(tmp_path / "moving", record_changes={"checkout_changed_during_the_build": True})
+    with pytest.raises(IdentityError, match="checkout changed while the binaries were being built"):
+        moving.establish_identity()
+    # Built before the last commit: the node's revision need not have changed (it is eight characters).
+    earlier = make_run(tmp_path / "earlier", record_changes={"commit": "00000000ffff"})
+    with pytest.raises(IdentityError, match="the binaries were built from 00000000"):
+        earlier.establish_identity()
+
+
+def test_build_writes_down_what_it_built_and_a_later_run_reads_it(tmp_path, monkeypatch):
+    from postfiat_perfsim.runner import build_binaries, read_build_record, record_problems
+
+    calls = []
+    monkeypatch.setattr(runner_module, "subprocess", types.SimpleNamespace(
+        run=lambda argv, **_kwargs: calls.append(argv) or types.SimpleNamespace(returncode=0)))
+    answers = [{"commit": "abc12345ffff", "commit_dirty": False, "branch": "b"}] * 2
+    monkeypatch.setattr(runner_module, "git_build_info", lambda: answers.pop(0))
+    node, sdk = fake_build(tmp_path)
+    monkeypatch.setattr(runner_module, "default_binary", lambda name: tmp_path / name)
+    record = build_binaries()
+    assert calls[0][:5] == ["cargo", "build", "--locked", "--release", "-p"]
+    assert read_build_record(node) == record
+    assert (record["commit"], record["commit_dirty"], record["checkout_changed_during_the_build"]) == (
+        "abc12345ffff", False, False)
+    assert record["sdk_binary_sha256"] == sha256_file(sdk)
+    binaries = {"node": {"path": str(node), "sha256": record["node_binary_sha256"]},
+                "sdk": {"path": str(sdk), "sha256": record["sdk_binary_sha256"]}}
+    build = {"commit": "abc12345ffff", "commit_dirty": False}
+    assert record_problems(build, binaries, record) == []
+    assert record_problems(build, binaries, None) == [
+        "the binaries have no build record beside them (they were built by hand, or by an older "
+        "simulator), so the SDK cannot be shown to be the checkout's build: it reports no revision "
+        "of its own"]
+    assert record_problems({**build, "commit": "ffffffffff"}, binaries, record) == [
+        "the binaries were built from abc12345f, the checkout is at fffffffff"]
+    # The run then finds the record beside the binaries and verifies both of them.
+    run = Run(template=load_template("local-4-smoke"), mode="local", validators=None,
+              node_bin=node, sdk_bin=sdk, out_root=tmp_path / "runs",
+              identity_probe=lambda _bin: {"revision": "abc12345", "profile": "release"},
+              build_info=lambda: build, log=lambda _message: None)
+    run.establish_identity()
+    assert run.identity["identity_ok"] is True
 
 
 def test_label_is_added_to_and_never_replaces_the_fixed_line(tmp_path):
@@ -961,7 +1911,7 @@ class FakeChain(Chain):
 class FakeRun(Run):
     def end_state(self):
         return {"height": 0, "heights": [0] * self.validators, "heights_equal": True,
-                "state_roots_equal": True, "distinct_state_roots": 1}
+                "state_roots_equal": True, "distinct_state_roots": 1, "state_root": "r"}
 
     def read_blocks(self, tip, **_kwargs):
         pass
@@ -974,12 +1924,12 @@ def fake_chain(run, hosts):
 
 
 def fake_run(tmp_path, steps_runner):
-    run = FakeRun(template=load_template("local-4-smoke"), mode="local", validators=None,
-                  node_bin=Path("/bin/sleep"), sdk_bin=Path("/bin/sleep"), out_root=tmp_path,
-                  identity_probe=lambda _bin: {"revision": "abc12345", "profile": "release"},
-                  build_info=lambda: {"commit": "abc12345ffff", "commit_dirty": False, "branch": "b"},
-                  log=lambda _message: None, chain_factory=fake_chain, steps_runner=steps_runner)
-    return run
+    node, sdk = fake_build(tmp_path / "binaries")
+    return FakeRun(template=load_template("local-4-smoke"), mode="local", validators=None,
+                   node_bin=node, sdk_bin=sdk, out_root=tmp_path,
+                   identity_probe=lambda _bin: {"revision": "abc12345", "profile": "release"},
+                   build_info=lambda: {"commit": "abc12345ffff", "commit_dirty": False, "branch": "b"},
+                   log=lambda _message: None, chain_factory=fake_chain, steps_runner=steps_runner)
 
 
 def processes_of(folder) -> list[str]:
@@ -1011,14 +1961,19 @@ def test_a_run_that_ends_normally_stops_everything_and_deletes_its_keys(tmp_path
     assert result["error"] is None and result["interrupted"] is None
     assert result["clean_up"] == {"problems": [], "hosts_not_cleaned": []}
     assert result["build"]["binary_reported_revision"] == "abc12345"
+    assert result["build"]["binaries"]["sdk"]["sha256"] == result["build"]["sdk_binary_sha256"]
     assert result["chain"]["service_limit_s"] == 300
     assert all(v["samples"] > 0 for v in result["validators"])
     # The fake chain made no block, so the run cannot pass; what matters here is the record.
-    assert result["pass"] is False
+    assert result["pass"] is False and result["outcome"] == "FAIL"
     assert (run.run_dir / "run-state.json").is_file() and (run.run_dir / "summary.md").is_file()
     assert not (run.run_dir / "genesis" / "faucet_key.json").exists()
     assert not (run.run_dir / "genesis" / "validator-0" / "validator_keys.json").exists()
     assert not list(run.run_dir.rglob("validator_keys.json"))
+    # Every service it started was stopped, so nothing is left to stop from the folder.
+    state = json.loads((run.run_dir / "run-state.json").read_text())
+    assert state["schema"] == "postfiat-performance-simulator-run-state-v2"
+    assert all(entry["services"] == [] for entry in state["hosts"])
 
 
 def test_a_run_that_fails_in_a_step_stops_everything_and_writes_the_error(tmp_path):
@@ -1030,6 +1985,62 @@ def test_a_run_that_fails_in_a_step_stops_everything_and_writes_the_error(tmp_pa
     assert processes_of(run.run_dir) == []
     assert result["error"] == "RuntimeError: the sender broke" and result["pass"] is False
     assert json.loads((run.run_dir / "result.json").read_text())["error"] == result["error"]
+    assert result["outcome"] == "FAIL"
+
+
+class FakeClock:
+    """A clock that stands still, or moves when told to."""
+
+    def __init__(self, moments):
+        self.moments = list(moments)
+
+    def now(self, _tz=None):
+        return self.moments.pop(0) if len(self.moments) > 1 else self.moments[0]
+
+    fromtimestamp = staticmethod(dt.datetime.fromtimestamp)
+
+
+def test_two_runs_of_one_second_never_share_a_folder(tmp_path, monkeypatch):
+    """Review rv-521-2, blocker 1 (its local half): two runs begun in the same
+    UTC second had one name. The second could not make the folder, and its error
+    handler wrote its result into the first run's folder and deleted that run's
+    signing files. A run owns a folder only once it has made it, and a second
+    run of the same second takes the next second's name."""
+
+    first_second = dt.datetime(2026, 12, 5, 0, 0, 0, tzinfo=dt.timezone.utc)
+    next_second = first_second + dt.timedelta(seconds=1)
+    clock = FakeClock([first_second] * 4 + [next_second])
+    monkeypatch.setattr(runner_module, "dt", types.SimpleNamespace(datetime=clock, timezone=dt.timezone))
+    monkeypatch.setattr(runner_module, "wait_for_next_second", lambda: None, raising=False)
+
+    first = make_run(tmp_path)
+    first.establish_identity()
+    if hasattr(first, "claim_run_dir"):                   # the folder is made by the run itself
+        first.claim_run_dir()
+    else:
+        first.run_dir.mkdir()
+    assert first.run_id == "20261205T000000Z-local-4-abc12345"
+    # What a running run keeps in its folder while it works.
+    (first.run_dir / "genesis").mkdir()
+    (first.run_dir / "genesis" / "faucet_key.json").write_text("the first run's key")
+    (first.run_dir / "client" / "wallets").mkdir(parents=True)
+    (first.run_dir / "client" / "wallets" / "w.seed").write_text("the first run's seed")
+    (first.run_dir / "result.json").write_text("the first run's result")
+    (first.run_dir / "summary.md").write_text("the first run's summary")
+
+    second = make_run(tmp_path, dirty=True)               # refused before it starts anything
+    result = second.execute()
+    assert "IdentityError" in result["error"] and result["outcome"] == "FAIL"
+    assert second.run_dir != first.run_dir
+    assert second.run_id == "20261205T000001Z-local-4-abc12345"
+    assert json.loads((second.run_dir / "result.json").read_text())["run_id"] == second.run_id
+    # The first run's folder is as it was.
+    assert (first.run_dir / "result.json").read_text() == "the first run's result"
+    assert (first.run_dir / "summary.md").read_text() == "the first run's summary"
+    assert (first.run_dir / "genesis" / "faucet_key.json").read_text() == "the first run's key"
+    assert (first.run_dir / "client" / "wallets" / "w.seed").read_text() == "the first run's seed"
+    assert sorted(path.name for path in first.run_dir.iterdir()) == [
+        "client", "genesis", "result.json", "summary.md"]
 
 
 KILL_DRIVER = textwrap.dedent("""
@@ -1076,10 +2087,13 @@ def test_killing_the_command_stops_every_process_and_leaves_an_interrupted_resul
     assert processes_of(run_dir) == []
     result = json.loads((run_dir / "result.json").read_text())
     assert result["interrupted"] == signal.Signals(signal_number).name
-    assert result["pass"] is False and "interrupted by" in result["error"]
+    assert result["pass"] is False and result["outcome"] == "INTERRUPTED"
+    assert "interrupted by" in result["error"]
     assert [s["name"] for s in result["steps"]] == ["s"]          # what had been done is recorded
     assert result["clean_up"]["hosts_not_cleaned"] == []
     assert "INTERRUPTED" in (run_dir / "summary.md").read_text()
+    state = json.loads((run_dir / "run-state.json").read_text())
+    assert all(entry["services"] == [] for entry in state["hosts"])   # nothing left to stop
 
 
 def test_stop_ends_a_run_from_its_folder_alone_after_a_kill_9(tmp_path):
@@ -1100,8 +2114,13 @@ def test_stop_ends_a_run_from_its_folder_alone_after_a_kill_9(tmp_path):
     left = processes_of(run_dir / "hosts")
     assert len(left) >= 12
     assert any("timeout -k 30 300" in line for line in left)       # the bound that needs nobody
+    # The state file, written as the run went, names every service the dead command left.
+    state = json.loads((run_dir / "run-state.json").read_text())
+    assert [entry["services"] for entry in state["hosts"]] == [["node", "rpc", "sampler"]] * 4
+    assert all(entry["created"] for entry in state["hosts"])
     assert cli_main(["stop", str(run_dir)]) == 0
     assert processes_of(run_dir) == []
+
 
 
 # -- hosts, the inventory and MACHINES mode's commands --------------------------
@@ -1124,10 +2143,11 @@ class Recorder:
 
 
 KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKey"
+ADDRESSES = [f"203.0.113.{10 + index}" for index in range(25)]
 
 
 def inventory(count=3, **top):
-    hosts = [{"name": f"m{i}", "address": f"203.0.113.{10 + i}", "host_key": f"{KEY}{i}",
+    hosts = [{"name": f"m{i}", "address": ADDRESSES[i], "host_key": f"{KEY}{i}",
               "provider": "p", "place": "fra", "cpu_class": "shared", "vcpus": 2, "memory_gb": 4}
              for i in range(count)]
     return {"schema": SCHEMA_INVENTORY, "hosts": hosts, **top}
@@ -1163,6 +2183,17 @@ def test_inventory_rules():
     with pytest.raises(InventoryError, match="host key is listed twice"):
         parse_inventory({"schema": SCHEMA_INVENTORY,
                          "hosts": [one, {**one, "name": "b", "address": "1.1.1.2"}]})
+
+
+def test_the_peer_address_is_checked_before_it_goes_into_a_shell_command():
+    """Review rv-521-2, finding 5: the optional `p2p_address` went into a shell
+    command on every other host as it was."""
+    one = {"name": "a", "address": "1.1.1.1", "host_key": KEY}
+    for peer in ("10.0.0.5", "node-1.internal", "fd00::1"):
+        parse_inventory({"schema": SCHEMA_INVENTORY, "hosts": [{**one, "p2p_address": peer}]})
+    for peer in ("box; rm -rf /", "127.0.0.1 22", "$(hostname)", "", "`id`", "a|b", "a&b", "-x", "[::1]"):
+        with pytest.raises(InventoryError, match="`p2p_address` must be a host name or an IP address"):
+            parse_inventory({"schema": SCHEMA_INVENTORY, "hosts": [{**one, "p2p_address": peer}]})
 
 
 def test_the_example_inventory_in_the_repository_is_valid():
@@ -1209,9 +2240,170 @@ def test_host_keys_are_pinned_from_the_inventory():
     assert "StrictHostKeyChecking=yes" in tunnel
 
 
+def test_the_ssh_clients_trust_no_host_key_but_the_runs_pin():
+    """Review rv-521-2, finding 5: ssh, scp and the forwards used strict checking
+    and the run's known-hosts file, and still consulted the system's trusted
+    hosts, and could have reused a connection made outside the run. The real
+    ssh is asked what it will do (`ssh -G` prints its settings and connects to
+    nothing)."""
+    if shutil.which("ssh") is None:
+        pytest.skip("no ssh client on this machine")
+    _, hosts = machines_chain(2)
+    argv = hosts[1].argv_for("true")
+    answer = subprocess.run(["ssh", "-G", *argv[1:-1]], capture_output=True, text=True)
+    assert answer.returncode == 0, answer.stderr
+    settings = dict(line.split(" ", 1) for line in answer.stdout.splitlines() if " " in line)
+    assert settings["stricthostkeychecking"] == "true"
+    assert settings["userknownhostsfile"] == "/runs/RUN/known_hosts"      # the run's pin, and only it
+    assert settings["globalknownhostsfile"] == "/dev/null"                # no system-wide trust
+    assert settings.get("knownhostscommand", "none") == "none"
+    assert settings["verifyhostkeydns"] == "false"
+    assert settings["controlmaster"] in ("false", "no")                  # no connection made elsewhere is reused
+    assert settings.get("controlpath", "none") == "none"
+    assert settings["controlpersist"] in ("no", "false", "0")
+    for command in (hosts[1].scp_argv("a", "b"), hosts[1].tunnel_argv(31001, 27651)):
+        assert command[command.index("-F") + 1] == "/dev/null"            # no config file adds a source either
+        assert "GlobalKnownHostsFile=/dev/null" in command
+        assert "ControlPath=none" in command and "ControlMaster=no" in command
+        assert f"UserKnownHostsFile={hosts[1].known_hosts_file}" in command
+    # An inventory cannot add a source of trust or a reused connection beside the pin.
+    for option in ("StrictHostKeyChecking=no", "UserKnownHostsFile=/dev/null",
+                   "GlobalKnownHostsFile=/etc/ssh/ssh_known_hosts", "KnownHostsCommand=ssh-keyscan %H",
+                   "HostKeyAlias=box", "VerifyHostKeyDNS=yes",
+                   "ControlMaster=auto", "ControlPath=/tmp/sock", "ControlPersist=10m"):
+        with pytest.raises(InventoryError, match="not allowed in `ssh.options`"):
+            parse_inventory(inventory(2, ssh={"options": [option]}))
+    with pytest.raises(InventoryError, match="`Name=value` strings"):
+        parse_inventory(inventory(2, ssh={"options": ["BatchMode"]}))
+    parse_inventory(inventory(2, ssh={"options": ["ServerAliveInterval=5", "ProxyJump=bastion"]}))
+
+
+class LabHost:
+    """A real sshd of this test's own, on a loopback port of this machine, with a host key
+    made for the occasion: the real ssh, scp and a forward meet a real server."""
+
+    def __init__(self, folder):
+        self.folder = folder
+        self.sshd = None
+        self.port = None
+
+    def start(self):
+        import getpass
+        if shutil.which("sshd") is None and not Path("/usr/sbin/sshd").is_file():
+            pytest.skip("no sshd on this machine")
+        if shutil.which("ssh-keygen") is None or shutil.which("ssh") is None:
+            pytest.skip("no ssh client on this machine")
+        sshd = shutil.which("sshd") or "/usr/sbin/sshd"
+        folder = self.folder
+        (folder / "ssh").mkdir(parents=True)
+        for name, comment in (("host_key", "lab host"), ("ssh/id_lab", "lab client")):
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", comment,
+                            "-f", str(folder / name)], check=True)
+        self.user = getpass.getuser()
+        public = (folder / "host_key.pub").read_text().split()
+        self.right_pin = f"{public[0]} {public[1]}"
+        self.wrong_pin = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAnotherKeyAltogether000000"
+        (folder / "ssh" / "authorized_keys").write_text((folder / "ssh" / "id_lab.pub").read_text())
+        self.port = chain_module.free_port(39000, 41000)
+        config = folder / "sshd_config"
+        config.write_text(
+            f"Port {self.port}\nListenAddress 127.0.0.1\nHostKey {folder / 'host_key'}\n"
+            f"PidFile {folder / 'sshd.pid'}\nAuthorizedKeysFile {folder / 'ssh' / 'authorized_keys'}\n"
+            "PasswordAuthentication no\nKbdInteractiveAuthentication no\nPubkeyAuthentication yes\n"
+            f"UsePAM no\nStrictModes no\nAllowUsers {self.user}\n"
+            # scp speaks SFTP: every usual image has this subsystem.
+            "Subsystem sftp internal-sftp\n")
+        self.sshd = subprocess.Popen([sshd, "-D", "-f", str(config), "-E", str(folder / "sshd.log")])
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and chain_module.ports_free([self.port]):
+            time.sleep(0.1)                        # until the port is taken: the server listens
+        if self.sshd.poll() is not None or chain_module.ports_free([self.port]):
+            self.stop()
+            log = folder / "sshd.log"
+            pytest.skip("sshd does not start for this user here: "
+                        + (log.read_text()[-160:] if log.exists() else "it left at once"))
+
+    def stop(self):
+        if self.sshd is not None and self.sshd.poll() is None:
+            self.sshd.terminate()
+            self.sshd.wait(timeout=10)
+
+    def host(self, pin, known_hosts_file, options=()):
+        parsed = parse_inventory({"schema": SCHEMA_INVENTORY, "remote_dir": str(self.folder / "remote"),
+                                  "ssh": {"user": self.user, "identity_file": str(self.folder / "ssh" / "id_lab"),
+                                          "options": list(options)},
+                                  "hosts": [{"name": "lab", "address": "127.0.0.1", "port": self.port,
+                                             "host_key": pin}]})
+        Path(known_hosts_file).parent.mkdir(parents=True, exist_ok=True)
+        Path(known_hosts_file).write_text(known_hosts_text(parsed, 1))
+        return ssh_hosts(parsed, 1, "RUN", known_hosts_file=str(known_hosts_file))[0]
+
+
+def test_a_wrong_pin_is_refused_by_the_real_ssh_scp_and_forward(tmp_path):
+    """Review rv-521-2, finding 5, asked for before a machine rehearsal: an
+    incorrect inventory pin against an otherwise trusted key. A private sshd of
+    this test's own is reached with the real clients, once with the right pin
+    and once with a wrong one."""
+    lab = LabHost(tmp_path)
+    lab.start()
+    try:
+        runs = tmp_path / "runs"
+        right = lab.host(lab.right_pin, runs / "right" / "known_hosts")
+        assert right.sh("echo ran on $(id -un)").strip() == f"ran on {right.user}"
+        right.put(tmp_path / "sshd_config", f"{lab.folder}/ssh/arrived")
+        assert (lab.folder / "ssh" / "arrived").is_file()
+        (lab.folder / "ssh" / "arrived").unlink()
+        right.get(f"{lab.folder}/sshd_config", tmp_path / "fetched")
+        assert (tmp_path / "fetched").is_file()
+        # The same host under a wrong pin: no command runs, no file travels, no forward comes up.
+        wrong = lab.host(lab.wrong_pin, runs / "wrong" / "known_hosts")
+        with pytest.raises(HostError, match="(?i)host key verification failed"):
+            wrong.sh(f"touch {lab.folder / 'RAN'}")
+        assert not (lab.folder / "RAN").exists()
+        with pytest.raises(HostError):
+            wrong.put(tmp_path / "sshd_config", f"{lab.folder}/ssh/arrived")
+        assert not (lab.folder / "ssh" / "arrived").exists()
+        tunnel = subprocess.Popen(wrong.tunnel_argv(chain_module.free_port(31500, 32000), lab.port),
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        try:
+            _, stderr = tunnel.communicate(timeout=20)
+            assert tunnel.returncode != 0 and b"Host key verification failed" in stderr
+        finally:
+            if tunnel.poll() is None:
+                tunnel.kill()
+        # What the first version still allowed: the machine's true key held in a second, system-wide
+        # trusted file made the wrong pin pass. The run's pin is now the only source of trust.
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        trusted = elsewhere / "known_hosts.right"
+        trusted.parent.joinpath("runs").mkdir()
+        trusted.write_text(known_hosts_text(parse_inventory(
+            {"schema": SCHEMA_INVENTORY, "hosts": [{"name": "lab", "address": "127.0.0.1",
+                                                    "port": lab.port, "host_key": lab.right_pin}]}), 1))
+        run_file = elsewhere / "known_hosts.wrong"
+        run_file.write_text(known_hosts_text(parse_inventory(
+            {"schema": SCHEMA_INVENTORY, "hosts": [{"name": "lab", "address": "127.0.0.1",
+                                                    "port": lab.port, "host_key": lab.wrong_pin}]}), 1))
+        identity = str(lab.folder / "ssh" / "id_lab")
+        base = ["-F", "/dev/null", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+                "-o", f"UserKnownHostsFile={run_file}", "-i", identity]
+        first_version = subprocess.run(
+            ["ssh", *base, "-o", f"GlobalKnownHostsFile={trusted}", "-p", str(lab.port), right.target,
+             f"touch {lab.folder / 'RAN_FIRST_VERSION'}"], capture_output=True, text=True, timeout=20)
+        assert first_version.returncode == 0 and (lab.folder / "RAN_FIRST_VERSION").exists()
+        with_trust_elsewhere = subprocess.run(
+            ["ssh", *base, "-o", "GlobalKnownHostsFile=/dev/null", "-o", "ControlMaster=no", "-o",
+             "ControlPath=none", "-o", "ControlPersist=no", "-p", str(lab.port), right.target,
+             f"touch {lab.folder / 'RAN_NOW'}"], capture_output=True, text=True, timeout=20)
+        assert with_trust_elsewhere.returncode != 0
+        assert not (lab.folder / "RAN_NOW").exists()
+    finally:
+        lab.stop()
+
+
 def fact(machine, **changes):
-    base = {"machine_id_sha256": machine, "node_processes": 0, "missing_tools": None,
-            "work_dir_entries": 0, "free_kb": 9_000_000, "ports_in_use": 0}
+    base = {"machine_id_sha256": machine, "node_processes": 0, "missing_tools": "none",
+            "work_dir_entries": "absent", "free_kb": 9_000_000, "ports_in_use": 0}
     base.update(changes)
     return base
 
@@ -1240,31 +2432,58 @@ def test_preflight_refuses_hosts_that_are_not_distinct_empty_reachable_and_expec
     assert "not the machine the inventory names" in wrong[0]
 
 
+def test_preflight_refuses_a_host_whose_probes_did_not_all_answer():
+    """Review rv-521-2, finding 5: a fact object holding only a machine id
+    passed. A probe that did not answer is not a clean answer."""
+
+    _, hosts = machines_chain(2)
+    assert preflight_problems([hosts[0]], [{"machine_id_sha256": "abc"}]) == [
+        "validator-0: the preflight could not read node_processes, missing_tools, work_dir_entries, "
+        "free_kb, ports_in_use (a probe that did not answer is not a clean answer)"]
+    assert preflight_problems([hosts[0]], [fact("a")]) == []
+    assert "could not read free_kb" in preflight_problems([hosts[0]], [fact("a", free_kb=None)])[0]
+    assert "no tool there lists the listening ports" in preflight_problems(
+        [hosts[0]], [fact("a", ports_in_use="unknown")])[0]
+    assert "cannot be read" in preflight_problems(
+        [hosts[0]], [fact("a", work_dir_entries="unreadable")])[0]
+    assert "could not be counted" in preflight_problems(
+        [hosts[0]], [fact("a", node_processes="unknown")])[0]
+
+
 def test_preflight_script_is_read_only_and_reads_real_facts(tmp_path):
-    host = LocalHost(name="v", address="127.0.0.1", work_dir=str(tmp_path / "empty"))
+    host = LocalHost(name="v", address="127.0.0.1",
+                     work_dir=str(tmp_path / "not-made-yet" / "validator-0"))
     script = host.preflight_script([1, 2])
     assert not any(word in script for word in ("rm -", "mkdir", "kill ", "tee ", ">>"))
-    import re
     assert set(re.findall(r">\s*[^\s;)\"']+", script)) <= {">/dev/null", ">&1"}   # no file is written
     facts = parse_facts(host.sh(script))
-    assert len(facts["machine_id_sha256"]) == 16 and facts["missing_tools"] is None
-    assert facts["work_dir_entries"] == 0 and facts["free_kb"] > 0
+    assert len(facts["machine_id_sha256"]) == 16
+    assert facts["work_dir_entries"] == "absent"                    # the run's folder is not there yet
+    # So free disk is read on the nearest folder above it that exists.
+    assert facts["disk_probe_dir"] == str(tmp_path) and facts["free_kb"] > 0
+    assert facts["missing_tools"] == "none"
     assert isinstance(facts["node_processes"], int) and facts["ports_in_use"] == 0
+    assert facts["ports_tool"] in ("ss", "netstat")
+    (tmp_path / "not-made-yet" / "validator-0").mkdir(parents=True)
+    assert parse_facts(host.sh(script))["work_dir_entries"] == 0
+    (tmp_path / "not-made-yet" / "validator-0" / "x").write_text("left over")
+    assert parse_facts(host.sh(script))["work_dir_entries"] == 1
 
 
 def test_chain_preflight_asks_every_host_before_anything_is_copied():
     recorder = Recorder(stdout="machine_id_sha256=same\nnode_processes=0\nwork_dir_entries=0\n"
-                               "free_kb=9000000\nports_in_use=0\nmissing_tools=\n")
+                               "free_kb=9000000\nports_in_use=0\nmissing_tools=none\n")
     chain, _ = machines_chain(runner=recorder)
     problems = chain.preflight(parallel=1)
     assert len(problems) == 2 and all("same machine" in p for p in problems)
     assert all(c[0] == "ssh" for c in recorder.commands) and len(recorder.commands) == 3
+    assert all("machine_id_sha256" in " ".join(c) for c in recorder.commands)   # and nothing else was sent
 
 
 def test_a_command_that_hangs_is_a_failed_command_not_an_escape():
     """Review finding B6: `subprocess.TimeoutExpired` left `Host.sh` even with check=False."""
 
-    _, hosts = machines_chain(runner=Recorder(dead={"203.0.113.10"}))
+    _, hosts = machines_chain(runner=Recorder(dead={ADDRESSES[0]}))
     assert hosts[0].sh("true", check=False) == ""
     with pytest.raises(HostError, match="did not finish"):
         hosts[0].sh("true")
@@ -1278,21 +2497,40 @@ def test_a_command_that_hangs_is_a_failed_command_not_an_escape():
 def test_one_dead_machine_costs_its_own_clean_up_and_nothing_else(tmp_path):
     """Review finding B6: one hung SSH call skipped stop, collect and remove on every host."""
 
-    recorder = Recorder(dead={"203.0.113.11"})
+    recorder = Recorder(dead={ADDRESSES[1]})
     chain, hosts = machines_chain(4, runner=recorder)
+    chain.created = [True] * 4
+    chain.started = [["sampler", "rpc", "node"] for _ in hosts]
     chain._started = True
     report_ = chain.clean_up(tmp_path, remove_remote=True)
     assert report_["hosts_not_cleaned"] == ["validator-1"]
     assert {p["host"] for p in report_["problems"]} == {"validator-1"}
     phases = {p["phase"] for p in report_["problems"]}
-    assert {"stop node", "kill node", "remove the run's folder"} <= phases
+    assert {"stop sampler", "stop rpc", "stop node", "kill node", "remove the run's folder"} <= phases
     for index in (0, 2, 3):
-        address = f"bench@203.0.113.{10 + index}"
+        address = f"bench@{ADDRESSES[index]}"
         mine = [" ".join(c) for c in recorder.commands if address in " ".join(c)]
         assert any("kill -TERM" in c and "node.pid" in c for c in mine)
         assert any("kill -KILL" in c and "node.pid" in c for c in mine)
         assert any(c.startswith("scp") and "loop-events.jsonl" in c for c in mine)
         assert any("rm -rf -- /var/tmp/postfiat-perfsim/RUN/validator-" in c for c in mine)
+    # The KILL is followed by a check that nothing of the session is left: a host
+    # where something survives it says so, and is not reported clean.
+    class Survives(Recorder):
+        def __call__(self, argv, *, timeout, input_text=None):
+            if "kill -KILL" in " ".join(argv):
+                self.commands.append(list(argv))
+                return subprocess.CompletedProcess(argv, 1, "", "still running: 418 sleep 300")
+            return super().__call__(argv, timeout=timeout, input_text=input_text)
+
+    stubborn = Survives(stdout="zombie\n")
+    chain, _ = machines_chain(2, runner=stubborn)
+    chain.created = [True] * 2
+    chain.started = [["rpc", "node"] for _ in range(2)]
+    report_ = chain.clean_up(tmp_path, remove_remote=True)
+    assert "still running" in report_["problems"][0]["error"]
+    assert report_["hosts_not_cleaned"] == ["validator-0", "validator-1"]
+    assert {p["phase"] for p in report_["problems"]} == {"kill rpc", "kill node"}
 
 
 def test_node_and_rpc_commands_for_a_machine():
@@ -1315,8 +2553,6 @@ def test_node_and_rpc_commands_for_a_machine():
     assert check < unpack < imported and "--node-id validator-1" in script
     rebuild = chain.rebuild_script(1, "t" * 96, "r" * 96)
     assert "storage-rebuild-transactional --offline-confirmed" in rebuild
-    reach = chain.reachability_script(0)
-    assert "/dev/tcp/203.0.113.11/26602" in reach and "/dev/tcp/203.0.113.10/" not in reach
 
 
 def test_deploy_sends_binary_snapshot_topology_and_keys_and_no_client_secret(tmp_path):
@@ -1326,35 +2562,315 @@ def test_deploy_sends_binary_snapshot_topology_and_keys_and_no_client_secret(tmp
     chain.deploy("ab" * 32, parallel=1)
     copied = [c[-1] for c in recorder.commands if c[0] == "scp"]
     for index in range(3):
-        work = f"bench@203.0.113.{10 + index}:/var/tmp/postfiat-perfsim/RUN/validator-{index}"
+        work = f"bench@{ADDRESSES[index]}:/var/tmp/postfiat-perfsim/RUN/validator-{index}"
         assert {f"{work}/bin/postfiat-node", f"{work}/snapshot.tar.gz", f"{work}/topology.json",
                 f"{work}/sampler.sh", f"{work}/validator_keys.json"} <= set(copied)
     assert hosts[0].facts["vcpus"] == 2 and hosts[0].facts["machine_id_sha256"] == "abcd"
-    # The run's folder is closed to other users before the key file arrives.
+    # The run's folder is created, not entered: one that is already there is not this run's. And it
+    # is closed to other users before the key file arrives.
     first = " ".join(recorder.commands[0])
-    assert "chmod 0700 /var/tmp/postfiat-perfsim/RUN/validator-0" in first
+    assert ("mkdir -p -- /var/tmp/postfiat-perfsim/RUN && mkdir -m 0700 "
+            "/var/tmp/postfiat-perfsim/RUN/validator-0 && mkdir /var/tmp/postfiat-perfsim/RUN/validator-0/bin"
+            in first)
+    assert chain.created == [True, True, True]
     assert not any("faucet" in " ".join(c) or ".seed" in " ".join(c) for c in recorder.commands)
+    # A folder that is there already: the run fails, and the folder is not this run's to remove.
+    taken = Recorder(returncode=1)
+    chain, _ = machines_chain(2, runner=taken)
+    chain.run_dir = tmp_path
+    with pytest.raises(HostError, match="command failed"):
+        chain.deploy("ab" * 32, parallel=1)
+    assert chain.created == [False, False]
 
 
-def test_plan_prints_every_command_a_run_sends():
-    """Review finding S14: copies, start wrapper, stop, kill and removal were missing."""
-
+def the_plan_titles():
     chain, _ = machines_chain()
-    titles = [title for title, _ in chain.plan_lines(1)]
-    assert titles[:2] == ["preflight (read-only)", "make the run's folder"]
-    for wanted in ("copy postfiat-node", "copy snapshot.tar.gz", "copy topology.json",
-                   "copy sampler.sh", "copy validator_keys.json",
-                   "check the binary, import the snapshot", "start the validator service",
-                   "start the RPC service", "after block 1, services stopped: rebuild the store",
-                   "start the sampler", "check the other validators can be reached",
-                   "forward the RPC to this machine", "stop node",
-                   "kill node if it is still there", "stop rpc", "stop sampler",
-                   "fetch loop-events.jsonl", "fetch samples.jsonl", "remove the run's folder"):
-        assert wanted in titles, wanted
-    lines = dict(chain.plan_lines(1))
+    titles = [title for title, _command in chain.plan_lines(1)]
+    return titles
+
+
+def test_the_plan_lists_every_command_in_the_order_a_run_sends_them():
+    """Review rv-521-2, finding 10: the plan left out the readiness polls, the
+    host fact and clock probes and the stop and restart at the store change, and
+    put reachability after the sampler and before the forward, where a run does
+    it the other way round."""
+    titles = the_plan_titles()
+
+    def position(prefix):
+        return next(index for index, title in enumerate(titles) if title.startswith(prefix))
+
+    # A run starts the services, opens its forwards, then asks each validator whether it reaches the others.
+    assert position("start the RPC service") < position("forward the RPC to this machine")
+    assert position("forward the RPC to this machine") < position("check that the other validators can be reached")
+    assert position("check that the other validators can be reached") < position("start the sampler")
+    # The store change stops both services, rebuilds, and starts them again.
+    stops = [index for index, title in enumerate(titles) if title.startswith("start the validator service")]
+    assert len(stops) == 2
+    assert stops[0] < position("rebuild the store") < stops[1]
+    assert position("stop the RPC service for the store change") < position("rebuild the store")
+    assert position("poll until both ready files exist") < position("forward the RPC to this machine")
+    # What a run asks of a host besides its commands.
+    assert position("read the host's facts") < position("start the validator service")
+    assert position("read the clock at the start") < position("start the sampler")
+    assert position("start the sampler") < position("read the clock at the end")
+    assert position("ask whether the RPC service is still the process") < position("read the clock at the end")
+    assert position("read the clock at the end") < position("stop the sampler")
+    # And how it ends: stop, fetch, remove last.
+    assert position("stop the sampler") < position("stop the RPC service (") < position("fetch loop-events.jsonl")
+    assert titles[-1].startswith("remove the run's folder")
+    lines = dict(machines_chain()[0].plan_lines(1))
     assert "setsid nohup timeout -k 30 9300" in lines["start the validator service"]
     assert "rm -rf -- /var/tmp/postfiat-perfsim/RUN/validator-1" in lines["remove the run's folder"]
-    assert titles.index("remove the run's folder") == len(titles) - 1
+
+
+class MachineScript:
+    """Stands in for ssh and scp for every host of a MACHINES run, with a small
+    idea of what is on each host: which folders were made, which services run.
+    Nothing is executed; every command is kept."""
+
+    def __init__(self, count=3, preflight=()):
+        self.count = count
+        self.commands = []
+        self.created = set()
+        self.running = set()            # (address, service) that the script holds as started
+        self.refuse_folder = set()      # addresses where the run's folder is there already
+        self.facts = {address: f"machine-{index}" for index, address in enumerate(ADDRESSES[:count])}
+        self.preflight_lines = list(preflight)
+        self.tunnels = []
+        self.chains = []
+
+    def __call__(self, argv, *, timeout, input_text=None):
+        self.commands.append(list(argv))
+        text = " ".join(argv)
+        address = next((a for a in ADDRESSES[:self.count] if f"bench@{a}" in text), None)
+
+        def done(code=0, out=""):
+            return subprocess.CompletedProcess(argv, code, out, "refused" if code else "")
+
+        if "machine_id_sha256=" in text:                     # the preflight
+            # Answered in the style of the script sent: the first version's script
+            # prints an empty value where nothing is missing, and a count for a folder
+            # that is not there; a later one names both.
+            if "work_dir_entries=unreadable" in text:
+                out = ("missing_tools=none\nwork_dir_entries=absent\ndisk_probe_dir=/var/tmp\n"
+                       "free_kb=9000000\nports_tool=ss\nports_in_use=0\n")
+            else:
+                out = "missing_tools=\nwork_dir_entries=0\nfree_kb=9000000\nports_in_use=0\n"
+            return done(out="machine_id_sha256=" + self.facts[address] + "\nnode_processes=0\n" + out
+                        + "".join(line + "\n" for line in self.preflight_lines))
+        if text.startswith("scp "):
+            return done()
+        if "mkdir" in text and address in self.refuse_folder:
+            return done(1)
+        if "mkdir" in text:
+            self.created.add(address)
+            return done()
+        if "setsid nohup" in text:
+            self.running.add((address, service_named(text)))
+            return done()
+        if "node.ready.json" in text and "wc -l" in text:
+            return done(out="2\n")
+        if "if [ -f " in text and ".start" in text:         # the identity a spawn wrote
+            return done(out=f"{1000 + ADDRESSES.index(address)} 5000 {1000 + ADDRESSES.index(address)}\n")
+        if "read pid start sid" in text:                    # is a service still the process the run started?
+            service = service_named(text)
+            state = "ours" if (address, service) in self.running else "gone"
+            if "kill -TERM" in text or "kill -KILL" in text:
+                self.running.discard((address, service))
+            return done(out=state + "\n")
+        if "date +%s%N" in text:                           # the clock probe
+            return done(out=f"{time.time_ns()}\n")
+        if "reach_done" in text:
+            index = ADDRESSES.index(address)
+            return done(out="".join(f"reach validator-{other} ok\n" for other in range(self.count)
+                                    if other != index) + f"reach_done {self.count - 1}\n")
+        return done()
+
+    def open_tunnel(self, _argv):
+        """The client's end of a forward: a real process of this test's, so that ending it is real."""
+        process = subprocess.Popen(["sleep", "300"], start_new_session=True)
+        self.tunnels.append(process)
+        return process
+
+    def sent_to(self, address):
+        """Every command this script got for one host (its address as the ssh target)."""
+        return [" ".join(command) for command in self.commands if f"bench@{address}" in " ".join(command)]
+
+
+def service_named(script):
+    for name in ("sampler", "rpc", "node"):
+        if f"/{name}.pid" in script or f"/{name}.start" in script:
+            return name
+    raise AssertionError("no service named in: " + script[:200])
+
+
+class MachineFakeChain(Chain):
+    """The real `Chain` over machines with its genesis made by hand: every other
+    command is the real text, and a script answers it."""
+
+    def create_genesis(self):
+        (self.genesis_dir / "validator-0").mkdir(parents=True)
+        for name in ("snapshot.tar.gz", "topology.json", "validator-0/validator_keys.json"):
+            (self.genesis_dir / name).write_text("{}")
+        (self.genesis_dir / "faucet_key.json").write_text(json.dumps({"address": SENDER}))
+        (self.genesis_dir / "sampler.sh").write_text(SAMPLER_SH)
+
+    def prepare_script(self, index, binary_sha256):
+        return "true"
+
+
+AGREED = {"block_height": 1, "block_tip_hash": "a" * 96, "state_root": "b" * 96}
+
+
+class MachineRun(Run):
+    """A run over `MachineFakeChain` that sends no load: its chain reports what
+    it is told, and every command goes to a `MachineScript`."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.status_answers = [[dict(AGREED)] * self.validators,
+                               [{**AGREED, "block_height": 2,
+                                 "storage": {"transactional_active": True, "backend": "redb"}}]
+                               * self.validators]
+
+    def statuses(self):
+        return copy.deepcopy(self.status_answers.pop(0) if len(self.status_answers) > 1
+                             else self.status_answers[0])
+
+    def one_block(self):
+        pass
+
+    def run_step(self, ctx, step):
+        pass
+
+    def end_state(self):
+        return {"heights": [2] * self.validators, "heights_equal": True, "state_roots_equal": True,
+                "distinct_state_roots": 1, "height": 2, "state_root": "r"}
+
+    def read_blocks(self, tip, **_kwargs):
+        pass
+
+
+def machines_run(tmp_path, script, **kwargs):
+    parsed = parse_inventory(inventory(script.count, ssh={"user": "bench", "port": 2222,
+                                                          "identity_file": "/keys/bench"}))
+    node, sdk = fake_build(tmp_path / "binaries")
+
+    def make_chain(run, hosts):
+        for host in hosts:
+            host.runner = script               # every command to every host goes to the script
+        chain = MachineFakeChain(hosts=hosts, node_bin=node, run_dir=run.run_dir, chain_id="fake",
+                                 settings=NodeSettings(), p2p_base_port=parsed.p2p_base_port,
+                                 rpc_base_port=parsed.rpc_base_port, service_limit_s=9300)
+        chain.open_tunnel = script.open_tunnel
+        script.chains.append(chain)
+        return chain
+
+    return MachineRun(template=load_template("validators-20"), mode="machines", validators=script.count,
+                      node_bin=node, sdk_bin=sdk, out_root=tmp_path / "runs", inventory=parsed,
+                      identity_probe=lambda _bin: {"revision": "abc12345", "profile": "release"},
+                      build_info=lambda: {"commit": "abc12345ffff", "commit_dirty": False, "branch": "b"},
+                      log=lambda _message: None, chain_factory=make_chain, **kwargs)
+
+
+def test_a_refused_preflight_changes_nothing_on_any_machine(tmp_path):
+    """Review rv-521-2, blocker 1: a refused preflight (the run's folder is
+    already there and not empty) still went into the clean-up, which fetched
+    files from that folder and deleted it: zero remote changes are allowed
+    after a refused preflight."""
+
+    script = MachineScript(preflight=["work_dir_entries=3"])
+    run = machines_run(tmp_path, script)
+    result = run.execute()
+    assert "the machines are not fit for a run" in result["error"]
+    assert "is not empty" in result["error"]
+    sent = [" ".join(command) for command in script.commands]
+    assert len(sent) == script.count                    # the preflight on each host, and nothing else
+    assert all(command.startswith("ssh ") and "machine_id_sha256" in command for command in sent)
+    assert result["clean_up"] == {"problems": [], "hosts_not_cleaned": []}
+    state = json.loads((run.run_dir / "run-state.json").read_text())
+    assert all(entry["created"] is False and entry["services"] == [] for entry in state["hosts"])
+
+
+def test_a_run_fetches_and_removes_only_the_folders_it_made(tmp_path):
+    """Review rv-521-2, blocker 1: a host on which the run made nothing must be
+    left alone: not fetched from and not removed, empty folder or not."""
+
+    script = MachineScript()
+    script.refuse_folder = {ADDRESSES[1]}               # a folder is there already on validator-1
+    run = machines_run(tmp_path, script)
+    result = run.execute()
+    assert "HostError" in result["error"] and "mkdir" in result["error"]
+    assert sorted(script.created) == [ADDRESSES[0], ADDRESSES[2]]
+    # validator-1 got the preflight and the one attempt to create its folder, which was refused: no copy,
+    # no signal, no fetch and no removal.
+    stranger = script.sent_to(ADDRESSES[1])
+    assert len(stranger) == 2 and all(command.startswith("ssh ") for command in stranger)
+    assert sum("mkdir" in command for command in stranger) == 1
+    assert not any(command.startswith("scp") or word in command for command in stranger
+                   for word in ("kill -TERM", "kill -KILL", "rm -rf --", "setsid nohup timeout -k"))
+    for address in (ADDRESSES[0], ADDRESSES[2]):
+        mine = script.sent_to(address)
+        assert any(command.startswith("scp") for command in mine)
+        assert any("rm -rf -- " in command for command in mine)
+    assert result["clean_up"] == {"problems": [], "hosts_not_cleaned": []}
+
+
+def squeeze(commands):
+    """A command that a run repeats while it waits for its answer is one line."""
+    out = []
+    for command in commands:
+        if not out or out[-1] != command:
+            out.append(command)
+    return out
+
+
+def normalize(argv, run_dir):
+    """A command with what only the run knows (its folder, the binary's hash,
+    the tip of block 1, the port of a forward) replaced by a placeholder, and
+    with quoting aside: a placeholder is quoted where the value is not."""
+    text = " ".join(shlex.quote(part) for part in argv).replace(str(run_dir), "runs/<run id>")
+    text = re.sub(r"\b[0-9a-f]{64,96}\b", "HASH", re.sub(r"127\.0\.0\.1:\d{5}:127\.0\.0\.1", "PORT", text))
+    text = text.replace("<sha256>", "HASH").replace("<tip hash>", "HASH").replace("<state root>", "HASH")
+    return text.replace("'", "").replace('"', "")
+
+
+def test_the_plan_is_what_a_run_sends_in_the_order_it_sends_it(tmp_path, monkeypatch):
+    """Review rv-521-2, finding 10: `plan` was a hand-written list. It is now
+    made by the builders the life cycle uses; a whole MACHINES run is driven
+    past a recording script, and what the run sent to one host, in order, must
+    be the plan for that host."""
+    # A forward is "up" as soon as asked: the test's stand-in for ssh listens on nothing.
+    monkeypatch.setattr(chain_module.socket, "create_connection",
+                        lambda *_args, **_kwargs: types.SimpleNamespace(close=lambda: None))
+    script = MachineScript()
+    run = machines_run(tmp_path, script)
+    try:
+        result = run.execute()
+        assert result["error"] is None, result["error"]
+        chain = script.chains[0]
+        recorded = [command for command in script.commands if f"bench@{ADDRESSES[1]}" in " ".join(command)]
+        planned = [argv for _title, argv, repeat in chain.plan(1, sha256_file(run.node_bin))
+                   if repeat != "client"]
+        assert squeeze([normalize(command, run.run_dir) for command in recorded]) == \
+            squeeze([normalize(command, run.run_dir) for command in planned])
+        # The forwards the run opened on the client were closed, and nothing is left on a host.
+        assert len(script.tunnels) == script.count and all(p.poll() is not None for p in script.tunnels)
+        assert chain.tunnels == [] and chain.created == [False] * script.count
+        assert all(chain.started[index] == [] for index in range(script.count))
+        assert result["clean_up"] == {"problems": [], "hosts_not_cleaned": []}
+        assert result["clocks"]["validators"][0]["start"]["offset_ms"] is not None
+        assert result["clocks"]["error_ms_at_most"] is not None
+    finally:
+        for process in script.tunnels:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+
+
+def starttime_of(pid):
+    """When a process started, read as the kernel notes it (field 22 of its stat)."""
+    return int(Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()[19])
 
 
 def test_spawn_puts_a_service_in_its_own_session_under_a_time_limit_and_stop_ends_its_children(tmp_path):
@@ -1367,13 +2883,14 @@ def test_spawn_puts_a_service_in_its_own_session_under_a_time_limit_and_stop_end
     time.sleep(0.5)
     assert host.alive("svc") is True
     pid = int((tmp_path / "svc.pid").read_text())
+    identity = host.identity("svc") if hasattr(host, "identity") else None
+    assert identity == {"pid": pid, "starttime": starttime_of(pid), "session": pid}
     members = subprocess.run(["ps", "-o", "pid=", "-s", str(pid)], capture_output=True,
                              text=True).stdout.split()
     assert len(members) >= 3                              # timeout, sh, sleep: one session
     host.stop("svc")
     deadline = time.monotonic() + 10
-    while time.monotonic() < deadline and subprocess.run(
-            ["ps", "-o", "pid=", "-s", str(pid)], capture_output=True, text=True).stdout.strip():
+    while time.monotonic() < deadline and host.alive("svc"):
         time.sleep(0.1)
     assert subprocess.run(["ps", "-o", "pid=", "-s", str(pid)], capture_output=True,
                           text=True).stdout.strip() == ""
@@ -1391,24 +2908,113 @@ def test_a_service_ends_by_itself_at_its_time_limit(tmp_path):
     assert host.alive("svc") is False
 
 
+def test_stop_never_signals_a_pid_that_now_belongs_to_another_process(tmp_path):
+    """Review rv-521-2, finding 4: the session leader's bare pid stayed on disk,
+    and a later recovery could signal a pid, or a process group, since handed
+    on to another process. A service's identity is its pid, its start time and
+    its session; all three must still match."""
+
+    host = LocalHost(name="v", address="127.0.0.1", work_dir=str(tmp_path))
+    other = subprocess.Popen(["sleep", "500"])
+    try:
+        time.sleep(0.05)     # another clock tick of the kernel: another start time
+        host.spawn("svc", ["sh", "-c", "sleep 300 & wait"], max_seconds=120)
+        identity = {"pid": int((tmp_path / "svc.pid").read_text()), "starttime": starttime_of(
+            int((tmp_path / "svc.pid").read_text()))}
+        other_start = starttime_of(other.pid)
+        assert other_start != identity["starttime"]
+        assert host.alive("svc") is True
+        host.sh(host.stop_script("svc", "TERM"))
+        deadline = time.monotonic() + 10
+        while host.alive("svc") and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert host.alive("svc") is False                    # gone
+        # The pid file is made to name a process that is not the service (a reused pid).
+        time.sleep(0.2)
+        (tmp_path / "svc.pid").write_text(f"{other.pid}\n")
+        (tmp_path / "svc.start").write_text(f"{other.pid} {identity['starttime']} {other.pid}\n")
+        assert host.alive("svc") is False                    # not ours any more
+        host.sh(host.stop_script("svc", "TERM"))
+        host.sh(host.stop_script("svc", "KILL"))
+        time.sleep(0.3)
+        assert other.poll() is None                          # it was never signalled
+    finally:
+        other.kill()
+        other.wait()
+        (tmp_path / "svc.pid").unlink(missing_ok=True)
+        (tmp_path / "svc.start").unlink(missing_ok=True)
+
+
+def test_stop_says_when_a_service_survives_and_removal_says_when_a_folder_stays(tmp_path):
+    """Review rv-521-2, finding 4: the stop and removal scripts ended in `true`,
+    whatever happened, so a reachable host that could not clean up was
+    reported clean. There was no check after KILL."""
+
+    host = LocalHost(name="v", address="127.0.0.1", work_dir=str(tmp_path))
+    host.spawn("svc", ["sh", "-c", "sleep 300 & wait"], max_seconds=120)
+    service_pid = int((tmp_path / "svc.pid").read_text())
+    identity = {"pid": service_pid, "starttime": starttime_of(service_pid)}
+    try:
+        # A host where the kill does nothing (as one that refuses a signal): that is said.
+        with pytest.raises(HostError, match="still running"):
+            host.sh("kill() { return 0; }; " + host.stop_script("svc", "KILL"))
+        assert host.alive("svc") is True
+        # A service whose identity was never recorded is not signalled on a bare pid.
+        (tmp_path / "svc.start").unlink()
+        with pytest.raises(HostError, match=r"command failed \(3\)"):
+            host.sh(host.stop_script("svc", "TERM"))
+        (tmp_path / "svc.start").write_text(f"{identity['pid']} {identity['starttime']} {identity['pid']}\n")
+    finally:
+        host.sh(host.stop_script("svc", "KILL"))
+    assert host.alive("svc") is False
+    # A folder that cannot be removed is said to be there, not reported gone.
+    work = tmp_path / "run" / "validator-0"
+    (work / "locked").mkdir(parents=True)
+    (work / "locked" / "file").write_text("held")
+    (work / "locked").chmod(0o500)
+    remote = LocalHost(name="validator-0", address=ADDRESSES[0], work_dir=str(work))
+    try:
+        with pytest.raises(HostError, match="not removed"):
+            remote.sh(remote.remove_script())
+        assert (work / "locked" / "file").exists()
+    finally:
+        (work / "locked").chmod(0o700)
+    remote.sh(remote.remove_script())
+    assert not work.exists()
+
+
 def test_state_file_is_enough_to_reach_every_host_again(tmp_path):
     chain, hosts = machines_chain()
+    chain.created = [True, False, True]
+    chain.started = [["sampler", "rpc", "node"], [], ["node"]]
+    chain.tunnels = [{"host": "validator-0", "local_port": 31000, "remote_port": 27650,
+                      "pid": 999_999_999, "starttime": 1}]
     state = json.loads(json.dumps(chain.state()))
+    assert state["schema"] == "postfiat-performance-simulator-run-state-v2"
     rebuilt = [host_from_state(entry, runner=Recorder()) for entry in state["hosts"]]
     assert [h.argv_for("true") for h in rebuilt] == [h.argv_for("true") for h in hosts]
-    assert state["services"] == ["sampler", "rpc", "node"]
     (tmp_path / "run-state.json").write_text(json.dumps(state))
-    recorder = Recorder(stdout="down\n")
+    recorder = Recorder(stdout="gone\n")
     problems = stop_run(tmp_path, remove_remote=True, runner=recorder, log=lambda _m: None)
     assert problems == []
-    sent = [" ".join(c) for c in recorder.commands]
-    for index in range(3):
-        mine = [c for c in sent if f"bench@203.0.113.{10 + index}" in c]
-        assert sum("kill -TERM" in c for c in mine) == 3 and sum("kill -KILL" in c for c in mine) == 3
-        assert any("rm -rf -- /var/tmp/postfiat-perfsim/RUN/validator-" in c for c in mine)
-    dead = Recorder(dead={"203.0.113.12"})
+    for index, services, removed in ((0, ["sampler", "rpc", "node"], True), (1, [], False),
+                                     (2, ["node"], True)):
+        mine = [c for c in recorder.commands if f"bench@{ADDRESSES[index]}" in " ".join(c)]
+        assert sum("kill -TERM" in " ".join(c) for c in mine) == len(services)
+        assert sum("kill -KILL" in " ".join(c) for c in mine) == len(services)
+        assert any("rm -rf -- /var/tmp/postfiat-perfsim/RUN/validator-" in " ".join(c)
+                   for c in mine) is removed
+    dead = Recorder(dead={ADDRESSES[2]})
     problems = stop_run(tmp_path, runner=dead, log=lambda _m: None)
     assert {p["host"] for p in problems} == {"validator-2"}
+    # A state file of the first version names no service the run may signal: nothing is signalled, and it is said.
+    (tmp_path / "run-state.json").write_text(json.dumps({
+        "schema": "postfiat-performance-simulator-run-state-v1",
+        "hosts": [hosts[0].state()], "services": ["sampler", "rpc", "node"]}))
+    recorder = Recorder()
+    with pytest.raises(ValueError, match="nothing can tell these services from any other process"):
+        stop_run(tmp_path, runner=recorder, log=lambda _m: None)
+    assert recorder.commands == []
 
 
 def test_two_runs_cannot_reserve_the_same_ports(tmp_path):
@@ -1447,6 +3053,8 @@ def test_clean_up_never_removes_anything_on_this_machine(tmp_path):
                       runner=recorder)
     chain = Chain(hosts=[local], node_bin=Path("n"), run_dir=tmp_path, chain_id="c",
                   settings=NodeSettings(), p2p_base_port=1, rpc_base_port=2)
+    chain.created = [True]
+    chain.started = [["node", "rpc"]]
     chain.clean_up(tmp_path / "out", remove_remote=True)
     assert not any("rm -rf" in " ".join(c) for c in recorder.commands)
     assert chain.remote_bin(local) == "n"   # LOCAL mode runs the built binary in place
@@ -1463,7 +3071,6 @@ def test_settings_changed_from_defaults_are_listed_with_reasons():
     for bad in ({"nonsense": 1}, {"storage": "other"}):
         with pytest.raises(ChainError):
             NodeSettings.from_template(bad)
-
 
 def test_sampler_script_writes_json_lines_for_a_real_process(tmp_path):
     """The sampler is the one piece of remote shell with logic; run it here."""
@@ -1563,7 +3170,6 @@ def test_local_clock_offset_and_ssh_offset_from_the_round_trip():
     _, hosts = machines_chain(runner=Clock())
     reading = hosts[0].clock_offset_ms(tries=3)
     assert 240 < reading["offset_ms"] < 260 and reading["uncertainty_ms"] < 5
-
 
 # -- senders ----------------------------------------------------------------
 
@@ -1701,6 +3307,7 @@ def test_a_transaction_the_rpc_keeps_refusing_ends_abandoned_never_as_a_success(
     # And every such record fails C8 once it reaches the checks.
     inputs = small_run()
     inputs["tx_records"].append({**record.to_json(), "step": "s"})
+    inputs["steps_raw"][0]["workload"] = workload({"transactions": 7}, 7, 7)
     assert failed_checks(inputs) == ["C8"]
 
 
@@ -1716,6 +3323,9 @@ def test_send_stops_on_a_final_rejected_receipt_and_on_a_signing_failure(tmp_pat
     assert refusal_code(TimeoutError()) == "client_TimeoutError"
     assert refusal_code(RpcError("m", {"code": "rpc_x", "message": "y"})) == "rpc_x"
 
+
+
+# -- the sender's closed loop: every claim is accounted for ------------------------
 
 class LoopSender:
     def __init__(self):
@@ -1735,15 +3345,32 @@ class LoopType:
         return {"n": sequence}
 
 
-def test_closed_loop_sends_what_was_asked_and_stops_on_a_condition_or_an_interrupt():
+def test_closed_loop_sends_what_was_asked_and_ends_only_as_its_target_says():
     senders = [LoopSender() for _ in range(4)]
     kept = []
     out = run_closed_loop(LoopType(), senders, step="s", transactions=22, on_record=kept.append)
     assert len(out["records"]) == 22 == len(kept) and sum(s.sent for s in senders) == 22
     assert out["stopped_early"] is False
+    assert out["workload"]["complete"] is True
+    assert out["workload"] == {"target": {"transactions": 22, "blocks": None, "max_seconds": None},
+                               "claimed": 22, "recorded": 22, "complete": True,
+                               "stop_reason": "senders_stopped", "worker_errors": 0}
+    # A block target that is reached is the step's workload done, not an early end.
     one = [LoopSender()]
-    out = run_closed_loop(LoopType(), one, step="s", stop_when=lambda: one[0].sent >= 3)
-    assert out["stopped_early"] is True and len(out["records"]) >= 3
+    out = run_closed_loop(LoopType(), one, step="s", stop_when=lambda: one[0].sent >= 3, blocks=10)
+    assert out["stopped_early"] is False and len(out["records"]) >= 3
+    assert (out["workload"]["complete"], out["workload"]["stop_reason"]) == (True, "block_target")
+    # A step with only a time limit is done when the time limit ends it.
+    out = run_closed_loop(LoopType(), [LoopSender()], step="s", max_seconds=0.3)
+    assert out["stopped_early"] is False
+    assert (out["workload"]["complete"], out["workload"]["stop_reason"]) == (True, "time_limit")
+    # The time limit ending a fixed count first leaves it incomplete.
+    slow = [LoopSender()]
+    slow[0].send = lambda *args, **kwargs: time.sleep(0.2) or SendRecord(
+        tx_type="transfer", sender="s", endpoint="e", first_try_unix_ms=1, status="confirmed")
+    out = run_closed_loop(LoopType(), slow, step="s", transactions=20, max_seconds=0.3)
+    assert (out["stopped_early"], out["workload"]["complete"], out["workload"]["stop_reason"]) == (
+        True, False, "time_limit")
     with pytest.raises(ValueError):
         run_closed_loop(LoopType(), one, step="s")
     # An interrupt of the run stops the senders: no transaction starts after it.
@@ -1761,5 +3388,145 @@ def test_closed_loop_sends_what_was_asked_and_stops_on_a_condition_or_an_interru
     assert busy[0].sent <= sent + 1
 
 
-def test_the_port_module_is_the_one_the_run_uses():
-    assert chain_module.reserve_base_port is reserve_base_port
+def test_a_sender_that_breaks_off_cannot_shorten_the_workload_without_a_trace():
+    """Review rv-521-2, blocker 2: the worker raised after its first success. A
+    request for 20 returned one record, `stopped_early=False`, and no exception
+    reached the caller. Each claim keeps its record and the error is raised."""
+
+    class Breaker(LoopType):
+        def payload(self, index, sender, sequence):
+            if sequence == 1:
+                raise RuntimeError("synthetic worker failure")
+            return super().payload(index, sender, sequence)
+
+    kept = []
+    try:
+        out = run_closed_loop(Breaker(), [LoopSender()], step="s", transactions=20, on_record=kept.append)
+    except Exception as error:  # noqa: BLE001 - the error must reach the caller
+        out = error
+    from postfiat_perfsim.driver import LoadError
+    assert isinstance(out, LoadError), "the sender's error did not reach the caller"
+    assert str(out) == "sender 0 failed in step s: RuntimeError: synthetic worker failure"
+    assert (out.claimed, out.recorded) == (2, 2)
+    assert [record.status for record in kept] == ["confirmed", "not_sent"]
+    assert kept[1].code == "worker_error:RuntimeError"
+    assert kept[1].detail == "RuntimeError: synthetic worker failure"
+    # Every other sender stops too: nothing more is claimed.
+    many = [LoopSender() for _ in range(4)]
+
+    class OnTheThird(LoopType):
+        def payload(self, index, sender, sequence):
+            if index == 2 and sequence == 1:
+                raise ValueError("no payload")
+            return super().payload(index, sender, sequence)
+
+    with pytest.raises(LoadError, match="no payload"):
+        run_closed_loop(OnTheThird(), many, step="s", transactions=200)
+    assert sum(sender.sent for sender in many) < 20
+
+
+def test_a_step_whose_sender_breaks_off_fails_the_run_and_keeps_what_it_recorded(tmp_path, monkeypatch):
+    """The same through `Run.execute`: the error is the run's error, the claims
+    that were made are in the result, and the step is not complete."""
+
+    class Breaker(LoopType):
+        benchmark_id, title, note, measured_status = "T1", "", "", "measured"
+
+        def verify(self, ctx, confirmed):
+            return None
+
+        def prepare(self, ctx, senders, per_sender):
+            return [LoopSender() for _ in range(senders)]
+
+        def payload(self, index, sender, sequence):
+            if index == 1 and sequence == 1:
+                raise RuntimeError("the sender broke")
+            return super().payload(index, sender, sequence)
+
+    monkeypatch.setattr(runner_module, "make_type", lambda key, options=None: Breaker())
+    monkeypatch.setattr(Run, "sequences", lambda self, senders: [0] * len(senders))
+
+    def steps(run):
+        run.run_step(None, {"name": "s", "type": "transfer", "senders": 2, "transactions": 10, "load": None})
+
+    run = fake_run(tmp_path, steps)
+    result = run.execute()
+    assert result["error"] == "LoadError: sender 1 failed in step s: RuntimeError: the sender broke"
+    assert result["pass"] is False and result["outcome"] == "FAIL"
+    assert processes_of(run.run_dir) == []
+    step = result["steps"][0]
+    assert step["transactions"]["attempted"] == step["workload"]["recorded"]   # every claim has its record
+    assert step["workload"]["claimed"] == step["workload"]["recorded"]
+    assert (step["workload"]["complete"], step["workload"]["stop_reason"]) == (False, "worker_error")
+    assert "C5" in [check["id"] for check in result["checks"] if not check["pass"]]
+    records = [json.loads(line) for line in (run.run_dir / "tx.jsonl").read_text().splitlines()]
+    lost = [record for record in records if record["code"] == "worker_error:RuntimeError"]
+    assert lost and all(record["status"] == "not_sent" for record in lost)
+    assert "the sender broke" in lost[0]["detail"]
+
+
+def test_a_step_with_a_block_target_ends_when_the_chain_reaches_it(tmp_path, monkeypatch):
+    """Found on a real run while this round was made: the step's stop condition
+    read a name that the workload record had reused, so every poll of the
+    chain's height failed, silently, and the step ran into its time limit with
+    216 transactions where 24 blocks were asked for. The step now keeps what it
+    asked and what it saw."""
+
+    class WalletSender(LoopSender):
+        wallet = Wallet(SENDER, Path("k"))
+
+    class Quiet(LoopType):
+        benchmark_id, title, note, measured_status = "T1", "", "", "measured"
+
+        def prepare(self, ctx, senders, per_sender):
+            return [WalletSender() for _ in range(senders)]
+
+        def verify(self, ctx, confirmed):
+            return None
+
+    monkeypatch.setattr(runner_module, "make_type", lambda key, options=None: Quiet())
+    monkeypatch.setattr(Run, "sequences", lambda self, senders: [0] * len(senders))
+    heights = iter([10, 11, 12, 13, 14, 15, 16])
+
+    def next_height(self, endpoint):
+        return next(heights)
+
+    monkeypatch.setattr(Run, "chain_height", next_height)
+
+    def steps(run):
+        run.run_step(None, {"name": "b", "type": "transfer", "senders": 1, "blocks": 3,
+                            "max_seconds": 30})
+
+    run = fake_run(tmp_path, steps)
+    result = run.execute()
+    assert result["error"] is None
+    step = result["steps"][0]
+    assert (step["workload"]["complete"], step["workload"]["stop_reason"]) == (True, "block_target")
+    assert step["stopped_early"] is False and step["duration_s"] < 10
+    assert step["block_target"] == {"start_height": 10, "target_height": 13,
+                                    "last_height_seen": 13, "polls": 3, "failed_polls": 0,
+                                    "last_error": None}
+
+    # An RPC that cannot answer the height: the polls are counted, and the step is not complete.
+    calls = []
+
+    def flaky_height(self, endpoint):
+        calls.append(1)
+        if len(calls) == 1:
+            return 10
+        raise ConnectionError("the RPC is down")
+
+    monkeypatch.setattr(Run, "chain_height", flaky_height)
+
+    def short(run):
+        run.run_step(None, {"name": "b", "type": "transfer", "senders": 1, "blocks": 3,
+                            "max_seconds": 1})
+
+    run = fake_run(tmp_path / "flaky", short)
+    result = run.execute()
+    step = result["steps"][0]
+    assert (step["workload"]["complete"], step["workload"]["stop_reason"]) == (False, "time_limit")
+    assert step["block_target"]["failed_polls"] > 0 and step["block_target"]["polls"] == 0
+    assert step["block_target"]["last_error"] == "ConnectionError: the RPC is down"
+    assert step["block_target"]["last_height_seen"] is None
+    assert "C5" in [check["id"] for check in result["checks"] if not check["pass"]]

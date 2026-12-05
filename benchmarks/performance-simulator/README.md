@@ -37,11 +37,17 @@ The record of the run is `runs/<run id>/`:
 
 What a run refuses, and why:
 
-- **A binary that is not the checkout's build.** The run asks the binary which
-  revision it was built from. If that is not the checkout's commit, or the
-  checkout has uncommitted changes, it stops: otherwise a forgotten `--build`
-  would give a clean result for code that never ran. `--allow-mismatch` runs
-  anyway and writes the mismatch into the first line of the result.
+- **Binaries that are not proven to be the checkout's build.** The run asks the
+  node which revision it was built from, and it reads the record that `--build`
+  left beside both binaries (the checkout's commit, whether it was clean, and
+  the SHA-256 of each file). The node's answer alone is not enough: a binary
+  built from a modified checkout of the same commit would pass once the
+  checkout is clean again, and the SDK, which signs the asset and offer
+  transactions, reports nothing about itself. So the run stops when the revision
+  is not the checkout's commit, when the checkout has uncommitted changes, or
+  when no record proves both binaries. Build with `--build`. Binaries built by
+  hand need `--allow-mismatch`; the result then says so in its first line and
+  `compare` refuses it.
 - **A template made for another mode.** `default-25` is for MACHINES mode; it
   does not start 25 validators on this machine unless you pass
   `--force-template`.
@@ -57,8 +63,10 @@ with `kill -9`, nothing can clean up; then
 scripts/performance-simulation stop runs/<run id>
 ```
 
-stops the run's services from its folder alone. Left alone, each service also
-ends by itself at a time limit set from the template.
+stops the run's services from its folder alone. It signals a service only
+while the process is still the one the run started (pid, start time and
+session are all checked), and it removes only the folders the run made. Left
+alone, each service also ends by itself at a time limit set from the template.
 
 After a run the chain's keys and the wallet seeds are deleted from the run
 folder. A passing run also deletes the validators' data folders; a failed run
@@ -82,17 +90,38 @@ scripts/performance-simulation compare runs/<after> runs/<before 1> --old-repeat
 | Verdict | Meaning |
 | --- | --- |
 | PASS (0) | every number was judged and none is worse |
-| FAIL (1) | a number is worse or missing, or the new run itself failed |
-| NOT DECIDED (3) | sizes and memory hold, but times were not judged because the old side has one run. Not a pass |
-| NOT COMPARABLE (4) | different template, size, machine or mode; a failed old run; a binary that was not its checkout's build |
+| FAIL (1) | a regression: a number is worse or missing, the new run sent another workload, or the new run itself did not pass |
+| NOT DECIDED (3) | no regression, but not enough evidence to judge every number. Not a pass, and not a failure: the report says which numbers and why |
+| NOT COMPARABLE (4) | different template, size, machine or mode; a failed earlier run; one result file given twice; a result that does not prove its binaries |
 
-Block sizes decide at 1 %, memory at 5 %, a time at twice its measured spread
-between the old runs and at least 10 %. With one run on each side only a median
-time more than twice as slow fails. A number the old run has and the new one
-lacks fails.
+What is judged, and when:
 
-`run --against runs/<before 1> --against runs/<before 2>` does the comparison at
-the end of the run and exits with its code.
+- Block sizes at 1 %, at a vote tuple that every run has (each run's smallest
+  block may have kept other votes). Memory at 5 %. A step must have sent the
+  same number of transactions in every run.
+- A time or a rate only with enough evidence: two or more separate earlier
+  runs, at least 40 observations behind the number in every run, and earlier
+  runs that agree closely enough (the limit comes to 50 % or less; it is twice
+  their spread and at least 10 %).
+- Without that evidence a small change is "not enough evidence": the comparison
+  is NOT DECIDED and never FAIL or PASS. Only a gross change is a regression
+  there: more than twice as slow as the slowest earlier run, with none of the
+  new run's observations as fast as that run's median.
+
+So the quick template `local-4-smoke` (2 to 28 observations in a step) can
+never be judged on a time: comparing three of its runs gives NOT DECIDED. It
+still catches a chain that is twice as slow, a bigger block and a heavier
+validator.
+
+A number the earlier runs have and the new one lacks fails. A result file that
+disagrees with itself (counts that do not add up, a step that passed without
+running its whole workload) is refused when it is read.
+
+`run --against runs/<before 1> --against runs/<before 2>` makes the comparison
+at the end of the run and exits with its code. The comparison's verdict and the
+ids of the earlier runs are written into the run's `result.json` (field
+`comparison`; `outcome` takes the comparison's verdict), so a view that reads
+result files cannot miss it.
 
 ## How a second person repeats a run
 
@@ -137,10 +166,13 @@ The inventory is an ordered list of hosts, one validator per host;
 [`inventory.example.json`](inventory.example.json) shows the format. Each host
 needs its public SSH host key in `host_key` (what
 `ssh-keyscan -t ed25519 <address>` prints after the address); the run pins it
-and refuses a machine that answers with another key. Before anything is copied,
-a read-only preflight checks that every host is reachable, is a different
-machine from the others, runs no `postfiat-node` already, and has the tools,
-disk and free ports a run needs. The machines must accept SSH from this one with
+and refuses a machine that answers with another key. The pin is the only place
+a key is trusted: the ssh, scp and forward clients read no configuration file,
+no system-wide known-hosts file and no connection made outside the run. Before
+anything is copied, a read-only preflight checks that every host is reachable,
+is a different machine from the others, runs no `postfiat-node` already, and
+has the tools, disk and free ports a run needs; every probe must answer, and a
+refused host costs no change on any machine. The machines must accept SSH from this one with
 a key from your agent, allow the p2p ports between each other, and be throwaway
 machines: the run starts a new test chain on them and deletes its folder
 afterwards.
@@ -166,3 +198,7 @@ which is meant to fail.
 ```bash
 PYTHONPATH=python python3 -m pytest python/tests/test_performance_simulator.py
 ```
+
+135 tests, about a minute. No test needs a chain or a remote machine; one
+starts an sshd of its own on a loopback port to try a wrong host key against
+the real ssh client, and is skipped where the user cannot start one.
