@@ -1785,7 +1785,12 @@ impl TransactionalStore {
         drop(meta_table);
         precommit_hook()?;
 
-        self.finish_durable_write(transaction)?;
+        if let Err(error) = self.finish_durable_write(transaction) {
+            // A redb commit error may be reported after the new state reached
+            // disk. Reauthenticate on the next read, including after reopen.
+            *self.block_reads.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            return Err(error);
+        }
         self.advance_block_reads(&stored_meta, &new_meta, &commit);
         // Lets the operator associate the kernel file-lock interval with this
         // exact durable block while tracing on the validator host.
@@ -2955,9 +2960,9 @@ impl TransactionalStore {
         // Checkpoint anchor backfills can change rows without changing metadata.
         // Exclude cache hits across the durable boundary, even at the same tip.
         let mut reads = self.block_reads.lock().unwrap_or_else(|e| e.into_inner());
-        self.finish_durable_write(transaction)?;
+        // Invalidate even on error: redb can report an indeterminate commit.
         *reads = None;
-        Ok(())
+        self.finish_durable_write(transaction)
     }
 
     fn finish_durable_write(&self, transaction: redb::WriteTransaction) -> StorageResult<()> {
