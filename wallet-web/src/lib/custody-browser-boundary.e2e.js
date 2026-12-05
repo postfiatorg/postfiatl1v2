@@ -213,7 +213,10 @@ async function startCaptureServer(capture) {
     const body = await readRequestBody(request);
     capture.http.push({ method: request.method, path: url.pathname, body });
     response.writeHead(200, { 'content-type': 'application/json' });
-    if (request.method === 'POST' && url.pathname === '/api/bridge/jobs') {
+    if (request.method === 'POST' && url.pathname === '/api/pftl-private-swap/jobs') {
+      const { quote_id, idempotency_key } = JSON.parse(body).signed_intent.intent;
+      response.end(JSON.stringify({ ok: true, swap: { state: 'PUBLISHED', quote_id, idempotency_key } }));
+    } else if (request.method === 'POST' && url.pathname === '/api/bridge/jobs') {
       response.end(JSON.stringify({ ok: true, job_id: '0x' + '12'.repeat(32), status: 'queued' }));
     } else if (request.method === 'GET' && url.pathname.startsWith('/api/bridge/jobs/')) {
       response.end(JSON.stringify({ ok: true, status: 'accepted', receipt_code: 'ACCEPTED' }));
