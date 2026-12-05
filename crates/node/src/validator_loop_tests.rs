@@ -5142,6 +5142,52 @@ fn compact_certificates_cross_activation_and_restore_from_snapshot() {
             compact
         );
     }
+    let block = net.blocks(0).remove(1);
+    let h = &block.header;
+    let genesis = NodeStore::new(&net.data_dirs[0]).read_genesis().unwrap();
+    let mut file = BlockCertificateFile {
+        schema: "postfiat.block_certificate.v1".into(),
+        chain_id: genesis.chain_id.clone(),
+        genesis_hash: h
+            .consensus_v2_commit
+            .as_ref()
+            .unwrap()
+            .proposal
+            .domain
+            .genesis_hash
+            .clone(),
+        protocol_version: genesis.protocol_version,
+        block_height: h.height,
+        view: h.view,
+        proposer: h.proposer.clone(),
+        block_hash: Some(h.block_hash.clone()),
+        proposal_hash: None,
+        certificate_id: h.certificate_id.clone(),
+        certificate: h.certificate.clone(),
+        fastpay_pre_state_effects: block.fastpay_pre_state_effects.clone(),
+        consensus_v2_commit: h.consensus_v2_commit.clone(),
+        block_time_ms: h.block_time_ms,
+        late_votes: h.late_votes.clone(),
+    };
+    postfiat_node::verify_consensus_v2_already_applied_certificate(
+        &net.data_dirs[0],
+        &block,
+        &file,
+    )
+    .unwrap();
+    let postfiat_types::CertificateVotes::Compact { vote_set } = &mut file.certificate.votes else {
+        panic!("expected compact votes")
+    };
+    // Preserve the canonical positions but attach the second signer's signature to the first slot.
+    vote_set.votes[0].signature = vote_set.votes[1].signature.clone();
+    assert!(
+        postfiat_node::verify_consensus_v2_already_applied_certificate(
+            &net.data_dirs[0],
+            &block,
+            &file
+        )
+        .is_err()
+    );
     let snapshot_dir = net.root.join("mixed-snapshot");
     let restored = net.root.join("mixed-restored");
     export_snapshot(SnapshotExportOptions {

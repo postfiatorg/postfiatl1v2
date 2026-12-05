@@ -214,9 +214,19 @@ pub fn check_transport_certificate(data_dir: &Path, json: &str) -> io::Result<()
     let store = NodeStore::new(data_dir);
     let genesis = store.read_genesis()?;
     let file: BlockCertificateFile = serde_json::from_str(json).map_err(invalid_data)?;
+    check_transport_certificate_file(data_dir, &genesis, &file)
+}
+
+pub(crate) fn check_transport_certificate_file(
+    data_dir: &Path,
+    genesis: &Genesis,
+    file: &BlockCertificateFile,
+) -> io::Result<()> {
+    let invalid = |message| io::Error::new(io::ErrorKind::InvalidData, message);
+    let store = NodeStore::new(data_dir);
     if !genesis.compact_votes_at(file.block_height) {
         if file.certificate.votes.legacy().is_none() {
-            return Err(invalid_data(
+            return Err(invalid(
                 "unexpected compact block certificate before activation",
             ));
         }
@@ -231,17 +241,17 @@ pub fn check_transport_certificate(data_dir: &Path, json: &str) -> io::Result<()
                     !matches!(tc.votes, postfiat_types::TimeoutVotes::Legacy { .. })
                 })
             {
-                return Err(invalid_data(
+                return Err(invalid(
                     "unexpected compact consensus evidence before activation",
                 ));
             }
         }
         return Ok(());
     }
-    let (names, registry) = committee_for_vote_height(&store, &genesis, file.block_height)?;
+    let (names, registry) = committee_for_vote_height(&store, genesis, file.block_height)?;
     let root = validator_registry_root(&registry, &names)?;
     let CertificateVotes::Compact { vote_set } = &file.certificate.votes else {
-        return Err(invalid_data("missing compact block certificate"));
+        return Err(invalid("missing compact block certificate"));
     };
     if file.certificate.validators != names
         || file.certificate.registry_root != root
@@ -251,16 +261,16 @@ pub fn check_transport_certificate(data_dir: &Path, json: &str) -> io::Result<()
             .iter()
             .any(|v| v.scheme.algorithm_id() != ML_DSA_65_ALGORITHM)
     {
-        return Err(invalid_data("compact block certificate committee mismatch"));
+        return Err(invalid("compact block certificate committee mismatch"));
     }
     vote_set
         .check_slot(CompactVoteSetKind::BlockCertificate, &root, &names)
-        .map_err(invalid_data)?;
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let commit = file
         .consensus_v2_commit
         .as_ref()
-        .ok_or_else(|| invalid_data("missing compact consensus commit"))?;
-    let (domain, set) = vote_context_at(data_dir, &genesis, file.block_height)?;
+        .ok_or_else(|| invalid("missing compact consensus commit"))?;
+    let (domain, set) = vote_context_at(data_dir, genesis, file.block_height)?;
     if commit.proposal.round.height != file.block_height
         || commit.proposal.round.view != file.view
         || commit.proposal.proposer != file.proposer
@@ -268,7 +278,7 @@ pub fn check_transport_certificate(data_dir: &Path, json: &str) -> io::Result<()
         || domain.genesis_hash != file.genesis_hash
         || domain.protocol_version != file.protocol_version
     {
-        return Err(invalid_data("compact commit does not match envelope"));
+        return Err(invalid("compact commit does not match envelope"));
     }
     postfiat_ordering_fast::verify_consensus_v2_commit(
         &domain,

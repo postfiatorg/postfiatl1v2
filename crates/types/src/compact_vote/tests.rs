@@ -591,3 +591,43 @@ fn complete_block_certificate_sizes() {
         }
     }
 }
+
+/// Replay verifies roots and receipts. This separate check compares the actual
+/// released snapshot bytes, including JSON field order, for the entire block log.
+#[test]
+#[ignore = "requires the archived legacy snapshot blocks.json"]
+fn archived_block_records_reencode_byte_for_byte() {
+    let path =
+        std::env::var_os("POSTFIAT_ARCHIVED_BLOCK_LOG").expect("path to archived blocks.json");
+    let released = std::fs::read(path).unwrap();
+    let blocks: crate::BlockLog = serde_json::from_slice(&released).unwrap();
+    assert_eq!(blocks.blocks.len(), 2259);
+    let mut encoded = serde_json::to_vec_pretty(&blocks).unwrap();
+    encoded.push(b'\n');
+    assert_eq!(encoded.len(), released.len(), "archive length changed");
+    assert!(encoded == released, "archive bytes changed");
+    println!(
+        "Matched {} bytes across {} archived records",
+        encoded.len(),
+        blocks.blocks.len()
+    );
+}
+
+#[test]
+fn genesis_compact_activation_requires_consensus_v2() {
+    let mut genesis = crate::Genesis::new("compact-activation-fixture");
+    assert!(!genesis
+        .to_json()
+        .unwrap()
+        .contains("compact_vote_activation_height"));
+    genesis.compact_vote_activation_height = Some(3);
+    assert!(genesis.validate().is_err());
+    genesis.consensus_v2_activation_height = Some(4);
+    assert!(genesis.validate().is_err());
+    genesis.consensus_v2_activation_height = Some(3);
+    genesis.validate().unwrap();
+    assert!(!genesis.compact_votes_at(2));
+    assert!(genesis.compact_votes_at(3));
+    genesis.compact_vote_activation_height = Some(0);
+    assert!(genesis.validate().is_err());
+}

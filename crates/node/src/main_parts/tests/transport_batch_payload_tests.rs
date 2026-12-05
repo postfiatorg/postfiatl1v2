@@ -2317,7 +2317,9 @@ mod transport_batch_payload_tests {
             assert_eq!(entry.answered_after_quorum, entry.validator == late, "{entry:?}");
             let certificate_vote = certificate
                 .certificate
-                .votes.legacy().unwrap()
+                .votes
+                .legacy()
+                .unwrap()
                 .iter()
                 .find(|vote| vote.validator == entry.validator);
             if entry.validator == late {

@@ -2208,7 +2208,9 @@ fn is_verified_precommit_request(
     if prepare_qc.block.as_ref() != Some(&request.proposal.block) {
         return false;
     }
-    let Ok((domain, validators)) = live_consensus_v2_context(data_dir) else {
+    let Ok((domain, validators)) =
+        postfiat_node::consensus_v2_context_for_height(data_dir, block_height)
+    else {
         return false;
     };
     postfiat_ordering_fast::verify_consensus_v2_qc(&domain, &validators, prepare_qc).is_ok()
@@ -2667,8 +2669,11 @@ fn handle_transport_block_vote_line(
                     let prepare_qc = request.prepare_qc.as_ref().ok_or_else(|| {
                         "transport consensus v2 precommit request omitted prepare QC".to_string()
                     })?;
-                    let (domain, validators) = live_consensus_v2_context(data_dir)
-                        .map_err(|error| format!("transport consensus v2 context: {error}"))?;
+                    let (domain, validators) = postfiat_node::consensus_v2_context_for_height(
+                        data_dir,
+                        request.proposal.round.height,
+                    )
+                    .map_err(|error| format!("transport consensus v2 context: {error}"))?;
                     let graph = read_consensus_v2_qc_graph_for_proposal(
                         data_dir,
                         &domain,
@@ -2834,6 +2839,58 @@ pub(super) fn transport_block_vote_request(
             "transport block vote request batch kind `{batch_kind}` is not supported"
         ));
     }
+    let genesis = postfiat_storage::NodeStore::new(&options.data_dir)
+        .read_genesis()
+        .map_err(|e| e.to_string())?;
+    if genesis.compact_votes_at(block_height) {
+        if let Some(json) = timeout_certificate_json.as_deref() {
+            let timeout: BlockTimeoutCertificateFile =
+                serde_json::from_str(json).map_err(|e| e.to_string())?;
+            if timeout.block_height != block_height {
+                return Err("timeout certificate height mismatch".into());
+            }
+            postfiat_node::verify_block_timeout_certificate(&options.data_dir, &timeout)
+                .map_err(|e| e.to_string())?;
+        }
+        if let Some(request) = options.consensus_v2.as_ref() {
+            if request.proposal.round.height != block_height {
+                return Err("consensus proposal height mismatch".into());
+            }
+            let (domain, committee) =
+                postfiat_node::consensus_v2_context_for_height(&options.data_dir, block_height)
+                    .map_err(|e| e.to_string())?;
+            let graph = read_consensus_v2_qc_graph_for_proposal(
+                &options.data_dir,
+                &domain,
+                &committee,
+                view,
+                request.proposal.valid_qc.as_ref(),
+                request.timeout_certificate.as_ref(),
+            )
+            .map_err(|e| e.to_string())?;
+            postfiat_ordering_fast::verify_consensus_v2_proposal(
+                &domain,
+                &committee,
+                &request.proposal,
+                request.timeout_certificate.as_ref(),
+                &graph,
+                postfiat_node::live_consensus_v2_timeout_qc_merge_activation_height(
+                    &options.data_dir,
+                )
+                .map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+            if let Some(qc) = request.prepare_qc.as_ref() {
+                if qc.round != request.proposal.round
+                    || qc.phase != postfiat_types::ConsensusV2Phase::Prepare
+                {
+                    return Err("wrong forwarded prepare QC round or phase".into());
+                }
+                postfiat_ordering_fast::verify_consensus_v2_qc(&domain, &committee, qc)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+    }
     let stage_start = Instant::now();
     let framed_payload = transport_block_vote_request_payload(
         block_height,
@@ -2907,8 +2964,9 @@ pub(super) fn transport_block_vote_request(
         &envelope,
     )?;
     if let Some(vote) = response.consensus_v2_vote.as_ref() {
-        let (domain, validators) = live_consensus_v2_context(&options.data_dir)
-            .map_err(|error| format!("transport consensus v2 response context: {error}"))?;
+        let (domain, validators) =
+            postfiat_node::consensus_v2_context_for_height(&options.data_dir, block_height)
+                .map_err(|error| format!("transport consensus v2 response context: {error}"))?;
         postfiat_ordering_fast::verify_consensus_v2_vote(&domain, &validators, vote)
             .map_err(|error| format!("transport consensus v2 response vote invalid: {error}"))?;
     }
@@ -3071,8 +3129,9 @@ pub(super) fn transport_block_proposal_request(
             } else {
                 None
             };
-            let (domain, validators) = live_consensus_v2_context(data_dir)
-                .map_err(|error| format!("transport proposal response v2 context: {error}"))?;
+            let (domain, validators) =
+                postfiat_node::consensus_v2_context_for_height(data_dir, proposal.round.height)
+                    .map_err(|error| format!("transport proposal response v2 context: {error}"))?;
             let graph = read_consensus_v2_qc_graph_for_proposal(
                 data_dir,
                 &domain,
@@ -3910,8 +3969,11 @@ fn collect_consensus_v2_precommit_votes(
         // requires (certify_consensus_v2_votes), counting only votes that pass
         // its checks, or at the phase deadline. Outstanding requests then stop
         // retrying; a late validator receives the block via certified delivery.
-        let (domain, validators) = live_consensus_v2_context(&options.data_dir)
-            .map_err(|error| format!("consensus v2 precommit context failed: {error}"))?;
+        let (domain, validators) = postfiat_node::consensus_v2_context_for_height(
+            &options.data_dir,
+            proposal.block_height,
+        )
+        .map_err(|error| format!("consensus v2 precommit context failed: {error}"))?;
         let mut counted = votes
             .iter()
             .map(|vote| vote.validator.clone())
@@ -4823,7 +4885,9 @@ pub(super) fn transport_peer_certified_batch_round(
         let prepare_phase = PeerVotePhase::start(options.vote_phase_deadline_ms);
         let prepare_vote_context = consensus_v2_proposal
             .as_ref()
-            .map(|_| live_consensus_v2_context(&options.data_dir))
+            .map(|p| {
+                postfiat_node::consensus_v2_context_for_height(&options.data_dir, p.round.height)
+            })
             .transpose()
             .map_err(|error| format!("consensus v2 prepare context failed: {error}"))?;
         let mut counted_prepare_votes = BTreeSet::from([local_status.node_id.clone()]);

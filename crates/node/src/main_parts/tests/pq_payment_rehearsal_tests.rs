@@ -188,7 +188,15 @@ mod pq_payment_rehearsal_tests {
                 .unwrap();
             let cert = &block.header.certificate;
             assert_eq!((cert.quorum, cert.validators.len()), (5, 6));
-            assert!(cert.votes.legacy().unwrap().iter().filter(|v| v.accept).count() >= cert.quorum);
+            assert!(
+                cert.votes
+                    .legacy()
+                    .unwrap()
+                    .iter()
+                    .filter(|v| v.accept)
+                    .count()
+                    >= cert.quorum
+            );
             let mut charge = 0;
             let mut proofs = 0;
             for (i, action) in batch.actions.iter().enumerate() {

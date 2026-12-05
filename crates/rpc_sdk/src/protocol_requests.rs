@@ -2975,8 +2975,8 @@ fn validate_request_params(
         }
         RpcRequestKind::Validators => {
             let params = request_params(&request.params)?;
-            require_only_params(params,&["height"])?;
-            optional_u64_param(params,"height")?;
+            require_only_params(params, &["height"])?;
+            optional_u64_param(params, "height")?;
             Ok(())
         }
         RpcRequestKind::ValidateLocalKeys { validators } => {

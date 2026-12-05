@@ -72,6 +72,10 @@ mod validator_set_change_tests {
     }
 
     fn net() -> Net {
+        net_with_compact(None)
+    }
+
+    fn net_with_compact(compact: Option<u64>) -> Net {
         let root = std::env::temp_dir().join(format!(
             "postfiat-validator-set-change-{}-{}",
             std::process::id(),
@@ -83,14 +87,17 @@ mod validator_set_change_tests {
         let dirs = (0..7)
             .map(|index| root.join(format!("validator-{index}")))
             .collect::<Vec<_>>();
+        std::fs::create_dir_all(&root).unwrap();
+        let genesis_file = root.join("genesis-fixture.json");
+        let mut genesis = postfiat_types::Genesis::new_with_validator_count(CHAIN_ID, 6);
+        genesis.consensus_v2_activation_height = Some(2);
+        genesis.compact_vote_activation_height = compact;
+        std::fs::write(&genesis_file, genesis.to_json().unwrap()).unwrap();
         for (index, dir) in dirs.iter().enumerate().take(6) {
-            init_consensus_v2(InitConsensusV2Options {
+            postfiat_node::init_from_genesis_file(postfiat_node::InitFromGenesisFileOptions {
                 data_dir: dir.clone(),
-                chain_id: CHAIN_ID.to_string(),
                 node_id: format!("validator-{index}"),
-                validator_count: 6,
-                activation_height: 2,
-                storage_activation_height: None,
+                genesis_file: genesis_file.clone(),
             })
             .expect("init validator");
         }
@@ -137,16 +144,15 @@ mod validator_set_change_tests {
         let topology_file = root.join("topology.json");
         let (base_port, listeners) = reserve_ports(7);
         prewarm_shielded_verifier_cache("validator set change test").expect("prewarm verifier");
-        let topology = write_consensus_v2_topology(TopologyConsensusV2Options {
-            chain_id: CHAIN_ID.to_string(),
-            validators: 6,
-            base_port,
-            rpc_base_port: Some(base_port.saturating_add(100)),
-            hosts: Some(vec!["127.0.0.1".to_string(); 6]),
-            output_file: topology_file.clone(),
-            activation_height: 2,
-            storage_activation_height: None,
-        })
+        let topology = postfiat_node::write_topology_from_genesis_file(
+            postfiat_node::TopologyFromGenesisFileOptions {
+                genesis_file,
+                base_port,
+                rpc_base_port: Some(base_port.saturating_add(100)),
+                hosts: Some(vec!["127.0.0.1".to_string(); 6]),
+                output_file: topology_file.clone(),
+            },
+        )
         .expect("topology");
         // Admission changes the peer list and its authenticated topology ID,
         // while the genesis domain stays the same.
@@ -649,7 +655,17 @@ mod validator_set_change_tests {
     #[test]
     #[ignore = "a real-transport network; CI runs it alone (rust-ci.yml)"]
     fn a_returning_validator_pulls_one_window_across_a_key_rotation() {
-        let mut net = net();
+        rotation_window(None);
+    }
+
+    #[test]
+    #[ignore = "six loopback peers across a registry rotation"]
+    fn compact_rotation_window_checks_delayed_evidence() {
+        rotation_window(Some(3));
+    }
+
+    fn rotation_window(compact: Option<u64>) {
+        let mut net = net_with_compact(compact);
         net.transfer_round();
         net.transfer_round();
         let before = net.snapshot(5, "before-rotation");
@@ -679,6 +695,29 @@ mod validator_set_change_tests {
             .pull_one_window(5, before)
             .unwrap_or_else(|error| panic!("pull across the key rotation: {error}"));
         assert_eq!(height, 4);
+        if compact.is_some() {
+            let old = postfiat_node::compact_vote_registry_at(&net.dirs[5], 3).unwrap();
+            let new = postfiat_node::compact_vote_registry_at(&net.dirs[5], 4).unwrap();
+            assert_ne!(old["registry_root"], new["registry_root"]);
+            assert_ne!(old["committee_root"], new["committee_root"]);
+            for h in [3u64, 4] {
+                let block = NodeStore::new(&net.dirs[5]).read_blocks().unwrap().blocks
+                    [(h - 1) as usize]
+                    .clone();
+                let (domain, set) =
+                    postfiat_node::consensus_v2_context_for_height(&net.dirs[5], h).unwrap();
+                let commit = block.header.consensus_v2_commit.unwrap();
+                assert!(commit.precommit_qc.votes.legacy().is_none());
+                postfiat_ordering_fast::verify_consensus_v2_commit(
+                    &domain,
+                    &set,
+                    &commit,
+                    &Default::default(),
+                    None,
+                )
+                .unwrap();
+            }
+        }
         net.assert_same_tip(5);
     }
 

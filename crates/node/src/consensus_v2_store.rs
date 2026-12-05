@@ -25,6 +25,15 @@ pub const CONSENSUS_V2_SAFETY_DIR: &str = "consensus-v2-safety";
 #[doc(hidden)]
 pub const CONSENSUS_V2_QC_DIR: &str = "consensus-v2-qcs";
 
+/// Verification of delayed evidence uses the committee for its signed height.
+pub fn consensus_v2_context_for_height(
+    data_dir: &Path,
+    height: u64,
+) -> io::Result<(ConsensusV2Domain, ConsensusV2ValidatorSet)> {
+    let genesis = NodeStore::new(data_dir).read_genesis()?;
+    crate::consensus_artifacts::vote_context_at(data_dir, &genesis, height)
+}
+
 pub fn live_consensus_v2_context(
     data_dir: &Path,
 ) -> io::Result<(ConsensusV2Domain, ConsensusV2ValidatorSet)> {
@@ -87,6 +96,24 @@ pub fn live_consensus_v2_context(
         &validators,
     );
     Ok((domain, validators))
+}
+
+/// A live signer uses the next-block committee. Reject a mismatched height
+/// before recording authorization or sending bytes to the signer.
+pub(crate) fn signing_context_for_height(
+    data_dir: &Path,
+    height: u64,
+) -> io::Result<(ConsensusV2Domain, ConsensusV2ValidatorSet)> {
+    let (domain, set) = live_consensus_v2_context(data_dir)?;
+    if set.compact_vote_activation_height.is_some() {
+        let (expected, _) = consensus_v2_context_for_height(data_dir, height)?;
+        if domain != expected {
+            return Err(invalid_data(
+                "signing committee differs from committee at vote height",
+            ));
+        }
+    }
+    Ok((domain, set))
 }
 
 /// The chain's timeout-QC merge activation height (genesis field, else the
@@ -227,7 +254,7 @@ pub(crate) fn persist_consensus_v2_prepare_authorization_with<T>(
         &ConsensusV2SafetyState,
     ) -> io::Result<T>,
 ) -> io::Result<T> {
-    let (domain, validators) = live_consensus_v2_context(data_dir)?;
+    let (domain, validators) = signing_context_for_height(data_dir, proposal.round.height)?;
     let merge_activation = live_consensus_v2_timeout_qc_merge_activation_height(data_dir)?;
     if proposal.domain != domain {
         return Err(invalid_data(
@@ -273,7 +300,7 @@ pub(crate) fn persist_consensus_v2_precommit_authorization_with<T>(
         &ConsensusV2SafetyState,
     ) -> io::Result<T>,
 ) -> io::Result<T> {
-    let (domain, validators) = live_consensus_v2_context(data_dir)?;
+    let (domain, validators) = signing_context_for_height(data_dir, prepare_qc.round.height)?;
     if prepare_qc.domain != domain {
         return Err(invalid_data(
             "consensus v2 prepare QC does not use live domain",
@@ -357,8 +384,21 @@ fn validate_consensus_v2_qc_id(certificate_id: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// The stored QC `reference` names, if this validator holds it. Not verified
-/// here: a consumer verifies it when it stores it.
+/// A compact QC must be valid even when read from a durable sidecar.
+pub(crate) fn check_historical_qc(
+    data_dir: &Path,
+    qc: &ConsensusV2QuorumCertificate,
+) -> io::Result<()> {
+    let genesis = NodeStore::new(data_dir).read_genesis()?;
+    if genesis.compact_vote_activation_height.is_some() || qc.votes.legacy().is_none() {
+        let (domain, validators) =
+            crate::consensus_artifacts::vote_context_at(data_dir, &genesis, qc.round.height)?;
+        verify_consensus_v2_qc(&domain, &validators, qc).map_err(invalid_data)?;
+    }
+    Ok(())
+}
+
+/// Read the QC named by the reference, checking compact evidence against its historical registry.
 pub fn read_stored_consensus_v2_qc(
     data_dir: &Path,
     domain: &ConsensusV2Domain,
@@ -384,6 +424,7 @@ pub fn read_stored_consensus_v2_qc(
                     expected_path.display()
                 )));
             }
+            check_historical_qc(data_dir, &certificate)?;
             return Ok(Some(certificate));
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -414,6 +455,7 @@ pub fn read_stored_consensus_v2_qc(
                     legacy_path.display()
                 )));
             }
+            check_historical_qc(data_dir, &certificate)?;
             Ok(Some(certificate))
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -728,7 +770,7 @@ pub(crate) fn consensus_v2_timeout_vote_once(
         &ConsensusV2SafetyState,
     ) -> io::Result<ConsensusV2TimeoutVote>,
 ) -> io::Result<ConsensusV2TimeoutVote> {
-    let (domain, validators) = live_consensus_v2_context(data_dir)?;
+    let (domain, validators) = signing_context_for_height(data_dir, round.height)?;
     with_safety_guard(data_dir, round.height, || {
         let vote_path = consensus_v2_timeout_vote_path(data_dir, &domain, round);
         match std::fs::read(&vote_path) {
@@ -814,7 +856,7 @@ fn persist_consensus_v2_timeout_authorization_selected_with<T>(
         &ConsensusV2SafetyState,
     ) -> io::Result<T>,
 ) -> io::Result<T> {
-    let (domain, validators) = live_consensus_v2_context(data_dir)?;
+    let (domain, validators) = signing_context_for_height(data_dir, round.height)?;
     with_safety_guard(data_dir, round.height, || {
         let current = read_consensus_v2_safety_state(data_dir, &domain, round.height)?;
         let high_qc = select_high_qc(&current);

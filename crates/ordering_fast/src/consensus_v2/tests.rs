@@ -891,7 +891,7 @@ fn adversarial_delay_loss_duplication_reorder_partition_byzantine_and_restart_ar
 
 #[test]
 fn compact_quorum_uses_the_height_and_the_certifying_key() {
-    let (mut validators, keys) = committee(4);
+    let (mut validators, mut keys) = committee(4);
     validators.compact_vote_activation_height = Some(10);
     let domain_value = domain(&validators);
     for height in [9, 10] {
@@ -919,12 +919,40 @@ fn compact_quorum_uses_the_height_and_the_certifying_key() {
             let changed = serde_json::from_value(changed).unwrap();
             let err = verify_consensus_v2_qc(&domain_value, &validators, &changed).unwrap_err();
             assert!(err.to_string().contains("signature verification"), "{err}");
+            let graph = ConsensusV2QcGraph::default();
+            let timeout_votes = signed_timeout_votes(&domain_value, &validators, &keys, round, &[]);
+            let tc = certify_consensus_v2_timeouts(
+                &domain_value,
+                &validators,
+                round,
+                ConsensusV2Phase::Precommit,
+                timeout_votes,
+                &graph,
+                None,
+            )
+            .unwrap();
             let mut records = validators.validators.clone();
-            records[0].public_key_hex =
-                bytes_to_hex(&ml_dsa_65_keygen_from_seed(&[99; 32]).public_key);
+            keys[0] = ml_dsa_65_keygen_from_seed(&[99; 32]);
+            records[0].public_key_hex = bytes_to_hex(&keys[0].public_key);
             let mut rotated = ConsensusV2ValidatorSet::try_new(records).unwrap();
             rotated.compact_vote_activation_height = Some(10);
-            assert!(verify_consensus_v2_qc(&domain(&rotated), &rotated, &decoded).is_err());
+            let after = domain(&rotated);
+            assert!(verify_consensus_v2_qc(&after, &rotated, &decoded).is_err());
+            assert!(
+                verify_consensus_v2_timeout_certificate(&after, &rotated, &tc, &graph, None)
+                    .is_err()
+            );
+            verify_consensus_v2_timeout_certificate(&domain_value, &validators, &tc, &graph, None)
+                .unwrap();
+            let next = ConsensusV2Round {
+                height: round.height + 1,
+                view: 0,
+            };
+            let new_votes = signed_votes(&after, &rotated, &keys, next, phase, None);
+            let new_qc =
+                certify_consensus_v2_votes(&after, &rotated, next, phase, None, new_votes).unwrap();
+            verify_consensus_v2_qc(&after, &rotated, &new_qc).unwrap();
+            assert!(verify_consensus_v2_qc(&domain_value, &validators, &new_qc).is_err());
             verify_consensus_v2_qc(&domain_value, &validators, &decoded).unwrap();
         }
     }

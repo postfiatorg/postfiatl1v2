@@ -471,8 +471,9 @@ pub fn orchard_ingress_binding_v1_activation_height(
 }
 
 impl Genesis {
-    pub fn compact_votes_at(&self,height:u64) -> bool {
-        self.compact_vote_activation_height.is_some_and(|activation|height>=activation)
+    pub fn compact_votes_at(&self, height: u64) -> bool {
+        self.compact_vote_activation_height
+            .is_some_and(|activation| height >= activation)
     }
 
     pub fn new(chain_id: impl Into<String>) -> Self {
@@ -584,8 +585,14 @@ impl Genesis {
             );
         }
         if let Some(height) = self.compact_vote_activation_height {
-            if height == 0 || self.consensus_v2_activation_height.is_none_or(|v2| v2 > height) {
-                return Err("compact votes require a positive height with consensus v2 active".into());
+            if height == 0
+                || self
+                    .consensus_v2_activation_height
+                    .is_none_or(|v2| v2 > height)
+            {
+                return Err(
+                    "compact votes require a positive height with consensus v2 active".into(),
+                );
             }
         }
         if let Some(activation) = self.block_clock_activation_height {

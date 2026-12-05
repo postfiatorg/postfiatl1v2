@@ -48,7 +48,8 @@ pub fn create_consensus_v2_proposal_for_block(
         block_proposal.block_height,
         Some(&block_proposal.parent_hash),
     )?;
-    let (domain, validators) = live_consensus_v2_context(data_dir)?;
+    let (domain, validators) =
+        crate::signing_context_for_height(data_dir, block_proposal.block_height)?;
     let valid_qc = timeout_certificate.and_then(|certificate| certificate.high_qc.clone());
     let graph = read_consensus_v2_qc_graph_for_proposal(
         data_dir,
@@ -65,6 +66,12 @@ pub fn create_consensus_v2_proposal_for_block(
     let key = signer.validator_key(
         CONSENSUS_V2_PROPOSAL_CONTEXT,
         Some(&block_proposal.proposer),
+    )?;
+    check_signer_key(
+        &validators,
+        block_proposal.block_height,
+        &key.node_id,
+        &key.public_key_hex,
     )?;
     let mut proposal = ConsensusV2Proposal {
         schema: CONSENSUS_V2_PROPOSAL_SCHEMA.to_string(),
@@ -309,6 +316,12 @@ pub fn create_consensus_v2_timeout_vote(
             let signer = validator_signer_for(key_file)?;
             let key =
                 signer.validator_key(CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT, Some(validator_id))?;
+            check_signer_key(
+                authorized_validators,
+                round.height,
+                &key.node_id,
+                &key.public_key_hex,
+            )?;
             let mut vote = ConsensusV2TimeoutVote {
                 schema: CONSENSUS_V2_TIMEOUT_VOTE_SCHEMA.to_string(),
                 domain: authorized_domain.clone(),
@@ -343,7 +356,7 @@ pub fn certify_and_persist_consensus_v2_votes(
     block: Option<postfiat_types::ConsensusV2BlockRef>,
     votes: Vec<ConsensusV2Vote>,
 ) -> io::Result<ConsensusV2QuorumCertificate> {
-    let (domain, validators) = live_consensus_v2_context(data_dir)?;
+    let (domain, validators) = crate::consensus_v2_context_for_height(data_dir, round.height)?;
     let certificate = certify_consensus_v2_votes(&domain, &validators, round, phase, block, votes)
         .map_err(ordering_error)?;
     persist_consensus_v2_qc(data_dir, &certificate)?;
@@ -359,7 +372,8 @@ pub fn assemble_consensus_v2_commit(
     precommit_qc: ConsensusV2QuorumCertificate,
 ) -> io::Result<ConsensusV2Commit> {
     verify_consensus_v2_proposal_matches_block(block_proposal, &proposal)?;
-    let (domain, validators) = live_consensus_v2_context(data_dir)?;
+    let (domain, validators) =
+        crate::consensus_v2_context_for_height(data_dir, proposal.round.height)?;
     let graph = read_consensus_v2_qc_graph_for_proposal(
         data_dir,
         &domain,
@@ -403,7 +417,8 @@ pub fn verify_consensus_v2_commit_for_block(
     block_proposal: &BlockProposalFile,
     commit: &ConsensusV2Commit,
 ) -> io::Result<()> {
-    let (domain, validators) = live_consensus_v2_context(data_dir)?;
+    let (domain, validators) =
+        crate::consensus_v2_context_for_height(data_dir, block_proposal.block_height)?;
     let graph = read_consensus_v2_qc_graph_for_proposal(
         data_dir,
         &domain,
@@ -483,6 +498,25 @@ pub fn write_consensus_v2_block_certificate_file(
     write_block_certificate_file(path, certificate)
 }
 
+fn check_signer_key(
+    validators: &ConsensusV2ValidatorSet,
+    height: u64,
+    name: &str,
+    key: &str,
+) -> io::Result<()> {
+    if validators.compact_at(height)
+        && !validators
+            .validators
+            .iter()
+            .any(|v| v.validator_id == name && v.public_key_hex == key)
+    {
+        return Err(invalid_data(
+            "local signer key differs from certifying registry",
+        ));
+    }
+    Ok(())
+}
+
 fn sign_consensus_v2_vote(
     key_file: &Path,
     validator_id: &str,
@@ -494,6 +528,7 @@ fn sign_consensus_v2_vote(
 ) -> io::Result<ConsensusV2Vote> {
     let signer = validator_signer_for(key_file)?;
     let key = signer.validator_key(CONSENSUS_V2_VOTE_CONTEXT, Some(validator_id))?;
+    check_signer_key(validators, round.height, &key.node_id, &key.public_key_hex)?;
     let mut vote = ConsensusV2Vote {
         schema: CONSENSUS_V2_VOTE_SCHEMA.to_string(),
         domain,
