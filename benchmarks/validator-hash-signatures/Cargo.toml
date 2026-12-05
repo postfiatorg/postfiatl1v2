@@ -1,0 +1,14 @@
+[package]
+name = "validator-hash-signatures"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+postfiat-crypto-provider = { path = "../../crates/crypto_provider" }
+fips205 = { version = "=0.5.0", default-features = false, features = ["default-rng", "slh-dsa-sha2-256s"] }
+pq-xmss = "=0.2.0"
+rand = "=0.10.4"
+hbs-lms = "=0.2.0-alpha.1"
