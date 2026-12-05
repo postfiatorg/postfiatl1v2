@@ -8,6 +8,7 @@ fn bad(reason: &'static str) -> std::io::Error {
 }
 mod api;
 mod codec;
+mod migrate;
 mod pack;
 mod resources;
 mod store;

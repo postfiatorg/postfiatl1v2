@@ -78,13 +78,35 @@ pub(crate) fn evidence(record: &[u8]) -> Result<&[u8]> {
     }
     get_blob(&mut s)
 }
+type Candidate<'a> = (&'a [u8], (Hash, Option<&'a [u8]>));
+fn net_candidates(
+    changes: &[Change],
+    path_of: impl Fn(&[u8]) -> Hash,
+) -> Result<Vec<Candidate<'_>>> {
+    let mut last = BTreeMap::new();
+    let mut paths = HashMap::new();
+    for change in changes {
+        let (k, v) = change.parts();
+        let path = path_of(k);
+        if paths.insert(path, k).is_some_and(|old| old != k) {
+            return Err(bad("intermediate path collision"));
+        }
+        last.insert(k, (path, v));
+    }
+    Ok(last.into_iter().collect())
+}
+pub(crate) struct Staged {
+    pub view: View,
+    pub record: Vec<u8>,
+    pub patch: Vec<(Hash, tree::Tree)>,
+}
 pub(crate) fn stage(
     parent: &View,
     evidence: &[u8],
     b: Block,
     file: Arc<File>,
     offset: u64,
-) -> Result<(View, Vec<u8>)> {
+) -> Result<Staged> {
     let c = &parent.config;
     let _stage = c.memory(c.stage_budget)?;
     if b.height
@@ -123,17 +145,7 @@ pub(crate) fn stage(
     if memory > c.stage_budget || size > c.record_budget {
         return Err(bad("staging budget"));
     }
-    let mut last = BTreeMap::new();
-    let mut paths = HashMap::new();
-    for change in &b.changes {
-        let (k, v) = change.parts();
-        let path = digest::hash(3, &[k]);
-        if paths.insert(path, k).is_some_and(|old| old != k) {
-            return Err(bad("intermediate path collision"));
-        }
-        last.insert(k, (path, v));
-    }
-    let keys: Vec<_> = last.into_iter().collect();
+    let keys = net_candidates(&b.changes, |k| digest::hash(3, &[k]))?;
     let found = keys
         .par_iter()
         .map(|(k, (p, _))| parent.tree.find(k, p))
@@ -258,8 +270,8 @@ pub(crate) fn stage(
     if out.len() != size {
         return Err(bad("internal record length"));
     }
-    Ok((
-        View {
+    Ok(Staged {
+        view: View {
             tree,
             rows,
             height: b.height,
@@ -268,6 +280,26 @@ pub(crate) fn stage(
             prior,
             ..parent.snapshot()
         },
-        out,
-    ))
+        record: out,
+        patch,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn absent_delete_and_transient_put_claim_the_path_in_both_orders() {
+        for reverse in [false, true] {
+            let mut changes = vec![
+                Change::Delete(b"a".to_vec()),
+                Change::Put(b"b".to_vec(), vec![]),
+                Change::Delete(b"b".to_vec()),
+            ];
+            if reverse {
+                changes.reverse();
+            }
+            assert!(net_candidates(&changes, |_| [1; 48]).is_err());
+        }
+    }
 }

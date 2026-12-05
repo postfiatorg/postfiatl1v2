@@ -133,11 +133,23 @@ pub struct Block {
     pub receipts: Vec<Vec<u8>>,
     pub changes: Vec<Change>,
 }
-/// Bind an authenticated, failure-independent service to this store/domain before use.
-/// The caller provisions the origin once. An existing witness must never be reset.
+/// Identifies the exact damaged suffix for external reconciliation.
+pub struct DamagedAppend {
+    pub verified_tip: Tip,
+    pub segment_first: u64,
+    pub offset: u64,
+    pub length: u64,
+    pub sha256: [u8; 32],
+}
+/// Provision an authenticated, failure-independent service for this store and domain.
 pub trait Witness: Send + Sync {
     fn current(&self) -> Result<Tip>;
     fn advance(&self, parent: Tip, child: Tip) -> Result<()>;
+    /// Independent authenticated confirmation that this exact suffix is a
+    /// single final append after the verified tip and contains no acknowledged data.
+    fn confirm_damaged_append(&self, _append: &DamagedAppend) -> Result<bool> {
+        Ok(false)
+    }
 }
 /// A pinned immutable view. Dropping the handle releases its reader lease.
 pub struct View {
@@ -193,14 +205,25 @@ impl View {
         self.version
     }
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let _reader = self.read_budget()?;
         codec::length(key.len())?;
         self.tree
             .find(key, &digest::hash(3, &[key]))?
             .map(|r| r.read(&self.config))
             .transpose()
     }
+    fn read_budget(&self) -> Result<Option<resources::Memory>> {
+        self.lease
+            .as_ref()
+            .map(|lease| {
+                lease.available()?;
+                self.config.memory(self.config.record_budget)
+            })
+            .transpose()
+    }
     /// Visit canonical rows in key-hash order, verifying their seals and digests.
     pub fn visit(&self, mut f: impl FnMut(&[u8], &[u8]) -> Result<()>) -> Result<()> {
+        let _reader = self.read_budget()?;
         self.tree.visit(&mut |r| f(&r.key, &r.read(&self.config)?))
     }
 }

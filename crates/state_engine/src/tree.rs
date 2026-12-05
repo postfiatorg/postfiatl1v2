@@ -181,45 +181,6 @@ impl Tree {
         };
         Ok(Self::pair(a?, b?))
     }
-    /// Replace unchanged subtrees with their packed counterparts. For splits and
-    /// collapses, a singleton follows its path exactly as in the sparse fold.
-    pub fn rebase(cut: &Self, live: &Self, packed: &Self, d: usize) -> Result<Self> {
-        if cut.digest() == live.digest() {
-            return Ok(packed.clone());
-        }
-        if matches!(cut, Self::Empty) || matches!(live, Self::Empty) {
-            return Ok(live.clone());
-        }
-        match live {
-            Self::Leaf(row) => {
-                if let Some(clean) = packed.find_from(&row.key, &row.path, d, |k| hash(3, &[k]))? {
-                    if clean.value == row.value {
-                        return Ok(Self::Leaf(Arc::new(clean.clone())));
-                    }
-                }
-                Ok(live.clone())
-            }
-            Self::Branch(node) if d < 384 => {
-                fn child(tree: &Tree, d: usize, side: bool) -> &Tree {
-                    match tree {
-                        Tree::Branch(n) => &n.children[usize::from(side)],
-                        Tree::Leaf(r) if bit(&r.path, d) == side => tree,
-                        _ => &Tree::Empty,
-                    }
-                }
-                let subtree = |side| {
-                    Self::rebase(
-                        child(cut, d, side),
-                        &node.children[usize::from(side)],
-                        child(packed, d, side),
-                        d + 1,
-                    )
-                };
-                Ok(Self::pair(subtree(false)?, subtree(true)?))
-            }
-            _ => Err(bad("invalid rebase depth")),
-        }
-    }
     pub fn compare_rows(&self, other: &Self, c: &Config, depth: usize) -> Result<()> {
         match (self, other) {
             (Self::Empty, Self::Empty) => Ok(()),

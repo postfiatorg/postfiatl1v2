@@ -11,7 +11,7 @@ use std::{
     sync::{Arc, Weak},
 };
 use tree::{Row, Tree};
-type Verify = dyn Fn(&View, &[u8]) -> Result<Block> + Send + Sync;
+pub(crate) type Verify = dyn Fn(&View, &[u8]) -> Result<Block> + Send + Sync;
 #[derive(Clone)]
 struct Segment {
     start: u64,
@@ -54,6 +54,8 @@ pub struct Engine {
     commitment: Sum,
     tip_evidence: Option<Vec<u8>>,
     compacting: Weak<()>,
+    overlay: BTreeMap<Hash, Tree>,
+    reclaim: Vec<std::thread::JoinHandle<()>>,
     retired: Vec<Retired>,
 }
 enum Retired {
@@ -268,6 +270,8 @@ impl Engine {
             installed_height,
             tip_evidence: pack.tip_evidence,
             compacting: Weak::new(),
+            overlay: BTreeMap::new(),
+            reclaim: vec![],
             retired,
         };
         for (h, p) in names {
@@ -276,7 +280,7 @@ impl Engine {
             }
             let file = Arc::new(OpenOptions::new().read(true).write(true).open(p)?);
             file.lock_shared()?;
-            db.scan(file.clone(), h == last, &mut ancestry)?;
+            db.scan(file.clone(), h, h == last, &mut ancestry)?;
             // A complete record can survive a process exit in the kernel page cache.
             // Make it durable before a witness or a reader can observe the recovered tip.
             file.sync_all()?;
@@ -287,47 +291,127 @@ impl Engine {
         pack::sync_dir(dir, &db.view.config)?;
         pack::sync_dir(&dir.join("wal"), &db.view.config)?;
         ancestry.reconcile(db.witness.as_deref(), db.view.height)?;
+        // Only the authenticated pointers select a generation. Inspect other
+        // hash-named directories solely for lease-aware garbage collection.
+        let guard = File::open(dir.join("archive"))?;
+        if guard.try_lock().is_ok() {
+            for entry in fs::read_dir(dir.join("gen"))? {
+                let entry = entry?;
+                if let Some(name) = entry.file_name().to_str() {
+                    if name.len() == 64
+                        && name
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                        && name != hex::encode(genesis)
+                        && name != hex::encode(current)
+                    {
+                        db.retired.push(Retired::Pack(Weak::new(), entry.path()));
+                    }
+                }
+            }
+        }
         db.collect()?;
         Ok(db)
     }
-    fn scan(&mut self, file: Arc<File>, last: bool, ancestry: &mut Ancestry) -> Result<()> {
+    /// Fully replay the installed archive, including when open used a trusted anchor.
+    pub fn scrub_archive(&self) -> Result<()> {
+        self.ready()?;
+        let c = &self.view.config;
+        let pack = Pack::open(&self.dir, self.installed, c.clone())?;
+        if pack.view.height == 0 {
+            return Ok(());
+        }
+        let origin = Pack::open(&self.dir, self.genesis, c.clone())?;
+        if origin.view.height != 0 {
+            return Err(bad("genesis height"));
+        }
+        let mut ancestry = Ancestry::new(&self.dir, None, c)?;
+        verify_archive(&self.dir, origin.view, &pack, &*self.verify, &mut ancestry)
+    }
+    fn scan(
+        &mut self,
+        file: Arc<File>,
+        first: u64,
+        last: bool,
+        ancestry: &mut Ancestry,
+    ) -> Result<()> {
         let end = file.metadata()?.len();
+        if end == 0 && !last {
+            return Err(bad("empty interior WAL"));
+        }
         let mut pos = 0;
         while pos < end {
-            let remain = end - pos;
-            let mut length = [0; 8];
-            let n = if remain < 8 {
-                None
+            let remaining = end - pos;
+            let mut head = [0; 8];
+            let prefix = remaining.min(8) as usize;
+            file.read_exact_at(&mut head[..prefix], pos)?;
+            let total = u64::from_be_bytes(head);
+            let valid_length =
+                total <= self.view.config.record_budget as u64 && (prefix < 8 || total >= 220);
+            let bytes = if valid_length && prefix == 8 {
+                total.min(remaining)
             } else {
-                file.read_exact_at(&mut length, pos)?;
-                Some(u64::from_be_bytes(length))
+                remaining
             };
-            if n.is_some_and(|n| n < 220 || n > self.view.config.record_budget as u64) {
-                return Err(bad("invalid WAL length"));
+            if bytes > self.view.config.record_budget as u64 {
+                return Err(bad("unbounded damaged WAL suffix"));
             }
-            if n.is_none_or(|n| n > remain) {
-                if !last {
-                    return Err(bad("short interior segment"));
-                }
-                // A witness must be reconciled with the verified prefix before discarding any bytes.
-                ancestry.require_found()?;
-                let mut tail = vec![0; usize::try_from(remain).map_err(|_| bad("tail length"))?];
-                file.read_exact_at(&mut tail, pos)?;
-                self.check_partial(&tail, file.clone(), pos)?;
-                file.set_len(pos)?;
-                self.view.config.event("tail truncate")?;
-                file.sync_all()?;
-                self.view.config.event("truncate sync")?;
-                break;
-            }
-            let n = n.unwrap() as usize;
-            let mut record = vec![0; n];
+            let _record = self
+                .view
+                .config
+                .memory((bytes as usize).saturating_mul(2))?;
+            let mut record = vec![0; bytes as usize];
             file.read_exact_at(&mut record, pos)?;
-            let e = codec::evidence(&record)?;
-            self.view = verified_record(&self.view, &*self.verify, &record, e, file.clone(), pos)?;
-            self.tip_evidence = Some(e.to_vec());
-            ancestry.observe(self.view.height, self.view.id)?;
-            pos += n as u64;
+            let verify = || -> Result<Option<(View, Vec<u8>)>> {
+                if !valid_length {
+                    return Err(bad("invalid WAL length"));
+                }
+                if prefix < 8 || total > remaining {
+                    self.check_partial(&record, file.clone(), pos)?;
+                    return Ok(None);
+                }
+                let e = codec::evidence(&record)?;
+                let next =
+                    verified_record(&self.view, &*self.verify, &record, e, file.clone(), pos)?;
+                Ok(Some((next, e.to_vec())))
+            };
+            match verify() {
+                Ok(Some((view, e))) => {
+                    self.view = view;
+                    self.tip_evidence = Some(e);
+                    ancestry.observe(self.view.height, self.view.id)?;
+                    pos += total;
+                    continue;
+                }
+                Ok(None) if last => ancestry.require_found()?,
+                Ok(None) => return Err(bad("short interior WAL")),
+                Err(error) => {
+                    let Some(w) = &self.witness else {
+                        return Err(error);
+                    };
+                    if !last || bytes != remaining || error.kind() != io::ErrorKind::InvalidData {
+                        return Err(error);
+                    }
+                    ancestry.require_found()?;
+                    let damage = DamagedAppend {
+                        verified_tip: (self.view.height, self.view.id),
+                        segment_first: first,
+                        offset: pos,
+                        length: bytes,
+                        sha256: Sha256::digest(&record).into(),
+                    };
+                    if !w.confirm_damaged_append(&damage)?
+                        || w.current()? != ancestry.watched.unwrap()
+                    {
+                        return Err(error);
+                    }
+                }
+            }
+            file.set_len(pos)?;
+            self.view.config.event("tail truncate")?;
+            file.sync_all()?;
+            self.view.config.event("truncate sync")?;
+            break;
         }
         self.offset = pos;
         Ok(())
@@ -393,8 +477,8 @@ impl Engine {
         }
         if let Some(e) = tail.get(at + 4..end) {
             let b = (self.verify)(&self.view, e)?;
-            let (_, expected) = codec::stage(&self.view, e, b, file, pos)?;
-            if !expected.starts_with(tail) {
+            let expected = codec::stage(&self.view, e, b, file, pos)?;
+            if !expected.record.starts_with(tail) {
                 return Err(bad("malformed complete length or damaged tail"));
             }
         }
@@ -414,7 +498,7 @@ impl Engine {
     pub fn view(&self) -> Result<View> {
         self.ready()?;
         let mut view = self.view.snapshot();
-        view.lease = Some(view.config.lease()?);
+        view.lease = Some(view.config.lease(&self.dir, self.witness.clone())?);
         Ok(view)
     }
     /// Verify, stage and durably publish the next evidence item.
@@ -444,7 +528,11 @@ impl Engine {
             return Err(bad("claimed identity"));
         }
         let file = self.segments.last().unwrap().file.clone();
-        let (next, record) = codec::stage(&self.view, e, b, file.clone(), self.offset)?;
+        let codec::Staged {
+            view: next,
+            record,
+            patch,
+        } = codec::stage(&self.view, e, b, file.clone(), self.offset)?;
         let end = self
             .offset
             .checked_add(record.len() as u64)
@@ -466,6 +554,11 @@ impl Engine {
             w.advance((self.view.height, self.view.id), tip)?;
             self.view.config.event("witness advance")?
         }
+        if self.compacting.upgrade().is_some() {
+            self.overlay.extend(patch);
+        } else {
+            self.overlay.clear();
+        }
         self.tip_evidence = Some(e.to_vec());
         self.view = next;
         self.offset = end;
@@ -481,6 +574,8 @@ impl Engine {
         {
             return Err(bad("checkpoint requires certified cut"));
         }
+        let guard = File::open(self.dir.join("archive"))?;
+        guard.try_lock()?;
         let h = self
             .view
             .height
@@ -495,6 +590,7 @@ impl Engine {
             self.stopped = false;
         }
         let job = Arc::new(());
+        self.overlay.clear();
         self.compacting = Arc::downgrade(&job);
         let origin = self.installed;
         Ok(Checkpoint {
@@ -503,6 +599,7 @@ impl Engine {
             session: self.session.clone(),
             base: self.base.snapshot(),
             commitment: self.commitment,
+            guard,
             closed: self.segments[..self.segments.len() - 1].to_vec(),
             tip_evidence: self
                 .tip_evidence
@@ -525,15 +622,25 @@ impl Engine {
             return Err(bad("stale checkpoint"));
         }
         let old_gen = Arc::downgrade(&self.view.generation);
-        let rebased = Tree::rebase(&packed.cut.tree, &self.view.tree, &packed.view.tree, 0)?;
+        // Only changed paths enter this merge. A delete carries Tree::Empty.
+        let _merge = self
+            .view
+            .config
+            .memory(self.overlay.len().saturating_mul(384 * 160 + 128))?;
+        let changes: Vec<_> = self
+            .overlay
+            .iter()
+            .map(|(path, node)| (*path, node.clone()))
+            .collect();
+        let rebased = packed.view.tree.patch(&changes, 0)?;
         if rebased.digest() != self.view.root() {
             return Err(bad("rebased tip root"));
         }
         self.stopped = true;
         pack::install(&self.dir, packed.sum, &self.view.config)?;
-        self.view.tree = rebased;
+        let old_tree = std::mem::replace(&mut self.view.tree, rebased);
         self.view.generation = packed.view.generation.clone();
-        self.base = packed.view.snapshot();
+        let old_base = std::mem::replace(&mut self.base, packed.view.snapshot());
         self.commitment = packed.commitment;
         self.installed = packed.sum;
         self.installed_height = packed.cut.height;
@@ -554,10 +661,21 @@ impl Engine {
                 true
             }
         });
+        let old_overlay = std::mem::take(&mut self.overlay);
+        self.reclaim.retain(|job| !job.is_finished());
+        self.reclaim.push(
+            std::thread::Builder::new()
+                .name("state-index-retire".into())
+                .spawn(move || drop((old_tree, old_base, old_overlay, packed.cut)))?,
+        );
         self.stopped = false;
-        self.collect()
+        Ok(())
     }
     pub fn collect(&mut self) -> Result<()> {
+        self.ready()?;
+        for done in self.reclaim.drain(..) {
+            done.join().map_err(|_| bad("index retirement failed"))?;
+        }
         let c = &self.view.config;
         let mut i = 0;
         while i < self.retired.len() {
@@ -599,6 +717,7 @@ pub struct Checkpoint {
     cut: View,
     base: View,
     commitment: Sum,
+    guard: File,
     closed: Vec<Segment>,
     tip_evidence: Vec<u8>,
     job: Arc<()>,
@@ -609,6 +728,7 @@ pub struct Checkpoint {
 pub struct BuiltCheckpoint {
     session: Arc<()>,
     _job: Arc<()>,
+    _guard: File,
     commitment: Sum,
     view: View,
     cut: View,
@@ -682,11 +802,11 @@ fn verified_record(
     file: Arc<File>,
     pos: u64,
 ) -> Result<View> {
-    let (next, expected) = codec::stage(parent, e, verify(parent, e)?, file, pos)?;
-    if bytes != expected {
+    let staged = codec::stage(parent, e, verify(parent, e)?, file, pos)?;
+    if bytes != staged.record {
         return Err(bad("WAL disagrees with independent execution"));
     }
-    Ok(next)
+    Ok(staged.view)
 }
 fn extend_archive(prior: Sum, first: u64, last: u64, len: u64, sum: Sum) -> Sum {
     let mut h = Sha256::new();
@@ -740,8 +860,9 @@ fn verify_archive(
             let e = pack::read_blob(&mut archive, &mut left, replay.config.record_budget)?;
             sum.update(codec::length(e.len())?);
             sum.update(&e);
-            let (next, record) =
-                codec::stage(&replay, &e, verify(&replay, &e)?, file.clone(), offset)?;
+            let codec::Staged {
+                view: next, record, ..
+            } = codec::stage(&replay, &e, verify(&replay, &e)?, file.clone(), offset)?;
             disk_space(
                 dir,
                 replay
@@ -766,7 +887,7 @@ fn verify_archive(
     }
     compare_cut(&replay, &pack.view)
 }
-fn disk_space(dir: &Path, required: u64) -> Result<()> {
+pub(crate) fn disk_space(dir: &Path, required: u64) -> Result<()> {
     let s = rustix::fs::statvfs(dir)?;
     if s.f_bavail.saturating_mul(s.f_frsize) < required {
         return Err(io::ErrorKind::StorageFull.into());
@@ -893,6 +1014,7 @@ impl Checkpoint {
         Ok(BuiltCheckpoint {
             session: self.session,
             _job: self.job,
+            _guard: self.guard,
             commitment,
             view: packed.view,
             cut: self.cut,

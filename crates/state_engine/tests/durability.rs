@@ -189,6 +189,7 @@ fn two_compactions_with_live_writer_pinned_delete_recreate_and_old_current() {
     db.finish_checkpoint(work.join().unwrap().unwrap()).unwrap();
     assert_eq!(db.view().unwrap().get(b"row").unwrap(), None);
     let installed = fs::read(d.join("CURRENT")).unwrap();
+    let installed_reader = db.view().unwrap();
     drop(db);
     // Retained segments and the original immutable archive can still replay the published tip.
     fs::write(d.join("CURRENT"), original).unwrap();
@@ -196,6 +197,7 @@ fn two_compactions_with_live_writer_pinned_delete_recreate_and_old_current() {
     assert_eq!(recovered.view().unwrap().height(), 2);
     drop(recovered);
     fs::write(d.join("CURRENT"), installed).unwrap();
+    drop(installed_reader);
     let mut db = Engine::open(&d, config(), roster, None).unwrap();
     let work = db.begin_checkpoint(0).unwrap();
     db.apply(b"AAz").unwrap();
@@ -240,6 +242,7 @@ fn crash_child() {
         write_ack(&ack, db.apply(e).unwrap()).unwrap();
         let cut = db.begin_checkpoint(0).unwrap();
         db.finish_checkpoint(cut.build().unwrap()).unwrap();
+        db.collect().unwrap();
     }
     fs::write(
         d.parent().unwrap().join("steps"),
@@ -361,4 +364,214 @@ fn invalid_genesis_lengths_and_space_reserve() {
     assert!(db.begin_checkpoint(u64::MAX).unwrap().build().is_err());
     assert_eq!(fs::read(d.join("CURRENT")).unwrap(), before);
     db.apply(b"by").unwrap();
+}
+
+#[test]
+fn six_spec_recovery_cases() {
+    let temp = tempfile::tempdir().unwrap();
+    let d = temp.path().join("store");
+    let limited = || {
+        Config::new(
+            Origin {
+                chain_id: b"T".to_vec(),
+                genesis_digest: [0; 48],
+                version: 1,
+                parent_id: [0; 48],
+                wrapped_root: wrap(b"T", &[0; 48], 1, &[0; 48]).unwrap(),
+            },
+            Limits {
+                record: 1024,
+                stage: 1 << 20,
+                resident: 1 << 30,
+                leases: 2,
+                disk_reserve: 0,
+            },
+            &(0..32).collect::<Vec<_>>(),
+        )
+        .unwrap()
+    };
+    drop(make(&d, limited()));
+    let open = || Engine::open(&d, limited(), tape, None);
+    let record = include_bytes!("fixtures/height-one.wal");
+    fs::write(wal(&d), &record[..376]).unwrap();
+    assert_eq!(open().unwrap().view().unwrap().height(), 0);
+    assert_eq!(fs::metadata(wal(&d)).unwrap().len(), 0);
+    let mut wrong = record[..376].to_vec();
+    wrong[..8].copy_from_slice(&378u64.to_be_bytes());
+    let mut magic = record[..9].to_vec();
+    magic[8] ^= 1;
+    for defect in [
+        wrong,
+        magic,
+        0u64.to_be_bytes().to_vec(),
+        219u64.to_be_bytes().to_vec(),
+        1025u64.to_be_bytes().to_vec(),
+    ] {
+        fs::write(wal(&d), &defect).unwrap();
+        assert!(open().is_err());
+        assert_eq!(fs::read(wal(&d)).unwrap(), defect);
+    }
+    fs::write(wal(&d), record).unwrap();
+    let mut db = open().unwrap();
+    assert_eq!(db.submit(1, [17; 48], b"X").unwrap(), (1, [17; 48]));
+    assert_eq!(fs::read(wal(&d)).unwrap(), record);
+    drop(db);
+    let two = d.join("wal/0000000000000002");
+    let three = d.join("wal/0000000000000003");
+    fs::write(&three, []).unwrap();
+    assert!(open().is_err());
+    fs::rename(&three, &two).unwrap();
+    let mut db = open().unwrap();
+    let pin = db.view().unwrap();
+    let cut = db.begin_checkpoint(0).unwrap().build().unwrap();
+    db.finish_checkpoint(cut).unwrap();
+    drop(db);
+    assert!(wal(&d).exists());
+    assert!(two.exists());
+    let mut db = open().unwrap();
+    assert_eq!(db.view().unwrap().height(), 1);
+    db.apply(b"bx").unwrap();
+    assert!(fs::metadata(two).unwrap().len() > 0);
+    drop(pin);
+    db.collect().unwrap();
+    assert!(!wal(&d).exists());
+}
+
+#[test]
+fn prior_fields_options_and_partial_evidence_framing() {
+    let t = tempfile::tempdir().unwrap();
+    let d = t.path().join("d");
+    drop(make(&d, config()));
+    let rec = include_bytes!("fixtures/height-one.wal");
+    for (at, byte) in [
+        (20, 99),
+        (30, 1),
+        (118, 1),
+        (126, 123),
+        (174, 9),
+        (223, 0),
+        (272, 255),
+        (273, 255),
+    ] {
+        let mut tail = rec[..=at].to_vec();
+        tail[at] = byte;
+        fs::write(wal(&d), &tail).unwrap();
+        assert!(Engine::open(&d, config(), tape, None).is_err(), "{at}");
+        assert_eq!(fs::read(wal(&d)).unwrap(), tail);
+    }
+}
+
+#[test]
+fn old_pack_requires_verified_rebuild_in_fresh_directory() {
+    let t = tempfile::tempdir().unwrap();
+    let old = t.path().join("old");
+    fs::create_dir(&old).unwrap();
+    let d = t.path().join("source");
+    let mut db = make(&d, config());
+    for (pointer, archive) in [
+        ("GENESIS", b"".as_slice()),
+        ("CURRENT", b"\0\0\0\x01X".as_slice()),
+    ] {
+        if pointer == "CURRENT" {
+            db.apply(b"X").unwrap();
+            let job = db.begin_checkpoint(0).unwrap().build().unwrap();
+            db.finish_checkpoint(job).unwrap();
+        }
+        let from = d
+            .join("gen")
+            .join(hex::encode(fs::read(d.join(pointer)).unwrap()));
+        let mut m = fs::read(from.join("manifest")).unwrap()[..258].to_vec();
+        m[..6].copy_from_slice(b"PFCHK2");
+        m.extend((archive.len() as u64).to_be_bytes());
+        m.extend(Sha256::digest(archive));
+        let sum = Sha256::digest(&m);
+        let pack = old.join(hex::encode(sum));
+        fs::create_dir(&pack).unwrap();
+        fs::write(pack.join("manifest"), m).unwrap();
+        fs::copy(from.join("rows"), pack.join("rows")).unwrap();
+        fs::write(pack.join("archive"), archive).unwrap();
+        fs::write(old.join(pointer), sum).unwrap();
+    }
+    db.apply(b"bx").unwrap();
+    let expected = db.view().unwrap().root();
+    fs::copy(
+        d.join("wal/0000000000000002"),
+        old.join("segment-00000000000000000002"),
+    )
+    .unwrap();
+    assert!(Engine::open(&old, config(), tape, None).is_err());
+    let new = t.path().join("new");
+    let db = Engine::rebuild_pfchk2(&old, &new, config(), tape, None).unwrap();
+    assert_eq!(db.view().unwrap().root(), expected);
+    let pack = old.join(hex::encode(fs::read(old.join("CURRENT")).unwrap()));
+    fs::write(pack.join("archive"), b"\0\0\0\x01Y").unwrap();
+    let rejected = t.path().join("reject");
+    assert!(Engine::rebuild_pfchk2(&old, &rejected, config(), tape, None).is_err());
+    assert!(!rejected.exists());
+}
+#[test]
+fn anchor_binds_all_fields_and_scrub_reads_the_history() {
+    let t = tempfile::tempdir().unwrap();
+    let d = t.path().join("s");
+    let mut db = make(&d, config());
+    db.apply(b"X").unwrap();
+    let cut = db.begin_checkpoint(0).unwrap().build().unwrap();
+    db.finish_checkpoint(cut).unwrap();
+    db.scrub_archive().unwrap();
+    drop(db);
+    let anchor = Anchor {
+        chain_id: b"T".to_vec(),
+        genesis_digest: [0; 48],
+        height: 1,
+        tip_id: [17; 48],
+        manifest: fs::read(d.join("CURRENT")).unwrap().try_into().unwrap(),
+    };
+    fs::remove_file(d.join("archive/0000000000000001")).unwrap();
+    let open = |a| Engine::open(&d, config().with_anchor(a), tape, None);
+    let mut anchored = open(anchor.clone()).unwrap();
+    assert_eq!(anchored.submit(1, [17; 48], b"X").unwrap(), (1, [17; 48]));
+    assert!(anchored.scrub_archive().is_err());
+    drop(anchored);
+    for i in 0..5 {
+        let mut wrong = anchor.clone();
+        match i {
+            0 => wrong.chain_id.push(0),
+            1 => wrong.genesis_digest[2] ^= 3,
+            2 => wrong.height = 2,
+            3 => wrong.tip_id[0] ^= 1,
+            _ => wrong.manifest[0] ^= 1,
+        }
+        assert!(open(wrong).is_err());
+    }
+    let w = Arc::new(Remote(t.path().join("w")));
+    fs::write(&w.0, [0; 56]).unwrap();
+    assert!(Engine::open(&d, config().with_anchor(anchor.clone()), tape, Some(w)).is_err());
+    let path = d
+        .join("gen")
+        .join(hex::encode(anchor.manifest))
+        .join("rows");
+    fs::write(path, []).unwrap();
+    assert!(open(anchor).is_err());
+}
+#[test]
+fn orphan_archive_reuse_and_single_cut() {
+    let t = tempfile::tempdir().unwrap();
+    let d = t.path().join("s");
+    let mut db = make(&d, config());
+    assert!(db.begin_checkpoint(0).is_err());
+    db.apply(b"X").unwrap();
+    let first = db.begin_checkpoint(0).unwrap();
+    assert!(db.begin_checkpoint(0).is_err());
+    let stale = first.build().unwrap();
+    let old = fs::read(d.join("CURRENT")).unwrap();
+    drop(stale);
+    let a = d.join("archive/0000000000000001");
+    let bytes = fs::read(&a).unwrap();
+    fs::write(&a, b"\0\0\0\x01Y").unwrap();
+    assert!(db.begin_checkpoint(0).unwrap().build().is_err());
+    assert_eq!(fs::read(d.join("CURRENT")).unwrap(), old);
+    fs::write(&a, bytes).unwrap();
+    let rebuilt = db.begin_checkpoint(0).unwrap().build().unwrap();
+    db.finish_checkpoint(rebuilt).unwrap();
+    assert!(db.begin_checkpoint(0).is_err());
 }
